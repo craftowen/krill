@@ -258,6 +258,14 @@ impl BotToolRelay {
         self.stop_if_unused();
     }
 
+    #[cfg(test)]
+    pub(crate) fn grant_allows_cred_for_test(&self, token: &str, cred_id: &str) -> bool {
+        lock(&self.state).grants.iter().any(|g| {
+            constant_time_eq(g.token.as_bytes(), token.as_bytes())
+                && g.allowed_creds.contains(cred_id)
+        })
+    }
+
     /// Updates `(session_id, link_id)` metadata attached to an active launch grant token.
     pub fn bind_grant_session(&self, token: &str, session_id: SessionId, link_id: Option<&str>) {
         let mut st = lock(&self.state);

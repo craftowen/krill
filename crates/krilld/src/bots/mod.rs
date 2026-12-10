@@ -247,10 +247,15 @@ impl BotsManager {
                 Some(Arc::clone(cm))
             });
             if let Some(mgr) = mgr {
-                for (bot_id, sid, link_id, active_seq) in pending_external {
-                    if let Ok(Some(link)) = self.store.get_link(&link_id) {
-                        mgr.router()
-                            .ensure_active_turn_seq(bot_id, sid, active_seq, &link);
+                for turn in pending_external {
+                    if let Ok(Some(link)) = self.store.get_link(&turn.link_id) {
+                        mgr.ensure_active_turn_seq_with_status(
+                            turn.bot_id,
+                            turn.session_id,
+                            turn.active_seq,
+                            &link,
+                            turn.status_message_id,
+                        );
                     }
                 }
             }
@@ -1880,6 +1885,24 @@ impl BotsManager {
                         if bot.memory_tidy.enabled {
                             self.scheduler_state.reset_tidy_auto_disabled(&bot.id).ok();
                         }
+                        // D-12: Revoke OAuth bundles & cancel pending flows for removed MCP tools.
+                        if let Some(ref prev) = prev_bot {
+                            let next_ids: std::collections::HashSet<&str> =
+                                bot.mcp_tools.iter().map(|t| t.id.as_str()).collect();
+                            for old_tool in &prev.mcp_tools {
+                                if !next_ids.contains(old_tool.id.as_str())
+                                    && let Err(err) =
+                                        self.mcp_oauth_mgr().revoke_tool(&bot.id, &old_tool.id)
+                                {
+                                    tracing::warn!(
+                                        bot = %bot.id,
+                                        tool = %old_tool.id,
+                                        error = %err,
+                                        "failed to revoke removed MCP tool OAuth credentials"
+                                    );
+                                }
+                            }
+                        }
                         self.reconcile_for_bot(&bot);
                         BotRpcResponse::Bot(Box::new(bot))
                     }
@@ -1940,6 +1963,9 @@ impl BotsManager {
                         if let Some(mgr) = self.connectors.get() {
                             mgr.unregister_bot(&bot_id);
                         }
+                        // D-28: Always prune persisted Telegram offset state even if connectors
+                        // were never lazily initialized during this daemon lifetime.
+                        connectors::telegram::prune_bot_state(Some(self.store.root()), &bot_id);
                         composio::cleanup_composio_bot(
                             &bot_id,
                             Some(self.store.root()),
@@ -3022,6 +3048,18 @@ impl BotsManager {
             BotRpcRequest::DeleteSecret { secret_ref } => {
                 match self.secrets.delete_ref(&secret_ref) {
                     Ok(_) => {
+                        // D-12: Revoke any MCP OAuth bundle & pending flow tied to `secret_ref`.
+                        let bots = self.store.list_bots().unwrap_or_default();
+                        if let Err(err) = self
+                            .mcp_oauth_mgr()
+                            .revoke_by_secret_ref(&bots, &secret_ref)
+                        {
+                            tracing::warn!(
+                                secret_ref = %secret_ref,
+                                error = %err,
+                                "failed to revoke MCP OAuth credentials after secret deletion"
+                            );
+                        }
                         self.reconcile_all_lazy_workers();
                         BotRpcResponse::Ok
                     }
@@ -3839,10 +3877,19 @@ impl BotsManager {
             self.connectors_boot_reconciled
                 .store(true, Ordering::Release);
             self.connector_manager().reload(None).ok();
+        } else if let Some(mgr) = self.connectors.get()
+            && let Err(err) = mgr.respawn_finished_workers()
+        {
+            tracing::warn!(
+                error = %err,
+                "failed to respawn finished connector workers"
+            );
         }
     }
 
     fn reconcile_for_bot(&self, bot: &BotConfig) {
+        // D-13: Keep loopback MCP tool relay routes, metrics, and live grants synchronized.
+        self.tool_relay.sync_bot_routes(bot);
         if bot.connectors.telegram.enabled
             || bot.connectors.slack.enabled
             || bot.connectors.discord.enabled
@@ -4995,6 +5042,14 @@ impl ConnectorBridge for DaemonConnectorBridge {
         mgr.store.get_link(link_id)
     }
 
+    fn list_links(&self, bot_id: Option<&BotId>) -> io::Result<Vec<ExternalConversationLink>> {
+        let mgr = self
+            .manager
+            .upgrade()
+            .ok_or_else(|| io::Error::other("bots manager shut down"))?;
+        mgr.store.list_links(bot_id)
+    }
+
     fn resume_failed_external_turn(
         &self,
         bot_id: &BotId,
@@ -5020,6 +5075,44 @@ impl ConnectorBridge for DaemonConnectorBridge {
             bot_id,
             link_id,
             turn_seq,
+        )
+    }
+
+    fn resume_failed_external_turn_with_hooks(
+        &self,
+        bot_id: &BotId,
+        link_id: &str,
+        turn_seq: u64,
+        _sender_id: &str,
+        _sender_name: &str,
+        on_bound: &mut dyn FnMut(SessionId, Option<u64>),
+        on_rollback: &mut dyn FnMut(SessionId, Option<u64>),
+    ) -> io::Result<ExternalResumeResult> {
+        let mgr = self
+            .manager
+            .upgrade()
+            .ok_or_else(|| io::Error::other("bots manager shut down"))?;
+        let reg = self
+            .registry
+            .upgrade()
+            .ok_or_else(|| io::Error::other("daemon registry unavailable"))?;
+        let mut bound = |sid: SessionId, seq: u64| {
+            on_bound(sid, (seq > 0).then_some(seq));
+        };
+        let mut rollback = |sid: SessionId, seq: u64| {
+            on_rollback(sid, (seq > 0).then_some(seq));
+        };
+        mgr.runtime.resume_failed_external_turn_with_hooks(
+            &reg,
+            &mgr.store,
+            &mgr.secrets,
+            &mgr.tool_relay,
+            &mgr.composio_base_url,
+            bot_id,
+            link_id,
+            turn_seq,
+            Some(&mut bound),
+            Some(&mut rollback),
         )
     }
 }
@@ -10886,5 +10979,954 @@ mod tests {
 
         mgr.shutdown();
         std::fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn integration_d12_d13_mcp_oauth_revocation_and_tool_relay_sync() {
+        use krill_proto::bots::{BotMcpAuthKind, BotMcpToolConfig};
+
+        let state = temp_state("int-d12-d13");
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        let mgr = BotsManager::new(state.clone(), Arc::downgrade(&reg));
+
+        let BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "Mcp Wiring Bot".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: String::new(),
+                emoji: None,
+                avatar: None,
+                model: None,
+                effort: None,
+                permission_mode: None,
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) else {
+            panic!("expected Bot");
+        };
+
+        let tool_a = BotMcpToolConfig {
+            id: "alpha".to_owned(),
+            name: "Alpha MCP".to_owned(),
+            endpoint_url: Some("https://mcp-alpha.example.com/rpc".to_owned()),
+            command: Vec::new(),
+            auth_kind: BotMcpAuthKind::BrowserOAuth,
+            header_names: Vec::new(),
+            secret_ref: Some("shared-oauth-secret".to_owned()),
+            enabled: true,
+        };
+        let tool_b = BotMcpToolConfig {
+            id: "beta".to_owned(),
+            name: "Beta MCP".to_owned(),
+            endpoint_url: Some("https://mcp-beta.example.com/rpc".to_owned()),
+            command: Vec::new(),
+            auth_kind: BotMcpAuthKind::BrowserOAuth,
+            header_names: Vec::new(),
+            secret_ref: None,
+            enabled: true,
+        };
+        let tool_c = BotMcpToolConfig {
+            id: "gamma".to_owned(),
+            name: "Gamma MCP".to_owned(),
+            endpoint_url: Some("https://mcp-gamma.example.com/rpc".to_owned()),
+            command: Vec::new(),
+            auth_kind: BotMcpAuthKind::BearerHeader,
+            header_names: Vec::new(),
+            secret_ref: None,
+            enabled: true,
+        };
+
+        let mk_update = |tools: Vec<BotMcpToolConfig>| UpdateBotParams {
+            bot_id: bot.id.clone(),
+            name: None,
+            description: None,
+            emoji: FieldPatch::Unchanged,
+            avatar: FieldPatch::Unchanged,
+            agent_id: None,
+            model: FieldPatch::Unchanged,
+            effort: FieldPatch::Unchanged,
+            permission_mode: None,
+            workspace: FieldPatch::Unchanged,
+            paused: None,
+            first_run_completed: None,
+            notifications: None,
+            schedules: None,
+            look_around: None,
+            memory_tidy: None,
+            mcp_tools: Some(tools),
+        };
+
+        let BotRpcResponse::Bot(updated) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::UpdateBot(Box::new(mk_update(vec![tool_a.clone(), tool_b.clone()]))),
+        ) else {
+            panic!("expected updated Bot");
+        };
+
+        // Mint a live launch grant containing both `alpha` and `beta` cred IDs.
+        let grant = mgr
+            .tool_relay
+            .prepare_launch_for_bot(&updated)
+            .unwrap()
+            .expect("launch grant");
+        let cred_a = tool_relay::make_cred_id(&bot.id, "alpha");
+        let cred_b = tool_relay::make_cred_id(&bot.id, "beta");
+        let cred_c = tool_relay::make_cred_id(&bot.id, "gamma");
+        assert!(
+            mgr.tool_relay
+                .grant_allows_cred_for_test(&grant.token, &cred_a)
+        );
+        assert!(
+            mgr.tool_relay
+                .grant_allows_cred_for_test(&grant.token, &cred_b)
+        );
+
+        // Seed OAuth bundles and custom secret for both tools.
+        mgr.secrets
+            .set_ref("shared-oauth-secret", Zeroizing::new("tok-a".to_owned()))
+            .unwrap();
+        mgr.secrets
+            .set_secret(
+                &bot.id,
+                "mcp_oauth:alpha",
+                Zeroizing::new("{\"access_token\":\"a\"}".to_owned()),
+            )
+            .unwrap();
+        mgr.secrets
+            .set_secret(
+                &bot.id,
+                "mcp_oauth:beta",
+                Zeroizing::new("{\"access_token\":\"b\"}".to_owned()),
+            )
+            .unwrap();
+
+        // D-12a: `DeleteSecret` on custom `secret_ref` revokes `alpha`'s OAuth bundle only.
+        assert_eq!(
+            mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::DeleteSecret {
+                    secret_ref: "shared-oauth-secret".to_owned(),
+                },
+            ),
+            BotRpcResponse::Ok
+        );
+        assert!(
+            mgr.secrets
+                .get_secret(&bot.id, "mcp_oauth:alpha")
+                .unwrap()
+                .is_none(),
+            "D-12: DeleteSecret must revoke matching custom secret_ref OAuth bundle"
+        );
+        assert!(
+            mgr.secrets
+                .get_secret(&bot.id, "mcp_oauth:beta")
+                .unwrap()
+                .is_some(),
+            "D-12: unrelated tool OAuth bundle must remain intact"
+        );
+
+        // D-12b + D-13: `UpdateBot` removing `beta` and adding `gamma` revokes `beta`'s OAuth
+        // bundle AND syncs `tool_relay` routes + strips `beta` from the live grant.
+        let BotRpcResponse::Bot(_) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::UpdateBot(Box::new(mk_update(vec![tool_a, tool_c]))),
+        ) else {
+            panic!("expected Bot after UpdateBot");
+        };
+        assert!(
+            mgr.secrets
+                .get_secret(&bot.id, "mcp_oauth:beta")
+                .unwrap()
+                .is_none(),
+            "D-12: UpdateBot removing an MCP tool must revoke its OAuth bundle"
+        );
+        let relay_status = mgr.tool_relay.status();
+        assert!(
+            relay_status.connected_tools.iter().any(|t| t.id == cred_a),
+            "D-13: retained tool route must stay registered"
+        );
+        assert!(
+            relay_status.connected_tools.iter().any(|t| t.id == cred_c),
+            "D-13: newly added tool route must be synced by reconcile_for_bot"
+        );
+        assert!(
+            !relay_status.connected_tools.iter().any(|t| t.id == cred_b),
+            "D-13: removed tool route must be pruned by reconcile_for_bot"
+        );
+        assert!(
+            !mgr.tool_relay
+                .grant_allows_cred_for_test(&grant.token, &cred_b),
+            "D-13: removed tool cred_id must be stripped from live launch grants"
+        );
+        assert!(
+            mgr.tool_relay
+                .grant_allows_cred_for_test(&grant.token, &cred_a),
+            "D-13: retained tool cred_id must remain on live launch grant"
+        );
+
+        mgr.shutdown();
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn integration_d10_mirror_gating_and_boot_recover_preserves_status_message_id() {
+        use crate::bots::connectors::router::{DeliveryTarget, PlatformSender};
+        use crate::bots::runtime::BotSessionBinding;
+        use krill_proto::bots::{ActsFor, MemorySnapshot, SlackConfig};
+        use krill_proto::hook::{EventId, HookEvent};
+
+        struct RecordingSender {
+            source: ExternalSource,
+            sent: Mutex<Vec<(DeliveryTarget, String)>>,
+            edited: Mutex<Vec<(DeliveryTarget, String, String)>>,
+        }
+
+        impl RecordingSender {
+            fn new(source: ExternalSource) -> Self {
+                Self {
+                    source,
+                    sent: Mutex::new(Vec::new()),
+                    edited: Mutex::new(Vec::new()),
+                }
+            }
+        }
+
+        impl PlatformSender for RecordingSender {
+            fn source(&self) -> ExternalSource {
+                self.source
+            }
+            fn max_chunk_chars(&self) -> usize {
+                4000
+            }
+            fn send_message(&self, target: &DeliveryTarget, text: &str) -> io::Result<String> {
+                let mut g = lock(&self.sent);
+                g.push((target.clone(), text.to_owned()));
+                Ok(format!("sent-{}", g.len()))
+            }
+            fn edit_message(
+                &self,
+                target: &DeliveryTarget,
+                message_id: &str,
+                text: &str,
+            ) -> io::Result<()> {
+                lock(&self.edited).push((target.clone(), message_id.to_owned(), text.to_owned()));
+                Ok(())
+            }
+        }
+
+        let state = temp_state("int-d10");
+        fs::create_dir_all(state.join("agent-launches")).unwrap();
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        reg.bind_self_arc();
+        let mgr = BotsManager::new(state.clone(), Arc::downgrade(&reg));
+
+        let BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "Mirror Bot".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: String::new(),
+                emoji: None,
+                avatar: None,
+                model: None,
+                effort: None,
+                permission_mode: None,
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) else {
+            panic!("expected Bot");
+        };
+
+        // Enable Slack mirror_desktop pointing at `C_MIRROR`.
+        let mut conns = bot.connectors.clone();
+        conns.slack = SlackConfig {
+            enabled: true,
+            app_token_secret_ref: None,
+            bot_token_secret_ref: None,
+            allowed_channel_ids: vec!["C_MIRROR".to_owned()],
+            allowed_user_ids: Vec::new(),
+            mirror_desktop: true,
+            acts_for: ActsFor::Owner,
+        };
+        mgr.store
+            .set_connector_config(&bot.id, conns, now_ms())
+            .unwrap();
+
+        let slack_sender = Arc::new(RecordingSender::new(ExternalSource::Slack));
+        let tg_sender = Arc::new(RecordingSender::new(ExternalSource::Telegram));
+        let cm = mgr.connector_manager();
+        cm.router().register_sender(
+            bot.id.clone(),
+            ExternalSource::Slack,
+            Arc::clone(&slack_sender) as Arc<dyn PlatformSender>,
+        );
+        cm.router().register_sender(
+            bot.id.clone(),
+            ExternalSource::Telegram,
+            Arc::clone(&tg_sender) as Arc<dyn PlatformSender>,
+        );
+
+        let write_transcript = |sid: SessionId, reply: &str| {
+            let transcript = state.join(format!("turn-{}.jsonl", sid.0));
+            let line = json!({
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [{ "type": "text", "text": reply }]
+                }
+            });
+            fs::write(&transcript, format!("{line}\n")).unwrap();
+            fs::write(
+                state.join(format!("agent-launches/{}.json", sid.0)),
+                json!({
+                    "profile": "claude",
+                    "permission": "yolo",
+                    "session_id": format!("d10-{}", sid.0),
+                    "transcript_path": transcript.to_string_lossy(),
+                    "cwd": mgr.store.bot_home(&bot).to_string_lossy().as_bytes(),
+                    "hibernation_blocked": false
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+
+        let stop_event = HookEvent {
+            id: EventId {
+                unix_ns: 1_795_000_000_000_000_000,
+                pid: 2222,
+            },
+            ppid: 2222,
+            agent: "claude".to_owned(),
+            input: krill_proto::hook::Input::Complete,
+            payload: br#"{"hook_event_name":"Stop"}"#.to_vec(),
+        };
+
+        // 1. Group session, Cron session, and unmatched External session MUST NOT mirror to Slack.
+        let ext_link = mgr
+            .store
+            .lookup_or_create_link(
+                &bot.id,
+                ExternalSource::Telegram,
+                None,
+                "tg-chat-99",
+                None,
+                ActsFor::Owner,
+                now_ms(),
+            )
+            .unwrap();
+
+        let cases = [
+            (
+                SessionId(8101),
+                BotSessionKind::Group,
+                None,
+                Some(("grp-1", "thr-1")),
+                "Group secret reply",
+            ),
+            (
+                SessionId(8102),
+                BotSessionKind::Schedule,
+                None,
+                None,
+                "Cron background reply",
+            ),
+            (
+                SessionId(8103),
+                BotSessionKind::External,
+                Some(ext_link.id.clone()),
+                None,
+                "External unmatched reply",
+            ),
+        ];
+        for (sid, kind, link_id, gkey, text) in cases {
+            write_transcript(sid, text);
+            lock(mgr.runtime.sessions_for_test()).insert(
+                sid,
+                BotSessionBinding {
+                    bot_id: bot.id.clone(),
+                    link_id,
+                    kind,
+                    memory_snapshot: MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: 2222,
+                    label: "NonMirror".to_owned(),
+                    label_source: runtime::BotChatLabelSource::Default,
+                    first_prompt: None,
+                    created_at_ms: 1_000,
+                    owner_turn_pending: true,
+                    last_prompt: Some("prompt".to_owned()),
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+            if let Some((gid, tid)) = gkey {
+                mgr.runtime.set_group_key_for_test(sid, gid, tid);
+            }
+            mgr.runtime.set_turn_meta_for_test(sid, 1, Some(1), None);
+            mgr.on_hook_event(&reg, sid, &stop_event);
+        }
+        assert!(
+            lock(&slack_sender.sent).is_empty(),
+            "D-10: group/cron/external turns must NEVER mirror into Slack desktop channel, got {:?}",
+            lock(&slack_sender.sent)
+        );
+
+        // 2. Desktop `Home` session (link_id = None, group_key = None) MUST mirror to Slack `C_MIRROR`.
+        let home_sid = SessionId(8104);
+        write_transcript(home_sid, "Desktop home summary");
+        lock(mgr.runtime.sessions_for_test()).insert(
+            home_sid,
+            BotSessionBinding {
+                bot_id: bot.id.clone(),
+                link_id: None,
+                kind: BotSessionKind::Home,
+                memory_snapshot: MemorySnapshot::capture(""),
+                chat_offset: 0,
+                explicit_reply_posted: false,
+                launch_token: None,
+                pid: 2222,
+                label: "Home".to_owned(),
+                label_source: runtime::BotChatLabelSource::Default,
+                first_prompt: None,
+                created_at_ms: 1_000,
+                owner_turn_pending: true,
+                last_prompt: Some("prompt".to_owned()),
+                status_message_id: None,
+                rate_limit_pause: None,
+            },
+        );
+        mgr.runtime
+            .set_turn_meta_for_test(home_sid, 1, Some(1), None);
+        mgr.on_hook_event(&reg, home_sid, &stop_event);
+        {
+            let sent = lock(&slack_sender.sent);
+            assert_eq!(sent.len(), 1, "D-10: desktop Home turn must mirror once");
+            assert_eq!(sent[0].0.channel_id, "C_MIRROR");
+            assert!(sent[0].1.contains("Desktop home summary"));
+        }
+
+        // 3. D-10 boot_recover: surviving live `owner_turn_pending` external turn rehydrates BOTH
+        // active_turns AND persisted `status_message_id` via `ensure_active_turn_seq_with_status`.
+        let live_ext_sid = SessionId(8105);
+        let _peer = reg
+            .insert_mock_live_session_for_test(live_ext_sid, state.clone())
+            .unwrap();
+        reg.set_agent_state_for_test(live_ext_sid, krill_proto::control::AgentState::Working);
+        write_transcript(live_ext_sid, "Recovered Telegram reply");
+        lock(mgr.runtime.sessions_for_test()).insert(
+            live_ext_sid,
+            BotSessionBinding {
+                bot_id: bot.id.clone(),
+                link_id: Some(ext_link.id.clone()),
+                kind: BotSessionKind::External,
+                memory_snapshot: MemorySnapshot::capture(""),
+                chat_offset: 0,
+                explicit_reply_posted: false,
+                launch_token: None,
+                pid: 2222,
+                label: "Telegram".to_owned(),
+                label_source: runtime::BotChatLabelSource::Default,
+                first_prompt: None,
+                created_at_ms: bot.created_at_ms,
+                owner_turn_pending: true,
+                last_prompt: Some("continue".to_owned()),
+                status_message_id: Some("tg-status-77".to_owned()),
+                rate_limit_pause: None,
+            },
+        );
+        mgr.runtime
+            .set_turn_meta_for_test(live_ext_sid, 7, Some(7), None);
+        mgr.runtime.persist_bindings_for_test();
+
+        // Simulate fresh daemon `BotsManager` booting against the same state dir + live Registry.
+        let mgr2 = BotsManager::new(state.clone(), Arc::downgrade(&reg));
+        let cm2 = mgr2.connector_manager();
+        let tg_sender2 = Arc::new(RecordingSender::new(ExternalSource::Telegram));
+        let slack_sender2 = Arc::new(RecordingSender::new(ExternalSource::Slack));
+        cm2.router().register_sender(
+            bot.id.clone(),
+            ExternalSource::Telegram,
+            Arc::clone(&tg_sender2) as Arc<dyn PlatformSender>,
+        );
+        cm2.router().register_sender(
+            bot.id.clone(),
+            ExternalSource::Slack,
+            Arc::clone(&slack_sender2) as Arc<dyn PlatformSender>,
+        );
+        mgr2.connectors_boot_reconciled
+            .store(true, Ordering::Release);
+        mgr2.boot_recover(&reg);
+
+        assert_eq!(
+            cm2.status_message_id_for_seq(&bot.id, live_ext_sid, Some(7))
+                .as_deref(),
+            Some("tg-status-77"),
+            "D-10: boot_recover must preserve persisted status_message_id in ConversationRouter"
+        );
+
+        // Activity on the recovered turn must edit the persisted Telegram status message in place.
+        let tool_event = HookEvent {
+            id: EventId {
+                unix_ns: 1_795_000_000_000_000_002,
+                pid: 2222,
+            },
+            ppid: 2222,
+            agent: "claude".to_owned(),
+            input: krill_proto::hook::Input::Complete,
+            payload: br#"{"hook_event_name":"PreToolUse","tool_name":"Bash"}"#.to_vec(),
+        };
+        mgr2.on_hook_event(&reg, live_ext_sid, &tool_event);
+        {
+            let edited = lock(&tg_sender2.edited);
+            assert_eq!(
+                edited.len(),
+                1,
+                "D-10: activity on recovered turn must edit persisted Telegram status message"
+            );
+            assert_eq!(edited[0].0.channel_id, "tg-chat-99");
+            assert_eq!(edited[0].1, "tg-status-77");
+        }
+
+        // When the surviving turn finishes, it must deliver back to Telegram and NOT leak to
+        // Slack desktop mirror.
+        mgr2.on_hook_event(&reg, live_ext_sid, &stop_event);
+        {
+            let sent = lock(&tg_sender2.sent);
+            assert_eq!(
+                sent.len(),
+                1,
+                "D-10: recovered turn completion must deliver back to originating Telegram chat"
+            );
+            assert_eq!(sent[0].0.channel_id, "tg-chat-99");
+            assert!(sent[0].1.contains("Recovered Telegram reply"));
+            assert!(
+                lock(&slack_sender2.sent).is_empty(),
+                "D-10: recovered external turn must never mirror to Slack desktop"
+            );
+        }
+
+        mgr2.shutdown();
+        mgr.shutdown();
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn integration_d25_d28_d29_d31_connector_bridge_lifecycle_and_wiring() {
+        use crate::bots::connectors::router::{DeliveryTarget, PlatformSender, TurnFailureKind};
+        use crate::bots::runtime::{BotSessionBinding, FailedTurnState};
+        use krill_proto::bots::{ActsFor, MemorySnapshot, TelegramConfig};
+        use krill_proto::hook::{EventId, HookEvent};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        struct StatusSender {
+            source: ExternalSource,
+            next_id: std::sync::atomic::AtomicUsize,
+        }
+
+        impl PlatformSender for StatusSender {
+            fn source(&self) -> ExternalSource {
+                self.source
+            }
+            fn max_chunk_chars(&self) -> usize {
+                4000
+            }
+            fn send_message(&self, _target: &DeliveryTarget, _text: &str) -> io::Result<String> {
+                let n = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+                Ok(format!("live-status-{n}"))
+            }
+            fn edit_message(
+                &self,
+                _target: &DeliveryTarget,
+                _message_id: &str,
+                _text: &str,
+            ) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let state = temp_state("int-d25-d28-d29-d31");
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        reg.bind_self_arc();
+        let mgr = BotsManager::new(state.clone(), Arc::downgrade(&reg));
+
+        let create_bot = |name: &str| {
+            let BotRpcResponse::Bot(b) = mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                    name: name.to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                })),
+            ) else {
+                panic!("expected Bot");
+            };
+            *b
+        };
+        let bot_a = create_bot("Conn Alpha");
+        let bot_b = create_bot("Conn Beta");
+
+        // --- D-28: DeleteBot prunes persisted Telegram offset even while `self.connectors` is None ---
+        let state_file = mgr.store.root().join("connectors-state.json");
+        fs::write(
+            &state_file,
+            json!({
+                "telegram_offsets": {
+                    bot_a.id.as_str(): { "identity": "sha256:aaaa", "offset": 42 },
+                    bot_b.id.as_str(): { "identity": "sha256:bbbb", "offset": 99 }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            mgr.connectors.get().is_none(),
+            "D-28 precondition: connectors must remain uninitialized before DeleteBot"
+        );
+        let BotRpcResponse::Deleted { bot_id: deleted_id } = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::DeleteBot {
+                bot_id: bot_b.id.clone(),
+                delete_home: true,
+            },
+        ) else {
+            panic!("expected Deleted");
+        };
+        assert_eq!(deleted_id, bot_b.id);
+        assert!(
+            mgr.connectors.get().is_none(),
+            "D-28: DeleteBot must not lazily initialize ConnectorManager"
+        );
+        let parsed_state: Value =
+            serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
+        assert!(
+            parsed_state["telegram_offsets"]
+                .get(bot_b.id.as_str())
+                .is_none(),
+            "D-28: deleted bot Telegram offset must be pruned from connectors-state.json"
+        );
+        assert_eq!(
+            parsed_state["telegram_offsets"][bot_a.id.as_str()]["offset"],
+            json!(42),
+            "D-28: surviving bot Telegram offset must remain untouched"
+        );
+
+        // --- D-29: DaemonConnectorBridge::list_links -> store.list_links & participated seeding ---
+        let link_a = mgr
+            .store
+            .lookup_or_create_link(
+                &bot_a.id,
+                ExternalSource::Slack,
+                Some("T_WS1"),
+                "C_CHAN1",
+                Some("1700.001"),
+                ActsFor::Owner,
+                now_ms(),
+            )
+            .unwrap();
+        let bot_c = create_bot("Conn Gamma");
+        let _link_c = mgr
+            .store
+            .lookup_or_create_link(
+                &bot_c.id,
+                ExternalSource::Discord,
+                Some("G_1"),
+                "D_CHAN2",
+                Some("D_THR2"),
+                ActsFor::Owner,
+                now_ms(),
+            )
+            .unwrap();
+
+        let bridge = DaemonConnectorBridge {
+            registry: Arc::downgrade(&reg),
+            manager: Arc::downgrade(&mgr),
+        };
+        assert_eq!(bridge.list_links(None).unwrap().len(), 2);
+        let only_a = bridge.list_links(Some(&bot_a.id)).unwrap();
+        assert_eq!(only_a.len(), 1);
+        assert_eq!(only_a[0].id, link_a.id);
+
+        // Set up local mock Telegram HTTP server for D-25 worker respawn check.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let srv_stop = Arc::new(AtomicBool::new(false));
+        let srv_stop_bg = Arc::clone(&srv_stop);
+        let srv = std::thread::spawn(move || {
+            while !srv_stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream
+                            .set_read_timeout(Some(Duration::from_millis(200)))
+                            .ok();
+                        let mut buf = [0_u8; 2048];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let body = if req.contains("getMe") {
+                            r#"{"ok":true,"result":{"id":1,"is_bot":true,"username":"mock_bot"}}"#
+                        } else {
+                            r#"{"ok":true,"result":[]}"#
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        stream.write_all(resp.as_bytes()).ok();
+                        stream.flush().ok();
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut conns_a = bot_a.connectors.clone();
+        conns_a.telegram = TelegramConfig {
+            enabled: true,
+            secret_ref: None,
+            allowed_chat_ids: Vec::new(),
+            allowed_user_ids: Vec::new(),
+            acts_for: ActsFor::Owner,
+        };
+        let bot_a = mgr
+            .store
+            .set_connector_config(&bot_a.id, conns_a, now_ms())
+            .unwrap();
+        mgr.secrets
+            .set_secret(
+                &bot_a.id,
+                "telegram",
+                Zeroizing::new("12345:mock-tg".to_owned()),
+            )
+            .unwrap();
+
+        let custom_bridge: Arc<dyn ConnectorBridge> = Arc::new(DaemonConnectorBridge {
+            registry: Arc::downgrade(&reg),
+            manager: Arc::downgrade(&mgr),
+        });
+        let cm = Arc::new(ConnectorManager::with_endpoints(
+            custom_bridge,
+            ConnectorEndpoints {
+                telegram: format!("http://{mock_addr}"),
+                ..ConnectorEndpoints::default()
+            },
+        ));
+        mgr.runtime.attach_connectors(Arc::downgrade(&cm));
+        mgr.connectors.set(Arc::clone(&cm)).ok();
+        mgr.connectors_boot_reconciled
+            .store(true, Ordering::Release);
+
+        // Verify D-29 lazy participated-thread seeding through the wired DaemonConnectorBridge.
+        assert!(
+            cm.router().is_participated_thread(
+                &bot_a.id,
+                ExternalSource::Slack,
+                "C_CHAN1",
+                "1700.001"
+            ),
+            "D-29: ConversationRouter must lazily seed participated threads from DaemonConnectorBridge::list_links"
+        );
+
+        // --- D-25: reconcile_enabled_workers_for respawns finished non-fatal workers ---
+        cm.insert_finished_worker_for_test(bot_a.id.clone(), ExternalSource::Telegram, false);
+        assert!(!cm.has_live_worker_for_test(&bot_a.id, ExternalSource::Telegram));
+        let bots_now = mgr.store.list_bots().unwrap();
+        mgr.reconcile_enabled_workers_for(&bots_now);
+        assert!(
+            cm.has_live_worker_for_test(&bot_a.id, ExternalSource::Telegram),
+            "D-25: reconcile_enabled_workers_for must respawn finished non-fatal connector workers"
+        );
+        cm.shutdown();
+
+        // --- D-31a: runtime PreToolUse persists status_message_id via status_message_id_for_seq ---
+        let status_sender = Arc::new(StatusSender {
+            source: ExternalSource::Slack,
+            next_id: std::sync::atomic::AtomicUsize::new(0),
+        });
+        cm.router().register_sender(
+            bot_a.id.clone(),
+            ExternalSource::Slack,
+            Arc::clone(&status_sender) as Arc<dyn PlatformSender>,
+        );
+        let sid_act = SessionId(8201);
+        let peer_act = reg
+            .insert_mock_live_session_for_test(sid_act, state.clone())
+            .unwrap();
+        mgr.store
+            .bind_link_session(&link_a.id, sid_act, now_ms())
+            .unwrap();
+        lock(mgr.runtime.sessions_for_test()).insert(
+            sid_act,
+            BotSessionBinding {
+                bot_id: bot_a.id.clone(),
+                link_id: Some(link_a.id.clone()),
+                kind: BotSessionKind::External,
+                memory_snapshot: MemorySnapshot::capture(""),
+                chat_offset: 0,
+                explicit_reply_posted: false,
+                launch_token: None,
+                pid: 3333,
+                label: "Slack Thread".to_owned(),
+                label_source: runtime::BotChatLabelSource::Default,
+                first_prompt: None,
+                created_at_ms: 1_000,
+                owner_turn_pending: true,
+                last_prompt: Some("work".to_owned()),
+                status_message_id: None,
+                rate_limit_pause: None,
+            },
+        );
+        // Seed stale turn seq=1 (with `msg-stale`) and active turn seq=2 (with `msg-active`).
+        cm.ensure_active_turn_seq_with_status(
+            bot_a.id.clone(),
+            sid_act,
+            Some(1),
+            &link_a,
+            Some("msg-stale".to_owned()),
+        );
+        cm.ensure_active_turn_seq_with_status(
+            bot_a.id.clone(),
+            sid_act,
+            Some(2),
+            &link_a,
+            Some("msg-active".to_owned()),
+        );
+        mgr.runtime
+            .set_turn_meta_for_test(sid_act, 2, Some(2), None);
+        let tool_event = HookEvent {
+            id: EventId {
+                unix_ns: 1_795_000_000_000_000_001,
+                pid: 3333,
+            },
+            ppid: 3333,
+            agent: "claude".to_owned(),
+            input: krill_proto::hook::Input::Complete,
+            payload: br#"{"hook_event_name":"PreToolUse","tool_name":"Bash"}"#.to_vec(),
+        };
+        mgr.on_hook_event(&reg, sid_act, &tool_event);
+        assert_eq!(
+            lock(mgr.runtime.sessions_for_test())
+                .get(&sid_act)
+                .and_then(|b| b.status_message_id.as_deref()),
+            Some("msg-active"),
+            "D-31: runtime must persist status_message_id for active_seq, not stale queue front"
+        );
+
+        // --- D-31b: DaemonConnectorBridge::resume_failed_external_turn_with_hooks ---
+        // Set up failed turn (seq 2) on live session `sid_act` -> `on_bound` fires before return.
+        if let Some(b) = lock(mgr.runtime.sessions_for_test()).get_mut(&sid_act) {
+            b.owner_turn_pending = false;
+        }
+        mgr.runtime.set_turn_meta_for_test(
+            sid_act,
+            2,
+            None,
+            Some(FailedTurnState {
+                turn_seq: 2,
+                kind: TurnFailureKind::Error,
+                link_id: Some(link_a.id.clone()),
+                error_text: Some("provider 500".to_owned()),
+            }),
+        );
+        let mut bound_calls = Vec::new();
+        let mut rollback_calls = Vec::new();
+        let res = bridge
+            .resume_failed_external_turn_with_hooks(
+                &bot_a.id,
+                &link_a.id,
+                2,
+                "U_OWNER",
+                "Owner",
+                &mut |sid, seq| bound_calls.push((sid, seq)),
+                &mut |sid, seq| rollback_calls.push((sid, seq)),
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                res,
+                connectors::ExternalResumeResult::Resumed {
+                    session_id,
+                    turn_seq: 3,
+                    ..
+                } if session_id == sid_act
+            ),
+            "D-31: expected Resumed(sid_act, seq=3), got {res:?}"
+        );
+        assert_eq!(
+            bound_calls,
+            vec![(sid_act, Some(3))],
+            "D-31: DaemonConnectorBridge must forward on_bound before delivery"
+        );
+        assert!(rollback_calls.is_empty());
+
+        // Rollback check: keep `peer_act` open so the session stays live through Case 1 claim,
+        // then mark agent Exited inside `on_bound` (proving `on_bound` fires BEFORE
+        // `deliver_serialized_input`), causing PTY delivery to fail and invoke `on_rollback`.
+        if let Some(b) = lock(mgr.runtime.sessions_for_test()).get_mut(&sid_act) {
+            b.owner_turn_pending = false;
+        }
+        mgr.runtime.set_turn_meta_for_test(
+            sid_act,
+            3,
+            None,
+            Some(FailedTurnState {
+                turn_seq: 3,
+                kind: TurnFailureKind::Error,
+                link_id: Some(link_a.id.clone()),
+                error_text: Some("provider 500".to_owned()),
+            }),
+        );
+        let mut bound_fail = Vec::new();
+        let mut rollback_fail = Vec::new();
+        let err = bridge.resume_failed_external_turn_with_hooks(
+            &bot_a.id,
+            &link_a.id,
+            3,
+            "U_OWNER",
+            "Owner",
+            &mut |sid, seq| {
+                bound_fail.push((sid, seq));
+                reg.set_agent_state_for_test(sid, krill_proto::control::AgentState::Exited);
+            },
+            &mut |sid, seq| rollback_fail.push((sid, seq)),
+        );
+        assert!(
+            err.is_err(),
+            "D-31: expected delivery failure on exited agent, got {err:?}"
+        );
+        assert_eq!(bound_fail, vec![(sid_act, Some(4))]);
+        assert_eq!(
+            rollback_fail,
+            vec![(sid_act, Some(4))],
+            "D-31: DaemonConnectorBridge must forward on_rollback when PTY write fails"
+        );
+        drop(peer_act);
+
+        mgr.shutdown();
+        srv_stop.store(true, Ordering::Release);
+        srv.join().ok();
+        fs::remove_dir_all(&state).ok();
     }
 }

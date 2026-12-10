@@ -1102,6 +1102,42 @@ impl ConnectorManager {
         telegram::prune_bot_state(self.bridge.connector_state_root().as_deref(), bot_id);
     }
 
+    #[cfg(test)]
+    pub(crate) fn insert_finished_worker_for_test(
+        &self,
+        bot_id: BotId,
+        source: ExternalSource,
+        fatal: bool,
+    ) {
+        let stop = Arc::new(StopFlag::default());
+        if fatal {
+            stop.mark_fatal();
+        }
+        let done = Arc::new(WorkerDoneSignal::default());
+        done.mark_done();
+        let jh = std::thread::spawn(|| {});
+        while !jh.is_finished() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        lock(&self.workers).insert(
+            (bot_id, source),
+            WorkerHandle {
+                fingerprint: 0,
+                stop,
+                done,
+                handle: Some(jh),
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_live_worker_for_test(&self, bot_id: &BotId, source: ExternalSource) -> bool {
+        lock(&self.workers)
+            .get(&(bot_id.clone(), source))
+            .and_then(|h| h.handle.as_ref())
+            .is_some_and(|jh| !jh.is_finished())
+    }
+
     /// Returns current messaging connector statuses, optionally filtered by `bot_id`.
     #[must_use]
     pub fn statuses(&self, bot_id: Option<&BotId>) -> Vec<BotConnectorStatus> {

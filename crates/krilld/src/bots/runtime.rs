@@ -141,6 +141,16 @@ pub struct RestartCutTurn {
     pub notified: bool,
 }
 
+/// Surviving live external-linked pending turn snapshot for `boot_recover` (`D-10`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LivePendingExternalTurn {
+    pub bot_id: BotId,
+    pub session_id: SessionId,
+    pub link_id: String,
+    pub active_seq: Option<u64>,
+    pub status_message_id: Option<String>,
+}
+
 #[derive(Debug)]
 struct SessionTurnControl {
     preamble_gate: (Mutex<bool>, Condvar),
@@ -527,6 +537,26 @@ impl BotRuntime {
     #[cfg(test)]
     pub(crate) fn sessions_for_test(&self) -> &Mutex<HashMap<SessionId, BotSessionBinding>> {
         &self.inner.sessions
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_turn_meta_for_test(
+        &self,
+        sid: SessionId,
+        turn_seq: u64,
+        active_turn_seq: Option<u64>,
+        failed_turn: Option<FailedTurnState>,
+    ) {
+        let mut map = lock(&self.inner.turn_meta);
+        let meta = map.entry(sid).or_default();
+        meta.turn_seq = turn_seq;
+        meta.active_turn_seq = active_turn_seq;
+        meta.failed_turn = failed_turn;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn persist_bindings_for_test(&self) {
+        self.inner.persist_bindings();
     }
 
     #[cfg(all(test, unix))]
@@ -1830,11 +1860,12 @@ impl BotRuntime {
     }
 
     /// Returns surviving live `owner_turn_pending` bindings that carry an external `link_id`
-    /// so `boot_recover` can re-register them in `ConversationRouter::active_turns` (`D-10`).
+    /// (along with their persisted `status_message_id`) so `boot_recover` can re-register them
+    /// in `ConversationRouter::active_turns` (`D-10`).
     pub(crate) fn live_pending_external_turns(
         &self,
         registry: &Registry,
-    ) -> Vec<(BotId, SessionId, String, Option<u64>)> {
+    ) -> Vec<LivePendingExternalTurn> {
         let sessions = lock(&self.inner.sessions);
         let meta_map = lock(&self.inner.turn_meta);
         sessions
@@ -1844,8 +1875,14 @@ impl BotRuntime {
                 if !b.owner_turn_pending || !registry.is_bot_session_live(sid) {
                     return None;
                 }
-                let seq = meta_map.get(&sid).and_then(|m| m.active_turn_seq);
-                Some((b.bot_id.clone(), sid, link_id.clone(), seq))
+                let active_seq = meta_map.get(&sid).and_then(|m| m.active_turn_seq);
+                Some(LivePendingExternalTurn {
+                    bot_id: b.bot_id.clone(),
+                    session_id: sid,
+                    link_id: link_id.clone(),
+                    active_seq,
+                    status_message_id: b.status_message_id.clone(),
+                })
             })
             .collect()
     }
@@ -4198,9 +4235,8 @@ impl BotRuntime {
                 .get(&session_id)
                 .and_then(|m| m.active_turn_seq);
             mgr.on_turn_activity_seq(&binding.bot_id, session_id, active_seq, &activity);
-            if let Some(mid) = mgr
-                .router()
-                .status_message_id_for(&binding.bot_id, session_id)
+            if let Some(mid) =
+                mgr.status_message_id_for_seq(&binding.bot_id, session_id, active_seq)
             {
                 let mut persist_mid = false;
                 if let Some(entry) = lock(&self.inner.sessions).get_mut(&session_id)
@@ -4561,9 +4597,13 @@ impl BotRuntime {
             .map(|text| strip_echoed_prompt(&text, binding.last_prompt.as_deref()))
             .filter(|text| !text.trim().is_empty() && !is_quiet_reply(text));
 
-        let (turn_still_current, explicit_posted) = {
+        let (turn_still_current, explicit_posted, has_group_key) = {
             let mut sessions = lock(&self.inner.sessions);
             let mut meta_map = lock(&self.inner.turn_meta);
+            let has_group_key = meta_map
+                .get(&session_id)
+                .and_then(|m| m.group_key.as_ref())
+                .is_some();
             let current_seq = meta_map.get(&session_id).and_then(|m| m.active_turn_seq);
             let same_turn = current_seq == completed_seq;
             if same_turn {
@@ -4598,7 +4638,7 @@ impl BotRuntime {
                         }
                     }
                 }
-                (true, explicit_posted)
+                (true, explicit_posted, has_group_key)
             } else {
                 // Fence completion state mutation against newer turns started during the
                 // `extract_final_reply` settle sleep, while keeping `chat_offset` monotonic (CORE-09).
@@ -4609,7 +4649,7 @@ impl BotRuntime {
                 {
                     entry.chat_offset = next_offset;
                 }
-                (false, false)
+                (false, false, has_group_key)
             }
         };
         self.inner.persist_bindings();
@@ -4681,12 +4721,16 @@ impl BotRuntime {
         }
         if let Some(mgr) = connectors {
             let workers_running = has_running_helper_workers(registry, session_id);
-            mgr.on_turn_complete_with_context(
+            let allow_desktop_mirror =
+                is_owner_private_chat_session(binding.kind, binding.link_id.as_deref())
+                    && !has_group_key;
+            mgr.on_turn_complete_with_mirror(
                 &binding.bot_id,
                 session_id,
                 completed_seq,
                 final_reply.as_deref(),
                 workers_running,
+                allow_desktop_mirror,
             );
         }
         self.inner.drain_next_queued_turn(
