@@ -19,7 +19,7 @@ use krill_proto::bots::{
 use crate::i18n::catalog::bots as text;
 use crate::ui;
 
-use super::rpc::{call_checked, expect_ok, expect_variant};
+use super::rpc::{call_checked_on, expect_ok, expect_variant};
 use super::{
     OpenSession, View, clear_input_on_window, clear_textarea_on_window, now_unix_ms,
     opt_input_composing, opt_textarea_composing,
@@ -198,7 +198,10 @@ pub(super) struct ItemsState {
     /// Home: reads the automations' runs again each minute, so "next" moves on (Orca `useBotNow`).
     pub(super) upcoming_poll: Option<gpui::Task<()>>,
     /// Home: in-flight automation toggle / schedule-now RPC task.
-    pub(super) home_rpc_task: Option<gpui::Task<()>>,
+    /// Home: in-flight automation/upcoming RPC tasks keyed by monotonic ID so concurrent actions
+    /// never silently cancel an earlier action's error/notice/upcoming refresh.
+    pub(super) home_rpc_tasks: BTreeMap<u64, gpui::Task<()>>,
+    pub(super) home_rpc_seq: u64,
     /// Monotonic generation bumped on host/bot switch to discard stale item/home RPC completions.
     pub(super) rpc_gen: u64,
     /// Home: "changed {field}" rows opened (`event:field`).
@@ -323,7 +326,7 @@ impl ItemsState {
     /// Cancels in-flight Home/Items background tasks and resets switch-sensitive state.
     pub(super) fn cancel_tasks_on_switch(&mut self) {
         self.upcoming_poll = None;
-        self.home_rpc_task = None;
+        self.home_rpc_tasks.clear();
         self.mention_scan_task = None;
         self.mention_scanning = None;
         self.open_menu_key = None;
@@ -929,6 +932,7 @@ impl View {
         }
         let rpc = self.rpc.clone();
         let req_host = self.host.clone();
+        let host_name = self.refusal_host_name();
         let req_gen = self.items.rpc_gen;
         let busy_tok = self.items.begin_busy();
         self.error = None;
@@ -936,9 +940,13 @@ impl View {
         self.item_task = Some(cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(
-                    async move { call_checked(&rpc, &BotRpcRequest::UpdateItem(Box::new(params))) },
-                )
+                .spawn(async move {
+                    call_checked_on(
+                        &rpc,
+                        &BotRpcRequest::UpdateItem(Box::new(params)),
+                        host_name.as_deref(),
+                    )
+                })
                 .await;
             this.update(cx, |this, cx| {
                 this.items.finish_busy(busy_tok);
@@ -1005,6 +1013,7 @@ impl View {
         }
         let rpc = self.rpc.clone();
         let req_host = self.host.clone();
+        let host_name = self.refusal_host_name();
         let req_gen = self.items.rpc_gen;
         let uid_for_clear = item_uid.clone();
         let body_for_retry = trimmed.clone();
@@ -1015,13 +1024,14 @@ impl View {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    call_checked(
+                    call_checked_on(
                         &rpc,
                         &BotRpcRequest::AddItemComment {
                             item_id: item_uid,
                             author: "owner".to_owned(),
                             text: trimmed,
                         },
+                        host_name.as_deref(),
                     )
                 })
                 .await;
@@ -1111,6 +1121,7 @@ impl View {
         };
         let rpc = self.rpc.clone();
         let req_host = self.host.clone();
+        let host_name = self.refusal_host_name();
         let req_gen = self.items.rpc_gen;
         let busy_tok = self.items.begin_busy();
         self.error = None;
@@ -1119,12 +1130,13 @@ impl View {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    call_checked(
+                    call_checked_on(
                         &rpc,
                         &BotRpcRequest::AddItemLink {
                             item_id: item_uid,
                             link,
                         },
+                        host_name.as_deref(),
                     )
                 })
                 .await;
@@ -1232,6 +1244,29 @@ impl View {
         );
     }
 
+    pub(super) fn answer_item_decision_multi(
+        &mut self,
+        item_uid: String,
+        answer_text: Option<String>,
+        decision_id: Option<String>,
+        clear_multi_pick: (String, u64, usize),
+        cx: &mut Context<Self>,
+    ) {
+        self.answer_item_decision_inner(
+            item_uid,
+            answer_text,
+            None,
+            decision_id,
+            None,
+            None,
+            false,
+            None,
+            Some(clear_multi_pick),
+            false,
+            cx,
+        );
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "coordinates optional attachment, skip_remaining, and multi-step cleanup on RPC success"
@@ -1246,6 +1281,39 @@ impl View {
         clear_textarea: Option<Entity<TextareaState>>,
         clear_attachments: bool,
         clear_ask_step: Option<(String, u64)>,
+        skip_remaining: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.answer_item_decision_inner(
+            item_uid,
+            answer_text,
+            option_index,
+            decision_id,
+            clear_input,
+            clear_textarea,
+            clear_attachments,
+            clear_ask_step,
+            None,
+            skip_remaining,
+            cx,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "coordinates optional attachment, multi-select, skip_remaining, and multi-step cleanup on RPC success"
+    )]
+    pub(super) fn answer_item_decision_inner(
+        &mut self,
+        item_uid: String,
+        answer_text: Option<String>,
+        option_index: Option<u32>,
+        decision_id: Option<String>,
+        clear_input: Option<Entity<InputState>>,
+        clear_textarea: Option<Entity<TextareaState>>,
+        clear_attachments: bool,
+        clear_ask_step: Option<(String, u64)>,
+        clear_multi_pick: Option<(String, u64, usize)>,
         skip_remaining: bool,
         cx: &mut Context<Self>,
     ) {
@@ -1289,6 +1357,7 @@ impl View {
         });
         let rpc = self.rpc.clone();
         let req_host = self.host.clone();
+        let host_name = self.refusal_host_name();
         let req_gen = self.items.rpc_gen;
         let selected_bot_id = self.selected_bot_id.clone();
         let uid_for_clear = item_uid.clone();
@@ -1324,7 +1393,7 @@ impl View {
                             request_id: None,
                         }
                     };
-                    call_checked(&rpc, &req)
+                    call_checked_on(&rpc, &req, host_name.as_deref())
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -1346,6 +1415,9 @@ impl View {
                             }
                             this.items.ask_steps.remove(&key);
                         }
+                        if let Some(mkey) = clear_multi_pick {
+                            this.items.multi_picks.remove(&mkey);
+                        }
                         if let Some(inp) = clear_input {
                             let mut slot = Some(inp);
                             clear_input_on_window(&mut slot, this.window_handle, cx);
@@ -1366,6 +1438,9 @@ impl View {
                             }
                             this.items.ask_steps.remove(&key);
                         }
+                        if let Some(mkey) = clear_multi_pick {
+                            this.items.multi_picks.remove(&mkey);
+                        }
                         if let Some(inp) = clear_input {
                             let mut slot = Some(inp);
                             clear_input_on_window(&mut slot, this.window_handle, cx);
@@ -1374,7 +1449,9 @@ impl View {
                             let mut slot = Some(inp);
                             clear_textarea_on_window(&mut slot, this.window_handle, cx);
                         }
-                        if let Some(bot_id) = selected_bot_id
+                        if this.group_panel.active {
+                            this.refresh_group_panel_items(cx);
+                        } else if let Some(bot_id) = selected_bot_id
                             && this.selected_bot_id.as_ref() == Some(&bot_id)
                         {
                             this.load_selected_bot_detail(bot_id, cx);
@@ -2298,13 +2375,11 @@ impl View {
                             if !can_send || this.items.busy {
                                 return;
                             }
-                            this.items.multi_picks.remove(&clear_key);
-                            this.answer_item_decision_for(
+                            this.answer_item_decision_multi(
                                 uid_multi.clone(),
                                 Some(chosen.join(", ")),
-                                None,
                                 Some(dec_id_multi.clone()),
-                                None,
+                                clear_key.clone(),
                                 cx,
                             );
                         })),

@@ -993,6 +993,7 @@ catalog! {
         GRP_ELAPSED_SEC => ("{s}초", "{s}s"),
         GRP_ELAPSED_MIN_SEC => ("{m}분 {s}초", "{m}m {s}s"),
         GRP_QUESTION_OPEN_HINT => ("에이전트가 자유 답변을 기다리고 있습니다. 채팅을 열어 답장하세요.", "Waiting for a reply. Open the chat to answer."),
+        GRP_TARGETS_PAUSED_HINT => ("대상 봇이 일시정지 상태여서 응답하지 않았습니다.", "Target bots are paused, so nobody replied."),
         GOOGLE_SERVICES_LABEL => ("활성화할 Google 서비스", "Google services"),
         GOOGLE_SVC_GMAIL => ("Gmail", "Gmail"),
         GOOGLE_SVC_CALENDAR => ("Calendar", "Calendar"),

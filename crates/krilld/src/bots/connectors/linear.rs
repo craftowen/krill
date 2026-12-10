@@ -61,13 +61,18 @@ impl LinearSender {
             .with_ssrf_policy(self.ssrf_policy);
         let resp = http_client::send(&req)
             .map_err(|err| io::Error::new(err.kind(), "Linear GraphQL transport error"))?;
-        let parsed: Value = resp.json().unwrap_or(Value::Null);
         if !resp.is_success() {
             return Err(io::Error::other(format!(
                 "HTTP {}: Linear GraphQL failed",
                 resp.status
             )));
         }
+        let parsed: Value = resp.json().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Linear GraphQL returned invalid JSON",
+            )
+        })?;
         if let Some(err_msg) = parsed
             .get("errors")
             .and_then(Value::as_array)
@@ -116,13 +121,32 @@ impl PlatformSender for LinearSender {
             "variables": { "input": input },
         });
         let parsed = self.post_graphql(&payload)?;
-        let id = parsed
+        let create = parsed
             .get("data")
             .and_then(|d| d.get("commentCreate"))
-            .and_then(|c| c.get("comment"))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Linear commentCreate response missing data",
+                )
+            })?;
+        if create.get("success").and_then(Value::as_bool) != Some(true) {
+            return Err(io::Error::other(
+                "Linear commentCreate returned success=false",
+            ));
+        }
+        let id = create
+            .get("comment")
             .and_then(|c| c.get("id"))
             .and_then(Value::as_str)
-            .unwrap_or("0")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Linear commentCreate omitted comment id",
+                )
+            })?
             .to_owned();
         Ok(id)
     }
@@ -147,7 +171,18 @@ impl PlatformSender for LinearSender {
                 "input": { "body": text },
             },
         });
-        self.post_graphql(&payload)?;
+        let parsed = self.post_graphql(&payload)?;
+        let ok = parsed
+            .get("data")
+            .and_then(|d| d.get("commentUpdate"))
+            .and_then(|u| u.get("success"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        if !ok {
+            return Err(io::Error::other(
+                "Linear commentUpdate returned success=false",
+            ));
+        }
         Ok(())
     }
 }
@@ -207,5 +242,52 @@ mod tests {
         assert!(seen[0].contains("parent-comment-9"));
         assert!(seen[1].contains("commentUpdate"));
         assert!(seen[1].contains("lin-c-1"));
+    }
+
+    #[test]
+    fn linear_sender_rejects_non_json_success_false_and_missing_comment_id() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bodies = [
+            "<html>200 proxy page</html>",
+            r#"{"data":{"commentCreate":{"success":false,"comment":null}}}"#,
+            r#"{"data":{"commentCreate":{"success":true,"comment":{"id":""}}}}"#,
+            r#"{"data":{"commentUpdate":{"success":false}}}"#,
+        ];
+        let srv = thread::spawn(move || {
+            for body in bodies {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _n = sock.read(&mut buf).unwrap_or(0);
+                let wire = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(wire.as_bytes()).unwrap();
+            }
+        });
+
+        let sender = LinearSender::new(
+            &format!("http://{addr}/graphql"),
+            Zeroizing::new("lin_api_test".to_owned()),
+        );
+        let target = DeliveryTarget {
+            source: ExternalSource::Linear,
+            workspace_id: None,
+            channel_id: "issue-uuid-123".to_owned(),
+            thread_id: None,
+            reply_to_message_id: None,
+        };
+        assert_eq!(
+            sender.send_message(&target, "a").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(sender.send_message(&target, "b").is_err());
+        assert_eq!(
+            sender.send_message(&target, "c").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(sender.edit_message(&target, "lin-c-1", "d").is_err());
+        srv.join().unwrap();
     }
 }

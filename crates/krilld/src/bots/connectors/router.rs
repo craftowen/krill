@@ -52,6 +52,7 @@ const MAX_HELD_MESSAGES_TOTAL: usize = 256;
 const MAX_HELD_MESSAGES_PER_BOT: usize = 50;
 const MAX_HELD_TEXT_BYTES: usize = 16 * 1024;
 const MAX_TRACKED_LINK_INBOUND_IDS: usize = 2_048;
+const MAX_PARTICIPATED_THREADS_PER_BOT_SOURCE: usize = 1_024;
 
 /// Platform-neutral delivery destination for outbound messages/edits/reactions.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,6 +273,14 @@ struct HeldInboundMessage {
 
 type SenderMap = BTreeMap<(BotId, ExternalSource), Arc<dyn PlatformSender>>;
 type ThrottleKey = (BotId, ExternalSource, String, String);
+type ParticipatedThreadsMap = BTreeMap<(BotId, ExternalSource), BTreeSet<(String, String)>>;
+
+fn prune_stale_workers_for_link(queue: &mut VecDeque<ActiveTurnState>, link_id: Option<&str>) {
+    let Some(lid) = link_id else {
+        return;
+    };
+    queue.retain(|s| !(s.workers_running && s.link_id.as_deref() == Some(lid)));
+}
 
 /// Shared conversation router coordinating allowlists, throttled status edits, and replies.
 pub struct ConversationRouter {
@@ -282,6 +291,8 @@ pub struct ConversationRouter {
     link_last_inbound: Mutex<BTreeMap<String, String>>,
     pending_notice_throttle: Mutex<BTreeMap<ThrottleKey, u64>>,
     held_messages: Mutex<BTreeMap<String, HeldInboundMessage>>,
+    participated_threads: Mutex<ParticipatedThreadsMap>,
+    seeded_participated_bots: Mutex<BTreeSet<BotId>>,
 }
 
 impl std::fmt::Debug for ConversationRouter {
@@ -306,6 +317,8 @@ impl ConversationRouter {
             link_last_inbound: Mutex::new(BTreeMap::new()),
             pending_notice_throttle: Mutex::new(BTreeMap::new()),
             held_messages: Mutex::new(BTreeMap::new()),
+            participated_threads: Mutex::new(BTreeMap::new()),
+            seeded_participated_bots: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -328,6 +341,8 @@ impl ConversationRouter {
         lock(&self.active_turns).retain(|(id, _), _| id != bot_id);
         lock(&self.pending_notice_throttle).retain(|(id, _, _, _), _| id != bot_id);
         lock(&self.held_messages).retain(|_, held| &held.msg.bot_id != bot_id);
+        lock(&self.participated_threads).retain(|(id, _), _| id != bot_id);
+        lock(&self.seeded_participated_bots).remove(bot_id);
     }
 
     /// Prunes all registered platform senders and runtime state for bots not present in `active_bot_ids`.
@@ -336,6 +351,8 @@ impl ConversationRouter {
         lock(&self.active_turns).retain(|(id, _), _| active_bot_ids.contains(id));
         lock(&self.pending_notice_throttle).retain(|(id, _, _, _), _| active_bot_ids.contains(id));
         lock(&self.held_messages).retain(|_, held| active_bot_ids.contains(&held.msg.bot_id));
+        lock(&self.participated_threads).retain(|(id, _), _| active_bot_ids.contains(id));
+        lock(&self.seeded_participated_bots).retain(|id| active_bot_ids.contains(id));
     }
 
     pub fn clear_all(&self) {
@@ -344,6 +361,122 @@ impl ConversationRouter {
         lock(&self.link_last_inbound).clear();
         lock(&self.pending_notice_throttle).clear();
         lock(&self.held_messages).clear();
+        lock(&self.participated_threads).clear();
+        lock(&self.seeded_participated_bots).clear();
+    }
+
+    fn ensure_participated_seeded(&self, bot_id: &BotId) {
+        if lock(&self.seeded_participated_bots).contains(bot_id) {
+            return;
+        }
+        if let Ok(links) = self.bridge.list_links(Some(bot_id)) {
+            self.seed_participated_links(&links);
+            lock(&self.seeded_participated_bots).insert(bot_id.clone());
+        }
+    }
+
+    /// Seeds persisted external thread links into participated-thread tracking (used on lazy
+    /// load and restart recovery so follow-ups inside active threads keep working without `@mention`).
+    pub fn seed_participated_links(&self, links: &[ExternalConversationLink]) {
+        let mut map = lock(&self.participated_threads);
+        for link in links {
+            if let Some(ref tid) = link.thread_id
+                && !tid.trim().is_empty()
+            {
+                let set = map.entry((link.bot_id.clone(), link.source)).or_default();
+                let entry = (link.channel_id.clone(), tid.clone());
+                if !set.contains(&entry)
+                    && set.len() >= MAX_PARTICIPATED_THREADS_PER_BOT_SOURCE
+                    && let Some(first) = set.iter().next().cloned()
+                {
+                    set.remove(&first);
+                }
+                set.insert(entry);
+            }
+        }
+    }
+
+    /// Records that `bot_id` has actively participated in `(source, channel_id, thread_id)`.
+    pub fn record_participated_thread(
+        &self,
+        bot_id: &BotId,
+        source: ExternalSource,
+        channel_id: &str,
+        thread_id: &str,
+    ) {
+        if thread_id.trim().is_empty() {
+            return;
+        }
+        let mut map = lock(&self.participated_threads);
+        let set = map.entry((bot_id.clone(), source)).or_default();
+        let entry = (channel_id.to_owned(), thread_id.to_owned());
+        if !set.contains(&entry)
+            && set.len() >= MAX_PARTICIPATED_THREADS_PER_BOT_SOURCE
+            && let Some(first) = set.iter().next().cloned()
+        {
+            set.remove(&first);
+        }
+        set.insert(entry);
+    }
+
+    fn record_participated_link(&self, link: &ExternalConversationLink) {
+        if let Some(ref tid) = link.thread_id {
+            self.record_participated_thread(&link.bot_id, link.source, &link.channel_id, tid);
+        }
+    }
+
+    /// Returns whether `bot_id` has participated in `(source, channel_id, thread_id)`.
+    #[must_use]
+    pub fn is_participated_thread(
+        &self,
+        bot_id: &BotId,
+        source: ExternalSource,
+        channel_id: &str,
+        thread_id: &str,
+    ) -> bool {
+        self.ensure_participated_seeded(bot_id);
+        lock(&self.participated_threads)
+            .get(&(bot_id.clone(), source))
+            .is_some_and(|set| set.contains(&(channel_id.to_owned(), thread_id.to_owned())))
+    }
+
+    /// Returns whether `bot_id` has participated in a Discord thread identified by its thread ID.
+    #[must_use]
+    pub fn is_participated_discord_thread(&self, bot_id: &BotId, thread_id: &str) -> bool {
+        self.find_discord_thread_parent(bot_id, thread_id).is_some()
+    }
+
+    /// Looks up the parent channel ID for a previously known Discord thread (persisted or live).
+    #[must_use]
+    pub fn find_discord_thread_parent(&self, bot_id: &BotId, thread_id: &str) -> Option<String> {
+        self.ensure_participated_seeded(bot_id);
+        lock(&self.participated_threads)
+            .get(&(bot_id.clone(), ExternalSource::Discord))
+            .and_then(|set| {
+                set.iter()
+                    .find(|(_, tid)| tid == thread_id)
+                    .map(|(parent, _)| parent.clone())
+            })
+    }
+
+    fn should_send_access_notice(&self, msg: &InboundExternalMessage, ts_ms: u64) -> bool {
+        let throttle_key = (
+            msg.bot_id.clone(),
+            msg.source,
+            msg.sender_id.clone(),
+            msg.channel_id.clone(),
+        );
+        let mut map = lock(&self.pending_notice_throttle);
+        match map.get(&throttle_key).copied() {
+            Some(last) if ts_ms.saturating_sub(last) < PENDING_NOTICE_COOLDOWN_MS => false,
+            _ => {
+                if map.len() > 2_048 {
+                    map.clear();
+                }
+                map.insert(throttle_key, ts_ms);
+                true
+            }
+        }
     }
 
     #[must_use]
@@ -444,8 +577,10 @@ impl ConversationRouter {
         ) {
             Ok(AccessDecision::Allowed) => {
                 if user_gate_denied && bypass_possible {
-                    let notice = "You do not have access to this bot. Contact the bot owner if you need access.";
-                    send_chunked(sender, &target, notice).ok();
+                    if self.should_send_access_notice(&msg, ts_ms) {
+                        let notice = "You do not have access to this bot. Contact the bot owner if you need access.";
+                        send_chunked(sender, &target, notice).ok();
+                    }
                     return Some(InboundRouteOutcome::Denied);
                 }
             }
@@ -457,28 +592,7 @@ impl ConversationRouter {
                     ts_ms,
                     Some(Box::new(on_allowed)),
                 );
-                let throttle_key = (
-                    msg.bot_id.clone(),
-                    msg.source,
-                    msg.sender_id.clone(),
-                    msg.channel_id.clone(),
-                );
-                let should_notify = {
-                    let mut map = lock(&self.pending_notice_throttle);
-                    match map.get(&throttle_key).copied() {
-                        Some(last) if ts_ms.saturating_sub(last) < PENDING_NOTICE_COOLDOWN_MS => {
-                            false
-                        }
-                        _ => {
-                            if map.len() > 2_048 {
-                                map.clear();
-                            }
-                            map.insert(throttle_key, ts_ms);
-                            true
-                        }
-                    }
-                };
-                if should_notify {
+                if self.should_send_access_notice(&msg, ts_ms) {
                     let notice = format!(
                         "Access approval is required before messaging {}. Ask the owner to approve request token `{}` in Krill (or run `krill bot access approve {}`).",
                         bot.name, req.token, req.token
@@ -488,9 +602,10 @@ impl ConversationRouter {
                 return Some(InboundRouteOutcome::PendingAccess(req));
             }
             Ok(AccessDecision::Denied(_)) => {
-                let notice =
-                    "You do not have access to this bot. Contact the bot owner if you need access.";
-                send_chunked(sender, &target, notice).ok();
+                if self.should_send_access_notice(&msg, ts_ms) {
+                    let notice = "You do not have access to this bot. Contact the bot owner if you need access.";
+                    send_chunked(sender, &target, notice).ok();
+                }
                 return Some(InboundRouteOutcome::Denied);
             }
             Err(err) => {
@@ -672,6 +787,7 @@ impl ConversationRouter {
             }
             let mut turns = lock(&self.active_turns);
             let queue = turns.entry((bot_id.clone(), sid)).or_default();
+            prune_stale_workers_for_link(queue, Some(pre_link_id.as_str()));
             if queue.len() >= 64 {
                 queue.pop_front();
             }
@@ -725,6 +841,7 @@ impl ConversationRouter {
                 {
                     state.link_id = Some(outcome.link.id.clone());
                 }
+                self.record_participated_link(&outcome.link);
                 InboundRouteOutcome::Dispatched(outcome)
             }
             Err(err) => {
@@ -881,8 +998,8 @@ impl ConversationRouter {
         let plan = {
             let mut turns = lock(&self.active_turns);
             let Some(state) = turns.get_mut(&key).and_then(|q| {
-                q.iter_mut()
-                    .find(|s| turn_seq_matches(s.turn_seq, turn_seq))
+                let idx = find_matching_turn_index(q, turn_seq)?;
+                q.get_mut(idx)
             }) else {
                 return;
             };
@@ -981,9 +1098,11 @@ impl ConversationRouter {
         link: &ExternalConversationLink,
         status_message_id: Option<String>,
     ) {
+        self.record_participated_link(link);
         let turn_id = self.next_turn_id.fetch_add(1, Ordering::Relaxed);
         let mut turns = lock(&self.active_turns);
         let queue = turns.entry((bot_id, session_id)).or_default();
+        prune_stale_workers_for_link(queue, Some(link.id.as_str()));
         if queue.len() >= 64 {
             queue.pop_front();
         }
@@ -1002,7 +1121,7 @@ impl ConversationRouter {
     }
 
     /// Registers an active turn for `turn_seq` only if no matching sequence is already tracked
-    /// (used when draining persisted/resumed queued turns without duplicating `on_bound`).
+    /// (used when draining persisted/resumed queued turns or rehydrating surviving live turns).
     pub fn ensure_active_turn_seq(
         &self,
         bot_id: BotId,
@@ -1010,13 +1129,31 @@ impl ConversationRouter {
         turn_seq: Option<u64>,
         link: &ExternalConversationLink,
     ) {
+        self.ensure_active_turn_seq_with_status(bot_id, session_id, turn_seq, link, None);
+    }
+
+    /// Variant of [`Self::ensure_active_turn_seq`] preserving an optional persisted
+    /// `status_message_id` (used by `boot_recover` for surviving live external turns).
+    pub fn ensure_active_turn_seq_with_status(
+        &self,
+        bot_id: BotId,
+        session_id: SessionId,
+        turn_seq: Option<u64>,
+        link: &ExternalConversationLink,
+        status_message_id: Option<String>,
+    ) {
+        self.record_participated_link(link);
         let mut turns = lock(&self.active_turns);
         let queue = turns.entry((bot_id, session_id)).or_default();
         if let Some(seq) = turn_seq
-            && queue.iter().any(|s| s.turn_seq == Some(seq))
+            && let Some(existing) = queue.iter_mut().find(|s| s.turn_seq == Some(seq))
         {
+            if existing.status_message_id.is_none() && status_message_id.is_some() {
+                existing.status_message_id = status_message_id;
+            }
             return;
         }
+        prune_stale_workers_for_link(queue, Some(link.id.as_str()));
         let turn_id = self.next_turn_id.fetch_add(1, Ordering::Relaxed);
         if queue.len() >= 64 {
             queue.pop_front();
@@ -1027,7 +1164,7 @@ impl ConversationRouter {
             link_id: Some(link.id.clone()),
             source: link.source,
             target: DeliveryTarget::from_link(link),
-            status_message_id: None,
+            status_message_id,
             last_activity_at_ms: None,
             last_activity_text: None,
             delivered_turn_seqs: BTreeSet::new(),
@@ -1038,10 +1175,36 @@ impl ConversationRouter {
     /// Returns the in-place status message ID currently tracked for `(bot_id, session_id)`, if any.
     #[must_use]
     pub fn status_message_id_for(&self, bot_id: &BotId, session_id: SessionId) -> Option<String> {
-        lock(&self.active_turns)
-            .get(&(bot_id.clone(), session_id))
-            .and_then(|q| q.front())
+        let turns = lock(&self.active_turns);
+        let q = turns.get(&(bot_id.clone(), session_id))?;
+        q.iter()
+            .find(|s| !s.workers_running && s.status_message_id.is_some())
+            .or_else(|| q.iter().find(|s| s.status_message_id.is_some()))
             .and_then(|s| s.status_message_id.clone())
+    }
+
+    /// Sequence-correlated variant of [`Self::status_message_id_for`] selecting the matching
+    /// active turn via `find_matching_turn_index` instead of reading a stale queue front.
+    #[must_use]
+    pub fn status_message_id_for_seq(
+        &self,
+        bot_id: &BotId,
+        session_id: SessionId,
+        turn_seq: Option<u64>,
+    ) -> Option<String> {
+        let turns = lock(&self.active_turns);
+        let q = turns.get(&(bot_id.clone(), session_id))?;
+        if let Some(idx) = find_matching_turn_index(q, turn_seq) {
+            return q[idx].status_message_id.clone();
+        }
+        if turn_seq.is_none() {
+            return q
+                .iter()
+                .find(|s| !s.workers_running && s.status_message_id.is_some())
+                .or_else(|| q.iter().find(|s| s.status_message_id.is_some()))
+                .and_then(|s| s.status_message_id.clone());
+        }
+        None
     }
 
     /// Validates and handles an interactive `Resume` button callback (`resume:<bot_id>:<link_id>:<turn_seq>`)
@@ -1101,7 +1264,7 @@ impl ConversationRouter {
         }
 
         // Verify the link belongs to this bot, platform, channel, and thread (Orca #47898).
-        match self.bridge.get_link(link_id) {
+        let verified_link = match self.bridge.get_link(link_id) {
             Ok(Some(link)) => {
                 let workspace_ok = match (link.workspace_id.as_deref(), workspace_id) {
                     (Some(expected), Some(actual)) => expected == actual,
@@ -1121,19 +1284,65 @@ impl ConversationRouter {
                 {
                     return ResumeCallbackOutcome::Denied;
                 }
+                link
             }
             Ok(None) => return ResumeCallbackOutcome::NotFailed,
             Err(err) => {
                 return ResumeCallbackOutcome::Failed(sanitize_error_for_status(&err.to_string()));
             }
-        }
+        };
 
-        match self.bridge.resume_failed_external_turn(
+        let turn_id = self.next_turn_id.fetch_add(1, Ordering::Relaxed);
+        let registered_sid = std::cell::Cell::new(None::<SessionId>);
+        let verified_target = DeliveryTarget::from_link(&verified_link);
+        let verified_link_id = verified_link.id.clone();
+        let verified_source = verified_link.source;
+        let mut on_bound = |sid: SessionId, resumed_seq: Option<u64>| {
+            if registered_sid.get().is_some() {
+                return;
+            }
+            let mut turns = lock(&self.active_turns);
+            let queue = turns.entry((bot_id.clone(), sid)).or_default();
+            prune_stale_workers_for_link(queue, Some(verified_link_id.as_str()));
+            if queue.len() >= 64 {
+                queue.pop_front();
+            }
+            queue.push_back(ActiveTurnState {
+                turn_id,
+                turn_seq: resumed_seq,
+                link_id: Some(verified_link_id.clone()),
+                source: verified_source,
+                target: verified_target.clone(),
+                status_message_id: None,
+                last_activity_at_ms: None,
+                last_activity_text: None,
+                delivered_turn_seqs: BTreeSet::new(),
+                workers_running: false,
+            });
+            registered_sid.set(Some(sid));
+        };
+        let mut on_rollback = |sid: SessionId, _resumed_seq: Option<u64>| {
+            if registered_sid.get() == Some(sid) {
+                registered_sid.set(None);
+                let mut turns = lock(&self.active_turns);
+                let key = (bot_id.clone(), sid);
+                if let Some(queue) = turns.get_mut(&key) {
+                    queue.retain(|t| t.turn_id != turn_id);
+                    if queue.is_empty() {
+                        turns.remove(&key);
+                    }
+                }
+            }
+        };
+
+        match self.bridge.resume_failed_external_turn_with_hooks(
             bot_id,
             link_id,
             turn_seq,
             sender_id,
             sender_name,
+            &mut on_bound,
+            &mut on_rollback,
         ) {
             Ok(ExternalResumeResult::Resumed {
                 link,
@@ -1142,22 +1351,44 @@ impl ConversationRouter {
                 queued_count,
             }) => {
                 let lid = link.id.clone();
-                self.register_active_turn_seq(
-                    bot_id.clone(),
-                    session_id,
-                    (resumed_seq > 0).then_some(resumed_seq),
-                    &link,
-                    None,
-                );
+                let seq_opt = (resumed_seq > 0).then_some(resumed_seq);
+                if registered_sid.get().is_none() {
+                    on_bound(session_id, seq_opt);
+                }
+                if let Some(queue) = lock(&self.active_turns).get_mut(&(bot_id.clone(), session_id))
+                    && let Some(state) = queue.iter_mut().find(|t| t.turn_id == turn_id)
+                {
+                    state.link_id = Some(lid.clone());
+                    if state.turn_seq.is_none() {
+                        state.turn_seq = seq_opt;
+                    }
+                    state.target = DeliveryTarget::from_link(&link);
+                }
+                self.record_participated_link(&link);
                 ResumeCallbackOutcome::Resumed {
                     link_id: lid,
                     session_id,
                     queued_count,
                 }
             }
-            Ok(ExternalResumeResult::NotFailed) => ResumeCallbackOutcome::NotFailed,
-            Ok(ExternalResumeResult::BotPaused) => ResumeCallbackOutcome::Paused,
-            Err(err) => ResumeCallbackOutcome::Failed(sanitize_error_for_status(&err.to_string())),
+            Ok(ExternalResumeResult::NotFailed) => {
+                if let Some(sid) = registered_sid.get() {
+                    on_rollback(sid, None);
+                }
+                ResumeCallbackOutcome::NotFailed
+            }
+            Ok(ExternalResumeResult::BotPaused) => {
+                if let Some(sid) = registered_sid.get() {
+                    on_rollback(sid, None);
+                }
+                ResumeCallbackOutcome::Paused
+            }
+            Err(err) => {
+                if let Some(sid) = registered_sid.get() {
+                    on_rollback(sid, None);
+                }
+                ResumeCallbackOutcome::Failed(sanitize_error_for_status(&err.to_string()))
+            }
         }
     }
 
@@ -1195,6 +1426,29 @@ impl ConversationRouter {
         final_reply: Option<&str>,
         workers_running: bool,
     ) {
+        self.on_turn_complete_with_mirror(
+            bot_id,
+            session_id,
+            turn_seq,
+            final_reply,
+            workers_running,
+            true,
+        );
+    }
+
+    /// Origin-aware variant of [`Self::on_turn_complete_with_context`]. Only turns with
+    /// `allow_desktop_mirror == true` (desktop `Home`/`Chat` sessions where `link_id.is_none() &&
+    /// group_key.is_none()`) may mirror to Slack `mirror_desktop` when no active external turn
+    /// matched, preventing external/group/cron/post-restart leaks into `allowed_channel_ids[0]`.
+    pub fn on_turn_complete_with_mirror(
+        &self,
+        bot_id: &BotId,
+        session_id: SessionId,
+        turn_seq: Option<u64>,
+        final_reply: Option<&str>,
+        workers_running: bool,
+        allow_desktop_mirror: bool,
+    ) {
         let key = (bot_id.clone(), session_id);
         let raw_text = final_reply
             .map(str::trim)
@@ -1213,7 +1467,8 @@ impl ConversationRouter {
                     if workers_running {
                         queue[idx].workers_running = true;
                     } else {
-                        queue.remove(idx);
+                        let finished_link = queue.remove(idx).and_then(|s| s.link_id);
+                        prune_stale_workers_for_link(queue, finished_link.as_deref());
                         if queue.is_empty() {
                             turns.remove(&key);
                         }
@@ -1233,7 +1488,8 @@ impl ConversationRouter {
                         queue[idx].workers_running = true;
                         queue[idx].status_message_id = None;
                     } else {
-                        queue.remove(idx);
+                        let finished_link = queue.remove(idx).and_then(|s| s.link_id);
+                        prune_stale_workers_for_link(queue, finished_link.as_deref());
                         if queue.is_empty() {
                             turns.remove(&key);
                         }
@@ -1245,7 +1501,8 @@ impl ConversationRouter {
                     if workers_running {
                         queue[idx].workers_running = true;
                     } else {
-                        queue.remove(idx);
+                        let finished_link = queue.remove(idx).and_then(|s| s.link_id);
+                        prune_stale_workers_for_link(queue, finished_link.as_deref());
                         if queue.is_empty() {
                             turns.remove(&key);
                         }
@@ -1276,6 +1533,10 @@ impl ConversationRouter {
                     "failed posting final turn reply"
                 );
             }
+            return;
+        }
+
+        if !allow_desktop_mirror {
             return;
         }
 
@@ -1925,6 +2186,7 @@ pub fn sanitize_error_for_status(raw: &str) -> String {
         || lower.contains("gho_")
         || lower.contains("ghs_")
         || lower.contains("ghu_")
+        || lower.contains("github_pat_")
         || lower.contains("lin_api_")
         || lower.contains("ya29.")
         || lower.contains("1//")
@@ -1934,6 +2196,7 @@ pub fn sanitize_error_for_status(raw: &str) -> String {
         || lower.contains("/home/")
         || lower.contains(":\\")
         || contains_raw_telegram_token(trimmed)
+        || contains_raw_discord_token(trimmed)
     {
         return match classify_error(trimmed) {
             BotErrorCategory::SignedOut => "authentication failed".to_owned(),
@@ -1960,6 +2223,60 @@ fn contains_raw_telegram_token(raw: &str) -> bool {
             .take_while(|c| c.is_ascii_alphanumeric() || matches!(**c, b'-' | b'_'))
             .count();
         if digits_left >= 5 && tok_right >= 35 {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_raw_discord_token(raw: &str) -> bool {
+    let is_token_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
+    let bytes = raw.as_bytes();
+    // 1. Check `"Bot <token>"` auth-header prefixes without matching normal English prose
+    //    like `"Forbidden: bot was blocked by the user"` or `"bot session timed out"`.
+    for (i, _) in raw.char_indices() {
+        let word_boundary = i
+            .checked_sub(1)
+            .and_then(|p| bytes.get(p))
+            .is_none_or(|b| !b.is_ascii_alphanumeric());
+        if word_boundary
+            && bytes
+                .get(i..i.saturating_add(4))
+                .is_some_and(|w| w.eq_ignore_ascii_case(b"bot "))
+            && let Some(rest) = raw.get(i.saturating_add(4)..)
+        {
+            let next_word = rest.split_whitespace().next().unwrap_or("");
+            let tok = next_word
+                .trim_matches(|c: char| matches!(c, ',' | ';' | ')' | ']' | '}' | '"' | '\''));
+            if !tok.is_empty() && tok.bytes().all(|b| is_token_byte(b) || b == b'.') {
+                let segs: Vec<&str> = tok.split('.').collect();
+                let all_non_empty = segs.iter().all(|s| !s.is_empty());
+                if all_non_empty && (segs.len() >= 3 || (segs.len() == 2 && tok.len() >= 16)) {
+                    return true;
+                }
+                if tok.len() >= 24
+                    && tok.bytes().any(|b| {
+                        b.is_ascii_digit() || b.is_ascii_uppercase() || b == b'_' || b == b'-'
+                    })
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 2. Check bare 3-segment Discord tokens (`<b64_id>.<b64_ts>.<b64_hmac>`).
+    for token in raw.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))) {
+        let mut segs = token.split('.');
+        if let (Some(s1), Some(s2), Some(s3), None) =
+            (segs.next(), segs.next(), segs.next(), segs.next())
+            && s1.len() >= 18
+            && s2.len() >= 4
+            && s3.len() >= 20
+            && s1.bytes().all(is_token_byte)
+            && s2.bytes().all(is_token_byte)
+            && s3.bytes().all(is_token_byte)
+        {
             return true;
         }
     }
@@ -3987,5 +4304,658 @@ mod tests {
             }
         );
         assert_eq!(*lock(&bridge.resumed_calls), vec![4]);
+    }
+
+    #[test]
+    fn on_turn_complete_with_mirror_gates_slack_mirror_and_rehydrates_live_external_turns() {
+        let bot_id = BotId::new("bot-c01-mirror").unwrap();
+        let mut bot = BotConfig::new(bot_id.clone(), "MirrorBot", "claude", 1_000).unwrap();
+        bot.connectors.slack.enabled = true;
+        bot.connectors.slack.mirror_desktop = true;
+        bot.connectors.slack.allowed_channel_ids = vec!["C_PUBLIC".to_owned()];
+
+        let bridge = Arc::new(MockBridge {
+            bot: Mutex::new(bot),
+            decision: Mutex::new(AccessDecision::Allowed),
+            dispatched: Mutex::new(Vec::new()),
+            gates: Mutex::new(Vec::new()),
+        });
+        let router = ConversationRouter::new(Arc::clone(&bridge) as Arc<dyn ConnectorBridge>);
+        let slack_sender = Arc::new(RecordingSender::for_source(ExternalSource::Slack));
+        let tg_sender = Arc::new(RecordingSender::for_source(ExternalSource::Telegram));
+        router.register_sender(
+            bot_id.clone(),
+            ExternalSource::Slack,
+            Arc::clone(&slack_sender) as Arc<dyn PlatformSender>,
+        );
+        router.register_sender(
+            bot_id.clone(),
+            ExternalSource::Telegram,
+            Arc::clone(&tg_sender) as Arc<dyn PlatformSender>,
+        );
+
+        // Non-desktop turn (group/cron/external) with allow_desktop_mirror=false must NEVER leak into Slack.
+        router.on_turn_complete_with_mirror(
+            &bot_id,
+            SessionId(401),
+            Some(1),
+            Some("Private group chat reply"),
+            false,
+            false,
+        );
+        assert!(lock(&slack_sender.sent).is_empty());
+
+        // Desktop Home/Chat turn with allow_desktop_mirror=true mirrors to Slack allowed_channel_ids[0].
+        router.on_turn_complete_with_mirror(
+            &bot_id,
+            SessionId(402),
+            Some(1),
+            Some("Desktop chat reply"),
+            false,
+            true,
+        );
+        assert_eq!(lock(&slack_sender.sent).len(), 1);
+        assert_eq!(lock(&slack_sender.sent)[0].0, "C_PUBLIC");
+        assert_eq!(lock(&slack_sender.sent)[0].1, "Desktop chat reply");
+
+        // Surviving live external turn rehydrated after restart delivers back to original Telegram
+        // chat (preserving status_message_id) and NEVER leaks to Slack mirror_desktop.
+        lock(&slack_sender.sent).clear();
+        let tg_link = ExternalConversationLink {
+            id: "lnk-tg-survive".to_owned(),
+            bot_id: bot_id.clone(),
+            source: ExternalSource::Telegram,
+            workspace_id: None,
+            channel_id: "-100555".to_owned(),
+            thread_id: Some("42".to_owned()),
+            session_id: Some(SessionId(403)),
+            acts_for: ActsFor::Owner,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        router.ensure_active_turn_seq_with_status(
+            bot_id.clone(),
+            SessionId(403),
+            Some(7),
+            &tg_link,
+            Some("tg-status-99".to_owned()),
+        );
+        assert_eq!(
+            router
+                .status_message_id_for_seq(&bot_id, SessionId(403), Some(7))
+                .as_deref(),
+            Some("tg-status-99")
+        );
+        router.on_turn_complete_with_mirror(
+            &bot_id,
+            SessionId(403),
+            Some(7),
+            Some("Post-restart Telegram answer"),
+            false,
+            false,
+        );
+        assert!(lock(&slack_sender.sent).is_empty());
+        assert_eq!(lock(&tg_sender.sent).len(), 1);
+        assert_eq!(lock(&tg_sender.sent)[0].0, "-100555");
+        assert_eq!(lock(&tg_sender.sent)[0].1, "Post-restart Telegram answer");
+    }
+
+    #[test]
+    fn participated_threads_seed_from_persisted_links_and_populate_on_access_approval_replay() {
+        struct LinkListBridge {
+            bot: BotConfig,
+            persisted: Vec<ExternalConversationLink>,
+            decision: Mutex<AccessDecision>,
+        }
+        impl ConnectorBridge for LinkListBridge {
+            fn dispatch_external_message(
+                &self,
+                msg: InboundExternalMessage,
+            ) -> io::Result<DispatchOutcome> {
+                let link = ExternalConversationLink {
+                    id: "lnk-replayed".to_owned(),
+                    bot_id: msg.bot_id.clone(),
+                    source: msg.source,
+                    workspace_id: msg.workspace_id.clone(),
+                    channel_id: msg.channel_id.clone(),
+                    thread_id: msg.thread_id.clone(),
+                    session_id: Some(SessionId(51)),
+                    acts_for: msg.acts_for.clone(),
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                };
+                Ok(DispatchOutcome {
+                    link,
+                    session_id: SessionId(51),
+                    started_new_session: true,
+                })
+            }
+            fn check_or_request_access(
+                &self,
+                _: &BotId,
+                _: ExternalSource,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> io::Result<AccessDecision> {
+                Ok(lock(&self.decision).clone())
+            }
+            fn resolve_secret(
+                &self,
+                _: &BotId,
+                _: Option<&str>,
+                _: &str,
+            ) -> io::Result<Option<Zeroizing<String>>> {
+                Ok(None)
+            }
+            fn lookup_or_create_link(
+                &self,
+                bot_id: &BotId,
+                source: ExternalSource,
+                workspace_id: Option<&str>,
+                channel_id: &str,
+                thread_id: Option<&str>,
+                acts_for: ActsFor,
+            ) -> io::Result<ExternalConversationLink> {
+                Ok(ExternalConversationLink {
+                    id: "lnk-replayed".to_owned(),
+                    bot_id: bot_id.clone(),
+                    source,
+                    workspace_id: workspace_id.map(ToOwned::to_owned),
+                    channel_id: channel_id.to_owned(),
+                    thread_id: thread_id.map(ToOwned::to_owned),
+                    session_id: None,
+                    acts_for,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                })
+            }
+            fn list_links(
+                &self,
+                bot_id: Option<&BotId>,
+            ) -> io::Result<Vec<ExternalConversationLink>> {
+                Ok(self
+                    .persisted
+                    .iter()
+                    .filter(|l| bot_id.is_none_or(|id| &l.bot_id == id))
+                    .cloned()
+                    .collect())
+            }
+            fn reply_orchestration_gate(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<String>,
+                _: &str,
+            ) -> io::Result<()> {
+                Ok(())
+            }
+            fn update_connector_status(&self, _: BotConnectorStatus) {}
+            fn get_bot_config(&self, bot_id: &BotId) -> Option<BotConfig> {
+                (&self.bot.id == bot_id).then(|| self.bot.clone())
+            }
+            fn list_bots(&self) -> Vec<BotConfig> {
+                vec![self.bot.clone()]
+            }
+        }
+
+        let bot_id = BotId::new("bot-d29-part").unwrap();
+        let bot = BotConfig::new(bot_id.clone(), "PartBot", "claude", 1_000).unwrap();
+        let pending_req = BotAccessRequest {
+            token: "tok-d29".to_owned(),
+            bot_id: bot_id.clone(),
+            source: ExternalSource::Slack,
+            sender_id: "U_NEW".to_owned(),
+            sender_name: "NewUser".to_owned(),
+            channel_id: "C_ENG".to_owned(),
+            status: BotAccessRequestStatus::Pending,
+            created_at: 1_000,
+            decided_at: None,
+        };
+        let bridge = Arc::new(LinkListBridge {
+            bot,
+            persisted: vec![
+                ExternalConversationLink {
+                    id: "lnk-sl-old".to_owned(),
+                    bot_id: bot_id.clone(),
+                    source: ExternalSource::Slack,
+                    workspace_id: Some("T1".to_owned()),
+                    channel_id: "C_ENG".to_owned(),
+                    thread_id: Some("100.1".to_owned()),
+                    session_id: Some(SessionId(50)),
+                    acts_for: ActsFor::Owner,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                },
+                ExternalConversationLink {
+                    id: "lnk-dc-old".to_owned(),
+                    bot_id: bot_id.clone(),
+                    source: ExternalSource::Discord,
+                    workspace_id: Some("G1".to_owned()),
+                    channel_id: "CH_PARENT".to_owned(),
+                    thread_id: Some("TH_OLD".to_owned()),
+                    session_id: Some(SessionId(50)),
+                    acts_for: ActsFor::Owner,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                },
+            ],
+            decision: Mutex::new(AccessDecision::Pending(pending_req.clone())),
+        });
+        let router = ConversationRouter::new(Arc::clone(&bridge) as Arc<dyn ConnectorBridge>);
+        let slack_sender = Arc::new(RecordingSender::for_source(ExternalSource::Slack));
+        router.register_sender(
+            bot_id.clone(),
+            ExternalSource::Slack,
+            Arc::clone(&slack_sender) as Arc<dyn PlatformSender>,
+        );
+
+        // Fresh router after restart immediately recognizes persisted Slack & Discord threads.
+        assert!(router.is_participated_thread(&bot_id, ExternalSource::Slack, "C_ENG", "100.1"));
+        assert!(router.is_participated_discord_thread(&bot_id, "TH_OLD"));
+        assert_eq!(
+            router
+                .find_discord_thread_parent(&bot_id, "TH_OLD")
+                .as_deref(),
+            Some("CH_PARENT")
+        );
+
+        // Unapproved message in new Slack thread 200.2 does NOT mark thread participated yet.
+        let target = DeliveryTarget {
+            source: ExternalSource::Slack,
+            workspace_id: Some("T1".to_owned()),
+            channel_id: "C_ENG".to_owned(),
+            thread_id: Some("200.2".to_owned()),
+            reply_to_message_id: None,
+        };
+        let inbound = InboundExternalMessage {
+            bot_id: bot_id.clone(),
+            source: ExternalSource::Slack,
+            workspace_id: Some("T1".to_owned()),
+            channel_id: "C_ENG".to_owned(),
+            thread_id: Some("200.2".to_owned()),
+            sender_id: "U_NEW".to_owned(),
+            sender_name: "NewUser".to_owned(),
+            text: "please check".to_owned(),
+            attachments: Vec::new(),
+            external_message_id: Some("200.2".to_owned()),
+            acts_for: ActsFor::Owner,
+        };
+        assert!(matches!(
+            router.handle_inbound_message(inbound, target, slack_sender.as_ref()),
+            InboundRouteOutcome::PendingAccess(_)
+        ));
+        assert!(!router.is_participated_thread(&bot_id, ExternalSource::Slack, "C_ENG", "200.2"));
+
+        // Access approval replays the held message and populates participated_threads!
+        *lock(&bridge.decision) = AccessDecision::Allowed;
+        router.on_access_approved(&pending_req);
+        assert!(router.is_participated_thread(&bot_id, ExternalSource::Slack, "C_ENG", "200.2"));
+    }
+
+    #[test]
+    fn activity_status_message_id_and_workers_running_pruning_match_exact_turn_seq() {
+        let bot_id = BotId::new("bot-d31-act").unwrap();
+        let bot = BotConfig::new(bot_id.clone(), "ActBot", "claude", 1_000).unwrap();
+        let bridge = Arc::new(MockBridge {
+            bot: Mutex::new(bot),
+            decision: Mutex::new(AccessDecision::Allowed),
+            dispatched: Mutex::new(Vec::new()),
+            gates: Mutex::new(Vec::new()),
+        });
+        let router = ConversationRouter::new(Arc::clone(&bridge) as Arc<dyn ConnectorBridge>);
+        let sender = Arc::new(RecordingSender::for_source(ExternalSource::Slack));
+        router.register_sender(
+            bot_id.clone(),
+            ExternalSource::Slack,
+            Arc::clone(&sender) as Arc<dyn PlatformSender>,
+        );
+
+        let link_a = ExternalConversationLink {
+            id: "lnk-a".to_owned(),
+            bot_id: bot_id.clone(),
+            source: ExternalSource::Slack,
+            workspace_id: None,
+            channel_id: "C_A".to_owned(),
+            thread_id: Some("10.1".to_owned()),
+            session_id: Some(SessionId(61)),
+            acts_for: ActsFor::Owner,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let link_b = ExternalConversationLink {
+            id: "lnk-b".to_owned(),
+            bot_id: bot_id.clone(),
+            source: ExternalSource::Slack,
+            workspace_id: None,
+            channel_id: "C_B".to_owned(),
+            thread_id: Some("20.1".to_owned()),
+            session_id: Some(SessionId(61)),
+            acts_for: ActsFor::Owner,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+
+        // Turn 1 (seq 1) finishes with workers_running=true (retaining entry with status_message_id=None).
+        router.register_active_turn_seq(bot_id.clone(), SessionId(61), Some(1), &link_a, None);
+        router.on_turn_complete_with_mirror(
+            &bot_id,
+            SessionId(61),
+            Some(1),
+            Some("Started worker"),
+            true,
+            false,
+        );
+
+        // Worker-wake activity at seq 2 must match the retained workers_running entry and post status!
+        lock(&sender.sent).clear();
+        router.on_turn_activity_at_seq(
+            &bot_id,
+            SessionId(61),
+            Some(2),
+            "Worker running tests",
+            5_000,
+        );
+        assert_eq!(lock(&sender.sent).len(), 1);
+        assert_eq!(lock(&sender.sent)[0].0, "C_A");
+        assert_eq!(
+            router
+                .status_message_id_for_seq(&bot_id, SessionId(61), Some(2))
+                .as_deref(),
+            Some("msg-1")
+        );
+
+        // Bind a newer turn on a different link_b (seq 5) AND a None-seq entry before seq 10:
+        // exact turn_seq must beat None-seq and stale workers_running front!
+        router.register_active_turn_seq(bot_id.clone(), SessionId(61), Some(5), &link_b, None);
+        router.on_turn_activity_at_seq(&bot_id, SessionId(61), Some(5), "Working on B", 10_000);
+        assert_eq!(
+            router
+                .status_message_id_for_seq(&bot_id, SessionId(61), Some(5))
+                .as_deref(),
+            Some("msg-2")
+        );
+        // status_message_id_for (legacy) prefers non-workers_running entry (msg-2 over msg-1).
+        assert_eq!(
+            router
+                .status_message_id_for(&bot_id, SessionId(61))
+                .as_deref(),
+            Some("msg-2")
+        );
+
+        // Binding a brand new turn on link_a prunes link_a's stale workers_running entry!
+        router.register_active_turn_seq(bot_id.clone(), SessionId(61), Some(6), &link_a, None);
+        assert!(
+            router
+                .status_message_id_for_seq(&bot_id, SessionId(61), Some(6))
+                .is_none()
+        );
+        // None-seq entry followed by exact Some(10): exact Some(10) must win on activity!
+        router.on_session_removed(SessionId(61));
+        router.register_active_turn_seq(bot_id.clone(), SessionId(61), None, &link_a, None);
+        router.register_active_turn_seq(bot_id.clone(), SessionId(61), Some(10), &link_b, None);
+        lock(&sender.sent).clear();
+        router.on_turn_activity_at_seq(&bot_id, SessionId(61), Some(10), "Exact seq 10", 20_000);
+        assert_eq!(lock(&sender.sent).len(), 1);
+        assert_eq!(lock(&sender.sent)[0].0, "C_B");
+    }
+
+    #[test]
+    fn resume_callback_registers_active_turn_before_delivery_and_rolls_back_on_error() {
+        struct HookedResumeBridge {
+            bot: BotConfig,
+            link: ExternalConversationLink,
+            router_slot: Mutex<Option<Arc<ConversationRouter>>>,
+            should_fail_after_bind: Mutex<bool>,
+            early_activity_seen: Mutex<bool>,
+        }
+        impl ConnectorBridge for HookedResumeBridge {
+            fn dispatch_external_message(
+                &self,
+                _: InboundExternalMessage,
+            ) -> io::Result<DispatchOutcome> {
+                Err(io::Error::other("unused"))
+            }
+            fn check_or_request_access(
+                &self,
+                _: &BotId,
+                _: ExternalSource,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> io::Result<AccessDecision> {
+                Ok(AccessDecision::Allowed)
+            }
+            fn resolve_secret(
+                &self,
+                _: &BotId,
+                _: Option<&str>,
+                _: &str,
+            ) -> io::Result<Option<Zeroizing<String>>> {
+                Ok(None)
+            }
+            fn lookup_or_create_link(
+                &self,
+                _: &BotId,
+                _: ExternalSource,
+                _: Option<&str>,
+                _: &str,
+                _: Option<&str>,
+                _: ActsFor,
+            ) -> io::Result<ExternalConversationLink> {
+                Ok(self.link.clone())
+            }
+            fn get_link(&self, link_id: &str) -> io::Result<Option<ExternalConversationLink>> {
+                Ok((self.link.id == link_id).then(|| self.link.clone()))
+            }
+            fn resume_failed_external_turn_with_hooks(
+                &self,
+                bot_id: &BotId,
+                _link_id: &str,
+                turn_seq: u64,
+                _sender_id: &str,
+                _sender_name: &str,
+                on_bound: &mut dyn FnMut(SessionId, Option<u64>),
+                on_rollback: &mut dyn FnMut(SessionId, Option<u64>),
+            ) -> io::Result<ExternalResumeResult> {
+                let new_seq = turn_seq + 1;
+                on_bound(SessionId(88), Some(new_seq));
+                if *lock(&self.should_fail_after_bind) {
+                    on_rollback(SessionId(88), Some(new_seq));
+                    return Err(io::Error::other("preamble failed"));
+                }
+                // Simulate a fast hook firing BEFORE resume_failed_external_turn returns!
+                if let Some(router) = lock(&self.router_slot).clone() {
+                    router.on_turn_activity_at_seq(
+                        bot_id,
+                        SessionId(88),
+                        Some(new_seq),
+                        "Fast early activity",
+                        10_000,
+                    );
+                    *lock(&self.early_activity_seen) = router
+                        .status_message_id_for_seq(bot_id, SessionId(88), Some(new_seq))
+                        .is_some();
+                }
+                Ok(ExternalResumeResult::Resumed {
+                    link: Box::new(self.link.clone()),
+                    session_id: SessionId(88),
+                    turn_seq: new_seq,
+                    queued_count: 0,
+                })
+            }
+            fn reply_orchestration_gate(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<String>,
+                _: &str,
+            ) -> io::Result<()> {
+                Ok(())
+            }
+            fn update_connector_status(&self, _: BotConnectorStatus) {}
+            fn get_bot_config(&self, bot_id: &BotId) -> Option<BotConfig> {
+                (&self.bot.id == bot_id).then(|| self.bot.clone())
+            }
+            fn list_bots(&self) -> Vec<BotConfig> {
+                vec![self.bot.clone()]
+            }
+        }
+
+        let bot_id = BotId::new("bot-d31-res").unwrap();
+        let bot = BotConfig::new(bot_id.clone(), "ResHook", "claude", 1_000).unwrap();
+        let link = ExternalConversationLink {
+            id: "lnk-res-hook".to_owned(),
+            bot_id: bot_id.clone(),
+            source: ExternalSource::Slack,
+            workspace_id: Some("T1".to_owned()),
+            channel_id: "C_R".to_owned(),
+            thread_id: Some("300.1".to_owned()),
+            session_id: Some(SessionId(88)),
+            acts_for: ActsFor::Owner,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let bridge = Arc::new(HookedResumeBridge {
+            bot,
+            link,
+            router_slot: Mutex::new(None),
+            should_fail_after_bind: Mutex::new(false),
+            early_activity_seen: Mutex::new(false),
+        });
+        let router = Arc::new(ConversationRouter::new(
+            Arc::clone(&bridge) as Arc<dyn ConnectorBridge>
+        ));
+        *lock(&bridge.router_slot) = Some(Arc::clone(&router));
+        let sender = Arc::new(RecordingSender::for_source(ExternalSource::Slack));
+        router.register_sender(
+            bot_id.clone(),
+            ExternalSource::Slack,
+            Arc::clone(&sender) as Arc<dyn PlatformSender>,
+        );
+
+        let payload = format!("resume:{}:lnk-res-hook:4", bot_id.as_str());
+        assert!(matches!(
+            router.handle_resume_callback_with_context(
+                &bot_id,
+                ExternalSource::Slack,
+                Some("T1"),
+                "U_1",
+                "Owner",
+                "C_R",
+                Some("300.1"),
+                &payload,
+            ),
+            ResumeCallbackOutcome::Resumed { .. }
+        ));
+        assert!(
+            *lock(&bridge.early_activity_seen),
+            "active_turns must be registered via on_bound BEFORE resume returns"
+        );
+
+        // Failure after bind must roll back cleanly leaving zero orphaned active turns.
+        router.on_session_removed(SessionId(88));
+        *lock(&bridge.should_fail_after_bind) = true;
+        assert!(matches!(
+            router.handle_resume_callback_with_context(
+                &bot_id,
+                ExternalSource::Slack,
+                Some("T1"),
+                "U_1",
+                "Owner",
+                "C_R",
+                Some("300.1"),
+                &payload,
+            ),
+            ResumeCallbackOutcome::Failed(_)
+        ));
+        assert!(lock(&router.active_turns).is_empty());
+    }
+
+    #[test]
+    fn denied_replies_are_throttled_and_sanitize_redacts_github_pat_and_discord_bot_auth() {
+        let bot_id = BotId::new("bot-d36-deny").unwrap();
+        let bot = BotConfig::new(bot_id.clone(), "DenyBot", "claude", 1_000).unwrap();
+        let bridge = Arc::new(MockBridge {
+            bot: Mutex::new(bot),
+            decision: Mutex::new(AccessDecision::Denied("not allowed".to_owned())),
+            dispatched: Mutex::new(Vec::new()),
+            gates: Mutex::new(Vec::new()),
+        });
+        let router = ConversationRouter::new(Arc::clone(&bridge) as Arc<dyn ConnectorBridge>);
+        let sender = Arc::new(RecordingSender::for_source(ExternalSource::Telegram));
+
+        let target = DeliveryTarget {
+            source: ExternalSource::Telegram,
+            workspace_id: None,
+            channel_id: "-100999".to_owned(),
+            thread_id: None,
+            reply_to_message_id: None,
+        };
+        let msg = InboundExternalMessage {
+            bot_id: bot_id.clone(),
+            source: ExternalSource::Telegram,
+            workspace_id: None,
+            channel_id: "-100999".to_owned(),
+            thread_id: None,
+            sender_id: "spammer-1".to_owned(),
+            sender_name: "Spammer".to_owned(),
+            text: "hi".to_owned(),
+            attachments: Vec::new(),
+            external_message_id: None,
+            acts_for: ActsFor::Owner,
+        };
+
+        // First denial replies once; rapid second denial within 60s is throttled; after 60s replies again.
+        assert_eq!(
+            router.handle_inbound_message_at(msg.clone(), target.clone(), sender.as_ref(), 10_000),
+            InboundRouteOutcome::Denied
+        );
+        assert_eq!(
+            router.handle_inbound_message_at(msg.clone(), target.clone(), sender.as_ref(), 25_000),
+            InboundRouteOutcome::Denied
+        );
+        assert_eq!(lock(&sender.sent).len(), 1);
+        assert_eq!(
+            router.handle_inbound_message_at(
+                msg,
+                target,
+                sender.as_ref(),
+                10_000 + PENDING_NOTICE_COOLDOWN_MS
+            ),
+            InboundRouteOutcome::Denied
+        );
+        assert_eq!(lock(&sender.sent).len(), 2);
+
+        // Redaction checks for github_pat_ and Discord Bot auth prefix / bare token.
+        let pat = sanitize_error_for_status("github_pat_11SECRETVALUE failed 401");
+        assert!(!pat.contains("11SECRETVALUE") && !pat.contains("github_pat_"));
+        let dc = sanitize_error_for_status("Authorization: Bot MTIz.secret.token failed 401");
+        assert!(!dc.contains("MTIz") && !dc.contains("secret"));
+        let dc_bare_prefix = sanitize_error_for_status("Bot MTIz.secret.token rejected");
+        assert!(!dc_bare_prefix.contains("MTIz") && !dc_bare_prefix.contains("secret"));
+        let bare_dc_msg = format!(
+            "gateway failed with {}.{}.{}",
+            "MTIzNDU2".repeat(3),
+            "GhIjKl",
+            "abcdef012".repeat(3),
+        );
+        let dc_bare_tok = sanitize_error_for_status(&bare_dc_msg);
+        assert!(!dc_bare_tok.contains("MTIz") && !dc_bare_tok.contains("GhIjKl"));
+
+        // Ordinary Telegram/daemon messages containing the English word "bot " MUST NOT be redacted.
+        for normal in [
+            "Forbidden: bot was blocked by the user",
+            "Forbidden: bot was kicked from the group chat",
+            "bot session timed out",
+            "bot not found",
+            "bot v1.2 failed to reply",
+        ] {
+            assert_eq!(
+                sanitize_error_for_status(normal),
+                normal,
+                "normal non-secret error containing 'bot ' must be preserved verbatim"
+            );
+        }
     }
 }

@@ -4,10 +4,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, DirBuilder};
-use std::io;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use krill_proto::bots::{
     BotAccessRequestStatus, BotConfig, BotId, BotItemLink, BotItemStatus, BotScheduleUpcoming,
@@ -28,7 +31,12 @@ const SCHEDULER_STATE_FILE: &str = "scheduler-state.json";
 const MAX_SCHEDULER_STATE_BYTES: usize = 2 * 1024 * 1024;
 const STALE_WORKING_MS: u64 = 24 * 60 * 60 * 1_000;
 const SUGGESTION_DISMISS_COOLDOWN_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+const MAX_DISMISSED_SUGGESTIONS_PER_BOT: usize = 256;
 const MAX_CRON_CLAIMED_ENTRIES: usize = 2048;
+const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_GIT_STATUS_BYTES: usize = 512 * 1024;
+const GIT_DRAIN_STACK_SIZE: usize = 64 * 1024;
+const EPOCH_MS_FLOOR_2001: u64 = 1_000_000_000_000;
 
 static SUGG_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -130,6 +138,12 @@ impl SchedulerStateStore {
     pub fn record_look_around(&self, bot_id: &BotId, now_ms: u64) -> io::Result<()> {
         self.with_state_mut(|st| {
             st.look_around_last_run_ms.insert(bot_id.clone(), now_ms);
+            if let Some(map) = st.dismissed_suggestions.get_mut(bot_id) {
+                prune_dismissed_map(map, Some(now_ms));
+                if map.is_empty() {
+                    st.dismissed_suggestions.remove(bot_id);
+                }
+            }
             Ok(())
         })
     }
@@ -146,6 +160,7 @@ impl SchedulerStateStore {
                 .entry(bot_id.clone())
                 .or_default()
                 .insert(key, now_ms);
+            prune_all_dismissed_suggestions(&mut st.dismissed_suggestions, Some(now_ms));
             Ok(())
         })
     }
@@ -433,7 +448,20 @@ impl SchedulerStateStore {
                         "scheduler state exceeds size limit",
                     ));
                 }
-                serde_json::from_slice::<PersistedSchedulerState>(&bytes).unwrap_or_default()
+                match serde_json::from_slice::<PersistedSchedulerState>(&bytes) {
+                    Ok(mut state) => {
+                        let ref_ms = load_prune_reference_ms(&state);
+                        prune_all_dismissed_suggestions(&mut state.dismissed_suggestions, ref_ms);
+                        state
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            kind = ?err.classify(),
+                            "corrupt scheduler-state.json; falling back to default state"
+                        );
+                        PersistedSchedulerState::default()
+                    }
+                }
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => PersistedSchedulerState::default(),
             Err(err) => return Err(err),
@@ -518,22 +546,6 @@ pub fn run_look_around_tracked(
         bot.look_around.max_suggestions.min(20)
     })
     .unwrap_or(5);
-
-    let previous = store.load_suggestions(bot_id).unwrap_or_default();
-    let mut existing_dismissed: HashMap<String, BotSuggestion> = HashMap::new();
-    let mut existing_active: HashMap<String, BotSuggestion> = HashMap::new();
-    let mut existing_manual_active: Vec<BotSuggestion> = Vec::new();
-    for s in previous {
-        let key = suggestion_stable_key(&s.title, &s.why, s.source);
-        if s.dismissed {
-            existing_dismissed.insert(key, s);
-        } else {
-            if s.id.starts_with("sugg-bot-") {
-                existing_manual_active.push(s.clone());
-            }
-            existing_active.entry(key).or_insert(s);
-        }
-    }
 
     let mut candidates = Vec::new();
     let focus_hint = bot.look_around.focus.trim();
@@ -701,75 +713,94 @@ pub fn run_look_around_tracked(
         ));
     }
 
-    let mut active = Vec::new();
-    let mut preserved_dismissed = Vec::new();
-
-    for mut cand in candidates {
-        let key = suggestion_stable_key(&cand.title, &cand.why, cand.source);
-        let dismissed_at_state = scheduler_state
-            .and_then(|st| st.suggestion_dismissed_at(bot_id, &cand.title, &cand.why, cand.source));
-        let suppressed_by_state = dismissed_at_state.is_some_and(|dismissed_at| {
-            now_ms.saturating_sub(dismissed_at) < SUGGESTION_DISMISS_COOLDOWN_MS
-        });
-        let suppressed_prev = existing_dismissed.remove(&key);
-        let suppressed_by_prev = suppressed_prev.as_ref().is_some_and(|prev| {
-            now_ms.saturating_sub(prev.created_at_ms) < SUGGESTION_DISMISS_COOLDOWN_MS
-        });
-        if suppressed_by_state || suppressed_by_prev {
-            let mut tomb = suppressed_prev.unwrap_or_else(|| {
-                let mut fallback = cand;
-                if let Some(ts) = dismissed_at_state {
-                    fallback.created_at_ms = ts;
+    let active = store.mutate_suggestions(bot_id, |previous| {
+        let mut existing_dismissed: HashMap<String, BotSuggestion> = HashMap::new();
+        let mut existing_active: HashMap<String, BotSuggestion> = HashMap::new();
+        let mut existing_manual_active: Vec<BotSuggestion> = Vec::new();
+        for s in std::mem::take(previous) {
+            let key = suggestion_stable_key(&s.title, &s.why, s.source);
+            if s.dismissed {
+                existing_dismissed.insert(key, s);
+            } else {
+                if s.id.starts_with("sugg-bot-") {
+                    existing_manual_active.push(s.clone());
                 }
-                fallback
-            });
-            tomb.dismissed = true;
-            preserved_dismissed.push(tomb);
-        } else if active.len() < cap {
-            // Preserve existing active suggestion ID and timestamp across refreshes so unseen
-            // counts do not reset and open UIs targeting this ID do not get NotFound (MB-37).
-            if let Some(prev) = existing_active.remove(&key) {
-                cand.id = prev.id;
-                cand.created_at_ms = prev.created_at_ms;
+                existing_active.entry(key).or_insert(s);
             }
-            active.push(cand);
         }
-    }
 
-    // Retain bot-authored proactive suggestions (`krill bot suggest`) across periodic refreshes
-    // until dismissed or past cooldown (`FLOW-7`).
-    for manual in existing_manual_active {
-        if active.len() >= cap {
-            break;
-        }
-        let key = suggestion_stable_key(&manual.title, &manual.why, manual.source);
-        let suppressed_by_state = scheduler_state
-            .and_then(|st| {
-                st.suggestion_dismissed_at(bot_id, &manual.title, &manual.why, manual.source)
-            })
-            .is_some_and(|ts| now_ms.saturating_sub(ts) < SUGGESTION_DISMISS_COOLDOWN_MS);
-        let already_present = active
-            .iter()
-            .any(|s| suggestion_stable_key(&s.title, &s.why, s.source) == key);
-        if !suppressed_by_state && !already_present {
-            active.push(manual);
-        }
-    }
+        let mut active = Vec::new();
+        let mut preserved_dismissed = Vec::new();
 
-    // Also retain recently dismissed entries (bounded to prevent unbounded growth).
-    for (_, mut extra) in existing_dismissed {
-        if preserved_dismissed.len() >= 30 {
-            break;
+        for mut cand in candidates {
+            let key = suggestion_stable_key(&cand.title, &cand.why, cand.source);
+            let dismissed_at_state = scheduler_state.and_then(|st| {
+                st.suggestion_dismissed_at(bot_id, &cand.title, &cand.why, cand.source)
+            });
+            let suppressed_by_state = dismissed_at_state.is_some_and(|dismissed_at| {
+                now_ms.saturating_sub(dismissed_at) < SUGGESTION_DISMISS_COOLDOWN_MS
+            });
+            let suppressed_prev = existing_dismissed.remove(&key);
+            let suppressed_by_prev = suppressed_prev.as_ref().is_some_and(|prev| {
+                now_ms.saturating_sub(prev.created_at_ms) < SUGGESTION_DISMISS_COOLDOWN_MS
+            });
+            if suppressed_by_state || suppressed_by_prev {
+                let mut tomb = suppressed_prev.unwrap_or_else(|| {
+                    let mut fallback = cand;
+                    if let Some(ts) = dismissed_at_state {
+                        fallback.created_at_ms = ts;
+                    }
+                    fallback
+                });
+                tomb.dismissed = true;
+                preserved_dismissed.push(tomb);
+            } else if active.len() < cap {
+                // Preserve existing active suggestion ID and timestamp across refreshes so unseen
+                // counts do not reset and open UIs targeting this ID do not get NotFound (MB-37).
+                if let Some(prev) = existing_active.remove(&key) {
+                    cand.id = prev.id;
+                    cand.created_at_ms = prev.created_at_ms;
+                }
+                active.push(cand);
+            }
         }
-        if now_ms.saturating_sub(extra.created_at_ms) < SUGGESTION_DISMISS_COOLDOWN_MS {
-            extra.dismissed = true;
-            preserved_dismissed.push(extra);
-        }
-    }
 
-    let mut persisted = active.clone();
-    persisted.extend(preserved_dismissed);
-    store.save_suggestions(bot_id, &persisted)?;
+        // Retain bot-authored proactive suggestions (`krill bot suggest`) across periodic refreshes
+        // until dismissed or past cooldown (`FLOW-7`).
+        for manual in existing_manual_active {
+            if active.len() >= cap {
+                break;
+            }
+            let key = suggestion_stable_key(&manual.title, &manual.why, manual.source);
+            let suppressed_by_state = scheduler_state
+                .and_then(|st| {
+                    st.suggestion_dismissed_at(bot_id, &manual.title, &manual.why, manual.source)
+                })
+                .is_some_and(|ts| now_ms.saturating_sub(ts) < SUGGESTION_DISMISS_COOLDOWN_MS);
+            let already_present = active
+                .iter()
+                .any(|s| suggestion_stable_key(&s.title, &s.why, s.source) == key);
+            if !suppressed_by_state && !already_present {
+                active.push(manual);
+            }
+        }
+
+        // Also retain recently dismissed entries (bounded to prevent unbounded growth).
+        for (_, mut extra) in existing_dismissed {
+            if preserved_dismissed.len() >= 30 {
+                break;
+            }
+            if now_ms.saturating_sub(extra.created_at_ms) < SUGGESTION_DISMISS_COOLDOWN_MS {
+                extra.dismissed = true;
+                preserved_dismissed.push(extra);
+            }
+        }
+
+        let mut persisted = active.clone();
+        persisted.extend(preserved_dismissed);
+        *previous = persisted;
+        Ok((true, active))
+    })?;
     if let Some(state) = scheduler_state {
         state.record_look_around(bot_id, now_ms).ok();
     }
@@ -811,36 +842,36 @@ pub fn create_suggestion(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
-    let mut list = store.load_suggestions(bot_id).unwrap_or_default();
     let key = suggestion_stable_key(title, why, None);
-    if let Some(existing) = list
-        .iter()
-        .find(|s| !s.dismissed && suggestion_stable_key(&s.title, &s.why, s.source) == key)
-    {
-        return Ok(existing.clone());
-    }
-    let seq = SUGG_SEQ.fetch_add(1, Ordering::Relaxed);
-    let suggestion = BotSuggestion {
-        id: format!("sugg-bot-{now_ms}-{seq}"),
-        bot_id: bot_id.clone(),
-        title: title.to_owned(),
-        why: why.to_owned(),
-        ask: if ask.is_empty() {
-            format!("Act on suggestion: {title}")
-        } else {
-            ask.to_owned()
-        },
-        link,
-        source: None,
-        dismissed: false,
-        created_at_ms: now_ms,
-    };
-    list.insert(0, suggestion.clone());
-    if list.len() > 50 {
-        list.truncate(50);
-    }
-    store.save_suggestions(bot_id, &list)?;
-    Ok(suggestion)
+    store.mutate_suggestions(bot_id, |list| {
+        if let Some(existing) = list
+            .iter()
+            .find(|s| !s.dismissed && suggestion_stable_key(&s.title, &s.why, s.source) == key)
+        {
+            return Ok((false, existing.clone()));
+        }
+        let seq = SUGG_SEQ.fetch_add(1, Ordering::Relaxed);
+        let suggestion = BotSuggestion {
+            id: format!("sugg-bot-{now_ms}-{seq}"),
+            bot_id: bot_id.clone(),
+            title: title.to_owned(),
+            why: why.to_owned(),
+            ask: if ask.is_empty() {
+                format!("Act on suggestion: {title}")
+            } else {
+                ask.to_owned()
+            },
+            link,
+            source: None,
+            dismissed: false,
+            created_at_ms: now_ms,
+        };
+        list.insert(0, suggestion.clone());
+        if list.len() > 50 {
+            list.truncate(50);
+        }
+        Ok((true, suggestion))
+    })
 }
 
 /// Lists persisted Look Around suggestions across one or all bots.
@@ -885,26 +916,26 @@ pub fn dismiss_suggestion(
     suggestion_id: &str,
     now_ms: u64,
 ) -> io::Result<BotSuggestion> {
-    let mut list = store.load_suggestions(bot_id)?;
-    let Some(pos) = list.iter().position(|s| s.id == suggestion_id) else {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("suggestion not found: {suggestion_id}"),
-        ));
-    };
-    let updated = {
-        let Some(entry) = list.get_mut(pos) else {
+    store.mutate_suggestions(bot_id, |list| {
+        let Some(pos) = list.iter().position(|s| s.id == suggestion_id) else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
-                "suggestion disappeared",
+                format!("suggestion not found: {suggestion_id}"),
             ));
         };
-        entry.dismissed = true;
-        entry.clone()
-    };
-    scheduler_state.record_suggestion_dismissed(bot_id, &updated, now_ms)?;
-    store.save_suggestions(bot_id, &list)?;
-    Ok(updated)
+        let updated = {
+            let Some(entry) = list.get_mut(pos) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "suggestion disappeared",
+                ));
+            };
+            entry.dismissed = true;
+            entry.clone()
+        };
+        scheduler_state.record_suggestion_dismissed(bot_id, &updated, now_ms)?;
+        Ok((true, updated))
+    })
 }
 
 /// Auto-dismisses any active `"Unblock #<item_number>:"` Look Around suggestions for `bot_id`
@@ -917,24 +948,24 @@ pub(crate) fn dismiss_unblock_suggestions_for_item(
     now_ms: u64,
 ) -> io::Result<usize> {
     let prefix = format!("Unblock #{item_number}:");
-    let mut list = store.load_suggestions(bot_id)?;
-    let mut dismissed_items = Vec::new();
-    for entry in &mut list {
-        if !entry.dismissed && entry.title.starts_with(&prefix) {
-            entry.dismissed = true;
-            dismissed_items.push(entry.clone());
+    store.mutate_suggestions(bot_id, |list| {
+        let mut dismissed_items = Vec::new();
+        for entry in list.iter_mut() {
+            if !entry.dismissed && entry.title.starts_with(&prefix) {
+                entry.dismissed = true;
+                dismissed_items.push(entry.clone());
+            }
         }
-    }
-    if dismissed_items.is_empty() {
-        return Ok(0);
-    }
-    for entry in &dismissed_items {
-        scheduler_state
-            .record_suggestion_dismissed(bot_id, entry, now_ms)
-            .ok();
-    }
-    store.save_suggestions(bot_id, &list)?;
-    Ok(dismissed_items.len())
+        if dismissed_items.is_empty() {
+            return Ok((false, 0));
+        }
+        for entry in &dismissed_items {
+            scheduler_state
+                .record_suggestion_dismissed(bot_id, entry, now_ms)
+                .ok();
+        }
+        Ok((true, dismissed_items.len()))
+    })
 }
 
 /// Builds the kickoff prompt for `StartSuggestion` WITHOUT mutating suggestion or cooldown state,
@@ -1380,27 +1411,17 @@ pub fn tidy_due_after_ms(every: TidyEvery, tz: Option<&str>, now_ms: u64) -> Opt
     })
 }
 
-/// This computer's local IANA zone (Unix `/etc/localtime`) or fixed UTC offset (`+HH:MM` on
-/// Windows), so presets run on the owner's wall clock.
+/// This computer's local IANA zone (Unix `TZ` env override, then `/etc/localtime`) or fixed UTC
+/// offset (`+HH:MM` on Windows), so presets run on the owner's wall clock.
 #[must_use]
 pub fn local_tz() -> Option<String> {
     #[cfg(unix)]
     {
-        if let Ok(target) = std::fs::read_link("/etc/localtime") {
-            let target = target.to_string_lossy();
-            if let Some((_, name)) = target.split_once("zoneinfo/")
-                && cron_calendar_for_tz(0, Some(name)).is_ok()
-            {
-                return Some(name.to_owned());
-            }
-        }
-        if let Ok(env_tz) = std::env::var("TZ")
-            && let Some(tz) = resolve_env_tz_override(&env_tz)
-            && cron_calendar_for_tz(0, Some(tz)).is_ok()
-        {
-            return Some(tz.to_owned());
-        }
-        None
+        let env_tz = std::env::var("TZ").ok();
+        let localtime_target = std::fs::read_link("/etc/localtime")
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+        resolve_unix_local_tz(env_tz.as_deref(), localtime_target.as_deref())
     }
     #[cfg(windows)]
     {
@@ -1416,6 +1437,23 @@ pub fn local_tz() -> Option<String> {
     {
         None
     }
+}
+
+#[cfg(unix)]
+fn resolve_unix_local_tz(env_tz: Option<&str>, localtime_target: Option<&str>) -> Option<String> {
+    if let Some(raw_env) = env_tz
+        && let Some(tz) = resolve_env_tz_override(raw_env)
+        && cron_calendar_for_tz(0, Some(tz)).is_ok()
+    {
+        return Some(tz.to_owned());
+    }
+    if let Some(target) = localtime_target
+        && let Some((_, name)) = target.split_once("zoneinfo/")
+        && cron_calendar_for_tz(0, Some(name)).is_ok()
+    {
+        return Some(name.to_owned());
+    }
+    None
 }
 
 fn resolve_env_tz_override(env_tz: &str) -> Option<&str> {
@@ -2049,17 +2087,134 @@ fn is_weekend_utc(unix_secs: u64) -> bool {
     weekday == 0 || weekday == 6
 }
 
-fn quick_git_dirty_count(workspace: &Path) -> Option<usize> {
-    let output = krill_proto::os::background_command("git")
-        .args(["status", "--porcelain"])
-        .current_dir(workspace)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn load_prune_reference_ms(state: &PersistedSchedulerState) -> Option<u64> {
+    let mut max_ms = state.up_next_seen_at_ms;
+    for &ts in state.look_around_last_run_ms.values() {
+        max_ms = max_ms.max(ts);
+    }
+    for &ts in state.up_next_seen_by_bot_ms.values() {
+        max_ms = max_ms.max(ts);
+    }
+    for map in state.dismissed_suggestions.values() {
+        for &ts in map.values() {
+            max_ms = max_ms.max(ts);
+        }
+    }
+    for tidy in state.memory_tidy.values() {
+        if let Some(ts) = tidy.last_run_ms {
+            max_ms = max_ms.max(ts);
+        }
+    }
+    for err in state.schedule_last_error.values() {
+        max_ms = max_ms.max(err.at_ms);
+    }
+    if max_ms == 0 {
         return None;
     }
-    let count = String::from_utf8_lossy(&output.stdout)
+    if max_ms >= EPOCH_MS_FLOOR_2001 {
+        Some(current_unix_ms().max(max_ms))
+    } else {
+        Some(max_ms)
+    }
+}
+
+fn prune_dismissed_map(map: &mut BTreeMap<String, u64>, reference_ms: Option<u64>) {
+    if let Some(now_ms) = reference_ms {
+        map.retain(|_, &mut ts| now_ms.saturating_sub(ts) < SUGGESTION_DISMISS_COOLDOWN_MS);
+    }
+    if map.len() > MAX_DISMISSED_SUGGESTIONS_PER_BOT {
+        let excess = map.len().saturating_sub(MAX_DISMISSED_SUGGESTIONS_PER_BOT);
+        let mut by_age: Vec<(u64, String)> = map.iter().map(|(k, &ts)| (ts, k.clone())).collect();
+        by_age.sort_unstable();
+        for (_, key) in by_age.into_iter().take(excess) {
+            map.remove(&key);
+        }
+    }
+}
+
+fn prune_all_dismissed_suggestions(
+    all: &mut BTreeMap<BotId, BTreeMap<String, u64>>,
+    reference_ms: Option<u64>,
+) {
+    for map in all.values_mut() {
+        prune_dismissed_map(map, reference_ms);
+    }
+    all.retain(|_, map| !map.is_empty());
+}
+
+fn run_command_stdout_bounded(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+) -> Option<Vec<u8>> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let Some(mut stdout) = child.stdout.take() else {
+        krill_proto::os::kill_tree(&mut child);
+        return None;
+    };
+    let Ok(stdout_handle) = thread::Builder::new()
+        .name("look-around-git".to_owned())
+        .stack_size(GIT_DRAIN_STACK_SIZE)
+        .spawn(move || {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let remaining = MAX_GIT_STATUS_BYTES.saturating_sub(out.len());
+                        if remaining > 0 {
+                            let take = n.min(remaining);
+                            out.extend_from_slice(buf.get(..take).unwrap_or_default());
+                        }
+                    }
+                }
+            }
+            out
+        })
+    else {
+        krill_proto::os::kill_tree(&mut child);
+        return None;
+    };
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() >= deadline => {
+                krill_proto::os::kill_tree(&mut child);
+                stdout_handle.join().ok();
+                return None;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(15)),
+            Err(_) => {
+                krill_proto::os::kill_tree(&mut child);
+                stdout_handle.join().ok();
+                return None;
+            }
+        }
+    };
+
+    let stdout_bytes = stdout_handle.join().unwrap_or_default();
+    status.success().then_some(stdout_bytes)
+}
+
+fn quick_git_dirty_count(workspace: &Path) -> Option<usize> {
+    let mut cmd = krill_proto::os::background_command("git");
+    cmd.args(["status", "--porcelain"]).current_dir(workspace);
+    let stdout = run_command_stdout_bounded(cmd, GIT_STATUS_TIMEOUT)?;
+    let count = String::from_utf8_lossy(&stdout)
         .lines()
         .filter(|l| !l.trim().is_empty())
         .count();
@@ -2813,5 +2968,213 @@ mod tests {
 
         items.shutdown();
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn d32_create_suggestion_propagates_corrupt_read_error_and_atomic_mutations_do_not_clobber() {
+        let root = temp_dir("d32-sugg-atomic");
+        let store = std::sync::Arc::new(BotStore::new(root.clone()));
+        let bot = store
+            .create_bot(
+                CreateBotParams {
+                    name: "AtomicBot".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: Some("# AtomicBot\n\nChecks concurrency.\n".to_owned()),
+                },
+                1_000,
+            )
+            .unwrap();
+
+        // 1. Corrupt suggestions.json -> create_suggestion must propagate error instead of wiping.
+        let sugg_path = root.join("suggestions.json");
+        fs::write(&sugg_path, b"{not-valid-json").unwrap();
+        let err = create_suggestion(&store, &bot.id, "Test", "Why", "", None, 2_000).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&sugg_path).unwrap(), b"{not-valid-json");
+        fs::remove_file(&sugg_path).unwrap();
+
+        // 2. Concurrent create_suggestion calls across threads must not lose any suggestion.
+        let mut handles = Vec::new();
+        for i in 0..8_u64 {
+            let st = std::sync::Arc::clone(&store);
+            let bid = bot.id.clone();
+            handles.push(thread::spawn(move || {
+                create_suggestion(
+                    &st,
+                    &bid,
+                    &format!("Concurrent #{i}"),
+                    &format!("Reason #{i}"),
+                    "",
+                    None,
+                    3_000 + i,
+                )
+                .unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let all = store.load_suggestions(&bot.id).unwrap();
+        assert_eq!(
+            all.len(),
+            8,
+            "concurrent create_suggestion calls must not clobber each other"
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn d32_run_command_stdout_bounded_enforces_timeout() {
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("10");
+        let start = Instant::now();
+        let out = run_command_stdout_bounded(cmd, Duration::from_millis(120));
+        let elapsed = start.elapsed();
+        assert!(out.is_none(), "timed-out command must return None");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "bounded command must abort promptly on timeout, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn d34_scheduler_state_prunes_expired_and_capped_dismissals_and_handles_corrupt_json() {
+        let root = temp_dir("d34-prune-dismissals");
+        let sched = SchedulerStateStore::new(root.clone());
+        let bot_id = BotId::new("bot-prune").unwrap();
+
+        let make_sugg = |idx: usize, ts: u64| BotSuggestion {
+            id: format!("s-{idx}"),
+            bot_id: bot_id.clone(),
+            title: format!("Title {idx}"),
+            why: format!("Why {idx}"),
+            ask: "Ask".to_owned(),
+            link: None,
+            source: None,
+            dismissed: true,
+            created_at_ms: ts,
+        };
+
+        // 1. Record an expired entry + 260 fresh entries -> expired pruned, count capped at 256.
+        let base_ts = 10_000_000_u64;
+        sched
+            .record_suggestion_dismissed(&bot_id, &make_sugg(0, base_ts), base_ts)
+            .unwrap();
+        let after_8d = base_ts + SUGGESTION_DISMISS_COOLDOWN_MS + 86_400_000;
+        for i in 1..=(MAX_DISMISSED_SUGGESTIONS_PER_BOT + 10) {
+            let ts = after_8d + u64::try_from(i).unwrap();
+            sched
+                .record_suggestion_dismissed(&bot_id, &make_sugg(i, ts), ts)
+                .unwrap();
+        }
+        let count_after_writes = sched
+            .with_state_read(|st| {
+                st.dismissed_suggestions
+                    .get(&bot_id)
+                    .map_or(0, BTreeMap::len)
+            })
+            .unwrap();
+        assert_eq!(count_after_writes, MAX_DISMISSED_SUGGESTIONS_PER_BOT);
+        assert!(
+            !sched.is_suggestion_suppressed(&bot_id, "Title 0", "Why 0", None, after_8d),
+            "expired >7d entry must be pruned"
+        );
+        // Oldest fresh entries (1..=10) were evicted by cap; newest entry remains suppressed.
+        let newest_idx = MAX_DISMISSED_SUGGESTIONS_PER_BOT + 10;
+        let newest_ts = after_8d + u64::try_from(newest_idx).unwrap();
+        assert!(sched.is_suggestion_suppressed(
+            &bot_id,
+            &format!("Title {newest_idx}"),
+            &format!("Why {newest_idx}"),
+            None,
+            newest_ts + 1
+        ));
+
+        // 2. Write a raw scheduler-state.json containing expired (>7d) + >256 entries and reload.
+        let now_real = current_unix_ms();
+        let mut raw_map = BTreeMap::new();
+        raw_map.insert(
+            suggestion_stable_key("Old", "Expired", None),
+            now_real.saturating_sub(SUGGESTION_DISMISS_COOLDOWN_MS + 60_000),
+        );
+        for i in 0..(MAX_DISMISSED_SUGGESTIONS_PER_BOT + 20) {
+            raw_map.insert(
+                suggestion_stable_key(&format!("Load {i}"), "Why", None),
+                now_real
+                    .saturating_sub(1_000)
+                    .saturating_add(u64::try_from(i).unwrap()),
+            );
+        }
+        let mut persisted = PersistedSchedulerState::default();
+        persisted
+            .dismissed_suggestions
+            .insert(bot_id.clone(), raw_map);
+        fs::write(
+            root.join(SCHEDULER_STATE_FILE),
+            serde_json::to_vec(&persisted).unwrap(),
+        )
+        .unwrap();
+
+        let reloaded = SchedulerStateStore::new(root.clone());
+        let loaded_count = reloaded
+            .with_state_read(|st| {
+                st.dismissed_suggestions
+                    .get(&bot_id)
+                    .map_or(0, BTreeMap::len)
+            })
+            .unwrap();
+        assert_eq!(loaded_count, MAX_DISMISSED_SUGGESTIONS_PER_BOT);
+        assert!(!reloaded.is_suggestion_suppressed(&bot_id, "Old", "Expired", None, now_real));
+
+        // 3. Corrupt scheduler-state.json falls back cleanly to default state.
+        fs::write(root.join(SCHEDULER_STATE_FILE), b"{corrupt-json").unwrap();
+        let corrupt = SchedulerStateStore::new(root.clone());
+        assert_eq!(corrupt.up_next_seen_at(&bot_id), 0);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn d35_unix_local_tz_prefers_tz_env_over_etc_localtime() {
+        assert_eq!(
+            resolve_unix_local_tz(
+                Some("America/New_York"),
+                Some("/var/db/timezone/zoneinfo/Asia/Seoul")
+            )
+            .as_deref(),
+            Some("America/New_York")
+        );
+        assert_eq!(
+            resolve_unix_local_tz(
+                Some(":Asia/Tokyo"),
+                Some("/var/db/timezone/zoneinfo/America/New_York")
+            )
+            .as_deref(),
+            Some("Asia/Tokyo")
+        );
+        assert_eq!(
+            resolve_unix_local_tz(Some("local"), Some("/var/db/timezone/zoneinfo/Asia/Seoul"))
+                .as_deref(),
+            Some("Asia/Seoul")
+        );
+        assert_eq!(
+            resolve_unix_local_tz(
+                Some("Mars/Phobos"),
+                Some("/var/db/timezone/zoneinfo/Asia/Seoul")
+            )
+            .as_deref(),
+            Some("Asia/Seoul")
+        );
     }
 }

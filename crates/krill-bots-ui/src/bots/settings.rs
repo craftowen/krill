@@ -119,6 +119,8 @@ pub(super) struct SettingsState {
     /// The bot agent's own models (Agent and model), by agent.
     pub(super) agent_models: Option<(String, krill_proto::bots::BotAgentModels)>,
     pub(super) models_loading_for: Option<String>,
+    /// Last `ListAgentModels` RPC failure reason by canonical agent id (cleared on success/retry).
+    pub(super) models_error: Option<(String, String)>,
     /// Backoff timestamp (unix ms) after transient `ListAgentModels` failures.
     pub(super) models_retry_after: BTreeMap<String, u64>,
     pub(super) models_task: Option<gpui::Task<()>>,
@@ -541,6 +543,7 @@ impl View {
         }
         let rpc = self.rpc.clone();
         let req_host = self.host.clone();
+        let origin_host_gen = self.host_gen;
         let save_tok = self.settings.begin_save();
         self.error = None;
         self.notice = None;
@@ -575,7 +578,7 @@ impl View {
                 .await;
             this.update(cx, |this, cx| {
                 this.settings.finish_save(save_tok);
-                if this.host != req_host {
+                if this.host_gen != origin_host_gen || this.host != req_host {
                     cx.notify();
                     return;
                 }
@@ -617,6 +620,11 @@ impl View {
             .unwrap_or_default();
         if name.is_empty() {
             self.error = Some(SharedString::from(text::ERR_EMPTY_NAME.get()));
+            cx.notify();
+            return;
+        }
+        if let Err(err) = krill_proto::bots::validate_bot_name(&name) {
+            self.error = Some(SharedString::from(err.to_string()));
             cx.notify();
             return;
         }
@@ -704,6 +712,7 @@ impl View {
 
         let rpc = self.rpc.clone();
         let req_host = self.host.clone();
+        let origin_host_gen = self.host_gen;
         let bot_id_check = params.bot_id.clone();
         let prev_bot = self.bots.iter().find(|b| b.id == params.bot_id);
         let prev_agent = prev_bot.map(|b| krill_proto::agent::canonical_id(&b.agent_id).to_owned());
@@ -736,7 +745,7 @@ impl View {
                 .await;
             this.update(cx, |this, cx| {
                 this.settings.finish_save(save_tok);
-                if this.host != req_host {
+                if this.host_gen != origin_host_gen || this.host != req_host {
                     cx.notify();
                     return;
                 }
@@ -758,6 +767,7 @@ impl View {
                         if provider_changed || workspace_changed {
                             if provider_changed && same_bot {
                                 this.settings.agent_models = None;
+                                this.settings.models_error = None;
                                 this.settings.models_loading_for = None;
                                 this.settings.models_task = None;
                             }
@@ -936,7 +946,7 @@ impl View {
         self.persist_schedules(bot_id, next, false, cx);
     }
 
-    fn persist_schedules(
+    pub(super) fn persist_schedules(
         &mut self,
         bot_id: BotId,
         schedules: Vec<BotScheduleConfig>,
@@ -967,6 +977,7 @@ impl View {
         };
         let rpc = self.rpc.clone();
         let req_host = self.host.clone();
+        let origin_host_gen = self.host_gen;
         let bot_id_check = params.bot_id.clone();
         let save_tok = self.settings.begin_save();
         self.error = None;
@@ -991,7 +1002,7 @@ impl View {
                 .await;
             this.update(cx, |this, cx| {
                 this.settings.finish_save(save_tok);
-                if this.host != req_host {
+                if this.host_gen != origin_host_gen || this.host != req_host {
                     cx.notify();
                     return;
                 }
@@ -1035,6 +1046,7 @@ impl View {
                             }
                         }
                         this.upsert_bot_config(*updated);
+                        this.emit_badge(cx);
                     }
                     Ok(_) => {
                         if same_bot {
@@ -1095,6 +1107,7 @@ impl View {
                         rt.id.clone_into(&mut this.settings.agent_id);
                         this.settings.effort.clear();
                         this.settings.agent_models = None;
+                        this.settings.models_error = None;
                         this.settings.models_loading_for = None;
                         this.settings.models_task = None;
                         if let Some(input) = &this.settings.model_input {

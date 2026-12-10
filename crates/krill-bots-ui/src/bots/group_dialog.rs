@@ -13,7 +13,9 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{Disableable as _, Icon, IconName, Sizable as _};
 use krill_app_core::hosts::HostId;
-use krill_proto::bots::{BotGroupChat, BotGroupReplyAudience, BotId};
+use krill_proto::bots::{
+    BOT_NAME_MAX_BYTES, BotGroupChat, BotGroupReplyAudience, BotId, validate_bot_name,
+};
 
 use super::{SidebarBot, avatar, group_faces};
 use crate::i18n::catalog::bots as text;
@@ -37,18 +39,55 @@ pub const fn min_members(is_create: bool) -> usize {
     if is_create { 2 } else { 1 }
 }
 
-/// Suggests a readable group title once 2 or more bots are picked (`bot-group-pick.ts`).
+/// Truncates `s` to at most `max_bytes` UTF-8 bytes on a character boundary, trimming trailing whitespace.
+fn clip_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.get(..end).unwrap_or(s).trim_end()
+}
+
+/// Caps a candidate group name so it stays within `BOT_NAME_MAX_BYTES` on UTF-8 char boundaries.
+fn cap_group_name(candidate: String) -> String {
+    if candidate.len() <= BOT_NAME_MAX_BYTES {
+        return candidate;
+    }
+    let ellipsis = "…";
+    let budget = BOT_NAME_MAX_BYTES.saturating_sub(ellipsis.len());
+    let prefix = clip_utf8_bytes(&candidate, budget);
+    if prefix.is_empty() {
+        clip_utf8_bytes(&candidate, BOT_NAME_MAX_BYTES).to_owned()
+    } else {
+        format!("{prefix}{ellipsis}")
+    }
+}
+
+/// Suggests a readable group title once 2 or more bots are picked (`bot-group-pick.ts`),
+/// always capped to `<= BOT_NAME_MAX_BYTES` UTF-8 bytes so daemon validation accepts it.
 #[must_use]
 pub fn suggested_group_name(picked_names: &[&str]) -> Option<String> {
-    match picked_names {
-        [] | [_] => None,
-        [a, b] => Some(text::GRP_NAME_TWO.format(&[("a", a), ("b", b)])),
-        [a, b, c] => Some(text::GRP_NAME_THREE.format(&[("a", a), ("b", b), ("c", c)])),
+    let raw = match picked_names {
+        [] | [_] => return None,
+        [a, b] => text::GRP_NAME_TWO.format(&[("a", a), ("b", b)]),
+        [a, b, c] => {
+            let three = text::GRP_NAME_THREE.format(&[("a", a), ("b", b), ("c", c)]);
+            if three.len() <= BOT_NAME_MAX_BYTES {
+                three
+            } else {
+                text::GRP_NAME_MANY.format(&[("a", a), ("b", b), ("n", "1")])
+            }
+        }
         [a, b, rest @ ..] => {
             let n = rest.len().to_string();
-            Some(text::GRP_NAME_MANY.format(&[("a", a), ("b", b), ("n", &n)]))
+            text::GRP_NAME_MANY.format(&[("a", a), ("b", b), ("n", &n)])
         }
-    }
+    };
+    let capped = cap_group_name(raw.trim().to_owned());
+    (!capped.is_empty()).then_some(capped)
 }
 
 /// Orders bots with existing members first (preserving group member order) then remaining bots,
@@ -127,6 +166,8 @@ pub struct BotGroupMembersDialog {
     name_value: String,
     filter_input: Entity<InputState>,
     filter_sync_clear: bool,
+    error: Option<SharedString>,
+    submitting: bool,
     _subs: Vec<Subscription>,
     focus: FocusHandle,
 }
@@ -177,8 +218,14 @@ impl BotGroupMembersDialog {
         cx: &mut Context<Self>,
     ) -> Self {
         let initial_name = group.name.clone();
-        let picked = group.bot_ids.clone();
-        let initial_members = group.bot_ids.clone();
+        let known: HashSet<&BotId> = bots.iter().map(|b| &b.id).collect();
+        let picked: Vec<BotId> = group
+            .bot_ids
+            .iter()
+            .filter(|id| known.contains(id))
+            .cloned()
+            .collect();
+        let initial_members = picked.clone();
         Self::build(
             Mode::Edit {
                 group,
@@ -217,7 +264,17 @@ impl BotGroupMembersDialog {
             window,
             |this, input, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Change => {
-                    this.name_value = input.read(cx).value().to_string();
+                    let mut val = input.read(cx).value().to_string();
+                    if !crate::jump::entity_input_is_composing(input, window, cx)
+                        && val.len() > BOT_NAME_MAX_BYTES
+                    {
+                        let capped = clip_utf8_bytes(&val, BOT_NAME_MAX_BYTES).to_owned();
+                        val = capped;
+                        input.update(cx, |s, cx| s.set_value(val.clone(), window, cx));
+                    }
+                    this.name_value = val;
+                    this.error = None;
+                    this.submitting = false;
                     cx.notify();
                 }
                 InputEvent::PressEnter {
@@ -244,9 +301,22 @@ impl BotGroupMembersDialog {
             name_value: initial_name,
             filter_input,
             filter_sync_clear: false,
+            error: None,
+            submitting: false,
             _subs: vec![sub_name, obs_name, obs_filter],
             focus: cx.focus_handle(),
         }
+    }
+
+    pub fn set_submitting(&mut self, submitting: bool, cx: &mut Context<Self>) {
+        self.submitting = submitting;
+        cx.notify();
+    }
+
+    pub fn set_error(&mut self, error: Option<SharedString>, cx: &mut Context<Self>) {
+        self.error = error;
+        self.submitting = false;
+        cx.notify();
     }
 
     /// Attaches a target host and optional display label for remote host badging (`BOT-39`).
@@ -260,13 +330,23 @@ impl BotGroupMembersDialog {
     /// Attaches selectable hosts (each with `>= 2` bots) in New Group mode (`BOT-39`).
     #[must_use]
     pub fn with_hosts(mut self, selected: HostId, choices: Vec<GroupDialogHost>) -> Self {
-        if let Some(found) = choices.iter().find(|c| c.host == selected) {
+        if let Some(found) = choices
+            .iter()
+            .find(|c| c.host == selected)
+            .or_else(|| choices.first())
+        {
             self.host.clone_from(&found.host);
             self.host_label = Some(found.label.clone());
             self.bots.clone_from(&found.bots);
             self.avatars.clone_from(&found.avatars);
+            let known: HashSet<&BotId> = self.bots.iter().map(|b| &b.id).collect();
+            self.picked.retain(|id| known.contains(id));
         } else {
             self.host = selected;
+            self.host_label = None;
+            self.bots.clear();
+            self.avatars.clear();
+            self.picked.clear();
         }
         self.host_choices = choices;
         self
@@ -350,6 +430,8 @@ impl BotGroupMembersDialog {
         } else {
             self.picked.push(bot_id.clone());
         }
+        self.error = None;
+        self.submitting = false;
         cx.notify();
     }
 
@@ -383,7 +465,9 @@ impl BotGroupMembersDialog {
     }
 
     fn can_submit(&self, cx: &gpui::App) -> bool {
-        self.picked.len() >= min_members(self.is_create()) && self.effective_name(cx).is_some()
+        !self.submitting
+            && self.picked.len() >= min_members(self.is_create())
+            && self.effective_name(cx).is_some()
     }
 
     fn input_is_composing(&self, window: &mut Window, cx: &mut gpui::App) -> bool {
@@ -399,6 +483,9 @@ impl BotGroupMembersDialog {
     }
 
     pub fn submit(&mut self, cx: &mut Context<Self>) {
+        if self.submitting {
+            return;
+        }
         self.name_value = self.live_name(cx);
         if !self.can_submit(cx) {
             return;
@@ -406,6 +493,13 @@ impl BotGroupMembersDialog {
         let Some(name) = self.effective_name(cx) else {
             return;
         };
+        if let Err(err) = validate_bot_name(&name) {
+            self.error = Some(SharedString::from(err.to_string()));
+            cx.notify();
+            return;
+        }
+        self.error = None;
+        self.submitting = true;
         let bot_ids = self.picked.clone();
         match &self.mode {
             Mode::Create => cx.emit(Event::Create { name, bot_ids }),
@@ -426,6 +520,7 @@ impl BotGroupMembersDialog {
                 });
             }
         }
+        cx.notify();
     }
 }
 
@@ -619,6 +714,19 @@ impl Render for BotGroupMembersDialog {
                     .bg(p.warning.opacity(0.12))
                     .text_size(ui::TEXT_SM)
                     .text_color(p.warning)
+                    .child(msg)
+            }))
+            .children(self.error.clone().map(|msg| {
+                div()
+                    .id("group-dialog-error")
+                    .debug_selector(|| "group-dialog-error".into())
+                    .role(gpui::Role::Alert)
+                    .px_3()
+                    .py_2()
+                    .rounded(ui::RADIUS_MD)
+                    .bg(p.destructive.opacity(0.12))
+                    .text_size(ui::TEXT_SM)
+                    .text_color(p.destructive)
                     .child(msg)
             }));
 
@@ -1140,6 +1248,129 @@ mod tests {
             *saved_name.lock().unwrap(),
             Some("한".to_owned()),
             "submit_in must commit Korean IME preedit and emit Save with the composed name (BUI-4)"
+        );
+    }
+
+    #[test]
+    fn u04_suggested_group_name_always_within_utf8_byte_limit() {
+        let long_a = "프로젝트매니저봇매우긴이름입니다"; // 51 UTF-8 bytes
+        let long_b = "코드리뷰어봇매우긴이름입니다"; // 45 UTF-8 bytes
+        let long_c = "배포자동화봇매우긴이름입니다"; // 45 UTF-8 bytes
+        for names in [
+            vec![long_a, long_b],
+            vec![long_a, long_b, long_c],
+            vec![long_a, long_b, long_c, "Extra"],
+        ] {
+            let sug = suggested_group_name(&names).expect("suggested name");
+            assert!(
+                sug.len() <= BOT_NAME_MAX_BYTES,
+                "suggested name {sug:?} ({} bytes) exceeded {BOT_NAME_MAX_BYTES}",
+                sug.len()
+            );
+            assert!(
+                validate_bot_name(&sug).is_ok(),
+                "suggested name {sug:?} must pass validate_bot_name"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn u04_u05_u19_stale_members_filtered_host_fallback_validation_and_double_submit_guard(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let mk_bot = |id: &str, name: &str| {
+            krill_proto::bots::BotConfig::new(
+                BotId::new(id).unwrap(),
+                name,
+                "claude",
+                1_700_000_000_000,
+            )
+            .unwrap()
+        };
+        let bots = super::super::rpc::sidebar_snapshot(
+            &[mk_bot("alice", "Alice"), mk_bot("bob", "Bob")],
+            &[],
+            &[],
+            &[],
+        )
+        .bots;
+
+        // U-05 (part 1): manage_members drops stale/deleted BotIds not in `bots`.
+        let ghost_id = BotId::new("deleted-bot").unwrap();
+        let group = BotGroupChat {
+            id: "grp-stale".into(),
+            name: "Team".into(),
+            bot_ids: vec![bots[0].id.clone(), ghost_id.clone()],
+            description: String::new(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let (edit_dlg, vcx) = cx.add_window_view(|window, cx| {
+            BotGroupMembersDialog::manage_members(
+                group,
+                BotGroupReplyAudience::Bot { bot_id: ghost_id },
+                bots.clone(),
+                HashMap::new(),
+                window,
+                cx,
+            )
+        });
+        vcx.run_until_parked();
+        vcx.read_entity(&edit_dlg, |d, _| {
+            assert_eq!(d.picked_ids(), &[bots[0].id.clone()]);
+        });
+
+        // U-05 (part 2): with_hosts falls back to choices.first() when `selected` is absent.
+        let remote = HostId::Remote("macmini".into());
+        let missing = HostId::Remote("gone".into());
+        let choices = vec![GroupDialogHost {
+            host: remote.clone(),
+            label: "Mac Mini".into(),
+            bots: bots.clone(),
+            avatars: HashMap::new(),
+        }];
+        let (create_dlg, vcx2) = cx.add_window_view(|window, cx| {
+            BotGroupMembersDialog::new_group(Vec::new(), HashMap::new(), window, cx)
+                .with_hosts(missing, choices)
+        });
+        vcx2.run_until_parked();
+        let emitted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let emitted_cb = emitted.clone();
+        vcx2.update(|window, cx| {
+            cx.subscribe(&create_dlg, move |_, ev: &Event, _| {
+                if matches!(ev, Event::Create { .. }) {
+                    emitted_cb.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                }
+            })
+            .detach();
+            create_dlg.update(cx, |d, cx| {
+                assert_eq!(d.selected_host(), &remote);
+                assert_eq!(d.bots.len(), 2);
+                d.toggle_bot(&bots[0].id, cx);
+                d.toggle_bot(&bots[1].id, cx);
+                // U-04: invalid control-char / overlong name shows inline error and blocks emit.
+                d.name_input
+                    .update(cx, |s, cx| s.set_value("a".repeat(80), window, cx));
+                d.submit(cx);
+                assert!(d.error.is_some(), "overlong name must set inline error");
+                assert_eq!(emitted.load(std::sync::atomic::Ordering::Acquire), 0);
+
+                // Valid name emits once; immediate second submit is blocked by submitting guard (U-19).
+                d.name_input
+                    .update(cx, |s, cx| s.set_value("Core Team", window, cx));
+                d.submit(cx);
+                d.submit(cx);
+            });
+        });
+        vcx2.run_until_parked();
+        assert_eq!(
+            emitted.load(std::sync::atomic::Ordering::Acquire),
+            1,
+            "submitting guard must prevent duplicate Event::Create"
         );
     }
 }

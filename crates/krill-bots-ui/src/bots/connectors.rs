@@ -27,6 +27,10 @@ use super::rpc::{
 };
 use super::{View, clear_input_on_window, opt_input_composing};
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent connector UI filter, sync, and busy flags"
+)]
 #[derive(Default)]
 pub(super) struct ConnectorsState {
     /// The bot page's Connectors tab: the connector whose page shows in the list's place.
@@ -51,6 +55,7 @@ pub(super) struct ConnectorsState {
     /// Sources currently editing an unsaved `ActsFor::Member` target (`"tg"`, `"slack"`, `"discord"`).
     pub(super) acts_for_member_draft: std::collections::BTreeSet<&'static str>,
     pub(super) needs_sync_from_bot: bool,
+    pub(super) force_sync_from_bot: bool,
     pub(super) busy: bool,
     // Telegram
     pub(super) tg_token: Option<Entity<InputState>>,
@@ -746,7 +751,8 @@ impl View {
 
         if self.connectors.needs_sync_from_bot {
             self.connectors.needs_sync_from_bot = false;
-            if !switched_bot && self.connectors.has_dirty_inputs(cx) {
+            let force = std::mem::take(&mut self.connectors.force_sync_from_bot);
+            if !switched_bot && !force && self.connectors.has_dirty_inputs(cx) {
                 return;
             }
             let c = &bot.connectors;
@@ -1860,6 +1866,15 @@ impl View {
                             *slot = decided.clone();
                         }
                         if let Some(updated) = updated_bot {
+                            if this.selected_bot_id.as_ref() == Some(&updated.id) {
+                                let was_clean = !this.connectors.has_dirty_inputs(cx);
+                                this.connectors.loaded_connectors =
+                                    Some(updated.connectors.clone());
+                                if was_clean {
+                                    this.connectors.force_sync_from_bot = true;
+                                }
+                                this.connectors.needs_sync_from_bot = true;
+                            }
                             this.upsert_bot_config(updated);
                         }
                         this.emit_badge(cx);
@@ -1999,6 +2014,15 @@ impl View {
                             }
                         }
                         if let Some(updated) = updated_bot {
+                            if this.selected_bot_id.as_ref() == Some(&updated.id) {
+                                let was_clean = !this.connectors.has_dirty_inputs(cx);
+                                this.connectors.loaded_connectors =
+                                    Some(updated.connectors.clone());
+                                if was_clean {
+                                    this.connectors.force_sync_from_bot = true;
+                                }
+                                this.connectors.needs_sync_from_bot = true;
+                            }
                             this.upsert_bot_config(updated);
                         }
                         this.emit_badge(cx);

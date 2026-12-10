@@ -545,6 +545,26 @@ fn build_cli_invocation(cli: &str, program: &Path, prompt: &str) -> (Vec<String>
     }
 }
 
+fn effective_title_path() -> Option<std::ffi::OsString> {
+    let login = OsStr::from_bytes(crate::shell::login_path());
+    match (std::env::var_os("PATH"), !login.is_empty()) {
+        (Some(existing), true) => {
+            let mut dirs: Vec<PathBuf> = std::env::split_paths(&existing).collect();
+            for entry in std::env::split_paths(login) {
+                if !entry.as_os_str().is_empty() && !dirs.iter().any(|d| d == &entry) {
+                    dirs.push(entry);
+                }
+            }
+            std::env::join_paths(dirs)
+                .ok()
+                .or_else(|| Some(login.to_os_string()))
+        }
+        (None, true) => Some(login.to_os_string()),
+        (Some(existing), false) => Some(existing),
+        (None, false) => None,
+    }
+}
+
 fn run_title_command(
     program: &Path,
     args: &[String],
@@ -557,6 +577,7 @@ fn run_title_command(
         .current_dir(cwd)
         .env("CI", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("CLAUDECODE")
         .stdin(if stdin_prompt.is_some() {
             Stdio::piped()
         } else {
@@ -564,6 +585,9 @@ fn run_title_command(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    if let Some(path) = effective_title_path() {
+        cmd.env("PATH", path);
+    }
 
     let mut child = crate::child::spawn(crate::child::own_group(&mut cmd))?;
     let stdin = child.stdin.take();

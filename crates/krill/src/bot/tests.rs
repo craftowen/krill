@@ -3770,3 +3770,489 @@ fn usage_documents_project_and_clear_project_flags_and_items_add_accepts_decisio
     assert_eq!(added.decisions[0].recommended, Some(0));
     assert!(added.decisions[0].multi);
 }
+
+#[test]
+fn l05_cli_read_timeout_and_would_block_normalization() {
+    use krill_proto::bots::BotGroupReplyAudience;
+
+    let bot_id = BotId::new("bot-1").unwrap();
+    for waking in [
+        BotRpcRequest::SendBotChatPrompt {
+            bot_id: bot_id.clone(),
+            session_id: SessionId(1),
+            prompt: "hi".into(),
+        },
+        BotRpcRequest::RetryBotKickoff {
+            bot_id: bot_id.clone(),
+        },
+        BotRpcRequest::SendBotRunAgain {
+            bot_id: bot_id.clone(),
+            session_id: SessionId(1),
+        },
+        BotRpcRequest::SendBotMail {
+            from: "owner".into(),
+            to_bot: bot_id.to_string(),
+            subject: String::new(),
+            body: "ping".into(),
+            thread_id: None,
+        },
+        BotRpcRequest::ResetBotChat {
+            bot_id: bot_id.clone(),
+            session_id: None,
+        },
+        BotRpcRequest::AnswerBotItemWithOptions {
+            item_id: "bot-1#1".into(),
+            answer_text: Some("ok".into()),
+            option_index: None,
+            decision_id: None,
+            request_id: None,
+            skip_remaining: true,
+        },
+    ] {
+        assert!(
+            super::read_timeout_for(&waking) >= std::time::Duration::from_secs(50),
+            "waking RPC must exceed 32s daemon serial wait: {waking:?}"
+        );
+    }
+
+    let group_req = BotRpcRequest::SendGroupMessageWithAudience {
+        group_id: "grp-1".into(),
+        thread_id: None,
+        sender: "owner".into(),
+        text: "hi all".into(),
+        audience: BotGroupReplyAudience::All,
+    };
+    assert!(
+        super::read_timeout_for(&group_req) >= std::time::Duration::from_secs(90),
+        "group message RPC must allow multi-bot wake budget"
+    );
+
+    let mapped = super::map_socket_io_error(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+    assert_eq!(mapped.kind(), std::io::ErrorKind::TimedOut);
+    assert!(mapped.to_string().contains("timed out"));
+}
+
+#[cfg(unix)]
+#[test]
+fn l05_daemon_bot_client_only_falls_back_from_with_capabilities_on_bad_request() {
+    use std::io::Write as _;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use krill_proto::control::{Failure, Reply, Request};
+    use krill_proto::ipc;
+    use krill_proto::screen::Msg as _;
+
+    fn run_pair(
+        replies: Vec<Reply>,
+    ) -> (
+        super::DaemonBotClient,
+        Arc<AtomicUsize>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen_bg = Arc::clone(&seen);
+        let handle = std::thread::spawn(move || {
+            for reply in replies {
+                let Some((rk, rb)) = ipc::read_frame(&mut server_stream).ok().flatten() else {
+                    return;
+                };
+                let _ = Request::decode(rk, &rb).unwrap();
+                seen_bg.fetch_add(1, Ordering::AcqRel);
+                server_stream.write_all(&reply.encode().unwrap()).ok();
+            }
+        });
+        (
+            super::DaemonBotClient::with_test_stream(client_stream),
+            seen,
+            handle,
+        )
+    }
+
+    // 1. BotRpcResponse::Error("bot item not found") must NOT re-send unwrapped request.
+    let (mut c1, seen1, h1) = run_pair(vec![Reply::Bot(BotRpcResponse::Error(
+        "bot item not found: x".into(),
+    ))]);
+    let err1 = c1
+        .call(BotRpcRequest::GetBotItem {
+            item_id: "x".into(),
+        })
+        .unwrap_err();
+    assert!(err1.message.contains("bot item not found"));
+    assert_eq!(
+        seen1.load(Ordering::Acquire),
+        1,
+        "daemon application error must not trigger WithCapabilities fallback retry"
+    );
+    drop(c1);
+    h1.join().ok();
+
+    // 2. Protocol Failure::BadRequest MUST fall back once to the raw request.
+    let (mut c2, seen2, h2) = run_pair(vec![
+        Reply::Failed(Failure::BadRequest),
+        Reply::Bot(BotRpcResponse::Items(Vec::new())),
+    ]);
+    let ok2 = c2
+        .call(BotRpcRequest::ListItems {
+            bot_id: None,
+            include_closed: false,
+        })
+        .unwrap();
+    assert!(matches!(ok2, BotRpcResponse::Items(v) if v.is_empty()));
+    assert_eq!(seen2.load(Ordering::Acquire), 2);
+    drop(c2);
+    h2.join().ok();
+}
+
+#[test]
+fn l06_groups_send_selected_and_items_answer_multi_and_skip_remaining() {
+    use krill_proto::bots::BotGroupReplyAudience;
+
+    // 1. `--reply-mode selected` without `--to-bot` must be rejected with usage error.
+    let err = parse_command(
+        &s(&[
+            "groups",
+            "send",
+            "grp-1",
+            "--reply-mode",
+            "selected",
+            "hello",
+        ]),
+        None,
+    )
+    .unwrap_err();
+    assert!(err.message.contains("--to-bot"), "got: {}", err.message);
+
+    // 2. `--to-bot` with `--reply-mode all` must be rejected as conflicting.
+    let conflict = parse_command(
+        &s(&[
+            "groups",
+            "send",
+            "grp-1",
+            "--reply-mode",
+            "all",
+            "--to-bot",
+            "bot-pr-1",
+            "hello",
+        ]),
+        None,
+    )
+    .unwrap_err();
+    assert!(conflict.message.contains("--to-bot"));
+
+    // 3. `--reply-mode selected --to-bot <bot>` sends SendGroupMessageWithAudience.
+    let mut empty = std::io::empty();
+    let msg = BotGroupMessage {
+        message_id: "m1".into(),
+        group_id: "grp-1".into(),
+        thread_id: "t1".into(),
+        sender_id: "owner".into(),
+        sender_name: "owner".into(),
+        body: "hello".into(),
+        mentions: Vec::new(),
+        created_at_ms: 1,
+        in_progress: false,
+    };
+    let mut group_client = MockClient::with_results([
+        Ok(BotRpcResponse::Bot(Box::new(sample_bot()))),
+        Ok(BotRpcResponse::GroupMessagePosted {
+            message: msg,
+            dispatched_bots: vec![BotId::new("bot-pr-1").unwrap()],
+        }),
+    ]);
+    execute_online(
+        parse_command(
+            &s(&[
+                "groups",
+                "send",
+                "grp-1",
+                "--reply-mode",
+                "selected",
+                "--to-bot",
+                "bot-pr-1",
+                "hello",
+            ]),
+            None,
+        )
+        .unwrap(),
+        &mut group_client,
+        &mut empty,
+        0,
+        |_| None,
+    )
+    .unwrap();
+    assert!(matches!(
+        group_client.recorded.get(1),
+        Some(BotRpcRequest::SendGroupMessageWithAudience {
+            group_id,
+            audience: BotGroupReplyAudience::Bot { bot_id },
+            ..
+        }) if group_id == "grp-1" && bot_id.as_str() == "bot-pr-1"
+    ));
+
+    // 4. `items answer` repeatable `--option` + `--skip-remaining` resolves option labels and
+    //    sends AnswerBotItemWithOptions.
+    let mut multi_item = sample_item();
+    multi_item.events.push(BotItemEvent {
+        id: 7,
+        item_uid: multi_item.uid.clone(),
+        kind: BotItemEventKind::Commented,
+        actor: BotItemActor::Bot {
+            bot_id: BotId::new("bot-pr-1").unwrap(),
+            session_id: None,
+        },
+        text: "Pick targets".into(),
+        decisions: vec![BotItemDecision {
+            question: "Targets?".into(),
+            options: vec!["Staging".into(), "Canary".into(), "Prod".into()],
+            recommended: Some(0),
+            multi: true,
+        }],
+        created_at_ms: 100,
+    });
+    let mut item_client = MockClient::with_results([
+        Ok(BotRpcResponse::Bot(Box::new(sample_bot()))),
+        Ok(BotRpcResponse::Item(Box::new(multi_item.clone()))),
+        Ok(BotRpcResponse::Item(Box::new(multi_item))),
+    ]);
+    execute_online(
+        parse_command(
+            &s(&[
+                "items",
+                "bot-pr-1",
+                "answer",
+                "42",
+                "--option",
+                "0",
+                "--option",
+                "2",
+                "--skip-remaining",
+            ]),
+            None,
+        )
+        .unwrap(),
+        &mut item_client,
+        &mut empty,
+        0,
+        |_| None,
+    )
+    .unwrap();
+    assert!(matches!(
+        item_client.recorded.get(2),
+        Some(BotRpcRequest::AnswerBotItemWithOptions {
+            item_id,
+            answer_text: Some(ans),
+            option_index: None,
+            decision_id: Some(dec_id),
+            skip_remaining: true,
+            ..
+        }) if item_id == "bot-pr-1#42" && ans == "Staging, Prod" && dec_id == "7:0"
+    ));
+
+    // 5. Multi-question `NeedsYou` item: multi-`--option` aligns with daemon `items.rs`
+    //    (first unanswered decision when omitted, numeric `--decision-id 1`, question-text match,
+    //    explicit canonical `ev:idx`, and rejects unknown `--decision-id` instead of falling back).
+    let mut two_q_item = sample_item();
+    two_q_item.events.push(BotItemEvent {
+        id: 12,
+        item_uid: two_q_item.uid.clone(),
+        kind: BotItemEventKind::Commented,
+        actor: BotItemActor::Bot {
+            bot_id: BotId::new("bot-pr-1").unwrap(),
+            session_id: None,
+        },
+        text: "Two decisions".into(),
+        decisions: vec![
+            BotItemDecision {
+                question: "Environments?".into(),
+                options: vec!["Dev".into(), "Stage".into(), "Prod".into()],
+                recommended: Some(0),
+                multi: true,
+            },
+            BotItemDecision {
+                question: "Channels?".into(),
+                options: vec!["Slack".into(), "Email".into(), "Pager".into()],
+                recommended: Some(0),
+                multi: true,
+            },
+        ],
+        created_at_ms: 100,
+    });
+
+    // 5a. Omitted `--decision-id` on unanswered Q0 sends `decision_id: Some("12:0")`.
+    let mut c_5a = MockClient::with_results([
+        Ok(BotRpcResponse::Bot(Box::new(sample_bot()))),
+        Ok(BotRpcResponse::Item(Box::new(two_q_item.clone()))),
+        Ok(BotRpcResponse::Item(Box::new(two_q_item.clone()))),
+    ]);
+    execute_online(
+        parse_command(
+            &s(&[
+                "items", "bot-pr-1", "answer", "42", "--option", "0", "--option", "2",
+            ]),
+            None,
+        )
+        .unwrap(),
+        &mut c_5a,
+        &mut empty,
+        0,
+        |_| None,
+    )
+    .unwrap();
+    assert!(matches!(
+        c_5a.recorded.get(2),
+        Some(BotRpcRequest::AnswerBotItemWithOptions {
+            answer_text: Some(ans),
+            decision_id: Some(dec_id),
+            skip_remaining: false,
+            ..
+        }) if ans == "Dev, Prod" && dec_id == "12:0"
+    ));
+
+    // 5b. Numeric `--decision-id 1` resolves Q1 options and sends `Some("12:1")`.
+    let mut c_5b = MockClient::with_results([
+        Ok(BotRpcResponse::Bot(Box::new(sample_bot()))),
+        Ok(BotRpcResponse::Item(Box::new(two_q_item.clone()))),
+        Ok(BotRpcResponse::Item(Box::new(two_q_item.clone()))),
+    ]);
+    execute_online(
+        parse_command(
+            &s(&[
+                "items",
+                "bot-pr-1",
+                "answer",
+                "42",
+                "--decision-id",
+                "1",
+                "--option",
+                "0",
+                "--option",
+                "2",
+            ]),
+            None,
+        )
+        .unwrap(),
+        &mut c_5b,
+        &mut empty,
+        0,
+        |_| None,
+    )
+    .unwrap();
+    assert!(matches!(
+        c_5b.recorded.get(2),
+        Some(BotRpcRequest::AnswerBotItemWithOptions {
+            answer_text: Some(ans),
+            decision_id: Some(dec_id),
+            ..
+        }) if ans == "Slack, Pager" && dec_id == "12:1"
+    ));
+
+    // 5c. Question-text `--decision-id "Channels?"` resolves Q1 options and sends `Some("12:1")`.
+    let mut c_5c = MockClient::with_results([
+        Ok(BotRpcResponse::Bot(Box::new(sample_bot()))),
+        Ok(BotRpcResponse::Item(Box::new(two_q_item.clone()))),
+        Ok(BotRpcResponse::Item(Box::new(two_q_item.clone()))),
+    ]);
+    execute_online(
+        parse_command(
+            &s(&[
+                "items",
+                "bot-pr-1",
+                "answer",
+                "42",
+                "--decision-id",
+                "Channels?",
+                "--option",
+                "1",
+                "--option",
+                "2",
+            ]),
+            None,
+        )
+        .unwrap(),
+        &mut c_5c,
+        &mut empty,
+        0,
+        |_| None,
+    )
+    .unwrap();
+    assert!(matches!(
+        c_5c.recorded.get(2),
+        Some(BotRpcRequest::AnswerBotItemWithOptions {
+            answer_text: Some(ans),
+            decision_id: Some(dec_id),
+            ..
+        }) if ans == "Email, Pager" && dec_id == "12:1"
+    ));
+
+    // 5d. Once Q0 is answered, omitted `--decision-id` advances automatically to Q1 (`12:1`).
+    let mut q0_answered = two_q_item.clone();
+    q0_answered.events.push(BotItemEvent {
+        id: 13,
+        item_uid: q0_answered.uid.clone(),
+        kind: BotItemEventKind::Commented,
+        actor: BotItemActor::Owner { device: None },
+        text: "Environments? → Dev, Prod".into(),
+        decisions: Vec::new(),
+        created_at_ms: 110,
+    });
+    let mut c_5d = MockClient::with_results([
+        Ok(BotRpcResponse::Bot(Box::new(sample_bot()))),
+        Ok(BotRpcResponse::Item(Box::new(q0_answered.clone()))),
+        Ok(BotRpcResponse::Item(Box::new(q0_answered))),
+    ]);
+    execute_online(
+        parse_command(
+            &s(&[
+                "items", "bot-pr-1", "answer", "42", "--option", "0", "--option", "1",
+            ]),
+            None,
+        )
+        .unwrap(),
+        &mut c_5d,
+        &mut empty,
+        0,
+        |_| None,
+    )
+    .unwrap();
+    assert!(matches!(
+        c_5d.recorded.get(2),
+        Some(BotRpcRequest::AnswerBotItemWithOptions {
+            answer_text: Some(ans),
+            decision_id: Some(dec_id),
+            ..
+        }) if ans == "Slack, Email" && dec_id == "12:1"
+    ));
+
+    // 5e. Unknown `--decision-id` fails with usage error instead of falling back to Q0.
+    let mut c_5e = MockClient::with_results([
+        Ok(BotRpcResponse::Bot(Box::new(sample_bot()))),
+        Ok(BotRpcResponse::Item(Box::new(two_q_item))),
+    ]);
+    let err = execute_online(
+        parse_command(
+            &s(&[
+                "items",
+                "bot-pr-1",
+                "answer",
+                "42",
+                "--decision-id",
+                "nonexistent",
+                "--option",
+                "0",
+                "--option",
+                "1",
+            ]),
+            None,
+        )
+        .unwrap(),
+        &mut c_5e,
+        &mut empty,
+        0,
+        |_| None,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, 2, "unknown --decision-id must return usage error");
+}

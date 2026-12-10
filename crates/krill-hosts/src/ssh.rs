@@ -74,8 +74,9 @@ const READY_POLL: Duration = Duration::from_millis(20);
 /// 이보다 오래된 포워딩 소켓만 잔재로 본다. 다른 프로세스가 막 bind한(아직 listen 전) 소켓을 지우지 않게.
 #[cfg(unix)]
 const STALE_FORWARD_AGE: Duration = Duration::from_secs(60);
-/// 터널 소켓 Hello 읽기·쓰기 상한(`daemon::HELLO_TIMEOUT`과 같은 값).
-pub const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// 터널 소켓 Hello 읽기·쓰기 상한. 바쁜 원격 호스트나 Windows 브리지에서도
+/// 일시 지연으로 끊기지 않도록 로컬 `daemon::HELLO_TIMEOUT`(5초)보다 넉넉하게 둔다.
+pub const HELLO_TIMEOUT: Duration = Duration::from_secs(12);
 /// 파일명에 쓸 호스트명 상한(UDS 104바이트 제한 여유).
 const HOST_SLUG_MAX: usize = 24;
 const HOSTS_FILE: &str = "hosts.toml";

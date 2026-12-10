@@ -9,7 +9,7 @@
 //! - PKCE S256 loopback listener (accept loop ignoring `/favicon.ico` and reading full `\r\n\r\n`)
 //! - Persisted access + refresh tokens in [`SecretVault`] with per-(bot, tool) refresh mutexes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -384,6 +384,113 @@ impl McpOAuthManager {
             error: None,
             updated_at_ms: now_ms(),
         }
+    }
+
+    /// Revokes OAuth credentials and cancels any active/pending sign-in flow for `(bot_id, tool_id)`.
+    ///
+    /// Deletes `<bot_id>:mcp_oauth:<tool_id>` from [`SecretVault`] under the per-tool refresh lock
+    /// so concurrent token refreshes or callbacks cannot resurrect deleted credentials.
+    /// Returns `Ok(true)` if either an active flow was cancelled/cleared or a stored OAuth bundle
+    /// was removed from the vault.
+    pub fn revoke_tool(&self, bot_id: &BotId, tool_id: &str) -> io::Result<bool> {
+        let key = (bot_id.clone(), tool_id.to_owned());
+        let had_flow = if let Some(flow) = lock(&self.flows).remove(&key) {
+            flow.trigger_cancel();
+            let mut st = lock(&flow.state);
+            if st.status == "pending" {
+                "cancelled".clone_into(&mut st.status);
+                st.auth_url = None;
+                st.error = Some("OAuth sign-in cancelled".to_owned());
+                st.updated_at_ms = now_ms();
+            }
+            true
+        } else {
+            false
+        };
+        if tool_id.trim().is_empty() {
+            return Ok(had_flow);
+        }
+        let refresh_lock = refresh_mutex_for(bot_id, tool_id);
+        let _guard = lock(&refresh_lock);
+        let deleted = self
+            .secrets
+            .delete_secret(bot_id, &oauth_bundle_secret_key(tool_id))?;
+        Ok(had_flow || deleted)
+    }
+
+    /// Revokes OAuth credentials and cancels pending sign-in flows for every MCP tool on `bot`
+    /// associated with `secret_ref` (including custom `tool.secret_ref`, `<bot_id>:mcp:<tool_id>`,
+    /// and `<bot_id>:mcp_oauth:<tool_id>`).
+    ///
+    /// Returns the number of tools for which an active flow or stored OAuth bundle was revoked.
+    pub fn revoke_for_secret_ref(&self, bot: &BotConfig, secret_ref: &str) -> io::Result<usize> {
+        let trimmed = secret_ref.trim();
+        if trimmed.is_empty() {
+            return Ok(0);
+        }
+        let mut tool_ids = BTreeSet::new();
+        for tool in &bot.mcp_tools {
+            let custom_match = tool
+                .secret_ref
+                .as_deref()
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .is_some_and(|r| {
+                    r == trimmed
+                        || (!r.contains(':') && SecretVault::scoped_ref(&bot.id, r) == trimmed)
+                });
+            let default_match =
+                SecretVault::scoped_ref(&bot.id, &format!("mcp:{}", tool.id)) == trimmed;
+            let bundle_match =
+                SecretVault::scoped_ref(&bot.id, &oauth_bundle_secret_key(&tool.id)) == trimmed;
+            if custom_match || default_match || bundle_match {
+                tool_ids.insert(tool.id.clone());
+            }
+        }
+        let mcp_prefix = format!("{}:mcp:", bot.id.as_str());
+        if let Some(tool_id) = trimmed.strip_prefix(&mcp_prefix)
+            && !tool_id.trim().is_empty()
+        {
+            tool_ids.insert(tool_id.to_owned());
+        }
+        let oauth_prefix = format!("{}:mcp_oauth:", bot.id.as_str());
+        if let Some(tool_id) = trimmed.strip_prefix(&oauth_prefix)
+            && !tool_id.trim().is_empty()
+        {
+            tool_ids.insert(tool_id.to_owned());
+        }
+        let mut revoked = 0_usize;
+        for tool_id in tool_ids {
+            if self.revoke_tool(&bot.id, &tool_id)? {
+                revoked = revoked.saturating_add(1);
+            }
+        }
+        Ok(revoked)
+    }
+
+    /// Revokes OAuth credentials and cancels pending sign-in flows across `bots` matching
+    /// `secret_ref`, plus any directly addressed `<bot_id>:mcp:<tool_id>` or
+    /// `<bot_id>:mcp_oauth:<tool_id>` ref whose bot is not present in `bots`.
+    pub fn revoke_by_secret_ref(&self, bots: &[BotConfig], secret_ref: &str) -> io::Result<usize> {
+        let trimmed = secret_ref.trim();
+        if trimmed.is_empty() {
+            return Ok(0);
+        }
+        let mut revoked = 0_usize;
+        for bot in bots {
+            revoked = revoked.saturating_add(self.revoke_for_secret_ref(bot, trimmed)?);
+        }
+        if let Some((raw_bot, tool_id)) = trimmed
+            .split_once(":mcp:")
+            .or_else(|| trimmed.split_once(":mcp_oauth:"))
+            && !tool_id.trim().is_empty()
+            && let Ok(bot_id) = BotId::new(raw_bot)
+            && !bots.iter().any(|b| b.id == bot_id)
+            && self.revoke_tool(&bot_id, tool_id)?
+        {
+            revoked = revoked.saturating_add(1);
+        }
+        Ok(revoked)
     }
 
     /// Cancels and removes all active `BrowserOAuth` sign-in flows belonging to `bot_id`.
@@ -1872,6 +1979,158 @@ mod tests {
         );
 
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).ok();
+        srv.join().ok();
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn d12_revoke_tool_and_secret_ref_clear_oauth_bundle_and_cancel_pending_flow() {
+        let dir = temp_dir("d12-revoke");
+        let secrets = Arc::new(SecretVault::with_static_key(dir.clone(), [0x91; 32]));
+        let mgr = McpOAuthManager::new(Arc::clone(&secrets));
+        mgr.set_ssrf_policy(SsrfPolicy::AllowLoopback);
+
+        // Minimal mock OAuth metadata server so we can start a real pending flow to cancel.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_bg = Arc::clone(&stop_srv);
+        let srv = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !stop_srv_bg.load(Ordering::Acquire) && Instant::now() < deadline {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                sock.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(buf.get(..n).unwrap_or_default());
+                let first = req.lines().next().unwrap_or_default();
+                let (status, body) = if first.contains("/.well-known/oauth-authorization-server") {
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"authorization_endpoint":"http://{addr}/authorize","token_endpoint":"http://{addr}/token","code_challenge_methods_supported":["S256"]}}"#
+                        ),
+                    )
+                } else {
+                    ("404 Not Found", "{}".to_owned())
+                };
+                let wire = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(wire.as_bytes()).ok();
+            }
+        });
+
+        let bot_id = BotId::new("bot-d12").unwrap();
+        let mut bot = BotConfig::new(bot_id.clone(), "OAuthRevoke", "claude", 1_000).unwrap();
+        bot.mcp_tools.push(BotMcpToolConfig {
+            id: "linear".to_owned(),
+            name: "Linear".to_owned(),
+            endpoint_url: Some(format!("http://{addr}/mcp")),
+            command: Vec::new(),
+            auth_kind: BotMcpAuthKind::BrowserOAuth,
+            header_names: Vec::new(),
+            secret_ref: None,
+            enabled: true,
+        });
+        bot.mcp_tools.push(BotMcpToolConfig {
+            id: "custom".to_owned(),
+            name: "Custom".to_owned(),
+            endpoint_url: Some(format!("http://{addr}/mcp")),
+            command: Vec::new(),
+            auth_kind: BotMcpAuthKind::BrowserOAuth,
+            header_names: Vec::new(),
+            secret_ref: Some("shared-custom-oauth".to_owned()),
+            enabled: true,
+        });
+
+        let creds = StoredMcpOAuthCredentials {
+            access_token: "live-tok".to_owned(),
+            refresh_token: Some("live-rt".to_owned()),
+            token_endpoint: Some(format!("http://{addr}/token")),
+            client_id: Some("cid".to_owned()),
+            client_secret: None,
+            expires_at_ms: Some(now_ms().saturating_add(3_600_000)),
+            scope: None,
+            resource: None,
+        };
+        persist_oauth_credentials(&secrets, &bot_id, "linear", None, &creds).unwrap();
+        persist_oauth_credentials(
+            &secrets,
+            &bot_id,
+            "custom",
+            Some("shared-custom-oauth"),
+            &creds,
+        )
+        .unwrap();
+        assert_eq!(mgr.status(&bot, "linear").status, "authorized");
+        assert_eq!(mgr.status(&bot, "custom").status, "authorized");
+
+        // Deleting `<bot_id>:mcp:linear` + calling revoke_for_secret_ref must remove `<bot_id>:mcp_oauth:linear`.
+        let linear_ref = SecretVault::scoped_ref(&bot_id, "mcp:linear");
+        secrets.delete_ref(&linear_ref).unwrap();
+        assert_eq!(mgr.revoke_for_secret_ref(&bot, &linear_ref).unwrap(), 1);
+        assert!(!has_stored_oauth_credentials(
+            &secrets, &bot_id, "linear", None
+        ));
+        assert_eq!(mgr.status(&bot, "linear").status, "idle");
+        assert!(
+            resolve_or_refresh_token(
+                &secrets,
+                &bot_id,
+                "linear",
+                None,
+                "mcp:linear",
+                SsrfPolicy::AllowLoopback
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Deleting custom `secret_ref` + calling revoke_by_secret_ref must remove `custom`'s OAuth bundle.
+        secrets.delete_ref("shared-custom-oauth").unwrap();
+        assert_eq!(
+            mgr.revoke_by_secret_ref(std::slice::from_ref(&bot), "shared-custom-oauth")
+                .unwrap(),
+            1
+        );
+        assert!(!has_stored_oauth_credentials(
+            &secrets,
+            &bot_id,
+            "custom",
+            Some("shared-custom-oauth")
+        ));
+        assert_eq!(mgr.status(&bot, "custom").status, "idle");
+
+        // Starting a pending flow and calling revoke_tool cancels & clears it so status is idle.
+        let started = mgr.start_oauth(&bot, "linear").unwrap();
+        assert_eq!(started.status, "pending");
+        assert!(mgr.revoke_tool(&bot_id, "linear").unwrap());
+        assert_eq!(mgr.status(&bot, "linear").status, "idle");
+
+        // Unlisted bot `<bot_id>:mcp:<tool_id>` is also cleaned up via revoke_by_secret_ref.
+        let orphan_bot = BotId::new("bot-orphan").unwrap();
+        persist_oauth_credentials(&secrets, &orphan_bot, "ghost", None, &creds).unwrap();
+        let orphan_ref = SecretVault::scoped_ref(&orphan_bot, "mcp:ghost");
+        secrets.delete_ref(&orphan_ref).unwrap();
+        assert_eq!(
+            mgr.revoke_by_secret_ref(std::slice::from_ref(&bot), &orphan_ref)
+                .unwrap(),
+            1
+        );
+        assert!(!has_stored_oauth_credentials(
+            &secrets,
+            &orphan_bot,
+            "ghost",
+            None
+        ));
+
+        stop_srv.store(true, Ordering::Release);
         srv.join().ok();
         fs::remove_dir_all(&dir).ok();
     }

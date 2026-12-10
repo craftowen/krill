@@ -546,9 +546,15 @@ impl Shell {
             .shown
             .as_ref()
             .is_some_and(|(h, id, _)| h != &host || id != &bot.id);
-        if switched_bot {
+        let switch_blocked = switched_bot
+            && self.bot_ui.panel.view.as_ref().is_some_and(|v| {
+                let view = v.read(cx);
+                view.host() == &host && view.is_panel_switch_blocked(&bot.id, cx)
+            });
+        if switched_bot && !switch_blocked {
             self.bot_ui.panel.older_chats_limit = 0;
-            // DESK-8: another bot opens on its Home, never inside the last bot's settings.
+            // DESK-8 / S-16: another bot opens on its Home, never inside the last bot's settings,
+            // but preserve current settings chrome while unsaved Soul edits block the switch.
             self.bot_ui.panel.settings = None;
             if !self.bot_ui.panel.chat_query.is_empty() {
                 self.bot_ui.panel.chat_query.clear();

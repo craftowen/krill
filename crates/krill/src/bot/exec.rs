@@ -17,12 +17,12 @@ use krill_proto::bots::catalog::{
 use krill_proto::bots::home::append_memory_fact;
 use krill_proto::bots::package::{BotPackageExportOptions, import_bot_zip};
 use krill_proto::bots::{
-    AskAdvice, AskAdviceCode, BotConfig, BotId, BotItem, BotItemDecision, BotItemLink,
-    BotItemStatus, BotItemsPage, BotMcpAuthKind, BotMcpToolConfig, BotRpcRequest, BotRpcResponse,
-    BotScheduleConfig, BotSlug, CreateBotItemParams, CreateBotParams, CreateBotV2Params,
-    FieldPatch, GoogleServicesConfig, MAX_RPC_ZIP_BYTES, UpdateBotExtrasParams,
-    UpdateBotItemParams, UpdateBotParams, bot_item_ask_advice, bot_item_ask_advice_without,
-    validate_bot_slug,
+    AskAdvice, AskAdviceCode, BotConfig, BotGroupReplyAudience, BotId, BotItem, BotItemActor,
+    BotItemDecision, BotItemEvent, BotItemEventKind, BotItemLink, BotItemStatus, BotItemsPage,
+    BotMcpAuthKind, BotMcpToolConfig, BotRpcRequest, BotRpcResponse, BotScheduleConfig, BotSlug,
+    CreateBotItemParams, CreateBotParams, CreateBotV2Params, FieldPatch, GoogleServicesConfig,
+    MAX_RPC_ZIP_BYTES, UpdateBotExtrasParams, UpdateBotItemParams, UpdateBotParams,
+    bot_item_ask_advice, bot_item_ask_advice_without, validate_bot_slug,
 };
 
 use super::format;
@@ -517,19 +517,81 @@ where
             bot,
             item_id,
             text,
-            option_index,
+            option_indices,
             decision_id,
             request_id,
+            skip_remaining,
             json,
         } => {
             let (_, qualified) = qualify_item_id(client, bot.as_deref(), &item_id)?;
-            let resp = client.call(BotRpcRequest::AnswerBotItem {
-                item_id: qualified,
-                answer_text: text,
-                option_index,
-                decision_id,
-                request_id,
-            })?;
+            let (answer_text, option_index, effective_decision_id, use_extended) = if option_indices
+                .len()
+                > 1
+            {
+                let fetched = client.call(BotRpcRequest::GetBotItem {
+                    item_id: qualified.clone(),
+                })?;
+                let BotRpcResponse::Item(item) = fetched else {
+                    return Err(CliError::fail("unexpected reply for GetBotItem"));
+                };
+                let (ev_id, dec_idx, decision) =
+                    resolve_answer_decision(&item, decision_id.as_deref()).ok_or_else(|| {
+                        CliError::usage(format!(
+                            "item '{}' has no matching decision for multiple --option flags",
+                            item.uid
+                        ))
+                    })?;
+                let mut labels = Vec::with_capacity(option_indices.len());
+                for &idx in &option_indices {
+                    let Some(label) = usize::try_from(idx)
+                        .ok()
+                        .and_then(|i| decision.options.get(i))
+                    else {
+                        return Err(CliError::usage(format!(
+                            "--option {idx} out of range (decision has {} options)",
+                            decision.options.len()
+                        )));
+                    };
+                    labels.push(label.as_str());
+                }
+                let joined = labels.join(", ");
+                let combined = match text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(extra) => format!("{joined}\n{extra}"),
+                    None => joined,
+                };
+                (
+                    Some(combined),
+                    None,
+                    Some(format!("{ev_id}:{dec_idx}")),
+                    true,
+                )
+            } else {
+                (
+                    text,
+                    option_indices.first().copied(),
+                    decision_id,
+                    skip_remaining,
+                )
+            };
+            let req = if use_extended {
+                BotRpcRequest::AnswerBotItemWithOptions {
+                    item_id: qualified,
+                    answer_text,
+                    option_index,
+                    decision_id: effective_decision_id,
+                    request_id,
+                    skip_remaining,
+                }
+            } else {
+                BotRpcRequest::AnswerBotItem {
+                    item_id: qualified,
+                    answer_text,
+                    option_index,
+                    decision_id: effective_decision_id,
+                    request_id,
+                }
+            };
+            let resp = client.call(req)?;
             let BotRpcResponse::Item(item) = resp else {
                 return Err(CliError::fail("unexpected reply for AnswerBotItem"));
             };
@@ -1173,15 +1235,29 @@ where
             sender,
             text,
             reply_mode,
+            to_bot,
             json,
         } => {
-            let resp = client.call(BotRpcRequest::SendGroupMessage {
-                group_id,
-                thread_id,
-                sender: sender.unwrap_or_else(|| "owner".to_owned()),
-                text,
-                reply_mode,
-            })?;
+            let sender = sender.unwrap_or_else(|| "owner".to_owned());
+            let req = if let Some(target_bot) = to_bot {
+                let bot_id = resolve_bot_id(client, &target_bot)?;
+                BotRpcRequest::SendGroupMessageWithAudience {
+                    group_id,
+                    thread_id,
+                    sender,
+                    text,
+                    audience: BotGroupReplyAudience::Bot { bot_id },
+                }
+            } else {
+                BotRpcRequest::SendGroupMessage {
+                    group_id,
+                    thread_id,
+                    sender,
+                    text,
+                    reply_mode,
+                }
+            };
+            let resp = client.call(req)?;
             match resp {
                 BotRpcResponse::GroupMessagePosted {
                     message,
@@ -2936,6 +3012,182 @@ fn list_filtered_items_page(
         total_count,
         unseen_count,
     })
+}
+
+fn raw_decision_question_line(question: &str) -> &str {
+    question
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_else(|| question.trim())
+}
+
+fn decision_question_line(question: &str) -> String {
+    let first = raw_decision_question_line(question);
+    let stripped = first.trim_start_matches(|c: char| {
+        matches!(c, '#' | '>' | '-' | '*' | '+') || c.is_whitespace()
+    });
+    stripped
+        .replace("**", "")
+        .replace("__", "")
+        .replace('`', "")
+        .trim()
+        .to_owned()
+}
+
+fn active_decision_event(events: &[BotItemEvent]) -> Option<&BotItemEvent> {
+    let mut current: Option<&BotItemEvent> = None;
+    let mut prev_had_decisions = false;
+    for ev in events {
+        if ev.kind == BotItemEventKind::Status {
+            let lower = ev.text.to_ascii_lowercase();
+            if lower.contains("-> done")
+                || lower.contains("-> canceled")
+                || (lower.contains("-> working") && lower.contains("skipped"))
+            {
+                current = None;
+                prev_had_decisions = false;
+                continue;
+            }
+            if lower.contains("-> needs_you") {
+                if !ev.decisions.is_empty() {
+                    current = Some(ev);
+                    prev_had_decisions = true;
+                } else if !prev_had_decisions {
+                    current = None;
+                }
+                continue;
+            }
+        }
+        if ev.decisions.is_empty() {
+            prev_had_decisions = false;
+        } else {
+            current = Some(ev);
+            prev_had_decisions = true;
+        }
+    }
+    current
+}
+
+fn collect_decision_answers(
+    decisions: &[BotItemDecision],
+    events: &[BotItemEvent],
+    ask_event_id: u64,
+) -> Vec<Option<String>> {
+    let mut answers = vec![None; decisions.len()];
+    for ev in events {
+        if ev.id <= ask_event_id
+            || ev.kind != BotItemEventKind::Commented
+            || !matches!(ev.actor, BotItemActor::Owner { .. })
+        {
+            continue;
+        }
+        for raw_line in ev.text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let mut best_len = 0_usize;
+            let mut best_matches: Vec<(usize, String)> = Vec::new();
+            for (idx, dec) in decisions.iter().enumerate() {
+                let norm = decision_question_line(&dec.question);
+                let raw = raw_decision_question_line(&dec.question);
+                let mut best_for_dec: Option<String> = None;
+                for cand in [norm.as_str(), raw] {
+                    if cand.is_empty() {
+                        continue;
+                    }
+                    let prefix = format!("{cand} →");
+                    if line.starts_with(&prefix)
+                        && best_for_dec
+                            .as_ref()
+                            .is_none_or(|prev| prefix.len() > prev.len())
+                    {
+                        best_for_dec = Some(prefix);
+                    }
+                }
+                if let Some(prefix) = best_for_dec {
+                    match prefix.len().cmp(&best_len) {
+                        std::cmp::Ordering::Greater => {
+                            best_len = prefix.len();
+                            best_matches.clear();
+                            best_matches.push((idx, prefix));
+                        }
+                        std::cmp::Ordering::Equal => {
+                            best_matches.push((idx, prefix));
+                        }
+                        std::cmp::Ordering::Less => {}
+                    }
+                }
+            }
+            let Some((target_idx, matched_prefix)) = best_matches
+                .iter()
+                .find(|(idx, _)| answers.get(*idx).is_some_and(Option::is_none))
+                .or_else(|| best_matches.first())
+            else {
+                continue;
+            };
+            let val = line
+                .strip_prefix(matched_prefix.as_str())
+                .unwrap_or("")
+                .trim();
+            if let Some(slot) = answers.get_mut(*target_idx) {
+                *slot = Some(val.to_owned());
+            }
+        }
+    }
+    answers
+}
+
+/// Resolves the target decision on the active `NeedsYou` decision event, mirroring
+/// `krilld::bots::items::resolve_target_decision_on_event` (`ev_id:dec_idx`, numeric `dec_idx`,
+/// question-text match, or first unanswered decision when omitted).
+fn resolve_answer_decision<'a>(
+    item: &'a BotItem,
+    decision_id: Option<&str>,
+) -> Option<(u64, usize, &'a BotItemDecision)> {
+    if item.status != BotItemStatus::NeedsYou {
+        return None;
+    }
+    let ask_ev = active_decision_event(&item.events)?;
+    let existing = collect_decision_answers(&ask_ev.decisions, &item.events, ask_ev.id);
+    let trimmed = decision_id.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(raw) = trimmed {
+        if let Some((ev_part, dec_part)) = raw.split_once(':')
+            && let (Ok(ev_id), Ok(dec_idx)) = (ev_part.parse::<u64>(), dec_part.parse::<usize>())
+        {
+            if ev_id == ask_ev.id {
+                return ask_ev
+                    .decisions
+                    .get(dec_idx)
+                    .map(|d| (ask_ev.id, dec_idx, d));
+            }
+            return None;
+        }
+        if let Ok(dec_idx) = raw.parse::<usize>() {
+            return ask_ev
+                .decisions
+                .get(dec_idx)
+                .map(|d| (ask_ev.id, dec_idx, d));
+        }
+        let mut matches = ask_ev.decisions.iter().enumerate().filter(|(_, d)| {
+            let q = d.question.trim();
+            q == raw
+                || raw_decision_question_line(&d.question) == raw
+                || decision_question_line(&d.question) == raw
+        });
+        let first = matches.next()?;
+        if existing.get(first.0).is_some_and(Option::is_some) {
+            for candidate in matches {
+                if existing.get(candidate.0).is_some_and(Option::is_none) {
+                    return Some((ask_ev.id, candidate.0, candidate.1));
+                }
+            }
+        }
+        return Some((ask_ev.id, first.0, first.1));
+    }
+    let idx = existing.iter().position(Option::is_none).unwrap_or(0);
+    ask_ev.decisions.get(idx).map(|d| (ask_ev.id, idx, d))
 }
 
 fn resolve_reply_file_paths(files: Vec<String>) -> Result<Vec<String>, CliError> {

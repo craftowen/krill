@@ -612,6 +612,7 @@ impl Shell {
         self.chat.prompt_failed.remove(&key);
         self.chat.prompt_error_messages.remove(&key);
         let task_key = key.clone();
+        let log_bot_id = bot_id.clone();
         let fallback_dispatch = dispatch;
         let task = cx.spawn(async move |this, cx| {
             let res = cx
@@ -704,6 +705,12 @@ impl Shell {
                     });
                 }
                 Ok(_) => {
+                    tracing::warn!(
+                        host = %task_key.0,
+                        bot_id = %log_bot_id,
+                        session = session.0,
+                        "bot chat prompt RPC returned unexpected response"
+                    );
                     update_with_optional_window(&this, win, cx, |this, window, cx| {
                         this.chat.prompt_tasks.remove(&task_key);
                         this.transition_pending_to_review_required(
@@ -718,6 +725,13 @@ impl Shell {
                     });
                 }
                 Err(err) => {
+                    tracing::warn!(
+                        host = %task_key.0,
+                        bot_id = %log_bot_id,
+                        session = session.0,
+                        error = %err,
+                        "bot chat prompt RPC failed"
+                    );
                     update_with_optional_window(&this, win, cx, |this, window, cx| {
                         this.chat.prompt_tasks.remove(&task_key);
                         this.chat

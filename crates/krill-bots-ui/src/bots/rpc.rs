@@ -173,6 +173,8 @@ const BOT_RPC_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Dedicated read timeout for `SendBotChatPrompt`: daemon `deliver_owner_prompt` waits up to
 /// `PREAMBLE_SERIAL_WAIT` (32s) plus `deliver_bot_input` submit confirmation (`DAEMON-2`/`CHAT-3`).
 const BOT_RPC_PROMPT_TIMEOUT: Duration = Duration::from_secs(50);
+/// Budget for group messages that may wake multiple member bots sequentially.
+const BOT_RPC_GROUP_PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Tighter read timeout for lightweight read-only daemon state queries (prevents hung remote polls).
 const BOT_RPC_FAST_READ_TIMEOUT: Duration = Duration::from_secs(8);
 const BOT_RPC_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -181,7 +183,7 @@ const MAX_IDLE_CONNS_PER_HOST: usize = 2;
 const REMOTE_MAX_IDLE_CONNS_PER_HOST: usize = 1;
 /// Drop pooled idle bot connections after this duration so stale remote streams don't linger.
 const POOL_IDLE_TTL: Duration = Duration::from_secs(60);
-const REMOTE_POOL_IDLE_TTL: Duration = Duration::from_secs(10);
+const REMOTE_POOL_IDLE_TTL: Duration = Duration::from_secs(60);
 
 fn pool_limits(allow_local_launch: bool) -> (usize, Duration) {
     if allow_local_launch {
@@ -315,11 +317,21 @@ fn wakes_session(req: &BotRpcRequest) -> bool {
             | BotRpcRequest::RunScheduleNow { .. }
             | BotRpcRequest::DecideAccessRequest { .. }
             | BotRpcRequest::RedeemPairingCode { .. }
+            | BotRpcRequest::RetryBotKickoff { .. }
+            | BotRpcRequest::SendBotRunAgain { .. }
+            | BotRpcRequest::SendBotMail { .. }
+            | BotRpcRequest::ResetBotChat { .. }
     )
 }
 
 fn read_timeout_for(req: &BotRpcRequest) -> Duration {
     let inner = unwrap_capabilities(req);
+    if matches!(
+        inner,
+        BotRpcRequest::SendGroupMessage { .. } | BotRpcRequest::SendGroupMessageWithAudience { .. }
+    ) {
+        return BOT_RPC_GROUP_PROMPT_TIMEOUT;
+    }
     if wakes_session(inner) {
         return BOT_RPC_PROMPT_TIMEOUT;
     }
@@ -351,8 +363,17 @@ fn connect_bot_stream(target: &HostTarget) -> io::Result<(UnixStream, u64)> {
     let hello = daemon::client_hello(ClientRole::App, "krill-app-bots");
     let (conn, epoch) = target.connect_with_epoch(&hello).map_err(|err| match err {
         daemon::Error::Io(io_err) => {
-            let kind = io_err.kind();
-            io::Error::new(kind, format!("cannot talk to krilld: {io_err}"))
+            let kind = if io_err.kind() == io::ErrorKind::WouldBlock {
+                io::ErrorKind::TimedOut
+            } else {
+                io_err.kind()
+            };
+            let msg = if io_err.kind() == io::ErrorKind::WouldBlock {
+                "cannot talk to krilld: timed out".to_owned()
+            } else {
+                format!("cannot talk to krilld: {io_err}")
+            };
+            io::Error::new(kind, msg)
         }
         other => io::Error::other(other),
     })?;
@@ -460,15 +481,23 @@ fn is_capability_fallback_error(err: &io::Error) -> bool {
     )
 }
 
+fn is_capability_rejection_slot(slot: &Result<BotRpcResponse, String>) -> bool {
+    let Err(msg) = slot else {
+        return false;
+    };
+    msg == &krill_proto::control::Failure::BadRequest.to_string()
+}
+
 /// Executes a batch of `BotRpcRequest`s against `target` using a pooled persistent control
 /// connection and pipelining when possible.
 ///
 /// Advertises [`DESKTOP_BOT_CAPABILITIES`] on item-read requests so `Waiting` items are never
 /// downgraded on modern daemons, transparently falling back to raw requests if an older daemon
-/// rejects `WithCapabilities` at the protocol level (never on transport errors).
+/// rejects `WithCapabilities` at the protocol level (never on transport errors or mutation batches).
 ///
 /// If a reused pooled connection fails with a transient stream error and all requests are
-/// read-only, transparently reconnects once on a fresh stream.
+/// read-only, transparently reconnects once on a fresh stream. Non-idempotent mutations always
+/// dial a fresh connection so stale pooled sockets cannot drop or hide dead transports.
 pub fn call_daemon_bot_batch(
     target: &HostTarget,
     reqs: &[BotRpcRequest],
@@ -477,19 +506,24 @@ pub fn call_daemon_bot_batch(
         return Ok(Vec::new());
     }
     let any_wrapped = reqs.iter().any(needs_desktop_capabilities);
+    let all_idempotent_read = reqs.iter().all(is_idempotent_read);
     if any_wrapped {
         let wrapped: Vec<BotRpcRequest> = reqs.iter().map(wrap_with_desktop_capabilities).collect();
         match call_daemon_bot_batch_raw(target, &wrapped) {
             Ok(replies)
-                if !reqs
-                    .iter()
-                    .zip(replies.iter())
-                    .any(|(req, slot)| needs_desktop_capabilities(req) && slot.is_err()) =>
+                if !all_idempotent_read
+                    || !reqs.iter().zip(replies.iter()).any(|(req, slot)| {
+                        needs_desktop_capabilities(req) && is_capability_rejection_slot(slot)
+                    }) =>
             {
                 return Ok(replies);
             }
             Ok(replies) if !target.is_current() => return Ok(replies),
-            Err(err) if !target.is_current() || !is_capability_fallback_error(&err) => {
+            Err(err)
+                if !all_idempotent_read
+                    || !target.is_current()
+                    || !is_capability_fallback_error(&err) =>
+            {
                 return Err(err);
             }
             Ok(_) | Err(_) => {}
@@ -515,13 +549,13 @@ fn call_daemon_bot_batch_raw(
         .unwrap_or(BOT_RPC_FAST_READ_TIMEOUT);
     let all_idempotent_read = reqs.iter().all(is_idempotent_read);
 
-    let (mut stream, mut epoch, mut from_pool) = if let Some(pooled) = checkout_pooled_conn(target)
-    {
-        (pooled.stream, pooled.epoch, true)
-    } else {
-        let (stream, epoch) = connect_bot_stream(target)?;
-        (stream, epoch, false)
-    };
+    let (mut stream, mut epoch, mut from_pool) =
+        if all_idempotent_read && let Some(pooled) = checkout_pooled_conn(target) {
+            (pooled.stream, pooled.epoch, true)
+        } else {
+            let (stream, epoch) = connect_bot_stream(target)?;
+            (stream, epoch, false)
+        };
 
     let mut result = exchange_batch_on_stream(&mut stream, reqs, read_timeout);
     if let Err(ref err) = result
@@ -1497,8 +1531,8 @@ mod tests {
                     }
                 }
                 (2, BotRpcRequest::ListBots) => Some(Reply::Bot(BotRpcResponse::Bots(Vec::new()))),
-                (2, BotRpcRequest::DeleteBot { .. }) => {
-                    // Drop conn #2 mid-mutation: client MUST NOT retry a mutating RPC.
+                (3, BotRpcRequest::DeleteBot { .. }) => {
+                    // Drop fresh conn #3 mid-mutation: client MUST NOT retry a mutating RPC.
                     None
                 }
                 _ => Some(Reply::Bot(BotRpcResponse::Ok)),
@@ -1521,7 +1555,8 @@ mod tests {
         assert_eq!(r2.len(), 1);
         assert_eq!(daemon.accepted.load(Ordering::Acquire), 2);
 
-        // Mutating call on pooled conn #2 that drops mid-flight -> MUST error, NOT open conn #3.
+        // Mutating call skips the pooled conn #2 and dials fresh conn #3; when conn #3 drops
+        // mid-flight -> MUST error, NOT open conn #4.
         let mut_res = call_daemon_bot_batch(
             &target,
             &[BotRpcRequest::DeleteBot {
@@ -1532,8 +1567,8 @@ mod tests {
         assert!(mut_res.is_err(), "dropped mutation must return error");
         assert_eq!(
             daemon.accepted.load(Ordering::Acquire),
-            2,
-            "mutating RPC must never auto-retry on a fresh connection"
+            3,
+            "mutating RPC must dial fresh conn #3 and never auto-retry on conn #4"
         );
         invalidate_host_connections(&host);
     }
@@ -1988,5 +2023,120 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn u02_u03_u20_timeouts_pool_ttl_and_strict_capability_fallback() {
+        assert!(
+            REMOTE_POOL_IDLE_TTL >= Duration::from_secs(45),
+            "remote pool idle TTL must prevent rapid reconnect thrashing"
+        );
+        let bot_id = BotId::new("bot-1").unwrap();
+        for req in [
+            BotRpcRequest::RetryBotKickoff {
+                bot_id: bot_id.clone(),
+            },
+            BotRpcRequest::SendBotRunAgain {
+                bot_id: bot_id.clone(),
+                session_id: krill_proto::SessionId(1),
+            },
+            BotRpcRequest::SendBotMail {
+                from: "owner".into(),
+                to_bot: bot_id.to_string(),
+                subject: String::new(),
+                body: "hi".into(),
+                thread_id: None,
+            },
+            BotRpcRequest::ResetBotChat {
+                bot_id: bot_id.clone(),
+                session_id: None,
+            },
+        ] {
+            assert!(wakes_session(&req), "must wake session: {req:?}");
+            assert_eq!(read_timeout_for(&req), BOT_RPC_PROMPT_TIMEOUT);
+        }
+        let group_req = BotRpcRequest::SendGroupMessage {
+            group_id: "g1".into(),
+            thread_id: None,
+            sender: "owner".into(),
+            text: "hi".into(),
+            reply_mode: None,
+        };
+        assert!(
+            read_timeout_for(&group_req) >= Duration::from_secs(90),
+            "group send must allow multi-bot wake budget"
+        );
+
+        // U-20: non-BadRequest Failure (e.g. PermissionDenied / NoHolder) must NOT trigger
+        // WithCapabilities fallback re-execution, and batches containing mutations must NEVER
+        // re-execute on capability fallback.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_bg = Arc::clone(&calls);
+        let daemon = MockBotDaemon::start(
+            FEAT_CONTROL | FEAT_BOTS,
+            "0.4.29+test",
+            Arc::new(move |_conn, _req| {
+                calls_bg.fetch_add(1, Ordering::AcqRel);
+                Some(Reply::Failed(Failure::NoHolder))
+            }),
+        );
+        let host = HostId::Remote("u20-noholder".into());
+        let target = daemon.target("u20-noholder");
+        invalidate_host_connections(&host);
+        let replies = call_daemon_bot_batch(
+            &target,
+            &[BotRpcRequest::ListItems {
+                bot_id: None,
+                include_closed: false,
+            }],
+        )
+        .expect("batch returns per-slot Err");
+        assert!(replies[0].is_err());
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            1,
+            "non-BadRequest failure must not trigger WithCapabilities fallback retry"
+        );
+
+        // Mixed batch with a mutation + ListItems must NEVER re-run the mutation even on BadRequest.
+        let mixed_calls = Arc::new(AtomicUsize::new(0));
+        let mixed_calls_bg = Arc::clone(&mixed_calls);
+        let mixed_daemon = MockBotDaemon::start(
+            FEAT_CONTROL | FEAT_BOTS,
+            "0.4.29+test",
+            Arc::new(move |_conn, req| {
+                mixed_calls_bg.fetch_add(1, Ordering::AcqRel);
+                match req {
+                    BotRpcRequest::WithCapabilities { .. } => {
+                        Some(Reply::Failed(Failure::BadRequest))
+                    }
+                    _ => Some(Reply::Bot(BotRpcResponse::Ok)),
+                }
+            }),
+        );
+        let mixed_host = HostId::Remote("u20-mixed".into());
+        let mixed_target = mixed_daemon.target("u20-mixed");
+        invalidate_host_connections(&mixed_host);
+        let _ = call_daemon_bot_batch(
+            &mixed_target,
+            &[
+                BotRpcRequest::DeleteBot {
+                    bot_id,
+                    delete_home: false,
+                },
+                BotRpcRequest::ListItems {
+                    bot_id: None,
+                    include_closed: false,
+                },
+            ],
+        )
+        .expect("mixed batch returns replies without re-executing");
+        assert_eq!(
+            mixed_calls.load(Ordering::Acquire),
+            2,
+            "batch containing mutation must never be re-executed on capability fallback"
+        );
+        invalidate_host_connections(&host);
+        invalidate_host_connections(&mixed_host);
     }
 }

@@ -297,14 +297,39 @@ fn hash_path_metadata(ctx: &mut ring::digest::Context, path: &Path, hash_small_c
     }
 }
 
-fn format_group_room_payload(room: krill_proto::bots::BotGroupRoomView) -> io::Result<Value> {
+const BOT_GROUP_MESSAGE_MAX_BYTES: usize = 32 * 1024;
+const BOT_GROUP_STATE_FILES: &[&str] = &[
+    "groups.json",
+    "group-threads.json",
+    "group-messages.json",
+    "group-turns.json",
+    "group-meta.json",
+];
+
+fn format_group_room_payload_with(
+    room: krill_proto::bots::BotGroupRoomView,
+    members: Option<Vec<Value>>,
+    cleared: bool,
+) -> io::Result<Value> {
     let active_run =
         !room.active_turns.is_empty() || room.messages.iter().any(|msg| msg.in_progress);
     let mut room_val = to_value(room)?;
     if let Some(obj) = room_val.as_object_mut() {
         obj.insert("active_run".to_owned(), Value::Bool(active_run));
+        if let Some(member_list) = members {
+            obj.insert("members".to_owned(), Value::Array(member_list));
+        }
     }
-    bound_group_view_payload(json!({"group": room_val}))
+    let mut payload = json!({"group": room_val});
+    if cleared && let Some(obj) = payload.as_object_mut() {
+        obj.insert("cleared".to_owned(), Value::Bool(true));
+    }
+    bound_group_view_payload(payload)
+}
+
+#[cfg(test)]
+fn format_group_room_payload(room: krill_proto::bots::BotGroupRoomView) -> io::Result<Value> {
+    format_group_room_payload_with(room, None, false)
 }
 
 fn resolve_force_new_chat_cwd(
@@ -584,6 +609,7 @@ fn bound_group_view_payload(mut data: Value) -> io::Result<Value> {
         obj.insert("truncated".to_owned(), Value::Bool(false));
     }
     while wrapped_ok_len(&data) >= max_wrapped {
+        let mut removed_leading = false;
         let drained = data
             .get_mut("group")
             .and_then(|g| g.get_mut("messages"))
@@ -591,6 +617,7 @@ fn bound_group_view_payload(mut data: Value) -> io::Result<Value> {
             .is_some_and(|msgs| {
                 if msgs.len() > 1 {
                     msgs.remove(0);
+                    removed_leading = true;
                     true
                 } else if let Some(first) = msgs.first_mut() {
                     shrink_bot_list_entry(first)
@@ -600,6 +627,11 @@ fn bound_group_view_payload(mut data: Value) -> io::Result<Value> {
             });
         if !drained {
             return Err(io::Error::other("response exceeds mobile frame limit"));
+        }
+        if removed_leading
+            && let Some(group_obj) = data.get_mut("group").and_then(Value::as_object_mut)
+        {
+            group_obj.insert("has_earlier".to_owned(), Value::Bool(true));
         }
         if let Some(obj) = data.as_object_mut() {
             obj.insert("truncated".to_owned(), Value::Bool(true));
@@ -1333,6 +1365,13 @@ enum Action {
         text: String,
         #[serde(default)]
         reply_mode: Option<krill_proto::bots::BotGroupReplyMode>,
+        #[serde(default)]
+        reply_audience: Option<krill_proto::bots::BotGroupReplyAudience>,
+    },
+    #[serde(rename = "bots.groups.set_audience")]
+    BotsGroupsSetAudience {
+        group_id: String,
+        reply_audience: krill_proto::bots::BotGroupReplyAudience,
     },
     #[serde(rename = "bots.groups.new_thread")]
     BotsGroupsNewThread {
@@ -1914,17 +1953,61 @@ fn contains_session_prefix(lower: &str) -> bool {
     false
 }
 
-fn contains_http_status(lower: &str) -> bool {
-    let mut rest = lower;
-    while let Some((_, after)) = rest.split_once("http ") {
-        if let Some(code) = after.as_bytes().get(..3)
-            && code.iter().all(u8::is_ascii_digit)
-        {
-            return true;
+fn redact_local_paths(input: &str) -> String {
+    const POSIX_PREFIXES: &[&str] = &["/users/", "/home/", "/var/", "/tmp/", "/volumes/"];
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while let Some(tail) = input.get(i..) {
+        let Some(ch) = tail.chars().next() else {
+            break;
+        };
+        let at_token_start = i == 0
+            || bytes.get(i.saturating_sub(1)).is_some_and(|&prev| {
+                matches!(
+                    prev,
+                    b' ' | b'\t'
+                        | b'\n'
+                        | b'\r'
+                        | b'\''
+                        | b'"'
+                        | b'('
+                        | b'['
+                        | b'{'
+                        | b':'
+                        | b'='
+                        | b','
+                )
+            });
+        let posix_match = at_token_start
+            && POSIX_PREFIXES.iter().any(|prefix| {
+                tail.get(..prefix.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            });
+        let win_match = at_token_start
+            && bytes.get(i).is_some_and(u8::is_ascii_alphabetic)
+            && bytes.get(i + 1) == Some(&b':')
+            && bytes.get(i + 2) == Some(&b'\\');
+        if posix_match || win_match {
+            out.push_str("[path]");
+            while let Some(&b) = bytes.get(i) {
+                if matches!(
+                    b,
+                    b' ' | b'\t' | b'\n' | b'\r' | b'\'' | b'"' | b')' | b']' | b'}' | b',' | b';'
+                ) {
+                    break;
+                }
+                i += 1;
+            }
+            while i < bytes.len() && !input.is_char_boundary(i) {
+                i += 1;
+            }
+            continue;
         }
-        rest = after;
+        out.push(ch);
+        i += ch.len_utf8();
     }
-    false
+    out
 }
 
 fn sanitize_mobile_rpc_error(err: &io::Error) -> String {
@@ -1962,16 +2045,8 @@ fn sanitize_mobile_rpc_error(err: &io::Error) -> String {
         || lower.contains("unexpected control reply")
         || lower.contains("unexpected daemon reply")
         || lower.contains("bad request")
-        || lower.contains("entity not found")
-        || lower.contains("no such file or directory")
         || lower.contains("usage api")
-        || lower.contains("/users/")
-        || lower.contains("/home/")
-        || lower.contains("/var/")
-        || lower.contains("/tmp/")
-        || lower.contains("/volumes/")
         || lower.contains(".sock")
-        || lower.contains(":\\")
         || trimmed.starts_with("\\\\")
         || trimmed.contains("\\\\")
         || lower.contains("sqlite")
@@ -1988,11 +2063,13 @@ fn sanitize_mobile_rpc_error(err: &io::Error) -> String {
         || lower.contains("keychain")
         || lower.contains("cryptprotect")
         || contains_session_prefix(&lower)
-        || contains_http_status(&lower)
     {
         return RPC_GENERIC_ERROR.to_string();
     }
-    trimmed.to_string()
+    if lower == "entity not found" || lower == "no such file or directory" {
+        return "File or folder not found on desktop.".to_string();
+    }
+    redact_local_paths(trimmed)
 }
 
 pub(crate) fn sanitize_tap_reason(error: &io::Error) -> &'static str {
@@ -2680,6 +2757,7 @@ impl Backend {
                     let resolved = registry.resolve_chat_transcript(sid);
                     let (snapshot, start) =
                         crate::agent_history::chat::latest_page(resolved, end_offset)?;
+                    let next_offset = snapshot.next_offset;
                     let mut value = chat_page_value_for(snapshot, start, is_bot_session)?;
                     if let Some(object) = value.as_object_mut() {
                         let already_has_earlier = object
@@ -2692,6 +2770,9 @@ impl Backend {
                         );
                     }
                     decorate_chat_page(&registry, sid, &mut value);
+                    if end_offset.is_none() {
+                        feed::note_chat_poll(session, next_offset);
+                    }
                     return Ok(value);
                 }
                 let snapshot = registry.chat_poll(sid, offset);
@@ -2700,8 +2781,12 @@ impl Backend {
                 } else {
                     snapshot
                 };
+                let next_offset = snapshot.next_offset;
                 let mut value = chat_page_value_for(snapshot, offset, is_bot_session)?;
                 decorate_chat_page(&registry, sid, &mut value);
+                if end_offset.is_none() {
+                    feed::note_chat_poll(session, next_offset);
+                }
                 Ok(value)
             }
             Action::ChatClear { session } => {
@@ -3238,31 +3323,45 @@ impl Backend {
                     true,
                     false,
                 )?;
+                let mut fallback_force_new = force_new;
                 if let Some(target_sid) = session_id {
                     let registry = self.registry.upgrade().ok_or_else(invalid)?;
                     let mgr = registry.bots().map_err(io::Error::other)?;
-                    let (opened_sid, pid) = mgr
-                        .open_specific_bot_session_in(
-                            &registry,
-                            &bot_id,
-                            SessionId(target_sid),
-                            prompt.as_deref(),
-                        )
-                        .map_err(|err| match err {
-                            crate::bots::runtime::BotStartError::Refused(refusal) => {
-                                io::Error::other(BotRefusedIoError(refusal))
+                    match mgr.open_specific_bot_session_in(
+                        &registry,
+                        &bot_id,
+                        SessionId(target_sid),
+                        prompt.as_deref(),
+                    ) {
+                        Ok((opened_sid, pid)) => {
+                            return Ok(json!({
+                                "bot_id": bot_id.as_str(),
+                                "session_id": opened_sid.0,
+                                "pid": pid,
+                            }));
+                        }
+                        Err(crate::bots::runtime::BotStartError::Refused(refusal)) => {
+                            return Err(io::Error::other(BotRefusedIoError(refusal)));
+                        }
+                        Err(crate::bots::runtime::BotStartError::Other(msg))
+                            if msg.contains("not resumable") =>
+                        {
+                            // M-03: Non-resumable exited sessions fall back to starting a fresh
+                            // session with the same prompt so 1:1 mobile chat never traps users.
+                            if mgr
+                                .runtime()
+                                .session_kind(SessionId(target_sid))
+                                .is_some_and(|k| k != krill_proto::bots::BotSessionKind::Home)
+                            {
+                                fallback_force_new = true;
                             }
-                            crate::bots::runtime::BotStartError::Other(msg) => {
-                                io::Error::other(msg)
-                            }
-                        })?;
-                    return Ok(json!({
-                        "bot_id": bot_id.as_str(),
-                        "session_id": opened_sid.0,
-                        "pid": pid,
-                    }));
+                        }
+                        Err(crate::bots::runtime::BotStartError::Other(msg)) => {
+                            return Err(io::Error::other(msg));
+                        }
+                    }
                 }
-                let effective_cwd = if force_new && cwd.is_none() {
+                let effective_cwd = if fallback_force_new && cwd.is_none() {
                     let registry = self.registry.upgrade().ok_or_else(invalid)?;
                     let mgr = registry.bots().map_err(io::Error::other)?;
                     resolve_chat_open_cwd(mgr.store(), &bot_id, None, true)?
@@ -3929,7 +4028,7 @@ impl Backend {
                     limit,
                 })? {
                     krill_proto::bots::BotRpcResponse::GroupRoom(room) => {
-                        format_group_room_payload(room)
+                        self.format_group_room(room, false)
                     }
                     _ => Err(invalid()),
                 }
@@ -3940,25 +4039,33 @@ impl Backend {
                 sender,
                 text,
                 reply_mode,
+                reply_audience,
             } => {
                 self.ensure_bots_active()?;
                 let group_id = validate_bot_token(&group_id, 128)?;
                 let thread_id = validate_opt_bot_token(thread_id.as_deref(), 128)?;
                 let sender = validate_opt_bot_token(sender.as_deref(), 64)?
                     .unwrap_or_else(|| "owner".to_owned());
-                let text = validate_bot_text(
-                    &text,
-                    krill_proto::bots::BOT_ITEM_DESCRIPTION_MAX_BYTES,
-                    true,
-                    false,
-                )?;
-                match self.bot_rpc(krill_proto::bots::BotRpcRequest::SendGroupMessage {
-                    group_id,
-                    thread_id,
-                    sender,
-                    text,
-                    reply_mode,
-                })? {
+                let text = validate_bot_text(&text, BOT_GROUP_MESSAGE_MAX_BYTES, true, false)?;
+                let rpc_req = match reply_audience {
+                    Some(audience) => {
+                        krill_proto::bots::BotRpcRequest::SendGroupMessageWithAudience {
+                            group_id,
+                            thread_id,
+                            sender,
+                            text,
+                            audience,
+                        }
+                    }
+                    None => krill_proto::bots::BotRpcRequest::SendGroupMessage {
+                        group_id,
+                        thread_id,
+                        sender,
+                        text,
+                        reply_mode,
+                    },
+                };
+                match self.bot_rpc(rpc_req)? {
                     krill_proto::bots::BotRpcResponse::GroupMessagePosted {
                         message,
                         dispatched_bots,
@@ -3967,8 +4074,28 @@ impl Backend {
                         "dispatched_bots": to_value(dispatched_bots)?,
                     })),
                     krill_proto::bots::BotRpcResponse::GroupRoom(room) => {
-                        bound_group_view_payload(json!({"cleared": true, "group": to_value(room)?}))
+                        self.format_group_room(room, true)
                     }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsGroupsSetAudience {
+                group_id,
+                reply_audience,
+            } => {
+                self.ensure_bots_active()?;
+                let group_id = validate_bot_token(&group_id, 128)?;
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::SetGroupReplyAudience {
+                    group_id,
+                    audience: reply_audience,
+                })? {
+                    krill_proto::bots::BotRpcResponse::GroupReplyAudienceUpdated {
+                        group_id,
+                        audience,
+                    } => Ok(json!({
+                        "group_id": group_id,
+                        "reply_audience": to_value(audience)?,
+                    })),
                     _ => Err(invalid()),
                 }
             }
@@ -3981,13 +4108,39 @@ impl Backend {
                     false,
                     false,
                 )?;
-                match self
-                    .bot_rpc(krill_proto::bots::BotRpcRequest::NewGroupThread { group_id, title })?
-                {
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::NewGroupThread {
+                    group_id: group_id.clone(),
+                    title,
+                })? {
                     krill_proto::bots::BotRpcResponse::GroupView(view) => {
-                        bound_group_view_payload(json!({"group": to_value(view)?}))
+                        let active_tid = view.threads.first().map(|t| t.thread_id.clone());
+                        if let Ok(krill_proto::bots::BotRpcResponse::GroupRoom(room)) = self
+                            .bot_rpc(krill_proto::bots::BotRpcRequest::ReadGroupRoom {
+                                group_id,
+                                thread_id: active_tid,
+                                before_message_id: None,
+                                limit: None,
+                            })
+                        {
+                            self.format_group_room(room, false)
+                        } else {
+                            bound_group_view_payload(json!({"group": to_value(view)?}))
+                        }
                     }
-                    krill_proto::bots::BotRpcResponse::Ok => Ok(json!({"created": true})),
+                    krill_proto::bots::BotRpcResponse::Ok => {
+                        if let Ok(krill_proto::bots::BotRpcResponse::GroupRoom(room)) = self
+                            .bot_rpc(krill_proto::bots::BotRpcRequest::ReadGroupRoom {
+                                group_id,
+                                thread_id: None,
+                                before_message_id: None,
+                                limit: None,
+                            })
+                        {
+                            self.format_group_room(room, false)
+                        } else {
+                            Ok(json!({"created": true}))
+                        }
+                    }
                     _ => Err(invalid()),
                 }
             }
@@ -4003,7 +4156,7 @@ impl Backend {
                     thread_id,
                 })? {
                     krill_proto::bots::BotRpcResponse::GroupRoom(room) => {
-                        bound_group_view_payload(json!({"cleared": true, "group": to_value(room)?}))
+                        self.format_group_room(room, true)
                     }
                     _ => Err(invalid()),
                 }
@@ -4745,6 +4898,8 @@ impl Backend {
                     "items",
                     "all_items",
                     "requests",
+                    "all_requests",
+                    "all_statuses",
                     "suggestions",
                     "offers",
                     "groups",
@@ -4912,6 +5067,74 @@ impl Backend {
         }))
     }
 
+    fn format_group_room(
+        &self,
+        room: krill_proto::bots::BotGroupRoomView,
+        cleared: bool,
+    ) -> io::Result<Value> {
+        let members = self
+            .registry
+            .upgrade()
+            .and_then(|reg| reg.bots().ok().and_then(|mgr| mgr.store().list_bots().ok()))
+            .map(|all_bots| {
+                room.group
+                    .bot_ids
+                    .iter()
+                    .filter_map(|bid| {
+                        let b = all_bots.iter().find(|bot| &bot.id == bid)?;
+                        Some(json!({
+                            "id": b.id.as_str(),
+                            "name": b.name,
+                            "slug": b.slug.as_str(),
+                            "paused": b.paused,
+                            "avatar": b.avatar,
+                            "avatar_color": b.avatar_color,
+                            "emoji": b.emoji,
+                        }))
+                    })
+                    .collect::<Vec<_>>()
+            });
+        format_group_room_payload_with(room, members, cleared)
+    }
+
+    fn compute_groups_rev(&self, bots_root: &Path) -> String {
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        for file in BOT_GROUP_STATE_FILES {
+            ctx.update(file.as_bytes());
+            ctx.update(&[0]);
+            hash_path_metadata(&mut ctx, &bots_root.join(file), true);
+        }
+        if let Ok(krill_proto::bots::BotRpcResponse::GroupSummaries(summaries)) =
+            self.bot_rpc(krill_proto::bots::BotRpcRequest::ListGroupSummaries)
+        {
+            for s in &summaries {
+                ctx.update(s.group.id.as_bytes());
+                ctx.update(&[0]);
+                if let Ok(aud_bytes) = serde_json::to_vec(&s.reply_audience) {
+                    ctx.update(&aud_bytes);
+                }
+                ctx.update(&(s.threads.len() as u64).to_le_bytes());
+                if let Some(t) = s.threads.first() {
+                    ctx.update(t.thread_id.as_bytes());
+                    ctx.update(&t.updated_at_ms.to_le_bytes());
+                }
+                if let Some(m) = &s.latest_message {
+                    ctx.update(m.message_id.as_bytes());
+                    ctx.update(&m.created_at_ms.to_le_bytes());
+                    ctx.update(&[u8::from(m.in_progress)]);
+                    ctx.update(&(m.body.len() as u64).to_le_bytes());
+                }
+                ctx.update(&(s.active_turns.len() as u64).to_le_bytes());
+                for turn in &s.active_turns {
+                    ctx.update(turn.bot_id.as_str().as_bytes());
+                    ctx.update(turn.message_id.as_bytes());
+                    ctx.update(&turn.started_at_ms.to_le_bytes());
+                }
+            }
+        }
+        hex(ctx.finish().as_ref()).chars().take(16).collect()
+    }
+
     fn handle_bots_hub(
         &self,
         limit: Option<usize>,
@@ -4932,6 +5155,7 @@ impl Backend {
                     "requests": [],
                     "statuses": [],
                     "groups": [],
+                    "groups_rev": "0",
                     "sessions": [],
                 }),
                 since.as_deref(),
@@ -4970,6 +5194,7 @@ impl Backend {
             .collect();
         let statuses = mgr.connector_statuses(None);
         let groups: Vec<_> = mgr.store().list_groups()?.into_iter().take(50).collect();
+        let groups_rev = self.compute_groups_rev(mgr.store().root());
         let sessions = mgr
             .runtime()
             .list_sessions_for_store(mgr.store(), &registry, None);
@@ -4982,6 +5207,7 @@ impl Backend {
                 "requests": to_value(requests)?,
                 "statuses": to_value(statuses)?,
                 "groups": to_value(groups)?,
+                "groups_rev": groups_rev,
                 "sessions": to_value(sessions)?,
             }),
             since.as_deref(),
@@ -5100,10 +5326,19 @@ impl Backend {
             if !supports_waiting {
                 krill_proto::bots::downgrade_items_for_legacy_client(&mut all_needs.items);
             }
+            let all_requests: Vec<_> = mgr
+                .store()
+                .list_access_requests(None)?
+                .into_iter()
+                .take(50)
+                .collect();
+            let all_statuses = mgr.connector_statuses(None);
             let groups: Vec<_> = mgr.store().list_groups()?.into_iter().take(50).collect();
             let rail_bots: Vec<_> = all_bots.into_iter().take(100).collect();
             obj.insert("bots".into(), to_value(rail_bots)?);
             obj.insert("all_items".into(), to_value(all_needs.items)?);
+            obj.insert("all_requests".into(), to_value(all_requests)?);
+            obj.insert("all_statuses".into(), to_value(all_statuses)?);
             obj.insert("groups".into(), to_value(groups)?);
         }
         Self::finish_bundle_with_etag(data, since.as_deref())
@@ -13494,5 +13729,224 @@ value = "{}"
             "undo must restore forgotten fact: {m_undo}"
         );
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn m02_m07_m08_m15_m17_mobile_group_hub_and_workspace_regressions() {
+        let dir = std::env::temp_dir().join(format!("krill-pwa-m-audit-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+
+        let reg = Arc::new(Registry::new(None, Some(&dir)));
+        let backend = Backend::new(
+            Arc::downgrade(&reg),
+            Some(&dir),
+            ServerHello {
+                proto_min: 1,
+                proto_max: 1,
+                features: ipc::FEATURES,
+                build: "m-audit".into(),
+                instance_id: 92,
+            },
+        );
+
+        let b1: Value = serde_json::from_str(&backend.request(
+            &json!({"action":"bots.create","name":"QA/Dev","agent_id":"claude"}).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(b1["ok"], true, "{b1}");
+        let bot_a = b1["data"]["bot"]["id"].as_str().unwrap().to_owned();
+        let slug_a = b1["data"]["bot"]["slug"].as_str().unwrap().to_owned();
+
+        let b2: Value = serde_json::from_str(&backend.request(
+            &json!({"action":"bots.create","name":"Release Bot","agent_id":"codex"}).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(b2["ok"], true, "{b2}");
+        let bot_b = b2["data"]["bot"]["id"].as_str().unwrap().to_owned();
+
+        let grp: Value = serde_json::from_str(
+            &backend.request(
+                &json!({"action":"bots.groups.create","name":"Ops Room","bot_ids":[&bot_a, &bot_b]})
+                    .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(grp["ok"], true, "{grp}");
+        let gid = grp["data"]["group"]["id"].as_str().unwrap().to_owned();
+
+        // M-02: bots.hub includes groups_rev and invalidates ETag when a group message lands.
+        let hub1: Value = serde_json::from_str(
+            &backend.request(&json!({"action":"bots.hub","limit":50}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(hub1["ok"], true, "{hub1}");
+        let etag1 = hub1["data"]["etag"].as_str().unwrap().to_owned();
+        let grev1 = hub1["data"]["groups_rev"].as_str().unwrap().to_owned();
+        assert!(!grev1.is_empty());
+
+        // M-07: bots.groups.set_audience persists single-bot audience.
+        let set_aud: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action":"bots.groups.set_audience",
+                    "group_id":&gid,
+                    "reply_audience":{"bot":{"bot_id":&bot_a}}
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(set_aud["ok"], true, "{set_aud}");
+        assert_eq!(set_aud["data"]["reply_audience"]["bot"]["bot_id"], bot_a);
+
+        // M-15: bots.groups.send accepts 25,000-byte body (>20KB old cap, <=32KB) and rejects >32KB.
+        let big_ok_text = "x".repeat(25_000);
+        let send_big: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action":"bots.groups.send",
+                    "group_id":&gid,
+                    "text":big_ok_text,
+                    "reply_mode":"mentions"
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(send_big["ok"], true, "{send_big}");
+
+        let too_big_text = "y".repeat(33_000);
+        let send_too_big: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action":"bots.groups.send",
+                    "group_id":&gid,
+                    "text":too_big_text,
+                    "reply_mode":"mentions"
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(send_too_big["ok"], false, "{send_too_big}");
+
+        // M-02: after group mutation, bots.hub with old ETag must NOT return unchanged: true.
+        let hub2: Value = serde_json::from_str(
+            &backend.request(&json!({"action":"bots.hub","limit":50,"since":&etag1}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(hub2["ok"], true, "{hub2}");
+        assert_ne!(
+            hub2["data"]["unchanged"], true,
+            "M-02: bots.hub must invalidate ETag after group message: {hub2}"
+        );
+        assert_ne!(hub2["data"]["groups_rev"].as_str(), Some(grev1.as_str()));
+
+        // M-08: bots.groups.read includes member metadata (id/name/slug/paused).
+        let read: Value = serde_json::from_str(
+            &backend.request(&json!({"action":"bots.groups.read","group_id":&gid}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(read["ok"], true, "{read}");
+        let members = read["data"]["group"]["members"].as_array().unwrap();
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0]["id"], bot_a);
+        assert_eq!(members[0]["name"], "QA/Dev");
+        assert_eq!(members[0]["slug"], slug_a);
+
+        // M-15: bots.groups.new_thread returns full BotGroupRoomView shape with active_thread_id,
+        // reply_audience, active_run, and members.
+        let new_th: Value = serde_json::from_str(
+            &backend.request(
+                &json!({"action":"bots.groups.new_thread","group_id":&gid,"title":"Release"})
+                    .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(new_th["ok"], true, "{new_th}");
+        assert!(new_th["data"]["group"]["active_thread_id"].is_string());
+        assert!(new_th["data"]["group"]["active_run"].is_boolean());
+        assert!(new_th["data"]["group"]["active_turns"].is_array());
+        assert!(new_th["data"]["group"]["members"].is_array());
+
+        // M-15: bots.groups.clear returns cleared:true + active_run + members.
+        let cleared: Value = serde_json::from_str(
+            &backend.request(&json!({"action":"bots.groups.clear","group_id":&gid}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(cleared["ok"], true, "{cleared}");
+        assert_eq!(cleared["data"]["cleared"], true);
+        assert!(cleared["data"]["group"]["active_run"].is_boolean());
+        assert!(cleared["data"]["group"]["members"].is_array());
+
+        // M-15: bound_group_view_payload marks has_earlier = true when trimming leading messages.
+        let huge = "m".repeat(ipc::MAX_FRAME / 2);
+        let trimmed = bound_group_view_payload(json!({
+            "group": {
+                "has_earlier": false,
+                "messages": [
+                    {"message_id": "m1", "body": huge},
+                    {"message_id": "m2", "body": huge},
+                    {"message_id": "m3", "body": "latest"}
+                ]
+            }
+        }))
+        .unwrap();
+        assert_eq!(trimmed["truncated"], true);
+        assert_eq!(trimmed["group"]["has_earlier"], true);
+
+        // M-17: bots.workspace with include_rail:true returns all_requests and all_statuses.
+        let ws: Value = serde_json::from_str(&backend.request(
+            &json!({"action":"bots.workspace","bot_id":&bot_a,"include_rail":true}).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(ws["ok"], true, "{ws}");
+        assert!(ws["data"]["all_requests"].is_array(), "{ws}");
+        assert!(ws["data"]["all_statuses"].is_array(), "{ws}");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn m13_sanitize_mobile_rpc_error_redacts_paths_and_preserves_actionable_bot_errors() {
+        // Local paths are redacted in-place instead of discarding the actionable reason.
+        let ws_err = io::Error::other("Workspace folder '/Users/owen/missing-repo' does not exist");
+        let sanitized = sanitize_mobile_rpc_error(&ws_err);
+        assert!(!sanitized.contains("/Users/owen"), "{sanitized}");
+        assert!(sanitized.contains("[path]"), "{sanitized}");
+        assert!(sanitized.contains("does not exist"), "{sanitized}");
+
+        let win_err = io::Error::other(r"Cannot open C:\Users\owen\bot\soul.md: invalid");
+        let win_sanitized = sanitize_mobile_rpc_error(&win_err);
+        assert!(!win_sanitized.contains(r"C:\Users"), "{win_sanitized}");
+        assert!(win_sanitized.contains("[path]"), "{win_sanitized}");
+
+        // Connector/API HTTP status errors (non-Usage-API) stay actionable.
+        let conn_err = io::Error::other("Slack API rejected token (HTTP 401)");
+        assert_eq!(
+            sanitize_mobile_rpc_error(&conn_err),
+            "Slack API rejected token (HTTP 401)"
+        );
+
+        // Bare OS-style not found gets a clear desktop message.
+        assert_eq!(
+            sanitize_mobile_rpc_error(&io::Error::other("no such file or directory")),
+            "File or folder not found on desktop."
+        );
+
+        // Internal leaks remain blocked by RPC_GENERIC_ERROR.
+        assert_eq!(
+            sanitize_mobile_rpc_error(&io::Error::other(
+                "Usage API rejected the sign-in (HTTP 401)"
+            )),
+            RPC_GENERIC_ERROR
+        );
+        assert_eq!(
+            sanitize_mobile_rpc_error(&io::Error::other(
+                "failed connecting /Users/owen/.krill/daemon.sock"
+            )),
+            RPC_GENERIC_ERROR
+        );
     }
 }

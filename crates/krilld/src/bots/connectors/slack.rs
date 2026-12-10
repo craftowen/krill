@@ -7,13 +7,14 @@
 //! (`block_actions` gate approvals), and sends outbound Web API calls (`chat.postMessage`,
 //! `chat.update`, `reactions.add`) with the bot token (`xoxb-`).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use krill_proto::bots::{
     BotConfig, BotConnectorStatus, BotConnectorTestResult, BotErrorCategory, BotId,
@@ -24,11 +25,14 @@ use zeroize::Zeroizing;
 
 use crate::bots::connectors::policy_for_api_base;
 use crate::bots::connectors::router::{
-    ConversationRouter, DeliveryTarget, InboundRouteOutcome, PlatformSender, ResumeCallbackOutcome,
+    ConversationRouter, DeliveryTarget, PlatformSender, ResumeCallbackOutcome,
     SLACK_RESUME_ACTION_ID, classify_error, now_ms, sanitize_error_for_status,
 };
 use crate::bots::connectors::ws_client::{WsClient, WsEvent};
-use crate::bots::connectors::{ConnectorBridge, InboundExternalMessage, StopFlag};
+use crate::bots::connectors::{
+    ConnectorBridge, INBOUND_DISPATCH_DRAIN_TIMEOUT, InboundDispatcher, InboundExternalMessage,
+    StopFlag, WorkerDoneGuard, WorkerDoneSignal,
+};
 use crate::bots::http_client::{self, HttpRequest, SsrfPolicy};
 use crate::session::lock;
 
@@ -42,14 +46,24 @@ const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_POLL_TIMEOUT: Duration = Duration::from_millis(100);
 const DEDUP_RING_CAPACITY: usize = 256;
 const MAX_SLACK_USER_CACHE: usize = 256;
+const SLACK_USER_NEG_CACHE_TTL: Duration = Duration::from_secs(300);
+const MAX_SLACK_RATE_RETRIES: usize = 2;
+const AUTH_TEST_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
 const MAX_OUTBOUND_SLACK_FILE_BYTES: usize = 25 * 1024 * 1024;
+
+#[derive(Clone)]
+enum CachedSlackUser {
+    Found(String),
+    Failed(Instant),
+}
 
 /// Slack Web API HTTP client & [`PlatformSender`] implementation.
 pub struct SlackSender {
     api_base: String,
     bot_token: Zeroizing<String>,
     ssrf_policy: SsrfPolicy,
-    user_cache: Mutex<(VecDeque<String>, BTreeMap<String, String>)>,
+    user_cache: Mutex<(VecDeque<String>, BTreeMap<String, CachedSlackUser>)>,
+    stop: Option<Arc<StopFlag>>,
 }
 
 impl std::fmt::Debug for SlackSender {
@@ -58,6 +72,16 @@ impl std::fmt::Debug for SlackSender {
             .field("api_base", &self.api_base)
             .finish_non_exhaustive()
     }
+}
+
+fn parse_slack_retry_after(resp: &http_client::HttpResponse) -> Duration {
+    if let Some(raw_hdr) = resp.header("retry-after")
+        && let Ok(secs) = raw_hdr.trim().parse::<f64>()
+        && secs.is_finite()
+    {
+        return Duration::from_secs_f64(secs.clamp(0.05, 30.0));
+    }
+    Duration::from_secs(1)
 }
 
 impl SlackSender {
@@ -70,7 +94,59 @@ impl SlackSender {
             bot_token,
             ssrf_policy,
             user_cache: Mutex::new((VecDeque::new(), BTreeMap::new())),
+            stop: None,
         }
+    }
+
+    pub(crate) fn with_stop(mut self, stop: Arc<StopFlag>) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+
+    fn send_http(&self, req: &HttpRequest) -> io::Result<http_client::HttpResponse> {
+        if let Some(ref stop) = self.stop {
+            let slot = stop.register_socket_slot();
+            http_client::send_interruptible(req, Some(stop.cancel_flag()), Some(slot.slot()))
+        } else {
+            http_client::send(req)
+        }
+    }
+
+    fn wait_retry(&self, wait: Duration) -> io::Result<()> {
+        if let Some(ref stop) = self.stop {
+            if stop.wait(wait) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Slack request cancelled during retry wait",
+                ));
+            }
+        } else {
+            thread::sleep(wait);
+        }
+        Ok(())
+    }
+
+    fn send_with_rate_limit<F>(
+        &self,
+        mut make_req: F,
+        transport_label: &str,
+    ) -> io::Result<http_client::HttpResponse>
+    where
+        F: FnMut() -> io::Result<HttpRequest>,
+    {
+        for attempt in 0..=MAX_SLACK_RATE_RETRIES {
+            let req = make_req()?;
+            let resp = self
+                .send_http(&req)
+                .map_err(|err| io::Error::new(err.kind(), transport_label.to_owned()))?;
+            if resp.status == 429 && attempt < MAX_SLACK_RATE_RETRIES {
+                let wait = parse_slack_retry_after(&resp);
+                self.wait_retry(wait)?;
+                continue;
+            }
+            return Ok(resp);
+        }
+        Err(io::Error::other("Slack API retry limit reached"))
     }
 
     fn post_api(&self, method: &str, token: &str, payload: &Value) -> io::Result<Value> {
@@ -81,12 +157,16 @@ impl SlackSender {
             )
         })?;
         let url = format!("{}/{method}", self.api_base);
-        let req = HttpRequest::post_json(url, body)
-            .with_header("Authorization", format!("Bearer {token}"))
-            .with_timeout(API_REQUEST_TIMEOUT)
-            .with_ssrf_policy(self.ssrf_policy);
-        let resp = http_client::send(&req)
-            .map_err(|err| io::Error::new(err.kind(), format!("Slack {method} transport error")))?;
+        let label = format!("Slack {method} transport error");
+        let resp = self.send_with_rate_limit(
+            || {
+                Ok(HttpRequest::post_json(url.clone(), body.clone())
+                    .with_header("Authorization", format!("Bearer {token}"))
+                    .with_timeout(API_REQUEST_TIMEOUT)
+                    .with_ssrf_policy(self.ssrf_policy))
+            },
+            &label,
+        )?;
         let parsed: Value = resp
             .json()
             .unwrap_or_else(|_| json!({"ok": false, "error": format!("HTTP {}", resp.status)}));
@@ -107,12 +187,15 @@ impl SlackSender {
 
     fn get_api(&self, method_and_query: &str, token: &str) -> io::Result<Value> {
         let url = format!("{}/{method_and_query}", self.api_base);
-        let req = HttpRequest::get(url)
-            .with_header("Authorization", format!("Bearer {token}"))
-            .with_timeout(API_REQUEST_TIMEOUT)
-            .with_ssrf_policy(self.ssrf_policy);
-        let resp = http_client::send(&req)
-            .map_err(|err| io::Error::new(err.kind(), "Slack API transport error"))?;
+        let resp = self.send_with_rate_limit(
+            || {
+                Ok(HttpRequest::get(url.clone())
+                    .with_header("Authorization", format!("Bearer {token}"))
+                    .with_timeout(API_REQUEST_TIMEOUT)
+                    .with_ssrf_policy(self.ssrf_policy))
+            },
+            "Slack API transport error",
+        )?;
         let parsed: Value = resp
             .json()
             .unwrap_or_else(|_| json!({"ok": false, "error": format!("HTTP {}", resp.status)}));
@@ -131,15 +214,42 @@ impl SlackSender {
         }
     }
 
-    /// Resolves a human-readable Slack sender display name via bounded LRU cache over `users.info`.
+    fn insert_user_cache(&self, user_id: &str, entry: CachedSlackUser) {
+        let mut cache = lock(&self.user_cache);
+        if !cache.1.contains_key(user_id) && cache.0.len() >= MAX_SLACK_USER_CACHE {
+            if let Some(evicted) = cache.0.pop_front() {
+                cache.1.remove(&evicted);
+            }
+        } else {
+            cache.0.retain(|u| u != user_id);
+        }
+        cache.0.push_back(user_id.to_owned());
+        cache.1.insert(user_id.to_owned(), entry);
+    }
+
+    /// Resolves a human-readable Slack sender display name via bounded LRU cache over `users.info`
+    /// with TTL negative caching so missing `users:read` scope never stalls every message.
     #[must_use]
     pub fn resolve_sender_name(&self, user_id: &str) -> String {
         {
             let mut cache = lock(&self.user_cache);
             if let Some(cached) = cache.1.get(user_id).cloned() {
-                cache.0.retain(|u| u != user_id);
-                cache.0.push_back(user_id.to_owned());
-                return cached;
+                match cached {
+                    CachedSlackUser::Found(name) => {
+                        cache.0.retain(|u| u != user_id);
+                        cache.0.push_back(user_id.to_owned());
+                        return name;
+                    }
+                    CachedSlackUser::Failed(failed_at)
+                        if failed_at.elapsed() < SLACK_USER_NEG_CACHE_TTL =>
+                    {
+                        return user_id.to_owned();
+                    }
+                    CachedSlackUser::Failed(_) => {
+                        cache.1.remove(user_id);
+                        cache.0.retain(|u| u != user_id);
+                    }
+                }
             }
         }
         let query = format!("users.info?user={}", http_client::percent_encode(user_id));
@@ -166,19 +276,11 @@ impl SlackSender {
                     .filter(|s| !s.is_empty());
                 display.or(real).or(name).map(ToOwned::to_owned)
             });
-        if let Some(ref name) = resolved {
-            let mut cache = lock(&self.user_cache);
-            if !cache.1.contains_key(user_id) && cache.0.len() >= MAX_SLACK_USER_CACHE {
-                if let Some(evicted) = cache.0.pop_front() {
-                    cache.1.remove(&evicted);
-                }
-            } else {
-                cache.0.retain(|u| u != user_id);
-            }
-            cache.0.push_back(user_id.to_owned());
-            cache.1.insert(user_id.to_owned(), name.clone());
-            return name.clone();
+        if let Some(name) = resolved {
+            self.insert_user_cache(user_id, CachedSlackUser::Found(name.clone()));
+            return name;
         }
+        self.insert_user_cache(user_id, CachedSlackUser::Failed(Instant::now()));
         user_id.to_owned()
     }
 
@@ -468,22 +570,25 @@ impl PlatformSender for SlackSender {
                 |n| n.to_string_lossy().into_owned(),
             );
             let len_str = bytes.len().to_string();
-            let get_url_req = HttpRequest::post_form(
-                format!("{}/files.getUploadURLExternal", self.api_base),
-                &[
-                    ("filename", filename.as_str()),
-                    ("length", len_str.as_str()),
-                ],
-            )
-            .with_header(
-                "Authorization",
-                format!("Bearer {}", self.bot_token.as_str()),
-            )
-            .with_timeout(API_REQUEST_TIMEOUT)
-            .with_ssrf_policy(self.ssrf_policy);
-            let url_resp = http_client::send(&get_url_req).map_err(|err| {
-                io::Error::new(err.kind(), "Slack files.getUploadURLExternal failed")
-            })?;
+            let get_url_endpoint = format!("{}/files.getUploadURLExternal", self.api_base);
+            let url_resp = self.send_with_rate_limit(
+                || {
+                    Ok(HttpRequest::post_form(
+                        get_url_endpoint.clone(),
+                        &[
+                            ("filename", filename.as_str()),
+                            ("length", len_str.as_str()),
+                        ],
+                    )
+                    .with_header(
+                        "Authorization",
+                        format!("Bearer {}", self.bot_token.as_str()),
+                    )
+                    .with_timeout(API_REQUEST_TIMEOUT)
+                    .with_ssrf_policy(self.ssrf_policy))
+                },
+                "Slack files.getUploadURLExternal failed",
+            )?;
             let url_json: Value = url_resp.json().unwrap_or(Value::Null);
             if !(url_resp.is_success() && url_json.get("ok").and_then(Value::as_bool) == Some(true))
             {
@@ -506,13 +611,16 @@ impl PlatformSender for SlackSender {
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing Slack file_id"))?
                 .to_owned();
 
-            let up_req = HttpRequest::new(http_client::HttpMethod::Post, upload_url)
-                .with_header("Content-Type", "application/octet-stream")
-                .with_body(bytes)
-                .with_timeout(API_REQUEST_TIMEOUT)
-                .with_ssrf_policy(self.ssrf_policy);
-            let up_resp = http_client::send(&up_req)
-                .map_err(|err| io::Error::new(err.kind(), "Slack external file upload failed"))?;
+            let up_resp = self.send_with_rate_limit(
+                || {
+                    Ok(HttpRequest::new(http_client::HttpMethod::Post, upload_url)
+                        .with_header("Content-Type", "application/octet-stream")
+                        .with_body(bytes.clone())
+                        .with_timeout(API_REQUEST_TIMEOUT)
+                        .with_ssrf_policy(self.ssrf_policy))
+                },
+                "Slack external file upload failed",
+            )?;
             if !up_resp.is_success() {
                 return Err(io::Error::other(format!(
                     "Slack upload returned HTTP {}",
@@ -561,12 +669,14 @@ pub(crate) fn spawn_slack_worker(
     bridge: Arc<dyn ConnectorBridge>,
     router: Arc<ConversationRouter>,
     stop: Arc<StopFlag>,
+    done: Arc<WorkerDoneSignal>,
 ) -> io::Result<JoinHandle<()>> {
     let thread_name = format!("bot-slack-{}", bot.slug.as_str());
     thread::Builder::new()
         .name(thread_name)
         .stack_size(WORKER_STACK_SIZE)
         .spawn(move || {
+            let _done_guard = WorkerDoneGuard::new(done);
             let bot_id = bot.id.clone();
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_slack_loop(&bot, &app_token, &sender, &bridge, &router, &stop);
@@ -599,6 +709,7 @@ struct SlackLoopTimings {
     healthy_uptime: Duration,
     initial_backoff_ms: u64,
     max_backoff_ms: u64,
+    auth_retry_cooldown: Duration,
 }
 
 const DEFAULT_SLACK_TIMINGS: SlackLoopTimings = SlackLoopTimings {
@@ -607,7 +718,73 @@ const DEFAULT_SLACK_TIMINGS: SlackLoopTimings = SlackLoopTimings {
     healthy_uptime: Duration::from_secs(30),
     initial_backoff_ms: 1_000,
     max_backoff_ms: 30_000,
+    auth_retry_cooldown: AUTH_TEST_RETRY_COOLDOWN,
 };
+
+struct SlackAuthCache {
+    bot_user_id: Option<String>,
+    account_label: Option<String>,
+    last_attempt: Option<Instant>,
+    retry_cooldown: Duration,
+}
+
+impl SlackAuthCache {
+    fn refresh_if_needed(self_arc: &Arc<Mutex<Self>>, sender: &SlackSender) -> Option<String> {
+        let should_try = {
+            let mut g = lock(self_arc);
+            if let Some(ref uid) = g.bot_user_id {
+                return Some(uid.clone());
+            }
+            let due = g
+                .last_attempt
+                .is_none_or(|t| t.elapsed() >= g.retry_cooldown);
+            if due {
+                g.last_attempt = Some(Instant::now());
+            }
+            due
+        };
+        if !should_try {
+            return None;
+        }
+        if let Ok((uid, team)) = sender.auth_test() {
+            let mut g = lock(self_arc);
+            if g.bot_user_id.is_none() {
+                g.bot_user_id = uid;
+            }
+            if g.account_label.is_none() {
+                g.account_label = team;
+            }
+            return g.bot_user_id.clone();
+        }
+        None
+    }
+
+    fn account_label(self_arc: &Arc<Mutex<Self>>) -> Option<String> {
+        lock(self_arc).account_label.clone()
+    }
+}
+
+fn slack_event_dispatch_key(payload: &Value) -> String {
+    let Some(event) = payload.get("event") else {
+        return "ev:none".to_owned();
+    };
+    let channel_id = event
+        .get("channel")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let channel_type = event
+        .get("channel_type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let is_dm = channel_type == "im" || channel_id.starts_with('D');
+    let thread_ts = event.get("thread_ts").and_then(Value::as_str);
+    let ts = event.get("ts").and_then(Value::as_str);
+    if is_dm && thread_ts.is_none() {
+        format!("ev:{channel_id}:dm")
+    } else {
+        format!("ev:{channel_id}:{}", thread_ts.or(ts).unwrap_or_default())
+    }
+}
 
 fn run_slack_loop(
     bot: &BotConfig,
@@ -637,9 +814,18 @@ fn run_slack_loop_with_timings(
     stop: &Arc<StopFlag>,
     timings: SlackLoopTimings,
 ) {
-    let (mut bot_user_id, mut account_label) = sender.auth_test().unwrap_or((None, None));
-    let mut seen_events: VecDeque<String> = VecDeque::with_capacity(DEDUP_RING_CAPACITY);
-    let mut participated_threads: BTreeSet<(String, String)> = BTreeSet::new();
+    let (init_uid, init_label) = sender.auth_test().unwrap_or((None, None));
+    let auth_cache = Arc::new(Mutex::new(SlackAuthCache {
+        bot_user_id: init_uid,
+        account_label: init_label,
+        last_attempt: Some(Instant::now()),
+        retry_cooldown: timings.auth_retry_cooldown,
+    }));
+    let seen_events = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(
+        DEDUP_RING_CAPACITY,
+    )));
+    let dispatcher = InboundDispatcher::new(format!("bot-slack-{}", bot.slug.as_str()));
+    let interactive_seq = AtomicU64::new(1);
     let mut backoff_ms: u64 = timings.initial_backoff_ms;
     let mut consecutive_disconnects: u32 = 0;
 
@@ -649,7 +835,7 @@ fn run_slack_loop_with_timings(
             &bot.id,
             false,
             ConnectorHealthState::Connecting,
-            account_label.clone(),
+            SlackAuthCache::account_label(&auth_cache),
             None,
             None,
             None,
@@ -668,7 +854,7 @@ fn run_slack_loop_with_timings(
                     &bot.id,
                     false,
                     ConnectorHealthState::Error,
-                    account_label.clone(),
+                    SlackAuthCache::account_label(&auth_cache),
                     None,
                     Some(sanitize_error_for_status(&raw)),
                     Some(cat),
@@ -681,12 +867,18 @@ fn run_slack_loop_with_timings(
             }
         };
 
-        let mut ws = match WsClient::connect_with_policy(
+        let ws_connect_slot = stop.register_socket_slot();
+        let ws_res = WsClient::connect_with_policy_interruptible(
             &ws_url,
             &[],
             WS_CONNECT_TIMEOUT,
             sender.ssrf_policy,
-        ) {
+            Some(stop.cancel_flag()),
+            Some(ws_connect_slot.slot()),
+        );
+        drop(ws_connect_slot);
+
+        let mut ws = match ws_res {
             Ok(client) => client,
             Err(err) => {
                 if stop.is_stopped() {
@@ -699,7 +891,7 @@ fn run_slack_loop_with_timings(
                     &bot.id,
                     false,
                     ConnectorHealthState::Error,
-                    account_label.clone(),
+                    SlackAuthCache::account_label(&auth_cache),
                     None,
                     Some(sanitize_error_for_status(&raw)),
                     Some(cat),
@@ -712,31 +904,26 @@ fn run_slack_loop_with_timings(
             }
         };
 
-        if bot_user_id.is_none()
-            && let Ok((uid, team)) = sender.auth_test()
-        {
-            bot_user_id = uid;
-            if account_label.is_none() {
-                account_label = team;
+        if lock(&auth_cache).bot_user_id.is_none() {
+            let mut g = lock(&auth_cache);
+            g.last_attempt = Some(Instant::now());
+            drop(g);
+            if let Ok((uid, team)) = sender.auth_test() {
+                let mut g = lock(&auth_cache);
+                g.bot_user_id = uid;
+                if g.account_label.is_none() {
+                    g.account_label = team;
+                }
             }
         }
-        report_status(
-            bridge,
-            &bot.id,
-            true,
-            ConnectorHealthState::Connected,
-            account_label.clone(),
-            Some(now_ms()),
-            None,
-            None,
-        );
 
-        let connected_at = std::time::Instant::now();
+        let connected_at = Instant::now();
         let mut last_rx = connected_at;
-        let mut ping_sent_at: Option<std::time::Instant> = None;
+        let mut ping_sent_at: Option<Instant> = None;
         let mut saw_hello = false;
         let mut clean_reconnect = false;
         let mut saw_activity = false;
+        let mut reported_error = false;
         let poll_timeout = WS_POLL_TIMEOUT
             .min(timings.ping_interval)
             .min(timings.pong_timeout)
@@ -752,12 +939,13 @@ fn run_slack_loop_with_timings(
                                 bot_id = bot.id.as_str(),
                                 "Slack Socket Mode pong timeout; reconnecting"
                             );
+                            reported_error = true;
                             report_status(
                                 bridge,
                                 &bot.id,
                                 false,
                                 ConnectorHealthState::Error,
-                                account_label.clone(),
+                                SlackAuthCache::account_label(&auth_cache),
                                 None,
                                 Some("Slack Socket Mode keepalive pong timeout".to_owned()),
                                 Some(BotErrorCategory::AgentError),
@@ -767,27 +955,28 @@ fn run_slack_loop_with_timings(
                     } else if last_rx.elapsed() >= timings.ping_interval {
                         if let Err(err) = ws.send_ping(b"krill-ping") {
                             let raw = err.to_string();
+                            reported_error = true;
                             report_status(
                                 bridge,
                                 &bot.id,
                                 false,
                                 ConnectorHealthState::Error,
-                                account_label.clone(),
+                                SlackAuthCache::account_label(&auth_cache),
                                 None,
                                 Some(sanitize_error_for_status(&raw)),
                                 Some(classify_error(&raw)),
                             );
                             break;
                         }
-                        ping_sent_at = Some(std::time::Instant::now());
+                        ping_sent_at = Some(Instant::now());
                     }
                 }
                 Ok(WsEvent::Pong(_) | WsEvent::Binary(_)) => {
-                    last_rx = std::time::Instant::now();
+                    last_rx = Instant::now();
                     ping_sent_at = None;
                 }
                 Ok(WsEvent::Text(raw)) => {
-                    last_rx = std::time::Instant::now();
+                    last_rx = Instant::now();
                     ping_sent_at = None;
                     let Ok(envelope) = serde_json::from_str::<Value>(&raw) else {
                         continue;
@@ -812,7 +1001,7 @@ fn run_slack_loop_with_timings(
                                 &bot.id,
                                 true,
                                 ConnectorHealthState::Connected,
-                                account_label.clone(),
+                                SlackAuthCache::account_label(&auth_cache),
                                 Some(now_ms()),
                                 None,
                                 None,
@@ -826,24 +1015,58 @@ fn run_slack_loop_with_timings(
                         "events_api" => {
                             saw_activity = true;
                             consecutive_disconnects = 0;
-                            if let Some(payload) = envelope.get("payload") {
-                                handle_events_api(
-                                    &bot.id,
-                                    bot_user_id.as_deref(),
-                                    sender,
-                                    bridge,
-                                    router,
-                                    payload,
-                                    &mut seen_events,
-                                    &mut participated_threads,
-                                );
+                            if let Some(payload) = envelope.get("payload").cloned() {
+                                let key = slack_event_dispatch_key(&payload);
+                                let bot_id_owned = bot.id.clone();
+                                let auth_owned = Arc::clone(&auth_cache);
+                                let sender_owned = Arc::clone(sender);
+                                let bridge_owned = Arc::clone(bridge);
+                                let router_owned = Arc::clone(router);
+                                let seen_owned = Arc::clone(&seen_events);
+                                if !dispatcher.submit(key, move || {
+                                    let uid = SlackAuthCache::refresh_if_needed(
+                                        &auth_owned,
+                                        &sender_owned,
+                                    );
+                                    handle_events_api_locked(
+                                        &bot_id_owned,
+                                        uid.as_deref(),
+                                        &sender_owned,
+                                        &bridge_owned,
+                                        &router_owned,
+                                        &payload,
+                                        &seen_owned,
+                                    );
+                                }) {
+                                    tracing::warn!(
+                                        bot_id = bot.id.as_str(),
+                                        "Slack inbound dispatch queue full; dropping event"
+                                    );
+                                }
                             }
                         }
                         "interactive" => {
                             saw_activity = true;
                             consecutive_disconnects = 0;
-                            if let Some(payload) = envelope.get("payload") {
-                                handle_interactive(&bot.id, sender, router, payload);
+                            if let Some(payload) = envelope.get("payload").cloned() {
+                                let seq = interactive_seq.fetch_add(1, Ordering::Relaxed);
+                                let key = format!("act:{seq}");
+                                let bot_id_owned = bot.id.clone();
+                                let sender_owned = Arc::clone(sender);
+                                let router_owned = Arc::clone(router);
+                                if !dispatcher.submit(key, move || {
+                                    handle_interactive(
+                                        &bot_id_owned,
+                                        &sender_owned,
+                                        &router_owned,
+                                        &payload,
+                                    );
+                                }) {
+                                    tracing::warn!(
+                                        bot_id = bot.id.as_str(),
+                                        "Slack inbound dispatch queue full; dropping interactive action"
+                                    );
+                                }
                             }
                         }
                         _ => {}
@@ -853,12 +1076,13 @@ fn run_slack_loop_with_timings(
                 Err(err) => {
                     if !stop.is_stopped() {
                         let raw = err.to_string();
+                        reported_error = true;
                         report_status(
                             bridge,
                             &bot.id,
                             false,
                             ConnectorHealthState::Error,
-                            account_label.clone(),
+                            SlackAuthCache::account_label(&auth_cache),
                             None,
                             Some(sanitize_error_for_status(&raw)),
                             Some(classify_error(&raw)),
@@ -880,6 +1104,18 @@ fn run_slack_loop_with_timings(
         }
         if clean_reconnect {
             if !saw_activity && consecutive_disconnects >= 2 {
+                if !reported_error {
+                    report_status(
+                        bridge,
+                        &bot.id,
+                        false,
+                        ConnectorHealthState::Disconnected,
+                        SlackAuthCache::account_label(&auth_cache),
+                        None,
+                        None,
+                        None,
+                    );
+                }
                 let exp = timings
                     .initial_backoff_ms
                     .saturating_mul(1_u64 << (consecutive_disconnects.saturating_sub(2)).min(4))
@@ -891,6 +1127,18 @@ fn run_slack_loop_with_timings(
             }
         } else {
             consecutive_disconnects = 0;
+            if !reported_error {
+                report_status(
+                    bridge,
+                    &bot.id,
+                    false,
+                    ConnectorHealthState::Disconnected,
+                    SlackAuthCache::account_label(&auth_cache),
+                    None,
+                    None,
+                    None,
+                );
+            }
             if stop.wait(Duration::from_millis(backoff_ms)) {
                 break;
             }
@@ -898,19 +1146,52 @@ fn run_slack_loop_with_timings(
         }
     }
 
+    dispatcher.shutdown_and_drain(INBOUND_DISPATCH_DRAIN_TIMEOUT);
+
     report_status(
         bridge,
         &bot.id,
         false,
         ConnectorHealthState::Disconnected,
-        account_label,
+        SlackAuthCache::account_label(&auth_cache),
         None,
         None,
         None,
     );
 }
 
-#[expect(clippy::too_many_arguments, reason = "Slack event dispatch context")]
+fn try_claim_seen_event(seen_events: &mut VecDeque<String>, dedup_key: String) -> bool {
+    if seen_events.iter().any(|k| k == &dedup_key) {
+        return false;
+    }
+    if seen_events.len() >= DEDUP_RING_CAPACITY {
+        seen_events.pop_front();
+    }
+    seen_events.push_back(dedup_key);
+    true
+}
+
+fn handle_events_api_locked(
+    bot_id: &BotId,
+    bot_user_id: Option<&str>,
+    sender: &Arc<SlackSender>,
+    bridge: &Arc<dyn ConnectorBridge>,
+    router: &Arc<ConversationRouter>,
+    payload: &Value,
+    seen_events: &Mutex<VecDeque<String>>,
+) {
+    handle_events_api_with_dedup(
+        bot_id,
+        bot_user_id,
+        sender,
+        bridge,
+        router,
+        payload,
+        |dedup_key| try_claim_seen_event(&mut lock(seen_events), dedup_key),
+    );
+}
+
+#[cfg(test)]
 fn handle_events_api(
     bot_id: &BotId,
     bot_user_id: Option<&str>,
@@ -919,7 +1200,26 @@ fn handle_events_api(
     router: &Arc<ConversationRouter>,
     payload: &Value,
     seen_events: &mut VecDeque<String>,
-    participated_threads: &mut BTreeSet<(String, String)>,
+) {
+    handle_events_api_with_dedup(
+        bot_id,
+        bot_user_id,
+        sender,
+        bridge,
+        router,
+        payload,
+        |dedup_key| try_claim_seen_event(seen_events, dedup_key),
+    );
+}
+
+fn handle_events_api_with_dedup(
+    bot_id: &BotId,
+    bot_user_id: Option<&str>,
+    sender: &Arc<SlackSender>,
+    bridge: &Arc<dyn ConnectorBridge>,
+    router: &Arc<ConversationRouter>,
+    payload: &Value,
+    mut claim_seen: impl FnMut(String) -> bool,
 ) {
     let Some(event) = payload.get("event") else {
         return;
@@ -932,18 +1232,16 @@ fn handle_events_api(
         return;
     }
 
-    // Suppress bot self-echoes and edit/delete subtypes.
+    // Suppress bot self-echoes and non-human system subtypes (strict allowlist, C-16).
     if event.get("bot_id").and_then(Value::as_str).is_some()
         || event.get("bot_profile").is_some_and(|v| !v.is_null())
     {
         return;
     }
-    if let Some(subtype) = event.get("subtype").and_then(Value::as_str)
-        && matches!(
-            subtype,
-            "bot_message" | "message_changed" | "message_deleted" | "channel_join"
-        )
-    {
+    if !matches!(
+        event.get("subtype").and_then(Value::as_str),
+        None | Some("file_share" | "thread_broadcast" | "me_message")
+    ) {
         return;
     }
 
@@ -967,12 +1265,13 @@ fn handle_events_api(
         .get("text")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let mentions_bot = bot_user_id.is_some_and(|uid| raw_text.contains(&format!("<@{uid}>")));
+    let mentions_bot =
+        bot_user_id.is_some_and(|uid| find_slack_bot_mention(raw_text, uid).is_some());
 
     // Gate non-DM `message` events: only respond inside threads the bot participates in or @mentions.
     if event_type == "message" && !is_dm {
         let in_participated_thread = explicit_thread_ts.is_some_and(|tts| {
-            participated_threads.contains(&(channel_id.to_owned(), tts.to_owned()))
+            router.is_participated_thread(bot_id, ExternalSource::Slack, channel_id, tts)
         });
         if !in_participated_thread && !mentions_bot {
             return;
@@ -980,6 +1279,9 @@ fn handle_events_api(
     }
 
     let bot_cfg = bridge.get_bot_config(bot_id);
+    if bot_cfg.as_ref().is_some_and(|cfg| cfg.paused) {
+        return;
+    }
     if let Some(ref cfg) = bot_cfg
         && !is_dm
         && !cfg.connectors.slack.allowed_channel_ids.is_empty()
@@ -996,15 +1298,12 @@ fn handle_events_api(
     let ts = event.get("ts").and_then(Value::as_str);
 
     // Deduplicate dual delivery of `app_mention` + `message` for the same `(channel, ts)`.
+    // Lock is acquired only inside `claim_seen` and dropped before any HTTP or BotRuntime I/O.
     if let Some(msg_ts) = ts {
         let dedup_key = format!("{channel_id}:{msg_ts}");
-        if seen_events.iter().any(|k| k == &dedup_key) {
+        if !claim_seen(dedup_key) {
             return;
         }
-        if seen_events.len() >= DEDUP_RING_CAPACITY {
-            seen_events.pop_front();
-        }
-        seen_events.push_back(dedup_key);
     }
 
     let cleaned = strip_slack_bot_mention(raw_text, bot_user_id);
@@ -1012,11 +1311,13 @@ fn handle_events_api(
         return;
     }
 
+    // DMs stay unthreaded unless `explicit_thread_ts` is present, preventing dual-delivery
+    // `app_mention` from forking a DM into a brand-new sub-thread session (C-08).
     let thread_id = explicit_thread_ts.map(ToOwned::to_owned).or_else(|| {
-        if event_type == "app_mention" || !is_dm {
-            ts.map(ToOwned::to_owned)
-        } else {
+        if is_dm {
             None
+        } else {
+            ts.map(ToOwned::to_owned)
         }
     });
 
@@ -1039,7 +1340,7 @@ fn handle_events_api(
         source: ExternalSource::Slack,
         workspace_id,
         channel_id: channel_id.to_owned(),
-        thread_id: thread_id.clone(),
+        thread_id,
         sender_id: user_id.to_owned(),
         sender_name,
         text: cleaned,
@@ -1047,17 +1348,7 @@ fn handle_events_api(
         external_message_id: ts.map(ToOwned::to_owned),
         acts_for,
     };
-    let outcome = router.handle_inbound_message(inbound, target, sender.as_ref());
-    if matches!(outcome, InboundRouteOutcome::Dispatched(_))
-        && let Some(tts) = thread_id
-    {
-        if participated_threads.len() >= 1_024
-            && let Some(first) = participated_threads.iter().next().cloned()
-        {
-            participated_threads.remove(&first);
-        }
-        participated_threads.insert((channel_id.to_owned(), tts));
-    }
+    let _ = router.handle_inbound_message(inbound, target, sender.as_ref());
 }
 
 fn handle_interactive(
@@ -1098,7 +1389,7 @@ fn handle_interactive(
         .or_else(|| {
             payload
                 .get("container")
-                .and_then(|c| c.get("message_ts"))
+                .and_then(|c| c.get("thread_ts").or_else(|| c.get("message_ts")))
                 .and_then(Value::as_str)
         })
         .map(ToOwned::to_owned);
@@ -1197,19 +1488,118 @@ fn handle_interactive(
     }
 }
 
-fn strip_slack_bot_mention(text: &str, bot_user_id: Option<&str>) -> String {
-    let mut s = text.trim().to_owned();
-    if let Some(uid) = bot_user_id {
-        let token = format!("<@{uid}>");
-        if s.contains(&token) {
-            s = s.replace(&token, " ");
+fn find_slack_bot_mention(text: &str, uid: &str) -> Option<(usize, usize)> {
+    if uid.is_empty() {
+        return None;
+    }
+    let prefix = format!("<@{uid}");
+    let mut search_from = 0;
+    while let Some(rel) = text.get(search_from..)?.find(&prefix) {
+        let start = search_from + rel;
+        let after_uid = start + prefix.len();
+        let rest = text.get(after_uid..)?;
+        if rest.starts_with('>') {
+            return Some((start, after_uid + 1));
+        }
+        if let Some(after_pipe) = rest.strip_prefix('|')
+            && let Some(close) = after_pipe.find('>')
+            && !after_pipe
+                .get(..close)
+                .unwrap_or_default()
+                .contains(['<', '\n', '\r'])
+        {
+            return Some((start, after_uid + 1 + close + 1));
+        }
+        search_from = after_uid;
+    }
+    None
+}
+
+fn strip_leading_mention_separators(rest: &str) -> &str {
+    let mut s = rest.trim_start_matches([' ', '\t']);
+    if let Some(after) = s.strip_prefix(':').or_else(|| s.strip_prefix(',')) {
+        s = after.trim_start_matches([' ', '\t']);
+    } else if let Some(after) = s.strip_prefix('-')
+        && (after.is_empty() || after.starts_with([' ', '\t', '\r', '\n']))
+    {
+        s = after.trim_start_matches([' ', '\t']);
+    }
+    if let Some(after) = s.strip_prefix("\r\n") {
+        s = after;
+    } else if let Some(after) = s.strip_prefix('\n') {
+        s = after;
+    }
+    s
+}
+
+fn decode_slack_html_entities(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(rest.get(..amp).unwrap_or_default());
+        let tail = rest.get(amp..).unwrap_or_default();
+        if let Some(after) = tail.strip_prefix("&amp;") {
+            out.push('&');
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("&lt;") {
+            out.push('<');
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("&gt;") {
+            out.push('>');
+            rest = after;
+        } else {
+            out.push('&');
+            rest = tail.get(1..).unwrap_or_default();
         }
     }
-    let normalized = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    normalized
-        .trim_start_matches([':', ',', '-'])
-        .trim()
-        .to_owned()
+    out.push_str(rest);
+    out
+}
+
+fn strip_slack_bot_mention(text: &str, bot_user_id: Option<&str>) -> String {
+    let mut cur = text.to_owned();
+    if let Some(uid) = bot_user_id {
+        while let Some((start, end)) = find_slack_bot_mention(&cur, uid) {
+            let before = cur.get(..start).unwrap_or_default();
+            let after = cur.get(end..).unwrap_or_default();
+            if before.trim().is_empty() {
+                cur = strip_leading_mention_separators(after).to_owned();
+            } else {
+                let prev_is_hspace = before.ends_with([' ', '\t']);
+                let next_is_hspace = after.starts_with([' ', '\t']);
+                let next_is_eol = after.is_empty() || after.starts_with(['\r', '\n']);
+                let prev_is_newline = before.ends_with('\n');
+                let mut rebuilt = String::with_capacity(cur.len());
+                if prev_is_hspace && next_is_hspace {
+                    rebuilt.push_str(before);
+                    rebuilt.push_str(after.trim_start_matches([' ', '\t']));
+                } else if prev_is_hspace && next_is_eol {
+                    rebuilt.push_str(before.trim_end_matches([' ', '\t']));
+                    rebuilt.push_str(after);
+                } else if prev_is_newline && next_is_hspace {
+                    rebuilt.push_str(before);
+                    rebuilt.push_str(after.trim_start_matches([' ', '\t']));
+                } else {
+                    rebuilt.push_str(before);
+                    rebuilt.push_str(after);
+                }
+                cur = rebuilt;
+            }
+        }
+    }
+    if cur.trim().is_empty() {
+        return String::new();
+    }
+    let trimmed_end = cur.trim_end();
+    let cleaned = if trimmed_end.contains('\n') {
+        trimmed_end.trim_start_matches(['\r', '\n'])
+    } else {
+        trimmed_end.trim_start()
+    };
+    decode_slack_html_entities(cleaned)
 }
 
 fn slack_jitter_ms(max_jitter: u64) -> u64 {
@@ -1882,7 +2272,6 @@ mod tests {
         let bridge: Arc<dyn ConnectorBridge> = Arc::new(PausedBridge(bot));
         let router = Arc::new(ConversationRouter::new(Arc::clone(&bridge)));
         let mut seen = VecDeque::new();
-        let mut participated = BTreeSet::new();
         let payload = json!({
             "team_id": "T1",
             "event": {
@@ -1902,9 +2291,8 @@ mod tests {
             &router,
             &payload,
             &mut seen,
-            &mut participated,
         );
-        assert!(participated.is_empty());
+        assert!(!router.is_participated_thread(&bot_id, ExternalSource::Slack, "C1", "100.1"));
     }
 
     #[test]
@@ -2046,6 +2434,7 @@ mod tests {
             healthy_uptime: Duration::from_secs(30),
             initial_backoff_ms: 50,
             max_backoff_ms: 400,
+            auth_retry_cooldown: AUTH_TEST_RETRY_COOLDOWN,
         };
         run_slack_loop_with_timings(
             &bot,
@@ -2301,5 +2690,801 @@ mod tests {
                 .unwrap()
                 .contains("already been resumed")
         );
+    }
+
+    #[test]
+    fn strip_slack_bot_mention_preserves_multiline_code_punctuation_and_decodes_entities() {
+        // Multiline code blocks, indentation, and leading `-`/`:`/`,` without mention survive intact.
+        let code =
+            "- item 1\n  - nested\n```py\ndef f(x):\n    return x &lt; 10 &amp;&amp; x &gt; 0\n```";
+        assert_eq!(
+            strip_slack_bot_mention(code, Some("U_BOT")),
+            "- item 1\n  - nested\n```py\ndef f(x):\n    return x < 10 && x > 0\n```"
+        );
+        assert_eq!(
+            strip_slack_bot_mention("--flag=1", Some("U_BOT")),
+            "--flag=1"
+        );
+        assert_eq!(strip_slack_bot_mention(":colon", Some("U_BOT")), ":colon");
+        assert_eq!(strip_slack_bot_mention(",comma", Some("U_BOT")), ",comma");
+
+        // `<@UID|name>` mention format + separator punctuation + HTML entity decoding.
+        assert_eq!(
+            strip_slack_bot_mention(
+                "<@U_BOT|krill>: check Vec&lt;String&gt; &amp;&amp; ok",
+                Some("U_BOT")
+            ),
+            "check Vec<String> && ok"
+        );
+        assert_eq!(
+            strip_slack_bot_mention("<@U_BOT> - run tests", Some("U_BOT")),
+            "run tests"
+        );
+        assert_eq!(
+            strip_slack_bot_mention("<@U_BOT> --verbose", Some("U_BOT")),
+            "--verbose"
+        );
+        assert_eq!(
+            strip_slack_bot_mention("<@U_BOT>\n- bullet 1\n  - bullet 2", Some("U_BOT")),
+            "- bullet 1\n  - bullet 2"
+        );
+        // Literal escaped `&lt;@U_BOT&gt;` is NOT stripped as a mention and decodes cleanly.
+        assert_eq!(
+            strip_slack_bot_mention("use &lt;@U_BOT&gt; to ping", Some("U_BOT")),
+            "use <@U_BOT> to ping"
+        );
+        // Single-pass decode does not double-unescape `&amp;lt;`.
+        assert_eq!(
+            strip_slack_bot_mention("&amp;lt;tag&amp;gt;", Some("U_BOT")),
+            "&lt;tag&gt;"
+        );
+    }
+
+    #[test]
+    fn slack_dm_app_mention_no_fork_subtype_allowlist_negative_users_cache_and_container_thread() {
+        struct CapBridge {
+            bot: BotConfig,
+            dispatched: Mutex<Vec<InboundExternalMessage>>,
+            link: krill_proto::bots::ExternalConversationLink,
+            resumed: Mutex<Vec<String>>,
+        }
+        impl ConnectorBridge for CapBridge {
+            fn dispatch_external_message(
+                &self,
+                msg: InboundExternalMessage,
+            ) -> io::Result<DispatchOutcome> {
+                let link = krill_proto::bots::ExternalConversationLink {
+                    id: "lnk-sl-cap".to_owned(),
+                    bot_id: msg.bot_id.clone(),
+                    source: msg.source,
+                    workspace_id: msg.workspace_id.clone(),
+                    channel_id: msg.channel_id.clone(),
+                    thread_id: msg.thread_id.clone(),
+                    session_id: Some(SessionId(44)),
+                    acts_for: msg.acts_for.clone(),
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                };
+                lock(&self.dispatched).push(msg);
+                Ok(DispatchOutcome {
+                    link,
+                    session_id: SessionId(44),
+                    started_new_session: true,
+                })
+            }
+            fn check_or_request_access(
+                &self,
+                _: &BotId,
+                _: ExternalSource,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> io::Result<AccessDecision> {
+                Ok(AccessDecision::Allowed)
+            }
+            fn resolve_secret(
+                &self,
+                _: &BotId,
+                _: Option<&str>,
+                _: &str,
+            ) -> io::Result<Option<Zeroizing<String>>> {
+                Ok(None)
+            }
+            fn lookup_or_create_link(
+                &self,
+                bot_id: &BotId,
+                source: ExternalSource,
+                workspace_id: Option<&str>,
+                channel_id: &str,
+                thread_id: Option<&str>,
+                acts_for: ActsFor,
+            ) -> io::Result<krill_proto::bots::ExternalConversationLink> {
+                Ok(krill_proto::bots::ExternalConversationLink {
+                    id: "lnk-sl-cap".to_owned(),
+                    bot_id: bot_id.clone(),
+                    source,
+                    workspace_id: workspace_id.map(ToOwned::to_owned),
+                    channel_id: channel_id.to_owned(),
+                    thread_id: thread_id.map(ToOwned::to_owned),
+                    session_id: Some(SessionId(44)),
+                    acts_for,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                })
+            }
+            fn get_link(
+                &self,
+                link_id: &str,
+            ) -> io::Result<Option<krill_proto::bots::ExternalConversationLink>> {
+                Ok((self.link.id == link_id).then(|| self.link.clone()))
+            }
+            fn resume_failed_external_turn(
+                &self,
+                _: &BotId,
+                link_id: &str,
+                turn_seq: u64,
+                _: &str,
+                _: &str,
+            ) -> io::Result<super::super::ExternalResumeResult> {
+                lock(&self.resumed).push(link_id.to_owned());
+                Ok(super::super::ExternalResumeResult::Resumed {
+                    link: Box::new(self.link.clone()),
+                    session_id: SessionId(44),
+                    turn_seq: turn_seq + 1,
+                    queued_count: 0,
+                })
+            }
+            fn reply_orchestration_gate(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<String>,
+                _: &str,
+            ) -> io::Result<()> {
+                Ok(())
+            }
+            fn update_connector_status(&self, _: BotConnectorStatus) {}
+            fn get_bot_config(&self, bot_id: &BotId) -> Option<BotConfig> {
+                (&self.bot.id == bot_id).then(|| self.bot.clone())
+            }
+            fn list_bots(&self) -> Vec<BotConfig> {
+                vec![self.bot.clone()]
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let users_info_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&users_info_hits);
+        let srv = thread::spawn(move || {
+            // Expect: 1 failing users.info (negatively cached!), 1 chat.postMessage (429), 1 retry (200),
+            // and 1 chat.update for container.thread_ts Resume.
+            for idx in 0..4 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let (path, _, _) = read_http(&mut sock);
+                let (status, hdrs, body) = if path.starts_with("/users.info") {
+                    hits_bg.fetch_add(1, Ordering::AcqRel);
+                    ("200 OK", "", r#"{"ok":false,"error":"missing_scope"}"#)
+                } else if idx == 1 && path.ends_with("/chat.postMessage") {
+                    (
+                        "429 Too Many Requests",
+                        "Retry-After: 0.05\r\n",
+                        r#"{"ok":false,"error":"ratelimited"}"#,
+                    )
+                } else if path.ends_with("/chat.postMessage") {
+                    ("200 OK", "", r#"{"ok":true,"ts":"900.1"}"#)
+                } else {
+                    ("200 OK", "", r#"{"ok":true}"#)
+                };
+                let wire = format!(
+                    "HTTP/1.1 {status}\r\n{hdrs}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(wire.as_bytes()).unwrap();
+            }
+        });
+
+        let bot_id = BotId::new("bot-sl-edge").unwrap();
+        let bot = BotConfig::new(bot_id.clone(), "SlackEdge", "claude", 1_000).unwrap();
+        let link = krill_proto::bots::ExternalConversationLink {
+            id: "lnk-cont-1".to_owned(),
+            bot_id: bot_id.clone(),
+            source: ExternalSource::Slack,
+            workspace_id: Some("T1".to_owned()),
+            channel_id: "C_DEV".to_owned(),
+            thread_id: Some("200.1".to_owned()),
+            session_id: Some(SessionId(44)),
+            acts_for: ActsFor::Owner,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let bridge = Arc::new(CapBridge {
+            bot,
+            dispatched: Mutex::new(Vec::new()),
+            link,
+            resumed: Mutex::new(Vec::new()),
+        });
+        let bridge_dyn: Arc<dyn ConnectorBridge> = bridge.clone();
+        let router = Arc::new(ConversationRouter::new(Arc::clone(&bridge_dyn)));
+        let sender = Arc::new(SlackSender::new(
+            &format!("http://{addr}"),
+            Zeroizing::new("xoxb-edge".to_owned()),
+        ));
+
+        // 1. Negative caching of users.info: 2 calls hit server only ONCE.
+        assert_eq!(sender.resolve_sender_name("U_NOSCOPE"), "U_NOSCOPE");
+        assert_eq!(sender.resolve_sender_name("U_NOSCOPE"), "U_NOSCOPE");
+        assert_eq!(users_info_hits.load(Ordering::Acquire), 1);
+
+        // 2. HTTP 429 Retry-After retry succeeds on chat.postMessage.
+        let target = DeliveryTarget {
+            source: ExternalSource::Slack,
+            workspace_id: Some("T1".to_owned()),
+            channel_id: "C_DEV".to_owned(),
+            thread_id: None,
+            reply_to_message_id: None,
+        };
+        assert_eq!(
+            sender.send_message(&target, "hello retry").unwrap(),
+            "900.1"
+        );
+
+        // 3. DM app_mention stays unthreaded (`thread_id == None`, no thread fork!).
+        let mut seen = VecDeque::new();
+        let dm_app_mention = json!({
+            "team_id": "T1",
+            "event": {
+                "type": "app_mention",
+                "user": "U_NOSCOPE",
+                "channel": "D999",
+                "channel_type": "im",
+                "text": "<@U_BOT|krill> continue dm",
+                "ts": "300.1"
+            }
+        });
+        handle_events_api(
+            &bot_id,
+            Some("U_BOT"),
+            &sender,
+            &bridge_dyn,
+            &router,
+            &dm_app_mention,
+            &mut seen,
+        );
+        assert_eq!(lock(&bridge.dispatched).len(), 1);
+        assert_eq!(lock(&bridge.dispatched)[0].thread_id, None);
+        assert_eq!(lock(&bridge.dispatched)[0].text, "continue dm");
+
+        // 4. Subtype allowlist rejects system subtypes (group_join, channel_topic) and allows file_share.
+        for blocked_sub in ["group_join", "channel_topic", "pinned_item", "tombstone"] {
+            let ev = json!({
+                "team_id": "T1",
+                "event": {
+                    "type": "message",
+                    "subtype": blocked_sub,
+                    "user": "U_NOSCOPE",
+                    "channel": "D999",
+                    "channel_type": "im",
+                    "text": "system noise",
+                    "ts": format!("301.{blocked_sub}")
+                }
+            });
+            handle_events_api(
+                &bot_id,
+                Some("U_BOT"),
+                &sender,
+                &bridge_dyn,
+                &router,
+                &ev,
+                &mut seen,
+            );
+        }
+        assert_eq!(lock(&bridge.dispatched).len(), 1);
+
+        let file_share_ev = json!({
+            "team_id": "T1",
+            "event": {
+                "type": "message",
+                "subtype": "file_share",
+                "user": "U_NOSCOPE",
+                "channel": "D999",
+                "channel_type": "im",
+                "text": "attached logs",
+                "ts": "302.1"
+            }
+        });
+        handle_events_api(
+            &bot_id,
+            Some("U_BOT"),
+            &sender,
+            &bridge_dyn,
+            &router,
+            &file_share_ev,
+            &mut seen,
+        );
+        assert_eq!(lock(&bridge.dispatched).len(), 2);
+
+        // 5. handle_interactive falls back to container.thread_ts before container.message_ts.
+        let container_click = json!({
+            "type": "block_actions",
+            "team": {"id": "T1"},
+            "user": {"id": "U_NOSCOPE", "username": "dev"},
+            "container": {
+                "channel_id": "C_DEV",
+                "thread_ts": "200.1",
+                "message_ts": "500.9"
+            },
+            "actions": [{
+                "action_id": SLACK_RESUME_ACTION_ID,
+                "value": format!("resume:{}:lnk-cont-1:2", bot_id.as_str())
+            }]
+        });
+        handle_interactive(&bot_id, &sender, &router, &container_click);
+        assert_eq!(*lock(&bridge.resumed), vec!["lnk-cont-1".to_owned()]);
+
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn slack_gates_connected_on_hello_reports_disconnected_on_backoff_and_retries_auth_test() {
+        struct StatusCaptureBridge {
+            bot: BotConfig,
+            statuses: Mutex<Vec<BotConnectorStatus>>,
+            dispatched: Mutex<Vec<InboundExternalMessage>>,
+        }
+        impl ConnectorBridge for StatusCaptureBridge {
+            fn dispatch_external_message(
+                &self,
+                msg: InboundExternalMessage,
+            ) -> io::Result<DispatchOutcome> {
+                let link = krill_proto::bots::ExternalConversationLink {
+                    id: "lnk-auth".to_owned(),
+                    bot_id: msg.bot_id.clone(),
+                    source: msg.source,
+                    workspace_id: msg.workspace_id.clone(),
+                    channel_id: msg.channel_id.clone(),
+                    thread_id: msg.thread_id.clone(),
+                    session_id: Some(SessionId(45)),
+                    acts_for: msg.acts_for.clone(),
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                };
+                lock(&self.dispatched).push(msg);
+                Ok(DispatchOutcome {
+                    link,
+                    session_id: SessionId(45),
+                    started_new_session: true,
+                })
+            }
+            fn check_or_request_access(
+                &self,
+                _: &BotId,
+                _: ExternalSource,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> io::Result<AccessDecision> {
+                Ok(AccessDecision::Allowed)
+            }
+            fn resolve_secret(
+                &self,
+                _: &BotId,
+                _: Option<&str>,
+                _: &str,
+            ) -> io::Result<Option<Zeroizing<String>>> {
+                Ok(None)
+            }
+            fn lookup_or_create_link(
+                &self,
+                bot_id: &BotId,
+                source: ExternalSource,
+                workspace_id: Option<&str>,
+                channel_id: &str,
+                thread_id: Option<&str>,
+                acts_for: ActsFor,
+            ) -> io::Result<krill_proto::bots::ExternalConversationLink> {
+                Ok(krill_proto::bots::ExternalConversationLink {
+                    id: "lnk-auth".to_owned(),
+                    bot_id: bot_id.clone(),
+                    source,
+                    workspace_id: workspace_id.map(ToOwned::to_owned),
+                    channel_id: channel_id.to_owned(),
+                    thread_id: thread_id.map(ToOwned::to_owned),
+                    session_id: Some(SessionId(45)),
+                    acts_for,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                })
+            }
+            fn reply_orchestration_gate(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<String>,
+                _: &str,
+            ) -> io::Result<()> {
+                Ok(())
+            }
+            fn update_connector_status(&self, st: BotConnectorStatus) {
+                lock(&self.statuses).push(st);
+            }
+            fn get_bot_config(&self, bot_id: &BotId) -> Option<BotConfig> {
+                (&self.bot.id == bot_id).then(|| self.bot.clone())
+            }
+            fn list_bots(&self) -> Vec<BotConfig> {
+                vec![self.bot.clone()]
+            }
+        }
+
+        let api_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_addr = api_listener.local_addr().unwrap();
+        let ws_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let stop = Arc::new(StopFlag::default());
+        let stop_api = Arc::clone(&stop);
+        let auth_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let auth_bg = Arc::clone(&auth_calls);
+
+        let api_thread = thread::spawn(move || {
+            api_listener.set_nonblocking(true).ok();
+            let ws_url = format!("ws://{ws_addr}/link");
+            while !stop_api.is_stopped() {
+                match api_listener.accept() {
+                    Ok((mut sock, _)) => {
+                        sock.set_nonblocking(false).ok();
+                        sock.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                        let (path, _, _) = read_http(&mut sock);
+                        let resp = if path.ends_with("/auth.test") {
+                            let n = auth_bg.fetch_add(1, Ordering::AcqRel);
+                            // Fail startup (0), conn 0 connect (1), AND conn 1 connect (2);
+                            // succeed mid-session (3) when events_api triggers cooldown retry!
+                            if n < 3 {
+                                json!({"ok": false, "error": "internal_error"})
+                            } else {
+                                json!({"ok": true, "user_id": "U_RECOVERED", "team": "Krill"})
+                            }
+                        } else if path.starts_with("/users.info") {
+                            json!({"ok": true, "user": {"name": "alice"}})
+                        } else {
+                            json!({"ok": true, "url": ws_url})
+                        };
+                        let body = serde_json::to_vec(&resp).unwrap();
+                        let wire = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                            body.len()
+                        );
+                        sock.write_all(wire.as_bytes()).ok();
+                        sock.write_all(&body).ok();
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let stop_ws = Arc::clone(&stop);
+        let ws_thread = thread::spawn(move || {
+            // Connection 0: drop cleanly BEFORE sending "hello" -> must NEVER report Connected,
+            // and MUST report Disconnected before backoff!
+            let (mut s0, _) = ws_listener.accept().unwrap();
+            accept_ws_test_handshake(&mut s0).unwrap();
+            write_server_frame(&mut s0, true, 0x8, &[0x03, 0xe8]).unwrap();
+            drop(s0);
+
+            // Connection 1: send "hello" then an app_mention referencing U_RECOVERED -> auth.test
+            // retries and strips `<@U_RECOVERED>` cleanly!
+            let (mut s1, _) = ws_listener.accept().unwrap();
+            accept_ws_test_handshake(&mut s1).unwrap();
+            s1.set_read_timeout(Some(Duration::from_secs(3))).ok();
+            write_server_frame(&mut s1, true, 0x1, br#"{"type":"hello"}"#).unwrap();
+            let ev = json!({
+                "envelope_id": "env-rec",
+                "type": "events_api",
+                "payload": {
+                    "team_id": "T1",
+                    "event": {
+                        "type": "app_mention",
+                        "user": "U_ALICE",
+                        "channel": "C_DEV",
+                        "text": "<@U_RECOVERED> hello after auth recovery",
+                        "ts": "500.1"
+                    }
+                }
+            })
+            .to_string();
+            write_server_frame(&mut s1, true, 0x1, ev.as_bytes()).unwrap();
+            read_client_frame(&mut s1).ok();
+            thread::sleep(Duration::from_millis(120));
+            stop_ws.signal();
+        });
+
+        let bot_id = BotId::new("sl-auth-rec").unwrap();
+        let bot = BotConfig::new(bot_id, "SlAuthRec", "claude", 1_000).unwrap();
+        let bridge = Arc::new(StatusCaptureBridge {
+            bot: bot.clone(),
+            statuses: Mutex::new(Vec::new()),
+            dispatched: Mutex::new(Vec::new()),
+        });
+        let bridge_dyn: Arc<dyn ConnectorBridge> = bridge.clone();
+        let router = Arc::new(ConversationRouter::new(Arc::clone(&bridge_dyn)));
+        let sender = Arc::new(SlackSender::new(
+            &format!("http://{api_addr}"),
+            Zeroizing::new("xoxb-rec".to_owned()),
+        ));
+        let timings = SlackLoopTimings {
+            ping_interval: Duration::from_secs(30),
+            pong_timeout: Duration::from_secs(20),
+            healthy_uptime: Duration::from_secs(30),
+            initial_backoff_ms: 40,
+            max_backoff_ms: 200,
+            auth_retry_cooldown: Duration::from_millis(1),
+        };
+        run_slack_loop_with_timings(
+            &bot,
+            &Zeroizing::new("xapp-rec".to_owned()),
+            &sender,
+            &bridge_dyn,
+            &router,
+            &stop,
+            timings,
+        );
+        ws_thread.join().unwrap();
+        api_thread.join().unwrap();
+
+        let states: Vec<ConnectorHealthState> =
+            lock(&bridge.statuses).iter().map(|s| s.state).collect();
+        // Connection 0 dropped without hello: sequence starts Connecting -> Disconnected -> Connecting -> Connected.
+        assert!(states.len() >= 4, "states={states:?}");
+        assert_eq!(states[0], ConnectorHealthState::Connecting);
+        assert_eq!(states[1], ConnectorHealthState::Disconnected);
+        assert_eq!(states[2], ConnectorHealthState::Connecting);
+        assert_eq!(states[3], ConnectorHealthState::Connected);
+
+        let disp = lock(&bridge.dispatched);
+        assert_eq!(disp.len(), 1);
+        assert_eq!(disp[0].text, "hello after auth recovery");
+    }
+
+    #[test]
+    fn handle_events_api_locked_drops_seen_events_before_dispatch_io() {
+        use krill_proto::bots::ExternalConversationLink;
+        use std::sync::Condvar;
+        use std::sync::atomic::AtomicBool;
+
+        struct BlockingChannelBridge {
+            bot: BotConfig,
+            entered_a: (Mutex<bool>, Condvar),
+            release_a: (Mutex<bool>, Condvar),
+            b_dispatched: (Mutex<bool>, Condvar),
+        }
+
+        impl ConnectorBridge for BlockingChannelBridge {
+            fn dispatch_external_message(
+                &self,
+                msg: InboundExternalMessage,
+            ) -> io::Result<DispatchOutcome> {
+                if msg.channel_id == "C_SLOW" {
+                    *lock(&self.entered_a.0) = true;
+                    self.entered_a.1.notify_all();
+                    let mut g = lock(&self.release_a.0);
+                    while !*g {
+                        g = self.release_a.1.wait(g).unwrap();
+                    }
+                } else if msg.channel_id == "C_FAST" {
+                    *lock(&self.b_dispatched.0) = true;
+                    self.b_dispatched.1.notify_all();
+                }
+                Ok(DispatchOutcome {
+                    link: ExternalConversationLink {
+                        id: format!("lnk-{}", msg.channel_id),
+                        bot_id: self.bot.id.clone(),
+                        source: ExternalSource::Slack,
+                        workspace_id: msg.workspace_id,
+                        channel_id: msg.channel_id,
+                        thread_id: msg.thread_id,
+                        session_id: Some(SessionId(55)),
+                        acts_for: ActsFor::Owner,
+                        created_at_ms: 1,
+                        updated_at_ms: 1,
+                    },
+                    session_id: SessionId(55),
+                    started_new_session: false,
+                })
+            }
+            fn check_or_request_access(
+                &self,
+                _: &BotId,
+                _: ExternalSource,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> io::Result<AccessDecision> {
+                Ok(AccessDecision::Allowed)
+            }
+            fn resolve_secret(
+                &self,
+                _: &BotId,
+                _: Option<&str>,
+                _: &str,
+            ) -> io::Result<Option<Zeroizing<String>>> {
+                Ok(None)
+            }
+            fn lookup_or_create_link(
+                &self,
+                bot_id: &BotId,
+                source: ExternalSource,
+                workspace_id: Option<&str>,
+                channel_id: &str,
+                thread_id: Option<&str>,
+                acts_for: ActsFor,
+            ) -> io::Result<ExternalConversationLink> {
+                Ok(ExternalConversationLink {
+                    id: format!("lnk-{channel_id}"),
+                    bot_id: bot_id.clone(),
+                    source,
+                    workspace_id: workspace_id.map(ToOwned::to_owned),
+                    channel_id: channel_id.to_owned(),
+                    thread_id: thread_id.map(ToOwned::to_owned),
+                    session_id: Some(SessionId(55)),
+                    acts_for,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                })
+            }
+            fn reply_orchestration_gate(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<String>,
+                _: &str,
+            ) -> io::Result<()> {
+                Ok(())
+            }
+            fn update_connector_status(&self, _: BotConnectorStatus) {}
+            fn get_bot_config(&self, _: &BotId) -> Option<BotConfig> {
+                Some(self.bot.clone())
+            }
+            fn list_bots(&self) -> Vec<BotConfig> {
+                vec![self.bot.clone()]
+            }
+        }
+
+        let bot_id = BotId::new("sl-nolock").unwrap();
+        let bot = BotConfig::new(bot_id.clone(), "SlNoLock", "claude", 1_000).unwrap();
+        let bridge = Arc::new(BlockingChannelBridge {
+            bot,
+            entered_a: (Mutex::new(false), Condvar::new()),
+            release_a: (Mutex::new(false), Condvar::new()),
+            b_dispatched: (Mutex::new(false), Condvar::new()),
+        });
+        let bridge_dyn: Arc<dyn ConnectorBridge> = bridge.clone();
+        let router = Arc::new(ConversationRouter::new(Arc::clone(&bridge_dyn)));
+        // Point sender to an unreachable localhost port? Better: resolve_sender_name fails fast on
+        // invalid URL or cached name; use an immediate-EOF local listener so resolve_sender_name
+        // returns quickly without waiting on DNS/timeouts.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_addr = listener.local_addr().unwrap();
+        let api_stop = Arc::new(AtomicBool::new(false));
+        let api_stop_bg = Arc::clone(&api_stop);
+        let api_thread = thread::spawn(move || {
+            listener.set_nonblocking(true).ok();
+            while !api_stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).ok();
+                        stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                        let _ = read_http(&mut stream);
+                        let body = r#"{"ok":true,"ts":"999.1","user":{"real_name":"Alice"}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        stream.write_all(resp.as_bytes()).ok();
+                        stream.flush().ok();
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let sender = Arc::new(SlackSender::new(
+            &format!("http://{api_addr}"),
+            Zeroizing::new("xoxb-nolock".to_owned()),
+        ));
+        let seen = Arc::new(Mutex::new(VecDeque::<String>::new()));
+
+        let slow_payload = json!({
+            "team_id": "T1",
+            "event": {
+                "type": "app_mention",
+                "user": "U1",
+                "channel": "C_SLOW",
+                "text": "<@U_BOT> slow task",
+                "ts": "100.1"
+            }
+        });
+        let fast_payload = json!({
+            "team_id": "T1",
+            "event": {
+                "type": "app_mention",
+                "user": "U2",
+                "channel": "C_FAST",
+                "text": "<@U_BOT> fast task",
+                "ts": "100.2"
+            }
+        });
+
+        let bot_id_a = bot_id.clone();
+        let sender_a = Arc::clone(&sender);
+        let bridge_a = Arc::clone(&bridge_dyn);
+        let router_a = Arc::clone(&router);
+        let seen_a = Arc::clone(&seen);
+        let t_slow = thread::spawn(move || {
+            handle_events_api_locked(
+                &bot_id_a,
+                Some("U_BOT"),
+                &sender_a,
+                &bridge_a,
+                &router_a,
+                &slow_payload,
+                &seen_a,
+            );
+        });
+
+        // Wait until slow event is blocked inside `dispatch_external_message`.
+        {
+            let g = lock(&bridge.entered_a.0);
+            let (g, _) = bridge
+                .entered_a
+                .1
+                .wait_timeout_while(g, Duration::from_secs(3), |entered| !*entered)
+                .unwrap();
+            assert!(*g, "slow event must reach dispatch_external_message");
+        }
+
+        // Fast event on another channel MUST complete while slow event is still blocked!
+        let bot_id_b = bot_id.clone();
+        let sender_b = Arc::clone(&sender);
+        let bridge_b = Arc::clone(&bridge_dyn);
+        let router_b = Arc::clone(&router);
+        let seen_b = Arc::clone(&seen);
+        let t_fast = thread::spawn(move || {
+            handle_events_api_locked(
+                &bot_id_b,
+                Some("U_BOT"),
+                &sender_b,
+                &bridge_b,
+                &router_b,
+                &fast_payload,
+                &seen_b,
+            );
+        });
+        {
+            let g = lock(&bridge.b_dispatched.0);
+            let (g, _) = bridge
+                .b_dispatched
+                .1
+                .wait_timeout_while(g, Duration::from_secs(3), |done| !*done)
+                .unwrap();
+            assert!(
+                *g,
+                "seen_events lock must NOT be held across dispatch I/O and block other channels"
+            );
+        }
+
+        // Duplicate slow event must still be deduplicated cleanly while slow event is running.
+        assert!(lock(&seen).iter().any(|k| k == "C_SLOW:100.1"));
+        assert!(lock(&seen).iter().any(|k| k == "C_FAST:100.2"));
+
+        *lock(&bridge.release_a.0) = true;
+        bridge.release_a.1.notify_all();
+        t_fast.join().unwrap();
+        t_slow.join().unwrap();
+        api_stop.store(true, Ordering::Release);
+        api_thread.join().unwrap();
     }
 }

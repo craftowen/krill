@@ -206,6 +206,22 @@ impl Feed {
         drop(old_sub);
     }
 
+    fn note_chat_poll(&self, session: u64, next_offset: u64) {
+        let mut state = lock(&self.state);
+        if state.stopped {
+            return;
+        }
+        if let Some(sub) = state.chat_sub.as_mut()
+            && sub.session == session
+            && sub.stale_notified_offset.is_some()
+        {
+            sub.offset = next_offset;
+            sub.stale_notified_offset = None;
+            sub.next_tick = Instant::now() + CHAT_FALLBACK_TICK;
+            self.changed.notify_all();
+        }
+    }
+
     fn observe(self: &Arc<Self>, request: Option<u64>, etag: &str, rev: u64) -> u64 {
         let mut state = lock(&self.state);
         if rev >= state.rev {
@@ -472,6 +488,12 @@ pub(super) fn unsubscribe_chat(session: u64) {
     }
 }
 
+pub(super) fn note_chat_poll(session: u64, next_offset: u64) {
+    if let Some(feed) = CURRENT.with(|current| current.borrow().clone()) {
+        feed.note_chat_poll(session, next_offset);
+    }
+}
+
 /// 바뀐 스냅샷 푸시. 기존 응답과 같은 Workflow 프레임이고 JSON이 `{"push":`로 시작해 응답(`{"data"`/`{"ok"`)과 구별된다.
 fn push(mut value: Value, rev: u64) -> Option<(Vec<u8>, String)> {
     if value.get("unchanged").and_then(Value::as_bool) == Some(true) {
@@ -711,6 +733,19 @@ mod tests {
                 .stale_notified_offset,
             None
         );
+        // M-11: note_chat_poll also clears stale_notified_offset even when offset is unchanged.
+        lock(&feed.state)
+            .chat_sub
+            .as_mut()
+            .unwrap()
+            .stale_notified_offset = Some(256);
+        feed.note_chat_poll(99, 256);
+        {
+            let state = lock(&feed.state);
+            let sub = state.chat_sub.as_ref().unwrap();
+            assert_eq!(sub.stale_notified_offset, None);
+            assert_eq!(sub.offset, 256);
+        }
         feed.stop();
     }
 }

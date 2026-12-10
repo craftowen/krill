@@ -62,6 +62,10 @@ impl DerefMut for SidebarGroup {
 
 /// Per-host sidebar bots synchronization state (isolated retries, backoff, and capability cache).
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent host sync flags for in_flight, dirty, probed, and groups_synced"
+)]
 pub(super) struct HostBotsState {
     pub target: Option<HostTarget>,
     pub transport_epoch: u64,
@@ -69,6 +73,8 @@ pub(super) struct HostBotsState {
     pub in_flight: bool,
     pub dirty: bool,
     pub probed: bool,
+    /// True once a healthy daemon refresh has synced `groups` for this host (`S-13`).
+    pub groups_synced: bool,
     /// Cached daemon version when it lacks `FEAT_BOTS`, plus timestamp of check.
     pub unsupported: Option<(String, std::time::Instant)>,
     pub consecutive_failures: u32,
@@ -78,6 +84,13 @@ pub(super) struct HostBotsState {
     pub last_error: Option<String>,
     pub retry_task: Option<Task<()>>,
 }
+
+#[cfg(test)]
+pub(super) type ResumeBotSessionOverride = std::sync::Arc<
+    dyn Fn(&HostId, krill_proto::SessionId) -> std::io::Result<krill_proto::SessionId>
+        + Send
+        + Sync,
+>;
 
 /// A dialog to build at the start of the next render (it needs the window).
 #[derive(Debug, Clone)]
@@ -163,6 +176,9 @@ pub(super) struct BotUi {
     /// Group waiting for "Delete group" confirmation.
     pub delete_group: Option<(HostId, krill_proto::bots::BotGroupChat)>,
     pub delete_focus: Option<FocusHandle>,
+    /// Test hook for resuming a specific dormant secondary bot session (`S-02`).
+    #[cfg(test)]
+    pub resume_bot_session_override: Option<ResumeBotSessionOverride>,
     /// Focus handle captured when a bot dialog opens; `Some` doubles as "dialog was open".
     pub dialog_restore_focus: Option<FocusHandle>,
     pub spinners: ui::status::SpinnerSlots,
@@ -463,7 +479,15 @@ impl Shell {
                 // No kickoff turn: the chat opens empty and the bot first answers its owner's
                 // first message (its instructions ride in the agent's system prompt).
                 self.open_bot_home_on(host, bot.id.clone(), None, cx);
-                self.refresh_bots_for_host(host, true, cx);
+                // S-05: If `start_bot_session_in_on` is already in flight, let its post-start
+                // refresh update the sidebar so a competing pre-start fetch cannot wipe bindings.
+                if !self
+                    .bot_ui
+                    .opening
+                    .contains(&(host.clone(), bot.id.clone()))
+                {
+                    self.refresh_bots_for_host(host, true, cx);
+                }
                 cx.notify();
             }
         }
@@ -511,6 +535,12 @@ impl Shell {
         .bots;
         let entry = self.bot_ui.hosts.entry(host.clone()).or_default();
         entry.probed = true;
+        // S-05: Invalidate any older in-flight snapshot fetch started before this bot existed so
+        // its stale result cannot overwrite the optimistic bot entry.
+        entry.generation = entry.generation.wrapping_add(1);
+        entry.in_flight = false;
+        entry.dirty = false;
+        self.bot_ui.host_tasks.remove(host);
         for r in row {
             if !entry.snapshot.bots.iter().any(|b| b.id == r.id) {
                 entry.snapshot.bots.insert(0, r.clone());
@@ -642,8 +672,8 @@ impl Shell {
             .sidebar_bots
             .iter()
             .find(|b| &b.host == host && b.id == bot_id);
-        // krilld won't start a paused bot; say so in the app's words.
-        if bot.is_some_and(|b| b.paused) && kickoff.is_none() {
+        // krilld won't start a paused bot; say so in the app's words (S-19: even with kickoff).
+        if bot.is_some_and(|b| b.paused) {
             self.clear_pending_draft_for(host, &bot_id);
             if let Some(pane) = target_pane {
                 self.clear_split_launcher_launching(pane);
@@ -739,21 +769,29 @@ impl Shell {
                                 row.sessions.insert(at, new_summary.clone());
                             }
                         }
-                        if let Some(entry) = this.bot_ui.hosts.get_mut(&host)
-                            && let Some(row) =
+                        if let Some(entry) = this.bot_ui.hosts.get_mut(&host) {
+                            if let Some(row) =
                                 entry.snapshot.bots.iter_mut().find(|b| b.id == bot_id)
-                        {
-                            if let Some(existing) =
-                                row.sessions.iter_mut().find(|s| s.session_id == session_id)
                             {
-                                existing.live = true;
-                                existing.pid = pid;
-                                existing.last_error = None;
-                            } else {
-                                let at = usize::from(has_live_home);
-                                row.sessions.insert(at, new_summary);
+                                if let Some(existing) =
+                                    row.sessions.iter_mut().find(|s| s.session_id == session_id)
+                                {
+                                    existing.live = true;
+                                    existing.pid = pid;
+                                    existing.last_error = None;
+                                } else {
+                                    let at = usize::from(has_live_home);
+                                    row.sessions.insert(at, new_summary);
+                                }
                             }
+                            // S-05: Bump generation & clear stale in-flight flag so any fetch
+                            // started before `StartBotSession` completed is discarded instead of
+                            // wiping the newly registered session binding.
+                            entry.generation = entry.generation.wrapping_add(1);
+                            entry.in_flight = false;
+                            entry.dirty = false;
                         }
+                        this.bot_ui.host_tasks.remove(&host);
                         let resolved_meta = bot_meta.or_else(|| {
                             this.sidebar_bots
                                 .iter()
@@ -775,12 +813,160 @@ impl Shell {
                         this.refresh_bots_for_host(&host, true, cx);
                     }
                     Ok(_) => {
+                        tracing::warn!(
+                            host = %opening_key.0,
+                            bot_id = %opening_key.1,
+                            "start bot session returned unexpected daemon response"
+                        );
                         this.clear_pending_draft_for(&opening_key.0, &opening_key.1);
                         this.notice = Some(text::NB_CREATED_NOT_OPENED.format(&[("name", &name)]));
                     }
                     Err(err) => {
+                        tracing::warn!(
+                            host = %opening_key.0,
+                            bot_id = %opening_key.1,
+                            error = %err,
+                            "start bot session failed"
+                        );
                         this.clear_pending_draft_for(&opening_key.0, &opening_key.1);
                         this.notice = Some(err);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Resumes a specific dormant/exited non-Home bot chat session in place (`S-02`) without
+    /// calling `StartBotSession` (which would hijack Home or spawn an unrelated empty chat).
+    pub(super) fn resume_bot_chat_session_in_pane_on(
+        &mut self,
+        host: &HostId,
+        bot_id: &BotId,
+        old_session: krill_proto::SessionId,
+        pane: krill_app_core::layout::PaneId,
+        cx: &mut Context<Self>,
+    ) {
+        use krill_proto::os::ffi::OsStrExt as _;
+        let bot = self
+            .sidebar_bots
+            .iter()
+            .find(|b| &b.host == host && &b.id == bot_id)
+            .cloned();
+        if bot.as_ref().is_some_and(|b| b.paused) {
+            self.notice = Some(text::OPEN_CHAT_PAUSED_TOOLTIP.get().to_owned());
+            cx.notify();
+            return;
+        }
+        #[cfg(test)]
+        let test_override = self.bot_ui.resume_bot_session_override.clone();
+        let target_opt = match self.resolved_target_for_host(host) {
+            ResolvedHostTarget::Offline => None,
+            ResolvedHostTarget::Target(t) => Some(*t),
+            ResolvedHostTarget::Local => krill_app_core::hosts::HostTarget::local_dev().ok(),
+        };
+        #[cfg(test)]
+        let has_transport = test_override.is_some() || target_opt.is_some();
+        #[cfg(not(test))]
+        let has_transport = target_opt.is_some();
+        if !has_transport {
+            self.notice = Some(text::DAEMON_UNAVAILABLE.get().to_owned());
+            cx.notify();
+            return;
+        }
+        let opening_key = (host.clone(), bot_id.clone());
+        if !self.bot_ui.opening.insert(opening_key.clone()) {
+            return;
+        }
+        let folder = bot
+            .as_ref()
+            .and_then(|b| Self::bot_folder_on(host, b))
+            .or_else(|| {
+                self.sidebar
+                    .read(cx)
+                    .folder_on(host, old_session)
+                    .map(std::path::Path::to_path_buf)
+            })
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let create = krill_proto::control::Create {
+            account: None,
+            program: krill_proto::control::Program::Login,
+            cwd: folder.as_os_str().as_bytes().to_vec(),
+            cols: krill_app_core::pane::SIZE.0,
+            rows: krill_app_core::pane::SIZE.1,
+        };
+        let host_owned = host.clone();
+        let bot_id_owned = bot_id.clone();
+        cx.spawn(async move |this, cx| {
+            #[cfg(test)]
+            let host_for_bg = host_owned.clone();
+            let resumed = cx
+                .background_executor()
+                .spawn(async move {
+                    #[cfg(test)]
+                    if let Some(override_fn) = test_override {
+                        return override_fn(&host_for_bg, old_session);
+                    }
+                    let Some(target) = target_opt else {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::NotConnected,
+                            text::DAEMON_UNAVAILABLE.get(),
+                        ));
+                    };
+                    krill_app_core::pane::resume_session_with_launch(
+                        &target,
+                        Some(old_session),
+                        &create,
+                    )
+                    .map(|(new_sid, _)| new_sid)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.bot_ui.opening.remove(&opening_key);
+                match resumed {
+                    Ok(new_sid) => {
+                        if new_sid != old_session {
+                            this.sidebar.update(cx, |sidebar, cx| {
+                                sidebar.rebind_bot_session(&host_owned, old_session, new_sid, cx);
+                            });
+                            this.rebind_bot_session_ui(&host_owned, old_session, new_sid);
+                            if let Some(entry) = this.bot_ui.hosts.get_mut(&host_owned) {
+                                entry.generation = entry.generation.wrapping_add(1);
+                                entry.in_flight = false;
+                                entry.dirty = false;
+                            }
+                            this.bot_ui.host_tasks.remove(&host_owned);
+                            this.change_with_policy_and_hook(
+                                true,
+                                super::close::Policy::Preserve,
+                                cx,
+                                |l| l.rebind_session(&host_owned, old_session, new_sid),
+                                |this, rebound_panes| {
+                                    this.rebind_chat_session(
+                                        &host_owned,
+                                        old_session,
+                                        new_sid,
+                                        &rebound_panes,
+                                    );
+                                },
+                            );
+                            this.on_chat_session_rebound(&host_owned, old_session, new_sid, cx);
+                        } else if this.layout.pane_exists(pane) {
+                            this.poll_session_chat(pane, new_sid, cx);
+                        }
+                        this.refresh_bots_for_host(&host_owned, true, cx);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            host = %host_owned,
+                            bot_id = %bot_id_owned,
+                            session = old_session.0,
+                            error = %err,
+                            "secondary bot chat resume failed"
+                        );
+                        this.notice = Some(err.to_string());
                     }
                 }
                 cx.notify();
@@ -842,10 +1028,24 @@ impl Shell {
             self.live.remove(&pane);
             self.creations.remove(&pane);
         }
+        // S-02: Only migrate transcript + bot UI session state when replacing the same bot's
+        // Home session lineage (never graft an unrelated secondary chat's transcript onto a fresh
+        // or different session). Note: check `old_sid`'s own `kind == Home` (not index-0
+        // `is_bot_home_session_record`) because `start_bot_session_in_on` may have already
+        // inserted the new live Home session ahead of `old_sid`.
         if prev_host == *host
             && let Some(old_sid) = prev_session
             && old_sid != session
+            && bot.as_ref().is_some_and(|b| {
+                b.sessions.iter().any(|s| {
+                    s.session_id == old_sid && s.kind == krill_proto::bots::BotSessionKind::Home
+                })
+            })
         {
+            self.sidebar.update(cx, |sb, cx| {
+                sb.rebind_bot_session(host, old_sid, session, cx);
+            });
+            self.rebind_bot_session_ui(host, old_sid, session);
             self.rebind_chat_session(host, old_sid, session, &[pane]);
             self.on_chat_session_rebound(host, old_sid, session, cx);
         }
@@ -1047,6 +1247,21 @@ impl Shell {
                     }
                     Ok(_) => {}
                     Err(err) => {
+                        // S-17: Roll back optimistic `paused` across sidebar_bots, host snapshot,
+                        // and chat.cached_bots so a failed toggle never sticks stale UI state.
+                        if let Some(b) = this
+                            .sidebar_bots
+                            .iter_mut()
+                            .find(|b| b.host == host_owned && b.id == revert_id)
+                        {
+                            b.paused = !paused;
+                        }
+                        if let Some(entry) = this.bot_ui.hosts.get_mut(&host_owned)
+                            && let Some(b) =
+                                entry.snapshot.bots.iter_mut().find(|b| b.id == revert_id)
+                        {
+                            b.paused = !paused;
+                        }
                         this.set_cached_bot_paused(&host_owned, &revert_id, !paused);
                         this.notice = Some(err);
                     }
@@ -1181,6 +1396,40 @@ impl Shell {
         self.bot_ui.avatars.remove(&key);
         self.bot_ui.folded.remove(&key);
         self.bot_ui.up_next_unseen.remove(&key);
+        // S-13: Purge per-bot chat notes/souls/tasks and prune deleted bot from group caches,
+        // closing any group tabs whose last member was deleted.
+        self.chat.bot_notes.remove(&key);
+        self.chat.bot_souls.remove(&key);
+        self.chat.bot_notes_tasks.remove(&key);
+        let mut emptied_groups: Vec<String> = Vec::new();
+        for g in &mut self.sidebar_groups {
+            if &g.host == host {
+                let had_member = g.group.bot_ids.iter().any(|id| id == bot_id);
+                g.group.bot_ids.retain(|id| id != bot_id);
+                if had_member && g.group.bot_ids.is_empty() {
+                    emptied_groups.push(g.group.id.clone());
+                }
+            }
+        }
+        self.sidebar_groups
+            .retain(|g| !(&g.host == host && emptied_groups.contains(&g.group.id)));
+        if let Some(entry) = self.bot_ui.hosts.get_mut(host) {
+            for g in &mut entry.groups {
+                let had_member = g.group.bot_ids.iter().any(|id| id == bot_id);
+                g.group.bot_ids.retain(|id| id != bot_id);
+                if had_member && g.group.bot_ids.is_empty() && !emptied_groups.contains(&g.group.id)
+                {
+                    emptied_groups.push(g.group.id.clone());
+                }
+            }
+            entry
+                .groups
+                .retain(|g| !emptied_groups.contains(&g.group.id));
+        }
+        for gid in &emptied_groups {
+            self.close_panes_for_group(host, gid, cx);
+        }
+        self.invalidate_group_rooms(Some(host), None);
         if self
             .bot_ui
             .renaming

@@ -17,7 +17,7 @@ use krill_proto::bots::{
 
 use super::rpc::{
     BOT_RUNTIMES, BotRpcCall, call_checked, effort_label, effort_options_for_model,
-    runtime_display_label, runtime_models,
+    runtime_display_label, runtime_models, unexpected_response_error,
 };
 use crate::hosts::HostId;
 use crate::i18n::catalog::bots as text;
@@ -211,6 +211,17 @@ impl BotAgentSetup {
         }
     }
 
+    pub fn retry_probe_hosts<E: 'static>(
+        &mut self,
+        lens: fn(&mut E) -> Option<&mut Self>,
+        cx: &mut Context<E>,
+    ) {
+        self.blocked
+            .retain(|_, reason| !matches!(reason, Blocked::Unreachable));
+        self.probe_hosts(lens, cx);
+        cx.notify();
+    }
+
     pub fn select_host<E: 'static>(
         &mut self,
         id: &HostId,
@@ -359,7 +370,14 @@ impl BotAgentSetup {
                 }
                 setup.discovered = Some(match reply {
                     Ok(BotRpcResponse::AgentModels(models)) => models,
-                    _ => BotAgentModels::default(),
+                    Ok(_) => BotAgentModels {
+                        models: Vec::new(),
+                        reason: Some(unexpected_response_error()),
+                    },
+                    Err(err) => BotAgentModels {
+                        models: Vec::new(),
+                        reason: Some(err),
+                    },
                 });
                 cx.notify();
             })
@@ -514,7 +532,10 @@ pub fn blocked_host_row(label: &SharedString, blocked: &Blocked, cx: &App) -> gp
             text::NB_HOST_NO_BOTS_VERSION.format(&[("host", label), ("version", version)]),
             Some(text::NB_HOST_UPDATE_ACTION.get()),
         ),
-        Blocked::Unreachable => (text::NB_HOST_UNREACHABLE.format(&[("host", label)]), None),
+        Blocked::Unreachable => (
+            text::NB_HOST_UNREACHABLE.format(&[("host", label)]),
+            Some(text::RETRY.get()),
+        ),
     };
     div()
         .w_full()
@@ -647,9 +668,17 @@ pub fn render_computer_picker<E: 'static>(
                         let label = host.label.clone();
                         let blocked = blocked.clone();
                         PopupMenuItem::element(move |_, cx| blocked_host_row(&label, &blocked, cx))
-                            .disabled(!update)
                             .on_click(move |_, _, cx| {
-                                this.update(cx, on_update_host).ok();
+                                if update {
+                                    this.update(cx, on_update_host).ok();
+                                } else {
+                                    this.update(cx, |v, cx| {
+                                        if let Some(s) = lens(v) {
+                                            s.retry_probe_hosts(lens, cx);
+                                        }
+                                    })
+                                    .ok();
+                                }
                             })
                     }
                 };
@@ -1008,13 +1037,46 @@ fn render_agent_popover_body<E: 'static>(
         );
     }
     if let Some(n) = notice {
+        let can_retry = setup.discovered.is_some();
+        let retry_id: SharedString = format!("{prefix}-model-retry").into();
+        let retry_sel = retry_id.to_string();
         model_list = model_list.child(
             div()
                 .px_2()
                 .py_1()
-                .text_size(ui::TEXT_XS)
-                .text_color(p.muted_foreground)
-                .child(n),
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(ui::TEXT_XS)
+                        .text_color(p.muted_foreground)
+                        .child(n),
+                )
+                .when(can_retry, |d| {
+                    d.child(
+                        div()
+                            .id(retry_id)
+                            .debug_selector(move || retry_sel.clone())
+                            .role(gpui::Role::Button)
+                            .tab_index(0)
+                            .cursor_pointer()
+                            .flex_none()
+                            .text_size(ui::TEXT_XS)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.foreground)
+                            .underline()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(s) = lens(this) {
+                                    s.load_models(lens, cx);
+                                }
+                            }))
+                            .child(text::RETRY.get()),
+                    )
+                }),
         );
     }
 
@@ -1165,18 +1227,42 @@ pub fn render_runs_on_picker<E: 'static>(
     };
 
     let fields = variant == RunsOnVariant::Fields;
+    let is_unreachable = matches!(setup.current_blocked(), Some(Blocked::Unreachable));
     let computer_error = show_submit_feedback
         .then(|| blocked_computer_error(setup.current_blocked()))
         .flatten();
     let agent_invalid = show_submit_feedback
         && (available_runtimes(setup.host_is_local, cx).is_empty()
             || !setup.is_runtime_available(cx));
-    let computer_hint = if fields || computer_error.is_some() {
+    let computer_hint = if fields || computer_error.is_some() || is_unreachable {
         None
     } else {
         Some(text::NB_COMPUTER_HINT.get())
     };
     let computer_err_sel = format!("{prefix}-computer-error");
+    let host_retry_id: SharedString = format!("{prefix}-host-retry").into();
+    let host_retry_sel = host_retry_id.to_string();
+    let unreachable_banner = (is_unreachable && computer_error.is_none())
+        .then(|| text::NB_HOST_UNREACHABLE.format(&[("host", setup.host_label.as_ref())]));
+    let mut retry_btn = is_unreachable.then(|| {
+        div()
+            .id(host_retry_id)
+            .debug_selector(move || host_retry_sel.clone())
+            .role(gpui::Role::Button)
+            .tab_index(0)
+            .cursor_pointer()
+            .flex_none()
+            .text_size(ui::TEXT_XS)
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(p.foreground)
+            .underline()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(s) = lens(this) {
+                    s.retry_probe_hosts(lens, cx);
+                }
+            }))
+            .child(text::RETRY.get())
+    });
     let computer_col = div()
         .min_w_0()
         .when(fields, gpui::Styled::flex_1)
@@ -1195,12 +1281,38 @@ pub fn render_runs_on_picker<E: 'static>(
         ))
         .children(computer_error.map(|err| {
             div()
-                .id(SharedString::from(computer_err_sel.clone()))
-                .debug_selector(move || computer_err_sel.clone())
-                .role(gpui::Role::Alert)
-                .text_size(ui::TEXT_XS)
-                .text_color(p.destructive)
-                .child(err)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .id(SharedString::from(computer_err_sel.clone()))
+                        .debug_selector(move || computer_err_sel.clone())
+                        .role(gpui::Role::Alert)
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(ui::TEXT_XS)
+                        .text_color(p.destructive)
+                        .child(err),
+                )
+                .children(retry_btn.take())
+        }))
+        .children(unreachable_banner.map(|msg| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(ui::TEXT_XS)
+                        .text_color(p.muted_foreground)
+                        .child(msg),
+                )
+                .children(retry_btn.take())
         }))
         .children(computer_hint.map(|h| {
             div()

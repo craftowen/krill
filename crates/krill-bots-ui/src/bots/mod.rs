@@ -537,6 +537,7 @@ impl View {
             self.settings.models_loading_for = None;
             self.settings.models_retry_after.clear();
             self.settings.agent_models = None;
+            self.settings.models_error = None;
             self.sessions_task = None;
             self.item_task = None;
             self.mark_items_seen_task = None;
@@ -924,6 +925,9 @@ impl View {
                             .is_some_and(|id| this.bots.iter().any(|b| &b.id == id));
                         this.emit_badge(cx);
                         this.emit_sessions_changed(cx);
+                        if this.group_panel.active {
+                            this.refresh_group_panel_items(cx);
+                        }
                         if effective_valid && let Some(bot_id) = this.selected_bot_id.clone() {
                             if let Some(cfg) = this.bots.iter().find(|b| b.id == bot_id).cloned() {
                                 this.soul_memory.sync_config_from_bot_if_clean(&cfg, cx);
@@ -2990,6 +2994,7 @@ impl View {
                                         SharedString::from(format!("bots-chat-focus-{idx}")),
                                         text::CHAT_FOCUS_BTN.get(),
                                     )
+                                    .disabled(!sess.live && !rpc::is_home_chat_session(sess))
                                     .on_click(cx.listener(
                                         move |_, _, _, cx| {
                                             cx.emit(OpenSession {
@@ -3018,7 +3023,7 @@ impl View {
                                         SharedString::from(format!("bots-chat-again-{idx}")),
                                         text::CHAT_RUN_AGAIN_BTN.get(),
                                     )
-                                    .disabled(self.chats.loading || bot.paused)
+                                    .disabled(self.chats.loading || bot.paused || !sess.live)
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
                                             this.send_bot_run_again(bid_again.clone(), sid, cx);
@@ -3030,7 +3035,7 @@ impl View {
                                         SharedString::from(format!("bots-chat-takeover-{idx}")),
                                         text::CHAT_TAKEOVER_BTN.get(),
                                     )
-                                    .disabled(self.chats.loading || bot.paused)
+                                    .disabled(self.chats.loading || bot.paused || !sess.live)
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
                                             this.take_over_workspace(bid_take.clone(), sid, cx);
@@ -3042,7 +3047,7 @@ impl View {
                                         SharedString::from(format!("bots-chat-reset-{idx}")),
                                         text::CHAT_RESET_BTN.get(),
                                     )
-                                    .disabled(self.chats.loading || bot.paused)
+                                    .disabled(self.chats.loading)
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
                                             this.reset_bot_chat(bid_reset.clone(), Some(sid), cx);

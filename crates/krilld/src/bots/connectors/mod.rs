@@ -13,15 +13,15 @@ pub mod slack;
 pub mod telegram;
 pub mod ws_client;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::hash::{Hash as _, Hasher as _};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
-use std::time::Duration;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use krill_proto::SessionId;
 use krill_proto::bots::{
@@ -197,6 +197,13 @@ pub trait ConnectorBridge: Send + Sync {
         Ok(None)
     }
 
+    /// Lists persisted [`ExternalConversationLink`] records (optionally scoped to `bot_id`),
+    /// used to seed participated thread membership across restarts and resolve Discord threads
+    /// on transient REST lookup failures.
+    fn list_links(&self, _bot_id: Option<&BotId>) -> io::Result<Vec<ExternalConversationLink>> {
+        Ok(Vec::new())
+    }
+
     /// Retries a failed or restart-interrupted bot turn on `link_id` (fenced by `turn_seq`) and
     /// preserves any queued messages behind it so they drain automatically (Orca #47233, #47898).
     fn resume_failed_external_turn(
@@ -208,6 +215,36 @@ pub trait ConnectorBridge: Send + Sync {
         _sender_name: &str,
     ) -> io::Result<ExternalResumeResult> {
         Ok(ExternalResumeResult::NotFailed)
+    }
+
+    /// Hooked variant of [`Self::resume_failed_external_turn`] invoking `on_bound` BEFORE PTY
+    /// delivery or `bot-preamble` spawn and `on_rollback` on delivery failure so active turn
+    /// registration never races fast hooks or fast failures.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors resume_failed_external_turn plus pre-delivery registration hooks"
+    )]
+    fn resume_failed_external_turn_with_hooks(
+        &self,
+        bot_id: &BotId,
+        link_id: &str,
+        turn_seq: u64,
+        sender_id: &str,
+        sender_name: &str,
+        on_bound: &mut dyn FnMut(SessionId, Option<u64>),
+        _on_rollback: &mut dyn FnMut(SessionId, Option<u64>),
+    ) -> io::Result<ExternalResumeResult> {
+        let res =
+            self.resume_failed_external_turn(bot_id, link_id, turn_seq, sender_id, sender_name)?;
+        if let ExternalResumeResult::Resumed {
+            session_id,
+            turn_seq: resumed_seq,
+            ..
+        } = &res
+        {
+            on_bound(*session_id, (*resumed_seq > 0).then_some(*resumed_seq));
+        }
+        Ok(res)
     }
 }
 
@@ -249,18 +286,54 @@ pub(crate) fn policy_for_api_base(api_base: &str) -> http_client::SsrfPolicy {
     }
 }
 
-/// Condvar-backed cooperative stop signal waking backoff sleeps AND aborting blocking polls.
+const WORKER_JOIN_TIMEOUT: Duration = Duration::from_secs(3);
+const INBOUND_DISPATCH_MAX_WORKERS: usize = 4;
+const INBOUND_DISPATCH_MAX_QUEUED: usize = 128;
+const INBOUND_DISPATCH_STACK_SIZE: usize = 256 * 1024;
+pub(crate) const INBOUND_DISPATCH_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// RAII registration of an in-flight TCP socket slot on [`StopFlag`] so concurrent HTTP/WS
+/// calls are all cancelled immediately on stop without clobbering each other's cancel slots.
+pub(crate) struct StopSocketSlot {
+    stop: Arc<StopFlag>,
+    slot: http_client::RequestCancelSlot,
+}
+
+impl StopSocketSlot {
+    pub(crate) fn slot(&self) -> &http_client::RequestCancelSlot {
+        &self.slot
+    }
+}
+
+impl Drop for StopSocketSlot {
+    fn drop(&mut self) {
+        let mut list = lock(&self.stop.extra_sockets);
+        list.retain(|s| !Arc::ptr_eq(s, &self.slot));
+    }
+}
+
+/// Condvar-backed cooperative stop signal waking backoff sleeps AND aborting blocking polls/HTTP/WS.
 #[derive(Debug, Default)]
 pub(crate) struct StopFlag {
     stopped: Mutex<bool>,
     changed: Condvar,
+    fatal: AtomicBool,
     cancel_flag: Arc<AtomicBool>,
     active_socket: http_client::RequestCancelSlot,
+    extra_sockets: Mutex<Vec<http_client::RequestCancelSlot>>,
 }
 
 impl StopFlag {
     pub(crate) fn is_stopped(&self) -> bool {
         *lock(&self.stopped)
+    }
+
+    pub(crate) fn mark_fatal(&self) {
+        self.fatal.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_fatal(&self) -> bool {
+        self.fatal.load(Ordering::Acquire)
     }
 
     pub(crate) fn cancel_flag(&self) -> &Arc<AtomicBool> {
@@ -271,11 +344,29 @@ impl StopFlag {
         &self.active_socket
     }
 
+    pub(crate) fn register_socket_slot(self: &Arc<Self>) -> StopSocketSlot {
+        let slot: http_client::RequestCancelSlot = Arc::new(Mutex::new(None));
+        {
+            lock(&self.extra_sockets).push(Arc::clone(&slot));
+        }
+        if self.is_stopped() {
+            http_client::cancel_active_request(&slot);
+        }
+        StopSocketSlot {
+            stop: Arc::clone(self),
+            slot,
+        }
+    }
+
     pub(crate) fn signal(&self) {
         self.cancel_flag.store(true, Ordering::Release);
         *lock(&self.stopped) = true;
         self.changed.notify_all();
         http_client::cancel_active_request(&self.active_socket);
+        let slots: Vec<http_client::RequestCancelSlot> = lock(&self.extra_sockets).clone();
+        for slot in slots {
+            http_client::cancel_active_request(&slot);
+        }
     }
 
     pub(crate) fn wait(&self, delay: Duration) -> bool {
@@ -288,9 +379,224 @@ impl StopFlag {
     }
 }
 
+/// Condvar signal set by a worker thread's RAII guard upon exit (normal or panic) so callers
+/// can perform bounded joins without ever blocking `reload_lock` indefinitely.
+#[derive(Debug, Default)]
+pub(crate) struct WorkerDoneSignal {
+    done: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl WorkerDoneSignal {
+    pub(crate) fn mark_done(&self) {
+        *lock(&self.done) = true;
+        self.cv.notify_all();
+    }
+
+    pub(crate) fn wait_until(&self, deadline: Instant) -> bool {
+        let guard = lock(&self.done);
+        if *guard {
+            return true;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return false;
+        }
+        let (guard, _) = self
+            .cv
+            .wait_timeout_while(guard, rem, |done| !*done)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard
+    }
+}
+
+pub(crate) struct WorkerDoneGuard(Arc<WorkerDoneSignal>);
+
+impl WorkerDoneGuard {
+    pub(crate) fn new(signal: Arc<WorkerDoneSignal>) -> Self {
+        Self(signal)
+    }
+}
+
+impl Drop for WorkerDoneGuard {
+    fn drop(&mut self) {
+        self.0.mark_done();
+    }
+}
+
+type InboundJob = Box<dyn FnOnce() + Send + 'static>;
+
+struct DispatcherState {
+    pending: VecDeque<(String, InboundJob)>,
+    in_flight_keys: BTreeSet<String>,
+    active_workers: usize,
+    closed: bool,
+}
+
+/// Strictly-lazy bounded executor offloading inbound message & interaction dispatch from
+/// WS/polling loops while preserving per-conversation FIFO ordering and isolating panics.
+pub(crate) struct InboundDispatcher {
+    state: Arc<Mutex<DispatcherState>>,
+    idle_cv: Arc<Condvar>,
+    max_workers: usize,
+    max_queued: usize,
+    thread_prefix: String,
+}
+
+impl InboundDispatcher {
+    pub(crate) fn new(thread_prefix: impl Into<String>) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(DispatcherState {
+                pending: VecDeque::new(),
+                in_flight_keys: BTreeSet::new(),
+                active_workers: 0,
+                closed: false,
+            })),
+            idle_cv: Arc::new(Condvar::new()),
+            max_workers: INBOUND_DISPATCH_MAX_WORKERS,
+            max_queued: INBOUND_DISPATCH_MAX_QUEUED,
+            thread_prefix: thread_prefix.into(),
+        }
+    }
+
+    /// Enqueues `job` under conversation `key` (FIFO per key, parallel across distinct keys).
+    /// Returns `false` if the dispatcher is closed or its bounded queue is full.
+    pub(crate) fn submit<F>(&self, key: String, job: F) -> bool
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let spawn_needed = {
+            let mut st = lock(&self.state);
+            if st.closed || st.pending.len() >= self.max_queued {
+                return false;
+            }
+            let runnable = !st.in_flight_keys.contains(&key);
+            st.pending.push_back((key, Box::new(job)));
+            if runnable && st.active_workers < self.max_workers {
+                st.active_workers = st.active_workers.saturating_add(1);
+                true
+            } else {
+                false
+            }
+        };
+
+        if spawn_needed {
+            let state = Arc::clone(&self.state);
+            let idle_cv = Arc::clone(&self.idle_cv);
+            let prefix = self.thread_prefix.clone();
+            let thread_name = format!("{prefix}-disp");
+            let spawned = thread::Builder::new()
+                .name(thread_name)
+                .stack_size(INBOUND_DISPATCH_STACK_SIZE)
+                .spawn(move || {
+                    run_inbound_dispatcher_worker(&state, &idle_cv, &prefix);
+                });
+            if spawned.is_err() {
+                // Thread spawn failed (e.g. OS resource cap): keep invariant intact and run inline
+                // only if no other worker thread is alive to drain the queue.
+                let run_inline = {
+                    let mut st = lock(&self.state);
+                    st.active_workers = st.active_workers.saturating_sub(1);
+                    if st.active_workers == 0 {
+                        st.active_workers = 1;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if run_inline {
+                    run_inbound_dispatcher_worker(&self.state, &self.idle_cv, &self.thread_prefix);
+                }
+            }
+        }
+        true
+    }
+
+    /// Rejects new jobs, drops unstarted queued jobs, and waits up to `timeout` for active jobs.
+    pub(crate) fn shutdown_and_drain(&self, timeout: Duration) {
+        let mut st = lock(&self.state);
+        st.closed = true;
+        st.pending.clear();
+        if st.active_workers == 0 || timeout.is_zero() {
+            return;
+        }
+        let (_guard, _) = self
+            .idle_cv
+            .wait_timeout_while(st, timeout, |s| s.active_workers > 0)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+
+fn run_inbound_dispatcher_worker(
+    state: &Arc<Mutex<DispatcherState>>,
+    idle_cv: &Arc<Condvar>,
+    prefix: &str,
+) {
+    struct ActiveWorkerGuard {
+        state: Arc<Mutex<DispatcherState>>,
+        idle_cv: Arc<Condvar>,
+        released: bool,
+    }
+    impl Drop for ActiveWorkerGuard {
+        fn drop(&mut self) {
+            if self.released {
+                return;
+            }
+            let mut st = lock(&self.state);
+            st.active_workers = st.active_workers.saturating_sub(1);
+            if st.active_workers == 0 {
+                self.idle_cv.notify_all();
+            }
+        }
+    }
+
+    let mut guard = ActiveWorkerGuard {
+        state: Arc::clone(state),
+        idle_cv: Arc::clone(idle_cv),
+        released: false,
+    };
+    loop {
+        let next = {
+            let mut st = lock(state);
+            let idx = st
+                .pending
+                .iter()
+                .position(|(k, _)| !st.in_flight_keys.contains(k));
+            let claimed = idx.and_then(|i| st.pending.remove(i)).map(|(key, job)| {
+                st.in_flight_keys.insert(key.clone());
+                (key, job)
+            });
+            if claimed.is_none() {
+                // Decrement `active_workers` atomically under `state` before releasing the lock
+                // so a concurrent `submit` can never observe a stale `active_workers == max_workers`
+                // and leave a pending job stranded with zero running workers.
+                st.active_workers = st.active_workers.saturating_sub(1);
+                if st.active_workers == 0 {
+                    idle_cv.notify_all();
+                }
+                guard.released = true;
+            }
+            claimed
+        };
+        let Some((key, job)) = next else {
+            break;
+        };
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        if outcome.is_err() {
+            tracing::warn!(
+                dispatcher = prefix,
+                conversation = key.as_str(),
+                "inbound connector dispatch panicked; isolated"
+            );
+        }
+        lock(state).in_flight_keys.remove(&key);
+    }
+}
+
 struct WorkerHandle {
     fingerprint: u64,
     stop: Arc<StopFlag>,
+    done: Arc<WorkerDoneSignal>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -298,6 +604,26 @@ impl Drop for WorkerHandle {
     fn drop(&mut self) {
         if self.handle.is_some() {
             self.stop.signal();
+        }
+    }
+}
+
+fn join_workers_bounded(handles: Vec<WorkerHandle>, total_timeout: Duration) {
+    if handles.is_empty() {
+        return;
+    }
+    let deadline = Instant::now() + total_timeout;
+    for mut handle in handles {
+        handle.stop.signal();
+        if let Some(jh) = handle.handle.take() {
+            if jh.is_finished() || handle.done.wait_until(deadline) {
+                jh.join().ok();
+            } else {
+                tracing::warn!(
+                    "connector worker did not exit within {:?}; detaching after stop signal",
+                    total_timeout
+                );
+            }
         }
     }
 }
@@ -363,7 +689,7 @@ impl ConnectorManager {
         reason = "preserves ConnectorManager::reload fallible API contract for callers"
     )]
     pub fn reload(&self, bot_id: Option<&BotId>) -> io::Result<()> {
-        let _reload_guard = lock(&self.reload_lock);
+        let reload_guard = lock(&self.reload_lock);
         let bots: Vec<BotConfig> = match bot_id {
             Some(id) => self.bridge.get_bot_config(id).into_iter().collect(),
             None => self.bridge.list_bots(),
@@ -394,6 +720,13 @@ impl ConnectorManager {
                     "github",
                 ) {
                     let sender = Arc::new(GitHubSender::new(&self.endpoints.github, tok));
+                    self.router.register_sender(
+                        bot.id.clone(),
+                        ExternalSource::GitHub,
+                        sender as Arc<dyn PlatformSender>,
+                    );
+                } else if bot.connectors.github.use_gh_cli {
+                    let sender = Arc::new(GitHubSender::new_with_gh_cli(&self.endpoints.github));
                     self.router.register_sender(
                         bot.id.clone(),
                         ExternalSource::GitHub,
@@ -551,8 +884,11 @@ impl ConnectorManager {
             }
         }
 
-        // Stop workers in scope that are no longer desired, changed config/secrets, or finished.
-        let mut to_stop: Vec<WorkerHandle> = Vec::new();
+        // Stop workers in scope that are no longer desired, changed config/secrets, or finished
+        // (respawning crashed/non-fatal finished workers on `reload(None)` while avoiding infinite
+        // retry loops on unchanged fatal auth/intent closes unless explicitly per-bot reloaded).
+        let mut replaced_to_stop: Vec<WorkerHandle> = Vec::new();
+        let mut removed_to_stop: Vec<WorkerHandle> = Vec::new();
         {
             let mut workers = lock(&self.workers);
             let stale_keys: Vec<(BotId, ExternalSource)> = workers
@@ -563,14 +899,17 @@ impl ConnectorManager {
                     {
                         return false;
                     }
+                    let desired_matches = desired
+                        .get(key)
+                        .is_some_and(|spec| spec.fingerprint() == handle.fingerprint);
                     let finished = handle.handle.as_ref().is_some_and(JoinHandle::is_finished);
                     if finished {
-                        return true;
+                        if !handle.stop.is_fatal() {
+                            return true;
+                        }
+                        return bot_id.is_some() || !desired_matches;
                     }
-                    match desired.get(key) {
-                        None => true,
-                        Some(spec) => spec.fingerprint() != handle.fingerprint,
-                    }
+                    !desired_matches
                 })
                 .map(|(k, _)| k.clone())
                 .collect();
@@ -578,24 +917,26 @@ impl ConnectorManager {
             for key in stale_keys {
                 if let Some(handle) = workers.remove(&key) {
                     handle.stop.signal();
-                    to_stop.push(handle);
+                    if desired.contains_key(&key) {
+                        replaced_to_stop.push(handle);
+                    } else {
+                        removed_to_stop.push(handle);
+                    }
                 }
                 self.router.unregister_sender(&key.0, key.1);
             }
         }
 
-        // Join stopped workers outside the lock.
-        for mut handle in to_stop {
-            if let Some(jh) = handle.handle.take() {
-                jh.join().ok();
-            }
-        }
+        // Join workers being replaced before spawning replacements (bounded so reload_lock cannot
+        // wedge forever if a worker is stuck in kernel DNS).
+        join_workers_bounded(replaced_to_stop, WORKER_JOIN_TIMEOUT);
 
         // Prune stateless senders (e.g. GitHub/Linear) for deleted bots so decrypted tokens never leak.
         if let Some(ref active_ids) = active_bot_ids {
             self.router.prune_senders_not_in(active_ids);
         } else if target_bot_deleted && let Some(deleted_id) = bot_id {
             self.router.unregister_all_for_bot(deleted_id);
+            telegram::prune_bot_state(self.bridge.connector_state_root().as_deref(), deleted_id);
         }
 
         // Remove status rows for disabled/removed connectors in scope.
@@ -621,10 +962,14 @@ impl ConnectorManager {
                 continue;
             }
             let stop = Arc::new(StopFlag::default());
+            let done = Arc::new(WorkerDoneSignal::default());
             let fp = spec.fingerprint();
             let (source, handle_res) = match spec {
                 DesiredWorker::Telegram { bot, token, .. } => {
-                    let sender = Arc::new(TelegramSender::new(&self.endpoints.telegram, token));
+                    let sender = Arc::new(
+                        TelegramSender::new(&self.endpoints.telegram, token)
+                            .with_stop(Arc::clone(&stop)),
+                    );
                     self.router.register_sender(
                         bot.id.clone(),
                         ExternalSource::Telegram,
@@ -637,6 +982,7 @@ impl ConnectorManager {
                         Arc::clone(&self.bridge),
                         Arc::clone(&self.router),
                         Arc::clone(&stop),
+                        Arc::clone(&done),
                     );
                     (ExternalSource::Telegram, res)
                 }
@@ -646,7 +992,10 @@ impl ConnectorManager {
                     bot_token,
                     ..
                 } => {
-                    let sender = Arc::new(SlackSender::new(&self.endpoints.slack, bot_token));
+                    let sender = Arc::new(
+                        SlackSender::new(&self.endpoints.slack, bot_token)
+                            .with_stop(Arc::clone(&stop)),
+                    );
                     self.router.register_sender(
                         bot.id.clone(),
                         ExternalSource::Slack,
@@ -660,12 +1009,15 @@ impl ConnectorManager {
                         Arc::clone(&self.bridge),
                         Arc::clone(&self.router),
                         Arc::clone(&stop),
+                        Arc::clone(&done),
                     );
                     (ExternalSource::Slack, res)
                 }
                 DesiredWorker::Discord { bot, token, .. } => {
-                    let sender =
-                        Arc::new(DiscordSender::new(&self.endpoints.discord, token.clone()));
+                    let sender = Arc::new(
+                        DiscordSender::new(&self.endpoints.discord, token.clone())
+                            .with_stop(Arc::clone(&stop)),
+                    );
                     self.router.register_sender(
                         bot.id.clone(),
                         ExternalSource::Discord,
@@ -679,6 +1031,7 @@ impl ConnectorManager {
                         Arc::clone(&self.bridge),
                         Arc::clone(&self.router),
                         Arc::clone(&stop),
+                        Arc::clone(&done),
                     );
                     (ExternalSource::Discord, res)
                 }
@@ -690,14 +1043,12 @@ impl ConnectorManager {
                     WorkerHandle {
                         fingerprint: fp,
                         stop,
+                        done,
                         handle: Some(jh),
                     },
                 );
-                if let Some(mut old) = replaced {
-                    old.stop.signal();
-                    if let Some(old_jh) = old.handle.take() {
-                        old_jh.join().ok();
-                    }
+                if let Some(old) = replaced {
+                    removed_to_stop.push(old);
                 }
             } else {
                 self.router.unregister_sender(&key.0, source);
@@ -715,7 +1066,85 @@ impl ConnectorManager {
             }
         }
 
+        // Release `reload_lock` BEFORE waiting on purely-removed workers.
+        drop(reload_guard);
+        join_workers_bounded(removed_to_stop, WORKER_JOIN_TIMEOUT);
+
         Ok(())
+    }
+
+    /// Detects any connector worker threads that finished or panicked without a fatal auth/intent
+    /// error and respawns them cleanly. Fast-paths to zero IO when all workers are healthy.
+    pub fn respawn_finished_workers(&self) -> io::Result<usize> {
+        let finished_keys: Vec<(BotId, ExternalSource)> = {
+            let workers = lock(&self.workers);
+            workers
+                .iter()
+                .filter(|(_, h)| {
+                    h.handle.as_ref().is_some_and(JoinHandle::is_finished) && !h.stop.is_fatal()
+                })
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        if finished_keys.is_empty() {
+            return Ok(0);
+        }
+        let bots_to_reload: BTreeSet<BotId> =
+            finished_keys.iter().map(|(id, _)| id.clone()).collect();
+        for bot_id in &bots_to_reload {
+            self.reload(Some(bot_id))?;
+        }
+        let workers = lock(&self.workers);
+        let respawned = finished_keys
+            .iter()
+            .filter(|key| {
+                workers
+                    .get(*key)
+                    .is_some_and(|h| !h.handle.as_ref().is_some_and(JoinHandle::is_finished))
+            })
+            .count();
+        Ok(respawned)
+    }
+
+    /// Prunes persisted connector cursor/offset state for a deleted `bot_id`.
+    pub fn prune_bot_state(&self, bot_id: &BotId) {
+        telegram::prune_bot_state(self.bridge.connector_state_root().as_deref(), bot_id);
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn insert_finished_worker_for_test(
+        &self,
+        bot_id: BotId,
+        source: ExternalSource,
+        fatal: bool,
+    ) {
+        let stop = Arc::new(StopFlag::default());
+        if fatal {
+            stop.mark_fatal();
+        }
+        let done = Arc::new(WorkerDoneSignal::default());
+        done.mark_done();
+        let jh = std::thread::spawn(|| {});
+        while !jh.is_finished() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        lock(&self.workers).insert(
+            (bot_id, source),
+            WorkerHandle {
+                fingerprint: 0,
+                stop,
+                done,
+                handle: Some(jh),
+            },
+        );
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn has_live_worker_for_test(&self, bot_id: &BotId, source: ExternalSource) -> bool {
+        lock(&self.workers)
+            .get(&(bot_id.clone(), source))
+            .and_then(|h| h.handle.as_ref())
+            .is_some_and(|jh| !jh.is_finished())
     }
 
     /// Returns current messaging connector statuses, optionally filtered by `bot_id`.
@@ -952,6 +1381,71 @@ impl ConnectorManager {
         );
     }
 
+    /// Origin-aware variant of [`Self::on_turn_complete_with_context`] gating Slack
+    /// `mirror_desktop` strictly to desktop `Home`/`Chat` sessions (`allow_desktop_mirror == true`)
+    /// so external, group, cron, or post-restart sessions never leak into `allowed_channel_ids[0]`.
+    pub fn on_turn_complete_with_mirror(
+        &self,
+        bot_id: &BotId,
+        session_id: SessionId,
+        turn_seq: Option<u64>,
+        final_reply: Option<&str>,
+        workers_running: bool,
+        allow_desktop_mirror: bool,
+    ) {
+        self.router.on_turn_complete_with_mirror(
+            bot_id,
+            session_id,
+            turn_seq,
+            final_reply,
+            workers_running,
+            allow_desktop_mirror,
+        );
+    }
+
+    /// Rehydrates or ensures active external turn tracking for a surviving live session (e.g.
+    /// during `boot_recover` after a `krilld` restart).
+    pub fn ensure_active_turn_seq(
+        &self,
+        bot_id: BotId,
+        session_id: SessionId,
+        turn_seq: Option<u64>,
+        link: &ExternalConversationLink,
+    ) {
+        self.router
+            .ensure_active_turn_seq(bot_id, session_id, turn_seq, link);
+    }
+
+    /// Variant of [`Self::ensure_active_turn_seq`] preserving a persisted `status_message_id`.
+    pub fn ensure_active_turn_seq_with_status(
+        &self,
+        bot_id: BotId,
+        session_id: SessionId,
+        turn_seq: Option<u64>,
+        link: &ExternalConversationLink,
+        status_message_id: Option<String>,
+    ) {
+        self.router.ensure_active_turn_seq_with_status(
+            bot_id,
+            session_id,
+            turn_seq,
+            link,
+            status_message_id,
+        );
+    }
+
+    /// Returns the in-place status message ID tracked for `(bot_id, session_id, turn_seq)`.
+    #[must_use]
+    pub fn status_message_id_for_seq(
+        &self,
+        bot_id: &BotId,
+        session_id: SessionId,
+        turn_seq: Option<u64>,
+    ) -> Option<String> {
+        self.router
+            .status_message_id_for_seq(bot_id, session_id, turn_seq)
+    }
+
     /// Reports a failed, rate-limited, or interrupted bot turn to its linked external conversation,
     /// attaching an interactive `Resume` button on Slack (Orca #47233).
     pub fn on_turn_failed(
@@ -982,47 +1476,48 @@ impl ConnectorManager {
 
     /// Stops all connector workers and unregisters all senders/statuses for a deleted `bot_id`.
     pub fn unregister_bot(&self, bot_id: &BotId) {
-        let _reload_guard = lock(&self.reload_lock);
         let to_stop: Vec<WorkerHandle> = {
-            let mut workers = lock(&self.workers);
-            let keys: Vec<(BotId, ExternalSource)> = workers
-                .keys()
-                .filter(|(id, _)| id == bot_id)
-                .cloned()
-                .collect();
-            let mut drained = Vec::with_capacity(keys.len());
-            for key in keys {
-                if let Some(handle) = workers.remove(&key) {
-                    handle.stop.signal();
-                    drained.push(handle);
+            let _reload_guard = lock(&self.reload_lock);
+            let drained = {
+                let mut workers = lock(&self.workers);
+                let keys: Vec<(BotId, ExternalSource)> = workers
+                    .keys()
+                    .filter(|(id, _)| id == bot_id)
+                    .cloned()
+                    .collect();
+                let mut out = Vec::with_capacity(keys.len());
+                for key in keys {
+                    if let Some(handle) = workers.remove(&key) {
+                        handle.stop.signal();
+                        out.push(handle);
+                    }
                 }
-            }
+                out
+            };
+            self.router.unregister_all_for_bot(bot_id);
+            lock(&self.statuses).retain(|(id, _), _| id != bot_id);
+            telegram::prune_bot_state(self.bridge.connector_state_root().as_deref(), bot_id);
             drained
         };
-        for mut handle in to_stop {
-            if let Some(jh) = handle.handle.take() {
-                jh.join().ok();
-            }
-        }
-        self.router.unregister_all_for_bot(bot_id);
-        lock(&self.statuses).retain(|(id, _), _| id != bot_id);
+        // Join stopped workers OUTSIDE `reload_lock` with bounded timeout.
+        join_workers_bounded(to_stop, WORKER_JOIN_TIMEOUT);
     }
 
     /// Stops all connector workers cleanly and clears runtime state.
     pub fn shutdown(&self) {
-        let _reload_guard = lock(&self.reload_lock);
         let drained: Vec<WorkerHandle> = {
-            let mut workers = lock(&self.workers);
-            workers.values().for_each(|w| w.stop.signal());
-            std::mem::take(&mut *workers).into_values().collect()
+            let _reload_guard = lock(&self.reload_lock);
+            let out = {
+                let mut workers = lock(&self.workers);
+                workers.values().for_each(|w| w.stop.signal());
+                std::mem::take(&mut *workers).into_values().collect()
+            };
+            self.router.clear_all();
+            lock(&self.statuses).clear();
+            out
         };
-        for mut handle in drained {
-            if let Some(jh) = handle.handle.take() {
-                jh.join().ok();
-            }
-        }
-        self.router.clear_all();
-        lock(&self.statuses).clear();
+        // Join stopped workers OUTSIDE `reload_lock` with bounded timeout.
+        join_workers_bounded(drained, WORKER_JOIN_TIMEOUT);
     }
 }
 
@@ -1541,5 +2036,306 @@ mod tests {
         assert!(mgr.statuses(Some(&bot_b_id)).is_empty());
 
         mgr.shutdown();
+    }
+
+    #[test]
+    fn reload_registers_github_sender_when_use_gh_cli_without_vault_token() {
+        let bot_id = BotId::new("bot-gh-cli").unwrap();
+        let mut bot = BotConfig::new(bot_id.clone(), "GhCliBot", "claude", 1_000).unwrap();
+        bot.connectors.github.enabled = true;
+        bot.connectors.github.use_gh_cli = true;
+
+        let bridge = Arc::new(EmptyBridge {
+            bots: Mutex::new(vec![bot.clone()]),
+        });
+        let mgr = ConnectorManager::new(Arc::clone(&bridge) as Arc<dyn ConnectorBridge>);
+        mgr.reload(None).unwrap();
+        assert!(
+            mgr.router()
+                .sender_for(&bot_id, ExternalSource::GitHub)
+                .is_some(),
+            "GitHubSender must register when use_gh_cli=true without a vault token"
+        );
+
+        bot.connectors.github.use_gh_cli = false;
+        *lock(&bridge.bots) = vec![bot];
+        mgr.reload(Some(&bot_id)).unwrap();
+        assert!(
+            mgr.router()
+                .sender_for(&bot_id, ExternalSource::GitHub)
+                .is_none()
+        );
+        mgr.shutdown();
+    }
+
+    #[test]
+    fn respawn_finished_workers_and_reload_recover_non_fatal_workers_but_skip_unchanged_fatal() {
+        struct TgTokenBridge {
+            bots: Mutex<Vec<BotConfig>>,
+        }
+        impl ConnectorBridge for TgTokenBridge {
+            fn dispatch_external_message(
+                &self,
+                _: InboundExternalMessage,
+            ) -> io::Result<DispatchOutcome> {
+                Err(io::Error::other("unused"))
+            }
+            fn check_or_request_access(
+                &self,
+                _: &BotId,
+                _: ExternalSource,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> io::Result<AccessDecision> {
+                Ok(AccessDecision::Allowed)
+            }
+            fn resolve_secret(
+                &self,
+                _: &BotId,
+                _: Option<&str>,
+                key: &str,
+            ) -> io::Result<Option<Zeroizing<String>>> {
+                if key == "telegram" {
+                    Ok(Some(Zeroizing::new("12345:tg-respawn-tok".to_owned())))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn lookup_or_create_link(
+                &self,
+                _: &BotId,
+                _: ExternalSource,
+                _: Option<&str>,
+                _: &str,
+                _: Option<&str>,
+                _: ActsFor,
+            ) -> io::Result<ExternalConversationLink> {
+                Err(io::Error::other("unused"))
+            }
+            fn reply_orchestration_gate(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<String>,
+                _: &str,
+            ) -> io::Result<()> {
+                Ok(())
+            }
+            fn update_connector_status(&self, _: BotConnectorStatus) {}
+            fn get_bot_config(&self, bot_id: &BotId) -> Option<BotConfig> {
+                lock(&self.bots).iter().find(|b| &b.id == bot_id).cloned()
+            }
+            fn list_bots(&self) -> Vec<BotConfig> {
+                lock(&self.bots).clone()
+            }
+        }
+
+        // Loopback listener that responds to getUpdates with brief delay so spawned worker stays alive.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let srv_stop = Arc::new(StopFlag::default());
+        let srv_stop_bg = Arc::clone(&srv_stop);
+        let srv = thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            while !srv_stop_bg.is_stopped() {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        sock.set_nonblocking(false).ok();
+                        sock.set_read_timeout(Some(Duration::from_millis(200))).ok();
+                        let mut buf = [0u8; 2048];
+                        let _n = sock.read(&mut buf).unwrap_or(0);
+                        let body = r#"{"ok":true,"result":[]}"#;
+                        let wire = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        sock.write_all(wire.as_bytes()).ok();
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let bot_id = BotId::new("bot-respawn").unwrap();
+        let mut bot = BotConfig::new(bot_id.clone(), "RespawnBot", "claude", 1_000).unwrap();
+        bot.connectors.telegram.enabled = true;
+        let fp = hash_telegram(&bot, "12345:tg-respawn-tok");
+        let bridge = Arc::new(TgTokenBridge {
+            bots: Mutex::new(vec![bot]),
+        });
+        let mgr = ConnectorManager::with_endpoints(
+            Arc::clone(&bridge) as Arc<dyn ConnectorBridge>,
+            ConnectorEndpoints {
+                telegram: format!("http://{addr}"),
+                ..ConnectorEndpoints::default()
+            },
+        );
+
+        // 1. Insert an already-finished non-fatal worker handle -> respawn_finished_workers must revive it.
+        let dead_done = Arc::new(WorkerDoneSignal::default());
+        dead_done.mark_done();
+        let dead_jh = thread::spawn(|| {});
+        while !dead_jh.is_finished() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        lock(&mgr.workers).insert(
+            (bot_id.clone(), ExternalSource::Telegram),
+            WorkerHandle {
+                fingerprint: fp,
+                stop: Arc::new(StopFlag::default()),
+                done: dead_done,
+                handle: Some(dead_jh),
+            },
+        );
+        let respawned = mgr.respawn_finished_workers().unwrap();
+        assert_eq!(respawned, 1);
+        assert!(
+            lock(&mgr.workers)
+                .get(&(bot_id.clone(), ExternalSource::Telegram))
+                .and_then(|h| h.handle.as_ref())
+                .is_some_and(|jh| !jh.is_finished())
+        );
+
+        // 2. Replace with a finished FATAL worker handle -> respawn_finished_workers & reload(None)
+        // must NOT hot-loop respawn it, while explicit reload(Some(&bot_id)) DOES respawn it.
+        mgr.shutdown();
+        let fatal_stop = Arc::new(StopFlag::default());
+        fatal_stop.mark_fatal();
+        let fatal_done = Arc::new(WorkerDoneSignal::default());
+        fatal_done.mark_done();
+        let fatal_jh = thread::spawn(|| {});
+        while !fatal_jh.is_finished() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        lock(&mgr.workers).insert(
+            (bot_id.clone(), ExternalSource::Telegram),
+            WorkerHandle {
+                fingerprint: fp,
+                stop: fatal_stop,
+                done: fatal_done,
+                handle: Some(fatal_jh),
+            },
+        );
+        assert_eq!(mgr.respawn_finished_workers().unwrap(), 0);
+        mgr.reload(None).unwrap();
+        assert!(
+            lock(&mgr.workers)
+                .get(&(bot_id.clone(), ExternalSource::Telegram))
+                .is_some_and(|h| h.stop.is_fatal()),
+            "reload(None) must not hot-loop respawn unchanged fatal workers"
+        );
+        mgr.reload(Some(&bot_id)).unwrap();
+        assert!(
+            lock(&mgr.workers)
+                .get(&(bot_id, ExternalSource::Telegram))
+                .is_some_and(|h| !h.stop.is_fatal()),
+            "explicit reload(Some(bot_id)) must respawn a fatal-stopped worker"
+        );
+
+        mgr.shutdown();
+        srv_stop.signal();
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn inbound_dispatcher_preserves_per_key_fifo_runs_distinct_keys_concurrently_and_isolates_panics()
+     {
+        let dispatcher = InboundDispatcher::new("test-disp");
+        let order = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let blocker = Arc::new((Mutex::new(false), Condvar::new()));
+        let key_b_done = Arc::new((Mutex::new(false), Condvar::new()));
+
+        // Submit slow blocking job on Key A.
+        let b1 = Arc::clone(&blocker);
+        let ord1 = Arc::clone(&order);
+        assert!(dispatcher.submit("conv:A".to_owned(), move || {
+            let mut g = lock(&b1.0);
+            while !*g {
+                g = b1.1.wait(g).unwrap();
+            }
+            lock(&ord1).push(1);
+        }));
+        // Submit panicking job then normal job on Key A (must run strictly after job 1!).
+        assert!(dispatcher.submit("conv:A".to_owned(), || {
+            panic!("simulated handler panic");
+        }));
+        let ord3 = Arc::clone(&order);
+        assert!(dispatcher.submit("conv:A".to_owned(), move || {
+            lock(&ord3).push(3);
+        }));
+
+        // Submit fast job on distinct Key B (e.g. Discord interaction) while Key A is blocked.
+        let kb = Arc::clone(&key_b_done);
+        assert!(dispatcher.submit("int:B".to_owned(), move || {
+            *lock(&kb.0) = true;
+            kb.1.notify_all();
+        }));
+
+        // Key B MUST complete immediately even while Key A is still blocked!
+        {
+            let g = lock(&key_b_done.0);
+            let (g, _) = key_b_done
+                .1
+                .wait_timeout_while(g, Duration::from_secs(2), |done| !*done)
+                .unwrap();
+            assert!(*g, "Key B must not be head-of-line blocked by Key A");
+        }
+
+        // Unblock Key A and drain: jobs 1 and 3 must execute in strict FIFO order despite job 2 panicking.
+        {
+            *lock(&blocker.0) = true;
+            blocker.1.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while lock(&order).len() < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        dispatcher.shutdown_and_drain(Duration::from_secs(2));
+        assert_eq!(*lock(&order), vec![1, 3]);
+    }
+
+    #[test]
+    fn inbound_dispatcher_never_strands_jobs_across_worker_exit_boundaries() {
+        const TOTAL: usize = 120;
+        let dispatcher = InboundDispatcher {
+            state: Arc::new(Mutex::new(DispatcherState {
+                pending: VecDeque::new(),
+                in_flight_keys: BTreeSet::new(),
+                active_workers: 0,
+                closed: false,
+            })),
+            idle_cv: Arc::new(Condvar::new()),
+            max_workers: 1,
+            max_queued: 256,
+            thread_prefix: "test-toctou".to_owned(),
+        };
+        let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // Rapidly submit single-job waves spaced tightly around worker exit to hammer the
+        // `active_workers` decrement / `submit` TOCTOU window.
+        for i in 0..TOTAL {
+            let c = Arc::clone(&completed);
+            assert!(dispatcher.submit(format!("k:{i}"), move || {
+                c.fetch_add(1, Ordering::AcqRel);
+            }));
+            if i % 3 == 0 {
+                thread::yield_now();
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while completed.load(Ordering::Acquire) < TOTAL && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            completed.load(Ordering::Acquire),
+            TOTAL,
+            "every submitted job must run with zero stranded pending items"
+        );
+        dispatcher.shutdown_and_drain(Duration::from_secs(2));
     }
 }

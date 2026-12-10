@@ -329,7 +329,6 @@ impl Shell {
                 if let Some(bot) = &ev.bot {
                     this.insert_optimistic_bot(&ev.host, bot.as_ref());
                 }
-                this.refresh_bots_for_host(&ev.host, true, cx);
                 this.open_bot_home_with_options_on(
                     &ev.host,
                     ev.bot_id.clone(),
@@ -337,6 +336,16 @@ impl Shell {
                     ev.as_draft,
                     cx,
                 );
+                // S-05: When `start_bot_session_in_on` is already in flight, wait for its
+                // post-`SessionStarted` refresh so a pre-start fetch cannot overwrite the new
+                // session binding.
+                if !this
+                    .bot_ui
+                    .opening
+                    .contains(&(ev.host.clone(), ev.bot_id.clone()))
+                {
+                    this.refresh_bots_for_host(&ev.host, true, cx);
+                }
             },
         )
         .detach();
@@ -815,6 +824,36 @@ impl Shell {
             self.sync_diff_workspace(cx);
             cx.notify();
         }
+        // S-13: Close orphaned open group chat panes once a healthy daemon refresh confirms the
+        // group no longer exists, stopping endless `"group not found"` room polling.
+        let mut orphaned_groups: Vec<(krill_app_core::hosts::HostId, String)> = Vec::new();
+        for tab_idx in 0..self.layout.tabs().len() {
+            for pane in self.layout.tab_panes(tab_idx) {
+                let Some(target) = self.layout.group_pane(pane) else {
+                    continue;
+                };
+                let host = self.layout.host(pane);
+                let host_confirmed = self.bot_ui.hosts.get(host).is_some_and(|h| {
+                    h.groups_synced && h.last_error.is_none() && h.unsupported.is_none()
+                });
+                if !host_confirmed {
+                    continue;
+                }
+                let exists = self
+                    .sidebar_groups
+                    .iter()
+                    .any(|g| &g.host == host && g.group.id == target.group_id);
+                if !exists {
+                    let pair = (host.clone(), target.group_id.clone());
+                    if !orphaned_groups.contains(&pair) {
+                        orphaned_groups.push(pair);
+                    }
+                }
+            }
+        }
+        for (host, group_id) in orphaned_groups {
+            self.close_panes_for_group(&host, &group_id, cx);
+        }
     }
 
     /// In-app bot changes arrive as `BadgeChanged`; this slow loop only catches the rest.
@@ -851,6 +890,15 @@ impl Shell {
         reconnected_hosts: &[krill_app_core::hosts::HostId],
         cx: &mut Context<Self>,
     ) {
+        // S-14 / L-02: Reset retry backoff immediately when a host reconnects so the forced
+        // refresh runs without waiting on stale failure timers.
+        for host in reconnected_hosts {
+            if let Some(state) = self.bot_ui.hosts.get_mut(host) {
+                state.consecutive_failures = 0;
+                state.next_retry_at = None;
+                state.retry_task = None;
+            }
+        }
         self.refresh_bot_hosts_with_force(cx, |host| reconnected_hosts.contains(host));
     }
 
@@ -1040,6 +1088,7 @@ impl Shell {
                                 );
                             }
                             state.probed = true;
+                            state.groups_synced = true;
                             state.unsupported = None;
                             state.consecutive_failures = 0;
                             state.next_retry_at = None;
@@ -1100,7 +1149,9 @@ impl Shell {
                                 );
                             }
                             state.last_error = Some(err);
-                            if host_online && state.consecutive_failures <= 3 {
+                            // S-14 / L-02: Keep retrying online hosts on capped exponential
+                            // backoff (up to 60s) instead of stopping permanently after 3 tries.
+                            if host_online {
                                 retry_delay = Some(delay);
                             }
                         }
