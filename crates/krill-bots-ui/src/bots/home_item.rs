@@ -2291,13 +2291,11 @@ impl View {
                     if !can_send || this.items.busy {
                         return;
                     }
-                    this.items.multi_picks.remove(&key);
-                    this.answer_item_decision_for(
+                    this.answer_item_decision_multi(
                         uid.clone(),
                         Some(chosen.join(", ")),
-                        None,
                         Some(format!("{event_id}:{d}")),
-                        None,
+                        key.clone(),
                         cx,
                     );
                 })),

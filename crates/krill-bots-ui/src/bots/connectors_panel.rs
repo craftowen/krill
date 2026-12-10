@@ -92,11 +92,59 @@ fn about(source: ExternalSource) -> &'static str {
     }
 }
 
+/// Whether `source` is enabled OR has persisted configuration (credentials/allowlists/targets)
+/// so a user who temporarily disabled a configured connector can still find and re-enable it.
+fn source_is_configured(bot: &BotConfig, source: ExternalSource) -> bool {
+    let c = &bot.connectors;
+    match source {
+        ExternalSource::Telegram => {
+            c.telegram.enabled
+                || c.telegram.secret_ref.is_some()
+                || !c.telegram.allowed_chat_ids.is_empty()
+                || !c.telegram.allowed_user_ids.is_empty()
+        }
+        ExternalSource::Slack => {
+            c.slack.enabled
+                || c.slack.app_token_secret_ref.is_some()
+                || c.slack.bot_token_secret_ref.is_some()
+                || !c.slack.allowed_channel_ids.is_empty()
+                || !c.slack.allowed_user_ids.is_empty()
+        }
+        ExternalSource::Discord => {
+            c.discord.enabled
+                || c.discord.bot_token_secret_ref.is_some()
+                || !c.discord.allowed_guild_ids.is_empty()
+                || !c.discord.allowed_channel_ids.is_empty()
+                || !c.discord.allowed_user_ids.is_empty()
+        }
+        ExternalSource::Google => {
+            c.google.enabled
+                || c.google.oauth_client_secret_ref.is_some()
+                || c.google.token_secret_ref.is_some()
+        }
+        ExternalSource::GitHub => {
+            c.github.enabled || c.github.token_secret_ref.is_some() || !c.github.repos.is_empty()
+        }
+        ExternalSource::Linear => {
+            c.linear.enabled
+                || c.linear.api_key_secret_ref.is_some()
+                || !c.linear.team_keys.is_empty()
+        }
+        ExternalSource::Composio => {
+            c.composio.enabled
+                || c.composio.api_key_secret_ref.is_some()
+                || !c.composio.enabled_apps.is_empty()
+        }
+    }
+}
+
 impl View {
-    /// The bot's connectors, in Orca's order of its list.
+    /// The bot's connectors (enabled or configured-but-disabled), in Orca's order of its list.
     pub(super) fn added_connectors(bot: &BotConfig) -> Vec<ExternalSource> {
-        let on = bot.connectors.enabled_sources();
-        SOURCES.into_iter().filter(|s| on.contains(s)).collect()
+        SOURCES
+            .into_iter()
+            .filter(|&s| source_is_configured(bot, s))
+            .collect()
     }
 
     pub(super) fn render_connectors_panel(
@@ -198,7 +246,8 @@ impl View {
             .flex()
             .flex_col();
         for source in added {
-            list = list.child(self.render_connector_row(source, p, cx));
+            let enabled = bot.connectors.enabled_sources().contains(&source);
+            list = list.child(self.render_connector_row(source, enabled, p, cx));
         }
         body.children(host_notice)
             .children(reconnect_notice)
@@ -433,6 +482,7 @@ impl View {
     fn render_connector_row(
         &self,
         source: ExternalSource,
+        enabled: bool,
         p: &ui::Palette,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
@@ -443,8 +493,13 @@ impl View {
                     .as_ref()
                     .is_none_or(|id| &s.bot_id == id)
         });
-        let state = status.map_or(ConnectorHealthState::Disconnected, |s| s.state);
+        let state = if enabled {
+            status.map_or(ConnectorHealthState::Disconnected, |s| s.state)
+        } else {
+            ConnectorHealthState::Disabled
+        };
         let description = match (state, status) {
+            (ConnectorHealthState::Disabled, _) => text::HEALTH_DISABLED.get().to_owned(),
             (ConnectorHealthState::Connected, Some(s)) => s
                 .account_label
                 .clone()

@@ -390,11 +390,12 @@ impl View {
             let shown = self.items.items.iter().filter(|item| {
                 members.contains(&item.owner_bot_id)
                     && (filter.bot_ids.is_empty() || filter.bot_ids.contains(&item.owner_bot_id))
-                    && super::group_panel::item_matches_group_scope(
+                    && super::group_panel::item_matches_group_scope_with_sessions(
                         item,
                         &self.group_panel.group_id,
                         &self.group_panel.thread_ids,
                         &filter.chat_scope,
+                        &self.bot_sessions,
                     )
                     && (!filter.needs_you_only
                         || (item.status == krill_proto::bots::BotItemStatus::NeedsYou
@@ -1231,8 +1232,7 @@ impl View {
                     if !can_send || this.items.busy {
                         return;
                     }
-                    this.items.multi_picks.remove(&picks_key);
-                    this.hold_step_answer(
+                    this.hold_step_answer_with_multi_clear(
                         uid.clone(),
                         &k,
                         &decisions,
@@ -1240,6 +1240,7 @@ impl View {
                         kept_now.clone(),
                         current,
                         chosen.join(", "),
+                        Some(picks_key.clone()),
                         cx,
                     );
                 })),
@@ -1315,9 +1316,30 @@ impl View {
         key: &(String, u64),
         decisions: &[BotItemDecision],
         lines: &[usize],
+        held: Vec<Option<String>>,
+        current: usize,
+        words: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.hold_step_answer_with_multi_clear(
+            uid, key, decisions, lines, held, current, words, None, cx,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one step line's answer over the ask's shared state with deferred multi-pick clear"
+    )]
+    fn hold_step_answer_with_multi_clear(
+        &mut self,
+        uid: String,
+        key: &(String, u64),
+        decisions: &[BotItemDecision],
+        lines: &[usize],
         mut held: Vec<Option<String>>,
         current: usize,
         words: String,
+        clear_multi_pick: Option<(String, u64, usize)>,
         cx: &mut Context<Self>,
     ) {
         held.resize(decisions.len(), None);
@@ -1328,44 +1350,28 @@ impl View {
             .iter()
             .all(|&i| held.get(i).is_some_and(Option::is_some))
         {
-            self.send_held_answers(uid, key, decisions, held, None, None, None, cx);
+            self.send_held_answers_inner(
+                uid,
+                key,
+                decisions,
+                held,
+                None,
+                None,
+                None,
+                false,
+                clear_multi_pick,
+                false,
+                cx,
+            );
         } else {
+            if let Some(mkey) = clear_multi_pick {
+                self.items.multi_picks.remove(&mkey);
+            }
             let steps = self.items.ask_steps.entry(key.clone()).or_default();
             steps.held = held;
             steps.chosen = None;
             cx.notify();
         }
-    }
-
-    /// Posts the answers held for an ask (and `typed` for its current line, or a trailing plain
-    /// `extra_comment` when "Replying to" was dismissed) as one comment.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "posts held picks with optional typed line answer or trailing comment"
-    )]
-    pub(super) fn send_held_answers(
-        &mut self,
-        uid: String,
-        key: &(String, u64),
-        decisions: &[BotItemDecision],
-        answers: Vec<Option<String>>,
-        typed: Option<(usize, String)>,
-        extra_comment: Option<String>,
-        clear_input: Option<gpui::Entity<gpui_component::input::TextareaState>>,
-        cx: &mut Context<Self>,
-    ) {
-        self.send_held_answers_with_options(
-            uid,
-            key,
-            decisions,
-            answers,
-            typed,
-            extra_comment,
-            clear_input,
-            false,
-            false,
-            cx,
-        );
     }
 
     #[expect(
@@ -1407,11 +1413,44 @@ impl View {
         uid: String,
         key: &(String, u64),
         decisions: &[BotItemDecision],
+        answers: Vec<Option<String>>,
+        typed: Option<(usize, String)>,
+        extra_comment: Option<String>,
+        clear_input: Option<gpui::Entity<gpui_component::input::TextareaState>>,
+        clear_attachments: bool,
+        skip_remaining: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.send_held_answers_inner(
+            uid,
+            key,
+            decisions,
+            answers,
+            typed,
+            extra_comment,
+            clear_input,
+            clear_attachments,
+            None,
+            skip_remaining,
+            cx,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "posts held multi-question answers with optional skip_remaining and deferred multi-pick cleanup"
+    )]
+    fn send_held_answers_inner(
+        &mut self,
+        uid: String,
+        key: &(String, u64),
+        decisions: &[BotItemDecision],
         mut answers: Vec<Option<String>>,
         typed: Option<(usize, String)>,
         extra_comment: Option<String>,
         clear_input: Option<gpui::Entity<gpui_component::input::TextareaState>>,
         clear_attachments: bool,
+        clear_multi_pick: Option<(String, u64, usize)>,
         skip_remaining: bool,
         cx: &mut Context<Self>,
     ) {
@@ -1438,7 +1477,7 @@ impl View {
         if body.is_empty() {
             return;
         }
-        self.answer_item_decision_with_options(
+        self.answer_item_decision_inner(
             uid,
             Some(body),
             None,
@@ -1447,6 +1486,7 @@ impl View {
             clear_input,
             clear_attachments,
             Some(key.clone()),
+            clear_multi_pick,
             skip_remaining,
             cx,
         );

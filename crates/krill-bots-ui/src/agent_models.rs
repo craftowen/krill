@@ -11,6 +11,7 @@ pub struct BuiltinModel {
 }
 
 const LMH: &[&str] = &["low", "medium", "high"];
+const LMHM: &[&str] = &["low", "medium", "high", "max"];
 const LMHX: &[&str] = &["low", "medium", "high", "xhigh"];
 const LMHXM: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
@@ -28,10 +29,10 @@ const fn model(
 }
 
 const CLAUDE: &[BuiltinModel] = &[
-    model("default", "Default", LMHXM),
-    model("opus", "Opus 5.5", LMHXM),
-    model("fable", "Fable 5.2", LMHXM),
-    model("sonnet", "Sonnet 5.5", LMHXM),
+    model("default", "Default", LMHM),
+    model("opus", "Opus 5.5", LMHM),
+    model("fable", "Fable 5.2", LMHM),
+    model("sonnet", "Sonnet 5.5", LMHM),
     model("haiku", "Haiku 5.5", LMH),
 ];
 
@@ -55,9 +56,10 @@ const CODEX: &[BuiltinModel] = &[
 #[must_use]
 pub fn builtin(agent: &str) -> (&'static [BuiltinModel], &'static [&'static str]) {
     match agent.to_ascii_lowercase().as_str() {
-        "claude" | "claude-code" | "claudecode" => (CLAUDE, LMHXM),
+        "claude" | "claude-code" | "claudecode" => (CLAUDE, LMHM),
         "codex" => (CODEX, LMHX),
-        "gemini" | "agy" | "antigravity" => (&[], LMHXM),
+        "agy" | "antigravity" => (&[], LMHXM),
+        // "gemini" and unknown agents have no built-in model/effort overrides.
         _ => (&[], &[]),
     }
 }
@@ -66,7 +68,7 @@ pub fn builtin(agent: &str) -> (&'static [BuiltinModel], &'static [&'static str]
 /// models a user configured, so its native aliases stay listed (the composer's rule too).
 #[must_use]
 pub fn prefers_discovered(agent: &str) -> bool {
-    !agent.eq_ignore_ascii_case("claude")
+    krill_proto::agent::canonical_id(agent) != "claude"
 }
 
 #[cfg(test)]
@@ -78,19 +80,78 @@ mod tests {
         for claude in ["claude", "Claude", "claude-code", "claudecode"] {
             let (models, efforts) = builtin(claude);
             assert_eq!(models, CLAUDE, "{claude}");
-            assert_eq!(efforts, LMHXM, "{claude}");
+            assert_eq!(efforts, LMHM, "{claude}");
+            assert!(
+                !prefers_discovered(claude),
+                "claude alias {claude:?} must not prefer discovered over native aliases"
+            );
         }
         assert_eq!(builtin("codex"), (CODEX, LMHX));
         assert_eq!(builtin("Codex"), (CODEX, LMHX));
-        for agy in ["gemini", "agy", "antigravity", "Antigravity"] {
+        assert!(prefers_discovered("codex"));
+        for agy in ["agy", "antigravity", "Antigravity"] {
             assert_eq!(builtin(agy), (&[][..], LMHXM), "{agy}");
+            assert!(prefers_discovered(agy));
         }
+        assert_eq!(builtin("gemini"), (&[][..], &[][..]));
+        assert!(prefers_discovered("gemini"));
         for other in ["opencode", "cursor", "pi", "custom-agent", ""] {
             assert_eq!(
                 builtin(other),
                 (&[][..], &[][..]),
                 "unknown agent {other:?} must not fall back to Claude models"
             );
+        }
+    }
+
+    #[test]
+    fn all_builtin_model_and_effort_combos_pass_proto_validation() {
+        assert_eq!(
+            builtin("gemini"),
+            (&[][..], &[][..]),
+            "gemini must not advertise unsupported built-in models or efforts"
+        );
+        let agents = krill_proto::agent::Agents::load(None).expect("built-in agent profiles");
+        for agent in ["claude", "claude-code", "codex", "agy", "antigravity"] {
+            let canon = krill_proto::agent::canonical_id(agent);
+            let (_, profile) = agents.resolve(canon).expect("built-in agent profile");
+            let (models, efforts) = builtin(agent);
+            for &effort in efforts {
+                let ov = krill_proto::agent::LaunchOverrides {
+                    model: None,
+                    effort: Some(effort.to_owned()),
+                };
+                let res = krill_proto::agent::validate_launch_overrides(canon, profile, &ov);
+                assert!(
+                    res.is_ok(),
+                    "builtin effort {effort:?} for {agent:?} failed proto validation: {res:?}"
+                );
+            }
+            for m in models {
+                let model_opt = (m.id != "default").then(|| m.id.to_owned());
+                let ov_model = krill_proto::agent::LaunchOverrides {
+                    model: model_opt.clone(),
+                    effort: None,
+                };
+                let res = krill_proto::agent::validate_launch_overrides(canon, profile, &ov_model);
+                assert!(
+                    res.is_ok(),
+                    "builtin model {:?} for {agent:?} failed proto validation: {res:?}",
+                    m.id
+                );
+                for &effort in m.efforts {
+                    let ov = krill_proto::agent::LaunchOverrides {
+                        model: model_opt.clone(),
+                        effort: Some(effort.to_owned()),
+                    };
+                    let res = krill_proto::agent::validate_launch_overrides(canon, profile, &ov);
+                    assert!(
+                        res.is_ok(),
+                        "builtin model {:?} + effort {effort:?} for {agent:?} failed proto validation: {res:?}",
+                        m.id
+                    );
+                }
+            }
         }
     }
 }

@@ -1652,6 +1652,20 @@ impl CwdFallbackFilter<'_> {
     }
 }
 
+type TranscriptPathCache = BTreeMap<String, (Instant, Option<(PathBuf, String)>)>;
+
+fn transcript_path_cache() -> &'static Mutex<TranscriptPathCache> {
+    static CACHE: OnceLock<Mutex<TranscriptPathCache>> = OnceLock::new();
+    CACHE.get_or_init(Mutex::default)
+}
+
+/// Drops cached negative (`None`) transcript lookup results so a freshly flushed Turn-1
+/// transcript is discovered immediately on `Stop` or reply extraction without waiting for the
+/// 500ms negative cache TTL (`D-02`).
+pub(crate) fn invalidate_negative_transcript_cache() {
+    lock(transcript_path_cache()).retain(|_, (_, result)| result.is_some());
+}
+
 fn resolve_transcript(
     roots: &VaultRoots,
     agent: VaultAgent,
@@ -1659,13 +1673,11 @@ fn resolve_transcript(
     cwd: &str,
     filter: &CwdFallbackFilter<'_>,
 ) -> Option<(PathBuf, String)> {
-    type PathCache = BTreeMap<String, (Instant, Option<(PathBuf, String)>)>;
-    static CACHE: OnceLock<Mutex<PathCache>> = OnceLock::new();
     let key = format!(
         "{agent:?}|{roots:?}|{stored:?}|{cwd}|{:?}|{:?}|{:?}",
         filter.min_birth_secs, filter.claimed_ids, filter.claimed_paths
     );
-    let cache = CACHE.get_or_init(Mutex::default);
+    let cache = transcript_path_cache();
     if let Some((at, result)) = lock(cache).get(&key) {
         let ttl = if result.is_some() {
             Duration::from_secs(3)

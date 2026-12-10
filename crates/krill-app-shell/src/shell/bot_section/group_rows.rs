@@ -717,7 +717,7 @@ impl Shell {
         clippy::needless_pass_by_value,
         reason = "gpui cx.subscribe handler requires owned Entity<BotGroupMembersDialog>"
     )]
-    fn on_group_dialog_event(
+    pub(super) fn on_group_dialog_event(
         &mut self,
         dialog: gpui::Entity<BotGroupMembersDialog>,
         ev: &group_dialog::Event,
@@ -781,8 +781,22 @@ impl Shell {
                                 this.open_bot_group_on(&dialog_host, &gid, None, None, cx);
                                 this.refresh_bots_for_host(&dialog_host, true, cx);
                             }
-                            Ok(_) => {}
-                            Err(err) => this.notice = Some(err),
+                            Ok(_) => {
+                                tracing::warn!(
+                                    host = %dialog_host,
+                                    "create group returned unexpected daemon response"
+                                );
+                                this.notice =
+                                    Some(text::ERR_UNEXPECTED_DAEMON_RESPONSE.get().to_owned());
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    host = %dialog_host,
+                                    error = %err,
+                                    "create group failed"
+                                );
+                                this.notice = Some(err);
+                            }
                         }
                         cx.notify();
                     })

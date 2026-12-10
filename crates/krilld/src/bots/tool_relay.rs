@@ -41,6 +41,7 @@ const LOCAL_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_LOCAL_HEADER_BYTES: usize = 64 * 1024;
 const MAX_LOCAL_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SSE_INSPECT_BYTES: usize = 512 * 1024;
 const MAX_RELAY_WORKERS: usize = 32;
 pub const BUILTIN_KRILL_CRED_ID: &str = "krill";
 pub const BUILTIN_MCP_TOOL_COUNT: u32 = 13;
@@ -231,15 +232,38 @@ impl BotToolRelay {
         st.routes.insert(route.cred_id.clone(), route);
     }
 
-    /// Removes a single registered route by `cred_id` and stops the relay if unused.
+    /// Removes a single registered route by `cred_id`, strips it from live grants, and stops the
+    /// relay if unused.
     pub fn unregister_route(&self, cred_id: &str) {
         {
             let mut st = lock(&self.state);
             st.routes.remove(cred_id);
             st.last_errors.remove(cred_id);
             st.tool_counts.remove(cred_id);
+            for grant in &mut st.grants {
+                grant.allowed_creds.remove(cred_id);
+            }
         }
         self.stop_if_unused();
+    }
+
+    /// Reconciles `RouteKind::McpTool` routes for `bot` in place, prunes metrics for removed
+    /// credentials, strips removed `cred_id`s from live launch grants for `bot`, and stops the
+    /// loopback listener if unused.
+    pub fn sync_bot_routes(&self, bot: &BotConfig) {
+        {
+            let mut st = lock(&self.state);
+            sync_bot_routes_locked(&mut st, bot);
+        }
+        self.stop_if_unused();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn grant_allows_cred_for_test(&self, token: &str, cred_id: &str) -> bool {
+        lock(&self.state).grants.iter().any(|g| {
+            constant_time_eq(g.token.as_bytes(), token.as_bytes())
+                && g.allowed_creds.contains(cred_id)
+        })
     }
 
     /// Updates `(session_id, link_id)` metadata attached to an active launch grant token.
@@ -323,40 +347,7 @@ impl BotToolRelay {
         let mut cred_ids = Vec::new();
         let has_builtin = {
             let mut st = lock(&self.state);
-            // Replace all MCP tool routes for this bot, retaining only an enabled Composio route.
-            st.routes.retain(|_, r| {
-                r.bot_id != bot.id
-                    || (r.kind == RouteKind::Composio && bot.connectors.composio.enabled)
-            });
-            for tool in &bot.mcp_tools {
-                if !tool.enabled {
-                    continue;
-                }
-                let Some(url) = tool
-                    .endpoint_url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
-                else {
-                    continue;
-                };
-                let cred_id = make_cred_id(&bot.id, &tool.id);
-                st.routes.insert(
-                    cred_id.clone(),
-                    ToolRoute {
-                        cred_id,
-                        bot_id: bot.id.clone(),
-                        tool_id: tool.id.clone(),
-                        kind: RouteKind::McpTool,
-                        name: tool.name.clone(),
-                        upstream_url: url.to_owned(),
-                        auth_kind: tool.auth_kind,
-                        header_names: tool.header_names.clone(),
-                        secret_ref: tool.secret_ref.clone(),
-                        fallback_secret_key: format!("mcp:{}", tool.id),
-                    },
-                );
-            }
+            sync_bot_routes_locked(&mut st, bot);
             for (cid, r) in &st.routes {
                 if r.bot_id == bot.id {
                     cred_ids.push(cid.clone());
@@ -560,6 +551,70 @@ impl BotToolRelay {
             if let Some(handle) = srv.thread.take() {
                 handle.join().ok();
             }
+        }
+    }
+}
+
+fn sync_bot_routes_locked(st: &mut RelayState, bot: &BotConfig) {
+    let mut prev_mcp_routes: BTreeMap<String, ToolRoute> = BTreeMap::new();
+    st.routes.retain(|cid, r| {
+        if r.bot_id != bot.id {
+            return true;
+        }
+        if r.kind == RouteKind::Composio && bot.connectors.composio.enabled {
+            return true;
+        }
+        if r.kind == RouteKind::McpTool {
+            prev_mcp_routes.insert(cid.clone(), r.clone());
+        }
+        false
+    });
+
+    for tool in &bot.mcp_tools {
+        if !tool.enabled {
+            continue;
+        }
+        let Some(url) = tool
+            .endpoint_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        else {
+            continue;
+        };
+        let cred_id = make_cred_id(&bot.id, &tool.id);
+        let next = ToolRoute {
+            cred_id: cred_id.clone(),
+            bot_id: bot.id.clone(),
+            tool_id: tool.id.clone(),
+            kind: RouteKind::McpTool,
+            name: tool.name.clone(),
+            upstream_url: url.to_owned(),
+            auth_kind: tool.auth_kind,
+            header_names: tool.header_names.clone(),
+            secret_ref: tool.secret_ref.clone(),
+            fallback_secret_key: format!("mcp:{}", tool.id),
+        };
+        if let Some(prev) = prev_mcp_routes.get(&cred_id)
+            && (prev.upstream_url != next.upstream_url
+                || prev.auth_kind != next.auth_kind
+                || prev.header_names != next.header_names
+                || prev.secret_ref != next.secret_ref)
+        {
+            st.last_errors.remove(&cred_id);
+            st.tool_counts.remove(&cred_id);
+        }
+        st.routes.insert(cred_id, next);
+    }
+
+    let routes = &st.routes;
+    st.last_errors.retain(|cid, _| routes.contains_key(cid));
+    st.tool_counts.retain(|cid, _| routes.contains_key(cid));
+    for grant in &mut st.grants {
+        if grant.bot_id == bot.id {
+            grant
+                .allowed_creds
+                .retain(|cid| cid == BUILTIN_KRILL_CRED_ID || routes.contains_key(cid));
         }
     }
 }
@@ -907,15 +962,39 @@ fn handle_connection(
                 return;
             }
             if streaming.is_event_stream() {
-                lock(state).last_errors.remove(&route.cred_id);
+                if streaming.status >= 400 {
+                    lock(state).last_errors.insert(
+                        route.cred_id.clone(),
+                        format!("upstream HTTP {}", streaming.status),
+                    );
+                } else {
+                    lock(state).last_errors.remove(&route.cred_id);
+                }
                 if write_streaming_response_head(&mut stream, streaming.status, &streaming.headers)
                     .is_err()
                 {
                     return;
                 }
+                let mut sse_inspect =
+                    (is_tools_list && streaming.status < 400).then(Vec::<u8>::new);
+                let mut counted = false;
                 while !stop.load(Ordering::Acquire) {
                     match streaming.read_next_stream_chunk(SSE_IDLE_TIMEOUT, Some(stop)) {
                         Ok(Some(chunk)) => {
+                            if !counted
+                                && let Some(buf) = sse_inspect.as_mut()
+                                && buf.len() < MAX_SSE_INSPECT_BYTES
+                            {
+                                let take = chunk
+                                    .len()
+                                    .min(MAX_SSE_INSPECT_BYTES.saturating_sub(buf.len()));
+                                buf.extend_from_slice(chunk.get(..take).unwrap_or_default());
+                                if let Some(count) = extract_tools_list_count_from_sse(buf) {
+                                    lock(state).tool_counts.insert(route.cred_id.clone(), count);
+                                    counted = true;
+                                    sse_inspect = None;
+                                }
+                            }
                             if stream.write_all(&chunk).is_err() || stream.flush().is_err() {
                                 break;
                             }
@@ -923,14 +1002,27 @@ fn handle_connection(
                         Ok(None) | Err(_) => break,
                     }
                 }
+                if !counted
+                    && let Some(buf) = sse_inspect
+                    && let Some(count) = extract_tools_list_count_from_sse(&buf)
+                {
+                    lock(state).tool_counts.insert(route.cred_id.clone(), count);
+                }
                 return;
             }
             match streaming.into_response(MAX_LOCAL_BODY_BYTES) {
                 Ok(resp) => {
-                    if is_tools_list && let Some(count) = extract_tools_list_count(&resp.body) {
-                        lock(state).tool_counts.insert(route.cred_id.clone(), count);
+                    if resp.status >= 400 {
+                        lock(state).last_errors.insert(
+                            route.cred_id.clone(),
+                            format!("upstream HTTP {}", resp.status),
+                        );
+                    } else {
+                        if is_tools_list && let Some(count) = extract_tools_list_count(&resp.body) {
+                            lock(state).tool_counts.insert(route.cred_id.clone(), count);
+                        }
+                        lock(state).last_errors.remove(&route.cred_id);
                     }
-                    lock(state).last_errors.remove(&route.cred_id);
                     write_forwarded_response(&mut stream, resp.status, &resp.headers, &resp.body)
                         .ok();
                 }
@@ -1404,6 +1496,34 @@ fn extract_tools_list_count(body: &[u8]) -> Option<u32> {
     u32::try_from(tools.len()).ok()
 }
 
+fn extract_tools_list_count_from_sse(raw: &[u8]) -> Option<u32> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let mut data_buf = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            if !data_buf.is_empty() {
+                if let Some(count) = extract_tools_list_count(data_buf.as_bytes()) {
+                    return Some(count);
+                }
+                data_buf.clear();
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("data:") {
+            let payload = rest.strip_prefix(' ').unwrap_or(rest);
+            if !data_buf.is_empty() {
+                data_buf.push('\n');
+            }
+            data_buf.push_str(payload);
+        }
+    }
+    if !data_buf.is_empty() {
+        return extract_tools_list_count(data_buf.as_bytes());
+    }
+    None
+}
+
 fn inject_auth_header(
     headers: &mut Vec<(String, String)>,
     route: &ToolRoute,
@@ -1575,6 +1695,7 @@ fn is_hop_by_hop_or_auth_header(name: &str) -> bool {
         || name.eq_ignore_ascii_case("transfer-encoding")
         || name.eq_ignore_ascii_case("keep-alive")
         || name.eq_ignore_ascii_case("proxy-connection")
+        || name.eq_ignore_ascii_case("accept-encoding")
 }
 
 fn read_local_request(stream: &mut TcpStream) -> io::Result<ParsedLocalRequest> {
@@ -2594,5 +2715,291 @@ mod tests {
                 .get("advice")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn d13_sync_bot_routes_reconciles_routes_prunes_metrics_and_strips_live_grants() {
+        let dir = temp_dir("d13-sync-routes");
+        let secrets = Arc::new(SecretVault::with_static_key(dir.clone(), [0x57; 32]));
+        let relay = BotToolRelay::new(Arc::clone(&secrets));
+        relay.set_upstream_ssrf_policy(SsrfPolicy::AllowLoopback);
+
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let stop_up = Arc::new(AtomicBool::new(false));
+        let stop_up_bg = Arc::clone(&stop_up);
+        upstream.set_nonblocking(true).unwrap();
+        let up_thread = thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !stop_up_bg.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                let Ok((mut sock, _)) = upstream.accept() else {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let mut buf = [0u8; 4096];
+                let _n = sock.read(&mut buf).unwrap_or(0);
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"ping"}]}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).ok();
+            }
+        });
+
+        let bot_a_id = BotId::new("bot-sync-a").unwrap();
+        let bot_b_id = BotId::new("bot-sync-b").unwrap();
+        let mut bot_a = BotConfig::new(bot_a_id.clone(), "SyncA", "claude", 1_000).unwrap();
+        bot_a.mcp_tools = vec![
+            BotMcpToolConfig {
+                id: "alpha".to_owned(),
+                name: "Alpha".to_owned(),
+                endpoint_url: Some(format!("http://{upstream_addr}/alpha")),
+                command: Vec::new(),
+                auth_kind: BotMcpAuthKind::None,
+                header_names: Vec::new(),
+                secret_ref: None,
+                enabled: true,
+            },
+            BotMcpToolConfig {
+                id: "beta".to_owned(),
+                name: "Beta".to_owned(),
+                endpoint_url: Some(format!("http://{upstream_addr}/beta")),
+                command: Vec::new(),
+                auth_kind: BotMcpAuthKind::None,
+                header_names: Vec::new(),
+                secret_ref: None,
+                enabled: true,
+            },
+        ];
+
+        // Register an unrelated bot route + metrics to ensure sync_bot_routes isolates by bot_id.
+        let cred_b = make_cred_id(&bot_b_id, "other");
+        relay.register_route(ToolRoute {
+            cred_id: cred_b.clone(),
+            bot_id: bot_b_id.clone(),
+            tool_id: "other".to_owned(),
+            kind: RouteKind::McpTool,
+            name: "Other".to_owned(),
+            upstream_url: format!("http://{upstream_addr}/other"),
+            auth_kind: BotMcpAuthKind::None,
+            header_names: Vec::new(),
+            secret_ref: None,
+            fallback_secret_key: "mcp:other".to_owned(),
+        });
+
+        let grant = relay.prepare_launch_for_bot(&bot_a).unwrap().unwrap();
+        let cred_alpha = make_cred_id(&bot_a_id, "alpha");
+        let cred_beta = make_cred_id(&bot_a_id, "beta");
+
+        {
+            let mut st = lock(&relay.state);
+            st.last_errors
+                .insert(cred_alpha.clone(), "err-a".to_owned());
+            st.tool_counts.insert(cred_alpha.clone(), 3);
+            st.last_errors.insert(cred_beta.clone(), "err-b".to_owned());
+            st.tool_counts.insert(cred_beta.clone(), 5);
+            st.last_errors
+                .insert(cred_b.clone(), "err-other".to_owned());
+            st.tool_counts.insert(cred_b.clone(), 9);
+        }
+
+        // Before update, live grant can reach alpha.
+        let ok_resp = http_client::send(
+            &HttpRequest::post_json(
+                format!("{}/bot-tools/{cred_alpha}/mcp", grant.base_url),
+                br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.to_vec(),
+            )
+            .with_header("Authorization", format!("Bearer {}", *grant.token))
+            .with_ssrf_policy(SsrfPolicy::AllowLoopback),
+        )
+        .unwrap();
+        assert_eq!(ok_resp.status, 200);
+
+        // Disable alpha and remove beta from bot_a, then reconcile live relay routes.
+        bot_a.mcp_tools[0].enabled = false;
+        bot_a.mcp_tools.truncate(1);
+        relay.sync_bot_routes(&bot_a);
+
+        // Both routes & metrics are removed for bot_a, live grant stripped, bot_b untouched.
+        {
+            let st = lock(&relay.state);
+            assert!(!st.routes.contains_key(&cred_alpha));
+            assert!(!st.routes.contains_key(&cred_beta));
+            assert!(!st.last_errors.contains_key(&cred_alpha));
+            assert!(!st.tool_counts.contains_key(&cred_alpha));
+            assert!(!st.last_errors.contains_key(&cred_beta));
+            assert!(!st.tool_counts.contains_key(&cred_beta));
+            assert!(st.routes.contains_key(&cred_b));
+            assert_eq!(
+                st.last_errors.get(&cred_b).map(String::as_str),
+                Some("err-other")
+            );
+            assert_eq!(st.tool_counts.get(&cred_b).copied(), Some(9));
+            let live_grant = st.grants.iter().find(|g| g.bot_id == bot_a_id).unwrap();
+            assert!(!live_grant.allowed_creds.contains(&cred_alpha));
+            assert!(!live_grant.allowed_creds.contains(&cred_beta));
+            assert!(live_grant.allowed_creds.contains(BUILTIN_KRILL_CRED_ID));
+        }
+
+        // Live session calling disabled alpha must immediately be rejected with 401.
+        let denied = http_client::send(
+            &HttpRequest::post_json(
+                format!("{}/bot-tools/{cred_alpha}/mcp", grant.base_url),
+                br#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#.to_vec(),
+            )
+            .with_header("Authorization", format!("Bearer {}", *grant.token))
+            .with_ssrf_policy(SsrfPolicy::AllowLoopback),
+        )
+        .unwrap();
+        assert_eq!(denied.status, 401);
+
+        let status = relay.status();
+        assert!(
+            status
+                .connected_tools
+                .iter()
+                .all(|t| t.id != cred_alpha && t.id != cred_beta)
+        );
+
+        stop_up.store(true, Ordering::Release);
+        up_thread.join().ok();
+        relay.shutdown();
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn d35_relay_strips_accept_encoding_records_http_errors_and_counts_sse_tools() {
+        let dir = temp_dir("d35-relay-diag");
+        let secrets = Arc::new(SecretVault::with_static_key(dir.clone(), [0x58; 32]));
+        let relay = BotToolRelay::new(Arc::clone(&secrets));
+        relay.set_upstream_ssrf_policy(SsrfPolicy::AllowLoopback);
+
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let captured_headers = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_bg = Arc::clone(&captured_headers);
+        let up_thread = thread::spawn(move || {
+            for idx in 0..3 {
+                let (mut sock, _) = upstream.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let raw = String::from_utf8_lossy(buf.get(..n).unwrap_or_default()).into_owned();
+                lock(&captured_bg).push(raw);
+                let resp = match idx {
+                    0 => {
+                        let body = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"t1"},{"name":"t2"}]}}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    1 => {
+                        let body = r#"{"error":"unauthorized"}"#;
+                        format!(
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    _ => {
+                        let sse = "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"tools\":[{\"name\":\"a\"},{\"name\":\"b\"},{\"name\":\"c\"}]}}\r\n\r\n";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                            sse.len()
+                        )
+                    }
+                };
+                sock.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let bot_id = BotId::new("bot-d35").unwrap();
+        let mut bot = BotConfig::new(bot_id.clone(), "DiagBot", "claude", 1_000).unwrap();
+        bot.mcp_tools.push(BotMcpToolConfig {
+            id: "diag".to_owned(),
+            name: "Diag".to_owned(),
+            endpoint_url: Some(format!("http://{upstream_addr}/mcp")),
+            command: Vec::new(),
+            auth_kind: BotMcpAuthKind::None,
+            header_names: Vec::new(),
+            secret_ref: None,
+            enabled: true,
+        });
+        let grant = relay.prepare_launch_for_bot(&bot).unwrap().unwrap();
+        let cred_id = make_cred_id(&bot_id, "diag");
+
+        // 1. Client sends Accept-Encoding: gzip, br -> relay strips it so upstream gets identity.
+        let r1 = http_client::send(
+            &HttpRequest::post_json(
+                format!("{}/bot-tools/{cred_id}/mcp", grant.base_url),
+                br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.to_vec(),
+            )
+            .with_header("Authorization", format!("Bearer {}", *grant.token))
+            .with_header("Accept-Encoding", "gzip, deflate, br")
+            .with_ssrf_policy(SsrfPolicy::AllowLoopback),
+        )
+        .unwrap();
+        assert_eq!(r1.status, 200);
+        let st1 = relay.status();
+        let tool1 = st1
+            .connected_tools
+            .iter()
+            .find(|t| t.id == cred_id)
+            .unwrap();
+        assert_eq!(tool1.tool_count, 2);
+        assert_eq!(tool1.last_error, None);
+
+        // 2. Upstream returns HTTP 401 -> relay records last_errors instead of clearing it.
+        let r2 = http_client::send(
+            &HttpRequest::post_json(
+                format!("{}/bot-tools/{cred_id}/mcp", grant.base_url),
+                br#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#.to_vec(),
+            )
+            .with_header("Authorization", format!("Bearer {}", *grant.token))
+            .with_ssrf_policy(SsrfPolicy::AllowLoopback),
+        )
+        .unwrap();
+        assert_eq!(r2.status, 401);
+        let st2 = relay.status();
+        let tool2 = st2
+            .connected_tools
+            .iter()
+            .find(|t| t.id == cred_id)
+            .unwrap();
+        assert_eq!(tool2.last_error.as_deref(), Some("upstream HTTP 401"));
+
+        // 3. Upstream returns SSE 200 tools/list -> clears last_error and updates tool_count to 3.
+        let r3 = http_client::send(
+            &HttpRequest::post_json(
+                format!("{}/bot-tools/{cred_id}/mcp", grant.base_url),
+                br#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#.to_vec(),
+            )
+            .with_header("Authorization", format!("Bearer {}", *grant.token))
+            .with_ssrf_policy(SsrfPolicy::AllowLoopback),
+        )
+        .unwrap();
+        assert_eq!(r3.status, 200);
+        let st3 = relay.status();
+        let tool3 = st3
+            .connected_tools
+            .iter()
+            .find(|t| t.id == cred_id)
+            .unwrap();
+        assert_eq!(tool3.last_error, None);
+        assert_eq!(tool3.tool_count, 3);
+
+        up_thread.join().unwrap();
+        let first_req = lock(&captured_headers)[0].to_ascii_lowercase();
+        assert!(
+            !first_req.contains("gzip") && !first_req.contains("br"),
+            "relay must strip client Accept-Encoding upstream: {first_req}"
+        );
+        assert!(
+            first_req.contains("accept-encoding: identity"),
+            "upstream should receive Accept-Encoding: identity: {first_req}"
+        );
+
+        relay.shutdown();
+        fs::remove_dir_all(&dir).ok();
     }
 }

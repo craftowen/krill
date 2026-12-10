@@ -5905,3 +5905,560 @@ fn new_bot_submits_linked_project_scoped_to_host(cx: &mut TestAppContext) {
         .expect("CreateBotV2 request sent");
     assert_eq!(created.as_deref(), Some("/Users/me/yuntalk"));
 }
+
+#[gpui::test]
+fn u06_soul_and_memory_saves_blocked_until_loaded_for_selected_bot(cx: &mut TestAppContext) {
+    let mut state = MockState::default();
+    let bot = sample_bot("bot-u06", "Guard");
+    let bot_id = bot.id.clone();
+    state.bots.push(bot);
+    state.fail_get_soul = Some("soul unavailable".into());
+    state.fail_get_memory = Some("memory unavailable".into());
+    let state = Arc::new(Mutex::new(state));
+    let (view, vcx) = open_view(cx, state.clone());
+
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            assert!(!v.soul_memory.is_soul_loaded(&bot_id));
+            assert!(!v.soul_memory.is_memory_loaded(&bot_id));
+            assert!(
+                !v.try_save_soul(bot_id.clone(), "clobber soul".into(), cx),
+                "try_save_soul must refuse before soul finishes loading"
+            );
+            v.save_memory(bot_id.clone(), "clobber memory".into(), cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert!(
+        !state.lock().unwrap().requests.iter().any(|r| matches!(
+            r,
+            BotRpcRequest::SetSoul { .. } | BotRpcRequest::UpdateMemory { .. }
+        )),
+        "neither SetSoul nor UpdateMemory may fire while sections failed to load"
+    );
+
+    // Once loaded via apply_loaded_sections, saving succeeds.
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.soul_memory.apply_loaded_sections(
+                &bot_id,
+                Some("Original soul".into()),
+                Some("- Existing fact".into()),
+                cx,
+            );
+            assert!(v.soul_memory.is_soul_loaded(&bot_id));
+            assert!(v.soul_memory.is_memory_loaded(&bot_id));
+            assert!(v.try_save_soul(bot_id.clone(), "Updated soul".into(), cx));
+        });
+    });
+    vcx.run_until_parked();
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|r| matches!(r, BotRpcRequest::SetSoul { .. }))
+    );
+}
+
+#[test]
+fn u08_agy_effort_options_derived_from_discovered_choices_and_standalone_has_none() {
+    use krill_proto::bots::BotAgentModel;
+
+    let choices = vec![
+        BotAgentModel {
+            id: "gemini-3-pro-low".into(),
+            label: "Gemini 3 Pro (Low)".into(),
+        },
+        BotAgentModel {
+            id: "gemini-3-pro-high".into(),
+            label: "Gemini 3 Pro (High)".into(),
+        },
+        BotAgentModel {
+            id: "standalone-flash".into(),
+            label: "Standalone Flash".into(),
+        },
+    ];
+    assert_eq!(
+        super::settings_pages::agy_effort_options_from_choices(&choices, "gemini-3-pro"),
+        vec!["", "low", "high"]
+    );
+    assert_eq!(
+        super::settings_pages::agy_effort_options_from_choices(&choices, "standalone-flash"),
+        vec![""],
+        "standalone agy model without suffixed siblings must not offer effort levels"
+    );
+}
+
+#[gpui::test]
+fn u10_panel_switch_preserves_group_panel_active_when_held_by_unsaved_soul(
+    cx: &mut TestAppContext,
+) {
+    let mut state = MockState::default();
+    let bot_a = sample_bot("bot-a", "Alpha");
+    let bot_b = sample_bot("bot-b", "Beta");
+    let id_a = bot_a.id.clone();
+    let id_b = bot_b.id.clone();
+    state.bots.push(bot_a);
+    state.bots.push(bot_b);
+    state.soul = "Saved soul".into();
+    let state = Arc::new(Mutex::new(state));
+    let (view, vcx) = open_view(cx, state);
+
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.detail_tab = DetailTab::SoulMemory;
+            v.ensure_soul_memory_inputs(&v.bots[0].clone(), window, cx);
+            let inp = v.soul_memory.soul_input.clone().unwrap();
+            inp.update(cx, |s, cx| s.set_value("Unsaved draft", window, cx));
+            v.show_group_in_panel("grp-1", &[id_a.clone(), id_b.clone()], &["t1".into()], cx);
+            assert!(v.group_panel.active);
+
+            let switched = v.show_in_panel(&id_b, DetailTab::Items, cx);
+            assert!(!switched, "unsaved Soul edits must hold back bot switch");
+            assert!(
+                v.group_panel.active,
+                "blocked show_in_panel must not wipe group_panel.active"
+            );
+        });
+    });
+}
+
+#[gpui::test]
+fn u09_u16_group_panel_walk_order_uses_sessions_and_multi_picks_preserved_on_failure(
+    cx: &mut TestAppContext,
+) {
+    let mut state = MockState::default();
+    let bot = sample_bot("bot-g", "GroupBot");
+    let bot_id = bot.id.clone();
+    state.bots.push(bot);
+    let mut item = sample_item("bot-g", "u16-item", 1, BotItemStatus::NeedsYou);
+    item.links = vec![BotItemLink::Dispatch("55".into())];
+    item.events.push(BotItemEvent {
+        id: 9,
+        item_uid: item.uid.clone(),
+        kind: BotItemEventKind::Commented,
+        actor: BotItemActor::Bot {
+            bot_id: bot_id.clone(),
+            session_id: Some(SessionId(55)),
+        },
+        text: "Pick any".into(),
+        decisions: vec![BotItemDecision {
+            question: "Which?".into(),
+            options: vec!["A".into(), "B".into()],
+            recommended: None,
+            multi: true,
+        }],
+        created_at_ms: 1_700_000_000_001,
+    });
+    state.items.push(item.clone());
+    state.sessions.push(BotSessionSummary {
+        session_id: SessionId(55),
+        bot_id: bot_id.clone(),
+        link_id: Some("group:grp-1:t1".to_owned()),
+        pid: 5500,
+        live: true,
+        working: false,
+        label: "Group Chat (group:grp-1:t1)".to_owned(),
+        created_at_ms: 1_700_000_000_000,
+        kind: krill_proto::bots::BotSessionKind::Group,
+        last_error: None,
+    });
+
+    // Custom RPC that fails AnswerBotItem to verify U-16 preserves multi_picks on Err.
+    let failing_rpc: BotRpcCall = Arc::new(move |req| match req {
+        BotRpcRequest::AnswerBotItem { .. } | BotRpcRequest::AnswerBotItemWithOptions { .. } => {
+            Err("network down".into())
+        }
+        BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(state.bots.clone())),
+        BotRpcRequest::ListItems { .. } => Ok(BotRpcResponse::Items(state.items.clone())),
+        BotRpcRequest::ListBotSessions { .. } => {
+            Ok(BotRpcResponse::BotSessions(state.sessions.clone()))
+        }
+        _ => Ok(BotRpcResponse::Ok),
+    });
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+    });
+    let (view, vcx) =
+        cx.add_window_view(|_, cx| View::with_rpc(failing_rpc, None, cx).into_panel());
+    vcx.run_until_parked();
+
+    let pick_key = (item.uid.clone(), 9u64, 0usize);
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.show_group_in_panel("grp-1", std::slice::from_ref(&bot_id), &["t1".into()], cx);
+            v.group_panel.filter.chat_scope = super::group_panel::GroupChatScope::ThisGroup;
+        });
+    });
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            // U-09: walk_order matches item via bot_sessions group provenance.
+            let order = v.walk_order();
+            assert_eq!(order, vec![item.uid.clone()]);
+
+            // U-16: failing multi-select answer preserves multi_picks.
+            v.items
+                .multi_picks
+                .entry(pick_key.clone())
+                .or_default()
+                .insert(0);
+            v.answer_item_decision_multi(
+                item.uid.clone(),
+                Some("A".into()),
+                Some("9:0".into()),
+                pick_key.clone(),
+                cx,
+            );
+        });
+    });
+    vcx.run_until_parked();
+    vcx.read_entity(&view, |v, _| {
+        assert!(
+            v.items.multi_picks.contains_key(&pick_key),
+            "multi_picks must not be cleared when AnswerBotItem fails (U-16)"
+        );
+    });
+}
+
+#[test]
+fn u15_and_u18_tidy_running_surface_and_disabled_configured_connectors() {
+    let mut bot = sample_bot("bot-u18", "ConnBot");
+    bot.connectors.slack.enabled = false;
+    bot.connectors.slack.bot_token_secret_ref = Some("secret:slack".into());
+    bot.connectors.telegram.enabled = false;
+    bot.connectors.telegram.secret_ref = None;
+
+    // U-18: configured-but-disabled Slack stays in added_connectors; unconfigured Telegram does not.
+    let added = View::added_connectors(&bot);
+    assert!(added.contains(&ExternalSource::Slack));
+    assert!(!added.contains(&ExternalSource::Telegram));
+
+    // U-15: automation_rows_on_with_tidy propagates tidy_running onto the tidy-up row.
+    let rows = super::home_upcoming::automation_rows_on_with_tidy(
+        &bot,
+        None,
+        false,
+        true,
+        None,
+        None,
+        1_700_000_000_000,
+    );
+    let tidy = rows
+        .iter()
+        .find(|r| r.key == "tidy-up")
+        .expect("tidy-up row");
+    assert!(
+        tidy.running,
+        "tidy_running must propagate to tidy-up AutoRow"
+    );
+}
+
+#[gpui::test]
+fn u12_u17_u21_models_error_preserved_schedule_emits_badge_and_rename_validates(
+    cx: &mut TestAppContext,
+) {
+    let mut state = MockState::default();
+    let bot = sample_bot("bot-u21", "ValidBot");
+    let bot_id = bot.id.clone();
+    state.bots.push(bot);
+    let state = Arc::new(Mutex::new(state));
+    let (view, vcx) = open_view(cx, state.clone());
+
+    // U-17: persist_schedules emits BadgeChanged.
+    let badges = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let badges_cb = Arc::clone(&badges);
+    vcx.update(|window, cx| {
+        cx.subscribe(&view, move |_, _: &BadgeChanged, _| {
+            badges_cb.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        })
+        .detach();
+        view.update(cx, |v, cx| {
+            // U-21: save_bot_settings rejects overlong >64-byte names before RPC.
+            let inp = cx.new(|cx| {
+                let mut s = gpui_component::input::InputState::new(window, cx);
+                s.set_value("x".repeat(80), window, cx);
+                s
+            });
+            v.settings.name_input = Some(inp);
+            v.save_bot_settings(bot_id.clone(), cx);
+            assert!(
+                v.error.is_some(),
+                "save_bot_settings must reject >64-byte name inline (U-21)"
+            );
+            v.error = None;
+            // U-17: persist_schedules emits badge on success.
+            v.persist_schedules(bot_id.clone(), Vec::new(), false, cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert!(
+        badges.load(std::sync::atomic::Ordering::Acquire) >= 1,
+        "persist_schedules must emit BadgeChanged after updating bot config (U-17)"
+    );
+    assert!(
+        !state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|r| matches!(r, BotRpcRequest::UpdateBot(p) if p.name.as_deref().is_some_and(|n| n.len() > 64))),
+        "invalid >64-byte name must never be sent to UpdateBot (U-21)"
+    );
+}
+
+#[gpui::test]
+fn u11_u12_pickers_unreachable_retry_and_model_error_reason(cx: &mut TestAppContext) {
+    use super::new_bot::{HostChoice, NewBot};
+    use crate::hosts::HostId;
+
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+    });
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_bg = Arc::clone(&calls);
+    let rpc: BotRpcCall = Arc::new(move |req| match req {
+        BotRpcRequest::ListBots => {
+            let n = calls_bg.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            if n == 0 {
+                Err("connection refused".into())
+            } else {
+                Ok(BotRpcResponse::Bots(Vec::new()))
+            }
+        }
+        BotRpcRequest::ListAgentModels { .. } => Err("agy CLI timed out".into()),
+        _ => Ok(BotRpcResponse::Ok),
+    });
+
+    let (dialog, vcx) = cx.add_window_view(|window, cx| {
+        NewBot::new(
+            vec![HostChoice {
+                id: HostId::Remote("studio".into()),
+                label: "Studio".into(),
+                rpc,
+            }],
+            Vec::new(),
+            None,
+            window,
+            cx,
+        )
+    });
+    vcx.run_until_parked();
+
+    // Initially unreachable (U-11); switching to agy records the RPC error in model_notice (U-12).
+    vcx.update(|_, cx| {
+        dialog.update(cx, |d, cx| {
+            assert!(
+                d.setup().is_blocked(),
+                "first probe failure marks unreachable"
+            );
+            d.set_runtime("agy", cx);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.read_entity(&dialog, |d, _| {
+        assert_eq!(
+            d.setup().model_notice().as_deref(),
+            Some("agy CLI timed out"),
+            "ListAgentModels RPC failure must surface in model_notice (U-12)"
+        );
+    });
+
+    // Clicking the inline Retry clears Unreachable and re-probes to healthy (U-11).
+    let retry_bounds = vcx
+        .debug_bounds("new-bot-host-retry")
+        .expect("unreachable banner must render inline Retry control (U-11)");
+    vcx.simulate_click(retry_bounds.center(), Modifiers::default());
+    vcx.run_until_parked();
+    vcx.read_entity(&dialog, |d, _| {
+        assert!(
+            !d.setup().is_blocked(),
+            "Retry must re-probe hosts and clear Blocked::Unreachable (U-11)"
+        );
+    });
+}
+
+#[gpui::test]
+fn u07_decide_access_request_syncs_clean_allowlist_inputs(cx: &mut TestAppContext) {
+    let mut bot = sample_bot("bot-u07", "AllowBot");
+    bot.connectors.telegram.enabled = true;
+    let bot_id = bot.id.clone();
+    let req = BotAccessRequest {
+        token: "tok-u07".to_owned(),
+        bot_id: bot_id.clone(),
+        source: ExternalSource::Telegram,
+        sender_id: "777".to_owned(),
+        sender_name: "Owen".to_owned(),
+        channel_id: "888".to_owned(),
+        status: BotAccessRequestStatus::Pending,
+        created_at: 1_700_000_000_000,
+        decided_at: None,
+    };
+    let mut updated_bot = bot.clone();
+    updated_bot.connectors.telegram.allowed_user_ids = vec![777];
+    updated_bot.connectors.telegram.allowed_chat_ids = vec![888];
+    let mut decided = req.clone();
+    decided.status = BotAccessRequestStatus::Approved;
+    let decided_bg = decided.clone();
+    let updated_bg = updated_bot.clone();
+    let initial_bot = bot.clone();
+
+    let rpc: BotRpcCall = Arc::new(move |r| match r {
+        BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(vec![initial_bot.clone()])),
+        BotRpcRequest::DecideAccessRequest { .. } => {
+            Ok(BotRpcResponse::AccessRequestDecided(decided_bg.clone()))
+        }
+        BotRpcRequest::GetBot { .. } => Ok(BotRpcResponse::Bot(Box::new(updated_bg.clone()))),
+        BotRpcRequest::ListAccessRequests { .. } => {
+            Ok(BotRpcResponse::AccessRequests(vec![req.clone()]))
+        }
+        _ => Ok(BotRpcResponse::Ok),
+    });
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+    });
+    let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx));
+    vcx.run_until_parked();
+
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.detail_tab = DetailTab::Connectors;
+            let current_bot = v.bots[0].clone();
+            v.ensure_connector_inputs(&current_bot, window, cx);
+            assert_eq!(
+                v.connectors
+                    .tg_users
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .value()
+                    .as_str(),
+                ""
+            );
+            v.decide_access_request("tok-u07".into(), true, cx);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let current_bot = v.bots[0].clone();
+            v.ensure_connector_inputs(&current_bot, window, cx);
+            assert_eq!(
+                v.connectors
+                    .tg_users
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .value()
+                    .as_str(),
+                "777",
+                "approved access request must sync updated allowlist into clean connector input (U-07)"
+            );
+            assert_eq!(
+                v.connectors
+                    .tg_chats
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .value()
+                    .as_str(),
+                "888"
+            );
+        });
+    });
+}
+
+#[gpui::test]
+fn u14_remote_session_refused_names_remote_host_on_run_look_around(cx: &mut TestAppContext) {
+    use crate::hosts::HostId;
+    use krill_proto::bots::BotSessionRefusal;
+
+    let bot = sample_bot("bot-u14", "RemoteBot");
+    let bot_id = bot.id.clone();
+    let bot_bg = bot.clone();
+    let rpc: BotRpcCall = Arc::new(move |r| match r {
+        BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(vec![bot_bg.clone()])),
+        BotRpcRequest::RunLookAround { .. } => Ok(BotRpcResponse::SessionRefused(Box::new(
+            BotSessionRefusal::cli_too_old("claude", "0.1.0", "1.0.0"),
+        ))),
+        _ => Ok(BotRpcResponse::Ok),
+    });
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+    });
+    let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx));
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            let remote = HostId::Remote("mac-studio".into());
+            v.host = remote.clone();
+            v.available_hosts = vec![(remote, "Mac Studio".into(), None)];
+            v.run_look_around(bot_id.clone(), cx);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.read_entity(&view, |v, _| {
+        let err = v.error.as_deref().expect("refusal error shown");
+        assert!(
+            err.contains("Mac Studio"),
+            "remote SessionRefused must name the remote host instead of 'this computer' (U-14): {err}"
+        );
+    });
+}
+
+#[gpui::test]
+fn u20_new_bot_try_submit_commits_korean_ime_preedit(cx: &mut TestAppContext) {
+    use super::new_bot::{HostChoice, NewBot};
+    use crate::hosts::HostId;
+    use gpui::EntityInputHandler as _;
+
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+    });
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let rpc = make_mock_rpc(state.clone());
+    let (dialog, vcx) = cx.add_window_view(|window, cx| {
+        NewBot::new(
+            vec![HostChoice {
+                id: HostId::Local,
+                label: "Local".into(),
+                rpc,
+            }],
+            Vec::new(),
+            None,
+            window,
+            cx,
+        )
+    });
+    vcx.run_until_parked();
+
+    vcx.update(|window, cx| {
+        dialog.update(cx, |d, cx| {
+            d.name.update(cx, |s, cx| {
+                s.replace_and_mark_text_in_range(None, "한글봇", None, window, cx);
+            });
+            d.try_submit(Some(window), cx);
+        });
+    });
+    vcx.run_until_parked();
+    let created_name = state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .find_map(|r| match r {
+            BotRpcRequest::CreateBotV2(p) => Some(p.base.name.clone()),
+            _ => None,
+        })
+        .expect("NewBot try_submit with Korean IME preedit must submit CreateBotV2 (U-20)");
+    assert_eq!(created_name, "한글봇");
+}

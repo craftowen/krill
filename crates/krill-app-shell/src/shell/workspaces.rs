@@ -233,6 +233,17 @@ impl Shell {
         if self.workspace_awaiting_create(workspace, cx) {
             return false;
         }
+        // S-07: Bot home folders (`<state>/bots/<slug>`) host interactive chats opened via
+        // `bot_section` plus background `Group` / `Schedule` / `LookAround` / `Connector` PTYs
+        // that must never be auto-imported as raw terminal tabs.
+        let is_bot_home_folder = self.sidebar_bots.iter().any(|bot| {
+            bot.host == workspace.host
+                && Self::bot_folder_on(&workspace.host, bot).as_deref()
+                    == Some(workspace.folder.as_path())
+        });
+        if is_bot_home_folder {
+            return false;
+        }
         let existing = self.layout.sessions_for_host(&workspace.host);
         let missing: Vec<_> = self
             .sidebar
@@ -244,6 +255,7 @@ impl Shell {
                     && !self
                         .workspace_closing
                         .contains(&(workspace.host.clone(), *session))
+                    && !self.is_bot_bound_session(&workspace.host, *session, cx)
             })
             .collect();
         if missing.is_empty() {

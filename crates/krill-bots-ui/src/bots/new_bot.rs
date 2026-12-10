@@ -32,7 +32,7 @@ use super::pickers::{
     BotAgentSetup, PopoverTrigger, RunsOnVariant, available_runtimes, render_runs_on_picker,
 };
 use super::picture_picker::PictureState;
-use super::rpc::{call_checked, unexpected_response_error};
+use super::rpc::{call_checked, call_checked_on, unexpected_response_error};
 use crate::hosts::HostId;
 use crate::i18n::catalog::bots as text;
 use crate::i18n::catalog::import_bot as itext;
@@ -814,9 +814,17 @@ impl NewBot {
     /// Orca `22927c89` / `#47144`: Create stays enabled; pressing it with missing or invalid
     /// inputs reveals inline validation messages and focuses the first invalid field instead
     /// of silently disabling the primary action.
-    pub fn try_submit(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+    pub fn try_submit(&mut self, mut window: Option<&mut Window>, cx: &mut Context<Self>) {
         if self.submitting {
             return;
+        }
+        if let Some(window) = window.as_deref_mut() {
+            self.name.update(cx, |s, cx| {
+                gpui::EntityInputHandler::unmark_text(s, window, cx);
+            });
+            self.purpose.update(cx, |s, cx| {
+                gpui::EntityInputHandler::unmark_text(s, window, cx);
+            });
         }
         self.setup.reconcile_runtime(Self::setup_mut, cx);
         let name_missing = self.name.read(cx).value().trim().is_empty();
@@ -843,6 +851,7 @@ impl NewBot {
             self.template.is_some_and(|t| !t.skills.is_empty()) && self.skills.is_empty();
         let rpc = self.setup.rpc.clone();
         let host = self.setup.host_id.clone();
+        let host_name = (!self.setup.host_is_local).then(|| self.setup.host_label.to_string());
         self.submitting = true;
         self.error = None;
         cx.notify();
@@ -852,7 +861,9 @@ impl NewBot {
                 .background_executor()
                 .spawn(async move {
                     let req = BotRpcRequest::CreateBotV2(Box::new(params));
-                    let BotRpcResponse::Bot(mut bot) = call_checked(&rpc, &req)? else {
+                    let BotRpcResponse::Bot(mut bot) =
+                        call_checked_on(&rpc, &req, host_name.as_deref())?
+                    else {
                         return Err(unexpected_response_error());
                     };
                     let mut warning = None;
@@ -865,7 +876,7 @@ impl NewBot {
                                 events: None,
                             },
                         ));
-                        match call_checked(&rpc, &req) {
+                        match call_checked_on(&rpc, &req, host_name.as_deref()) {
                             Ok(BotRpcResponse::Bot(updated)) => bot = updated,
                             Ok(_) => bot.skills.clear(),
                             Err(err) => warning = Some(err),
@@ -876,7 +887,7 @@ impl NewBot {
                             bot_id: bot.id.clone(),
                             png_bytes,
                         };
-                        match call_checked(&rpc, &upload) {
+                        match call_checked_on(&rpc, &upload, host_name.as_deref()) {
                             Ok(BotRpcResponse::BotAvatar(_)) => {
                                 bot.avatar = Some(avatar::UPLOAD_AVATAR.to_owned());
                             }
@@ -909,30 +920,31 @@ impl NewBot {
     }
 
     fn on_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if window.default_prevented() || self.input_is_composing(window, cx) {
+        if window.default_prevented() {
             return;
         }
         let keys = &e.keystroke;
-        match keys.key.as_str() {
-            "escape" if !keys.modifiers.modified() => {
-                cx.stop_propagation();
-                if self.open_chip.take().is_some() {
-                    cx.notify();
-                } else {
-                    self.close(cx);
-                }
+        if keys.key == "enter"
+            && !e.is_held
+            && !self.picture.popover_input_is_focused(window, cx)
+            && keys.modifiers.secondary()
+            && !keys.modifiers.shift
+            && !keys.modifiers.alt
+        {
+            cx.stop_propagation();
+            self.try_submit(Some(window), cx);
+            return;
+        }
+        if self.input_is_composing(window, cx) {
+            return;
+        }
+        if keys.key == "escape" && !keys.modifiers.modified() {
+            cx.stop_propagation();
+            if self.open_chip.take().is_some() {
+                cx.notify();
+            } else {
+                self.close(cx);
             }
-            "enter"
-                if !e.is_held
-                    && !self.picture.popover_input_is_focused(window, cx)
-                    && keys.modifiers.secondary()
-                    && !keys.modifiers.shift
-                    && !keys.modifiers.alt =>
-            {
-                cx.stop_propagation();
-                self.try_submit(Some(window), cx);
-            }
-            _ => {}
         }
     }
 

@@ -2345,7 +2345,7 @@ impl Shell {
                                                         l.focus(pane);
                                                     });
                                                 }
-                                                this.send_chat_prompt_direct_from_click(
+                                                this.submit_chat_prompt_from_click(
                                                     &send_key, window, cx,
                                                 );
                                             },
@@ -2690,19 +2690,25 @@ impl Shell {
             self.render_chat_composer_attachments(pane, &key, cx);
 
         let blocked_reason = self.chat_submit_blocked_reason(&key, cx);
+        let agent_state = self.session_agent_state(&key.0, key.1, cx);
         let cancel_account_key = key.clone();
-        let submission = if self.chat.prompt_tasks.contains_key(&key)
-            || self.paste_queue.has_pending_for(pane)
+        // S-09: For bound bot chats, `prompt_tasks` awaits daemon `SendBotChatPrompt` (not raw PTY
+        // paste). Once the bot is `Working`, allow Stop instead of showing an unclickable spinner.
+        let bot_working_with_rpc = bot.is_some()
+            && agent_state == krill_proto::control::AgentState::Working
+            && !self.paste_queue.has_pending_for(pane)
+            && self.chat.prompt_tasks.contains_key(&key);
+        let submission = if !bot_working_with_rpc
+            && (self.chat.prompt_tasks.contains_key(&key) || self.paste_queue.has_pending_for(pane))
         {
             super::ComposerSubmissionState::InFlight
         } else if self.chat.prompt_review.contains(&key) {
             super::ComposerSubmissionState::ReviewRequired
-        } else if blocked_reason.is_some() {
+        } else if blocked_reason.is_some() || bot_working_with_rpc {
             super::ComposerSubmissionState::Blocked
         } else {
             super::ComposerSubmissionState::Ready
         };
-        let agent_state = self.session_agent_state(&key.0, key.1, cx);
         let stop_cooling_down = self.is_chat_stop_cooldown(&key, cx);
         let draft_empty = {
             let state = input_state.read(cx);
@@ -2711,8 +2717,17 @@ impl Shell {
                 .is_empty()
                 && !has_attachments
         };
+        // S-02: Non-paused bot chats with Bot RPC auto-resume dormant/exited sessions on send,
+        // so keep Send enabled when `blocked_reason.is_none()`.
+        let effective_agent_state = if agent_state == krill_proto::control::AgentState::Exited
+            && blocked_reason.is_none()
+        {
+            krill_proto::control::AgentState::Done
+        } else {
+            agent_state
+        };
         let primary_action = super::composer_primary_action(super::ComposerPrimaryInput {
-            agent_state,
+            agent_state: effective_agent_state,
             submission,
             draft_empty,
             stop_cooling_down,
@@ -3071,8 +3086,10 @@ impl Shell {
                         window.prevent_default();
                         cx.stop_propagation();
                     } else if this.dismiss_chat_selection_quote(&escape_key, window, cx)
-                        || (this.session_agent_state(&escape_key.0, escape_key.1, cx)
+                        || ((this.session_agent_state(&escape_key.0, escape_key.1, cx)
                             == krill_proto::control::AgentState::Working
+                            || (this.bound_bot_id_for_chat(&escape_key, cx).is_some()
+                                && this.chat.prompt_tasks.contains_key(&escape_key)))
                             && this.interrupt_chat_turn(&escape_key, cx))
                     {
                         window.prevent_default();
@@ -3105,8 +3122,10 @@ impl Shell {
                         this.close_chat_find(&escape_key, window, cx);
                         cx.stop_propagation();
                     } else if this.dismiss_chat_selection_quote(&escape_key, window, cx)
-                        || (this.session_agent_state(&escape_key.0, escape_key.1, cx)
+                        || ((this.session_agent_state(&escape_key.0, escape_key.1, cx)
                             == krill_proto::control::AgentState::Working
+                            || (this.bound_bot_id_for_chat(&escape_key, cx).is_some()
+                                && this.chat.prompt_tasks.contains_key(&escape_key)))
                             && this.interrupt_chat_turn(&escape_key, cx))
                     {
                         window.prevent_default();

@@ -74,6 +74,42 @@ String(label || "")
 .trim()
 .replace(/\s+\((?:none|off|minimal|low|medium|high|xhigh|extra\s+high|max|ultra)\)$/i, "")
 .trim();
+const BOT_EFFORT_OPTIONS = {
+agy: ["", "low", "medium", "high", "xhigh", "max"],
+claude: ["", "low", "medium", "high", "max"],
+openclaude: ["", "low", "medium", "high", "max"],
+codex: ["", "minimal", "low", "medium", "high", "xhigh"],
+pi: ["", "minimal", "low", "medium", "high", "xhigh", "max"],
+omp: ["", "minimal", "low", "medium", "high", "xhigh"],
+grok: ["", "low", "medium", "high", "xhigh"],
+};
+const canonicalBotAgent = (aid) => {
+const k = String(aid || "").trim().toLowerCase();
+if (k === "antigravity") return "agy";
+if (k === "claude-code" || k === "claudecode") return "claude";
+return k;
+};
+const allowedEffortsForAgent = (aid) => BOT_EFFORT_OPTIONS[canonicalBotAgent(aid)] || null;
+const agyFamilyEfforts = (modelVal, listItems) => {
+const fam = stripAgyEffortSuffix(modelVal).family;
+if (!fam || !Array.isArray(listItems) || !listItems.length) return null;
+const allowed = new Set(BOT_EFFORT_OPTIONS.agy.filter(Boolean));
+const found = new Set();
+for (const m of listItems) {
+if (!m?.id) continue;
+const parsed = stripAgyEffortSuffix(m.id);
+if (parsed.family !== fam) continue;
+if (parsed.effort && allowed.has(parsed.effort)) found.add(parsed.effort);
+if (Array.isArray(m.efforts)) {
+for (const e of m.efforts) {
+const low = String(e || "").toLowerCase();
+if (allowed.has(low)) found.add(low);
+}
+}
+}
+if (!found.size) return null;
+return ["", ...BOT_EFFORT_OPTIONS.agy.filter((e) => e && found.has(e))];
+};
 const resolveBotModelChoiceId = (agentId, selectedModel, selectedEffort, listItems) => {
 const model = String(selectedModel || "").trim();
 if (!model) return "";
@@ -345,24 +381,25 @@ const refusal = readBotRefusal(e);
 if (refusal) return mobileBotRefusalText(refusal, t);
 const raw = String(e?.message || e || "").trim();
 if (!raw) return t("Request failed. Check the desktop connection and try again.");
-if (/invalid mobile authentication or frame|unexpected (?:daemon|control)|bad request|os error|sqlite|rusqlite|secrets\.enc|vault|dpapi|\/Users\/|\/home\/|\/var\/|\/tmp\/|\\\\/i.test(raw)) {
+if (/invalid mobile authentication or frame|unexpected (?:daemon|control)|bad request|os error|sqlite|rusqlite|secrets\.enc|vault|dpapi|keychain|\.sock\b|\\\\/i.test(raw)) {
 return t("Request failed. Check the desktop connection and try again.");
 }
-if (/^group not found(?::|$)/i.test(raw)) return t("Group not found");
-if (/^group thread not found(?::|$)/i.test(raw)) return t("Group thread not found");
-if (/group message text must be between 1 and 32768 bytes/i.test(raw)) return t("Message must be between 1 and 32,768 bytes.");
-if (/^permission denied(?::|$)/i.test(raw)) return t("Permission denied");
-const botNotFound = /^bot not found:\s*(.+)$/i.exec(raw);
+const cleaned = raw.replace(/(?:\/(?:Users|home|var|tmp|Volumes)\/|[A-Za-z]:\\)[^\s'"`),;\]]+/gi, "[path]");
+if (/^group not found(?::|$)/i.test(cleaned)) return t("Group not found");
+if (/^group thread not found(?::|$)/i.test(cleaned)) return t("Group thread not found");
+if (/group message text must be between 1 and 32768 bytes/i.test(cleaned)) return t("Message must be between 1 and 32,768 bytes.");
+if (/^permission denied(?::|$)/i.test(cleaned)) return t("Permission denied");
+const botNotFound = /^bot not found:\s*(.+)$/i.exec(cleaned);
 if (botNotFound) return t("Bot not found: {0}", botNotFound[1]);
-const itemNotFound = /^bot item not found:\s*(.+)$/i.exec(raw);
+const itemNotFound = /^bot item not found:\s*(.+)$/i.exec(cleaned);
 if (itemNotFound) return t("Bot item not found: {0}", itemNotFound[1]);
-const schedNotFound = /^schedule not found:\s*(.+)$/i.exec(raw);
+const schedNotFound = /^schedule not found:\s*(.+)$/i.exec(cleaned);
 if (schedNotFound) return t("Schedule not found: {0}", schedNotFound[1]);
-const linkNotFound = /^link not found:\s*(.+)$/i.exec(raw);
+const linkNotFound = /^link not found:\s*(.+)$/i.exec(cleaned);
 if (linkNotFound) return t("Link not found: {0}", linkNotFound[1]);
-const alreadyRunning = /^(.+) is already running$/i.exec(raw);
+const alreadyRunning = /^(.+) is already running$/i.exec(cleaned);
 if (alreadyRunning) return t("{0} is already running", alreadyRunning[1]);
-return t(raw);
+return t(cleaned);
 };
 const isHomeBotSession = (s) =>
 s?.kind
@@ -2395,48 +2432,94 @@ emojiInput.placeholder = t("Emoji (optional)");
 emojiInput.setAttribute("aria-label", t("Emoji"));
 const modelSelect = el("select");
 modelSelect.setAttribute("aria-label", t("Model"));
+const effortLabel = el("label", t("Effort"), "sheet-field-label");
 const effortSelect = el("select");
 effortSelect.setAttribute("aria-label", t("Effort"));
-const fillCreateEfforts = (aid) => {
-const canon = aid === "antigravity" ? "agy" : aid;
-const lvls = canon === "claude"
-? ["", "low", "medium", "high", "max"]
-: canon === "agy"
-? ["", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
-: ["", "low", "medium", "high", "xhigh"];
+let createModelItems = [];
+const ensureCreateModelOption = (val, label) => {
+if (!val) return;
+if (![...(modelSelect.children || [])].some((o) => o.value === val)) {
+const opt = el("option", label || formatBotModelSlug(val));
+opt.value = val;
+modelSelect.append(opt);
+}
+};
+const fillCreateEfforts = (aid, selected = "", modelVal = "", listItems = createModelItems) => {
+const canon = canonicalBotAgent(aid);
+const allowed = allowedEffortsForAgent(canon);
 effortSelect.replaceChildren();
+if (!allowed) {
+effortLabel.hidden = effortSelect.hidden = effortSelect.disabled = true;
+effortSelect.value = "";
+return;
+}
+effortLabel.hidden = effortSelect.hidden = effortSelect.disabled = false;
+const lvls = (canon === "agy" && agyFamilyEfforts(modelVal, listItems)) || allowed;
 for (const lvl of lvls) {
 const opt = el("option", t(BOT_EFFORT_LABEL[lvl] || lvl));
 opt.value = lvl;
 effortSelect.append(opt);
 }
-effortSelect.value = "";
+effortSelect.value = lvls.includes(selected) ? selected : "";
 };
 let createModelSeq = 0;
 const fillCreateModels = (hid, aid) => {
 const seq = ++createModelSeq;
-const canon = aid === "antigravity" ? "agy" : aid;
+const canon = canonicalBotAgent(aid);
+createModelItems = [];
 modelSelect.replaceChildren();
 const defOpt = el("option", t("Default"));
 defOpt.value = "";
 modelSelect.append(defOpt);
-fillCreateEfforts(canon);
+fillCreateEfforts(canon, "", "", []);
 rpcHost(ctx, hid, { action: "bots.models", agent_id: canon })
 .then((res) => {
 if (ctx.signal.aborted || sheetSignal?.aborted || seq !== createModelSeq) return;
+createModelItems = Array.isArray(res?.models) ? res.models : [];
 const seenIds = new Set([""]);
-for (const m of res?.models || []) {
+for (const m of createModelItems) {
 if (!m?.id || seenIds.has(m.id)) continue;
 seenIds.add(m.id);
 const opt = el("option", m.label || m.id);
 opt.value = m.id;
 modelSelect.append(opt);
 }
+if (canon === "agy" && modelSelect.value) {
+const parsed = stripAgyEffortSuffix(modelSelect.value);
+fillCreateEfforts(canon, effortSelect.value || parsed.effort || "", modelSelect.value, createModelItems);
+}
 })
 .catch(() => {});
 };
 fillCreateModels(pickedHostId, agentSelect.value || "claude");
 agentSelect.addEventListener("change", () => fillCreateModels(pickedHostId, agentSelect.value || "claude"));
+modelSelect.addEventListener("change", () => {
+if (canonicalBotAgent(agentSelect.value || "claude") === "agy") {
+const parsed = stripAgyEffortSuffix(modelSelect.value || "");
+fillCreateEfforts("agy", parsed.effort || "", modelSelect.value || "", createModelItems);
+}
+});
+effortSelect.addEventListener("change", () => {
+if (canonicalBotAgent(agentSelect.value || "claude") === "agy") {
+const nextEff = effortSelect.value || "";
+const curVal = modelSelect.value || "";
+if (curVal) {
+const baseFamily = stripAgyEffortSuffix(curVal).family;
+if (!nextEff) {
+ensureCreateModelOption(baseFamily, formatBotModelSlug(baseFamily));
+modelSelect.value = baseFamily;
+} else if (createModelItems.length) {
+const matched = resolveBotModelChoiceId("agy", baseFamily, nextEff, createModelItems);
+if (matched && createModelItems.some((m) => m?.id === matched)) {
+modelSelect.value = matched;
+} else {
+ensureCreateModelOption(baseFamily, formatBotModelSlug(baseFamily));
+modelSelect.value = baseFamily;
+}
+}
+}
+}
+});
 let pickedColor = "";
 const colorSwatches = ["", "#2563eb", "#7c3aed", "#059669", "#d97706", "#dc2626", "#db2777"];
 const colorRow = el("div", undefined, "bot-decision-options bot-color-swatches");
@@ -2495,15 +2578,17 @@ const create = guardedAction(
 async () => {
 const name = nameInput.value.trim();
 if (!name) throw Error(t("Bot name is required"));
+const pickedAgent = agentSelect.value || "claude";
+const pickedEffort = allowedEffortsForAgent(pickedAgent) ? effortSelect.value : "";
 const createdRes = await rpcHost(ctx, pickedHostId, {
 action: "bots.create",
 name,
-agent_id: agentSelect.value || "claude",
+agent_id: pickedAgent,
 description: descInput.value.trim(),
 ...(emojiInput.value.trim() ? { emoji: emojiInput.value.trim() } : {}),
 ...(pickedColor ? { avatar_color: pickedColor } : {}),
 ...(modelSelect.value ? { model: modelSelect.value } : {}),
-...(effortSelect.value ? { effort: effortSelect.value } : {}),
+...(pickedEffort ? { effort: pickedEffort } : {}),
 ...(tplSelect.value ? { template_id: tplSelect.value } : {}),
 ...(projectSelect.value ? { workspace: projectSelect.value } : {}),
 });
@@ -2537,7 +2622,7 @@ el("label", t("Agent"), "sheet-field-label"),
 agentSelect,
 el("label", t("Model"), "sheet-field-label"),
 modelSelect,
-el("label", t("Effort"), "sheet-field-label"),
+effortLabel,
 effortSelect,
 el("label", t("Linked project"), "sheet-field-label"),
 projectSelect,
@@ -2702,6 +2787,7 @@ ctx.state?.ui?.activeBotGroup?.hostId ??
 (ctx.route?.groupId ? resolveHostConn(ctx, null)?.id ?? null : null);
 let activeThreadId = null;
 let groupView = null;
+let groupFailure = null;
 let loadingEarlierGroup = false;
 const stoppingGroupMembers = new Set();
 if (ctx.state?.ui?.activeBotGroup) {
@@ -2853,7 +2939,28 @@ const groupTextarea = el("textarea");
 groupTextarea.rows = 2;
 groupTextarea.placeholder = t("Message group (@mention bots)…");
 groupTextarea.setAttribute("aria-label", t("Group message"));
+const encodeReplyAudience = (aud) => {
+if (aud === "all") return "all";
+if (aud && typeof aud === "object" && aud.bot?.bot_id) return `bot:${aud.bot.bot_id}`;
+return "mentions";
+};
+const decodeReplyAudience = (val) => {
+if (val === "all") return "all";
+if (typeof val === "string" && val.startsWith("bot:") && val.length > 4) {
+return { bot: { bot_id: val.slice(4) } };
+}
+return "mentions";
+};
+const resolveGroupMember = (bid, view = groupView) =>
+(Array.isArray(view?.members) ? view.members.find((m) => m?.id === bid) : null) ||
+bots.find((x) => x.id === bid && (x._hostId ?? null) === (activeGroupHost ?? null)) ||
+bots.find((x) => x.id === bid) ||
+null;
+const resolveGroupMemberName = (bid, view = groupView) =>
+resolveGroupMember(bid, view)?.name || botDisplayName(bots, bid, activeGroupHost);
 let groupReplyMode = "mentions";
+let serverGroupAudience = null;
+let groupReplyUserSet = false;
 let lastGroupDraftKey = null;
 const currentGroupDraftKey = () => (activeGroupId ? `bot-group:${activeGroupHost || ""}:${activeGroupId}` : null);
 groupTextarea.addEventListener("input", () => {
@@ -2862,26 +2969,65 @@ if (k) setBotDraft(ctx, k, groupTextarea.value);
 });
 const groupModeSelect = el("select");
 groupModeSelect.setAttribute("aria-label", t("Reply mode"));
-for (const [val, lbl] of [
+const syncGroupModeOptions = () => {
+const opts = [
 ["mentions", t("Mentioned bots")],
 ["all", t("All bots")],
-]) {
+];
+for (const bid of groupView?.group?.bot_ids || []) {
+const m = resolveGroupMember(bid);
+const lbl = m?.paused ? `${m.name || bid} (${t("Paused")})` : (m?.name || botDisplayName(bots, bid, activeGroupHost));
+opts.push([`bot:${bid}`, lbl]);
+}
+const sig = JSON.stringify(opts);
+if (groupModeSelect.dataset.optSig !== sig) {
+groupModeSelect.dataset.optSig = sig;
+groupModeSelect.replaceChildren();
+for (const [val, lbl] of opts) {
 const opt = el("option", lbl);
 opt.value = val;
 groupModeSelect.append(opt);
 }
+}
+if (!opts.some(([v]) => v === groupReplyMode)) groupReplyMode = "mentions";
 groupModeSelect.value = groupReplyMode;
+};
+syncGroupModeOptions();
 groupModeSelect.addEventListener("change", () => {
 groupReplyMode = groupModeSelect.value || "mentions";
+groupReplyUserSet = true;
+if (activeGroupId && ready()) {
+const gid = activeGroupId;
+const hid = activeGroupHost;
+const audVal = groupReplyMode;
+rpcHost(ctx, hid, {
+action: "bots.groups.set_audience",
+group_id: gid,
+reply_audience: decodeReplyAudience(audVal),
+})
+.then(() => {
+if (activeGroupId === gid) serverGroupAudience = audVal;
+})
+.catch(() => {});
+}
 });
+const syncAudienceFromView = (view, isSwitch) => {
+if (!view || view.reply_audience === undefined) return;
+const nextAud = encodeReplyAudience(view.reply_audience);
+const prevServer = serverGroupAudience;
+serverGroupAudience = nextAud;
+if (isSwitch || prevServer === null || !groupReplyUserSet || groupReplyMode === prevServer) {
+groupReplyMode = nextAud;
+groupReplyUserSet = false;
+}
+};
 let groupSending = false;
 let groupSendSeq = 0;
 const submitGroup = async () => {
 if (!ready() || !activeGroupId || groupSending) return;
 const text = groupTextarea.value.trim();
 if (!text) throw Error(t("Enter a message"));
-const gSeq = groupLoadSeq;
-const lSeq = loadSeq;
+const rGen = groupRoomGen;
 const gid = activeGroupId;
 const tid = activeThreadId;
 const hid = activeGroupHost;
@@ -2901,10 +3047,11 @@ res = await rpcHost(ctx, hid, { action: "bots.groups.new_thread", group_id: gid 
 }
 if (ctx.signal.aborted) return;
 if (dk) deleteBotDraft(ctx, dk);
-if (gSeq !== groupLoadSeq || lSeq !== loadSeq) return;
+if (rGen !== groupRoomGen) return;
 groupTextarea.value = "";
 if (res?.group) {
 groupView = res.group;
+syncAudienceFromView(groupView, false);
 const created = (groupView.threads || []).find((th) => !prevIds.has(th.thread_id));
 activeThreadId = groupView.active_thread_id || created?.thread_id || groupView.threads?.[0]?.thread_id || null;
 draw();
@@ -2917,19 +3064,31 @@ return;
 }
 groupVoice?.onSend?.(text);
 const usedMode = groupModeSelect.value || groupReplyMode;
-const sendRes = await rpcHost(ctx, hid, {
+const isBotAud = usedMode.startsWith("bot:");
+const matchesServer = serverGroupAudience !== null && usedMode === serverGroupAudience;
+const sendReq = {
 action: "bots.groups.send",
 group_id: gid,
 ...(tid ? { thread_id: tid } : {}),
 text,
-reply_mode: usedMode,
-});
+...(isBotAud
+? { reply_audience: decodeReplyAudience(usedMode) }
+: matchesServer
+? {}
+: { reply_mode: usedMode }),
+};
+const sendRes = await rpcHost(ctx, hid, sendReq);
 if (ctx.signal.aborted) return;
-if (usedMode === "mentions" && Array.isArray(sendRes?.dispatched_bots) && sendRes.dispatched_bots.length === 0) {
+if (Array.isArray(sendRes?.dispatched_bots) && sendRes.dispatched_bots.length === 0) {
+const hasMentions = Array.isArray(sendRes?.message?.mentions) && sendRes.message.mentions.length > 0;
+if (hasMentions || usedMode !== "mentions") {
+ctx.toast?.(t("No bots could reply. Targeted bots may be paused or unavailable."));
+} else {
 ctx.toast?.(t("No bots were notified. Use @mention or switch to All bots."));
 }
+}
 if (dk) deleteBotDraft(ctx, dk);
-if (gSeq !== groupLoadSeq || lSeq !== loadSeq) return;
+if (rGen !== groupRoomGen) return;
 groupTextarea.value = "";
 await loadGroup(gid, tid, hid);
 groupMsgBox.scrollTop = groupMsgBox.scrollHeight;
@@ -2967,7 +3126,8 @@ let loading = false;
 let loaded = false;
 let failure = null;
 let loadSeq = 0;
-let groupLoadSeq = 0;
+let groupRoomGen = 0;
+let groupReadSeq = 0;
 let lastHostSig = "";
 let groupPollTimer = null;
 let groupStopping = false;
@@ -3010,11 +3170,16 @@ loadingEarlierGroup = false;
 stoppingGroupMembers.clear();
 groupSendSeq++;
 groupSending = false;
-groupLoadSeq++;
+groupRoomGen++;
+groupReadSeq++;
 activeGroupId = null;
 activeGroupHost = null;
 activeThreadId = null;
 groupView = null;
+groupFailure = null;
+groupReplyMode = "mentions";
+serverGroupAudience = null;
+groupReplyUserSet = false;
 lastGroupDraftKey = null;
 };
 const hostSig = () => botHosts().map((h) => h.id ?? "local").sort().join(",");
@@ -3036,7 +3201,7 @@ const scheduleSnapRefresh = () => {
 if (ctx.signal.aborted || snapRefreshTimer) return;
 snapRefreshTimer = setTimeout(() => {
 snapRefreshTimer = null;
-if (!ctx.signal.aborted && !loading) load(false);
+if (!ctx.signal.aborted && !loading) load(false, { fromSnap: true });
 }, 300);
 snapRefreshTimer?.unref?.();
 };
@@ -3122,25 +3287,35 @@ return true;
 };
 async function loadGroup(groupId, threadId, hostId = activeGroupHost, opts = {}) {
 if (!ready() || !groupId) return;
-if (groupId !== activeGroupId || (hostId ?? null) !== (activeGroupHost ?? null)) {
+const isSwitch = groupId !== activeGroupId || (hostId ?? null) !== (activeGroupHost ?? null);
+if (isSwitch) {
 groupSendSeq++;
 groupSending = false;
+groupRoomGen++;
+groupFailure = null;
+groupReplyMode = "mentions";
+serverGroupAudience = null;
+groupReplyUserSet = false;
 }
-const gSeq = ++groupLoadSeq;
-const lSeq = loadSeq;
+const rGen = groupRoomGen;
+const readSeq = ++groupReadSeq;
 const nearBottom =
 !opts.silent ||
 (groupMsgBox.scrollHeight || 0) - (groupMsgBox.scrollTop || 0) - (groupMsgBox.clientHeight || 0) <= 64;
+try {
 const res = await rpcHost(ctx, hostId, {
 action: "bots.groups.read",
 group_id: groupId,
 ...(threadId ? { thread_id: threadId } : {}),
 limit: 60,
 });
-if (ctx.signal.aborted || gSeq !== groupLoadSeq || lSeq !== loadSeq) return;
+if (ctx.signal.aborted || rGen !== groupRoomGen || readSeq !== groupReadSeq) return;
+if (hostId && !filteredHosts().some((h) => (h.id ?? null) === (hostId ?? null))) return;
+groupFailure = null;
 groupView = res?.group || null;
 activeGroupId = groupView?.group?.id || groupId;
 activeGroupHost = hostId ?? null;
+syncAudienceFromView(groupView, isSwitch);
 activeThreadId =
 threadId ||
 groupView?.active_thread_id ||
@@ -3149,14 +3324,15 @@ groupView?.messages?.at?.(-1)?.thread_id ||
 null;
 draw();
 if (nearBottom) groupMsgBox.scrollTop = groupMsgBox.scrollHeight;
-syncGroupPolling();
+} finally {
+if (!ctx.signal.aborted && activeGroupId) syncGroupPolling();
+}
 }
 async function loadEarlierGroupMessages() {
 if (!ready() || !activeGroupId || !groupView?.has_earlier || loadingEarlierGroup) return;
 const oldestId = groupView?.messages?.[0]?.message_id;
 if (!oldestId) return;
-const gSeq = groupLoadSeq;
-const lSeq = loadSeq;
+const rGen = groupRoomGen;
 const gid = activeGroupId;
 const tid = activeThreadId;
 const hid = activeGroupHost;
@@ -3172,7 +3348,7 @@ group_id: gid,
 before_message_id: oldestId,
 limit: 60,
 });
-if (ctx.signal.aborted || gSeq !== groupLoadSeq || lSeq !== loadSeq) return;
+if (ctx.signal.aborted || rGen !== groupRoomGen) return;
 const older = res?.group?.messages || [];
 const existing = groupView?.messages || [];
 const seen = new Set(existing.map((m) => m.message_id));
@@ -3190,17 +3366,27 @@ loadingEarlierGroup = false;
 if (!ctx.signal.aborted) draw();
 }
 }
-async function load(reset = false) {
+async function load(reset = false, loadOpts = {}) {
+const fromSnap = Boolean(loadOpts?.fromSnap);
 const targets = botHosts();
 const prevHostSig = lastHostSig;
 lastHostSig = hostSig();
 const hostChanged = Boolean(prevHostSig && prevHostSig !== lastHostSig);
+const reconnected = Boolean(!prevHostSig && lastHostSig);
 if (!targets.length) {
 ++loadSeq;
 loading = false;
 failure = null;
-clearActiveGroup();
 const hasRecoverableHost = filteredHosts().some((h) => !h.connection?.blocked);
+const keepGroup = Boolean(
+activeGroupId &&
+(ctx.route?.groupId ||
+(hasRecoverableHost &&
+(!activeGroupHost ||
+filteredHosts().some((h) => (h.id ?? null) === (activeGroupHost ?? null) && !h.connection?.blocked)))),
+);
+if (keepGroup) stopGroupPolling();
+else clearActiveGroup();
 if (!hasRecoverableHost || !hydrateHubFromCache()) {
 bots = [];
 items = [];
@@ -3215,7 +3401,15 @@ draw();
 return;
 }
 if (hostChanged) {
+stopGroupPolling();
+groupReadSeq++;
+if (
+activeGroupId &&
+activeGroupHost &&
+!filteredHosts().some((h) => (h.id ?? null) === (activeGroupHost ?? null))
+) {
 clearActiveGroup();
+}
 if (!hydrateHubFromCache()) {
 bots = [];
 items = [];
@@ -3357,14 +3551,33 @@ loaded = true;
 const matchedGroup = activeGroupId
 ? groups.find((g) => g.id === activeGroupId && (!activeGroupHost || (g._hostId ?? null) === (activeGroupHost ?? null)))
 : null;
+if (activeGroupId) {
 if (matchedGroup) {
 activeGroupHost = matchedGroup._hostId ?? null;
-const hostOutcome = perHost.find((r) => (r.host.id ?? null) === (activeGroupHost ?? null));
-if (reset || !groupView || !hostOutcome?.unchanged) {
-await loadGroup(matchedGroup.id, activeThreadId, activeGroupHost).catch(() => {});
 }
-} else if (activeGroupId) {
+const hostOutcome = perHost.find((r) => (r.host.id ?? null) === (activeGroupHost ?? null));
+const hostGroupsCapped = Boolean(hostOutcome && Array.isArray(hostOutcome.groups) && hostOutcome.groups.length >= 50);
+if (!matchedGroup && hostOutcome && !hostGroupsCapped && !ctx.route?.groupId) {
 clearActiveGroup();
+} else {
+const targetHostId = hostOutcome ? (hostOutcome.host.id ?? null) : (activeGroupHost ?? perHost[0]?.host?.id ?? null);
+const hostReady = Boolean(hostOutcome) || (!activeGroupHost && perHost.length > 0);
+if (hostReady && (reset || !groupView || !hostOutcome?.unchanged || fromSnap || reconnected)) {
+try {
+await loadGroup(activeGroupId, activeThreadId, targetHostId, {
+silent: !reset && Boolean(groupView),
+});
+} catch (grpErr) {
+if (ctx.signal.aborted) return;
+const rawErr = String(grpErr?.message || grpErr || "");
+if (/^group not found/i.test(rawErr) && !ctx.route?.groupId) {
+clearActiveGroup();
+} else {
+groupFailure = safeMsg(grpErr, t);
+}
+}
+}
+}
 }
 } else if (hostChanged) {
 bots = [];
@@ -3374,7 +3587,7 @@ statuses = [];
 groups = [];
 botSessions = [];
 botsCursors.clear();
-clearActiveGroup();
+stopGroupPolling();
 }
 if (failedHosts.length) {
 failure = failedHosts
@@ -3420,7 +3633,7 @@ draw();
 }
 function renderGroupPanel() {
 groupPromotedTitle.textContent = groupView.group?.name || t("Group chats");
-groupPromotedMembers.textContent = (groupView.group?.bot_ids || []).map((id) => botDisplayName(bots, id, activeGroupHost)).join(", ");
+groupPromotedMembers.textContent = (groupView.group?.bot_ids || []).map((id) => resolveGroupMemberName(id)).join(", ");
 const threadNodes = [];
 for (const th of groupView.threads || []) {
 const rawTitle = th.title || "";
@@ -3437,8 +3650,7 @@ const newThread = button(
 `+ ${t("Thread")}`,
 async () => {
 if (groupThreadBusy || !ready()) return;
-const gSeq = groupLoadSeq;
-const lSeq = loadSeq;
+const rGen = groupRoomGen;
 const gid = activeGroupId;
 const hid = activeGroupHost;
 const prevIds = new Set((groupView?.threads || []).map((th) => th.thread_id));
@@ -3446,12 +3658,14 @@ groupThreadBusy = true;
 newThread.disabled = true;
 try {
 const res = await rpcHost(ctx, hid, { action: "bots.groups.new_thread", group_id: gid });
-if (ctx.signal.aborted || gSeq !== groupLoadSeq || lSeq !== loadSeq) return;
+if (ctx.signal.aborted || rGen !== groupRoomGen) return;
 if (res?.group) {
 groupView = res.group;
+syncAudienceFromView(groupView, false);
 const created = (groupView.threads || []).find((th) => !prevIds.has(th.thread_id));
 activeThreadId = groupView.active_thread_id || created?.thread_id || groupView.threads?.[0]?.thread_id || null;
 draw();
+syncGroupPolling();
 } else {
 await loadGroup(gid, null, hid);
 }
@@ -3480,13 +3694,12 @@ const bid = turn?.bot_id;
 if (!bid || seenTurnBots.has(bid)) continue;
 seenTurnBots.add(bid);
 const stopKey = `${activeGroupHost || "local"}:${activeGroupId}:${bid}`;
-const memberName = botDisplayName(bots, bid, activeGroupHost);
+const memberName = resolveGroupMemberName(bid);
 const mBtn = button(
 t(stoppingGroupMembers.has(stopKey) ? "Stopping…" : "Stop {0}", memberName),
 async () => {
 if (stoppingGroupMembers.has(stopKey) || !ready()) return;
-const gSeq = groupLoadSeq;
-const lSeq = loadSeq;
+const rGen = groupRoomGen;
 const gid = activeGroupId;
 const tid = activeThreadId;
 const hid = activeGroupHost;
@@ -3499,7 +3712,7 @@ group_id: gid,
 ...(tid ? { thread_id: tid } : {}),
 bot_id: bid,
 });
-if (ctx.signal.aborted || gSeq !== groupLoadSeq || lSeq !== loadSeq) return;
+if (ctx.signal.aborted || rGen !== groupRoomGen) return;
 await loadGroup(gid, tid, hid);
 } finally {
 stoppingGroupMembers.delete(stopKey);
@@ -3518,8 +3731,7 @@ const stopBtn = button(
 t(groupStopping ? "Stopping…" : "Stop"),
 async () => {
 if (groupStopping) return;
-const gSeq = groupLoadSeq;
-const lSeq = loadSeq;
+const rGen = groupRoomGen;
 const gid = activeGroupId;
 const tid = activeThreadId;
 const hid = activeGroupHost;
@@ -3531,7 +3743,7 @@ action: "bots.groups.stop",
 group_id: gid,
 ...(tid ? { thread_id: tid } : {}),
 });
-if (ctx.signal.aborted || gSeq !== groupLoadSeq || lSeq !== loadSeq) return;
+if (ctx.signal.aborted || rGen !== groupRoomGen) return;
 await loadGroup(gid, tid, hid);
 } finally {
 groupStopping = false;
@@ -3563,7 +3775,7 @@ const item = el("div", undefined, "bot-group-msg");
 const senderName =
 msg.sender_id === "owner" || msg.sender_name === "owner"
 ? t("You")
-: msg.sender_name || botDisplayName(bots, msg.sender_id, activeGroupHost);
+: msg.sender_name || resolveGroupMemberName(msg.sender_id);
 const head = el("div", undefined, "bot-group-msg-head");
 head.append(el("strong", `${senderName}${msg.in_progress ? ` · ${t("Working")}` : ""}`));
 if (Number(msg.created_at_ms) > 0) {
@@ -3586,8 +3798,10 @@ groupTextarea.value = ctx.state.drafts?.get?.(draftKey) || "";
 }
 const mentionNodes = [];
 for (const bid of groupView.group?.bot_ids || []) {
-const b = bots.find((x) => x.id === bid && (x._hostId ?? null) === (activeGroupHost ?? null)) || bots.find((x) => x.id === bid);
-const handle = String(b?.name || "").trim() || b?.slug || bid;
+const b = resolveGroupMember(bid);
+const rawName = String(b?.name || "").trim();
+const hasUnsafePunct = rawName && !/\s/.test(rawName) && /[^\p{L}\p{N}_-]/u.test(rawName);
+const handle = hasUnsafePunct && b?.slug ? b.slug : rawName || b?.slug || bid;
 const chip = button(`@${handle}`, () => {
 groupTextarea.value = `${groupTextarea.value ? `${groupTextarea.value.trimEnd()} ` : ""}@${handle} `;
 const dk = currentGroupDraftKey();
@@ -3597,7 +3811,7 @@ groupTextarea.focus();
 mentionNodes.push(chip);
 }
 sync(groupMentions, mentionNodes);
-if (groupModeSelect.value !== groupReplyMode) groupModeSelect.value = groupReplyMode;
+syncGroupModeOptions();
 syncGroupControls();
 return groupPanel;
 }
@@ -3617,6 +3831,45 @@ if (failure) nodes.push(el("p", failure, "account-error"));
 const groupOpen = !!(activeGroupId && groupView);
 if (groupOpen) {
 nodes.push(renderGroupPanel());
+} else if (activeGroupId && !groupView && groupFailure) {
+const errCard = el("section", undefined, `bot-group-panel bot-group-promoted${ctx.route?.groupId ? " is-group-route" : ""}`);
+const errHead = el("div", undefined, "bot-group-promoted-head");
+const errBack = button(
+t("Back to bots"),
+() => {
+clearActiveGroup();
+if (ctx.route?.groupId) {
+if (ctx.backTo) ctx.backTo("/bots");
+else ctx.go("/bots");
+return;
+}
+draw();
+},
+"ghost small",
+"back",
+);
+errHead.append(errBack, el("strong", t("Group chats")));
+const retryBtn = button(
+t("Retry"),
+async () => {
+groupFailure = null;
+draw();
+try {
+await loadGroup(activeGroupId, activeThreadId, activeGroupHost);
+} catch (err) {
+if (!ctx.signal.aborted) {
+groupFailure = safeMsg(err, t);
+draw();
+}
+}
+},
+"primary small",
+);
+retryBtn.disabled = !ready();
+const errBody = el("div", undefined, "bots-empty-card inset-group");
+errBody.append(el("p", groupFailure, "account-error"), retryBtn);
+errCard.append(errHead, errBody);
+nodes.push(errCard);
 } else if (loading && ((activeGroupId && !groupView) || (!bots.length && !groups.length)) && !isLegacyOnly) {
 const loadingBox = el("div", undefined, "account-placeholder");
 loadingBox.append(el("span", undefined, "spinner"), el("p", t("Loading bots…")));
@@ -4611,17 +4864,20 @@ Number(lastKnown.id) === wantSid &&
 !existing,
 );
 if (lastKnown && Number(lastKnown.id) === wantSid) {
+const wasAlreadyExited = Boolean(lastKnown.exited) || Boolean(s && !s.live);
 const exited =
 droppedFromSnapshot ||
 Boolean(lastKnown.agent_exited) ||
 (s ? !s.live : !!lastKnown.exited);
-ctx.state.sessions?.set?.(wantSid, {
+const nextSnap = {
 ...lastKnown,
 state: exited ? "Exited" : s ? (s.working ? "Working" : "Done") : lastKnown.state,
 exited,
 last_error: s ? (s.last_error || null) : (lastKnown.last_error || null),
-});
-if (droppedFromSnapshot && ready()) scheduleDetailSnapRefresh();
+};
+ctx.state.sessions?.set?.(wantSid, nextSnap);
+if (exited && !lastKnown.exited) lastKnownBotSessions.set(wantSid, nextSnap);
+if (droppedFromSnapshot && !wasAlreadyExited && ready()) scheduleDetailSnapRefresh();
 return;
 }
 const normAgent = M.agentKey?.(bot?.agent_id) || bot?.agent_id || "";
@@ -4752,15 +5008,19 @@ effort: currentEff,
 items,
 };
 }
-async function onPickBotModel({ model, effort }) {
+async function onPickBotModel({ model, effort, silentSync = false }) {
 if (!bot) return { applied: false, reason: t("Bot not found") };
-const canon = bot.agent_id === "antigravity" ? "agy" : bot.agent_id || "";
+const canon = canonicalBotAgent(bot.agent_id || "");
 const cached = botModelCatalogs.get(canon) || [];
+const allowedEffs = allowedEffortsForAgent(canon);
 let nextModel = String(model ?? bot.model ?? "").trim();
 let nextEffort =
-effort !== undefined
+allowedEffs
+? effort !== undefined
 ? String(effort || "").trim().toLowerCase()
-: String(bot.effort || "").trim().toLowerCase();
+: String(bot.effort || "").trim().toLowerCase()
+: "";
+if (nextEffort && allowedEffs && !allowedEffs.includes(nextEffort)) nextEffort = "";
 if (canon === "agy" && nextModel) {
 const fam = stripAgyEffortSuffix(nextModel).family;
 if (nextEffort) {
@@ -4782,9 +5042,12 @@ agent_id: canon || bot.agent_id,
 ...(nextEffort ? { effort: nextEffort } : { clear_effort: true }),
 });
 if (res?.bot) bot = res.bot;
+invalidateBotsCache(ctx, activeHostId(), botId);
 const meta = getBotModelMeta();
+if (!silentSync) {
 refreshHost(ctx, null).catch(() => {});
 load(true).catch(() => {});
+}
 return {
 applied: true,
 model: canon === "agy" ? stripAgyEffortSuffix(meta?.model || nextModel).family : meta?.model || nextModel,
@@ -4970,13 +5233,27 @@ chatStarting = true;
 chatRefusal = null;
 draw();
 try {
-const res = await ctx.rpc({
+let res;
+try {
+res = await ctx.rpc({
 action: "bots.chat.open",
 bot_id: botId,
 ...(hasResumeSid ? { session_id: resumeSid } : {}),
 ...(forceNew ? { force_new: true } : {}),
 ...(promptText ? { prompt: promptText } : {}),
 });
+} catch (openErr) {
+if (hasResumeSid && /not resumable/i.test(String(openErr?.message || openErr || ""))) {
+res = await ctx.rpc({
+action: "bots.chat.open",
+bot_id: botId,
+force_new: true,
+...(promptText ? { prompt: promptText } : {}),
+});
+} else {
+throw openErr;
+}
+}
 if (ctx.signal.aborted) return;
 const sid = Number(res?.session_id);
 if (!Number.isSafeInteger(sid) || sid <= 0) {
@@ -5499,40 +5776,22 @@ agentSelect.append(opt);
 agentSelect.value = curAgent;
 const modelSelect = el("select");
 modelSelect.setAttribute("aria-label", t("Model"));
+const effortLabel = el("label", t("Effort"), "sheet-field-label");
 const effortSelect = el("select");
 effortSelect.setAttribute("aria-label", t("Effort"));
 const EFFORT_LABEL = BOT_EFFORT_LABEL;
-const agyFamilyEfforts = (modelVal, listItems) => {
-const fam = stripAgyEffortSuffix(modelVal).family;
-if (!fam || !Array.isArray(listItems) || !listItems.length) return null;
-const found = new Set();
-for (const m of listItems) {
-if (!m?.id) continue;
-const parsed = stripAgyEffortSuffix(m.id);
-if (parsed.family !== fam) continue;
-if (parsed.effort) found.add(parsed.effort);
-if (Array.isArray(m.efforts)) {
-for (const e of m.efforts) if (e) found.add(String(e).toLowerCase());
-}
-}
-if (!found.size) return null;
-const ordered = AGY_EFFORT_SUFFIXES.filter((e) => found.has(e));
-for (const e of found) if (!ordered.includes(e)) ordered.push(e);
-return ["", ...ordered];
-};
 const fillEfforts = (agentId, selected, modelVal = "", listItems = []) => {
-const canon = agentId === "antigravity" ? "agy" : agentId;
-const agyConstrained = canon === "agy" ? agyFamilyEfforts(modelVal, listItems) : null;
-const levels =
-agyConstrained ||
-(canon === "claude"
-? ["", "low", "medium", "high", "max"]
-: canon === "agy"
-? ["", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
-: ["codex", "grok", "pi", "omp"].includes(canon)
-? ["", "low", "medium", "high", "xhigh"]
-: ["", "low", "medium", "high", "xhigh", "max"]);
+const canon = canonicalBotAgent(agentId);
+const allowed = allowedEffortsForAgent(canon);
 effortSelect.replaceChildren();
+if (!allowed) {
+effortLabel.hidden = effortSelect.hidden = effortSelect.disabled = true;
+effortSelect.value = "";
+return;
+}
+effortLabel.hidden = effortSelect.hidden = effortSelect.disabled = false;
+const agyConstrained = canon === "agy" ? agyFamilyEfforts(modelVal, listItems) : null;
+const levels = agyConstrained || allowed;
 for (const lvl of levels) {
 const opt = el("option", t(EFFORT_LABEL[lvl] || lvl));
 opt.value = lvl;
@@ -5661,7 +5920,7 @@ const save = guardedAction(
 async () => {
 const nextAgent = agentSelect.value || "claude";
 const nextModel = modelSelect.value || "";
-const nextEffort = effortSelect.value || "";
+const nextEffort = allowedEffortsForAgent(nextAgent) ? effortSelect.value || "" : "";
 const agentChanged = nextAgent !== curAgent;
 const res = await ctx.rpc({
 action: "bots.update",
@@ -5696,7 +5955,7 @@ el("label", t("Agent"), "sheet-field-label"),
 agentSelect,
 el("label", t("Model"), "sheet-field-label"),
 modelSelect,
-el("label", t("Effort"), "sheet-field-label"),
+effortLabel,
 effortSelect,
 saveBtn,
 );
@@ -7017,9 +7276,12 @@ if (activeOfferCards.length) {
 sync(offerStrip, activeOfferCards);
 screenNodes.push(offerStrip);
 }
-if (live.length > 0) {
+if (live.length > 0 || (hasCurSid && bot)) {
 const displayed = currentDisplayedSession(live);
-const activeSess = displayed?.sess || live[0];
+const activeSess =
+displayed?.sess ||
+live[0] ||
+{ session_id: curSid, bot_id: botId, live: false, working: false, kind: "chat" };
 const activeIsLive = Boolean(displayed?.live);
 const activeLbl = sessionTabLabel(activeSess, activeIsLive ? displayed.idx : 0, activeIsLive ? live : botSessions);
 const statusText = !activeIsLive ? "Exited" : activeSess.working ? "Working" : "Active";
@@ -7029,12 +7291,13 @@ tabPressBtn.setAttribute(
 "aria-label",
 `${activeLbl}, ${t(statusText)}`,
 );
-tabCountBox.textContent = String(live.length);
+const tabCount = live.length || botSessions.length || 1;
+tabCountBox.textContent = String(tabCount);
 const otherAlert = live.some(
 (s) => Number(s.session_id) !== Number(activeSess.session_id) && (s.working || s.needs_you || s.state === "Waiting"),
 );
 tabCountAlert.hidden = !otherAlert;
-const countLbl = live.length === 1 ? t("1 chat") : t("{0} chats", live.length);
+const countLbl = tabCount === 1 ? t("1 chat") : t("{0} chats", tabCount);
 tabCountBtn.setAttribute(
 "aria-label",
 otherAlert ? `${countLbl}, ${t("another chat is active")}` : countLbl,

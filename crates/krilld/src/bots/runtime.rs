@@ -55,8 +55,19 @@ const PREAMBLE_READY_WAIT: Duration = Duration::from_secs(2);
 const PREAMBLE_SERIAL_WAIT: Duration = Duration::from_secs(32);
 #[cfg(test)]
 const PREAMBLE_SERIAL_WAIT: Duration = Duration::from_secs(4);
+#[cfg(not(test))]
+const JSONL_FLUSH_RETRIES: usize = 12;
+#[cfg(test)]
 const JSONL_FLUSH_RETRIES: usize = 5;
 const JSONL_FLUSH_SLEEP: Duration = Duration::from_millis(45);
+#[cfg(not(test))]
+const UNBOUND_VAULT_RETRIES: usize = 6;
+#[cfg(test)]
+const UNBOUND_VAULT_RETRIES: usize = 2;
+/// `OpenCode` SQLite (`DB_PARTIAL = 1<<51`, `OPENCODE_END = 1<<52`) and `OpenCode` JSON
+/// (`OPENCODE_END | hash`) cursors are opaque tokens, not monotonic byte offsets (`D-03`).
+const OPENCODE_OPAQUE_CURSOR_MIN: u64 = 1_u64 << 51;
+const HOOKLESS_SETTLE_GRACE_MS: u64 = 1_500;
 const RUNTIME_BINDINGS_FILE: &str = "runtime-bindings.json";
 const RESTART_CUTS_FILE: &str = "restart-cuts.json";
 const MAX_BINDINGS_BYTES: usize = 2 * 1024 * 1024;
@@ -128,6 +139,16 @@ pub struct RestartCutTurn {
     pub cut_at_ms: u64,
     #[serde(default)]
     pub notified: bool,
+}
+
+/// Surviving live external-linked pending turn snapshot for `boot_recover` (`D-10`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LivePendingExternalTurn {
+    pub bot_id: BotId,
+    pub session_id: SessionId,
+    pub link_id: String,
+    pub active_seq: Option<u64>,
+    pub status_message_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -359,10 +380,13 @@ struct RuntimeCallbacks {
 /// Canonical lock acquisition order (MUST NEVER be inverted, and NO disk/store/registry I/O while
 /// holding any of these locks):
 /// `bindings_io_lock -> sessions -> turn_controls -> turn_meta`.
+type GroupLaunchLocks = Mutex<HashMap<(BotId, String, String), Arc<Mutex<()>>>>;
+
 struct RuntimeInner {
     bots_root: Option<PathBuf>,
     bindings_io_lock: Mutex<()>,
     home_launch_locks: Mutex<HashMap<BotId, Arc<Mutex<()>>>>,
+    group_launch_locks: GroupLaunchLocks,
     sessions: Mutex<HashMap<SessionId, BotSessionBinding>>,
     turn_controls: Mutex<HashMap<SessionId, Arc<SessionTurnControl>>>,
     turn_meta: Mutex<HashMap<SessionId, SessionTurnMeta>>,
@@ -378,6 +402,7 @@ impl Default for RuntimeInner {
             bots_root: None,
             bindings_io_lock: Mutex::new(()),
             home_launch_locks: Mutex::new(HashMap::new()),
+            group_launch_locks: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             turn_controls: Mutex::new(HashMap::new()),
             turn_meta: Mutex::new(HashMap::new()),
@@ -419,6 +444,45 @@ impl BotRuntime {
                 ..RuntimeInner::default()
             }),
         }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn register_live_session_for_test(
+        &self,
+        session_id: SessionId,
+        bot_id: BotId,
+        kind: BotSessionKind,
+        group_key: Option<(String, String)>,
+    ) {
+        lock(&self.inner.sessions).insert(
+            session_id,
+            BotSessionBinding {
+                bot_id,
+                link_id: None,
+                kind,
+                memory_snapshot: MemorySnapshot::capture(""),
+                chat_offset: 0,
+                explicit_reply_posted: false,
+                launch_token: None,
+                pid: 1,
+                label: "Test Session".to_owned(),
+                label_source: BotChatLabelSource::Default,
+                first_prompt: None,
+                created_at_ms: 1_000,
+                owner_turn_pending: false,
+                last_prompt: None,
+                status_message_id: None,
+                rate_limit_pause: None,
+            },
+        );
+        lock(&self.inner.turn_controls).insert(session_id, SessionTurnControl::new(true));
+        lock(&self.inner.turn_meta).insert(
+            session_id,
+            SessionTurnMeta {
+                group_key,
+                ..SessionTurnMeta::default()
+            },
+        );
     }
 
     /// Wires weak daemon callbacks used to propagate async startup delivery failures (`MB-08`).
@@ -473,6 +537,26 @@ impl BotRuntime {
     #[cfg(test)]
     pub(crate) fn sessions_for_test(&self) -> &Mutex<HashMap<SessionId, BotSessionBinding>> {
         &self.inner.sessions
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_turn_meta_for_test(
+        &self,
+        sid: SessionId,
+        turn_seq: u64,
+        active_turn_seq: Option<u64>,
+        failed_turn: Option<FailedTurnState>,
+    ) {
+        let mut map = lock(&self.inner.turn_meta);
+        let meta = map.entry(sid).or_default();
+        meta.turn_seq = turn_seq;
+        meta.active_turn_seq = active_turn_seq;
+        meta.failed_turn = failed_turn;
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn persist_bindings_for_test(&self) {
+        self.inner.persist_bindings();
     }
 
     #[cfg(all(test, unix))]
@@ -1643,8 +1727,225 @@ impl BotRuntime {
         candidates.into_iter().map(|(_, sid)| sid).find(|&sid| {
             !registry.is_bot_session_live(sid)
                 && !registry.is_session_closed(sid)
-                && registry.is_session_resumable(sid)
+                && registry.is_bot_session_resumable(sid)
         })
+    }
+
+    fn group_launch_lock(&self, bot_id: &BotId, group_id: &str, thread_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = lock(&self.inner.group_launch_locks);
+        Arc::clone(
+            locks
+                .entry((bot_id.clone(), group_id.to_owned(), thread_id.to_owned()))
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    /// Finds the newest dormant resumable `Group` session for `(bot_id, group_id, thread_id)`
+    /// so hibernated group chats resume their conversation history instead of starting cold (`D-16`).
+    fn dormant_group_session_for_bot(
+        &self,
+        registry: &Registry,
+        bot_id: &BotId,
+        group_id: &str,
+        thread_id: &str,
+    ) -> Option<SessionId> {
+        let mut candidates: Vec<(u64, SessionId)> = {
+            let sessions = lock(&self.inner.sessions);
+            let meta_map = lock(&self.inner.turn_meta);
+            sessions
+                .iter()
+                .filter(|(sid, b)| {
+                    &b.bot_id == bot_id
+                        && meta_map
+                            .get(sid)
+                            .and_then(|m| m.group_key.as_ref())
+                            .is_some_and(|(gid, tid)| gid == group_id && tid == thread_id)
+                })
+                .map(|(&sid, b)| (b.created_at_ms, sid))
+                .collect()
+        };
+        candidates.sort_by_key(|(created, _)| std::cmp::Reverse(*created));
+        candidates.into_iter().map(|(_, sid)| sid).find(|&sid| {
+            !registry.is_bot_session_live(sid)
+                && !registry.is_session_closed(sid)
+                && registry.is_bot_session_resumable(sid)
+        })
+    }
+
+    /// Returns `true` if `session_id` currently has an active or queued turn matching `turn_seq`
+    /// (`D-08`), used by `boot_recover` to prune or recover group turns that finished during restart.
+    pub(crate) fn is_turn_active_or_queued(
+        &self,
+        session_id: SessionId,
+        turn_seq: Option<u64>,
+    ) -> bool {
+        let sessions = lock(&self.inner.sessions);
+        let meta_map = lock(&self.inner.turn_meta);
+        let Some(binding) = sessions.get(&session_id) else {
+            return false;
+        };
+        let meta = meta_map.get(&session_id);
+        let active_matches = binding.owner_turn_pending
+            && match (turn_seq, meta.and_then(|m| m.active_turn_seq)) {
+                (None, _) => true,
+                (Some(want), Some(active)) => want == active,
+                (Some(_), None) => false,
+            };
+        if active_matches {
+            return true;
+        }
+        match (turn_seq, meta) {
+            (Some(want), Some(m)) => m.pending_turns.iter().any(|q| q.turn_seq == want),
+            _ => false,
+        }
+    }
+
+    /// Best-effort reply recovery for a group turn that completed while `krilld` was restarting
+    /// (`D-08`): reads newly flushed assistant output after `chat_offset` and advances the cursor.
+    pub(crate) fn extract_missed_reply_for_session(
+        &self,
+        registry: &Registry,
+        store: &BotStore,
+        bot_id: &BotId,
+        session_id: SessionId,
+    ) -> Option<String> {
+        let (prev_offset, last_prompt) = {
+            let sessions = lock(&self.inner.sessions);
+            let b = sessions.get(&session_id)?;
+            if &b.bot_id != bot_id {
+                return None;
+            }
+            (b.chat_offset, b.last_prompt.clone())
+        };
+        let (extracted, next_offset) = extract_final_reply(registry, session_id, prev_offset);
+        let cleaned = extracted
+            .map(|text| strip_echoed_prompt(&text, last_prompt.as_deref()))
+            .filter(|text| !text.trim().is_empty() && !is_quiet_reply(text));
+        if cleaned.is_some() || next_offset != prev_offset {
+            let ts = now_ms();
+            {
+                let mut sessions = lock(&self.inner.sessions);
+                let mut meta_map = lock(&self.inner.turn_meta);
+                if let Some(entry) = sessions.get_mut(&session_id) {
+                    entry.chat_offset = advance_cursor(entry.chat_offset, next_offset, false);
+                }
+                if let Some(ref reply_text) = cleaned
+                    && let Some(meta) = meta_map.get_mut(&session_id)
+                {
+                    let capped = recent_chats::inline_untrusted(
+                        reply_text,
+                        recent_chats::RECENT_CHATS_REPLY_CHARS,
+                    );
+                    if !capped.is_empty() {
+                        meta.last_reply = Some(capped);
+                    }
+                    meta.last_activity_at_ms = ts;
+                }
+            }
+            if let Some(ref reply_text) = cleaned
+                && let Ok(Some(bot)) = store.get_bot(bot_id)
+            {
+                chat_log::record_turn_if_non_vault(
+                    self.inner.bots_root.as_deref(),
+                    &bot.agent_id,
+                    session_id,
+                    "assistant",
+                    reply_text,
+                    ts,
+                );
+            }
+            self.inner.persist_bindings();
+        }
+        cleaned
+    }
+
+    /// Returns surviving live `owner_turn_pending` bindings that carry an external `link_id`
+    /// (along with their persisted `status_message_id`) so `boot_recover` can re-register them
+    /// in `ConversationRouter::active_turns` (`D-10`).
+    pub(crate) fn live_pending_external_turns(
+        &self,
+        registry: &Registry,
+    ) -> Vec<LivePendingExternalTurn> {
+        // Snapshot under `sessions -> turn_meta` and release before querying `Registry`.
+        let mut candidates: Vec<LivePendingExternalTurn> = {
+            let sessions = lock(&self.inner.sessions);
+            let meta_map = lock(&self.inner.turn_meta);
+            sessions
+                .iter()
+                .filter_map(|(&sid, b)| {
+                    let link_id = b.link_id.as_ref()?;
+                    if !b.owner_turn_pending {
+                        return None;
+                    }
+                    let active_seq = meta_map.get(&sid).and_then(|m| m.active_turn_seq);
+                    Some(LivePendingExternalTurn {
+                        bot_id: b.bot_id.clone(),
+                        session_id: sid,
+                        link_id: link_id.clone(),
+                        active_seq,
+                        status_message_id: b.status_message_id.clone(),
+                    })
+                })
+                .collect()
+        };
+        candidates.retain(|t| registry.is_bot_session_live(t.session_id));
+        candidates
+    }
+
+    /// Periodic settle reconciliation for hookless bot sessions (`D-05`): finalizes any pending
+    /// turn whose live agent status has cleanly settled to `AgentState::Done` after
+    /// `last_activity_at_ms` + grace window (catching fast turns missed between monitor polls).
+    pub(crate) fn reconcile_settled_hookless_turns(
+        &self,
+        registry: &Registry,
+        store: &BotStore,
+        connectors: Option<&ConnectorManager>,
+        groups: Option<&GroupCoordinator>,
+    ) -> usize {
+        let now = now_ms();
+        // Snapshot candidates under `sessions -> turn_controls -> turn_meta` and release all
+        // `RuntimeInner` locks BEFORE querying `Registry` (which may run `AgyLookup::Sync` / OS checks).
+        let pending_snapshot: Vec<(SessionId, u64)> = {
+            let sessions = lock(&self.inner.sessions);
+            let controls = lock(&self.inner.turn_controls);
+            let meta_map = lock(&self.inner.turn_meta);
+            sessions
+                .iter()
+                .filter_map(|(&sid, b)| {
+                    if !b.owner_turn_pending {
+                        return None;
+                    }
+                    if controls.get(&sid).is_some_and(|c| !c.is_ready()) {
+                        return None;
+                    }
+                    let last_activity_at_ms = meta_map
+                        .get(&sid)
+                        .map_or(b.created_at_ms, |m| m.last_activity_at_ms);
+                    Some((sid, last_activity_at_ms))
+                })
+                .collect()
+        };
+        let candidates: Vec<SessionId> = pending_snapshot
+            .into_iter()
+            .filter_map(|(sid, last_activity_at_ms)| {
+                if !registry.is_bot_session_live(sid) || registry.agent_working(sid) {
+                    return None;
+                }
+                let st = registry.mobile_session_status(sid)?;
+                let since_ms = st.since_unix_ns / 1_000_000;
+                let settled = st.state == krill_proto::control::AgentState::Done
+                    && st.source.is_some()
+                    && last_activity_at_ms > 0
+                    && since_ms > last_activity_at_ms
+                    && now.saturating_sub(since_ms) >= HOOKLESS_SETTLE_GRACE_MS;
+                settled.then_some(sid)
+            })
+            .collect();
+        let count = candidates.len();
+        for sid in candidates {
+            self.on_inferred_turn_done(registry, store, connectors, groups, sid);
+        }
+        count
     }
 
     fn live_group_session_for_bot(
@@ -1876,9 +2177,15 @@ impl BotRuntime {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
         let has_prompt = trimmed_prompt.is_some();
+        // D-20: Non-`takes_bot_instructions` runtimes (`gemini`/`cursor`/`grok`/`omp`/custom)
+        // started without an explicit prompt submit the raw launch preamble as their first PTY
+        // turn; mark `owner_turn_pending = true` so an owner's first message queues behind the
+        // preamble turn instead of colliding mid-generation.
+        let submits_preamble_turn = !instructions_given && !has_prompt;
+        let initial_pending = has_prompt || submits_preamble_turn;
 
         let ctrl = SessionTurnControl::new(false);
-        let initial_seq = u64::from(has_prompt);
+        let initial_seq = u64::from(initial_pending);
         let mut label = if let Some(ref l) = link_id {
             format!("{} ({l})", bot.name)
         } else if let Some((ref gid, ref tid)) = group_key {
@@ -1917,7 +2224,7 @@ impl BotRuntime {
             label_source,
             first_prompt,
             created_at_ms: launch_now_ms,
-            owner_turn_pending: has_prompt,
+            owner_turn_pending: initial_pending,
             last_prompt: trimmed_prompt.clone(),
             status_message_id: None,
             rate_limit_pause: None,
@@ -1931,7 +2238,7 @@ impl BotRuntime {
                 SessionTurnMeta {
                     group_key,
                     turn_seq: initial_seq,
-                    active_turn_seq: has_prompt.then_some(initial_seq),
+                    active_turn_seq: initial_pending.then_some(initial_seq),
                     pending_turns: VecDeque::new(),
                     failed_turn: None,
                     label_epoch: initial_label_epoch,
@@ -2072,6 +2379,11 @@ impl BotRuntime {
                             completed_seq,
                             &reason,
                         );
+                    } else if initial_pending {
+                        // D-05: If a hookless agent finished (`Working -> Done`) while
+                        // `_ready_guard` was held across `deliver_and_confirm_submit`,
+                        // `on_inferred_turn_done` returned early; finalize now that ready is true.
+                        inner_thread.maybe_finalize_settled_done_after_ready(session_id);
                     }
                 });
             if let Err(err) = spawn_res {
@@ -2082,9 +2394,24 @@ impl BotRuntime {
                     return Err(BotStartError::Other(format!(
                         "failed to spawn initial prompt delivery thread: {err}"
                     )));
+                } else if submits_preamble_turn {
+                    self.inner.record_startup_failure(
+                        session_id,
+                        &format!("preamble thread failed: {err}"),
+                    );
                 }
             }
         } else {
+            if submits_preamble_turn {
+                let mut sessions = lock(&self.inner.sessions);
+                let mut meta_map = lock(&self.inner.turn_meta);
+                if let Some(b) = sessions.get_mut(&session_id) {
+                    b.owner_turn_pending = false;
+                }
+                if let Some(m) = meta_map.get_mut(&session_id) {
+                    m.active_turn_seq = None;
+                }
+            }
             ctrl.mark_ready();
         }
 
@@ -2197,6 +2524,40 @@ impl BotRuntime {
             return Ok((link, sid, false));
         }
 
+        // D-16: Resume a dormant resumable external link session (e.g. after idle hibernation or
+        // daemon restart) before spawning a brand-new cold session that loses conversation history.
+        if let Some(dormant_sid) = link.session_id
+            && !registry.is_bot_session_live(dormant_sid)
+            && !self.is_taken_over(dormant_sid)
+            && !registry.is_session_closed(dormant_sid)
+            && registry.is_bot_session_resumable(dormant_sid)
+        {
+            match registry.resume_bot_session_with_prompt(dormant_sid, Some(&formatted)) {
+                Ok((resumed_sid, _pid)) => {
+                    if let Some(updated) = store.bind_link_session(&link.id, resumed_sid, now_ms)? {
+                        link = updated;
+                    }
+                    relay.update_session_link(&msg.bot_id, resumed_sid, &link.id);
+                    let seq = lock(&self.inner.turn_meta)
+                        .get(&resumed_sid)
+                        .and_then(|m| m.active_turn_seq);
+                    if let Some(cb) = on_bound {
+                        cb(resumed_sid, seq);
+                    }
+                    return Ok((link, resumed_sid, true));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        bot_id = %msg.bot_id,
+                        link_id = %link.id,
+                        dormant_session = dormant_sid.0,
+                        error = %err,
+                        "failed to resume dormant external bot session; spawning fresh session"
+                    );
+                }
+            }
+        }
+
         let mut bound_bridge = on_bound.map(|cb| move |s: SessionId, seq: u64| cb(s, Some(seq)));
         let (sid, _pid) = self
             .start_bot_session_inner(
@@ -2254,17 +2615,18 @@ impl BotRuntime {
             let _ = now_ms;
             return Ok((sid, false));
         }
-        // DAEMON-10: Resume a dormant resumable Home binding (preserving history and rebinding
-        // `S1 -> S2` through `Registry::resume`) before spawning a duplicate fresh session.
+        // DAEMON-10 / D-07: Resume a dormant resumable Home binding and pass `prompt` directly
+        // into `resume_bot_session_with_prompt` so `bot-ready` delivers it before releasing
+        // `delivery_lock` (never blocking callers on `wait_ready` or failing mid-boot).
         let mut failed_dormant_home: Option<SessionId> = None;
         if bot.as_ref().is_some_and(|b| !b.paused)
             && let Some(dormant_sid) =
                 self.dormant_home_session_for_bot_since(registry, bot_id, bot_created_at_ms)
         {
-            match registry.resume_bot_session(dormant_sid) {
+            match registry.resume_bot_session_with_prompt(dormant_sid, Some(prompt)) {
                 Ok((resumed_sid, _pid)) => {
                     drop(home_guard);
-                    self.deliver_turn(registry, store, resumed_sid, bot_id, prompt)?;
+                    let _ = now_ms;
                     return Ok((resumed_sid, true));
                 }
                 Err(err) => {
@@ -2350,7 +2712,12 @@ impl BotRuntime {
         on_rollback: Option<&mut dyn FnMut(SessionId, u64)>,
     ) -> Result<(SessionId, u64, bool), String> {
         let _ = now_ms;
+        // D-09: Serialize lookup/resume/spawn per `(bot_id, group_id, thread_id)` so rapid
+        // concurrent group messages never race to spawn duplicate PTYs for the same slot.
+        let group_lock = self.group_launch_lock(bot_id, group_id, thread_id);
+        let group_guard = lock(&group_lock);
         if let Some(sid) = self.live_group_session_for_bot(registry, bot_id, group_id, thread_id) {
+            drop(group_guard);
             let seq = self.deliver_or_queue_turn_with_link_hooks(
                 registry,
                 store,
@@ -2363,8 +2730,39 @@ impl BotRuntime {
             )?;
             return Ok((sid, seq, false));
         }
-        let mut recorded_seq: Option<u64> = None;
+        // D-16: Resume a dormant resumable group session (e.g. after idle hibernation) before
+        // spawning a cold replacement that drops prior group context.
         let mut on_bound = on_bound;
+        let mut failed_dormant_group: Option<SessionId> = None;
+        if let Some(dormant_sid) =
+            self.dormant_group_session_for_bot(registry, bot_id, group_id, thread_id)
+        {
+            match registry.resume_bot_session_with_prompt(dormant_sid, Some(prompt)) {
+                Ok((resumed_sid, _pid)) => {
+                    let seq = lock(&self.inner.turn_meta)
+                        .get(&resumed_sid)
+                        .and_then(|m| m.active_turn_seq)
+                        .unwrap_or(1);
+                    if let Some(cb) = on_bound.as_deref_mut() {
+                        cb(resumed_sid, seq);
+                    }
+                    drop(group_guard);
+                    return Ok((resumed_sid, seq, true));
+                }
+                Err(err) => {
+                    failed_dormant_group = Some(dormant_sid);
+                    tracing::warn!(
+                        bot_id = %bot_id,
+                        group_id,
+                        thread_id,
+                        dormant_session = dormant_sid.0,
+                        error = %err,
+                        "failed to resume dormant group bot session; spawning fresh session"
+                    );
+                }
+            }
+        }
+        let mut recorded_seq: Option<u64> = None;
         let mut bound_wrapper = |sid: SessionId, seq: u64| {
             recorded_seq = Some(seq);
             if let Some(cb) = on_bound.as_deref_mut() {
@@ -2387,6 +2785,13 @@ impl BotRuntime {
                 Some(&mut bound_wrapper),
             )
             .map_err(|err| err.message())?;
+        if let Some(old_group_sid) = failed_dormant_group {
+            if let Some(meta) = lock(&self.inner.turn_meta).get_mut(&old_group_sid) {
+                meta.group_key = None;
+            }
+            self.inner.persist_bindings();
+        }
+        drop(group_guard);
         let seq = recorded_seq.unwrap_or_else(|| {
             lock(&self.inner.turn_meta)
                 .get(&sid)
@@ -2532,7 +2937,14 @@ impl BotRuntime {
                     .last_prompt
                     .as_deref()
                     .is_some_and(|p| p.starts_with("[Owner answered item #"));
-            if !trimmed.starts_with('/') && (wake_in_flight || !meta.pending_turns.is_empty()) {
+            // D-19: Queue mid-turn owner prompts cleanly for runtimes that do not support live
+            // mid-turn steering (`codex`/`agy`/`gemini`/`opencode`/etc.) instead of injecting
+            // keystrokes into a busy PTY.
+            let must_queue_mid_turn =
+                binding.owner_turn_pending && !supports_mid_turn_steering(&canonical_agent);
+            if !trimmed.starts_with('/')
+                && (wake_in_flight || !meta.pending_turns.is_empty() || must_queue_mid_turn)
+            {
                 meta.turn_seq = meta.turn_seq.saturating_add(1);
                 let seq = meta.turn_seq;
                 meta.pending_turns.push_back(QueuedBotTurn {
@@ -2564,7 +2976,8 @@ impl BotRuntime {
             };
             let mut meta_map = lock(&self.inner.turn_meta);
             let meta = meta_map.entry(session_id).or_default();
-            if trimmed.starts_with('/')
+            let is_slash = trimmed.starts_with('/');
+            if is_slash
                 || binding.owner_turn_pending
                 || !is_owner_private_chat_session(binding.kind, binding.link_id.as_deref())
                 || meta.group_key.is_some()
@@ -2584,26 +2997,33 @@ impl BotRuntime {
                 active_turn_seq: meta.active_turn_seq,
                 failed_turn: meta.failed_turn.take(),
             };
-            binding.owner_turn_pending = true;
-            // DAEMON-7: When a turn is already in flight (`prev.owner_turn_pending == true`),
-            // mid-turn owner steering must NOT reset `explicit_reply_posted` or clobber
-            // `last_prompt`, preserving active connector/group turn invariants (R4D-01).
-            if !prev.owner_turn_pending {
-                binding.explicit_reply_posted = false;
-                binding.last_prompt = Some(trimmed.to_owned());
-            } else if binding.last_prompt.is_none() {
-                binding.last_prompt = Some(trimmed.to_owned());
-            }
-            if let Some(ref mem) = fresh_memory {
-                binding.memory_snapshot = MemorySnapshot::capture(mem);
-            }
             meta.last_activity_at_ms = turn_now_ms;
-            let assigned = if prev.owner_turn_pending {
+            // D-06: TUI-local slash commands (`/clear`, `/new`, `/status`, `/help`, `/model`, ...)
+            // never emit a `Stop` hook, so they must NOT wedge `owner_turn_pending = true` or
+            // allocate an uncompletable `active_turn_seq`.
+            let assigned = if is_slash {
                 meta.active_turn_seq
             } else {
-                meta.turn_seq = meta.turn_seq.saturating_add(1);
-                meta.active_turn_seq = Some(meta.turn_seq);
-                Some(meta.turn_seq)
+                binding.owner_turn_pending = true;
+                // DAEMON-7: When a turn is already in flight (`prev.owner_turn_pending == true`),
+                // mid-turn owner steering must NOT reset `explicit_reply_posted` or clobber
+                // `last_prompt`, preserving active connector/group turn invariants (R4D-01).
+                if !prev.owner_turn_pending {
+                    binding.explicit_reply_posted = false;
+                    binding.last_prompt = Some(trimmed.to_owned());
+                } else if binding.last_prompt.is_none() {
+                    binding.last_prompt = Some(trimmed.to_owned());
+                }
+                if let Some(ref mem) = fresh_memory {
+                    binding.memory_snapshot = MemorySnapshot::capture(mem);
+                }
+                if prev.owner_turn_pending {
+                    meta.active_turn_seq
+                } else {
+                    meta.turn_seq = meta.turn_seq.saturating_add(1);
+                    meta.active_turn_seq = Some(meta.turn_seq);
+                    Some(meta.turn_seq)
+                }
             };
             (prev, assigned)
         };
@@ -2812,10 +3232,10 @@ impl BotRuntime {
         if err_text.contains("auth_required") || !registry.is_bot_session_live(session_id) {
             return false;
         }
-        if registry
-            .session_capture(session_id)
-            .is_some_and(|screen| krill_proto::screen::agy::auth_login_screen(&screen))
-        {
+        if registry.session_capture(session_id).is_some_and(|screen| {
+            krill_proto::screen::agy::auth_login_screen(&screen)
+                || (canonical_agent == "codex" && crate::registry::codex_auth_login_screen(&screen))
+        }) {
             return false;
         }
         registry.mobile_session_status(session_id).is_some_and(|s| {
@@ -2849,7 +3269,9 @@ impl BotRuntime {
             return false;
         }
         let screen = tap.capture().0;
-        if krill_proto::screen::agy::auth_login_screen(&screen) {
+        if krill_proto::screen::agy::auth_login_screen(&screen)
+            || (canonical_agent == "codex" && crate::registry::codex_auth_login_screen(&screen))
+        {
             return false;
         }
         let plain = screen_plain_text(&screen);
@@ -3018,10 +3440,13 @@ impl BotRuntime {
 
         match action {
             Action::Queued(seq) => {
-                drop(serial_guard);
+                // D-08: Register queued turn metadata (e.g. GroupCoordinator placeholder) BEFORE
+                // dropping `serial_guard` so a finishing prior turn cannot drain and complete
+                // `seq` before `on_bound` inserts its placeholder.
                 if let Some(cb) = on_bound {
                     cb(sid, seq);
                 }
+                drop(serial_guard);
                 self.inner.persist_bindings();
                 Ok(seq)
             }
@@ -3818,9 +4243,8 @@ impl BotRuntime {
                 .get(&session_id)
                 .and_then(|m| m.active_turn_seq);
             mgr.on_turn_activity_seq(&binding.bot_id, session_id, active_seq, &activity);
-            if let Some(mid) = mgr
-                .router()
-                .status_message_id_for(&binding.bot_id, session_id)
+            if let Some(mid) =
+                mgr.status_message_id_for_seq(&binding.bot_id, session_id, active_seq)
             {
                 let mut persist_mid = false;
                 if let Some(entry) = lock(&self.inner.sessions).get_mut(&session_id)
@@ -4176,13 +4600,18 @@ impl BotRuntime {
         // Extract final reply (always advancing `chat_offset`, even when `explicit_reply_posted` is true).
         let (extracted_reply, next_offset) =
             extract_final_reply(registry, session_id, binding.chat_offset);
+        let was_quiet = extracted_reply.as_deref().is_some_and(is_quiet_reply);
         let cleaned_reply = extracted_reply
             .map(|text| strip_echoed_prompt(&text, binding.last_prompt.as_deref()))
             .filter(|text| !text.trim().is_empty() && !is_quiet_reply(text));
 
-        let (turn_still_current, explicit_posted) = {
+        let (turn_still_current, explicit_posted, has_group_key) = {
             let mut sessions = lock(&self.inner.sessions);
             let mut meta_map = lock(&self.inner.turn_meta);
+            let has_group_key = meta_map
+                .get(&session_id)
+                .and_then(|m| m.group_key.as_ref())
+                .is_some();
             let current_seq = meta_map.get(&session_id).and_then(|m| m.active_turn_seq);
             let same_turn = current_seq == completed_seq;
             if same_turn {
@@ -4190,7 +4619,11 @@ impl BotRuntime {
                     let posted = entry.explicit_reply_posted;
                     entry.explicit_reply_posted = false;
                     entry.owner_turn_pending = false;
-                    if next_offset >= entry.chat_offset || next_offset < binding.chat_offset {
+                    if is_opaque_cursor(next_offset)
+                        || is_opaque_cursor(entry.chat_offset)
+                        || next_offset >= entry.chat_offset
+                        || next_offset < binding.chat_offset
+                    {
                         entry.chat_offset = next_offset;
                     }
                     entry.status_message_id = None;
@@ -4213,16 +4646,18 @@ impl BotRuntime {
                         }
                     }
                 }
-                (true, explicit_posted)
+                (true, explicit_posted, has_group_key)
             } else {
                 // Fence completion state mutation against newer turns started during the
                 // `extract_final_reply` settle sleep, while keeping `chat_offset` monotonic (CORE-09).
                 if let Some(entry) = sessions.get_mut(&session_id)
-                    && next_offset > entry.chat_offset
+                    && (is_opaque_cursor(next_offset)
+                        || is_opaque_cursor(entry.chat_offset)
+                        || next_offset > entry.chat_offset)
                 {
                     entry.chat_offset = next_offset;
                 }
-                (false, false)
+                (false, false, has_group_key)
             }
         };
         self.inner.persist_bindings();
@@ -4271,25 +4706,39 @@ impl BotRuntime {
         let final_reply = if explicit_posted { None } else { cleaned_reply };
 
         if let Some(g) = groups {
-            // Always notify GroupCoordinator so empty/quiet/explicit-reply turns clear their
-            // `ActiveGroupTurn` and placeholder instead of leaving `in_progress: true` stuck.
-            g.on_bot_turn_finished_seq(
+            // D-02 / D-18: Populate `@mention`s & display name on group replies. Only pass `""`
+            // (which deletes the placeholder) when the bot already posted explicitly or returned
+            // `[[KRILL_QUIET]]`; if a real group turn completed with no extractable text, surface
+            // a visible fallback note instead of silently erasing the reply.
+            let group_reply = if let Some(ref text) = final_reply {
+                text.as_str()
+            } else if explicit_posted || was_quiet || !binding.owner_turn_pending {
+                ""
+            } else {
+                "[no reply extracted — open bot session to view output]"
+            };
+            g.on_bot_turn_finished_with_store(
+                Some(store),
                 &binding.bot_id,
                 session_id,
                 completed_seq,
-                final_reply.as_deref().unwrap_or(""),
+                group_reply,
                 ts,
             )
             .ok();
         }
         if let Some(mgr) = connectors {
             let workers_running = has_running_helper_workers(registry, session_id);
-            mgr.on_turn_complete_with_context(
+            let allow_desktop_mirror =
+                is_owner_private_chat_session(binding.kind, binding.link_id.as_deref())
+                    && !has_group_key;
+            mgr.on_turn_complete_with_mirror(
                 &binding.bot_id,
                 session_id,
                 completed_seq,
                 final_reply.as_deref(),
                 workers_running,
+                allow_desktop_mirror,
             );
         }
         self.inner.drain_next_queued_turn(
@@ -4834,6 +5283,10 @@ impl BotRuntime {
                         completed_seq,
                         &reason,
                     );
+                } else if has_prompt {
+                    // D-05: Catch hookless turns that already settled `Working -> Done` while
+                    // `_ready_guard` was held across `deliver_and_confirm_submit`.
+                    inner_thread.maybe_finalize_settled_done_after_ready(session_id);
                 }
             });
         if spawn_res.is_err() {
@@ -4863,6 +5316,40 @@ impl BotRuntime {
         bot_id: &BotId,
         link_id: &str,
         turn_seq: u64,
+    ) -> io::Result<ExternalResumeResult> {
+        self.resume_failed_external_turn_with_hooks(
+            registry,
+            store,
+            secrets,
+            relay,
+            composio_base_url,
+            bot_id,
+            link_id,
+            turn_seq,
+            None,
+            None,
+        )
+    }
+
+    /// Retries a failed or restart-interrupted bot turn on `link_id` with pre-delivery `on_bound`
+    /// and error `on_rollback` hooks so `ConversationRouter::active_turns` is registered BEFORE
+    /// PTY input delivery or `bot-preamble` thread launch (`D-31`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "external resume context with lifecycle hooks"
+    )]
+    pub fn resume_failed_external_turn_with_hooks(
+        &self,
+        registry: &Registry,
+        store: &BotStore,
+        secrets: &SecretVault,
+        relay: &BotToolRelay,
+        composio_base_url: &str,
+        bot_id: &BotId,
+        link_id: &str,
+        turn_seq: u64,
+        mut on_bound: Option<&mut dyn FnMut(SessionId, u64)>,
+        on_rollback: Option<&mut dyn FnMut(SessionId, u64)>,
     ) -> io::Result<ExternalResumeResult> {
         let Some(bot) = store.get_bot(bot_id)? else {
             return Ok(ExternalResumeResult::NotFailed);
@@ -4923,6 +5410,9 @@ impl BotRuntime {
             if let Some((next_seq, queued_count, prev_failed, prev_rl, prev_prompt, prev_seq)) =
                 claim
             {
+                if let Some(cb) = on_bound.as_deref_mut() {
+                    cb(sid, next_seq);
+                }
                 self.inner.persist_bindings();
                 if let Err(err) = self.inner.deliver_serialized_input(
                     registry,
@@ -4943,6 +5433,9 @@ impl BotRuntime {
                             m.active_turn_seq = prev_seq;
                         }
                     }
+                    if let Some(cb) = on_rollback {
+                        cb(sid, next_seq);
+                    }
                     self.inner.persist_bindings();
                     return Err(err);
                 }
@@ -4956,7 +5449,7 @@ impl BotRuntime {
         }
 
         // Case 2: persisted restart-cut turn whose old session died across daemon restart.
-        // Peek first and delete from disk ONLY after `start_bot_session` succeeds (CORE-25).
+        // Peek first and delete from disk ONLY after `start_bot_session_inner` succeeds (CORE-25).
         if let Some(cut) = self.peek_matching_restart_cut(bot_id, link_id, turn_seq) {
             let prompt = match cut.last_prompt.as_deref().map(str::trim) {
                 Some(prev) if !prev.is_empty() => {
@@ -4965,7 +5458,7 @@ impl BotRuntime {
                 _ => CONNECTOR_RESUME_TEXT.to_owned(),
             };
             let (new_sid, _pid) = self
-                .start_bot_session(
+                .start_bot_session_inner(
                     registry,
                     store,
                     secrets,
@@ -4975,6 +5468,9 @@ impl BotRuntime {
                     None,
                     Some(&prompt),
                     Some(link.id.clone()),
+                    None,
+                    BotSessionKind::External,
+                    on_bound,
                 )
                 .map_err(|err| io::Error::other(err.message()))?;
             let _ = self.take_matching_restart_cut(bot_id, link_id, cut.turn_seq);
@@ -5444,10 +5940,13 @@ impl RuntimeInner {
         let mut recorded = false;
         {
             // Canonical lock order: sessions -> turn_meta (MB-01).
-            let sessions = lock(&self.sessions);
-            if let Some(binding) = sessions.get(&session_id) {
+            let mut sessions = lock(&self.sessions);
+            if let Some(binding) = sessions.get_mut(&session_id) {
+                // D-20: Clear `owner_turn_pending` if a promptless preamble turn failed startup.
+                binding.owner_turn_pending = false;
                 let mut meta_map = lock(&self.turn_meta);
                 let meta = meta_map.entry(session_id).or_default();
+                meta.active_turn_seq = None;
                 let kind =
                     if classify_error(reason) == krill_proto::bots::BotErrorCategory::UsageLimit {
                         TurnFailureKind::UsageLimit
@@ -5465,6 +5964,110 @@ impl RuntimeInner {
         }
         if recorded {
             self.persist_bindings();
+        }
+    }
+
+    /// D-05: If a hookless agent finished (`Working -> Done`) while `bot-preamble` or `bot-ready`
+    /// held `_ready_guard` across `deliver_and_confirm_submit`, `on_inferred_turn_done` returned
+    /// early because `!ctrl.is_ready()`. Re-check right after `_ready_guard` drops and finalize.
+    fn maybe_finalize_settled_done_after_ready(self: &Arc<Self>, session_id: SessionId) {
+        let (reg, store, groups, connectors) = {
+            let cb = lock(&self.callbacks);
+            match cb.as_ref() {
+                Some(c) => (
+                    c.registry.upgrade(),
+                    c.store.upgrade(),
+                    c.groups.upgrade(),
+                    lock(&c.connectors).upgrade(),
+                ),
+                None => (None, None, None, None),
+            }
+        };
+        let (Some(reg), Some(store)) = (reg, store) else {
+            return;
+        };
+        // Snapshot pending turn state and release `RuntimeInner` locks BEFORE querying `Registry`.
+        let Some(last_activity_at_ms) = ({
+            let sessions = lock(&self.sessions);
+            let meta_map = lock(&self.turn_meta);
+            sessions.get(&session_id).and_then(|b| {
+                b.owner_turn_pending.then(|| {
+                    meta_map
+                        .get(&session_id)
+                        .map_or(b.created_at_ms, |m| m.last_activity_at_ms)
+                })
+            })
+        }) else {
+            return;
+        };
+        let should_finalize = !reg.agent_working(session_id)
+            && reg.is_bot_session_live(session_id)
+            && reg.mobile_session_status(session_id).is_some_and(|st| {
+                st.state == krill_proto::control::AgentState::Done
+                    && st.source.is_some()
+                    && (st.since_unix_ns / 1_000_000) >= last_activity_at_ms
+            });
+        if should_finalize {
+            let rt = BotRuntime {
+                inner: Arc::clone(self),
+            };
+            rt.on_inferred_turn_done(
+                &reg,
+                &store,
+                connectors.as_deref(),
+                groups.as_deref(),
+                session_id,
+            );
+        }
+    }
+
+    /// D-08: When `auth_required` halts queued turn draining, drain and fail all remaining queued
+    /// turns so their `ActiveGroupTurn` placeholders and external turns never remain stuck.
+    fn fail_remaining_queued_turns_on_auth_halt(
+        &self,
+        groups: Option<&GroupCoordinator>,
+        connectors: Option<&ConnectorManager>,
+        bot_id: &BotId,
+        session_id: SessionId,
+        reason: &str,
+        ts: u64,
+    ) {
+        let (session_link_id, queued_turns) = {
+            let sessions = lock(&self.sessions);
+            let mut meta_map = lock(&self.turn_meta);
+            let lid = sessions.get(&session_id).and_then(|b| b.link_id.clone());
+            let drained = meta_map
+                .get_mut(&session_id)
+                .map(|m| std::mem::take(&mut m.pending_turns))
+                .unwrap_or_default();
+            (lid, drained)
+        };
+        if queued_turns.is_empty() {
+            return;
+        }
+        self.persist_bindings();
+        let fail_note = format!("[dispatch failed: {reason}]");
+        for queued in queued_turns {
+            if let Some(g) = groups {
+                g.on_bot_turn_finished_seq(
+                    bot_id,
+                    session_id,
+                    Some(queued.turn_seq),
+                    &fail_note,
+                    ts,
+                )
+                .ok();
+            }
+            if let Some(c) = connectors {
+                c.on_turn_failed(
+                    bot_id,
+                    session_id,
+                    queued.link_id.as_deref().or(session_link_id.as_deref()),
+                    queued.turn_seq,
+                    TurnFailureKind::Error,
+                    reason,
+                );
+            }
         }
     }
 
@@ -5525,18 +6128,38 @@ impl RuntimeInner {
         };
         let ts = now_ms();
         let fail_note = format!("[dispatch failed: {reason}]");
+        let link_id = lock(&self.sessions)
+            .get(&session_id)
+            .and_then(|b| b.link_id.clone());
         if let Some(ref g) = groups {
             g.on_bot_turn_finished_seq(bot_id, session_id, completed_seq, &fail_note, ts)
                 .ok();
         }
+        // D-31: Route external dispatch failures through `on_turn_failed` so errors are sanitized,
+        // `could_not_finish` is honored, and Slack attaches the `Resume` button.
         if let Some(ref c) = connectors {
-            c.on_turn_complete_seq(bot_id, session_id, completed_seq, Some(fail_note.as_str()));
+            c.on_turn_failed(
+                bot_id,
+                session_id,
+                link_id.as_deref(),
+                completed_seq.unwrap_or(0),
+                TurnFailureKind::Error,
+                reason,
+            );
         }
         if reason.contains("auth_required") {
             tracing::warn!(
                 session = session_id.0,
                 bot_id = %bot_id,
                 "stopping queued bot turn drain because session requires sign-in (auth_required)"
+            );
+            self.fail_remaining_queued_turns_on_auth_halt(
+                groups.as_deref(),
+                connectors.as_deref(),
+                bot_id,
+                session_id,
+                reason,
+                ts,
             );
             return;
         }
@@ -5669,7 +6292,8 @@ impl RuntimeInner {
                         }
                     }
                     self.persist_bindings();
-                    let fail_note = format!("[dispatch failed: {err}]");
+                    let err_text = err.to_string();
+                    let fail_note = format!("[dispatch failed: {err_text}]");
                     if let Some(g) = groups {
                         g.on_bot_turn_finished_seq(
                             bot_id,
@@ -5680,21 +6304,27 @@ impl RuntimeInner {
                         )
                         .ok();
                     }
+                    // D-31: Route queued external turn drain failures through `on_turn_failed`.
                     if let Some(c) = connectors {
-                        c.on_turn_complete_seq(
+                        c.on_turn_failed(
                             bot_id,
                             session_id,
-                            Some(next.turn_seq),
-                            Some(fail_note.as_str()),
+                            effective_link_id.as_deref(),
+                            next.turn_seq,
+                            TurnFailureKind::Error,
+                            &err_text,
                         );
                     }
                     if err.kind() == io::ErrorKind::PermissionDenied
-                        || err.to_string().contains("auth_required")
+                        || err_text.contains("auth_required")
                     {
                         tracing::warn!(
                             session = session_id.0,
                             bot_id = %bot_id,
                             "halting queued bot turn drain on auth_required refusal"
+                        );
+                        self.fail_remaining_queued_turns_on_auth_halt(
+                            groups, connectors, bot_id, session_id, &err_text, ts,
                         );
                         return;
                     }
@@ -5779,11 +6409,17 @@ impl RuntimeInner {
             .get(&session_id)
             .and_then(|m| m.failed_turn.as_ref())
             .filter(|ft| {
+                // D-33: Catch both promptless startup failures (`turn_seq == 0`) AND Turn-1
+                // startup blocking/readiness/exited/auth failures (`turn_seq == 1`).
                 ft.turn_seq == 0
-                    || ft
-                        .error_text
-                        .as_deref()
-                        .is_some_and(|e| e.contains("auth_required"))
+                    || ft.error_text.as_deref().is_some_and(|e| {
+                        e.contains("auth_required")
+                            || (ft.turn_seq == 1
+                                && (e.contains("blocking")
+                                    || e.contains("timed out")
+                                    || e.contains("exited to login shell")
+                                    || e.contains("No conversation found")))
+                    })
             })
             .and_then(|ft| ft.error_text.clone())?;
         // DAEMON-1 / BOT-4: Re-probe the live PTY screen and agent status so a session that
@@ -6023,10 +6659,27 @@ impl RuntimeInner {
     }
 }
 
+fn supports_mid_turn_steering(canonical_agent: &str) -> bool {
+    matches!(canonical_agent, "claude" | "openclaude" | "pi")
+}
+
+fn is_opaque_cursor(offset: u64) -> bool {
+    offset >= OPENCODE_OPAQUE_CURSOR_MIN
+}
+
+fn advance_cursor(prev: u64, next: u64, reset: bool) -> u64 {
+    if reset || is_opaque_cursor(next) || is_opaque_cursor(prev) {
+        next
+    } else {
+        next.max(prev)
+    }
+}
+
 /// Extracts the latest assistant reply via `agent_history/chat.rs` (`claude`/`codex`/`agy`/`opencode`/`pi`)
-/// by advancing across all paginated transcript chunks up to EOF (`DAEMON-4`), with bounded JSONL
-/// flush retries, safe `snap.reset` handling, and PTY screen tail fallback ONLY when no native
-/// structured transcript is bound (never leaking 40 lines of raw TUI chrome for bound transcripts).
+/// by advancing across all paginated transcript chunks up to EOF (`DAEMON-4`), bypassing stale
+/// 500ms negative transcript lookup cache (`D-02`), preserving opaque `OpenCode` cursors (`D-03`),
+/// retrying briefly on unbound native vault profiles and JSONL flushes, and falling back to raw
+/// PTY screen tail ONLY when no native structured transcript is bound.
 pub fn extract_final_reply(
     registry: &Registry,
     session_id: SessionId,
@@ -6038,17 +6691,28 @@ pub fn extract_final_reply(
         registry: &Registry,
         session_id: SessionId,
         start_offset: u64,
-    ) -> (Option<String>, u64, bool, bool) {
+    ) -> (Option<String>, u64, bool, bool, bool) {
         let mut cursor = start_offset;
         let mut best_text: Option<String> = None;
         let mut saw_reset = false;
         let mut resets = 0usize;
         for _ in 0..MAX_EXTRACT_PAGES {
-            let snap = registry.chat_poll(session_id, cursor);
+            // D-02: Bypass 500ms negative transcript lookup cache so freshly flushed Turn-1
+            // transcripts are discovered immediately upon `Stop`.
+            let snap = registry.chat_poll_fresh(session_id, cursor);
+            let is_bot_log = chat_log::is_bot_chat_log_session_id(&snap.session_id);
+            let is_native_vault =
+                !is_bot_log && krill_proto::agent_history::VaultAgent::parse(&snap.agent).is_some();
             // DAEMON-3: Daemon-managed bot chat logs are populated *by* this extractor, so never
             // read our own prior turns back or burn flush retries waiting for native JSONL.
-            if !snap.bound || chat_log::is_bot_chat_log_session_id(&snap.session_id) {
-                return (None, snap.next_offset, false, saw_reset || snap.reset);
+            if !snap.bound || is_bot_log {
+                return (
+                    None,
+                    snap.next_offset,
+                    false,
+                    saw_reset || snap.reset,
+                    is_native_vault,
+                );
             }
             if snap.reset && cursor > 0 && resets == 0 {
                 saw_reset = true;
@@ -6063,34 +6727,66 @@ pub fn extract_final_reply(
             if let Some(text) = last_assistant_text(&snap.items) {
                 best_text = Some(text);
             }
-            if snap.next_offset <= cursor {
+            // D-03: OpenCode cursors (`DB_PARTIAL = 1<<51`, `OPENCODE_END = 1<<52`, or
+            // `OPENCODE_END | hash`) are opaque tokens rather than monotonic byte offsets, so
+            // comparing `<=` prematurely aborts pagination when Turn 2 returns `DB_PARTIAL`.
+            let reached_eof = if is_opaque_cursor(snap.next_offset) || is_opaque_cursor(cursor) {
+                snap.next_offset == cursor || (snap.items.is_empty() && !snap.reset)
+            } else {
+                snap.next_offset <= cursor
+            };
+            if reached_eof {
                 cursor = snap.next_offset;
                 break;
             }
             cursor = snap.next_offset;
         }
-        (best_text, cursor, true, saw_reset)
+        (best_text, cursor, true, saw_reset, true)
     }
 
-    let (mut best_text, mut cursor, mut bound, mut saw_reset) =
+    let (mut best_text, mut cursor, mut bound, mut saw_reset, is_native_vault) =
         poll_to_eof(registry, session_id, prev_offset);
+
+    // D-02: For native `VaultAgent` profiles whose transcript hasn't appeared on disk yet at `Stop`,
+    // retry briefly before falling back to raw PTY tail (which leaks 40 lines of TUI chrome).
+    if !bound && is_native_vault {
+        for attempt in 0..UNBOUND_VAULT_RETRIES {
+            let sleep_ms = 50_u64.saturating_add(u64::try_from(attempt).unwrap_or(0) * 35);
+            std::thread::sleep(Duration::from_millis(sleep_ms));
+            let (next_text, next_cursor, next_bound, next_reset, _) =
+                poll_to_eof(registry, session_id, prev_offset);
+            if next_reset {
+                saw_reset = true;
+            }
+            if next_bound {
+                bound = true;
+                cursor = next_cursor;
+                best_text = next_text;
+                break;
+            }
+        }
+    }
+
     if bound {
         if best_text.is_some() {
             return (best_text, cursor);
         }
-        // Bounded JSONL flush retry (up to ~225ms) so `Stop` hook races do not drop fresh output.
-        for _ in 0..JSONL_FLUSH_RETRIES {
-            std::thread::sleep(JSONL_FLUSH_SLEEP);
-            let (next_text, next_cursor, next_bound, next_reset) =
+        // D-02: Extended bounded JSONL flush retry (~1.5s backoff in prod) so slower CLI disk
+        // flushes after `Stop` do not drop fresh assistant output.
+        for attempt in 0..JSONL_FLUSH_RETRIES {
+            let sleep = if cfg!(test) {
+                JSONL_FLUSH_SLEEP
+            } else {
+                let extra = u64::try_from(attempt).unwrap_or(0).min(4) * 25;
+                Duration::from_millis(50_u64.saturating_add(extra))
+            };
+            std::thread::sleep(sleep);
+            let (next_text, next_cursor, next_bound, next_reset, _) =
                 poll_to_eof(registry, session_id, cursor);
             if next_reset {
                 saw_reset = true;
             }
-            cursor = if next_reset {
-                next_cursor
-            } else {
-                next_cursor.max(cursor)
-            };
+            cursor = advance_cursor(cursor, next_cursor, next_reset);
             if !next_bound {
                 bound = false;
                 break;
@@ -6103,11 +6799,7 @@ pub fn extract_final_reply(
         // DAEMON-4: When a native structured transcript is bound, NEVER fall back to raw PTY
         // scrollback (which leaks 40 lines of TUI chrome into Slack/Discord/Telegram/Group chat).
         if bound {
-            let next_offset = if saw_reset {
-                cursor
-            } else {
-                cursor.max(prev_offset)
-            };
+            let next_offset = advance_cursor(prev_offset, cursor, saw_reset);
             return (None, next_offset);
         }
     }
@@ -6121,11 +6813,7 @@ pub fn extract_final_reply(
                 .to_owned()
         })
         .filter(|tail| !tail.is_empty());
-    let next_offset = if saw_reset {
-        cursor
-    } else {
-        cursor.max(prev_offset)
-    };
+    let next_offset = advance_cursor(prev_offset, cursor, saw_reset);
     (pty_tail, next_offset)
 }
 
@@ -7765,8 +8453,8 @@ mod tests {
                 "R3M-03: Turn 2 error must never leak to Alice: {sent_msgs:?}"
             );
             assert!(
-                sent_msgs.iter().any(|m| m.contains("[dispatch failed:")),
-                "R3M-03: queued Turn 3 drain failure must still notify Alice: {sent_msgs:?}"
+                !sent_msgs.is_empty() && sent_msgs.iter().all(|m| !m.contains("[dispatch failed:")),
+                "R3M-03 / D-31: queued Turn 3 drain failure must notify Alice with a sanitized failure notice instead of raw [dispatch failed]: {sent_msgs:?}"
             );
         }
 
@@ -12664,9 +13352,18 @@ mod tests {
                 .is_none(),
             "slash command must not advance last_recent_chats_key"
         );
+        assert!(
+            !lock(&rt.inner.sessions)
+                .get(&live_sid)
+                .is_some_and(|b| b.owner_turn_pending),
+            "D-06: TUI-local slash command must not wedge owner_turn_pending = true"
+        );
         lock(&collected).clear();
 
         // 4b. Mid-turn follow-up (`owner_turn_pending == true`) -> NO recent_chats prefix.
+        if let Some(b) = lock(&rt.inner.sessions).get_mut(&live_sid) {
+            b.owner_turn_pending = true;
+        }
         rt.deliver_owner_prompt(&reg, &store, &bot.id, live_sid, "steer mid turn")
             .expect("mid-turn steer delivery");
         std::thread::sleep(Duration::from_millis(60));
@@ -12837,6 +13534,250 @@ mod tests {
         let (extracted, next_off) = extract_final_reply(&reg, sid, binding_offset);
         assert_eq!(extracted.as_deref(), Some(assistant_reply.as_str()));
         assert_eq!(next_off, u64::try_from(transcript_body.len()).unwrap());
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn d02_d03_extract_final_reply_bypasses_negative_cache_and_preserves_opaque_cursors() {
+        let dir = std::env::temp_dir().join(format!(
+            "krill-d02-d03-extract-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let bots_root = dir.join("bots");
+        fs::create_dir_all(dir.join("agent-launches")).unwrap();
+        let store = BotStore::new(bots_root.clone());
+        let bot = store
+            .create_bot(
+                CreateBotParams {
+                    name: "Cache Bot".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let reg = Arc::new(Registry::new(None, Some(&dir)));
+        let sid = SessionId(9411);
+        let transcript = dir.join("turn1.jsonl");
+        fs::write(
+            dir.join(format!("agent-launches/{}.json", sid.0)),
+            serde_json::json!({
+                "profile": "claude",
+                "permission": "yolo",
+                "session_id": "d02-turn1",
+                "transcript_path": transcript.to_string_lossy(),
+                "cwd": store.bot_home(&bot).to_string_lossy().as_bytes(),
+                "hibernation_blocked": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Populate the 500ms negative transcript cache while transcript doesn't exist yet.
+        let miss = reg.chat_poll(sid, 0);
+        assert!(!miss.bound);
+
+        // Immediately flush Turn 1 transcript on disk (well within the 500ms TTL).
+        let line = serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "content": [{ "type": "text", "text": "Fresh turn-1 reply" }]
+            }
+        });
+        fs::write(&transcript, format!("{line}\n")).unwrap();
+
+        // D-02: `extract_final_reply` must bypass the stale negative cache and extract cleanly.
+        let (reply, next_off) = extract_final_reply(&reg, sid, 0);
+        assert_eq!(reply.as_deref(), Some("Fresh turn-1 reply"));
+        assert!(next_off > 0);
+
+        // D-03: Opaque OpenCode cursors (`DB_PARTIAL = 1<<51`, `OPENCODE_END = 1<<52`) must never
+        // be clobbered by `.max()` with an older higher hash/token.
+        let db_partial = (1_u64 << 51) | 7;
+        let opencode_end_high = (1_u64 << 52) | 0xFFFF;
+        let opencode_end_low = (1_u64 << 52) | 0x0010;
+        assert!(is_opaque_cursor(db_partial));
+        assert_eq!(
+            advance_cursor(opencode_end_high, db_partial, false),
+            db_partial
+        );
+        assert_eq!(
+            advance_cursor(opencode_end_high, opencode_end_low, false),
+            opencode_end_low
+        );
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn d06_d08_d19_d33_slash_commands_non_steering_queue_auth_drain_and_turn1_startup_check() {
+        let dir = std::env::temp_dir().join(format!(
+            "krill-d06-d08-d19-d33-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let bots_root = dir.join("bots");
+        let store = BotStore::new(bots_root.clone());
+        let groups = Arc::new(GroupCoordinator::new(bots_root.clone()));
+        let bot = store
+            .create_bot(
+                CreateBotParams {
+                    name: "Codex Bot".to_owned(),
+                    agent_id: "codex".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let reg = Arc::new(Registry::new(None, Some(&dir)));
+        let rt = BotRuntime::with_root(bots_root);
+        rt.attach_callbacks(
+            Arc::downgrade(&reg),
+            Arc::downgrade(&Arc::new(BotStore::new(dir.join("bots")))),
+            Arc::downgrade(&groups),
+        );
+
+        let sid = SessionId(9501);
+        let _peer = reg
+            .insert_mock_live_session_for_test(sid, dir.clone())
+            .unwrap();
+        lock(&rt.inner.sessions).insert(
+            sid,
+            BotSessionBinding {
+                bot_id: bot.id.clone(),
+                link_id: None,
+                kind: BotSessionKind::Home,
+                memory_snapshot: MemorySnapshot::capture(""),
+                chat_offset: 0,
+                explicit_reply_posted: false,
+                launch_token: None,
+                pid: 42,
+                label: "Codex Bot".to_owned(),
+                label_source: BotChatLabelSource::Default,
+                first_prompt: None,
+                created_at_ms: 1_000,
+                owner_turn_pending: false,
+                last_prompt: None,
+                status_message_id: None,
+                rate_limit_pause: None,
+            },
+        );
+        lock(&rt.inner.turn_controls).insert(sid, SessionTurnControl::new(true));
+        lock(&rt.inner.turn_meta).insert(sid, SessionTurnMeta::default());
+
+        // D-06: Slash command `/status` must NOT wedge `owner_turn_pending = true`.
+        rt.deliver_owner_prompt(&reg, &store, &bot.id, sid, "/status")
+            .expect("slash command delivery");
+        assert!(
+            !lock(&rt.inner.sessions)[&sid].owner_turn_pending,
+            "D-06: TUI-local slash command must not leave owner_turn_pending = true"
+        );
+
+        // D-19: Normal prompt starts a turn; a 2nd mid-turn prompt on non-steering `codex` must
+        // queue in `pending_turns` rather than colliding in the busy PTY.
+        rt.deliver_owner_prompt(&reg, &store, &bot.id, sid, "First turn")
+            .expect("first turn delivery");
+        assert!(lock(&rt.inner.sessions)[&sid].owner_turn_pending);
+        rt.deliver_owner_prompt(&reg, &store, &bot.id, sid, "Second queued turn")
+            .expect("second turn queued");
+        assert_eq!(lock(&rt.inner.turn_meta)[&sid].pending_turns.len(), 1);
+        assert_eq!(
+            lock(&rt.inner.turn_meta)[&sid].pending_turns[0].prompt,
+            "Second queued turn"
+        );
+
+        // D-08: `auth_required` halt must fail & drain remaining queued group placeholders.
+        let grp = store
+            .create_group("Auth Group", vec![bot.id.clone()], String::new(), 1_100)
+            .unwrap();
+        let plan = groups
+            .prepare_message_dispatch(
+                &store,
+                &grp.id,
+                None,
+                "owner",
+                "hello",
+                Some(krill_proto::bots::BotGroupReplyMode::All),
+                1_110,
+            )
+            .unwrap();
+        let q_seq = lock(&rt.inner.turn_meta)[&sid].pending_turns[0].turn_seq;
+        groups
+            .record_turn_started_seq(&grp.id, &plan.thread.thread_id, &bot, sid, Some(1), 1_120)
+            .unwrap();
+        groups
+            .record_turn_started_seq(
+                &grp.id,
+                &plan.thread.thread_id,
+                &bot,
+                sid,
+                Some(q_seq),
+                1_125,
+            )
+            .unwrap();
+        rt.inner.fail_initial_prompt_delivery(
+            &bot.id,
+            sid,
+            "auth_required: Codex session requires sign-in",
+        );
+        assert!(
+            lock(&rt.inner.turn_meta)[&sid].pending_turns.is_empty(),
+            "D-08: auth_required halt must drain remaining queued turns"
+        );
+        let room = groups
+            .read_group_room(
+                &store,
+                &grp.id,
+                Some(&plan.thread.thread_id),
+                None,
+                Some(20),
+            )
+            .unwrap();
+        assert!(
+            room.active_turns.is_empty(),
+            "D-08: no queued group placeholders may remain stuck in_progress after auth_required"
+        );
+
+        // D-33: `check_startup_failure` catches Turn-1 startup timeout/blocking errors too.
+        {
+            let mut meta_map = lock(&rt.inner.turn_meta);
+            meta_map.entry(sid).or_default().failed_turn = Some(FailedTurnState {
+                turn_seq: 1,
+                kind: TurnFailureKind::Error,
+                link_id: None,
+                error_text: Some("bot session timed out waiting for composer".to_owned()),
+            });
+        }
+        let startup_err = rt.inner.check_startup_failure(&reg, sid, "codex");
+        assert!(
+            startup_err.is_some(),
+            "D-33: turn_seq == 1 startup timeout must be surfaced by check_startup_failure"
+        );
 
         fs::remove_dir_all(&dir).ok();
     }

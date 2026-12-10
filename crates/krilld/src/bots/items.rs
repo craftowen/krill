@@ -801,13 +801,15 @@ impl BotItemsStore {
             item.last_activity_at_ms = now_ms;
 
             // FLOW-1 & FLOW-2: Any transition into `NeedsYou` sets `mail_state = 'owed'`
-            // regardless of actor; owner comment resolving `NeedsYou` sets `mail_state = 'answered'`.
+            // regardless of actor; leaving `NeedsYou` for another open status (or an owner
+            // comment resolving `NeedsYou`) sets `mail_state = 'answered'`.
             let next_mail_state: Option<&str> = if owner_comment_answers_needs_you {
                 Some("answered")
             } else {
                 match status_changed {
                     Some(BotItemStatus::NeedsYou) => Some("owed"),
                     Some(s) if !s.is_open() => Some("closed"),
+                    Some(_) if prev_status == BotItemStatus::NeedsYou => Some("answered"),
                     None if effective_status == BotItemStatus::NeedsYou && has_decisions => {
                         Some("owed")
                     }
@@ -1276,7 +1278,17 @@ impl BotItemsStore {
                 let idx_usize = usize::try_from(idx).unwrap_or(usize::MAX);
                 let opt_label = target_on_multi
                     .map(|(_, d)| d)
-                    .or_else(|| resolve_target_decision(&item.events, decision_id))
+                    .or_else(|| {
+                        active_ask.and_then(|ask_ev| {
+                            resolve_target_decision_on_event(
+                                ask_ev,
+                                decision_id_trimmed,
+                                Some(idx),
+                                &[],
+                            )
+                            .map(|(_, d)| d)
+                        })
+                    })
                     .and_then(|d| d.options.get(idx_usize))
                     .cloned();
                 match opt_label {
@@ -2236,42 +2248,6 @@ fn resolve_target_decision_on_event<'a>(
         return ask_ev.decisions.get(idx).map(|d| (idx, d));
     }
     None
-}
-
-fn resolve_target_decision<'a>(
-    events: &'a [BotItemEvent],
-    decision_id: Option<&str>,
-) -> Option<&'a BotItemDecision> {
-    let trimmed = decision_id.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(raw) = trimmed {
-        if let Some((ev_part, dec_part)) = raw.split_once(':')
-            && let (Ok(ev_id), Ok(dec_idx)) = (ev_part.parse::<u64>(), dec_part.parse::<usize>())
-        {
-            return events
-                .iter()
-                .find(|e| e.id == ev_id)
-                .and_then(|e| e.decisions.get(dec_idx));
-        }
-        let latest = events
-            .iter()
-            .rev()
-            .find(|e| !e.decisions.is_empty())
-            .map(|e| e.decisions.as_slice())?;
-        if let Ok(dec_idx) = raw.parse::<usize>() {
-            return latest.get(dec_idx);
-        }
-        return latest.iter().find(|d| {
-            let q = d.question.trim();
-            q == raw
-                || raw_decision_question_line(&d.question) == raw
-                || decision_question_line(&d.question) == raw
-        });
-    }
-    events
-        .iter()
-        .rev()
-        .find(|e| !e.decisions.is_empty())
-        .and_then(|e| e.decisions.first())
 }
 
 fn load_item_by_uid(conn: &Connection, uid: &str) -> io::Result<Option<BotItem>> {
@@ -4657,6 +4633,156 @@ mod tests {
             })
             .unwrap();
         assert_eq!(chat_id.as_deref(), Some("17"));
+
+        store.shutdown();
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn d23_needs_you_open_transition_clears_owed_mail_state_and_option_index_ignores_settled_decisions()
+     {
+        let (dir, db) = temp_db("d23-mail-state-option-index");
+        let store = BotItemsStore::new(db);
+        let bot = BotId::new("bot-d23").unwrap();
+        let bot_actor = BotItemActor::Bot {
+            bot_id: bot.clone(),
+            session_id: None,
+        };
+        let owner = BotItemActor::Owner { device: None };
+
+        let item = store
+            .create_item(
+                &CreateBotItemParams {
+                    bot_id: bot.clone(),
+                    title: "Deploy choice".to_owned(),
+                    description: None,
+                    done_means: None,
+                    status: Some(BotItemStatus::Working),
+                    links: Vec::new(),
+                    waiting_reason: None,
+                },
+                &bot_actor,
+                1_000,
+            )
+            .unwrap();
+
+        // Bot asks a decision -> status becomes NeedsYou and mail_state = 'owed'.
+        let asked = store
+            .update_item(
+                &UpdateBotItemParams {
+                    item_id: item.uid.clone(),
+                    title: None,
+                    description: None,
+                    done_means: None,
+                    status: Some(BotItemStatus::NeedsYou),
+                    comment: Some("Which target?".to_owned()),
+                    decisions: vec![BotItemDecision {
+                        question: "Target?".to_owned(),
+                        options: vec!["staging".to_owned(), "prod".to_owned()],
+                        recommended: Some(0),
+                        multi: false,
+                    }],
+                    close_note: None,
+                    snoozed_until_ms: FieldPatch::Unchanged,
+                    waiting_reason: None,
+                },
+                &bot_actor,
+                2_000,
+            )
+            .unwrap();
+        assert_eq!(asked.status, BotItemStatus::NeedsYou);
+        assert_eq!(mail_state(&store, &item.uid).as_deref(), Some("owed"));
+
+        // 1. Explicit status transition NeedsYou -> Working without owner comment must set
+        //    mail_state = 'answered' so later comments do not spuriously wake the bot.
+        let moved_working = store
+            .update_item(
+                &UpdateBotItemParams {
+                    item_id: item.uid.clone(),
+                    title: None,
+                    description: None,
+                    done_means: None,
+                    status: Some(BotItemStatus::Working),
+                    comment: None,
+                    decisions: Vec::new(),
+                    close_note: None,
+                    snoozed_until_ms: FieldPatch::Unchanged,
+                    waiting_reason: None,
+                },
+                &bot_actor,
+                3_000,
+            )
+            .unwrap();
+        assert_eq!(moved_working.status, BotItemStatus::Working);
+        assert_eq!(mail_state(&store, &item.uid).as_deref(), Some("answered"));
+
+        // Answering a Working item with text must NOT spuriously wake the bot.
+        let note_outcome = store
+            .answer_item_with_options(
+                &item.uid,
+                Some("FYI note"),
+                None,
+                None,
+                None,
+                &owner,
+                3_100,
+                false,
+            )
+            .unwrap();
+        assert!(!note_outcome.should_wake_bot);
+
+        // 2. Stale option_index click on a Working item must NOT resolve the settled historical decision.
+        let stale_err = store
+            .answer_item_with_options(&item.uid, None, Some(0), None, None, &owner, 3_200, false)
+            .unwrap_err();
+        assert_eq!(stale_err.kind(), io::ErrorKind::InvalidInput);
+
+        // 3. Re-enter NeedsYou with a plain-text question (no decisions): option_index must STILL
+        //    fail instead of resolving the earlier settled decision's options.
+        store
+            .update_item(
+                &UpdateBotItemParams {
+                    item_id: item.uid.clone(),
+                    title: None,
+                    description: None,
+                    done_means: None,
+                    status: Some(BotItemStatus::NeedsYou),
+                    comment: Some("Plain-text question without buttons?".to_owned()),
+                    decisions: Vec::new(),
+                    close_note: None,
+                    snoozed_until_ms: FieldPatch::Unchanged,
+                    waiting_reason: None,
+                },
+                &bot_actor,
+                4_000,
+            )
+            .unwrap();
+        assert_eq!(mail_state(&store, &item.uid).as_deref(), Some("owed"));
+        let plain_opt_err = store
+            .answer_item_with_options(&item.uid, None, Some(0), None, None, &owner, 4_100, false)
+            .unwrap_err();
+        assert_eq!(plain_opt_err.kind(), io::ErrorKind::InvalidInput);
+
+        // NeedsYou -> Planned also clears mail_state from 'owed' to 'answered'.
+        store
+            .update_item(
+                &UpdateBotItemParams {
+                    item_id: item.uid.clone(),
+                    title: None,
+                    description: None,
+                    done_means: None,
+                    status: Some(BotItemStatus::Planned),
+                    comment: None,
+                    decisions: Vec::new(),
+                    close_note: None,
+                    snoozed_until_ms: FieldPatch::Unchanged,
+                    waiting_reason: None,
+                },
+                &bot_actor,
+                5_000,
+            )
+            .unwrap();
+        assert_eq!(mail_state(&store, &item.uid).as_deref(), Some("answered"));
 
         store.shutdown();
         fs::remove_dir_all(&dir).ok();

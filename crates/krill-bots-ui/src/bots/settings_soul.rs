@@ -411,7 +411,8 @@ impl View {
         let Some(bot_id) = self.selected_bot_id.clone() else {
             return false;
         };
-        if typed.is_empty() || self.soul_memory.busy {
+        if typed.is_empty() || self.soul_memory.busy || !self.soul_memory.is_memory_loaded(&bot_id)
+        {
             return false;
         }
         let today = crate::local_time::format_timestamp(
@@ -550,7 +551,9 @@ impl View {
                 d.child(
                     ui::primary("bot-memory-add-save", text::SV_SAVE.get())
                         .xsmall()
-                        .disabled(self.soul_memory.busy)
+                        .disabled(
+                            self.soul_memory.busy || !self.soul_memory.is_memory_loaded(&bot.id),
+                        )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let _ = this.remember_fact(&typed, cx);
                         })),

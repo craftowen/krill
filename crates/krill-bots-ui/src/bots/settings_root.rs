@@ -27,7 +27,7 @@ use crate::i18n::catalog::bots as text;
 use crate::i18n::catalog::chat as chat_text;
 use crate::ui;
 
-use super::rpc::{call_checked, runtime_display_label};
+use super::rpc::{call_checked, call_checked_on, runtime_display_label};
 use super::{DetailTab, View, avatar};
 
 /// Request the host `Shell` to show another bot page in the panel (Connectors is its own tab).
@@ -527,6 +527,8 @@ impl View {
         cx: &mut Context<Self>,
     ) {
         let rpc = self.rpc.clone();
+        let origin_host_gen = self.host_gen;
+        let host_name = self.refusal_host_name();
         let req_bot = params.bot_id.clone();
         let refresh_upcoming = params.schedules.is_some()
             || params.memory_tidy.is_some()
@@ -557,7 +559,11 @@ impl View {
             let (res, upcoming) = cx
                 .background_executor()
                 .spawn(async move {
-                    let res = call_checked(&rpc, &BotRpcRequest::UpdateBot(Box::new(params)));
+                    let res = call_checked_on(
+                        &rpc,
+                        &BotRpcRequest::UpdateBot(Box::new(params)),
+                        host_name.as_deref(),
+                    );
                     let upcoming = if refresh_upcoming && matches!(res, Ok(BotRpcResponse::Bot(_)))
                     {
                         match call_checked(&rpc, &BotRpcRequest::GetBotUpcoming { bot_id: up_bot })
@@ -572,7 +578,7 @@ impl View {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if this.host != req_host {
+                if this.host_gen != origin_host_gen || this.host != req_host {
                     return;
                 }
                 this.patch_task = None;
@@ -642,6 +648,7 @@ impl View {
                             if provider_changed || workspace_changed {
                                 if provider_changed && same_bot {
                                     this.settings.agent_models = None;
+                                    this.settings.models_error = None;
                                     this.settings.models_loading_for = None;
                                     this.settings.models_task = None;
                                 }
@@ -983,6 +990,7 @@ impl View {
         cx: &mut Context<Self>,
     ) {
         let rpc = self.rpc.clone();
+        let origin_host_gen = self.host_gen;
         let req_bot = bot_id.clone();
         self.patch_task = Some(cx.spawn(async move |this, cx| {
             let res = cx
@@ -1008,7 +1016,7 @@ impl View {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if this.host != req_host {
+                if this.host_gen != origin_host_gen || this.host != req_host {
                     return;
                 }
                 this.patch_task = None;
@@ -1459,13 +1467,17 @@ impl View {
             && let Some(bot) = self.bots.iter().find(|b| b.id == bot_id).cloned()
             && typed != bot.name
         {
-            self.patch_bot(
-                UpdateBotParams {
-                    name: Some(typed),
-                    ..patch(&bot)
-                },
-                cx,
-            );
+            if let Err(err) = krill_proto::bots::validate_bot_name(&typed) {
+                self.error = Some(SharedString::from(err.to_string()));
+            } else {
+                self.patch_bot(
+                    UpdateBotParams {
+                        name: Some(typed),
+                        ..patch(&bot)
+                    },
+                    cx,
+                );
+            }
         }
         cx.notify();
     }

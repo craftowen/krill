@@ -3253,6 +3253,8 @@ impl Shell {
         let pid = pane.get();
         let bot_host = bot.host.clone();
         let bot_id = bot.id.clone();
+        let session_id = key.1;
+        let is_home = super::super::bot_section::is_bot_home_session_record(bot, session_id);
         let starting = self
             .bot_ui
             .opening
@@ -3303,13 +3305,22 @@ impl Shell {
                         .xsmall()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.start_bot_session_in_on(
-                                &bot_host,
-                                bot_id.clone(),
-                                None,
-                                Some(pane),
-                                cx,
-                            );
+                            // S-02: Resume Home via `StartBotSession`, and resume secondary chats
+                            // via specific-session `Request::Resume` so Resume never hijacks Home
+                            // or overwrites the secondary transcript with an unrelated fresh chat.
+                            if is_home {
+                                this.start_bot_session_in_on(
+                                    &bot_host,
+                                    bot_id.clone(),
+                                    None,
+                                    Some(pane),
+                                    cx,
+                                );
+                            } else {
+                                this.resume_bot_chat_session_in_pane_on(
+                                    &bot_host, &bot_id, session_id, pane, cx,
+                                );
+                            }
                         })),
                 )
                 .into_any_element(),
@@ -3850,7 +3861,7 @@ impl Shell {
         )
     }
 
-    fn live_turn_elapsed_secs(
+    pub(super) fn live_turn_elapsed_secs(
         &self,
         key: &ChatKey,
         started_at_secs: Option<u64>,
@@ -3881,7 +3892,10 @@ impl Shell {
                     .iter()
                     .rev()
                     .find(|item| {
-                        item.status == super::PendingStatus::Sending && item.submitted_at_ms > 0
+                        matches!(
+                            item.status,
+                            super::PendingStatus::Sending | super::PendingStatus::Submitted
+                        ) && item.submitted_at_ms > 0
                     })
                     .map(|item| item.submitted_at_ms)
             })
@@ -4983,9 +4997,12 @@ impl Shell {
         let is_bot = self.chat_bot(&key).is_some();
         let has_sending_pending = self.chat.prompt_tasks.contains_key(&key)
             || self.chat.pending_prompts.get(&key).is_some_and(|items| {
-                items
-                    .iter()
-                    .any(|item| item.status == super::PendingStatus::Sending)
+                items.iter().any(|item| {
+                    matches!(
+                        item.status,
+                        super::PendingStatus::Sending | super::PendingStatus::Submitted
+                    )
+                })
             });
         // CHAT-2: When a new turn has been dispatched (`Sending`, or a freshly `Queued` prompt
         // positioned after an already-answered turn) and hasn't appeared in the polled transcript
@@ -5973,8 +5990,10 @@ impl Shell {
                         } else if this.chat.finds.contains_key(&esc_key) {
                             this.close_chat_find(&esc_key, window, cx);
                             cx.stop_propagation();
-                        } else if this.session_agent_state(&esc_key.0, esc_key.1, cx)
+                        } else if (this.session_agent_state(&esc_key.0, esc_key.1, cx)
                             == krill_proto::control::AgentState::Working
+                            || (this.bound_bot_id_for_chat(&esc_key, cx).is_some()
+                                && this.chat.prompt_tasks.contains_key(&esc_key)))
                             && this.interrupt_chat_turn(&esc_key, cx)
                         {
                             cx.stop_propagation();

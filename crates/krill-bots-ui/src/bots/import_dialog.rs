@@ -27,7 +27,7 @@ use super::pickers::{
     render_bot_name_suggestion, render_runs_on_picker,
 };
 use super::picture_picker::PictureState;
-use super::rpc::{BotRpcCall, call_checked, unexpected_response_error};
+use super::rpc::{BotRpcCall, call_checked, call_checked_on, unexpected_response_error};
 use super::{OpenBotHome, View, avatar};
 use crate::hosts::HostId;
 use crate::i18n::catalog::bot_misc_ux as misc_text;
@@ -705,6 +705,7 @@ impl View {
         }
         let rpc: BotRpcCall = setup.rpc.clone();
         let host = setup.host_id.clone();
+        let host_name = (!setup.host_is_local).then(|| setup.host_label.to_string());
         let agent = setup.runtime.to_owned();
         let model = setup.model.clone();
         let effort = setup.effort.clone();
@@ -777,13 +778,14 @@ impl View {
                 .spawn(async move {
                     let (mut bot, kickoff) = match job {
                         Ok(pick) => {
-                            let res = call_checked(
+                            let res = call_checked_on(
                                 &rpc,
                                 &BotRpcRequest::ImportExternalBotCopy {
                                     source: Some(pick.app),
                                     path: pick.path,
                                     params: Box::new(params),
                                 },
+                                host_name.as_deref(),
                             )?;
                             match res {
                                 BotRpcResponse::Bot(b) => (*b, None),
@@ -791,8 +793,11 @@ impl View {
                             }
                         }
                         Err(kickoff) => {
-                            let res =
-                                call_checked(&rpc, &BotRpcRequest::CreateBotV2(Box::new(params)))?;
+                            let res = call_checked_on(
+                                &rpc,
+                                &BotRpcRequest::CreateBotV2(Box::new(params)),
+                                host_name.as_deref(),
+                            )?;
                             match res {
                                 BotRpcResponse::Bot(b) => (*b, Some(kickoff)),
                                 _ => return Err(unexpected_response_error()),
@@ -801,12 +806,13 @@ impl View {
                     };
                     let mut avatar_warning: Option<String> = None;
                     if let Some(png_bytes) = upload_png {
-                        match call_checked(
+                        match call_checked_on(
                             &rpc,
                             &BotRpcRequest::UploadBotAvatar {
                                 bot_id: bot.id.clone(),
                                 png_bytes,
                             },
+                            host_name.as_deref(),
                         ) {
                             Ok(BotRpcResponse::BotAvatar(_)) => {
                                 bot.avatar = Some(avatar::UPLOAD_AVATAR.to_owned());

@@ -412,11 +412,26 @@ impl HostTarget {
                 Ok((conn, epoch))
             }
             Err(err) => {
+                // `dial_tunnel`은 백오프가 아니라 실제 소켓 읽기/쓰기 오류만 돌려주므로
+                // OS `SO_RCVTIMEO` 만료의 `WouldBlock`은 `TimedOut`으로 정규화한다.
+                let err = if err.kind() == io::ErrorKind::WouldBlock {
+                    io::Error::new(io::ErrorKind::TimedOut, err.to_string())
+                } else {
+                    err
+                };
                 let norm = match &self.connector {
                     Some(c) => c.map_remote_error(err),
                     None => normalize_remote_io_error(err),
                 };
-                if let Some(c) = &self.connector {
+                // 일시적인 원격 데몬 지연(`TimedOut`)만으로 공용 SSH 터널을 내리거나
+                // 오프라인 백오프로 밀어 넣지 않는다(진짜 죽은 터널은 EOF/Refused와 SSH keepalive가 정리한다).
+                if let Some(c) = &self.connector
+                    && self.is_current()
+                    && !matches!(
+                        norm.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    )
+                {
                     (c.on_outcome)(false, Some(&norm));
                 }
                 Err(daemon::Error::Io(norm))
@@ -537,6 +552,49 @@ mod tests {
         assert_eq!(target.host(), &HostId::Local);
         assert!(target.allow_local_launch());
         assert_eq!(target.local_paths(), Some(&paths));
+    }
+
+    #[test]
+    fn dial_timeout_does_not_report_tunnel_failure_to_connector() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir =
+            std::env::temp_dir().join(format!("krill-hosts-dial-timeout-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("missing.sock");
+        let outcomes = Arc::new(AtomicUsize::new(0));
+        let outcomes_cb = Arc::clone(&outcomes);
+        let sock_for_ensure = sock.clone();
+        // Force a deterministic TimedOut from map_remote_error to test the connect_with_epoch
+        // timeout guard without sleeping for the full HELLO_TIMEOUT.
+        let target = HostTarget::remote_with_connector(
+            "studio",
+            sock,
+            RemoteConnector::new(
+                move || Ok(sock_for_ensure.clone()),
+                move |_, _| {
+                    outcomes_cb.fetch_add(1, Ordering::AcqRel);
+                },
+            )
+            .with_error_mapper(|_| io::Error::new(io::ErrorKind::TimedOut, "busy host")),
+        );
+        let hello = daemon::client_hello(ClientRole::App, "krill-hosts-timeout-guard");
+        let err = target.connect_with_epoch(&hello).expect_err("must fail");
+        assert!(
+            matches!(err, daemon::Error::Io(ref e) if e.kind() == io::ErrorKind::TimedOut),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            outcomes.load(Ordering::Acquire),
+            0,
+            "transient dial TimedOut must not report failure to connector and thrash live SSH tunnels"
+        );
+        assert!(
+            ssh::HELLO_TIMEOUT >= Duration::from_secs(10),
+            "remote HELLO_TIMEOUT must tolerate busy hosts"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

@@ -441,6 +441,7 @@ impl View {
         cx: &mut Context<Self>,
     ) {
         let same_group = self.group_panel.active && self.group_panel.group_id == group_id;
+        let threads_changed = same_group && self.group_panel.thread_ids != thread_ids;
         self.group_panel.reset_for_group(
             group_id.to_owned(),
             member_ids.to_vec(),
@@ -454,14 +455,32 @@ impl View {
         let key = (group_id.to_owned(), member_ids.to_vec());
         let scoped_key = (self.host.clone(), group_id.to_owned(), member_ids.to_vec());
         let already_loaded = self.group_panel.closed_loaded_key.as_ref() == Some(&key)
-            && self.group_panel.closed_loaded_host.as_ref() == Some(&self.host);
+            && self.group_panel.closed_loaded_host.as_ref() == Some(&self.host)
+            && !threads_changed;
         let already_loading = self.group_panel.closed_loading_key.as_ref() == Some(&scoped_key);
-        let already_failed = self.group_panel.closed_failed_key.as_ref() == Some(&scoped_key);
+        let already_failed =
+            self.group_panel.closed_failed_key.as_ref() == Some(&scoped_key) && !threads_changed;
         if !already_loaded && !already_loading && !already_failed {
             self.load_group_panel_items(key, cx);
         }
         self.sync_group_items_backing();
         self.ensure_upcoming_poll(cx);
+    }
+
+    /// Re-fetches group panel items & sessions in the background without clearing existing rows.
+    pub(super) fn refresh_group_panel_items(&mut self, cx: &mut Context<Self>) {
+        if !self.group_panel.active {
+            return;
+        }
+        let key = (
+            self.group_panel.group_id.clone(),
+            self.group_panel.member_ids.clone(),
+        );
+        let scoped_key = (self.host.clone(), key.0.clone(), key.1.clone());
+        if self.group_panel.closed_loading_key.as_ref() == Some(&scoped_key) {
+            return;
+        }
+        self.load_group_panel_items(key, cx);
     }
 
     pub fn retry_group_panel_items(&mut self, cx: &mut Context<Self>) {

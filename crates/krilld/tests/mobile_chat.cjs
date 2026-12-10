@@ -9351,6 +9351,451 @@ async function unboundEmptyAndVisibilityTransitions() {
       prd.dispose();
       console.log("PASS A2Z PR-D chat regressions: H-03, H-06, H-07, H-08, H-10(d), H-15");
     }
+
+    // M-04, M-09, M-11, M-12, M-13, M-17 (chat.js) + M-01, M-02, M-03, M-05, M-06, M-07, M-08, M-10, M-14, M-15, M-16 (bots.js & client.js)
+    {
+      // M-04: multi_select numbered_menu in chat.js submits multi_selected
+      const fMulti = fixture({
+        capabilities: { chat_tail: true, chat_composer: true, live_prompt_reply: true },
+        handler: async (req) => {
+          if (req.action === "chat_composer") {
+            return {
+              agent: "claude",
+              supported: true,
+              live_prompt: {
+                kind: "numbered_menu",
+                prompt: "Choose targets",
+                multi_select: true,
+                options: [
+                  { number: 1, label: "iOS", checked: false },
+                  { number: 2, label: "macOS", checked: true },
+                  { number: 3, label: "Web", checked: false },
+                ],
+                checked: [1],
+                allows_other: false,
+              },
+            };
+          }
+          if (req.action === "chat_poll") {
+            return { bound: true, agent: "claude", generation: "gm4", items: [], next_offset: 10 };
+          }
+          return { ok: true };
+        },
+      });
+      await flush();
+      const webBtn = fMulti.root.descendants().find((n) => n.tag === "button" && String(n.textContent || "").includes("Web"));
+      const submitBtn = fMulti.root.descendants().find((n) => n.tag === "button" && n.textContent === "Submit");
+      assert(webBtn && submitBtn, "M-04: multi_select toggle and Submit buttons rendered");
+      webBtn.action();
+      await submitBtn.action();
+      await flush();
+      assert(
+        fMulti.calls.some((c) => c.action === "live_prompt_reply" && JSON.stringify(c.multi_selected) === "[1,2]"),
+        "M-04: multi_select sends sorted multi_selected indices",
+      );
+      fMulti.dispose();
+
+      // M-09: historical permission followed by assistant reply does NOT suppress fallbackPermCard
+      const fHistPerm = fixture({
+        capabilities: { chat_tail: true, chat_composer: true, live_prompt_reply: true },
+        handler: async (req) => {
+          if (req.action === "chat_composer") {
+            return {
+              agent: "claude",
+              supported: true,
+              live_prompt: { kind: "yes_no", prompt: "Run deploy now?" },
+            };
+          }
+          if (req.action === "chat_poll") {
+            return {
+              bound: true,
+              agent: "claude",
+              generation: "gm9",
+              items: [
+                { id: "old-p", kind: "permission", tool_name: "Bash", text: "Old command?" },
+                { id: "a1", kind: "assistant", text: "Old command finished." },
+              ],
+              next_offset: 50,
+            };
+          }
+          return { ok: true };
+        },
+      });
+      await flush();
+      const fallbackCard = fHistPerm.root.descendants().find((n) => n.dataset?.livePermission === "true");
+      assert(fallbackCard, "M-09: fallback live permission card renders despite historical permission item");
+      const oldCard = fHistPerm.root.descendants().find((n) => String(n.className || "").includes("chat-permission") && n !== fallbackCard);
+      assert(oldCard && !oldCard.descendants().some((b) => b.tag === "button" && b.textContent === "Approve"), "M-09: historical permission card must not receive live Approve button");
+      fHistPerm.dispose();
+
+      // M-11: chat_stale while hidden invalidates subscribedOffset so returning visible re-subscribes even at same offset
+      const fStale = fixture({
+        capabilities: { chat_tail: true, chat_push: true },
+        handler: async (req) => {
+          if (req.action === "chat_poll") {
+            return { bound: true, agent: "claude", generation: "gm11", items: [], next_offset: 42 };
+          }
+          return { ok: true };
+        },
+      });
+      await flush();
+      const subsBefore = fStale.calls.filter((c) => c.action === "chat_subscribe").length;
+      assert.equal(subsBefore, 1, "M-11: initial subscribe sent");
+      fStale.setVisible(false);
+      fStale.M.chat.onPush({ push: "chat_stale", session: 7 });
+      fStale.setVisible(true);
+      await flush();
+      const subsAfter = fStale.calls.filter((c) => c.action === "chat_subscribe").length;
+      assert(subsAfter >= 2, `M-11: chat_stale while hidden must force re-subscribe (got ${subsAfter})`);
+      fStale.dispose();
+
+      // M-12: Action::Prompt session switch seeds optimistic progress on switchedSid before onSessionSwitch
+      let seededOnSwitch = null;
+      const switchCache = new Map();
+      const fSwitch = fixture({
+        capabilities: { chat_tail: true },
+        chatCache: switchCache,
+        botSession: true,
+        onSessionSwitch: (sid) => {
+          seededOnSwitch = switchCache.get(sid)?.progress || null;
+        },
+        handler: async (req) => {
+          if (req.action === "chat_poll") {
+            return { bound: true, agent: "claude", generation: "gm12", items: [], next_offset: 10 };
+          }
+          if (req.action === "prompt") {
+            return { sent: true, session_id: 88 };
+          }
+          return { ok: true };
+        },
+      });
+      await flush();
+      fSwitch.input("resume hello");
+      fSwitch.submit();
+      await flush();
+      assert(seededOnSwitch && seededOnSwitch.phase === "accepted" && seededOnSwitch.text === "resume hello", "M-12: switched session receives seeded accepted progress before unmount");
+      fSwitch.dispose();
+
+      // M-13: cleanRpcError redacts local paths and preserves non-Usage-API HTTP status
+      const fErr = fixture({
+        capabilities: { chat_tail: true },
+        handler: async (req) => {
+          if (req.action === "chat_poll") return { bound: true, agent: "claude", generation: "ge", items: [], next_offset: 0 };
+          if (req.action === "prompt") throw Object.assign(Error("Workspace '/Users/owen/missing' not found (HTTP 429)"), { definitive: true });
+          return { ok: true };
+        },
+      });
+      await flush();
+      fErr.input("hi");
+      fErr.submit();
+      await flush();
+      assert(
+        fErr.errors.some((e) => String(e).includes("[path]") && String(e).includes("HTTP 429") && !String(e).includes("/Users/owen")),
+        "M-13: path redacted in-place while preserving actionable reason: " + fErr.errors.join("; "),
+      );
+      fErr.dispose();
+
+      // M-17: live bot session model change syncs to onPickBotModel(silentSync: true) + fallback when composer_models unsupported
+      const syncedModels = [];
+      let fallbackLoaded = false;
+      const fModel = fixture({
+        capabilities: { chat_tail: true, chat_composer: true, composer_models: true },
+        botSession: true,
+        loadBotModels: async () => {
+          fallbackLoaded = true;
+          return { agent: "opencode", supported: true, current: "m1", items: [{ id: "m1", label: "Model 1", efforts: [] }] };
+        },
+        onPickBotModel: async (arg) => {
+          syncedModels.push(arg);
+          return { applied: true, model: arg.model, effort: arg.effort || null };
+        },
+        handler: async (req) => {
+          if (req.action === "chat_poll") return { bound: true, agent: "claude", generation: "gm17", items: [], next_offset: 0 };
+          if (req.action === "chat_composer") return { agent: "claude", supported: true, model: "sonnet", effort: "medium", effort_supported: true };
+          if (req.action === "composer_models") return { supported: true, current: "sonnet", items: [{ id: "opus", label: "Opus", efforts: ["low", "high"] }] };
+          if (req.action === "set_model") return { applied: true, model: "opus", effort: "high" };
+          return { ok: true };
+        },
+      });
+      await flush();
+      fModel.find("composer-pill").action();
+      await flush();
+      const opusOpt = fModel.root.descendants().find((n) => n.tag === "button" && String(n.textContent || "").includes("Opus"));
+      assert(opusOpt, "M-17: model option present");
+      opusOpt.action();
+      await flush();
+      assert(syncedModels.some((m) => m.model === "opus" && m.silentSync === true), "M-17: live model change syncs to bots.update via silentSync");
+      fModel.dispose();
+
+      const fModelFallback = fixture({
+        capabilities: { chat_tail: true, chat_composer: true, composer_models: true },
+        botSession: true,
+        loadBotModels: async () => {
+          fallbackLoaded = true;
+          return { agent: "opencode", supported: true, current: "m1", items: [{ id: "m1", label: "Model 1", efforts: [] }] };
+        },
+        onPickBotModel: async (arg) => ({ applied: true, model: arg.model }),
+        handler: async (req) => {
+          if (req.action === "chat_poll") return { bound: true, agent: "opencode", generation: "gm17b", items: [], next_offset: 0 };
+          if (req.action === "chat_composer") return { agent: "opencode", supported: false };
+          if (req.action === "composer_models") return { supported: false, reason: "unsupported" };
+          return { ok: true };
+        },
+      });
+      await flush();
+      fModelFallback.find("composer-pill").action();
+      await flush();
+      assert.equal(fallbackLoaded, true, "M-17: unsupported live composer_models falls back to loadBotModels");
+      fModelFallback.dispose();
+
+      // M-06: client.js gives bots.groups.send 120s and bots.chat.regenerate_title 45s
+      const clientSrc = fs.readFileSync(path.join(__dirname, "../src/mobile/assets/client.js"), "utf8");
+      assert(clientSrc.includes('"bots.chat.regenerate_title"'), "M-06: bots.chat.regenerate_title in LONG_RPC_ACTIONS");
+      assert(clientSrc.includes('EXTRA_LONG_RPC_ACTIONS = new Set(["bots.groups.send"])') && clientSrc.includes("120e3"), "M-06: bots.groups.send has 120s deadline");
+
+      // Behavioral bots.js runtime regressions for M-01, M-02, M-03, M-05, M-07, M-08, M-10, M-14, M-16
+      {
+        const bTimers = [];
+        let bNextId = 1;
+        const bSandbox = vm.createContext({
+          KrillMobile: { screens: {}, chat: { renderRichText: (el, txt) => el("p", txt) } },
+          document: { visibilityState: "visible", addEventListener() {}, removeEventListener() {} },
+          setTimeout(fn, ms) {
+            const id = bNextId++;
+            bTimers.push({ id, fn, ms, cleared: false });
+            return id;
+          },
+          clearTimeout(id) {
+            for (const tm of bTimers) if (tm.id === id) tm.cleared = true;
+          },
+          Promise,
+          Map,
+          Set,
+          Date,
+          Math,
+          JSON,
+          Error,
+          RegExp,
+          Array,
+          Object,
+          Number,
+          String,
+          Boolean,
+          encodeURIComponent,
+          decodeURIComponent,
+          URL,
+          AbortController,
+        });
+        vm.runInContext(
+          fs.readFileSync(path.join(__dirname, "../src/mobile/assets/screens/bots.js"), "utf8"),
+          bSandbox,
+        );
+        const makeEl = (tag, text, cls) => {
+          const node = new Element(tag, text, cls);
+          node.classList = {
+            add: (...cs) => { node.className = [node.className || "", ...cs].filter(Boolean).join(" "); },
+            toggle: () => {},
+          };
+          node.querySelector = (sel) => {
+            const clsName = sel.startsWith(".") ? sel.slice(1) : null;
+            return node.descendants().find((n) => (clsName ? String(n.className || "").split(/\s+/).includes(clsName) : n.tag === sel)) || null;
+          };
+          node.querySelectorAll = (sel) => {
+            const clsName = sel.startsWith(".") ? sel.slice(1) : null;
+            return node.descendants().filter((n) => (clsName ? String(n.className || "").split(/\s+/).includes(clsName) : n.tag === sel));
+          };
+          node.focus = () => {};
+          node.contains = (other) => node === other || node.descendants().includes(other);
+          return node;
+        };
+
+        // M-01 + M-02 + M-05 + M-07 + M-08 + M-14 on bots hub group chat
+        const grpCalls = [];
+        const grpToasts = [];
+        const grpSheets = [];
+        let sendGate = null;
+        let readCount = 0;
+        let groupFailNext = false;
+        let botsRev = "r1";
+        let hostPhase = "ready";
+        let roomMsgs = [{ message_id: "m0", sender_id: "b1", sender_name: "QA/Dev", body: "Ready", created_at_ms: 1000 }];
+        const grpAbort = new AbortController();
+        const grpRoot = makeEl("root");
+        const grpHost = () => ({
+          id: "h1",
+          name: "Mac",
+          ready: hostPhase === "ready",
+          connection: { phase: hostPhase, blocked: false },
+          snapshot: { capabilities: { bots: true, bots_bundle: true }, bots: { rev: botsRev }, sessions: [] },
+        });
+        const grpCtx = {
+          el: makeEl,
+          button: (label, action, cls) => {
+            const b = makeEl("button", label, cls);
+            b.action = action;
+            b.setAttribute("aria-label", label);
+            return b;
+          },
+          header: (title) => {
+            const h = makeEl("header");
+            h.append(makeEl("h1", title));
+            return h;
+          },
+          t: (s, ...v) => v.reduce((o, x, i) => o.replaceAll(`{${i}}`, String(x)), s),
+          signal: grpAbort.signal,
+          route: { groupId: "g-51", groupHostId: "h1" },
+          state: {
+            connection: { phase: "ready" },
+            snapshot: grpHost().snapshot,
+            hosts: [grpHost()],
+            drafts: new Map(),
+            ui: {},
+          },
+          getConnections: () => [grpHost()],
+          filteredConnections: () => [grpHost()],
+          go: () => {},
+          toast: (m) => grpToasts.push(m),
+          act: (fn) => Promise.resolve().then(fn),
+          sheet: (title, _a, _d, render) => {
+            const body = makeEl("div");
+            render(body, new AbortController().signal);
+            grpSheets.push({ title, body });
+          },
+          rpcForHost: async (_hid, req) => {
+            grpCalls.push(req);
+            if (req.action === "bots.hub") {
+              if (req.since === "ehub1") return { unchanged: true };
+              // Return 0 groups in hub (simulating >50 groups cap / direct group route)
+              return { bots: [], items: [], requests: [], statuses: [], groups: [], sessions: [], etag: "ehub1" };
+            }
+            if (req.action === "bots.groups.read") {
+              readCount++;
+              if (groupFailNext) {
+                groupFailNext = false;
+                throw Error("Transient read error");
+              }
+              return {
+                group: {
+                  group: { id: "g-51", name: "Ops Room", bot_ids: ["b1", "b2"] },
+                  members: [
+                    { id: "b1", name: "QA/Dev", slug: "qa-dev", paused: false },
+                    { id: "b2", name: "Release Bot", slug: "release-bot", paused: true },
+                  ],
+                  reply_audience: { bot: { bot_id: "b1" } },
+                  threads: [{ thread_id: "th-1", title: "Main thread" }],
+                  active_thread_id: "th-1",
+                  messages: roomMsgs,
+                  active_turns: [],
+                  active_run: false,
+                  has_earlier: false,
+                },
+              };
+            }
+            if (req.action === "bots.groups.send") {
+              let resolveSend;
+              const p = new Promise((r) => { resolveSend = r; });
+              sendGate = { req, resolve: resolveSend };
+              return p;
+            }
+            if (req.action === "bots.groups.set_audience") {
+              return { group_id: req.group_id, reply_audience: req.reply_audience };
+            }
+            return { models: [], templates: [] };
+          },
+          rpc: (req) => grpCtx.rpcForHost("h1", req),
+        };
+
+        // M-14: initial loadGroup error renders in-room error + Retry card instead of dropping to hub
+        groupFailNext = true;
+        const hubView = bSandbox.KrillMobile.screens.bots(grpRoot, grpCtx);
+        await flush();
+        assert(grpRoot.textContent.includes("Transient read error"), "M-14: loadGroup error rendered in-room instead of swallowed");
+        const retryGrpBtn = grpRoot.descendants().find((n) => n.tag === "button" && n.textContent === "Retry");
+        assert(retryGrpBtn, "M-14: in-room Retry button present");
+        await retryGrpBtn.action();
+        await flush();
+
+        // M-08: punctuation-unsafe bot name "QA/Dev" uses slug "@qa-dev" chip, and resolves member names even when hub bots=[]
+        assert(grpRoot.textContent.includes("QA/Dev, Release Bot"), "M-08: group members resolved from room.members");
+        const qaChip = grpRoot.descendants().find((n) => n.tag === "button" && n.textContent === "@qa-dev");
+        assert(qaChip, "M-08: punctuation-unsafe name uses slug @qa-dev chip");
+
+        // M-07: reply_audience { bot: { bot_id: "b1" } } synced into groupModeSelect and preserved on send
+        const modeSel = grpRoot.descendants().find((n) => n.tag === "select" && n.attrs["aria-label"] === "Reply mode");
+        assert.equal(modeSel.value, "bot:b1", "M-07: groupModeSelect syncs persisted single-bot reply_audience");
+
+        // M-01: background load(false) bumping loadSeq during in-flight bots.groups.send MUST NOT abort submitGroup
+        const ta = grpRoot.descendants().find((n) => n.tag === "textarea");
+        const sendBtn = grpRoot.descendants().find((n) => n.tag === "button" && n.textContent === "Send");
+        ta.value = "check deploy";
+        const sendPromise = sendBtn.action();
+        await flush();
+        assert(sendGate, "M-01: bots.groups.send in flight");
+        assert.equal(JSON.stringify(sendGate.req.reply_audience), JSON.stringify({ bot: { bot_id: "b1" } }), "M-07: single-bot reply_audience sent");
+        // Trigger background snapshot refresh while send is in-flight!
+        botsRev = "r2";
+        grpCtx.state.snapshot = grpHost().snapshot;
+        hubView.update();
+        for (const tm of bTimers.slice()) {
+          if (!tm.cleared && tm.ms === 300) {
+            tm.cleared = true;
+            tm.fn();
+          }
+        }
+        await flush();
+        roomMsgs = [...roomMsgs, { message_id: "m1", sender_id: "owner", sender_name: "owner", body: "check deploy", created_at_ms: 2000 }];
+        sendGate.resolve({ message: { message_id: "m1", mentions: ["b1"] }, dispatched_bots: [] });
+        await sendPromise;
+        await flush();
+        assert.equal(ta.value, "", "M-01: textarea cleared even after background load(false) bumped loadSeq");
+        assert(grpToasts.some((m) => m.includes("No bots could reply")), "M-07: paused/failed dispatch shows accurate toast instead of Use @mention");
+
+        // M-02: snapshot.bots.rev change refreshes group room even when bots.hub returns unchanged: true
+        const readsBeforeSnap = readCount;
+        botsRev = "r3";
+        grpCtx.state.snapshot = grpHost().snapshot;
+        hubView.update();
+        for (const tm of bTimers.slice()) {
+          if (!tm.cleared && tm.ms === 300) {
+            tm.cleared = true;
+            tm.fn();
+          }
+        }
+        await flush();
+        assert(readCount > readsBeforeSnap, "M-02: open group refreshed on snapshot rev change even when bots.hub returned unchanged:true");
+
+        // M-05: transient WS disconnect on recoverable paired host keeps group open and reloads on reconnect
+        hostPhase = "connecting";
+        grpCtx.state.connection = { phase: "connecting" };
+        hubView.update();
+        await flush();
+        assert(grpRoot.descendants().some((n) => String(n.className || "").includes("bot-group-promoted")), "M-05: transient disconnect preserves open group chat");
+        hostPhase = "ready";
+        grpCtx.state.connection = { phase: "ready" };
+        const readsBeforeReconnect = readCount;
+        hubView.update();
+        await flush();
+        assert(readCount > readsBeforeReconnect, "M-05: reconnect refreshes preserved group chat");
+
+        // M-10: openCreateBotSheet restricts agy efforts to protocol-valid set and hides Effort for opencode
+        const newBotBtn = grpRoot.descendants().find((n) => n.tag === "button" && n.textContent === "New Bot");
+        newBotBtn.action();
+        await flush();
+        const createBody = grpSheets.at(-1)?.body;
+        const agentSel = createBody.descendants().find((n) => n.tag === "select" && n.attrs["aria-label"] === "Agent");
+        const effSel = createBody.descendants().find((n) => n.tag === "select" && n.attrs["aria-label"] === "Effort");
+        agentSel.value = "agy";
+        agentSel.dispatchEvent(new Event("change"));
+        const agyOpts = effSel.children.map((o) => o.value);
+        assert(!agyOpts.includes("none") && !agyOpts.includes("minimal") && !agyOpts.includes("ultra"), `M-10: agy create effort options must exclude protocol-rejected values (got ${agyOpts.join(",")})`);
+        agentSel.value = "opencode";
+        agentSel.dispatchEvent(new Event("change"));
+        assert.equal(effSel.hidden, true, "M-10: unsupported agent opencode hides Effort select");
+        grpAbort.abort();
+      }
+
+      console.log("PASS mobile bot audit M-01..M-17 JS regressions");
+    }
   }
 }
 main().catch((error) => {

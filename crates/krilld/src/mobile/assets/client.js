@@ -1347,6 +1347,7 @@
           "bots.look_around",
           "prompt",
           "bots.chat.open",
+          "bots.chat.regenerate_title",
           "bots.suggestions.start",
           "bots.item.answer",
           "bots.item.update",
@@ -1356,12 +1357,15 @@
           "bots.connectors.test",
           "bots.connectors.reload",
         ]),
+        EXTRA_LONG_RPC_ACTIONS = new Set(["bots.groups.send"]),
         rpcDeadline = (request, probe) =>
           probe
             ? PROBE_DEADLINE
-            : LONG_RPC_ACTIONS.has(request?.action)
-              ? 45e3
-              : 15e3;
+            : EXTRA_LONG_RPC_ACTIONS.has(request?.action)
+              ? 120e3
+              : LONG_RPC_ACTIONS.has(request?.action)
+                ? 45e3
+                : 15e3;
       let credentials = options.credentials,
         pair = options.pair,
         socket,

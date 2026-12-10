@@ -330,11 +330,18 @@ fn patch_tool_router_session(
         "{base}/tool_router/session/{}",
         http_client::percent_encode(session_id)
     );
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "manage_connections": { "enable": false },
         "workbench": { "enable": false },
-        "toolkits": { "enable": enabled_apps },
     });
+    if !enabled_apps.is_empty()
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert(
+            "toolkits".to_owned(),
+            serde_json::json!({ "enable": enabled_apps }),
+        );
+    }
     let payload =
         serde_json::to_vec(&body).map_err(|_| agent_err("failed to encode Composio patch"))?;
     let resp = http_client::send(
@@ -1072,5 +1079,54 @@ mod tests {
 
         srv.join().unwrap();
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn d35_patch_tool_router_session_omits_toolkits_when_enabled_apps_empty() {
+        let mock = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = mock.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let captured_bg = Arc::clone(&captured);
+        let srv = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut sock, _) = mock.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let raw = String::from_utf8_lossy(buf.get(..n).unwrap_or_default());
+                let body_str = raw.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                let parsed: serde_json::Value = serde_json::from_str(body_str).unwrap();
+                lock(&captured_bg).push(parsed);
+                let body = r#"{"session_id":"sess-1"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let base = format!("http://{addr}/api/v3.1");
+        patch_tool_router_session(&base, "ck_1", "sess-1", &[], SsrfPolicy::AllowLoopback).unwrap();
+        patch_tool_router_session(
+            &base,
+            "ck_1",
+            "sess-1",
+            &["github".to_owned()],
+            SsrfPolicy::AllowLoopback,
+        )
+        .unwrap();
+        srv.join().unwrap();
+
+        let bodies = lock(&captured);
+        assert_eq!(bodies.len(), 2);
+        assert!(
+            bodies[0].get("toolkits").is_none(),
+            "empty enabled_apps must omit toolkits in PATCH body: {}",
+            bodies[0]
+        );
+        assert_eq!(
+            bodies[1]["toolkits"]["enable"],
+            serde_json::json!(["github"])
+        );
     }
 }
