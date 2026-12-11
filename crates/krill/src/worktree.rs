@@ -294,9 +294,10 @@ fn parse_with_remote(args: &[OsString], remote: bool) -> Result<ParsedNew, Strin
 
 /// 명시한 기준 ref가 없을 때만 부모의 현재 브랜치를 쓴다. detached HEAD·조회 실패는 데몬 기본값으로 폴백한다.
 fn parent_branch(parent: &std::path::Path) -> Option<String> {
+    let parent = krill_proto::os::shell_path(parent);
     let output = krill_proto::os::background_command("git")
         .arg("-C")
-        .arg(parent)
+        .arg(&parent)
         .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
         .output()
         .ok()?;
@@ -375,9 +376,10 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn list_git_worktrees(repo: &std::path::Path) -> Result<Vec<(String, String, String)>, String> {
+    let repo = krill_proto::os::shell_path(repo);
     let out = krill_proto::os::background_command("git")
         .arg("-C")
-        .arg(repo)
+        .arg(&repo)
         .args(["worktree", "list", "--porcelain"])
         .output()
         .map_err(|e| format!("git worktree list failed: {e}"))?;
@@ -568,9 +570,10 @@ fn shown(key: &str) -> String {
 
 fn show_worktree_info(root: &std::path::Path, json: bool) -> ExitCode {
     let key = krill_proto::orchestration::worktree_key(root);
+    let git_root = krill_proto::os::shell_path(root);
     let branch = krill_proto::os::background_command("git")
         .arg("-C")
-        .arg(root)
+        .arg(&git_root)
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .output()
         .ok()

@@ -2766,7 +2766,7 @@ pub(super) fn reveal_panel_path(
             );
         }
         PanelRevealHost::Local => {
-            cx.reveal_path(&reveal_path);
+            crate::file_format::reveal_local_path(&reveal_path, cx);
         }
     }
 }

@@ -838,7 +838,10 @@ fn merge_polled_room(
         .collect();
     let mut merged: Vec<BotGroupMessage> = prev.messages[..overlap_idx]
         .iter()
-        .filter(|m| !polled_ids.contains(m.message_id.as_str()))
+        .filter(|m| {
+            !m.message_id.starts_with(LOCAL_OPTIMISTIC_MSG_PREFIX)
+                && !polled_ids.contains(m.message_id.as_str())
+        })
         .cloned()
         .collect();
     merged.append(&mut polled.messages);
@@ -1519,7 +1522,9 @@ impl Shell {
                                 .any(|m| optimistic_message_matches_server(pending, m))
                         });
                         for pending in &state.pending_optimistic_messages {
-                            merged.messages.push(pending.clone());
+                            if !pending.message_id.starts_with(LOCAL_OPTIMISTIC_MSG_PREFIX) {
+                                merged.messages.push(pending.clone());
+                            }
                         }
                         state.room = Some(merged);
                         applied_snapshot = true;
@@ -1545,7 +1550,9 @@ impl Shell {
                                 .any(|m| optimistic_message_matches_server(pending, m))
                         });
                         for pending in &state.pending_optimistic_messages {
-                            merged.messages.push(pending.clone());
+                            if !pending.message_id.starts_with(LOCAL_OPTIMISTIC_MSG_PREFIX) {
+                                merged.messages.push(pending.clone());
+                            }
                         }
                         state.room = Some(merged);
                         applied_snapshot = true;
@@ -2493,6 +2500,9 @@ impl Shell {
                     room_state
                         .pending_optimistic_messages
                         .retain(|m| m.message_id != opt_id);
+                    if let Some(room) = &mut room_state.room {
+                        room.messages.retain(|m| m.message_id != opt_id);
+                    }
                     match res {
                         GroupSendOutcome::Posted {
                             message,
@@ -6111,5 +6121,30 @@ mod tests {
             optimistic_message_matches_server(&pending, &persisted),
             "S-04: local optimistic placeholder must reconcile with daemon-persisted owner message"
         );
+
+        // Overlapping poll must never lock a local optimistic placeholder into `room.messages`.
+        let prev = BotGroupRoomView {
+            group: krill_proto::bots::BotGroupChat {
+                id: "grp-1".into(),
+                name: "Team".into(),
+                description: String::new(),
+                bot_ids: vec![alice.id.clone()],
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            },
+            reply_audience: BotGroupReplyAudience::All,
+            threads: Vec::new(),
+            active_thread_id: Some("thr-1".into()),
+            messages: vec![pending, persisted.clone()],
+            has_earlier: false,
+            active_turns: Vec::new(),
+        };
+        let polled = BotGroupRoomView {
+            messages: vec![persisted.clone()],
+            ..prev.clone()
+        };
+        let merged = merge_polled_room(Some(&prev), polled);
+        assert_eq!(merged.messages.len(), 1);
+        assert_eq!(merged.messages[0].message_id, persisted.message_id);
     }
 }

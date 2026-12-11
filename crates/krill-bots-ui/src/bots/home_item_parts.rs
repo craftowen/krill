@@ -515,7 +515,7 @@ impl View {
                     "bot-item-prev",
                     IconName::ChevronUp,
                     hm::PREV_ITEM.get(),
-                    "⌥⌘↑",
+                    item_step_shortcut(true, cfg!(target_os = "macos")),
                 )
                 .disabled(prev_disabled)
                 .on_click(cx.listener(|this, _, _, cx| this.step_item(-1, cx))),
@@ -525,7 +525,7 @@ impl View {
                     "bot-item-next",
                     IconName::ChevronDown,
                     hm::NEXT_ITEM.get(),
-                    "⌥⌘↓",
+                    item_step_shortcut(false, cfg!(target_os = "macos")),
                 )
                 .disabled(next_disabled)
                 .on_click(cx.listener(|this, _, _, cx| this.step_item(1, cx))),
@@ -533,7 +533,8 @@ impl View {
             .child(div().mx_1().h(px(16.)).w(px(1.)).flex_none().bg(p.border))
     }
 
-    /// Orca's item chords: Esc and ⌘[ (or ⌥← when not editing text) go back, ⌥⌘↑ / ⌥⌘↓ step.
+    /// Orca's item chords: Esc and ⌘[ / Ctrl+[ (or Alt+← when not editing text) go back,
+    /// ⌥⌘↑/↓ (macOS) or Ctrl+Alt+↑/↓ (Windows/Linux) step.
     pub(super) fn item_key(
         &mut self,
         ev: &gpui::KeyDownEvent,
@@ -546,7 +547,8 @@ impl View {
         }
         let k = &ev.keystroke;
         let m = k.modifiers;
-        let step = m.alt && m.platform && !m.shift && !m.control;
+        let is_macos = cfg!(target_os = "macos");
+        let step = item_step_modifiers(m, is_macos);
         match k.key.as_str() {
             "up" if step => {
                 cx.stop_propagation();
@@ -556,7 +558,7 @@ impl View {
                 cx.stop_propagation();
                 self.step_item(1, cx);
             }
-            "[" if m.platform && !m.alt && !m.shift && !m.control => {
+            "[" if item_back_bracket_modifiers(m, is_macos) => {
                 cx.stop_propagation();
                 self.close_home_item(cx);
             }
@@ -775,7 +777,7 @@ impl View {
                         )
                         .when_some(resolved, |d, resolved_path| {
                             d.on_click(move |_, _, cx| {
-                                cx.reveal_path(&resolved_path);
+                                krill_app_core::file_format::reveal_local_path(&resolved_path, cx);
                             })
                         })
                         .into_any_element()
@@ -1693,6 +1695,31 @@ pub(super) fn trailing_mention(text: &str) -> Option<&str> {
             .is_some_and(|b| b.ends_with(char::is_whitespace));
     let query = text.get(at + 1..)?;
     (before_ok && !query.contains(char::is_whitespace)).then_some(query)
+}
+
+fn item_step_shortcut(prev: bool, is_macos: bool) -> &'static str {
+    match (prev, is_macos) {
+        (true, true) => "⌥⌘↑",
+        (false, true) => "⌥⌘↓",
+        (true, false) => "Ctrl+Alt+↑",
+        (false, false) => "Ctrl+Alt+↓",
+    }
+}
+
+fn item_step_modifiers(m: gpui::Modifiers, is_macos: bool) -> bool {
+    if is_macos {
+        m.alt && m.platform && !m.shift && !m.control
+    } else {
+        m.alt && m.control && !m.shift && !m.platform
+    }
+}
+
+fn item_back_bracket_modifiers(m: gpui::Modifiers, is_macos: bool) -> bool {
+    if is_macos {
+        m.platform && !m.alt && !m.shift && !m.control
+    } else {
+        m.control && !m.alt && !m.shift && !m.platform
+    }
 }
 
 #[cfg(test)]
@@ -2948,5 +2975,41 @@ mod tests {
                 "Escape with no overlay must close bot-item-pane"
             );
         });
+    }
+
+    #[test]
+    fn item_navigation_shortcuts_and_modifiers_match_platform_conventions() {
+        assert_eq!(item_step_shortcut(true, true), "⌥⌘↑");
+        assert_eq!(item_step_shortcut(false, true), "⌥⌘↓");
+        assert_eq!(item_step_shortcut(true, false), "Ctrl+Alt+↑");
+        assert_eq!(item_step_shortcut(false, false), "Ctrl+Alt+↓");
+
+        let mac_step = gpui::Modifiers {
+            alt: true,
+            platform: true,
+            ..Default::default()
+        };
+        let win_step = gpui::Modifiers {
+            alt: true,
+            control: true,
+            ..Default::default()
+        };
+        assert!(item_step_modifiers(mac_step, true));
+        assert!(!item_step_modifiers(win_step, true));
+        assert!(item_step_modifiers(win_step, false));
+        assert!(!item_step_modifiers(mac_step, false));
+
+        let mac_back = gpui::Modifiers {
+            platform: true,
+            ..Default::default()
+        };
+        let win_back = gpui::Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert!(item_back_bracket_modifiers(mac_back, true));
+        assert!(!item_back_bracket_modifiers(win_back, true));
+        assert!(item_back_bracket_modifiers(win_back, false));
+        assert!(!item_back_bracket_modifiers(mac_back, false));
     }
 }

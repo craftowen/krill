@@ -680,3 +680,38 @@ fn open_checks_and_pairing_queue_shell_reopen_when_no_shell_window_exists(
     });
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[gpui::test]
+fn toggle_fullscreen_action_defers_past_window_borrow_and_updates_active_window(
+    cx: &mut gpui::TestAppContext,
+) {
+    cx.update(init);
+    let win = cx.update(|cx| open_shell(cx, None).expect("isolated test shell must open"));
+    cx.run_until_parked();
+    let before = cx.update(|cx| {
+        win.update(cx, |_, window, _| window.is_fullscreen())
+            .unwrap()
+    });
+    assert!(!before);
+
+    // Activate the window in TestPlatform, then dispatch ToggleFullscreen while `win` is borrowed
+    // out of `cx.windows`. The global handler must defer `window.update` so it succeeds instead
+    // of hitting `window not found`.
+    cx.update(|cx| {
+        win.update(cx, |_, window, cx| {
+            window.activate_window();
+            window.dispatch_action(Box::new(ToggleFullscreen), cx);
+        })
+        .unwrap();
+    });
+    cx.run_until_parked();
+
+    let after = cx.update(|cx| {
+        win.update(cx, |_, window, _| window.is_fullscreen())
+            .unwrap()
+    });
+    assert!(
+        after,
+        "ToggleFullscreen action dispatched on active window must toggle fullscreen state"
+    );
+}

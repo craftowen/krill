@@ -2573,8 +2573,11 @@ impl View {
                         );
                         if let Some(path) = resolved {
                             row = row.child(
-                                ui::ghost(SharedString::from(link_id), text_label)
-                                    .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                                ui::ghost(SharedString::from(link_id), text_label).on_click(
+                                    move |_, _, cx| {
+                                        krill_app_core::file_format::reveal_local_path(&path, cx);
+                                    },
+                                ),
                             );
                         } else {
                             row = row.child(ui::badge(p, ui::BadgeTone::Neutral, text_label));

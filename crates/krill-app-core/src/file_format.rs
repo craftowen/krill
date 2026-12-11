@@ -316,6 +316,33 @@ pub fn reveal_command(path: &Path) -> Command {
     open_command(&["-R"], path)
 }
 
+/// Normalizes a local path for GPUI's OS shell APIs (`cx.reveal_path` / `cx.open_with_system`):
+/// on Windows, Win32 `IShellFolder::ParseDisplayName` and `ShellExecuteW` reject verbatim
+/// `\\?\` prefixes and forward slashes `/`.
+#[must_use]
+pub fn local_shell_path(path: &Path) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        windows_explorer_path(path)
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+/// Reveals a local path in Finder / Explorer, normalizing Windows paths first.
+pub fn reveal_local_path(path: &Path, cx: &gpui::App) {
+    let normalized = local_shell_path(path);
+    cx.reveal_path(&normalized);
+}
+
+/// Opens a local path with the OS default handler, normalizing Windows paths first.
+pub fn open_local_with_system(path: &Path, cx: &gpui::App) {
+    let normalized = local_shell_path(path);
+    cx.open_with_system(&normalized);
+}
+
 /// Normalizes a Windows path for `explorer.exe`: strips Win32 verbatim prefixes (`\\?\`,
 /// `\\?\UNC\`) and converts forward slashes to backslashes because `explorer.exe` rejects both.
 #[cfg(any(windows, test))]

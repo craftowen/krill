@@ -870,9 +870,9 @@ pub fn open_markdown_link_with_app(raw: &str, base_dir: Option<&Path>, cx: &mut 
                 return false;
             }
             if dangerous_executable {
-                cx.reveal_path(&path);
+                crate::file_format::reveal_local_path(&path, cx);
             } else {
-                cx.open_with_system(&path);
+                crate::file_format::open_local_with_system(&path, cx);
             }
             true
         }

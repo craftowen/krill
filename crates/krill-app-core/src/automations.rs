@@ -1433,7 +1433,7 @@ impl View {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(dir) = &this.state_dir {
                                     let path = dir.join(krill_proto::schedule::FILE);
-                                    cx.open_with_system(&path);
+                                    crate::file_format::open_local_with_system(&path, cx);
                                 }
                             })),
                     )

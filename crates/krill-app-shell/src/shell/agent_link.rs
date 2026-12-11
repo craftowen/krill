@@ -165,7 +165,7 @@ impl Shell {
             }
             Some(Target::Folder(path)) => {
                 if !pending.host.is_remote() && self.layout.focused() == Some(pending.pane) {
-                    cx.reveal_path(&path);
+                    krill_app_core::file_format::reveal_local_path(&path, cx);
                 }
             }
             None => {

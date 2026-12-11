@@ -1842,7 +1842,7 @@ impl Shell {
                     match this.file_host_for_pane(pane) {
                         super::files::FileHost::Local => {
                             #[cfg(not(test))]
-                            cx.reveal_path(&path);
+                            krill_app_core::file_format::reveal_local_path(&path, cx);
                             #[cfg(test)]
                             let _ = &path;
                         }

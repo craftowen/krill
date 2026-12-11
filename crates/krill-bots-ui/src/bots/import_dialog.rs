@@ -350,7 +350,9 @@ impl View {
                     let mut canonical_paths = std::collections::HashMap::new();
                     if is_local {
                         for cand in &cands {
-                            if let Ok(canon) = std::fs::canonicalize(&cand.path) {
+                            if let Ok(canon) =
+                                krill_proto::os::canonicalize(std::path::Path::new(&cand.path))
+                            {
                                 canonical_paths.insert(
                                     cand.path.clone(),
                                     canon.to_string_lossy().into_owned(),

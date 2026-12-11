@@ -364,3 +364,84 @@ fn monitor_observe_session_invalidates_on_rules_agent_waiting_blocked_and_revisi
     drop(pty.user);
     session.wait().unwrap();
 }
+
+#[test]
+fn foreground_and_wrapper_probe_caches_skip_idle_10hz_syscalls_and_invalidate_on_change() {
+    let now = Instant::now();
+    let mut fg_cache = None;
+    let mut probes = 0usize;
+
+    // 1. Initial probe runs once.
+    let res = resolve_foreground_probe(&mut fg_cache, Some(100), 1, false, now, || {
+        probes += 1;
+        (Some(100), Some(999))
+    });
+    assert_eq!(res, (Some(100), Some(999)));
+    assert_eq!(probes, 1);
+
+    // 2. Nine subsequent 100ms idle ticks with unchanged raw/rev perform 0 probes.
+    for step in 1..10u32 {
+        let cached = resolve_foreground_probe(
+            &mut fg_cache,
+            Some(100),
+            1,
+            false,
+            now + POLL * step,
+            || {
+                probes += 1;
+                (Some(100), Some(999))
+            },
+        );
+        assert_eq!(cached, (Some(100), Some(999)));
+    }
+    assert_eq!(probes, 1);
+
+    // 3. Screen revision change invalidates immediately.
+    let _ = resolve_foreground_probe(&mut fg_cache, Some(100), 2, false, now + POLL * 2, || {
+        probes += 1;
+        (Some(200), Some(1000))
+    });
+    assert_eq!(probes, 2);
+
+    // 4. Raw foreground PID change invalidates immediately.
+    let _ = resolve_foreground_probe(&mut fg_cache, Some(200), 2, false, now + POLL * 3, || {
+        probes += 1;
+        (Some(200), Some(1000))
+    });
+    assert_eq!(probes, 3);
+
+    // 5. Expiry at PROCESS_POLL re-probes even when raw/rev are unchanged.
+    let _ = resolve_foreground_probe(
+        &mut fg_cache,
+        Some(200),
+        2,
+        false,
+        now + POLL * 3 + PROCESS_POLL,
+        || {
+            probes += 1;
+            (Some(200), Some(1000))
+        },
+    );
+    assert_eq!(probes, 4);
+
+    #[cfg(unix)]
+    {
+        let mut wrapper_cache = None;
+        assert!(should_probe_wrapper_args(&mut wrapper_cache, 1, now));
+        assert!(!should_probe_wrapper_args(
+            &mut wrapper_cache,
+            1,
+            now + POLL * 5
+        ));
+        assert!(should_probe_wrapper_args(
+            &mut wrapper_cache,
+            2,
+            now + POLL * 6
+        ));
+        assert!(should_probe_wrapper_args(
+            &mut wrapper_cache,
+            2,
+            now + POLL * 6 + PROCESS_POLL
+        ));
+    }
+}

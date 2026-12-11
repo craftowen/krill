@@ -280,7 +280,8 @@ pub fn execute(state_dir: &Path, cwd: &Path, cmd: &ParsedCommand) -> Result<File
         Some(wt) => cwd.join(wt),
         None => cwd.to_path_buf(),
     };
-    let base_dir = fs::canonicalize(&base_dir).unwrap_or_else(|_| normalize_lexical(&base_dir));
+    let base_dir =
+        krill_proto::os::canonicalize(&base_dir).unwrap_or_else(|_| normalize_lexical(&base_dir));
     let mut line = cmd.line;
     let mut column = cmd.column;
 
@@ -313,8 +314,8 @@ pub fn execute(state_dir: &Path, cwd: &Path, cmd: &ParsedCommand) -> Result<File
         raw_candidate
     };
 
-    let canon =
-        fs::canonicalize(&target_path).map_err(|_| format!("file not found: {}", cmd.path))?;
+    let canon = krill_proto::os::canonicalize(&target_path)
+        .map_err(|_| format!("file not found: {}", cmd.path))?;
     let meta = fs::metadata(&canon).map_err(|e| format!("cannot stat {}: {e}", canon.display()))?;
     if meta.is_dir() {
         return Err(format!(
@@ -323,7 +324,7 @@ pub fn execute(state_dir: &Path, cwd: &Path, cmd: &ParsedCommand) -> Result<File
         ));
     }
     let wt = if cmd.worktree.is_some() {
-        let explicit_wt = crate::set::resolve_worktree(&base_dir);
+        let explicit_wt = krill_proto::os::shell_path(&crate::set::resolve_worktree(&base_dir));
         if canon.starts_with(&explicit_wt) {
             explicit_wt
         } else {
@@ -334,7 +335,7 @@ pub fn execute(state_dir: &Path, cwd: &Path, cmd: &ParsedCommand) -> Result<File
             ));
         }
     } else {
-        crate::set::resolve_worktree(&canon)
+        krill_proto::os::shell_path(&crate::set::resolve_worktree(&canon))
     };
     let rel = canon
         .strip_prefix(&wt)
@@ -623,9 +624,11 @@ mod tests {
         ])
         .unwrap();
         let req = execute(&state_dir, &caller_cwd, &open_existing).unwrap();
-        let canon_repo = fs::canonicalize(&target_repo).unwrap();
+        let canon_repo = krill_proto::os::canonicalize(&target_repo).unwrap();
         assert_eq!(req.worktree, canon_repo);
         assert_eq!(req.relative_path, "src/lib.rs");
+        assert!(!req.path.to_string_lossy().starts_with(r"\\?\"));
+        assert!(!req.worktree.to_string_lossy().starts_with(r"\\?\"));
 
         // A missing file is rejected.
         let open_missing = parse(&[

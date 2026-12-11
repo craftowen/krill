@@ -1178,8 +1178,11 @@ impl Sidebar {
                         if s.task.is_some() {
                             s.refresh(cx);
                         }
-                    } else if s.remote_task.is_some() {
-                        s.remote_task = None;
+                    } else if let Some(id) = host.remote_id()
+                        && s.remote_tasks.contains_key(id)
+                    {
+                        s.forced_remote_hosts.insert(id.to_owned());
+                        s.remote_tasks.remove(id);
                         s.spawn_remote_polling(true, cx);
                     }
                 }

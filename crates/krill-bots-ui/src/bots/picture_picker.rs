@@ -733,6 +733,10 @@ impl PictureState {
 
         self.intake_seq += 1;
         let turn = self.intake_seq;
+        // Cancel any in-flight image decode so `reading` cannot stay latched true when
+        // generation takes over (`intake_seq` bump causes `load_picture` to exit early).
+        self.reading = false;
+        self.picture_task = None;
         self.gen_seq = self.gen_seq.wrapping_add(1);
         let gen_turn = self.gen_seq;
         let cancel = AvatarCancelHandle::new();
@@ -2111,6 +2115,57 @@ mod tests {
                 !matches!(v.picture.gen_run, GenRunState::Idle),
                 "plain Enter must trigger avatar generation"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn starting_generation_during_picture_upload_clears_reading_lock(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct TestView {
+            picture: PictureState,
+        }
+        impl gpui::Render for TestView {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                gpui::div()
+            }
+        }
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+            crate::settings::init_at(None, cx);
+        });
+        let (view, vcx) = cx.add_window_view(|_, cx| TestView {
+            picture: PictureState::new("test-gen-reading", Some("A1"), cx),
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                let inp = v.picture.ensure_gen_input(|s| &mut s.picture, window, cx);
+                inp.update(cx, |s, cx| {
+                    s.set_value("coral shrimp".to_owned(), window, cx);
+                });
+                v.picture.capability = Some(avatar_gen::AvatarGenerationCapability {
+                    agents: vec![avatar_gen::AvatarImageAgentStatus {
+                        agent: avatar_gen::AvatarImageAgent::Codex,
+                        status: avatar_gen::AvatarAgentStatusKind::Ready,
+                    }],
+                });
+                v.picture.gen_agent = Some(avatar_gen::AvatarImageAgent::Codex);
+                v.picture.reading = true;
+                v.picture.start_generation(|s| &mut s.picture, cx);
+                assert!(
+                    !v.picture.is_reading(),
+                    "start_generation must clear in-flight picture reading lock"
+                );
+                assert!(v.picture.picture_task.is_none());
+                // Drop spawned background task immediately so test never shells out to a real CLI.
+                v.picture.gen_task = None;
+            });
         });
     }
 }

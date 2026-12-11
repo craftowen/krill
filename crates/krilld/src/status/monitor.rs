@@ -43,6 +43,16 @@ impl RulesCache {
     }
 }
 
+/// Cached foreground-process probe so idle sessions don't invoke `wrapped_child` / `start_us` /
+/// `process_args` at 10 Hz (`POLL`).
+struct ForegroundProbe {
+    raw: Option<u32>,
+    resolved: Option<u32>,
+    start_us: Option<u64>,
+    rev: u64,
+    checked_at: Instant,
+}
+
 #[derive(Default)]
 struct Tracked {
     detector: Detector,
@@ -56,11 +66,54 @@ struct Tracked {
     evidence: Option<(u64, String, String)>,
     /// `(revision, canonical_agent, idle_composer)` 캐시. `Waiting | Blocked | Working`을 벗어나면 비운다.
     idle_composer: Option<(u64, String, bool)>,
+    fg_probe: Option<ForegroundProbe>,
+    /// Last `(rev, checked_at)` when `process_args(root)` checked wrapped-shell exit.
+    #[cfg(unix)]
+    wrapper_checked: Option<(u64, Instant)>,
     /// [`Registry::wrapped`] 결과. 세션 수명 동안 바뀌지 않아 한 번만 읽는다.
     #[cfg(unix)]
     launched: Option<bool>,
     #[cfg(test)]
     idle_composer_evals: usize,
+}
+
+fn resolve_foreground_probe(
+    cache: &mut Option<ForegroundProbe>,
+    raw: Option<u32>,
+    rev: u64,
+    has_evidence: bool,
+    now: Instant,
+    probe: impl FnOnce() -> (Option<u32>, Option<u64>),
+) -> (Option<u32>, Option<u64>) {
+    if !has_evidence
+        && let Some(cached) = cache.as_ref()
+        && cached.raw == raw
+        && cached.rev == rev
+        && now.saturating_duration_since(cached.checked_at) < PROCESS_POLL
+    {
+        return (cached.resolved, cached.start_us);
+    }
+    let (resolved, start_us) = probe();
+    *cache = Some(ForegroundProbe {
+        raw,
+        resolved,
+        start_us,
+        rev,
+        checked_at: now,
+    });
+    (resolved, start_us)
+}
+
+#[cfg(unix)]
+fn should_probe_wrapper_args(cache: &mut Option<(u64, Instant)>, rev: u64, now: Instant) -> bool {
+    if let Some((c_rev, at)) = *cache
+        && c_rev == rev
+        && now.saturating_duration_since(at) < PROCESS_POLL
+    {
+        return false;
+    }
+    *cache = Some((rev, now));
+    true
 }
 
 fn resolve_idle_composer(
@@ -204,25 +257,30 @@ fn tick(
         let Some(status) = reg.with_status(id, |s| s.get(id)) else {
             continue;
         };
-        let evidence = t.observe_session(&tap, &rules, &status, Instant::now());
-        if t.evidence.is_none() {
+        let now = Instant::now();
+        let evidence = t.observe_session(&tap, &rules, &status, now);
+        let Some(rev) = t.evidence.as_ref().map(|e| e.0) else {
             continue;
-        }
+        };
         let raw = tap.foreground();
-        let foreground = super::effective_foreground(root, raw);
-        #[cfg(windows)]
-        let foreground = foreground.or_else(|| crate::sys::session_agent_process(root));
+        let (foreground, mut identity) =
+            resolve_foreground_probe(&mut t.fg_probe, raw, rev, evidence.is_some(), now, || {
+                let foreground = super::effective_foreground(root, raw);
+                #[cfg(windows)]
+                let foreground = foreground.or_else(|| crate::sys::session_agent_process(root));
+                let identity = foreground.and_then(|pid| crate::sys::start_us(pid).ok());
+                (foreground, identity)
+            });
         if let Some(pid) = foreground {
             // `raw == Some(root)`에서 `effective_foreground`가 `wrapped_child(root)`로 돌려준 자식은
             // 래퍼 로그인 셸의 rc 자식(`$(brew shellenv)`)이거나 직접 실행된 에이전트(예: `pi`)가
             // 같은 프로세스 그룹에 띄운 단명 자식(`fd` 다운로드, 훅, 도구)일 수 있다. 그 종료를
             // 세션 전체 에이전트 종료로 오판하지 않는다.
             let same_root_group_child = raw == Some(root) && pid != root;
-            let mut identity = crate::sys::start_us(pid).ok();
             let name = if let Some((cached_pid, cached_start, at, name)) = &t.name
                 && *cached_pid == pid
                 && identity == Some(*cached_start)
-                && at.elapsed() < Duration::from_secs(1)
+                && now.saturating_duration_since(*at) < PROCESS_POLL
             {
                 name.clone()
             } else {
@@ -230,7 +288,7 @@ fn tick(
                 if crate::sys::start_us(pid).ok() != identity {
                     identity = None;
                 }
-                t.name = identity.map(|start| (pid, start, Instant::now(), name.clone()));
+                t.name = identity.map(|start| (pid, start, now, name.clone()));
                 name
             };
             let name = name.to_ascii_lowercase();
@@ -275,6 +333,7 @@ fn tick(
             && !(status.state == krill_proto::control::AgentState::Exited
                 && status.source == Some(krill_proto::control::Source::Process))
             && *t.launched.get_or_insert_with(|| reg.wrapped(id))
+            && should_probe_wrapper_args(&mut t.wrapper_checked, rev, now)
             && crate::sys::process_args(root)
                 .is_ok_and(|args| !args.iter().any(|a| a == crate::agent::WRAPPER_ARG0))
         {
