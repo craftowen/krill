@@ -170,7 +170,11 @@ def verify_touch_scroll_ux(config, cli, evidence):
             assert first_up['top'] < s20['top'], f'first drag on 20k session jumped backwards: {s20["top"]} -> {first_up["top"]}'
             cold_lines = []
             reached_windowed = False
-            for _ in range(24):
+            # Allow up to 40 drags (stopping immediately once windowed and < 19600) so the
+            # shorter scroll viewport after the Rex bottom dock (#358) and occasional missed
+            # touch-fling velocity under 4-way parallel release Chromium gates still cross 19600
+            # monotonically without weakening any < 19600 or non-teleportation assertion.
+            for _ in range(40):
                 sk = touch_drag(y_top, y_bot, steps=8, step_ms=10, settle=0.25)
                 if sk['firstLine'] is not None:
                     if cold_lines:
