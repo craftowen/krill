@@ -345,6 +345,12 @@ impl Registry {
         }
         let mut journal = Journal::open(dir)?;
         let forced_ids = take_run_now(dir)?;
+        if schedules.schedule.is_empty() && journal.sessions.is_empty() && forced_ids.is_empty() {
+            return Ok(());
+        }
+        if !schedules.schedule.is_empty() && !dir.join(RUNS).exists() {
+            journal.ensure_runs_file()?;
+        }
         let mut history = load_runs(dir)?;
         // Reap only processes whose exit the holder has already reported. Live
         // PTYs are never closed by scheduling. Segment output remains on disk.
@@ -1153,7 +1159,7 @@ pub(super) fn exclusive_wait(
 
 pub(super) struct Journal<'a> {
     dir: &'a Path,
-    file: File,
+    file: Option<File>,
     latest: HashMap<String, u64>,
     sessions: HashMap<u64, Vec<Run>>,
 }
@@ -1232,17 +1238,16 @@ impl<'a> Journal<'a> {
                 track_session_run(&mut sessions, &run);
             }
             // Discard a SIGKILL-truncated final record before the next append.
-            if name == RUNS {
+            if name == RUNS && valid < u64::try_from(bytes.len()).unwrap_or(u64::MAX) {
                 OpenOptions::new()
                     .write(true)
                     .open(dir.join(name))?
                     .set_len(valid)?;
             }
         }
-        let file = Self::writer(dir)?;
         Ok(Self {
             dir,
-            file,
+            file: None,
             latest,
             sessions,
         })
@@ -1256,6 +1261,13 @@ impl<'a> Journal<'a> {
             .open(dir.join(RUNS))
     }
 
+    fn ensure_runs_file(&mut self) -> io::Result<()> {
+        if self.file.is_none() {
+            self.file = Some(Self::writer(self.dir)?);
+        }
+        Ok(())
+    }
+
     fn claimed(&self, id: &str, minute: u64) -> bool {
         self.latest.get(id).is_some_and(|last| *last >= minute)
     }
@@ -1264,13 +1276,17 @@ impl<'a> Journal<'a> {
         track_session_run(&mut self.sessions, run);
         let mut bytes = serde_json::to_vec(run).map_err(io::Error::other)?;
         bytes.push(b'\n');
-        let current_len = self.file.metadata()?.len();
+        let file = match self.file.as_mut() {
+            Some(file) => file,
+            None => self.file.insert(Self::writer(self.dir)?),
+        };
+        let current_len = file.metadata()?.len();
         let add_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         if current_len >= MAX_RUNS
             || (current_len > 0 && current_len.saturating_add(add_len) > MAX_RUNS)
         {
             fs::rename(self.dir.join(RUNS), self.dir.join(PREVIOUS_RUNS))?;
-            self.file = Self::writer(self.dir)?;
+            let rotated = self.file.insert(Self::writer(self.dir)?);
             for active in self.sessions.values().flatten() {
                 let same_as_current = run.phase == "spawned"
                     && active.session == run.session
@@ -1280,12 +1296,15 @@ impl<'a> Journal<'a> {
                 if !same_as_current {
                     let mut line = serde_json::to_vec(active).map_err(io::Error::other)?;
                     line.push(b'\n');
-                    self.file.write_all(&line)?;
+                    rotated.write_all(&line)?;
                 }
             }
+            rotated.write_all(&bytes)?;
+            rotated.sync_data()?;
+        } else {
+            file.write_all(&bytes)?;
+            file.sync_data()?;
         }
-        self.file.write_all(&bytes)?;
-        self.file.sync_data()?;
         if run.trigger.as_deref() != Some("event") {
             self.latest
                 .entry(run.id.clone())

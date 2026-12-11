@@ -5886,5 +5886,99 @@ async function a2zPrDMobileBotRegressions(){
  gf.abort.abort();
  console.log('PASS A2Z PR-D mobile_screens regressions: H-05, H-09, H-10(a,b,c), H-11, H-16');
 }
-async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
+async function voiceStreamingStopRaceRegressions(){
+ const appSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/app.js'),'utf8');
+ const lines=appSrc.split('\n');
+ const voiceSlice=lines.slice(lines.findIndex(l=>l.includes('const voiceEncodeWav=')),lines.findIndex(l=>l.includes('M.voice='))+1).join('\n');
+ function makeBox(rpc){
+  const intervals=[];
+  let audioProc=null;
+  const f=fixture('home',{});
+  const E=f.ctx.el('div').constructor;
+  const box=vm.createContext({
+   M:{},el:f.ctx.el,button:f.ctx.button,t:s=>s,error:()=>{},
+   document:{body:new E('body'),getElementById:()=>null},
+   navigator:{mediaDevices:{getUserMedia:async()=>({getTracks:()=>[{stop(){}}]})},vibrate:()=>{}},
+   AudioContext:class{
+    constructor(){this.sampleRate=16000;this.state='running';this.destination={};}
+    createMediaStreamSource(){return {connect(){},disconnect(){}};}
+    createScriptProcessor(){const p={connect(){},disconnect(){},onaudioprocess:null};audioProc=p;return p;}
+    suspend(){this.state='suspended';return Promise.resolve();}
+    resume(){this.state='running';return Promise.resolve();}
+    close(){this.state='closed';return Promise.resolve();}
+   },
+   isSecureContext:true,Float32Array,ArrayBuffer,DataView,Uint8Array,
+   btoa:s=>Buffer.from(s,'binary').toString('base64'),
+   setInterval:(fn,ms)=>{const h={fn,ms,cleared:false};intervals.push(h);return h;},
+   clearInterval:h=>{if(h)h.cleared=true;},
+   setTimeout:()=>1,clearTimeout:()=>{},Date,Math,Promise,Error,Event,
+  });
+  vm.runInContext(voiceSlice,box);
+  const ta=new E('textarea'),host=new E('div');
+  const ctl=box.M.voice.attach(ta,host,{ctx:{rpc,t:s=>s},targetKind:'session',targetId:'9'});
+  return {box,f,ta,ctl,intervals,pushSamples:()=>{audioProc.onaudioprocess({inputBuffer:{getChannelData:()=>new Float32Array(1024).fill(0.25)}});}};
+ }
+ // Case 1: in-flight voice.stream_feed fails while stop(false) is pressed -> awaits feed, cancels stream, falls back to full WAV voice.transcribe (never calls stream_finish).
+ {
+  const calls=[];
+  let rejectFeed=null;
+  const {f,ta,ctl,intervals,pushSamples}=makeBox(async req=>{
+   calls.push(req.action);
+   if(req.action==='voice.stream_start')return {stream_id:'st-1'};
+   if(req.action==='voice.stream_feed')return new Promise((_,rej)=>{rejectFeed=rej;});
+   if(req.action==='voice.transcribe')return {silence:false,text:'recovered wav'};
+   return {ok:true};
+  });
+  const micBtn=ctl.el.children[0];
+  await micBtn.action();
+  await Promise.resolve();
+  pushSamples();
+  const feedIv=intervals.find(i=>i.ms===900);
+  assert(feedIv,'feed interval registered');
+  feedIv.fn();
+  await Promise.resolve();
+  assert(calls.includes('voice.stream_feed'),'feed started in flight');
+  pushSamples();
+  const stopP=ctl.stop(false);
+  await Promise.resolve();
+  assert(!calls.includes('voice.stream_finish'),'stop must await in-flight stream_feed before finishing');
+  rejectFeed(new Error('feed timeout'));
+  await stopP;
+  assert(!calls.includes('voice.stream_finish'),'failed stream_feed must not invoke stream_finish');
+  assert(calls.includes('voice.stream_cancel'),'failed stream_feed must cancel dangling server stream');
+  assert(calls.includes('voice.transcribe'),'failed stream_feed must fall back to full WAV transcription');
+  assert.equal(ta.value,'recovered wav');
+  f.abort.abort();
+ }
+ // Case 2: in-flight voice.stream_feed succeeds -> stop(false) awaits it, then calls voice.stream_finish with only tail chunks.
+ {
+  const calls=[];
+  let resolveFeed=null;
+  const {f,ta,ctl,intervals,pushSamples}=makeBox(async req=>{
+   calls.push(req.action);
+   if(req.action==='voice.stream_start')return {stream_id:'st-2'};
+   if(req.action==='voice.stream_feed')return new Promise(res=>{resolveFeed=res;});
+   if(req.action==='voice.stream_finish')return {silence:false,text:'streamed ok'};
+   return {ok:true};
+  });
+  const micBtn=ctl.el.children[0];
+  await micBtn.action();
+  await Promise.resolve();
+  pushSamples();
+  intervals.find(i=>i.ms===900).fn();
+  await Promise.resolve();
+  pushSamples();
+  const stopP=ctl.stop(false);
+  await Promise.resolve();
+  assert(!calls.includes('voice.stream_finish'),'stop waits until in-flight stream_feed resolves');
+  resolveFeed({ok:true});
+  await stopP;
+  assert(calls.includes('voice.stream_finish'),'stream_finish runs after feed resolves');
+  assert(!calls.includes('voice.transcribe'),'successful stream does not need WAV fallback');
+  assert.equal(ta.value,'streamed ok');
+  f.abort.abort();
+ }
+ console.log('PASS mobile voice streaming stop-race regressions');
+}
+async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};

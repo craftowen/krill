@@ -144,12 +144,12 @@ impl Shell {
                         #[cfg(test)]
                         self.chat.revealed_paths.push(path);
                         #[cfg(not(test))]
-                        cx.reveal_path(&path);
+                        krill_app_core::file_format::reveal_local_path(&path, cx);
                     } else {
                         #[cfg(test)]
                         self.chat.opened_system_paths.push(path);
                         #[cfg(not(test))]
-                        cx.open_with_system(&path);
+                        krill_app_core::file_format::open_local_with_system(&path, cx);
                     }
                     return true;
                 }
@@ -166,7 +166,7 @@ impl Shell {
                         #[cfg(test)]
                         self.chat.revealed_paths.push(path);
                         #[cfg(not(test))]
-                        cx.reveal_path(&path);
+                        krill_app_core::file_format::reveal_local_path(&path, cx);
                     }
                     return true;
                 }
@@ -174,7 +174,7 @@ impl Shell {
                     #[cfg(test)]
                     self.chat.opened_system_paths.push(path);
                     #[cfg(not(test))]
-                    cx.open_with_system(&path);
+                    krill_app_core::file_format::open_local_with_system(&path, cx);
                     return true;
                 }
                 if let Some(line) = line {

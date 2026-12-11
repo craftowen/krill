@@ -176,7 +176,7 @@ pub fn run() -> std::process::ExitCode {
                             krill_app_core::updater::on_startup(state.clone(), window, cx);
                             krill_app_core::crash::offer_report(
                                 state,
-                                |p, cx| cx.reveal_path(p),
+                                |p, cx| krill_app_core::file_format::reveal_local_path(p, cx),
                                 window,
                                 cx,
                             );
@@ -547,29 +547,46 @@ pub(super) fn init(cx: &mut App) {
     }
     cx.on_action(|_: &MinimizeWindow, cx| {
         if let Some(window) = cx.active_window() {
-            window
-                .update(cx, |_, window, _| window.minimize_window())
-                .ok();
+            // Defer until GPUI finishes action dispatch and restores the active window to `cx.windows`.
+            cx.defer(move |cx| {
+                window
+                    .update(cx, |_, window, _| window.minimize_window())
+                    .ok();
+            });
         }
     });
     cx.on_action(|_: &ZoomWindow, cx| {
         if let Some(window) = cx.active_window() {
-            window.update(cx, |_, window, _| window.zoom_window()).ok();
+            cx.defer(move |cx| {
+                window.update(cx, |_, window, _| window.zoom_window()).ok();
+            });
         }
     });
     cx.on_action(|_: &ToggleFullscreen, cx| {
         if let Some(window) = cx.active_window() {
-            window
-                .update(cx, |_, window, _| window.toggle_fullscreen())
-                .ok();
+            cx.defer(move |cx| {
+                window
+                    .update(cx, |_, window, _| window.toggle_fullscreen())
+                    .ok();
+            });
         }
     });
     cx.on_action(|_: &BringAllToFront, cx| {
-        for window in cx.windows() {
-            window
-                .update(cx, |_, window, _| window.activate_window())
-                .ok();
-        }
+        let active = cx.active_window();
+        cx.defer(move |cx| {
+            for window in cx.windows() {
+                if Some(window) != active {
+                    window
+                        .update(cx, |_, window, _| window.activate_window())
+                        .ok();
+                }
+            }
+            if let Some(window) = active {
+                window
+                    .update(cx, |_, window, _| window.activate_window())
+                    .ok();
+            }
+        });
     });
     cx.on_action(|_: &ShowShortcuts, cx| {
         krill_app_core::settings::open_window_at_tab(

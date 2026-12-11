@@ -2174,6 +2174,9 @@ impl OrchestrationStore {
     /// or a pending decision gate.
     pub fn prune_if_needed(&mut self) -> io::Result<()> {
         self.prune_messages();
+        let existing_runs: BTreeSet<&str> = self.runs.iter().map(|r| r.id.as_str()).collect();
+        self.session_runs
+            .retain(|_, run_id| existing_runs.contains(run_id.as_str()));
         let unread: BTreeSet<_> = self
             .messages
             .iter()
@@ -2218,6 +2221,51 @@ impl OrchestrationStore {
                 self.reset(Some(&id));
             }
         }
+        if bytes(self)? < threshold {
+            return Ok(());
+        }
+        // Pressure pass 1: trim archival dispatch payloads on non-current idle runs before
+        // evicting runs that still carry stale coordinator/session bindings.
+        let mut idle_runs: Vec<_> = self
+            .runs
+            .iter()
+            .filter(|r| self.run_is_idle_under_pressure(r, now))
+            .map(|r| (self.run_last_activity_ms(r), r.id.clone()))
+            .collect();
+        idle_runs.sort();
+        for (_, id) in &idle_runs {
+            let mut trimmed = false;
+            for d in &mut self.dispatches {
+                if d.run_id == *id && d.status != DispatchStatus::Active {
+                    if d.archived_output.take().is_some() {
+                        trimmed = true;
+                    }
+                    if !d.prompt.is_empty() {
+                        d.prompt.clear();
+                        trimmed = true;
+                    }
+                }
+            }
+            if trimmed && bytes(self)? < threshold {
+                return Ok(());
+            }
+        }
+        // Pressure pass 2: evict oldest non-current idle runs even if stale `session_runs` or
+        // `coordinator_session_id` bindings still point to them, while still protecting runs
+        // with active dispatches, pending gates, or unanswered questions.
+        let mut victims: Vec<_> = self
+            .runs
+            .iter()
+            .filter(|r| self.run_is_idle_under_pressure(r, now))
+            .map(|r| (self.run_last_activity_ms(r), r.id.clone()))
+            .collect();
+        victims.sort();
+        for (_, id) in victims {
+            if bytes(self)? < threshold {
+                return Ok(());
+            }
+            self.reset(Some(&id));
+        }
         Ok(())
     }
 
@@ -2256,6 +2304,38 @@ impl OrchestrationStore {
             .chain(dispatches)
             .chain(messages)
             .fold(run.updated_at_ms, u64::max)
+    }
+
+    /// Under byte pressure after conservative pruning is exhausted, any non-current finished or
+    /// stale idle run (no active dispatches, no pending gates, no unanswered questions) may be
+    /// compacted or evicted even when stale `coordinator_session_id` / `session_runs` bindings
+    /// remain.
+    fn run_is_idle_under_pressure(&self, run: &Run, now: u64) -> bool {
+        let id = Some(run.id.as_str());
+        let idle_enough = run.status != RunStatus::Active
+            || now.saturating_sub(self.run_last_activity_ms(run)) >= STALE_RUN_MS;
+        if !idle_enough || self.current_run_id.as_deref() == id {
+            return false;
+        }
+        if self
+            .dispatches
+            .iter()
+            .any(|d| d.run_id == run.id && d.status == DispatchStatus::Active)
+        {
+            return false;
+        }
+        if self
+            .gates
+            .iter()
+            .any(|g| g.run_id.as_deref() == id && g.status == GateStatus::Pending)
+        {
+            return false;
+        }
+        let unanswered = self.unanswered_questions();
+        !self
+            .messages
+            .iter()
+            .any(|m| m.run_id.as_deref() == id && unanswered.contains(&m.id))
     }
 
     /// `stale_only=false`: finished Runs. `true`: abandoned `Active` Runs idle for [`STALE_RUN_MS`].
@@ -6754,6 +6834,49 @@ mod mailbox_and_worker_safety_tests {
         store.prune_if_needed()?;
         assert!(store.runs.iter().any(|r| r.id == bound.id));
         assert!(store.session_runs.values().any(|id| id == &bound.id));
+        Ok(())
+    }
+
+    #[test]
+    fn byte_pressure_reclaims_bound_stale_runs_and_dangling_session_runs() -> io::Result<()> {
+        let mut store = OrchestrationStore::default();
+        let day = 24 * 60 * 60 * 1000;
+        let now = now_ms();
+        // Dangling binding to a nonexistent run must always be cleaned.
+        store.session_runs.insert(99_999, "run-missing".into());
+        // Simulate 12 ancient Active runs all bound to stale coordinator sessions (no unbound junk
+        // left for conservative pass), plus one ancient run with an aged unanswered question.
+        for i in 0..12u64 {
+            let run = store.create_run(&format!("stale-{i}"), Some(100 + i))?;
+            fill_run(&mut store, &run.id, 1, 180_000);
+            age_run(&mut store, &run.id, now - (14 + i) * day);
+        }
+        let q_run = store.create_run("aged-q", Some(200))?;
+        pad_message(&mut store, &q_run.id, MessageType::Question, true);
+        age_run(&mut store, &q_run.id, now - 45 * day);
+        let cur = store.create_run("current", Some(300))?;
+        assert!(store_len(&store) >= MAX_STORE_BYTES - 256 * 1024);
+
+        store.prune_if_needed()?;
+
+        assert!(
+            store_len(&store) < MAX_STORE_BYTES - 256 * 1024,
+            "store must compact below threshold even when all stale runs have session_runs bindings"
+        );
+        assert!(!store.session_runs.contains_key(&99_999));
+        assert_eq!(store.current_run_id.as_deref(), Some(cur.id.as_str()));
+        assert!(store.runs.iter().any(|r| r.id == cur.id));
+        assert!(
+            store.runs.iter().any(|r| r.id == q_run.id),
+            "unanswered question run remains protected when reclaiming bound stale runs suffices"
+        );
+        assert!(
+            store
+                .session_runs
+                .values()
+                .all(|rid| store.runs.iter().any(|r| r.id == *rid)),
+            "session_runs must not retain bindings to evicted runs"
+        );
         Ok(())
     }
 

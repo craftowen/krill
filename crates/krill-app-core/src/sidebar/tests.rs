@@ -8214,6 +8214,79 @@ fn refresh_host_bypasses_remote_slow_cooldown_and_forgets_cached_snapshot(cx: &m
 }
 
 #[gpui::test]
+fn slow_remote_host_does_not_head_of_line_block_healthy_remote_host_polling(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SlowSource {
+        polls: Arc<AtomicUsize>,
+        executor: gpui::BackgroundExecutor,
+    }
+    impl Source for SlowSource {
+        fn fetch(&self) -> io::Result<Snapshot> {
+            Err(io::ErrorKind::TimedOut.into())
+        }
+        fn poll_snapshot(&self) -> PollSnapshot {
+            let polls = Arc::clone(&self.polls);
+            let executor = self.executor.clone();
+            Box::pin(async move {
+                polls.fetch_add(1, Ordering::SeqCst);
+                executor.timer(Duration::from_secs(5)).await;
+                Err(io::ErrorKind::TimedOut.into())
+            })
+        }
+    }
+
+    struct FastSource(Arc<AtomicUsize>);
+    impl Source for FastSource {
+        fn fetch(&self) -> io::Result<Snapshot> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Snapshot::default())
+        }
+    }
+
+    cx.update(gpui_component::init);
+    let slow_polls = Arc::new(AtomicUsize::new(0));
+    let fast_polls = Arc::new(AtomicUsize::new(0));
+    let (view, vcx) = cx.add_window_view(|_, _| Sidebar::new_loaded(None));
+    let bg = vcx.executor().clone();
+    view.update(vcx, |s, cx| {
+        s.set_remote_host_source(
+            "offline-ssh",
+            "Offline SSH",
+            HostStatus::Disconnected,
+            Arc::new(SlowSource {
+                polls: Arc::clone(&slow_polls),
+                executor: bg,
+            }),
+            cx,
+        );
+        s.set_remote_host_source(
+            "healthy-ssh",
+            "Healthy SSH",
+            HostStatus::Connected,
+            Arc::new(FastSource(Arc::clone(&fast_polls))),
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+
+    // Advance the simulated clock by 4 x 600ms (2.4s < 5s) while `offline-ssh` is still awaiting
+    // its 5s timeout. Healthy host polling must keep progressing without head-of-line blocking.
+    for _ in 0..4 {
+        vcx.executor().advance_clock(Duration::from_millis(600));
+        vcx.run_until_parked();
+    }
+    let fast_count = fast_polls.load(Ordering::SeqCst);
+    assert_eq!(slow_polls.load(Ordering::SeqCst), 1);
+    assert!(
+        fast_count >= 4,
+        "healthy remote host must keep polling while another SSH host is stalled, got {fast_count}"
+    );
+}
+
+#[gpui::test]
 fn worktree_rename_ignores_enter_and_escape_during_ime_composition(cx: &mut TestAppContext) {
     cx.update(gpui_component::init);
     let wt = PathBuf::from("/repo/wt-ime");

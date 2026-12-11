@@ -660,6 +660,7 @@ pub fn relaunch_and_verify(
                 j.stage = Stage::Healthy;
                 j.save(state_dir)?;
             }
+            fs::remove_file(&ready).ok();
             return Ok(RelaunchOutcome::Updated { child });
         }
         if let Some(status) = child.try_wait()? {
@@ -936,6 +937,48 @@ pub fn mark_ready(state_dir: &Path, current_version: &str) {
     }
     if let Some(journal) = confirmed {
         discard_confirmed_backup(MODE, state_dir, &journal);
+    }
+    prune_stale_update_artifacts(state_dir, current_version, bundle_ver.as_deref());
+}
+
+/// Removes stale `ready-*` markers from older versions and deletes the copied `relauncher` binary
+/// once no update is in progress (journal is absent, `Healthy`, or `RolledBack`, and `READY_ENV`
+/// is not set).
+fn prune_stale_update_artifacts(
+    state_dir: &Path,
+    current_version: &str,
+    bundle_version: Option<&str>,
+) {
+    let dir = state_dir.join(UPDATE_DIR);
+    let current_name = format!("ready-{current_version}");
+    let bundle_name = bundle_version.map(|v| format!("ready-{v}"));
+    let env_ready_path = std::env::var_os(READY_ENV).map(PathBuf::from);
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+                continue;
+            };
+            if !name.starts_with("ready-") {
+                continue;
+            }
+            if name == current_name
+                || bundle_name.as_deref() == Some(name.as_str())
+                || env_ready_path.as_deref() == Some(path.as_path())
+            {
+                continue;
+            }
+            fs::remove_file(&path).ok();
+        }
+    }
+    let update_in_progress = env_ready_path.is_some()
+        || Journal::load(state_dir)
+            .ok()
+            .flatten()
+            .is_some_and(|j| !matches!(j.stage, Stage::Healthy | Stage::RolledBack { .. }));
+    if !update_in_progress {
+        let relauncher = dir.join(format!("{RELAUNCHER_BIN}{}", std::env::consts::EXE_SUFFIX));
+        fs::remove_file(&relauncher).ok();
     }
 }
 
@@ -1440,6 +1483,64 @@ mod backup_cleanup_tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mark_ready_prunes_stale_ready_markers_and_relauncher_only_when_idle() {
+        let root = std::env::temp_dir().join(format!("krill-ready-prune-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        let state = root.join("state");
+        let update_dir = state.join(UPDATE_DIR);
+        fs::create_dir_all(&update_dir).unwrap();
+
+        let old_ready_1 = update_dir.join("ready-0.4.30");
+        let old_ready_2 = update_dir.join("ready-0.4.31");
+        let current_ready = update_dir.join("ready-0.4.32");
+        let relauncher =
+            update_dir.join(format!("{RELAUNCHER_BIN}{}", std::env::consts::EXE_SUFFIX));
+        fs::write(&old_ready_1, b"ok\n").unwrap();
+        fs::write(&old_ready_2, b"ok\n").unwrap();
+        fs::write(&relauncher, b"fake-relauncher-binary").unwrap();
+
+        // While an update is still VerifyingLaunch, relauncher must be preserved even as stale
+        // ready-* markers from older versions are cleaned up.
+        Journal {
+            bundle: root.join("Krill.app"),
+            from_version: "0.4.31".into(),
+            to_version: "0.4.32".into(),
+            health_timeout_ms: 5_000,
+            stage: Stage::VerifyingLaunch,
+        }
+        .save(&state)
+        .unwrap();
+        prune_stale_update_artifacts(&state, "0.4.32", None);
+        assert!(!old_ready_1.exists(), "old ready-* markers must be deleted");
+        assert!(!old_ready_2.exists(), "old ready-* markers must be deleted");
+        assert!(
+            relauncher.exists(),
+            "relauncher must stay intact while update is in progress"
+        );
+
+        // Once healthy, mark_ready writes current ready marker and deletes the stale relauncher.
+        Journal {
+            bundle: root.join("Krill.app"),
+            from_version: "0.4.31".into(),
+            to_version: "0.4.32".into(),
+            health_timeout_ms: 5_000,
+            stage: Stage::Healthy,
+        }
+        .save(&state)
+        .unwrap();
+        fs::write(&old_ready_1, b"ok\n").unwrap();
+        mark_ready(&state, "0.4.32");
+        assert!(current_ready.exists(), "current version ready marker kept");
+        assert!(!old_ready_1.exists(), "stale ready marker deleted");
+        assert!(
+            !relauncher.exists(),
+            "stale relauncher binary must be deleted once healthy"
+        );
+
         fs::remove_dir_all(root).unwrap();
     }
 }

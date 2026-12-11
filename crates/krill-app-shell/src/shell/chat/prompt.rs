@@ -571,6 +571,12 @@ impl Shell {
             return true;
         }
         let lower = err.to_ascii_lowercase();
+        // Transport EOFs / broken pipes (`cannot talk to krilld: unexpected end of file`)
+        // mean the RPC outcome is unknown — never misclassify them as an unsupported daemon
+        // and fall back to blind raw PTY prompt replay.
+        if lower.contains("cannot talk to krilld:") || lower.contains("unexpected end of file") {
+            return false;
+        }
         lower == "bad request"
             || lower.contains("bad request")
             || lower.contains("unknown variant")
@@ -579,7 +585,7 @@ impl Shell {
             || lower.contains("invalid bot rpc")
             || lower.contains("invalid data")
             || lower.contains("deserialize")
-            || lower.contains("unexpected end")
+            || lower.contains("unexpected end of input")
     }
 
     /// Delivers a bound bot chat prompt via `BotRpcRequest::SendBotChatPrompt` (`DAEMON-2` /
@@ -753,5 +759,30 @@ impl Shell {
         });
         self.chat.prompt_tasks.insert(key, task);
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod prompt_rpc_tests {
+    use super::Shell;
+
+    #[test]
+    fn transport_eof_is_not_misclassified_as_unsupported_bot_prompt_rpc() {
+        assert!(!Shell::is_unsupported_bot_prompt_rpc(
+            "cannot talk to krilld: unexpected end of file"
+        ));
+        assert!(!Shell::is_unsupported_bot_prompt_rpc(
+            "cannot talk to krilld: timed out"
+        ));
+        assert!(!Shell::is_unsupported_bot_prompt_rpc(
+            "unexpected end of file"
+        ));
+        assert!(Shell::is_unsupported_bot_prompt_rpc(
+            "unknown variant `SendBotChatPrompt`"
+        ));
+        assert!(Shell::is_unsupported_bot_prompt_rpc("bad request"));
+        assert!(Shell::is_unsupported_bot_prompt_rpc(
+            "unexpected end of input"
+        ));
     }
 }

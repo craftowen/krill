@@ -1241,14 +1241,16 @@ impl Shell {
                     let sb = this.sidebar.clone();
                     let focus = this.focus.clone();
                     let focus_terminal = event.focus_terminal;
-                    cx.update_window(handle, |_, window, cx| {
-                        if focus_terminal {
-                            window.focus(&focus, cx);
-                        } else {
-                            sb.update(cx, |s, cx| s.focus(focus, window, cx));
-                        }
-                    })
-                    .ok();
+                    cx.defer(move |cx| {
+                        cx.update_window(handle, |_, window, cx| {
+                            if focus_terminal {
+                                window.focus(&focus, cx);
+                            } else {
+                                sb.update(cx, |s, cx| s.focus(focus, window, cx));
+                            }
+                        })
+                        .ok();
+                    });
                 }
             },
         )
@@ -1291,8 +1293,10 @@ impl Shell {
             }
             if let Some(win) = this.window {
                 let focus = this.focus.clone();
-                win.update(cx, |_, window, cx| window.focus(&focus, cx))
-                    .ok();
+                cx.defer(move |cx| {
+                    win.update(cx, |_, window, cx| window.focus(&focus, cx))
+                        .ok();
+                });
             }
         });
         let sidebar_reconnect =
@@ -3546,7 +3550,7 @@ impl Shell {
                     this.sync_bots_modal_hosts(cx);
                     this.sync(cx);
                     this.sync_diff_workspace(cx);
-                    this.refresh_bot_hosts_after_sync(&repoll_hosts, cx);
+                    this.refresh_bot_hosts_after_sync(&newly_connected, cx);
                     if !repoll_hosts.is_empty() {
                         this.poll_visible_chats(cx);
                         this.repoll_visible_group_rooms_for_hosts(&repoll_hosts, cx);
@@ -7572,8 +7576,10 @@ impl Shell {
             self.poll_active_chat(cx);
         } else if let Some(handle) = self.window {
             let focus = self.focus.clone();
-            cx.update_window(handle, |_, window, cx| window.focus(&focus, cx))
-                .ok();
+            cx.defer(move |cx| {
+                cx.update_window(handle, |_, window, cx| window.focus(&focus, cx))
+                    .ok();
+            });
         }
     }
 

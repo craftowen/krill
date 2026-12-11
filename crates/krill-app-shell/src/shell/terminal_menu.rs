@@ -88,7 +88,7 @@ impl Shell {
             }
             FileAction::OpenDefault | FileAction::Reveal => {
                 if matches!(action, FileAction::Reveal) && remote.is_none() {
-                    cx.reveal_path(&link.path);
+                    krill_app_core::file_format::reveal_local_path(&link.path, cx);
                     return;
                 }
                 let command = if matches!(action, FileAction::Reveal) {

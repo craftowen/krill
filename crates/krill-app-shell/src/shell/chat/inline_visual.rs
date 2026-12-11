@@ -935,7 +935,7 @@ impl Shell {
                     #[cfg(not(test))]
                     {
                         let _ = this;
-                        cx.open_with_system(&path);
+                        krill_app_core::file_format::open_local_with_system(&path, cx);
                     }
                 })
                 .ok();

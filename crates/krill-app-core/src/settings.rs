@@ -2922,7 +2922,7 @@ fn open_file(name: &str, template: &str, cx: &mut App) {
     });
     cx.spawn(async move |cx| {
         let path = work.await;
-        cx.update(|cx| cx.open_with_system(&path));
+        cx.update(|cx| crate::file_format::open_local_with_system(&path, cx));
     })
     .detach();
 }

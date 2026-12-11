@@ -1045,7 +1045,7 @@ pub struct Sidebar {
     remote_hosts: Vec<RemoteHost>,
     machine_identities: BTreeMap<HostId, krill_proto::ipc::MachineIdentity>,
     bot_sessions: BTreeMap<HostId, BTreeMap<SessionId, krill_ui::bot_types::BotSessionMeta>>,
-    remote_task: Option<Task<()>>,
+    remote_tasks: BTreeMap<String, Task<()>>,
     remote_manager: Option<HostManager>,
     remote_info: BTreeMap<String, krill_hosts::HostConnectionInfo>,
     collapsed_hosts: BTreeSet<HostId>,
@@ -1411,7 +1411,7 @@ impl Sidebar {
             remote_hosts: Vec::new(),
             machine_identities: BTreeMap::new(),
             bot_sessions: BTreeMap::new(),
-            remote_task: None,
+            remote_tasks: BTreeMap::new(),
             remote_manager: None,
             remote_info: BTreeMap::new(),
             collapsed_hosts: ui.collapsed_hosts,
@@ -1968,13 +1968,13 @@ impl Sidebar {
     pub fn reconnect_host(&mut self, host: HostId, cx: &mut Context<Self>) {
         if let HostId::Remote(id) = &host {
             self.remote_poll_pacing.remove(id);
+            self.remote_tasks.remove(id);
             if let Some(r) = self.remote_hosts.iter_mut().find(|r| r.id == *id) {
                 r.status = HostStatus::Connecting;
             }
         }
         self.rebuild(cx);
         cx.emit(ReconnectHost(host));
-        self.remote_task = None;
         self.start_remote_polling(cx);
     }
 
@@ -2037,7 +2037,7 @@ impl Sidebar {
                 let mut changed = s.remote_info != info || s.remote_hosts.len() != statuses.len();
                 s.remote_info = info;
                 let previous = std::mem::take(&mut s.remote_hosts);
-                let mut new_source = false;
+                let mut refreshed_sources = Vec::new();
                 s.remote_hosts = statuses
                     .into_iter()
                     .map(|(spec, status)| {
@@ -2058,11 +2058,13 @@ impl Sidebar {
                                 }
                             });
                         let label = spec.display_name().to_owned();
-                        let reconnected =
-                            matches!(
-                                entry.status,
-                                HostStatus::Disconnected | HostStatus::AuthFailed
-                            ) && matches!(status, HostStatus::Connecting | HostStatus::Connected);
+                        // Only clear failure backoff when a disconnected host actually becomes
+                        // Connected; transient Disconnected -> Connecting probes must preserve
+                        // exponential backoff so offline SSH hosts don't spin at 2s.
+                        let reconnected = matches!(
+                            entry.status,
+                            HostStatus::Disconnected | HostStatus::AuthFailed
+                        ) && status == HostStatus::Connected;
                         changed |= entry.label != label || entry.status != status;
                         entry.label = label;
                         entry.status = status;
@@ -2091,7 +2093,9 @@ impl Sidebar {
                                 }
                                 src
                             });
-                            new_source |= entry.source.is_some();
+                            if entry.source.is_some() {
+                                refreshed_sources.push(spec.id.clone());
+                            }
                         }
                         entry
                     })
@@ -2110,6 +2114,11 @@ impl Sidebar {
                     .retain(|id, _| s.remote_hosts.iter().any(|entry| entry.id == *id));
                 s.forced_remote_hosts
                     .retain(|id| s.remote_hosts.iter().any(|entry| entry.id == *id));
+                s.remote_tasks.retain(|id, _| {
+                    s.remote_hosts
+                        .iter()
+                        .any(|entry| entry.id == *id && entry.source.is_some())
+                });
                 s.remote_orchestration.retain(|host, _| {
                     s.remote_hosts
                         .iter()
@@ -2123,8 +2132,8 @@ impl Sidebar {
                 if changed {
                     s.rebuild(cx);
                 }
-                if new_source {
-                    s.remote_task = None;
+                for id in refreshed_sources {
+                    s.remote_tasks.remove(&id);
                 }
                 let force_once = !s.forced_remote_hosts.is_empty();
                 s.spawn_remote_polling(force_once, cx);
@@ -2157,7 +2166,7 @@ impl Sidebar {
             existing.source = Some(source);
         } else {
             self.remote_hosts.push(RemoteHost {
-                id,
+                id: id.clone(),
                 label,
                 status,
                 snapshot: Snapshot::default(),
@@ -2167,7 +2176,7 @@ impl Sidebar {
             });
         }
         self.rebuild(cx);
-        self.remote_task = None;
+        self.remote_tasks.remove(&id);
         self.start_remote_polling(cx);
     }
 
@@ -2280,90 +2289,121 @@ impl Sidebar {
     }
 
     fn spawn_remote_polling(&mut self, force_once: bool, cx: &mut Context<Self>) {
-        if (!self.is_visible() && !force_once)
+        if (!self.is_visible() && !force_once && self.forced_remote_hosts.is_empty())
             || self.remote_hosts.is_empty()
-            || self.remote_task.is_some()
         {
             return;
         }
         if force_once {
             self.ensure_remote_sources(cx);
         }
+        self.remote_tasks.retain(|id, _| {
+            self.remote_hosts
+                .iter()
+                .any(|host| host.id == *id && host.source.is_some())
+        });
         // A manager may still be resolving sources on a worker after unhide.
-        // Do not retain an already-finished empty poll task that would prevent
-        // the manager completion from starting polling once sources arrive.
+        // Do not retain finished empty poll tasks that would prevent manager
+        // completion from starting polling once sources arrive.
         if self.remote_hosts.iter().all(|host| host.source.is_none()) {
             return;
         }
-        self.remote_task = Some(cx.spawn(async move |this, cx| {
+        let forced_hosts = std::mem::take(&mut self.forced_remote_hosts);
+        let visible = self.is_visible();
+        let to_spawn: Vec<(String, bool)> = self
+            .remote_hosts
+            .iter()
+            .filter_map(|host| {
+                host.source.as_ref()?;
+                let host_forced =
+                    forced_hosts.contains(&host.id) || (force_once && forced_hosts.is_empty());
+                if !(visible || host_forced) {
+                    return None;
+                }
+                if host_forced || !self.remote_tasks.contains_key(&host.id) {
+                    Some((host.id.clone(), host_forced))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (host_id, host_forced) in to_spawn {
+            let task = Self::spawn_remote_host_poller(host_id.clone(), host_forced, cx);
+            self.remote_tasks.insert(host_id, task);
+        }
+    }
+
+    fn spawn_remote_host_poller(
+        host_id: String,
+        force_once: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            enum Step {
+                Sleep(Duration),
+                Poll {
+                    source: Arc<dyn Source>,
+                    forget: bool,
+                },
+            }
+
             let bg = cx.background_executor().clone();
             let mut forced = force_once;
             loop {
                 let now = bg.now();
-                let Ok(Some((sources, due_wait))) = this.update(cx, |s, _| {
-                    if (!s.is_visible() && !forced && s.forced_remote_hosts.is_empty())
-                        || s.remote_hosts.is_empty()
-                    {
-                        return None;
-                    }
-                    let forced_hosts = std::mem::take(&mut s.forced_remote_hosts);
+                let Ok(Some(step)) = this.update(cx, |s, cx| {
                     let visible = s.is_visible();
+                    let has_manager = s.remote_manager.is_some();
                     let interval = s.poll_interval();
-                    let mut due = Vec::new();
-                    let mut min_wait: Option<Duration> = None;
-                    for r in &s.remote_hosts {
-                        let Some(source) = r.source.clone() else {
-                            continue;
-                        };
-                        let host_forced = forced_hosts.contains(&r.id);
-                        if !(visible || host_forced || (forced && forced_hosts.is_empty())) {
-                            continue;
-                        }
-                        if !host_forced
-                            && let Some(wait) = s
-                                .remote_poll_pacing
-                                .get(&r.id)
-                                .and_then(|pacing| pacing.remaining(now))
-                        {
-                            min_wait = Some(min_wait.map_or(wait, |m| m.min(wait)));
+                    let Some(entry) = s.remote_hosts.iter_mut().find(|r| r.id == host_id) else {
+                        s.remote_tasks.remove(&host_id);
+                        return None;
+                    };
+                    if !visible && !forced {
+                        let source = if has_manager {
+                            entry.source.take()
                         } else {
-                            due.push((r.id.clone(), source, host_forced || forced));
+                            entry.source.clone()
+                        };
+                        if let Some(source) = source {
+                            cx.background_executor()
+                                .spawn(async move {
+                                    source.set_visible(false);
+                                })
+                                .detach();
                         }
-                    }
-                    if due.is_empty() && min_wait.is_none() {
+                        s.remote_tasks.remove(&host_id);
                         return None;
                     }
-                    let wait =
-                        min_wait.map_or(interval, |w| w.clamp(interval, REMOTE_POLL_FAIL_MAX));
-                    Some((due, wait))
+                    let Some(source) = entry.source.clone() else {
+                        s.remote_tasks.remove(&host_id);
+                        return None;
+                    };
+                    if !forced
+                        && let Some(wait) = s
+                            .remote_poll_pacing
+                            .get(&host_id)
+                            .and_then(|pacing| pacing.remaining(now))
+                    {
+                        return Some(Step::Sleep(wait.clamp(interval, REMOTE_POLL_FAIL_MAX)));
+                    }
+                    Some(Step::Poll {
+                        source,
+                        forget: forced,
+                    })
                 }) else {
                     return;
                 };
-                if sources.is_empty() {
-                    if !forced {
-                        bg.timer(due_wait).await;
-                        continue;
+                match step {
+                    Step::Sleep(wait) => {
+                        bg.timer(wait).await;
                     }
-                    let visible = this
-                        .read_with(cx, |s, _| s.is_visible() && !s.remote_hosts.is_empty())
-                        .unwrap_or(false);
-                    forced = false;
-                    if !visible {
-                        return;
-                    }
-                    bg.timer(due_wait).await;
-                    continue;
-                }
-                let mut tasks = Vec::with_capacity(sources.len());
-                for (id, source, forget) in sources {
-                    let bg = bg.clone();
-                    let this = this.clone();
-                    tasks.push(cx.spawn(async move |cx| {
+                    Step::Poll { source, forget } => {
                         let real_started = std::time::Instant::now();
                         let sim_started = bg.now();
                         let clock = bg.clone();
-                        let (id, source, res, histories, mut closed, poll_elapsed, completed_at) =
-                            bg.spawn(async move {
+                        let (source, res, histories, mut closed, poll_elapsed, completed_at) = bg
+                            .spawn(async move {
                                 if forget {
                                     source.forget_snapshot();
                                 }
@@ -2374,201 +2414,187 @@ impl Sidebar {
                                     .elapsed()
                                     .max(clock.now().saturating_duration_since(sim_started));
                                 let completed_at = clock.now();
-                                (
-                                    id,
-                                    source,
-                                    res,
-                                    histories,
-                                    closed,
-                                    poll_elapsed,
-                                    completed_at,
-                                )
+                                (source, res, histories, closed, poll_elapsed, completed_at)
                             })
                             .await;
-                        this.update(cx, |s, cx| {
-                            if (!s.is_visible() && !forced) || s.remote_hosts.is_empty() {
-                                return;
-                            }
-                            let Some(entry) = s.remote_hosts.iter_mut().find(|r| r.id == id) else {
-                                return;
-                            };
-                            if !entry
-                                .source
-                                .as_ref()
-                                .is_some_and(|current| Arc::ptr_eq(current, &source))
+                        let next_delay = this.update(cx, |s, cx| {
+                            let id = host_id.clone();
+                            let keep_going = s.is_visible();
+                            if (keep_going || forced)
+                                && let Some(entry) = s.remote_hosts.iter_mut().find(|r| r.id == id)
+                                && entry
+                                    .source
+                                    .as_ref()
+                                    .is_some_and(|current| Arc::ptr_eq(current, &source))
+                                && source.target().is_none_or(HostTarget::is_current)
                             {
-                                return;
-                            }
-                            if source.target().is_some_and(|target| !target.is_current()) {
-                                return;
-                            }
-                            let ok = res.is_ok();
-                            let mut changed = false;
-                            let mut probe_repos = Vec::new();
-                            if let Ok(PolledSnapshot { observed, mut meta }) = res {
-                                let snap = (*observed.snapshot).clone();
-                                for session in &snap.sessions {
-                                    closed.remove(session.id);
-                                }
-                                let host = HostId::Remote(id.clone());
-                                if let Some(identity) = observed.machine_identity {
-                                    changed |= s.machine_identities.insert(host, identity)
-                                        != Some(identity);
-                                } else {
-                                    changed |= s.machine_identities.remove(&host).is_some();
-                                }
-                                for path in snap.trees.values().flatten() {
-                                    if let Some(prev_branch) =
-                                        entry.meta.get(path).and_then(|m| m.branch.clone())
-                                    {
-                                        let tree_meta = meta.entry(path.clone()).or_default();
-                                        if tree_meta.branch.is_none() {
-                                            tree_meta.branch = Some(prev_branch);
+                                let ok = res.is_ok();
+                                let mut changed = false;
+                                let mut probe_repos = Vec::new();
+                                if let Ok(PolledSnapshot { observed, mut meta }) = res {
+                                    let snap = (*observed.snapshot).clone();
+                                    for session in &snap.sessions {
+                                        closed.remove(session.id);
+                                    }
+                                    let host = HostId::Remote(id.clone());
+                                    if let Some(identity) = observed.machine_identity {
+                                        changed |= s.machine_identities.insert(host, identity)
+                                            != Some(identity);
+                                    } else {
+                                        changed |= s.machine_identities.remove(&host).is_some();
+                                    }
+                                    for path in snap.trees.values().flatten() {
+                                        if let Some(prev_branch) =
+                                            entry.meta.get(path).and_then(|m| m.branch.clone())
+                                        {
+                                            let tree_meta = meta.entry(path.clone()).or_default();
+                                            if tree_meta.branch.is_none() {
+                                                tree_meta.branch = Some(prev_branch);
+                                            }
                                         }
                                     }
+                                    if entry.status != HostStatus::Connected
+                                        || entry.snapshot != snap
+                                        || entry.meta != meta
+                                        || s.remote_prompt_histories.get(&id) != Some(&histories)
+                                        || s.remote_closed_sessions.get(&id) != Some(&closed)
+                                    {
+                                        let focused_on_remote = s.focused.filter(|_| {
+                                            s.focused_host == HostId::Remote(id.clone())
+                                        });
+                                        track_remote_unread(
+                                            &mut s.remote_unread,
+                                            &id,
+                                            &entry.snapshot.sessions,
+                                            &snap.sessions,
+                                            focused_on_remote,
+                                        );
+                                        entry.status = HostStatus::Connected;
+                                        entry.snapshot = snap;
+                                        entry.meta = meta;
+                                        s.remote_prompt_histories.insert(id.clone(), histories);
+                                        s.remote_closed_sessions.insert(id.clone(), closed);
+                                        changed = true;
+                                    }
+                                    let host_id_key = HostId::Remote(id.clone());
+                                    if s.profiles.observe(&host_id_key, &entry.snapshot) {
+                                        changed = true;
+                                    }
+                                    let repo_keys: Vec<PathBuf> =
+                                        entry.snapshot.trees.keys().cloned().collect();
+                                    let probed =
+                                        s.remote_probed_repos.entry(id.clone()).or_default();
+                                    for repo in repo_keys {
+                                        if probed.insert(repo.clone()) {
+                                            probe_repos.push(repo);
+                                        }
+                                    }
+                                    s.prune_read_done_for_host(&host_id_key, cx);
+                                } else {
+                                    s.remote_probed_repos.remove(&id);
+                                    let status = s
+                                        .remote_info
+                                        .get(&id)
+                                        .map_or(HostStatus::Disconnected, |t| t.status);
+                                    if entry.status != status {
+                                        entry.status = status;
+                                        changed = true;
+                                    }
                                 }
-                                if entry.status != HostStatus::Connected
-                                    || entry.snapshot != snap
-                                    || entry.meta != meta
-                                    || s.remote_prompt_histories.get(&id) != Some(&histories)
-                                    || s.remote_closed_sessions.get(&id) != Some(&closed)
+                                let probe_host = HostId::Remote(id.clone());
+                                s.remote_poll_pacing.entry(id.clone()).or_default().record(
+                                    ok,
+                                    poll_elapsed,
+                                    completed_at,
+                                );
+                                if !probe_repos.is_empty()
+                                    && let Some(target) = source.target().cloned()
                                 {
-                                    let focused_on_remote = s
-                                        .focused
-                                        .filter(|_| s.focused_host == HostId::Remote(id.clone()));
-                                    track_remote_unread(
-                                        &mut s.remote_unread,
-                                        &id,
-                                        &entry.snapshot.sessions,
-                                        &snap.sessions,
-                                        focused_on_remote,
-                                    );
-                                    entry.status = HostStatus::Connected;
-                                    entry.snapshot = snap;
-                                    entry.meta = meta;
-                                    s.remote_prompt_histories.insert(id.clone(), histories);
-                                    s.remote_closed_sessions.insert(id.clone(), closed);
-                                    changed = true;
-                                }
-                                let host_id = HostId::Remote(id.clone());
-                                if s.profiles.observe(&host_id, &entry.snapshot) {
-                                    changed = true;
-                                }
-                                let repo_keys: Vec<PathBuf> =
-                                    entry.snapshot.trees.keys().cloned().collect();
-                                let probed = s.remote_probed_repos.entry(id.clone()).or_default();
-                                for repo in repo_keys {
-                                    if probed.insert(repo.clone()) {
-                                        probe_repos.push(repo);
-                                    }
-                                }
-                                s.prune_read_done_for_host(&host_id, cx);
-                            } else {
-                                s.remote_probed_repos.remove(&id);
-                                let status = s
-                                    .remote_info
-                                    .get(&id)
-                                    .map_or(HostStatus::Disconnected, |t| t.status);
-                                if entry.status != status {
-                                    entry.status = status;
-                                    changed = true;
-                                }
-                            }
-                            let probe_host = HostId::Remote(id.clone());
-                            s.remote_poll_pacing.entry(id).or_default().record(
-                                ok,
-                                poll_elapsed,
-                                completed_at,
-                            );
-                            if !probe_repos.is_empty()
-                                && let Some(target) = source.target().cloned()
-                            {
-                                let state_dir = s.state_dir().map(Path::to_path_buf);
-                                let bg_probe = cx.background_executor().clone();
-                                cx.spawn(async move |this, cx| {
-                                    let resolved = bg_probe
-                                        .spawn(async move {
-                                            external::probe_remote_project_visuals(
-                                                &target,
-                                                state_dir.as_deref(),
-                                                &probe_repos,
-                                            )
-                                        })
-                                        .await;
-                                    if !resolved.is_empty() {
-                                        this.update(cx, |s, cx| {
-                                            for (repo_path, meta) in resolved {
-                                                s.remote_visuals
-                                                    .insert((probe_host.clone(), repo_path), meta);
-                                            }
-                                            cx.notify();
-                                        })
-                                        .ok();
-                                    }
-                                })
-                                .detach();
-                            }
-                            if changed {
-                                s.rebuild(cx);
-                            }
-                        })
-                        .ok();
-                    }));
-                }
-                for t in tasks {
-                    t.await;
-                }
-                let next_delay = this.update(cx, |s, cx| {
-                    if s.remote_hosts.is_empty() {
-                        return None;
-                    }
-                    if !s.is_visible() {
-                        let has_manager = s.remote_manager.is_some();
-                        for r in &mut s.remote_hosts {
-                            let source = if has_manager {
-                                r.source.take()
-                            } else {
-                                r.source.clone()
-                            };
-                            if let Some(source) = source {
-                                cx.background_executor()
-                                    .spawn(async move {
-                                        source.set_visible(false);
+                                    let state_dir = s.state_dir().map(Path::to_path_buf);
+                                    let bg_probe = cx.background_executor().clone();
+                                    cx.spawn(async move |this, cx| {
+                                        let resolved = bg_probe
+                                            .spawn(async move {
+                                                external::probe_remote_project_visuals(
+                                                    &target,
+                                                    state_dir.as_deref(),
+                                                    &probe_repos,
+                                                )
+                                            })
+                                            .await;
+                                        if !resolved.is_empty() {
+                                            this.update(cx, |s, cx| {
+                                                for (repo_path, meta) in resolved {
+                                                    s.remote_visuals.insert(
+                                                        (probe_host.clone(), repo_path),
+                                                        meta,
+                                                    );
+                                                }
+                                                cx.notify();
+                                            })
+                                            .ok();
+                                        }
                                     })
                                     .detach();
+                                }
+                                if changed {
+                                    s.rebuild(cx);
+                                }
                             }
-                        }
-                        return None;
-                    }
-                    let interval = s.poll_interval();
-                    let now = bg.now();
-                    let min_wait = s
-                        .remote_hosts
-                        .iter()
-                        .filter(|r| r.source.is_some())
-                        .map(|r| {
-                            s.remote_poll_pacing
-                                .get(&r.id)
+                            if !s.is_visible() {
+                                let has_manager = s.remote_manager.is_some();
+                                if let Some(entry) =
+                                    s.remote_hosts.iter_mut().find(|r| r.id == host_id)
+                                {
+                                    let source = if has_manager {
+                                        entry.source.take()
+                                    } else {
+                                        entry.source.clone()
+                                    };
+                                    if let Some(source) = source {
+                                        cx.background_executor()
+                                            .spawn(async move {
+                                                source.set_visible(false);
+                                            })
+                                            .detach();
+                                    }
+                                }
+                                s.remote_tasks.remove(&host_id);
+                                return None;
+                            }
+                            if !s
+                                .remote_hosts
+                                .iter()
+                                .any(|r| r.id == host_id && r.source.is_some())
+                            {
+                                s.remote_tasks.remove(&host_id);
+                                return None;
+                            }
+                            let interval = s.poll_interval();
+                            let now = bg.now();
+                            let wait = s
+                                .remote_poll_pacing
+                                .get(&host_id)
                                 .and_then(|p| p.remaining(now))
-                                .unwrap_or(interval)
-                        })
-                        .min()?;
-                    Some(min_wait.clamp(interval, REMOTE_POLL_FAIL_MAX))
-                });
-                forced = false;
-                let Ok(Some(delay)) = next_delay else {
-                    return;
-                };
-                bg.timer(delay).await;
+                                .unwrap_or(interval);
+                            Some(wait.clamp(interval, REMOTE_POLL_FAIL_MAX))
+                        });
+                        forced = false;
+                        let Ok(Some(delay)) = next_delay else {
+                            return;
+                        };
+                        bg.timer(delay).await;
+                    }
+                }
             }
-        }));
+        })
     }
 
     fn sync_polling(&mut self, cx: &mut Context<Self>) {
         if self.is_visible() {
             // 접힌 동안 한 번 읽은 작업은 끝났어도 남아 있다. 폴링 재개를 막지 않게 버린다.
             self.task = None;
-            self.remote_task = None;
+            self.remote_tasks.clear();
             if let Some(source) = self.source.clone() {
                 self.connect_source(source, cx);
             }
@@ -2578,7 +2604,7 @@ impl Sidebar {
             }
         } else {
             self.task = None;
-            self.remote_task = None;
+            self.remote_tasks.clear();
             if let Some(source) = self.source.clone() {
                 cx.background_executor()
                     .spawn(async move {
@@ -4576,7 +4602,6 @@ impl Sidebar {
         }
         self.disk.poll_generation = self.disk.poll_generation.wrapping_add(1);
         self.task = None;
-        self.remote_task = None;
         self.spawn_local_polling(true, cx);
         self.spawn_remote_polling(true, cx);
     }
@@ -4592,7 +4617,7 @@ impl Sidebar {
             HostId::Remote(id) => {
                 self.remote_poll_pacing.remove(id);
                 self.forced_remote_hosts.insert(id.clone());
-                self.remote_task = None;
+                self.remote_tasks.remove(id);
                 self.spawn_remote_polling(true, cx);
             }
         }

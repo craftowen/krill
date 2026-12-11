@@ -2017,3 +2017,38 @@ fn sub_minute_poll_evaluates_due_once_without_double_running_cron() {
     assert_eq!(runs_mid.iter().filter(|r| r.id == "every-min").count(), 1);
     assert_eq!(runs_mid.iter().filter(|r| r.id == "submin-once").count(), 1);
 }
+
+#[test]
+fn idle_journal_open_does_not_write_clean_runs_file_but_truncates_torn_tail() {
+    let dir = Temp::new("idle-journal-no-write");
+    let runs_path = dir.0.join(RUNS);
+    let mut run = claim(42);
+    run.phase = "finished".into();
+    let mut clean_line = serde_json::to_vec(&run).unwrap();
+    clean_line.push(b'\n');
+    fs::write(&runs_path, &clean_line).unwrap();
+
+    // Mark the file read-only so any accidental write-open / set_len fails immediately.
+    let mut perms = fs::metadata(&runs_path).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&runs_path, perms.clone()).unwrap();
+
+    let journal = Journal::open(&dir.0).expect("clean journal open must not open RUNS for write");
+    assert!(journal.sessions.is_empty());
+
+    // Restore write permission and append a torn SIGKILL tail; Journal::open must truncate it.
+    #[expect(
+        clippy::permissions_set_readonly_false,
+        reason = "test restores write mode on its own temporary file before truncating"
+    )]
+    {
+        perms.set_readonly(false);
+    }
+    fs::set_permissions(&runs_path, perms).unwrap();
+    let mut torn = clean_line.clone();
+    torn.extend_from_slice(br#"{"id":"partial"#);
+    fs::write(&runs_path, &torn).unwrap();
+
+    let _reopened = Journal::open(&dir.0).expect("torn tail should be truncated cleanly");
+    assert_eq!(fs::read(&runs_path).unwrap(), clean_line);
+}

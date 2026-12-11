@@ -551,36 +551,22 @@ impl Shell {
         self.host_targets.contains_key(host)
     }
 
-    fn is_remote_host_live_or_connecting(
-        &self,
-        host: &krill_app_core::hosts::HostId,
-        cx: &App,
-    ) -> bool {
+    fn is_remote_host_live(&self, host: &krill_app_core::hosts::HostId, cx: &App) -> bool {
         let Some(remote_id) = host.remote_id() else {
-            return matches!(self.link, Link::Up | Link::Connecting);
+            return self.link == Link::Up;
         };
         let sidebar = self.sidebar.read(cx);
         if sidebar.is_suppressed_remote_host(host) {
             return false;
         }
         if let Some((_, status)) = self.host_statuses.iter().find(|(s, _)| s.id == remote_id) {
-            return matches!(
-                status,
-                krill_app_core::hosts::HostStatus::Connected
-                    | krill_app_core::hosts::HostStatus::Connecting
-            );
+            return *status == krill_app_core::hosts::HostStatus::Connected;
         }
         sidebar
             .remote_hosts()
             .iter()
             .find(|r| r.id == remote_id)
-            .is_some_and(|r| {
-                matches!(
-                    r.status,
-                    krill_app_core::hosts::HostStatus::Connected
-                        | krill_app_core::hosts::HostStatus::Connecting
-                )
-            })
+            .is_some_and(|r| r.status == krill_app_core::hosts::HostStatus::Connected)
     }
 
     fn bots_modal_host_choices(
@@ -890,11 +876,15 @@ impl Shell {
         reconnected_hosts: &[krill_app_core::hosts::HostId],
         cx: &mut Context<Self>,
     ) {
-        // S-14 / L-02: Reset retry backoff immediately when a host reconnects so the forced
-        // refresh runs without waiting on stale failure timers.
+        // S-14 / L-02: Trigger an immediate forced probe when a host reconnects by clearing
+        // its retry timer, while preserving `consecutive_failures` during an active error streak
+        // (`last_error.is_some()`) so flapping SSH hosts don't spin at the 2s base delay.
+        // Recovery (`Ok(_)`) resets `consecutive_failures` to 0.
         for host in reconnected_hosts {
             if let Some(state) = self.bot_ui.hosts.get_mut(host) {
-                state.consecutive_failures = 0;
+                if state.last_error.is_none() {
+                    state.consecutive_failures = 0;
+                }
                 state.next_retry_at = None;
                 state.retry_task = None;
             }
@@ -946,7 +936,9 @@ impl Shell {
             if self.link != Link::Up {
                 return;
             }
-        } else if !self.can_query_remote_bot_host(host) {
+        } else if !self.can_query_remote_bot_host(host)
+            || (!force && !self.is_remote_host_live(host, cx))
+        {
             return;
         }
 
@@ -1067,8 +1059,8 @@ impl Shell {
                 let mut refresh_up_next = false;
                 let mut should_rebuild = true;
                 let mut retry_delay = None;
-                let host_online = host_owned.is_local()
-                    || this.is_remote_host_live_or_connecting(&host_owned, cx);
+                let host_online =
+                    host_owned.is_local() || this.is_remote_host_live(&host_owned, cx);
                 {
                     let Some(state) = this.bot_ui.hosts.get_mut(&host_owned) else {
                         return;
@@ -1384,6 +1376,70 @@ mod retry_backoff_tests {
             shell_notifications.load(Ordering::SeqCst),
             0,
             "consecutive transient failures with unchanged snapshot must not re-notify Shell"
+        );
+    }
+
+    #[gpui::test]
+    fn flapping_reconnect_preserves_failure_backoff_and_skips_connecting_retries(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (shell, cx) = open(cx, state_path("bot-flapping-backoff"));
+        let remote_host = HostId::Remote("ssh-flap".into());
+        let remote_spec = RemoteHostSpec {
+            id: "ssh-flap".into(),
+            label: "SSH Flap".into(),
+            address: "ubuntu@ssh-flap".into(),
+            port: None,
+            identity_file: None,
+            remote_socket: None,
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let remote_rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |_| {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            Err("cannot talk to krilld: timed out".to_owned())
+        });
+
+        let rh = remote_host.clone();
+        shell.update(cx, |s, cx| {
+            s.link = Link::Up;
+            s.host_statuses = vec![(remote_spec.clone(), HostStatus::Connected)];
+            s.bot_rpc_overrides.insert(rh.clone(), remote_rpc);
+            s.refresh_bots_for_host(&rh, true, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            shell.read_with(cx, |s, _| s.bot_ui.hosts[&remote_host].consecutive_failures),
+            1
+        );
+
+        // A flapping reconnect while `last_error.is_some()` fires one immediate probe without
+        // wiping `consecutive_failures` back to 0, so a second failure advances backoff to 2.
+        let rh2 = remote_host.clone();
+        shell.update(cx, |s, cx| {
+            s.refresh_bot_hosts_after_sync(std::slice::from_ref(&rh2), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            shell.read_with(cx, |s, _| s.bot_ui.hosts[&remote_host].consecutive_failures),
+            2,
+            "flapping reconnect during active failure streak must not reset consecutive_failures"
+        );
+
+        // When the remote host is only `Connecting` (not `Connected`), scheduled retries (`force=false`)
+        // must not fire RPCs.
+        let calls_before = calls.load(Ordering::SeqCst);
+        let rh3 = remote_host.clone();
+        shell.update(cx, |s, cx| {
+            s.host_statuses = vec![(remote_spec, HostStatus::Connecting)];
+            s.bot_ui.hosts.get_mut(&rh3).unwrap().next_retry_at = None;
+            s.refresh_bots_for_host(&rh3, false, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            calls_before,
+            "scheduled retry must not query remote host while status is Connecting"
         );
     }
 }

@@ -1142,7 +1142,7 @@ impl Shell {
                         cx,
                     );
                 } else if host.is_local() {
-                    cx.reveal_path(&path);
+                    krill_app_core::file_format::reveal_local_path(&path, cx);
                 }
             })
             .ok();
