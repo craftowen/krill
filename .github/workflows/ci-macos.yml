@@ -111,7 +111,7 @@ jobs:
           components: rustfmt, clippy
 
       - name: nextest
-        uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2.90.7
+        uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
         with:
           tool: cargo-nextest
 
@@ -229,7 +229,7 @@ jobs:
           toolchain: "1.98"
 
       - name: nextest
-        uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2.90.7
+        uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
         with:
           tool: cargo-nextest
 
@@ -273,7 +273,7 @@ jobs:
       # (기대 232, 러너 304)이 어긋났다.
       - name: Node 22 (mobile browser gate)
         if: matrix.shard == 'core' && github.event_name == 'pull_request'
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '>=22.13.0 <23'
 
