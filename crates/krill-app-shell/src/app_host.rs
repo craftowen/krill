@@ -45,6 +45,7 @@ pub fn run() -> std::process::ExitCode {
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(30));
                 if krill_proto::os::bootstrap_dead() && krill_proto::os::bootstrap_dead() {
+                    krill_proto::error_reporting::runs::mark_clean_active();
                     #[expect(
                         clippy::exit,
                         reason = "macOS login-guard: 옛 로그인 세션에 남은 앱은 이벤트 루프·SIGTERM에 응답하지 않아 즉시 종료해야 한다"

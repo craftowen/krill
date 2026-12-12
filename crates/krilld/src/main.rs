@@ -259,7 +259,7 @@ fn main() -> ExitCode {
         }
     };
     socket_lock.set(lis.lock_handle()).ok();
-    let _error_run = owns_mobile(&path)
+    let mut error_run = owns_mobile(&path)
         .then(daemon::state_dir)
         .flatten()
         .and_then(|state| {
@@ -511,6 +511,9 @@ fn main() -> ExitCode {
         })
         .ok();
     handed.recv().ok();
+    if let Some(guard) = error_run.take() {
+        guard.finish();
+    }
     krilld::rejoin::park_for_shutdown(&registry);
     bot_scheduler_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     if let Some(bots) = registry.bots_if_initialized() {

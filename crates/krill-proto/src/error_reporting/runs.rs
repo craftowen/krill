@@ -251,6 +251,25 @@ pub fn note_panic() {
     }
 }
 
+/// 정상 종료 직전(예: `SIGTERM` 수신, `std::process::exit(0)` 전) 살아 있는 표식에 clean 표시를 제자리에 쓴다.
+/// 종료 정리 도중 OS가 `SIGKILL`을 보내거나 Drop이 돌지 않는 즉시 종료가 `unclean_exit`로 오탐되는 것을 막는다.
+pub fn mark_clean_active() {
+    #[cfg(unix)]
+    {
+        if std::thread::panicking() {
+            return;
+        }
+        let active = match ACTIVE.try_lock() {
+            Ok(active) => active,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        };
+        for marker in active.iter() {
+            marker.write_all_at(&[CLEAN], STATE_AT).ok();
+        }
+    }
+}
+
 #[cfg(unix)]
 fn register(marker: &Arc<File>) {
     let mut active = ACTIVE.lock().unwrap_or_else(PoisonError::into_inner);

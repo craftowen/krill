@@ -1819,10 +1819,17 @@ pub fn on_startup(state_dir: PathBuf, window: &mut gpui::Window, cx: &mut gpui::
     .detach();
 }
 
+const ARCHIVE_DOWNLOAD_MAX_TIME_SECS: u64 = 600;
+const ARCHIVE_DOWNLOAD_DEADLINE: Duration = Duration::from_secs(630);
+const ARCHIVE_SPEED_LIMIT_BYTES_PER_SEC: u64 = 8_192;
+const ARCHIVE_SPEED_TIME_SECS: u64 = 60;
+const ARCHIVE_DOWNLOAD_ATTEMPTS: usize = 2;
+const ARCHIVE_RETRY_DELAY: Duration = Duration::from_secs(2);
+
 /// Stream stdout to a private file. A descendant holding a pipe cannot extend the total deadline.
 fn stream_download(cmd: &mut std::process::Command, path: &Path) -> Result<(), Error> {
     use std::process::Stdio;
-    let deadline = Instant::now() + Duration::from_secs(210);
+    let deadline = Instant::now() + ARCHIVE_DOWNLOAD_DEADLINE;
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1937,6 +1944,105 @@ fn stream_download(cmd: &mut std::process::Command, path: &Path) -> Result<(), E
     result
 }
 
+fn archive_curl_args(url: &str) -> Vec<String> {
+    vec![
+        "--fail".to_owned(),
+        "--silent".to_owned(),
+        "--show-error".to_owned(),
+        "--location".to_owned(),
+        "--globoff".to_owned(),
+        "--connect-timeout".to_owned(),
+        "15".to_owned(),
+        "--speed-limit".to_owned(),
+        ARCHIVE_SPEED_LIMIT_BYTES_PER_SEC.to_string(),
+        "--speed-time".to_owned(),
+        ARCHIVE_SPEED_TIME_SECS.to_string(),
+        "--max-time".to_owned(),
+        ARCHIVE_DOWNLOAD_MAX_TIME_SECS.to_string(),
+        "--max-filesize".to_owned(),
+        MAX_ARCHIVE_BYTES.to_string(),
+        "--proto".to_owned(),
+        "=https,http".to_owned(),
+        "--proto-redir".to_owned(),
+        "=https".to_owned(),
+        url.to_owned(),
+    ]
+}
+
+fn is_retryable_archive_error(error: &Error) -> bool {
+    if error.is_disk_full() {
+        return false;
+    }
+    match error {
+        Error::Io(io_err) => matches!(
+            io_err.kind(),
+            io::ErrorKind::TimedOut
+                | io::ErrorKind::Interrupted
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::UnexpectedEof
+        ),
+        Error::Http(msg) => [
+            "curl: (6)",
+            "curl: (7)",
+            "curl: (18)",
+            "curl: (28)",
+            "curl: (35)",
+            "curl: (52)",
+            "curl: (55)",
+            "curl: (56)",
+        ]
+        .iter()
+        .any(|needle| msg.contains(needle)),
+        _ => false,
+    }
+}
+
+fn fetch_archive_with_retry(
+    bundle: &Path,
+    attempts: usize,
+    retry_delay: Duration,
+    mut run_curl: impl FnMut(&Path) -> Result<(), Error>,
+    run_gh: impl FnOnce(&Path) -> Option<Result<(), Error>>,
+) -> Result<PathBuf, Error> {
+    let attempts = attempts.max(1);
+    let mut last_error = None;
+    for attempt in 0..attempts {
+        let path = unique_update_path(bundle, TempKind::DownloadZip);
+        match run_curl(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) => {
+                remove_update_temp(&path, false);
+                let retry = attempt + 1 < attempts && is_retryable_archive_error(&error);
+                last_error = Some(error);
+                if retry {
+                    if !retry_delay.is_zero() {
+                        std::thread::sleep(retry_delay);
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    let error = last_error.unwrap_or_else(|| Error::Http("archive download failed".to_owned()));
+    if !error.is_disk_full() {
+        let path = unique_update_path(bundle, TempKind::DownloadZip);
+        if let Some(fallback) = run_gh(&path) {
+            if fallback.is_ok() {
+                return Ok(path);
+            }
+            remove_update_temp(&path, false);
+            if let Err(fallback_error) = fallback
+                && fallback_error.is_disk_full()
+            {
+                return Err(fallback_error);
+            }
+        }
+    }
+    Err(error)
+}
+
 fn fetch_archive_with_probe(
     url: &str,
     bundle: &Path,
@@ -1947,54 +2053,28 @@ fn fetch_archive_with_probe(
     if let Some(parent) = bundle.parent() {
         fs::create_dir_all(parent)?;
     }
-    let path = unique_update_path(bundle, TempKind::DownloadZip);
-    let mut curl = crate::platform::background_command(system_tool("curl"));
-    curl.args([
-        "--fail",
-        "--silent",
-        "--show-error",
-        "--location",
-        "--globoff",
-        "--connect-timeout",
-        "15",
-        "--max-time",
-        "180",
-        "--max-filesize",
-        &MAX_ARCHIVE_BYTES.to_string(),
-        "--proto",
-        "=https,http",
-        "--proto-redir",
-        "=https",
-        url,
-    ]);
-    match stream_download(&mut curl, &path) {
-        Ok(()) => Ok(path),
-        Err(error) => {
-            remove_update_temp(&path, false);
-            if !error.is_disk_full()
-                && let Some((repo, tag, asset)) = parse_github_release_asset(url)
-                && let Some(gh) = find_gh_binary()
-            {
-                let mut cmd = crate::platform::background_command(gh);
-                cmd.args(["release", "download"]);
-                if let Some(tag) = tag {
-                    cmd.arg(tag);
-                }
-                cmd.args(["--repo", &repo, "--pattern", &asset, "--output", "-"]);
-                let fallback = stream_download(&mut cmd, &path);
-                if fallback.is_ok() {
-                    return Ok(path);
-                }
-                remove_update_temp(&path, false);
-                if let Err(fallback_error) = fallback
-                    && fallback_error.is_disk_full()
-                {
-                    return Err(fallback_error);
-                }
+    let curl_args = archive_curl_args(url);
+    fetch_archive_with_retry(
+        bundle,
+        ARCHIVE_DOWNLOAD_ATTEMPTS,
+        ARCHIVE_RETRY_DELAY,
+        |path| {
+            let mut curl = crate::platform::background_command(system_tool("curl"));
+            curl.args(&curl_args);
+            stream_download(&mut curl, path)
+        },
+        |path| {
+            let (repo, tag, asset) = parse_github_release_asset(url)?;
+            let gh = find_gh_binary()?;
+            let mut cmd = crate::platform::background_command(gh);
+            cmd.args(["release", "download"]);
+            if let Some(tag) = tag {
+                cmd.arg(tag);
             }
-            Err(error)
-        }
-    }
+            cmd.args(["--repo", &repo, "--pattern", &asset, "--output", "-"]);
+            Some(stream_download(&mut cmd, path))
+        },
+    )
 }
 
 /// 점진 롤아웃 판정용 안정 버킷(`0..100`). 상태 디렉터리 경로의 FNV-1a
