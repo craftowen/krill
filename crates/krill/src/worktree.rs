@@ -260,7 +260,7 @@ fn parse_with_remote(args: &[OsString], remote: bool) -> Result<ParsedNew, Strin
     }
     let resolved_parent = match parent {
         Some(p) => {
-            let canon = krill_proto::os::canonicalize(&p)
+            let canon = std::fs::canonicalize(&p)
                 .map_err(|e| format!("cannot resolve parent worktree: {e}"))?;
             Some(crate::set::resolve_worktree(&canon))
         }
@@ -273,8 +273,8 @@ fn parse_with_remote(args: &[OsString], remote: bool) -> Result<ParsedNew, Strin
         .map_or_else(std::env::current_dir, Ok)
         .map_err(|e| e.to_string())?;
     // 데몬의 cwd와 다르므로 요청 전에 절대 경로로 고정한다.
-    let repo = krill_proto::os::canonicalize(&repo)
-        .map_err(|e| format!("cannot resolve repository: {e}"))?;
+    let repo =
+        std::fs::canonicalize(repo).map_err(|e| format!("cannot resolve repository: {e}"))?;
     let base = base.or_else(|| {
         resolved_parent
             .as_deref()
@@ -556,7 +556,7 @@ fn run_show(args: &[OsString]) -> ExitCode {
             }
         },
     };
-    let canon = krill_proto::os::canonicalize(&dir).unwrap_or(dir);
+    let canon = std::fs::canonicalize(&dir).unwrap_or(dir);
     let root = crate::set::resolve_worktree(&canon);
     show_worktree_info(&root, json)
 }
@@ -690,7 +690,7 @@ fn resolve_repo_arg(repo: Option<PathBuf>) -> Result<PathBuf, String> {
     let dir = repo
         .map_or_else(std::env::current_dir, Ok)
         .map_err(|e| e.to_string())?;
-    let canon = krill_proto::os::canonicalize(&dir).unwrap_or(dir);
+    let canon = std::fs::canonicalize(&dir).unwrap_or(dir);
     Ok(PathBuf::from(krill_proto::orchestration::worktree_key(
         &canon,
     )))
@@ -990,7 +990,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         let parent_dir = dir.join("parent-wt");
         std::fs::create_dir_all(parent_dir.join(".git")).unwrap();
-        let canon_parent = krill_proto::os::canonicalize(&parent_dir).unwrap();
+        let canon_parent = std::fs::canonicalize(&parent_dir).unwrap();
 
         let args = [
             OsString::from("new"),
@@ -1046,10 +1046,7 @@ mod tests {
         ];
         let parsed = parse(&args).unwrap();
         assert_eq!(parsed.req.base.as_deref(), Some("parent-feature"));
-        assert_eq!(
-            parsed.parent,
-            Some(krill_proto::os::canonicalize(&dir).unwrap())
-        );
+        assert_eq!(parsed.parent, Some(std::fs::canonicalize(&dir).unwrap()));
         args.extend([OsString::from("--base"), OsString::from("HEAD~0")]);
         assert_eq!(parse(&args).unwrap().req.base.as_deref(), Some("HEAD~0"));
         args.truncate(4);
@@ -1096,10 +1093,7 @@ mod tests {
         ];
         command.extend_from_slice(&options);
         assert_eq!(child, parse(&command).unwrap());
-        assert_eq!(
-            child.parent,
-            Some(krill_proto::os::canonicalize(&dir).unwrap())
-        );
+        assert_eq!(child.parent, Some(std::fs::canonicalize(&dir).unwrap()));
         assert_eq!(child.req.base.as_deref(), Some("feature"));
         assert_eq!(child.req.setup, Setup::Approve(vec![0xaa; 32]));
         assert_eq!(

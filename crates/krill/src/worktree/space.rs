@@ -771,7 +771,7 @@ pub fn remove_worktree_git_with_options(
                 .to_owned(),
         );
     }
-    let pre_key = krill_proto::orchestration::worktree_key(&path);
+    let pre_aliases = path_aliases(&path);
     let symlinks = effective_worktree_symlinks(repo, state_dir);
     let (dirty, _) =
         check_worktree_dirty_status_with_options(repo, &path, &symlinks, allow_ignored)?;
@@ -831,9 +831,9 @@ pub fn remove_worktree_git_with_options(
     let pr_merged = state_dir
         .and_then(|dir| krill_proto::orchestration::WorktreeStore::load(dir).ok())
         .and_then(|store| {
-            store
-                .pr_states
-                .get(&pre_key)
+            pre_aliases
+                .iter()
+                .find_map(|key| store.pr_states.get(key))
                 .and_then(|s| CleanupPrState::parse(s))
         })
         == Some(CleanupPrState::Merged);
@@ -1355,11 +1355,21 @@ fn load_metadata_store(state_dir: &Path) -> Option<MetadataStore> {
 
 fn path_aliases(worktree: &Path) -> Vec<String> {
     let mut out = vec![worktree.to_string_lossy().into_owned()];
-    if let Ok(canon) = krill_proto::os::canonicalize(worktree) {
+    for canon in [
+        fs::canonicalize(worktree).ok(),
+        krill_proto::os::canonicalize(worktree).ok(),
+    ]
+    .into_iter()
+    .flatten()
+    {
         let s = canon.to_string_lossy().into_owned();
         if !out.contains(&s) {
             out.push(s);
         }
+    }
+    let key = krill_proto::orchestration::worktree_key(worktree);
+    if !out.contains(&key) {
+        out.push(key);
     }
     if let Ok(rest) = worktree.strip_prefix("/private") {
         let s = Path::new("/").join(rest).to_string_lossy().into_owned();
