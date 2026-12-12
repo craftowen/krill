@@ -11389,8 +11389,16 @@ value = "{}"
             .filter_map(|e| e.ok().map(|e| e.file_name()))
             .collect();
 
-        // 1x1 valid PNG bytes, base64-encoded.
-        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        // 1x1 valid PNG bytes + unique per-test probe trailer so parallel tests sharing
+        // `$TMPDIR/krill-paste` (`attach_put` `.partial` files or other `photo` tests) never race.
+        let mut probe_bytes = decode_base64(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+        )
+        .unwrap();
+        probe_bytes.extend_from_slice(
+            format!("agy-auth-probe-{}-{}", std::process::id(), unix_ms()).as_bytes(),
+        );
+        let png_b64 = crate::mobile::ws::base64(&probe_bytes, false);
         let reply: Value = serde_json::from_str(
             &backend.request(
                 &json!({
@@ -11420,7 +11428,15 @@ value = "{}"
             .collect();
         let leaked: Vec<_> = after
             .difference(&before)
-            .filter(|name| name.to_string_lossy().starts_with("mobile-"))
+            .filter(|name| {
+                let s = name.to_string_lossy();
+                s.starts_with("mobile-")
+                    && Path::new(s.as_ref())
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+                    && fs::read(paste_dir.join(name)).ok().as_deref()
+                        == Some(probe_bytes.as_slice())
+            })
             .collect();
         assert!(leaked.is_empty(), "leaked temp photo files: {leaked:?}");
         drop(peer);
@@ -14145,7 +14161,7 @@ value = "{}"
             .create_bot(
                 CreateBotParams {
                     name: "IsoBot".to_owned(),
-                    agent_id: "__missing_test_agent__".to_owned(),
+                    agent_id: "claude".to_owned(),
                     description: String::new(),
                     emoji: None,
                     avatar: None,
@@ -14231,7 +14247,7 @@ value = "{}"
         }
 
         // Non-empty prompt on non-resumable secondary or unbound session forces a fresh isolated session
-        // (`reuse_home = false`, hitting `__missing_test_agent__` spawn refusal instead of injecting into live Home).
+        // (`reuse_home = false`, hitting `host_unsupported` no-holder spawn refusal instead of injecting into live Home).
         for target_sid in [dead_chat_sid.0, 99_999] {
             let isolated: Value = serde_json::from_str(
                 &backend.request(
@@ -14247,7 +14263,7 @@ value = "{}"
             .unwrap();
             assert_eq!(isolated["ok"], false, "{isolated}");
             assert_eq!(
-                isolated["data"]["refusal"]["code"], "unknown_agent",
+                isolated["data"]["refusal"]["code"], "host_unsupported",
                 "secondary/unbound prompt must spawn a fresh session rather than reusing live Home: {isolated}"
             );
             let home_last_prompt = crate::session::lock(mgr.runtime().sessions_for_test())

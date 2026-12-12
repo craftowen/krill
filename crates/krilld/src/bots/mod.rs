@@ -12394,6 +12394,12 @@ mod tests {
         use krill_proto::os::net::UnixStream;
 
         let state = temp_state("reset-home-recover");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(
+            state.join("agents.toml"),
+            "[agent.claude]\nname = \"Claude Code\"\nlaunch = [\"/bin/sh\"]\n",
+        )
+        .unwrap();
         let (daemon_end, holder_end) = UnixStream::pair().unwrap();
         let mut holder_link = Link::new(OwnedFd::from(holder_end));
         for msg in [
@@ -12523,21 +12529,22 @@ mod tests {
                 prompt: "Hello after reset".to_owned(),
             },
         );
-        let _keep_new_pty_alive = peer_rx.recv().unwrap();
-        let new_home_sid = holder_worker.join().unwrap();
-        match first_resp {
+        let (got_bot, got_sid, got_pid) = match first_resp {
             BotRpcResponse::SessionStarted {
-                bot_id: got_bot,
-                session_id: got_sid,
-                pid: got_pid,
-            } => {
-                assert_eq!(got_bot, bot.id);
-                assert_eq!(got_sid, new_home_sid);
-                assert_ne!(got_sid, old_home_sid);
-                assert_eq!(got_pid, expected_pid);
-            }
+                bot_id,
+                session_id,
+                pid,
+            } => (bot_id, session_id, pid),
             other => panic!("expected SessionStarted for recovered reset Home, got {other:?}"),
-        }
+        };
+        let _keep_new_pty_alive = peer_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let new_home_sid = holder_worker.join().unwrap();
+        assert_eq!(got_bot, bot.id);
+        assert_eq!(got_sid, new_home_sid);
+        assert_ne!(got_sid, old_home_sid);
+        assert_eq!(got_pid, expected_pid);
         assert_eq!(
             mgr.runtime.session_kind(new_home_sid),
             Some(BotSessionKind::Home)

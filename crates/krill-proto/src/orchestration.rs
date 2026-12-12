@@ -4007,7 +4007,7 @@ pub fn worktree_key(cwd: &Path) -> String {
         .and_then(|s| strip_workspace_instance(s).filter(|_| !cwd.exists()))
         .map(PathBuf::from);
     let cwd = cleaned.as_deref().unwrap_or(cwd);
-    let path = crate::os::canonicalize(cwd).unwrap_or_else(|_| crate::path::normalize(cwd));
+    let path = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let root = path
         .ancestors()
         .find(|ancestor| ancestor.join(".git").exists())
