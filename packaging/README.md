@@ -19,6 +19,7 @@ python3 packaging/nightly.py status        # launchd 등록과 최근 실행 결
 python3 packaging/nightly.py uninstall     # 예약 해제, 로그·검사 기록 보존
 # 수동 릴리스: 설치된 실행기를 세션과 분리해 지금 실행하고 바로 돌아온다(사유는 보호 ref push 기록):
 python3 "$HOME/Library/Application Support/dev.krill.nightly/nightly.py" start --reason '<사용자 릴리스 지시>'
+python3 "$HOME/Library/Application Support/dev.krill.nightly/nightly.py" start --version 0.5.0 --reason '<사용자 마이너/메이저 릴리스 지시>'
 ```
 
 수동 릴리스도 예약 실행과 같은 실행기·전용 clone·후보 브랜치 `release/nightly`를 쓴다. 릴리스마다 새 브랜치를 만들면 GitHub Actions 캐시가 브랜치별이라 CI가 처음부터 컴파일한다(v0.4.24 후보 CI 42분, `release/nightly`는 18~37분). `start`는 새 세션(setsid)으로 실행기를 띄워 터미널이나 에이전트가 끝나도 계속 진행하고, 진행 상황은 `status.json`과 로그에 남는다. 이미 실행 중이면 거부한다. 실패하면 원인을 `dev`에서 고친 뒤 같은 명령을 다시 실행한다. dev가 그대로면 같은 후보와 유효한 검사 결과를 이어 쓰고, 바뀌었으면 새 후보를 만든다. 실행기(`packaging/nightly.py`)를 수정했으면 먼저 `install`로 설치본을 갱신한다.

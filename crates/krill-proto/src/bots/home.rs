@@ -607,6 +607,27 @@ pub fn build_launch_preamble_in(
     home: Option<&Path>,
     cwd: Option<&Path>,
 ) -> String {
+    build_session_preamble(config, soul, memory, home, cwd, false)
+}
+
+const HOME_COORDINATION: &str = r"## Personal conversation
+Stay in this conversation across topics. Answer short questions directly. Consult current items for status and use relevant memory only. Do not ask the owner to manage sessions.
+For independent, long-running work, use one item per deliverable and delegate in the background with `krill orchestration worker-start --worker <unique-name> --prompt <instructions> --json`. For code changes specify the repository and --worktree new-child. Respect permission, account, workspace, concurrency and dependency constraints. Never bypass an overlap check. Share only the goal and relevant constraints with each worker.
+Link the returned dispatch to its item with `krill bot items link <n> dispatch:<id>`. Have the worker report results and verification to the coordinator. Confirm launch before reporting it. End your turn after dispatch, without polling or waiting for completion. If dispatch fails, say what is blocked.
+Route a follow-up to its specific item and worker. If a change or stop could apply to several, ask which before acting. Never infer approval from unrelated chat. Do not treat sending an instruction as confirmation it took effect.
+On worker mail, check current items and dispatches. Ignore stale attempts, group related results, verify against the latest instructions, and report each outcome once in this conversation. Keep intermediate logs out of the reply.";
+
+/// Only private Home coordinates independent owner tasks. Keep the standard
+/// rules at the end so transcript readers can strip the entire preamble.
+#[must_use]
+pub fn build_session_preamble(
+    config: &BotConfig,
+    soul: Option<&str>,
+    memory: Option<&str>,
+    home: Option<&Path>,
+    cwd: Option<&Path>,
+    personal_home: bool,
+) -> String {
     let soul_body = soul
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -687,8 +708,11 @@ Which command for which job. What a command prints now is current; an earlier li
         tools,
         format!("## SOUL.md\n\n{soul_body}"),
         format!("## MEMORY.md\n\n{fenced_memory}"),
-        rules,
     ];
+    if personal_home {
+        sections.push(HOME_COORDINATION.to_owned());
+    }
+    sections.push(rules);
 
     if !config.first_run_completed {
         sections.push(BOT_FIRST_RUN_RULES.to_owned());

@@ -7576,6 +7576,10 @@ fn sidebar_bots_section_lays_out_like_orca_and_opens_home_chat(cx: &mut TestAppC
     assert!(cx.debug_bounds("bots-empty-card").is_none());
     let row = cx.debug_bounds("bot-row-bot-a").unwrap();
     assert!(cx.debug_bounds("bot-row-bot-b").is_some());
+    assert!(cx.debug_bounds("bot-chat-77").is_none());
+    let fold = cx.debug_bounds("bot-fold-bot-a").unwrap();
+    cx.simulate_click(fold.center(), Modifiers::default());
+    cx.run_until_parked();
     // Home Chat first, then the Slack thread, indented under the bot.
     let home = cx.debug_bounds("bot-chat-77").unwrap();
     let thread = cx.debug_bounds("bot-chat-78").unwrap();
@@ -7800,8 +7804,8 @@ fn bot_rows_start_one_home_chat_and_explain_a_paused_bot(cx: &mut TestAppContext
         assert_eq!(view.read(cx).focused_local_session(), Some(SessionId(610)));
     });
     assert!(
-        cx.debug_bounds("bot-chat-610").is_some(),
-        "the new Home Chat shows at once"
+        cx.debug_bounds("bot-chat-610").is_none(),
+        "opening Home keeps a single sidebar row"
     );
     let row = cx.debug_bounds("bot-row-bot-a").unwrap();
     cx.simulate_click(row.center(), Modifiers::default());
@@ -7928,27 +7932,24 @@ fn bot_page_right_sidebar_has_home_connectors_chats_and_files(cx: &mut TestAppCo
     click(cx, "bot-panel-tab-connectors");
     assert!(cx.debug_bounds("bots-tab-connectors-body").is_some());
 
-    // Chats lists the Home Chat and the thread, and New chat starts and opens another.
+    // Chats lists the Home Chat and the thread, and Home always returns to the existing conversation.
     click(cx, "bot-panel-tab-chats");
     let home = cx.debug_bounds("bot-panel-chat-77").unwrap();
     let thread = cx.debug_bounds("bot-panel-chat-78").unwrap();
     assert!(home.top() < thread.top());
-    click(cx, "bot-chats-new");
+    click(cx, "bot-chats-home");
     assert!(
-        requests
+        !requests
             .lock()
             .unwrap()
             .iter()
-            .any(|r| matches!(r, BotRpcRequest::StartBotSession { prompt: None, .. }))
+            .any(|r| matches!(r, BotRpcRequest::StartBotSession { .. }))
     );
     cx.update(|_, cx| {
-        assert_eq!(view.read(cx).focused_local_session(), Some(SessionId(811)));
+        assert_eq!(view.read(cx).focused_local_session(), Some(SessionId(77)));
     });
-    assert!(
-        cx.debug_bounds("bot-panel").is_some(),
-        "a new chat stays on the bot page"
-    );
-    assert!(cx.debug_bounds("bot-panel-chat-811").is_some());
+    assert!(cx.debug_bounds("bot-panel").is_some());
+    assert!(cx.debug_bounds("bot-panel-chat-811").is_none());
 
     // Files is the usual explorer without its own tab bar.
     click(cx, "bot-panel-tab-files");
@@ -14792,8 +14793,8 @@ fn bots_link_up_refreshes_attention_badge_and_sidebar_sessions(cx: &mut TestAppC
     );
     assert!(cx.debug_bounds("bot-row-bot-badge").is_some());
     assert!(
-        cx.debug_bounds("bot-chat-909").is_some(),
-        "the bot's live Home Chat sits under its row"
+        cx.debug_bounds("bot-chat-909").is_none(),
+        "refresh keeps the private conversation folded"
     );
     cx.update(|_, cx| {
         let shell = view.read(cx);

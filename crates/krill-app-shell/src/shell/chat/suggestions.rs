@@ -11,15 +11,14 @@ use gpui_kit_assets::IconName;
 use krill_app_core::i18n::catalog::chat as ctext;
 use krill_app_core::i18n::{Language, Message};
 use krill_app_core::ui;
-use krill_proto::agent_history::{ChatItem, ChatItemKind};
+use krill_proto::agent_history::ChatItemKind;
 
 use super::super::{PaneId, Shell};
-use super::turn_diff::{self, TurnDiffSummary};
-use super::{ChatKey, body};
+use super::turn_diff::TurnDiffSummary;
+use super::{ChatKey, body, keywords};
 
-const MAX_SUGGESTIONS: usize = 3;
+const MAX_SUGGESTIONS: usize = 2;
 const MAX_EXPLICIT_SUGGESTION_CHARS: usize = 120;
-const MIN_GENERAL_REPLY_CHARS: usize = 20;
 const MAX_SUGGESTION_PARSE_BYTES: usize = 64 * 1024;
 const MAX_SUGGESTIONS_CACHE_ENTRIES: usize = 64;
 
@@ -183,110 +182,81 @@ pub(super) fn parse_explicit_suggestions(text: &str) -> Vec<PromptSuggestion> {
     out
 }
 
-fn turn_has_errors(assistant_text: &str, turn_items: &[Arc<ChatItem>]) -> bool {
-    if turn_items.iter().any(|item| {
-        matches!(item.kind, ChatItemKind::ToolResult | ChatItemKind::ToolCall) && item.is_error
-    }) {
-        return true;
-    }
-    let lower = assistant_text.to_ascii_lowercase();
-    [
-        "test result: failed",
-        "tests failed",
-        "failing test",
-        "assertion failed",
-        "assertionerror",
-        "error[e",
-        "compilation failed",
-        "build failed",
-        "panicked at",
-        "traceback (most recent call last)",
-        "exit code 1",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-}
-
 fn turn_presents_plan_or_options(assistant_text: &str) -> bool {
-    let lower = assistant_text.to_ascii_lowercase();
-    let has_keyword = [
-        "## plan",
-        "### plan",
-        "implementation plan",
-        "proposed plan",
-        "next steps:",
-        "option 1",
-        "option a",
-        "approach 1",
-        "alternatives:",
-        "which option",
-        "would you like me to proceed",
-        "shall i proceed",
-        "should i proceed",
-        "ready to proceed",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle));
-    if has_keyword {
-        return true;
-    }
-    let numbered_lines = assistant_text
-        .lines()
-        .filter(|line| {
-            let t = line.trim_start();
-            t.starts_with("1. ") || t.starts_with("2. ") || t.starts_with("3. ")
-        })
-        .count();
-    numbered_lines >= 2 && assistant_text.trim_end().ends_with('?')
+    keywords::PLAN_OR_OPTIONS_KEYWORDS
+        .iter()
+        .any(|needle| assistant_text.contains(needle))
 }
 
-fn turn_has_code_blocks(assistant_text: &str) -> bool {
-    assistant_text.contains("```") || assistant_text.contains("~~~")
-}
-
-/// Derives 2-3 contextual, localized follow-up suggestions from the latest completed assistant turn.
+/// Only suggest actions supported by the request and the answer. Tool failures can be
+/// transient, and a successful non-code task can involve any number of shell commands.
 pub(super) fn derive_suggestions(
     assistant_text: &str,
-    turn_items: &[Arc<ChatItem>],
+    request: &str,
     diff_summary: Option<&TurnDiffSummary>,
     lang: Language,
 ) -> Vec<PromptSuggestion> {
     let mut out = parse_explicit_suggestions(assistant_text);
-    if out.len() >= 2 {
-        out.truncate(MAX_SUGGESTIONS);
+    if !out.is_empty() {
         return out;
     }
-
-    let bounded = bounded_utf8_prefix(assistant_text, MAX_SUGGESTION_PARSE_BYTES);
-    let has_edits = diff_summary.is_some_and(|d| !d.is_empty());
-    let has_errors = turn_has_errors(bounded, turn_items);
-    let has_plan = turn_presents_plan_or_options(bounded);
-    let has_code = turn_has_code_blocks(bounded);
-
-    if has_errors {
-        push_msg(&mut out, &ctext::SUGGESTION_FIX_TESTS, lang);
-        push_msg(&mut out, &ctext::SUGGESTION_EXPLAIN_ROOT_CAUSE, lang);
-        if has_edits {
-            push_msg(&mut out, &ctext::SUGGESTION_REVIEW_DIFF, lang);
-        } else {
-            push_msg(&mut out, &ctext::SUGGESTION_VERIFY_FIX, lang);
+    let reply =
+        bounded_utf8_prefix(assistant_text, MAX_SUGGESTION_PARSE_BYTES).to_ascii_lowercase();
+    let request = bounded_utf8_prefix(request, MAX_SUGGESTION_PARSE_BYTES).to_ascii_lowercase();
+    let mentions = |text: &str, words: &[&str]| words.iter().any(|w| text.contains(w));
+    let mut add = |msg| push_msg(&mut out, msg, lang);
+    if mentions(&request, keywords::FINANCE_REQUEST_KEYWORDS)
+        && mentions(&reply, keywords::FINANCE_REPLY_KEYWORDS)
+        && reply.contains(|c: char| c.is_ascii_digit())
+    {
+        if mentions(&reply, keywords::LOSS_KEYWORDS)
+            && !mentions(&reply, keywords::NO_LOSS_KEYWORDS)
+        {
+            add(&ctext::SUGGESTION_LOSS);
         }
-    } else if has_edits {
-        push_msg(&mut out, &ctext::SUGGESTION_RUN_TESTS, lang);
-        push_msg(&mut out, &ctext::SUGGESTION_REVIEW_DIFF, lang);
-        push_msg(&mut out, &ctext::SUGGESTION_COMMIT_CHANGES, lang);
-    } else if has_plan {
-        push_msg(&mut out, &ctext::SUGGESTION_PROCEED_PLAN, lang);
-        push_msg(&mut out, &ctext::SUGGESTION_SHOW_ALTERNATIVES, lang);
-    } else if has_code {
-        push_msg(&mut out, &ctext::SUGGESTION_EXPLAIN_CODE, lang);
-        push_msg(&mut out, &ctext::SUGGESTION_ADD_TESTS, lang);
-    } else if bounded.trim().chars().count() >= MIN_GENERAL_REPLY_CHARS {
-        push_msg(&mut out, &ctext::SUGGESTION_SUMMARIZE_NEXT, lang);
-        push_msg(&mut out, &ctext::SUGGESTION_EXPLAIN_CODE, lang);
+        add(&ctext::SUGGESTION_CALC);
+    } else if mentions(&request, keywords::WRITING_REQUEST_KEYWORDS)
+        && mentions(&reply, keywords::WRITING_REPLY_KEYWORDS)
+    {
+        add(&ctext::SUGGESTION_CHANGES);
+        add(&ctext::SUGGESTION_SHORTEN);
+    } else if mentions(&request, keywords::COMPARE_REQUEST_KEYWORDS)
+        && mentions(&reply, keywords::COMPARE_REPLY_KEYWORDS)
+    {
+        add(&ctext::SUGGESTION_COMPARE);
+    } else if turn_presents_plan_or_options(&reply) {
+        add(&ctext::SUGGESTION_PROCEED_PLAN);
+        add(&ctext::SUGGESTION_SHOW_ALTERNATIVES);
+    } else if mentions(&request, keywords::BUILD_TEST_REQUEST_KEYWORDS)
+        && mentions(&reply, keywords::TEST_FAIL_REPLY_KEYWORDS)
+        && !mentions(&reply, keywords::TEST_PASS_REPLY_KEYWORDS)
+    {
+        add(&ctext::SUGGESTION_FIX_TESTS);
+        add(&ctext::SUGGESTION_EXPLAIN_ROOT_CAUSE);
+    } else if let Some(diff) = diff_summary.filter(|d| !d.is_empty()) {
+        if diff.files.iter().any(|f| {
+            matches!(
+                f.path.rsplit_once('.').map(|(_, ext)| ext),
+                Some(
+                    "rs" | "ts"
+                        | "tsx"
+                        | "js"
+                        | "jsx"
+                        | "py"
+                        | "go"
+                        | "java"
+                        | "swift"
+                        | "cpp"
+                        | "c"
+                        | "rb"
+                        | "kt"
+                )
+            )
+        }) {
+            add(&ctext::SUGGESTION_RUN_TESTS);
+        }
+        add(&ctext::SUGGESTION_REVIEW_DIFF);
     }
-
-    out.truncate(MAX_SUGGESTIONS);
     out
 }
 
@@ -320,15 +290,14 @@ impl Shell {
             .logs
             .get(key)
             .and_then(|log| {
-                let turn_slice =
-                    turn_diff::turn_slice_for_assistant(log.base_index, &log.items, abs_idx)?;
-                let assistant_item = turn_slice.last()?;
-                if assistant_item.kind != ChatItemKind::Assistant {
+                let rel = abs_idx.checked_sub(log.base_index)?;
+                let assistant_item = log.items.get(rel)?;
+                if assistant_item.kind != ChatItemKind::Assistant || assistant_item.is_error {
                     return None;
                 }
                 Some(derive_suggestions(
                     &assistant_item.text,
-                    turn_slice,
+                    log.request_before(abs_idx).unwrap_or_default(),
                     diff_summary.as_deref(),
                     lang,
                 ))
@@ -471,21 +440,36 @@ impl Shell {
 mod tests {
     use super::*;
 
-    fn assistant(text: &str) -> Arc<ChatItem> {
-        Arc::new(ChatItem {
-            kind: ChatItemKind::Assistant,
-            text: text.to_owned(),
-            ..ChatItem::default()
-        })
-    }
+    use super::super::turn_diff;
+    #[cfg(unix)]
+    use krill_proto::agent_history::ChatItem;
 
-    fn tool_error(text: &str) -> Arc<ChatItem> {
-        Arc::new(ChatItem {
-            kind: ChatItemKind::ToolResult,
-            is_error: true,
-            text: text.to_owned(),
-            ..ChatItem::default()
-        })
+    #[test]
+    fn reports_and_prose_never_inherit_test_actions_from_commands() {
+        let chips = derive_suggestions(
+            "총 손익은 15달러 손실",
+            "이번 달 수익이 얼마야?",
+            None,
+            Language::Ko,
+        );
+        assert_eq!(chips.len(), 2);
+        assert_eq!(chips[0].prompt, "손실이 난 이유를 설명해줘");
+        assert!(
+            derive_suggestions(
+                "Here is a perfectly ordinary answer.",
+                "Hello",
+                None,
+                Language::En
+            )
+            .is_empty()
+        );
+        assert!(
+            derive_suggestions("Tests failed, then passed.", "test", None, Language::En).is_empty()
+        );
+        assert_eq!(
+            parse_explicit_suggestions("[suggestion: A][suggestion: B][suggestion: C]").len(),
+            2
+        );
     }
 
     #[test]
@@ -500,30 +484,26 @@ mod tests {
             total_added: 4,
             total_deleted: 1,
         };
-        let items = vec![assistant("Updated lib.rs")];
-        let en = derive_suggestions("Updated lib.rs", &items, Some(&diff), Language::En);
-        assert_eq!(en.len(), 3);
+        let en = derive_suggestions("Updated lib.rs", "refactor", Some(&diff), Language::En);
+        assert_eq!(en.len(), 2);
         assert_eq!(en[0].label, "Run tests");
         assert_eq!(en[1].label, "Review diff");
-        assert_eq!(en[2].label, "Commit changes");
 
-        let ko = derive_suggestions("Updated lib.rs", &items, Some(&diff), Language::Ko);
-        assert_eq!(ko.len(), 3);
+        let ko = derive_suggestions("Updated lib.rs", "refactor", Some(&diff), Language::Ko);
+        assert_eq!(ko.len(), 2);
         assert_eq!(ko[0].label, "테스트 실행해줘");
     }
 
     #[test]
     fn derives_error_and_plan_suggestions() {
-        let err_items = vec![tool_error("assertion failed"), assistant("Tests failed.")];
-        let err_chips = derive_suggestions("Tests failed.", &err_items, None, Language::En);
-        assert_eq!(err_chips.len(), 3);
+        let err_chips = derive_suggestions("Tests failed.", "run tests", None, Language::En);
+        assert_eq!(err_chips.len(), 2);
         assert_eq!(err_chips[0].label, "Fix failing tests");
         assert_eq!(err_chips[1].label, "Explain root cause");
 
         let plan_text =
             "## Plan\n1. Refactor parser\n2. Add unit tests\nWould you like me to proceed?";
-        let plan_items = vec![assistant(plan_text)];
-        let plan_chips = derive_suggestions(plan_text, &plan_items, None, Language::En);
+        let plan_chips = derive_suggestions(plan_text, "make a plan", None, Language::En);
         assert_eq!(plan_chips.len(), 2);
         assert_eq!(plan_chips[0].label, "Proceed with this plan");
         assert_eq!(plan_chips[1].label, "Show alternatives");
@@ -532,7 +512,7 @@ mod tests {
     #[test]
     fn parses_explicit_inline_and_fenced_suggestions() {
         let inline = "Done!\n[suggestion: Benchmark startup]\n<!-- suggestion: Profile memory -->";
-        let chips = derive_suggestions(inline, &[assistant(inline)], None, Language::En);
+        let chips = derive_suggestions(inline, "", None, Language::En);
         assert_eq!(chips.len(), 2);
         assert_eq!(chips[0].prompt, "Benchmark startup");
         assert_eq!(chips[1].prompt, "Profile memory");
@@ -680,7 +660,8 @@ mod tests {
             "clicking a suggestion chip must NOT auto-submit"
         );
 
-        // Clicking a chip when unsent draft text exists appends on a new line instead of clobbering.
+        assert!(cx.debug_bounds("chat-suggestion-chips").is_none());
+        // A click already in flight must preserve a newly typed draft.
         let second_click_draft = {
             let key = super::super::local_key(SESSION);
             let input = shell.read_with(cx, |shell, _| {
@@ -692,8 +673,12 @@ mod tests {
                 });
             });
             cx.run_until_parked();
-            let chip = cx.debug_bounds("chat-suggestion-chip").unwrap();
-            cx.simulate_click(chip.center(), Modifiers::default());
+            assert!(cx.debug_bounds("chat-suggestion-chips").is_none());
+            cx.update(|window, cx| {
+                shell.update(cx, |shell, cx| {
+                    shell.apply_suggestion_chip(&key, &draft, window, cx);
+                });
+            });
             cx.run_until_parked();
             shell.read_with(cx, |shell, cx| {
                 shell

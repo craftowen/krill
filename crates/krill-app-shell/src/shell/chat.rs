@@ -46,6 +46,8 @@ mod code_view;
 mod composer;
 mod images;
 mod inline_visual;
+mod keywords;
+mod presentation;
 mod prompt;
 #[cfg(test)]
 mod prompt_tests;
@@ -291,6 +293,9 @@ pub(crate) struct SessionChatLog {
     expanded_steps: BTreeSet<usize>,
     expanded_user_messages: BTreeSet<usize>,
     expanded_notices: BTreeSet<usize>,
+    detailed_view: bool,
+    expanded_replies: BTreeSet<usize>,
+    more_actions: Option<usize>,
     wrapped_code: BTreeSet<(usize, usize)>,
     expanded_turn_diffs: BTreeSet<usize>,
     visual_source_mode: BTreeSet<(usize, usize)>,
@@ -316,7 +321,7 @@ pub(crate) struct SessionChatLog {
     /// Arrival timestamps (epoch ms) observed for live incremental `User` items whose wire payload
     /// omitted `item.at`, preventing bot `ItemNote` rows from jumping when a new prompt lands.
     observed_user_at_ms: BTreeMap<usize, u64>,
-    /// A bot chat folds each settled turn behind its answer (Orca); `None` elsewhere.
+    /// Simple view groups settled activity under the prompt that started it.
     turn_fold: Option<work_run::TurnFold>,
     /// Carried over across an in-place account switch: keep existing rows visible until the
     /// replacement session returns its first bound/non-empty transcript, then replace cleanly.
@@ -334,6 +339,18 @@ pub(crate) struct SessionChatLog {
 }
 
 impl SessionChatLog {
+    fn request_before(&self, abs_idx: usize) -> Option<&str> {
+        let before = self.items.get(..abs_idx.checked_sub(self.base_index)?)?;
+        let item = before
+            .iter()
+            .rev()
+            .find(|item| item.kind == ChatItemKind::User)?;
+        let prompt = krill_proto::bots::strip_launch_preamble(&item.text).unwrap_or(&item.text);
+        (!work_run::is_context_cleared_marker(prompt)
+            && work_run::parse_inbound_notice(prompt).is_none())
+        .then_some(prompt)
+    }
+
     fn display_feed(&mut self) -> Arc<work_run::DisplayFeed> {
         Arc::clone(self.cached_feed.get_or_insert_with(|| {
             if self.items.is_empty() && self.item_notes.0.is_empty() {
@@ -528,6 +545,9 @@ impl SessionChatLog {
         self.expanded_steps.clear();
         self.expanded_user_messages.clear();
         self.expanded_notices.clear();
+        self.expanded_replies.clear();
+        self.more_actions = None;
+        self.turn_fold = None;
         self.wrapped_code.clear();
         self.expanded_turn_diffs.clear();
         self.visual_source_mode.clear();
@@ -629,6 +649,11 @@ impl SessionChatLog {
             .into_iter()
             .map(|idx| idx.saturating_add(delta))
             .collect();
+        self.expanded_replies = std::mem::take(&mut self.expanded_replies)
+            .into_iter()
+            .map(|idx| idx.saturating_add(delta))
+            .collect();
+        self.more_actions = self.more_actions.map(|idx| idx.saturating_add(delta));
         self.wrapped_code = std::mem::take(&mut self.wrapped_code)
             .into_iter()
             .map(|(idx, code)| (idx.saturating_add(delta), code))
@@ -693,6 +718,11 @@ impl SessionChatLog {
             self.expanded_steps.retain(|index| *index >= base);
             self.expanded_user_messages.retain(|index| *index >= base);
             self.expanded_notices.retain(|index| *index >= base);
+            self.expanded_replies.retain(|index| *index >= base);
+            self.more_actions = self.more_actions.filter(|idx| *idx >= base);
+            if let Some(fold) = &mut self.turn_fold {
+                fold.expanded.retain(|index| *index >= base);
+            }
             self.wrapped_code.retain(|(index, _)| *index >= base);
             self.expanded_turn_diffs.retain(|index| *index >= base);
             self.visual_source_mode.retain(|(index, _)| *index >= base);
@@ -880,6 +910,7 @@ type InlineVisualCacheEntry = (
 pub(crate) struct ChatState {
     /// Each bot's item changes, as chat lines, and when they were read (Orca's item note rows).
     pub(super) bot_notes: BTreeMap<BotKey, (std::time::Instant, Vec<BotNote>)>,
+    pub(super) home_work: BTreeMap<BotKey, worker_dock::HomeWork>,
     pub(super) bot_notes_tasks: BTreeMap<BotKey, Task<()>>,
     /// Each bot's SOUL.md first paragraph, the persona line its empty chat says (Orca).
     pub(super) bot_souls: BTreeMap<BotKey, String>,
@@ -2297,6 +2328,20 @@ impl Shell {
                     let previous = this.chat.bot_notes.remove(&task_bot_key).map(|(_, n)| n);
                     let notes = match (items, memory) {
                         (Ok(BotRpcResponse::Items(items)), memory) => {
+                            let now = this.chat_now_epoch_ms();
+                            let work = worker_dock::HomeWork::from_statuses(
+                                items
+                                    .iter()
+                                    .filter(|item| {
+                                        item.owner_bot_id == task_bot_key.1
+                                            && item
+                                                .snoozed_until_ms
+                                                .is_none_or(|until| until <= now)
+                                    })
+                                    .map(|item| item.status),
+                            );
+                            changed |= this.chat.home_work.insert(task_bot_key.clone(), work)
+                                != Some(work);
                             let mut notes = bot_notes(&items);
                             if let Ok(BotRpcResponse::MemoryHistory(entries)) = memory {
                                 notes.extend(memory_notes(&entries));
@@ -8876,6 +8921,7 @@ impl Shell {
                 }
                 // Read the cards again now rather than on the next refresh.
                 this.chat.bot_notes.retain(|(h, _), _| h != &host);
+                this.chat.home_work.retain(|(h, _), _| h != &host);
                 cx.notify();
             })
             .ok();
@@ -8947,6 +8993,7 @@ impl Shell {
                     this.notice = Some(err);
                 }
                 this.chat.bot_notes.retain(|(h, _), _| h != &host);
+                this.chat.home_work.retain(|(h, _), _| h != &host);
                 this.refresh_bots_for_host(&host, true, cx);
                 cx.notify();
             })

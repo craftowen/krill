@@ -1926,8 +1926,8 @@ impl Shell {
     ) -> gpui::Stateful<gpui::Div> {
         let compact = width <= COMPACT_CHATS_WIDTH;
         let q = self.bot_ui.panel.chat_query.trim().to_lowercase();
-        let new_host = bot.host.clone();
-        let new_id = bot.id.clone();
+        let home_host = bot.host.clone();
+        let home_id = bot.id.clone();
         let search = self.bot_ui.panel.chat_search.as_ref().map(|(input, _)| {
             div().flex_1().min_w_0().child(
                 Input::new(input).small().cleanable(true).prefix(
@@ -1937,32 +1937,32 @@ impl Shell {
                 ),
             )
         });
-        let new_disabled = bot.paused
+        let home_disabled = bot.paused
             || self
                 .bot_ui
                 .opening
                 .contains(&(bot.host.clone(), bot.id.clone()));
-        let new_btn = if compact {
-            Button::new("bot-chats-new")
-                .debug_selector(|| "bot-chats-new".into())
+        let home_btn = if compact {
+            Button::new("bot-chats-home")
+                .debug_selector(|| "bot-chats-home".into())
                 .outline()
                 .small()
                 .h(px(28.))
-                .icon(IconName::Plus)
-                .tooltip(text::BP_NEW_CHAT.get())
-                .accessibility_label(text::BP_NEW_CHAT.get())
-                .disabled(new_disabled)
+                .icon(Icon::new(gpui_kit_assets::IconName::House))
+                .tooltip(text::BP_BACK_HOME.get())
+                .accessibility_label(text::BP_BACK_HOME.get())
+                .disabled(home_disabled)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.start_bot_session_on(&new_host, new_id.clone(), None, cx);
+                    this.open_bot_home_on(&home_host, home_id.clone(), None, cx);
                 }))
         } else {
-            ui::secondary("bot-chats-new", text::BP_NEW_CHAT.get())
-                .debug_selector(|| "bot-chats-new".into())
+            ui::secondary("bot-chats-home", text::BP_BACK_HOME.get())
+                .debug_selector(|| "bot-chats-home".into())
                 .h(px(28.))
-                .icon(IconName::Plus)
-                .disabled(new_disabled)
+                .icon(Icon::new(gpui_kit_assets::IconName::House))
+                .disabled(home_disabled)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.start_bot_session_on(&new_host, new_id.clone(), None, cx);
+                    this.open_bot_home_on(&home_host, home_id.clone(), None, cx);
                 }))
         };
         let toolbar = div()
@@ -1973,7 +1973,7 @@ impl Shell {
             .px_0p5()
             .pb_2()
             .children(search)
-            .child(new_btn);
+            .child(home_btn);
         let now = super::bot_section::now_secs();
         let host = bot.host.clone();
         let orch = self.orch_snapshot_for(&host);

@@ -228,16 +228,7 @@ fn chat_card_copy_and_code_block_copy_write_clean_clipboard(cx: &mut TestAppCont
         cx.notify();
     });
     cx.run_until_parked();
-    let code_btn = cx
-        .debug_bounds("chat-copy-code")
-        .expect("code copy button should render");
-    cx.simulate_click(code_btn.center(), gpui::Modifiers::default());
-    cx.run_until_parked();
-    assert_eq!(
-        cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
-        Some("python3 -c 'print(123)'")
-    );
-
+    assert!(cx.debug_bounds("chat-copy-code").is_none());
     let item_btn = cx
         .debug_bounds("chat-copy-item")
         .expect("item copy button should render");
@@ -246,6 +237,21 @@ fn chat_card_copy_and_code_block_copy_write_clean_clipboard(cx: &mut TestAppCont
     assert_eq!(
         cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
         Some("실행하세요:\n```sh\npython3 -c 'print(123)'\n```")
+    );
+
+    let expand_btn = cx
+        .debug_bounds("chat-reply-expand")
+        .expect("code expand button should render");
+    cx.simulate_click(expand_btn.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    let code_btn = cx
+        .debug_bounds("chat-copy-code")
+        .expect("code copy button should render");
+    cx.simulate_click(code_btn.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+        Some("python3 -c 'print(123)'")
     );
 }
 
@@ -1682,7 +1688,7 @@ fn bot_chat_folds_settled_turns_behind_their_answer() {
             "run",
             "fixed",
             "thanks",
-            "bar:1:true:false"
+            "run"
         ]
     );
     assert_eq!(work_run::format_turn_duration(16), "16초");
@@ -3871,4 +3877,63 @@ fn p01_p02_g01_g3_reconcile_pasted_unbracketed_assistant_eviction_remote_skew_an
     assert_eq!(notes[0].note.status, BotItemStatus::Planned);
     assert_eq!(notes[1].note.status, BotItemStatus::Working);
     assert_eq!(notes[2].note.status, BotItemStatus::Done);
+}
+
+#[test]
+fn compact_replies_keep_all_answer_parts_and_rebase_disclosures() {
+    let mut log = SessionChatLog::default();
+    let rows = [
+        (ChatItemKind::User, "보고해줘"),
+        (ChatItemKind::ToolCall, "read"),
+        (ChatItemKind::Assistant, "요약"),
+        (ChatItemKind::Assistant, "상세"),
+    ];
+    log.append_and_trim(
+        rows.into_iter()
+            .map(|(kind, text)| ChatItem {
+                kind,
+                text: text.into(),
+                ..Default::default()
+            })
+            .collect(),
+        10,
+    );
+    log.set_turn_fold(Some((false, true)));
+    assert_eq!(log.request_before(3), Some("보고해줘"));
+    let feed = log.display_feed();
+    assert!(feed.rows().iter().any(|row| matches!(
+        row,
+        work_run::DisplayRow::TurnBar {
+            worked_secs: None,
+            folds: true,
+            ..
+        }
+    )));
+    assert_eq!(feed.rows().iter().filter(|row|matches!(row,work_run::DisplayRow::Item{item,..} if item.kind == ChatItemKind::Assistant)).count(),2);
+    log.expanded_replies.insert(2);
+    log.more_actions = Some(3);
+    log.rebase_by(6);
+    assert!(log.expanded_replies.contains(&8));
+    assert_eq!(log.more_actions, Some(9));
+    log.reset_transcript();
+    assert!(log.expanded_replies.is_empty());
+    assert!(log.more_actions.is_none());
+}
+
+#[test]
+fn simple_live_activity_does_not_echo_commands_or_paths() {
+    let feed = work_run::DisplayFeed::project(
+        0,
+        &[Arc::new(ChatItem {
+            kind: ChatItemKind::ToolCall,
+            tool_name: "Bash".into(),
+            text: "cat /private/work".into(),
+            ..Default::default()
+        })],
+    );
+    let work_run::DisplayRow::WorkRun(run) = &feed.rows()[0] else {
+        panic!("expected a work run")
+    };
+    assert_eq!(run.plain_activity(), ctext::WORK_TOOL.get());
+    assert!(run.running_tool_label().unwrap().contains("/private/work"));
 }

@@ -454,14 +454,20 @@ pub const DESKTOP_BOT_CAPABILITIES: &[&str] = krill_proto::bots::DESKTOP_BOT_CAP
 fn needs_desktop_capabilities(req: &BotRpcRequest) -> bool {
     matches!(
         req,
-        BotRpcRequest::ListItems { .. }
+        BotRpcRequest::StartBotSession { cwd: None, .. }
+            | BotRpcRequest::ListItems { .. }
             | BotRpcRequest::ListItemsPage { .. }
             | BotRpcRequest::GetBotItem { .. }
     )
 }
 
 fn wrap_with_desktop_capabilities(req: &BotRpcRequest) -> BotRpcRequest {
-    if needs_desktop_capabilities(req) {
+    if matches!(req, BotRpcRequest::StartBotSession { cwd: None, .. }) {
+        BotRpcRequest::WithCapabilities {
+            capabilities: vec![krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY.into()],
+            request: Box::new(req.clone()),
+        }
+    } else if needs_desktop_capabilities(req) {
         BotRpcRequest::WithCapabilities {
             capabilities: DESKTOP_BOT_CAPABILITIES
                 .iter()
@@ -1744,6 +1750,13 @@ mod tests {
             prompt: None,
         };
         assert_eq!(read_timeout_for(&start), BOT_RPC_PROMPT_TIMEOUT);
+        let home = wrap_with_desktop_capabilities(&start);
+        assert!(
+            matches!(&home, BotRpcRequest::WithCapabilities { capabilities, .. }
+            if capabilities == &[krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY])
+        );
+        assert!(!is_idempotent_read(&home));
+        assert_eq!(read_timeout_for(&home), BOT_RPC_PROMPT_TIMEOUT);
         let wrapped = BotRpcRequest::WithCapabilities {
             capabilities: vec!["items.waiting".into()],
             request: Box::new(answer),

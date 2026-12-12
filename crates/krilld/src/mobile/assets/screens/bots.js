@@ -401,34 +401,26 @@ const alreadyRunning = /^(.+) is already running$/i.exec(cleaned);
 if (alreadyRunning) return t("{0} is already running", alreadyRunning[1]);
 return t(cleaned);
 };
-const isHomeBotSession = (s) =>
-s?.kind
-? s.kind === "home"
-: !s?.link_id && /^home$/i.test(String(s?.label || "").trim());
 const isUserBotChat = (s) =>
-s?.kind
-? s.kind === "home" || s.kind === "chat"
-: !s?.link_id && !/\(group:/i.test(String(s?.label || ""));
+!!s && !s.link_id && !/\(group:/i.test(String(s.label || "")) &&
+(!s.kind || s.kind === "home" || s.kind === "chat");
+const isHomeBotSession = (s) =>
+isUserBotChat(s) && (s.kind ? s.kind === "home" : /^home$/i.test(String(s.label || "").trim()));
 const botSessionRank = (s) => (isHomeBotSession(s) ? 0 : isUserBotChat(s) ? 1 : 2);
 const sortBotSessions = (arr) =>
 (Array.isArray(arr) ? arr : []).slice().sort((a, b) => botSessionRank(a) - botSessionRank(b));
-function pickDefaultBotSession(sessions, preferredSid) {
-const sorted = sortBotSessions(sessions);
-const live = sorted.filter((s) => s?.live && Number(s.session_id) > 0);
-const pref = Number(preferredSid);
-if (Number.isSafeInteger(pref) && pref > 0 && live.some((s) => Number(s.session_id) === pref)) {
-return pref;
-}
-if (live.length) return Number(live[0].session_id);
-const exitedPref =
-Number.isSafeInteger(pref) && pref > 0
-? sorted.find((s) => !s?.live && Number(s.session_id) === pref && isUserBotChat(s))
-: null;
-if (exitedPref) return Number(exitedPref.session_id);
-const exitedHome = sorted.find(
-(s) => !s?.live && Number(s.session_id) > 0 && (isHomeBotSession(s) || isUserBotChat(s)),
-);
-return exitedHome ? Number(exitedHome.session_id) : null;
+function pickDefaultBotSession(sessions, preferredSid, selectedSid = null) {
+const chats = sortBotSessions(sessions).filter((s) =>
+isUserBotChat(s) && Number.isSafeInteger(Number(s.session_id)) && Number(s.session_id) > 0);
+const byId = (sid) => chats.find((s) => Number(s.session_id) === Number(sid));
+// A deliberate history selection stays put while mounted. On entry, a cached
+// secondary chat must never displace Home, even if Home is asleep.
+const preferred = byId(preferredSid);
+const home = chats.filter(isHomeBotSession);
+const picked = byId(selectedSid) ||
+(preferred?.live && isHomeBotSession(preferred) && preferred) ||
+home.find((s) => s.live) || home[0] || preferred || chats.find((s) => s.live) || chats[0];
+return picked ? Number(picked.session_id) : null;
 }
 function guardedAction(fn, getNodes, isDisabled) {
 let busy = false;
@@ -4254,10 +4246,7 @@ const tabCountAlert = el("span", undefined, "bot-tab-count-alert");
 tabCountAlert.hidden = true;
 tabCountAlert.setAttribute("aria-hidden", "true");
 tabCountBtn.append(tabCountBox, tabCountAlert);
-const tabAddBtn = button("", () => startOrOpenBotChat(undefined, { forceNew: true }), "bot-tab-side-cell bot-tab-add-cell");
-tabAddBtn.setAttribute("aria-label", t("New Chat"));
-tabAddBtn.append(ctx.icon("plus"));
-sessionTabBar.append(tabCell, tabCountBtn, tabAddBtn);
+sessionTabBar.append(tabCell, tabCountBtn);
 const statusNotice = el("div", undefined, "bot-chat-notices");
 const chatStage = el("div", undefined, "bot-chat-stage");
 screen.append(header, chatStage);
@@ -4677,7 +4666,7 @@ memActionsRow,
 );
 docSec.append(docHead);
 function liveBotSessions() {
-return sortBotSessions(botSessions).filter((s) => s.live);
+return sortBotSessions(botSessions).filter((s) => s.live && isUserBotChat(s));
 }
 function dormantUserChats() {
 return sortBotSessions(botSessions)
@@ -4687,10 +4676,6 @@ return sortBotSessions(botSessions)
 function currentLiveSessionIndex(live = liveBotSessions()) {
 const idx = live.findIndex((s) => Number(s.session_id) === Number(activeSessionId));
 return idx >= 0 ? idx : live.length ? 0 : -1;
-}
-function currentLiveSession(live = liveBotSessions()) {
-const idx = currentLiveSessionIndex(live);
-return idx >= 0 ? live[idx] : null;
 }
 function currentDisplayedSession(live = liveBotSessions()) {
 const curSid = Number(activeSessionId);
@@ -5113,12 +5098,9 @@ bot = allBots.find((b) => b.id === botId) || null;
 botSessions = allBotSessions.filter((s) => s.bot_id === botId);
 }
 if (h1 && bot?.name) h1.textContent = bot.name;
-const picked = pickDefaultBotSession(botSessions, activeSessionId || bucket.activeSessions.get(botId));
+const picked = pickDefaultBotSession(botSessions, bucket.activeSessions.get(botId), activeSessionId);
 if (picked) {
 activeSessionId = picked;
-chatRefusal = null;
-} else if (!activeSessionId && bucket.activeSessions.has(botId)) {
-activeSessionId = bucket.activeSessions.get(botId);
 chatRefusal = null;
 }
 return Boolean(exact || bot || activeSessionId);
@@ -5236,10 +5218,8 @@ throw Object.assign(Error(t("Starting chat…")), {
 definitive: true,
 });
 }
-const forceNew = Boolean(startOpts?.forceNew);
 const resumeSid = Number(startOpts?.sessionId);
 const hasResumeSid =
-!forceNew &&
 Number.isSafeInteger(resumeSid) &&
 resumeSid > 0;
 chatStarting = true;
@@ -5252,7 +5232,6 @@ res = await ctx.rpc({
 action: "bots.chat.open",
 bot_id: botId,
 ...(hasResumeSid ? { session_id: resumeSid } : {}),
-...(forceNew ? { force_new: true } : {}),
 ...(promptText ? { prompt: promptText } : {}),
 });
 } catch (openErr) {
@@ -5260,7 +5239,6 @@ if (hasResumeSid && /not resumable/i.test(String(openErr?.message || openErr || 
 res = await ctx.rpc({
 action: "bots.chat.open",
 bot_id: botId,
-force_new: true,
 ...(promptText ? { prompt: promptText } : {}),
 });
 } else {
@@ -5539,7 +5517,7 @@ ctx.go(slugRoute, true);
 return;
 }
 }
-activeSessionId = pickDefaultBotSession(botSessions, activeSessionId || bucket.activeSessions.get(botId));
+activeSessionId = pickDefaultBotSession(botSessions, bucket.activeSessions.get(botId), activeSessionId);
 if (activeSessionId) {
 chatRefusal = null;
 bucket.activeSessions.set(botId, Number(activeSessionId));
@@ -5615,7 +5593,7 @@ botSessions = allBotSessions.filter((s) => s.bot_id === botId);
 allGroups = grpRes?.groups || [];
 allRequests = [...(bucket.hub?.requests || allRequests).filter((r) => r.bot_id !== botId), ...requests];
 allStatuses = [...(bucket.hub?.statuses || allStatuses).filter((s) => s.bot_id !== botId), ...statuses];
-activeSessionId = pickDefaultBotSession(botSessions, activeSessionId || bucket.activeSessions.get(botId));
+activeSessionId = pickDefaultBotSession(botSessions, bucket.activeSessions.get(botId), activeSessionId);
 if (activeSessionId) {
 chatRefusal = null;
 bucket.activeSessions.set(botId, Number(activeSessionId));
@@ -6422,7 +6400,7 @@ await load(true);
 },
 );
 }
-if (live.length > 1 || dormant.length > 0) {
+if (live.length + dormant.length > 1) {
 actions.push({
 label: t("Switch chat"),
 action: () => openSessionsListSheet(),
@@ -6447,7 +6425,7 @@ ctx.sheet(lbl, actions, t(!isLive ? "Exited" : sess.working ? "Working" : "Activ
 function openSessionsListSheet() {
 const live = liveBotSessions();
 const dormant = dormantUserChats();
-const sheetTitle = live.length > 0 ? t("Chats ({0})", live.length) : t("Chats ({0})", dormant.length);
+const sheetTitle = t("Chats ({0})", live.length + dormant.length);
 ctx.sheet(sheetTitle, [], "", (body, sheetSignal) => {
 const grp = el("div", undefined, "sheet-group");
 if (!live.length) {
@@ -6541,17 +6519,6 @@ dormGrp.append(row);
 body.append(dormGrp);
 }
 const actionsGrp = el("div", undefined, "sheet-group");
-const newChatRow = button(
-t("New Chat"),
-() => {
-ctx.closeSheet?.();
-return startOrOpenBotChat(undefined, { forceNew: true });
-},
-"sheet-action provider",
-"plus",
-);
-newChatRow.disabled = !ready() || !!bot?.paused || chatStarting;
-actionsGrp.append(newChatRow);
 if (Number.isSafeInteger(Number(activeSessionId)) && Number(activeSessionId) > 0) {
 actionsGrp.append(
 button(
@@ -6571,26 +6538,19 @@ body.append(actionsGrp);
 function openBotMoreSheet() {
 const live = liveBotSessions();
 const dormant = dormantUserChats();
-const activeSess = currentLiveSession(live);
+const activeSess = live.find((s) => Number(s.session_id) === Number(activeSessionId));
 const curSid = Number(activeSessionId);
 const hasActiveSid = Number.isSafeInteger(curSid) && curSid > 0;
 const activeExited = hasActiveSid && isBotSessionExited(curSid);
-const workingTarget =
-(activeSess?.working ? activeSess : null) || live.find((s) => s.working) || null;
+const workingTarget = activeSess?.working ? activeSess : null;
 const actions = [];
-if (bot && !bot.paused) {
-actions.push({
-label: t("New Chat"),
-action: () => startOrOpenBotChat(undefined, { forceNew: true }),
-});
-}
 if (activeExited && !bot?.paused) {
 actions.push({
 label: t("Resume chat"),
 action: () => startOrOpenBotChat(undefined, { sessionId: curSid }),
 });
 }
-if (live.length > 1 || dormant.length > 0) {
+if (live.length + dormant.length > 1) {
 actions.push({
 label: t("Switch chat"),
 action: () => openSessionsListSheet(),
@@ -7228,7 +7188,9 @@ const curBotSess =
 (hasCurSid && botSessions.find((s) => Number(s.session_id) === curSid)) ||
 null;
 const curSnapSess = hasCurSid ? ctx.state.sessions?.get?.(curSid) || null : null;
-const working = live.some((s) => s.working);
+const workingItems = items.filter((item) =>
+item.owner_bot_id === botId && item.status === "working" && !isActivelySnoozed(item)).length;
+const working = workingItems > 0 || live.some((s) => s.working);
 // Header: avatar (20px) + bot name + 1-line sub meta + 2 icon buttons
 const avatarNode = renderAvatar(el, bot || { id: botId, name: botId }, avatars.get(botId));
 avatarNode.classList.add("bot-avatar-xs");
@@ -7263,7 +7225,7 @@ headerMetaDot.className = `status-dot ${metaTone} bot-header-meta-dot`;
 headerSub.textContent = !ready()
 ? t("Not connected")
 : bot
-? [refusalAgentLabel(bot.agent_id, t), t(statusWord)]
+? [refusalAgentLabel(bot.agent_id, t), statusWord === "Working" && workingItems ? t("{0} working", workingItems) : t(statusWord)]
 .filter(Boolean)
 .join(" · ")
 : loaded
@@ -7278,7 +7240,7 @@ panelBtn.setAttribute(
 needsCount > 0 ? t("Items, {0} need you", needsCount) : t("Items"),
 );
 panelBtn.classList.toggle("active", panelOpen);
-// Build top chrome stack: Header -> conditional 1-line needs strip (0px if 0) -> single 44px tab bar (>=1 live session) -> chatStage
+// Build top chrome stack: Header -> conditional 1-line needs strip (0px if 0) -> history switcher for multiple private chats -> chatStage
 const screenNodes = [header];
 if (needsCount > 0) {
 needsMsg.textContent =
@@ -7290,7 +7252,10 @@ if (activeOfferCards.length) {
 sync(offerStrip, activeOfferCards);
 screenNodes.push(offerStrip);
 }
-if (live.length > 0 || (hasCurSid && bot)) {
+// Keep returning owners on a single conversation. Historical sessions remain
+// available through More and show their title while explicitly selected.
+const historyCount = live.length + dormantUserChats().length;
+if (historyCount > 1 && (!isHomeBotSession(curBotSess) || live.filter(isHomeBotSession).length > 1)) {
 const displayed = currentDisplayedSession(live);
 const activeSess =
 displayed?.sess ||
@@ -7305,7 +7270,7 @@ tabPressBtn.setAttribute(
 "aria-label",
 `${activeLbl}, ${t(statusText)}`,
 );
-const tabCount = live.length || botSessions.length || 1;
+const tabCount = historyCount;
 tabCountBox.textContent = String(tabCount);
 const otherAlert = live.some(
 (s) => Number(s.session_id) !== Number(activeSess.session_id) && (s.working || s.needs_you || s.state === "Waiting"),
@@ -7316,7 +7281,6 @@ tabCountBtn.setAttribute(
 "aria-label",
 otherAlert ? `${countLbl}, ${t("another chat is active")}` : countLbl,
 );
-tabAddBtn.disabled = !ready() || !!bot?.paused || chatStarting;
 screenNodes.push(sessionTabBar);
 }
 const noticeNodes = [];

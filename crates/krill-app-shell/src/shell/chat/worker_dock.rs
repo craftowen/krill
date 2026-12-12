@@ -516,7 +516,96 @@ fn is_terminal_only_agent(agent: &str) -> bool {
     )
 }
 
+/// Count deliverables once even when a coordinator has several helpers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::shell) struct HomeWork {
+    needs: usize,
+    working: usize,
+    waiting: usize,
+    planned: usize,
+}
+
+impl HomeWork {
+    pub(super) fn from_statuses(
+        statuses: impl Iterator<Item = krill_proto::bots::BotItemStatus>,
+    ) -> Self {
+        use krill_proto::bots::BotItemStatus;
+        let mut counts = Self::default();
+        for status in statuses {
+            match status {
+                BotItemStatus::NeedsYou => counts.needs += 1,
+                BotItemStatus::Working => counts.working += 1,
+                BotItemStatus::Waiting => counts.waiting += 1,
+                BotItemStatus::Planned => counts.planned += 1,
+                BotItemStatus::Done | BotItemStatus::Canceled => {}
+            }
+        }
+        counts
+    }
+
+    fn label(self) -> String {
+        use krill_app_core::i18n::catalog::bots as text;
+        [
+            (self.needs, text::STATUS_NEEDS_YOU.get()),
+            (self.working, text::STATUS_WORKING.get()),
+            (self.waiting, text::STATUS_WAITING.get()),
+            (self.planned, text::STATUS_PLANNED.get()),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, label)| format!("{label} {count}"))
+        .collect::<Vec<_>>()
+        .join("   ")
+    }
+}
+
 impl Shell {
+    pub(super) fn show_chat_items(&mut self, pane: PaneId, cx: &mut Context<Self>) {
+        self.change(false, cx, |layout| layout.focus(pane));
+        if self.panel_collapsed {
+            self.toggle_panel(cx);
+        }
+        self.bot_ui.panel.tab = super::super::bot_panel::BotPanelTab::Home;
+        self.bot_ui.panel.settings = None;
+        cx.notify();
+    }
+
+    pub(super) fn render_home_work(
+        &self,
+        pane: PaneId,
+        key: &ChatKey,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let bot = self.chat_bot(key)?;
+        if !super::super::bot_section::is_bot_home_session_record(bot, key.1) {
+            return None;
+        }
+        let work = self.chat.home_work.get(&(key.0.clone(), bot.id.clone()))?;
+        let label = work.label();
+        if label.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .w_full()
+                .min_w_0()
+                .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
+                .mb_1()
+                .child(
+                    Button::new(("bot-home-work", pane.get()))
+                        .debug_selector(|| "bot-home-work".into())
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(IconName::ListChecks))
+                        .label(label)
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.show_chat_items(pane, cx)),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// True when `session` on `host` is an orchestration worker whose ancestor coordinator is a
     /// bot chat, so it defaults to Chat view unless explicitly set to Terminal.
     pub(in crate::shell) fn is_bot_chat_worker_session(
@@ -1269,6 +1358,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn home_work_keeps_decisions_distinct_and_hides_closed_items() {
+        use krill_proto::bots::BotItemStatus::{
+            Canceled, Done, NeedsYou, Planned, Waiting, Working,
+        };
+        assert_eq!(
+            HomeWork::from_statuses([Done, Canceled].into_iter()),
+            HomeWork::default()
+        );
+        assert_eq!(
+            HomeWork::from_statuses(
+                [Working, NeedsYou, Done, Waiting, Working, Planned].into_iter()
+            ),
+            HomeWork {
+                needs: 1,
+                working: 2,
+                waiting: 1,
+                planned: 1
+            },
+        );
+    }
+
+    #[test]
     fn worker_dock_starting_only_summary_and_active_owner_stopped_hidden() {
         let starting_snap = WorkerDockSnapshot {
             rows: vec![WorkerDockRow {
@@ -1342,5 +1453,118 @@ mod tests {
             dock.rows.is_empty(),
             "Active cut-off dispatch stopped by owner must not surface as a Stopped failure row"
         );
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn home_work_strip_renders_only_for_open_personal_home_and_opens_items_panel(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::shell::bot_panel::BotPanelTab;
+        use crate::shell::tests::{open, state_path};
+        use krill_proto::bots::{
+            BotConfig, BotId, BotItemStatus, BotSessionKind, BotSessionSummary,
+        };
+
+        let home_sid = SessionId(771);
+        let side_sid = SessionId(772);
+        let bot_id = BotId::new("personal-bot").unwrap();
+        let cfg = BotConfig::new(bot_id.clone(), "Personal", "claude", 1_700_000_000_000).unwrap();
+        let sessions = vec![
+            BotSessionSummary {
+                session_id: home_sid,
+                bot_id: bot_id.clone(),
+                link_id: None,
+                pid: 1,
+                live: true,
+                working: false,
+                label: String::new(),
+                created_at_ms: 1_700_000_000_010,
+                kind: BotSessionKind::Home,
+                last_error: None,
+            },
+            BotSessionSummary {
+                session_id: side_sid,
+                bot_id: bot_id.clone(),
+                link_id: None,
+                pid: 2,
+                live: true,
+                working: false,
+                label: "Archived chat".into(),
+                created_at_ms: 1_700_000_000_020,
+                kind: BotSessionKind::Chat,
+                last_error: None,
+            },
+        ];
+        let mut row = krill_bots_ui::bots::rpc::sidebar_snapshot(&[cfg], &[], &[], &sessions)
+            .bots
+            .remove(0);
+        row.sessions = sessions;
+
+        let (shell, cx) = open(cx, state_path("chat-home-work-strip"));
+        let pane = shell.update(cx, |s, cx| {
+            s.sidebar_collapsed = true;
+            s.panel_collapsed = true;
+            s.bot_ui.panel.tab = BotPanelTab::Chats;
+            s.sidebar_bots = vec![row];
+            let pane = s.layout.focused().unwrap();
+            s.layout.set_session(pane, home_sid);
+            s.layout.set_chat_view(pane, true);
+            cx.notify();
+            pane
+        });
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("bot-home-work").is_none());
+
+        shell.update(cx, |s, cx| {
+            s.chat.home_work.insert(
+                (HostId::Local, bot_id.clone()),
+                HomeWork::from_statuses(
+                    [BotItemStatus::NeedsYou, BotItemStatus::Working].into_iter(),
+                ),
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let strip = cx
+            .debug_bounds("bot-home-work")
+            .expect("personal Home with open items shows composer status strip");
+        let composer = cx.debug_bounds("desktop-chat-composer").unwrap();
+        assert!(strip.bottom() <= composer.top());
+
+        cx.simulate_click(strip.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        shell.read_with(cx, |s, _| {
+            assert!(!s.panel_collapsed);
+            assert_eq!(s.bot_ui.panel.tab, BotPanelTab::Home);
+            assert!(s.bot_ui.panel.settings.is_none());
+            assert_eq!(s.layout.session(pane), Some(home_sid));
+        });
+
+        // Secondary historical chats do not render Home's work strip, and top items control keeps
+        // the viewed chat session in place while opening the bot's Home items panel.
+        shell.update(cx, |s, cx| {
+            s.panel_collapsed = true;
+            s.bot_ui.panel.tab = BotPanelTab::Chats;
+            s.layout.set_session(pane, side_sid);
+            s.layout.set_chat_view(pane, true);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("desktop-chat-composer").is_some());
+        assert!(cx.debug_bounds("bot-home-work").is_none());
+        let items_sel: &'static str =
+            Box::leak(format!("chat-bot-items-{}", pane.get()).into_boxed_str());
+        let items_btn = cx.debug_bounds(items_sel).expect("bot chat top items icon");
+        cx.simulate_click(items_btn.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        shell.read_with(cx, |s, _| {
+            assert!(!s.panel_collapsed);
+            assert_eq!(s.bot_ui.panel.tab, BotPanelTab::Home);
+            assert_eq!(s.layout.session(pane), Some(side_sid));
+        });
     }
 }

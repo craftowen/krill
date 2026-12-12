@@ -40,6 +40,8 @@ VOLUME_PROBE_TIMEOUT = 15
 AUTHORIZATION = "사용자 지시: 매일 한국시간 자정 dev 전체 검증 후 main·태그·릴리스 자동 배포"
 # `start`가 사용자 출고 지시를 실행기에 넘기는 환경 변수. 보호 ref push 사유로 쓴다.
 REASON_ENV = "KRILL_RELEASE_REASON"
+# `start --version`이 수동 마이너·메이저 출고 버전을 실행기에 넘기는 환경 변수.
+VERSION_ENV = "KRILL_RELEASE_VERSION"
 
 
 class NightlyError(RuntimeError):
@@ -135,8 +137,22 @@ def version_tuple(version):
     return tuple(map(int, version.split(".")))
 
 
-def bump_version(current, published):
-    major, minor, patch = max(version_tuple(current), version_tuple(published))
+def normalize_target_version(target):
+    cleaned = target.strip().removeprefix("v")
+    version_tuple(cleaned)
+    return cleaned
+
+
+def bump_version(current, published, target=None):
+    floor = max(version_tuple(current), version_tuple(published))
+    if target:
+        cleaned = normalize_target_version(target)
+        if version_tuple(cleaned) <= floor:
+            raise NightlyError(
+                f"target version {cleaned} must be newer than workspace ({current}) and latest release ({published})"
+            )
+        return cleaned
+    major, minor, patch = floor
     return f"{major}.{minor}.{patch + 1}"
 
 
@@ -270,13 +286,15 @@ class Release:
         self.root = Path(config["run_root"])
         self.work = self.root / "repository"
         reason = os.environ.get(REASON_ENV, "").strip()
+        raw_target = os.environ.get(VERSION_ENV, "").strip()
+        self.target_version = normalize_target_version(raw_target) if raw_target else None
         self.env = dict(os.environ, CARGO_TARGET_DIR=config["target_dir"],
                         KRILL_ALLOW_PROTECTED_PUSH=reason or AUTHORIZATION, KRILL_RELEASE_BUILD="1",
                         KRILL_UPDATE_KEY_FILE=config["key_file"], RUSTC_WRAPPER="sccache", CARGO_BUILD_JOBS="4")
         # 예약 실행은 유료 VM이나 사람 전용 가드 탈출구를 상속하지 않는다.
         for key in ("KRILL_GCP_PROJECT", "KRILL_WIN_VM_DIR", "KRILL_PUBLISH_FORCE",
                     "KRILL_RELEASE_SIGNING_KEY", "KRILL_RELEASE_ASSET_DIR", "KRILL_PUBLISH_LOCKED",
-                    "KRILL_PUBLICATION_AUDIT_DIR", "KRILL_MOBILE_CLOUD_DIR", REASON_ENV):
+                    "KRILL_PUBLICATION_AUDIT_DIR", "KRILL_MOBILE_CLOUD_DIR", REASON_ENV, VERSION_ENV):
             self.env.pop(key, None)
         # 세션에서 직접 돌리면 운영 Krill 상태 폴더와 실제 에이전트 설정 경로를 물려받는다. 검사·테스트가
         # 그 경로에 쓰지 않게 CI와 같은 빈 환경으로 시작한다.
@@ -466,6 +484,7 @@ class Release:
         promoted = main == pending.get("candidate_head")
         if (0 <= age < 23 * 3600 and pending.get("validation_context") == self.state.get("validation_context")
                 and pending.get("previous_release") == latest
+                and (promoted or not self.target_version or pending.get("version") == self.target_version)
                 and (promoted or (pending.get("source_head") == remote and main == pending.get("base_main")))):
             candidate = pending["candidate_head"]
             if promoted or (self.ancestor(remote, candidate) and self.ancestor(main, candidate)):
@@ -486,7 +505,7 @@ class Release:
         match = re.search(pattern, text)
         if match is None:
             raise NightlyError("workspace version is missing")
-        version = bump_version(match[2], latest.removeprefix("v"))
+        version = bump_version(match[2], latest.removeprefix("v"), self.target_version)
         manifest.write_text(re.sub(pattern, lambda item: item[1] + version + item[3], text, count=1))
         self.run("cargo", "update", "--workspace", "--offline")
         self.run("python3", "docs/licensing/generate_notices.py", timeout=900)
@@ -666,7 +685,7 @@ def quiet_builds():
         yield
 
 
-def start(config_path, reason):
+def start(config_path, reason, version=""):
     """수동 출고: 설치된 실행기의 `run`을 터미널·에이전트 세션과 분리된 프로세스로 띄우고 바로 돌아온다.
 
     예약 실행과 같은 전용 clone·후보 브랜치(캐시가 쌓인 release/nightly)·상태 파일을 쓰므로, 실패 원인을 dev에서
@@ -674,6 +693,7 @@ def start(config_path, reason):
     """
     if not reason.strip():
         raise NightlyError("--reason must state the user's release instruction (protected push audit)")
+    target_version = normalize_target_version(version) if version.strip() else ""
     state_dir = config_path.parent
     runner = state_dir / "nightly.py"
     if not runner.is_file():
@@ -682,10 +702,15 @@ def start(config_path, reason):
         raise NightlyError(f"a release run is already in progress; see {state_dir / 'status.json'}")
     LOGS.mkdir(parents=True, exist_ok=True)
     launch_log = LOGS / (datetime.now().strftime("%Y%m%d-%H%M%S") + "-start.log")
+    child_env = dict(os.environ, **{REASON_ENV: reason.strip()})
+    if target_version:
+        child_env[VERSION_ENV] = target_version
+    else:
+        child_env.pop(VERSION_ENV, None)
     with launch_log.open("ab") as output:
         child = subprocess.Popen([sys.executable, str(runner), "run", "--config", str(config_path)],
                                  cwd=state_dir, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
-                                 env=dict(os.environ, **{REASON_ENV: reason.strip()}), start_new_session=True)
+                                 env=child_env, start_new_session=True)
     try:
         code = child.wait(timeout=START_GRACE)
     except subprocess.TimeoutExpired:
@@ -841,6 +866,8 @@ def main():
     parser.add_argument("--preflight-only", action="store_true", help="dispatch a build-free background probe")
     parser.add_argument("--after-release", help="install: wait for this existing stable version to be published first")
     parser.add_argument("--reason", default="", help="start: the user's release instruction (protected push reason)")
+    parser.add_argument("--version", "--release-version", dest="release_version", default="",
+                        help="start: explicit target semantic version (e.g. 0.5.0)")
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("nightly received SIGTERM"))
     if args.action == "install":
@@ -858,7 +885,7 @@ def main():
         if args.action == "preflight":
             preflight(config)
         elif args.action == "start":
-            start(args.config, args.reason)
+            start(args.config, args.reason, args.release_version)
         elif args.action == "dispatch":
             try:
                 dispatch(config, args.config, args.preflight_only)

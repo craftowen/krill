@@ -944,6 +944,7 @@ impl Shell {
         .detach();
     }
 
+    #[inline(never)]
     pub(super) fn render_inline_visual_block(
         &self,
         visual: &InlineVisual,

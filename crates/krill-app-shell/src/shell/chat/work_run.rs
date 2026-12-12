@@ -430,7 +430,7 @@ pub(super) enum DisplayRow {
         note: Arc<ItemNote>,
     },
     /// A turn's status line under its prompt (Orca's `NativeChatWorkingStatus`):
-    /// `worked_secs == None` while the turn is running ("Working for {time}"),
+    /// `worked_secs == None` for live turns or a folded history without timestamps,
     /// `Some(secs)` once settled ("Worked for {time} >") with a chevron when work is folded.
     TurnBar {
         user_abs_idx: usize,
@@ -1139,8 +1139,7 @@ impl MemoryReceipt {
 pub(super) struct TurnFold {
     /// The last turn is still running: it keeps its work in view and shows "Working for {time}".
     pub live: bool,
-    /// Fold settled turns behind a "Worked for {time} >" bar (bot chats); regular chats keep
-    /// settled turns unfolded while still showing the live "Working for {time}" bar during work.
+    /// Fold settled work in simple view. Detailed view retains the original rows.
     pub fold_settled: bool,
     /// Prompts (absolute indices) whose turns the reader opened.
     pub expanded: BTreeSet<usize>,
@@ -1255,7 +1254,14 @@ fn fold_turns(
             out.extend(body);
             continue;
         }
-        if !fold.fold_settled {
+        if !fold.fold_settled
+            || !body.iter().any(
+                |r| matches!(r, DisplayRow::Item {item,..} if item.kind == ChatItemKind::Assistant && !item.text.trim().is_empty()),
+            )
+            || body
+                .iter()
+                .any(|r| matches!(r, DisplayRow::WorkRun(run) if run.counts.errors > 0))
+        {
             out.extend(body);
             out.extend(trailing_after_boundary);
             continue;
@@ -1264,18 +1270,22 @@ fn fold_turns(
             let end = (user_abs + 1..raw_end).rev().find_map(at)?;
             Some(end.saturating_sub(start))
         });
-        let Some(worked_secs) = worked else {
-            out.extend(body);
-            out.extend(trailing_after_boundary);
-            continue;
-        };
         let answer = body.iter().rposition(
             |r| matches!(r, DisplayRow::Item { item, .. } if item.kind == ChatItemKind::Assistant),
         );
+        // A multipart answer can have several consecutive assistant messages. Only
+        // collapse commentary before the last tool run, never the final response parts.
+        let last_work = body
+            .iter()
+            .rposition(|r| matches!(r, DisplayRow::WorkRun(_)));
         let folded = |pos: usize, row: &DisplayRow| match row {
             DisplayRow::WorkRun(_) => true,
             DisplayRow::Item { item, .. } => {
-                item.kind == ChatItemKind::Assistant && Some(pos) != answer
+                item.kind == ChatItemKind::Assistant
+                    && Some(pos) != answer
+                    && last_work.is_some_and(|work| pos < work)
+                    && !item.is_error
+                    && item.file_path.is_empty()
             }
             DisplayRow::UnreadDivider { .. }
             | DisplayRow::ContextCleared { .. }
@@ -1286,10 +1296,15 @@ fn fold_turns(
             | DisplayRow::TurnBar { .. } => false,
         };
         let folds = body.iter().enumerate().any(|(pos, row)| folded(pos, row));
+        if !folds && worked.is_none() {
+            out.extend(body);
+            out.extend(trailing_after_boundary);
+            continue;
+        }
         let expanded = fold.expanded.contains(&user_abs);
         out.push(DisplayRow::TurnBar {
             user_abs_idx: user_abs,
-            worked_secs: Some(worked_secs),
+            worked_secs: worked,
             started_at_secs: start,
             folds,
             expanded,
@@ -2028,6 +2043,24 @@ impl WorkRun {
         parts.join(", ")
     }
 
+    pub(super) fn plain_activity(&self) -> &'static str {
+        for step in self.steps.iter().rev() {
+            if let WorkStep::Tool(ToolPair::CallOnly { call, .. }) = step {
+                return match ToolCategory::from_name_and_title(&call.tool_name, &call.title) {
+                    ToolCategory::Read | ToolCategory::ListFiles | ToolCategory::WebFetch => {
+                        ctext::WORK_READ.get()
+                    }
+                    ToolCategory::Search | ToolCategory::WebSearch => ctext::WORK_SEARCH.get(),
+                    ToolCategory::Edit => ctext::WORK_EDIT.get(),
+                    ToolCategory::Todo => ctext::WORK_PLAN.get(),
+                    ToolCategory::Agent => ctext::WORK_AGENT.get(),
+                    _ => ctext::WORK_TOOL.get(),
+                };
+            }
+        }
+        ctext::WORK_RESULT.get()
+    }
+
     pub(super) fn header_icon(&self) -> IconName {
         self.category_counts
             .first()
@@ -2446,7 +2479,11 @@ impl ToolCategory {
             || n.contains("dispatch_agent")
         {
             Self::Agent
-        } else if n.contains("todo") || n == "task_write" || t.contains("todo") {
+        } else if n.contains("todo")
+            || n == "update_plan"
+            || n == "task_write"
+            || t.contains("todo")
+        {
             Self::Todo
         } else if n == "ls" || n.contains("list_dir") || n.contains("list_files") {
             Self::ListFiles
@@ -2786,7 +2823,7 @@ fn is_pure_quiet_assistant(item: &ChatItem) -> bool {
 }
 
 pub(super) fn is_foldable_preamble(item: &ChatItem) -> bool {
-    if item.kind != ChatItemKind::Assistant {
+    if item.kind != ChatItemKind::Assistant || item.is_error {
         return false;
     }
     let text = krill_proto::bots::strip_quiet_marker(&item.text).unwrap_or(&item.text);
