@@ -759,6 +759,28 @@ fn panic_hook_marks_the_run_and_suppresses_unclean_exit() {
     assert!(queued(&scratch.0).is_empty());
 }
 
+#[test]
+fn mark_clean_active_marks_live_run_clean_before_drop() {
+    let (scratch, consent) = consented("mark-clean-active");
+    let guard = RunGuard::start_with(&scratch.0, Process::Daemon, &consent)
+        .unwrap()
+        .unwrap();
+    let marker = single_marker(&scratch.0);
+    assert!(!record_of(&marker).clean);
+
+    mark_clean_active();
+
+    let record = record_of(&marker);
+    assert!(record.clean, "mark_clean_active must write clean in place");
+    assert!(!record.panicked);
+
+    drop(guard);
+    let far = now_ms().saturating_add(GRACE_MS).saturating_add(GRACE_MS);
+    assert_eq!(sweep(&scratch.0, &consent, far), 0);
+    assert!(!marker.exists());
+    assert!(queued(&scratch.0).is_empty());
+}
+
 proptest::proptest! {
     #[test]
     fn record_decode_never_panics(

@@ -188,6 +188,7 @@ use std::ffi::{OsStr, OsString, c_void};
 use std::mem::{size_of, size_of_val};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsHandle;
+use std::path::Path;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::System::Console::{self as winconsole, COORD, HPCON};
 use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -200,7 +201,10 @@ use windows_sys::Win32::System::JobObjects::{
     JobObjectBasicAccountingInformation, QueryInformationJobObject, SetInformationJobObject,
     TerminateJobObject,
 };
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+    LoadLibraryExW,
+};
 use windows_sys::Win32::System::Threading::{
     CREATE_DEFAULT_ERROR_MODE, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
     DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
@@ -222,70 +226,87 @@ pub struct Api {
     pack: Option<Pack>,
 }
 impl Api {
-    pub fn load() -> Self {
+    pub fn load(fallback: Option<&Path>) -> Self {
         static API: std::sync::OnceLock<Api> = std::sync::OnceLock::new();
-        *API.get_or_init(|| {
-            Self::bundle().unwrap_or_else(|error| {
-                tracing::warn!(%error, "bundled ConPTY unavailable; only legacy inbox adoption is supported");
-                Self {
-                    create: winconsole::CreatePseudoConsole,
-                    resize: winconsole::ResizePseudoConsole,
-                    close: winconsole::ClosePseudoConsole,
-                    pack: None,
-                }
-            })
+        API.get().copied().unwrap_or_else(|| {
+            Self::bundle(fallback).map_or_else(
+                |error| {
+                    tracing::warn!(%error, "bundled ConPTY unavailable; only legacy inbox adoption is supported");
+                    Self {
+                        create: winconsole::CreatePseudoConsole,
+                        resize: winconsole::ResizePseudoConsole,
+                        close: winconsole::ClosePseudoConsole,
+                        pack: None,
+                    }
+                },
+                |api| *API.get_or_init(|| api),
+            )
         })
     }
-    fn bundle() -> io::Result<Self> {
+    fn bundle(fallback: Option<&Path>) -> io::Result<Self> {
         type RawProc = unsafe extern "system" fn() -> isize;
-        let exe = std::env::current_exe()?;
-        let dir = exe.parent().ok_or(io::ErrorKind::NotFound)?;
-        let var = std::env::var_os;
+        let exe = std::env::current_exe().ok();
         let console = bundled_console_rel(
-            var("PROCESSOR_ARCHITEW6432").as_deref(),
-            var("PROCESSOR_ARCHITECTURE").as_deref(),
+            std::env::var_os("PROCESSOR_ARCHITEW6432").as_deref(),
+            std::env::var_os("PROCESSOR_ARCHITECTURE").as_deref(),
         );
-        if !dir.join(console).is_file() {
-            return Err(io::ErrorKind::NotFound.into());
+        let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+        let mut last = io::Error::from(io::ErrorKind::NotFound);
+        for dir in bundle_dirs(exe.as_deref(), fallback).into_iter().flatten() {
+            if !dir.join(console).is_file() {
+                continue;
+            }
+            let path = wide(dir.join("conpty.dll").as_os_str())?;
+            // SAFETY: absolute NUL-terminated path; the module remains loaded for the process lifetime.
+            let module = unsafe { LoadLibraryExW(path.as_ptr(), null_mut(), flags) };
+            if module.is_null() {
+                last = io::Error::last_os_error();
+                continue;
+            }
+            let get = |name: &[u8]| {
+                // SAFETY: static NUL-terminated ASCII export name and a loaded module.
+                unsafe { GetProcAddress(module, name.as_ptr()) }.ok_or(io::ErrorKind::NotFound)
+            };
+            let (c, r, cl, p) = (
+                get(b"ConptyCreatePseudoConsole\0")?,
+                get(b"ConptyResizePseudoConsole\0")?,
+                get(b"ConptyClosePseudoConsole\0")?,
+                get(b"ConptyPackPseudoConsole\0")?,
+            );
+            return Ok(Self {
+                // SAFETY: export signatures match conpty.h; LoadLibraryExW reference stays live.
+                create: unsafe { std::mem::transmute::<RawProc, Create>(c) },
+                // SAFETY: export signature matches conpty.h.
+                resize: unsafe { std::mem::transmute::<RawProc, Resize>(r) },
+                // SAFETY: export signature matches conpty.h.
+                close: unsafe { std::mem::transmute::<RawProc, Close>(cl) },
+                // SAFETY: export signature matches conpty.h.
+                pack: Some(unsafe { std::mem::transmute::<RawProc, Pack>(p) }),
+            });
         }
-        let path = wide(dir.join("conpty.dll").as_os_str())?;
-        // SAFETY: absolute NUL-terminated path; the module remains loaded for the process lifetime.
-        let module = unsafe { LoadLibraryW(path.as_ptr()) };
-        if module.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let get = |name: &[u8]| {
-            // SAFETY: static NUL-terminated ASCII export name and a loaded module.
-            unsafe { GetProcAddress(module, name.as_ptr()) }.ok_or(io::ErrorKind::NotFound)
-        };
-        let create = get(b"ConptyCreatePseudoConsole\0")?;
-        let resize = get(b"ConptyResizePseudoConsole\0")?;
-        let close = get(b"ConptyClosePseudoConsole\0")?;
-        let pack = get(b"ConptyPackPseudoConsole\0")?;
-        Ok(Self {
-            // SAFETY: export signatures match conpty.h; LoadLibrary reference stays live.
-            create: unsafe { std::mem::transmute::<RawProc, Create>(create) },
-            // SAFETY: export signature matches conpty.h.
-            resize: unsafe { std::mem::transmute::<RawProc, Resize>(resize) },
-            // SAFETY: export signature matches conpty.h.
-            close: unsafe { std::mem::transmute::<RawProc, Close>(close) },
-            // SAFETY: export signature matches conpty.h.
-            pack: Some(unsafe { std::mem::transmute::<RawProc, Pack>(pack) }),
-        })
+        Err(last)
     }
     pub fn inbox(self) -> bool {
         self.pack.is_none()
     }
 }
+fn bundle_dirs<'a>(exe: Option<&'a Path>, fallback: Option<&'a Path>) -> [Option<&'a Path>; 2] {
+    let primary = exe
+        .and_then(Path::parent)
+        .filter(|d| !d.as_os_str().is_empty());
+    let secondary = fallback.filter(|d| !d.as_os_str().is_empty() && Some(*d) != primary);
+    [primary, secondary]
+}
 fn bundled_console_rel(wow: Option<&OsStr>, arch: Option<&OsStr>) -> &'static str {
-    if [wow, arch]
+    let arm = [wow, arch]
         .into_iter()
         .flatten()
-        .any(|v| v.eq_ignore_ascii_case("ARM64"))
-    {
-        return "arm64/OpenConsole.exe";
+        .any(|v| v.eq_ignore_ascii_case("ARM64"));
+    if arm {
+        "arm64/OpenConsole.exe"
+    } else {
+        "x64/OpenConsole.exe"
     }
-    "x64/OpenConsole.exe"
 }
 fn hr(code: i32) -> io::Result<()> {
     if code >= 0 {
@@ -330,7 +351,7 @@ impl Console {
                 coord(size)?,
                 input.as_raw_handle(),
                 output.as_raw_handle(),
-                if api.inbox() { 0 } else { 8 },
+                8,
                 &raw mut h,
             )
         })?;
@@ -344,16 +365,12 @@ impl Console {
                 unsafe { duplicate_raw(v, false) }
             })
             .collect::<io::Result<Vec<_>>>();
-        let mut fields = match copies {
-            Ok(v) => v.into_iter(),
-            Err(e) => {
+        let mut fields = copies
+            .inspect_err(|_| {
                 // SAFETY: creation succeeded and ownership has not escaped.
-                unsafe {
-                    (api.close)(h);
-                }
-                return Err(e);
-            }
-        };
+                unsafe { (api.close)(h) };
+            })?
+            .into_iter();
         let pty = Pty {
             input: writer,
             output: reader,
@@ -613,16 +630,8 @@ pub fn spawn(
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     let flags = CREATE_SUSPENDED
         | CREATE_UNICODE_ENVIRONMENT
-        | if n != 0 {
-            EXTENDED_STARTUPINFO_PRESENT
-        } else {
-            0
-        }
-        | if console.is_none() {
-            DETACHED_PROCESS
-        } else {
-            0
-        }
+        | (u32::from(n != 0) * EXTENDED_STARTUPINFO_PRESENT)
+        | (u32::from(console.is_none()) * DETACHED_PROCESS)
         | error_mode_flag(args, console.is_some());
     // SAFETY: all buffers and attribute storage remain live, inheritance is limited by HANDLE_LIST.
     cvt(unsafe {
@@ -1038,11 +1047,7 @@ pub fn spawn_detached(path: &OsStr, args: &[OsString], break_away: bool) -> io::
     }
     let flags = DETACHED_PROCESS
         | CREATE_NEW_PROCESS_GROUP
-        | if in_job != 0 {
-            CREATE_BREAKAWAY_FROM_JOB
-        } else {
-            0
-        };
+        | (u32::from(in_job != 0) * CREATE_BREAKAWAY_FROM_JOB);
     // SAFETY: these Win32 structures accept zero initialization with cb set below.
     let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
     startup.cb =
@@ -1235,5 +1240,20 @@ mod tests {
             bundled_console_rel(None, Some(OsStr::new("AMD64"))),
             "x64/OpenConsole.exe"
         );
+    }
+    #[test]
+    fn bundle_dirs_deduplicates_and_keeps_krilld_fallback() {
+        let exe = Path::new(r"C:\Krill.trash\0-krill-holder.exe");
+        let install = Path::new(r"C:\Krill");
+        assert_eq!(
+            bundle_dirs(Some(exe), Some(install)),
+            [Some(Path::new(r"C:\Krill.trash")), Some(install)]
+        );
+        let same = Path::new(r"C:\Krill\krill-holder.exe");
+        assert_eq!(
+            bundle_dirs(Some(same), Some(install)),
+            [Some(install), None]
+        );
+        assert_eq!(bundle_dirs(None, Some(install)), [None, Some(install)]);
     }
 }

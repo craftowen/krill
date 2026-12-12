@@ -122,11 +122,12 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     }
     krill_log::init(krill_log::Component::Holder).ok();
     sys::enable_ctrl_c();
+    let api = Api::load(std::path::Path::new(&path).parent());
     let mut h = Holder {
         path,
         args: args.collect(),
         sessions: Vec::new(),
-        api: Api::load(),
+        api,
         daemon: None,
         streak: 0,
         restart: Instant::now(),
@@ -155,6 +156,11 @@ pub fn close_inherited() -> io::Result<()> {
     Ok(())
 }
 impl Holder {
+    fn reload_api(&mut self) {
+        if self.api.inbox() {
+            self.api = Api::load(std::path::Path::new(&self.path).parent());
+        }
+    }
     fn hello(&self) -> FromHolder {
         FromHolder::Hello {
             version: VERSION,
@@ -330,16 +336,11 @@ impl Holder {
             self.path = path;
             self.streak = 0;
         }
-        let wait = if self.streak <= 1 {
-            0
-        } else {
-            250_u64
-                .saturating_mul(
-                    1_u64
-                        .checked_shl(self.streak.saturating_sub(2))
-                        .unwrap_or(u64::MAX),
-                )
-                .min(30_000)
+        let wait = match self.streak.checked_sub(2) {
+            None => 0,
+            Some(shift) => 250_u64
+                .saturating_mul(1_u64.checked_shl(shift).unwrap_or(u64::MAX))
+                .min(30_000),
         };
         self.restart = Instant::now() + Duration::from_millis(wait);
     }
@@ -420,6 +421,7 @@ impl Holder {
                     .collect::<io::Result<Vec<_>>>()?;
                 let cwd = text(cwd)?;
                 let job = Job::new()?;
+                self.reload_api();
                 let mut console = Console::create(self.api, size)?;
                 let process = match sys::spawn(
                     path,
@@ -498,6 +500,7 @@ impl Holder {
                 };
                 self.previous.get_or_insert(prev);
                 self.path = path;
+                self.reload_api();
                 self.streak = 0;
                 self.upgrading = true;
             }
@@ -520,9 +523,6 @@ impl Holder {
         // Live ConPTY ownership stays with this process during app updates,
         // including bundled OpenConsole mode. Only an empty holder may hand off.
         if !self.sessions.is_empty() {
-            return Err(io::Error::from_raw_os_error(16));
-        }
-        if self.sessions.iter().any(|s| s.deadline.is_some()) {
             return Err(io::Error::from_raw_os_error(16));
         }
         let d = self.daemon.as_ref().ok_or(io::ErrorKind::NotConnected)?;
@@ -656,22 +656,17 @@ fn parse_handoff(
     let req = number(words.next())?;
     let pid = number(words.next())?;
     let remaining = words.clone().count();
-    let has_size = if remaining == count * 5 {
-        true
-    } else if remaining == count * 3 {
-        false
-    } else {
+    let has_size = remaining == count * 5;
+    if !has_size && remaining != count * 3 {
         return Err(io::ErrorKind::InvalidData.into());
-    };
+    }
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
         let id = SessionId(number(words.next())?);
         let session_pid = number(words.next())?;
-        let status = words.next().ok_or(io::ErrorKind::InvalidData)?;
-        let status = if status == "live" {
-            None
-        } else {
-            Some(number(Some(status))?)
+        let status = match words.next().ok_or(io::ErrorKind::InvalidData)? {
+            "live" => None,
+            word => Some(number(Some(word))?),
         };
         let size = if has_size {
             let cols = number(words.next())?;
@@ -695,7 +690,7 @@ mod tests {
             path: "old-krilld.exe".into(),
             args: Vec::new(),
             sessions: Vec::new(),
-            api: Api::load(),
+            api: Api::load(None),
             daemon: None,
             streak: 0,
             restart: Instant::now() + Duration::from_secs(60),
@@ -940,7 +935,7 @@ mod tests {
             path: "unused-daemon.exe".into(),
             args: Vec::new(),
             sessions: Vec::new(),
-            api: Api::load(),
+            api: Api::load(None),
             daemon: Some(Daemon {
                 // The same-process handle is used only as a frame duplication target.
                 process: Process {
@@ -1105,7 +1100,7 @@ mod tests {
             .map(|_| read.as_handle().try_clone_to_owned())
             .collect::<io::Result<Vec<_>>>()
             .unwrap();
-        let api = Api::load();
+        let api = Api::load(None);
         let res = Session::restore(api, SessionId(42), std::process::id(), None, None, handles);
         if api.inbox() {
             let s = res.unwrap();

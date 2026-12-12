@@ -3148,3 +3148,67 @@ fn fetch_bytes_falls_back_to_gh_on_curl_timeout_and_suppresses_timeout_telemetry
     assert!(!should_report_update_failure(&download_timeout));
     assert!(should_report_update_failure(&Error::BadSignature));
 }
+
+#[test]
+fn archive_download_uses_stall_timeout_and_retries_transient_errors() {
+    let args =
+        archive_curl_args("https://github.com/craftowen/krill/releases/download/v0.4.35/Krill.zip");
+    assert!(args.windows(2).any(|w| w == ["--speed-limit", "8192"]));
+    assert!(args.windows(2).any(|w| w == ["--speed-time", "60"]));
+    assert!(args.windows(2).any(|w| w == ["--max-time", "600"]));
+
+    assert!(is_retryable_archive_error(&Error::Http(
+        "curl: (28) Operation timed out after 179509 milliseconds with 54099968 out of 59502297 bytes received"
+            .to_owned()
+    )));
+    assert!(is_retryable_archive_error(&Error::Http(
+        "curl: (18) transfer closed with 1234 bytes remaining".to_owned()
+    )));
+    assert!(!is_retryable_archive_error(&Error::Http(
+        "curl: (22) The requested URL returned error: 404".to_owned()
+    )));
+    assert!(!is_retryable_archive_error(&Error::Http(
+        "archive exceeded size limit".to_owned()
+    )));
+
+    let dir = TempGuard(temp_dir("archive-retry"));
+    let bundle = dir.0.join("Krill.app");
+    let mut calls = 0usize;
+    let downloaded = fetch_archive_with_retry(
+        &bundle,
+        2,
+        Duration::ZERO,
+        |path| {
+            calls += 1;
+            fs::write(path, b"partial").unwrap();
+            if calls == 1 {
+                Err(Error::Http(
+                    "curl: (28) Operation timed out after 179509 milliseconds".to_owned(),
+                ))
+            } else {
+                fs::write(path, b"complete-archive").unwrap();
+                Ok(())
+            }
+        },
+        |_| unreachable!("gh fallback must not run after retry succeeds"),
+    )
+    .unwrap();
+    assert_eq!(calls, 2);
+    assert_eq!(fs::read(&downloaded).unwrap(), b"complete-archive");
+
+    // Permanent HTTP 404 fails without wasting a retry.
+    let mut permanent_calls = 0usize;
+    let err = fetch_archive_with_retry(
+        &bundle,
+        2,
+        Duration::ZERO,
+        |_| {
+            permanent_calls += 1;
+            Err(Error::Http("curl: (22) 404".to_owned()))
+        },
+        |_| None,
+    )
+    .unwrap_err();
+    assert_eq!(permanent_calls, 1);
+    assert!(matches!(err, Error::Http(_)));
+}

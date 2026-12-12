@@ -465,6 +465,7 @@ pub fn notify_on_stop_signal(done: std::sync::mpsc::Sender<()>) {
         .stack_size(64 * 1024)
         .spawn(move || {
             if wait_for_stop_byte(reader) {
+                krill_proto::error_reporting::runs::mark_clean_active();
                 done.send(()).ok();
             }
         })
