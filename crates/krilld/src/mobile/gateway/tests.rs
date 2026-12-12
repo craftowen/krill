@@ -2695,3 +2695,55 @@ fn revoking_last_device_individually_clears_install_ticket_and_closes_listeners(
     );
     assert!(state.listeners.is_empty());
 }
+
+#[test]
+fn tailscale_backoff_scales_transient_failures_and_caps_config_errors() {
+    assert_eq!(tailscale_backoff(1, false), Duration::from_secs(3));
+    assert_eq!(tailscale_backoff(2, false), Duration::from_secs(6));
+    assert_eq!(tailscale_backoff(3, false), Duration::from_secs(12));
+    assert_eq!(tailscale_backoff(4, false), Duration::from_secs(24));
+    assert_eq!(tailscale_backoff(5, false), Duration::from_secs(30));
+    assert_eq!(tailscale_backoff(10, false), Duration::from_secs(30));
+    assert_eq!(tailscale_backoff(1, true), Duration::from_secs(30));
+}
+
+#[test]
+fn last_tailscale_origin_remains_allowed_during_brief_serve_restart() {
+    let (_registry, gateway) = start();
+    let (port, _ticket) = offer(&gateway);
+    let ts_origin = "https://desktop.tail123.ts.net:18449";
+    {
+        let mut s = lock(&gateway.shared.state);
+        s.tailscale_enabled = true;
+        s.tailscale_serve = Some(super::super::tailscale_serve::Serve::fixture(
+            port,
+            ts_origin.into(),
+        ));
+        request_tailscale(&mut s, false).unwrap();
+        assert_eq!(s.last_tailscale_origin.as_deref(), Some(ts_origin));
+        // Simulate transient restart where Serve has not yet reached Ready.
+        s.tailscale_serve = None;
+    }
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        stream,
+        "GET /ws HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Origin: {ts_origin}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    )
+    .unwrap();
+    let mut head = [0_u8; 128];
+    let n = std::io::Read::read(&mut stream, &mut head).unwrap();
+    assert!(
+        String::from_utf8_lossy(&head[..n]).starts_with("HTTP/1.1 101"),
+        "expected 101 during Serve restart, got {}",
+        String::from_utf8_lossy(&head[..n])
+    );
+}

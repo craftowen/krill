@@ -5286,7 +5286,81 @@ async function mobBotAuditSweepRegressions(){
   assert.equal(tsActions[0].textContent,'Switch to Relay','AUDIT-1: tailscale failure must offer Switch to Relay');
   tsActions[0].action();
   assert.equal(switched.at(-1),'relay');
+
+  // When routes has both tailscale (primary) and relay, status.route=null while connecting offers Switch to Relay (not self).
+  routes.splice(0,routes.length,{kind:'tailscale',url:'wss://desk.tail1.ts.net:18449/ws'},{kind:'relay',url:'wss://phone.test/r/aaa'});
+  box.showConnection({phase:'connecting',message:'Connecting…',route:null});
+  const dualNullActions=banner.descendants().filter(n=>n.tagName==='BUTTON');
+  assert.equal(dualNullActions[0].textContent,'Switch to Relay','dual-route connecting with route=null must offer alternate route');
+
+  // Relay-only users (1 route) must NEVER see a bogus Switch to Relay button even when status.route is null.
+  routes.splice(0,routes.length,{kind:'relay',url:'wss://phone.test/r/aaa'});
+  for (const r of [null,'relay']) {
+   box.showConnection({phase:'connecting',message:'Connecting…',route:r});
+   const singleLabels=banner.descendants().filter(n=>n.tagName==='BUTTON').map(n=>n.textContent);
+   assert.ok(!singleLabels.includes('Switch to Relay')&&!singleLabels.includes('Switch to Tailscale'),`single-route user (route=${r}) must not see route switch button: ${singleLabels}`);
+   assert.deepEqual(singleLabels,['Reconnect','Scan QR']);
+  }
   f.abort.abort();
+ }
+ // Post-pairing handoff: if onAuthenticated saves new credentials during landing and the first snapshot disconnects,
+ // landing must hand off to pool.sync() immediately and getConnections() must mask stale blocked pool state while landing.
+ {
+  const appLines=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/app.js'),'utf8').split('\n');
+  const createLine=appLines.find(l=>l.includes('function createTransport('));
+  const getConnsLine=appLines.find(l=>l.includes('function getConnections('));
+  let handlers=null,synced=0,cleared=0,activated=null,rendered=0;
+  const freshEntry={id:'host-1',connection:{phase:'connecting',message:'Connecting…'},transport:{name:'pool-t'}};
+  let currentEntry={id:'host-1',connection:{phase:'disconnected',blocked:true,message:'Desktop rejected authentication.'},endpoint:{credentials:{device_id:'old'}},transport:{name:'old-t'}};
+  const pool={
+   get:id=>id==='host-1'?currentEntry:null,
+   owns:t=>t===currentEntry.transport||t===freshEntry.transport,
+   sync(){synced++;currentEntry=freshEntry;},
+  };
+  const box=vm.createContext({
+   JSON,Error,setTimeout:fn=>fn(),
+   navigator:{userAgent:'Android Chrome'},
+   t:s=>s,
+   M:{
+    transport:{create(opts){handlers=opts;return {name:'pairing-t'};}},
+    recentSession:{read:()=>null,list:()=>[]},
+    chat:{},
+   },
+   endpoint:{profiles:()=>[{id:'host-1',name:'Actorjin',active:true}],storageFailed:false},
+   credentials:null,
+   landing:true,
+   transport:null,
+   pool,
+   state:{connection:{phase:'connecting',message:'Connecting…'},preferences:{workspaceViews:{}}},
+   routeStack:[],
+   showConnection(st){box.state.connection=st;},
+   snapshot(){},error(){},
+   clearHost(){cleared++;},
+   activateEntry(entry){activated=entry;},
+   go(){},offerInstall(){},
+   render(){rendered++;},
+  });
+  vm.runInContext(createLine+'\n'+getConnsLine+'\nglobalThis.createTransport=createTransport;globalThis.getConnections=getConnections;',box);
+  box.transport=box.createTransport({token:'pair-1'});
+
+  // While landing is active on the detached pairing transport, stale blocked pool status is masked.
+  const masked=box.getConnections();
+  assert.equal(masked[0].connection.phase,'connecting');
+  assert.ok(!masked[0].connection.blocked,'stale blocked pool state must be hidden during active re-pairing');
+
+  // If disconnect happens BEFORE authentication (e.g., expired QR), landing stays true without pool sync.
+  handlers.onStatus({phase:'disconnected',message:'This QR code expired.'});
+  assert.equal(box.landing,true);
+  assert.equal(synced,0);
+
+  // Once authentication succeeds, a subsequent first-snapshot disconnect hands off cleanly to pool.sync().
+  handlers.onAuthenticated({device_id:'new-dev',credential:'new-cred'});
+  handlers.onStatus({phase:'disconnected',message:'Disconnected. Reconnecting…'});
+  assert.equal(box.landing,false,'landing must clear after post-auth disconnect');
+  assert.equal(synced,1,'pool.sync must replace the stale blocked entry');
+  assert.equal(cleared,1,'detached pairing transport must be cleared');
+  assert.equal(activated,freshEntry,'pool entry with fresh credentials must be activated');
+  assert.equal(rendered,1,'UI must rerender after handoff');
  }
  console.log('PASS MOB-BOT-6, MOB-BOT-7, MOB-BOT-9, MOB-BOT-10 bots.js regressions');
 }

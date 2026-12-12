@@ -1710,7 +1710,7 @@
         )
           attach();
       }, retryDelay);
-      retryDelay = Math.min(retryDelay * 2, 65000);
+      retryDelay = Math.min(retryDelay * 2, 15000);
     }
     // Rex-style phones: the tab pill sits in the terminal dock, right above the key bar.
     function placeTabs() {
@@ -2318,6 +2318,37 @@
       signal: splitAbort.signal,
     });
     primaryPane.addEventListener("focusin", () => activate(0), {
+      signal: splitAbort.signal,
+    });
+    function resumeTerminal() {
+      if (
+        disposed ||
+        globalThis.document?.hidden ||
+        state.connection.phase !== "ready"
+      )
+        return;
+      if (terminalPhase === "disconnected") {
+        cancelRetry();
+        retryDelay = 1000;
+        attach();
+      }
+      if (
+        splitSession &&
+        secondaryPhase === "disconnected" &&
+        typeof secondaryHandle?.reconnect === "function"
+      ) {
+        clearTimeout(secondaryRetry);
+        secondaryRetry = null;
+        secondaryPhase = "connecting";
+        secondaryMessage = "Reconnecting…";
+        secondaryHandle.reconnect();
+        syncSummary();
+      }
+    }
+    globalThis.document?.addEventListener?.("visibilitychange", resumeTerminal, {
+      signal: splitAbort.signal,
+    });
+    globalThis.addEventListener?.("online", resumeTerminal, {
       signal: splitAbort.signal,
     });
     wide.addEventListener?.("change", syncSplit);

@@ -2378,7 +2378,7 @@ impl Backend {
                     attachment_paths.push(resolve_staged_attachment(id)?);
                 }
                 if let Some(reg) = self.registry.upgrade()
-                    && let Some(status) = reg.mobile_session_status(SessionId(session))
+                    && let Some(status) = reg.mobile_session_status_nonblocking(SessionId(session))
                     && matches!(
                         status.state,
                         control::AgentState::Waiting | control::AgentState::Blocked
@@ -2441,7 +2441,7 @@ impl Backend {
                 let agy_steer_baseline = if mode == PromptMode::Steer {
                     self.registry.upgrade().and_then(|reg| {
                         let is_agy = reg
-                            .mobile_session_status(SessionId(session))
+                            .mobile_session_status_nonblocking(SessionId(session))
                             .is_some_and(|s| krill_proto::agent::canonical_id(&s.agent) == "agy");
                         if !is_agy {
                             return None;
@@ -2465,8 +2465,9 @@ impl Backend {
                             .registry
                             .upgrade()
                             .and_then(|reg| {
-                                let from_status =
-                                    reg.mobile_session_status(SessionId(session))?.agent;
+                                let from_status = reg
+                                    .mobile_session_status_nonblocking(SessionId(session))?
+                                    .agent;
                                 if !from_status.is_empty() {
                                     return Some(from_status);
                                 }
@@ -5569,7 +5570,7 @@ impl Backend {
             let rate_limited = registry.agent_control().is_rate_limited(id);
             obj.insert("rate_limited".into(), Value::Bool(rate_limited));
             let live_prompt = registry
-                .mobile_session_status(id)
+                .mobile_session_status_nonblocking(id)
                 .filter(|status| {
                     matches!(
                         status.state,
@@ -5605,7 +5606,7 @@ impl Backend {
         })?;
         let id = SessionId(session);
         let status = registry
-            .mobile_session_status(id)
+            .mobile_session_status_nonblocking(id)
             .ok_or_else(|| io::Error::other("Session is no longer active."))?;
         if status.state == control::AgentState::Exited
             || registry.agent_control().account_binding_retiring(id)

@@ -2,7 +2,7 @@
 //! 데몬(`krilld`)이 아웃바운드 WebSocket 1개로 DO에 연결해 다중 모바일 클라이언트(`conn_id`)의
 //! 1-RTT 파이프라인 핸드셰이크·RPC·터미널 스트림을 종단간 암호화(E2EE v2) 그대로 중계한다.
 use super::devices::{decode_hex, hex};
-use super::e2ee::{Channel, Endpoint, MAX_PLAINTEXT, invalid, random};
+use super::e2ee::{Channel, Endpoint, MAX_PLAINTEXT, Sealer, invalid, random};
 use super::gateway::{
     AUTH_TIMEOUT, AuthHello, AuthProof, Connection, MAX_CONNECTIONS, MAX_PENDING, RPC_STACK,
     Shared, ShutdownHandle, TIMEOUT, authenticated_reply, now_ms,
@@ -12,14 +12,13 @@ use crate::registry::Registry;
 use crate::session::lock;
 use krill_proto::ipc::{self, ServerHello};
 use krill_proto::os::net::UnixStream;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
-use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// 릴레이 랑데부 신원. 비밀은 Debug·프로세스 인자로 노출하지 않는다.
 #[derive(Clone)]
@@ -45,10 +44,16 @@ use mailbox::Mailbox;
 
 const STACK: usize = 128 * 1024;
 const OUTBOX_BYTES: usize = 4 * MAX_PLAINTEXT;
+const OUTBOX_ITEMS: usize = 256;
+const MAX_PENDING_CLOSES: usize = 256;
 const PEER_QUEUE_BYTES: usize = 2 * MAX_PLAINTEXT;
 const READ_BUDGET: usize = 64 * 1024;
 const MAX_RX_BUFFER: usize = MAX_PLAINTEXT + 80;
-const PING: Duration = Duration::from_secs(30);
+const PING: Duration = Duration::from_secs(20);
+const PONG_TIMEOUT: Duration = Duration::from_secs(10);
+const SLEEP_JUMP: Duration = Duration::from_secs(5);
+const NUDGE_COOLDOWN: Duration = Duration::from_secs(2);
+const HTTP_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 /// Close code for a full relay. client.js reads 1013 as an auth cooldown and waits 65s.
 const RETRY_CLOSE: u16 = 1011;
 
@@ -69,24 +74,67 @@ pub fn decode_mux(bytes: &[u8]) -> io::Result<(u8, u32, &[u8])> {
 }
 
 #[derive(Debug, Default)]
+struct StopState {
+    stopped: bool,
+    retry_gen: u64,
+    assets_gen: u64,
+}
+
+#[derive(Debug, Default)]
 struct Stop {
-    stopped: Mutex<bool>,
+    state: Mutex<StopState>,
     changed: Condvar,
 }
 impl Stop {
     fn cancelled(&self) -> bool {
-        *lock(&self.stopped)
+        lock(&self.state).stopped
     }
-    fn wait(&self, delay: Duration) -> bool {
-        let guard = lock(&self.stopped);
+    fn retry_gen(&self) -> u64 {
+        lock(&self.state).retry_gen
+    }
+    fn assets_gen(&self) -> u64 {
+        lock(&self.state).assets_gen
+    }
+    /// 백오프 대기. 반환값은 `(중단 여부, 외부 재시도 깨움 여부)`.
+    fn wait_retry(&self, delay: Duration, seen_gen: &mut u64) -> (bool, bool) {
+        let guard = lock(&self.state);
+        let target = *seen_gen;
         let (guard, _) = self
             .changed
-            .wait_timeout_while(guard, delay, |stopped| !*stopped)
+            .wait_timeout_while(guard, delay, |s| !s.stopped && s.retry_gen == target)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard
+        let nudged = guard.retry_gen != target;
+        *seen_gen = guard.retry_gen;
+        (guard.stopped, nudged)
+    }
+    /// 에셋 감시 대기. 반환값은 `(중단 여부, 외부 깨움 여부)`.
+    fn wait_assets(&self, delay: Duration, seen_gen: &mut u64) -> (bool, bool) {
+        let guard = lock(&self.state);
+        let target = *seen_gen;
+        let (guard, _) = self
+            .changed
+            .wait_timeout_while(guard, delay, |s| !s.stopped && s.assets_gen == target)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let nudged = guard.assets_gen != target;
+        *seen_gen = guard.assets_gen;
+        (guard.stopped, nudged)
+    }
+    fn nudge_retry(&self) {
+        let mut guard = lock(&self.state);
+        if !guard.stopped {
+            guard.retry_gen = guard.retry_gen.wrapping_add(1);
+            self.changed.notify_all();
+        }
+    }
+    fn nudge_assets(&self) {
+        let mut guard = lock(&self.state);
+        if !guard.stopped {
+            guard.assets_gen = guard.assets_gen.wrapping_add(1);
+            self.changed.notify_all();
+        }
     }
     fn cancel(&self) {
-        *lock(&self.stopped) = true;
+        lock(&self.state).stopped = true;
         self.changed.notify_all();
     }
 }
@@ -97,8 +145,10 @@ pub(super) struct RelayClient {
     settled: Arc<AtomicBool>,
     assets: Arc<AtomicBool>,
     assets_missing: Arc<AtomicBool>,
+    probe_now: Arc<AtomicBool>,
     stop: Arc<Stop>,
-    wake_tx: Option<UnixStream>,
+    last_nudge: Mutex<Option<Instant>>,
+    wake_tx: Mutex<Option<UnixStream>>,
 }
 impl std::fmt::Debug for RelayClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -116,7 +166,7 @@ impl std::fmt::Debug for RelayClient {
 impl Drop for RelayClient {
     fn drop(&mut self) {
         self.stop.cancel();
-        if let Some(mut tx) = self.wake_tx.take() {
+        if let Some(mut tx) = lock(&self.wake_tx).take() {
             tx.write_all(&[1]).ok();
         }
     }
@@ -125,9 +175,20 @@ impl Drop for RelayClient {
 #[derive(Clone)]
 struct Outbox {
     tx: Arc<Mailbox<Vec<u8>>>,
+    closes: Arc<Mutex<VecDeque<(u32, u16)>>>,
     wake: Arc<Mutex<UnixStream>>,
 }
 impl Outbox {
+    fn new(tx: Arc<Mailbox<Vec<u8>>>, wake: Arc<Mutex<UnixStream>>) -> Self {
+        Self {
+            tx,
+            closes: Arc::new(Mutex::new(VecDeque::new())),
+            wake,
+        }
+    }
+    fn has_pending(&self) -> bool {
+        !self.tx.is_empty() || !lock(&self.closes).is_empty()
+    }
     fn send_mux(&self, kind: u8, conn_id: u32, payload: &[u8]) -> io::Result<()> {
         self.tx.send(
             conn_id,
@@ -137,16 +198,56 @@ impl Outbox {
         lock(&self.wake).write_all(&[1]).ok();
         Ok(())
     }
+    fn send_mux_timeout(
+        &self,
+        kind: u8,
+        conn_id: u32,
+        payload: &[u8],
+        timeout: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<()> {
+        self.tx.send_timeout(
+            conn_id,
+            encode_mux(kind, conn_id, payload),
+            payload.len().saturating_add(5),
+            timeout,
+            cancelled,
+        )?;
+        lock(&self.wake).write_all(&[1]).ok();
+        Ok(())
+    }
+    fn wake_senders(&self) {
+        self.tx.wake_senders();
+    }
     fn send_close(&self, conn_id: u32, code: u16) {
-        if self
-            .send_mux(MUX_CLOSE, conn_id, &code.to_be_bytes())
-            .is_err()
-        {
-            // A close must never disappear behind a full queue. Reset the relay
-            // rather than leave its remote client waiting for a dead bridge.
-            self.tx.close();
-            lock(&self.wake).write_all(&[1]).ok();
+        // 정상 여유 시에는 같은 conn_id의 직전 응답 뒤에 닫힘이 전달되도록 일반 FIFO 큐에 넣는다.
+        match self.send_mux(MUX_CLOSE, conn_id, &code.to_be_bytes()) {
+            Ok(()) => return,
+            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
+                lock(&self.wake).write_all(&[1]).ok();
+                return;
+            }
+            Err(_) => {}
         }
+        // 데이터 큐가 포화된 경우 닫히는 피어의 미전송 데이터를 회수하고 전용 우선 닫힘 큐로 우회해
+        // 다른 정상 클라이언트의 릴레이 연결 전체를 끊지 않고 닫힘을 전달한다.
+        self.tx.drop_peer(conn_id);
+        let overflow = {
+            let mut closes = lock(&self.closes);
+            if closes.iter().any(|&(id, _)| id == conn_id) {
+                false
+            } else if closes.len() >= MAX_PENDING_CLOSES {
+                true
+            } else {
+                closes.push_back((conn_id, code));
+                false
+            }
+        };
+        if overflow {
+            // 우선 닫힘 큐마저 가득 찼을 때만 최후 수단으로 릴레이를 재시작한다.
+            self.tx.close();
+        }
+        lock(&self.wake).write_all(&[1]).ok();
     }
 }
 
@@ -216,7 +317,9 @@ impl Transport {
                         .reader()
                         .read(chunk.get_mut(..room).ok_or_else(invalid)?)
                     {
-                        Ok(0) => break,
+                        // rustls Reader::read는 미도달 데이터일 때 WouldBlock을, CloseNotify 수신 후
+                        // 평문을 모두 소비한 정상 EOF일 때 Ok(0)을 반환한다.
+                        Ok(0) => return Ok((false, false)),
                         Ok(n) => {
                             rx_buf.extend_from_slice(chunk.get(..n).ok_or_else(invalid)?);
                             budget -= n;
@@ -228,10 +331,24 @@ impl Transport {
                 match stream.conn.read_tls(&mut stream.sock) {
                     Ok(0) => return Ok((false, false)),
                     Ok(_) => {
-                        stream
+                        let io_state = stream
                             .conn
                             .process_new_packets()
                             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                        if stream.conn.wants_write() {
+                            stream.sock.set_nonblocking(false)?;
+                            let flush_res = (|| -> io::Result<()> {
+                                while stream.conn.wants_write() {
+                                    stream.conn.write_tls(&mut stream.sock)?;
+                                }
+                                Ok(())
+                            })();
+                            stream.sock.set_nonblocking(true).ok();
+                            flush_res?;
+                        }
+                        if io_state.peer_has_closed() && io_state.plaintext_bytes_to_read() == 0 {
+                            return Ok((false, false));
+                        }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok((true, false)),
                     Err(e) => return Err(e),
@@ -346,13 +463,15 @@ impl RelayClient {
         let settled = Arc::new(AtomicBool::new(false));
         let assets = Arc::new(AtomicBool::new(false));
         let assets_missing = Arc::new(AtomicBool::new(false));
+        let probe_now = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(Stop::default());
-        let (c_flag, ec_flag, set_flag, a_flag, am_flag, s_flag) = (
+        let (c_flag, ec_flag, set_flag, a_flag, am_flag, p_flag, s_flag) = (
             Arc::clone(&connected),
             Arc::clone(&ever_connected),
             Arc::clone(&settled),
             Arc::clone(&assets),
             Arc::clone(&assets_missing),
+            Arc::clone(&probe_now),
             Arc::clone(&stop),
         );
         let (sh, reg, h) = (Arc::clone(shared), registry.clone(), hello.clone());
@@ -377,6 +496,7 @@ impl RelayClient {
                         &set_flag,
                         &a_flag,
                         &am_flag,
+                        &p_flag,
                         &s_flag,
                         &sh,
                         &reg,
@@ -394,8 +514,10 @@ impl RelayClient {
             settled,
             assets,
             assets_missing,
+            probe_now,
             stop,
-            wake_tx: Some(wake_clone),
+            last_nudge: Mutex::new(None),
+            wake_tx: Mutex::new(Some(wake_clone)),
         })
     }
     pub fn connected(&self) -> bool {
@@ -415,6 +537,31 @@ impl RelayClient {
     pub fn pairing(&self) -> bool {
         self.connected() && self.assets.load(Ordering::Acquire)
     }
+    /// 네트워크 변경이나 페어링 요청 시 백오프·에셋 감시 대기를 즉시 깨운다.
+    /// `probe_live`가 참이고 현재 연결 중이면 즉시 WebSocket Ping으로 생존 여부를 확인한다.
+    pub fn nudge(&self, probe_live: bool) {
+        let now = Instant::now();
+        {
+            let mut last = lock(&self.last_nudge);
+            if last.is_some_and(|at| now.saturating_duration_since(at) < NUDGE_COOLDOWN) {
+                return;
+            }
+            *last = Some(now);
+        }
+        if !self.assets.load(Ordering::Acquire) {
+            self.stop.nudge_assets();
+        }
+        if self.connected() {
+            if probe_live {
+                self.probe_now.store(true, Ordering::Release);
+                if let Some(tx) = lock(&self.wake_tx).as_mut() {
+                    tx.write_all(&[1]).ok();
+                }
+            }
+        } else {
+            self.stop.nudge_retry();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -431,6 +578,19 @@ const MIN_HEALTHY_UPTIME: Duration = Duration::from_secs(60);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 const _: () = assert!(MIN_HEALTHY_UPTIME.as_secs() > MAX_RETRY_DELAY.as_secs());
 
+fn jittered_delay(base: Duration) -> Duration {
+    let ms = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
+    if ms < 5 {
+        return base;
+    }
+    let rand_byte = random()
+        .ok()
+        .and_then(|b| b.first().copied())
+        .unwrap_or(128);
+    let factor_permille = 800_u64 + (u64::from(rand_byte) * 400 / 255);
+    Duration::from_millis((ms.saturating_mul(factor_permille) / 1000).max(1))
+}
+
 #[expect(clippy::too_many_arguments, reason = "내부 감시 루프 컨텍스트 전달")]
 fn supervise_loop(
     publication: &Publication,
@@ -441,6 +601,7 @@ fn supervise_loop(
     settled: &Arc<AtomicBool>,
     assets: &Arc<AtomicBool>,
     assets_missing: &Arc<AtomicBool>,
+    probe_now: &Arc<AtomicBool>,
     stop: &Arc<Stop>,
     shared: &Arc<Shared>,
     registry: &Weak<Registry>,
@@ -468,6 +629,7 @@ fn supervise_loop(
     }
     let wake_writer = Arc::new(Mutex::new(wake_tx));
     let mut delay = Duration::from_millis(200);
+    let mut seen_retry_gen = stop.retry_gen();
     while !stop.cancelled() {
         let mut connected_at: Option<Instant> = None;
         let res = if let Ok(res) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -478,6 +640,8 @@ fn supervise_loop(
                 connected,
                 ever_connected,
                 settled,
+                assets,
+                probe_now,
                 &mut connected_at,
                 stop,
                 shared,
@@ -510,6 +674,7 @@ fn supervise_loop(
             Ok(CloseSource::Cancelled) => ("cancelled", None),
             Err(_) => ("error", None),
         };
+        let wait_delay = jittered_delay(delay);
         // 호스트 소켓이 끊기면 DO가 붙어 있던 휴대폰을 모두 1012로 닫으므로, 원인과 유지 시간을 남긴다.
         tracing::info!(
             ok = res.is_ok(),
@@ -519,13 +684,18 @@ fn supervise_loop(
             kind = ?res.as_ref().err().map(io::Error::kind),
             errno = res.as_ref().err().and_then(io::Error::raw_os_error),
             was_connected,
-            ?delay,
+            delay = ?wait_delay,
             "mobile DO relay disconnected; backing off"
         );
-        if stop.wait(delay) {
+        let (stopped, nudged) = stop.wait_retry(wait_delay, &mut seen_retry_gen);
+        if stopped {
             return;
         }
-        delay = (delay * 2).min(MAX_RETRY_DELAY);
+        if nudged {
+            delay = Duration::from_millis(200);
+        } else {
+            delay = (delay * 2).min(MAX_RETRY_DELAY);
+        }
     }
 }
 
@@ -542,7 +712,12 @@ fn watch_assets(
         .stack_size(128 * 1024)
         .spawn(move || {
             let mut wait = Duration::from_secs(2);
-            while !stop.wait(wait) {
+            let mut seen_assets_gen = stop.assets_gen();
+            loop {
+                let (stopped, nudged) = stop.wait_assets(wait, &mut seen_assets_gen);
+                if stopped {
+                    return;
+                }
                 match publication_status(&publication) {
                     Some(200) => {
                         assets_missing.store(false, Ordering::Release);
@@ -556,7 +731,11 @@ fn watch_assets(
                         wait = Duration::from_secs(60);
                     }
                     _ => {
-                        wait = (wait * 2).min(Duration::from_secs(60));
+                        wait = if nudged {
+                            Duration::from_secs(2)
+                        } else {
+                            (wait * 2).min(Duration::from_secs(60))
+                        };
                     }
                 }
             }
@@ -566,33 +745,56 @@ fn watch_assets(
 
 /// 현재 에셋 해시가 고정 출처에 배포돼 있는지 HTTP 상태 코드를 조회한다. 네트워크 IO는 상태 락 밖에서 수행한다.
 fn publication_status(publication: &Publication) -> Option<u16> {
-    http_status(&format!(
-        "{}/m/{}/manifest.json",
-        publication.origin,
-        super::pwa::asset_hash()
-    ))
+    let path = format!("/m/{}/manifest.json", super::pwa::asset_hash());
+    http_status_at(&publication.origin, &path, HTTP_STATUS_TIMEOUT)
 }
-fn http_status(url: &str) -> Option<u16> {
-    let mut command = krill_proto::os::background_command("curl");
-    let out = command
-        .args([
-            "-sS",
-            "-o",
-            if cfg!(windows) { "NUL" } else { "/dev/null" },
-            "-w",
-            "%{http_code}",
-            "--max-time",
-            "5",
-            url,
-        ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
+
+/// 외부 `curl` 프로세스 없이 내장 TCP/TLS 연결로 HTTP/1.1 상태 코드만 확인한다.
+fn http_status_at(origin: &str, path: &str, timeout: Duration) -> Option<u16> {
+    let (tls, host_header, host, port) = parse_origin(origin).ok()?;
+    let addrs: Vec<SocketAddr> = (host.as_str(), port).to_socket_addrs().ok()?.collect();
+    let tcp = connect_any_addr(&addrs, timeout).ok()?;
+    tcp.set_nodelay(true).ok();
+    tcp.set_read_timeout(Some(timeout)).ok();
+    tcp.set_write_timeout(Some(timeout)).ok();
+    let mut transport = if tls {
+        let cfg = tls_config().ok()?;
+        let server_name = rustls_pki_types::ServerName::try_from(host).ok()?;
+        let conn = rustls::ClientConnection::new(cfg, server_name).ok()?;
+        Transport::Tls(Box::new(rustls::StreamOwned::new(conn, tcp)))
+    } else {
+        Transport::Plain(tcp)
+    };
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: krilld\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    );
+    transport.write_all(req.as_bytes()).ok()?;
+    transport.flush().ok()?;
+    let mut line = Vec::with_capacity(64);
+    let mut byte = [0_u8; 1];
+    while line.len() < 256 {
+        match transport.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                let [b] = byte;
+                if b == b'\n' {
+                    break;
+                }
+                if b != b'\r' {
+                    line.push(b);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    let status_line = std::str::from_utf8(&line).ok()?;
+    let mut parts = status_line.split_whitespace();
+    let proto = parts.next()?;
+    if !proto.starts_with("HTTP/1.") {
         return None;
     }
-    std::str::from_utf8(&out.stdout).ok()?.parse().ok()
+    parts.next()?.parse::<u16>().ok()
 }
 
 #[expect(clippy::too_many_arguments, reason = "단일 세션 루프 인자 전달")]
@@ -603,6 +805,8 @@ fn run_once(
     connected: &Arc<AtomicBool>,
     ever_connected: &Arc<AtomicBool>,
     settled: &Arc<AtomicBool>,
+    assets: &Arc<AtomicBool>,
+    probe_now: &Arc<AtomicBool>,
     connected_at: &mut Option<Instant>,
     stop: &Arc<Stop>,
     shared: &Arc<Shared>,
@@ -625,6 +829,7 @@ fn run_once(
     let addrs: Vec<SocketAddr> = (host.as_str(), port).to_socket_addrs()?.collect();
     let tcp = connect_any_addr(&addrs, TIMEOUT)?;
     tcp.set_nodelay(true)?;
+    ws::set_tcp_keepalive(&tcp);
     tcp.set_read_timeout(Some(TIMEOUT))?;
     tcp.set_write_timeout(Some(TIMEOUT))?;
     let mut transport = if tls {
@@ -662,22 +867,27 @@ fn run_once(
         return Err(error);
     }
     *connected_at = Some(Instant::now());
+    probe_now.store(false, Ordering::Release);
     ever_connected.store(true, Ordering::Release);
     connected.store(true, Ordering::Release);
     settled.store(true, Ordering::Release);
+    if !assets.load(Ordering::Acquire) {
+        stop.nudge_assets();
+    }
     shared.wake();
 
-    let out_rx = Arc::new(Mailbox::new(OUTBOX_BYTES, PEER_QUEUE_BYTES, 128));
-    let outbox = Outbox {
-        tx: Arc::clone(&out_rx),
-        wake: Arc::clone(wake_writer),
-    };
+    let out_rx = Arc::new(Mailbox::new(OUTBOX_BYTES, PEER_QUEUE_BYTES, OUTBOX_ITEMS));
+    let outbox = Outbox::new(Arc::clone(&out_rx), Arc::clone(wake_writer));
     let mut sessions: HashMap<u32, MuxSession> = HashMap::new();
     let mut rx_buf = Vec::with_capacity(8192);
+    let mut decoder = ws::UnmaskedDecoder::default();
     let max_frame = MAX_PLAINTEXT.saturating_add(64);
     let (mut transport_alive, mut read_pending) = transport.read_available(&mut rx_buf)?;
     let mut last_rx = Instant::now();
     let mut last_ping = Instant::now();
+    let mut awaiting_pong_since: Option<Instant> = None;
+    let mut last_mono = Instant::now();
+    let mut last_wall = SystemTime::now();
 
     let res = (|| -> io::Result<CloseSource> {
         while !stop.cancelled() {
@@ -685,14 +895,15 @@ fn run_once(
                 return Err(io::ErrorKind::ConnectionAborted.into());
             }
             prune_closed_sessions(&mut sessions);
-            drain_outbox(&mut transport, &out_rx)?;
+            drain_outbox(&mut transport, &outbox)?;
             let mut decoded = 0usize;
             while decoded < 64 {
-                let Some((opcode, body)) = ws::try_decode_unmasked(&mut rx_buf, max_frame)? else {
+                let Some((opcode, body)) = decoder.decode(&mut rx_buf, max_frame)? else {
                     break;
                 };
                 decoded += 1;
                 last_rx = Instant::now();
+                awaiting_pong_since = None;
                 match opcode {
                     ws::BINARY => {
                         handle_mux_frame(&body, &mut sessions, &outbox, shared, registry, hello);
@@ -719,33 +930,52 @@ fn run_once(
             if !session.valid(&publication.origin, now_ms()) {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
-            if last_rx.elapsed() >= PING.saturating_mul(3) {
+            let now_mono = Instant::now();
+            let now_wall = SystemTime::now();
+            let mono_elapsed = now_mono.saturating_duration_since(last_mono);
+            let wall_elapsed = now_wall.duration_since(last_wall).unwrap_or_default();
+            last_mono = now_mono;
+            last_wall = now_wall;
+            let woke_from_sleep = wall_elapsed > mono_elapsed.saturating_add(SLEEP_JUMP);
+            if let Some(sent_at) = awaiting_pong_since
+                && sent_at.elapsed() >= PONG_TIMEOUT
+            {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            if last_ping.elapsed() >= PING {
+            let should_probe = woke_from_sleep || probe_now.swap(false, Ordering::AcqRel);
+            if awaiting_pong_since.is_none()
+                && (should_probe || (last_ping.elapsed() >= PING && last_rx.elapsed() >= PING))
+            {
                 transport.write_masked(9, &[])?;
-                last_ping = Instant::now();
+                let ping_now = Instant::now();
+                last_ping = ping_now;
+                awaiting_pong_since = Some(ping_now);
             }
             if !transport_alive {
                 if decoded == 64 {
                     continue;
                 }
-                return if rx_buf.is_empty() {
+                return if rx_buf.is_empty() && !decoder.in_progress() {
                     Ok(CloseSource::CleanEof)
                 } else {
                     Err(invalid())
                 };
             }
-            if read_pending || decoded == 64 || !out_rx.is_empty() {
+            if read_pending || decoded == 64 || outbox.has_pending() {
                 (transport_alive, read_pending) = transport.read_available(&mut rx_buf)?;
                 continue;
             }
-            let wait_dur = PING.saturating_sub(last_ping.elapsed());
+            let wait_dur = if let Some(sent_at) = awaiting_pong_since {
+                PONG_TIMEOUT.saturating_sub(sent_at.elapsed())
+            } else {
+                PING.saturating_sub(last_ping.elapsed())
+                    .max(PING.saturating_sub(last_rx.elapsed()))
+            };
             wait_io(transport.tcp(), wake_rx, wait_dur);
             if stop.cancelled() {
                 return Ok(CloseSource::Cancelled);
             }
-            drain_outbox(&mut transport, &out_rx)?;
+            drain_outbox(&mut transport, &outbox)?;
             (transport_alive, read_pending) = transport.read_available(&mut rx_buf)?;
         }
         Ok(CloseSource::Cancelled)
@@ -758,13 +988,23 @@ fn run_once(
     res
 }
 
-fn drain_outbox(transport: &mut Transport, queue: &Mailbox<Vec<u8>>) -> io::Result<()> {
+fn drain_outbox(transport: &mut Transport, outbox: &Outbox) -> io::Result<()> {
+    for _ in 0..32 {
+        let next_close = lock(&outbox.closes).pop_front();
+        let Some((conn_id, code)) = next_close else {
+            break;
+        };
+        let payload = encode_mux(MUX_CLOSE, conn_id, &code.to_be_bytes());
+        transport.write_masked(ws::BINARY, &payload)?;
+    }
     let mut sent = 0usize;
-    for _ in 0..16 {
-        let Ok(payload) = queue.try_recv() else { break };
+    for _ in 0..32 {
+        let Ok(payload) = outbox.tx.try_recv() else {
+            break;
+        };
         sent = sent.saturating_add(payload.len());
         transport.write_masked(ws::BINARY, &payload)?;
-        if sent >= 128 * 1024 {
+        if sent >= 256 * 1024 {
             break;
         }
     }
@@ -805,6 +1045,39 @@ fn wait_io(_tcp: &TcpStream, wake_rx: &mut UnixStream, timeout: Duration) {
     thread::sleep(timeout.min(Duration::from_millis(50)));
 }
 
+static PREFERRED_IP_FAMILY: AtomicU8 = AtomicU8::new(0);
+
+fn order_addrs(addrs: &[SocketAddr], preferred_family: u8) -> Vec<SocketAddr> {
+    let v4: Vec<SocketAddr> = addrs.iter().copied().filter(SocketAddr::is_ipv4).collect();
+    let v6: Vec<SocketAddr> = addrs.iter().copied().filter(SocketAddr::is_ipv6).collect();
+    if v4.is_empty() || v6.is_empty() {
+        return addrs.to_vec();
+    }
+    let v4_first = match preferred_family {
+        4 => true,
+        6 => false,
+        _ => addrs.first().is_some_and(SocketAddr::is_ipv4),
+    };
+    let (mut primary, mut secondary) = if v4_first { (v4, v6) } else { (v6, v4) };
+    let mut out = Vec::with_capacity(addrs.len());
+    let mut p = primary.drain(..);
+    let mut s = secondary.drain(..);
+    loop {
+        let a = p.next();
+        let b = s.next();
+        if let Some(addr) = a {
+            out.push(addr);
+        }
+        if let Some(addr) = b {
+            out.push(addr);
+        }
+        if a.is_none() && b.is_none() {
+            break;
+        }
+    }
+    out
+}
+
 fn connect_any_addr(addrs: &[SocketAddr], total_timeout: Duration) -> io::Result<TcpStream> {
     if addrs.is_empty() {
         return Err(io::Error::new(
@@ -812,10 +1085,11 @@ fn connect_any_addr(addrs: &[SocketAddr], total_timeout: Duration) -> io::Result
             "relay DNS empty",
         ));
     }
+    let ordered = order_addrs(addrs, PREFERRED_IP_FAMILY.load(Ordering::Relaxed));
     let deadline = Instant::now() + total_timeout.max(Duration::from_millis(1));
     let mut last_err: Option<io::Error> = None;
-    let total = addrs.len();
-    for (idx, addr) in addrs.iter().enumerate() {
+    let total = ordered.len();
+    for (idx, addr) in ordered.iter().enumerate() {
         let now = Instant::now();
         if now >= deadline {
             return Err(last_err.unwrap_or_else(|| {
@@ -826,13 +1100,17 @@ fn connect_any_addr(addrs: &[SocketAddr], total_timeout: Duration) -> io::Result
         let remaining_addrs = u32::try_from(total.saturating_sub(idx)).unwrap_or(1).max(1);
         let slice = if remaining_addrs > 1 {
             (remaining / remaining_addrs)
+                .min(Duration::from_secs(3))
                 .max(Duration::from_millis(250))
                 .min(remaining)
         } else {
             remaining
         };
         match TcpStream::connect_timeout(addr, slice) {
-            Ok(tcp) => return Ok(tcp),
+            Ok(tcp) => {
+                PREFERRED_IP_FAMILY.store(if addr.is_ipv4() { 4 } else { 6 }, Ordering::Relaxed);
+                return Ok(tcp);
+            }
             Err(err) => last_err = Some(err),
         }
     }
@@ -895,23 +1173,59 @@ fn handle_mux_frame(
                 outbox.send_close(conn_id, 1002);
                 return;
             }
-            let Ok(challenge) = random() else {
-                outbox.send_close(conn_id, 1011);
-                return;
+            let challenge = match random() {
+                Ok(challenge) => challenge,
+                Err(err) => {
+                    tracing::warn!(
+                        conn_id,
+                        reason = "random",
+                        kind = ?err.kind(),
+                        "mobile relay rejected MUX_OPEN (1011)"
+                    );
+                    outbox.send_close(conn_id, 1011);
+                    return;
+                }
             };
             let tx = Arc::new(Mailbox::new(PEER_QUEUE_BYTES, PEER_QUEUE_BYTES, 32));
             let rx = Arc::clone(&tx);
-            let Ok((local, server)) = krill_proto::os::socket_pair() else {
-                outbox.send_close(conn_id, 1011);
-                return;
+            let (local, server) = match krill_proto::os::socket_pair() {
+                Ok(pair) => pair,
+                Err(err) => {
+                    tracing::warn!(
+                        conn_id,
+                        reason = "socket_pair",
+                        kind = ?err.kind(),
+                        "mobile relay rejected MUX_OPEN (1011)"
+                    );
+                    outbox.send_close(conn_id, 1011);
+                    return;
+                }
             };
-            let Ok(kept) = local.try_clone() else {
-                outbox.send_close(conn_id, 1011);
-                return;
+            let kept = match local.try_clone() {
+                Ok(stream) => stream,
+                Err(err) => {
+                    tracing::warn!(
+                        conn_id,
+                        reason = "socket_clone",
+                        kind = ?err.kind(),
+                        "mobile relay rejected MUX_OPEN (1011)"
+                    );
+                    outbox.send_close(conn_id, 1011);
+                    return;
+                }
             };
-            let Ok(sess_stream) = local.try_clone() else {
-                outbox.send_close(conn_id, 1011);
-                return;
+            let sess_stream = match local.try_clone() {
+                Ok(stream) => stream,
+                Err(err) => {
+                    tracing::warn!(
+                        conn_id,
+                        reason = "socket_clone",
+                        kind = ?err.kind(),
+                        "mobile relay rejected MUX_OPEN (1011)"
+                    );
+                    outbox.send_close(conn_id, 1011);
+                    return;
+                }
             };
             let id = {
                 let mut state = lock(&shared.state);
@@ -921,10 +1235,22 @@ fn handle_mux_frame(
                     .filter(|c| c.device.is_none())
                     .count();
                 if pending >= MAX_PENDING || state.connections.len() >= MAX_CONNECTIONS {
+                    tracing::warn!(
+                        conn_id,
+                        reason = "capacity",
+                        pending,
+                        connections = state.connections.len(),
+                        "mobile relay rejected MUX_OPEN (1011)"
+                    );
                     outbox.send_close(conn_id, RETRY_CLOSE);
                     return;
                 }
                 let Some(id) = state.next.checked_add(1) else {
+                    tracing::warn!(
+                        conn_id,
+                        reason = "id_overflow",
+                        "mobile relay rejected MUX_OPEN (1011)"
+                    );
                     outbox.send_close(conn_id, 1011);
                     return;
                 };
@@ -953,7 +1279,7 @@ fn handle_mux_frame(
                 hello.clone(),
                 outbox.clone(),
             );
-            if thread::Builder::new()
+            if let Err(err) = thread::Builder::new()
                 .name("mobile-relay-ws".into())
                 .stack_size(STACK)
                 .spawn(move || {
@@ -964,35 +1290,30 @@ fn handle_mux_frame(
                         id,
                         conn_id,
                         code: 1011,
+                        slot_released: false,
+                        close_sent: false,
                     };
                     let code = {
                         let _close = rx.close_guard();
                         let opened = Instant::now();
                         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             serve_mux_client(
-                                conn_id,
-                                challenge,
-                                &rx,
-                                &close_tx,
-                                local,
-                                server,
-                                &guard.outbox,
-                                &guard.shared,
-                                id,
-                                &reg,
-                                &h,
+                                &mut guard, challenge, &rx, &close_tx, local, server, &reg, &h,
                             )
                         })) {
                             Ok(Ok(())) => 1000,
                             Ok(Err(err)) => {
-                                // 폰이 인증 중 1011을 받은 원인(예산 만료인지)을 가릴 수 있게 남긴다. 비밀값은 없다.
-                                if err.kind() == io::ErrorKind::TimedOut {
-                                    tracing::info!(
+                                // 폰이 1011을 받은 원인(예산 만료·종류)을 가릴 수 있게 남긴다. 비밀값은 없다.
+                                let close_code = super::gateway::auth_close_code(&err);
+                                if close_code.is_none() {
+                                    tracing::warn!(
+                                        conn_id,
                                         elapsed_ms = opened.elapsed().as_millis(),
-                                        "mobile relay connection timed out (1011)"
+                                        kind = ?err.kind(),
+                                        "mobile relay connection closed with 1011"
                                     );
                                 }
-                                super::gateway::auth_close_code(&err).unwrap_or(1011)
+                                close_code.unwrap_or(1011)
                             }
                             Err(_) => {
                                 tracing::error!(conn_id, "mobile-relay-ws thread panicked");
@@ -1003,8 +1324,13 @@ fn handle_mux_frame(
                     guard.code = code;
                     drop(guard);
                 })
-                .is_err()
             {
+                tracing::warn!(
+                    conn_id,
+                    reason = "thread_spawn",
+                    kind = ?err.kind(),
+                    "mobile relay rejected MUX_OPEN (1011)"
+                );
                 sessions.remove(&conn_id);
                 lock(&shared.state).connections.remove(&id);
                 outbox.send_close(conn_id, 1011);
@@ -1054,18 +1380,19 @@ fn recv_open_frame(rx: &Mailbox<(u8, Vec<u8>)>) -> io::Result<(u8, Vec<u8>)> {
     reason = "멀티플렉싱 클라이언트 브릿지 컨텍스트 전달"
 )]
 fn serve_mux_client(
-    conn_id: u32,
+    guard: &mut RelayConnGuard,
     challenge: [u8; 32],
     rx: &Mailbox<(u8, Vec<u8>)>,
     close_tx: &Arc<Mailbox<(u8, Vec<u8>)>>,
     mut local: UnixStream,
     server: UnixStream,
-    outbox: &Outbox,
-    shared: &Arc<Shared>,
-    id: u64,
     registry: &Weak<Registry>,
     hello: &ServerHello,
 ) -> io::Result<()> {
+    let conn_id = guard.conn_id;
+    let id = guard.id;
+    let outbox = guard.outbox.clone();
+    let shared = Arc::clone(&guard.shared);
     let mut principal = None;
     // 두 프레임이 예산 하나를 나눠 쓴다(프레임마다 새로 주지 않는다). 수락 루프도 같은 예산으로 정리한다.
     let deadline = Instant::now() + AUTH_TIMEOUT;
@@ -1152,13 +1479,25 @@ fn serve_mux_client(
     let registry = registry.upgrade().ok_or_else(invalid)?;
     let server_stop = server.try_clone()?;
     let mut outgoing = local.try_clone()?;
-    let cipher = Arc::new(Mutex::new(channel));
-    let (c_out, out_clone, close_clone) = (Arc::clone(&cipher), outbox.clone(), close_tx.clone());
-    let send = Arc::new(sealed_sender(c_out, out_clone, close_tx.clone(), conn_id));
-    let feed = super::pwa_rpc::feed::Feed::new(Arc::downgrade(&registry), {
-        let send = Arc::clone(&send);
-        move |frame: &[u8]| send(frame)
+    let (sealer, mut opener) = channel.split();
+    let sealer = Arc::new(Mutex::new(sealer));
+    let feed_send = sealed_sender(
+        Arc::clone(&sealer),
+        outbox.clone(),
+        close_tx.clone(),
+        conn_id,
+    );
+    let out_send = sealed_blocking_sender(
+        Arc::clone(&sealer),
+        outbox.clone(),
+        close_tx.clone(),
+        conn_id,
+        TIMEOUT,
+    );
+    let feed = super::pwa_rpc::feed::Feed::new(Arc::downgrade(&registry), move |frame: &[u8]| {
+        feed_send(frame)
     });
+    let close_clone = close_tx.clone();
     let reader = thread::Builder::new()
         .name("mobile-relay-out".into())
         .stack_size(STACK)
@@ -1168,7 +1507,7 @@ fn serve_mux_client(
             if let Ok(result) =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> io::Result<()> {
                     while let Some((kind, body)) = ipc::read_frame(&mut outgoing)? {
-                        send(&ipc::encode_frame(kind, &body)?)?;
+                        out_send(&ipc::encode_frame(kind, &body)?)?;
                     }
                     Ok(())
                 }))
@@ -1207,7 +1546,7 @@ fn serve_mux_client(
                 if opcode != ws::BINARY {
                     return Err(invalid());
                 }
-                let frame = lock(&cipher).open(&body)?;
+                let frame = opener.open(&body)?;
                 let mut bytes = frame.as_slice();
                 ipc::read_frame(&mut bytes)?.ok_or_else(invalid)?;
                 if !bytes.is_empty() {
@@ -1219,17 +1558,30 @@ fn serve_mux_client(
     } else {
         Err(io::Error::other("mobile relay IPC worker unavailable"))
     };
+    let outcome = match result {
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(()),
+        other => other,
+    };
+    let close_code = match &outcome {
+        Ok(()) => 1000,
+        Err(err) => super::gateway::auth_close_code(err).unwrap_or(1011),
+    };
+    close_tx.close();
+    outbox.wake_senders();
     local.shutdown(Shutdown::Both).ok();
     server_stop.shutdown(Shutdown::Both).ok();
+    feed.cancel();
+    // Release the connection slot and notify the relay BEFORE joining worker/feed threads,
+    // so a slow in-flight snapshot/RPC neither leaves desktop UI showing a stale connected
+    // device nor causes reconnecting clients to hit MAX_CONNECTIONS (1011).
+    guard.release_slot();
+    guard.send_close_once(close_code);
     feed.stop();
     reader.join().ok();
     if let Ok(worker) = worker {
         worker.join().ok();
     }
-    match result {
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(()),
-        other => other,
-    }
+    outcome
 }
 
 struct RelayConnGuard {
@@ -1238,18 +1590,38 @@ struct RelayConnGuard {
     id: u64,
     conn_id: u32,
     code: u16,
+    slot_released: bool,
+    close_sent: bool,
 }
-impl Drop for RelayConnGuard {
-    fn drop(&mut self) {
-        // 연결 슬롯을 먼저 비워 즉시 재접속하는 클라이언트가 MAX_PENDING/MAX_CONNECTIONS에 걸리지 않게 한다.
+impl RelayConnGuard {
+    fn release_slot(&mut self) {
+        if self.slot_released {
+            return;
+        }
+        self.slot_released = true;
         {
             let mut s = lock(&self.shared.state);
             if let Some(c) = s.connections.remove(&self.id) {
                 c.socket.shutdown();
             }
         }
-        self.outbox.send_close(self.conn_id, self.code);
         self.shared.wake();
+    }
+
+    fn send_close_once(&mut self, code: u16) {
+        self.code = code;
+        if self.close_sent {
+            return;
+        }
+        self.close_sent = true;
+        self.outbox.send_close(self.conn_id, code);
+    }
+}
+impl Drop for RelayConnGuard {
+    fn drop(&mut self) {
+        // 연결 슬롯을 먼저 비워 즉시 재접속하는 클라이언트가 MAX_PENDING/MAX_CONNECTIONS에 걸리지 않게 한다.
+        self.release_slot();
+        self.send_close_once(self.code);
         crate::alloc::purge();
     }
 }
@@ -1270,23 +1642,43 @@ impl Drop for RelayUnixShutdownGuard {
     }
 }
 
-/// 응답·피드 푸시 공용 전송. 아웃박스 넣기는 막히지 않으므로 봉인 잠금을 쥔 채 넣어 nonce 순서 = 전송 순서를 지킨다.
-/// 가득 참(`WouldBlock`) 밖의 봉인·넣기 실패는 이 연결을 닫는다. 가득 참은 호출자 몫이다:
-/// 응답 경로는 연결을 닫고, 피드는 그 푸시만 버리고 다음 간격에 최신 상태를 다시 보낸다(nonce 공백은 양쪽 open이 허용).
+/// 피드 푸시용 비차단 봉인 전송. 봉인 잠금을 쥔 채 넣어 nonce 순서 = 전송 순서를 지킨다.
+/// 가득 참(`WouldBlock`) 밖의 봉인·넣기 실패는 이 연결을 닫는다. 가득 참은 피드가 그 푸시만 버리고
+/// 다음 간격에 최신 상태를 다시 보낸다(nonce 공백은 양쪽 open이 허용).
 fn sealed_sender(
-    cipher: Arc<Mutex<Channel>>,
+    sealer: Arc<Mutex<Sealer>>,
     outbox: Outbox,
     close: Arc<Mailbox<(u8, Vec<u8>)>>,
     conn_id: u32,
 ) -> impl Fn(&[u8]) -> io::Result<()> + Send + Sync + 'static {
     move |frame: &[u8]| {
-        let result = lock(&cipher)
+        let result = lock(&sealer)
             .seal(frame)
             .and_then(|sealed| outbox.send_mux(MUX_BINARY, conn_id, &sealed));
         if result
             .as_ref()
             .is_err_and(|e| e.kind() != io::ErrorKind::WouldBlock)
         {
+            close.close();
+        }
+        result
+    }
+}
+
+/// 응답·터미널 스트림 전용 제한 대기 봉인 전송. 출력 폭주 시 즉시 `WouldBlock`으로 끊지 않고
+/// `timeout` 동안 백프레셔로 아웃박스 여유를 기다리며, 연결 종료 시 즉시 깨어난다.
+fn sealed_blocking_sender(
+    sealer: Arc<Mutex<Sealer>>,
+    outbox: Outbox,
+    close: Arc<Mailbox<(u8, Vec<u8>)>>,
+    conn_id: u32,
+    timeout: Duration,
+) -> impl Fn(&[u8]) -> io::Result<()> + Send + Sync + 'static {
+    move |frame: &[u8]| {
+        let result = lock(&sealer).seal(frame).and_then(|sealed| {
+            outbox.send_mux_timeout(MUX_BINARY, conn_id, &sealed, timeout, || close.is_closed())
+        });
+        if result.is_err() {
             close.close();
         }
         result
@@ -1301,21 +1693,19 @@ mod tests {
         let (wake, _receiver) = UnixStream::pair().unwrap();
         wake.set_nonblocking(true).unwrap();
         let wake = Arc::new(Mutex::new(wake));
-        let cipher = || {
-            Arc::new(Mutex::new(
-                Channel::new(&[1; 32], &[2; 64], Endpoint::Daemon).unwrap(),
-            ))
+        let sealer = || {
+            let (s, _) = Channel::new(&[1; 32], &[2; 64], Endpoint::Daemon)
+                .unwrap()
+                .split();
+            Arc::new(Mutex::new(s))
         };
         // Full outbox: the push is refused, the connection stays open.
         let queue = Arc::new(Mailbox::new(64, 64, 1));
         queue.send(7, vec![0; 8], 8).unwrap();
         let close = Arc::new(Mailbox::new(8, 8, 1));
         let send = sealed_sender(
-            cipher(),
-            Outbox {
-                tx: Arc::clone(&queue),
-                wake: Arc::clone(&wake),
-            },
+            sealer(),
+            Outbox::new(Arc::clone(&queue), Arc::clone(&wake)),
             Arc::clone(&close),
             7,
         );
@@ -1329,11 +1719,8 @@ mod tests {
             }
             let close = Arc::new(Mailbox::new(8, 8, 1));
             let send = sealed_sender(
-                cipher(),
-                Outbox {
-                    tx: Arc::clone(&queue),
-                    wake: Arc::clone(&wake),
-                },
+                sealer(),
+                Outbox::new(Arc::clone(&queue), Arc::clone(&wake)),
                 Arc::clone(&close),
                 7,
             );
@@ -1342,16 +1729,25 @@ mod tests {
         }
     }
     #[test]
-    fn a_required_close_resets_a_saturated_relay_queue() {
+    fn a_required_close_uses_priority_queue_before_resetting_relay() {
         let (wake, _receiver) = UnixStream::pair().unwrap();
         wake.set_nonblocking(true).unwrap();
         let queue = Arc::new(Mailbox::new(8, 8, 1));
         queue.send(1, vec![0; 8], 8).unwrap();
-        let outbox = Outbox {
-            tx: Arc::clone(&queue),
-            wake: Arc::new(Mutex::new(wake)),
-        };
-        outbox.send_close(2, 1013);
+        let outbox = Outbox::new(Arc::clone(&queue), Arc::new(Mutex::new(wake)));
+        // Saturated data queue: close for peer 2 must NOT kill peer 1's relay queue.
+        outbox.send_close(2, 1011);
+        assert!(!queue.is_closed());
+        assert!(!queue.is_empty());
+        assert_eq!(lock(&outbox.closes).len(), 1);
+        assert_eq!(lock(&outbox.closes).front(), Some(&(2, 1011)));
+        // Duplicate close for same peer is deduplicated.
+        outbox.send_close(2, 1011);
+        assert_eq!(lock(&outbox.closes).len(), 1);
+        // Only overflowing the priority close queue itself resets the relay as last resort.
+        for peer in 3..=(u32::try_from(MAX_PENDING_CLOSES).unwrap() + 2) {
+            outbox.send_close(peer, 1011);
+        }
         assert!(queue.is_closed());
         assert!(queue.is_empty());
     }
@@ -1498,11 +1894,8 @@ mod tests {
     #[test]
     fn forward_mux_frame_skips_spurious_1011_on_closed_session_and_closes_overflow() {
         let (wake_tx, _wake_rx) = UnixStream::pair().unwrap();
-        let out_rx = Arc::new(Mailbox::new(OUTBOX_BYTES, PEER_QUEUE_BYTES, 128));
-        let outbox = Outbox {
-            tx: Arc::clone(&out_rx),
-            wake: Arc::new(Mutex::new(wake_tx)),
-        };
+        let out_rx = Arc::new(Mailbox::new(OUTBOX_BYTES, PEER_QUEUE_BYTES, OUTBOX_ITEMS));
+        let outbox = Outbox::new(Arc::clone(&out_rx), Arc::new(Mutex::new(wake_tx)));
 
         // Already-closed worker mailbox (BrokenPipe) must not enqueue a second 1011 close.
         let (stream_a, _peer_a) = UnixStream::pair().unwrap();
@@ -1562,11 +1955,8 @@ mod tests {
     #[test]
     fn relay_unwind_guards_release_connection_slot_send_close_and_shutdown_unix_peer() {
         let (wake_tx, _wake_rx) = UnixStream::pair().unwrap();
-        let out_rx = Arc::new(Mailbox::new(OUTBOX_BYTES, PEER_QUEUE_BYTES, 128));
-        let outbox = Outbox {
-            tx: Arc::clone(&out_rx),
-            wake: Arc::new(Mutex::new(wake_tx)),
-        };
+        let out_rx = Arc::new(Mailbox::new(OUTBOX_BYTES, PEER_QUEUE_BYTES, OUTBOX_ITEMS));
+        let outbox = Outbox::new(Arc::clone(&out_rx), Arc::new(Mutex::new(wake_tx)));
         let (peer_a, mut peer_b) = UnixStream::pair().unwrap();
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let _unix_guard = RelayUnixShutdownGuard(Some(peer_a));
@@ -1594,5 +1984,157 @@ mod tests {
             mb.send(0, (ws::BINARY, vec![1]), 1).unwrap_err().kind(),
             io::ErrorKind::BrokenPipe
         );
+    }
+
+    #[test]
+    fn order_addrs_interleaves_families_and_honors_preferred_family() {
+        let v6_a: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let v6_b: SocketAddr = "[2001:db8::2]:443".parse().unwrap();
+        let v4_a: SocketAddr = "198.51.100.1:443".parse().unwrap();
+        let v4_b: SocketAddr = "198.51.100.2:443".parse().unwrap();
+        let dns = [v6_a, v6_b, v4_a, v4_b];
+        assert_eq!(order_addrs(&dns, 0), vec![v6_a, v4_a, v6_b, v4_b]);
+        assert_eq!(order_addrs(&dns, 4), vec![v4_a, v6_a, v4_b, v6_b]);
+        assert_eq!(order_addrs(&dns, 6), vec![v6_a, v4_a, v6_b, v4_b]);
+        assert_eq!(order_addrs(&[v4_a, v4_b], 6), vec![v4_a, v4_b]);
+    }
+
+    #[test]
+    fn in_process_http_status_parses_200_404_and_refused() {
+        for (response, expected) in [
+            ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", Some(200)),
+            (
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+                Some(404),
+            ),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0_u8; 256];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") && req.len() < 1024 {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                }
+                assert!(String::from_utf8_lossy(&req).starts_with("GET /m/test/manifest.json "));
+                stream.write_all(response.as_bytes()).unwrap();
+            });
+            let origin = format!("http://127.0.0.1:{port}");
+            assert_eq!(
+                http_status_at(&origin, "/m/test/manifest.json", Duration::from_secs(2)),
+                expected
+            );
+            server.join().unwrap();
+        }
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        assert_eq!(
+            http_status_at(
+                &format!("http://127.0.0.1:{dead_port}"),
+                "/m/test/manifest.json",
+                Duration::from_secs(1)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn stop_nudge_wakes_retry_and_assets_independently() {
+        let stop = Arc::new(Stop::default());
+        let mut retry_gen = stop.retry_gen();
+        let mut assets_gen = stop.assets_gen();
+
+        let s1 = Arc::clone(&stop);
+        let t1 = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            s1.nudge_retry();
+        });
+        let started = Instant::now();
+        let (stopped, nudged) = stop.wait_retry(Duration::from_secs(5), &mut retry_gen);
+        t1.join().unwrap();
+        assert!(!stopped);
+        assert!(nudged);
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let s2 = Arc::clone(&stop);
+        let t2 = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            s2.nudge_assets();
+        });
+        let started = Instant::now();
+        let (stopped, nudged) = stop.wait_assets(Duration::from_secs(5), &mut assets_gen);
+        t2.join().unwrap();
+        assert!(!stopped);
+        assert!(nudged);
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        stop.cancel();
+        let (stopped, _) = stop.wait_retry(Duration::from_secs(5), &mut retry_gen);
+        assert!(stopped);
+    }
+
+    #[test]
+    fn relay_conn_guard_releases_slot_and_sends_close_once_before_drop() {
+        let registry = Arc::new(Registry::new(None, None));
+        registry
+            .start_mobile(ServerHello {
+                proto_min: 1,
+                proto_max: 1,
+                features: ipc::FEATURES,
+                build: "test".into(),
+                instance_id: 1,
+            })
+            .unwrap();
+        let gateway = Arc::clone(registry.mobile_gateway().unwrap());
+        let shared = Arc::clone(&gateway.shared);
+
+        let (sock, _peer) = krill_proto::os::socket_pair().unwrap();
+        let (wake, _wake_peer) = krill_proto::os::socket_pair().unwrap();
+        let outbox = Outbox::new(
+            Arc::new(Mailbox::new(PEER_QUEUE_BYTES, PEER_QUEUE_BYTES, 4)),
+            Arc::new(Mutex::new(wake)),
+        );
+        let id = 42_u64;
+        lock(&shared.state).connections.insert(
+            id,
+            Connection {
+                accepted: Instant::now(),
+                device: Some("dev-test-1".into()),
+                socket: ShutdownHandle::Unix(sock),
+            },
+        );
+        let mut guard = RelayConnGuard {
+            shared: Arc::clone(&shared),
+            outbox: outbox.clone(),
+            id,
+            conn_id: 7,
+            code: 1011,
+            slot_released: false,
+            close_sent: false,
+        };
+        assert!(lock(&shared.state).connections.contains_key(&id));
+
+        // Explicit release frees the connection slot and queues MUX_CLOSE immediately,
+        // before worker/feed thread joins finish and before Drop runs.
+        guard.release_slot();
+        assert!(!lock(&shared.state).connections.contains_key(&id));
+        guard.send_close_once(1000);
+        let frame = outbox.tx.try_recv().unwrap();
+        assert_eq!(
+            decode_mux(&frame).unwrap(),
+            (MUX_CLOSE, 7, &1000_u16.to_be_bytes()[..])
+        );
+
+        // Subsequent Drop must be idempotent and must not enqueue a duplicate close frame.
+        guard.code = 1011;
+        drop(guard);
+        assert!(outbox.tx.try_recv().is_err());
+        assert!(lock(&outbox.closes).is_empty());
     }
 }

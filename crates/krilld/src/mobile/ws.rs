@@ -187,12 +187,41 @@ pub fn upgrade_with_origins(stream: &mut TcpStream, allowed_origins: &[&str]) ->
     Ok(true)
 }
 
+/// TCP keepalive를 활성화해 NAT 매핑 만료·침묵 단절을 커널 수준에서 빠르게 감지한다.
+pub fn set_tcp_keepalive(stream: &TcpStream) {
+    use rustix::net::sockopt;
+    sockopt::set_socket_keepalive(stream, true).ok();
+    #[cfg(unix)]
+    {
+        use std::time::Duration;
+        sockopt::set_tcp_keepidle(stream, Duration::from_secs(20)).ok();
+        sockopt::set_tcp_keepintvl(stream, Duration::from_secs(5)).ok();
+        sockopt::set_tcp_keepcnt(stream, 3).ok();
+    }
+}
+
+#[cfg(test)]
 pub fn read(stream: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
     read_limited(stream, MAX_PLAINTEXT.saturating_add(24))
 }
 
+pub fn read_with_ping(
+    stream: &mut impl Read,
+    mut on_ping: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<(u8, Vec<u8>)> {
+    read_limited_with_ping(stream, MAX_PLAINTEXT.saturating_add(24), &mut on_ping)
+}
+
 pub fn read_limited(stream: &mut impl Read, limit: usize) -> io::Result<(u8, Vec<u8>)> {
-    const MAX_FRAGMENTS: usize = 32;
+    read_limited_with_ping(stream, limit, &mut |_| Ok(()))
+}
+
+fn read_limited_with_ping(
+    stream: &mut impl Read,
+    limit: usize,
+    on_ping: &mut impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<(u8, Vec<u8>)> {
+    const MAX_FRAGMENTS: usize = 64;
     let read_frame = |stream: &mut dyn Read, max_len: usize| -> io::Result<(bool, u8, Vec<u8>)> {
         let mut header = [0; 2];
         stream.read_exact(&mut header)?;
@@ -203,6 +232,9 @@ pub fn read_limited(stream: &mut impl Read, limit: usize) -> io::Result<(u8, Vec
         }
         let fin = flags & 0x80 != 0;
         let opcode = flags & 0x0f;
+        if opcode >= 8 && !fin {
+            return Err(invalid());
+        }
         let small = length & 0x7f;
         let len = match small {
             126 => {
@@ -250,17 +282,26 @@ pub fn read_limited(stream: &mut impl Read, limit: usize) -> io::Result<(u8, Vec
         }
         let mut fragments = 1usize;
         while !fin {
-            fragments = fragments.saturating_add(1);
-            if fragments > MAX_FRAGMENTS {
-                return Err(invalid());
-            }
             let remaining = limit.saturating_sub(body.len());
-            let (next_fin, next_op, chunk) = read_frame(stream, remaining)?;
-            if next_op != 0 {
-                return Err(invalid());
+            let (next_fin, next_op, chunk) = read_frame(stream, remaining.max(125))?;
+            // RFC 6455 §5.4: 제어 프레임은 분할 메시지 중간에 끼어들 수 있다.
+            match next_op {
+                8 => return Ok((8, chunk)),
+                9 => on_ping(&chunk)?,
+                10 => {}
+                0 => {
+                    if chunk.len() > remaining {
+                        return Err(invalid());
+                    }
+                    fragments = fragments.saturating_add(1);
+                    if fragments > MAX_FRAGMENTS {
+                        return Err(invalid());
+                    }
+                    body.extend_from_slice(&chunk);
+                    fin = next_fin;
+                }
+                _ => return Err(invalid()),
             }
-            body.extend_from_slice(&chunk);
-            fin = next_fin;
         }
     }
     if opcode == TEXT && std::str::from_utf8(&body).is_err() {
@@ -308,56 +349,117 @@ pub fn encode_masked(opcode: u8, body: &[u8], mask: [u8; 4]) -> io::Result<Vec<u
 }
 
 /// DO 릴레이 서버 → 클라이언트 비마스킹 프레임을 누적 버퍼에서 비차단으로 하나 꺼낸다.
+/// RFC 6455 §5.4 분할 BINARY 프레임과 중간 삽입 제어 프레임(Ping/Pong/Close)을 상태 기반으로 조립한다.
+#[derive(Debug, Default)]
+pub struct UnmaskedDecoder {
+    fragmented: Option<Vec<u8>>,
+    fragments: usize,
+}
+
+impl UnmaskedDecoder {
+    pub fn in_progress(&self) -> bool {
+        self.fragmented.is_some()
+    }
+    pub fn decode(&mut self, buf: &mut Vec<u8>, limit: usize) -> io::Result<Option<(u8, Vec<u8>)>> {
+        const MAX_FRAGMENTS: usize = 64;
+        loop {
+            let (Some(&flags), Some(&length)) = (buf.first(), buf.get(1)) else {
+                return Ok(None);
+            };
+            if flags & 0x70 != 0 || length & 0x80 != 0 {
+                return Err(invalid());
+            }
+            let fin = flags & 0x80 != 0;
+            let opcode = flags & 0x0f;
+            if ![0, TEXT, BINARY, 8, 9, 10].contains(&opcode) {
+                return Err(invalid());
+            }
+            if opcode >= 8 && !fin {
+                return Err(invalid());
+            }
+            let small = length & 0x7f;
+            let (header_len, len) = match small {
+                126 => {
+                    let Some(slice) = buf.get(2..4) else {
+                        return Ok(None);
+                    };
+                    let b: [u8; 2] = slice.try_into().map_err(|_| invalid())?;
+                    let n = usize::from(u16::from_be_bytes(b));
+                    if n < 126 {
+                        return Err(invalid());
+                    }
+                    (4_usize, n)
+                }
+                127 => {
+                    let Some(slice) = buf.get(2..10) else {
+                        return Ok(None);
+                    };
+                    let b: [u8; 8] = slice.try_into().map_err(|_| invalid())?;
+                    let n = usize::try_from(u64::from_be_bytes(b)).map_err(|_| invalid())?;
+                    if n < 65_536 {
+                        return Err(invalid());
+                    }
+                    (10_usize, n)
+                }
+                n => (2_usize, usize::from(n)),
+            };
+            if len > limit || (opcode >= 8 && len > 125) || (opcode == TEXT && len > 4096) {
+                return Err(invalid());
+            }
+            if opcode == 0 {
+                let Some(accum) = self.fragmented.as_ref() else {
+                    return Err(invalid());
+                };
+                if accum.len().checked_add(len).is_none_or(|n| n > limit) {
+                    return Err(invalid());
+                }
+            } else if (opcode < 8 && self.fragmented.is_some()) || (opcode == TEXT && !fin) {
+                return Err(invalid());
+            }
+            let total = header_len.checked_add(len).ok_or_else(invalid)?;
+            if buf.len() < total {
+                return Ok(None);
+            }
+            let body = buf.get(header_len..total).ok_or_else(invalid)?.to_vec();
+            buf.drain(..total);
+            if opcode >= 8 {
+                return Ok(Some((opcode, body)));
+            }
+            if opcode == TEXT {
+                if std::str::from_utf8(&body).is_err() {
+                    return Err(invalid());
+                }
+                return Ok(Some((TEXT, body)));
+            }
+            if opcode == BINARY {
+                if fin {
+                    return Ok(Some((BINARY, body)));
+                }
+                self.fragmented = Some(body);
+                self.fragments = 1;
+                continue;
+            }
+            // Continuation frame (`opcode == 0`).
+            self.fragments = self.fragments.saturating_add(1);
+            if self.fragments > MAX_FRAGMENTS {
+                return Err(invalid());
+            }
+            let Some(accum) = self.fragmented.as_mut() else {
+                return Err(invalid());
+            };
+            accum.extend_from_slice(&body);
+            if fin {
+                self.fragments = 0;
+                return Ok(self.fragmented.take().map(|full| (BINARY, full)));
+            }
+        }
+    }
+}
+
+/// 단일 완결 비마스킹 프레임 디코더(기존 호출자·테스트 호환).
+#[cfg(test)]
 pub fn try_decode_unmasked(buf: &mut Vec<u8>, limit: usize) -> io::Result<Option<(u8, Vec<u8>)>> {
-    let (Some(&flags), Some(&length)) = (buf.first(), buf.get(1)) else {
-        return Ok(None);
-    };
-    if flags & 0xf0 != 0x80 || length & 0x80 != 0 {
-        return Err(invalid());
-    }
-    let opcode = flags & 0x0f;
-    if ![TEXT, BINARY, 8, 9, 10].contains(&opcode) {
-        return Err(invalid());
-    }
-    let small = length & 0x7f;
-    let (header_len, len) = match small {
-        126 => {
-            let Some(slice) = buf.get(2..4) else {
-                return Ok(None);
-            };
-            let b: [u8; 2] = slice.try_into().map_err(|_| invalid())?;
-            let n = usize::from(u16::from_be_bytes(b));
-            if n < 126 {
-                return Err(invalid());
-            }
-            (4_usize, n)
-        }
-        127 => {
-            let Some(slice) = buf.get(2..10) else {
-                return Ok(None);
-            };
-            let b: [u8; 8] = slice.try_into().map_err(|_| invalid())?;
-            let n = usize::try_from(u64::from_be_bytes(b)).map_err(|_| invalid())?;
-            if n < 65_536 {
-                return Err(invalid());
-            }
-            (10_usize, n)
-        }
-        n => (2_usize, usize::from(n)),
-    };
-    if len > limit || (opcode >= 8 && len > 125) || (opcode == TEXT && len > 4096) {
-        return Err(invalid());
-    }
-    let total = header_len.checked_add(len).ok_or_else(invalid)?;
-    if buf.len() < total {
-        return Ok(None);
-    }
-    let body = buf.get(header_len..total).ok_or_else(invalid)?.to_vec();
-    buf.drain(..total);
-    if opcode == TEXT && std::str::from_utf8(&body).is_err() {
-        return Err(invalid());
-    }
-    Ok(Some((opcode, body)))
+    UnmaskedDecoder::default().decode(buf, limit)
 }
 
 /// DO 릴레이(`GET /r/<rid>...`)로 아웃바운드 WebSocket 클라이언트 핸드셰이크를 수행한다.
@@ -604,6 +706,84 @@ mod tests {
         );
         assert!(res.is_err());
         assert!(resp.starts_with("HTTP/1.1 403"));
+    }
+    #[test]
+    fn unmasked_decoder_reassembles_fragmented_binary_with_interleaved_controls() {
+        fn unmasked(fin: bool, opcode: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = vec![if fin { 0x80 } else { 0x00 } | opcode];
+            assert!(body.len() < 126);
+            out.push(u8::try_from(body.len()).unwrap());
+            out.extend_from_slice(body);
+            out
+        }
+        let mut buf = Vec::new();
+        buf.extend(unmasked(false, BINARY, b"hello "));
+        buf.extend(unmasked(true, 9, b"ping"));
+        buf.extend(unmasked(false, 0, b"frag "));
+        buf.extend(unmasked(true, 10, b"pong"));
+        buf.extend(unmasked(true, 0, b"world"));
+
+        let mut dec = UnmaskedDecoder::default();
+        assert!(!dec.in_progress());
+        let first = dec.decode(&mut buf, 1024).unwrap().unwrap();
+        assert_eq!(first, (9, b"ping".to_vec()));
+        assert!(dec.in_progress());
+        let second = dec.decode(&mut buf, 1024).unwrap().unwrap();
+        assert_eq!(second, (10, b"pong".to_vec()));
+        assert!(dec.in_progress());
+        let third = dec.decode(&mut buf, 1024).unwrap().unwrap();
+        assert_eq!(third, (BINARY, b"hello frag world".to_vec()));
+        assert!(!dec.in_progress());
+        assert!(buf.is_empty());
+
+        // Reject orphan continuation, fragmented control, and oversized fragmented binary.
+        let mut orphan = unmasked(true, 0, b"x");
+        assert!(
+            UnmaskedDecoder::default()
+                .decode(&mut orphan, 1024)
+                .is_err()
+        );
+        let mut frag_ping = unmasked(false, 9, b"x");
+        assert!(
+            UnmaskedDecoder::default()
+                .decode(&mut frag_ping, 1024)
+                .is_err()
+        );
+        let mut too_big = unmasked(false, BINARY, b"12345");
+        too_big.extend(unmasked(true, 0, b"67890"));
+        assert!(UnmaskedDecoder::default().decode(&mut too_big, 8).is_err());
+    }
+    #[test]
+    fn read_with_ping_handles_interleaved_controls_inside_fragmented_binary() {
+        fn masked(fin: bool, opcode: u8, body: &[u8]) -> Vec<u8> {
+            let mask = [0x12_u8, 0x34, 0x56, 0x78];
+            let mut out = vec![if fin { 0x80 } else { 0x00 } | opcode];
+            assert!(body.len() < 126);
+            out.push(0x80 | u8::try_from(body.len()).unwrap());
+            out.extend_from_slice(&mask);
+            for (b, k) in body.iter().zip(mask.into_iter().cycle()) {
+                out.push(b ^ k);
+            }
+            out
+        }
+        let mut wire = Vec::new();
+        wire.extend(masked(false, BINARY, b"part1-"));
+        wire.extend(masked(true, 9, b"hb"));
+        wire.extend(masked(true, 10, b"ack"));
+        wire.extend(masked(true, 0, b"part2"));
+        let mut pings = Vec::new();
+        let (op, body) = read_with_ping(&mut wire.as_slice(), |payload| {
+            pings.push(payload.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(op, BINARY);
+        assert_eq!(body, b"part1-part2");
+        assert_eq!(pings, vec![b"hb".to_vec()]);
+
+        // Fragmented Ping control frame violates RFC 6455 and must be rejected.
+        let bad = masked(false, 9, b"bad");
+        assert!(read_with_ping(&mut bad.as_slice(), |_| Ok(())).is_err());
     }
     proptest::proptest! {
         #[test]

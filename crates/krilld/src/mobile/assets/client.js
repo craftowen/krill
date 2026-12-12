@@ -1393,8 +1393,22 @@
         authBlocked = !pair && !!credentials?.auth_blocked,
         retryCount = 0,
         nextRetryAt = 0,
-        routeAlternative = false;
-      const rejectedRoutes = new Set(), authInterruptedRoutes = new Set(), routeListeners = new Set();
+        routeAlternative = false,
+        explicitRouteUrl = null;
+      const WARM_MAX_AGE = 45000,
+        AUTH_INTERRUPTED_TTL = 300000,
+        rejectedRoutes = new Set(),
+        authInterruptedRoutes = new Map(),
+        routeListeners = new Set(),
+        isAuthInterrupted = (url) => {
+          const at = authInterruptedRoutes.get(url);
+          if (at === undefined) return false;
+          if (Date.now() - at >= AUTH_INTERRUPTED_TTL) {
+            authInterruptedRoutes.delete(url);
+            return false;
+          }
+          return true;
+        };
       const socketUrl = () =>
           options.endpoint ? options.endpoint.socketUrl() : options.url,
         clock = () => globalThis.performance?.now?.() ?? Date.now(),
@@ -1557,8 +1571,12 @@
         ws.binaryType = "arraybuffer";
         const messages = [],
           auth = credentials,
+          onOpen = () => {
+            if (warm?.socket === ws) warm.lastActivity = Date.now();
+          },
           onMessage = (e) => {
             if (warm?.socket === ws) {
+              warm.lastActivity = Date.now();
               if (!warm.channel) {
                 try {
                   const challenge = JSON.parse(e.data),
@@ -1604,11 +1622,13 @@
             (warm?.socket === ws && (warm = null), cleanup());
           },
           cleanup = () => {
-            (ws.removeEventListener?.("message", onMessage),
+            (ws.removeEventListener?.("open", onOpen),
+              ws.removeEventListener?.("message", onMessage),
               ws.removeEventListener?.("close", onEnd),
               ws.removeEventListener?.("error", onEnd));
           };
-        (ws.addEventListener("message", onMessage),
+        (ws.addEventListener("open", onOpen),
+          ws.addEventListener("message", onMessage),
           ws.addEventListener("close", onEnd),
           ws.addEventListener("error", onEnd),
           (warm = {
@@ -1616,6 +1636,7 @@
             credentials: auth,
             channel: null,
             messages,
+            lastActivity: Date.now(),
             cleanup,
           }));
       }
@@ -1647,6 +1668,8 @@
         ((failed = error),
           (connected = !1),
           clearTimeout(timer),
+          clearTimeout(resumeTimer),
+          (resumeTimer = null),
           clearWarm(!0));
         for (const terminal of terminalSockets) terminal.close();
         terminalSockets.clear();
@@ -1987,7 +2010,15 @@
           retry();
           return;
         }
-        ((connecting = !0), clearTimeout(retryTimer), (retryTimer = null), (nextRetryAt = 0), clearTimeout(timer));
+        ((connecting = !0),
+          clearTimeout(retryTimer),
+          (retryTimer = null),
+          clearTimeout(resumeTimer),
+          (resumeTimer = null),
+          (nextRetryAt = 0),
+          clearTimeout(timer));
+        const preferredSwitchUrl = explicitRouteUrl;
+        explicitRouteUrl = null;
         diagnosticsTrace = M.diagnostics?.attempt(retryCount, diagnosticsTrace);
         const trace = diagnosticsTrace;
         const current = ++generation,
@@ -2148,6 +2179,8 @@
                   if (cooldown) retryNotBefore = Date.now() + 65000;
                   const tailscaleUnreachable =
                     !denied && !cooldown && !capacity && timing.route === "tailscale" && stage === 0;
+                  const temporaryServerClose =
+                    !denied && !cooldown && !capacity && (e?.code === 1011 || e?.code === 1012);
                   const error = Error(
                     capacity
                       ? "Desktop device limit reached. Revoke an unused device in desktop Settings → Mobile, then scan a new QR code."
@@ -2159,7 +2192,9 @@
                             : "Desktop rejected authentication. Access may have been revoked; scan a fresh QR code."
                           : tailscaleUnreachable
                             ? "Could not connect to desktop over Tailscale. Check that Tailscale is connected on both devices."
-                            : "Disconnected. Pending actions were not resent. If desktop access was revoked, scan a fresh QR code.",
+                            : temporaryServerClose
+                              ? "Disconnected. Reconnecting…"
+                              : "Disconnected. Pending actions were not resent. If desktop access was revoked, scan a fresh QR code.",
                   );
                   error.diagnosticReason = diagnosticReason;
                   error.diagnosticReported = true;
@@ -2180,7 +2215,7 @@
                         // goes last instead, so a dead other route cannot strand the phone until reload.
                         const usable = rawUrls.filter((u) => !rejectedRoutes.has(u)),
                           list = usable.length ? usable : rawUrls,
-                          late = (u) => authInterruptedRoutes.has(u);
+                          late = (u) => isAuthInterrupted(u);
                         return [...list.filter((u) => !late(u)), ...list.filter(late)];
                       })();
               let active, challenge;
@@ -2394,14 +2429,18 @@
                     }
                     if (nextIndex < urls.length) {
                       clearTimeout(staggerTimer);
-                      // An interrupted route answers its challenge fast and would win again at 250ms.
+                      // Explicit route switches (e.g. Relay -> Tailscale) and previously interrupted
+                      // routes get a 2000ms head start so a fast Relay challenge does not hijack them.
                       staggerTimer = setTimeout(
                         () => {
                           staggerTimer = null;
                           startLeg(nextIndex);
                         },
-                        authInterruptedRoutes.has(urls[nextIndex]) &&
-                          !authInterruptedRoutes.has(url)
+                        (preferredSwitchUrl &&
+                          url === preferredSwitchUrl &&
+                          urls[nextIndex] !== preferredSwitchUrl) ||
+                          (isAuthInterrupted(urls[nextIndex]) &&
+                            !isAuthInterrupted(url))
                           ? 2000
                           : 250,
                       );
@@ -2645,8 +2684,8 @@
             !authBlocked &&
             (e?.transport || failed?.transport)
           ) {
-            authInterruptedRoutes.add(attempted);
-            if (options.endpoint?.fallback?.(attempted) && socketUrl() !== attempted && !authInterruptedRoutes.has(socketUrl())) {
+            authInterruptedRoutes.set(attempted, Date.now());
+            if (options.endpoint?.fallback?.(attempted) && socketUrl() !== attempted && !isAuthInterrupted(socketUrl())) {
               routeAlternative = true;
               quick = true;
             }
@@ -2690,10 +2729,12 @@
         retryNotBefore = nextRetryAt = 0;
         rejectedRoutes.clear();
         authInterruptedRoutes.clear();
+        explicitRouteUrl = target.url;
         reconnect(false);
         return true;
       }
       function resume(stale) {
+        if (stale === "network") authInterruptedRoutes.clear();
         if (!connected) {
           if (stale === "backoff") {
             if (!connecting && !retryTimer) retry();
@@ -2726,6 +2767,7 @@
           const since = received;
           clearTimeout(resumeTimer);
           resumeTimer = setTimeout(() => {
+            resumeTimer = null;
             if (
               connected &&
               current === generation &&
@@ -2759,6 +2801,7 @@
           retryNotBefore = nextRetryAt = 0;
           rejectedRoutes.clear();
           authInterruptedRoutes.clear();
+          explicitRouteUrl = url;
           reconnect(false);
           return true;
         },
@@ -2809,7 +2852,8 @@
             warm &&
             warm.socket.readyState !== 2 &&
             warm.socket.readyState !== 3 &&
-            !warm.socket.closed
+            !warm.socket.closed &&
+            Date.now() - (warm.lastActivity || 0) < WARM_MAX_AGE
           ) {
             const w = warm;
             ((warm = null),

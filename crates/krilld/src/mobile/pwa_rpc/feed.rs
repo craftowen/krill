@@ -126,8 +126,8 @@ impl Feed {
         CURRENT.with(|current| *current.borrow_mut() = Some(Arc::clone(self)));
     }
 
-    /// 연결 종료: 대기를 즉시 깨워 끝내고 스레드를 회수한다. 진행 중인 스냅샷 하나는 끝까지 기다린다.
-    pub(crate) fn stop(&self) {
+    /// 연결 종료 알림: 대기를 즉시 깨우고 구독을 해제한다(스레드 회수는 [`stop`]이 한다).
+    pub(crate) fn cancel(&self) {
         let old_sub = {
             let mut state = lock(&self.state);
             state.stopped = true;
@@ -135,6 +135,11 @@ impl Feed {
         };
         drop(old_sub);
         self.changed.notify_all();
+    }
+
+    /// 연결 종료: 대기를 즉시 깨워 끝내고 스레드를 회수한다. 진행 중인 스냅샷 하나는 끝까지 기다린다.
+    pub(crate) fn stop(&self) {
+        self.cancel();
         let thread = lock(&self.thread).take();
         if let Some(thread) = thread {
             thread.join().ok();

@@ -4091,7 +4091,12 @@ impl Registry {
         {
             status.agent = launch.profile;
         }
-        status.foreground = status::session_foreground(root, tap.foreground(), exited);
+        status.foreground = match agy_lookup {
+            AgyLookup::Nonblocking(_) => {
+                status::session_foreground_swr(root, tap.foreground(), exited)
+            }
+            AgyLookup::Sync => status::session_foreground(root, tap.foreground(), exited),
+        };
         status.title = tap.title();
         // Only a launch with no agent evidence yet can still be in shell startup.
         status.startup_stall = (wrapped
@@ -5201,6 +5206,27 @@ impl Registry {
         Some(self.resolve_session_status(id, root, exited, &tap, wrapped))
     }
 
+    pub(crate) fn mobile_session_status_nonblocking(
+        &self,
+        id: SessionId,
+    ) -> Option<control::AgentStatus> {
+        let (tap, exited, root, wrapped) = {
+            let st = lock(&self.state);
+            let e = st.sessions.get(&id)?;
+            let tap = e.session.tap();
+            let exited = st.exited.contains_key(&id) || tap.pulse().closed;
+            (tap, exited, e.pid, e.wrapped)
+        };
+        Some(self.resolve_session_status_inner(
+            id,
+            root,
+            exited,
+            &tap,
+            wrapped,
+            AgyLookup::Nonblocking(None),
+        ))
+    }
+
     /// An existing live tap only; mobile model control must never spawn/resume a replacement.
     pub(crate) fn mobile_composer_tap(&self, id: SessionId) -> io::Result<Tap> {
         let state = lock(&self.state);
@@ -6113,6 +6139,7 @@ impl Registry {
         revision.finish()
             ^ sidebar::revision(&self.sidebar).wrapping_mul(0xBF58_476D_1CE4_E5B9)
             ^ crate::agent_history::vault::agy_swr_revision().wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ status::foreground_swr_revision().wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 
     pub(crate) fn notify_orch(&self) {

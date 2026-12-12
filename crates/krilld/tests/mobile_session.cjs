@@ -117,8 +117,13 @@ function fixture(
   let clock = 0,
     id = 0;
   let resize;
+  const docEvents = new EventTarget();
   const doc = {
     activeElement: null,
+    hidden: false,
+    addEventListener: docEvents.addEventListener.bind(docEvents),
+    removeEventListener: docEvents.removeEventListener.bind(docEvents),
+    dispatchEvent: docEvents.dispatchEvent.bind(docEvents),
     createElementNS: (_, tag) => new Element(tag),
   };
   const sandbox = {
@@ -2539,6 +2544,39 @@ async function main() {
     assert.equal(rc.mounts[0].unmounted, false, "in-place transport recovery preserves Terminal instance");
     rc.view.cleanup();
     console.log("PASS session retry and transport recovery reconnect in-place when Terminal handle exposes reconnect()");
+  }
+  // Retry backoff caps at 15s and visibilitychange / online immediately reconnect a disconnected terminal.
+  {
+    const rc = fixture();
+    let reconnects = 0;
+    rc.mounts[0].reconnect = () => {
+      reconnects++;
+    };
+    // Back off 1s -> 2s -> 4s -> 8s -> 15s (capped, never 16s..65s).
+    for (const delay of [1000, 2000, 4000, 8000, 15000, 15000]) {
+      rc.mounts[0].options.onStatus({ phase: "disconnected" });
+      const before = reconnects;
+      rc.advance(delay - 1);
+      assert.equal(reconnects, before, `must wait full ${delay}ms backoff`);
+      rc.advance(1);
+      assert.equal(reconnects, before + 1, `retry must fire at capped ${delay}ms`);
+    }
+    // Online event cancels pending 15s timer and reconnects immediately.
+    rc.mounts[0].options.onStatus({ phase: "disconnected" });
+    const beforeOnline = reconnects;
+    rc.sandbox.dispatchEvent(new Event("online"));
+    assert.equal(reconnects, beforeOnline + 1, "online triggers immediate terminal reconnect");
+    // Visibility return cancels pending timer and reconnects immediately (ignored while hidden).
+    rc.mounts[0].options.onStatus({ phase: "disconnected" });
+    const beforeVis = reconnects;
+    rc.sandbox.document.hidden = true;
+    rc.sandbox.document.dispatchEvent(new Event("visibilitychange"));
+    assert.equal(reconnects, beforeVis, "hidden visibilitychange must not reconnect");
+    rc.sandbox.document.hidden = false;
+    rc.sandbox.document.dispatchEvent(new Event("visibilitychange"));
+    assert.equal(reconnects, beforeVis + 1, "visible return triggers immediate terminal reconnect");
+    rc.view.cleanup();
+    console.log("PASS session terminal retry caps at 15s and reconnects immediately on online/visibilitychange");
   }
   f = fixture();
   const actions = f.buttons.find((b) => b.textContent === "Terminal actions");

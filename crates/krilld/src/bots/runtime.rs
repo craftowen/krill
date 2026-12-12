@@ -1550,7 +1550,7 @@ impl BotRuntime {
                             })
                             .or_else(|| {
                                 registry
-                                    .mobile_session_status(session_id)
+                                    .mobile_session_status_nonblocking(session_id)
                                     .map(|s| s.agent)
                                     .filter(|a| !a.is_empty())
                                     .map(|a| krill_proto::agent::canonical_id(&a).to_owned())
@@ -1587,7 +1587,7 @@ impl BotRuntime {
                 let settled_done = b.owner_turn_pending
                     && !registry.agent_working(session_id)
                     && registry
-                        .mobile_session_status(session_id)
+                        .mobile_session_status_nonblocking(session_id)
                         .is_some_and(|st| {
                             st.state == krill_proto::control::AgentState::Done
                                 && st.source.is_some()
@@ -3238,12 +3238,15 @@ impl BotRuntime {
         }) {
             return false;
         }
-        registry.mobile_session_status(session_id).is_some_and(|s| {
-            matches!(
-                s.state,
-                krill_proto::control::AgentState::Working | krill_proto::control::AgentState::Done
-            ) && s.turn_error.is_none()
-        })
+        registry
+            .mobile_session_status_nonblocking(session_id)
+            .is_some_and(|s| {
+                matches!(
+                    s.state,
+                    krill_proto::control::AgentState::Working
+                        | krill_proto::control::AgentState::Done
+                ) && s.turn_error.is_none()
+            })
     }
 
     /// Returns `true` when positive live PTY evidence proves a previously recorded startup failure

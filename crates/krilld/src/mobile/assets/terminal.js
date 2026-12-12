@@ -3642,6 +3642,7 @@ globalThis.MkTerminalCodec = (() => {
         version = (this.visibilityVersion = (this.visibilityVersion || 0) + 1);
       clearTimeout(this.fitTimer);
       if (!visible) {
+        this.stopKeepalive();
         this.savedScroll = this.stick
           ? null
           : {
@@ -3682,6 +3683,40 @@ globalThis.MkTerminalCodec = (() => {
       else if (this.fit) await this.resize(true);
       else this.guard(() => this.role(Uint8Array.from([0, 2, 0])));
       this.maybeLoadInitialHistory();
+      this.scheduleKeepalive();
+    }
+    stopKeepalive() {
+      clearTimeout(this.keepaliveTimer);
+      this.keepaliveTimer = null;
+      this.keepaliveDeadTimer?.clear();
+      this.keepaliveDeadTimer = null;
+    }
+    scheduleKeepalive() {
+      this.stopKeepalive();
+      if (this.disposed || !this.ready || !this.isVisible()) return;
+      const generation = this.generation;
+      this.keepaliveTimer = setTimeout(() => {
+        this.keepaliveTimer = null;
+        if (this.disposed || generation !== this.generation || !this.ready || !this.isVisible())
+          return;
+        if (
+          this.pendingInputs.size ||
+          this.pendingRoles.length ||
+          this.historyPending
+        ) {
+          this.scheduleKeepalive();
+          return;
+        }
+        try {
+          this.send(0x11);
+        } catch {
+          return;
+        }
+        this.keepaliveDeadTimer = patient(() => {
+          if (generation === this.generation && this.ready && this.isVisible())
+            this.disconnect("disconnected", "Disconnected");
+        }, 8000);
+      }, 25000);
     }
     queueFit() {
       clearTimeout(this.fitTimer);
@@ -3887,7 +3922,8 @@ globalThis.MkTerminalCodec = (() => {
         return;
       }
       this.socket = socket;
-      this.connectionTimer = setTimeout(() => {
+      this.lastRx = Date.now();
+      this.connectionTimer = patient(() => {
         if (generation === this.generation)
           this.disconnect("disconnected", "Terminal connection timed out");
       }, 15000);
@@ -3897,6 +3933,12 @@ globalThis.MkTerminalCodec = (() => {
 
       const onMessage = (e) => {
         if (generation !== this.generation || this.disposed) return;
+        this.lastRx = Date.now();
+        if (this.keepaliveDeadTimer) {
+          this.keepaliveDeadTimer.clear();
+          this.keepaliveDeadTimer = null;
+        }
+        if (this.ready && this.isVisible()) this.scheduleKeepalive();
         try {
           if (phase === 0) {
             const challenge = JSON.parse(e.data),
@@ -3977,9 +4019,11 @@ globalThis.MkTerminalCodec = (() => {
                   this.resyncErrors = 0;
                   this.screenComplete = true;
                   this.historyVersion = (this.historyVersion || 0) + 1;
-                  clearTimeout(this.connectionTimer);
+                  this.connectionTimer?.clear();
+                  this.connectionTimer = null;
                   const first = !this.ready;
                   this.ready = true;
+                  this.scheduleKeepalive();
                   this.previewPending = false;
                   this.updatePreview();
                   this.syncFocusedInput();
@@ -5625,7 +5669,9 @@ globalThis.MkTerminalCodec = (() => {
       this.open();
     }
     disconnect(phase = "disconnected", message = "Disconnected") {
-      clearTimeout(this.connectionTimer);
+      this.connectionTimer?.clear();
+      this.connectionTimer = null;
+      this.stopKeepalive();
       clearTimeout(this.fitTimer);
       clearTimeout(this.historyWarmTimer);
       this.historyWarmTimer = null;

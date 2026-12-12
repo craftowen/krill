@@ -3235,3 +3235,186 @@ test("repeated NQE changes while disconnected do not bypass backoff and bots.ite
   assert.match(clientSrc, /"bots\.item\.update"/);
   assert.match(clientSrc, /"bots\.reply"/);
 });
+
+test("explicit switchRoute gives the chosen route a 2000ms head start before fallback races", async () => {
+  const rid = "b".repeat(32),
+    saved = {
+      device_id: "phone",
+      credential: "22".repeat(32),
+      rid,
+      hash: "0123456789abcdef",
+      preferred_route: "relay",
+      routes: {
+        relay: { origin: "https://phone.test", rid },
+        tailscale: { origin: "https://desktop.tail123.ts.net:18449" },
+      },
+    },
+    h = harness(saved, undefined, true),
+    isRelay = (s) => s.url.includes("/r/");
+  h.transport.setActive(false);
+  h.transport.connect();
+  await flush();
+  await h.advance(h.sockets[0], 4);
+  h.response(h.sockets[0], { sessions: [] });
+  await flush();
+  assert.equal(h.transport.state.route, "relay");
+
+  // Explicitly switch to Tailscale: Relay must NOT steal the switch at 250ms.
+  const beforeSwitch = h.sockets.length;
+  assert.equal(h.transport.switchRoute("tailscale"), true);
+  await flush();
+  const tsSock = h.sockets[beforeSwitch];
+  assert(!isRelay(tsSock), "Tailscale leg opens first");
+  await h.tick(250);
+  assert.equal(
+    h.sockets.slice(beforeSwitch).some(isRelay),
+    false,
+    "Relay must not race at 250ms during explicit Tailscale switch",
+  );
+  await h.tick(1749);
+  assert.equal(
+    h.sockets.slice(beforeSwitch).some(isRelay),
+    false,
+    "Tailscale retains full 2000ms head start",
+  );
+  await h.advance(tsSock, 4);
+  h.response(tsSock, { sessions: [] });
+  await flush();
+  assert.equal(h.transport.ready, true);
+  assert.equal(h.transport.state.route, "tailscale");
+
+  // If the explicitly chosen route stalls past 2000ms, the fallback route steps in.
+  const beforeFallback = h.sockets.length;
+  assert.equal(h.transport.switchRoute("tailscale"), true);
+  await flush();
+  await h.tick(2000);
+  const relayFallback = h.sockets.slice(beforeFallback).find(isRelay);
+  assert(relayFallback, "fallback joins after 2000ms if chosen route stalls");
+  await h.advance(relayFallback, 4);
+  h.response(relayFallback, { sessions: [] });
+  await flush();
+  assert.equal(h.transport.ready, true);
+  assert.equal(h.transport.state.route, "relay");
+  h.transport.close();
+});
+
+test("authInterruptedRoutes expires after 5-minute TTL and clears on network switch", async () => {
+  const rid = "c".repeat(32),
+    saved = {
+      device_id: "phone",
+      credential: "33".repeat(32),
+      rid,
+      hash: "0123456789abcdef",
+      routes: {
+        relay: { origin: "https://phone.test", rid },
+        tailscale: { origin: "https://desktop.tail123.ts.net:18449" },
+      },
+    },
+    h = harness(saved, undefined, true),
+    isRelay = (s) => s.url.includes("/r/");
+  h.context.fetch = async () => ({
+    ok: true,
+    json: async () => ({ hash: saved.hash, url: "" }),
+  });
+  h.transport.setActive(false);
+
+  // Interrupt Relay mid-auth and finish on Tailscale.
+  h.transport.connect();
+  await flush();
+  const relay1 = h.sockets.find(isRelay);
+  await h.advance(relay1, 2);
+  relay1.emit("close", { code: 1011 });
+  await flush();
+  await h.tick(0);
+  const ts1 = h.sockets.at(-1);
+  assert(!isRelay(ts1));
+  await h.advance(ts1, 4);
+  h.response(ts1, { sessions: [] });
+  await flush();
+
+  // Real network switch clears authInterruptedRoutes immediately (back to 250ms stagger).
+  const beforeNet = h.sockets.length;
+  h.transport.resume("network");
+  await flush();
+  await h.tick(250);
+  assert(
+    h.sockets.slice(beforeNet).some(isRelay),
+    "resume('network') clears authInterruptedRoutes so fallback returns to 250ms stagger",
+  );
+  const ts2 = h.sockets[beforeNet];
+  await h.advance(ts2, 4);
+  h.response(ts2, { sessions: [] });
+  await flush();
+
+  // Interrupt Relay again, finish on Tailscale, then let 5 minutes pass so TTL expires.
+  const beforeInterrupt = h.sockets.length;
+  h.transport.switchRoute("relay");
+  await flush();
+  const relay2 = h.sockets[beforeInterrupt];
+  assert(isRelay(relay2));
+  await h.advance(relay2, 2);
+  relay2.emit("close", { code: 1011 });
+  await flush();
+  await h.tick(0);
+  const ts3 = h.sockets.at(-1);
+  assert(!isRelay(ts3));
+  await h.advance(ts3, 4);
+  h.response(ts3, { sessions: [] });
+  await flush();
+
+  // Keep the session alive across 5 minutes so TTL (300000ms) expires cleanly.
+  for (let i = 0; i < 120; i++) {
+    await h.tick(2500);
+    h.response(ts3, { unchanged: true });
+    await flush();
+  }
+  const beforeTtl = h.sockets.length;
+  h.transport.reconnect();
+  await flush();
+  await h.tick(250);
+  assert(
+    h.sockets.slice(beforeTtl).some(isRelay),
+    "expired authInterruptedRoutes entry returns to normal 250ms stagger",
+  );
+  h.transport.close();
+});
+
+test("terminalConnect discards an idle warm spare socket older than 45s", async () => {
+  const h = harness(),
+    { pending, socket } = await h.start(4);
+  h.response(socket, { sessions: [] });
+  await pending;
+  await flush();
+  const staleSpare = h.sockets.at(-1);
+  assert.notEqual(staleSpare, socket);
+  // Keep main socket alive for 45s while the warm spare receives zero activity.
+  for (let i = 0; i < 18; i++) {
+    await h.tick(2500);
+    h.response(socket, { unchanged: true });
+    await flush();
+  }
+  const out = h.transport.terminalConnect();
+  assert.equal(staleSpare.closed, true, "stale warm spare must be closed");
+  assert.notEqual(
+    out.socket,
+    staleSpare,
+    "terminalConnect must open a fresh socket instead of handing out a 45s-old spare",
+  );
+  h.transport.close();
+});
+
+test("ws=1011 and ws=1012 server closes report reconnecting copy instead of revoked QR guidance", async () => {
+  for (const code of [1011, 1012]) {
+    const h = harness();
+    await h.start(2);
+    h.sockets.at(-1).emit("close", { code });
+    await flush();
+    assert.equal(h.transport.blocked, false, `ws=${code} must not set blocked`);
+    assert.equal(
+      h.transport.state.message,
+      "Disconnected. Reconnecting…",
+      `ws=${code} must not instruct user to scan a fresh QR`,
+    );
+    h.transport.close();
+  }
+});
