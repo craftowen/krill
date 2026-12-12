@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crate::remote::Target;
 use krill_proto::control::{
     AgentState, CaptureFormat, CaptureStamp, FEAT_CAPTURE_SINCE, FEAT_CLI, FEAT_CONTROL,
-    FEAT_WAIT_STATUS, Reply, Request,
+    FEAT_WAIT_STATUS, Reply, Request, WaitChildrenMode, WaitChildrenRequest,
 };
 use krill_proto::daemon::{self, Connection};
 use krill_proto::hook::FEAT_HOOK;
@@ -293,6 +293,9 @@ fn required_features(options: &Options) -> u64 {
 }
 
 pub(super) fn run(args: &[OsString], target: &Target) -> Result<()> {
+    if args.iter().any(|a| a == "--children") {
+        return run_children(args, target);
+    }
     let (session, args) = args.split_first().ok_or_else(usage)?;
     let session = id(session)?;
     let options = Options::parse(args)?;
@@ -360,6 +363,104 @@ pub(super) fn run(args: &[OsString], target: &Target) -> Result<()> {
                 .timeout
                 .map_or(POLL, |t| POLL.min(t.saturating_sub(start.elapsed()))),
         );
+    }
+}
+
+fn run_children(args: &[OsString], target: &Target) -> Result<()> {
+    let mut parent = None;
+    let mut mode = None;
+    let mut timeout = None;
+    let mut json = false;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.to_str() {
+            Some("--children") if mode.is_none() => {
+                let val = it.next().and_then(|v| v.to_str()).ok_or_else(usage)?;
+                mode = Some(match val {
+                    "all" => WaitChildrenMode::All,
+                    "any" => WaitChildrenMode::Any,
+                    _ => return Err(usage()),
+                });
+            }
+            Some("--parent") if parent.is_none() => {
+                parent = Some(id(it.next().ok_or_else(usage)?)?);
+            }
+            Some("--timeout") if timeout.is_none() => {
+                let raw = it.next().and_then(|v| v.to_str()).ok_or_else(usage)?;
+                let secs = raw
+                    .strip_suffix('s')
+                    .unwrap_or(raw)
+                    .parse::<f64>()
+                    .map_err(|_| usage())?;
+                timeout = Some(Duration::try_from_secs_f64(secs).map_err(|_| usage())?);
+            }
+            Some("--json") => json = true,
+            Some(flag) if flag.starts_with("--") => return Err(usage()),
+            _ if parent.is_none() => parent = Some(id(arg)?),
+            _ => return Err(usage()),
+        }
+    }
+    let mode = mode.ok_or_else(usage)?;
+    let start = Instant::now();
+    let limit = timeout.filter(|t| !t.is_zero());
+    let mut c = connection(
+        target,
+        FEAT_CONTROL | FEAT_CLI | FEAT_WAIT_STATUS,
+        start,
+        limit,
+    )?;
+    loop {
+        if let Some(t) = limit {
+            let remaining = t.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(timed_out());
+            }
+            let io = remaining.min(super::IO_TIMEOUT);
+            c.stream.set_read_timeout(Some(io)).map_err(fail)?;
+            c.stream.set_write_timeout(Some(io)).map_err(fail)?;
+        }
+        let Reply::ChildrenStatus(reply) = request(
+            &mut c.stream,
+            &Request::WaitChildren(WaitChildrenRequest { parent, mode }),
+        )?
+        else {
+            return Err(fail("unexpected wait-children reply"));
+        };
+        if reply.settled {
+            if json {
+                let rows: Vec<_> = reply
+                    .children
+                    .iter()
+                    .map(|ch| {
+                        serde_json::json!({
+                            "session": ch.session.0,
+                            "state": state_name(ch.state),
+                            "exited": ch.exited,
+                            "outlive_parent": ch.outlive_parent,
+                            "quiet_ms": ch.quiet_ms,
+                        })
+                    })
+                    .collect();
+                let out = serde_json::to_string_pretty(&serde_json::json!({
+                    "parent": reply.parent.0,
+                    "settled": reply.settled,
+                    "children": rows,
+                }))
+                .map_err(fail)?;
+                println!("{out}");
+            } else {
+                println!(
+                    "{}\tchildren:{}\tsettled",
+                    reply.parent.0,
+                    reply.children.len()
+                );
+            }
+            return Ok(());
+        }
+        if timeout.is_some_and(|t| start.elapsed() >= t) {
+            return Err(timed_out());
+        }
+        std::thread::sleep(timeout.map_or(POLL, |t| POLL.min(t.saturating_sub(start.elapsed()))));
     }
 }
 

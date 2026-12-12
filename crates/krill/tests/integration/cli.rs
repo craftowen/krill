@@ -2017,3 +2017,224 @@ fn statusline_stays_within_its_budget_when_stdin_never_closes() {
     assert!(status.success(), "{status:?}");
     assert!(elapsed < Duration::from_secs(12), "{elapsed:?}");
 }
+
+#[test]
+fn tier1_retry_launch_and_retry_request_idempotency() {
+    let d = Daemon::new("tier1-retry");
+    let first: serde_json::Value = serde_json::from_str(&d.ok(&[
+        "new",
+        "--retry-launch",
+        "op-tier1-1",
+        "--json",
+        "--",
+        "/bin/sh",
+        "-c",
+        "stty -echo; count=0; printf 'ready\\n'; while IFS= read -r line; do count=$((count + 1)); printf 'got:%s:%s\\n' \"$count\" \"$line\"; done",
+    ]))
+    .unwrap();
+    let sid = first["session"].as_u64().unwrap().to_string();
+    assert_eq!(first["replayed"], false);
+    d.wait_text(&sid, "ready");
+
+    // Repeating `--retry-launch` with the same operation ID replays without spawning a duplicate.
+    let second: serde_json::Value = serde_json::from_str(&d.ok(&[
+        "new",
+        "--retry-launch",
+        "op-tier1-1",
+        "--json",
+        "--",
+        "/bin/sh",
+        "-c",
+        "exec sleep 30",
+    ]))
+    .unwrap();
+    assert_eq!(second["session"], first["session"]);
+    assert_eq!(second["replayed"], true);
+
+    // Repeating `--retry-request` with the same request ID replays without double-typing.
+    let r1: serde_json::Value = serde_json::from_str(&d.ok(&[
+        "send",
+        &sid,
+        "--enter",
+        "--wait-submit=3",
+        "--retry-request",
+        "req-once-1",
+        "--json",
+        "--",
+        "ping-once",
+    ]))
+    .unwrap();
+    assert_eq!(r1["replayed"], false);
+    assert_eq!(r1["stage"], "turn_started");
+    d.wait_text(&sid, "got:1:ping-once");
+
+    let r2: serde_json::Value = serde_json::from_str(&d.ok(&[
+        "send",
+        &sid,
+        "--enter",
+        "--wait-submit=3",
+        "--retry-request",
+        "req-once-1",
+        "--json",
+        "--",
+        "ping-once",
+    ]))
+    .unwrap();
+    assert_eq!(r2["replayed"], true);
+    let screen = d.ok(&["read", &sid]);
+    assert!(
+        !screen.contains("got:2:"),
+        "replayed --retry-request must never double-write to PTY: {screen}"
+    );
+}
+
+#[test]
+fn tier1_parent_child_lifecycle_and_wait_children() {
+    let d = Daemon::new("tier1-lineage");
+    let parent = d.ok(&["new", "--", "/bin/sleep", "60"]);
+    let parent = parent.trim();
+
+    let bound: serde_json::Value = serde_json::from_str(&d.ok(&[
+        "new",
+        "--parent",
+        parent,
+        "--json",
+        "--",
+        "/bin/sleep",
+        "60",
+    ]))
+    .unwrap();
+    let bound_id = bound["session"].as_u64().unwrap().to_string();
+    assert_eq!(bound["outlive_parent"], false);
+
+    let outliving: serde_json::Value = serde_json::from_str(&d.ok(&[
+        "new",
+        "--parent",
+        parent,
+        "--outlive-parent",
+        "--json",
+        "--",
+        "/bin/sleep",
+        "60",
+    ]))
+    .unwrap();
+    let outliving_id = outliving["session"].as_u64().unwrap().to_string();
+    assert_eq!(outliving["outlive_parent"], true);
+
+    // Wait-children with a short timeout before killing parent should return exit 2.
+    let short_parent = d.ok(&["new", "--", "/bin/sleep", "60"]);
+    let short_parent = short_parent.trim();
+    let short_child = d.ok(&[
+        "new",
+        "--parent",
+        short_parent,
+        "--",
+        "/bin/sh",
+        "-c",
+        "sleep 0.3",
+    ]);
+    assert!(!short_child.trim().is_empty());
+    let waited: serde_json::Value = serde_json::from_str(&d.ok(&[
+        "wait",
+        "--children",
+        "all",
+        "--parent",
+        short_parent,
+        "--timeout",
+        "10",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(waited["settled"], true);
+
+    // Killing parent terminates the bound child while preserving the `--outlive-parent` child.
+    d.ok(&["kill", parent]);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let ls = d.ok(&["ls"]);
+        if !ls_has_session(&ls, &bound_id) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "bound child {bound_id} did not terminate after parent {parent} closed: {ls}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let ls = d.ok(&["ls"]);
+    assert!(
+        ls_has_session(&ls, &outliving_id),
+        "--outlive-parent child {outliving_id} must survive parent close: {ls}"
+    );
+    d.ok(&["kill", &outliving_id]);
+}
+
+#[test]
+fn tier1_agent_blocked_rejection_and_activity_gate_stalled() {
+    let d = Daemon::new("tier1-blocked-stalled");
+    let script = format!(
+        "stty -echo; \
+         printf '{{\"hook_event_name\":\"PermissionRequest\",\"session_id\":\"s-gate\"}}' | '{MK}' hook claude >/dev/null; \
+         printf 'gate-blocked\\n'; \
+         while IFS= read -r line; do \
+           printf 'typed:%s\\n' \"$line\"; \
+           if [ \"$line\" = go-done ]; then \
+             printf '{{\"hook_event_name\":\"Stop\",\"session_id\":\"s-gate\"}}' | '{MK}' hook claude >/dev/null; \
+             printf 'gate-done\\n'; \
+           fi; \
+         done"
+    );
+    fs::write(
+        d.dir.join("agents.toml"),
+        format!(
+            "[agent.gate_fixture]\nname = \"Gate fixture\"\nlaunch = [\"/bin/sh\", \"-c\", {}]\n",
+            serde_json::to_string(&script).unwrap()
+        ),
+    )
+    .unwrap();
+    let sid = d.ok(&["new", "--agent", "gate_fixture"]);
+    let sid = sid.trim();
+    d.wait_text(sid, "gate-blocked");
+    d.ok(&["wait", sid, "--for", "waiting", "--timeout", "5"]);
+
+    // 1. Blocked session must pre-reject `krill send --enter` with 0 bytes written.
+    let blocked = d.run(&["send", sid, "--enter", "--json", "--", "must-not-write"]);
+    assert!(!blocked.status.success());
+    let blocked_json: serde_json::Value = serde_json::from_slice(&blocked.stdout).unwrap();
+    assert_eq!(blocked_json["stage"], "blocked");
+    let screen = d.ok(&["read", sid]);
+    assert!(
+        !screen.contains("typed:must-not-write"),
+        "agent_blocked must write zero bytes: {screen}"
+    );
+
+    // 2. `--force` intentionally bypasses `agent_blocked` to transition the fixture to Done.
+    d.ok(&["send", sid, "--enter", "--force", "--", "go-done"]);
+    d.wait_text(sid, "gate-done");
+    d.ok(&[
+        "wait",
+        sid,
+        "--for",
+        "idle",
+        "--quiet-ms",
+        "100",
+        "--timeout",
+        "5",
+    ]);
+
+    // 3. Done agent that never transitions to Working/Blocked within activity gate returns Stalled (exit 2).
+    let stalled = d.run(&[
+        "send",
+        sid,
+        "--enter",
+        "--wait-submit=1",
+        "--activity-gate",
+        "0.3",
+        "--json",
+        "--",
+        "no-turn",
+    ]);
+    assert_eq!(stalled.status.code(), Some(2));
+    let stalled_json: serde_json::Value = serde_json::from_slice(&stalled.stdout).unwrap();
+    assert_eq!(stalled_json["stage"], "stalled");
+}

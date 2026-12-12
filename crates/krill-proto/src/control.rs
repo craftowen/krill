@@ -288,6 +288,142 @@ pub enum Request {
         #[serde(default)]
         limit: Option<u16>,
     },
+    /// Durable prompt submission with Draft Wait, blocked pre-rejection, idempotent retry,
+    /// and post-submission activity gate (Tier 1 Pillar 1).
+    SendPrompt(SendPromptRequest),
+    /// Managed session creation with idempotent launch replay and parent-child lifecycle binding.
+    CreateManaged(CreateManagedRequest),
+    /// Poll child sessions bound to a parent session (`krill wait --children all|any`).
+    WaitChildren(WaitChildrenRequest),
+}
+
+/// Default maximum wait for human typing / unsent composer draft before injecting a prompt.
+pub const DEFAULT_DRAFT_WAIT_MS: u32 = 60_000;
+/// Hard cap on `draft_wait_ms` accepted over IPC.
+pub const MAX_DRAFT_WAIT_MS: u32 = 300_000;
+/// Default quiet window after the last human keystroke before programmatic prompt injection.
+pub const DEFAULT_NOTES_QUIET_MS: u32 = 3_000;
+/// Default activity gate after submitting to a non-working agent before reporting `Stalled`.
+pub const DEFAULT_ACTIVITY_GATE_MS: u32 = 5_000;
+/// Maximum UTF-8 byte length of durable request / launch operation IDs.
+pub const MAX_REQUEST_ID_BYTES: usize = 128;
+/// Maximum number of warning lines attached to a [`PromptReceipt`].
+pub const MAX_PROMPT_WARNINGS: usize = 16;
+/// Maximum number of children returned by [`Reply::ChildrenStatus`].
+pub const MAX_WAIT_CHILDREN: usize = 256;
+
+/// Outcome stage of a durable [`Request::SendPrompt`] submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptStage {
+    /// Bytes were accepted into the PTY, but a turn start was not yet observed/proven.
+    InputAccepted,
+    /// Agent transition or output confirmed that the submitted prompt began executing.
+    TurnStarted,
+    /// Target agent was already `Blocked` (approval/question dialog); zero bytes were written.
+    Blocked,
+    /// Non-working agent did not transition to `Working` or `Blocked` within the activity gate.
+    Stalled,
+    /// Human typing or an unsent composer draft remained active past `draft_wait_ms`; zero bytes written.
+    DraftBusy,
+}
+
+impl PromptStage {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InputAccepted => "input_accepted",
+            Self::TurnStarted => "turn_started",
+            Self::Blocked => "blocked",
+            Self::Stalled => "stalled",
+            Self::DraftBusy => "draft_busy",
+        }
+    }
+}
+
+/// Durable agent prompt submission payload for [`Request::SendPrompt`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendPromptRequest {
+    pub session: SessionId,
+    #[serde(deserialize_with = "input_bytes")]
+    pub bytes: Vec<u8>,
+    pub submit: bool,
+    pub wait_submit_ms: u32,
+    #[serde(default, deserialize_with = "optional_request_id")]
+    pub request_id: Option<String>,
+    pub draft_wait_ms: u32,
+    pub notes_quiet_ms: u32,
+    pub reject_if_blocked: bool,
+    pub activity_gate_ms: u32,
+}
+
+/// Receipt returned by [`Reply::PromptReceipt`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptReceipt {
+    #[serde(deserialize_with = "request_id_text")]
+    pub request_id: String,
+    pub stage: PromptStage,
+    pub replayed: bool,
+    pub waited_draft_ms: u32,
+    #[serde(default, deserialize_with = "prompt_warnings")]
+    pub warnings: Vec<String>,
+}
+
+/// Managed session creation payload for [`Request::CreateManaged`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateManagedRequest {
+    pub create: Create,
+    #[serde(default, deserialize_with = "optional_request_id")]
+    pub operation_id: Option<String>,
+    pub parent_session: Option<SessionId>,
+    pub no_parent: bool,
+    pub outlive_parent: bool,
+}
+
+/// Reply payload for [`Reply::ManagedCreated`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedCreatedReply {
+    pub session: SessionId,
+    pub pid: u32,
+    #[serde(default, deserialize_with = "optional_request_id")]
+    pub operation_id: Option<String>,
+    pub replayed: bool,
+    pub parent_session: Option<SessionId>,
+    pub outlive_parent: bool,
+}
+
+/// Completion aggregation mode for [`Request::WaitChildren`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitChildrenMode {
+    All,
+    Any,
+}
+
+/// Poll request for [`Request::WaitChildren`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitChildrenRequest {
+    pub parent: Option<SessionId>,
+    pub mode: WaitChildrenMode,
+}
+
+/// One child session status entry in [`ChildrenStatusReply`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildSessionStatus {
+    pub session: SessionId,
+    pub state: AgentState,
+    pub exited: bool,
+    pub outlive_parent: bool,
+    pub quiet_ms: u64,
+}
+
+/// Reply payload for [`Reply::ChildrenStatus`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildrenStatusReply {
+    pub parent: SessionId,
+    #[serde(deserialize_with = "child_statuses")]
+    pub children: Vec<ChildSessionStatus>,
+    pub settled: bool,
 }
 
 /// Default hit cap for [`Request::SearchSessions`] (Orca parity).
@@ -1421,6 +1557,12 @@ pub enum Reply {
     },
     /// [`Request::SearchSessions`]의 응답.
     SessionSearchResults(#[serde(deserialize_with = "session_search_hits")] Vec<SessionSearchHit>),
+    /// [`Request::SendPrompt`]의 영수증 응답.
+    PromptReceipt(PromptReceipt),
+    /// [`Request::CreateManaged`]의 응답.
+    ManagedCreated(ManagedCreatedReply),
+    /// [`Request::WaitChildren`]의 응답.
+    ChildrenStatus(ChildrenStatusReply),
 }
 
 fn worktree_refs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
@@ -1887,6 +2029,46 @@ mod tests;
 
 fn input_bytes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
     bounded::<D, u8, { crate::input::MAX_INPUT }>(d)
+}
+
+fn validate_request_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_REQUEST_ID_BYTES
+        && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+fn request_id_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let text = String::deserialize(d)?;
+    if !validate_request_id(&text) {
+        return Err(serde::de::Error::custom("invalid durable request id"));
+    }
+    Ok(text)
+}
+
+fn optional_request_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let opt = Option::<String>::deserialize(d)?;
+    if let Some(ref text) = opt
+        && !validate_request_id(text)
+    {
+        return Err(serde::de::Error::custom("invalid durable request id"));
+    }
+    Ok(opt)
+}
+
+fn prompt_warnings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let items = bounded::<D, String, MAX_PROMPT_WARNINGS>(d)?;
+    if items.iter().any(|w| w.len() > MAX_AGENT_TEXT) {
+        return Err(serde::de::Error::custom(
+            "prompt warning exceeds byte limit",
+        ));
+    }
+    Ok(items)
+}
+
+fn child_statuses<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<ChildSessionStatus>, D::Error> {
+    bounded::<D, ChildSessionStatus, MAX_WAIT_CHILDREN>(d)
 }
 
 // Bound the collection before allocating, including forged postcard length hints.

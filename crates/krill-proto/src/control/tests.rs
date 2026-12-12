@@ -1809,3 +1809,78 @@ fn search_sessions_wire_roundtrip_and_additive_tags() {
     );
     roundtrip(&reply);
 }
+
+#[test]
+fn tier1_prompt_and_lineage_wire_roundtrip_and_additive_tags() {
+    let send_req = Request::SendPrompt(SendPromptRequest {
+        session: SessionId(7),
+        bytes: b"run tests".to_vec(),
+        submit: true,
+        wait_submit_ms: 5_000,
+        request_id: Some("req-abc-123".into()),
+        draft_wait_ms: DEFAULT_DRAFT_WAIT_MS,
+        notes_quiet_ms: DEFAULT_NOTES_QUIET_MS,
+        reject_if_blocked: true,
+        activity_gate_ms: DEFAULT_ACTIVITY_GATE_MS,
+    });
+    assert_eq!(postcard::to_stdvec(&send_req).unwrap()[0], 35);
+    roundtrip(&send_req);
+
+    let create_req = Request::CreateManaged(CreateManagedRequest {
+        create: Create {
+            program: Program::Login,
+            cwd: b"/tmp".to_vec(),
+            cols: 80,
+            rows: 24,
+            account: None,
+        },
+        operation_id: Some("op-launch-1".into()),
+        parent_session: Some(SessionId(3)),
+        no_parent: false,
+        outlive_parent: false,
+    });
+    assert_eq!(postcard::to_stdvec(&create_req).unwrap()[0], 36);
+    roundtrip(&create_req);
+
+    let wait_req = Request::WaitChildren(WaitChildrenRequest {
+        parent: Some(SessionId(3)),
+        mode: WaitChildrenMode::All,
+    });
+    assert_eq!(postcard::to_stdvec(&wait_req).unwrap()[0], 37);
+    roundtrip(&wait_req);
+
+    let receipt_reply = Reply::PromptReceipt(PromptReceipt {
+        request_id: "req-abc-123".into(),
+        stage: PromptStage::TurnStarted,
+        replayed: false,
+        waited_draft_ms: 420,
+        warnings: vec!["waited for human typing to settle".into()],
+    });
+    assert_eq!(postcard::to_stdvec(&receipt_reply).unwrap()[0], 39);
+    roundtrip(&receipt_reply);
+
+    let created_reply = Reply::ManagedCreated(ManagedCreatedReply {
+        session: SessionId(9),
+        pid: 4321,
+        operation_id: Some("op-launch-1".into()),
+        replayed: true,
+        parent_session: Some(SessionId(3)),
+        outlive_parent: false,
+    });
+    assert_eq!(postcard::to_stdvec(&created_reply).unwrap()[0], 40);
+    roundtrip(&created_reply);
+
+    let children_reply = Reply::ChildrenStatus(ChildrenStatusReply {
+        parent: SessionId(3),
+        children: vec![ChildSessionStatus {
+            session: SessionId(9),
+            state: AgentState::Done,
+            exited: false,
+            outlive_parent: false,
+            quiet_ms: 4_500,
+        }],
+        settled: true,
+    });
+    assert_eq!(postcard::to_stdvec(&children_reply).unwrap()[0], 41);
+    roundtrip(&children_reply);
+}

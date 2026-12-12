@@ -55,6 +55,7 @@ mod hook_identity;
 mod orch_cache;
 pub(crate) mod persistence;
 pub(crate) mod prompt_delivery;
+mod prompt_safety;
 pub mod schedule;
 mod session_ids;
 mod sidebar;
@@ -339,6 +340,10 @@ pub struct Registry {
     orch_launching: (Mutex<HashSet<String>>, std::sync::Condvar),
     /// Opt-in shared `codex app-server` process manager (per `CODEX_HOME`).
     codex_servers: Arc<crate::agent::codex_server::SharedCodexServerManager>,
+    /// Tier 1 Pillar 1: durable prompt receipt ledger, launch replay ledger, and session lineage.
+    prompt_ledger: prompt_safety::PromptLedger,
+    launch_ledger: prompt_safety::LaunchLedger,
+    lineage: Mutex<prompt_safety::SessionLineage>,
 }
 
 impl std::fmt::Debug for Registry {
@@ -447,6 +452,9 @@ impl Registry {
                     ..crate::agent::codex_server::SharedCodexServerConfig::default()
                 },
             )),
+            prompt_ledger: prompt_safety::PromptLedger::default(),
+            launch_ledger: prompt_safety::LaunchLedger::default(),
+            lineage: Mutex::new(prompt_safety::SessionLineage::open(dir)),
             watch: crate::watch::Watch::new(if holder.is_some() {
                 HolderStatus::Linked
             } else {
@@ -1855,6 +1863,9 @@ impl Registry {
                     Err(Failure::Denied)
                 }
             }
+            Request::SendPrompt(req) => self.send_prompt(peer, &req),
+            Request::CreateManaged(req) => self.create_managed(peer, req),
+            Request::WaitChildren(req) => self.wait_children(peer, req),
         };
         r.unwrap_or_else(Reply::Failed)
     }
@@ -4591,10 +4602,12 @@ impl Registry {
                     // ESRCH: 그사이 끝났다. Exited가 먼저 와서 on_exited가 지운다.
                     Ok((FromHolder::Done { .. }, _)) => {
                         self.mark_closed(id);
+                        self.cascade_parent_end(id);
                         return Ok(Reply::Closed);
                     }
                     Ok((FromHolder::Failed { errno, .. }, _)) if errno == libc::ESRCH => {
                         self.mark_closed(id);
+                        self.cascade_parent_end(id);
                         return Ok(Reply::Closed);
                     }
                     r => {
@@ -4625,6 +4638,7 @@ impl Registry {
         }
         holder.request(|req| ToHolder::Release { req, id }).ok();
         self.mark_closed(id);
+        self.cascade_parent_end(id);
         self.remove(id);
         Ok(Reply::Closed)
     }
@@ -4694,8 +4708,10 @@ impl Registry {
         self.status.exited(id);
         drop(commit);
         self.codex_servers.unregister_session(id);
+        self.cascade_parent_end(id);
         if !closing {
             self.prune_ended_pending_account_handoff(id);
+            self.notify_parent_of_child_exit(id, status);
             // DAEMON-7: Non-closing exit (process crashed or exited naturally) must still
             // finalize/fail any in-flight bot turn so group/connector/cron state never hangs.
             if let Some(bots) = self.bots_if_configured() {
@@ -4747,6 +4763,8 @@ impl Registry {
         drop(st);
         self.codex_servers.unregister_session(id);
         self.status.remove(id);
+        self.prompt_ledger.forget_session(id);
+        lock(&self.lineage).forget_session(id);
         lock(&self.orch_mail_notified_done).retain(|(sid, _, _), _| *sid != id.0);
         self.clear_sleeping(id);
         self.forget_failed_account_handoff(id, ids_durable);
