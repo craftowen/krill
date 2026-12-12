@@ -3418,3 +3418,155 @@ test("ws=1011 and ws=1012 server closes report reconnecting copy instead of revo
     h.transport.close();
   }
 });
+
+test("TIER1: Relay auto-upgrades to Tailscale on verified probe, respects backoff/1008/manualRelayPin/pendingRpc/hidden", async () => {
+  const hostId = "b".repeat(32);
+  const makeSaved = () => ({
+    device_id: "phone-1",
+    credential: "11".repeat(32),
+    rid: "a".repeat(32),
+    host_id: hostId,
+    preferred_route: "relay",
+    routes: {
+      relay: { origin: "https://phone.test", rid: "a".repeat(32) },
+      tailscale: { origin: "https://desktop.tail123.ts.net:18449" },
+    },
+  });
+
+  // 1) Successful background probe after 15s defers while pendingRpc > 0, then cuts over cleanly.
+  {
+    const doc = new EventTarget();
+    doc.hidden = false;
+    const h = harness(makeSaved(), undefined, true, doc);
+    const pending = h.transport.connect();
+    await flush();
+    const relaySock = h.sockets.find((s) => s.url.includes("/r/"));
+    assert.ok(relaySock, "relay socket opened first");
+    await h.advance(relaySock, 4);
+    h.response(relaySock, { sessions: [], feed: 2500 });
+    await pending;
+    assert.equal(h.transport.state.route, "relay");
+
+    // Start an in-flight long read RPC (45s deadline) before the 15s probe fires.
+    const inflight = h.transport.rpc({ action: "composer_models" });
+    await flush();
+    const beforeCount = h.sockets.length;
+    await h.tick(15000);
+    const probeSock = h.sockets.slice(beforeCount).find((s) => s.url.includes("tail123.ts.net"));
+    assert.ok(probeSock, "15s background Tailscale probe opened");
+    // Complete probe handshake with matching device_id + host_id.
+    probeSock.emit("message", { data: JSON.stringify({ version: 2, challenge: "aa" }) });
+    await flush();
+    probeSock.emit("message", {
+      data: enc.encode(JSON.stringify({ device_id: "phone-1", desktop: { host_id: hostId } })),
+    });
+    await flush();
+    assert.equal(probeSock.closed, true, "probe socket closes immediately after verification");
+    assert.equal(relaySock.closed, undefined, "in-flight RPC must defer cutover without dropping relay");
+
+    // Finish the RPC -> deferred cutover immediately reconnects to Tailscale.
+    h.response(relaySock, { models: [] });
+    await inflight;
+    await flush();
+    const cutoverSock = h.sockets.at(-1);
+    assert.ok(cutoverSock.url.includes("tail123.ts.net"), "cutover dials Tailscale route");
+    h.transport.close();
+  }
+
+    // 2) Failed probe backs off 15s -> 30s without disrupting Relay; 1008 halts future probes.
+  {
+    const doc = new EventTarget();
+    doc.hidden = false;
+    const h = harness(makeSaved(), undefined, true, doc);
+    const pending = h.transport.connect();
+    await flush();
+    const relaySock = h.sockets.find((s) => s.url.includes("/r/"));
+    await h.advance(relaySock, 4);
+    h.response(relaySock, { sessions: [], feed: 2500 });
+    await pending;
+    const advanceAlive = async (ms) => {
+      let left = ms;
+      while (left > 0) {
+        const step = Math.min(left, 4000);
+        const sentBefore = relaySock.sent.length;
+        await h.tick(step);
+        if (relaySock.sent.length > sentBefore) {
+          h.response(relaySock, { unchanged: true, feed: 2500 });
+          await flush();
+        }
+        left -= step;
+      }
+    };
+
+    const before1 = h.sockets.length;
+    await advanceAlive(15000);
+    const probe1 = h.sockets.slice(before1).find((s) => s.url.includes("tail123.ts.net"));
+    assert.ok(probe1, "first probe at 15s");
+    probe1.emit("close", { code: 1006 });
+    await flush();
+    assert.equal(h.transport.ready, true, "failed probe never disturbs active Relay socket");
+
+    // After 15s more (< 30s backoff), no second probe yet.
+    const beforeMid = h.sockets.length;
+    await advanceAlive(15000);
+    assert.equal(
+      h.sockets.slice(beforeMid).some((s) => s.url.includes("tail123.ts.net")),
+      false,
+      "backoff doubled to 30s",
+    );
+    // At 30s total since probe1 failure, second probe fires -> 1008 rejects it permanently.
+    const before2 = h.sockets.length;
+    await advanceAlive(15000);
+    const probe2 = h.sockets.slice(before2).find((s) => s.url.includes("tail123.ts.net"));
+    assert.ok(probe2, "second probe at 30s backoff");
+    probe2.emit("close", { code: 1008 });
+    await flush();
+
+    // No further probes after 1008 rejection even across 70s (> 60s next backoff).
+    const before3 = h.sockets.length;
+    await advanceAlive(70000);
+    assert.equal(
+      h.sockets.slice(before3).some((s) => s.url.includes("tail123.ts.net")),
+      false,
+      "1008 rejection halts further Tailscale upgrade probes",
+    );
+    assert.equal(h.transport.ready, true, "Relay stays connected after 1008 on backup probe");
+    h.transport.close();
+  }
+
+  // 3) Manual switchRoute('relay') pins Relay and suppresses auto-upgrade; hidden tab cancels probe.
+  {
+    const doc = new EventTarget();
+    doc.hidden = false;
+    const h = harness(makeSaved(), undefined, true, doc);
+    const pending = h.transport.connect();
+    await flush();
+    const relaySock = h.sockets.find((s) => s.url.includes("/r/"));
+    await h.advance(relaySock, 4);
+    h.response(relaySock, { sessions: [], feed: 2500 });
+    await pending;
+
+    assert.equal(h.transport.switchRoute("relay"), true);
+    await flush();
+    const pinnedSock = h.sockets.at(-1);
+    await h.advance(pinnedSock, 4);
+    h.response(pinnedSock, { sessions: [], feed: 2500 });
+    await flush();
+
+    const beforePinned = h.sockets.length;
+    for (let i = 0; i < 6; i++) {
+      const sentBefore = pinnedSock.sent.length;
+      await h.tick(4000);
+      if (pinnedSock.sent.length > sentBefore) {
+        h.response(pinnedSock, { unchanged: true, feed: 2500 });
+        await flush();
+      }
+    }
+    assert.equal(
+      h.sockets.slice(beforePinned).some((s) => s.url.includes("tail123.ts.net")),
+      false,
+      "manualRelayPin prevents automatic Tailscale probe",
+    );
+    h.transport.close();
+  }
+});

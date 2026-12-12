@@ -13217,3 +13217,34 @@ fn hiding_settings_cancels_shortcut_recording_and_releases_keystroke_intercept(
 
     fs::remove_dir_all(d).ok();
 }
+
+#[test]
+fn tier1_remote_predictive_echo_settings_defaults_and_roundtrip() {
+    let def = Settings::default();
+    assert_eq!(def.remote_predictive_echo, RemotePredictiveEcho::Off);
+    assert_eq!(
+        def.remote_predictive_echo_style,
+        RemotePredictiveEchoStyle::Underline
+    );
+    for (mode, style) in [
+        (
+            RemotePredictiveEcho::Off,
+            RemotePredictiveEchoStyle::Underline,
+        ),
+        (RemotePredictiveEcho::Auto, RemotePredictiveEchoStyle::Dim),
+        (
+            RemotePredictiveEcho::Always,
+            RemotePredictiveEchoStyle::None,
+        ),
+    ] {
+        let s = Settings {
+            remote_predictive_echo: mode,
+            remote_predictive_echo_style: style,
+            ..Settings::default()
+        };
+        let encoded = s.to_toml();
+        let decoded = Settings::parse(&encoded).unwrap();
+        assert_eq!(decoded.remote_predictive_echo, mode);
+        assert_eq!(decoded.remote_predictive_echo_style, style);
+    }
+}

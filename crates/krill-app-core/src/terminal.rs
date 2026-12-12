@@ -550,6 +550,8 @@ pub struct TerminalElement {
     pub preedit: Option<Preedit>,
     /// 확정 뒤 에코 대기 중인 낙관적 글자(OWE-615 원인 1). 화면에 아직 없어도 그린다.
     pub pending: Option<Preedit>,
+    /// 원격 예측 로컬 에코 오버레이(Mosh식 낙관적 입력). IME `preedit`/`pending`이 없을 때만 그린다.
+    pub prediction: Option<krill_term::predict::PredictionOverlay>,
     /// 그린 자리와 칸 크기를 적어 둔다(IME 후보창 위치).
     pub painted: Option<Painted>,
     /// 마우스 선택(MK-033). 배경 위·글자 아래에 반투명으로 칠한다.
@@ -580,6 +582,7 @@ impl TerminalElement {
             theme,
             preedit: None,
             pending: None,
+            prediction: None,
             painted: None,
             selection: None,
             highlight: None,
@@ -1011,6 +1014,96 @@ impl Element for TerminalElement {
                 hsla(theme.cursor).opacity(alpha),
             ));
             return;
+        }
+        // 원격 예측 로컬 에코 오버레이: IME 조합/대기 중이 아닐 때만 그리며 RowPlanCache를 무효화하지 않는다.
+        if let Some(pred) = &self.prediction {
+            let screen_cols = usize::from(self.screen.cols);
+            let screen_lines = usize::from(self.screen.lines);
+            if screen_cols > 0
+                && screen_lines > 0
+                && pred.origin.line < screen_lines
+                && pred.origin.column < screen_cols
+                && pred.columns > 0
+            {
+                let pred_font_cfg = TerminalFontConfig {
+                    ligatures: false,
+                    ..font_cfg
+                };
+                let visible_cols = pred
+                    .columns
+                    .min(screen_cols.saturating_sub(pred.origin.column));
+                let col_px =
+                    |v: usize| cell.width * f32::from(u16::try_from(v).unwrap_or(u16::MAX));
+                let row = point(
+                    x0 + col_px(pred.origin.column),
+                    bounds.origin.y
+                        + cell.height
+                            * f32::from(u16::try_from(pred.origin.line).unwrap_or(u16::MAX)),
+                );
+                window.paint_quad(fill(
+                    Bounds::new(row, size(col_px(visible_cols), cell.height)),
+                    background,
+                ));
+                let fg = match pred.style {
+                    krill_term::predict::PredictStyle::Dim => hsla(theme.foreground).opacity(0.55),
+                    krill_term::predict::PredictStyle::Underline
+                    | krill_term::predict::PredictStyle::None => hsla(theme.foreground),
+                };
+                for (offset, ch) in pred.text.chars().take(visible_cols).enumerate() {
+                    let mut buf = [0_u8; 4];
+                    let s = ch.encode_utf8(&mut buf);
+                    let x = row.x + col_px(offset);
+                    let glyph_x = x + metrics.glyph_x;
+                    let layout = window.text_system().layout_line(
+                        s,
+                        font_size,
+                        &[text_run(&family, s.len(), false, false, pred_font_cfg)],
+                        Some(cell.width),
+                    );
+                    let baseline =
+                        row.y + (cell.height - layout.ascent - layout.descent) / 2. + layout.ascent;
+                    for layout_run in &layout.runs {
+                        for g in &layout_run.glyphs {
+                            let origin = point(glyph_x + g.position.x, baseline + g.position.y);
+                            window
+                                .paint_glyph(origin, layout_run.font_id, g.id, font_size, fg)
+                                .ok();
+                        }
+                    }
+                }
+                if pred.style == krill_term::predict::PredictStyle::Underline {
+                    let origin = point(row.x, row.y + underline_dy);
+                    let extent = size(col_px(visible_cols), DECORATION);
+                    window.paint_quad(fill(
+                        Bounds::new(origin, extent),
+                        hsla(theme.foreground).opacity(0.65),
+                    ));
+                }
+                if !self.cursor_hidden {
+                    let caret_col = pred
+                        .origin
+                        .column
+                        .saturating_add(visible_cols)
+                        .min(screen_cols.saturating_sub(1));
+                    let caret_origin = point(x0 + col_px(caret_col), row.y);
+                    let (origin, extent, alpha) = match self.cursor.shape {
+                        CursorShape::Block => {
+                            (caret_origin, size(cell.width, cell.height), CURSOR_ALPHA)
+                        }
+                        CursorShape::Underline => (
+                            point(caret_origin.x, caret_origin.y + cell.height - CURSOR_THIN),
+                            size(cell.width, CURSOR_THIN),
+                            1.,
+                        ),
+                        CursorShape::Bar => (caret_origin, size(CURSOR_THIN, cell.height), 1.),
+                    };
+                    window.paint_quad(fill(
+                        Bounds::new(origin, extent),
+                        hsla(theme.cursor).opacity(alpha),
+                    ));
+                }
+                return;
+            }
         }
         let cur = self.screen.cursor;
         if cur.visible && !self.cursor_hidden {
