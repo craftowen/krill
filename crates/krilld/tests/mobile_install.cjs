@@ -10,11 +10,17 @@ async function until(fn,what){const end=Date.now()+15000;let last;while(Date.now
 
 async function browser(){
  // Without --use-mock-keychain the first HTTP request waits forever for the login Keychain, which a test HOME does not have.
- const profile=fs.mkdtempSync(path.join(os.tmpdir(),'krill-chrome-')),chrome=spawn(CHROME,['--headless=new','--remote-debugging-port=0',`--user-data-dir=${profile}`,'--use-mock-keychain','--no-first-run','--no-default-browser-check','about:blank'],{stdio:['ignore','ignore','pipe']});
- // The E2E deadline ends with process.exit, which skips close(). Chrome's helpers exit with the browser process.
- const orphan=()=>chrome.kill('SIGKILL');process.once('exit',orphan);
- const endpoint=await new Promise((resolve,reject)=>{let text='';chrome.stderr.on('data',b=>{text+=b;const m=/DevTools listening on (ws:\S+)/.exec(text);if(m)resolve(m[1]);});chrome.once('exit',()=>reject(Error('Chrome exited: '+text.slice(-500))));});
- const socket=new WebSocket(endpoint);await new Promise((resolve,reject)=>{socket.onopen=resolve;socket.onerror=reject;});
+ const profile=fs.mkdtempSync(path.join(os.tmpdir(),'krill-chrome-')),chrome=spawn(CHROME,['--headless=new','--remote-debugging-port=0',`--user-data-dir=${profile}`,'--use-mock-keychain','--no-first-run','--no-default-browser-check','about:blank'],{stdio:['ignore','ignore','pipe'],detached:process.platform!=='win32'});
+ const killChrome=()=>{try{if(process.platform!=='win32'&&chrome.pid)process.kill(-chrome.pid,'SIGKILL');}catch{}try{chrome.kill('SIGKILL');}catch{}};
+ // The E2E deadline ends with process.exit, which skips close(). Kill the entire detached Chrome process group so helpers/crashpad never outlive the test.
+ const orphan=()=>killChrome();process.once('exit',orphan);
+ let socket;
+ try{
+  const endpoint=await new Promise((resolve,reject)=>{let text='';chrome.stderr.on('data',b=>{text+=b;const m=/DevTools listening on (ws:\S+)/.exec(text);if(m)resolve(m[1]);});chrome.once('exit',()=>reject(Error('Chrome exited: '+text.slice(-500))));});
+  socket=new WebSocket(endpoint);await new Promise((resolve,reject)=>{socket.onopen=resolve;socket.onerror=reject;});
+ }catch(error){
+  process.off('exit',orphan);killChrome();socket?.close();fs.rmSync(profile,{recursive:true,force:true,maxRetries:5,retryDelay:100});throw error;
+ }
  let id=0;const pending=new Map(),handlers=[];
  socket.onmessage=e=>{const m=JSON.parse(e.data);if(m.id&&pending.has(m.id)){const p=pending.get(m.id);pending.delete(m.id);m.error?p.reject(Error(m.error.message)):p.resolve(m.result);}else for(const h of handlers)h(m);};
  const send=(method,params={},sessionId)=>new Promise((resolve,reject)=>{const n=++id;pending.set(n,{resolve,reject});socket.send(JSON.stringify({id:n,method,params,sessionId}));});
@@ -42,10 +48,10 @@ async function browser(){
  }
  return {send,page,traffic,async close(){
   const exited=chrome.exitCode!==null||chrome.signalCode!==null?Promise.resolve():new Promise(r=>chrome.once('exit',r));
-  // Browser.close는 렌더러·프로필 쓰기까지 정리한다. 부모만 SIGKILL하면 남은 자식과 rmdir가 경쟁한다.
-  const forced=setTimeout(()=>{chrome.kill('SIGKILL');socket.close();},5000);
-  try{if(socket.readyState===WebSocket.OPEN)await Promise.race([send('Browser.close'),exited]);else chrome.kill('SIGTERM');await exited;}
-  finally{clearTimeout(forced);process.off('exit',orphan);socket.close();fs.rmSync(profile,{recursive:true,force:true,maxRetries:5,retryDelay:100});}
+  // Browser.close는 렌더러·프로필 쓰기까지 정리한다. 종료 타임아웃 및 정리 후에도 프로세스 그룹 전체를 SIGKILL해 남은 헬퍼·crashpad 고아를 제거한다.
+  const forced=setTimeout(()=>{killChrome();socket.close();},5000);
+  try{if(socket.readyState===WebSocket.OPEN)await Promise.race([send('Browser.close'),exited]);else killChrome();await exited;}
+  finally{clearTimeout(forced);process.off('exit',orphan);killChrome();socket.close();fs.rmSync(profile,{recursive:true,force:true,maxRetries:5,retryDelay:100});}
  }};
 }
 

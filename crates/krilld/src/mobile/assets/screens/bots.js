@@ -1075,6 +1075,32 @@ return await rpcHost(ctx, hostId, fallbackReq);
 throw err;
 }
 }
+async function fetchAttentionBotItems(ctx, hostId, noStatusHosts) {
+const hKey = hostId ?? "local";
+const needsRes = await fetchBotItemsWithStatus(
+ctx,
+hostId,
+{ action: "bots.items", include_closed: false, status: "needs_you", limit: 100 },
+noStatusHosts,
+);
+const baseItems = Array.isArray(needsRes?.items) ? needsRes.items : [];
+if (noStatusHosts?.has(hKey)) return { items: baseItems };
+const workRes = await fetchBotItemsWithStatus(
+ctx,
+hostId,
+{ action: "bots.items", include_closed: false, status: "working", limit: 100 },
+noStatusHosts,
+).catch(() => null);
+const seen = new Set(baseItems.map((x) => x?.uid).filter(Boolean));
+const merged = [...baseItems];
+for (const it of workRes?.items || []) {
+if (it && it.status === "working" && (!it.uid || !seen.has(it.uid))) {
+if (it.uid) seen.add(it.uid);
+merged.push(it);
+}
+}
+return { items: merged };
+}
 const openBotDetail = (ctx, botId, hostId, tab) => {
 const targetHostId = hostId || resolveHostConn(ctx, null)?.id || null;
 if (ctx.state?.ui) {
@@ -1131,6 +1157,11 @@ const liveWork = new Set(
 .filter((s) => s.live && s.working)
 .map((s) => `${s._hostId ?? ""}:${s.bot_id}`),
 );
+for (const it of items || []) {
+if (it?.owner_bot_id && it.status === "working" && !isActivelySnoozed(it, now)) {
+liveWork.add(`${it._hostId ?? ""}:${it.owner_bot_id}`);
+}
+}
 return bots.slice().sort((a, b) => {
 const aNeeds = items.some((i) => i.owner_bot_id === a.id && (i._hostId ?? null) === (a._hostId ?? null) && i.status === "needs_you" && !isActivelySnoozed(i, now)) ? 0 : 1;
 const bNeeds = items.some((i) => i.owner_bot_id === b.id && (i._hostId ?? null) === (b._hostId ?? null) && i.status === "needs_you" && !isActivelySnoozed(i, now)) ? 0 : 1;
@@ -3473,12 +3504,7 @@ sessions: tag(nextHub.sessions),
 }
 const [botsRes, itemsRes, accessRes, statusRes, groupRes, sessRes] = await Promise.all([
 rpcHost(ctx, h.id, { action: "bots.list", limit: 50 }),
-fetchBotItemsWithStatus(
-ctx,
-h.id,
-{ action: "bots.items", include_closed: false, status: "needs_you", limit: 100 },
-noStatusFilterHosts,
-),
+fetchAttentionBotItems(ctx, h.id, noStatusFilterHosts),
 rpcHost(ctx, h.id, { action: "bots.access.list", limit: 50 }),
 rpcHost(ctx, h.id, { action: "bots.connectors.status" }),
 rpcHost(ctx, h.id, { action: "bots.groups.list", limit: 50 }),
@@ -3894,7 +3920,9 @@ const botErrors = statuses.filter((s) => s.bot_id === bot.id && (s._hostId ?? nu
 const botAllSessions = botSessions.filter((s) => s.bot_id === bot.id && (s._hostId ?? null) === botHost);
 const sessionErrors = botAllSessions.filter((s) => Boolean(s.last_error));
 const liveSessions = botAllSessions.filter((s) => s.live);
-const workingCount = liveSessions.filter((s) => s.working).length;
+const workingSessions = liveSessions.filter((s) => s.working).length;
+const workingItems = items.filter((i) => i.owner_bot_id === bot.id && (i._hostId ?? null) === botHost && i.status === "working" && !isActivelySnoozed(i, now)).length;
+const workingCount = Math.max(workingSessions, workingItems);
 const avKey = bot._hostId ? `${bot._hostId}:${bot.id}` : bot.id;
 const avInfo = avatars.get(avKey);
 const avSig = JSON.stringify([
@@ -4728,6 +4756,15 @@ const bucket = botsCacheBucket(ctx, activeHostId());
 bucket.activeSessions.set(botId, num);
 saveBotsSeed(bucket);
 }
+function goHomeChat() {
+const liveHome = liveBotSessions().find(isHomeBotSession);
+if (liveHome) {
+setActiveSession(liveHome.session_id);
+draw();
+return;
+}
+return startOrOpenBotChat(undefined);
+}
 function sessionTabLabel(sess, idx, live = liveBotSessions()) {
 const homeCount = (Array.isArray(live) ? live : []).filter((s) => isHomeBotSession(s)).length;
 const formatHome = () => {
@@ -5222,6 +5259,14 @@ const resumeSid = Number(startOpts?.sessionId);
 const hasResumeSid =
 Number.isSafeInteger(resumeSid) &&
 resumeSid > 0;
+const forceNew = Boolean(startOpts?.forceNew);
+const resumeSess = hasResumeSid
+? botSessions.find((s) => Number(s.session_id) === resumeSid) ||
+allBotSessions.find((s) => Number(s.session_id) === resumeSid) ||
+null
+: null;
+const resumeIsHome = resumeSess ? isHomeBotSession(resumeSess) : false;
+const hasPrompt = Boolean(promptText && String(promptText).trim());
 chatStarting = true;
 chatRefusal = null;
 draw();
@@ -5232,13 +5277,19 @@ res = await ctx.rpc({
 action: "bots.chat.open",
 bot_id: botId,
 ...(hasResumeSid ? { session_id: resumeSid } : {}),
+...(forceNew ? { force_new: true } : {}),
 ...(promptText ? { prompt: promptText } : {}),
 });
 } catch (openErr) {
-if (hasResumeSid && /not resumable/i.test(String(openErr?.message || openErr || ""))) {
+if (
+hasResumeSid &&
+/not resumable|is not bound to bot/i.test(String(openErr?.message || openErr || ""))
+) {
+const retryForceNew = forceNew || (!resumeIsHome && hasPrompt);
 res = await ctx.rpc({
 action: "bots.chat.open",
 bot_id: botId,
+...(retryForceNew ? { force_new: true } : {}),
 ...(promptText ? { prompt: promptText } : {}),
 });
 } else {
@@ -5489,11 +5540,16 @@ rememberActiveSessions(bucket, allBotSessions);
 } else {
 botSessions = respSessions.filter((s) => s.bot_id === botId);
 allBotSessions = [...allBotSessions.filter((s) => s.bot_id !== botId), ...botSessions];
+const activeBotItems = items.filter(
+(i) => (i.status === "needs_you" || i.status === "working") && !isActivelySnoozed(i),
+);
+allItems = [...allItems.filter((i) => i.owner_bot_id !== botId), ...activeBotItems];
 if (bot && allBots.length) {
 allBots = allBots.map((b) => (b.id === bot.id ? bot : b));
 }
 if (bucket.hub) {
 bucket.hub.bots = allBots.length ? allBots : bucket.hub.bots;
+bucket.hub.items = allItems;
 bucket.hub.requests = mergedRequests;
 bucket.hub.statuses = mergedStatuses;
 bucket.hub.sessions = allBotSessions;
@@ -5552,12 +5608,7 @@ include_closed: includeClosed,
 include_snoozed: includeSnoozed,
 limit: 25,
 })),
-fetchBotItemsWithStatus(
-ctx,
-null,
-{ action: "bots.items", include_closed: false, status: "needs_you", limit: 100 },
-detailNoStatusHosts,
-).catch(() => null),
+fetchAttentionBotItems(ctx, null, detailNoStatusHosts).catch(() => null),
 ctx.rpc({ action: "bots.connectors.status", bot_id: botId }),
 ctx.rpc({ action: "bots.suggestions.list", bot_id: botId, include_dismissed: false }),
 ctx.rpc({ action: "bots.access.list", bot_id: botId, limit: 50 }),
@@ -6268,9 +6319,13 @@ const needs = isCurrent
 : allItems.filter(
 (i) => i.owner_bot_id === b.id && i.status === "needs_you" && !isActivelySnoozed(i, now),
 ).length + bPendingAccess;
+const bWorkingItems = (isCurrent ? items : allItems).filter(
+(i) => i.owner_bot_id === b.id && i.status === "working" && !isActivelySnoozed(i, now),
+).length;
 const bSessions = allBotSessions.filter((s) => s.bot_id === b.id);
 const bLive = bSessions.filter((s) => s.live);
-const working = bLive.some((s) => s.working);
+const bWorkingCount = Math.max(bLive.filter((s) => s.working).length, bWorkingItems);
+const working = bWorkingCount > 0;
 const bConnErr = isCurrent
 ? statuses.some((st) => st.enabled && st.state === "error")
 : allStatuses.some((st) => st.bot_id === b.id && st.enabled && st.state === "error");
@@ -6291,18 +6346,18 @@ const av = renderAvatar(el, b, avatars.get(b.id));
 av.classList.add("bot-avatar-sm");
 const copy = el("span", undefined, "device-sheet-copy");
 copy.append(el("strong", b.name));
-const subStatus = b.paused
-? "Paused"
+const subStatusText = b.paused
+? t("Paused")
 : hasErr
-? "Error"
+? t("Error")
 : working
-? "Working"
+? (bWorkingCount > 1 ? t("{0} working", bWorkingCount) : t("Working"))
 : bLive.length > 0
-? "Active"
-: "Inactive";
+? t("Active")
+: t("Inactive");
 const sub = [
 refusalAgentLabel(b.agent_id, t),
-t(subStatus),
+subStatusText,
 needs > 0 ? t("{0} needs you", needs) : null,
 ]
 .filter(Boolean)
@@ -6385,6 +6440,12 @@ label: t("Open in terminal"),
 action: () => openBotTerminalSession(ctx, t, sid, null),
 });
 if (!isHomeBotSession(sess)) {
+if (!bot?.paused) {
+actions.push({
+label: t("Home Chat"),
+action: () => goHomeChat(),
+});
+}
 actions.push(
 {
 label: t("Rename chat"),
@@ -6400,7 +6461,7 @@ await load(true);
 },
 );
 }
-if (live.length + dormant.length > 1) {
+if (live.length + dormant.length > 1 || !isHomeBotSession(sess)) {
 actions.push({
 label: t("Switch chat"),
 action: () => openSessionsListSheet(),
@@ -6519,6 +6580,19 @@ dormGrp.append(row);
 body.append(dormGrp);
 }
 const actionsGrp = el("div", undefined, "sheet-group");
+if (!bot?.paused && !live.some(isHomeBotSession)) {
+actionsGrp.append(
+button(
+t("Home Chat"),
+() => {
+ctx.closeSheet?.();
+return goHomeChat();
+},
+"sheet-action provider",
+"chat",
+),
+);
+}
 if (Number.isSafeInteger(Number(activeSessionId)) && Number(activeSessionId) > 0) {
 actionsGrp.append(
 button(
@@ -6542,6 +6616,8 @@ const activeSess = live.find((s) => Number(s.session_id) === Number(activeSessio
 const curSid = Number(activeSessionId);
 const hasActiveSid = Number.isSafeInteger(curSid) && curSid > 0;
 const activeExited = hasActiveSid && isBotSessionExited(curSid);
+const curDisp = currentDisplayedSession(live)?.sess;
+const onSecondary = Boolean(curDisp && !isHomeBotSession(curDisp));
 const workingTarget = activeSess?.working ? activeSess : null;
 const actions = [];
 if (activeExited && !bot?.paused) {
@@ -6550,7 +6626,13 @@ label: t("Resume chat"),
 action: () => startOrOpenBotChat(undefined, { sessionId: curSid }),
 });
 }
-if (live.length + dormant.length > 1) {
+if (onSecondary && !bot?.paused) {
+actions.push({
+label: t("Home Chat"),
+action: () => goHomeChat(),
+});
+}
+if (live.length + dormant.length > 1 || onSecondary) {
 actions.push({
 label: t("Switch chat"),
 action: () => openSessionsListSheet(),
@@ -7190,7 +7272,9 @@ null;
 const curSnapSess = hasCurSid ? ctx.state.sessions?.get?.(curSid) || null : null;
 const workingItems = items.filter((item) =>
 item.owner_bot_id === botId && item.status === "working" && !isActivelySnoozed(item)).length;
-const working = workingItems > 0 || live.some((s) => s.working);
+const workingSessions = botSessions.filter((s) => s.live && s.working).length;
+const workingCount = Math.max(workingSessions, workingItems);
+const working = workingCount > 0;
 // Header: avatar (20px) + bot name + 1-line sub meta + 2 icon buttons
 const avatarNode = renderAvatar(el, bot || { id: botId, name: botId }, avatars.get(botId));
 avatarNode.classList.add("bot-avatar-xs");
@@ -7225,7 +7309,12 @@ headerMetaDot.className = `status-dot ${metaTone} bot-header-meta-dot`;
 headerSub.textContent = !ready()
 ? t("Not connected")
 : bot
-? [refusalAgentLabel(bot.agent_id, t), statusWord === "Working" && workingItems ? t("{0} working", workingItems) : t(statusWord)]
+? [
+refusalAgentLabel(bot.agent_id, t),
+statusWord === "Working"
+? (workingCount > 1 ? t("{0} working", workingCount) : t("Working"))
+: t(statusWord),
+]
 .filter(Boolean)
 .join(" · ")
 : loaded
@@ -7255,7 +7344,8 @@ screenNodes.push(offerStrip);
 // Keep returning owners on a single conversation. Historical sessions remain
 // available through More and show their title while explicitly selected.
 const historyCount = live.length + dormantUserChats().length;
-if (historyCount > 1 && (!isHomeBotSession(curBotSess) || live.filter(isHomeBotSession).length > 1)) {
+const onSecondaryChat = Boolean(curBotSess && !isHomeBotSession(curBotSess));
+if ((onSecondaryChat && historyCount >= 1) || (historyCount > 1 && live.filter(isHomeBotSession).length > 1)) {
 const displayed = currentDisplayedSession(live);
 const activeSess =
 displayed?.sess ||

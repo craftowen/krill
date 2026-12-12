@@ -1015,95 +1015,92 @@ impl Element for TerminalElement {
             ));
             return;
         }
-        // 원격 예측 로컬 에코 오버레이: IME 조합/대기 중이 아닐 때만 그리며 RowPlanCache를 무효화하지 않는다.
-        if let Some(pred) = &self.prediction {
+        // 원격 예측 로컬 에코 오버레이: IME 조합/대기 중이 아니고 터미널 커서가 보이는 상태(`DECTCEM`)일 때만 그리며 RowPlanCache를 무효화하지 않는다.
+        if let Some(pred) = &self.prediction
+            && can_paint_prediction_overlay(
+                self.screen.cursor.visible,
+                pred,
+                self.screen.cols,
+                self.screen.lines,
+            )
+        {
             let screen_cols = usize::from(self.screen.cols);
-            let screen_lines = usize::from(self.screen.lines);
-            if screen_cols > 0
-                && screen_lines > 0
-                && pred.origin.line < screen_lines
-                && pred.origin.column < screen_cols
-                && pred.columns > 0
-            {
-                let pred_font_cfg = TerminalFontConfig {
-                    ligatures: false,
-                    ..font_cfg
-                };
-                let visible_cols = pred
-                    .columns
-                    .min(screen_cols.saturating_sub(pred.origin.column));
-                let col_px =
-                    |v: usize| cell.width * f32::from(u16::try_from(v).unwrap_or(u16::MAX));
-                let row = point(
-                    x0 + col_px(pred.origin.column),
-                    bounds.origin.y
-                        + cell.height
-                            * f32::from(u16::try_from(pred.origin.line).unwrap_or(u16::MAX)),
+            let pred_font_cfg = TerminalFontConfig {
+                ligatures: false,
+                ..font_cfg
+            };
+            let visible_cols = pred
+                .columns
+                .min(screen_cols.saturating_sub(pred.origin.column));
+            let col_px = |v: usize| cell.width * f32::from(u16::try_from(v).unwrap_or(u16::MAX));
+            let row = point(
+                x0 + col_px(pred.origin.column),
+                bounds.origin.y
+                    + cell.height * f32::from(u16::try_from(pred.origin.line).unwrap_or(u16::MAX)),
+            );
+            window.paint_quad(fill(
+                Bounds::new(row, size(col_px(visible_cols), cell.height)),
+                background,
+            ));
+            let fg = match pred.style {
+                krill_term::predict::PredictStyle::Dim => hsla(theme.foreground).opacity(0.55),
+                krill_term::predict::PredictStyle::Underline
+                | krill_term::predict::PredictStyle::None => hsla(theme.foreground),
+            };
+            for (offset, ch) in pred.text.chars().take(visible_cols).enumerate() {
+                let mut buf = [0_u8; 4];
+                let s = ch.encode_utf8(&mut buf);
+                let x = row.x + col_px(offset);
+                let glyph_x = x + metrics.glyph_x;
+                let layout = window.text_system().layout_line(
+                    s,
+                    font_size,
+                    &[text_run(&family, s.len(), false, false, pred_font_cfg)],
+                    Some(cell.width),
                 );
-                window.paint_quad(fill(
-                    Bounds::new(row, size(col_px(visible_cols), cell.height)),
-                    background,
-                ));
-                let fg = match pred.style {
-                    krill_term::predict::PredictStyle::Dim => hsla(theme.foreground).opacity(0.55),
-                    krill_term::predict::PredictStyle::Underline
-                    | krill_term::predict::PredictStyle::None => hsla(theme.foreground),
-                };
-                for (offset, ch) in pred.text.chars().take(visible_cols).enumerate() {
-                    let mut buf = [0_u8; 4];
-                    let s = ch.encode_utf8(&mut buf);
-                    let x = row.x + col_px(offset);
-                    let glyph_x = x + metrics.glyph_x;
-                    let layout = window.text_system().layout_line(
-                        s,
-                        font_size,
-                        &[text_run(&family, s.len(), false, false, pred_font_cfg)],
-                        Some(cell.width),
-                    );
-                    let baseline =
-                        row.y + (cell.height - layout.ascent - layout.descent) / 2. + layout.ascent;
-                    for layout_run in &layout.runs {
-                        for g in &layout_run.glyphs {
-                            let origin = point(glyph_x + g.position.x, baseline + g.position.y);
-                            window
-                                .paint_glyph(origin, layout_run.font_id, g.id, font_size, fg)
-                                .ok();
-                        }
+                let baseline =
+                    row.y + (cell.height - layout.ascent - layout.descent) / 2. + layout.ascent;
+                for layout_run in &layout.runs {
+                    for g in &layout_run.glyphs {
+                        let origin = point(glyph_x + g.position.x, baseline + g.position.y);
+                        window
+                            .paint_glyph(origin, layout_run.font_id, g.id, font_size, fg)
+                            .ok();
                     }
                 }
-                if pred.style == krill_term::predict::PredictStyle::Underline {
-                    let origin = point(row.x, row.y + underline_dy);
-                    let extent = size(col_px(visible_cols), DECORATION);
-                    window.paint_quad(fill(
-                        Bounds::new(origin, extent),
-                        hsla(theme.foreground).opacity(0.65),
-                    ));
-                }
-                if !self.cursor_hidden {
-                    let caret_col = pred
-                        .origin
-                        .column
-                        .saturating_add(visible_cols)
-                        .min(screen_cols.saturating_sub(1));
-                    let caret_origin = point(x0 + col_px(caret_col), row.y);
-                    let (origin, extent, alpha) = match self.cursor.shape {
-                        CursorShape::Block => {
-                            (caret_origin, size(cell.width, cell.height), CURSOR_ALPHA)
-                        }
-                        CursorShape::Underline => (
-                            point(caret_origin.x, caret_origin.y + cell.height - CURSOR_THIN),
-                            size(cell.width, CURSOR_THIN),
-                            1.,
-                        ),
-                        CursorShape::Bar => (caret_origin, size(CURSOR_THIN, cell.height), 1.),
-                    };
-                    window.paint_quad(fill(
-                        Bounds::new(origin, extent),
-                        hsla(theme.cursor).opacity(alpha),
-                    ));
-                }
-                return;
             }
+            if pred.style == krill_term::predict::PredictStyle::Underline {
+                let origin = point(row.x, row.y + underline_dy);
+                let extent = size(col_px(visible_cols), DECORATION);
+                window.paint_quad(fill(
+                    Bounds::new(origin, extent),
+                    hsla(theme.foreground).opacity(0.65),
+                ));
+            }
+            if !self.cursor_hidden && self.screen.cursor.visible {
+                let caret_col = pred
+                    .origin
+                    .column
+                    .saturating_add(visible_cols)
+                    .min(screen_cols.saturating_sub(1));
+                let caret_origin = point(x0 + col_px(caret_col), row.y);
+                let (origin, extent, alpha) = match self.cursor.shape {
+                    CursorShape::Block => {
+                        (caret_origin, size(cell.width, cell.height), CURSOR_ALPHA)
+                    }
+                    CursorShape::Underline => (
+                        point(caret_origin.x, caret_origin.y + cell.height - CURSOR_THIN),
+                        size(cell.width, CURSOR_THIN),
+                        1.,
+                    ),
+                    CursorShape::Bar => (caret_origin, size(CURSOR_THIN, cell.height), 1.),
+                };
+                window.paint_quad(fill(
+                    Bounds::new(origin, extent),
+                    hsla(theme.cursor).opacity(alpha),
+                ));
+            }
+            return;
         }
         let cur = self.screen.cursor;
         if cur.visible && !self.cursor_hidden {
@@ -1142,6 +1139,22 @@ impl Element for TerminalElement {
             ));
         }
     }
+}
+
+fn can_paint_prediction_overlay(
+    cursor_visible: bool,
+    pred: &krill_term::predict::PredictionOverlay,
+    cols: u16,
+    lines: u16,
+) -> bool {
+    let screen_cols = usize::from(cols);
+    let screen_lines = usize::from(lines);
+    cursor_visible
+        && screen_cols > 0
+        && screen_lines > 0
+        && pred.origin.line < screen_lines
+        && pred.origin.column < screen_cols
+        && pred.columns > 0
 }
 
 pub mod path_link;
@@ -1810,5 +1823,46 @@ mod shape_cache_tests {
         assert_eq!(hits5, 5);
         assert_eq!(misses5, 5);
         assert_eq!(styles5, 2);
+    }
+
+    #[gpui::test]
+    fn hidden_cursor_suppresses_prediction_overlay_and_predicted_caret(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut screen = Screen::blank(40, 5);
+        screen.cursor.line = 0;
+        screen.cursor.column = 2;
+        screen.cursor.visible = true;
+        let overlay = krill_term::predict::PredictionOverlay {
+            origin: krill_term::ime::CellPoint { line: 0, column: 2 },
+            text: "hi".to_owned(),
+            columns: 2,
+            style: krill_term::predict::PredictStyle::Underline,
+        };
+        assert!(can_paint_prediction_overlay(
+            screen.cursor.visible,
+            &overlay,
+            screen.cols,
+            screen.lines
+        ));
+
+        screen.cursor.visible = false;
+        assert!(
+            !can_paint_prediction_overlay(
+                screen.cursor.visible,
+                &overlay,
+                screen.cols,
+                screen.lines
+            ),
+            "DECTCEM hidden cursor must suppress prediction overlay and caret painting"
+        );
+
+        let hidden_screen = Rc::new(screen);
+        let (_, vcx) = cx.add_window_view(|_, _| Terminal::new(Screen::blank(1, 1), DEFAULT));
+        vcx.draw(point(px(0.), px(0.)), size(px(400.), px(120.)), |_, _| {
+            let mut el = TerminalElement::new(hidden_screen.clone(), DEFAULT);
+            el.prediction = Some(overlay.clone());
+            el
+        });
     }
 }

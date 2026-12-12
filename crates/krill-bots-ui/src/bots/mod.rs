@@ -1823,12 +1823,6 @@ impl View {
             });
             return;
         }
-        let cwd = self
-            .bots
-            .iter()
-            .find(|b| b.id == bot_id)
-            .and_then(|b| b.workspace.clone())
-            .filter(|s| !s.trim().is_empty());
         let rpc = self.rpc.clone();
         let req_host = self.host.clone();
         let req_bot = bot_id.clone();
@@ -1846,7 +1840,7 @@ impl View {
                         &rpc,
                         &BotRpcRequest::StartBotSession {
                             bot_id: bot_id_bg,
-                            cwd,
+                            cwd: None,
                             prompt: None,
                         },
                         host_name.as_deref(),
@@ -1963,10 +1957,21 @@ impl View {
         session_id: Option<SessionId>,
         cx: &mut Context<Self>,
     ) {
+        let is_non_home = session_id.is_some_and(|sid| {
+            self.bot_sessions
+                .iter()
+                .find(|s| s.session_id == sid)
+                .is_some_and(|s| !rpc::is_home_chat_session(s))
+        });
+        let paused = self
+            .bots
+            .iter()
+            .find(|b| b.id == bot_id)
+            .is_some_and(|b| b.paused);
         self.run_session_action(
             bot_id.clone(),
             BotRpcRequest::ResetBotChat { bot_id, session_id },
-            true,
+            !is_non_home && !paused,
             cx,
         );
     }
@@ -2039,11 +2044,25 @@ impl View {
         self.chats.loading = true;
         self.error = None;
         self.notice = None;
+        let restart_home_after_reset =
+            focus_on_start && matches!(&req, BotRpcRequest::ResetBotChat { .. });
+        let bot_id_bg = bot_id.clone();
         self.sessions_task = Some(cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let reply = rpc::call_checked_on(&rpc, &req, host_name.as_deref())?;
+                    let mut reply = rpc::call_checked_on(&rpc, &req, host_name.as_deref())?;
+                    if restart_home_after_reset && matches!(reply, BotRpcResponse::Ok) {
+                        reply = rpc::call_checked_on(
+                            &rpc,
+                            &BotRpcRequest::StartBotSession {
+                                bot_id: bot_id_bg,
+                                cwd: None,
+                                prompt: None,
+                            },
+                            host_name.as_deref(),
+                        )?;
+                    }
                     let sessions = match call_checked(
                         &rpc,
                         &BotRpcRequest::ListBotSessions { bot_id: None },
@@ -2064,8 +2083,34 @@ impl View {
                     Ok((reply, sessions)) => {
                         if let Some(list) = sessions {
                             this.bot_sessions = list;
-                            this.emit_sessions_changed(cx);
+                        } else if let BotRpcResponse::SessionStarted { ref bot_id, .. } = reply {
+                            this.bot_sessions
+                                .retain(|s| !(s.bot_id == *bot_id && rpc::is_home_chat_session(s)));
                         }
+                        if let BotRpcResponse::SessionStarted {
+                            ref bot_id,
+                            session_id,
+                            pid,
+                        } = reply
+                            && !this.bot_sessions.iter().any(|s| s.session_id == session_id)
+                        {
+                            this.bot_sessions.push(BotSessionSummary {
+                                session_id,
+                                bot_id: bot_id.clone(),
+                                link_id: None,
+                                pid,
+                                live: true,
+                                working: false,
+                                label: this
+                                    .session_meta_for(bot_id)
+                                    .map(|m| m.bot_name)
+                                    .unwrap_or_default(),
+                                created_at_ms: now_unix_ms(),
+                                kind: krill_proto::bots::BotSessionKind::Home,
+                                last_error: None,
+                            });
+                        }
+                        this.emit_sessions_changed(cx);
                         if still_selected {
                             if focus_on_start
                                 && let BotRpcResponse::SessionStarted {
@@ -3839,5 +3884,142 @@ mod host_switch_tests {
                 );
             });
         });
+    }
+
+    #[gpui::test]
+    fn linked_project_start_bot_chat_uses_none_cwd_and_reset_restarts_home_immediately(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::Mutex;
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+
+        let bot_id = BotId::new("linked-bot").unwrap();
+        let mut linked_bot =
+            BotConfig::new(bot_id.clone(), "Linked Bot", "claude", 1_700_000_000_000).unwrap();
+        linked_bot.workspace = Some("/projects/linked-repo".to_owned());
+
+        let recorded = Arc::new(Mutex::new(Vec::<BotRpcRequest>::new()));
+        let sessions = Arc::new(Mutex::new(Vec::<BotSessionSummary>::new()));
+        let next_sid = Arc::new(std::sync::atomic::AtomicU64::new(51));
+
+        let rec_bg = Arc::clone(&recorded);
+        let sess_bg = Arc::clone(&sessions);
+        let sid_bg = Arc::clone(&next_sid);
+        let bot_bg = linked_bot.clone();
+        let rpc: BotRpcCall = Arc::new(move |req| {
+            rec_bg.lock().unwrap().push(req.clone());
+            match req {
+                BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(vec![bot_bg.clone()])),
+                BotRpcRequest::ListBotSessions { .. } => {
+                    Ok(BotRpcResponse::BotSessions(sess_bg.lock().unwrap().clone()))
+                }
+                BotRpcRequest::StartBotSession { bot_id, cwd, .. } => {
+                    assert_eq!(
+                        *cwd, None,
+                        "Home session start must pass cwd: None even when bot.workspace is linked"
+                    );
+                    let sid = SessionId(sid_bg.fetch_add(1, std::sync::atomic::Ordering::AcqRel));
+                    sess_bg.lock().unwrap().push(BotSessionSummary {
+                        session_id: sid,
+                        bot_id: bot_id.clone(),
+                        link_id: None,
+                        pid: 7000,
+                        live: true,
+                        working: false,
+                        label: "Linked Bot".to_owned(),
+                        created_at_ms: 1_700_000_000_000,
+                        kind: krill_proto::bots::BotSessionKind::Home,
+                        last_error: None,
+                    });
+                    Ok(BotRpcResponse::SessionStarted {
+                        bot_id: bot_id.clone(),
+                        session_id: sid,
+                        pid: 7000,
+                    })
+                }
+                BotRpcRequest::ResetBotChat { bot_id, session_id } => {
+                    sess_bg.lock().unwrap().retain(|s| {
+                        s.bot_id != *bot_id
+                            || session_id.is_some_and(|target| s.session_id != target)
+                    });
+                    Ok(BotRpcResponse::Ok)
+                }
+                _ => Ok(BotRpcResponse::Ok),
+            }
+        });
+
+        let (view, vcx) =
+            cx.add_window_view(|_, cx| View::with_rpc_on_host(HostId::Local, rpc, None, cx));
+        vcx.run_until_parked();
+
+        let opened = Arc::new(Mutex::new(Vec::<(BotId, SessionId)>::new()));
+        let opened_bg = Arc::clone(&opened);
+        vcx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev: &OpenSession, _| {
+                opened_bg
+                    .lock()
+                    .unwrap()
+                    .push((ev.bot_id.clone(), ev.session_id));
+            })
+            .detach();
+            view.update(cx, |v, cx| {
+                v.bots = vec![linked_bot.clone()];
+                v.selected_bot_id = Some(bot_id.clone());
+                v.start_bot_chat(bot_id.clone(), cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        assert_eq!(
+            *opened.lock().unwrap(),
+            vec![(bot_id.clone(), SessionId(51))],
+            "start_bot_chat on linked-project bot must launch and emit Home SessionId(51)"
+        );
+
+        // Clicking "Apply to Home Chat now (restart)" calls `reset_bot_chat`, which must reset
+        // `SessionId(51)`, immediately launch fresh Home `SessionId(52)` with `cwd: None`, and
+        // emit `OpenSession` so open panes rebind to `SessionId(52)`.
+        recorded.lock().unwrap().clear();
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.reset_bot_chat(bot_id.clone(), Some(SessionId(51)), cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        let calls = recorded.lock().unwrap().clone();
+        assert!(
+            matches!(
+                calls.first(),
+                Some(BotRpcRequest::ResetBotChat {
+                    session_id: Some(SessionId(51)),
+                    ..
+                })
+            ),
+            "expected ResetBotChat first, got {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|r| matches!(
+                r,
+                BotRpcRequest::StartBotSession {
+                    cwd: None,
+                    prompt: None,
+                    ..
+                }
+            )),
+            "expected immediate StartBotSession(cwd: None) after ResetBotChat: {calls:?}"
+        );
+        assert_eq!(
+            *opened.lock().unwrap(),
+            vec![
+                (bot_id.clone(), SessionId(51)),
+                (bot_id.clone(), SessionId(52)),
+            ],
+            "reset_bot_chat must emit OpenSession for the newly started Home session"
+        );
     }
 }

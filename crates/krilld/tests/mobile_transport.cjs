@@ -3570,3 +3570,266 @@ test("TIER1: Relay auto-upgrades to Tailscale on verified probe, respects backof
     h.transport.close();
   }
 });
+
+test("Relay -> Tailscale upgrade defers cutover while live terminal input, voice recording, or update hold is active", async () => {
+  const hostId = "d".repeat(32),
+    saved = {
+      device_id: "phone-live",
+      credential: "44".repeat(32),
+      rid: "e".repeat(32),
+      host_id: hostId,
+      preferred_route: "relay",
+      routes: {
+        relay: { origin: "https://phone.test", rid: "e".repeat(32) },
+        tailscale: { origin: "https://desktop.tail123.ts.net:18449" },
+      },
+    },
+    doc = new EventTarget();
+  doc.hidden = false;
+  const h = harness(saved, undefined, true, doc);
+  h.transport.setActive(false);
+  let termBusy = true,
+    voiceActive = true,
+    updateHeld = true;
+  h.context.KrillMobile.terminal = { updateBusy: () => termBusy };
+  h.context.KrillMobile.voice = { get active() { return voiceActive; } };
+  h.context.KrillMobile.update = { get held() { return updateHeld; } };
+
+  const pending = h.transport.connect();
+  await flush();
+  const relaySock = h.sockets.find((s) => s.url.includes("/r/"));
+  await h.advance(relaySock, 4);
+  h.response(relaySock, { sessions: [], feed: 2500 });
+  await pending;
+
+  // Open a live terminal socket so terminalSockets.size > 0.
+  const termConn = h.transport.terminalConnect();
+  assert.ok(termConn.socket);
+
+  const keepAliveTick = async (ms) => {
+    let left = ms;
+    while (left > 0) {
+      const step = Math.min(left, 1000);
+      const sentBefore = relaySock.sent.length;
+      await h.tick(step);
+      if (!relaySock.closed && relaySock.sent.length > sentBefore) {
+        h.response(relaySock, { unchanged: true, feed: 2500 });
+        await flush();
+      }
+      left -= step;
+    }
+  };
+
+  const beforeProbe = h.sockets.length;
+  await keepAliveTick(15000);
+  const probeSock = h.sockets.slice(beforeProbe).find((s) => s.url.includes("tail123.ts.net"));
+  assert.ok(probeSock, "15s Tailscale probe started");
+  probeSock.emit("message", { data: JSON.stringify({ version: 2, challenge: "aa" }) });
+  await flush();
+  probeSock.emit("message", {
+    data: enc.encode(JSON.stringify({ device_id: "phone-live", desktop: { host_id: hostId } })),
+  });
+  await flush();
+  assert.equal(relaySock.closed, undefined, "active terminal/voice/hold must block forced Relay disconnect");
+
+  // Clear terminal busy first; voice + update hold still keep Relay alive across 2s recheck.
+  termBusy = false;
+  await keepAliveTick(2000);
+  assert.equal(relaySock.closed, undefined, "voice recording still holds upgrade cutover");
+
+  voiceActive = false;
+  await keepAliveTick(2000);
+  assert.equal(relaySock.closed, undefined, "update hold (file picker) still holds upgrade cutover");
+
+  // Once all three clear, the next 2000ms idle recheck cuts over cleanly to Tailscale.
+  updateHeld = false;
+  const beforeCutover = h.sockets.length;
+  await keepAliveTick(2000);
+  assert.equal(relaySock.closed, true, "Relay disconnects only after terminal, voice, and update hold clear");
+  const cutoverSock = h.sockets.slice(beforeCutover).find((s) => s.url.includes("tail123.ts.net"));
+  assert.ok(cutoverSock, "deferred cutover dials Tailscale");
+  h.transport.close();
+});
+
+test("Relay -> Tailscale cutover scales stagger head start by 2x probe RTT and backs off 30s -> 60s on Relay fallback", async () => {
+  const hostId = "f".repeat(32),
+    saved = {
+      device_id: "phone-derp",
+      credential: "55".repeat(32),
+      rid: "1".repeat(32),
+      host_id: hostId,
+      preferred_route: "relay",
+      routes: {
+        relay: { origin: "https://phone.test", rid: "1".repeat(32) },
+        tailscale: { origin: "https://desktop.tail123.ts.net:18449" },
+      },
+    },
+    doc = new EventTarget();
+  doc.hidden = false;
+  const h = harness(saved, undefined, true, doc),
+    isRelay = (s) => s.url.includes("/r/"),
+    isTs = (s) => s.url.includes("tail123.ts.net");
+  h.transport.setActive(false);
+
+  const pending = h.transport.connect();
+  await flush();
+  let relaySock = h.sockets.find(isRelay);
+  await h.advance(relaySock, 4);
+  h.response(relaySock, { sessions: [], feed: 2500 });
+  await pending;
+
+  const advanceAlive = async (sock, ms) => {
+    let left = ms;
+    while (left > 0) {
+      const step = Math.min(left, 2500);
+      const sentBefore = sock.sent.length;
+      await h.tick(step);
+      if (!sock.closed && sock.sent.length > sentBefore) {
+        h.response(sock, { unchanged: true, feed: 2500 });
+        await flush();
+      }
+      left -= step;
+    }
+  };
+
+  // 1) First probe at 15s takes 2200ms (slow DERP) -> cutover head start must be 4400ms (not 2000ms).
+  const beforeProbe1 = h.sockets.length;
+  await advanceAlive(relaySock, 15000);
+  const probe1 = h.sockets.slice(beforeProbe1).find(isTs);
+  assert.ok(probe1, "probe #1 at 15s");
+  await advanceAlive(relaySock, 1100);
+  probe1.emit("message", { data: JSON.stringify({ version: 2, challenge: "aa" }) });
+  await flush();
+  await advanceAlive(relaySock, 1100);
+  const beforeCutover1 = h.sockets.length;
+  probe1.emit("message", {
+    data: enc.encode(JSON.stringify({ device_id: "phone-derp", desktop: { host_id: hostId } })),
+  });
+  await flush();
+
+  const tsCut1 = h.sockets.slice(beforeCutover1).find(isTs);
+  assert.ok(tsCut1, "cutover #1 dials Tailscale first");
+  await h.tick(2000);
+  assert.equal(
+    h.sockets.slice(beforeCutover1).some(isRelay),
+    false,
+    "Relay must NOT steal slow DERP Tailscale cutover at 2000ms when probeMs was 2200ms",
+  );
+  await h.tick(2399);
+  assert.equal(
+    h.sockets.slice(beforeCutover1).some(isRelay),
+    false,
+    "Tailscale retains full 4400ms (2 * probeMs) head start",
+  );
+
+  // Tailscale stalls past 4400ms -> Relay joins and wins the race (cutover falls back to Relay).
+  await h.tick(1);
+  relaySock = h.sockets.slice(beforeCutover1).find(isRelay);
+  assert.ok(relaySock, "Relay joins after 4400ms head start");
+  await h.advance(relaySock, 4);
+  h.response(relaySock, { sessions: [], feed: 2500 });
+  await flush();
+  assert.equal(h.transport.state.route, "relay");
+
+  // 2) Because cutover fell back to Relay, next upgrade probe must NOT fire at 15s; it backs off to 30s!
+  const beforeCheck15 = h.sockets.length;
+  await advanceAlive(relaySock, 20000);
+  assert.equal(
+    h.sockets.slice(beforeCheck15).some(isTs),
+    false,
+    "cutover fallback must NOT reset upgradeDelay to 15s (no flapping loop at 15s)",
+  );
+
+  await advanceAlive(relaySock, 10000);
+  const probe2 = h.sockets.slice(beforeCheck15).find(isTs);
+  assert.ok(probe2, "probe #2 fires at 30s backoff");
+  const beforeCutover2 = h.sockets.length;
+  probe2.emit("message", { data: JSON.stringify({ version: 2, challenge: "aa" }) });
+  await flush();
+  probe2.emit("message", {
+    data: enc.encode(JSON.stringify({ device_id: "phone-derp", desktop: { host_id: hostId } })),
+  });
+  await flush();
+
+  // Fail cutover #2 again (Tailscale closes immediately, Relay wins) -> backoff doubles again to 60s!
+  const tsCut2 = h.sockets.slice(beforeCutover2).find(isTs);
+  tsCut2.emit("close", { code: 1006 });
+  await flush();
+  relaySock = h.sockets.slice(beforeCutover2).find(isRelay);
+  await h.advance(relaySock, 4);
+  h.response(relaySock, { sessions: [], feed: 2500 });
+  await flush();
+
+  const beforeCheck30 = h.sockets.length;
+  await advanceAlive(relaySock, 45000);
+  assert.equal(
+    h.sockets.slice(beforeCheck30).some(isTs),
+    false,
+    "second cutover fallback backs off to 60s (no probe at 30s or 45s)",
+  );
+  await advanceAlive(relaySock, 15000);
+  const probe3 = h.sockets.slice(beforeCheck30).find(isTs);
+  assert.ok(probe3, "probe #3 fires at 60s backoff");
+  h.transport.close();
+});
+
+test("stage === 3 ServerHello failure or timeout records interrupted route and immediately falls back to Relay", async () => {
+  const rid = "9".repeat(32),
+    makeSaved = () => ({
+      device_id: "phone-s3",
+      credential: "66".repeat(32),
+      rid,
+      hash: "0123456789abcdef",
+      preferred_route: "tailscale",
+      routes: {
+        relay: { origin: "https://phone.test", rid },
+        tailscale: { origin: "https://desktop.tail123.ts.net:18449" },
+      },
+    }),
+    isRelay = (s) => s.url.includes("/r/"),
+    isTs = (s) => s.url.includes("tail123.ts.net");
+
+  // 1) Non-transient socket close at stage === 3 (authenticated, awaiting ServerHello) immediately falls back to Relay.
+  {
+    const h = harness(makeSaved(), undefined, true);
+    h.transport.setActive(false);
+    h.transport.connect();
+    await flush();
+    const tsLeg = h.sockets.find(isTs);
+    assert.ok(tsLeg, "Tailscale starts first");
+    await h.advance(tsLeg, 3);
+    tsLeg.emit("close", { code: 1011 });
+    await flush();
+    const beforeRetry = h.sockets.length;
+    await h.tick(0);
+    const nextFirst = h.sockets[beforeRetry];
+    assert.ok(nextFirst && isRelay(nextFirst), "stage 3 disconnect immediately falls back to Relay as primary");
+    await h.advance(nextFirst, 4);
+    h.response(nextFirst, { sessions: [] });
+    await flush();
+    assert.equal(h.transport.ready, true);
+    assert.equal(h.transport.state.route, "relay");
+    h.transport.close();
+  }
+
+  // 2) Stage === 3 timeout (stalled ServerHello) immediately falls back to Relay without stranding on Tailscale.
+  {
+    const h = harness(makeSaved(), undefined, true);
+    h.transport.setActive(false);
+    h.transport.connect();
+    await flush();
+    const tsLeg = h.sockets.find(isTs);
+    await h.advance(tsLeg, 3);
+    await h.tick(20000);
+    const beforeRetry = h.sockets.length;
+    await h.tick(0);
+    const nextFirst = h.sockets[beforeRetry];
+    assert.ok(nextFirst && isRelay(nextFirst), "stage 3 ServerHello timeout immediately falls back to Relay");
+    await h.advance(nextFirst, 4);
+    h.response(nextFirst, { sessions: [] });
+    await flush();
+    assert.equal(h.transport.ready, true);
+    assert.equal(h.transport.state.route, "relay");
+    h.transport.close();
+  }
+});

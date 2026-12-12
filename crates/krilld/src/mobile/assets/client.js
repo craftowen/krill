@@ -127,7 +127,9 @@
   }
   function authenticateRoute(url, credential) {
     return new Promise((resolve, reject) => {
-      const socket = new WebSocket(url);
+      const probeClock = () => globalThis.performance?.now?.() ?? Date.now(),
+        startedAt = probeClock(),
+        socket = new WebSocket(url);
       socket.binaryType = "arraybuffer";
       let channel, finished = false, errorTimer = null;
       const finish = (error, reply) => {
@@ -162,7 +164,16 @@
             channel = new C.Channel(C.sha256(C.unhex(credential.credential)), C.concat(C.unhex(challenge.challenge), nonce));
             socket.send(JSON.stringify({ token: null, device_id: credential.device_id, client_nonce: C.hex(nonce) }));
             socket.send(channel.seal(C.enc.encode('{"label":"Backup route"}')));
-          } else finish(null, JSON.parse(decode.decode(channel.open(event.data))));
+          } else {
+            const parsed = JSON.parse(decode.decode(channel.open(event.data)));
+            if (parsed && typeof parsed === "object") {
+              Object.defineProperty(parsed, "probeMs", {
+                value: Math.max(0, Math.round(probeClock() - startedAt)),
+                configurable: true,
+              });
+            }
+            finish(null, parsed);
+          }
         } catch (error) {
           if (error?.message === "Authentication failed") error.authenticationRejected = true;
           finish(error);
@@ -1395,9 +1406,12 @@
         retryCount = 0,
         nextRetryAt = 0,
         upgradeTimer = null,
+        upgradeRetryTimer = null,
         upgradeGen = 0,
         upgradeDelay = 15000,
         upgradeCooldownUntil = 0,
+        upgradeCutoverPending = !1,
+        lastUpgradeProbeMs = 0,
         manualRelayPin = !1,
         pendingUpgradeUrl = null,
         routeAlternative = false,
@@ -1927,10 +1941,18 @@
       // 숨기면 피드를 멈춘다(feed:0). 진행 중인 갱신이 옛 간격을 실었을 수 있어 그 뒤에 맞춘다.
       const UPGRADE_BASE_MS = 15000,
         UPGRADE_MAX_MS = 120000,
-        UPGRADE_1013_COOLDOWN_MS = 60000;
+        UPGRADE_1013_COOLDOWN_MS = 60000,
+        UPGRADE_IDLE_RECHECK_MS = 2000,
+        upgradeActivityBusy = () =>
+          (terminalSockets.size > 0 &&
+            Boolean(globalThis.KrillMobile?.terminal?.updateBusy?.(""))) ||
+          Boolean(globalThis.KrillMobile?.voice?.active) ||
+          Boolean(globalThis.KrillMobile?.update?.held);
       function cancelTailscaleUpgrade() {
         clearTimeout(upgradeTimer);
         upgradeTimer = null;
+        clearTimeout(upgradeRetryTimer);
+        upgradeRetryTimer = null;
         upgradeGen++;
         pendingUpgradeUrl = null;
       }
@@ -1959,16 +1981,27 @@
           !connected ||
           stopped ||
           connecting ||
-          pendingRpc > 0 ||
-          uncertainMutation ||
           manualRelayPin ||
-          timing?.route !== "relay"
+          timing?.route !== "relay" ||
+          !tailscaleCandidate()
         )
           return false;
+        if (pendingRpc > 0 || uncertainMutation) return false;
+        if (upgradeActivityBusy()) {
+          if (!upgradeRetryTimer) {
+            upgradeRetryTimer = setTimeout(() => {
+              upgradeRetryTimer = null;
+              maybeApplyPendingUpgrade();
+            }, UPGRADE_IDLE_RECHECK_MS);
+          }
+          return false;
+        }
+        clearTimeout(upgradeRetryTimer);
+        upgradeRetryTimer = null;
         pendingUpgradeUrl = null;
         if (!options.endpoint?.selectRoute?.(url)) return false;
         explicitRouteUrl = url;
-        upgradeDelay = UPGRADE_BASE_MS;
+        upgradeCutoverPending = !0;
         reconnect(false);
         return true;
       }
@@ -1987,9 +2020,13 @@
           const target = tailscaleCandidate();
           if (!target) return;
           try {
-            const reply = await authenticateRoute(target.url, credentials);
+            const probeStarted = clock(),
+              reply = await authenticateRoute(target.url, credentials);
             if (probeGen !== upgradeGen || current !== generation || !connected || stopped)
               return;
+            lastUpgradeProbeMs = Number.isFinite(reply?.probeMs)
+              ? reply.probeMs
+              : Math.max(0, Math.round(clock() - probeStarted));
             if (
               (reply?.device_id &&
                 credentials?.device_id &&
@@ -2004,7 +2041,7 @@
             if (!tailscaleCandidate()) return;
             pendingUpgradeUrl = target.url;
             if (!maybeApplyPendingUpgrade() && connected && current === generation) {
-              // Deferred until in-flight RPCs / uncertain mutation clear.
+              // Deferred until in-flight RPCs / uncertain mutation / active terminal or voice clear.
             }
           } catch (error) {
             if (probeGen !== upgradeGen || current !== generation || !connected || stopped)
@@ -2542,18 +2579,28 @@
                     if (nextIndex < urls.length) {
                       clearTimeout(staggerTimer);
                       // Explicit route switches (e.g. Relay -> Tailscale) and previously interrupted
-                      // routes get a 2000ms head start so a fast Relay challenge does not hijack them.
+                      // routes get a head start (scaled by 2x probe RTT up to 8s for upgrade cutovers)
+                      // so a fast Relay challenge does not hijack a slower DERP Tailscale leg.
+                      const isPreferredSwitch =
+                          preferredSwitchUrl &&
+                          url === preferredSwitchUrl &&
+                          urls[nextIndex] !== preferredSwitchUrl,
+                        headStartMs =
+                          isPreferredSwitch && upgradeCutoverPending
+                            ? Math.min(
+                                8000,
+                                Math.max(2000, lastUpgradeProbeMs * 2),
+                              )
+                            : 2000;
                       staggerTimer = setTimeout(
                         () => {
                           staggerTimer = null;
                           startLeg(nextIndex);
                         },
-                        (preferredSwitchUrl &&
-                          url === preferredSwitchUrl &&
-                          urls[nextIndex] !== preferredSwitchUrl) ||
+                        isPreferredSwitch ||
                           (isAuthInterrupted(urls[nextIndex]) &&
                             !isAuthInterrupted(url))
-                          ? 2000
+                          ? headStartMs
                           : 250,
                       );
                     }
@@ -2739,8 +2786,19 @@
               established = true;
               for (const fn of routeListeners) fn();
               poll();
-              if (timing?.route === "relay") scheduleTailscaleUpgrade(!0);
-              else cancelTailscaleUpgrade();
+              if (timing?.route === "relay") {
+                if (upgradeCutoverPending) {
+                  upgradeCutoverPending = !1;
+                  upgradeDelay = Math.min(upgradeDelay * 2, UPGRADE_MAX_MS);
+                  scheduleTailscaleUpgrade(!1);
+                } else {
+                  scheduleTailscaleUpgrade(!0);
+                }
+              } else {
+                upgradeCutoverPending = !1;
+                upgradeDelay = UPGRADE_BASE_MS;
+                cancelTailscaleUpgrade();
+              }
             });
           } finally {
             cleanupRace?.();
@@ -2784,7 +2842,7 @@
                     retryDelay <= 1e3 &&
                     socketUrl() !== attempted));
               } catch {}
-          } else if (transientConnect && stage === 2 && !authBlocked) {
+          } else if (transientConnect && (stage === 2 || stage === 3) && !authBlocked) {
             try {
               (socketUrl() === attempted &&
                 options.endpoint?.fallback?.(attempted),
@@ -2793,7 +2851,7 @@
           }
           if (
             !transientConnect &&
-            stage === 2 &&
+            (stage === 2 || stage === 3) &&
             !pair &&
             !authBlocked &&
             (e?.transport || failed?.transport)
@@ -2818,7 +2876,11 @@
         }
       }
       function reconnect(acknowledge = !0) {
-        if (acknowledge) manualRelayPin = !1;
+        if (acknowledge) {
+          manualRelayPin = !1;
+          upgradeCutoverPending = !1;
+          upgradeDelay = UPGRADE_BASE_MS;
+        }
         cancelTailscaleUpgrade();
         if (authBlocked) {
           last = null;
@@ -2843,6 +2905,7 @@
         const target = routes.find((r) => r.kind === kind);
         if (!target || !options.endpoint?.selectRoute?.(target.url)) return false;
         manualRelayPin = kind === "relay";
+        upgradeCutoverPending = !1;
         cancelTailscaleUpgrade();
         retryNotBefore = nextRetryAt = 0;
         rejectedRoutes.clear();
@@ -2852,7 +2915,10 @@
         return true;
       }
       function resume(stale) {
-        if (stale === "network") authInterruptedRoutes.clear();
+        if (stale === "network") {
+          authInterruptedRoutes.clear();
+          upgradeCutoverPending = !1;
+        }
         if (!connected) {
           if (stale === "backoff") {
             if (!connecting && !retryTimer) retry();
@@ -2917,6 +2983,7 @@
           if (!options.endpoint?.selectRoute?.(url))
             throw Error("Desktop address is unavailable.");
           retryNotBefore = nextRetryAt = 0;
+          upgradeCutoverPending = !1;
           rejectedRoutes.clear();
           authInterruptedRoutes.clear();
           explicitRouteUrl = url;
@@ -3000,6 +3067,7 @@
           clearTimeout(timer);
           clearTimeout(retryTimer);
           clearTimeout(resumeTimer);
+          upgradeCutoverPending = false;
           cancelTailscaleUpgrade();
           clearWarm(true);
           failReconnectWaiters();

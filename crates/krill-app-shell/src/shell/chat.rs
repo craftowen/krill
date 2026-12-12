@@ -3156,6 +3156,56 @@ impl Shell {
             .or_else(|| self.layout.visible().into_iter().find(shows))
     }
 
+    /// Returns the single primary pane allowed to mount shared per-`ChatKey` GPUI input/scroll
+    /// entities (`TextareaState`, `FindState.input`, `question_other_inputs`, and composer picker
+    /// popovers) during a render pass.
+    ///
+    /// When two or more split panes in the active tab render the same `(HostId, SessionId)`, only
+    /// the focused pane (or, when focus is on another pane, the first visible chat pane for `key`)
+    /// mounts the live entities, preventing dual-mount `last_bounds` ping-pong (`geometry_changed`
+    /// -> `cx.notify()` 60/120Hz infinite loop) and mouse/IME coordinate corruption.
+    pub(super) fn primary_chat_pane_for_key(
+        &self,
+        key: &ChatKey,
+        cx: &gpui::App,
+    ) -> Option<PaneId> {
+        let is_rendered_chat = |p: PaneId| {
+            self.layout.file(p).is_none()
+                && self.chat_key(p).as_ref() == Some(key)
+                && self.is_pane_chat_view(p, cx)
+                && !self.split_launchers.contains_key(&p)
+                && !self.is_group_pane(p)
+        };
+        if let Some(zoomed) = self.layout.zoomed_pane() {
+            return is_rendered_chat(zoomed).then_some(zoomed);
+        }
+        let visible = self.layout.visible();
+        if let Some(focused) = self.layout.focused()
+            && visible.contains(&focused)
+            && is_rendered_chat(focused)
+        {
+            return Some(focused);
+        }
+        visible.into_iter().find(|&p| is_rendered_chat(p))
+    }
+
+    pub(super) fn is_primary_chat_pane_for_key(
+        &self,
+        pane: PaneId,
+        key: &ChatKey,
+        cx: &gpui::App,
+    ) -> bool {
+        self.primary_chat_pane_for_key(key, cx)
+            .is_none_or(|primary| primary == pane)
+    }
+
+    pub(super) fn focus_chat_pane_for_input(&mut self, pane: PaneId, cx: &mut Context<Self>) {
+        if self.layout.focused() != Some(pane) {
+            self.change(false, cx, |l| l.focus(pane));
+            self.files.refocus = false;
+        }
+    }
+
     pub(super) fn active_session_id(&self) -> Option<SessionId> {
         let pane = self.layout.focused()?;
         if self.layout.file(pane).is_some() {
@@ -10877,5 +10927,163 @@ mod turn_index_guard_tests {
                 assert_eq!(queued[0].display_text, "second follow-up message");
             });
         });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn split_chat_panes_sharing_chat_key_single_mount_inputs_without_notify_loop_and_switch_on_click(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::Focusable as _;
+        use krill_proto::agent_history::ChatQuestionOption;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (shell, cx) = crate::shell::tests::open(
+            cx,
+            crate::shell::tests::state_path("chat-split-same-key-single-mount"),
+        );
+        let sid = SessionId(712);
+        let key = (krill_app_core::hosts::HostId::Local, sid);
+        let now = std::time::Instant::now();
+
+        let (pane_1, pane_2, input) = cx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                let p1 = s.layout.focused().unwrap();
+                s.layout.set_session(p1, sid);
+                s.layout.set_chat_view(p1, true);
+                s.layout.split(krill_app_core::layout::Axis::Horizontal);
+                let p2 = s.layout.focused().unwrap();
+                assert_ne!(p1, p2);
+                s.layout.set_session(p2, sid);
+                s.layout.set_chat_view(p2, true);
+
+                s.apply_chat_poll_for_host_with_state(
+                    sid,
+                    krill_app_core::hosts::HostId::Local,
+                    ChatPollSnapshot {
+                        agent: "claude".into(),
+                        session_id: "sess-split-712".into(),
+                        transcript_path: "/tmp/split-712.jsonl".into(),
+                        bound: true,
+                        reset: true,
+                        items: vec![ChatItem {
+                            kind: ChatItemKind::Question,
+                            title: "방식 선택".into(),
+                            text: "어느 쪽으로 진행할까요?".into(),
+                            options: vec![
+                                ChatQuestionOption {
+                                    label: "A안".into(),
+                                    description: String::new(),
+                                },
+                                ChatQuestionOption {
+                                    label: "Other".into(),
+                                    description: String::new(),
+                                },
+                            ],
+                            ..Default::default()
+                        }],
+                        next_offset: 1,
+                        context_usage: None,
+                    },
+                    None,
+                    krill_proto::control::AgentState::Waiting,
+                    now,
+                );
+
+                let input = s.ensure_chat_input(key.clone(), window, cx);
+                input.update(cx, |state, cx| {
+                    state.set_value("분할 화면 공유 드래프트".to_owned(), window, cx);
+                });
+                s.toggle_chat_find(window, cx);
+                cx.notify();
+                (p1, p2, input)
+            })
+        });
+
+        cx.refresh().unwrap();
+        cx.update(|_, cx| {
+            let s = shell.read(cx);
+            assert!(
+                s.chat.inputs.contains_key(&key),
+                "existing chat.inputs map contract must remain intact"
+            );
+            assert_eq!(s.primary_chat_pane_for_key(&key, cx), Some(pane_2));
+            assert!(s.is_primary_chat_pane_for_key(pane_2, &key, cx));
+            assert!(!s.is_primary_chat_pane_for_key(pane_1, &key, cx));
+        });
+
+        // Secondary duplicate pane (`pane_1`) renders lightweight slots instead of mounting
+        // `Textarea` / `Input` entities twice.
+        let slot_p1 = cx
+            .debug_bounds("chat-composer-input-slot")
+            .expect("secondary duplicate pane must render lightweight composer click slot");
+        assert!(
+            cx.debug_bounds("chat-find-input-slot").is_some(),
+            "secondary duplicate pane must render lightweight find click slot"
+        );
+        assert!(
+            cx.debug_bounds("chat-question-other-slot").is_some(),
+            "secondary duplicate pane must render lightweight question-other click slot"
+        );
+
+        // Settle once, then verify consecutive refreshes do NOT trigger 60/120Hz `geometry_changed`
+        // -> `cx.notify()` ping-pong on either `shell` or `input`.
+        cx.refresh().unwrap();
+        let shell_notifies = Arc::new(AtomicUsize::new(0));
+        let input_notifies = Arc::new(AtomicUsize::new(0));
+        let sn = Arc::clone(&shell_notifies);
+        let in_n = Arc::clone(&input_notifies);
+        let (_sub1, _sub2) = cx.update(|_, cx| {
+            (
+                cx.observe(&shell, move |_, _| {
+                    sn.fetch_add(1, Ordering::Relaxed);
+                }),
+                cx.observe(&input, move |_, _| {
+                    in_n.fetch_add(1, Ordering::Relaxed);
+                }),
+            )
+        });
+        for _ in 0..5 {
+            cx.refresh().unwrap();
+        }
+        assert_eq!(
+            shell_notifies.load(Ordering::Relaxed),
+            0,
+            "split panes sharing ChatKey must not emit continuous Shell notifications across frames"
+        );
+        assert_eq!(
+            input_notifies.load(Ordering::Relaxed),
+            0,
+            "TextareaState must not ping-pong geometry_changed across duplicate split panes"
+        );
+
+        // Clicking `pane_1`'s lightweight slot immediately switches active pane & primary mount to `pane_1`,
+        // focuses `Textarea` in `pane_1`, and preserves the draft text.
+        cx.simulate_click(slot_p1.center(), gpui::Modifiers::none());
+        cx.refresh().unwrap();
+        cx.update(|window, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.layout.focused(), Some(pane_1));
+            assert_eq!(s.primary_chat_pane_for_key(&key, cx), Some(pane_1));
+            assert!(s.is_primary_chat_pane_for_key(pane_1, &key, cx));
+            assert!(!s.is_primary_chat_pane_for_key(pane_2, &key, cx));
+            assert!(input.read(cx).focus_handle(cx).is_focused(window));
+            assert_eq!(input.read(cx).value().as_ref(), "분할 화면 공유 드래프트");
+        });
+        let slot_p2 = cx
+            .debug_bounds("chat-composer-input-slot")
+            .expect("former primary pane_2 now renders the lightweight click slot");
+        assert!(
+            slot_p2.origin.x > slot_p1.origin.x,
+            "click slot must move from left pane_1 ({slot_p1:?}) to right pane_2 ({slot_p2:?})"
+        );
+
+        shell_notifies.store(0, Ordering::Relaxed);
+        input_notifies.store(0, Ordering::Relaxed);
+        for _ in 0..5 {
+            cx.refresh().unwrap();
+        }
+        assert_eq!(shell_notifies.load(Ordering::Relaxed), 0);
+        assert_eq!(input_notifies.load(Ordering::Relaxed), 0);
     }
 }

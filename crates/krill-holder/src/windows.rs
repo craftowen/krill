@@ -170,26 +170,19 @@ impl Holder {
     }
     fn start(&self) -> io::Result<Daemon> {
         let (process, link) = sys::child_link(&self.path, &self.args)?;
-        let target = match sys::duplicate_target(process.pid) {
-            Ok(target) => target,
-            Err(error) => {
-                sys::terminate(&process).ok();
-                return Err(error);
-            }
-        };
+        let target = sys::duplicate_target(process.pid).inspect_err(|_| {
+            sys::terminate(&process).ok();
+        })?;
         let bootstrap = || -> io::Result<()> {
             link.send_message(&self.hello(), &[], target.as_handle())?;
             for s in &self.sessions {
-                link.send_message(
-                    &FromHolder::Session {
-                        id: s.id,
-                        pid: s.process.pid,
-                        status: s.status,
-                        size: s.size,
-                    },
-                    &s.handles(),
-                    target.as_handle(),
-                )?;
+                let msg = FromHolder::Session {
+                    id: s.id,
+                    pid: s.process.pid,
+                    status: s.status,
+                    size: s.size,
+                };
+                link.send_message(&msg, &s.handles(), target.as_handle())?;
             }
             if let Some(socket) = &self.listener {
                 let info = sys::duplicate_socket(socket.as_socket(), process.pid)?;
@@ -201,11 +194,12 @@ impl Holder {
             sys::terminate(&process).ok();
             return Err(error);
         }
+        let started = Instant::now();
         Ok(Daemon {
             process,
             target,
             link: Some(link),
-            started: Instant::now(),
+            started,
         })
     }
     fn send(&self, m: &FromHolder, session: Option<&Session>) -> io::Result<()> {
@@ -336,27 +330,23 @@ impl Holder {
             self.path = path;
             self.streak = 0;
         }
-        let wait = match self.streak.checked_sub(2) {
-            None => 0,
-            Some(shift) => 250_u64
-                .saturating_mul(1_u64.checked_shl(shift).unwrap_or(u64::MAX))
-                .min(30_000),
-        };
+        let wait = self.streak.checked_sub(2).map_or(0, |s| {
+            250_u64
+                .saturating_mul(1_u64.checked_shl(s).unwrap_or(u64::MAX))
+                .min(30_000)
+        });
         self.restart = Instant::now() + Duration::from_millis(wait);
     }
     fn request(&mut self, packet: Packet, handoff_allowed: bool) -> bool {
         let req = request_id(&packet.body).unwrap_or(0);
         let result = match ToHolder::decode(packet.frame()) {
             Ok(ToHolder::UpgradeHolder { req, path }) => {
-                // Reject handoff while extracted packets remain pending; caller retries after they are served.
-                let res = if handoff_allowed {
-                    text(path).and_then(|path| self.upgrade(&path, req))
-                } else {
+                if !handoff_allowed {
                     Err(io::Error::from_raw_os_error(16))
-                };
-                match res {
-                    Ok(()) => return true,
-                    Err(e) => Err(e),
+                } else if let Err(e) = text(path).and_then(|path| self.upgrade(&path, req)) {
+                    Err(e)
+                } else {
+                    return true;
                 }
             }
             Ok(m) => self.handle(m, packet.fds),
@@ -740,11 +730,12 @@ mod tests {
         assert_eq!(process.status()?, Some(code), "holder-side exit status");
         let target = sys::duplicate_target(pid)?;
         let (link, _peer) = Link::pair()?;
+        let started = Instant::now();
         Ok(Daemon {
             process,
             target,
             link: Some(link),
-            started: Instant::now(),
+            started,
         })
     }
 

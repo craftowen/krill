@@ -204,7 +204,7 @@ pub(super) fn comparison(text: &str, palette: &ui::Palette) -> Option<AnyElement
                         .justify_between()
                         .gap_2()
                         .text_size(ui::TEXT_SM)
-                        .child(div().min_w_0().child(row.label.to_owned()))
+                        .child(div().flex_1().min_w_0().child(row.label.to_owned()))
                         .child(div().flex_none().child(row.raw.to_owned())),
                 )
                 .child(
@@ -322,5 +322,40 @@ mod tests {
         log.items
             .push(item(ChatItemKind::ToolCall, "update_plan", "truncated"));
         assert!(active_plan(&log).is_none());
+    }
+
+    #[gpui::test]
+    fn comparison_row_label_flex_1_keeps_value_within_narrow_card_bounds(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{IntoElement, Render, Window, px};
+
+        struct Probe(&'static str);
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+                let palette = ui::palette(cx);
+                div()
+                    .w(px(220.))
+                    .flex()
+                    .flex_col()
+                    .children(comparison(self.0, palette))
+            }
+        }
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let table = "|항목|금액|\n|---|---:|\n|매우 긴 비교 항목 라벨 텍스트로 우측 금액을 밀어내지 않아야 함|$1240|\n|보유|$320|";
+        let (_, vcx) = cx.add_window_view(|_, _| Probe(table));
+        vcx.refresh().unwrap();
+        let bounds = vcx
+            .debug_bounds("chat-comparison")
+            .expect("comparison card rendered");
+        assert!(
+            bounds.size.width <= px(220.5),
+            "comparison card must stay within narrow parent width: {:?}",
+            bounds.size
+        );
     }
 }

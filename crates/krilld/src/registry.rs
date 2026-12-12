@@ -346,6 +346,8 @@ pub struct Registry {
     prompt_ledger: prompt_safety::PromptLedger,
     launch_ledger: prompt_safety::LaunchLedger,
     lineage: Mutex<prompt_safety::SessionLineage>,
+    /// Serializes synthetic SGR scroll-history captures across concurrent callers.
+    scroll_capture_lock: Mutex<()>,
 }
 
 impl std::fmt::Debug for Registry {
@@ -458,6 +460,7 @@ impl Registry {
             prompt_ledger: prompt_safety::PromptLedger::default(),
             launch_ledger: prompt_safety::LaunchLedger::default(),
             lineage: Mutex::new(prompt_safety::SessionLineage::open(dir)),
+            scroll_capture_lock: Mutex::new(()),
             watch: crate::watch::Watch::new(if holder.is_some() {
                 HolderStatus::Linked
             } else {
@@ -890,13 +893,17 @@ impl Registry {
                 peer.deny("capture-scroll-history", &self.audit);
                 return Err(Failure::Denied);
             }
+            let _scroll_guard = lock(&self.scroll_capture_lock);
             if lock(&self.state).exited.contains_key(&session)
                 || self.status.get(session).state == control::AgentState::Working
             {
                 return Err(Failure::BadRequest);
             }
             let (_, modes) = tap.screen_text_and_modes();
-            if modes.contains(krill_proto::term_modes::Modes::ALT_SCREEN) {
+            if modes.contains(krill_proto::term_modes::Modes::ALT_SCREEN)
+                && modes.contains(krill_proto::term_modes::Modes::SGR_MOUSE)
+                && modes.mouse()
+            {
                 const MAX_SCROLL_STEPS: usize = 16;
                 const STEP_SETTLE: Duration = Duration::from_millis(30);
                 let mut pages_bottom_to_top: Vec<Vec<String>> = Vec::new();
@@ -911,7 +918,7 @@ impl Registry {
                 pages_bottom_to_top.push(prev.clone());
                 let mut scrolled_steps = 0usize;
                 for _ in 0..MAX_SCROLL_STEPS {
-                    if tap.write_input(b"\x1b[<64;1;1M", None).is_err() {
+                    if tap.write_probe_input(b"\x1b[<64;1;1M").is_err() {
                         break;
                     }
                     scrolled_steps += 1;
@@ -924,7 +931,7 @@ impl Registry {
                     prev = next;
                 }
                 for _ in 0..scrolled_steps {
-                    tap.write_input(b"\x1b[<65;1;1M", None).ok();
+                    tap.write_probe_input(b"\x1b[<65;1;1M").ok();
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 let merged = merge_scrolled_pages(&pages_bottom_to_top);
@@ -3778,14 +3785,19 @@ impl Registry {
                     if let Some(osc_argv) = self.agents.osc_resume_argv(old)
                         && let Some((prog, args)) = osc_argv.split_first()
                     {
-                        self.agents
-                            .remember_osc_resume_argv(session, Some(osc_argv.clone()))
-                            .ok();
-                        Shell::Custom {
-                            program: prog.as_bytes().to_vec(),
-                            args: args.iter().map(|a| a.as_bytes().to_vec()).collect(),
+                        if self.agents.is_configured_agent_program(prog) {
+                            self.agents
+                                .remember_osc_resume_argv(session, Some(osc_argv.clone()))
+                                .ok();
+                            Shell::Custom {
+                                program: prog.as_bytes().to_vec(),
+                                args: args.iter().map(|a| a.as_bytes().to_vec()).collect(),
+                            }
+                            .launch()
+                        } else {
+                            self.agents.remember_osc_resume_argv(old, None).ok();
+                            crate::agent::login_in(state.as_deref())
                         }
-                        .launch()
                     } else {
                         crate::agent::login_in(state.as_deref())
                     }

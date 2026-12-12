@@ -835,9 +835,7 @@ fn run_policy_cleanup_with_inputs(
             let bot_held = state_dir
                 .map(krill_proto::workspace_cleanup::bot_held_worktrees)
                 .unwrap_or_default();
-            let has_bot_hold = bot_held
-                .iter()
-                .any(|p| krill_proto::path::equivalent(p, &entry.path));
+            let has_bot_hold = cli_has_bot_hold_in(&bot_held, &wt_canon);
             let mut facts = WorktreePolicyFacts {
                 repo: main_path.clone(),
                 repo_name: repo_name.clone(),
@@ -966,19 +964,27 @@ fn run_policy_cleanup_with_inputs(
                         });
                         continue;
                     }
-                    // Never pass `force: true` when an archive hook is configured, because
-                    // `RemoveWorktree::force` bypasses archive-hook error handling in `krilld`.
-                    let allow_ignored_force = policy.keep_when == CleanupKeepWhen::Uncommitted
+                    // Never send `RemoveWorktree { force: true }` to `krilld` for ignored-only
+                    // worktrees, because `force: true` discards any tracked/untracked files that
+                    // appeared after recheck. Use local `remove_worktree_git_with_options` with
+                    // `allow_ignored: true` so tracked/untracked changes are re-verified under the
+                    // repository transaction lock immediately before removal.
+                    let allow_ignored = policy.keep_when == CleanupKeepWhen::Uncommitted
                         && has_only_ignored
                         && recheck_archive_trust
                             == krill_proto::orchestration::ArchiveScriptTrust::None;
                     let req = RemoveWorktree {
                         repo: verdict.repo.as_os_str().as_bytes().to_vec(),
                         path: verdict.path.as_os_str().as_bytes().to_vec(),
-                        force: allow_ignored_force,
+                        force: false,
                     };
                     let lineage_key = krill_proto::orchestration::worktree_key(&verdict.path);
-                    match remove_worktree_live_or_git(paths, &req, state_dir) {
+                    let removal = if allow_ignored {
+                        super::space::remove_worktree_git_with_options(&req, state_dir, true)
+                    } else {
+                        remove_worktree_live_or_git(paths, &req, state_dir)
+                    };
+                    match removal {
                         Ok(removed) => {
                             if let Some(dir) = state_dir {
                                 WorktreeStore::mutate(dir, |store| {
@@ -1086,6 +1092,13 @@ fn cli_has_live_session_in(wt_canon: &Path, canonical_live_cwds: &[PathBuf]) -> 
         .any(|cwd| krill_proto::path::within(cwd, wt_canon))
 }
 
+fn cli_has_bot_hold_in(bot_held: &BTreeSet<PathBuf>, wt_canon: &Path) -> bool {
+    bot_held.iter().any(|p| {
+        let bot_canon = krill_proto::os::canonicalize(p).unwrap_or_else(|_| p.clone());
+        krill_proto::path::within(&bot_canon, wt_canon)
+    })
+}
+
 fn cli_recheck_before_action(
     original: &WorkspaceCleanupVerdict,
     symlinks: &[String],
@@ -1124,10 +1137,17 @@ fn cli_recheck_before_action(
     );
     let has_bot_hold = state_dir
         .map(krill_proto::workspace_cleanup::bot_held_worktrees)
-        .is_some_and(|set| {
-            set.iter()
-                .any(|p| krill_proto::path::equivalent(p, &original.path))
-        });
+        .is_some_and(|set| cli_has_bot_hold_in(&set, &wt_canon));
+    let entries = list_repo_worktrees(&original.repo);
+    let entries_unknown = entries.is_empty();
+    let is_locked_or_pinned = entries
+        .iter()
+        .find(|e| krill_proto::path::equivalent(&e.path, &original.path))
+        .is_some_and(|e| e.locked);
+    let has_nested_worktrees = entries.iter().any(|o| {
+        !krill_proto::path::equivalent(&o.path, &original.path)
+            && krill_proto::path::within(&o.path, &original.path)
+    });
     let still_released_worker = original.reason == Some(CleanupRuleReason::OrchestrationWorker)
         && {
             let worker_use = state_dir.map_or_else(OrchestrationWorktreeUse::default, |dir| {
@@ -1144,11 +1164,14 @@ fn cli_recheck_before_action(
         name: original.name.clone(),
         branch: original.branch.clone(),
         is_main,
+        is_locked_or_pinned,
+        has_nested_worktrees,
         has_live_session,
         session_state_unknown,
         has_bot_hold,
         has_open_pr,
         has_active_git_operation: cli_has_active_git_operation(&original.repo, &original.path),
+        git_status_unknown: entries_unknown,
         is_merged: original.reason == Some(CleanupRuleReason::Merged),
         is_unchanged_from_base: original.reason == Some(CleanupRuleReason::Unchanged),
         is_finished_automation_run: original.reason == Some(CleanupRuleReason::AutomationRun),
@@ -2465,6 +2488,144 @@ mod tests {
             );
             assert!(wt.exists());
         }
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn cli_policy_cleanup_allow_ignored_removes_ignored_only_and_refuses_late_untracked_or_locked()
+    {
+        let git = |cwd: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        let root =
+            std::env::temp_dir().join(format!("mk-cli-policy-ignored-safe-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        let state = root.join("state");
+        fs::create_dir_all(&state).unwrap();
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join(".gitignore"), "*.log\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "init"]);
+
+        let wt_ignored = root.join("wt-ignored");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat-ig",
+                wt_ignored.to_str().unwrap(),
+            ],
+        );
+        fs::write(wt_ignored.join("ig.txt"), "ig\n").unwrap();
+        git(&wt_ignored, &["add", "."]);
+        git(&wt_ignored, &["commit", "-m", "feat-ig"]);
+        git(
+            &repo,
+            &["merge", "--no-ff", "-m", "merge feat-ig", "feat-ig"],
+        );
+        fs::write(wt_ignored.join("cache.log"), "ignored\n").unwrap();
+
+        let wt_late_lock = root.join("wt-late-lock");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat-lock",
+                wt_late_lock.to_str().unwrap(),
+            ],
+        );
+        fs::write(wt_late_lock.join("lk.txt"), "lk\n").unwrap();
+        git(&wt_late_lock, &["add", "."]);
+        git(&wt_late_lock, &["commit", "-m", "feat-lock"]);
+        git(
+            &repo,
+            &["merge", "--no-ff", "-m", "merge feat-lock", "feat-lock"],
+        );
+
+        let policy = WorkspaceCleanupPolicy {
+            merged: CleanupRule::toggle(true),
+            keep_when: CleanupKeepWhen::Uncommitted,
+            ..WorkspaceCleanupPolicy::default()
+        };
+        let repo_for_cb = repo.clone();
+        let wt_to_lock = wt_late_lock.clone();
+        let mut locked = false;
+        let mut live_cb = || {
+            if !locked {
+                locked = true;
+                assert!(
+                    Command::new("git")
+                        .current_dir(&repo_for_cb)
+                        .args(["worktree", "lock", wt_to_lock.to_str().unwrap()])
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+            Some(Vec::new())
+        };
+        let report = run_policy_cleanup_with_inputs(
+            std::slice::from_ref(&repo),
+            &[],
+            &policy,
+            Some(&[]),
+            &mut live_cb,
+            now_unix_secs(),
+            false,
+            None,
+            Some(&state),
+        );
+        assert_eq!(report.counts.removed, 1);
+        assert!(
+            !wt_ignored.exists(),
+            "ignored-only merged worktree must be safely removed without daemon force"
+        );
+        assert!(
+            wt_late_lock.exists(),
+            "worktree locked before action must be preserved by cli_recheck_before_action"
+        );
+
+        // Also verify `remove_worktree_git_with_options(..., allow_ignored: true)` refuses
+        // deletion if an untracked file exists alongside ignored files.
+        let wt_dirty_race = root.join("wt-dirty-race");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat-race",
+                wt_dirty_race.to_str().unwrap(),
+            ],
+        );
+        fs::write(wt_dirty_race.join("build.log"), "ignored\n").unwrap();
+        fs::write(wt_dirty_race.join("precious.txt"), "do not lose\n").unwrap();
+        let req_race = RemoveWorktree {
+            repo: repo.as_os_str().as_bytes().to_vec(),
+            path: wt_dirty_race.as_os_str().as_bytes().to_vec(),
+            force: false,
+        };
+        let err =
+            crate::worktree::space::remove_worktree_git_with_options(&req_race, Some(&state), true)
+                .unwrap_err();
+        assert!(err.contains("dirty"), "{err}");
+        assert!(wt_dirty_race.join("precious.txt").is_file());
 
         fs::remove_dir_all(&root).ok();
     }

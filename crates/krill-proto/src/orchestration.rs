@@ -4007,7 +4007,7 @@ pub fn worktree_key(cwd: &Path) -> String {
         .and_then(|s| strip_workspace_instance(s).filter(|_| !cwd.exists()))
         .map(PathBuf::from);
     let cwd = cleaned.as_deref().unwrap_or(cwd);
-    let path = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let path = crate::os::canonicalize(cwd).unwrap_or_else(|_| crate::path::normalize(cwd));
     let root = path
         .ancestors()
         .find(|ancestor| ancestor.join(".git").exists())
@@ -4213,12 +4213,24 @@ impl WorktreeStore {
 
     pub fn remove_worktree_lineage(&mut self, removed: &str) {
         let removed_key = normalize_store_key(removed);
-        self.parents.retain(|c, p| {
-            c != removed
-                && p != removed
-                && normalize_store_key(c) != removed_key
-                && normalize_store_key(p) != removed_key
-        });
+        let matches_removed = |candidate: &str| {
+            candidate == removed
+                || normalize_store_key(candidate) == removed_key
+                || crate::path::equivalent(Path::new(candidate), Path::new(removed))
+                || crate::path::equivalent(Path::new(candidate), Path::new(&removed_key))
+        };
+        self.parents
+            .retain(|c, p| !matches_removed(c) && !matches_removed(p));
+        self.pr_states.retain(|k, _| !matches_removed(k));
+        self.prs.retain(|k, _| !matches_removed(k));
+        self.statuses.retain(|k, _| !matches_removed(k));
+        self.comments.retain(|k, _| !matches_removed(k));
+        self.unread.retain(|k, _| !matches_removed(k));
+        self.issues.retain(|k, _| !matches_removed(k));
+        self.references.retain(|k, _| !matches_removed(k));
+        self.updated_at.retain(|k, _| !matches_removed(k));
+        self.setup_prompt_dismissed
+            .retain(|k, _| !matches_removed(k));
     }
 
     pub fn add_reference(&mut self, key: &str, url: &str) -> io::Result<Vec<String>> {
@@ -6274,6 +6286,19 @@ mod tests {
             store.checkpoint("/repo/a").parent.as_deref(),
             Some("/repo/c")
         );
+        store
+            .pr_states
+            .insert(r"\\?\C:\Users\dev\wt-win".to_owned(), "merged".to_owned());
+        store.prs.insert(r"\\?\C:\Users\dev\wt-win".to_owned(), 42);
+        store.parents.insert(
+            r"\\?\C:\Users\dev\wt-win".to_owned(),
+            r"C:\Users\dev\main".to_owned(),
+        );
+        store.remove_worktree_lineage(r"C:\Users\dev\wt-win");
+        assert!(!store.pr_states.contains_key(r"\\?\C:\Users\dev\wt-win"));
+        assert!(!store.prs.contains_key(r"\\?\C:\Users\dev\wt-win"));
+        assert!(!store.parents.contains_key(r"\\?\C:\Users\dev\wt-win"));
+
         store.remove_worktree_lineage("/repo/c");
         assert_eq!(store.checkpoint("/repo/a").parent, None);
         assert_eq!(store.checkpoint("/repo/c").parent, None);

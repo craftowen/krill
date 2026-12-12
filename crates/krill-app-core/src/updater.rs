@@ -605,10 +605,9 @@ impl Error {
             Self::Unpack(m) => utext::UPDATE_ERR_UNPACK.format(&[("detail", m)]),
             Self::NoBackup(_) => utext::UPDATE_ERR_BACKUP.get().to_owned(),
             Self::NoJournal => utext::UPDATE_ERR_JOURNAL.get().to_owned(),
-            Self::InstallDirNotWritable(p) => utext::UPDATE_ERR_IO.format(&[(
-                "detail",
-                &format!("install directory is not writable: {}", p.display()),
-            )]),
+            Self::InstallDirNotWritable(p) => {
+                utext::UPDATE_ERR_DIR_NOT_WRITABLE.format(&[("path", &p.display().to_string())])
+            }
             Self::Io(e) => utext::UPDATE_ERR_IO.format(&[("detail", &e.to_string())]),
         }
     }
@@ -1367,11 +1366,42 @@ fn clear_readonly_meta(path: &Path, meta: &fs::Metadata) {
     fs::set_permissions(path, perm).ok();
 }
 
+/// `symlink_metadata`로 얻은 메타데이터가 심볼릭 링크이거나 Windows reparse point(디렉터리 정션·마운트 지점 등)인지 판별한다.
+pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// Windows 디렉터리형 reparse point(정션·디렉터리 심링크)인지 판별한다(언링크 시 `fs::remove_dir` 우선).
+pub(crate) fn is_dir_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+        is_reparse_or_symlink(meta)
+            && (meta.is_dir() || (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
 fn clear_readonly_file(path: &Path) {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return;
     };
-    if meta.file_type().is_symlink() || meta.is_dir() {
+    if is_reparse_or_symlink(&meta) || meta.is_dir() {
         return;
     }
     clear_readonly_meta(path, &meta);
@@ -1381,7 +1411,7 @@ fn clear_readonly_recursive(path: &Path) {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return;
     };
-    if meta.file_type().is_symlink() {
+    if is_reparse_or_symlink(&meta) {
         return;
     }
     clear_readonly_meta(path, &meta);
@@ -1443,7 +1473,16 @@ fn staging_remove_dir_all_if_exists(path: &Path) -> io::Result<()> {
 
 fn remove_existing_stage_entry(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => staging_remove_dir_all_if_exists(path),
+        Ok(meta) if is_dir_reparse_point(&meta) => {
+            match fs::remove_dir(path).or_else(|_| staging_remove_file(path)) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            }
+        }
+        Ok(meta) if meta.is_dir() && !is_reparse_or_symlink(&meta) => {
+            staging_remove_dir_all_if_exists(path)
+        }
         Ok(_) => match staging_remove_file(path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -2960,10 +2999,18 @@ fn find_extracted_bundle(unpack_tmp: &Path) -> Result<PathBuf, Error> {
 
 fn reject_escaping_symlinks(root: &Path, dir: &Path) -> Result<(), Error> {
     let canonical_root = root.canonicalize()?;
+    let dir_meta = fs::symlink_metadata(dir)?;
+    if is_reparse_or_symlink(&dir_meta) && !dir_meta.file_type().is_symlink() {
+        return Err(Error::BundleStructure(format!(
+            "reparse point not allowed in bundle: {}",
+            dir.display()
+        )));
+    }
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        let ft = entry.file_type()?;
         let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        let ft = meta.file_type();
         if ft.is_symlink() {
             let target = fs::read_link(&path)?;
             let resolved = if target.is_absolute() {
@@ -2980,7 +3027,12 @@ fn reject_escaping_symlinks(root: &Path, dir: &Path) -> Result<(), Error> {
                     path.display()
                 )));
             }
-        } else if ft.is_dir() {
+        } else if is_reparse_or_symlink(&meta) {
+            return Err(Error::BundleStructure(format!(
+                "reparse point not allowed in bundle: {}",
+                path.display()
+            )));
+        } else if meta.is_dir() {
             reject_escaping_symlinks(root, &path)?;
         }
     }
@@ -3309,7 +3361,8 @@ mod staging_resilience_tests {
 
     #[test]
     fn install_dir_not_writable_classification_and_telemetry_suppression() {
-        let err = Error::InstallDirNotWritable(PathBuf::from(r"C:\Program Files\Krill"));
+        let path = PathBuf::from(r"C:\Program Files\Krill");
+        let err = Error::InstallDirNotWritable(path.clone());
         let cloned = err.clone();
         assert!(matches!(cloned, Error::InstallDirNotWritable(_)));
         assert!(
@@ -3317,7 +3370,12 @@ mod staging_resilience_tests {
                 .to_string()
                 .contains("install directory is not writable")
         );
-        assert!(!cloned.user_message().is_empty());
+        let msg = cloned.user_message();
+        assert_eq!(
+            msg,
+            crate::i18n::catalog::updater_relaunch::UPDATE_ERR_DIR_NOT_WRITABLE
+                .format(&[("path", &path.display().to_string())])
+        );
         assert!(!should_report_update_failure(&err));
 
         // Actionable permission denied inside a writable parent (after retries) still reports.
@@ -3327,6 +3385,108 @@ mod staging_resilience_tests {
         ));
         assert!(should_report_update_failure(&actionable_perm));
         assert!(should_report_update_failure(&Error::BadSignature));
+    }
+
+    #[test]
+    fn reparse_and_directory_symlink_never_recursed_and_rejected_when_escaping() {
+        let root = std::env::temp_dir().join(format!("krill-reparse-guard-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        let external = root.join("external");
+        fs::create_dir_all(&external).unwrap();
+        let precious = external.join("precious.txt");
+        fs::write(&precious, b"must-never-touch").unwrap();
+
+        let make_dir_link = |link: &Path, target: &Path| {
+            #[cfg(windows)]
+            {
+                let status = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(link)
+                    .arg(target)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "mklink /J failed");
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, link).unwrap();
+            }
+        };
+
+        // 1. reject_escaping_symlinks rejects escaping directory symlink / Windows junction,
+        //    and clear_readonly_recursive never enters it.
+        let staged = root.join("staged");
+        fs::create_dir_all(&staged).unwrap();
+        let stage_link = staged.join("x64");
+        make_dir_link(&stage_link, &external);
+        let link_meta = fs::symlink_metadata(&stage_link).unwrap();
+        assert!(is_reparse_or_symlink(&link_meta));
+        #[cfg(windows)]
+        assert!(is_dir_reparse_point(&link_meta));
+
+        let mut ro_perm = fs::metadata(&precious).unwrap().permissions();
+        ro_perm.set_readonly(true);
+        fs::set_permissions(&precious, ro_perm).unwrap();
+        clear_readonly_recursive(&staged);
+        assert!(
+            fs::metadata(&precious).unwrap().permissions().readonly(),
+            "clear_readonly_recursive must not traverse into reparse/symlink target"
+        );
+        let mut rw_perm = fs::metadata(&precious).unwrap().permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            rw_perm.set_mode(0o644);
+        }
+        #[cfg(not(unix))]
+        #[expect(clippy::permissions_set_readonly_false, reason = "test cleanup")]
+        rw_perm.set_readonly(false);
+        fs::set_permissions(&precious, rw_perm).unwrap();
+
+        let rejected = reject_escaping_symlinks(&staged, &staged);
+        assert!(
+            matches!(rejected, Err(Error::BundleStructure(_))),
+            "expected BundleStructure rejection, got {rejected:?}"
+        );
+
+        // 2. rename::{move_managed, clear_managed, clear, purge} unlink/move only the link/junction
+        //    itself and NEVER touch external/precious.txt.
+        let install = root.join("install");
+        let prev = root.join("install.prev");
+        let trash = root.join("install.trash");
+        let entries_file = root.join("install.prev.entries");
+        fs::create_dir_all(&install).unwrap();
+        fs::write(install.join("krill.exe"), b"old-exe").unwrap();
+        make_dir_link(&install.join("x64"), &external);
+
+        rename::move_managed(&install, &[], &prev, &trash).unwrap();
+        assert_eq!(fs::read(&precious).unwrap(), b"must-never-touch");
+        assert!(fs::symlink_metadata(install.join("x64")).is_err());
+        assert!(fs::symlink_metadata(prev.join("x64")).is_ok());
+
+        make_dir_link(&install.join("x64"), &external);
+        rename::save_staged_entries(&entries_file, &["x64".to_owned()]).unwrap();
+        rename::clear_managed(&install, &prev, &entries_file, &trash).unwrap();
+        assert_eq!(fs::read(&precious).unwrap(), b"must-never-touch");
+        assert!(fs::symlink_metadata(install.join("x64")).is_err());
+
+        let nested_clear = root.join("nested-clear");
+        fs::create_dir_all(&nested_clear).unwrap();
+        make_dir_link(&nested_clear.join("sub"), &external);
+        rename::clear(&nested_clear, &trash).unwrap();
+        assert_eq!(fs::read(&precious).unwrap(), b"must-never-touch");
+        assert!(fs::symlink_metadata(nested_clear.join("sub")).is_err());
+
+        let nested_purge = root.join("nested-purge");
+        fs::create_dir_all(&nested_purge).unwrap();
+        make_dir_link(&nested_purge.join("sub"), &external);
+        rename::purge(&nested_purge);
+        assert_eq!(fs::read(&precious).unwrap(), b"must-never-touch");
+        assert!(fs::symlink_metadata(&nested_purge).is_err());
+
+        rename::purge(&prev);
+        rename::purge(&trash);
+        fs::remove_dir_all(&root).ok();
     }
 
     #[cfg(unix)]

@@ -102,14 +102,35 @@ pub fn move_tree(src: &Path, dst: &Path, trash: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn unlink_leaf_or_reparse(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    if super::is_dir_reparse_point(meta) {
+        fs::remove_dir(path).or_else(|_| fs::remove_file(path))
+    } else {
+        fs::remove_file(path)
+    }
+}
+
 fn move_entry(entry: &fs::DirEntry, to: &Path, trash: &Path) -> io::Result<()> {
     let from = entry.path();
-    if entry.file_type()?.is_dir() {
+    let meta = fs::symlink_metadata(&from)?;
+    if meta.is_dir() && !super::is_reparse_or_symlink(&meta) {
+        if let Ok(existing) = fs::symlink_metadata(to)
+            && (!existing.is_dir() || super::is_reparse_or_symlink(&existing))
+        {
+            discard(to, trash)?;
+        }
         move_tree(&from, to, trash)?;
         fs::remove_dir(&from).ok();
     } else {
-        if to.symlink_metadata().is_ok() {
-            discard(to, trash)?;
+        if let Ok(existing) = fs::symlink_metadata(to) {
+            if existing.is_dir() && !super::is_reparse_or_symlink(&existing) {
+                clear(to, trash)?;
+                if fs::remove_dir(to).is_err() {
+                    discard(to, trash)?;
+                }
+            } else {
+                discard(to, trash)?;
+            }
         }
         fs::rename(&from, to)?;
     }
@@ -143,7 +164,8 @@ pub fn clear_managed(
             continue;
         }
         let path = entry.path();
-        if entry.file_type()?.is_dir() {
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() && !super::is_reparse_or_symlink(&meta) {
             clear(&path, trash)?;
             fs::remove_dir(&path).ok();
         } else {
@@ -155,6 +177,14 @@ pub fn clear_managed(
 
 /// `dir` 아래 파일을 모두 치운다(지우거나, 실행 중이면 `trash`로 옮긴다). `dir` 자체는 남긴다.
 pub fn clear(dir: &Path, trash: &Path) -> io::Result<()> {
+    let dir_meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if super::is_reparse_or_symlink(&dir_meta) || !dir_meta.is_dir() {
+        return discard(dir, trash);
+    }
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -163,7 +193,8 @@ pub fn clear(dir: &Path, trash: &Path) -> io::Result<()> {
     for entry in entries {
         let entry = entry?;
         let path = entry.path();
-        if entry.file_type()?.is_dir() {
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() && !super::is_reparse_or_symlink(&meta) {
             clear(&path, trash)?;
             fs::remove_dir(&path).ok();
         } else {
@@ -175,16 +206,25 @@ pub fn clear(dir: &Path, trash: &Path) -> io::Result<()> {
 
 /// 지울 수 있는 것만 지운다(이전 업데이트의 `trash` 정리). 실패는 무시한다.
 pub fn purge(dir: &Path) {
+    let Ok(dir_meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if super::is_reparse_or_symlink(&dir_meta) || !dir_meta.is_dir() {
+        unlink_leaf_or_reparse(dir, &dir_meta).ok();
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            purge(&path);
-            fs::remove_dir(&path).ok();
-        } else {
-            fs::remove_file(&path).ok();
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.is_dir() && !super::is_reparse_or_symlink(&meta) {
+                purge(&path);
+                fs::remove_dir(&path).ok();
+            } else {
+                unlink_leaf_or_reparse(&path, &meta).ok();
+            }
         }
     }
     fs::remove_dir(dir).ok();
@@ -192,7 +232,12 @@ pub fn purge(dir: &Path) {
 
 /// 파일을 지우고, 실행 중이라 지울 수 없으면 `trash/<n>-<이름>`으로 옮긴다.
 fn discard(path: &Path, trash: &Path) -> io::Result<()> {
-    if fs::remove_file(path).is_ok() {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if unlink_leaf_or_reparse(path, &meta).is_ok() {
         return Ok(());
     }
     fs::create_dir_all(trash)?;

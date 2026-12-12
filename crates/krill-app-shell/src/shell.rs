@@ -6480,6 +6480,7 @@ impl Shell {
             if let Some(want) = diverged_fit {
                 self.schedule_fit(pane, want, cx);
             }
+            self.sync_predict_expiry(pane, cx);
             self.notify_pane(pane, cx);
             if title_changed || ev.closed {
                 cx.notify();
@@ -6603,12 +6604,16 @@ impl Shell {
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             this.update(cx, |s, cx| {
-                if let Some(l) = s.live.get_mut(&pane) {
+                let changed = if let Some(l) = s.live.get_mut(&pane) {
+                    l.predict_expiry = None;
                     let rtt = l.pane.input_rtt_ewma_ms();
-                    if l.predict.expire(rtt, Instant::now()) {
-                        l.predict_expiry = None;
-                        s.notify_pane(pane, cx);
-                    }
+                    l.predict.expire(rtt, Instant::now())
+                } else {
+                    false
+                };
+                s.sync_predict_expiry(pane, cx);
+                if changed {
+                    s.notify_pane(pane, cx);
                 }
             })
             .ok();
@@ -8994,10 +8999,13 @@ impl Shell {
                         selected: None,
                     });
                 let (_, predict_style) = krill_app_core::settings::remote_predictive_echo(cx);
-                el.prediction =
-                    (focused && at_bottom && el.preedit.is_none() && el.pending.is_none())
-                        .then(|| l.predict.overlay(predict_style))
-                        .flatten();
+                el.prediction = (focused
+                    && at_bottom
+                    && l.pane.screen().cursor.visible
+                    && el.preedit.is_none()
+                    && el.pending.is_none())
+                .then(|| l.predict.overlay(predict_style))
+                .flatten();
                 if l.pane.is_cold() || l.pane.is_closed() {
                     div()
                         .size_full()
@@ -12334,5 +12342,135 @@ mod overlay_blocking_tests {
             })
             .unwrap();
         handle.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn sync_predict_expiry_rearms_for_remaining_chars_and_clears_when_expired(
+        cx: &mut TestAppContext,
+    ) {
+        use krill_proto::screen::{Cell, Screen};
+        use krill_proto::term_modes::Modes;
+        use krill_term::predict::{PredictMode, PredictStyle};
+
+        use std::time::{Duration, Instant};
+        let (view, vcx) = open(cx, state_path("predict-expiry-rearm"));
+        let mut base_screen = Screen::blank(80, 24);
+        base_screen.cursor.visible = true;
+        base_screen.cursor.line = 0;
+        base_screen.cursor.column = 2;
+        base_screen.rows[0] = vec![
+            Cell {
+                ch: '$',
+                ..Cell::default()
+            },
+            Cell {
+                ch: ' ',
+                ..Cell::default()
+            },
+        ];
+
+        let (pane, _armed_1, expected_armed_2) = vcx.update(|_, cx| {
+            view.update(cx, |s, cx| {
+                let pane = s.layout.focused().unwrap();
+                let mut live = super::Live::new(gpui::Task::ready(()));
+                let now = Instant::now();
+                // 1. Seed older predicted char `'a'` with ~5ms remaining until expiry, and arm timer.
+                let t_a = now.checked_sub(Duration::from_millis(245)).unwrap_or(now);
+                live.predict.on_input(
+                    b"a",
+                    &base_screen,
+                    Modes::default(),
+                    true,
+                    PredictMode::Always,
+                    None,
+                    false,
+                    t_a,
+                );
+                s.live.insert(pane, live);
+                s.sync_predict_expiry(pane, cx);
+                let armed_1 = s.live[&pane]
+                    .predict_expiry
+                    .as_ref()
+                    .map(|(at, _)| *at)
+                    .expect("initial predict_expiry armed");
+
+                // 2. Suppose `'a'` is confirmed and a newer `'b'` is queued with a later deadline,
+                // before `armed_1`'s timer fires.
+                let mut confirmed_a = base_screen.clone();
+                confirmed_a.rows[0].push(Cell {
+                    ch: 'a',
+                    ..Cell::default()
+                });
+                confirmed_a.cursor.column = 3;
+                let t_b = now + Duration::from_secs(5);
+                let l = s.live.get_mut(&pane).unwrap();
+                l.predict
+                    .on_screen(&confirmed_a, Modes::default(), None, now);
+                l.predict.on_input(
+                    b"b",
+                    &confirmed_a,
+                    Modes::default(),
+                    true,
+                    PredictMode::Always,
+                    None,
+                    false,
+                    t_b,
+                );
+                let expected_2 = l.predict.next_expiry(None).expect("next_expiry for 'b'");
+                assert!(expected_2 > armed_1);
+                (pane, armed_1, expected_2)
+            })
+        });
+
+        // Fire the first timer (`armed_1`): `'b'` is not yet expired, so the callback must clear
+        // the stale timer handle and re-arm `predict_expiry` for `expected_armed_2`.
+        vcx.executor().advance_clock(Duration::from_millis(20));
+        vcx.run_until_parked();
+        let rearmed = view.read_with(vcx, |s, _| {
+            s.live[&pane].predict_expiry.as_ref().map(|(at, _)| *at)
+        });
+        assert_eq!(
+            rearmed,
+            Some(expected_armed_2),
+            "timer callback must re-arm predict_expiry to the next remaining char's deadline"
+        );
+
+        // 3. Seed an already-timed-out char `'c'` and verify the re-armed timer expires it and leaves `predict_expiry == None`.
+        let screen_for_c = base_screen;
+        vcx.update(|_, cx| {
+            view.update(cx, |s, cx| {
+                let l = s.live.get_mut(&pane).unwrap();
+                l.predict.clear_pending();
+                l.predict_expiry = None;
+                let now = Instant::now();
+                let past = now.checked_sub(Duration::from_millis(300)).unwrap_or(now);
+                l.predict.on_input(
+                    b"c",
+                    &screen_for_c,
+                    Modes::default(),
+                    true,
+                    PredictMode::Always,
+                    None,
+                    false,
+                    past,
+                );
+                assert!(l.predict.overlay(PredictStyle::Underline).is_some());
+                s.sync_predict_expiry(pane, cx);
+            });
+        });
+        vcx.executor().advance_clock(Duration::from_millis(10));
+        vcx.run_until_parked();
+        view.read_with(vcx, |s, _| {
+            let l = &s.live[&pane];
+            assert!(
+                l.predict.overlay(PredictStyle::Underline).is_none(),
+                "timed-out predictive char must expire via timer"
+            );
+            assert!(
+                l.predict_expiry.is_none(),
+                "predict_expiry must clear to None once no speculative chars remain"
+            );
+        });
     }
 }

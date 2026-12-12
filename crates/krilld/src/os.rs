@@ -45,10 +45,14 @@ pub(crate) fn symlink(src: &std::path::Path, dst: &std::path::Path) -> std::io::
     std::os::unix::fs::symlink(src, dst)
 }
 
-/// Windows 링크는 파일·디렉터리를 구분하고 권한이 필요하다(Phase 3).
+/// Windows 심볼릭 링크는 대상이 디렉터리인지 파일인지 구분한다.
 #[cfg(windows)]
-pub(crate) fn symlink(_src: &std::path::Path, _dst: &std::path::Path) -> std::io::Result<()> {
-    Err(std::io::ErrorKind::Unsupported.into())
+pub(crate) fn symlink(src: &Path, dst: &Path) -> io::Result<()> {
+    if src.is_dir() {
+        std::os::windows::fs::symlink_dir(src, dst)
+    } else {
+        std::os::windows::fs::symlink_file(src, dst)
+    }
 }
 
 /// 유효 UID.

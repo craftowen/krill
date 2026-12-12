@@ -220,7 +220,11 @@ pub fn run_repo_cleanup(
         return Ok(report);
     }
 
-    let config = super::compat::read_config_with_state(repo, ctx.state_dir.as_deref())?;
+    let main_repo = verdicts
+        .first()
+        .map_or(repo, |v| v.repo.as_path())
+        .to_path_buf();
+    let config = super::compat::read_config_with_state(&main_repo, ctx.state_dir.as_deref())?;
 
     for verdict in verdicts
         .into_iter()
@@ -433,7 +437,7 @@ fn collect_facts(
         has_nested_worktrees,
         has_live_session: has_live_session_in(&entry.path, canonical_live_cwds),
         session_state_unknown: ctx.session_state_unknown,
-        has_bot_hold: set_contains_path(canonical_bot_held, &entry.path),
+        has_bot_hold: has_bot_hold_in(canonical_bot_held, &entry.path),
         is_finished_automation_run: set_contains_path(canonical_automations, &entry.path),
         is_released_orchestration_worker: worker_use.is_released_child_worker(
             &entry.path,
@@ -539,7 +543,24 @@ fn recheck_before_action(
     if let Some(dir) = ctx.state_dir.as_deref() {
         bot_held.extend(krill_proto::workspace_cleanup::bot_held_worktrees(dir));
     }
-    let has_bot_hold = set_contains_path(&canonicalize_set(&bot_held), &original.path);
+    let has_bot_hold = has_bot_hold_in(&canonicalize_set(&bot_held), &original.path);
+    let canonical_pinned = canonicalize_set(&ctx.pinned_worktrees);
+    let (git_locked, has_nested_worktrees, entries_unknown) = match list_entries(q, &original.repo)
+    {
+        Ok(entries) => {
+            let locked = entries
+                .iter()
+                .find(|e| krill_proto::path::equivalent(&e.path, &original.path))
+                .is_some_and(|e| e.locked);
+            let nested = entries.iter().any(|other| {
+                !krill_proto::path::equivalent(&other.path, &original.path)
+                    && krill_proto::path::within(&other.path, &original.path)
+            });
+            (locked, nested, false)
+        }
+        Err(_) => (false, false, true),
+    };
+    let is_locked_or_pinned = git_locked || set_contains_path(&canonical_pinned, &original.path);
     // A worker's worktree may have been re-used by a new dispatch since evaluation.
     let still_released_worker = original.reason == Some(CleanupRuleReason::OrchestrationWorker)
         && orchestration_worktree_use(ctx).is_released_child_worker(
@@ -554,11 +575,14 @@ fn recheck_before_action(
         name: original.name.clone(),
         branch: original.branch.clone(),
         is_main,
+        is_locked_or_pinned,
+        has_nested_worktrees,
         has_live_session,
         session_state_unknown,
         has_bot_hold,
         has_open_pr,
         has_active_git_operation: has_active_git_operation(q, &original.repo, &original.path),
+        git_status_unknown: entries_unknown,
         // Preserve the matched rule trigger so evaluation only re-checks safety guards.
         is_merged: original.reason == Some(CleanupRuleReason::Merged),
         is_unchanged_from_base: original.reason == Some(CleanupRuleReason::Unchanged),
@@ -905,6 +929,13 @@ fn has_live_session_in(wt: &Path, live_cwds: &[PathBuf]) -> bool {
         .any(|cwd| krill_proto::path::within(cwd, &wt_canon))
 }
 
+fn has_bot_hold_in(canonical_bot_held: &BTreeSet<PathBuf>, wt: &Path) -> bool {
+    let wt_canon = krill_proto::os::canonicalize(wt).unwrap_or_else(|_| wt.to_path_buf());
+    canonical_bot_held
+        .iter()
+        .any(|bot_dir| krill_proto::path::within(bot_dir, &wt_canon))
+}
+
 fn set_contains_path(set: &BTreeSet<PathBuf>, path: &Path) -> bool {
     let canon = krill_proto::os::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     set.iter()
@@ -917,6 +948,20 @@ fn path_mtime_secs(path: &Path, fallback: u64) -> u64 {
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map_or(fallback, |d| d.as_secs())
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if (meta.file_attributes() & 0x0400) != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 fn approx_dir_bytes(root: &Path) -> u64 {
@@ -936,7 +981,7 @@ fn approx_dir_bytes(root: &Path) -> u64 {
             let Ok(meta) = fs::symlink_metadata(&p) else {
                 continue;
             };
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse(&meta) {
                 continue;
             }
             if meta.is_file() {
@@ -1561,6 +1606,100 @@ mod tests {
         assert!(
             wt.exists(),
             "failing archive hook must block removal even when worktree only has ignored files"
+        );
+    }
+
+    #[test]
+    fn bot_subdir_hold_and_late_lock_or_nested_worktree_protect_on_recheck() {
+        let f = fixture("cleanup-bot-subdir-and-recheck");
+        fs::create_dir_all(&f.root).unwrap();
+
+        let wt_bot_sub = f.root.join("wt-bot-sub");
+        f.git(&[
+            "worktree",
+            "add",
+            "-b",
+            "feat-bot-sub",
+            wt_bot_sub.to_str().unwrap(),
+        ]);
+        let wt_bot_sub = krill_proto::os::canonicalize(&wt_bot_sub).unwrap();
+        let bot_subdir = wt_bot_sub.join("packages/agent");
+        fs::create_dir_all(&bot_subdir).unwrap();
+
+        let wt_late_lock = f.root.join("wt-late-lock");
+        f.git(&[
+            "worktree",
+            "add",
+            "-b",
+            "feat-late-lock",
+            wt_late_lock.to_str().unwrap(),
+        ]);
+        let wt_late_lock = krill_proto::os::canonicalize(&wt_late_lock).unwrap();
+
+        let now = 1_700_000_000_u64;
+        let state = f.dir.join("state");
+        fs::create_dir_all(&state).unwrap();
+        WorktreeStore::mutate(&state, |store| {
+            let old = now.saturating_sub(10 * SECS_PER_DAY);
+            store
+                .updated_at
+                .insert(krill_proto::orchestration::worktree_key(&wt_bot_sub), old);
+            store
+                .updated_at
+                .insert(krill_proto::orchestration::worktree_key(&wt_late_lock), old);
+            Ok(())
+        })
+        .unwrap();
+
+        let mut bot_held = BTreeSet::new();
+        bot_held.insert(bot_subdir);
+        let ctx = CleanupContext {
+            policy: WorkspaceCleanupPolicy {
+                inactive: CleanupRule::inactive(true, 1, CleanupInactiveAction::Delete),
+                ..WorkspaceCleanupPolicy::default()
+            },
+            bot_held_worktrees: bot_held,
+            now_unix_secs: now,
+            state_dir: Some(state),
+            ..CleanupContext::default()
+        };
+
+        // Lock `wt_late_lock` inside the live_session_cwds recheck callback to simulate a race
+        // between initial evaluation and pre-deletion recheck.
+        let repo_for_cb = f.repo.clone();
+        let wt_to_lock = wt_late_lock.clone();
+        let mut locked_once = false;
+        let mut live_cb = || {
+            if !locked_once {
+                locked_once = true;
+                assert!(
+                    std::process::Command::new("git")
+                        .current_dir(&repo_for_cb)
+                        .args(["worktree", "lock", wt_to_lock.to_str().unwrap()])
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+            Some(Vec::new())
+        };
+        let report = run_repo_cleanup(&f.queue, &wt_late_lock, &ctx, false, &mut live_cb).unwrap();
+        assert_eq!(report.counts.removed, 0);
+        assert!(
+            wt_bot_sub.exists(),
+            "bot workspace pointing to a subdirectory inside worktree must protect the worktree"
+        );
+        assert!(
+            wt_late_lock.exists(),
+            "git worktree lock acquired before action must be caught by recheck_before_action"
+        );
+        assert_eq!(
+            find_verdict(&report, &wt_bot_sub).keep_cause,
+            Some(CleanupKeepCause::BotHold)
+        );
+        assert_eq!(
+            find_verdict(&report, &wt_late_lock).keep_cause,
+            Some(CleanupKeepCause::Pinned)
         );
     }
 }

@@ -5,7 +5,8 @@ use std::io;
 use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::Foundation::{
-    DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE,
+    DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle, FreeLibrary, HANDLE,
+    INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -32,11 +33,7 @@ pub fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
     Ok((reader, writer))
 }
 fn cvt(ok: i32) -> io::Result<()> {
-    if ok == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    (ok != 0).then_some(()).ok_or_else(io::Error::last_os_error)
 }
 pub fn available(pipe: BorrowedHandle<'_>) -> io::Result<u32> {
     let mut n = 0;
@@ -188,7 +185,7 @@ use std::ffi::{OsStr, OsString, c_void};
 use std::mem::{size_of, size_of_val};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsHandle;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::System::Console::{self as winconsole, COORD, HPCON};
 use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -252,12 +249,21 @@ impl Api {
         );
         let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
         let mut last = io::Error::from(io::ErrorKind::NotFound);
-        for dir in bundle_dirs(exe.as_deref(), fallback).into_iter().flatten() {
+        for raw in bundle_dirs(exe.as_deref(), fallback).into_iter().flatten() {
+            let dir = match normalize_bundle_dir(raw) {
+                Ok(dir) => dir,
+                Err(err) => {
+                    last = err;
+                    continue;
+                }
+            };
             if !dir.join(console).is_file() {
                 continue;
             }
-            let path = wide(dir.join("conpty.dll").as_os_str())?;
-            // SAFETY: absolute NUL-terminated path; the module remains loaded for the process lifetime.
+            let Ok(path) = wide(dir.join("conpty.dll").as_os_str()) else {
+                continue;
+            };
+            // SAFETY: absolute NUL-terminated path; freed on symbol lookup failure or kept for process lifetime.
             let module = unsafe { LoadLibraryExW(path.as_ptr(), null_mut(), flags) };
             if module.is_null() {
                 last = io::Error::last_os_error();
@@ -265,14 +271,19 @@ impl Api {
             }
             let get = |name: &[u8]| {
                 // SAFETY: static NUL-terminated ASCII export name and a loaded module.
-                unsafe { GetProcAddress(module, name.as_ptr()) }.ok_or(io::ErrorKind::NotFound)
+                unsafe { GetProcAddress(module, name.as_ptr()) }
             };
-            let (c, r, cl, p) = (
-                get(b"ConptyCreatePseudoConsole\0")?,
-                get(b"ConptyResizePseudoConsole\0")?,
-                get(b"ConptyClosePseudoConsole\0")?,
-                get(b"ConptyPackPseudoConsole\0")?,
-            );
+            let Some(((c, r), (cl, p))) = get(b"ConptyCreatePseudoConsole\0")
+                .zip(get(b"ConptyResizePseudoConsole\0"))
+                .zip(get(b"ConptyClosePseudoConsole\0").zip(get(b"ConptyPackPseudoConsole\0")))
+            else {
+                last = io::Error::from(io::ErrorKind::NotFound);
+                // SAFETY: module is a live HMODULE from LoadLibraryExW above and no proc pointer escapes.
+                unsafe {
+                    FreeLibrary(module);
+                }
+                continue;
+            };
             return Ok(Self {
                 // SAFETY: export signatures match conpty.h; LoadLibraryExW reference stays live.
                 create: unsafe { std::mem::transmute::<RawProc, Create>(c) },
@@ -290,19 +301,34 @@ impl Api {
         self.pack.is_none()
     }
 }
+fn normalize_bundle_dir(dir: &Path) -> io::Result<PathBuf> {
+    std::fs::canonicalize(dir).map(|p| krill_proto::daemon::executable_path(&p))
+}
+fn is_transient_update_dir(dir: &Path) -> bool {
+    dir.ancestors().any(|p| {
+        p.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("prev") || e.eq_ignore_ascii_case("trash"))
+    })
+}
 fn bundle_dirs<'a>(exe: Option<&'a Path>, fallback: Option<&'a Path>) -> [Option<&'a Path>; 2] {
-    let primary = exe
+    let keep = |d: &&'a Path| !d.as_os_str().is_empty() && !is_transient_update_dir(d);
+    let first = fallback.filter(keep);
+    let second = exe
         .and_then(Path::parent)
-        .filter(|d| !d.as_os_str().is_empty());
-    let secondary = fallback.filter(|d| !d.as_os_str().is_empty() && Some(*d) != primary);
-    [primary, secondary]
+        .filter(keep)
+        .filter(|d| Some(*d) != first);
+    if first.is_some() {
+        [first, second]
+    } else {
+        [second, None]
+    }
 }
 fn bundled_console_rel(wow: Option<&OsStr>, arch: Option<&OsStr>) -> &'static str {
-    let arm = [wow, arch]
+    if [wow, arch]
         .into_iter()
         .flatten()
-        .any(|v| v.eq_ignore_ascii_case("ARM64"));
-    if arm {
+        .any(|v| v.eq_ignore_ascii_case("ARM64"))
+    {
         "arm64/OpenConsole.exe"
     } else {
         "x64/OpenConsole.exe"
@@ -389,15 +415,13 @@ impl Console {
         let Some(h) = self.handle else {
             // Inbox has no Pack API. Use the existing signal protocol (OWE-826 §5).
             let size = coord(size)?;
-            let mut signal = std::fs::File::from(self.pty.signal.try_clone()?);
-            return signal.write_all(
-                &[
-                    8_u16.to_le_bytes(),
-                    size.X.to_le_bytes(),
-                    size.Y.to_le_bytes(),
-                ]
-                .concat(),
-            );
+            let buf = [
+                8_u16.to_le_bytes(),
+                size.X.to_le_bytes(),
+                size.Y.to_le_bytes(),
+            ]
+            .concat();
+            return std::fs::File::from(self.pty.signal.try_clone()?).write_all(&buf);
         };
         // SAFETY: this Console owns the live HPCON.
         hr(unsafe { (self.api.resize)(h, coord(size)?) })
@@ -678,25 +702,14 @@ pub fn child_link(path: &OsStr, args: &[OsString]) -> io::Result<(Process, Link)
     let mut env: Vec<_> = std::env::vars_os()
         .filter(|(k, _)| k != LINK_ENV && k != "KRILL_HOLDER_STATE")
         .collect();
-    env.push((
-        LINK_ENV.into(),
-        format!(
-            "{},{}",
-            input.as_raw_handle() as usize,
-            output.as_raw_handle() as usize
-        )
-        .into(),
-    ));
-    let p = spawn(
-        path,
-        args,
-        &env,
-        None,
-        None,
-        &[input.as_handle(), output.as_handle()],
-        None,
-    )?;
-    Ok((p, parent))
+    let pair = format!(
+        "{},{}",
+        input.as_raw_handle() as usize,
+        output.as_raw_handle() as usize
+    );
+    env.push((LINK_ENV.into(), pair.into()));
+    let handles = [input.as_handle(), output.as_handle()];
+    Ok((spawn(path, args, &env, None, None, &handles, None)?, parent))
 }
 pub fn duplicate_target(pid: u32) -> io::Result<OwnedHandle> {
     // SAFETY: pid comes from our child or an authenticated same-user IPC peer.
@@ -778,9 +791,8 @@ impl Job {
                 })?;
                 return Ok(info.ActiveProcesses == 0);
             }
-            if code == 4
-            /* JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO (winnt.h) */
-            {
+            // JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO (winnt.h)
+            if code == 4 {
                 return Ok(true);
             }
         }
@@ -804,11 +816,9 @@ fn winsock() -> io::Result<()> {
         // SAFETY: request Winsock 2.2, process-lifetime initialization.
         unsafe { WSAStartup(0x202, &raw mut data) }
     });
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::from_raw_os_error(status))
-    }
+    (status == 0)
+        .then_some(())
+        .ok_or_else(|| io::Error::from_raw_os_error(status))
 }
 pub fn duplicate_socket(socket: BorrowedSocket<'_>, pid: u32) -> io::Result<Vec<u8>> {
     winsock()?;
@@ -968,17 +978,14 @@ impl Console {
                 pty,
             });
         };
-        let signal = pty.signal.try_clone()?;
-        let reference = pty
-            .reference
-            .as_ref()
-            .ok_or(io::ErrorKind::InvalidData)?
-            .try_clone()?;
-        let process = pty
-            .process
-            .as_ref()
-            .ok_or(io::ErrorKind::InvalidData)?
-            .try_clone()?;
+        let (Some(ref_h), Some(proc_h)) = (&pty.reference, &pty.process) else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
+        let (signal, reference, process) = (
+            pty.signal.try_clone()?,
+            ref_h.try_clone()?,
+            proc_h.try_clone()?,
+        );
         let mut h = 0;
         // SAFETY: live independent copies transferred to HPCON on success; matches conpty.h ABI.
         hr(unsafe {
@@ -1242,18 +1249,53 @@ mod tests {
         );
     }
     #[test]
-    fn bundle_dirs_deduplicates_and_keeps_krilld_fallback() {
-        let exe = Path::new(r"C:\Krill.trash\0-krill-holder.exe");
+    fn bundle_dirs_prefers_install_fallback_and_excludes_transient_update_dirs() {
         let install = Path::new(r"C:\Krill");
+        let trash_exe = Path::new(r"C:\Krill.trash\0-krill-holder.exe");
+        let prev_exe = Path::new(r"C:\Krill.prev\krill-holder.exe");
+        assert!(is_transient_update_dir(Path::new(r"C:\Krill.prev")));
+        assert!(is_transient_update_dir(Path::new(r"C:\Krill.TRASH")));
+        assert!(!is_transient_update_dir(install));
         assert_eq!(
-            bundle_dirs(Some(exe), Some(install)),
-            [Some(Path::new(r"C:\Krill.trash")), Some(install)]
+            bundle_dirs(Some(trash_exe), Some(install)),
+            [Some(install), None]
         );
+        assert_eq!(
+            bundle_dirs(Some(prev_exe), Some(install)),
+            [Some(install), None]
+        );
+        assert_eq!(bundle_dirs(Some(prev_exe), None), [None, None]);
         let same = Path::new(r"C:\Krill\krill-holder.exe");
         assert_eq!(
             bundle_dirs(Some(same), Some(install)),
             [Some(install), None]
         );
-        assert_eq!(bundle_dirs(None, Some(install)), [None, Some(install)]);
+        let test_exe = Path::new(r"C:\TestBundle\krill-holder.exe");
+        let target_deps = Path::new(r"C:\Target\deps");
+        assert_eq!(
+            bundle_dirs(Some(test_exe), Some(target_deps)),
+            [Some(target_deps), Some(Path::new(r"C:\TestBundle"))]
+        );
+        assert_eq!(bundle_dirs(None, Some(install)), [Some(install), None]);
+    }
+    #[test]
+    fn normalize_bundle_dir_strips_verbatim_and_normalizes_separators() -> io::Result<()> {
+        assert_eq!(
+            krill_proto::daemon::executable_path(Path::new(r"\\?\C:\Program Files\Krill")),
+            Path::new(r"C:\Program Files\Krill")
+        );
+        assert_eq!(
+            krill_proto::daemon::executable_path(Path::new(r"\\?\UNC\server\share\Krill")),
+            Path::new(r"\\server\share\Krill")
+        );
+        let dir = std::env::temp_dir().join(format!("krill-conpty-norm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let slash_rel = PathBuf::from(format!("{}/./", dir.to_string_lossy().replace('\\', "/")));
+        let norm = normalize_bundle_dir(&slash_rel)?;
+        let text = norm.to_string_lossy();
+        assert!(!text.starts_with(r"\\?\"), "unexpected verbatim: {text}");
+        assert!(!text.contains('/'), "unexpected forward slash: {text}");
+        std::fs::remove_dir_all(&dir).ok();
+        Ok(())
     }
 }
