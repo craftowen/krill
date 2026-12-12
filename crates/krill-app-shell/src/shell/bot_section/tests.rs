@@ -172,6 +172,7 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
 #[gpui::test]
 fn bot_chats_fold_their_workers_and_rows_say_what_needs_you(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx, "bot-sidebar-orca-tree");
+    click(cx, "bot-fold-krill");
     // Home Chat, then the other chat, at Orca's 24 px, indented under the picture.
     let row = cx.debug_bounds("bot-row-krill").unwrap();
     let home = cx.debug_bounds("bot-chat-21").unwrap();
@@ -851,6 +852,8 @@ fn working_bot_row_shows_one_spinner_at_row_end_and_aligns_with_group_row(cx: &m
     });
     cx.run_until_parked();
 
+    click(cx, "bot-fold-idle");
+    click(cx, "bot-fold-scout");
     // Unfolded working bot: mark sits on its fold strip after the row's left/avatar side.
     let scout_row = cx.debug_bounds("bot-row-scout").expect("scout row");
     let scout_mark = cx
@@ -990,6 +993,7 @@ fn bot_sidebar_times_match_projects_size_and_folded_avatars_show_blue_unread_dot
     });
     cx.run_until_parked();
 
+    click(cx, "bot-fold-krill");
     // Commit 8 (096a87bc): bot row, group row, and chat row times render at TEXT_2XS (<= 14px tall).
     let bot_age = cx.debug_bounds("bot-row-age-krill").expect("bot row age");
     let group_age = cx
@@ -1082,6 +1086,7 @@ fn remote_host_bot_chat_workers_render_open_by_default_and_fold_cleanly(cx: &mut
     });
     cx.run_until_parked();
 
+    click(cx, "bot-fold-remote-krill");
     let home = cx.debug_bounds("bot-chat-21").expect("remote bot chat");
     let worker = cx
         .debug_bounds("bot-worker-d1")
@@ -1983,6 +1988,7 @@ fn domain_a_parity_collapsed_edges_up_next_chat_controls_and_chat_search(cx: &mu
         cx.debug_bounds("bot-row-up-next-krill").is_some(),
         "BotUpNextCount badge must render on active bot row"
     );
+    click(cx, "bot-fold-krill");
     // Hovering a chat row reveals its `⋯` BotChatMoreButton in place of the trailing age.
     let home_chat = cx.debug_bounds("bot-chat-21").expect("Home Chat row");
     assert!(
@@ -2865,7 +2871,7 @@ fn bot_attention_facts_and_lifecycle_panel_reset_dedup_and_group_rename_rollback
 
             // UB-43: SessionStarted with existing session_id must not duplicate row.sessions.
             let krill_id = BotId::new("krill").unwrap();
-            s.start_bot_session_on(&HostId::Local, krill_id.clone(), None, cx);
+            s.start_bot_session_in_on(&HostId::Local, krill_id.clone(), None, None, cx);
 
             // UB-44: rename_group_rpc_on rolls back optimistic name on Err.
             s.rename_group_rpc_on(&HostId::Local, "grp-rb", "Optimistic Name", cx);
@@ -3314,7 +3320,7 @@ fn multi_host_bots_show_host_badge_route_actions_isolate_same_id_and_prune_on_di
             s.stop_bot_chat_on(&remote_host, shared_id.clone(), SessionId(501), cx);
             // Unpause before starting a new remote session.
             s.set_bot_paused_on(&remote_host, shared_id.clone(), false, cx);
-            s.start_bot_session_on(&remote_host, shared_id.clone(), None, cx);
+            s.start_bot_session_in_on(&remote_host, shared_id.clone(), None, None, cx);
         });
     });
     cx.run_until_parked();
@@ -4995,6 +5001,7 @@ fn bot_chat_titles_menu_inline_rename_and_regenerate_flow(cx: &mut TestAppContex
     assert!(external_actions.contains(&super::chats::BotChatMenuAction::Rename));
     assert!(!external_actions.contains(&super::chats::BotChatMenuAction::RegenerateTitle));
 
+    click(cx, "bot-fold-krill");
     // 3. Inline rename flow (sidebar): renders input, commits via RenameBotChat, updates label & tab!
     cx.update(|window, cx| {
         view.update(cx, |s, cx| {

@@ -16,7 +16,7 @@ use krill_proto::SessionId;
 use krill_proto::agent_history::ChatItemKind;
 use krill_proto::bots::{
     BotConfig, BotId, BotRecentChat, BotRpcResponse, BotSessionKind, BotSessionRefusal,
-    BotSessionSummary, MemorySnapshot, build_launch_preamble_in, find_bot_template, init_bot_home,
+    BotSessionSummary, MemorySnapshot, build_session_preamble, find_bot_template, init_bot_home,
     session_belongs_to_bot,
 };
 use krill_proto::hook::HookEvent;
@@ -2075,12 +2075,13 @@ impl BotRuntime {
         let memory = store.get_memory(bot_id).unwrap_or_default();
         let launch_cwd = resolve_launch_cwd(&bot, &home, cwd_override);
         let launch_now_ms = now_ms();
-        let mut preamble = build_launch_preamble_in(
+        let mut preamble = build_session_preamble(
             &bot,
             Some(&soul),
             Some(&memory),
             Some(&home),
             Some(&launch_cwd),
+            kind == BotSessionKind::Home && link_id.is_none() && group_key.is_none(),
         );
         let initial_recent_chats = if is_owner_private_chat_session(kind, link_id.as_deref())
             && group_key.is_none()
@@ -4768,10 +4769,20 @@ impl BotRuntime {
         new: SessionId,
         launch_cwd: &std::path::Path,
     ) -> Result<Option<BotAccountSwitchLaunch>, String> {
-        let Some((bot_id, link_id, created_at_ms)) = lock(&self.inner.sessions)
-            .get(&old)
-            .map(|b| (b.bot_id.clone(), b.link_id.clone(), b.created_at_ms))
-        else {
+        let Some((bot_id, link_id, created_at_ms, personal_home)) = ({
+            let sessions = lock(&self.inner.sessions);
+            let meta_map = lock(&self.inner.turn_meta);
+            sessions.get(&old).map(|b| {
+                (
+                    b.bot_id.clone(),
+                    b.link_id.clone(),
+                    b.created_at_ms,
+                    b.kind == BotSessionKind::Home
+                        && b.link_id.is_none()
+                        && meta_map.get(&old).is_none_or(|m| m.group_key.is_none()),
+                )
+            })
+        }) else {
             return Ok(None);
         };
         let Some(bot) = store.get_bot(&bot_id).map_err(|err| err.to_string())? else {
@@ -4784,6 +4795,7 @@ impl BotRuntime {
             composio_base_url,
             bot,
             link_id.as_deref(),
+            personal_home,
             created_at_ms,
             new,
             launch_cwd,
@@ -4810,34 +4822,51 @@ impl BotRuntime {
         if self.is_taken_over(old) {
             return Ok(None);
         }
-        let bound = lock(&self.inner.sessions)
-            .get(&old)
-            .map(|b| (b.bot_id.clone(), b.link_id.clone(), b.created_at_ms));
-        let (bot, link_id, created_at_ms) = if let Some((bot_id, link_id, created_at_ms)) = bound {
-            let Some(bot) = store.get_bot(&bot_id).map_err(|err| err.to_string())? else {
-                return Ok(None);
-            };
-            if !session_belongs_to_bot(bot.created_at_ms, created_at_ms) {
-                return Ok(None);
-            }
-            (bot, link_id, created_at_ms)
-        } else if let Some(instructions) = stored_instructions {
-            let bots = store.list_bots().map_err(|err| err.to_string())?;
-            let Some(bot) = match_bot_for_launch(store, &bots, launch_cwd, instructions) else {
-                return Ok(None);
-            };
-            let created_at_ms = if stored_launched_at_ms > 0 {
-                stored_launched_at_ms
-            } else {
-                bot.created_at_ms
-            };
-            if !session_belongs_to_bot(bot.created_at_ms, created_at_ms) {
-                return Ok(None);
-            }
-            (bot.clone(), None, created_at_ms)
-        } else {
-            return Ok(None);
+        let bound = {
+            let sessions = lock(&self.inner.sessions);
+            let meta_map = lock(&self.inner.turn_meta);
+            sessions.get(&old).map(|b| {
+                (
+                    b.bot_id.clone(),
+                    b.link_id.clone(),
+                    b.created_at_ms,
+                    b.kind == BotSessionKind::Home
+                        && b.link_id.is_none()
+                        && meta_map.get(&old).is_none_or(|m| m.group_key.is_none()),
+                )
+            })
         };
+        let (bot, link_id, created_at_ms, personal_home) =
+            if let Some((bot_id, link_id, created_at_ms, personal_home)) = bound {
+                let Some(bot) = store.get_bot(&bot_id).map_err(|err| err.to_string())? else {
+                    return Ok(None);
+                };
+                if !session_belongs_to_bot(bot.created_at_ms, created_at_ms) {
+                    return Ok(None);
+                }
+                (bot, link_id, created_at_ms, personal_home)
+            } else if let Some(instructions) = stored_instructions {
+                let bots = store.list_bots().map_err(|err| err.to_string())?;
+                let Some(bot) = match_bot_for_launch(store, &bots, launch_cwd, instructions) else {
+                    return Ok(None);
+                };
+                let created_at_ms = if stored_launched_at_ms > 0 {
+                    stored_launched_at_ms
+                } else {
+                    bot.created_at_ms
+                };
+                if !session_belongs_to_bot(bot.created_at_ms, created_at_ms) {
+                    return Ok(None);
+                }
+                (
+                    bot.clone(),
+                    None,
+                    created_at_ms,
+                    instructions.contains("\n\n## Personal conversation\n"),
+                )
+            } else {
+                return Ok(None);
+            };
 
         Self::prepare_launch_for_existing_bot(
             store,
@@ -4846,6 +4875,7 @@ impl BotRuntime {
             composio_base_url,
             bot,
             link_id.as_deref(),
+            personal_home,
             created_at_ms,
             new,
             launch_cwd,
@@ -4861,6 +4891,7 @@ impl BotRuntime {
         composio_base_url: &str,
         bot: BotConfig,
         link_id: Option<&str>,
+        personal_home: bool,
         created_at_ms: u64,
         new: SessionId,
         launch_cwd: &std::path::Path,
@@ -4868,12 +4899,13 @@ impl BotRuntime {
         let home = init_bot_home(store.root(), &bot, None).map_err(|err| err.to_string())?;
         let soul = store.get_soul(&bot.id).unwrap_or_default();
         let memory = store.get_memory(&bot.id).unwrap_or_default();
-        let preamble = build_launch_preamble_in(
+        let preamble = build_session_preamble(
             &bot,
             Some(&soul),
             Some(&memory),
             Some(&home),
             Some(launch_cwd),
+            personal_home,
         );
 
         if bot.connectors.composio.enabled {

@@ -199,6 +199,10 @@ fn chat_narrow_code_and_composer_actions_stay_inside_the_pane(cx: &mut TestAppCo
     );
     cx.simulate_resize(size(px(320.), px(680.)));
     cx.run_until_parked();
+    assert!(cx.debug_bounds("chat-code-content").is_none());
+    let expand = cx.debug_bounds("chat-reply-expand").unwrap();
+    cx.simulate_click(expand.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
     let overlay = cx.debug_bounds("desktop-chat-overlay").unwrap();
     let code = cx.debug_bounds("chat-code-content").unwrap();
     assert!(code.size.width > px(100.));
@@ -705,7 +709,6 @@ fn chat_orca_composer_controls_and_quick_menu_work_and_fit_narrow_pane(cx: &mut 
         "chat-composer-plus",
         "chat-composer-model",
         "chat-composer-effort",
-        "chat-composer-context",
         "desktop-chat-send",
     ] {
         let target = cx.debug_bounds(selector).expect(selector);
@@ -1301,6 +1304,10 @@ fn chat_code_block_copy_feedback_conditional_header_and_line_wrap(cx: &mut TestA
     cx.simulate_resize(size(px(320.), px(680.)));
     cx.run_until_parked();
 
+    assert!(cx.debug_bounds("chat-code-content").is_none());
+    let expand = cx.debug_bounds("chat-reply-expand").unwrap();
+    cx.simulate_click(expand.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
     let overlay = cx.debug_bounds("desktop-chat-overlay").unwrap();
     let header = cx.debug_bounds("chat-code-header").unwrap();
     assert!(header.size.height <= px(34.));
@@ -3001,6 +3008,11 @@ fn phase3b_minimap_quote_history_long_paste_reuse_and_conditional_fork(
     cx.run_until_parked();
     assert!(cx.debug_bounds("chat-turn-minimap").is_some());
     assert!(cx.debug_bounds("chat-minimap-turn-4").is_some());
+    assert!(cx.debug_bounds("chat-outline").is_some());
+    assert!(cx.debug_bounds("chat-fork-item").is_none());
+    let more_bounds = cx.debug_bounds("chat-reply-actions").unwrap();
+    cx.simulate_click(more_bounds.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
     assert!(cx.debug_bounds("chat-fork-item").is_some());
     let reuse_bounds = cx.debug_bounds("chat-reuse-item").unwrap();
     cx.simulate_click(reuse_bounds.center(), gpui::Modifiers::default());
@@ -3009,6 +3021,28 @@ fn phase3b_minimap_quote_history_long_paste_reuse_and_conditional_fork(
         let (input, _) = s.chat.inputs.get(&key).expect("reuse creates input");
         assert!(!input.read(cx).value().trim().is_empty());
     });
+    cx.simulate_resize(size(px(720.), px(220.)));
+    cx.run_until_parked();
+    shell.update(cx, |s, cx| {
+        let pane = s.layout.focused().unwrap();
+        let epoch = s.chat.logs[&key].epoch;
+        let first = std::sync::Arc::clone(&s.chat.logs[&key].items[0]);
+        s.jump_to_question(pane, &key, epoch, &first, cx);
+        assert!(!s.chat.lists[&(pane, SESSION)].state.is_following_tail());
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        let pane = s.layout.focused().unwrap();
+        assert_eq!(
+            s.chat.lists[&(pane, SESSION)]
+                .state
+                .logical_scroll_top()
+                .item_ix,
+            0
+        );
+    });
+    cx.simulate_resize(size(px(900.), px(700.)));
+    cx.run_until_parked();
 
     // Quote inserts `> `-prefixed lines and focuses composer.
     cx.update(|window, cx| {
@@ -10029,7 +10063,11 @@ fn chat_composer_context_badge_prompt_cache_timer_and_fork_rewind_controls(
     });
     cx.run_until_parked();
 
-    // Context usage badge renders; prompt cache timer stays hidden while setting defaults to false.
+    // Low context usage stays out of the way unless the reader requests details.
+    assert!(cx.debug_bounds("chat-composer-context").is_none());
+    let mode = cx.debug_bounds("chat-detail-mode").unwrap();
+    cx.simulate_click(mode.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
     assert!(cx.debug_bounds("chat-composer-context").is_some());
     assert!(cx.debug_bounds("chat-composer-cache-timer").is_none());
     // Both Fork and Rewind action buttons render on chat turns.
@@ -10291,4 +10329,143 @@ fn s06_s09_s10_s12_s19_bot_chat_side_chat_interrupt_reconcile_and_clear_regressi
             "S-10: unbound Submitted card must evict when turn completes (Working -> Done)"
         );
     });
+}
+
+#[gpui::test]
+fn report_with_failed_tool_keeps_answer_chart_and_contextual_questions(cx: &mut TestAppContext) {
+    let report = "이번 달 손실은 12달러입니다.\n\n|구분|손익|\n|---|---:|\n|거래|−$12.00|\n|보유|−$20.00|\n\n추가 입금은 제외했습니다.";
+    let (shell, cx) = fixture(
+        cx,
+        "chat-report-presentation",
+        vec![
+            ChatItem {
+                kind: ChatItemKind::User,
+                text: "이번 달 수익은 얼마야?".into(),
+                ..Default::default()
+            },
+            ChatItem {
+                kind: ChatItemKind::ToolCall,
+                tool_name: "Bash".into(),
+                tool_id: "a".into(),
+                text: "query".into(),
+                ..Default::default()
+            },
+            ChatItem {
+                kind: ChatItemKind::ToolResult,
+                tool_id: "a".into(),
+                is_error: true,
+                text: "exit code 1".into(),
+                ..Default::default()
+            },
+            ChatItem {
+                kind: ChatItemKind::Assistant,
+                text: report.into(),
+                ..Default::default()
+            },
+        ],
+    );
+    cx.simulate_resize(size(px(360.), px(860.)));
+    cx.run_until_parked();
+    let composer = cx.debug_bounds("desktop-chat-composer").unwrap();
+    let chart = cx.debug_bounds("chat-comparison").unwrap();
+    let overlay = cx.debug_bounds("desktop-chat-overlay").unwrap();
+    assert!(chart.left() >= overlay.left() && chart.right() <= overlay.right());
+    assert!(cx.debug_bounds("chat-intermediate-errors").is_some());
+    assert!(cx.debug_bounds("chat-reply-failed").is_none());
+    assert!(cx.debug_bounds("chat-suggestion-chips").is_some());
+    let toggle = cx.debug_bounds("chat-reply-expand").unwrap();
+    cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("chat-comparison").is_none());
+    assert_eq!(cx.debug_bounds("desktop-chat-composer").unwrap(), composer);
+    let copy = cx.debug_bounds("chat-copy-item").unwrap();
+    cx.simulate_click(copy.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), report);
+    let chip = cx.debug_bounds("chat-suggestion-chip").unwrap();
+    cx.simulate_click(chip.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    let draft = shell.read_with(cx, |s, cx| {
+        s.chat.inputs[&local_key(SESSION)]
+            .0
+            .read(cx)
+            .value()
+            .to_string()
+    });
+    assert!([ctext::SUGGESTION_CALC.get(), ctext::SUGGESTION_LOSS.get()].contains(&draft.as_str()));
+    assert!(cx.debug_bounds("chat-suggestion-chips").is_none());
+}
+
+#[gpui::test]
+fn chat_simple_view_discloses_only_real_plan_steps_and_keeps_failed_reply(cx: &mut TestAppContext) {
+    let (shell,cx) = fixture(cx,"chat-plan-checklist",vec![
+        ChatItem{kind:ChatItemKind::User,text:"정리해줘".into(),..Default::default()},
+        ChatItem{kind:ChatItemKind::ToolCall,tool_name:"update_plan".into(),
+            text:r#"{"plan":[{"step":"자료 수집","status":"completed"},{"step":"정리","status":"in_progress"}]}"#.into(), ..Default::default()}
+    ]);
+    set_phase2b_session_state(&shell, cx, krill_proto::control::AgentState::Working, 100);
+    assert!(cx.debug_bounds("chat-work-plan").is_some());
+    shell.update(cx, |s, cx| {
+        s.apply_chat_poll(
+            SESSION,
+            snapshot(vec![ChatItem {
+                kind: ChatItemKind::Assistant,
+                is_error: true,
+                text: "요청이 중단됐습니다.".into(),
+                ..Default::default()
+            }]),
+        );
+        cx.notify();
+    });
+    set_phase2b_session_state(&shell, cx, krill_proto::control::AgentState::Done, 200);
+    assert!(cx.debug_bounds("chat-work-plan").is_none());
+    assert!(cx.debug_bounds("chat-reply-failed").is_some());
+    assert!(cx.debug_bounds("chat-retry-item").is_some());
+    assert!(cx.debug_bounds("chat-suggestion-chips").is_none());
+}
+
+#[gpui::test]
+fn chat_detail_mode_restores_technical_output_and_explicit_requests_keep_it_visible(
+    cx: &mut TestAppContext,
+) {
+    let items = |request: &str| {
+        vec![
+            ChatItem {
+                kind: ChatItemKind::User,
+                text: request.into(),
+                ..Default::default()
+            },
+            ChatItem {
+                kind: ChatItemKind::Assistant,
+                text: "Ready.\n```rust\nfn example() {}\n```".into(),
+                ..Default::default()
+            },
+        ]
+    };
+    let (shell, cx) = fixture(cx, "chat-display-mode", items("정리해줘"));
+    let composer = cx.debug_bounds("desktop-chat-composer").unwrap();
+    assert!(cx.debug_bounds("chat-code-content").is_none());
+    let mode = cx.debug_bounds("chat-detail-mode").unwrap();
+    for visible in [true, false] {
+        cx.simulate_click(mode.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("chat-code-content").is_some(), visible);
+        assert_eq!(cx.debug_bounds("desktop-chat-composer").unwrap(), composer);
+    }
+    shell.update(cx, |s, cx| {
+        let mut snap = snapshot(items("코드를 보여줘"));
+        snap.reset = true;
+        s.apply_chat_poll(SESSION, snap);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("chat-code-content").is_some());
+    let more = cx.debug_bounds("chat-reply-actions").unwrap();
+    cx.simulate_click(more.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        shell.read_with(cx, |s, _| s.chat.logs[&local_key(SESSION)].more_actions),
+        Some(1)
+    );
+    assert!(cx.debug_bounds("chat-retry-item").is_some());
 }

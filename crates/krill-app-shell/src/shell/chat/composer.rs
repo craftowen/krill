@@ -2501,8 +2501,9 @@ impl Shell {
             .pane_widths
             .get(&pane)
             .is_some_and(|w| *w <= px(460.));
-        let context_ring = format_context_badge_label(context_usage, fallback_pct).map(
-            |(pct, badge_text, tooltip_text)| {
+        let context_ring = format_context_badge_label(context_usage, fallback_pct)
+            .filter(|(pct, _, _)| *pct >= 75 || log.is_some_and(|log| log.detailed_view))
+            .map(|(pct, badge_text, tooltip_text)| {
                 let color = if pct >= 90 {
                     palette.destructive
                 } else if pct >= 75 {
@@ -2547,8 +2548,7 @@ impl Shell {
                         )
                     })
                     .into_any_element()
-            },
-        );
+            });
 
         let agent_is_working = self.session_agent_state(&key.0, key.1, cx)
             == krill_proto::control::AgentState::Working;
@@ -2899,6 +2899,7 @@ impl Shell {
             .cloned()
             .map(|prefix| super::side_chat::render_side_chat_pill(pane, &key, &prefix, cx));
 
+        let home_work = self.render_home_work(pane, &key, cx);
         let worker_dock = self.render_chat_worker_dock(pane, &key, cx);
         let ultra_narrow_toolbar = window.viewport_size().width <= px(360.)
             || self
@@ -3340,6 +3341,7 @@ impl Shell {
             .flex()
             .flex_col()
             .items_center()
+            .children(home_work)
             .children(worker_dock)
             .children(queued_strip)
             .children(account_switch_block_strip)

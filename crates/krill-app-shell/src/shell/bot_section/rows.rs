@@ -654,9 +654,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let has_children = !facts.chats.is_empty() || !facts.stray.is_empty();
-        let folded = self
+        let folded = !self
             .bot_ui
-            .folded
+            .expanded_bots
             .contains(&(bot.host.clone(), bot.id.clone()));
         div()
             .w_full()
@@ -1160,8 +1160,8 @@ impl Shell {
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                if !this.bot_ui.folded.remove(&fold_key) {
-                    this.bot_ui.folded.insert(fold_key.clone());
+                if !this.bot_ui.expanded_bots.remove(&fold_key) {
+                    this.bot_ui.expanded_bots.insert(fold_key.clone());
                 }
                 cx.notify();
             }))

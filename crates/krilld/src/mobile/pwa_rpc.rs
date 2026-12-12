@@ -3369,11 +3369,19 @@ impl Backend {
                 } else {
                     cwd
                 };
-                match self.bot_rpc(krill_proto::bots::BotRpcRequest::StartBotSession {
+                let reuse_home = !fallback_force_new && effective_cwd.is_none();
+                let mut request = krill_proto::bots::BotRpcRequest::StartBotSession {
                     bot_id,
                     cwd: effective_cwd,
                     prompt,
-                })? {
+                };
+                if reuse_home {
+                    request = krill_proto::bots::BotRpcRequest::WithCapabilities {
+                        capabilities: vec![krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY.into()],
+                        request: Box::new(request),
+                    };
+                }
+                match self.bot_rpc(request)? {
                     krill_proto::bots::BotRpcResponse::SessionStarted {
                         bot_id,
                         session_id,

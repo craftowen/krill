@@ -31,11 +31,11 @@ pub use home::{
     BOT_FIRST_RUN_RULES, BOT_MEMORY_INDEX_LINE_CAP, BOT_MEMORY_SEED, BOT_MEMORY_SOURCE_SEPARATOR,
     BOT_QUIET_MARKER, MemoryDeletionViolation, MemoryFact, MemorySnapshot,
     RECENT_CHATS_HEADER_PREFIX, append_memory_fact, assert_bot_owns_home, build_launch_preamble,
-    build_launch_preamble_in, cap_memory_index, count_memory_lines, fence_quoted_text,
-    forget_memory_fact, init_bot_home, is_quiet_reply, is_stock_memory_seed_line,
-    materialize_bot_skills, parse_memory_facts, render_bot_agents_md, render_bot_claude_md,
-    restore_deleted_memory_facts, soul_description, starter_soul, strip_launch_preamble,
-    strip_quiet_marker, strip_recent_chats_block, validate_memory_edit,
+    build_launch_preamble_in, build_session_preamble, cap_memory_index, count_memory_lines,
+    fence_quoted_text, forget_memory_fact, init_bot_home, is_quiet_reply,
+    is_stock_memory_seed_line, materialize_bot_skills, parse_memory_facts, render_bot_agents_md,
+    render_bot_claude_md, restore_deleted_memory_facts, soul_description, starter_soul,
+    strip_launch_preamble, strip_quiet_marker, strip_recent_chats_block, validate_memory_edit,
 };
 pub use package::{
     BOT_PACKAGE_SCHEMA_VERSION, BotPackageData, BotPackageExportOptions, MAX_AVATAR_PNG_BYTES,
@@ -56,6 +56,10 @@ pub use rpc::{
     FieldPatch, MAX_RPC_AVATAR_PNG_BYTES, MAX_RPC_ZIP_BYTES, UpdateBotExtrasParams,
     UpdateBotItemParams, UpdateBotParams,
 };
+/// Opt in to opening the existing private Home for cwd-less `StartBotSession`.
+/// Bare requests retain the legacy ability to start a secondary chat.
+pub const BOTS_REUSE_HOME_CAPABILITY: &str = "bots.reuse-home.v1";
+
 pub use types::{
     ActsFor, BOT_DERIVED_SLUG_MAX_BYTES, BOT_DESCRIPTION_MAX_BYTES, BOT_ID_MAX_BYTES,
     BOT_ITEM_COMMENT_MAX_BYTES, BOT_ITEM_DESCRIPTION_MAX_BYTES, BOT_ITEM_TITLE_MAX_BYTES,

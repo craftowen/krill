@@ -121,7 +121,8 @@ pub(super) struct BotUi {
     /// Locale active when the search input was built, so language switches refresh its placeholder.
     pub search_lang: Option<krill_app_core::i18n::Language>,
     pub query: String,
-    pub folded: HashSet<(HostId, BotId)>,
+    /// Session details are opt-in. Each bot starts as one conversation row.
+    pub expanded_bots: HashSet<(HostId, BotId)>,
     /// Unseen Up Next suggestion counts per `(host, bot_id)` (`BotUpNextCount`).
     pub up_next_unseen: HashMap<(HostId, BotId), usize>,
     /// Snapshot key `(host, bot_id, paused)` for which unseen suggestion counts were requested.
@@ -505,7 +506,9 @@ impl Shell {
             self.sidebar_scope = super::SidebarScope::All;
         }
         self.bot_ui.collapsed = false;
-        self.bot_ui.folded.remove(&(host.clone(), bot_id.clone()));
+        self.bot_ui
+            .expanded_bots
+            .remove(&(host.clone(), bot_id.clone()));
         let mut view = self.bot_view(cx);
         if view.has_bot_filter() && !view.is_bot_selected(host.as_key(), bot_id.as_str()) {
             view.toggle_bot(host.as_key(), bot_id.as_str());
@@ -627,17 +630,6 @@ impl Shell {
         self.open_bot_home_with_options_on(host, bot_id, kickoff, false, cx);
     }
 
-    /// Starts a new chat for a bot on `host` (with `kickoff` as its first turn) and opens it.
-    pub(super) fn start_bot_session_on(
-        &mut self,
-        host: &HostId,
-        bot_id: BotId,
-        kickoff: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        self.start_bot_session_in_on(host, bot_id, kickoff, None, cx);
-    }
-
     fn clear_pending_draft_for(&mut self, host: &HostId, bot_id: &BotId) {
         if self
             .bot_ui
@@ -650,7 +642,7 @@ impl Shell {
         }
     }
 
-    /// Starts a new chat for a bot on `host`, filling `target_pane` in place when present.
+    /// Opens or resumes Home for a bot on `host`, filling `target_pane` in place when present.
     pub(super) fn start_bot_session_in_on(
         &mut self,
         host: &HostId,
@@ -680,6 +672,18 @@ impl Shell {
             }
             self.notice = Some(text::OPEN_CHAT_PAUSED_TOOLTIP.get().to_owned());
             cx.notify();
+            return;
+        }
+        // A split is another view of the same conversation, including on older hosts.
+        if kickoff.is_none()
+            && let Some(pane) = target_pane.filter(|p| self.is_split_launcher(*p))
+            && let Some(live) = bot.and_then(live_bot_home_session)
+            && self.session_agent_state(host, live.session_id, cx)
+                != krill_proto::control::AgentState::Exited
+        {
+            let sid = live.session_id;
+            self.clear_split_launcher_launching(pane);
+            self.open_bot_session_in_pane_on(host, &bot_id, sid, pane, None, cx);
             return;
         }
         let opening_key = (host.clone(), bot_id.clone());
@@ -1394,11 +1398,12 @@ impl Shell {
             .retain(|(h, sid), b| !(h == host && (&b.id == bot_id || sessions.contains(sid))));
         let key = (host.clone(), bot_id.clone());
         self.bot_ui.avatars.remove(&key);
-        self.bot_ui.folded.remove(&key);
+        self.bot_ui.expanded_bots.remove(&key);
         self.bot_ui.up_next_unseen.remove(&key);
         // S-13: Purge per-bot chat notes/souls/tasks and prune deleted bot from group caches,
         // closing any group tabs whose last member was deleted.
         self.chat.bot_notes.remove(&key);
+        self.chat.home_work.remove(&key);
         self.chat.bot_souls.remove(&key);
         self.chat.bot_notes_tasks.remove(&key);
         let mut emptied_groups: Vec<String> = Vec::new();

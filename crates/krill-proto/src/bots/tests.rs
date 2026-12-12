@@ -3983,3 +3983,18 @@ fn create_suggestion_is_appended_last_and_roundtrips() {
     assert_eq!(tag(&create), tag(&previous_last) + 1);
     assert!(!create.is_read_only());
 }
+
+#[test]
+fn home_coordination_stays_private_and_out_of_the_transcript() {
+    let mut bot = BotConfig::new(BotId::new("personal").unwrap(), "Personal", "claude", 1).unwrap();
+    for done in [false, true] {
+        bot.first_run_completed = done;
+        for home in [false, true] {
+            let prompt = build_session_preamble(&bot, None, None, None, None, home);
+            assert_eq!(prompt.contains("## Personal conversation"), home);
+            assert_eq!(strip_launch_preamble(&prompt), Some(""));
+            let turn = format!("{prompt}\n\n어제 작업 이어서 해 줘");
+            assert_eq!(strip_launch_preamble(&turn), Some("어제 작업 이어서 해 줘"));
+        }
+    }
+}

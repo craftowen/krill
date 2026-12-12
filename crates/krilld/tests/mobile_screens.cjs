@@ -1108,22 +1108,13 @@ async function botsScreens(){
  // Conditional slim 1-line needs strip renders when needsCount > 0
  const needsStrip=df.find('.bot-needs-strip');
  assert(needsStrip&&needsStrip.textContent.includes('1 item needs you'),'conditional needs strip shows count');
- // Single 44px Orca tab bar renders active session, count box [2], and + button
- const tabBar=df.find('.bot-session-tabbar');
- assert(tabBar,'Orca 44px session tab bar renders when live sessions >= 1');
- assert(tabBar.querySelector('.bot-tab-title').textContent==='Home Chat','active tab shows Home Chat');
- assert.equal(tabBar.querySelector('.tab-count-box').textContent,'2','count box shows live session count');
+ // Ordinary entry is a single conversation. Older sessions stay in More.
+ assert(!df.find('.bot-session-tabbar'),'Home has no tab switcher or new chat action');
  assert(mountedChatSessions.includes(99),'M.chat.mount embeds live bot session');
- // Tapping active tab cell opens session actions sheet with Open in terminal + Stop
- await tabBar.querySelector('.bot-tab-press').action();
- const sessActionSheet=df.sheets.at(-1);
- assert.equal(sessActionSheet[0],'Home Chat');
- const stopFromTab=sessActionSheet[1].find(a=>a.label==='Stop');
- assert(stopFromTab,'session action sheet exposes Stop');
- await stopFromTab.action();
- assert(df.calls.some(c=>c.action==='bots.sessions.stop'&&c.bot_id==='b1'&&c.session_id===99));
- // Tapping count box opens Chats (2) list sheet and switching session mounts session #100
- await tabBar.querySelector('.bot-tab-count-cell').action();
+ await df.find('.bot-more-btn').action();
+ const historyAction=df.sheets.at(-1)[1].find(a=>a.label==='Switch chat');
+ assert(historyAction,'history is reachable through More');
+ await historyAction.action();
  assert.equal(df.sheets.at(-1)[0],'Chats (2)');
  const chatsListBody=df.ctx.el('div');
  df.sheets.at(-1)[3](chatsListBody);
@@ -1131,6 +1122,16 @@ async function botsScreens(){
  assert(tab100Btn,'Chats sheet lists second session');
  await tab100Btn.action();
  assert(mountedChatSessions.includes(100),'switching session via Chats sheet mounts session #100');
+ const tabBar=df.find('.bot-session-tabbar');
+ assert(tabBar&&!tabBar.querySelector('.bot-tab-add-cell'),'older sessions identify themselves without a new chat action');
+ assert.equal(tabBar.querySelector('.tab-count-box').textContent,'2');
+ await tabBar.querySelector('.bot-tab-press').action();
+ const stopFromTab=df.sheets.at(-1)[1].find(a=>a.label==='Stop');
+ assert(stopFromTab,'session action sheet exposes Stop');
+ await stopFromTab.action();
+ assert(df.calls.some(c=>c.action==='bots.sessions.stop'&&c.bot_id==='b1'&&c.session_id===100));
+ await df.find('.bot-more-btn').action();
+ assert(!df.sheets.at(-1)[1].some(a=>a.label==='Stop active work'),'cannot stop another running session from this one');
  assert.equal(tabBar.querySelector('.bot-tab-title').textContent,'CI Triage','tab bar updates to switched session label');
  assert(!tabBar.querySelector('.bot-tab-count-alert').hidden,'count box shows corner alert dot when another session is working');
  // Swipe right on active tab cell returns to Home Chat (#99)
@@ -1138,7 +1139,7 @@ async function botsScreens(){
  const tsEv=new Event('touchstart');tsEv.touches=[{clientX:40,clientY:20}];tabCellNode.dispatchEvent(tsEv);
  const tmEv=new Event('touchmove');tmEv.touches=[{clientX:160,clientY:22}];tabCellNode.dispatchEvent(tmEv);
  tabCellNode.dispatchEvent(new Event('touchend'));
- assert.equal(tabBar.querySelector('.bot-tab-title').textContent,'Home Chat','swiping right switches back to previous session');
+ assert(!df.find('.bot-session-tabbar')&&mountedChatSessions.at(-1)===99,'swiping back returns to uncluttered Home');
  // More menu (⋯) exposes Open in terminal, Stop active work, Switch bot, Refresh, Pause, Bot settings
  await df.find('.bot-more-btn').action();
  const moreItems=df.sheets.at(-1)[1].map(a=>a.label);
@@ -4819,7 +4820,7 @@ async function mobBotsScreensRegressions(){
   df.M.chat={mount:(node,opts)=>{mounted.push(opts);node.append(df.ctx.el('div',`chat-${opts.sessionId}`,'chat-view'));return {setVisible(){},setQuestion(){},update(){},pollNow(){},refreshStatus:async()=>{},unmount(){}};}};
   await df.flush();
   assert.equal(mounted.at(-1).sessionId,502,'MOB-2: kind=home selected ahead of kind=group');
-  assert.equal(df.find('.bot-tab-title').textContent,'Home Chat');
+  assert(!df.find('.bot-session-tabbar'),'a single personal Home does not need a switcher');
   df.abort.abort();
 
   // Sole kind='group' session is NOT mislabeled Home Chat.
@@ -4836,7 +4837,7 @@ async function mobBotsScreensRegressions(){
   });
   gf.M.chat={mount:(node,opts)=>{node.append(gf.ctx.el('div',`chat-${opts.sessionId}`,'chat-view'));return {setVisible(){},setQuestion(){},update(){},pollNow(){},refreshStatus:async()=>{},unmount(){}};}};
   await gf.flush();
-  assert.equal(gf.find('.bot-tab-title').textContent,'Eng Team','MOB-2: sole kind=group session must not be labeled Home Chat');
+  assert(!gf.find('.chat-view')&&!gf.find('.bot-session-tabbar'),'group must never receive private chat input');
   gf.abort.abort();
 
   // Exited home session remains mounted so transcript does not disappear, and onSendExited resumes via bots.chat.open.
@@ -5511,10 +5512,10 @@ async function mobileBotAndModelSweepRegressions(){
  const dot=f.all().find(n=>String(n.className||'').includes('bot-header-meta-dot'));
  assert(dot&&dot.className.includes('unknown')&&!dot.className.includes('connected'),'BOT-3: zero live sessions uses gray unknown dot');
  assert(f.root.textContent.includes('Inactive')&&!f.root.textContent.includes('Active'),'BOT-3: zero live sessions shows Inactive');
- // BOT-9: More sheet includes New Chat, Resume chat, and Open in terminal on exited bot session.
+ // BOT-9: More sheet includes Resume chat, and Open in terminal on exited bot session.
  await f.find('.bot-more-btn').action();
  const moreLabels=f.sheets.at(-1)[1].map(a=>a.label);
- assert(moreLabels.includes('New Chat')&&moreLabels.includes('Resume chat')&&moreLabels.includes('Open in terminal'),'BOT-9: More sheet exposes New Chat, Resume chat, and Open in terminal');
+ assert(!moreLabels.includes('New Chat')&&moreLabels.includes('Resume chat')&&moreLabels.includes('Open in terminal'),'BOT-9: More sheet exposes Resume chat, and Open in terminal');
  // BOT-5: onSendExited passes session_id for secondary exited chat.
  assert.equal(mountedOpts.length,1);
  await mountedOpts[0].onSendExited('continue secondary');

@@ -243,7 +243,7 @@ impl Shell {
     }
 
     /// Splits `pane` along `axis`. In a bot workspace, opens Orca's empty split launcher in the
-    /// new pane so the user can pick a new bot chat, terminal, agent, or file.
+    /// new pane so the user can pick a bot conversation, terminal, agent, or file.
     pub(super) fn split_pane(&mut self, pane: PaneId, axis: Axis, cx: &mut Context<Self>) {
         if !self.layout.pane_exists(pane) {
             return;
@@ -335,8 +335,8 @@ impl Shell {
     }
 
     /// `Cmd+Alt+T` (`NewAgentTab`) handler:
-    /// - If inside a launcher pane, selects the default agent (new bot chat) right in that pane.
-    /// - If in a bot workspace, starts a new bot chat directly.
+    /// - If inside a launcher pane, selects the default agent (bot conversation) right in that pane.
+    /// - If in a bot workspace, returns to the bot’s personal conversation.
     /// - Otherwise, launches the default agent in a new tab.
     pub(super) fn on_new_agent_tab_shortcut(&mut self, cx: &mut Context<Self>) {
         if let Some(pane) = self.focused_split_launcher_pane() {
@@ -344,7 +344,7 @@ impl Shell {
             return;
         }
         if let Some(bot) = self.focused_bot().cloned() {
-            self.start_bot_session_on(&bot.host, bot.id, None, cx);
+            self.open_bot_home_on(&bot.host, bot.id, None, cx);
             return;
         }
         if self.link == krill_app_core::link::Link::Up && self.agents.is_some() {
@@ -496,7 +496,7 @@ impl Shell {
 
     fn launcher_default_agent_label(&self, pane: PaneId, agent_id: Option<&str>) -> String {
         if let Some(bot) = self.bot_for_pane(pane) {
-            return krill_app_core::i18n::catalog::bots::SV_NEW_CHAT_WITH_BOT
+            return krill_app_core::i18n::catalog::bots::SV_OPEN_CHAT_WITH_BOT
                 .format(&[("bot", &bot.name)]);
         }
         match agent_id.filter(|id| !id.trim().is_empty()) {
@@ -1553,7 +1553,7 @@ mod tests {
                 Some(LauncherRow::DefaultAgent { agent_id, label })
                     if agent_id == "claude" && label.contains("KrillBot")
             ),
-            "bot split launcher prioritizes New chat with {{bot}}: {rows:?}"
+            "bot split launcher prioritizes Open chat with {{bot}}: {rows:?}"
         );
         assert!(matches!(rows.get(1), Some(LauncherRow::Terminal)));
 
@@ -1642,9 +1642,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn launcher_default_agent_starts_bot_chat_in_place_without_prompt_modal(
-        cx: &mut TestAppContext,
-    ) {
+    fn launcher_reuses_live_bot_home_in_place_without_prompt_modal(cx: &mut TestAppContext) {
         let (shell, vcx, calls, _home) = setup_bot_shell(cx, "new-bot-chat");
         let original_pane = shell.read_with(vcx, |s, _| s.layout.focused().unwrap());
 
@@ -1676,19 +1674,13 @@ mod tests {
         vcx.simulate_click(click_point, Modifiers::default());
         vcx.run_until_parked();
 
-        let recorded = calls.lock().unwrap();
         assert!(
-            recorded.iter().any(|r| matches!(
-                r,
-                BotRpcRequest::StartBotSession {
-                    bot_id,
-                    prompt: None,
-                    ..
-                } if bot_id.as_str() == "bot-1"
-            )),
-            "must start bot session immediately without prompt: {recorded:?}"
+            !calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| matches!(r, BotRpcRequest::StartBotSession { .. }))
         );
-        drop(recorded);
 
         let (visible, still_launcher, session, chat_view) = shell.read_with(vcx, |s, _| {
             (
@@ -1703,7 +1695,7 @@ mod tests {
             !still_launcher,
             "launcher transitions into live bot chat pane"
         );
-        assert_eq!(session, Some(SessionId(500)));
+        assert_eq!(session, Some(SessionId(42)));
         assert_eq!(chat_view, Some(true));
     }
 
@@ -1874,7 +1866,7 @@ mod tests {
         vcx.run_until_parked();
         assert!(!shell.read_with(vcx, |s, _| s.layout.pane_exists(empty_pane)));
 
-        // Split from original -> Cmd+Alt+T launches new bot chat in place
+        // Split from original -> Cmd+Alt+T launches bot conversation in place
         shell.update(vcx, |s, cx| {
             s.split_pane(original_pane, Axis::Horizontal, cx);
         });
@@ -1889,12 +1881,12 @@ mod tests {
             Some(true)
         );
         assert!(
-            calls
+            !calls
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|r| matches!(r, BotRpcRequest::StartBotSession { prompt: None, .. })),
-            "Cmd+Alt+T in launcher starts bot chat without prompt"
+                .any(|r| matches!(r, BotRpcRequest::StartBotSession { .. })),
+            "Cmd+Alt+T in launcher must reuse Home"
         );
 
         // Selecting a different agent profile (codex) from picker launches it in bot home
@@ -1959,19 +1951,23 @@ mod tests {
             "launching guard must prevent duplicate StartBotSession RPCs"
         );
 
-        // Clear launching flag and pick `"claude"` against bot with `"claude-code"` -> starts bot session.
+        // Clear launching flag and pick `"claude"` against bot with `"claude-code"` -> reuses Home.
         shell.update(vcx, |s, cx| {
             s.clear_split_launcher_launching(pane);
             s.launch_agent_in_launcher_pane(pane, "claude".to_owned(), cx);
         });
         vcx.run_until_parked();
         assert!(
-            calls
+            !calls
                 .lock()
                 .unwrap()
                 .iter()
                 .any(|r| matches!(r, BotRpcRequest::StartBotSession { .. })),
             "canonical_id must match claude-code bot when claude is selected"
+        );
+        assert_eq!(
+            shell.read_with(vcx, |s, _| s.layout.session(pane)),
+            Some(SessionId(42))
         );
     }
 

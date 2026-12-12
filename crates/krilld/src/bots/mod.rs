@@ -500,7 +500,12 @@ impl BotsManager {
         let req_kind = bot_rpc_variant_name(&current);
         let mut resp = if let Ok(resp) =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.dispatch_rpc(registry, peer_session, is_observer, current)
+                let reuse_home = caps.as_ref().is_some_and(|tokens| {
+                    tokens
+                        .iter()
+                        .any(|token| token == krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY)
+                });
+                self.dispatch_rpc(registry, peer_session, is_observer, current, reuse_home)
             })) {
             resp
         } else {
@@ -1598,6 +1603,7 @@ impl BotsManager {
         peer_session: Option<SessionId>,
         is_observer: bool,
         req: BotRpcRequest,
+        reuse_home: bool,
     ) -> BotRpcResponse {
         if is_observer && !req.is_read_only() {
             return BotRpcResponse::Error("permission denied".to_owned());
@@ -1993,6 +1999,41 @@ impl BotsManager {
                 // `StartBotSession` / `deliver_or_wake_bot` callers never spawn duplicate Home PTYs.
                 let home_lock = (cwd.is_none()).then(|| self.runtime.home_launch_lock(&bot_id));
                 let _home_guard = home_lock.as_ref().map(|m| lock(m));
+                // A different device may have opened Home since the client's last snapshot.
+                // Resolve under the same launch lock as resume/spawn, never by label or PID.
+                if reuse_home
+                    && cwd.is_none()
+                    && let Some(bot) = &bot_opt
+                {
+                    if bot.paused {
+                        return runtime::BotStartError::Refused(
+                            krill_proto::bots::BotSessionRefusal::bot_paused(&bot.name),
+                        )
+                        .into_rpc_response();
+                    }
+                    if let Some(session_id) = self.runtime.live_session_for_bot_since(
+                        registry,
+                        &bot_id,
+                        bot_created_at_ms,
+                    ) {
+                        if let Some(text) = prompt.as_deref().filter(|s| !s.trim().is_empty())
+                            && let Err(err) = self.runtime.deliver_owner_prompt(
+                                registry,
+                                &self.store,
+                                &bot_id,
+                                session_id,
+                                text,
+                            )
+                        {
+                            return err.into_rpc_response();
+                        }
+                        return BotRpcResponse::SessionStarted {
+                            bot_id,
+                            session_id,
+                            pid: registry.session_pid(session_id).unwrap_or(0),
+                        };
+                    }
+                }
                 // DAEMON-10 / DAEMON-5: When starting a bot's Home chat (no custom cwd) and no
                 // live Home session exists, resume a dormant resumable Home binding and deliver
                 // any initial prompt inside `bot-ready` before releasing `delivery_lock`.
@@ -6027,6 +6068,230 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reuse_home_returns_live_private_session_and_rejects_observer() {
+        let state = temp_state("reuse-home");
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        reg.bind_self_arc();
+        let mgr = BotsManager::new(state.clone(), Arc::downgrade(&reg));
+        let bot = mgr
+            .store
+            .create_bot(
+                CreateBotParams {
+                    name: "Personal".into(),
+                    agent_id: "claude".into(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1000,
+            )
+            .unwrap();
+        mgr.ensure_runtime_rehydrated(&reg);
+        let sid = SessionId(901);
+        let _peer = reg
+            .insert_dummy_session_for_test(sid, state.clone())
+            .unwrap();
+        mgr.runtime
+            .register_live_session_for_test(sid, bot.id.clone(), BotSessionKind::Home, None);
+        let open = || BotRpcRequest::WithCapabilities {
+            capabilities: vec![krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY.into()],
+            request: Box::new(BotRpcRequest::StartBotSession {
+                bot_id: bot.id.clone(),
+                cwd: None,
+                prompt: None,
+            }),
+        };
+        assert!(matches!(
+            mgr.handle_rpc_for_peer(&reg, None, true, open()),
+            BotRpcResponse::Error(_)
+        ));
+        for _ in 0..2 {
+            let response = mgr.handle_rpc(&reg, open());
+            assert!(
+                matches!(response, BotRpcResponse::SessionStarted { session_id, .. } if session_id == sid),
+                "{response:?}"
+            );
+        }
+        assert!(!mgr.runtime.turn_running(sid));
+        assert_eq!(lock(mgr.runtime.sessions_for_test()).len(), 1);
+
+        // Pausing the bot refuses `reuse_home` without spawning or delivering.
+        mgr.store
+            .update_bot(
+                UpdateBotParams {
+                    bot_id: bot.id.clone(),
+                    name: None,
+                    description: None,
+                    emoji: FieldPatch::Unchanged,
+                    avatar: FieldPatch::Unchanged,
+                    agent_id: None,
+                    model: FieldPatch::Unchanged,
+                    effort: FieldPatch::Unchanged,
+                    permission_mode: None,
+                    workspace: FieldPatch::Unchanged,
+                    paused: Some(true),
+                    first_run_completed: None,
+                    notifications: None,
+                    schedules: None,
+                    look_around: None,
+                    memory_tidy: None,
+                    mcp_tools: None,
+                },
+                2000,
+            )
+            .unwrap();
+        assert!(matches!(
+            mgr.handle_rpc(&reg, open()),
+            BotRpcResponse::SessionRefused(_)
+        ));
+        mgr.shutdown();
+        fs::remove_dir_all(state).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn personal_home_coordination_survives_switch_and_resume_without_leaking_to_other_kinds() {
+        let state = temp_state("personal-home-preamble");
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        reg.bind_self_arc();
+        let mgr = BotsManager::new(state.clone(), Arc::downgrade(&reg));
+        let bot = mgr
+            .store
+            .create_bot(
+                CreateBotParams {
+                    name: "Personal".into(),
+                    agent_id: "claude".into(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1000,
+            )
+            .unwrap();
+        let bot_home = mgr.store.bot_home(&bot);
+        fs::create_dir_all(&bot_home).unwrap();
+        mgr.ensure_runtime_rehydrated(&reg);
+
+        let home_sid = SessionId(910);
+        let chat_sid = SessionId(911);
+        let ext_sid = SessionId(912);
+        let group_sid = SessionId(913);
+        mgr.runtime.register_live_session_for_test(
+            home_sid,
+            bot.id.clone(),
+            BotSessionKind::Home,
+            None,
+        );
+        mgr.runtime.register_live_session_for_test(
+            chat_sid,
+            bot.id.clone(),
+            BotSessionKind::Chat,
+            None,
+        );
+        mgr.runtime.register_live_session_for_test(
+            ext_sid,
+            bot.id.clone(),
+            BotSessionKind::External,
+            None,
+        );
+        lock(mgr.runtime.sessions_for_test())
+            .get_mut(&ext_sid)
+            .unwrap()
+            .link_id = Some("slack:C1".into());
+        mgr.runtime.register_live_session_for_test(
+            group_sid,
+            bot.id.clone(),
+            BotSessionKind::Group,
+            Some(("grp-1".into(), "thr-1".into())),
+        );
+
+        let home_switch = mgr
+            .prepare_account_switch_launch(home_sid, SessionId(920), &bot_home)
+            .unwrap()
+            .unwrap();
+        assert!(
+            home_switch
+                .instructions
+                .contains("## Personal conversation")
+        );
+        let home_resume = mgr
+            .prepare_resume_launch(home_sid, SessionId(921), &bot_home, None, 1000)
+            .unwrap()
+            .unwrap();
+        assert!(
+            home_resume
+                .instructions
+                .contains("## Personal conversation")
+        );
+
+        // Self-healing unbound fallback preserves personal Home coordination if and only if stored
+        // instructions had it.
+        let unbound_home = mgr
+            .prepare_resume_launch(
+                SessionId(990),
+                SessionId(991),
+                &bot_home,
+                Some(&home_resume.instructions),
+                1000,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            unbound_home
+                .instructions
+                .contains("## Personal conversation")
+        );
+
+        for (sid, next_switch, next_resume) in [
+            (chat_sid, SessionId(930), SessionId(931)),
+            (ext_sid, SessionId(940), SessionId(941)),
+            (group_sid, SessionId(950), SessionId(951)),
+        ] {
+            let switched = mgr
+                .prepare_account_switch_launch(sid, next_switch, &bot_home)
+                .unwrap()
+                .unwrap();
+            assert!(!switched.instructions.contains("## Personal conversation"));
+            let resumed = mgr
+                .prepare_resume_launch(sid, next_resume, &bot_home, None, 1000)
+                .unwrap()
+                .unwrap();
+            assert!(!resumed.instructions.contains("## Personal conversation"));
+            let unbound_other = mgr
+                .prepare_resume_launch(
+                    SessionId(995),
+                    SessionId(996),
+                    &bot_home,
+                    Some(&resumed.instructions),
+                    1000,
+                )
+                .unwrap()
+                .unwrap();
+            assert!(
+                !unbound_other
+                    .instructions
+                    .contains("## Personal conversation")
+            );
+        }
+
+        mgr.shutdown();
+        fs::remove_dir_all(state).ok();
     }
 
     #[test]

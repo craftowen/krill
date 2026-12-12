@@ -4,9 +4,9 @@
 // native-chat-autoscroll.ts; rendered with Krill design tokens and GPUI.
 
 use super::body::{ChatBodySegment, normalize_code_language, parse_chat_segments_cached};
-use super::work_run;
 use super::work_run::is_other_option_label;
 use super::*;
+use super::{presentation, work_run};
 use gpui::StatefulInteractiveElement as _;
 use gpui::Styled;
 use gpui::prelude::FluentBuilder as _;
@@ -187,6 +187,7 @@ impl Shell {
         }
     }
 
+    #[inline(never)]
     fn append_chat_segments<T: gpui::ParentElement>(
         &mut self,
         mut container: T,
@@ -207,10 +208,49 @@ impl Shell {
             self.chat_bot(style.key)
                 .and_then(|bot| Self::bot_folder_on(&link_host, bot))
         });
-        let segments = parse_chat_segments_cached(text);
+        let log = self.chat.logs.get(style.key);
+        let compact = style.markdown
+            && !self.chat.finds.contains_key(style.key)
+            && log.is_some_and(|l| {
+                !l.detailed_view
+                    && !abs_idx
+                        .checked_sub(l.base_index)
+                        .and_then(|rel| l.items.get(rel))
+                        .is_some_and(|item| item.is_error)
+                    && !l
+                        .request_before(abs_idx)
+                        .is_some_and(presentation::code_requested)
+            });
+        let expanded = log.is_some_and(|l| l.expanded_replies.contains(&abs_idx));
+        let lead = (compact && !style.stream_fade)
+            .then(|| presentation::summary(text))
+            .flatten();
+        let visible = if expanded { text } else { lead.unwrap_or(text) };
+        let segments = parse_chat_segments_cached(visible);
+        let auto_chart = compact
+            && !style.stream_fade
+            && krill_app_core::settings::native_chat_inline_visuals(cx);
+        let split = auto_chart
+            .then(|| presentation::split_comparisons(&segments))
+            .flatten();
+        let segments = split.as_deref().unwrap_or(&segments);
+        let mut has_code = false;
+        let has_prose = compact
+            && segments
+                .iter()
+                .any(|s| matches!(s, ChatBodySegment::Text(t) if !t.trim().is_empty()));
+        let mut has_chart = false;
         for (seg_idx, segment) in segments.iter().enumerate() {
             container = match segment {
                 ChatBodySegment::Text(text) => {
+                    if auto_chart && let Some(chart) = presentation::comparison(text, style.palette)
+                    {
+                        has_chart = true;
+                        if !expanded {
+                            container = container.child(chart);
+                            continue;
+                        }
+                    }
                     let holder = if style.full_width {
                         div().w_full()
                     } else {
@@ -301,6 +341,22 @@ impl Shell {
                         );
                         container = container.child(visual_el);
                         continue;
+                    }
+                    if (has_prose
+                        || (compact
+                            && matches!(
+                                lang.as_ref(),
+                                "sh" | "bash" | "zsh" | "shell" | "powershell" | "console"
+                            )))
+                        && !matches!(
+                            lang.as_ref(),
+                            "text" | "txt" | "plaintext" | "markdown" | "md"
+                        )
+                    {
+                        has_code = true;
+                        if !expanded {
+                            continue;
+                        }
                     }
                     let display_lang = normalize_code_language(lang.as_ref());
                     let is_copied = self.chat.copied_code.as_ref().is_some_and(|(k, target)| {
@@ -506,6 +562,53 @@ impl Shell {
                 }
             };
         }
+        if lead.is_some() || has_code || has_chart {
+            let label = if has_chart && !has_code && lead.is_none() {
+                if expanded {
+                    ctext::SHOW_COMPARISON.get()
+                } else {
+                    ctext::SHOW_TABLE.get()
+                }
+            } else {
+                match (has_code, expanded) {
+                    (true, false) => ctext::SHOW_CODE.get(),
+                    (true, true) => ctext::HIDE_CODE.get(),
+                    (false, false) => ctext::SHOW_REPLY.get(),
+                    (false, true) => ctext::HIDE_REPLY.get(),
+                }
+            };
+            let key = style.key.clone();
+            container = container.child(
+                div().flex().child(
+                    Button::new(SharedString::from(format!(
+                        "chat-reply-expand-{}-{abs_idx}",
+                        pane.get()
+                    )))
+                    .debug_selector(|| "chat-reply-expand".into())
+                    .ghost()
+                    .small()
+                    .icon(if expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .label(label)
+                    .accessibility_label(label)
+                    .text_color(muted_fg)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(log) = this.chat.logs.get_mut(&key)
+                            && log.epoch == epoch
+                        {
+                            if !log.expanded_replies.remove(&abs_idx) {
+                                log.expanded_replies.insert(abs_idx);
+                            }
+                            log.revision = log.revision.wrapping_add(1);
+                            cx.notify();
+                        }
+                    })),
+                ),
+            );
+        }
         container
     }
 }
@@ -618,6 +721,7 @@ impl Shell {
         }
     }
 
+    #[inline(never)]
     fn render_work_run(
         &mut self,
         pane: super::super::PaneId,
@@ -638,35 +742,36 @@ impl Shell {
             .logs
             .get(&key)
             .is_some_and(|log| log.is_run_expanded(run_span));
-        let summary = run.header_label(run_is_live);
-        let active_detail = run.active_detail();
-        let header_text = if run_is_live && !active_detail.is_empty() {
-            format!("{summary} · {active_detail}")
+        let simple = !run_expanded && !self.chat.logs.get(&key).is_some_and(|l| l.detailed_view);
+        let collapsed_label = if simple {
+            ctext::WORK_HISTORY.get().to_owned()
         } else {
-            summary
+            let summary = run.header_label(run_is_live);
+            let active_detail = run.active_detail();
+            if run_is_live && !active_detail.is_empty() {
+                format!("{summary} · {active_detail}")
+            } else {
+                summary
+            }
         };
         let progress = run.progress_label(run_is_live);
-        let failed = run.failed_count_label();
-        let diff_summary = run.diff_summary_label();
+        let failed = if simple {
+            (run.counts.errors > 0)
+                .then(|| ctext::WORK_ERRORS.format(&[("n", &run.counts.errors.to_string())]))
+        } else {
+            run.failed_count_label()
+        };
+        let diff_summary = if simple && run.counts.errors > 0 {
+            None
+        } else {
+            run.diff_summary_label()
+        };
         let run_elapsed_secs = self
             .chat
             .logs
             .get(&key)
             .and_then(|log| log.run_elapsed_secs(run_span.start(), std::time::Instant::now()));
         let elapsed = run_elapsed_secs.map(work_run::format_elapsed_secs);
-        // Orca `NativeChatToolRun` / `NativeChatWorkingStatus`: when collapsed and settled, show
-        // a quiet `"16s 작업 완료 >"` line instead of verbose icon + file/command chain + check.
-        let quiet_collapsed = !run_is_live && !run_expanded && run.counts.errors == 0;
-        let collapsed_label = if quiet_collapsed {
-            if let Some(secs) = run_elapsed_secs {
-                ctext::WORKED_FOR.format(&[("time", &work_run::format_turn_duration(secs))])
-            } else {
-                header_text.clone()
-            }
-        } else {
-            header_text.clone()
-        };
-
         let item_selector = format!("chat-item-{}-{}", pane.get(), run_span.start());
         let debug_selector = item_selector.clone();
         let mut container =
@@ -715,7 +820,7 @@ impl Shell {
                             }
                             cx.notify();
                         }))
-                        .when(!quiet_collapsed, |row| {
+                        .when(!simple, |row| {
                             row.child(div().flex_none().flex().items_center().child(
                                 if run_is_live {
                                     ui::status::status_glyph(
@@ -729,7 +834,7 @@ impl Shell {
                                     gpui_component::Icon::new(run.header_icon())
                                         .with_size(ui::ICON_MD)
                                         .text_color(if run.counts.errors > 0 {
-                                            palette.destructive
+                                            palette.warning
                                         } else {
                                             muted_fg
                                         })
@@ -739,18 +844,12 @@ impl Shell {
                         })
                         .child(
                             div()
-                                .when(quiet_collapsed && diff_summary.is_none(), |d| {
-                                    d.min_w_0().truncate()
-                                })
-                                .when(!quiet_collapsed || diff_summary.is_some(), |d| {
+                                .when(simple && diff_summary.is_none(), |d| d.min_w_0().truncate())
+                                .when(!simple || diff_summary.is_some(), |d| {
                                     d.flex_1().min_w_0().truncate()
                                 })
-                                .text_size(if quiet_collapsed {
-                                    ui::TEXT_SM
-                                } else {
-                                    ui::TEXT_XS
-                                })
-                                .font_weight(if quiet_collapsed {
+                                .text_size(if simple { ui::TEXT_SM } else { ui::TEXT_XS })
+                                .font_weight(if simple {
                                     gpui::FontWeight::NORMAL
                                 } else {
                                     gpui::FontWeight::MEDIUM
@@ -767,7 +866,8 @@ impl Shell {
                                 .children(failed.map(|label| {
                                     div()
                                         .text_size(ui::TEXT_XS)
-                                        .text_color(palette.destructive)
+                                        .debug_selector(|| "chat-intermediate-errors".into())
+                                        .text_color(palette.warning)
                                         .child(label)
                                 }))
                                 .children(diff_summary.map(|label| {
@@ -782,7 +882,7 @@ impl Shell {
                                         .text_color(muted_fg)
                                         .child(label)
                                 }))
-                                .when(!quiet_collapsed, |d| {
+                                .when(!simple, |d| {
                                     d.children(progress.map(|label| {
                                         div()
                                             .font_family(ui::FONT_MONO)
@@ -809,6 +909,56 @@ impl Shell {
                                 ),
                         ),
                 );
+        if run_is_live
+            && let Some(steps) = self.chat.logs.get(&key).and_then(presentation::active_plan)
+        {
+            let current = steps
+                .iter()
+                .position(|s| s.status == "in_progress")
+                .or_else(|| steps.iter().position(|s| s.status == "pending"))
+                .unwrap_or(steps.len());
+            let start = current.saturating_sub(1).min(steps.len().saturating_sub(3));
+            let mut plan = div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .mt_1()
+                .debug_selector(|| "chat-work-plan".into());
+            for step in steps.into_iter().skip(start).take(3) {
+                let (icon, color) = match step.status.as_str() {
+                    "completed" => (IconName::Check, palette.success),
+                    "in_progress" => (IconName::ChevronRight, palette.warning),
+                    _ => (IconName::Circle, muted_fg),
+                };
+                plan = plan.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(
+                            gpui_component::Icon::new(icon)
+                                .with_size(ui::ICON_SM)
+                                .text_color(color),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(ui::TEXT_SM)
+                                .text_color(if step.status == "in_progress" {
+                                    fg
+                                } else {
+                                    muted_fg
+                                })
+                                .child(step.step),
+                        ),
+                );
+            }
+            container = container.child(plan);
+        }
         if run_expanded {
             let mut body_col = div()
                 .ml(gpui::px(7.))
@@ -1161,6 +1311,7 @@ impl Shell {
         clippy::too_many_arguments,
         reason = "chat item rendering needs list scroll handle and agent state"
     )]
+    #[inline(never)]
     fn render_chat_item(
         &mut self,
         pane: super::super::PaneId,
@@ -1171,6 +1322,391 @@ impl Shell {
         is_last_row: bool,
         list_state: &gpui::ListState,
         agent_state: krill_proto::control::AgentState,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if item.kind == ChatItemKind::Assistant {
+            self.render_assistant_chat_item(
+                pane,
+                session,
+                abs_idx,
+                item,
+                row_ix,
+                is_last_row,
+                list_state,
+                agent_state,
+                cx,
+            )
+        } else {
+            self.render_other_chat_item(pane, session, abs_idx, item, cx)
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "assistant item rendering needs list scroll handle and agent state"
+    )]
+    #[inline(never)]
+    fn render_assistant_chat_item(
+        &mut self,
+        pane: super::super::PaneId,
+        session: SessionId,
+        abs_idx: usize,
+        item: &ChatItem,
+        row_ix: usize,
+        is_last_row: bool,
+        list_state: &gpui::ListState,
+        agent_state: krill_proto::control::AgentState,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = (self.layout.host(pane).clone(), session);
+        let palette = ui::palette(cx);
+        let fg = palette.foreground;
+        let muted_fg = palette.muted_foreground;
+        let epoch = self.chat.logs.get(&key).map_or(0, |log| log.epoch);
+        let is_copied = self
+            .chat
+            .copied_item
+            .as_ref()
+            .is_some_and(|(copied_key, idx, at)| {
+                *copied_key == key && *idx == abs_idx && at.elapsed() < Duration::from_secs(2)
+            });
+        let open_file_button = (!item.file_path.is_empty()).then(|| {
+            let open_host = self.layout.host(pane).clone();
+            let raw_path = std::path::PathBuf::from(&item.file_path);
+            let path = if raw_path.is_relative() {
+                self.pane_cwd(pane, cx)
+                    .map_or_else(|| raw_path.clone(), |cwd| cwd.join(&raw_path))
+            } else {
+                raw_path
+            };
+            Button::new(SharedString::from(format!(
+                "chat-open-file-{}-{abs_idx}",
+                pane.get()
+            )))
+            .debug_selector(|| "chat-open-file".into())
+            .label(
+                std::path::Path::new(&item.file_path)
+                    .file_name()
+                    .map_or_else(
+                        || item.file_path.clone(),
+                        |name| name.to_string_lossy().into_owned(),
+                    ),
+            )
+            .max_w(gpui::rems(5.5))
+            .overflow_hidden()
+            .tooltip(item.file_path.clone())
+            .accessibility_label(item.file_path.clone())
+            .ghost()
+            .xsmall()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_file_on_at(open_host.clone(), path.clone(), 1, 1, cx);
+            }))
+        });
+        let copy_button = (!item.text.trim().is_empty()).then(|| {
+            let copy_text = krill_term::select::clean_text(&item.text);
+            let copy_key = key.clone();
+            Button::new(SharedString::from(format!(
+                "chat-copy-{}-{abs_idx}",
+                pane.get()
+            )))
+            .debug_selector(|| "chat-copy-item".into())
+            .icon(if is_copied {
+                IconName::Check
+            } else {
+                IconName::Copy
+            })
+            .tooltip(if is_copied {
+                ctext::COPIED.get()
+            } else {
+                ctext::COPY_MESSAGE.get()
+            })
+            .accessibility_label(if is_copied {
+                ctext::COPIED.get()
+            } else {
+                ctext::COPY_MESSAGE.get()
+            })
+            .ghost()
+            .small()
+            .text_color(if is_copied { palette.success } else { muted_fg })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_text.clone()));
+                this.mark_chat_item_copied(copy_key.clone(), abs_idx, cx);
+                cx.notify();
+            }))
+        });
+        let quote_button = (!item.text.trim().is_empty()).then(|| {
+            let quote_text = krill_term::select::clean_text(&item.text);
+            let quote_key = key.clone();
+            Button::new(SharedString::from(format!(
+                "chat-quote-{}-{abs_idx}",
+                pane.get()
+            )))
+            .debug_selector(|| "chat-quote-item".into())
+            .icon(IconName::Quote)
+            .tooltip(ctext::QUOTE_MESSAGE.get())
+            .accessibility_label(ctext::QUOTE_MESSAGE.get())
+            .ghost()
+            .small()
+            .text_color(muted_fg)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.quote_text_into_chat_composer(&quote_key, &quote_text, window, cx);
+            }))
+        });
+        let item_selector = format!("chat-item-{}-{abs_idx}", pane.get());
+        let debug_selector = item_selector.clone();
+        let body = self.append_chat_segments(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .id(SharedString::from(format!(
+                    "chat-body-{}-{abs_idx}",
+                    pane.get()
+                )))
+                .debug_selector(|| "chat-message-body".into()),
+            &item.text,
+            &SegmentStyle {
+                pane,
+                session,
+                key: &key,
+                abs_idx,
+                markdown: true,
+                stream_fade: is_last_row
+                    && agent_state == krill_proto::control::AgentState::Working,
+                full_width: true,
+                text_size: ui::TEXT_MD,
+                text_color: fg,
+                epoch,
+                palette,
+            },
+            cx,
+        );
+        let time_badge = Self::chat_message_time(pane, abs_idx, &item.at, muted_fg);
+        let latest_response = self
+            .chat
+            .logs
+            .get(&key)
+            .and_then(|log| log.cached_feed.as_ref())
+            .and_then(|feed| feed.latest_assistant_abs_idx())
+            == Some(abs_idx);
+        let show_footer = (!is_last_row
+            || agent_state != krill_proto::control::AgentState::Working)
+            && (time_badge.is_some() || !item.text.trim().is_empty() || !item.file_path.is_empty());
+        let scroll_list = list_state.clone();
+        let scroll_top_btn = Button::new(SharedString::from(format!(
+            "chat-scroll-top-{}-{abs_idx}",
+            pane.get()
+        )))
+        .debug_selector(|| "chat-scroll-top".into())
+        .icon(IconName::ArrowUp)
+        .tooltip(ctext::SCROLL_MESSAGE_TO_TOP.get())
+        .accessibility_label(ctext::SCROLL_MESSAGE_TO_TOP.get())
+        .ghost()
+        .small()
+        .text_color(muted_fg)
+        .on_click(cx.listener(move |_, _, _, cx| {
+            scroll_list.scroll_to(gpui::ListOffset {
+                item_ix: row_ix,
+                offset_in_item: gpui::px(0.),
+            });
+            cx.notify();
+        }));
+        let fork_rewind_busy = self.chat.fork_rewind_tasks.contains_key(&key);
+        let can_fork = self.layout.session(pane).is_some()
+            && self.layout.file(pane).is_none()
+            && self
+                .chat
+                .logs
+                .get(&key)
+                .is_some_and(|log| log.turn_index_for_abs_idx(abs_idx).is_some());
+        let supports_rewind =
+            krill_proto::agent::canonical_id(&self.chat_agent_id(&key, cx)) == "claude";
+        let fork_button = can_fork.then(|| {
+            Button::new(SharedString::from(format!(
+                "chat-fork-{}-{abs_idx}",
+                pane.get()
+            )))
+            .debug_selector(|| "chat-fork-item".into())
+            .icon(IconName::GitFork)
+            .tooltip(ctext::FORK_FROM_RESPONSE_TIP.get())
+            .accessibility_label(ctext::FORK_FROM_RESPONSE.get())
+            .ghost()
+            .small()
+            .disabled(fork_rewind_busy)
+            .text_color(muted_fg)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.fork_chat_from_turn(pane, abs_idx, cx);
+            }))
+        });
+        let rewind_button = (can_fork && supports_rewind).then(|| {
+            Button::new(SharedString::from(format!(
+                "chat-assistant-rewind-{}-{abs_idx}",
+                pane.get()
+            )))
+            .debug_selector(|| "chat-rewind-item".into())
+            .icon(IconName::Undo2)
+            .tooltip(ctext::REWIND_TO_HERE_TIP.get())
+            .accessibility_label(ctext::REWIND_TO_HERE.get())
+            .ghost()
+            .small()
+            .disabled(fork_rewind_busy)
+            .text_color(muted_fg)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.rewind_chat_to_turn(pane, abs_idx, cx);
+            }))
+        });
+        let retry_key = key.clone();
+        let retry_button = Button::new(SharedString::from(format!(
+            "chat-retry-{}-{abs_idx}",
+            pane.get()
+        )))
+        .debug_selector(|| "chat-retry-item".into())
+        .icon(IconName::RotateCcw)
+        .tooltip(ctext::RETRY_TURN.get())
+        .accessibility_label(ctext::RETRY_TURN.get())
+        .ghost()
+        .small()
+        .text_color(muted_fg)
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.retry_assistant_turn(&retry_key, abs_idx, window, cx);
+        }));
+        let meta_group = SharedString::from(format!("chat-assistant-row-{}-{abs_idx}", pane.get()));
+        let turn_settled = !is_last_row || agent_state != krill_proto::control::AgentState::Working;
+        let turn_diff_card = (turn_settled
+            && krill_app_core::settings::native_chat_turn_diff_summary(cx))
+        .then(|| self.render_turn_diff_card(pane, &key, abs_idx, palette, cx))
+        .flatten();
+        let has_pending_prompts = self
+            .chat
+            .pending_prompts
+            .get(&key)
+            .is_some_and(|pending| !pending.is_empty());
+        let idle = matches!(
+            agent_state,
+            krill_proto::control::AgentState::Done | krill_proto::control::AgentState::Unknown
+        );
+        let empty_draft = self
+            .chat
+            .inputs
+            .get(&key)
+            .is_none_or(|(input, _)| input.read(cx).value().is_empty())
+            && self
+                .chat
+                .draft_attachments
+                .get(&key)
+                .is_none_or(Vec::is_empty)
+            && !self.chat.editing_queued.contains(&key)
+            && !self.chat.side_chat_mode.contains_key(&key);
+        let suggestion_chips = (latest_response
+            && is_last_row
+            && idle
+            && empty_draft
+            && turn_settled
+            && !has_pending_prompts
+            && krill_app_core::settings::native_chat_prompt_suggestions(cx))
+        .then(|| self.render_suggestion_chips(pane, &key, abs_idx, palette, cx))
+        .flatten();
+        let pinned = self
+            .chat
+            .logs
+            .get(&key)
+            .is_some_and(|log| log.more_actions == Some(abs_idx));
+        let extra = pinned
+            || item.is_error
+            || self
+                .chat
+                .logs
+                .get(&key)
+                .is_some_and(|log| log.detailed_view);
+        let more_key = key.clone();
+        let more = Button::new(SharedString::from(format!(
+            "chat-more-{}-{abs_idx}",
+            pane.get()
+        )))
+        .debug_selector(|| "chat-reply-actions".into())
+        .icon(IconName::Ellipsis)
+        .ghost()
+        .small()
+        .toggled(pinned)
+        .text_color(muted_fg)
+        .tooltip(ctext::REPLY_ACTIONS.get())
+        .accessibility_label(ctext::REPLY_ACTIONS.get())
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if let Some(log) = this.chat.logs.get_mut(&more_key)
+                && log.epoch == epoch
+            {
+                log.more_actions = (!pinned).then_some(abs_idx);
+                cx.notify();
+            }
+        }));
+        let assistant_el = div()
+            .id(SharedString::from(item_selector))
+            .debug_selector(move || debug_selector.clone())
+            .group(meta_group.clone())
+            .w_full()
+            .min_w_0()
+            .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
+            .pb_4()
+            .flex()
+            .flex_col()
+            .when(item.is_error, |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "chat-reply-failed".into())
+                        .text_size(ui::TEXT_SM)
+                        .text_color(palette.destructive)
+                        .mb_1()
+                        .child(ctext::REPLY_FAILED.get()),
+                )
+            })
+            .child(body)
+            .children(turn_diff_card)
+            .children(show_footer.then(|| {
+                div()
+                    .mt_1()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_wrap()
+                    .children(copy_button)
+                    .when(!extra || pinned, |d| d.child(more))
+                    .children(open_file_button)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .when(!extra, |d| {
+                                d.invisible()
+                                    .group_hover(meta_group.clone(), Styled::visible)
+                            })
+                            .children(quote_button)
+                            .child(retry_button)
+                            .children(fork_button)
+                            .children(rewind_button)
+                            .child(scroll_top_btn),
+                    )
+                    .children(time_badge)
+            }))
+            .children(suggestion_chips);
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .justify_center()
+            .child(assistant_el)
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_other_chat_item(
+        &mut self,
+        pane: super::super::PaneId,
+        session: SessionId,
+        abs_idx: usize,
+        item: &ChatItem,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let key = (self.layout.host(pane).clone(), session);
@@ -1542,199 +2078,7 @@ impl Shell {
                     )
                     .into_any_element();
             }
-            ChatItemKind::Assistant => {
-                let body = self.append_chat_segments(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .id(SharedString::from(format!(
-                            "chat-body-{}-{abs_idx}",
-                            pane.get()
-                        )))
-                        .debug_selector(|| "chat-message-body".into()),
-                    &item.text,
-                    &SegmentStyle {
-                        pane,
-                        session,
-                        key: &key,
-                        abs_idx,
-                        markdown: true,
-                        stream_fade: is_last_row
-                            && agent_state == krill_proto::control::AgentState::Working,
-                        full_width: true,
-                        text_size: ui::TEXT_MD,
-                        text_color: fg,
-                        epoch,
-                        palette,
-                    },
-                    cx,
-                );
-                let time_badge = Self::chat_message_time(pane, abs_idx, &item.at, muted_fg);
-                // Orca's `latestResponse`: the newest reply keeps its actions in view.
-                let latest_response = self
-                    .chat
-                    .logs
-                    .get(&key)
-                    .and_then(|log| log.cached_feed.as_ref())
-                    .and_then(|feed| feed.latest_assistant_abs_idx())
-                    == Some(abs_idx);
-                let show_footer = (!is_last_row
-                    || agent_state != krill_proto::control::AgentState::Working)
-                    && (time_badge.is_some()
-                        || !item.text.trim().is_empty()
-                        || !item.file_path.is_empty());
-                let scroll_list = list_state.clone();
-                let scroll_top_btn = Button::new(SharedString::from(format!(
-                    "chat-scroll-top-{}-{abs_idx}",
-                    pane.get()
-                )))
-                .debug_selector(|| "chat-scroll-top".into())
-                .icon(IconName::ArrowUp)
-                .tooltip(ctext::SCROLL_MESSAGE_TO_TOP.get())
-                .accessibility_label(ctext::SCROLL_MESSAGE_TO_TOP.get())
-                .ghost()
-                .small()
-                .text_color(muted_fg)
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    scroll_list.scroll_to(gpui::ListOffset {
-                        item_ix: row_ix,
-                        offset_in_item: gpui::px(0.),
-                    });
-                    cx.notify();
-                }));
-                // Orca forks "from this response" through its turn's end on any assistant reply.
-                let fork_rewind_busy = self.chat.fork_rewind_tasks.contains_key(&key);
-                let can_fork = self.layout.session(pane).is_some()
-                    && self.layout.file(pane).is_none()
-                    && self
-                        .chat
-                        .logs
-                        .get(&key)
-                        .is_some_and(|log| log.turn_index_for_abs_idx(abs_idx).is_some());
-                let supports_rewind =
-                    krill_proto::agent::canonical_id(&self.chat_agent_id(&key, cx)) == "claude";
-                let fork_button = can_fork.then(|| {
-                    Button::new(SharedString::from(format!(
-                        "chat-fork-{}-{abs_idx}",
-                        pane.get()
-                    )))
-                    .debug_selector(|| "chat-fork-item".into())
-                    .icon(IconName::GitFork)
-                    .tooltip(ctext::FORK_FROM_RESPONSE_TIP.get())
-                    .accessibility_label(ctext::FORK_FROM_RESPONSE.get())
-                    .ghost()
-                    .small()
-                    .disabled(fork_rewind_busy)
-                    .text_color(muted_fg)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.fork_chat_from_turn(pane, abs_idx, cx);
-                    }))
-                });
-                let rewind_button = (can_fork && supports_rewind).then(|| {
-                    Button::new(SharedString::from(format!(
-                        "chat-assistant-rewind-{}-{abs_idx}",
-                        pane.get()
-                    )))
-                    .debug_selector(|| "chat-rewind-item".into())
-                    .icon(IconName::Undo2)
-                    .tooltip(ctext::REWIND_TO_HERE_TIP.get())
-                    .accessibility_label(ctext::REWIND_TO_HERE.get())
-                    .ghost()
-                    .small()
-                    .disabled(fork_rewind_busy)
-                    .text_color(muted_fg)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.rewind_chat_to_turn(pane, abs_idx, cx);
-                    }))
-                });
-                let retry_key = key.clone();
-                let retry_button = Button::new(SharedString::from(format!(
-                    "chat-retry-{}-{abs_idx}",
-                    pane.get()
-                )))
-                .debug_selector(|| "chat-retry-item".into())
-                .icon(IconName::RotateCcw)
-                .tooltip(ctext::RETRY_TURN.get())
-                .accessibility_label(ctext::RETRY_TURN.get())
-                .ghost()
-                .small()
-                .text_color(muted_fg)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.retry_assistant_turn(&retry_key, abs_idx, window, cx);
-                }));
-                let meta_group =
-                    SharedString::from(format!("chat-assistant-row-{}-{abs_idx}", pane.get()));
-
-                let turn_settled =
-                    !is_last_row || agent_state != krill_proto::control::AgentState::Working;
-                let turn_diff_card = (turn_settled
-                    && krill_app_core::settings::native_chat_turn_diff_summary(cx))
-                .then(|| self.render_turn_diff_card(pane, &key, abs_idx, palette, cx))
-                .flatten();
-                let has_pending_prompts = self
-                    .chat
-                    .pending_prompts
-                    .get(&key)
-                    .is_some_and(|pending| !pending.is_empty());
-                let suggestion_chips = (latest_response
-                    && turn_settled
-                    && !has_pending_prompts
-                    && krill_app_core::settings::native_chat_prompt_suggestions(cx))
-                .then(|| self.render_suggestion_chips(pane, &key, abs_idx, palette, cx))
-                .flatten();
-
-                // Orca's `NativeChatAgentControls`: Copy, Quote, Retry, Fork, Rewind, scroll to top, time.
-                // Shown on the latest response, on hover elsewhere.
-                let assistant_el = div()
-                    .id(SharedString::from(item_selector))
-                    .debug_selector(move || debug_selector.clone())
-                    .group(meta_group.clone())
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(body)
-                    .children(turn_diff_card)
-                    .children(show_footer.then(|| {
-                        div()
-                            .mt_1()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .when(!latest_response, |d| {
-                                d.opacity(0.)
-                                    .group_hover(meta_group.clone(), |s| s.opacity(1.))
-                            })
-                            .children(copy_button)
-                            .children(quote_button)
-                            .child(retry_button)
-                            .children(fork_button)
-                            .children(rewind_button)
-                            .children(open_file_button)
-                            .child(scroll_top_btn)
-                            .children(time_badge)
-                    }))
-                    .children(suggestion_chips);
-
-                return div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
-                            .pb_4()
-                            .flex()
-                            .child(assistant_el),
-                    )
-                    .into_any_element();
-            }
+            ChatItemKind::Assistant => return div().into_any_element(),
             ChatItemKind::Reasoning => {
                 let expanded = self
                     .chat
@@ -3336,7 +3680,6 @@ impl Shell {
         muted_fg: gpui::Hsla,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let new_chat_bot = bot_id.clone();
         let settings_bot = bot_id;
         div()
             .id(SharedString::from(format!(
@@ -3352,20 +3695,19 @@ impl Shell {
             .text_color(muted_fg)
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(ui::button_with_tooltip(
-                Button::new(("chat-bot-new-chat", pane.get()))
-                    .debug_selector(move || format!("chat-bot-new-chat-{}", pane.get()))
+                Button::new(("chat-bot-items", pane.get()))
+                    .debug_selector(move || format!("chat-bot-items-{}", pane.get()))
                     .icon(gpui_component::Icon::new(
-                        gpui_kit_assets::IconName::MessageSquarePlus,
+                        gpui_kit_assets::IconName::ListChecks,
                     ))
                     .ghost()
                     .xsmall()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        let host = this.layout.host(pane).clone();
-                        this.start_bot_session_on(&host, new_chat_bot.clone(), None, cx);
+                        this.show_chat_items(pane, cx);
                     })),
-                format!("chat-bot-new-chat-{}", pane.get()),
-                krill_app_core::i18n::catalog::bots::BP_NEW_CHAT.get(),
+                format!("chat-bot-items-{}", pane.get()),
+                krill_app_core::i18n::catalog::bots::TAB_ITEMS.get(),
             ))
             .child(ui::button_with_tooltip(
                 Button::new(("chat-split-right", pane.get()))
@@ -3933,8 +4275,10 @@ impl Shell {
         let face = self
             .chat_bot(&key)
             .map(|bot| self.bot_avatar(bot, 24., ui::RADIUS_SM, palette));
-        let is_live = worked_secs.is_none();
-        let label = if let Some(secs) = worked_secs {
+        let is_live = worked_secs.is_none() && !folds;
+        let label = if folds && worked_secs.is_none() {
+            ctext::WORK_HISTORY.get().to_owned()
+        } else if let Some(secs) = worked_secs {
             ctext::WORKED_FOR.format(&[("time", &work_run::format_turn_duration(secs))])
         } else {
             let elapsed = self.live_turn_elapsed_secs(&key, started_at_secs, cx);
@@ -4948,6 +5292,82 @@ impl Shell {
         )
     }
 
+    /// Include every loaded question, including those omitted from the sampled minimap.
+    #[inline(never)]
+    fn question_outline_button(
+        pane: PaneId,
+        key: &ChatKey,
+        feed: &Arc<work_run::DisplayFeed>,
+        epoch: u64,
+        muted: gpui::Hsla,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+
+        let feed = Arc::clone(feed);
+        let owner = cx.weak_entity();
+        let outline_key = key.clone();
+        Button::new(("chat-outline", pane.get()))
+            .debug_selector(|| "chat-outline".into())
+            .icon(IconName::ListEnd)
+            .tooltip(ctext::QUESTION_OUTLINE.get())
+            .accessibility_label(ctext::QUESTION_OUTLINE.get())
+            .ghost()
+            .small()
+            .text_color(muted)
+            .dropdown_menu(move |menu, _, _| {
+                let mut menu = menu
+                    .max_w(gpui::px(280.))
+                    .max_h(gpui::px(320.))
+                    .scrollable(true);
+                for (num, row, preview) in feed.user_turns() {
+                    let Some(work_run::DisplayRow::Item { item, .. }) = feed.rows().get(*row)
+                    else {
+                        continue;
+                    };
+                    let target = Arc::clone(item);
+                    let shell = owner.clone();
+                    let key = outline_key.clone();
+                    let entry = PopupMenuItem::new(format!("{num}. {preview}"));
+                    menu = menu.item(entry.on_click(move |_, _, cx| {
+                        shell
+                            .update(cx, |this, cx| {
+                                this.jump_to_question(pane, &key, epoch, &target, cx);
+                            })
+                            .ok();
+                    }));
+                }
+                menu
+            })
+            .into_any_element()
+    }
+
+    pub(super) fn jump_to_question(
+        &self,
+        pane: PaneId,
+        key: &ChatKey,
+        epoch: u64,
+        target: &Arc<ChatItem>,
+        cx: &mut Context<Self>,
+    ) {
+        // Older pages can prepend while the menu is open. Resolve the row on click.
+        let Some(list) = self.chat.lists.get(&(pane, key.1)) else {
+            return;
+        };
+        if list.host != key.0 || list.epoch != epoch {
+            return;
+        }
+        if let Some(item_ix) = list.feed.rows().iter().position(
+            |row| matches!(row, work_run::DisplayRow::Item {item, ..} if Arc::ptr_eq(item, target)),
+        ) {
+            list.state.scroll_to(gpui::ListOffset {
+                item_ix,
+                offset_in_item: gpui::px(0.),
+            });
+            cx.notify();
+        }
+    }
+
     #[inline(never)]
     pub(in crate::shell) fn render_pane_chat_overlay(
         &mut self,
@@ -4994,7 +5414,7 @@ impl Shell {
 
         let host = self.layout.host(pane).clone();
         let agent_state = self.session_agent_state(&host, session, cx);
-        let is_bot = self.chat_bot(&key).is_some();
+        let detailed = self.chat.logs.get(&key).is_some_and(|l| l.detailed_view);
         let has_sending_pending = self.chat.prompt_tasks.contains_key(&key)
             || self.chat.pending_prompts.get(&key).is_some_and(|items| {
                 items.iter().any(|item| {
@@ -5034,16 +5454,8 @@ impl Shell {
         let show_live_tail =
             agent_state == krill_proto::control::AgentState::Working || has_sending_pending;
         let stop_cooling_down = self.is_chat_stop_cooldown(&key, cx);
-        // Bot chats fold settled turns behind "Worked for {time} >"; all chats show the live
-        // "Working for {time}" turn bar while a turn is running (Orca parity).
         let fold_live = show_live_tail && !has_unmerged_new_turn;
-        let fold = if is_bot {
-            Some((fold_live, true))
-        } else if fold_live {
-            Some((true, false))
-        } else {
-            None
-        };
+        let fold = Some((fold_live, !detailed));
         if self.chat.logs.get_mut(&key).is_some_and(|log| {
             let changed = log.set_turn_fold(fold);
             log.sync_timing(agent_state, std::time::Instant::now());
@@ -5066,13 +5478,23 @@ impl Shell {
                 }
                 None => (false, 0, 0, work_run::DisplayFeed::empty(), false),
             };
-        let live_activity = show_live_tail
-            .then(|| work_run::describe_live_activity(&display_feed, stop_cooling_down));
+        let live_activity = show_live_tail.then(|| {
+            let mut activity = work_run::describe_live_activity(&display_feed, stop_cooling_down);
+            if !detailed
+                && !stop_cooling_down
+                && !has_unmerged_new_turn
+                && let Some(work_run::DisplayRow::WorkRun(run)) = display_feed.rows().last()
+            {
+                run.plain_activity().clone_into(&mut activity.label);
+            }
+            activity
+        });
         let has_live_turn_bar = display_feed.rows().iter().any(|row| {
             matches!(
                 row,
                 work_run::DisplayRow::TurnBar {
                     worked_secs: None,
+                    folds: false,
                     ..
                 }
             )
@@ -5744,6 +6166,30 @@ impl Shell {
         let is_split = self.layout.visible().len() > 1;
         let focused = self.layout.focused() == Some(pane);
         let chat_bot_id = self.chat_bot(&key).map(|b| b.id.clone());
+        let outline = show_minimap
+            .then(|| Self::question_outline_button(pane, &key, &display_feed, epoch, muted_fg, cx));
+        let mode_key = key.clone();
+        let mode_label = if detailed {
+            ctext::SHOW_SIMPLE_MODE.get()
+        } else {
+            ctext::SHOW_DETAILS_MODE.get()
+        };
+        let mode = Button::new(("chat-mode", pane.get()))
+            .debug_selector(|| "chat-detail-mode".into())
+            .icon(IconName::ListFilter)
+            .tooltip(mode_label)
+            .accessibility_label(mode_label)
+            .toggled(detailed)
+            .ghost()
+            .small()
+            .text_color(muted_fg)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let log = this.chat.logs.entry(mode_key.clone()).or_default();
+                log.detailed_view = !log.detailed_view;
+                log.more_actions = None;
+                log.revision = log.revision.wrapping_add(1);
+                cx.notify();
+            }));
         let top_controls = match chat_bot_id {
             Some(bot_id) => {
                 Self::render_bot_chat_top_controls(pane, bot_id, is_split, muted_fg, cx)
@@ -6010,51 +6456,51 @@ impl Shell {
             .children(exited_banner)
             .children(auth_required_banner)
             .children(worker_auto_close_banner)
+            // P0-3: Dedicated fixed-height (40px) non-overlapping top header bar above the
+            // scroll feed so `home_banner` and `top_controls` have 0px overlap at every
+            // scroll position, split width, and theme.
             .child(
                 div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
+                    .id(SharedString::from(format!(
+                        "chat-top-header-{}",
+                        pane.get()
+                    )))
+                    .debug_selector(|| "chat-top-header".into())
+                    .flex_none()
                     .w_full()
+                    .h_10()
+                    .px_3()
                     .flex()
-                    .flex_col()
-                    // P0-3: Dedicated fixed-height (40px) non-overlapping top header bar above the
-                    // scroll feed so `home_banner` and `top_controls` have 0px overlap at every
-                    // scroll position, split width, and theme.
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
                     .child(
                         div()
-                            .id(SharedString::from(format!(
-                                "chat-top-header-{}",
-                                pane.get()
-                            )))
-                            .debug_selector(|| "chat-top-header".into())
-                            .flex_none()
-                            .w_full()
-                            .h_10()
-                            .px_3()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(div().flex_1().min_w_0())
-                            .children(home_banner)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_end()
-                                    .child(top_controls),
-                            ),
+                            .gap_1()
+                            .child(mode)
+                            .children(outline),
                     )
-                    .child(feed)
-                    .children(find_bar)
-                    .children(self.render_chat_prompt_notices(pane, &key, cx))
-                    .children(resume_toast)
-                    .children(turn_status_line)
-                    .child(composer),
-            );
+                    .children(home_banner)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .child(top_controls),
+                    ),
+            )
+            .child(feed)
+            .children(find_bar)
+            .children(self.render_chat_prompt_notices(pane, &key, cx))
+            .children(resume_toast)
+            .children(turn_status_line)
+            .child(composer);
 
         Some(
             div()
