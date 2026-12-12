@@ -864,6 +864,138 @@ impl Registry {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Request::CaptureEx fields directly"
+    )]
+    fn handle_capture_ex(
+        &self,
+        peer: &Peer,
+        role: Role,
+        session: SessionId,
+        format: control::CaptureFormat,
+        unwrap: bool,
+        scroll_history: bool,
+        max_lines: u32,
+    ) -> Result<Reply, Failure> {
+        if !peer.authorize("capture", session, &self.audit) {
+            return Err(Failure::Denied);
+        }
+        let Some(tap) = self.tap(peer, session) else {
+            return Err(Failure::NoSession);
+        };
+        let limit = usize::try_from(max_lines).unwrap_or(usize::MAX);
+        if scroll_history {
+            if role == Role::Observer {
+                peer.deny("capture-scroll-history", &self.audit);
+                return Err(Failure::Denied);
+            }
+            if lock(&self.state).exited.contains_key(&session)
+                || self.status.get(session).state == control::AgentState::Working
+            {
+                return Err(Failure::BadRequest);
+            }
+            let (_, modes) = tap.screen_text_and_modes();
+            if modes.contains(krill_proto::term_modes::Modes::ALT_SCREEN) {
+                const MAX_SCROLL_STEPS: usize = 16;
+                const STEP_SETTLE: Duration = Duration::from_millis(30);
+                let mut pages_bottom_to_top: Vec<Vec<String>> = Vec::new();
+                let capture_page = |t: &crate::session::Tap| -> Vec<String> {
+                    let (_, raw, _) = t.capture_unwrapped(0);
+                    String::from_utf8_lossy(&raw)
+                        .lines()
+                        .map(str::to_owned)
+                        .collect()
+                };
+                let mut prev = capture_page(&tap);
+                pages_bottom_to_top.push(prev.clone());
+                let mut scrolled_steps = 0usize;
+                for _ in 0..MAX_SCROLL_STEPS {
+                    if tap.write_input(b"\x1b[<64;1;1M", None).is_err() {
+                        break;
+                    }
+                    scrolled_steps += 1;
+                    std::thread::sleep(STEP_SETTLE);
+                    let next = capture_page(&tap);
+                    if next == prev {
+                        break;
+                    }
+                    pages_bottom_to_top.push(next.clone());
+                    prev = next;
+                }
+                for _ in 0..scrolled_steps {
+                    tap.write_input(b"\x1b[<65;1;1M", None).ok();
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let merged = merge_scrolled_pages(&pages_bottom_to_top);
+                let mut truncated = false;
+                let slice = if limit > 0 && merged.len() > limit {
+                    truncated = true;
+                    merged
+                        .get(merged.len().saturating_sub(limit)..)
+                        .unwrap_or_default()
+                } else {
+                    merged.as_slice()
+                };
+                let mut kept_rev: Vec<&str> = Vec::with_capacity(slice.len());
+                let mut total = 0usize;
+                for line in slice.iter().rev() {
+                    let need = line.len().saturating_add(1);
+                    if total.saturating_add(need) > control::MAX_CAPTURE {
+                        truncated = true;
+                        break;
+                    }
+                    total = total.saturating_add(need);
+                    kept_rev.push(line.as_str());
+                }
+                kept_rev.reverse();
+                let mut out = String::with_capacity(total.max(1));
+                for line in kept_rev {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+                if out.is_empty() {
+                    out.push('\n');
+                }
+                let (seq, _, _) = tap.capture_unwrapped(1);
+                return Ok(Reply::CapturedEx {
+                    seq: seq.0,
+                    bytes: out.into_bytes(),
+                    truncated,
+                });
+            }
+        }
+        if unwrap && format == control::CaptureFormat::Plain {
+            let (seq, bytes, truncated) = tap.capture_unwrapped(limit);
+            return Ok(Reply::CapturedEx {
+                seq: seq.0,
+                bytes,
+                truncated,
+            });
+        }
+        let (seq, bytes) = tap.capture_cli(format).map_err(|e| os(&e))?;
+        if limit > 0 && format == control::CaptureFormat::Plain {
+            let text = String::from_utf8_lossy(&bytes);
+            let all: Vec<&str> = text.lines().collect();
+            let truncated = all.len() > limit;
+            let start = all.len().saturating_sub(limit);
+            let mut out = all.get(start..).unwrap_or_default().join("\n");
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            return Ok(Reply::CapturedEx {
+                seq: seq.0,
+                bytes: out.into_bytes(),
+                truncated,
+            });
+        }
+        Ok(Reply::CapturedEx {
+            seq: seq.0,
+            bytes,
+            truncated: false,
+        })
+    }
+
     /// 루트가 에이전트 셸 복귀 래퍼인 세션인가([`Entry::wrapped`]).
     #[cfg(unix)]
     pub(crate) fn wrapped(&self, id: SessionId) -> bool {
@@ -1344,9 +1476,8 @@ impl Registry {
             let reply = if peer.scope.full() && role != Role::Observer {
                 match &self.store {
                     Some(store) => match request {
-                        HistoryRequest::Clear if !lock(&self.ids).ensure_ready() => {
-                            HistoryReply::Failed(Failure::Os(libc::EIO))
-                        }
+                        // ENOSPC resilience: clearing recording history must stay reachable even
+                        // when the session ID journal cannot write due to a full disk.
                         HistoryRequest::Clear => match store.clear() {
                             Ok(()) => HistoryReply::Cleared,
                             Err(e) => HistoryReply::Failed(os(&e)),
@@ -1746,6 +1877,21 @@ impl Registry {
                 .explain_agent_session(peer, session)
                 .map(|report| Reply::AgentExplain(Box::new(report))),
             Request::AgentRules(action) => self.handle_agent_rules(peer, role, action),
+            Request::CaptureEx {
+                session,
+                format,
+                unwrap,
+                scroll_history,
+                max_lines,
+            } => self.handle_capture_ex(
+                peer,
+                role,
+                session,
+                format,
+                unwrap,
+                scroll_history,
+                max_lines,
+            ),
             Request::WaitStatus { session } => self
                 .tap(peer, session)
                 .ok_or(Failure::NoSession)
@@ -9295,6 +9441,28 @@ fn is_terminal_control_seq(payload: &[u8]) -> bool {
     false
 }
 
+/// Merge viewport snapshots captured from bottom (`pages[0]`) to top (`pages.last()`) into a
+/// single chronological top-to-bottom line sequence, deduplicating overlapping scroll regions.
+fn merge_scrolled_pages(pages_bottom_to_top: &[Vec<String>]) -> Vec<String> {
+    let mut merged: Vec<String> = Vec::new();
+    for page in pages_bottom_to_top.iter().rev() {
+        if merged.is_empty() {
+            merged.extend(page.iter().cloned());
+            continue;
+        }
+        let max_overlap = merged.len().min(page.len());
+        let mut overlap = 0usize;
+        for k in (1..=max_overlap).rev() {
+            if merged.get(merged.len().saturating_sub(k)..) == page.get(..k) {
+                overlap = k;
+                break;
+            }
+        }
+        merged.extend(page.iter().skip(overlap).cloned());
+    }
+    merged
+}
+
 fn clip_explain_text(input: &str, max_bytes: usize) -> String {
     if input.len() <= max_bytes {
         return input.to_owned();
@@ -9325,6 +9493,10 @@ fn read_only(req: &Request) -> bool {
             | Request::SessionAccounts
             | Request::CaptureSince { .. }
             | Request::Capture { .. }
+            | Request::CaptureEx {
+                scroll_history: false,
+                ..
+            }
             | Request::GitChanges { .. }
             | Request::WorktreeRefs { .. }
             | Request::WaitStatus { .. }

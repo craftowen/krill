@@ -2429,3 +2429,31 @@ fn tier1_agent_explain_live_offline_and_osc_7501_7577() {
 
     d.ok(&["kill", &sid]);
 }
+
+#[test]
+fn tier1_read_unwrap_joins_wrapped_lines_over_daemon() {
+    let d = Daemon::new("tier1-read-unwrap");
+    let long_url = format!("https://example.com/{}", "a".repeat(90));
+    let cmd = format!("printf '{long_url}\\nDONE_MARKER\\n'; sleep 30");
+    let sid = d
+        .ok(&["new", "--", "/bin/sh", "-c", &cmd])
+        .trim()
+        .to_owned();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut unwrapped = String::new();
+    while Instant::now() < deadline {
+        let out = d.ok(&["read", &sid, "--unwrap"]);
+        if out.contains("DONE_MARKER") {
+            unwrapped = out;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    assert!(
+        unwrapped.lines().any(|line| line.contains(&long_url)),
+        "expected unwrapped logical line containing full URL, got: {unwrapped:?}"
+    );
+    let last_one = d.ok(&["read", &sid, "--unwrap", "--lines", "1"]);
+    assert_eq!(last_one.trim(), "DONE_MARKER");
+    d.ok(&["kill", &sid]);
+}

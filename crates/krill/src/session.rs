@@ -956,6 +956,8 @@ fn read(target: &Target, args: &[OsString]) -> Result<()> {
     let (session, rest) = args.split_first().ok_or_else(usage)?;
     let session = id(session)?;
     let mut lines_limit: Option<usize> = None;
+    let mut unwrap = false;
+    let mut scroll_history = false;
     let mut it = rest.iter();
     while let Some(arg) = it.next() {
         match arg.to_str() {
@@ -968,22 +970,41 @@ fn read(target: &Target, args: &[OsString]) -> Result<()> {
                     .ok_or_else(usage)?;
                 lines_limit = Some(n);
             }
+            Some("--unwrap") => unwrap = true,
+            Some("--scroll-history") => scroll_history = true,
             _ => return Err(usage()),
         }
     }
     let mut c = connect(target, FEAT_CONTROL | FEAT_CLI)?;
-    let (_, bytes) = capture(&mut c.stream, session, CaptureFormat::Plain)?;
-    let output = if let Some(limit) = lines_limit {
-        let text = String::from_utf8_lossy(&bytes);
-        let all: Vec<&str> = text.lines().collect();
-        let start = all.len().saturating_sub(limit);
-        let mut s = all.get(start..).unwrap_or_default().join("\n");
-        if !s.is_empty() {
-            s.push('\n');
+    let output = if unwrap || scroll_history {
+        let max_lines = lines_limit.map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX));
+        match request(
+            &mut c.stream,
+            &Request::CaptureEx {
+                session,
+                format: CaptureFormat::Plain,
+                unwrap,
+                scroll_history,
+                max_lines,
+            },
+        )? {
+            Reply::CapturedEx { bytes, .. } => bytes,
+            _ => return Err(fail("unexpected capture reply")),
         }
-        s.into_bytes()
     } else {
-        bytes
+        let (_, bytes) = capture(&mut c.stream, session, CaptureFormat::Plain)?;
+        if let Some(limit) = lines_limit {
+            let text = String::from_utf8_lossy(&bytes);
+            let all: Vec<&str> = text.lines().collect();
+            let start = all.len().saturating_sub(limit);
+            let mut s = all.get(start..).unwrap_or_default().join("\n");
+            if !s.is_empty() {
+                s.push('\n');
+            }
+            s.into_bytes()
+        } else {
+            bytes
+        }
     };
     match io::stdout().lock().write_all(&output) {
         Ok(()) => Ok(()),

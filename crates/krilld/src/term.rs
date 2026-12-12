@@ -1407,6 +1407,22 @@ impl Engine {
         )
     }
 
+    /// Capture hot scrollback + visible screen joining `Flags::WRAPLINE` soft-wrapped rows.
+    pub(crate) fn capture_unwrapped(&self, max_lines: usize) -> (Vec<u8>, bool) {
+        let history = if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            Vec::new()
+        } else {
+            let len = self.history_len();
+            if len > 0 {
+                self.history_rows(0, len).1
+            } else {
+                Vec::new()
+            }
+        };
+        let screen = self.screen();
+        crate::cli::capture_unwrapped(&history, &screen, max_lines)
+    }
+
     /// 화면에 아직 반영되지 않은 sync 버퍼 또는 미완성 제어·UTF-8 꼬리.
     pub(crate) fn capture_rewind(&self) -> usize {
         let sync = self.parser.sync_bytes_count();

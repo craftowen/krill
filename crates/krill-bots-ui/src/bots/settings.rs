@@ -118,6 +118,8 @@ pub(super) struct SettingsState {
     pub(super) tidy_review: bool,
     /// The bot agent's own models (Agent and model), by agent.
     pub(super) agent_models: Option<(String, krill_proto::bots::BotAgentModels)>,
+    /// Timestamp (unix ms) when `agent_models` was last fetched (15-minute TTL).
+    pub(super) agent_models_fetched_at: Option<u64>,
     pub(super) models_loading_for: Option<String>,
     /// Last `ListAgentModels` RPC failure reason by canonical agent id (cleared on success/retry).
     pub(super) models_error: Option<(String, String)>,

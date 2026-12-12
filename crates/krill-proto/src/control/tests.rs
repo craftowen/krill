@@ -1983,3 +1983,24 @@ fn tier1_pillar4_agent_explain_and_rules_wire_roundtrip() {
     assert_eq!(postcard::to_stdvec(&rules_reply).unwrap()[0], 43);
     roundtrip(&rules_reply);
 }
+
+#[test]
+fn tier1_pillar5_capture_ex_wire_roundtrip() {
+    let req = Request::CaptureEx {
+        session: SessionId(11),
+        format: CaptureFormat::Plain,
+        unwrap: true,
+        scroll_history: true,
+        max_lines: 200,
+    };
+    assert_eq!(postcard::to_stdvec(&req).unwrap()[0], 40);
+    roundtrip(&req);
+
+    let reply = Reply::CapturedEx {
+        seq: 99,
+        bytes: b"unwrapped logical line\n".to_vec(),
+        truncated: true,
+    };
+    assert_eq!(postcard::to_stdvec(&reply).unwrap()[0], 44);
+    roundtrip(&reply);
+}

@@ -355,6 +355,8 @@ pub enum CleanupKeepCause {
     ArchiveScript,
     Removing,
     FolderWorkspaceSibling,
+    OpenPr,
+    BotHold,
 }
 
 impl CleanupKeepCause {
@@ -387,6 +389,8 @@ impl CleanupKeepCause {
             Self::ArchiveScript => "has an archive script",
             Self::Removing => "already being removed",
             Self::FolderWorkspaceSibling => "another repository in this workspace is still in use",
+            Self::OpenPr => "open pull request",
+            Self::BotHold => "in use by a bot",
         }
     }
 }
@@ -523,6 +527,8 @@ pub struct WorktreePolicyFacts {
     pub has_nested_worktrees: bool,
     pub has_live_session: bool,
     pub session_state_unknown: bool,
+    pub has_bot_hold: bool,
+    pub has_open_pr: bool,
     pub has_active_git_operation: bool,
     pub git_status_unknown: bool,
     pub has_uncommitted_changes: bool,
@@ -730,6 +736,26 @@ pub fn evaluate_worktree_policy(
             None,
         );
     }
+    if facts.has_bot_hold {
+        return keep_verdict(
+            facts,
+            CleanupKeepCause::BotHold,
+            Some(reason),
+            None,
+            Vec::new(),
+            None,
+        );
+    }
+    if facts.has_open_pr {
+        return keep_verdict(
+            facts,
+            CleanupKeepCause::OpenPr,
+            Some(reason),
+            None,
+            Vec::new(),
+            None,
+        );
+    }
     if facts.has_active_git_operation {
         return keep_verdict(
             facts,
@@ -900,6 +926,41 @@ impl OrchestrationWorktreeUse {
                 .parent_of(&key)
                 .is_some_and(|parent| parent != key)
     }
+}
+
+/// Collects all workspace paths and home folders currently bound to configured bots under
+/// `<state_dir>/bots/bots.json` so workspace cleanup never deletes a bot's active folder.
+#[must_use]
+pub fn bot_held_worktrees(state_dir: &Path) -> BTreeSet<PathBuf> {
+    let bots_root = state_dir.join("bots");
+    let index_path = bots_root.join("bots.json");
+    let Ok(bytes) = std::fs::read(&index_path) else {
+        return BTreeSet::new();
+    };
+    let Ok(bots) = serde_json::from_slice::<Vec<crate::bots::BotConfig>>(&bytes) else {
+        return BTreeSet::new();
+    };
+    let mut held = BTreeSet::new();
+    for bot in bots {
+        if let Some(ws) = bot
+            .workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            held.insert(PathBuf::from(ws));
+        }
+        let folder = bot.folder.trim();
+        if !folder.is_empty() {
+            let folder_path = Path::new(folder);
+            if folder_path.is_absolute() {
+                held.insert(folder_path.to_path_buf());
+            } else {
+                held.insert(bots_root.join(folder_path));
+            }
+        }
+    }
+    held
 }
 
 #[cfg(test)]
@@ -1152,5 +1213,49 @@ mod tests {
         assert!(!extra.is_released_child_worker(&child, false, &worktrees));
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn tier1_cleanup_protects_open_pr_and_bot_held_worktrees() {
+        let policy = WorkspaceCleanupPolicy {
+            merged: CleanupRule::toggle(true),
+            inactive: CleanupRule::inactive(true, 7, CleanupInactiveAction::Delete),
+            ..WorkspaceCleanupPolicy::default()
+        };
+        let mut open_pr = base_facts();
+        open_pr.is_merged = false;
+        open_pr.idle_days = 14;
+        open_pr.has_open_pr = true;
+        let v_pr = evaluate_worktree_policy(&open_pr, &policy, false);
+        assert_eq!(v_pr.action, CleanupAction::Keep);
+        assert_eq!(v_pr.keep_cause, Some(CleanupKeepCause::OpenPr));
+
+        let mut bot_held = base_facts();
+        bot_held.has_bot_hold = true;
+        let v_bot = evaluate_worktree_policy(&bot_held, &policy, false);
+        assert_eq!(v_bot.action, CleanupAction::Keep);
+        assert_eq!(v_bot.keep_cause, Some(CleanupKeepCause::BotHold));
+
+        // Verify bot_held_worktrees reads <state_dir>/bots/bots.json.
+        let dir = std::env::temp_dir().join(format!("tier1-bot-hold-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join("bots")).unwrap();
+        let mut bot = crate::bots::BotConfig::new(
+            crate::bots::BotId::new("bot-1").unwrap(),
+            "Helper Bot",
+            "claude",
+            1,
+        )
+        .unwrap();
+        bot.workspace = Some("/tmp/my-bot-wt".to_owned());
+        std::fs::write(
+            dir.join("bots/bots.json"),
+            serde_json::to_vec(&vec![bot]).unwrap(),
+        )
+        .unwrap();
+        let held = bot_held_worktrees(&dir);
+        assert!(held.contains(&PathBuf::from("/tmp/my-bot-wt")));
+        assert!(held.contains(&dir.join("bots/helper-bot")));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

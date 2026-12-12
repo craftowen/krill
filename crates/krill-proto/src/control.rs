@@ -301,6 +301,15 @@ pub enum Request {
     },
     /// Inspect, reload, or atomically install Ed25519-signed agent rules (MK-091 / Tier 1 Pillar 4).
     AgentRules(AgentRulesRequest),
+    /// Extended bounded screen capture supporting soft-wrap unwrapping (`WRAPLINE`) and opt-in
+    /// idle alt-screen scroll-history capture (Tier 1 Pillar 5).
+    CaptureEx {
+        session: SessionId,
+        format: CaptureFormat,
+        unwrap: bool,
+        scroll_history: bool,
+        max_lines: u32,
+    },
 }
 
 /// Default maximum wait for human typing / unsent composer draft before injecting a prompt.
@@ -1573,6 +1582,13 @@ pub enum Reply {
     AgentExplain(Box<AgentExplainReport>),
     /// [`Request::AgentRules`]의 응답.
     AgentRules(AgentRulesReply),
+    /// [`Request::CaptureEx`]의 응답.
+    CapturedEx {
+        seq: u64,
+        #[serde(deserialize_with = "capture_bytes")]
+        bytes: Vec<u8>,
+        truncated: bool,
+    },
 }
 
 /// Maximum number of diagnostic string entries attached to an explain trace.

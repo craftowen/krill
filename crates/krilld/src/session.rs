@@ -820,6 +820,17 @@ impl Tap {
         Ok((seq, bytes))
     }
 
+    /// Capture hot scrollback + viewport with `Flags::WRAPLINE` soft-wrap unwrapping.
+    pub fn capture_unwrapped(&self, max_lines: usize) -> (Seq, Vec<u8>, bool) {
+        let live = self.0.live();
+        let (bytes, truncated) = live.engine.capture_unwrapped(max_lines);
+        let rewind = u64::try_from(live.engine.capture_rewind()).unwrap_or(u64::MAX);
+        let seq = Seq(live.seq.saturating_sub(rewind));
+        drop(live);
+        self.wait(|p| p.end >= seq.0 || p.closed);
+        (seq, bytes, truncated)
+    }
+
     #[cfg(all(test, unix))]
     pub(crate) fn lock_live_for_test(&self) -> impl Drop + '_ {
         self.0.live()

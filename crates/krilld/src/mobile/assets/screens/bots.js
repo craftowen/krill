@@ -4912,14 +4912,15 @@ if (!bot) return null;
 const canon = bot.agent_id === "antigravity" ? "agy" : bot.agent_id || "";
 const rawModel = String(bot.model || "").trim();
 let eff = String(bot.effort || "").trim().toLowerCase();
-const cached = botModelCatalogs.get(canon) || [];
-if (canon && rawModel && !cached.length && !botModelCatalogPending.has(canon) && ready()) {
+const cachedEntry = getBotModelCatalogEntry(canon);
+const cached = cachedEntry?.items || [];
+if (canon && rawModel && (!cachedEntry || !cachedEntry.fresh) && !botModelCatalogPending.has(canon) && ready()) {
 botModelCatalogPending.add(canon);
 rpcHost(ctx, null, { action: "bots.models", agent_id: canon })
 .then((res) => {
 const listItems = Array.isArray(res?.models) ? res.models : [];
 if (listItems.length) {
-botModelCatalogs.set(canon, listItems);
+setBotModelCatalog(canon, listItems);
 if (!ctx.signal.aborted) chatHandle?.update?.();
 }
 })
@@ -4954,7 +4955,7 @@ const canon = bot.agent_id === "antigravity" ? "agy" : bot.agent_id || "";
 if (!canon) return { supported: false, items: [] };
 const res = await rpcHost(ctx, null, { action: "bots.models", agent_id: canon });
 const rawList = Array.isArray(res?.models) ? res.models : [];
-if (rawList.length) botModelCatalogs.set(canon, rawList);
+if (rawList.length) setBotModelCatalog(canon, rawList);
 const defaultEfforts =
 canon === "claude"
 ? ["low", "medium", "high", "max"]
@@ -5011,7 +5012,7 @@ items,
 async function onPickBotModel({ model, effort, silentSync = false }) {
 if (!bot) return { applied: false, reason: t("Bot not found") };
 const canon = canonicalBotAgent(bot.agent_id || "");
-const cached = botModelCatalogs.get(canon) || [];
+const cached = getBotModelCatalogEntry(canon)?.items || [];
 const allowedEffs = allowedEffortsForAgent(canon);
 let nextModel = String(model ?? bot.model ?? "").trim();
 let nextEffort =
@@ -5056,7 +5057,19 @@ effort: meta?.effort || nextEffort || null,
 };
 }
 const lastKnownBotSessions = new Map();
+const BOT_MODEL_CATALOG_TTL_MS = 15 * 60 * 1000;
 const botModelCatalogs = new Map();
+const getBotModelCatalogEntry = (canon) => {
+const entry = botModelCatalogs.get(canon);
+if (!entry || !Array.isArray(entry.items)) return null;
+return {
+items: entry.items,
+fresh: Date.now() - Number(entry.fetchedAt || 0) < BOT_MODEL_CATALOG_TTL_MS,
+};
+};
+const setBotModelCatalog = (canon, items) => {
+botModelCatalogs.set(canon, { items, fetchedAt: Date.now() });
+};
 const botModelCatalogPending = new Set();
 let loaded = false;
 let wasReady = ready();
@@ -5841,7 +5854,7 @@ const effTarget = wantEffort || parsed.effort || "";
 fillEfforts(canon, effTarget, modelSelect.value, listItems);
 }
 };
-const cachedList = botModelCatalogs.get(canon);
+const cachedList = getBotModelCatalogEntry(canon)?.items;
 if (cachedList?.length) {
 applyList(cachedList, selectedModel, selectedEffort);
 } else {
@@ -5868,7 +5881,7 @@ rpcHost(ctx, null, { action: "bots.models", agent_id: agentId })
 if (ctx.signal.aborted || sheetSignal?.aborted || seq !== modelSeq) return;
 const listItems = Array.isArray(res?.models) ? res.models : [];
 if (!listItems.length && currentModelItems.length) return;
-if (listItems.length) botModelCatalogs.set(canon, listItems);
+if (listItems.length) setBotModelCatalog(canon, listItems);
 applyList(
 listItems,
 userTouchedModel ? modelSelect.value : selectedModel,
@@ -7038,19 +7051,20 @@ cfgGroup.append(statusRow);
 const agentRow = el("div", undefined, "bots-row");
 const agentMain = el("div", undefined, "bots-row-main");
 const canonAgent = bot.agent_id === "antigravity" ? "agy" : bot.agent_id || "";
-const cachedModels = botModelCatalogs.get(canonAgent) || null;
+const cachedEntry = getBotModelCatalogEntry(canonAgent);
+const cachedModels = cachedEntry?.items || null;
 const agentSummary = el(
 "small",
 formatBotProviderSummary(bot, cachedModels, t),
 "muted",
 );
-if (canonAgent && bot.model && !cachedModels && !botModelCatalogPending.has(canonAgent) && ready()) {
+if (canonAgent && bot.model && (!cachedEntry || !cachedEntry.fresh) && !botModelCatalogPending.has(canonAgent) && ready()) {
 botModelCatalogPending.add(canonAgent);
 rpcHost(ctx, null, { action: "bots.models", agent_id: canonAgent })
 .then((res) => {
 const listItems = Array.isArray(res?.models) ? res.models : [];
 if (listItems.length) {
-botModelCatalogs.set(canonAgent, listItems);
+setBotModelCatalog(canonAgent, listItems);
 if (!ctx.signal.aborted && bot && (bot.agent_id === "antigravity" ? "agy" : bot.agent_id) === canonAgent) {
 agentSummary.textContent = formatBotProviderSummary(bot, listItems, t);
 }

@@ -831,6 +831,13 @@ fn run_policy_cleanup_with_inputs(
             );
             let has_live_session = cli_has_live_session_in(&wt_canon, &canonical_live_cwds);
 
+            let wt_key = krill_proto::orchestration::worktree_key(&entry.path);
+            let bot_held = state_dir
+                .map(krill_proto::workspace_cleanup::bot_held_worktrees)
+                .unwrap_or_default();
+            let has_bot_hold = bot_held
+                .iter()
+                .any(|p| krill_proto::path::equivalent(p, &entry.path));
             let mut facts = WorktreePolicyFacts {
                 repo: main_path.clone(),
                 repo_name: repo_name.clone(),
@@ -842,6 +849,7 @@ fn run_policy_cleanup_with_inputs(
                 has_nested_worktrees: has_nested,
                 has_live_session,
                 session_state_unknown,
+                has_bot_hold,
                 is_released_orchestration_worker: worker_use.is_released_child_worker(
                     &entry.path,
                     is_main,
@@ -851,16 +859,17 @@ fn run_policy_cleanup_with_inputs(
             };
 
             if !is_main && !has_nested {
-                let wt_key = krill_proto::orchestration::worktree_key(&entry.path);
                 facts.is_already_archived = wt_store
                     .statuses
                     .get(&wt_key)
                     .is_some_and(|st| st.eq_ignore_ascii_case("archived"));
-                let pr_merged = wt_store
+                let pr_state = wt_store
                     .pr_states
                     .get(&wt_key)
-                    .and_then(|s| CleanupPrState::parse(s))
-                    == Some(CleanupPrState::Merged);
+                    .and_then(|s| CleanupPrState::parse(s));
+                let pr_merged = pr_state == Some(CleanupPrState::Merged);
+                facts.has_open_pr =
+                    matches!(pr_state, Some(CleanupPrState::Open | CleanupPrState::Draft));
                 let last_active = wt_store
                     .updated_at
                     .get(&wt_key)
@@ -1102,11 +1111,25 @@ fn cli_recheck_before_action(
         None => (false, true),
     };
     let is_main = krill_proto::path::equivalent(&original.path, &original.repo);
+    let wt_store = state_dir
+        .and_then(|dir| WorktreeStore::load(dir).ok())
+        .unwrap_or_default();
+    let wt_key = krill_proto::orchestration::worktree_key(&original.path);
+    let has_open_pr = matches!(
+        wt_store
+            .pr_states
+            .get(&wt_key)
+            .and_then(|s| CleanupPrState::parse(s)),
+        Some(CleanupPrState::Open | CleanupPrState::Draft)
+    );
+    let has_bot_hold = state_dir
+        .map(krill_proto::workspace_cleanup::bot_held_worktrees)
+        .is_some_and(|set| {
+            set.iter()
+                .any(|p| krill_proto::path::equivalent(p, &original.path))
+        });
     let still_released_worker = original.reason == Some(CleanupRuleReason::OrchestrationWorker)
         && {
-            let wt_store = state_dir
-                .and_then(|dir| WorktreeStore::load(dir).ok())
-                .unwrap_or_default();
             let worker_use = state_dir.map_or_else(OrchestrationWorktreeUse::default, |dir| {
                 OrchestrationWorktreeUse::from_dispatches(
                     &OrchestrationStore::load(dir).unwrap_or_default().dispatches,
@@ -1123,6 +1146,8 @@ fn cli_recheck_before_action(
         is_main,
         has_live_session,
         session_state_unknown,
+        has_bot_hold,
+        has_open_pr,
         has_active_git_operation: cli_has_active_git_operation(&original.repo, &original.path),
         is_merged: original.reason == Some(CleanupRuleReason::Merged),
         is_unchanged_from_base: original.reason == Some(CleanupRuleReason::Unchanged),

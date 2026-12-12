@@ -27,6 +27,10 @@ use gpui::{Context, FontWeight, SharedString, Window, div, prelude::*, px};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit_assets::IconName;
+use krill_proto::workspace_cleanup::{
+    CleanupInactiveAction, CleanupKeepWhen, WORKSPACE_CLEANUP_INACTIVE_DEFAULT_DAYS,
+    WORKSPACE_CLEANUP_UNCHANGED_DEFAULT_DAYS,
+};
 use krill_proto::worktree_space::{
     CleanupFilter, CleanupPrFilter, CleanupPrState, CleanupReport, CleanupSummary, IdleDaysPreset,
     SpaceReport, WorktreeCleanupCandidate, WorktreeSpaceEntry, filter_cleanup_candidates,
@@ -36,6 +40,45 @@ use krill_proto::worktree_space::{
 use super::{SettingsView, layout, state_dir};
 use crate::i18n::catalog::settings as text;
 use crate::ui::BadgeTone;
+
+/// Disk usage threshold for `<state_dir>/sessions` recordings above which the Disk settings tab
+/// surfaces a calm warning banner suggesting clearing history (5 GiB).
+pub const HISTORY_CLEANUP_BANNER_THRESHOLD_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+/// Bounded non-recursive-symlink byte count of terminal recording files under `<state_dir>/sessions`.
+pub(crate) fn scan_history_bytes(dir: Option<&Path>) -> Option<u64> {
+    const MAX_ENTRIES: usize = 50_000;
+    let sessions = dir?.join("sessions");
+    if !sessions.is_dir() {
+        return Some(0);
+    }
+    let mut total = 0u64;
+    let mut visited = 0usize;
+    let mut stack = vec![sessions];
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            visited += 1;
+            if visited > MAX_ENTRIES {
+                return Some(total);
+            }
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    Some(total)
+}
 
 /// `krill` CLI 실행기: `krill` 뒤 인자를 받아 표준출력 바이트를 돌려준다. 테스트는 가짜 JSON을 주입한다.
 #[derive(Clone)]
@@ -289,6 +332,10 @@ pub struct Panel {
     pub cleaning: bool,
     /// 직전 일괄 클린업 실행 요약.
     pub last_summary: Option<CleanupSummary>,
+    /// `<state_dir>/sessions` 터미널 녹화 기록 용량(바이트). 5 GiB 이상이면 정리 제안 배너를 표시한다.
+    pub history_bytes: Option<u64>,
+    /// 녹화 기록 비우기(`krill history clear`) 진행 중 여부.
+    pub history_clearing: bool,
     /// 오류 메시지.
     pub error: Option<SharedString>,
 }
@@ -441,13 +488,19 @@ impl SettingsView {
             .ok();
         }));
         let repos = self.space.repos_override.clone();
+        let dir = state_dir(cx);
         let generation = self.space.generation;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let res = cx
+            let (res, hist_bytes) = cx
                 .background_executor()
-                .spawn(async move { fetch_space(&run, repos.as_deref()) })
+                .spawn(async move {
+                    (
+                        fetch_space(&run, repos.as_deref()),
+                        scan_history_bytes(dir.as_deref()),
+                    )
+                })
                 .await;
             this.update(cx, |this, cx| {
                 if this.space.generation != generation {
@@ -456,7 +509,48 @@ impl SettingsView {
                 this.space.scanning = false;
                 this.space.scan_slow = false;
                 this.space.scan_grace = None;
+                this.space.history_bytes = hist_bytes;
                 this.apply_space_result(res);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Run `krill history clear` in the background to reclaim terminal recording disk space.
+    pub fn clear_recording_history(&mut self, cx: &mut Context<Self>) {
+        if self.space.history_clearing {
+            return;
+        }
+        let Some(run) = self.space_runner(cx) else {
+            return;
+        };
+        self.space.history_clearing = true;
+        self.space.error = None;
+        let dir = state_dir(cx);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let (res, hist_bytes) = cx
+                .background_executor()
+                .spawn(async move {
+                    let args: Vec<OsString> = vec!["history".into(), "clear".into()];
+                    let r = run.raw(&args);
+                    let bytes = scan_history_bytes(dir.as_deref());
+                    (r, bytes)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.space.history_clearing = false;
+                this.space.history_bytes = hist_bytes;
+                if let Err(err) = res {
+                    this.space.error = Some(
+                        text::SPACE_ERROR
+                            .format(&[("error", &err.to_string())])
+                            .into(),
+                    );
+                }
                 cx.notify();
             })
             .ok();
@@ -683,6 +777,15 @@ impl SettingsView {
                     .debug_selector(|| "admin-space-error".into()),
             );
         }
+        if let Some(hist) = self
+            .space
+            .history_bytes
+            .filter(|&b| b >= HISTORY_CLEANUP_BANNER_THRESHOLD_BYTES)
+        {
+            section = section.child(self.render_history_cleanup_banner(p, hist, cx));
+        }
+
+        let policy_section = self.render_cleanup_policy_section(p, cx);
 
         let empty_card = || {
             layout::card(p)
@@ -695,16 +798,18 @@ impl SettingsView {
         let Some(report) = &self.space.report else {
             // 첫 스캔은 문구로 덮지 않고 최종 모양의 빈 행을 보인다(§7.0).
             return if self.space.scanning {
-                section.child(Self::render_space_blanks(p))
+                section
+                    .child(Self::render_space_blanks(p))
+                    .child(policy_section)
             } else {
-                section.child(empty_card())
+                section.child(empty_card()).child(policy_section)
             };
         };
 
         section = section.child(Self::render_space_chips(p, report));
         let rows = self.space.rows();
         if rows.is_empty() {
-            return section.child(empty_card());
+            return section.child(empty_card()).child(policy_section);
         }
 
         section = section.child(self.render_cleanup_filters(p, small, cx));
@@ -758,6 +863,359 @@ impl SettingsView {
                     .as_ref()
                     .map(|summary| Self::render_cleanup_result(p, summary)),
             )
+            .child(policy_section)
+    }
+
+    /// 5 GiB 이상 녹화 기록이 쌓였을 때 표시하는 경고 배너 및 원클릭 정리 버튼.
+    fn render_history_cleanup_banner(
+        &self,
+        p: &crate::ui::Palette,
+        bytes: u64,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let clear_btn = crate::ui::button_with_reserved_label(
+            "admin-disk-clear-history",
+            text::DISK_HISTORY_CLEAR_BTN.get(),
+            text::DISK_HISTORY_CLEARING.get(),
+            self.space.history_clearing,
+        )
+        .small()
+        .outline()
+        .disabled(self.space.history_clearing)
+        .debug_selector(|| "admin-disk-clear-history".into())
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.clear_recording_history(cx);
+        }));
+        div()
+            .id("admin-disk-history-banner")
+            .debug_selector(|| "admin-disk-history-banner".into())
+            .w_full()
+            .min_w_0()
+            .px_3()
+            .py_2()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(p.warning.opacity(0.35))
+            .bg(p.warning.opacity(0.1))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .xsmall()
+                            .text_color(p.warning),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(crate::ui::TEXT_XS)
+                            .text_color(p.foreground)
+                            .child(
+                                text::DISK_HISTORY_BANNER.format(&[("size", &format_bytes(bytes))]),
+                            ),
+                    ),
+            )
+            .child(clear_btn)
+    }
+
+    /// 전역 `Settings.workspace_cleanup_policy` 편집 UI(로컬 파일 보호 기준 + 5개 규칙 토글·기간·동작).
+    fn render_cleanup_policy_section(
+        &self,
+        p: &crate::ui::Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let search_focus = self.search_focus.clone();
+        let policy = super::current(cx).workspace_cleanup_policy.normalize();
+        let unchanged_days = policy
+            .unchanged
+            .effective_after_days(WORKSPACE_CLEANUP_UNCHANGED_DEFAULT_DAYS);
+        let inactive_days = policy
+            .inactive
+            .effective_after_days(WORKSPACE_CLEANUP_INACTIVE_DEFAULT_DAYS);
+        let inactive_action = policy.inactive.effective_inactive_action();
+
+        let keep_when_row = crate::ui::group_row()
+            .child(search_focus.label(
+                p,
+                text::CLEANUP_POLICY_KEEP_WHEN.get(),
+                text::CLEANUP_POLICY_KEEP_WHEN_DESC.get(),
+            ))
+            .child(
+                layout::controls().child(layout::segmented_control(
+                    p,
+                    [
+                        (
+                            CleanupKeepWhen::Uncommitted,
+                            "cleanup-policy-keep-uncommitted",
+                            text::CLEANUP_POLICY_KEEP_UNCOMMITTED.get(),
+                        ),
+                        (
+                            CleanupKeepWhen::AnyLocalFiles,
+                            "cleanup-policy-keep-any-local",
+                            text::CLEANUP_POLICY_KEEP_ANY_LOCAL.get(),
+                        ),
+                    ]
+                    .into_iter()
+                    .map(|(choice, id_str, label)| {
+                        layout::segment(p, id_str, label, policy.keep_when == choice)
+                            .debug_selector(move || id_str.into())
+                            .on_click(move |_, _, cx| {
+                                super::edit(cx, move |s| {
+                                    s.workspace_cleanup_policy.keep_when = choice;
+                                });
+                            })
+                    }),
+                )),
+            );
+
+        let merged_row = crate::ui::group_row()
+            .child(search_focus.label(
+                p,
+                text::CLEANUP_POLICY_MERGED.get(),
+                text::CLEANUP_POLICY_MERGED_DESC.get(),
+            ))
+            .child(
+                layout::controls().child(
+                    layout::switch(
+                        p,
+                        "cleanup-policy-merged",
+                        policy.merged.enabled,
+                        false,
+                        move |next, _, cx| {
+                            super::edit(cx, move |s| {
+                                s.workspace_cleanup_policy.merged.enabled = next;
+                            });
+                        },
+                    )
+                    .aria_label(text::CLEANUP_POLICY_MERGED.get()),
+                ),
+            );
+
+        let unchanged_row = crate::ui::group_row()
+            .child(search_focus.label(
+                p,
+                text::CLEANUP_POLICY_UNCHANGED.get(),
+                text::CLEANUP_POLICY_UNCHANGED_DESC.get(),
+            ))
+            .child(
+                layout::controls()
+                    .child(layout::segmented_control(
+                        p,
+                        [
+                            (
+                                1_u32,
+                                "cleanup-policy-unchanged-1d",
+                                text::CLEANUP_POLICY_DAYS_1.get(),
+                            ),
+                            (
+                                3_u32,
+                                "cleanup-policy-unchanged-3d",
+                                text::CLEANUP_POLICY_DAYS_3.get(),
+                            ),
+                            (
+                                7_u32,
+                                "cleanup-policy-unchanged-7d",
+                                text::CLEANUP_POLICY_DAYS_7.get(),
+                            ),
+                            (
+                                14_u32,
+                                "cleanup-policy-unchanged-14d",
+                                text::CLEANUP_POLICY_DAYS_14.get(),
+                            ),
+                        ]
+                        .into_iter()
+                        .map(|(days, id_str, label)| {
+                            layout::segment(p, id_str, label, unchanged_days == days)
+                                .debug_selector(move || id_str.into())
+                                .on_click(move |_, _, cx| {
+                                    super::edit(cx, move |s| {
+                                        s.workspace_cleanup_policy.unchanged.after_days =
+                                            Some(days);
+                                    });
+                                })
+                        }),
+                    ))
+                    .child(
+                        layout::switch(
+                            p,
+                            "cleanup-policy-unchanged",
+                            policy.unchanged.enabled,
+                            false,
+                            move |next, _, cx| {
+                                super::edit(cx, move |s| {
+                                    s.workspace_cleanup_policy.unchanged.enabled = next;
+                                });
+                            },
+                        )
+                        .aria_label(text::CLEANUP_POLICY_UNCHANGED.get()),
+                    ),
+            );
+
+        let inactive_row = crate::ui::group_row()
+            .child(search_focus.label(
+                p,
+                text::CLEANUP_POLICY_INACTIVE.get(),
+                text::CLEANUP_POLICY_INACTIVE_DESC.get(),
+            ))
+            .child(
+                layout::controls()
+                    .child(layout::segmented_control(
+                        p,
+                        [
+                            (
+                                7_u32,
+                                "cleanup-policy-inactive-7d",
+                                text::CLEANUP_POLICY_DAYS_7.get(),
+                            ),
+                            (
+                                14_u32,
+                                "cleanup-policy-inactive-14d",
+                                text::CLEANUP_POLICY_DAYS_14.get(),
+                            ),
+                            (
+                                30_u32,
+                                "cleanup-policy-inactive-30d",
+                                text::CLEANUP_POLICY_DAYS_30.get(),
+                            ),
+                            (
+                                90_u32,
+                                "cleanup-policy-inactive-90d",
+                                text::CLEANUP_POLICY_DAYS_90.get(),
+                            ),
+                        ]
+                        .into_iter()
+                        .map(|(days, id_str, label)| {
+                            layout::segment(p, id_str, label, inactive_days == days)
+                                .debug_selector(move || id_str.into())
+                                .on_click(move |_, _, cx| {
+                                    super::edit(cx, move |s| {
+                                        s.workspace_cleanup_policy.inactive.after_days = Some(days);
+                                    });
+                                })
+                        }),
+                    ))
+                    .child(layout::segmented_control(
+                        p,
+                        [
+                            (
+                                CleanupInactiveAction::Archive,
+                                "cleanup-policy-inactive-archive",
+                                text::CLEANUP_POLICY_ACTION_ARCHIVE.get(),
+                            ),
+                            (
+                                CleanupInactiveAction::Delete,
+                                "cleanup-policy-inactive-delete",
+                                text::CLEANUP_POLICY_ACTION_DELETE.get(),
+                            ),
+                        ]
+                        .into_iter()
+                        .map(|(action, id_str, label)| {
+                            layout::segment(p, id_str, label, inactive_action == action)
+                                .debug_selector(move || id_str.into())
+                                .on_click(move |_, _, cx| {
+                                    super::edit(cx, move |s| {
+                                        s.workspace_cleanup_policy.inactive.action = Some(action);
+                                    });
+                                })
+                        }),
+                    ))
+                    .child(
+                        layout::switch(
+                            p,
+                            "cleanup-policy-inactive",
+                            policy.inactive.enabled,
+                            false,
+                            move |next, _, cx| {
+                                super::edit(cx, move |s| {
+                                    s.workspace_cleanup_policy.inactive.enabled = next;
+                                });
+                            },
+                        )
+                        .aria_label(text::CLEANUP_POLICY_INACTIVE.get()),
+                    ),
+            );
+
+        let automations_row = crate::ui::group_row()
+            .child(search_focus.label(
+                p,
+                text::CLEANUP_POLICY_AUTOMATIONS.get(),
+                text::CLEANUP_POLICY_AUTOMATIONS_DESC.get(),
+            ))
+            .child(
+                layout::controls().child(
+                    layout::switch(
+                        p,
+                        "cleanup-policy-automations",
+                        policy.automation_runs.enabled,
+                        false,
+                        move |next, _, cx| {
+                            super::edit(cx, move |s| {
+                                s.workspace_cleanup_policy.automation_runs.enabled = next;
+                            });
+                        },
+                    )
+                    .aria_label(text::CLEANUP_POLICY_AUTOMATIONS.get()),
+                ),
+            );
+
+        let workers_row = crate::ui::group_row()
+            .child(search_focus.label(
+                p,
+                text::CLEANUP_POLICY_WORKERS.get(),
+                text::CLEANUP_POLICY_WORKERS_DESC.get(),
+            ))
+            .child(
+                layout::controls().child(
+                    layout::switch(
+                        p,
+                        "cleanup-policy-workers",
+                        policy.orchestration_workers.enabled,
+                        false,
+                        move |next, _, cx| {
+                            super::edit(cx, move |s| {
+                                s.workspace_cleanup_policy.orchestration_workers.enabled = next;
+                            });
+                        },
+                    )
+                    .aria_label(text::CLEANUP_POLICY_WORKERS.get()),
+                ),
+            );
+
+        div()
+            .id("admin-cleanup-policy-section")
+            .debug_selector(|| "admin-cleanup-policy-section".into())
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(crate::ui::TEXT_XS)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.muted_foreground)
+                    .child(text::CLEANUP_POLICY_SECTION.get()),
+            )
+            .child(crate::ui::group(
+                p,
+                [
+                    keep_when_row,
+                    merged_row,
+                    unchanged_row,
+                    inactive_row,
+                    automations_row,
+                    workers_row,
+                ],
+            ))
     }
 
     fn render_space_blanks(p: &crate::ui::Palette) -> gpui::Stateful<gpui::Div> {

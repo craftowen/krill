@@ -5934,3 +5934,69 @@ fn control_connection_transitions_directly_to_screen_attach_stream() {
     drop(client);
     thread.join().unwrap();
 }
+
+#[test]
+fn tier1_enospc_history_clear_succeeds_when_ids_unready_and_merge_scrolled_pages() {
+    use krill_proto::history::{HistoryReply, HistoryRequest};
+    use std::os::unix::net::UnixStream;
+
+    // 1. merge_scrolled_pages deduplicates overlapping alt-screen scroll snapshots.
+    let pages = vec![
+        vec!["l3".into(), "l4".into(), "l5".into()],
+        vec!["l1".into(), "l2".into(), "l3".into(), "l4".into()],
+    ];
+    assert_eq!(
+        merge_scrolled_pages(&pages),
+        vec!["l1", "l2", "l3", "l4", "l5"]
+    );
+
+    // 2. HistoryRequest::Clear still succeeds and reclaims sessions/ files when SessionIds
+    //    cannot bootstrap/write (simulating ENOSPC / unwritable ID journal).
+    let root = std::env::temp_dir().join(format!("tier1-enospc-clear-{}", std::process::id()));
+    std::fs::remove_dir_all(&root).ok();
+    std::fs::create_dir_all(root.join("sessions/99.noindex")).unwrap();
+    let rec_file = root.join("sessions/99.noindex/00000000000000000000.zst");
+    std::fs::write(&rec_file, vec![0xab; 4096]).unwrap();
+
+    let reg = Arc::new(Registry::new(None, Some(&root)));
+    let bad_root = root.join("not-a-dir");
+    std::fs::write(&bad_root, b"occupied").unwrap();
+    *lock(&reg.ids) =
+        crate::registry::session_ids::SessionIds::open(Some(&bad_root), std::iter::empty());
+    assert!(!lock(&reg.ids).ensure_ready());
+
+    let (server, mut client) = UnixStream::pair().unwrap();
+    let reg_bg = Arc::clone(&reg);
+    let thread = std::thread::spawn(move || {
+        let hello = ServerHello {
+            proto_min: ipc::PROTO_MIN,
+            proto_max: ipc::PROTO_MAX,
+            features: ipc::FEATURES,
+            build: "test".into(),
+            instance_id: 42,
+        };
+        reg_bg.serve(server, &hello).ok();
+    });
+
+    let (kind, body) = ipc::read_frame(&mut client).unwrap().unwrap();
+    ServerHello::decode(kind, &body).unwrap();
+    let ch = krill_proto::daemon::client_hello(ipc::ClientRole::Cli, "enospc-clear-test");
+    client.write_all(&ch.encode().unwrap()).unwrap();
+
+    client
+        .write_all(&HistoryRequest::Clear.encode().unwrap())
+        .unwrap();
+    let (rk, rb) = ipc::read_frame(&mut client).unwrap().unwrap();
+    assert_eq!(
+        HistoryReply::decode(rk, &rb).unwrap(),
+        HistoryReply::Cleared
+    );
+    assert!(
+        !rec_file.exists(),
+        "HistoryRequest::Clear must reclaim recording files even when ids journal is unready"
+    );
+
+    drop(client);
+    thread.join().unwrap();
+    std::fs::remove_dir_all(&root).ok();
+}
