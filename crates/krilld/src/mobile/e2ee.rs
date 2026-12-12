@@ -39,6 +39,33 @@ impl fmt::Debug for Channel {
         f.debug_struct("Channel").finish_non_exhaustive()
     }
 }
+
+/// 방향 분리 송신 암호기. 수신 복호화와 잠금을 공유하지 않아 송신 백프레셔가 입력 처리를 막지 않는다.
+pub struct Sealer(Cipher);
+impl fmt::Debug for Sealer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sealer").finish_non_exhaustive()
+    }
+}
+impl Sealer {
+    pub fn seal(&mut self, plaintext: &[u8]) -> io::Result<Vec<u8>> {
+        self.0.seal(plaintext)
+    }
+}
+
+/// 방향 분리 수신 복호기.
+pub struct Opener(Cipher);
+impl fmt::Debug for Opener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Opener").finish_non_exhaustive()
+    }
+}
+impl Opener {
+    pub fn open(&mut self, frame: &[u8]) -> io::Result<Vec<u8>> {
+        self.0.open(frame)
+    }
+}
+
 struct Cipher {
     key: aead::LessSafeKey,
     prefix: [u8; 4],
@@ -57,54 +84,14 @@ impl Channel {
         };
         Ok(Self { send, receive })
     }
+    pub fn split(self) -> (Sealer, Opener) {
+        (Sealer(self.send), Opener(self.receive))
+    }
     pub fn seal(&mut self, plaintext: &[u8]) -> io::Result<Vec<u8>> {
-        if plaintext.len() > MAX_PLAINTEXT {
-            return Err(invalid());
-        }
-        let seq = self.send.next.ok_or_else(invalid)?;
-        self.send.next = seq.checked_add(1);
-        let mut data = plaintext.to_vec();
-        self.send
-            .key
-            .seal_in_place_append_tag(
-                nonce(self.send.prefix, seq),
-                aead::Aad::from(seq.to_le_bytes()),
-                &mut data,
-            )
-            .map_err(|_| invalid())?;
-        let mut out = Vec::with_capacity(data.len().saturating_add(8));
-        out.extend_from_slice(&seq.to_le_bytes());
-        out.extend(data);
-        Ok(out)
+        self.send.seal(plaintext)
     }
     pub fn open(&mut self, frame: &[u8]) -> io::Result<Vec<u8>> {
-        if !(24..=MAX_PLAINTEXT.saturating_add(24)).contains(&frame.len()) {
-            return Err(invalid());
-        }
-        let seq = u64::from_le_bytes(
-            frame
-                .get(..8)
-                .and_then(|s| s.try_into().ok())
-                .ok_or_else(invalid)?,
-        );
-        let next = self.receive.next.ok_or_else(invalid)?;
-        if seq < next {
-            return Err(invalid());
-        }
-        let mut data = frame.get(8..).ok_or_else(invalid)?.to_vec();
-        let plaintext = self
-            .receive
-            .key
-            .open_in_place(
-                nonce(self.receive.prefix, seq),
-                aead::Aad::from(seq.to_le_bytes()),
-                &mut data,
-            )
-            .map_err(|_| invalid())?;
-        let len = plaintext.len();
-        data.truncate(len);
-        self.receive.next = seq.checked_add(1);
-        Ok(data)
+        self.receive.open(frame)
     }
 }
 impl Cipher {
@@ -119,6 +106,53 @@ impl Cipher {
             prefix,
             next: Some(0),
         })
+    }
+    fn seal(&mut self, plaintext: &[u8]) -> io::Result<Vec<u8>> {
+        if plaintext.len() > MAX_PLAINTEXT {
+            return Err(invalid());
+        }
+        let seq = self.next.ok_or_else(invalid)?;
+        self.next = seq.checked_add(1);
+        let mut data = plaintext.to_vec();
+        self.key
+            .seal_in_place_append_tag(
+                nonce(self.prefix, seq),
+                aead::Aad::from(seq.to_le_bytes()),
+                &mut data,
+            )
+            .map_err(|_| invalid())?;
+        let mut out = Vec::with_capacity(data.len().saturating_add(8));
+        out.extend_from_slice(&seq.to_le_bytes());
+        out.extend(data);
+        Ok(out)
+    }
+    fn open(&mut self, frame: &[u8]) -> io::Result<Vec<u8>> {
+        if !(24..=MAX_PLAINTEXT.saturating_add(24)).contains(&frame.len()) {
+            return Err(invalid());
+        }
+        let seq = u64::from_le_bytes(
+            frame
+                .get(..8)
+                .and_then(|s| s.try_into().ok())
+                .ok_or_else(invalid)?,
+        );
+        let next = self.next.ok_or_else(invalid)?;
+        if seq < next {
+            return Err(invalid());
+        }
+        let mut data = frame.get(8..).ok_or_else(invalid)?.to_vec();
+        let plaintext = self
+            .key
+            .open_in_place(
+                nonce(self.prefix, seq),
+                aead::Aad::from(seq.to_le_bytes()),
+                &mut data,
+            )
+            .map_err(|_| invalid())?;
+        let len = plaintext.len();
+        data.truncate(len);
+        self.next = seq.checked_add(1);
+        Ok(data)
     }
 }
 fn nonce(prefix: [u8; 4], seq: u64) -> aead::Nonce {
@@ -160,6 +194,17 @@ mod tests {
         let back = b.seal(b"screen").unwrap();
         assert_eq!(a.open(&back).unwrap(), b"screen");
         assert!(a.open(&valid).is_err());
+    }
+    #[test]
+    fn split_sealer_and_opener_preserve_bidirectional_sequence() {
+        let (a, b) = pair();
+        let (mut a_seal, mut a_open) = a.split();
+        let (mut b_seal, mut b_open) = b.split();
+        let msg = a_seal.seal(b"after-split").unwrap();
+        assert_eq!(b_open.open(&msg).unwrap(), b"after-split");
+        let reply = b_seal.seal(b"reply-split").unwrap();
+        assert_eq!(a_open.open(&reply).unwrap(), b"reply-split");
+        assert!(a_open.open(&reply).is_err());
     }
     #[test]
     fn new_challenge_and_direction_separate_keys() {

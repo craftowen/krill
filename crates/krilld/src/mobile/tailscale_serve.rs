@@ -10,18 +10,27 @@ use std::process::{Child, Command, ExitCode, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const READY_TIMEOUT: Duration = Duration::from_secs(35);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(12);
+const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(90);
+const HEALTH_RETRY_DELAY: Duration = Duration::from_secs(2);
+const SLEEP_JUMP: Duration = Duration::from_secs(5);
+const HANDOVER_WAIT: Duration = Duration::from_secs(4);
 const GUARD_LOG_LIMIT: usize = 4096;
 
 #[derive(Debug, Clone)]
 enum Progress {
-    Preparing,
+    Preparing(Option<String>),
     Ready(String),
-    Failed(String, Instant),
+    Failed {
+        message: String,
+        failed_at: Instant,
+        config_error: bool,
+    },
 }
 #[derive(Debug)]
 pub(super) struct Serve {
@@ -35,8 +44,13 @@ impl Drop for Serve {
     }
 }
 impl Serve {
-    pub(super) fn start(port: u16, origin: String, dir: Option<PathBuf>) -> io::Result<Self> {
-        let progress = Arc::new(Mutex::new(Progress::Preparing));
+    pub(super) fn start(
+        port: u16,
+        origin: String,
+        dir: Option<PathBuf>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> io::Result<Self> {
+        let progress = Arc::new(Mutex::new(Progress::Preparing(None)));
         let cancelled = Arc::new(AtomicBool::new(false));
         let state = Arc::clone(&progress);
         let stop = Arc::clone(&cancelled);
@@ -44,15 +58,23 @@ impl Serve {
             .name("mobile-tailscale".into())
             .stack_size(256 * 1024)
             .spawn(move || {
-                if let Err(error) = serve(port, &origin, dir.as_deref(), &state, &stop) {
+                if let Err(error) = serve(port, &origin, dir.as_deref(), &state, &stop, &*wake) {
                     let reason = classify_serve_failure_reason(&error);
-                    tracing::warn!(reason, port, "mobile tailscale HTTPS serve failed");
-                    *lock(&state) = Progress::Failed(
-                        format!(
+                    let config_error = is_config_failure(reason);
+                    tracing::warn!(
+                        reason,
+                        config_error,
+                        port,
+                        "mobile tailscale HTTPS serve failed"
+                    );
+                    *lock(&state) = Progress::Failed {
+                        message: format!(
                             "Tailscale HTTPS setup failed: {error}. Check that Tailscale is running and HTTPS certificates are enabled for your tailnet, then create a new QR code."
                         ),
-                        Instant::now(),
-                    );
+                        failed_at: Instant::now(),
+                        config_error,
+                    };
+                    wake();
                 }
             })?;
         Ok(Self {
@@ -61,8 +83,24 @@ impl Serve {
             cancelled,
         })
     }
+    #[cfg(test)]
     pub(super) fn retry_due(&self) -> bool {
-        matches!(&*lock(&self.progress), Progress::Failed(_, failed) if failed.elapsed() >= Duration::from_secs(30))
+        self.retry_due_after(Duration::from_secs(30))
+    }
+    pub(super) fn retry_due_after(&self, delay: Duration) -> bool {
+        matches!(
+            &*lock(&self.progress),
+            Progress::Failed { failed_at, .. } if failed_at.elapsed() >= delay
+        )
+    }
+    pub(super) fn is_config_error(&self) -> bool {
+        matches!(
+            &*lock(&self.progress),
+            Progress::Failed {
+                config_error: true,
+                ..
+            }
+        )
     }
     pub(super) fn matches_port(&self, port: u16) -> bool {
         self.port == port
@@ -81,9 +119,17 @@ impl Serve {
             _ => None,
         }
     }
+    /// 준비 중이거나 완료된 Tailscale Serve 출처(짧은 재시작 동안 기존 PWA의 WS 업그레이드 403 방지).
+    pub(super) fn active_origin(&self) -> Option<String> {
+        match &*lock(&self.progress) {
+            Progress::Ready(origin) => Some(origin.clone()),
+            Progress::Preparing(origin) => origin.clone(),
+            Progress::Failed { .. } => None,
+        }
+    }
     pub(super) fn error(&self) -> Option<String> {
         match &*lock(&self.progress) {
-            Progress::Failed(error, _) => Some(error.clone()),
+            Progress::Failed { message, .. } => Some(message.clone()),
             _ => None,
         }
     }
@@ -295,57 +341,90 @@ fn binary_and_status() -> io::Result<(PathBuf, Value)> {
     Err(last_error
         .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Tailscale CLI was not found")))
 }
-fn occupied_ports(config: &Value, ports: &mut HashSet<u16>) {
-    if let Some(tcp) = config.get("TCP").and_then(Value::as_object) {
-        ports.extend(tcp.keys().filter_map(|port| port.parse::<u16>().ok()));
-    }
-    for key in ["Web", "AllowFunnel"] {
-        if let Some(entries) = config.get(key).and_then(Value::as_object) {
-            ports.extend(
-                entries
-                    .keys()
-                    .filter_map(|authority| authority.rsplit_once(':')?.1.parse::<u16>().ok()),
-            );
+fn collect_ports(
+    config: &Value,
+    persistent: &mut HashSet<u16>,
+    foreground: &mut HashSet<u16>,
+    in_foreground: bool,
+) {
+    {
+        let target = if in_foreground {
+            &mut *foreground
+        } else {
+            &mut *persistent
+        };
+        if let Some(tcp) = config.get("TCP").and_then(Value::as_object) {
+            target.extend(tcp.keys().filter_map(|port| port.parse::<u16>().ok()));
+        }
+        for key in ["Web", "AllowFunnel"] {
+            if let Some(entries) = config.get(key).and_then(Value::as_object) {
+                target.extend(
+                    entries
+                        .keys()
+                        .filter_map(|authority| authority.rsplit_once(':')?.1.parse::<u16>().ok()),
+                );
+            }
         }
     }
-    if let Some(foreground) = config.get("Foreground").and_then(Value::as_object) {
-        for child in foreground.values() {
-            occupied_ports(child, ports);
+    if let Some(fg) = config.get("Foreground").and_then(Value::as_object) {
+        for child in fg.values() {
+            collect_ports(child, persistent, foreground, true);
         }
     }
 }
-fn choose_port(config: &Value, preferred: Option<u16>) -> io::Result<u16> {
-    let mut occupied = HashSet::new();
-    occupied_ports(config, &mut occupied);
-    preferred
+
+/// 포트를 고르고, `preferred`가 영구 설정이 아닌 Foreground 세션에만 일시 점유돼 있는지 함께 반환한다.
+fn choose_port_detail(config: &Value, preferred: Option<u16>) -> io::Result<(u16, bool)> {
+    let mut persistent = HashSet::new();
+    let mut foreground = HashSet::new();
+    collect_ports(config, &mut persistent, &mut foreground, false);
+    let port = preferred
         .into_iter()
         .chain(18449..18549)
-        .find(|port| *port > 1024 && !occupied.contains(port))
+        .find(|port| *port > 1024 && !persistent.contains(port) && !foreground.contains(port))
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::AddrInUse,
                 "No unused private HTTPS port is available",
             )
-        })
+        })?;
+    let preferred_only_foreground =
+        preferred.is_some_and(|p| p > 1024 && !persistent.contains(&p) && foreground.contains(&p));
+    Ok((port, preferred_only_foreground))
 }
-/// 인프로세스 rustls/TCP WebSocket 핸드셰이크로 Tailscale HTTPS 엔드포인트 준비 여부를 검증한다.
-/// 외부 `curl`의 2초 제한(최초 Let's Encrypt ACME 발급 중단)과 `CURL_CA_BUNDLE` 환경 오염을 없앤다.
-fn probe_websocket(origin: &str, mobile_origin: &str) -> Result<(), String> {
-    let (tls, host_header, host, port) =
-        super::relay::parse_origin(origin).map_err(|_| "invalid Tailscale origin".to_owned())?;
-    let nonce = super::e2ee::random().map_err(|e| format!("rng failed: {e}"))?;
-    let key = super::ws::base64(nonce.get(..16).unwrap_or(&nonce), false);
-    let addrs: Vec<SocketAddr> = (host.as_str(), port)
+
+#[cfg(test)]
+fn choose_port(config: &Value, preferred: Option<u16>) -> io::Result<u16> {
+    choose_port_detail(config, preferred).map(|(port, _)| port)
+}
+
+fn sort_tailscale_addrs(addrs: &mut [SocketAddr]) {
+    addrs.sort_by_key(|addr| match addr {
+        SocketAddr::V4(v4) if super::net::tailscale(*v4.ip()) => 0_u8,
+        SocketAddr::V4(v4) if v4.ip().is_loopback() => 1_u8,
+        SocketAddr::V4(_) => 2_u8,
+        SocketAddr::V6(_) => 3_u8,
+    });
+}
+
+fn connect_tailscale_addrs(
+    host: &str,
+    port: u16,
+    io_timeout: Duration,
+) -> Result<TcpStream, String> {
+    let mut addrs: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()
         .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?
         .collect();
     if addrs.is_empty() {
         return Err(format!("no addresses resolved for {host}"));
     }
+    sort_tailscale_addrs(&mut addrs);
     let mut tcp_err = None;
     let mut tcp = None;
+    let per_addr = Duration::from_millis(2500).min(io_timeout);
     for addr in addrs {
-        match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+        match TcpStream::connect_timeout(&addr, per_addr) {
             Ok(stream) => {
                 tcp = Some(stream);
                 break;
@@ -360,8 +439,19 @@ fn probe_websocket(origin: &str, mobile_origin: &str) -> Result<(), String> {
         )
     })?;
     stream.set_nodelay(true).ok();
-    stream.set_read_timeout(Some(PROBE_TIMEOUT)).ok();
-    stream.set_write_timeout(Some(PROBE_TIMEOUT)).ok();
+    stream.set_read_timeout(Some(io_timeout)).ok();
+    stream.set_write_timeout(Some(io_timeout)).ok();
+    Ok(stream)
+}
+
+/// 인프로세스 rustls/TCP WebSocket 핸드셰이크로 Tailscale HTTPS 엔드포인트 준비 여부를 검증한다.
+/// 외부 `curl`의 2초 제한(최초 Let's Encrypt ACME 발급 중단)과 `CURL_CA_BUNDLE` 환경 오염을 없앤다.
+fn probe_websocket(origin: &str, mobile_origin: &str) -> Result<(), String> {
+    let (tls, host_header, host, port) =
+        super::relay::parse_origin(origin).map_err(|_| "invalid Tailscale origin".to_owned())?;
+    let nonce = super::e2ee::random().map_err(|e| format!("rng failed: {e}"))?;
+    let key = super::ws::base64(nonce.get(..16).unwrap_or(&nonce), false);
+    let stream = connect_tailscale_addrs(&host, port, PROBE_TIMEOUT)?;
 
     let req = format!(
         "GET /ws HTTP/1.1\r\nHost: {host_header}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\nOrigin: {mobile_origin}\r\n\r\n"
@@ -377,6 +467,62 @@ fn probe_websocket(origin: &str, mobile_origin: &str) -> Result<(), String> {
     } else {
         let mut plain = stream;
         read_probe(&mut plain, &req)
+    }
+}
+
+/// 정상 동작 중인 Tailscale Serve의 경량 상태 점검(WS 슬롯·인증 예산을 쓰지 않는 정적 `/manifest.json` 조회).
+fn probe_http_health(origin: &str) -> Result<(), String> {
+    let (tls, host_header, host, port) =
+        super::relay::parse_origin(origin).map_err(|_| "invalid Tailscale origin".to_owned())?;
+    let stream = connect_tailscale_addrs(&host, port, HEALTH_PROBE_TIMEOUT)?;
+    let req =
+        format!("GET /manifest.json HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n");
+    if tls {
+        let cfg = super::relay::tls_config().map_err(|e| format!("TLS init failed: {e}"))?;
+        let server_name = rustls_pki_types::ServerName::try_from(host)
+            .map_err(|_| "invalid TLS server name".to_owned())?;
+        let conn = rustls::ClientConnection::new(cfg, server_name)
+            .map_err(|e| format!("TLS handshake init failed: {e}"))?;
+        let mut tls_stream = rustls::StreamOwned::new(conn, stream);
+        read_http_ok(&mut tls_stream, &req)
+    } else {
+        let mut plain = stream;
+        read_http_ok(&mut plain, &req)
+    }
+}
+
+fn read_http_ok(io: &mut (impl Read + Write), req: &str) -> Result<(), String> {
+    io.write_all(req.as_bytes())
+        .map_err(|e| format!("HTTP health write failed: {e}"))?;
+    io.flush()
+        .map_err(|e| format!("HTTP health flush failed: {e}"))?;
+    let mut line = Vec::with_capacity(64);
+    let mut byte = [0_u8; 1];
+    let deadline = Instant::now() + HEALTH_PROBE_TIMEOUT;
+    while Instant::now() < deadline && line.len() < 256 {
+        match io.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                let [b] = byte;
+                if b == b'\n' {
+                    break;
+                }
+                if b != b'\r' {
+                    line.push(b);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(format!("HTTP health read failed: {e}")),
+        }
+    }
+    let status_line = String::from_utf8_lossy(&line);
+    let mut parts = status_line.split_whitespace();
+    let proto = parts.next().unwrap_or("");
+    let code = parts.next().unwrap_or("");
+    if proto.starts_with("HTTP/1.") && code == "200" {
+        Ok(())
+    } else {
+        Err(format!("unexpected health status: {}", status_line.trim()))
     }
 }
 
@@ -441,9 +587,16 @@ fn classify_guard_output(raw: &str) -> Option<String> {
     None
 }
 
+fn is_config_failure(reason: &str) -> bool {
+    matches!(
+        reason,
+        "cli_not_installed" | "serve_not_enabled" | "https_not_enabled" | "permission_denied"
+    )
+}
+
 fn classify_serve_failure_reason(error: &io::Error) -> &'static str {
     let lower = error.to_string().to_ascii_lowercase();
-    if lower.contains("not installed") {
+    if lower.contains("not installed") || lower.contains("was not found") {
         "cli_not_installed"
     } else if lower.contains("not connected") {
         "not_connected"
@@ -463,7 +616,7 @@ fn classify_serve_failure_reason(error: &io::Error) -> &'static str {
         "tcp_failed"
     } else if lower.contains("websocket") || lower.contains("probe") || lower.contains("status") {
         "ws_probe_failed"
-    } else if lower.contains("exited") {
+    } else if lower.contains("exited") || lower.contains("stopped") {
         "serve_exited"
     } else {
         "serve_failed"
@@ -476,6 +629,7 @@ fn serve(
     dir: Option<&std::path::Path>,
     progress: &Mutex<Progress>,
     stop: &AtomicBool,
+    wake: &(dyn Fn() + Send + Sync),
 ) -> io::Result<()> {
     let (cli, status) = binary_and_status()?;
     if status.get("BackendState").and_then(Value::as_str) != Some("Running") {
@@ -504,29 +658,30 @@ fn serve(
                 .as_u64()
                 .and_then(|port| u16::try_from(port).ok())
         });
-    // 데몬 핸드오버 직후 이전 foreground Serve가 정리되는 동안 preferred 포트가 잠깐 점유될 수 있다.
-    let mut config = json_command(&cli, &["serve", "status", "--json"])?;
-    let mut https_port = choose_port(&config, preferred)?;
+    // 데몬 핸드오버·재시작 직후 이전 foreground Serve가 정리되는 동안 preferred 포트가 잠깐 점유될 수 있다.
+    // 영구(--bg) 설정이 아닌 Foreground 점유일 때만 최대 4초 기다려 기존 HTTPS 포트를 안정적으로 회수한다.
+    let config = json_command(&cli, &["serve", "status", "--json"])?;
+    let (mut https_port, mut wait_handover) = choose_port_detail(&config, preferred)?;
     if let Some(pref) = preferred
-        && pref > 1024
+        && wait_handover
         && https_port != pref
     {
-        let wait_until = Instant::now() + Duration::from_millis(1500);
+        let wait_until = Instant::now() + HANDOVER_WAIT;
         while Instant::now() < wait_until && !stop.load(Ordering::Acquire) {
             thread::sleep(Duration::from_millis(150));
             if let Ok(next_config) = json_command(&cli, &["serve", "status", "--json"])
-                && let Ok(next_port) = choose_port(&next_config, preferred)
+                && let Ok((next_port, still_fg)) = choose_port_detail(&next_config, preferred)
             {
-                config = next_config;
                 https_port = next_port;
-                if https_port == pref {
+                wait_handover = still_fg;
+                if https_port == pref || !wait_handover {
                     break;
                 }
             }
         }
     }
-    let _ = config;
     let origin = format!("https://{domain}:{https_port}");
+    *lock(progress) = Progress::Preparing(Some(origin.clone()));
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -593,7 +748,8 @@ fn serve(
                         )
                         .ok();
                     }
-                    *lock(progress) = Progress::Ready(origin);
+                    *lock(progress) = Progress::Ready(origin.clone());
+                    wake();
                     break;
                 }
                 Err(error) => {
@@ -607,6 +763,10 @@ fn serve(
             }
             thread::sleep(Duration::from_millis(200));
         }
+        let mut last_health_check = Instant::now();
+        let mut consecutive_failures = 0_u8;
+        let mut last_mono = Instant::now();
+        let mut last_wall = SystemTime::now();
         while !stop.load(Ordering::Acquire) {
             if let Some(reader) = guard_err.as_mut() {
                 drain_bounded(reader, &mut guard_log, GUARD_LOG_LIMIT);
@@ -618,6 +778,34 @@ fn serve(
                 } else {
                     format!("Tailscale Serve stopped: {}", sanitize_cli_detail(&detail))
                 }));
+            }
+            let now_mono = Instant::now();
+            let now_wall = SystemTime::now();
+            let mono_elapsed = now_mono.saturating_duration_since(last_mono);
+            let wall_elapsed = now_wall.duration_since(last_wall).unwrap_or_default();
+            last_mono = now_mono;
+            last_wall = now_wall;
+            let woke_from_sleep = wall_elapsed > mono_elapsed.saturating_add(SLEEP_JUMP);
+            let due = if consecutive_failures > 0 {
+                last_health_check.elapsed() >= HEALTH_RETRY_DELAY
+            } else {
+                woke_from_sleep || last_health_check.elapsed() >= HEALTH_CHECK_INTERVAL
+            };
+            if due {
+                last_health_check = Instant::now();
+                match probe_http_health(&origin) {
+                    Ok(()) => {
+                        consecutive_failures = 0;
+                    }
+                    Err(error) => {
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        if consecutive_failures >= 2 {
+                            return Err(io::Error::other(format!(
+                                "Tailscale HTTPS health probe failed ({error})"
+                            )));
+                        }
+                    }
+                }
             }
             thread::sleep(Duration::from_millis(100));
         }
@@ -852,12 +1040,17 @@ else:
     #[test]
     fn failed_endpoint_retries_after_bounded_backoff() {
         let serve = Serve::fixture(1234, "https://desktop.tail123.ts.net:18449".into());
-        *lock(&serve.progress) = Progress::Failed("offline".into(), Instant::now());
+        *lock(&serve.progress) = Progress::Failed {
+            message: "offline".into(),
+            failed_at: Instant::now(),
+            config_error: false,
+        };
         assert!(!serve.retry_due());
-        *lock(&serve.progress) = Progress::Failed(
-            "offline".into(),
-            Instant::now().checked_sub(Duration::from_secs(31)).unwrap(),
-        );
+        *lock(&serve.progress) = Progress::Failed {
+            message: "offline".into(),
+            failed_at: Instant::now().checked_sub(Duration::from_secs(31)).unwrap(),
+            config_error: false,
+        };
         assert!(serve.retry_due());
     }
     #[test]
@@ -943,5 +1136,87 @@ else:
         .unwrap_err();
         assert!(err.contains("502 Bad Gateway"), "got {err}");
         err_server.join().unwrap();
+    }
+    #[test]
+    fn choose_port_detail_distinguishes_persistent_and_foreground_occupancy() {
+        let fg_only = serde_json::json!({
+            "Foreground": {"prev": {"TCP": {"18449": {"HTTPS": true}}}}
+        });
+        assert_eq!(
+            choose_port_detail(&fg_only, Some(18449)).unwrap(),
+            (18450, true)
+        );
+        assert_eq!(
+            choose_port_detail(&fg_only, Some(18451)).unwrap(),
+            (18451, false)
+        );
+
+        let persistent = serde_json::json!({
+            "TCP": {"18449": {"HTTPS": true}}
+        });
+        assert_eq!(
+            choose_port_detail(&persistent, Some(18449)).unwrap(),
+            (18450, false)
+        );
+    }
+    #[test]
+    fn sort_tailscale_addrs_prefers_tailscale_ipv4_before_ipv6() {
+        let v6: SocketAddr = "[fd7a:115c:a1e0::1]:18449".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.5:18449".parse().unwrap();
+        let lo: SocketAddr = "127.0.0.1:18449".parse().unwrap();
+        let ts: SocketAddr = "100.64.10.20:18449".parse().unwrap();
+        let mut addrs = [v6, lan, lo, ts];
+        sort_tailscale_addrs(&mut addrs);
+        assert_eq!(addrs, [ts, lo, lan, v6]);
+    }
+    #[test]
+    fn probe_http_health_accepts_200_and_rejects_502() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ok_server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0_u8; 256];
+            let n = stream.read(&mut req).unwrap();
+            assert!(String::from_utf8_lossy(&req[..n]).starts_with("GET /manifest.json "));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .unwrap();
+        });
+        probe_http_health(&format!("http://127.0.0.1:{port}")).unwrap();
+        ok_server.join().unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let err_server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0_u8; 256];
+            assert!(stream.read(&mut req).unwrap() > 0);
+            stream
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+        assert!(probe_http_health(&format!("http://127.0.0.1:{port}")).is_err());
+        err_server.join().unwrap();
+    }
+    #[test]
+    fn config_vs_transient_failure_classification() {
+        for msg in [
+            "Tailscale CLI was not found",
+            "Tailscale Serve is not enabled on your tailnet",
+            "Tailscale Serve permission denied",
+            "Tailscale has no trusted HTTPS certificate domain",
+        ] {
+            let reason = classify_serve_failure_reason(&io::Error::other(msg));
+            assert!(is_config_failure(reason), "{msg} -> {reason}");
+        }
+        for msg in [
+            "Tailscale is not connected",
+            "Tailscale Serve stopped",
+            "Tailscale HTTPS health probe failed (connection refused)",
+            "TCP connect failed: timed out",
+        ] {
+            let reason = classify_serve_failure_reason(&io::Error::other(msg));
+            assert!(!is_config_failure(reason), "{msg} -> {reason}");
+        }
     }
 }

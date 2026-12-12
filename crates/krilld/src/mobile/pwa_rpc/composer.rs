@@ -581,7 +581,7 @@ impl Backend {
         let cwd = registry.mobile_session_cwd(SessionId(session))?;
         let control = registry.agent_control();
         let stored = control.stored(SessionId(session))?;
-        let status = registry.mobile_session_status(SessionId(session));
+        let status = registry.mobile_session_status_nonblocking(SessionId(session));
         let agent = status
             .as_ref()
             .map(|s| s.agent.as_str())

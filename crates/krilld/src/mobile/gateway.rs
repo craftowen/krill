@@ -20,8 +20,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// 미인증 연결 상한. 인증된 연결은 기기당 WS 2개(메인+터미널)라 별도 상한을 둔다.
 /// 재연결 한 번에 경로 경쟁·예비 터미널·열린 터미널이 함께 인증하므로 `AUTH_TIMEOUT` 동안 이만큼 받는다.
-pub(super) const MAX_PENDING: usize = 8;
-pub(super) const MAX_CONNECTIONS: usize = 12;
+pub(super) const MAX_PENDING: usize = 12;
+pub(super) const MAX_CONNECTIONS: usize = 24;
 const STACK: usize = 128 * 1024;
 /// 스냅샷·계정 RPC를 수행하는 워커 스택. 수십 KB JSON을 중첩 빌더·직렬화로 조립하는데
 /// 128KiB 스레드에서는 `mobile_pwa` E2E 첫 스냅샷에서 스택 오버플로로 데몬이 중단됐다.
@@ -35,10 +35,11 @@ pub(super) const AUTH_TIMEOUT: Duration = Duration::from_secs(15);
 /// 수락 스레드가 일이 없어도 깨어 reconcile(릴레이·Tailscale 감시)하는 최대 간격.
 const RECONCILE: Duration = Duration::from_secs(1);
 const NETWORK_RECHECK: Duration = Duration::from_secs(10);
-/// Cloudflare는 양방향 무전송 WS를 끊는다(Quick Tunnel 실측 약 125초). 이 주기로 ping하고,
+/// Cloudflare·모바일 CGNAT은 양방향 무전송 WS를 끊는다. 20초 주기로 ping해 NAT 매핑을 유지하고,
 /// 응답 없는 주기가 `IDLE_PINGS`번 이어지면(LTE 전환 등으로 죽은 연결) 닫는다.
-const PING: Duration = Duration::from_secs(30);
+const PING: Duration = Duration::from_secs(20);
 const IDLE_PINGS: u8 = 3;
+const SLEEP_JUMP: Duration = Duration::from_secs(5);
 /// 페어링 요청이 릴레이 연결·Tailscale HTTPS 준비를 기다리는 최대 시간. 모바일 IPC 클라이언트 읽기
 /// 타임아웃(60초)보다 짧다.
 const MINT_WAIT: Duration = Duration::from_secs(45);
@@ -54,7 +55,7 @@ fn mobile_origin() -> String {
 
 #[derive(Debug)]
 pub struct Gateway {
-    shared: Arc<Shared>,
+    pub(super) shared: Arc<Shared>,
     backend: super::pwa_rpc::Backend,
 }
 #[derive(Debug)]
@@ -165,6 +166,8 @@ pub(super) struct State {
     host_id: String,
     tailscale_enabled: bool,
     tailscale_serve: Option<super::tailscale_serve::Serve>,
+    tailscale_failures: u32,
+    last_tailscale_origin: Option<String>,
     interfaces: Vec<NetworkInterface>,
     network_checked: Instant,
     selected: Option<SocketAddrV4>,
@@ -419,6 +422,8 @@ impl Gateway {
                 host_id: intent.host_id,
                 tailscale_enabled: intent.tailscale_enabled,
                 tailscale_serve: None,
+                tailscale_failures: 0,
+                last_tailscale_origin: None,
                 interfaces: net::detect()?,
                 network_checked: Instant::now(),
                 selected: None,
@@ -582,6 +587,12 @@ impl Gateway {
                 let had_ticket_before = state.devices.ticket(now).is_some();
                 let ticket = state.devices.mint(now, rotate)?;
                 reconcile(&mut state, now)?;
+                if mode == ConnectMode::Tunnel
+                    && let Some(relay) = state.relay.as_ref()
+                    && !relay.pairing()
+                {
+                    relay.nudge(false);
+                }
                 if matches!(mode, ConnectMode::Tunnel | ConnectMode::Tailscale) {
                     // 릴레이 연결·Tailscale HTTPS 준비를 락 밖에서 기다린다.
                     drop(state);
@@ -990,6 +1001,8 @@ fn status(s: &State, now: u64) -> MobileReply {
 }
 fn close(s: &mut State) {
     s.tailscale_serve = None;
+    s.tailscale_failures = 0;
+    s.last_tailscale_origin = None;
     s.relay = None;
     if s.saved_port.take().is_some() {
         save_intent(s).ok();
@@ -1018,7 +1031,20 @@ fn reconcile(s: &mut State, now: u64) -> io::Result<()> {
     if s.network_checked.elapsed() >= NETWORK_RECHECK {
         s.network_checked = Instant::now();
         if let Ok(interfaces) = net::detect() {
+            let changed = s.interfaces != interfaces;
             s.interfaces = interfaces;
+            if changed {
+                s.tailscale_failures = 0;
+                if s.tailscale_serve
+                    .as_ref()
+                    .is_some_and(|serve| serve.error().is_some() && !serve.is_config_error())
+                {
+                    s.tailscale_serve = None;
+                }
+                if let Some(relay) = s.relay.as_ref() {
+                    relay.nudge(true);
+                }
+            }
         }
     }
     if s.mode == ConnectMode::Tailscale
@@ -1067,6 +1093,14 @@ fn reconcile(s: &mut State, now: u64) -> io::Result<()> {
     request_tailscale(s, false)?;
     Ok(())
 }
+fn tailscale_backoff(failures: u32, config_error: bool) -> Duration {
+    if config_error {
+        return Duration::from_secs(30);
+    }
+    let shift = failures.saturating_sub(1).min(4);
+    Duration::from_secs(3_u64.saturating_mul(1_u64 << shift)).min(Duration::from_secs(30))
+}
+
 fn request_tailscale(s: &mut State, explicit: bool) -> io::Result<()> {
     if explicit && !s.tailscale_enabled {
         s.tailscale_enabled = true;
@@ -1075,10 +1109,38 @@ fn request_tailscale(s: &mut State, explicit: bool) -> io::Result<()> {
     if !s.tailscale_enabled || s.listeners.is_empty() {
         return Ok(());
     }
-    if s.tailscale_serve
+    if let Some(origin) = s
+        .tailscale_serve
         .as_ref()
-        .is_some_and(|serve| (explicit && serve.error().is_some()) || serve.retry_due())
+        .and_then(super::tailscale_serve::Serve::active_origin)
     {
+        s.last_tailscale_origin = Some(origin);
+    }
+    if explicit
+        || s.tailscale_serve
+            .as_ref()
+            .and_then(super::tailscale_serve::Serve::ready)
+            .is_some()
+    {
+        s.tailscale_failures = 0;
+    }
+    let should_retry = s.tailscale_serve.as_ref().is_some_and(|serve| {
+        if serve.error().is_none() {
+            return false;
+        }
+        if explicit {
+            return true;
+        }
+        let delay = tailscale_backoff(
+            s.tailscale_failures.saturating_add(1),
+            serve.is_config_error(),
+        );
+        serve.retry_due_after(delay)
+    });
+    if should_retry {
+        if !explicit {
+            s.tailscale_failures = s.tailscale_failures.saturating_add(1);
+        }
         s.tailscale_serve = None;
     }
     let port = s
@@ -1094,10 +1156,20 @@ fn request_tailscale(s: &mut State, explicit: bool) -> io::Result<()> {
         s.tailscale_serve = None;
     }
     if s.tailscale_serve.is_none() {
+        let weak_shared = s.relay_ctx.as_ref().map(|ctx| ctx.shared.clone());
+        let waker = Arc::clone(&s.waker);
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(shared) = weak_shared.as_ref().and_then(Weak::upgrade) {
+                shared.wake();
+            } else {
+                waker.ring();
+            }
+        });
         s.tailscale_serve = Some(super::tailscale_serve::Serve::start(
             port,
             s.publication.origin.clone(),
             s.dir.clone(),
+            wake,
         )?);
     }
     Ok(())
@@ -1266,12 +1338,13 @@ fn accept(shared: &Arc<Shared>, registry: &Weak<Registry>, hello: &ServerHello) 
             .stack_size(STACK)
             .spawn(move || {
                 crate::alloc::mobile_thread().ok();
-                let guard = Connected {
+                let mut guard = Connected {
                     shared: Arc::clone(&s),
                     id,
+                    released: false,
                 };
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    serve(socket, &s, id, &r, &h)
+                    serve(socket, &mut guard, &r, &h)
                 })) {
                     Ok(Err(error)) => {
                         tracing::debug!(kind=?error.kind(), "mobile connection ended");
@@ -1336,9 +1409,14 @@ fn wait(shared: &Shared, state: MutexGuard<'_, State>, _listen: bool, timeout: O
 struct Connected {
     shared: Arc<Shared>,
     id: u64,
+    released: bool,
 }
-impl Drop for Connected {
-    fn drop(&mut self) {
+impl Connected {
+    fn release(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
         let mut s = lock(&self.shared.state);
         if let Some(c) = s.connections.remove(&self.id) {
             c.socket.shutdown();
@@ -1347,28 +1425,40 @@ impl Drop for Connected {
         self.shared.wake();
     }
 }
+impl Drop for Connected {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
 fn serve(
     mut socket: TcpStream,
-    shared: &Arc<Shared>,
-    id: u64,
+    guard: &mut Connected,
     registry: &Weak<Registry>,
     hello: &ServerHello,
 ) -> io::Result<()> {
+    let shared = Arc::clone(&guard.shared);
+    let id = guard.id;
     // macOS에서 nonblocking listener의 accept 결과도 nonblocking이므로 명시적으로 되돌린다.
     socket.set_nonblocking(false)?;
     // 읽기 하나가 인증 예산 전체를 기다려도 수락 루프가 `accepted + AUTH_TIMEOUT`에 끊는다.
     socket.set_read_timeout(Some(AUTH_TIMEOUT))?;
     socket.set_write_timeout(Some(TIMEOUT))?;
     socket.set_nodelay(true)?;
+    ws::set_tcp_keepalive(&socket);
     let allowed_origins = {
         let state = lock(&shared.state);
         let mut origins = vec![state.publication.origin.clone()];
         if let Some(ts_origin) = state
             .tailscale_serve
             .as_ref()
-            .and_then(super::tailscale_serve::Serve::ready)
+            .and_then(super::tailscale_serve::Serve::active_origin)
         {
             origins.push(ts_origin);
+        }
+        if let Some(last_origin) = state.last_tailscale_origin.as_ref()
+            && !origins.iter().any(|existing| existing == last_origin)
+        {
+            origins.push(last_origin.clone());
         }
         origins
     };
@@ -1376,7 +1466,7 @@ fn serve(
     if !ws::upgrade_with_origins(&mut socket, &origin_refs)? {
         return Ok(());
     }
-    let channel = match authenticate(&mut socket, shared, id) {
+    let channel = match authenticate(&mut socket, &shared, id) {
         Ok(channel) => channel,
         Err(error) => {
             // RFC 6455 policy violation은 인증/프로토콜 거부만 나타낸다.
@@ -1403,7 +1493,7 @@ fn serve(
     let registry = registry.upgrade().ok_or_else(invalid)?;
     let ping = lock(&shared.state).ping;
     socket.set_read_timeout(Some(ping))?;
-    bridge(socket, channel, registry, hello.clone())
+    bridge(socket, channel, registry, hello.clone(), guard)
 }
 
 pub(super) fn auth_close_code(error: &io::Error) -> Option<u16> {
@@ -1533,16 +1623,18 @@ fn bridge(
     channel: Channel,
     registry: Arc<Registry>,
     hello: ServerHello,
+    guard: &mut Connected,
 ) -> io::Result<()> {
     let (mut local, server) = krill_proto::os::socket_pair()?;
     let server_stop = server.try_clone()?;
     let mut outgoing = local.try_clone()?;
     let output = Arc::new(Mutex::new(socket.try_clone()?));
-    let cipher = Arc::new(Mutex::new(channel));
-    let (c, w) = (Arc::clone(&cipher), Arc::clone(&output));
+    let (sealer, mut opener) = channel.split();
+    let sealer = Arc::new(Mutex::new(sealer));
+    let (c, w) = (Arc::clone(&sealer), Arc::clone(&output));
     // 응답과 변경 피드 푸시가 같은 순서로 봉인·전송되도록 출력 잠금을 봉인까지 쥔다(nonce 순서 = 전송 순서).
     // 쓰기 실패(부분 쓰기 포함)는 WS 프레이밍을 깨므로 소켓을 닫아 연결을 끝낸다. WouldBlock도 예외가 아니다.
-    // 봉인 잠금은 봉인 직후 놓는다(네트워크 쓰기 동안 수신 복호화를 막지 않게). 순서는 출력 잠금이 지킨다.
+    // 송수신 암호기를 분리해 네트워크 쓰기 동안 수신 복호화가 절대 막히지 않는다.
     let send = Arc::new(move |frame: &[u8]| -> io::Result<()> {
         let mut out = lock(&w);
         let sealed = lock(&c).seal(frame);
@@ -1606,9 +1698,19 @@ fn bridge(
     let result = if worker.is_ok() {
         (|| -> io::Result<()> {
             let mut idle = 0u8;
+            let mut last_mono = Instant::now();
+            let mut last_wall = SystemTime::now();
             loop {
                 // 프레임 경계에서만 유휴를 판정한다. 프레임 중간 타임아웃은 손상이므로 치명으로 둔다.
-                match socket.peek(&mut [0]) {
+                let peeked = socket.peek(&mut [0]);
+                let now_mono = Instant::now();
+                let now_wall = SystemTime::now();
+                let mono_elapsed = now_mono.saturating_duration_since(last_mono);
+                let wall_elapsed = now_wall.duration_since(last_wall).unwrap_or_default();
+                last_mono = now_mono;
+                last_wall = now_wall;
+                let woke_from_sleep = wall_elapsed > mono_elapsed.saturating_add(SLEEP_JUMP);
+                match peeked {
                     Ok(0) => return Ok(()),
                     Ok(_) => idle = 0,
                     Err(e)
@@ -1617,7 +1719,11 @@ fn bridge(
                             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                         ) =>
                     {
-                        idle = idle.saturating_add(1);
+                        idle = if woke_from_sleep {
+                            idle.saturating_add(1).max(IDLE_PINGS.saturating_sub(1))
+                        } else {
+                            idle.saturating_add(1)
+                        };
                         if idle >= IDLE_PINGS {
                             return Err(io::ErrorKind::TimedOut.into());
                         }
@@ -1626,10 +1732,12 @@ fn bridge(
                     }
                     Err(e) => return Err(e),
                 }
-                let (opcode, body) = ws::read(&mut socket)?;
+                let (opcode, body) = ws::read_with_ping(&mut socket, |payload| {
+                    ws::write(&mut *lock(&output), 10, payload)
+                })?;
                 match opcode {
                     ws::BINARY => {
-                        let frame = lock(&cipher).open(&body)?;
+                        let frame = opener.open(&body)?;
                         let mut bytes = frame.as_slice();
                         ipc::read_frame(&mut bytes)?.ok_or_else(invalid)?;
                         if !bytes.is_empty() {
@@ -1650,6 +1758,10 @@ fn bridge(
     local.shutdown(Shutdown::Both).ok();
     server_stop.shutdown(Shutdown::Both).ok();
     socket.shutdown(Shutdown::Both).ok();
+    feed.cancel();
+    // Free the connection slot before joining worker/feed threads so desktop UI clears
+    // immediately and reconnecting clients cannot hit MAX_CONNECTIONS while an RPC winds down.
+    guard.release();
     feed.stop();
     reader.join().ok();
     if let Ok(worker) = worker {
@@ -1746,5 +1858,41 @@ mod handoff_regression_tests {
         let ticket = state.devices.install_ticket(now_ms()).unwrap();
         assert_ne!(ticket.token, old.token);
         assert!(ticket.expires_at_ms > old.expires_at_ms + 298_000);
+    }
+
+    #[test]
+    fn connected_guard_releases_slot_immediately_before_drop() {
+        let (_registry, gateway) = gateway_with_loopback_route();
+        let shared = Arc::clone(&gateway.shared);
+        let (sock, _peer) = krill_proto::os::socket_pair().unwrap();
+        let id = 99_u64;
+        lock(&shared.state).connections.insert(
+            id,
+            Connection {
+                accepted: Instant::now(),
+                device: Some("dev-direct-1".into()),
+                socket: ShutdownHandle::Unix(sock),
+            },
+        );
+        let mut guard = Connected {
+            shared: Arc::clone(&shared),
+            id,
+            released: false,
+        };
+        assert!(lock(&shared.state).connections.contains_key(&id));
+        guard.release();
+        assert!(!lock(&shared.state).connections.contains_key(&id));
+        // Re-inserting under the same id later must not be touched by Drop of an already-released guard.
+        let (sock2, _peer2) = krill_proto::os::socket_pair().unwrap();
+        lock(&shared.state).connections.insert(
+            id,
+            Connection {
+                accepted: Instant::now(),
+                device: Some("dev-direct-2".into()),
+                socket: ShutdownHandle::Unix(sock2),
+            },
+        );
+        drop(guard);
+        assert!(lock(&shared.state).connections.contains_key(&id));
     }
 }

@@ -1708,6 +1708,51 @@ async function testFailurePaths(){
   context.document.querySelector=origQuerySelector;
   console.log('PASS iOS chat composer keyboard tracking (#mobile-app pinning, ICB mismatch, focusin settle, async scrollTo, sync)');
  }
+ // Freeze-safe terminal connection timer (patient) and 25s idle RESYNC keepalive.
+ {
+  const root=new Element('div');
+  const handle=context.mountFixture(root,791,{preferences:{autoFit:false,fitToPhone:false}});
+  await flush();
+  const socket=context.sockets.at(-1);
+  // Hidden suspension during initial connect must NOT expire the 15s connection timer.
+  context.document.visibilityState='hidden';
+  context.document.hidden=true;
+  await advance(30000);
+  assert.equal(socket.readyState,1,'hidden freeze does not expire patient connectionTimer');
+  context.document.visibilityState='visible';
+  context.document.hidden=false;
+  await advance(14900);
+  assert.equal(socket.readyState,1,'visible window still open before 15s');
+  await advance(200);
+  assert.notEqual(socket.readyState,1,'genuine 15s visible stall expires connectionTimer');
+  assert.equal(root.dataset.phase,'disconnected');
+  handle.unmount();
+
+  const live=await mount(792,{preferences:{autoFit:false,fitToPhone:false}});
+  const resyncCount=()=>live.socket.sent.filter(f=>f[4]===0x11).length;
+  live.socket.frame(0x2c,T.v(0));await flush();
+  assert.equal(resyncCount(),0);
+  await advance(24900);
+  assert.equal(resyncCount(),0,'no keepalive before 25s of silence');
+  await advance(200);
+  assert.equal(resyncCount(),1,'idle visible terminal sends 0x11 RESYNC keepalive at 25s');
+  // Responding with any screen update clears the 8s dead-socket deadline.
+  live.socket.screen('still alive');
+  await advance(8500);
+  assert.equal(live.socket.readyState,1,'replied keepalive keeps terminal open');
+  assert.equal(live.root.dataset.phase,'ready');
+  // Unanswered keepalive disconnects cleanly after 8s.
+  await advance(16500);
+  assert.equal(resyncCount(),2,'second keepalive fires after another 25s of silence');
+  await advance(7900);
+  assert.equal(live.socket.readyState,1,'still within 8s keepalive reply window');
+  await advance(200);
+  assert.notEqual(live.socket.readyState,1,'unanswered keepalive drops silent dead terminal');
+  assert.equal(live.root.dataset.phase,'disconnected');
+  live.handle.unmount();
+  delete context.document.hidden;
+  console.log('PASS freeze-safe terminal connectionTimer and 25s idle RESYNC keepalive');
+ }
 }
 // These layout rules complement the real-browser port geometry probe.
 function stableStatusLayout(){const css=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/app.css'),'utf8');

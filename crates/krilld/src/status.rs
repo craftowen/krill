@@ -675,6 +675,18 @@ pub(crate) fn effective_foreground(root: u32, fg: Option<u32>) -> Option<u32> {
     fg
 }
 
+/// Revision counter bumped when a Windows background console foreground probe finishes with new data.
+pub(crate) fn foreground_swr_revision() -> u64 {
+    #[cfg(windows)]
+    {
+        crate::sys::foreground_swr_revision()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
 /// Unix reports the terminal foreground group. Windows instead identifies an unambiguous
 /// native agent in this session's process tree, without treating generic runtimes as agents.
 pub(crate) fn session_foreground(root: u32, fg: Option<u32>, exited: bool) -> Option<String> {
@@ -684,6 +696,17 @@ pub(crate) fn session_foreground(root: u32, fg: Option<u32>, exited: bool) -> Op
     let fg = effective_foreground(root, fg);
     #[cfg(windows)]
     let fg = fg.or_else(|| crate::sys::session_agent_process(root));
+    foreground_process(root, fg, false, |pid| crate::sys::process_name(pid).ok())
+}
+
+/// Non-blocking stale-while-revalidate variant of [`session_foreground`] for mobile snapshots and RPCs.
+pub(crate) fn session_foreground_swr(root: u32, fg: Option<u32>, exited: bool) -> Option<String> {
+    if exited {
+        return None;
+    }
+    let fg = effective_foreground(root, fg);
+    #[cfg(windows)]
+    let fg = fg.or_else(|| crate::sys::session_agent_process_swr(root));
     foreground_process(root, fg, false, |pid| crate::sys::process_name(pid).ok())
 }
 

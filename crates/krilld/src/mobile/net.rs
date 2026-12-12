@@ -2,8 +2,6 @@
 use krill_proto::mobile::{ConnectMode, NetworkInterface};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
-#[cfg(unix)]
-use std::process::Command;
 
 pub fn excluded(name: &str) -> bool {
     ["docker", "br-", "vmnet", "vboxnet", "veth", "bridge"]
@@ -16,23 +14,13 @@ pub fn tailscale(ip: Ipv4Addr) -> bool {
 
 #[cfg(unix)]
 pub fn detect() -> io::Result<Vec<NetworkInterface>> {
-    let default = Command::new("/sbin/route")
-        .args(["-n", "get", "default"])
-        .output()
-        .ok()
-        .and_then(|out| String::from_utf8(out.stdout).ok())
-        .and_then(|text| {
-            text.lines().find_map(|line| {
-                line.trim()
-                    .strip_prefix("interface:")
-                    .map(|v| v.trim().to_owned())
-            })
-        });
+    // Tailscale 인터페이스(100.64.0.0/10)만 수집하므로 전역 상태 락 아래에서 `/sbin/route`를
+    // 매 10초마다 fork/exec하지 않고 인프로세스 getifaddrs만 조회한다.
     Ok(crate::sys::ipv4_interfaces()?
         .into_iter()
         .filter(|(name, ip)| !excluded(name) && tailscale(*ip))
         .map(|(name, ip)| NetworkInterface {
-            default_route: default.as_ref() == Some(&name),
+            default_route: false,
             name,
             address: ip.to_string(),
         })

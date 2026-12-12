@@ -118,7 +118,6 @@ const RAW_COMMAND_ALLOWED: &[&str] = &[
     "crates/krill-ui/src/platform/audio.rs",
     "crates/krill-ui/src/responsiveness.rs",
     "crates/krilld/src/agent/claude.rs",
-    "crates/krilld/src/mobile/net.rs",
     "crates/krilld/src/mobile/pwa_rpc.rs",
     "crates/krilld/src/registry/account_switch/identity/claude.rs",
     "crates/krilld/src/usage/accounts/agy_native/backend.rs",

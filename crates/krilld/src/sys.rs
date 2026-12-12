@@ -174,6 +174,115 @@ impl ProcessCache {
     }
 }
 
+/// Bounded stale-while-revalidate cache for Windows console member probes.
+/// Callers hold the cache lock only during `lookup`/`finish`/`abort`, never across subprocess I/O.
+#[cfg(any(windows, test))]
+type ConsoleMembersEntry = (u64, std::time::Instant, Vec<(u32, u64)>);
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(crate) struct ConsoleMembersCache {
+    entries: std::collections::BTreeMap<u32, ConsoleMembersEntry>,
+    in_flight: std::collections::BTreeSet<(u32, u64)>,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConsoleMembersLookup {
+    Fresh(Vec<(u32, u64)>),
+    StaleOrCold {
+        members: Option<Vec<(u32, u64)>>,
+        should_refresh: bool,
+    },
+}
+
+#[cfg(any(windows, test))]
+impl ConsoleMembersCache {
+    pub(crate) fn lookup(
+        &mut self,
+        root: u32,
+        root_start: u64,
+        now: std::time::Instant,
+        fresh_ttl: std::time::Duration,
+        stale_ttl: std::time::Duration,
+        max_in_flight: usize,
+    ) -> ConsoleMembersLookup {
+        self.entries
+            .retain(|_, (_, at, _)| now.saturating_duration_since(*at) < stale_ttl);
+        let matching = self
+            .entries
+            .get(&root)
+            .filter(|(start, _, _)| *start == root_start);
+        if let Some((_, at, members)) = matching
+            && now.saturating_duration_since(*at) < fresh_ttl
+        {
+            return ConsoleMembersLookup::Fresh(members.clone());
+        }
+        let members = matching.map(|(_, _, members)| members.clone());
+        let key = (root, root_start);
+        let should_refresh = !self.in_flight.contains(&key)
+            && self.in_flight.len() < max_in_flight
+            && self.in_flight.insert(key);
+        ConsoleMembersLookup::StaleOrCold {
+            members,
+            should_refresh,
+        }
+    }
+
+    pub(crate) fn finish(
+        &mut self,
+        root: u32,
+        root_start: u64,
+        now: std::time::Instant,
+        members: Vec<(u32, u64)>,
+    ) -> bool {
+        self.in_flight.remove(&(root, root_start));
+        let changed = self
+            .entries
+            .get(&root)
+            .is_none_or(|(start, _, prev)| *start != root_start || *prev != members);
+        self.entries.insert(root, (root_start, now, members));
+        changed
+    }
+
+    pub(crate) fn abort(&mut self, root: u32, root_start: u64) {
+        self.in_flight.remove(&(root, root_start));
+    }
+}
+
+/// Drains a non-blocking pipe after a finite helper exits. Unlike `Read::read_to_end`, this
+/// tolerates `WouldBlock` (e.g. a transiently duplicated write handle on Windows) up to
+/// `drain_deadline` and enforces `max_bytes` before growing `bytes`.
+#[cfg(any(windows, test))]
+pub(crate) fn drain_pipe_nonblocking<R: io::Read>(
+    reader: &mut R,
+    bytes: &mut Vec<u8>,
+    max_bytes: usize,
+    drain_deadline: std::time::Instant,
+) -> io::Result<()> {
+    let mut buffer = [0u8; 4096];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                let slice = buffer.get(..n).ok_or(io::ErrorKind::InvalidData)?;
+                if bytes.len().saturating_add(slice.len()) > max_bytes {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                bytes.extend_from_slice(slice);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= drain_deadline {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// 에이전트 셸 복귀 래퍼(`agent::PREFLIGHT`, `set +m`)는 에이전트를 루트와 같은 프로세스 그룹에 둔다.
 /// `root` 그룹에 속한 직계 자식이 하나뿐이면 그 PID. 작업 제어가 켜진 셸의 작업은 그룹이 달라 빠진다.
 #[cfg(unix)]
@@ -512,5 +621,156 @@ mod cache_tests {
             assert!(zombie.is_empty());
         }
         assert_eq!(snapshots, 3);
+    }
+
+    #[test]
+    fn console_members_cache_deduplicates_in_flight_serves_stale_and_invalidates_pid_reuse() {
+        use super::{ConsoleMembersCache, ConsoleMembersLookup};
+        let t0 = Instant::now();
+        let fresh = Duration::from_secs(2);
+        let stale = Duration::from_secs(15);
+        let mut cache = ConsoleMembersCache::default();
+
+        // Cold miss claims refresh once; concurrent lookup for same (root, start) deduplicates.
+        assert_eq!(
+            cache.lookup(100, 10, t0, fresh, stale, 2),
+            ConsoleMembersLookup::StaleOrCold {
+                members: None,
+                should_refresh: true,
+            }
+        );
+        assert_eq!(
+            cache.lookup(100, 10, t0, fresh, stale, 2),
+            ConsoleMembersLookup::StaleOrCold {
+                members: None,
+                should_refresh: false,
+            }
+        );
+        // Max in-flight cap bounds concurrent spawns across distinct roots.
+        assert_eq!(
+            cache.lookup(200, 20, t0, fresh, stale, 2),
+            ConsoleMembersLookup::StaleOrCold {
+                members: None,
+                should_refresh: true,
+            }
+        );
+        assert_eq!(
+            cache.lookup(300, 30, t0, fresh, stale, 2),
+            ConsoleMembersLookup::StaleOrCold {
+                members: None,
+                should_refresh: false,
+            }
+        );
+        cache.abort(200, 20);
+        assert_eq!(
+            cache.lookup(300, 30, t0, fresh, stale, 2),
+            ConsoleMembersLookup::StaleOrCold {
+                members: None,
+                should_refresh: true,
+            }
+        );
+        cache.abort(300, 30);
+
+        // Finishing stores fresh entry and reports change.
+        assert!(cache.finish(100, 10, t0, vec![(100, 10), (101, 11)]));
+        assert_eq!(
+            cache.lookup(100, 10, t0 + Duration::from_secs(1), fresh, stale, 2),
+            ConsoleMembersLookup::Fresh(vec![(100, 10), (101, 11)])
+        );
+
+        // Past fresh_ttl but within stale_ttl returns stale members immediately and schedules once.
+        assert_eq!(
+            cache.lookup(100, 10, t0 + Duration::from_secs(3), fresh, stale, 2),
+            ConsoleMembersLookup::StaleOrCold {
+                members: Some(vec![(100, 10), (101, 11)]),
+                should_refresh: true,
+            }
+        );
+        assert_eq!(
+            cache.lookup(100, 10, t0 + Duration::from_secs(3), fresh, stale, 2),
+            ConsoleMembersLookup::StaleOrCold {
+                members: Some(vec![(100, 10), (101, 11)]),
+                should_refresh: false,
+            }
+        );
+        // Identical result reports unchanged.
+        assert!(!cache.finish(
+            100,
+            10,
+            t0 + Duration::from_secs(3),
+            vec![(100, 10), (101, 11)],
+        ));
+
+        // Recycled PID with a different start timestamp never receives the old process's members.
+        assert_eq!(
+            cache.lookup(100, 99, t0 + Duration::from_secs(4), fresh, stale, 2),
+            ConsoleMembersLookup::StaleOrCold {
+                members: None,
+                should_refresh: true,
+            }
+        );
+        cache.abort(100, 99);
+
+        // Past stale_ttl evicts the entry completely.
+        assert_eq!(
+            cache.lookup(100, 10, t0 + Duration::from_secs(20), fresh, stale, 2),
+            ConsoleMembersLookup::StaleOrCold {
+                members: None,
+                should_refresh: true,
+            }
+        );
+    }
+
+    #[test]
+    fn drain_pipe_nonblocking_tolerates_would_block_and_enforces_cap() {
+        use super::drain_pipe_nonblocking;
+        use std::io;
+        struct ScriptedReader {
+            steps: std::collections::VecDeque<io::Result<&'static [u8]>>,
+        }
+        impl io::Read for ScriptedReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.steps.pop_front() {
+                    Some(Ok(chunk)) => {
+                        let n = chunk.len().min(buf.len());
+                        buf[..n].copy_from_slice(&chunk[..n]);
+                        Ok(n)
+                    }
+                    Some(Err(err)) => Err(err),
+                    None => Err(io::ErrorKind::WouldBlock.into()),
+                }
+            }
+        }
+
+        let mut reader = ScriptedReader {
+            steps: std::collections::VecDeque::from([
+                Ok(&b"100\n"[..]),
+                Err(io::ErrorKind::WouldBlock.into()),
+                Ok(&b"200\n"[..]),
+                Err(io::ErrorKind::WouldBlock.into()),
+            ]),
+        };
+        let mut bytes = Vec::new();
+        drain_pipe_nonblocking(
+            &mut reader,
+            &mut bytes,
+            64,
+            Instant::now() + Duration::from_millis(10),
+        )
+        .unwrap();
+        assert_eq!(bytes, b"100\n200\n");
+
+        let mut huge = ScriptedReader {
+            steps: std::collections::VecDeque::from([Ok(&b"1234567890"[..])]),
+        };
+        let mut capped = Vec::new();
+        let err = drain_pipe_nonblocking(
+            &mut huge,
+            &mut capped,
+            5,
+            Instant::now() + Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

@@ -1,17 +1,40 @@
 //! Console probes run in a separate, bounded helper: attaching the daemon itself
 //! would change process-global console state and race other sessions.
 
-use std::collections::BTreeMap;
 use std::io::{self, Read as _, Write as _};
 use std::os::windows::io::AsHandle as _;
 use std::process::{ExitCode, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-type Probe = (u64, Instant, Vec<(u32, u64)>);
-static CACHE: OnceLock<Mutex<BTreeMap<u32, Probe>>> = OnceLock::new();
+use crate::sys::{ConsoleMembersCache, ConsoleMembersLookup, drain_pipe_nonblocking};
+
+const FRESH_TTL: Duration = Duration::from_secs(2);
+const STALE_TTL: Duration = Duration::from_secs(15);
+const MAX_IN_FLIGHT: usize = 4;
+const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+const DRAIN_BUDGET: Duration = Duration::from_millis(20);
+const MAX_PROBE_BYTES: usize = 64 * 1024;
+
+static CACHE: OnceLock<Mutex<ConsoleMembersCache>> = OnceLock::new();
+static FOREGROUND_SWR_REV: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn foreground_swr_revision() -> u64 {
+    FOREGROUND_SWR_REV.load(Ordering::Relaxed)
+}
+
+/// Non-blocking stale-while-revalidate lookup for mobile snapshots and RPCs.
+/// Never spawns a subprocess synchronously or waits on another thread's probe.
+pub(crate) fn session_agent_process_swr(root: u32) -> Option<u32> {
+    session_agent_process_inner(root, false)
+}
 
 pub(crate) fn session_agent_process(root: u32) -> Option<u32> {
+    session_agent_process_inner(root, true)
+}
+
+fn session_agent_process_inner(root: u32, allow_sync_probe: bool) -> Option<u32> {
     let tree = super::processes(None)
         .ok()?
         .into_iter()
@@ -21,32 +44,133 @@ pub(crate) fn session_agent_process(root: u32) -> Option<u32> {
         return None;
     }
     let root_start = super::start_us(root).ok()?;
-    let mut cache = CACHE.get_or_init(Mutex::default).lock().ok()?;
-    cache.retain(|_, (_, at, _)| at.elapsed() < Duration::from_millis(500));
-    let members = if let Some((_, _, members)) = cache
-        .get(&root)
-        .filter(|(start, _, _)| *start == root_start)
-    {
-        members.clone()
-    } else {
-        let members: Vec<_> = probe(root)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|pid| super::start_us(pid).ok().map(|start| (pid, start)))
-            .collect();
-        cache.insert(root, (root_start, Instant::now(), members.clone()));
-        members
+    let lookup = {
+        let mut cache = CACHE.get_or_init(Mutex::default).lock().ok()?;
+        cache.lookup(
+            root,
+            root_start,
+            Instant::now(),
+            FRESH_TTL,
+            STALE_TTL,
+            MAX_IN_FLIGHT,
+        )
     };
+    let members = match lookup {
+        ConsoleMembersLookup::Fresh(members) => members,
+        ConsoleMembersLookup::StaleOrCold {
+            members,
+            should_refresh,
+        } => {
+            if let Some(stale) = members {
+                if let Some(candidate) = resolve_candidate(&tree, root, root_start, &stale) {
+                    if should_refresh {
+                        spawn_refresh(root, root_start);
+                    }
+                    return Some(candidate);
+                }
+                if !allow_sync_probe {
+                    if should_refresh {
+                        spawn_refresh(root, root_start);
+                    }
+                    return None;
+                }
+                if !should_refresh {
+                    return None;
+                }
+                probe_and_store(root, root_start)
+            } else if !allow_sync_probe {
+                if should_refresh {
+                    spawn_refresh(root, root_start);
+                }
+                return None;
+            } else if should_refresh {
+                probe_and_store(root, root_start)
+            } else {
+                return None;
+            }
+        }
+    };
+    resolve_candidate(&tree, root, root_start, &members)
+}
+
+fn resolve_candidate(
+    tree: &[(u32, u32, String)],
+    root: u32,
+    root_start: u64,
+    members: &[(u32, u64)],
+) -> Option<u32> {
     if !members.contains(&(root, root_start)) {
         return None;
     }
     let candidate = crate::status::process_tree::session_agent_in_console(
         root,
-        &tree,
+        tree,
         |pid| super::start_us(pid).ok(),
         |pid| super::start_us(pid).is_ok_and(|start| members.contains(&(pid, start))),
     )?;
     (super::start_us(root).ok() == Some(root_start)).then_some(candidate)
+}
+
+struct InFlightGuard {
+    root: u32,
+    root_start: u64,
+    armed: bool,
+}
+
+impl InFlightGuard {
+    fn new(root: u32, root_start: u64) -> Self {
+        Self {
+            root,
+            root_start,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && let Some(mutex) = CACHE.get()
+            && let Ok(mut cache) = mutex.lock()
+        {
+            cache.abort(self.root, self.root_start);
+        }
+    }
+}
+
+fn spawn_refresh(root: u32, root_start: u64) {
+    let mut guard = InFlightGuard::new(root, root_start);
+    let spawned = std::thread::Builder::new()
+        .name("win-fg-probe".into())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let _ = probe_and_store(root, root_start);
+        });
+    if spawned.is_ok() {
+        // Ownership of the in-flight slot transfers to `probe_and_store` in the worker thread.
+        guard.disarm();
+    }
+}
+
+fn probe_and_store(root: u32, root_start: u64) -> Vec<(u32, u64)> {
+    let mut guard = InFlightGuard::new(root, root_start);
+    let members: Vec<_> = probe(root)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|pid| super::start_us(pid).ok().map(|start| (pid, start)))
+        .collect();
+    if let Ok(mut cache) = CACHE.get_or_init(Mutex::default).lock() {
+        let changed = cache.finish(root, root_start, Instant::now(), members.clone());
+        guard.disarm();
+        if changed {
+            FOREGROUND_SWR_REV.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    members
 }
 
 fn probe(root: u32) -> io::Result<Vec<u32>> {
@@ -60,7 +184,7 @@ fn probe(root: u32) -> io::Result<Vec<u32>> {
     let output = child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
     let mut output = crate::child::PipeReader::new(output)?;
     let mut bytes = Vec::new();
-    let deadline = Instant::now() + Duration::from_millis(250);
+    let deadline = Instant::now() + PROBE_TIMEOUT;
     loop {
         let mut buffer = [0; 4096];
         match output.read(&mut buffer) {
@@ -69,18 +193,17 @@ fn probe(root: u32) -> io::Result<Vec<u32>> {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(e) => return Err(e),
         }
-        if bytes.len() > 64 * 1024 {
+        if bytes.len() > MAX_PROBE_BYTES {
             return Err(io::ErrorKind::InvalidData.into());
         }
         if let Some(status) = child.try_wait()? {
             if !status.success() {
                 return Err(io::ErrorKind::NotFound.into());
             }
-            // The finite helper writes less than the cap before exiting; drain the pipe.
-            output.read_to_end(&mut bytes)?;
-            if bytes.len() > 64 * 1024 {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
+            // The finite helper writes less than the cap before exiting; drain any remaining
+            // bytes without failing on transient `WouldBlock`.
+            let drain_deadline = deadline.min(Instant::now() + DRAIN_BUDGET);
+            drain_pipe_nonblocking(&mut output, &mut bytes, MAX_PROBE_BYTES, drain_deadline)?;
             return String::from_utf8(bytes)
                 .map_err(|_| io::ErrorKind::InvalidData)?
                 .lines()
