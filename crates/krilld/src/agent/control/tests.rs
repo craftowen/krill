@@ -1843,3 +1843,115 @@ launch = ["custom-tool"]
 
     fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn osc_resume_sweep_gc_claimed_transcripts_isolation_and_configured_agent_whitelist() {
+    use std::time::{Duration, SystemTime};
+
+    let dir = std::env::temp_dir().join(format!(
+        "krill-osc-resume-gc-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::remove_dir_all(&dir).ok();
+    fs::create_dir_all(dir.join("agent-launches")).unwrap();
+    let control = Control::new(Some(&dir));
+
+    // 1. `.osc-resume.json` is swept when expired and not kept/cold/hibernated, while kept or
+    //    cold-history sessions preserve their `.osc-resume.json`.
+    for sid in [10_u64, 11, 12] {
+        control
+            .remember_osc_resume_argv(
+                SessionId(sid),
+                Some(vec!["claude".into(), "--resume".into(), format!("s-{sid}")]),
+            )
+            .unwrap();
+    }
+    fs::create_dir_all(dir.join("sessions/11.noindex")).unwrap();
+    let later = SystemTime::now() + Duration::from_hours(8 * 24);
+    control.sweep(&[SessionId(10)], later).unwrap();
+    assert!(
+        control.osc_resume_argv(SessionId(10)).is_some(),
+        "kept session must retain .osc-resume.json"
+    );
+    assert!(
+        control.osc_resume_argv(SessionId(11)).is_some(),
+        "cold history session must retain .osc-resume.json"
+    );
+    assert_eq!(
+        control.osc_resume_argv(SessionId(12)),
+        None,
+        "expired orphan .osc-resume.json must be garbage-collected by sweep"
+    );
+
+    // 2. `claimed_transcripts` filters `.osc-resume.json`, `.fallback.json`, and `.cleared.json`
+    //    BEFORE `.take(512)` so sidecar metadata files cannot starve the 512-session scan budget.
+    for i in 1_000..1_220_u64 {
+        fs::write(
+            dir.join(format!("agent-launches/{i}.osc-resume.json")),
+            br#"["claude","--resume","x"]"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join(format!("agent-launches/{i}.fallback.json")),
+            br#""fb-id""#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join(format!("agent-launches/{i}.cleared.json")),
+            br#"{"session_ids":["old"]}"#,
+        )
+        .unwrap();
+    }
+    let real_sid = SessionId(9_999);
+    let tp = "/tmp/claimed-osc-isolation.jsonl";
+    control
+        .remember_session(
+            real_sid,
+            &AgentLaunch {
+                profile: "claude".into(),
+                permission: Permission::Manual,
+            },
+            Some("claimed-conv-9999".into()),
+            b"/work".to_vec(),
+            None,
+        )
+        .unwrap();
+    control.bind_discovered_session(real_sid, "claimed-conv-9999", Some(Path::new(tp)));
+    let (claimed_ids, claimed_paths) = control.claimed_transcripts(SessionId(1));
+    assert!(
+        claimed_ids.contains("claimed-conv-9999"),
+        "sidecar files must not evict real launch records from the 512-entry scan budget"
+    );
+    assert!(claimed_paths.contains(Path::new(tp)));
+
+    // 3. `is_configured_agent_program` allows built-in, signed-rules, and user `agents.toml`
+    //    agent programs (matching full path or lowercase basename without `.exe`/`.cmd`) and
+    //    rejects arbitrary unregistered binaries.
+    assert!(control.is_configured_agent_program("claude"));
+    assert!(control.is_configured_agent_program("CLAUDE.EXE"));
+    assert!(control.is_configured_agent_program(r"C:\Users\dev\AppData\Roaming\npm\codex.cmd"));
+    assert!(control.is_configured_agent_program("/usr/local/bin/agy"));
+    assert!(!control.is_configured_agent_program("unregistered-tool"));
+    assert!(!control.is_configured_agent_program("/tmp/arbitrary-binary"));
+    assert!(!control.is_configured_agent_program("aider"));
+
+    write_signed(&dir, SIGNED_PAYLOAD);
+    assert!(
+        control.is_configured_agent_program("aider"),
+        "signed rules profile program must be whitelisted"
+    );
+    fs::write(
+        dir.join(FILE_NAME),
+        "[agent.custom]\nname = 'Custom'\nlaunch = ['/opt/agents/my-bot']\n",
+    )
+    .unwrap();
+    assert!(control.is_configured_agent_program("/opt/agents/my-bot"));
+    assert!(control.is_configured_agent_program("my-bot.exe"));
+    assert!(!control.is_configured_agent_program("still-unregistered"));
+
+    fs::remove_dir_all(dir).ok();
+}

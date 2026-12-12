@@ -680,6 +680,42 @@ impl BotsManager {
                 )));
             }
             None => {
+                if self.runtime.was_recently_reset_home(session_id, bot_id) {
+                    let home_lock = self.runtime.home_launch_lock(bot_id);
+                    let _home_guard = lock(&home_lock);
+                    if let Some(live_home_sid) =
+                        self.runtime
+                            .live_session_for_bot_since(registry, bot_id, bot.created_at_ms)
+                    {
+                        self.runtime.deliver_owner_prompt(
+                            registry,
+                            &self.store,
+                            bot_id,
+                            live_home_sid,
+                            prompt,
+                        )?;
+                        let pid = self.runtime.session_pid(registry, live_home_sid);
+                        return Ok(Some((live_home_sid, pid)));
+                    }
+                    if registry.is_holder_connected() {
+                        let (new_sid, pid) = self.runtime.start_bot_session_with_kind(
+                            registry,
+                            &self.store,
+                            &self.secrets,
+                            &self.tool_relay,
+                            &self.composio_base_url,
+                            bot_id,
+                            None,
+                            Some(trimmed),
+                            None,
+                            BotSessionKind::Home,
+                        )?;
+                        return Ok(Some((new_sid, pid)));
+                    }
+                    return Err(runtime::BotStartError::Other(
+                        "bot session is not running; resume or start the session first".to_owned(),
+                    ));
+                }
                 return Err(runtime::BotStartError::Other(format!(
                     "session {} is not bound to bot {}",
                     session_id.0,
@@ -773,6 +809,48 @@ impl BotsManager {
                 )));
             }
             None => {
+                if self.runtime.was_recently_reset_home(session_id, bot_id) {
+                    let home_lock = self.runtime.home_launch_lock(bot_id);
+                    let _home_guard = lock(&home_lock);
+                    if let Some(live_home_sid) =
+                        self.runtime
+                            .live_session_for_bot_since(registry, bot_id, bot.created_at_ms)
+                    {
+                        if let Some(p) = prompt.map(str::trim).filter(|s| !s.is_empty()) {
+                            if bot.paused {
+                                return Err(runtime::BotStartError::Refused(
+                                    krill_proto::bots::BotSessionRefusal::bot_paused(&bot.name),
+                                ));
+                            }
+                            self.runtime.deliver_owner_prompt(
+                                registry,
+                                &self.store,
+                                bot_id,
+                                live_home_sid,
+                                p,
+                            )?;
+                        }
+                        let pid = self.runtime.session_pid(registry, live_home_sid);
+                        return Ok((live_home_sid, pid));
+                    }
+                    if bot.paused {
+                        return Err(runtime::BotStartError::Refused(
+                            krill_proto::bots::BotSessionRefusal::bot_paused(&bot.name),
+                        ));
+                    }
+                    return self.runtime.start_bot_session_with_kind(
+                        registry,
+                        &self.store,
+                        &self.secrets,
+                        &self.tool_relay,
+                        &self.composio_base_url,
+                        bot_id,
+                        None,
+                        prompt.map(str::trim).filter(|s| !s.is_empty()),
+                        None,
+                        BotSessionKind::Home,
+                    );
+                }
                 return Err(runtime::BotStartError::Other(format!(
                     "session {} is not bound to bot {}",
                     session_id.0,
@@ -12282,6 +12360,222 @@ mod tests {
         mgr.shutdown();
         srv_stop.store(true, Ordering::Release);
         srv.join().ok();
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn recently_reset_home_is_bounded_and_scoped_per_bot() {
+        let rt = runtime::BotRuntime::new();
+        let bot_a = BotId::new("bot-a").unwrap();
+        let bot_b = BotId::new("bot-b").unwrap();
+        for i in 1..=140_u64 {
+            rt.record_recently_reset_home(SessionId(i), &bot_a);
+        }
+        assert!(
+            !rt.was_recently_reset_home(SessionId(12), &bot_a),
+            "entries beyond 128 capacity must be evicted FIFO"
+        );
+        assert!(rt.was_recently_reset_home(SessionId(13), &bot_a));
+        assert!(rt.was_recently_reset_home(SessionId(140), &bot_a));
+        assert!(
+            !rt.was_recently_reset_home(SessionId(140), &bot_b),
+            "recently reset Home session ID must not match a different bot"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn reset_bot_chat_recovers_fresh_and_live_home_on_stale_pane_prompt_without_binding_foreign_ids()
+     {
+        use crate::holder::Holder;
+        use crate::holder::link::Link;
+        use crate::os::{AsFd as _, OwnedFd};
+        use krill_proto::holder::{FromHolder, ToHolder, VERSION};
+        use krill_proto::os::net::UnixStream;
+
+        let state = temp_state("reset-home-recover");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(
+            state.join("agents.toml"),
+            "[agent.claude]\nname = \"Claude Code\"\nlaunch = [\"/bin/sh\"]\n",
+        )
+        .unwrap();
+        let (daemon_end, holder_end) = UnixStream::pair().unwrap();
+        let mut holder_link = Link::new(OwnedFd::from(holder_end));
+        for msg in [
+            FromHolder::Hello {
+                version: VERSION,
+                holder_pid: 1,
+                inbox: false,
+            },
+            FromHolder::Ready,
+        ] {
+            holder_link.send(&msg.encode().unwrap(), &[]).unwrap();
+        }
+        let (holder, link_for_reader, kept, _) =
+            Holder::connect(OwnedFd::from(daemon_end)).unwrap();
+        let reg = Arc::new(Registry::new(Some((holder, kept)), Some(&state)));
+        let reg_reader = Arc::clone(&reg);
+        let reader_worker = std::thread::spawn(move || reg_reader.run_holder(link_for_reader));
+
+        let mgr = BotsManager::new(state.clone(), Arc::downgrade(&reg));
+        let bot = mgr
+            .store()
+            .create_bot(
+                CreateBotParams {
+                    name: "ResetHomeBot".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+
+        let old_home_sid = SessionId(850);
+        let old_peer = reg
+            .insert_mock_live_session_for_test(old_home_sid, state.clone())
+            .unwrap();
+        mgr.runtime.register_live_session_for_test(
+            old_home_sid,
+            bot.id.clone(),
+            BotSessionKind::Home,
+            None,
+        );
+
+        let expected_pid = 51_515_u32;
+        let (peer_tx, peer_rx) = std::sync::mpsc::channel();
+        let holder_worker = std::thread::spawn(move || {
+            // 1. ResetBotChat sends Terminate for old_home_sid.
+            let pkt_term = holder_link.recv().unwrap().unwrap();
+            let ToHolder::Terminate { req: req_term, .. } =
+                ToHolder::decode(pkt_term.frame()).unwrap()
+            else {
+                panic!("expected Terminate on ResetBotChat");
+            };
+            holder_link
+                .send(&FromHolder::Done { req: req_term }.encode().unwrap(), &[])
+                .unwrap();
+
+            // 2. First SendBotChatPrompt on old_home_sid spawns a fresh Home session.
+            let pkt_spawn = holder_link.recv().unwrap().unwrap();
+            let ToHolder::Spawn {
+                req: req_spawn,
+                id: new_id,
+                ..
+            } = ToHolder::decode(pkt_spawn.frame()).unwrap()
+            else {
+                panic!("expected Spawn for fresh Home session after reset");
+            };
+            let pty = rustix_openpty::openpty(None, None).unwrap();
+            peer_tx.send(pty.user).unwrap();
+            holder_link
+                .send(
+                    &FromHolder::Spawned {
+                        req: req_spawn,
+                        id: new_id,
+                        pid: expected_pid,
+                    }
+                    .encode()
+                    .unwrap(),
+                    &[pty.controller.as_fd()],
+                )
+                .unwrap();
+            new_id
+        });
+
+        // ResetBotChat removes old_home_sid from runtime bindings and records it as recently reset.
+        drop(old_peer);
+        let reset_resp = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::ResetBotChat {
+                bot_id: bot.id.clone(),
+                session_id: None,
+            },
+        );
+        assert!(matches!(reset_resp, BotRpcResponse::Ok), "{reset_resp:?}");
+        assert_eq!(mgr.runtime.bot_for_session(old_home_sid), None);
+        assert!(mgr.runtime.was_recently_reset_home(old_home_sid, &bot.id));
+
+        // Unrelated arbitrary session_id must STILL fail with "is not bound to bot".
+        let unrelated_resp = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::SendBotChatPrompt {
+                bot_id: bot.id.clone(),
+                session_id: SessionId(999_999),
+                prompt: "should fail".to_owned(),
+            },
+        );
+        match unrelated_resp {
+            BotRpcResponse::Error(msg) => {
+                assert!(msg.contains("is not bound to bot"), "{msg}");
+            }
+            other => panic!("expected Error for unrelated session, got {other:?}"),
+        }
+
+        // First stale open pane sending SendBotChatPrompt with old_home_sid launches a new Home.
+        let first_resp = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::SendBotChatPrompt {
+                bot_id: bot.id.clone(),
+                session_id: old_home_sid,
+                prompt: "Hello after reset".to_owned(),
+            },
+        );
+        let (got_bot, got_sid, got_pid) = match first_resp {
+            BotRpcResponse::SessionStarted {
+                bot_id,
+                session_id,
+                pid,
+            } => (bot_id, session_id, pid),
+            other => panic!("expected SessionStarted for recovered reset Home, got {other:?}"),
+        };
+        let _keep_new_pty_alive = peer_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let new_home_sid = holder_worker.join().unwrap();
+        assert_eq!(got_bot, bot.id);
+        assert_eq!(got_sid, new_home_sid);
+        assert_ne!(got_sid, old_home_sid);
+        assert_eq!(got_pid, expected_pid);
+        assert_eq!(
+            mgr.runtime.session_kind(new_home_sid),
+            Some(BotSessionKind::Home)
+        );
+
+        // Second stale pane still referencing old_home_sid rebinds to the now-live Home session
+        // instead of failing or spawning a duplicate Home session.
+        let second_resp = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::SendBotChatPrompt {
+                bot_id: bot.id.clone(),
+                session_id: old_home_sid,
+                prompt: "Second pane follow-up".to_owned(),
+            },
+        );
+        match second_resp {
+            BotRpcResponse::SessionStarted {
+                bot_id: got_bot,
+                session_id: got_sid,
+                pid: got_pid,
+            } => {
+                assert_eq!(got_bot, bot.id);
+                assert_eq!(got_sid, new_home_sid);
+                assert_eq!(got_pid, expected_pid);
+            }
+            other => panic!("expected second stale pane to rebind to live Home, got {other:?}"),
+        }
+
+        mgr.shutdown();
+        drop(reg);
+        reader_worker.join().ok();
         fs::remove_dir_all(&state).ok();
     }
 }

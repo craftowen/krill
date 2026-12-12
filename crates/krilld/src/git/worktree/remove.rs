@@ -83,6 +83,7 @@ pub(super) fn remove_with_state_options(
         .ok_or("repository has no worktrees")?;
     let path = krill_proto::os::canonicalize(Path::new(OsStr::from_bytes(&req.path)))
         .map_err(|e| format!("cannot resolve worktree: {e}"))?;
+    let pre_key = krill_proto::orchestration::worktree_key(&path);
     if krill_proto::path::equivalent(&path, &main.path) {
         return Err("cannot remove the main worktree".to_owned());
     }
@@ -238,6 +239,12 @@ pub(super) fn remove_with_state_options(
     }
     if let Some(dir) = state_dir {
         prune_removed_worktree_from_projects(dir, &path);
+        krill_proto::orchestration::WorktreeStore::mutate(dir, |store| {
+            store.remove_worktree_lineage(&pre_key);
+            store.remove_worktree_lineage(&path.to_string_lossy());
+            Ok(())
+        })
+        .ok();
     }
     Ok(result)
 }
@@ -877,6 +884,28 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
+fn branch_fully_pushed_to_upstream(
+    q: &GitQueue,
+    repo: &Path,
+    branch: &str,
+) -> Result<bool, String> {
+    let upstream_ref = format!("{branch}@{{u}}");
+    let up = git(
+        q,
+        repo,
+        ["rev-parse", "--verify", "--quiet", upstream_ref.as_str()],
+    )?;
+    if !up.status.success() {
+        return Ok(false);
+    }
+    let range = format!("{branch}@{{u}}..{branch}");
+    let count_out = text(
+        git(q, repo, ["rev-list", "--count", range.as_str()])?,
+        "cannot count unpushed commits on branch",
+    )?;
+    Ok(count_out.trim() == "0")
+}
+
 fn delete_merged_branch(
     q: &GitQueue,
     repo: &Path,
@@ -893,6 +922,11 @@ fn delete_merged_branch(
     )?;
     if merged.status.code() == Some(1) {
         if pr_merged {
+            if !branch_fully_pushed_to_upstream(q, repo, branch)? {
+                return Err(
+                    "branch has unpushed local commits or no upstream tracking branch".to_owned(),
+                );
+            }
             text(
                 git(q, repo, ["branch", "-D", "--", branch])?,
                 "git branch -D failed",
@@ -1537,9 +1571,122 @@ exec git "$@"
                 .unwrap();
             String::from_utf8_lossy(&out.stdout).trim().to_owned()
         };
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&f2.repo)
+                .args(["branch", "remote-pushed", &branch2])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&f2.repo)
+                .args(["branch", "--set-upstream-to=remote-pushed", &branch2])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let state2 = f2.dir.join("state2");
+        fs::create_dir_all(&state2).unwrap();
+        let wt2_key = krill_proto::orchestration::worktree_key(&wt2);
+        krill_proto::orchestration::WorktreeStore::mutate(&state2, |store| {
+            store.pr_states.insert(wt2_key.clone(), "merged".into());
+            store.prs.insert(wt2_key.clone(), 42);
+            store.set_parent(
+                &wt2_key,
+                Some(&krill_proto::orchestration::worktree_key(&f2.repo)),
+            )?;
+            Ok(())
+        })
+        .unwrap();
         let res2 = remove_with_state_options(
             &f2.queue,
             &req2,
+            Some(&state2),
+            RemoveOptions {
+                allow_ignored: false,
+                pr_merged: true,
+            },
+        )
+        .unwrap();
+        assert!(res2.branch_deleted, "{res2:?}");
+        let check2 = std::process::Command::new("git")
+            .current_dir(&f2.repo)
+            .args(["show-ref", "--verify", &format!("refs/heads/{branch2}")])
+            .status()
+            .unwrap();
+        assert!(!check2.success());
+        let cleaned_store = krill_proto::orchestration::WorktreeStore::load(&state2).unwrap();
+        assert!(!cleaned_store.pr_states.contains_key(&wt2_key));
+        assert!(!cleaned_store.prs.contains_key(&wt2_key));
+        assert!(!cleaned_store.parents.contains_key(&wt2_key));
+
+        // If additional unpushed local commits exist after squash PR merge (`@{u}..<branch> > 0`),
+        // `pr_merged=true` MUST preserve the branch so unpushed work is never lost.
+        let (f3, wt3, mut req3) = fixture_worktree("tier1-squash-unpushed");
+        req3.force = false;
+        fs::write(wt3.join("pushed.txt"), b"pushed").unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&wt3)
+                .args(["add", "pushed.txt"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&wt3)
+                .args(["commit", "-m", "pushed commit"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let branch3 = {
+            let out = std::process::Command::new("git")
+                .current_dir(&wt3)
+                .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&f3.repo)
+                .args(["branch", "remote-pushed-3", &branch3])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&f3.repo)
+                .args(["branch", "--set-upstream-to=remote-pushed-3", &branch3])
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(wt3.join("unpushed.txt"), b"must-not-lose").unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&wt3)
+                .args(["add", "unpushed.txt"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&wt3)
+                .args(["commit", "-m", "unpushed local commit after PR merge"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let res3 = remove_with_state_options(
+            &f3.queue,
+            &req3,
             None,
             RemoveOptions {
                 allow_ignored: false,
@@ -1547,12 +1694,17 @@ exec git "$@"
             },
         )
         .unwrap();
-        assert!(res2.branch_deleted);
-        let check2 = std::process::Command::new("git")
-            .current_dir(&f2.repo)
-            .args(["show-ref", "--verify", &format!("refs/heads/{branch2}")])
-            .status()
-            .unwrap();
-        assert!(!check2.success());
+        assert!(
+            !res3.branch_deleted,
+            "squash-merged branch with unpushed post-PR commits must be preserved"
+        );
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&f3.repo)
+                .args(["show-ref", "--verify", &format!("refs/heads/{branch3}")])
+                .status()
+                .unwrap()
+                .success()
+        );
     }
 }

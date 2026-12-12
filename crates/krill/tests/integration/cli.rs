@@ -2457,3 +2457,108 @@ fn tier1_read_unwrap_joins_wrapped_lines_over_daemon() {
     assert_eq!(last_one.trim(), "DONE_MARKER");
     d.ok(&["kill", &sid]);
 }
+
+#[test]
+fn retry_launch_with_worktree_replays_without_creating_orphan_worktrees() {
+    let d = Daemon::new("retry-launch-worktree");
+    let repo = d.dir.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.email", "test@example.com"],
+        &["config", "user.name", "Test"],
+    ] {
+        let out = Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    fs::write(repo.join("README.md"), "init\n").unwrap();
+    assert!(
+        Command::new("git")
+            .current_dir(&repo)
+            .args(["add", "."])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&repo)
+            .args(["commit", "-m", "init"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let repo_str = repo.to_str().unwrap();
+    let first: serde_json::Value = serde_json::from_str(&d.ok(&[
+        "new",
+        "--cwd",
+        repo_str,
+        "--worktree",
+        "feat-retry",
+        "--retry-launch",
+        "op-wt-idem-1",
+        "--json",
+        "--",
+        "/bin/sleep",
+        "30",
+    ]))
+    .unwrap();
+    assert_eq!(first["replayed"], false);
+    let sid = first["session"].as_u64().unwrap().to_string();
+
+    let second: serde_json::Value = serde_json::from_str(&d.ok(&[
+        "new",
+        "--cwd",
+        repo_str,
+        "--worktree",
+        "feat-retry",
+        "--retry-launch",
+        "op-wt-idem-1",
+        "--json",
+        "--",
+        "/bin/sleep",
+        "30",
+    ]))
+    .unwrap();
+    assert_eq!(second["session"], first["session"]);
+    assert_eq!(second["replayed"], true);
+    assert_eq!(second["cwd"], first["cwd"]);
+
+    let wt_list = Command::new("git")
+        .current_dir(&repo)
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+        .unwrap();
+    let wt_count = String::from_utf8_lossy(&wt_list.stdout)
+        .lines()
+        .filter(|line| line.starts_with("worktree "))
+        .count();
+    assert_eq!(
+        wt_count, 2,
+        "replayed --worktree --retry-launch must not create duplicate orphan worktrees"
+    );
+
+    // Exited parent without --outlive-parent must be rejected with NoSession.
+    let dead_parent = d.ok(&["new", "--", "/usr/bin/true"]).trim().to_owned();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !d
+        .ok(&["ls"])
+        .lines()
+        .any(|l| l.split_whitespace().next() == Some(dead_parent.as_str()) && l.contains("exit"))
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let bad_child = d.run(&["new", "--parent", &dead_parent, "--", "/bin/sleep", "10"]);
+    assert!(
+        !bad_child.status.success(),
+        "launching non-outliving child under exited parent must fail"
+    );
+
+    d.ok(&["kill", &sid]);
+}

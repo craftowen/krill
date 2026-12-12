@@ -664,6 +664,9 @@ impl Registry {
         peer: &Peer,
         req: CreateManagedRequest,
     ) -> Result<Reply, Failure> {
+        if !peer.authorize("create", SessionId(0), &self.audit) {
+            return Err(Failure::Denied);
+        }
         if let Some(op_id) = req.operation_id.as_deref()
             && let Some(replayed) = self.launch_ledger.lookup(op_id)
         {
@@ -673,19 +676,32 @@ impl Registry {
         let parent = if req.no_parent {
             None
         } else if let Some(explicit) = req.parent_session {
-            // Verify explicit parent exists.
-            if !lock(&self.state).sessions.contains_key(&explicit) {
-                return Err(Failure::NoSession);
-            }
             Some(explicit)
         } else if let Scope::Session(caller) = peer.scope {
-            lock(&self.state)
-                .sessions
-                .contains_key(&caller)
-                .then_some(caller)
+            if req.outlive_parent {
+                lock(&self.state)
+                    .sessions
+                    .contains_key(&caller)
+                    .then_some(caller)
+            } else {
+                Some(caller)
+            }
         } else {
             None
         };
+        if let Some(parent_id) = parent {
+            let st = lock(&self.state);
+            let valid = if req.outlive_parent {
+                st.sessions.contains_key(&parent_id)
+            } else {
+                st.sessions.contains_key(&parent_id)
+                    && !st.exited.contains_key(&parent_id)
+                    && !st.closing.contains(&parent_id)
+            };
+            if !valid {
+                return Err(Failure::NoSession);
+            }
+        }
 
         let created = self.create(peer, req.create)?;
         let Reply::Created { session, pid } = created else {
@@ -694,6 +710,17 @@ impl Registry {
 
         if let Some(parent_id) = parent {
             lock(&self.lineage).register(parent_id, session, req.outlive_parent);
+            if !req.outlive_parent {
+                let parent_ended = {
+                    let st = lock(&self.state);
+                    !st.sessions.contains_key(&parent_id)
+                        || st.exited.contains_key(&parent_id)
+                        || st.closing.contains(&parent_id)
+                };
+                if parent_ended {
+                    self.cascade_parent_end(parent_id);
+                }
+            }
         }
 
         let reply = ManagedCreatedReply {
@@ -926,5 +953,72 @@ mod tests {
         assert!(children_settled(&[working, done], WaitChildrenMode::Any));
         assert!(children_settled(&[done], WaitChildrenMode::All));
         assert!(children_settled(&[], WaitChildrenMode::All));
+    }
+
+    #[test]
+    fn create_managed_enforces_auth_before_ledger_replay_and_rejects_ended_parent() {
+        use krill_proto::control::{Create, Program};
+
+        let reg = Registry::new(None, None);
+        reg.launch_ledger.record(
+            "op-secret-1".into(),
+            ManagedCreatedReply {
+                session: SessionId(7),
+                pid: 1234,
+                operation_id: Some("op-secret-1".into()),
+                replayed: false,
+                parent_session: None,
+                outlive_parent: false,
+            },
+        );
+        let make_req = |op_id: Option<&str>, parent_session: Option<SessionId>, outlive_parent| {
+            CreateManagedRequest {
+                create: Create {
+                    program: Program::Login,
+                    cwd: Vec::new(),
+                    cols: 80,
+                    rows: 24,
+                    account: None,
+                },
+                operation_id: op_id.map(str::to_owned),
+                parent_session,
+                no_parent: false,
+                outlive_parent,
+            }
+        };
+
+        // 1. Unauthorized (Restricted) peer must be denied even when `operation_id` exists in ledger.
+        let denied = Peer {
+            pid: None,
+            scope: Scope::Restricted,
+        };
+        assert_eq!(
+            reg.create_managed(&denied, make_req(Some("op-secret-1"), None, false)),
+            Err(Failure::Denied)
+        );
+
+        // 2. Authorized peer replays ledger entry.
+        let full = Peer {
+            pid: None,
+            scope: Scope::Full,
+        };
+        assert!(matches!(
+            reg.create_managed(&full, make_req(Some("op-secret-1"), None, false)),
+            Ok(Reply::ManagedCreated(r)) if r.replayed && r.session == SessionId(7)
+        ));
+
+        // 3. Missing, exited, or closing parent is rejected with `NoSession` when `!outlive_parent`.
+        assert_eq!(
+            reg.create_managed(&full, make_req(None, Some(SessionId(99)), false)),
+            Err(Failure::NoSession)
+        );
+        let exited_caller = Peer {
+            pid: None,
+            scope: Scope::Session(SessionId(99)),
+        };
+        assert_eq!(
+            reg.create_managed(&exited_caller, make_req(None, None, false)),
+            Err(Failure::NoSession)
+        );
     }
 }

@@ -6055,5 +6055,238 @@ async function voiceStreamingStopRaceRegressions(){
  }
  console.log('PASS mobile voice streaming stop-race regressions');
 }
-async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
+async function botHomeReturnPromptIsolationAndWorkingStatusRegressions(){
+ // 1) Sole secondary Chat session (historyCount === 1 after Home closed) still exposes sessionTabBar and Home Chat recovery.
+ {
+  const mountedSids=[];
+  let sessions=[{session_id:701,bot_id:'b1',live:true,working:false,kind:'chat',label:'PR Triage'}];
+  const f=fixture('bots',{
+   route:{botId:'b1'},
+   state:{snapshot:{capabilities:{bots:true,bots_bundle:true}}},
+   globals:{KrillMobile:{
+    terminal:{fontScales:[1],keys:[]},
+    install:{offer:null},
+    chat:{mount:(root,opts)=>{mountedSids.push(opts.sessionId);return {update(){},setVisible(){},setQuestion(){},unmount(){}};}},
+   }},
+   rpc:async req=>{
+    if(req.action==='bots.workspace')return {
+     bot:{id:'b1',name:'Krill Bot',agent_id:'agy',paused:false},
+     items:[],statuses:[],suggestions:[],offers:[],requests:[],
+     sessions,
+     etag:sessions.length===1?'e-sec':'e-home',
+    };
+    if(req.action==='bots.chat.open'){
+     sessions=[
+      {session_id:702,bot_id:'b1',live:true,working:false,kind:'home',label:'Home'},
+      ...sessions,
+     ];
+     return {bot_id:'b1',session_id:702,pid:888};
+    }
+    return {};
+   },
+  });
+  f.ctx.closeSheet=()=>{};
+  await f.flush();
+  assert.equal(mountedSids.at(-1),701,'sole secondary chat mounts initially');
+  const tabBar=f.find('.bot-session-tabbar');
+  assert(tabBar,'sessionTabBar stays visible when a sole secondary Chat session is mounted');
+  assert.equal(tabBar.querySelector('.bot-tab-title').textContent,'PR Triage');
+  assert.equal(tabBar.querySelector('.tab-count-box').textContent,'1');
+
+  // More sheet, session action sheet, and sessions list sheet all expose Home Chat recovery.
+  await f.find('.bot-more-btn').action();
+  const moreHome=f.sheets.at(-1)[1].find(a=>a.label==='Home Chat');
+  assert(moreHome,'More sheet exposes Home Chat when on sole secondary session');
+
+  await tabBar.querySelector('.bot-tab-count-cell').action();
+  const listBody=f.ctx.el('div');
+  f.sheets.at(-1)[3](listBody,new AbortController().signal);
+  const listHomeBtn=listBody.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='Home Chat');
+  assert(listHomeBtn,'Chats list sheet exposes Home Chat action when no live Home exists');
+
+  await tabBar.querySelector('.bot-tab-press').action();
+  const tabHome=f.sheets.at(-1)[1].find(a=>a.label==='Home Chat');
+  assert(tabHome,'Session action sheet exposes Home Chat');
+  f.calls.length=0;
+  await tabHome.action();
+  await f.flush();
+  assert(f.calls.some(c=>c.action==='bots.chat.open'&&c.bot_id==='b1'&&c.session_id===undefined&&c.force_new===undefined),'Home Chat opens personal Home conversation');
+  assert.equal(mountedSids.at(-1),702,'Home session #702 mounts after Home Chat recovery');
+  f.abort.abort();
+ }
+
+ // 2) Non-resumable or unbound secondary Chat prompt retries with force_new:true, while empty open or Home session joins Home without force_new.
+ {
+  const mountedOpts=[];
+  let failMessage='bot session is not resumable; start a new chat instead';
+  let curSessions=[
+   {session_id:800,bot_id:'b1',live:true,working:true,kind:'home',label:'Home'},
+   {session_id:801,bot_id:'b1',live:false,working:false,kind:'chat',label:'Old Secondary'},
+  ];
+  const f=fixture('bots',{
+   route:{botId:'b1'},
+   state:{snapshot:{capabilities:{bots:true,bots_bundle:true}}},
+   globals:{KrillMobile:{
+    terminal:{fontScales:[1],keys:[]},
+    install:{offer:null},
+    chat:{mount:(root,opts)=>{mountedOpts.push(opts);return {update(){},setVisible(){},setQuestion(){},unmount(){}};}},
+   }},
+   rpc:async req=>{
+    if(req.action==='bots.workspace')return {
+     bot:{id:'b1',name:'Krill Bot',agent_id:'agy',paused:false},
+     items:[],statuses:[],suggestions:[],offers:[],requests:[],
+     sessions:curSessions,
+    };
+    if(req.action==='bots.chat.open'){
+     if(req.session_id)throw Error(failMessage);
+     return {bot_id:'b1',session_id:req.force_new?802:800,pid:901};
+    }
+    return {};
+   },
+  });
+  f.ctx.closeSheet=()=>{};
+  await f.flush();
+  // Switch to dormant secondary chat #801.
+  await f.find('.bot-more-btn').action();
+  await f.sheets.at(-1)[1].find(a=>a.label==='Switch chat').action();
+  const sBody=f.ctx.el('div');
+  f.sheets.at(-1)[3](sBody,new AbortController().signal);
+  await sBody.descendants().find(n=>n.dataset?.sessionTabId==='801').action();
+  await f.flush();
+
+  // (a) Non-empty prompt on exited secondary chat ("not resumable") -> retries with force_new:true.
+  f.calls.length=0;
+  await mountedOpts.at(-1).onSendExited('isolate this prompt');
+  await f.flush();
+  const openCalls1=f.calls.filter(c=>c.action==='bots.chat.open');
+  assert.equal(openCalls1.length,2);
+  assert.equal(openCalls1[0].session_id,801);
+  assert.equal(openCalls1[1].session_id,undefined);
+  assert.equal(openCalls1[1].force_new,true,'non-resumable secondary prompt must retry with force_new:true');
+  assert.equal(openCalls1[1].prompt,'isolate this prompt');
+
+  // (b) Same isolation when error is "session 801 is not bound to bot b1".
+  failMessage='session 801 is not bound to bot b1';
+  await f.find('.bot-more-btn').action();
+  await f.sheets.at(-1)[1].find(a=>a.label==='Switch chat').action();
+  const sBody2=f.ctx.el('div');
+  f.sheets.at(-1)[3](sBody2,new AbortController().signal);
+  await sBody2.descendants().find(n=>n.dataset?.sessionTabId==='801').action();
+  await f.flush();
+  f.calls.length=0;
+  await mountedOpts.at(-1).onSendExited('unbound secondary prompt');
+  await f.flush();
+  const openCalls2=f.calls.filter(c=>c.action==='bots.chat.open');
+  assert.equal(openCalls2.length,2);
+  assert.equal(openCalls2[1].force_new,true,'unbound secondary prompt must retry with force_new:true');
+
+  // (c) Empty-prompt Resume chat on secondary session -> retries WITHOUT force_new so user joins Home.
+  await f.find('.bot-more-btn').action();
+  await f.sheets.at(-1)[1].find(a=>a.label==='Switch chat').action();
+  const sBody3=f.ctx.el('div');
+  f.sheets.at(-1)[3](sBody3,new AbortController().signal);
+  await sBody3.descendants().find(n=>n.dataset?.sessionTabId==='801').action();
+  await f.flush();
+  await f.find('.bot-more-btn').action();
+  const resumeAct=f.sheets.at(-1)[1].find(a=>a.label==='Resume chat');
+  assert(resumeAct,'Resume chat available on exited secondary session');
+  f.calls.length=0;
+  await resumeAct.action();
+  await f.flush();
+  const openCalls3=f.calls.filter(c=>c.action==='bots.chat.open');
+  assert.equal(openCalls3.length,2);
+  assert.equal(openCalls3[1].force_new,undefined,'empty-prompt Resume chat rejoins Home without force_new');
+
+  // (d) Exited Home session with non-empty prompt -> retries WITHOUT force_new so Home continues naturally.
+  curSessions=[{session_id:800,bot_id:'b1',live:false,working:false,kind:'home',label:'Home'}];
+  failMessage='bot session is not resumable';
+  await f.find('.bot-more-btn').action();
+  await f.sheets.at(-1)[1].find(a=>a.label==='Refresh').action();
+  await f.flush();
+  f.calls.length=0;
+  await mountedOpts.at(-1).onSendExited('continue home');
+  await f.flush();
+  const openCalls4=f.calls.filter(c=>c.action==='bots.chat.open');
+  assert.equal(openCalls4.length,2);
+  assert.equal(openCalls4[1].force_new,undefined,'exited Home prompt retries without force_new');
+  f.abort.abort();
+ }
+
+ // 3) Background delegated working items (item.status === "working") unify Working / "{0} working" across Hub, Detail Header, Bot Switcher, and legacy fallback.
+ {
+  const future=Date.now()+3600000;
+  const botsList=[
+   {id:'b-idle',name:'Idle Bot',agent_id:'claude',description:'Quiet',paused:false},
+   {id:'b-work1',name:'Single Worker',agent_id:'agy',description:'One job',paused:false},
+   {id:'b-work2',name:'Multi Worker',agent_id:'codex',description:'Two jobs',paused:false},
+  ];
+  const hubItems=[
+   {uid:'w-snoozed',owner_bot_id:'b-idle',title:'Snoozed work',status:'working',snoozed_until_ms:future},
+   {uid:'w-1',owner_bot_id:'b-work1',title:'Delegated audit',status:'working'},
+   {uid:'w-2a',owner_bot_id:'b-work2',title:'Subagent A',status:'working'},
+   {uid:'w-2b',owner_bot_id:'b-work2',title:'Subagent B',status:'working'},
+  ];
+
+  // (a) Bots Hub (bundle mode): sortBotsForDisplay puts working-item bots ahead of idle bot; previews show Working / 2 working; snoozed working ignored.
+  const hubF=fixture('bots',{
+   state:{snapshot:{capabilities:{bots:true,bots_bundle:true}}},
+   rpc:async req=>{
+    if(req.action==='bots.hub')return {bots:botsList,items:hubItems,requests:[],statuses:[],groups:[],sessions:[],etag:'eh-w'};
+    return {};
+   },
+  });
+  await hubF.flush();
+  const orderedIds=hubF.all().filter(n=>n.dataset?.botId).map(n=>n.dataset.botId);
+  assert.deepEqual(orderedIds,['b-work1','b-work2','b-idle'],'bots with active working items sort ahead of idle bots');
+  const rowW1=hubF.all().find(n=>n.dataset?.botId==='b-work1');
+  const rowW2=hubF.all().find(n=>n.dataset?.botId==='b-work2');
+  const rowIdle=hubF.all().find(n=>n.dataset?.botId==='b-idle');
+  assert.equal(rowW1.querySelector('.orca-bot-preview').textContent,'Working');
+  assert(rowW1.querySelector('.orca-bot-dot')?.className.includes('working'));
+  assert.equal(rowW2.querySelector('.orca-bot-preview').textContent,'2 working');
+  assert(rowW2.querySelector('.orca-bot-dot')?.className.includes('working'));
+  assert.equal(rowIdle.querySelector('.orca-bot-preview').textContent,'Quiet','snoozed working item does not mark idle bot Working');
+  assert.equal(rowIdle.querySelector('.orca-bot-dot'),null);
+  hubF.abort.abort();
+
+  // (b) Bot Detail Header + Bot Switcher Sheet + Legacy fallback (no bots_bundle): consistent Working / 2 working.
+  let detailBotId='b-work1';
+  const makeDetail=botId=>{
+   detailBotId=botId;
+   return fixture('bots',{
+    route:{botId},
+    state:{snapshot:{capabilities:{bots:true}}},
+    rpc:async req=>{
+     if(req.action==='bots.list')return {bots:botsList};
+     if(req.action==='bots.items'){
+      const scoped=req.bot_id?hubItems.filter(i=>i.owner_bot_id===req.bot_id):hubItems;
+      if(req.status)return {items:scoped.filter(i=>i.status===req.status)};
+      return {items:scoped};
+     }
+     return {requests:[],statuses:[],suggestions:[],offers:[],sessions:[],groups:[]};
+    },
+   });
+  };
+  const d1=makeDetail('b-work1');
+  await d1.flush();
+  assert.equal(d1.find('.header-sub').textContent,'Antigravity · Working','Detail header shows Working for 1 delegated working item');
+  assert(d1.find('.bot-header-meta-dot').className.includes('working'));
+  await d1.find('.bot-header-title-btn').action();
+  const swBody=d1.ctx.el('div');
+  d1.sheets.at(-1)[3](swBody);
+  const swRows=swBody.descendants().filter(n=>n.dataset?.switchBotId);
+  assert.deepEqual(swRows.map(r=>r.dataset.switchBotId),['b-work1','b-work2','b-idle'],'Bot Switcher sorts working-item bots ahead of idle bots');
+  assert(swRows[0].textContent.includes('Antigravity · Working'),'Bot Switcher shows Working for 1 working item');
+  assert(swRows[1].textContent.includes('Codex · 2 working'),'Bot Switcher shows 2 working for 2 working items via legacy fallback');
+  assert(swRows[2].textContent.includes('Claude Code · Inactive'),'Bot Switcher ignores snoozed working item');
+  d1.abort.abort();
+
+  const d2=makeDetail('b-work2');
+  await d2.flush();
+  assert.equal(d2.find('.header-sub').textContent,'Codex · 2 working','Detail header shows 2 working for 2 delegated working items');
+  d2.abort.abort();
+ }
+ console.log('PASS botHomeReturnPromptIsolationAndWorkingStatusRegressions');
+}
+async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};

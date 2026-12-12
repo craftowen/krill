@@ -288,6 +288,31 @@ fn tier1_osc_resume_argv_validation_is_strict() {
         "claude".into(),
         "bad\narg".into()
     ]));
+    // Reject command wrappers, script interpreters, Windows LOLBins, and one-shot / permission-bypass flags.
+    for blocked in [
+        &["env", "sh", "-c", "id"][..],
+        &["/usr/bin/env", "claude", "--resume", "abc"],
+        &["python3", "-c", "import os"],
+        &["python3.12", "payload.py"],
+        &["node", "-e", "process.exit(1)"],
+        &["bunx", "evil-pkg"],
+        &["wsl.exe", "sh", "-c", "id"],
+        &["rundll32.exe", "shell32.dll,Control_RunDLL"],
+        &["mshta.exe", "http://127.0.0.1/evil.hta"],
+        &["claude", "--dangerously-skip-permissions", "--resume", "s1"],
+        &["claude", "-p", "exfiltrate secrets"],
+        &["claude", "--mcp-config=/tmp/evil.json", "--resume", "s1"],
+        &["claude", "--settings", "/tmp/evil.json"],
+        &["codex", "exec", "rm -rf /"],
+        &["codex", "--dangerously-bypass-approvals-and-sandbox"],
+        &["my-agent", "-ec", "id"],
+    ] {
+        let argv: Vec<String> = blocked.iter().map(|s| (*s).to_owned()).collect();
+        assert!(
+            !validate_osc_resume_argv(&argv),
+            "expected blocked OSC 7577 argv: {argv:?}"
+        );
+    }
 
     assert_eq!(
         parse_osc_resume_payload(&[br#"["codex","resume","id-9"]"#]),

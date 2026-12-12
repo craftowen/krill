@@ -884,6 +884,10 @@ pub(super) fn run_relauncher_args(
         };
         recover_failed_relaunch(&state_dir, &failed, before.as_ref(), wait_pid);
     }
+    #[cfg(unix)]
+    {
+        fs::remove_file(state_dir.join(UPDATE_DIR).join(RELAUNCHER_BIN)).ok();
+    }
     result.map(|_| ())
 }
 
@@ -942,8 +946,8 @@ pub fn mark_ready(state_dir: &Path, current_version: &str) {
 }
 
 /// Removes stale `ready-*` markers from older versions and deletes the copied `relauncher` binary
-/// once no update is in progress (journal is absent, `Healthy`, or `RolledBack`, and `READY_ENV`
-/// is not set).
+/// once no update is in progress (journal is absent, `Healthy`, `RolledBack`, or `Acknowledged`,
+/// and `READY_ENV` is not set).
 fn prune_stale_update_artifacts(
     state_dir: &Path,
     current_version: &str,
@@ -972,10 +976,12 @@ fn prune_stale_update_artifacts(
         }
     }
     let update_in_progress = env_ready_path.is_some()
-        || Journal::load(state_dir)
-            .ok()
-            .flatten()
-            .is_some_and(|j| !matches!(j.stage, Stage::Healthy | Stage::RolledBack { .. }));
+        || Journal::load(state_dir).ok().flatten().is_some_and(|j| {
+            !matches!(
+                j.stage,
+                Stage::Healthy | Stage::RolledBack { .. } | Stage::Acknowledged
+            )
+        });
     if !update_in_progress {
         let relauncher = dir.join(format!("{RELAUNCHER_BIN}{}", std::env::consts::EXE_SUFFIX));
         fs::remove_file(&relauncher).ok();
@@ -1539,6 +1545,59 @@ mod backup_cleanup_tests {
         assert!(
             !relauncher.exists(),
             "stale relauncher binary must be deleted once healthy"
+        );
+
+        // Stage::Acknowledged (after user dismisses the rollback dialog) must also delete relauncher.
+        fs::write(&relauncher, b"fake-relauncher-after-rollback-ack").unwrap();
+        Journal {
+            bundle: root.join("Krill.app"),
+            from_version: "0.4.31".into(),
+            to_version: "0.4.32".into(),
+            health_timeout_ms: 5_000,
+            stage: Stage::Acknowledged,
+        }
+        .save(&state)
+        .unwrap();
+        prune_stale_update_artifacts(&state, "0.4.31", None);
+        assert!(
+            !relauncher.exists(),
+            "stale relauncher binary must be deleted when journal stage is Acknowledged"
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_relauncher_args_removes_copied_unix_relauncher_before_returning() {
+        let root = std::env::temp_dir().join(format!(
+            "krill-relauncher-self-clean-{}",
+            std::process::id()
+        ));
+        fs::remove_dir_all(&root).ok();
+        let state = root.join("state");
+        let update_dir = state.join(UPDATE_DIR);
+        fs::create_dir_all(&update_dir).unwrap();
+        let relauncher = update_dir.join(RELAUNCHER_BIN);
+        fs::write(&relauncher, b"copied-103mb-relauncher").unwrap();
+
+        let bundle = root.join("Krill.app");
+        let self_pid = std::process::id().to_string();
+        let args = [
+            bundle.as_os_str().to_os_string(),
+            state.as_os_str().to_os_string(),
+            std::ffi::OsString::from("0.4.32"),
+            std::ffi::OsString::from("0.4.33"),
+            std::ffi::OsString::from("500"),
+            std::ffi::OsString::from(self_pid),
+        ];
+        // No public key configured -> fails before bundle swap while current pid is alive,
+        // and still cleans up `state/update/relauncher` on exit.
+        let res = run_relauncher_args(args.into_iter());
+        assert!(res.is_err());
+        assert!(
+            !relauncher.exists(),
+            "run_relauncher_args must remove copied Unix relauncher binary before returning"
         );
 
         fs::remove_dir_all(root).unwrap();

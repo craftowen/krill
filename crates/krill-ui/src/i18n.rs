@@ -3003,9 +3003,9 @@ catalog! {
         DISK_HISTORY_BANNER => ("터미널 녹화 기록이 {size}를 차지하고 있습니다. 기록을 비우면 디스크 여유 공간을 즉시 확보할 수 있습니다.", "Terminal session recordings are using {size}. Clear history to reclaim disk space immediately."),
         DISK_HISTORY_CLEAR_BTN => ("녹화 기록 비우기", "Clear recordings"),
         DISK_HISTORY_CLEARING => ("비우는 중…", "Clearing…"),
-        CLEANUP_POLICY_SECTION => ("자동 정리 정책", "Automatic cleanup policy"),
+        CLEANUP_POLICY_SECTION => ("워크스페이스 정리 정책", "Workspace cleanup policy"),
         CLEANUP_POLICY_KEEP_WHEN => ("로컬 파일 보호 기준", "Protect local files"),
-        CLEANUP_POLICY_KEEP_WHEN_DESC => ("자동 정리 시 미커밋 변경만 보호할지 무시된 로컬 파일까지 보호할지 정합니다.", "Choose whether automatic cleanup protects uncommitted changes only or also ignored local files."),
+        CLEANUP_POLICY_KEEP_WHEN_DESC => ("정책 기반 정리 시 미커밋 변경만 보호할지 무시된 로컬 파일까지 보호할지 정합니다.", "Choose whether policy-based cleanup protects uncommitted changes only or also ignored local files."),
         CLEANUP_POLICY_KEEP_UNCOMMITTED => ("미커밋 변경만", "Uncommitted"),
         CLEANUP_POLICY_KEEP_ANY_LOCAL => ("모든 로컬 파일", "Any local files"),
         CLEANUP_POLICY_MERGED => ("병합된 워크트리 정리", "Clean up merged worktrees"),
@@ -3725,6 +3725,7 @@ catalog! {
         UPDATE_ERR_UNPACK => ("업데이트 압축 해제에 실패했습니다: {detail}", "Update unpack failed: {detail}"),
         UPDATE_ERR_BACKUP => ("롤백용 백업이 없습니다", "No backup bundle found for rollback"),
         UPDATE_ERR_JOURNAL => ("업데이트 기록이 없어 백업을 확인할 수 없습니다. 롤백하지 않았습니다", "No update journal to verify the backup; rollback was not performed"),
+        UPDATE_ERR_DIR_NOT_WRITABLE => ("설치 폴더에 쓸 수 없습니다: {path}", "Install directory is not writable: {path}"),
         UPDATE_ERR_IO => ("업데이트 중 파일 오류: {detail}", "Updater file error: {detail}"),
         REASON_INTERRUPTED => ("교체 중 중단됨", "Interrupted during bundle replacement"),
         REASON_EXITED_EARLY => ("새 앱이 준비 신호 전에 종료됨({status})", "New app exited before ready ({status})"),
@@ -6510,5 +6511,31 @@ mod platform_shortcut_tests {
             assert!(formatted.contains("my-tab"), "{formatted}");
             assert!(!formatted.contains("{title}"), "{formatted}");
         }
+        assert_eq!(
+            catalog::updater_relaunch::UPDATE_ERR_DIR_NOT_WRITABLE
+                .format_in(Language::Ko, &[("path", "/Applications")]),
+            "설치 폴더에 쓸 수 없습니다: /Applications"
+        );
+        assert_eq!(
+            catalog::updater_relaunch::UPDATE_ERR_DIR_NOT_WRITABLE
+                .format_in(Language::En, &[("path", "/Applications")]),
+            "Install directory is not writable: /Applications"
+        );
+        assert_eq!(
+            catalog::settings::CLEANUP_POLICY_SECTION.in_language(Language::Ko),
+            "워크스페이스 정리 정책"
+        );
+        assert_eq!(
+            catalog::settings::CLEANUP_POLICY_SECTION.in_language(Language::En),
+            "Workspace cleanup policy"
+        );
+        assert_eq!(
+            catalog::settings::CLEANUP_POLICY_KEEP_WHEN_DESC.in_language(Language::Ko),
+            "정책 기반 정리 시 미커밋 변경만 보호할지 무시된 로컬 파일까지 보호할지 정합니다."
+        );
+        assert_eq!(
+            catalog::settings::CLEANUP_POLICY_KEEP_WHEN_DESC.in_language(Language::En),
+            "Choose whether policy-based cleanup protects uncommitted changes only or also ignored local files."
+        );
     }
 }

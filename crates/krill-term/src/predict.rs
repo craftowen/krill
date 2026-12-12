@@ -134,6 +134,10 @@ impl PredictEngine {
             self.clear_pending();
             return;
         }
+        if !screen.cursor.visible {
+            self.clear_pending();
+            return;
+        }
         if bytes.is_empty() {
             return;
         }
@@ -219,7 +223,10 @@ impl PredictEngine {
         rtt_ewma_ms: Option<f32>,
         now: Instant,
     ) {
-        if modes.contains(Modes::ALT_SCREEN) || modes.contains(Modes::APP_CURSOR) {
+        if !screen.cursor.visible
+            || modes.contains(Modes::ALT_SCREEN)
+            || modes.contains(Modes::APP_CURSOR)
+        {
             self.clear_pending();
             return;
         }
@@ -569,5 +576,79 @@ mod tests {
             assert!(eng.expire(Some(60.0), at + Duration::from_millis(300)));
         }
         assert!(eng.is_suppressed(t0 + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn hidden_cursor_clears_and_suppresses_predictions_for_inline_tui() {
+        let mut eng = PredictEngine::default();
+        let t0 = Instant::now();
+        let visible = screen_with_line(80, "$ ", 2);
+        eng.on_input(
+            b"ls",
+            &visible,
+            Modes::default(),
+            true,
+            PredictMode::Always,
+            Some(80.0),
+            false,
+            t0,
+        );
+        assert!(eng.overlay(PredictStyle::Underline).is_some());
+
+        // Inline TUI hides cursor via DECTCEM (`CSI ? 25 l`) without entering `ALT_SCREEN`:
+        // `on_screen` must immediately clear pending predictions.
+        let mut hidden = visible.clone();
+        hidden.cursor.visible = false;
+        eng.on_screen(
+            &hidden,
+            Modes::default(),
+            Some(80.0),
+            t0 + Duration::from_millis(10),
+        );
+        assert!(
+            eng.overlay(PredictStyle::Underline).is_none(),
+            "hidden-cursor screen update must clear pending predictive echo"
+        );
+
+        // Keystrokes while cursor is hidden must never populate speculative predictions.
+        eng.on_input(
+            b"claude",
+            &hidden,
+            Modes::default(),
+            true,
+            PredictMode::Always,
+            Some(80.0),
+            false,
+            t0 + Duration::from_millis(20),
+        );
+        assert!(
+            eng.overlay(PredictStyle::Underline).is_none(),
+            "hidden-cursor TUI input must not create speculative overlay"
+        );
+
+        // Even if a prediction existed right before cursor turned hidden before `on_input`,
+        // `on_input` clears it cleanly.
+        eng.on_input(
+            b"x",
+            &visible,
+            Modes::default(),
+            true,
+            PredictMode::Always,
+            Some(80.0),
+            false,
+            t0 + Duration::from_millis(30),
+        );
+        assert!(eng.overlay(PredictStyle::Underline).is_some());
+        eng.on_input(
+            b"y",
+            &hidden,
+            Modes::default(),
+            true,
+            PredictMode::Always,
+            Some(80.0),
+            false,
+            t0 + Duration::from_millis(35),
+        );
+        assert!(eng.overlay(PredictStyle::Underline).is_none());
     }
 }

@@ -3212,3 +3212,41 @@ fn archive_download_uses_stall_timeout_and_retries_transient_errors() {
     assert_eq!(permanent_calls, 1);
     assert!(matches!(err, Error::Http(_)));
 }
+
+#[test]
+fn run_relauncher_args_succeeds_and_removes_unix_relauncher_binary() {
+    let dir = TempGuard(temp_dir("relauncher-args-clean"));
+    let state = dir.0.join("state");
+    let update_dir = state.join("update");
+    fs::create_dir_all(&update_dir).unwrap();
+    let relauncher = update_dir.join("relauncher");
+    fs::write(&relauncher, b"103mb-relauncher-copy").unwrap();
+
+    let (_kp, pk) = fresh_key();
+    fs::write(
+        state.join(CONFIG_FILE),
+        format!("public_key = \"{}\"\n", encode_hex(&pk)),
+    )
+    .unwrap();
+
+    let app = dir.0.join("Krill.app");
+    let stage = staging_path(&app);
+    build_test_app_bundle(&app, "0.1.0", "exit 0", true);
+    let ready_script =
+        format!("[ -n \"${{{READY_ENV}}}\" ] && echo ok > \"${{{READY_ENV}}}\"\nexit 0");
+    build_test_app_bundle(&stage, "0.2.0", &ready_script, true);
+
+    let args = [
+        app.as_os_str().to_os_string(),
+        state.as_os_str().to_os_string(),
+        std::ffi::OsString::from("0.1.0"),
+        std::ffi::OsString::from("0.2.0"),
+        std::ffi::OsString::from("5000"),
+    ];
+    relaunch::run_relauncher_args(args.into_iter()).unwrap();
+    assert_eq!(bundle_version(&app), "0.2.0");
+    assert!(
+        !relauncher.exists(),
+        "successful run_relauncher_args must remove copied Unix relauncher immediately"
+    );
+}

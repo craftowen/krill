@@ -494,12 +494,30 @@ fn is_capability_rejection_slot(slot: &Result<BotRpcResponse, String>) -> bool {
     msg == &krill_proto::control::Failure::BadRequest.to_string()
 }
 
+fn can_fallback_capability_rejected_replies(
+    reqs: &[BotRpcRequest],
+    replies: &[Result<BotRpcResponse, String>],
+) -> bool {
+    reqs.len() == replies.len()
+        && reqs
+            .iter()
+            .all(|req| is_idempotent_read(req) || needs_desktop_capabilities(req))
+        && reqs.iter().zip(replies.iter()).any(|(req, slot)| {
+            needs_desktop_capabilities(req) && is_capability_rejection_slot(slot)
+        })
+        && reqs
+            .iter()
+            .zip(replies.iter())
+            .all(|(req, slot)| is_idempotent_read(req) || is_capability_rejection_slot(slot))
+}
+
 /// Executes a batch of `BotRpcRequest`s against `target` using a pooled persistent control
 /// connection and pipelining when possible.
 ///
-/// Advertises [`DESKTOP_BOT_CAPABILITIES`] on item-read requests so `Waiting` items are never
-/// downgraded on modern daemons, transparently falling back to raw requests if an older daemon
-/// rejects `WithCapabilities` at the protocol level (never on transport errors or mutation batches).
+/// Advertises [`DESKTOP_BOT_CAPABILITIES`] on item-read requests and Home-reuse capability on
+/// `StartBotSession { cwd: None, .. }`, transparently falling back once to raw requests when an
+/// older daemon rejects every wrapped non-idempotent request unexecuted with `Failure::BadRequest`
+/// at `WithCapabilities` decode time (never retrying mixed batches containing unwrapped mutations).
 ///
 /// If a reused pooled connection fails with a transient stream error and all requests are
 /// read-only, transparently reconnects once on a fresh stream. Non-idempotent mutations always
@@ -517,14 +535,11 @@ pub fn call_daemon_bot_batch(
         let wrapped: Vec<BotRpcRequest> = reqs.iter().map(wrap_with_desktop_capabilities).collect();
         match call_daemon_bot_batch_raw(target, &wrapped) {
             Ok(replies)
-                if !all_idempotent_read
-                    || !reqs.iter().zip(replies.iter()).any(|(req, slot)| {
-                        needs_desktop_capabilities(req) && is_capability_rejection_slot(slot)
-                    }) =>
+                if !target.is_current()
+                    || !can_fallback_capability_rejected_replies(reqs, &replies) =>
             {
                 return Ok(replies);
             }
-            Ok(replies) if !target.is_current() => return Ok(replies),
             Err(err)
                 if !all_idempotent_read
                     || !target.is_current()
@@ -2149,6 +2164,85 @@ mod tests {
             2,
             "batch containing mutation must never be re-executed on capability fallback"
         );
+
+        // Older remote daemon rejecting `WithCapabilities(StartBotSession { cwd: None })` at decode
+        // time with `BadRequest` must safely fall back once to raw `StartBotSession`, whereas a
+        // mixed batch containing an unwrapped mutation (`[DeleteBot, StartBotSession]`) must NOT.
+        let legacy_start_calls = Arc::new(AtomicUsize::new(0));
+        let legacy_start_bg = Arc::clone(&legacy_start_calls);
+        let legacy_bot_id = BotId::new("bot-legacy-start").unwrap();
+        let legacy_daemon = MockBotDaemon::start(
+            FEAT_CONTROL | FEAT_BOTS,
+            "0.4.20+legacy",
+            Arc::new(move |_conn, req| {
+                legacy_start_bg.fetch_add(1, Ordering::AcqRel);
+                match req {
+                    BotRpcRequest::WithCapabilities { .. } => {
+                        Some(Reply::Failed(Failure::BadRequest))
+                    }
+                    BotRpcRequest::StartBotSession { bot_id, cwd, .. } => {
+                        assert_eq!(cwd.as_deref(), None);
+                        Some(Reply::Bot(BotRpcResponse::SessionStarted {
+                            bot_id: bot_id.clone(),
+                            session_id: SessionId(909),
+                            pid: 3333,
+                        }))
+                    }
+                    _ => Some(Reply::Bot(BotRpcResponse::Ok)),
+                }
+            }),
+        );
+        let legacy_host = HostId::Remote("u20-legacy-start".into());
+        let legacy_target = legacy_daemon.target("u20-legacy-start");
+        invalidate_host_connections(&legacy_host);
+        let start_replies = call_daemon_bot_batch(
+            &legacy_target,
+            &[BotRpcRequest::StartBotSession {
+                bot_id: legacy_bot_id.clone(),
+                cwd: None,
+                prompt: None,
+            }],
+        )
+        .expect("legacy StartBotSession batch succeeds via raw fallback");
+        assert!(
+            matches!(
+                start_replies.as_slice(),
+                [Ok(BotRpcResponse::SessionStarted {
+                    session_id: SessionId(909),
+                    ..
+                })]
+            ),
+            "expected raw fallback SessionStarted(909), got {start_replies:?}"
+        );
+        assert_eq!(
+            legacy_start_calls.load(Ordering::Acquire),
+            2,
+            "wrapped StartBotSession rejected with BadRequest must retry raw once"
+        );
+
+        legacy_start_calls.store(0, Ordering::Release);
+        let _ = call_daemon_bot_batch(
+            &legacy_target,
+            &[
+                BotRpcRequest::DeleteBot {
+                    bot_id: legacy_bot_id.clone(),
+                    delete_home: false,
+                },
+                BotRpcRequest::StartBotSession {
+                    bot_id: legacy_bot_id,
+                    cwd: None,
+                    prompt: None,
+                },
+            ],
+        )
+        .expect("mixed unwrapped mutation + wrapped StartBotSession must not retry");
+        assert_eq!(
+            legacy_start_calls.load(Ordering::Acquire),
+            2,
+            "mixed batch with unwrapped DeleteBot must execute 1 pass of 2 requests without retry"
+        );
+
+        invalidate_host_connections(&legacy_host);
         invalidate_host_connections(&host);
         invalidate_host_connections(&mixed_host);
     }

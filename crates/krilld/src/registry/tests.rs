@@ -6000,3 +6000,209 @@ fn tier1_enospc_history_clear_succeeds_when_ids_unready_and_merge_scrolled_pages
     thread.join().unwrap();
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn scroll_history_capture_requires_sgr_mouse_and_preserves_hibernation_idle_state() {
+    use std::io::Read as _;
+
+    let pty = rustix_openpty::openpty(None, None).unwrap();
+    let mut slave = std::fs::File::from(pty.user);
+    let mut termios = rustix::termios::tcgetattr(&slave).unwrap();
+    termios.make_raw();
+    rustix::termios::tcsetattr(&slave, rustix::termios::OptionalActions::Now, &termios).unwrap();
+    rustix::fs::fcntl_setfl(&slave, rustix::fs::OFlags::NONBLOCK).unwrap();
+
+    let id = SessionId(88);
+    let reg = Registry::new(None, None);
+    let session = Session::start(
+        id,
+        pty.controller,
+        WinSize { cols: 80, rows: 24 },
+        Arc::new(Appearance::load(PathBuf::new())),
+        None,
+    )
+    .unwrap();
+    let tap = session.tap();
+    lock(&reg.state).sessions.insert(
+        id,
+        Entry {
+            session,
+            pid: std::process::id(),
+            cwd: PathBuf::from("/tmp"),
+            wrapped: false,
+        },
+    );
+
+    let peer = Peer {
+        pid: None,
+        scope: Scope::Full,
+    };
+
+    // 1. Enter ALT_SCREEN without mouse tracking (like vim/less/nano): scroll_history must NOT
+    //    inject synthetic SGR wheel escape bytes into the application's stdin.
+    let alt_only = b"\x1b[?1049hvim-buffer-line\r\n";
+    slave.write_all(alt_only).unwrap();
+    tap.wait_timeout(Duration::from_secs(3), |p| p.end >= alt_only.len() as u64);
+    let done_ns = crate::status::now_ns().saturating_add(1_000_000);
+    tap.agent_done(done_ns);
+    assert!(tap.try_hibernation_guard(done_ns, Duration::ZERO).is_some());
+
+    let reply = reg
+        .handle_capture_ex(
+            &peer,
+            Role::Interactive,
+            id,
+            control::CaptureFormat::Plain,
+            true,
+            true,
+            0,
+        )
+        .unwrap();
+    assert!(matches!(reply, Reply::CapturedEx { .. }));
+    let mut injected = [0_u8; 128];
+    let err = slave.read(&mut injected).unwrap_err();
+    assert_eq!(
+        err.kind(),
+        io::ErrorKind::WouldBlock,
+        "ALT_SCREEN without SGR mouse tracking must receive zero synthetic wheel bytes"
+    );
+
+    // 2. Enable SGR_MOUSE + MOUSE_CLICK (`?1000h` + `?1006h`): scroll_history sends synthetic
+    //    wheel probes via `write_probe_input` WITHOUT polluting `input_since_done` / `last_input_ns`.
+    let enable_sgr_mouse = b"\x1b[?1000h\x1b[?1006hready\r\n";
+    let want_end = tap.pulse().end + enable_sgr_mouse.len() as u64;
+    slave.write_all(enable_sgr_mouse).unwrap();
+    tap.wait_timeout(Duration::from_secs(3), |p| p.end >= want_end);
+    let done_ns2 = crate::status::now_ns().saturating_add(1_000_000);
+    tap.agent_done(done_ns2);
+    let last_input_before = tap.last_input_ns();
+
+    let reply2 = reg
+        .handle_capture_ex(
+            &peer,
+            Role::Interactive,
+            id,
+            control::CaptureFormat::Plain,
+            true,
+            true,
+            0,
+        )
+        .unwrap();
+    assert!(matches!(reply2, Reply::CapturedEx { .. }));
+    let n = slave.read(&mut injected).unwrap();
+    let seen = std::str::from_utf8(&injected[..n]).unwrap();
+    assert!(
+        seen.contains("\x1b[<64;1;1M"),
+        "SGR mouse alt-screen must receive synthetic wheel-up probe, got {seen:?}"
+    );
+    assert_eq!(
+        tap.last_input_ns(),
+        last_input_before,
+        "synthetic scroll probe must not mutate last_input_ns"
+    );
+    assert!(
+        tap.try_hibernation_guard(done_ns2, Duration::ZERO)
+            .is_some(),
+        "synthetic scroll probe must not set input_since_done or block idle hibernation"
+    );
+}
+
+#[test]
+fn resume_login_session_rejects_unconfigured_osc_resume_binary_and_falls_back_to_login_shell() {
+    use krill_proto::holder::VERSION;
+    use std::os::unix::net::UnixStream;
+
+    let root =
+        std::env::temp_dir().join(format!("krill-osc-resume-whitelist-{}", std::process::id()));
+    std::fs::remove_dir_all(&root).ok();
+    std::fs::create_dir_all(root.join("sessions/41.noindex")).unwrap();
+    std::fs::write(
+        root.join("sessions/41.noindex/00000000000000000000.zst"),
+        b"cold",
+    )
+    .unwrap();
+
+    let (a, b) = UnixStream::pair().unwrap();
+    let mut holder_peer = Link::new(OwnedFd::from(b));
+    for msg in [
+        FromHolder::Hello {
+            version: VERSION,
+            holder_pid: 1,
+            inbox: false,
+        },
+        FromHolder::Ready,
+    ] {
+        holder_peer.send(&msg.encode().unwrap(), &[]).unwrap();
+    }
+    let (holder, link, _, _) = Holder::connect(OwnedFd::from(a)).unwrap();
+    let reg = Arc::new(Registry::new(Some((holder, Vec::new())), Some(&root)));
+    let reg_reader = Arc::clone(&reg);
+    let reader_thread = std::thread::spawn(move || reg_reader.run_holder(link));
+
+    // Persist an OSC 7577 argv pointing to an unregistered binary on cold session 41.
+    reg.agents
+        .remember_osc_resume_argv(
+            SessionId(41),
+            Some(vec!["unregistered-arbitrary-bin".into(), "--arg".into()]),
+        )
+        .unwrap();
+    assert!(reg.agents.osc_resume_argv(SessionId(41)).is_some());
+
+    let spawned_argv = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let spawned_argv_bg = Arc::clone(&spawned_argv);
+    let holder_thread = std::thread::spawn(move || {
+        let packet = holder_peer.recv().unwrap().unwrap();
+        let msg = ToHolder::decode(packet.frame()).unwrap();
+        let ToHolder::Spawn { req, id, argv, .. } = msg else {
+            panic!("expected Spawn, got {msg:?}");
+        };
+        *lock(&spawned_argv_bg) = argv;
+        let pty = rustix_openpty::openpty(None, None).unwrap();
+        let _keep_user = pty.user;
+        let spawned = FromHolder::Spawned {
+            req,
+            id,
+            pid: std::process::id(),
+        };
+        holder_peer
+            .send(&spawned.encode().unwrap(), &[pty.controller.as_fd()])
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+    });
+
+    let peer = Peer {
+        pid: None,
+        scope: Scope::Full,
+    };
+    let reply = reg
+        .resume(
+            &peer,
+            SessionId(41),
+            Create {
+                program: Program::Login,
+                cwd: b"/tmp".to_vec(),
+                cols: 80,
+                rows: 24,
+                account: None,
+            },
+        )
+        .unwrap();
+    assert!(matches!(reply, Reply::Resumed { .. }));
+    holder_thread.join().unwrap();
+    reader_thread.join().unwrap();
+
+    let argv = lock(&spawned_argv).clone();
+    assert_ne!(
+        argv.first().map(Vec::as_slice),
+        Some(b"unregistered-arbitrary-bin".as_slice()),
+        "unconfigured OSC 7577 binary must never be launched on Program::Login resume"
+    );
+    assert_eq!(
+        reg.agents.osc_resume_argv(SessionId(41)),
+        None,
+        "unconfigured OSC 7577 resume file must be cleared on fallback"
+    );
+
+    drop(reg);
+    std::fs::remove_dir_all(&root).ok();
+}

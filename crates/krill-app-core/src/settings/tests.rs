@@ -13281,3 +13281,76 @@ fn tier1_disk_history_scan_and_cleanup_policy_settings_roundtrip() {
     let decoded = Settings::parse(&encoded).unwrap();
     assert_eq!(decoded.workspace_cleanup_policy, s.workspace_cleanup_policy);
 }
+
+#[test]
+fn space_history_scan_skips_reparse_or_symlink_and_cli_runner_uses_temp_dir() {
+    let d = dir("space-reparse-and-temp-cwd");
+    let external = d.join("external");
+    fs::create_dir_all(&external).unwrap();
+    fs::write(external.join("external.zst"), vec![0u8; 8192]).unwrap();
+
+    let rec = d.join("sessions/1.noindex");
+    fs::create_dir_all(&rec).unwrap();
+    fs::write(rec.join("local.zst"), vec![0u8; 1024]).unwrap();
+    let link_dir = d.join("sessions/linked.noindex");
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link_dir)
+            .arg(&external)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&external, &link_dir).unwrap();
+    }
+
+    assert_eq!(
+        space::scan_history_bytes(Some(&d)),
+        Some(1024),
+        "scan_history_bytes must not traverse symlinks or Windows directory junctions"
+    );
+    #[cfg(windows)]
+    fs::remove_dir(&link_dir).ok();
+
+    // CliRunner::process runs child commands with `std::env::temp_dir()` as working directory.
+    #[cfg(unix)]
+    let (prog, args): (PathBuf, Vec<std::ffi::OsString>) = (PathBuf::from("/bin/pwd"), Vec::new());
+    #[cfg(windows)]
+    let (prog, args): (PathBuf, Vec<std::ffi::OsString>) = (
+        PathBuf::from("cmd"),
+        vec![
+            std::ffi::OsString::from("/C"),
+            std::ffi::OsString::from("cd"),
+        ],
+    );
+    let runner = space::CliRunner::process(prog, Some(d.clone()));
+    let out = String::from_utf8_lossy(&runner.raw(&args).unwrap())
+        .trim()
+        .to_owned();
+    let reported_cwd = PathBuf::from(&out).canonicalize().unwrap();
+    let expected_temp = std::env::temp_dir().canonicalize().unwrap();
+    assert_eq!(reported_cwd, expected_temp);
+
+    assert_eq!(
+        text::CLEANUP_POLICY_SECTION.in_language(Language::Ko),
+        "워크스페이스 정리 정책"
+    );
+    assert_eq!(
+        text::CLEANUP_POLICY_SECTION.in_language(Language::En),
+        "Workspace cleanup policy"
+    );
+    assert_eq!(
+        text::CLEANUP_POLICY_KEEP_WHEN_DESC.in_language(Language::Ko),
+        "정책 기반 정리 시 미커밋 변경만 보호할지 무시된 로컬 파일까지 보호할지 정합니다."
+    );
+    assert_eq!(
+        text::CLEANUP_POLICY_KEEP_WHEN_DESC.in_language(Language::En),
+        "Choose whether policy-based cleanup protects uncommitted changes only or also ignored local files."
+    );
+
+    fs::remove_dir_all(&d).ok();
+}

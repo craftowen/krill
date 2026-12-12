@@ -2052,3 +2052,52 @@ fn idle_journal_open_does_not_write_clean_runs_file_but_truncates_torn_tail() {
     let _reopened = Journal::open(&dir.0).expect("torn tail should be truncated cleanly");
     assert_eq!(fs::read(&runs_path).unwrap(), clean_line);
 }
+
+#[test]
+fn webhook_saturated_503_burst_delivers_clean_http_without_connection_reset() {
+    use std::sync::Arc;
+    let dir = Temp::new("webhook-503-no-rst");
+    let mock = MockHolder::start(&dir.0, false);
+    let registry = Arc::clone(&mock.registry);
+    let server = LoopbackWebhookServer::start_with_limits(
+        Arc::clone(&registry),
+        0,
+        Duration::from_secs(3),
+        1,
+    )
+    .unwrap();
+    let addr = server.addr();
+
+    // Hold the single worker slot open with a slow partial header client.
+    let mut blocker = std::net::TcpStream::connect(addr).unwrap();
+    blocker
+        .write_all(b"POST /webhooks/busy HTTP/1.1\r\n")
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(40));
+
+    let payload = "x".repeat(2048);
+    let request = format!(
+        "POST /webhooks/busy HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    );
+    for attempt in 0..16 {
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        // Split write or slight delay after connect reproduces accept-before-send saturation race.
+        if attempt % 2 == 1 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        client.write_all(request.as_bytes()).ok();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap_or_else(|err| {
+            panic!("saturated 503 attempt {attempt} failed with {err:?} instead of clean HTTP 503")
+        });
+        assert!(
+            resp.starts_with("HTTP/1.1 503"),
+            "attempt {attempt}: expected HTTP/1.1 503, got {resp:?}"
+        );
+    }
+    drop(blocker);
+}

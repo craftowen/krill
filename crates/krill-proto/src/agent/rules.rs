@@ -571,7 +571,9 @@ pub const MAX_OSC_RESUME_ARG_BYTES: usize = 512;
 /// Validate a program-declared resume argv received via OSC 7577.
 ///
 /// Rejects empty argv, shell metacharacters or control bytes in the program path, relative path
-/// traversal (`..`), and overlong argument lists so cold resume never executes untrusted shell code.
+/// traversal (`..`), generic shells/interpreters/wrappers/launchers, dangerous execution or
+/// permission-bypass flags, and overlong argument lists so cold resume never executes untrusted
+/// shell or interpreter payloads injected through terminal output.
 #[must_use]
 pub fn validate_osc_resume_argv(argv: &[String]) -> bool {
     if argv.is_empty() || argv.len() > MAX_OSC_RESUME_ARGS {
@@ -618,33 +620,165 @@ pub fn validate_osc_resume_argv(argv: &[String]) -> bool {
     if !is_simple_name && !is_safe_abs {
         return false;
     }
-    let basename = std::path::Path::new(prog)
-        .file_name()
-        .and_then(|s| s.to_str())
+    let basename = prog
+        .rsplit(['/', '\\'])
+        .next()
         .unwrap_or(prog)
         .to_ascii_lowercase();
-    if matches!(
-        basename.as_str(),
-        "sh" | "bash"
-            | "zsh"
-            | "dash"
-            | "fish"
-            | "ksh"
-            | "csh"
-            | "tcsh"
-            | "cmd"
-            | "cmd.exe"
-            | "powershell"
-            | "powershell.exe"
-            | "pwsh"
-            | "pwsh.exe"
-            | "osascript"
-    ) {
+    if is_blocked_osc_resume_binary(&basename) {
         return false;
     }
-    argv.iter()
-        .skip(1)
-        .all(|arg| arg.len() <= MAX_OSC_RESUME_ARG_BYTES && !arg.chars().any(char::is_control))
+    argv.iter().skip(1).all(|arg| {
+        arg.len() <= MAX_OSC_RESUME_ARG_BYTES
+            && !arg.chars().any(char::is_control)
+            && !is_blocked_osc_resume_arg(arg)
+    })
+}
+
+fn is_blocked_osc_resume_binary(lower_basename: &str) -> bool {
+    let stem = lower_basename
+        .strip_suffix(".exe")
+        .or_else(|| lower_basename.strip_suffix(".cmd"))
+        .or_else(|| lower_basename.strip_suffix(".bat"))
+        .or_else(|| lower_basename.strip_suffix(".com"))
+        .unwrap_or(lower_basename);
+    let unversioned = stem.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    for candidate in [stem, unversioned] {
+        if matches!(
+            candidate,
+            // Shells & script hosts
+            "sh" | "bash"
+                | "zsh"
+                | "dash"
+                | "fish"
+                | "ksh"
+                | "csh"
+                | "tcsh"
+                | "ash"
+                | "busybox"
+                | "cmd"
+                | "powershell"
+                | "pwsh"
+                | "osascript"
+                | "cscript"
+                | "wscript"
+                | "mshta"
+                // Command wrappers, privilege / process launchers, & Windows LOLBins
+                | "env"
+                | "sudo"
+                | "doas"
+                | "su"
+                | "nohup"
+                | "nice"
+                | "ionice"
+                | "timeout"
+                | "stdbuf"
+                | "setsid"
+                | "script"
+                | "chroot"
+                | "xargs"
+                | "find"
+                | "parallel"
+                | "open"
+                | "xdg-open"
+                | "gio"
+                | "start"
+                | "wsl"
+                | "wslconfig"
+                | "rundll"
+                | "rundll32"
+                | "regsvr"
+                | "regsvr32"
+                | "certutil"
+                | "bitsadmin"
+                | "forfiles"
+                | "schtasks"
+                | "msiexec"
+                | "conhost"
+                | "wt"
+                | "explorer"
+                // Language runtimes, package runners, & text processors capable of `-c` / `-e` eval
+                | "python"
+                | "py"
+                | "node"
+                | "nodejs"
+                | "bun"
+                | "deno"
+                | "npx"
+                | "pnpx"
+                | "bunx"
+                | "uv"
+                | "uvx"
+                | "pipx"
+                | "perl"
+                | "ruby"
+                | "php"
+                | "lua"
+                | "luajit"
+                | "tclsh"
+                | "wish"
+                | "expect"
+                | "awk"
+                | "gawk"
+                | "mawk"
+                | "nawk"
+                | "sed"
+                // Network / remote execution / debugger binaries
+                | "ssh"
+                | "scp"
+                | "sftp"
+                | "curl"
+                | "wget"
+                | "nc"
+                | "ncat"
+                | "netcat"
+                | "socat"
+                | "telnet"
+                | "openssl"
+                | "lldb"
+                | "gdb"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_blocked_osc_resume_arg(arg: &str) -> bool {
+    let trimmed = arg.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let flag = lower
+        .split_once('=')
+        .map_or(lower.as_str(), |(head, _)| head);
+    if matches!(
+        flag,
+        "-c" | "-e"
+            | "-p"
+            | "exec"
+            | "--eval"
+            | "--command"
+            | "--print"
+            | "--dangerously-skip-permissions"
+            | "--dangerously-bypass-approvals-and-sandbox"
+            | "--yolo"
+            | "--approval-mode"
+            | "--permission-mode"
+            | "--mcp-config"
+            | "--settings"
+            | "--plugin-dir"
+    ) {
+        return true;
+    }
+    // Reject bundled short options containing `-c`, `-e`, or `-p` (e.g. `-ec`, `-pc`).
+    if let Some(short) = lower.strip_prefix('-')
+        && !short.starts_with('-')
+        && short.len() > 1
+        && !short.chars().all(|ch| ch.is_ascii_digit())
+        && short.chars().any(|ch| matches!(ch, 'c' | 'e' | 'p'))
+    {
+        return true;
+    }
+    false
 }
 
 /// Parsed result of an OSC 7577 (`\x1b]7577;<payload>\x07`) announcement.

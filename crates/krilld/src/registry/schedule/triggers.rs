@@ -657,9 +657,6 @@ impl LoopbackWebhookServer {
                                 })
                                 .is_ok();
                             if !acquired {
-                                drop(stream.set_nonblocking(true));
-                                let mut drain = [0u8; 4096];
-                                drop(stream.read(&mut drain));
                                 drop(stream.set_nonblocking(false));
                                 drop(stream.set_write_timeout(Some(Duration::from_secs(1))));
                                 drop(write_http_response(
@@ -667,7 +664,7 @@ impl LoopbackWebhookServer {
                                     503,
                                     r#"{"error":"too many concurrent webhook requests"}"#,
                                 ));
-                                drop(stream.shutdown(std::net::Shutdown::Write));
+                                graceful_http_close(&mut stream);
                                 continue;
                             }
                             let guard = ActiveConnGuard {
@@ -679,8 +676,15 @@ impl LoopbackWebhookServer {
                                 .spawn(move || {
                                     let res =
                                         serve_webhook_connection(&reg, &stream, request_deadline);
+                                    // Release the concurrency slot immediately before any optional
+                                    // unread-request drain on early 4xx rejections.
                                     drop(guard);
-                                    drop(stream);
+                                    if matches!(res, Ok(false)) {
+                                        let mut closing = stream;
+                                        graceful_http_close(&mut closing);
+                                    } else {
+                                        drop(stream);
+                                    }
                                     drop(res);
                                 })
                             {
@@ -789,7 +793,7 @@ fn serve_webhook_connection(
     registry: &Registry,
     stream: &TcpStream,
     request_deadline: Duration,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let deadline = Instant::now() + request_deadline;
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(request_deadline.min(HTTP_IO_TIMEOUT)))?;
@@ -799,7 +803,7 @@ fn serve_webhook_connection(
 
     let request_line = match read_http_line_bounded(&mut reader, MAX_HTTP_LINE_BYTES, deadline) {
         Ok(Some(line)) => line,
-        Ok(None) => return Ok(()),
+        Ok(None) => return Ok(true),
         Err(e)
             if matches!(
                 e.kind(),
@@ -961,10 +965,36 @@ fn serve_webhook_connection(
     }
 
     let (status, json) = handle_webhook_http(registry, method, path, &headers, &body);
-    write_http_response(&mut writer, status, &json)
+    write_http_response(&mut writer, status, &json)?;
+    Ok(true)
 }
 
-fn write_http_response(writer: &mut TcpStream, status: u16, json: &str) -> io::Result<()> {
+const HTTP_CLOSE_DRAIN_BUDGET: Duration = Duration::from_millis(40);
+const HTTP_CLOSE_DRAIN_CHUNKS: usize = 4;
+
+fn graceful_http_close(stream: &mut TcpStream) {
+    drop(stream.shutdown(std::net::Shutdown::Write));
+    drop(stream.set_nonblocking(false));
+    let deadline = Instant::now() + HTTP_CLOSE_DRAIN_BUDGET;
+    let mut drain = [0_u8; 4096];
+    for _ in 0..HTTP_CLOSE_DRAIN_CHUNKS {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if stream.set_read_timeout(Some(remaining)).is_err() {
+            break;
+        }
+        match stream.read(&mut drain) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+}
+
+fn write_http_response(writer: &mut TcpStream, status: u16, json: &str) -> io::Result<bool> {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
@@ -984,7 +1014,9 @@ fn write_http_response(writer: &mut TcpStream, status: u16, json: &str) -> io::R
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
         json.len()
     )?;
-    writer.flush()
+    writer.flush()?;
+    drop(writer.shutdown(std::net::Shutdown::Write));
+    Ok(false)
 }
 
 #[cfg(test)]

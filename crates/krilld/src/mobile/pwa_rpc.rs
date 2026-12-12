@@ -3324,7 +3324,11 @@ impl Backend {
                     true,
                     false,
                 )?;
+                let prompt_is_non_empty = prompt
+                    .as_deref()
+                    .is_some_and(|text| !text.trim().is_empty());
                 let mut fallback_force_new = force_new;
+                let mut clear_fallback_cwd = false;
                 if let Some(target_sid) = session_id {
                     let registry = self.registry.upgrade().ok_or_else(invalid)?;
                     let mgr = registry.bots().map_err(io::Error::other)?;
@@ -3345,16 +3349,21 @@ impl Backend {
                             return Err(io::Error::other(BotRefusedIoError(refusal)));
                         }
                         Err(crate::bots::runtime::BotStartError::Other(msg))
-                            if msg.contains("not resumable") =>
+                            if msg.contains("not resumable")
+                                || msg.contains("is not bound to bot") =>
                         {
-                            // M-03: Non-resumable exited sessions fall back to starting a fresh
-                            // session with the same prompt so 1:1 mobile chat never traps users.
-                            if mgr
-                                .runtime()
-                                .session_kind(SessionId(target_sid))
-                                .is_some_and(|k| k != krill_proto::bots::BotSessionKind::Home)
+                            // M-03: Non-resumable or unbound secondary sessions with a non-empty
+                            // prompt start a fresh isolated session so live Home PTYs never receive
+                            // stray text, whereas empty-prompt opens rejoin or recreate Home.
+                            let session_kind = mgr.runtime().session_kind(SessionId(target_sid));
+                            if force_new
+                                || (session_kind != Some(krill_proto::bots::BotSessionKind::Home)
+                                    && prompt_is_non_empty)
                             {
                                 fallback_force_new = true;
+                            } else {
+                                fallback_force_new = false;
+                                clear_fallback_cwd = true;
                             }
                         }
                         Err(crate::bots::runtime::BotStartError::Other(msg)) => {
@@ -3362,7 +3371,9 @@ impl Backend {
                         }
                     }
                 }
-                let effective_cwd = if fallback_force_new && cwd.is_none() {
+                let effective_cwd = if clear_fallback_cwd {
+                    None
+                } else if fallback_force_new && cwd.is_none() {
                     let registry = self.registry.upgrade().ok_or_else(invalid)?;
                     let mgr = registry.bots().map_err(io::Error::other)?;
                     resolve_chat_open_cwd(mgr.store(), &bot_id, None, true)?
@@ -5144,6 +5155,42 @@ impl Backend {
         hex(ctx.finish().as_ref()).chars().take(16).collect()
     }
 
+    fn list_hub_attention_and_working_items(
+        mgr: &crate::bots::BotsManager,
+        ts: u64,
+        supports_waiting: bool,
+    ) -> io::Result<Vec<krill_proto::bots::BotItem>> {
+        let mut items_page = mgr.items().list_items_page_filtered_opts(
+            None,
+            Some(crate::bots::items::BotItemsStatusFilter::Status(
+                krill_proto::bots::BotItemStatus::NeedsYou,
+            )),
+            false,
+            false,
+            Some(100),
+            None,
+            ts,
+            false,
+        )?;
+        let working_page = mgr.items().list_items_page_filtered_opts(
+            None,
+            Some(crate::bots::items::BotItemsStatusFilter::Status(
+                krill_proto::bots::BotItemStatus::Working,
+            )),
+            false,
+            false,
+            Some(100),
+            None,
+            ts,
+            false,
+        )?;
+        items_page.items.extend(working_page.items);
+        if !supports_waiting {
+            krill_proto::bots::downgrade_items_for_legacy_client(&mut items_page.items);
+        }
+        Ok(items_page.items)
+    }
+
     fn handle_bots_hub(
         &self,
         limit: Option<usize>,
@@ -5180,21 +5227,7 @@ impl Backend {
         let bots_next_cursor = (all_bots.len() > bounded_limit).then(|| bounded_limit.to_string());
         let bots_slice: Vec<_> = all_bots.into_iter().take(bounded_limit).collect();
 
-        let mut items_page = mgr.items().list_items_page_filtered_opts(
-            None,
-            Some(crate::bots::items::BotItemsStatusFilter::Status(
-                krill_proto::bots::BotItemStatus::NeedsYou,
-            )),
-            false,
-            false,
-            Some(100),
-            None,
-            ts,
-            false,
-        )?;
-        if !supports_waiting {
-            krill_proto::bots::downgrade_items_for_legacy_client(&mut items_page.items);
-        }
+        let hub_items = Self::list_hub_attention_and_working_items(mgr, ts, supports_waiting)?;
         let requests: Vec<_> = mgr
             .store()
             .list_access_requests(None)?
@@ -5212,7 +5245,7 @@ impl Backend {
             json!({
                 "bots": to_value(bots_slice)?,
                 "bots_next_cursor": bots_next_cursor,
-                "items": to_value(items_page.items)?,
+                "items": to_value(hub_items)?,
                 "requests": to_value(requests)?,
                 "statuses": to_value(statuses)?,
                 "groups": to_value(groups)?,
@@ -5320,21 +5353,7 @@ impl Backend {
             "sessions": to_value(sessions)?,
         });
         if include_rail && let Some(obj) = data.as_object_mut() {
-            let mut all_needs = mgr.items().list_items_page_filtered_opts(
-                None,
-                Some(crate::bots::items::BotItemsStatusFilter::Status(
-                    krill_proto::bots::BotItemStatus::NeedsYou,
-                )),
-                false,
-                false,
-                Some(100),
-                None,
-                ts,
-                false,
-            )?;
-            if !supports_waiting {
-                krill_proto::bots::downgrade_items_for_legacy_client(&mut all_needs.items);
-            }
+            let rail_items = Self::list_hub_attention_and_working_items(mgr, ts, supports_waiting)?;
             let all_requests: Vec<_> = mgr
                 .store()
                 .list_access_requests(None)?
@@ -5345,7 +5364,7 @@ impl Backend {
             let groups: Vec<_> = mgr.store().list_groups()?.into_iter().take(50).collect();
             let rail_bots: Vec<_> = all_bots.into_iter().take(100).collect();
             obj.insert("bots".into(), to_value(rail_bots)?);
-            obj.insert("all_items".into(), to_value(all_needs.items)?);
+            obj.insert("all_items".into(), to_value(rail_items)?);
             obj.insert("all_requests".into(), to_value(all_requests)?);
             obj.insert("all_statuses".into(), to_value(all_statuses)?);
             obj.insert("groups".into(), to_value(groups)?);
@@ -11370,8 +11389,16 @@ value = "{}"
             .filter_map(|e| e.ok().map(|e| e.file_name()))
             .collect();
 
-        // 1x1 valid PNG bytes, base64-encoded.
-        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        // 1x1 valid PNG bytes + unique per-test probe trailer so parallel tests sharing
+        // `$TMPDIR/krill-paste` (`attach_put` `.partial` files or other `photo` tests) never race.
+        let mut probe_bytes = decode_base64(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+        )
+        .unwrap();
+        probe_bytes.extend_from_slice(
+            format!("agy-auth-probe-{}-{}", std::process::id(), unix_ms()).as_bytes(),
+        );
+        let png_b64 = crate::mobile::ws::base64(&probe_bytes, false);
         let reply: Value = serde_json::from_str(
             &backend.request(
                 &json!({
@@ -11401,7 +11428,15 @@ value = "{}"
             .collect();
         let leaked: Vec<_> = after
             .difference(&before)
-            .filter(|name| name.to_string_lossy().starts_with("mobile-"))
+            .filter(|name| {
+                let s = name.to_string_lossy();
+                s.starts_with("mobile-")
+                    && Path::new(s.as_ref())
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+                    && fs::read(paste_dir.join(name)).ok().as_deref()
+                        == Some(probe_bytes.as_slice())
+            })
             .collect();
         assert!(leaked.is_empty(), "leaked temp photo files: {leaked:?}");
         drop(peer);
@@ -13957,5 +13992,286 @@ value = "{}"
             )),
             RPC_GENERIC_ERROR
         );
+    }
+
+    #[test]
+    fn bots_hub_and_workspace_rail_include_working_items_without_snoozed_or_closed() {
+        use krill_proto::bots::{BotRpcRequest, BotRpcResponse, CreateBotParams};
+
+        let dir = std::env::temp_dir().join(format!(
+            "mk-pwa-working-items-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+
+        let registry = Arc::new(Registry::new(None, Some(&dir)));
+        registry.bind_self_arc();
+        let backend = Backend::new(
+            Arc::downgrade(&registry),
+            Some(&dir),
+            ServerHello {
+                proto_min: 1,
+                proto_max: 1,
+                features: ipc::FEATURES,
+                build: "working-items-test".into(),
+                instance_id: 1,
+            },
+        );
+        let mgr = registry.bots().unwrap();
+        let make_bot = |name: &str| match mgr.handle_rpc(
+            &registry,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: name.to_owned(),
+                agent_id: "claude".to_owned(),
+                description: String::new(),
+                emoji: None,
+                avatar: None,
+                model: None,
+                effort: None,
+                permission_mode: None,
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) {
+            BotRpcResponse::Bot(b) => *b,
+            other => panic!("expected Bot, got {other:?}"),
+        };
+        let b1 = make_bot("Alpha");
+        let b2 = make_bot("Worker");
+
+        for (bid, title, status) in [
+            (b1.id.as_str(), "Needs owner", "needs_you"),
+            (b2.id.as_str(), "Active background job", "working"),
+            (b2.id.as_str(), "Completed job", "done"),
+        ] {
+            let res: Value = serde_json::from_str(
+                &backend.request(
+                    &json!({
+                        "action": "bots.item.create",
+                        "bot_id": bid,
+                        "title": title,
+                        "status": status,
+                    })
+                    .to_string(),
+                ),
+            )
+            .unwrap();
+            assert_eq!(res["ok"], true, "{res}");
+        }
+        let snoozed_created: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.item.create",
+                    "bot_id": b2.id.as_str(),
+                    "title": "Snoozed background job",
+                    "status": "working",
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        let snoozed_uid = snoozed_created["data"]["item"]["uid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let snoozed_res: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.item.update",
+                    "item_id": snoozed_uid,
+                    "snoozed_until_ms": { "set": unix_ms().saturating_add(3_600_000) },
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(snoozed_res["ok"], true, "{snoozed_res}");
+
+        let hub: Value =
+            serde_json::from_str(&backend.request(r#"{"action":"bots.hub","limit":50}"#)).unwrap();
+        assert_eq!(hub["ok"], true, "{hub}");
+        let hub_titles: Vec<&str> = hub["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|it| it["title"].as_str())
+            .collect();
+        assert_eq!(hub_titles.len(), 2, "{hub}");
+        assert!(hub_titles.contains(&"Needs owner"), "{hub}");
+        assert!(hub_titles.contains(&"Active background job"), "{hub}");
+
+        let ws: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.workspace",
+                    "bot_id": b1.id.as_str(),
+                    "include_rail": true,
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(ws["ok"], true, "{ws}");
+        let rail_titles: Vec<&str> = ws["data"]["all_items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|it| it["title"].as_str())
+            .collect();
+        assert_eq!(rail_titles.len(), 2, "{ws}");
+        assert!(rail_titles.contains(&"Needs owner"), "{ws}");
+        assert!(rail_titles.contains(&"Active background job"), "{ws}");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bots_chat_open_isolates_non_resumable_or_unbound_prompts_and_rejoins_home_when_empty() {
+        use crate::bots::runtime::{BotChatLabelSource, BotSessionBinding};
+        use krill_proto::bots::{BotSessionKind, CreateBotParams, MemorySnapshot};
+
+        let dir = std::env::temp_dir().join(format!(
+            "mk-pwa-chat-open-isolation-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+
+        let reg = Arc::new(Registry::new(None, Some(&dir)));
+        reg.bind_self_arc();
+        let backend = Backend::new(
+            Arc::downgrade(&reg),
+            Some(&dir),
+            ServerHello {
+                proto_min: 1,
+                proto_max: 1,
+                features: ipc::FEATURES,
+                build: "chat-open-isolation-test".into(),
+                instance_id: 1,
+            },
+        );
+        let mgr = reg.bots().unwrap();
+        let bot = mgr
+            .store()
+            .create_bot(
+                CreateBotParams {
+                    name: "IsoBot".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        mgr.ensure_runtime_rehydrated(&reg);
+
+        let home_sid = SessionId(9501);
+        let dead_chat_sid = SessionId(9502);
+        let _home_peer = reg
+            .insert_mock_live_session_for_test(home_sid, dir.clone())
+            .unwrap();
+        {
+            let mut map = crate::session::lock(mgr.runtime().sessions_for_test());
+            map.insert(
+                home_sid,
+                BotSessionBinding {
+                    bot_id: bot.id.clone(),
+                    link_id: None,
+                    kind: BotSessionKind::Home,
+                    memory_snapshot: MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: std::process::id(),
+                    label: "Home".to_owned(),
+                    label_source: BotChatLabelSource::Default,
+                    first_prompt: None,
+                    created_at_ms: unix_ms(),
+                    owner_turn_pending: false,
+                    last_prompt: None,
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+            map.insert(
+                dead_chat_sid,
+                BotSessionBinding {
+                    bot_id: bot.id.clone(),
+                    link_id: None,
+                    kind: BotSessionKind::Chat,
+                    memory_snapshot: MemorySnapshot::capture(""),
+                    chat_offset: 0,
+                    explicit_reply_posted: false,
+                    launch_token: None,
+                    pid: 0,
+                    label: "Exited Secondary".to_owned(),
+                    label_source: BotChatLabelSource::User,
+                    first_prompt: None,
+                    created_at_ms: unix_ms(),
+                    owner_turn_pending: false,
+                    last_prompt: None,
+                    status_message_id: None,
+                    rate_limit_pause: None,
+                },
+            );
+        }
+
+        // Empty-prompt open on non-resumable secondary or unbound session rejoins live Home (clearing cwd).
+        for target_sid in [dead_chat_sid.0, 99_999] {
+            let rejoined: Value = serde_json::from_str(
+                &backend.request(
+                    &json!({
+                        "action": "bots.chat.open",
+                        "bot_id": bot.id.as_str(),
+                        "session_id": target_sid,
+                        "cwd": dir.to_string_lossy(),
+                    })
+                    .to_string(),
+                ),
+            )
+            .unwrap();
+            assert_eq!(rejoined["ok"], true, "{rejoined}");
+            assert_eq!(rejoined["data"]["session_id"], home_sid.0, "{rejoined}");
+        }
+
+        // Non-empty prompt on non-resumable secondary or unbound session forces a fresh isolated session
+        // (`reuse_home = false`, hitting `host_unsupported` no-holder spawn refusal instead of injecting into live Home).
+        for target_sid in [dead_chat_sid.0, 99_999] {
+            let isolated: Value = serde_json::from_str(
+                &backend.request(
+                    &json!({
+                        "action": "bots.chat.open",
+                        "bot_id": bot.id.as_str(),
+                        "session_id": target_sid,
+                        "prompt": "must not enter live home",
+                    })
+                    .to_string(),
+                ),
+            )
+            .unwrap();
+            assert_eq!(isolated["ok"], false, "{isolated}");
+            assert_eq!(
+                isolated["data"]["refusal"]["code"], "host_unsupported",
+                "secondary/unbound prompt must spawn a fresh session rather than reusing live Home: {isolated}"
+            );
+            let home_last_prompt = crate::session::lock(mgr.runtime().sessions_for_test())
+                .get(&home_sid)
+                .and_then(|b| b.last_prompt.clone());
+            assert_eq!(home_last_prompt, None);
+        }
+
+        fs::remove_dir_all(&dir).ok();
     }
 }

@@ -210,6 +210,7 @@ impl Shell {
         });
         let log = self.chat.logs.get(style.key);
         let compact = style.markdown
+            && !style.stream_fade
             && !self.chat.finds.contains_key(style.key)
             && log.is_some_and(|l| {
                 !l.detailed_view
@@ -342,17 +343,7 @@ impl Shell {
                         container = container.child(visual_el);
                         continue;
                     }
-                    if (has_prose
-                        || (compact
-                            && matches!(
-                                lang.as_ref(),
-                                "sh" | "bash" | "zsh" | "shell" | "powershell" | "console"
-                            )))
-                        && !matches!(
-                            lang.as_ref(),
-                            "text" | "txt" | "plaintext" | "markdown" | "md"
-                        )
-                    {
+                    if compact && should_hide_compact_code_block(has_prose, lang.as_ref()) {
                         has_code = true;
                         if !expanded {
                             continue;
@@ -993,6 +984,7 @@ impl Shell {
             .into_any_element()
     }
 
+    #[inline(never)]
     fn render_work_step(
         &mut self,
         pane: super::super::PaneId,
@@ -2747,7 +2739,70 @@ impl Shell {
                                         );
                                     },
                                 ))
-                                .child(gpui_component::input::Input::new(&other_input)),
+                                .child({
+                                    let is_primary_pane =
+                                        self.is_primary_chat_pane_for_key(pane, &key, cx);
+                                    if is_primary_pane {
+                                        gpui_component::input::Input::new(&other_input)
+                                            .into_any_element()
+                                    } else {
+                                        let (other_val, other_placeholder) = {
+                                            let state = other_input.read(cx);
+                                            (
+                                                state.value().to_string(),
+                                                state.presentation().placeholder().clone(),
+                                            )
+                                        };
+                                        let val_empty = other_val.is_empty();
+                                        let slot_down = other_input.clone();
+                                        let slot_click = other_input.clone();
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "chat-q-other-slot-{}-{abs_idx}",
+                                                pane.get()
+                                            )))
+                                            .debug_selector(|| "chat-question-other-slot".into())
+                                            .role(gpui::Role::Button)
+                                            .w_full()
+                                            .min_w_0()
+                                            .h_8()
+                                            .px_2p5()
+                                            .rounded(ui::RADIUS_MD)
+                                            .border_1()
+                                            .border_color(palette.border)
+                                            .bg(palette.background)
+                                            .flex()
+                                            .items_center()
+                                            .cursor_text()
+                                            .text_size(ui::TEXT_SM)
+                                            .text_color(if val_empty { muted_fg } else { fg })
+                                            .on_mouse_down(
+                                                gpui::MouseButton::Left,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.focus_chat_pane_for_input(pane, cx);
+                                                    slot_down.update(cx, |state, cx| {
+                                                        state.focus(window, cx);
+                                                    });
+                                                    cx.notify();
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.focus_chat_pane_for_input(pane, cx);
+                                                slot_click.update(cx, |state, cx| {
+                                                    state.focus(window, cx);
+                                                });
+                                                cx.notify();
+                                                cx.stop_propagation();
+                                            }))
+                                            .child(div().min_w_0().truncate().child(if val_empty {
+                                                other_placeholder
+                                            } else {
+                                                SharedString::from(other_val)
+                                            }))
+                                            .into_any_element()
+                                    }
+                                }),
                         )
                         .child(
                             Button::new(SharedString::from(format!(
@@ -2881,6 +2936,7 @@ impl Shell {
     /// Orca's `NativeChatAgentMessageRow` (`dcde358a` / `#46739`, `028100ad` / `#47084`,
     /// `6edf9f05` / `#46659`): plain medium sender name (`+N` if multiple), first-line plain
     /// preview, always-visible chevron when expandable, and a quiet details box on click.
+    #[inline(never)]
     #[expect(
         clippy::too_many_arguments,
         reason = "notice rendering needs pane/session/row coordinates and adjacency spacing"
@@ -3151,6 +3207,7 @@ impl Shell {
     /// Orca's bot item note row (`6edf9f05`, `c9e22e23`, `028100ad`): a list mark, then the
     /// change with the item chip using full available row width before truncating while keeping
     /// at least `6rem` (`96px`) readable on narrow rows, and any comment/detail yielding first.
+    #[inline(never)]
     fn render_item_note(
         pane: super::super::PaneId,
         row_ix: usize,
@@ -3584,21 +3641,35 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let bot = self.chat_bot(key).filter(|bot| !bot.paused)?;
+        let live_bot = self
+            .sidebar_bots
+            .iter()
+            .find(|b| b.host == bot.host && b.id == bot.id);
+        let active_bot = live_bot.unwrap_or(bot);
+        if active_bot.paused {
+            return None;
+        }
         let exited = self.session_agent_state(&key.0, key.1, cx)
             == krill_proto::control::AgentState::Exited
-            || bot
+            || active_bot
                 .sessions
                 .iter()
                 .find(|s| s.session_id == key.1)
-                .is_some_and(|s| !s.live);
+                .is_some_and(|s| !s.live)
+            || (live_bot.is_none()
+                && bot
+                    .sessions
+                    .iter()
+                    .find(|s| s.session_id == key.1)
+                    .is_some_and(|s| !s.live));
         if !exited {
             return None;
         }
         let pid = pane.get();
-        let bot_host = bot.host.clone();
-        let bot_id = bot.id.clone();
+        let bot_host = active_bot.host.clone();
+        let bot_id = active_bot.id.clone();
         let session_id = key.1;
-        let is_home = super::super::bot_section::is_bot_home_session_record(bot, session_id);
+        let is_home = is_exited_banner_home_session(active_bot, Some(bot), session_id);
         let starting = self
             .bot_ui
             .opening
@@ -4369,6 +4440,7 @@ impl Shell {
     /// Orca's in-feed live turn activity row (`MN`, `data-native-chat-turn-activity="true"`):
     /// 16px spinning ring + clean activity label (`Stopping…` / active tool / `Thinking` /
     /// `Working…`) + optional live reasoning disclosure directly at the tail of the live turn.
+    #[inline(never)]
     #[expect(clippy::too_many_arguments, reason = "live activity row coordinates")]
     fn render_live_activity_row(
         &mut self,
@@ -4920,6 +4992,7 @@ impl Shell {
             .into_any_element()
     }
 
+    #[inline(never)]
     fn render_pending_chat_card(
         &mut self,
         key: ChatKey,
@@ -6298,10 +6371,60 @@ impl Shell {
                         window,
                         cx,
                     );
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(gpui_component::input::Input::new(&find.input))
+                    let is_primary_pane = self.is_primary_chat_pane_for_key(pane, &find_key, cx);
+                    div().flex_1().min_w_0().child(if is_primary_pane {
+                        gpui_component::input::Input::new(&find.input).into_any_element()
+                    } else {
+                        let query_text = find.query.clone();
+                        let query_empty = query_text.is_empty();
+                        let slot_down = find.input.clone();
+                        let slot_click = find.input.clone();
+                        div()
+                            .id(SharedString::from(format!(
+                                "chat-find-input-slot-{}",
+                                pane.get()
+                            )))
+                            .debug_selector(|| "chat-find-input-slot".into())
+                            .role(gpui::Role::Button)
+                            .w_full()
+                            .min_w_0()
+                            .h_7()
+                            .px_2()
+                            .rounded(ui::RADIUS_SM)
+                            .border_1()
+                            .border_color(border)
+                            .bg(palette.background)
+                            .flex()
+                            .items_center()
+                            .cursor_text()
+                            .text_size(ui::TEXT_SM)
+                            .text_color(if query_empty {
+                                muted_fg
+                            } else {
+                                palette.foreground
+                            })
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.focus_chat_pane_for_input(pane, cx);
+                                    slot_down.update(cx, |state, cx| state.focus(window, cx));
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.focus_chat_pane_for_input(pane, cx);
+                                slot_click.update(cx, |state, cx| state.focus(window, cx));
+                                cx.notify();
+                                cx.stop_propagation();
+                            }))
+                            .child(div().min_w_0().truncate().child(if query_empty {
+                                SharedString::from(ctext::FIND_PLACEHOLDER.get())
+                            } else {
+                                SharedString::from(query_text)
+                            }))
+                            .into_any_element()
+                    })
                 })
                 .child(
                     div()
@@ -6920,6 +7043,7 @@ impl Shell {
     /// Orca `NativeChatQuestionCard` for multi-question batches (`#46963`, `#47959`, `#42789`,
     /// `#47564`, `#42515`): shows 1 question at a time with ONLY header title + `· N of M` + `‹ ›`
     /// arrows (no top step bar), orange waiting tone, and `Skip` submitting already-answered steps.
+    #[inline(never)]
     fn render_question_batch(
         &mut self,
         pane: super::super::PaneId,
@@ -7449,6 +7573,7 @@ impl Shell {
 
     /// Renders Orca bot offer/setup cards (`ConnectorOfferCard`, `GoogleOfferCard`, `ToolAddedCard`,
     /// `WebhookSetupCard`, `ImportPlanCard`/`ImportDoneCard`, `SignInOffer`).
+    #[inline(never)]
     fn render_bot_chat_card(
         &mut self,
         pane: super::super::PaneId,
@@ -8003,5 +8128,296 @@ pub(super) fn offer_mascot(offer: &krill_proto::bots::BotOffer) -> Option<String
     match offer_avatar(offer) {
         krill_bots_ui::bots::avatar::Avatar::Mascot { id, .. } => Some(id.to_owned()),
         _ => None,
+    }
+}
+
+/// Normalizes a fenced code block info string and returns whether result-first compact mode should
+/// collapse the block behind the "Show code" pill.
+///
+/// Standalone code replies (`has_prose == false`) and plain prose/markdown fences (`text`, `txt`,
+/// `plaintext`, `markdown`, `md`, case-insensitive and tolerant of trailing attributes/commas) are
+/// never hidden.
+pub(super) fn should_hide_compact_code_block(has_prose: bool, lang: &str) -> bool {
+    if !has_prose {
+        return false;
+    }
+    let norm = lang
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(',')
+        .to_ascii_lowercase();
+    !matches!(
+        norm.as_str(),
+        "text" | "txt" | "plaintext" | "markdown" | "md"
+    )
+}
+
+/// Determines whether an exited bot chat session banner should resume via `StartBotSession` (Home)
+/// rather than specific-session `Request::Resume` (secondary chat).
+///
+/// When `session_id` has already been removed from `active_bot.sessions` (e.g. after `ResetBotChat`),
+/// treats it as `Home` unless `cached_bot` explicitly recorded it as a non-Home `Chat` session.
+pub(super) fn is_exited_banner_home_session(
+    active_bot: &krill_bots_ui::bots::SidebarBot,
+    cached_bot: Option<&krill_bots_ui::bots::SidebarBot>,
+    session_id: SessionId,
+) -> bool {
+    if active_bot
+        .sessions
+        .iter()
+        .any(|s| s.session_id == session_id)
+    {
+        super::super::bot_section::is_bot_home_session_record(active_bot, session_id)
+    } else {
+        cached_bot
+            .and_then(|b| b.sessions.iter().find(|s| s.session_id == session_id))
+            .is_none_or(krill_bots_ui::bots::rpc::is_home_chat_session)
+    }
+}
+
+#[cfg(test)]
+mod view_regression_tests {
+    use super::*;
+    use krill_app_core::hosts::HostId;
+    use krill_bots_ui::bots::SidebarBot;
+    use krill_proto::bots::{BotConfig, BotId, BotSessionKind, BotSessionSummary};
+
+    fn sample_sidebar_bot(sessions: Vec<BotSessionSummary>) -> SidebarBot {
+        let cfg = BotConfig::new(
+            BotId::new("bot-home").unwrap(),
+            "Home Bot",
+            "claude",
+            1_700_000_000_000,
+        )
+        .unwrap();
+        let mut row = krill_bots_ui::bots::rpc::sidebar_snapshot(&[cfg], &[], &[], &sessions)
+            .bots
+            .remove(0);
+        row.host = HostId::Local;
+        row.sessions = sessions;
+        row
+    }
+
+    fn summary(sid: u64, kind: BotSessionKind, live: bool) -> BotSessionSummary {
+        BotSessionSummary {
+            session_id: SessionId(sid),
+            bot_id: BotId::new("bot-home").unwrap(),
+            link_id: None,
+            pid: 1000,
+            live,
+            working: false,
+            label: String::new(),
+            created_at_ms: 1_700_000_000_000,
+            kind,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn compact_code_block_never_hides_standalone_shell_or_uppercase_text_markdown_fences() {
+        for shell_lang in [
+            "sh",
+            "bash",
+            "zsh",
+            "shell",
+            "powershell",
+            "console",
+            "rust",
+            "",
+        ] {
+            assert!(
+                !should_hide_compact_code_block(false, shell_lang),
+                "standalone code reply ({shell_lang}) without prose must never be hidden"
+            );
+        }
+        for prose_fence in [
+            "text",
+            "Text",
+            "TEXT,",
+            "txt",
+            "PlainText",
+            "markdown",
+            "MARKDOWN",
+            "MARKDOWN, title=note",
+            "Md",
+        ] {
+            assert!(
+                !should_hide_compact_code_block(true, prose_fence),
+                "plain text / markdown fence ({prose_fence}) must stay visible even with prose"
+            );
+        }
+        assert!(should_hide_compact_code_block(true, "bash"));
+        assert!(should_hide_compact_code_block(true, "Rust"));
+    }
+
+    #[test]
+    fn exited_banner_treats_removed_session_as_home_unless_cached_secondary_chat() {
+        let reset_active = sample_sidebar_bot(Vec::new());
+        let cached_home = sample_sidebar_bot(vec![summary(41, BotSessionKind::Home, true)]);
+        assert!(
+            is_exited_banner_home_session(&reset_active, Some(&cached_home), SessionId(41)),
+            "session removed from bot.sessions after ResetBotChat must resume as Home"
+        );
+        assert!(
+            is_exited_banner_home_session(&reset_active, None, SessionId(41)),
+            "unknown removed session must default to Home StartBotSession recovery"
+        );
+
+        let cached_secondary = sample_sidebar_bot(vec![summary(42, BotSessionKind::Chat, false)]);
+        assert!(
+            !is_exited_banner_home_session(&reset_active, Some(&cached_secondary), SessionId(42)),
+            "explicit secondary Chat record must still resume via specific-session Resume"
+        );
+
+        let active_with_both = sample_sidebar_bot(vec![
+            summary(50, BotSessionKind::Home, true),
+            summary(51, BotSessionKind::Chat, false),
+        ]);
+        assert!(is_exited_banner_home_session(
+            &active_with_both,
+            None,
+            SessionId(50)
+        ));
+        assert!(!is_exited_banner_home_session(
+            &active_with_both,
+            None,
+            SessionId(51)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn streaming_and_standalone_shell_replies_keep_code_blocks_visible_in_chat_overlay(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::shell::chat::{ChatItem, ChatItemKind, ChatPollSnapshot};
+        use krill_app_core::sidebar;
+        use krill_proto::control::{AgentState, AgentStatus};
+
+        struct MemSource(sidebar::Snapshot);
+        impl sidebar::Source for MemSource {
+            fn fetch(&self) -> std::io::Result<sidebar::Snapshot> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let (shell, cx) = crate::shell::tests::open(
+            cx,
+            crate::shell::tests::state_path("chat-streaming-and-standalone-shell"),
+        );
+        let sid = SessionId(733);
+        let now = std::time::Instant::now();
+        let set_state =
+            |shell: &gpui::Entity<Shell>, state: AgentState, cx: &mut gpui::VisualTestContext| {
+                let snap = sidebar::Snapshot {
+                    sessions: vec![sidebar::Session {
+                        id: sid,
+                        status: AgentStatus {
+                            state,
+                            agent: "claude".into(),
+                            ..AgentStatus::UNKNOWN
+                        },
+                        worktree: None,
+                        cwd: None,
+                        account: None,
+                    }],
+                    ..sidebar::Snapshot::default()
+                };
+                cx.update(|_, cx| {
+                    shell.update(cx, |s, cx| {
+                        s.sidebar.update(cx, |b, cx| {
+                            b.connect_source(std::sync::Arc::new(MemSource(snap)), cx);
+                        });
+                    });
+                });
+                cx.run_until_parked();
+            };
+
+        // 1. Streaming reply with prose + code block (`AgentState::Working` -> `stream_fade == true`)
+        // must NOT hide the code block mid-stream.
+        set_state(&shell, AgentState::Working, cx);
+        cx.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                let pane = s.layout.focused().unwrap();
+                s.layout.set_session(pane, sid);
+                s.layout.set_chat_view(pane, true);
+                s.apply_chat_poll_for_host_with_state(
+                    sid,
+                    HostId::Local,
+                    ChatPollSnapshot {
+                        agent: "claude".into(),
+                        session_id: "sess-stream".into(),
+                        transcript_path: "/tmp/stream.jsonl".into(),
+                        bound: true,
+                        reset: true,
+                        items: vec![
+                            ChatItem {
+                                kind: ChatItemKind::User,
+                                text: "상태 알려줘".into(),
+                                ..Default::default()
+                            },
+                            ChatItem {
+                                kind: ChatItemKind::Assistant,
+                                text: "확인 중입니다.\n```bash\ngit status --short\n```".into(),
+                                ..Default::default()
+                            },
+                        ],
+                        next_offset: 2,
+                        context_usage: None,
+                    },
+                    None,
+                    AgentState::Working,
+                    now,
+                );
+                cx.notify();
+            });
+        });
+        cx.refresh().unwrap();
+        assert!(
+            cx.debug_bounds("chat-wrap-code").is_some(),
+            "streaming assistant reply must keep code block visible instead of freezing it hidden"
+        );
+
+        // 2. Completed standalone shell block (`has_prose == false`, `AgentState::Done`) must NOT evaporate.
+        set_state(&shell, AgentState::Done, cx);
+        cx.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                s.apply_chat_poll_for_host_with_state(
+                    sid,
+                    HostId::Local,
+                    ChatPollSnapshot {
+                        agent: "claude".into(),
+                        session_id: "sess-stream".into(),
+                        transcript_path: "/tmp/stream.jsonl".into(),
+                        bound: true,
+                        reset: true,
+                        items: vec![
+                            ChatItem {
+                                kind: ChatItemKind::User,
+                                text: "실행할 명령만 줘".into(),
+                                ..Default::default()
+                            },
+                            ChatItem {
+                                kind: ChatItemKind::Assistant,
+                                text: "```bash\ngit status --short\n```".into(),
+                                ..Default::default()
+                            },
+                        ],
+                        next_offset: 3,
+                        context_usage: None,
+                    },
+                    None,
+                    AgentState::Done,
+                    now,
+                );
+                cx.notify();
+            });
+        });
+        cx.refresh().unwrap();
+        assert!(
+            cx.debug_bounds("chat-wrap-code").is_some(),
+            "completed standalone bash code reply without prose must remain visible"
+        );
     }
 }

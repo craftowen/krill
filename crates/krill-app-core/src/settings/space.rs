@@ -67,7 +67,7 @@ pub(crate) fn scan_history_bytes(dir: Option<&Path>) -> Option<u64> {
             let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
                 continue;
             };
-            if meta.file_type().is_symlink() {
+            if crate::updater::is_reparse_or_symlink(&meta) {
                 continue;
             }
             if meta.is_dir() {
@@ -140,8 +140,8 @@ impl CliRunner {
         Self::new(move |args| {
             let mut cmd = crate::platform::background_command(&bin);
             cmd.args(args)
-                // CLI는 `--repo`가 없으면 cwd 저장소를 먼저 고르므로, 저장소가 아닌 `/`에서 실행해 전체 탐색을 강제한다.
-                .current_dir("/")
+                // CLI는 `--repo`가 없으면 cwd 저장소를 먼저 고르므로, 저장소가 아닌 임시 디렉터리에서 실행해 전체 탐색을 강제한다(Windows UNC/드라이브 루트 오동작 방지).
+                .current_dir(std::env::temp_dir())
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -893,7 +893,7 @@ impl SettingsView {
             .min_w_0()
             .px_3()
             .py_2()
-            .rounded(px(6.))
+            .rounded(crate::ui::RADIUS_SM)
             .border_1()
             .border_color(p.warning.opacity(0.35))
             .bg(p.warning.opacity(0.1))

@@ -660,8 +660,52 @@ fn create(target: &Target, args: &[OsString]) -> Result<()> {
             .as_bytes()
             .to_vec();
     }
-    let created_worktree = worktree.is_some();
-    if let Some(name) = worktree {
+    let mut conn = connect(target, FEAT_CONTROL)?;
+    // When `--worktree` and `--retry-launch <op_id>` are combined, probe `CreateManaged`
+    // before `NewWorktree` so an idempotent replay reuses the existing session without
+    // creating duplicate orphan worktrees. `Program::Login` with `account: Some("")` is a
+    // wire-compatible dry-run probe: `create_managed` returns `ManagedCreated(replayed)` on
+    // `LaunchLedger` hit and `Failure::BadRequest` on miss before reserving a session ID.
+    let pre_replayed = if worktree.is_some()
+        && let Some(ref op_id) = operation_id
+    {
+        let probe = Request::CreateManaged(CreateManagedRequest {
+            create: Create {
+                program: Program::Login,
+                cwd: Vec::new(),
+                cols: 80,
+                rows: 24,
+                account: Some(String::new()),
+            },
+            operation_id: Some(op_id.clone()),
+            parent_session: None,
+            no_parent: true,
+            outlive_parent: true,
+        });
+        match request(&mut conn.stream, &probe) {
+            Ok(Reply::ManagedCreated(m)) => {
+                if conn.negotiated.features & FEAT_SIDEBAR != 0
+                    && let Ok(Reply::Sidebar(sb)) = request(&mut conn.stream, &Request::Sidebar)
+                    && let Some(found) = sb.sessions.into_iter().find(|s| s.session == m.session)
+                    && !found.cwd.is_empty()
+                {
+                    c.cwd = found.cwd;
+                }
+                Some(m)
+            }
+            Ok(_) => return Err(fail("unexpected create reply")),
+            Err(e) if e.text == "bad request" => None,
+            Err(e) => return Err(e),
+        }
+    } else {
+        None
+    };
+
+    let mut created_worktree = false;
+    if pre_replayed.is_none()
+        && let Some(name) = worktree
+    {
+        drop(conn);
         // --cwd selects the repository; the daemon returns the actual path after name collision handling.
         c.cwd = crate::worktree::create_on_target(
             target,
@@ -674,11 +718,12 @@ fn create(target: &Target, args: &[OsString]) -> Result<()> {
         )
         .map_err(fail)?
         .path;
+        created_worktree = true;
+        conn = connect(target, FEAT_CONTROL)
+            .map_err(|e| keep_worktree_note(e, &String::from_utf8_lossy(&c.cwd), true))?;
     }
     let cwd_str = String::from_utf8_lossy(&c.cwd).into_owned();
     let is_agent = matches!(c.program, Program::Agent { .. });
-    let mut conn = connect(target, FEAT_CONTROL)
-        .map_err(|e| keep_worktree_note(e, &cwd_str, created_worktree))?;
     // 데몬 spawn 실패(ENOENT 등)가 프로그램명 없이 그대로 나오면 무엇이 없는지 알 수 없다(C3).
     let program_label = match &c.program {
         Program::Custom { program, .. } => Some(String::from_utf8_lossy(program).into_owned()),
@@ -689,7 +734,9 @@ fn create(target: &Target, args: &[OsString]) -> Result<()> {
         || no_parent
         || outlive_parent
         || (!target.is_remote() && std::env::var_os("MK_PANE_ID").is_some());
-    let (session, pid, managed_meta) = if wants_managed {
+    let (session, pid, managed_meta) = if let Some(m) = pre_replayed {
+        (m.session, m.pid, Some(m))
+    } else if wants_managed {
         let managed_req = Request::CreateManaged(CreateManagedRequest {
             create: c.clone(),
             operation_id: operation_id.clone(),

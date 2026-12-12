@@ -108,6 +108,20 @@ pub fn scan_worktree_space(
     }
 }
 
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if (meta.file_attributes() & 0x0400) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "재귀 디렉터리 순회 상태(깊이·예산·총합·아티팩트 맵)를 한 곳에서 전달"
@@ -137,10 +151,10 @@ fn walk_space(
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        let file_type = meta.file_type();
-        if file_type.is_symlink() {
+        if is_symlink_or_reparse(&meta) {
             continue;
         }
+        let file_type = meta.file_type();
         if file_type.is_file() {
             let len = meta.len();
             *total_bytes = total_bytes.saturating_add(len);
@@ -213,7 +227,7 @@ pub fn scan_workspace_space(repos: &[PathBuf]) -> SpaceReport {
         let entries = list_repo_worktrees(repo);
         if entries.is_empty() {
             if repo.is_dir() {
-                let canon = fs::canonicalize(repo).unwrap_or_else(|_| repo.clone());
+                let canon = krill_proto::os::canonicalize(repo).unwrap_or_else(|_| repo.clone());
                 if seen_worktrees.insert(canon.clone()) {
                     let branch = read_head_branch(&canon);
                     worktrees.push(scan_worktree_space(&canon, &canon, branch, true));
@@ -390,7 +404,7 @@ pub fn normalize_repo_roots(paths: &[PathBuf]) -> Vec<PathBuf> {
                 out.push(main.path.clone());
             }
         } else if path.join(".git").exists() {
-            let canon = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            let canon = krill_proto::os::canonicalize(path).unwrap_or_else(|_| path.clone());
             if seen.insert(canon.clone()) {
                 out.push(canon);
             }
@@ -716,26 +730,36 @@ pub fn remove_worktree_git(
     req: &RemoveWorktree,
     state_dir: Option<&Path>,
 ) -> Result<RemovedWorktree, String> {
+    remove_worktree_git_with_options(req, state_dir, false)
+}
+
+/// Local safety-checked worktree removal supporting `allow_ignored` (removing a worktree whose
+/// only remaining files are git-ignored while strictly refusing any tracked or untracked changes).
+pub fn remove_worktree_git_with_options(
+    req: &RemoveWorktree,
+    state_dir: Option<&Path>,
+    allow_ignored: bool,
+) -> Result<RemovedWorktree, String> {
     let given = Path::new(OsStr::from_bytes(&req.repo));
     let _transaction = offline_transaction(given)?;
     let entries = list_repo_worktrees(given);
     let main = entries.first().ok_or("repository has no worktrees")?;
-    let path = fs::canonicalize(Path::new(OsStr::from_bytes(&req.path)))
+    let path = krill_proto::os::canonicalize(Path::new(OsStr::from_bytes(&req.path)))
         .map_err(|e| format!("cannot resolve worktree: {e}"))?;
     let target = entries
         .iter()
-        .find(|e| e.path == path)
+        .find(|e| krill_proto::path::equivalent(&e.path, &path))
         .ok_or("path is not a registered worktree of this repository")?;
-    if target.path == main.path {
+    if krill_proto::path::equivalent(&target.path, &main.path) {
         return Err("cannot remove the main worktree".to_owned());
     }
     if target.locked {
         return Err("worktree is locked; unlock it explicitly before removal".to_owned());
     }
-    if entries
-        .iter()
-        .any(|entry| entry.path != path && entry.path.starts_with(&path))
-    {
+    if entries.iter().any(|entry| {
+        !krill_proto::path::equivalent(&entry.path, &path)
+            && krill_proto::path::within(&entry.path, &path)
+    }) {
         return Err("worktree contains another registered worktree; remove it first".to_owned());
     }
     let repo = &main.path;
@@ -747,8 +771,10 @@ pub fn remove_worktree_git(
                 .to_owned(),
         );
     }
+    let pre_aliases = path_aliases(&path);
     let symlinks = effective_worktree_symlinks(repo, state_dir);
-    let (dirty, _) = check_worktree_dirty_status(repo, &path, &symlinks)?;
+    let (dirty, _) =
+        check_worktree_dirty_status_with_options(repo, &path, &symlinks, allow_ignored)?;
     if !req.force && dirty {
         return Err("worktree is dirty; use --force to discard its files".to_owned());
     }
@@ -762,13 +788,36 @@ pub fn remove_worktree_git(
     }
     args.push("--".into());
     args.push(krill_proto::os::shell_path(&path).into_os_string());
-    let rm_out = match run_git(repo, args) {
+    let mut rm_out = match run_git(repo, args) {
         Ok(out) => out,
         Err(err) => {
             restore_worktree_symlinks(&path, &removed_symlinks);
             return Err(err);
         }
     };
+    if !rm_out.status.success() && !req.force && allow_ignored {
+        if let Ok((false, 0)) =
+            check_worktree_dirty_status_with_options(repo, &path, &symlinks, true)
+        {
+            let retry_args = [
+                OsString::from("worktree"),
+                OsString::from("remove"),
+                OsString::from("--force"),
+                OsString::from("--"),
+                krill_proto::os::shell_path(&path).into_os_string(),
+            ];
+            match run_git(repo, retry_args) {
+                Ok(out) => rm_out = out,
+                Err(err) => {
+                    restore_worktree_symlinks(&path, &removed_symlinks);
+                    return Err(err);
+                }
+            }
+        } else {
+            restore_worktree_symlinks(&path, &removed_symlinks);
+            return Err(git_err(&rm_out, "git worktree remove failed"));
+        }
+    }
     if !rm_out.status.success() {
         restore_worktree_symlinks(&path, &removed_symlinks);
         return Err(git_err(&rm_out, "git worktree remove failed"));
@@ -782,9 +831,9 @@ pub fn remove_worktree_git(
     let pr_merged = state_dir
         .and_then(|dir| krill_proto::orchestration::WorktreeStore::load(dir).ok())
         .and_then(|store| {
-            store
-                .pr_states
-                .get(&krill_proto::orchestration::worktree_key(&path))
+            pre_aliases
+                .iter()
+                .find_map(|key| store.pr_states.get(key))
                 .and_then(|s| CleanupPrState::parse(s))
         })
         == Some(CleanupPrState::Merged);
@@ -837,9 +886,32 @@ fn offline_transaction(repo: &Path) -> Result<fs::File, String> {
     Ok(file)
 }
 
+fn branch_fully_pushed_to_upstream_git(repo: &Path, branch: &str) -> bool {
+    let upstream_ref = format!("{branch}@{{u}}");
+    let Ok(up) = run_git(
+        repo,
+        ["rev-parse", "--verify", "--quiet", upstream_ref.as_str()],
+    ) else {
+        return false;
+    };
+    if !up.status.success() {
+        return false;
+    }
+    let range = format!("{branch}@{{u}}..{branch}");
+    let Ok(count_out) = run_git(repo, ["rev-list", "--count", range.as_str()]) else {
+        return false;
+    };
+    count_out.status.success() && String::from_utf8_lossy(&count_out.stdout).trim() == "0"
+}
+
 fn delete_merged_branch_git(repo: &Path, branch: &str, pr_merged: bool) -> Result<(), String> {
     if !is_branch_merged_into_head(repo, branch) {
         if pr_merged {
+            if !branch_fully_pushed_to_upstream_git(repo, branch) {
+                return Err(
+                    "branch has unpushed local commits or no upstream tracking branch".to_owned(),
+                );
+            }
             let out = run_git(repo, ["branch", "-D", "--", branch])?;
             if !out.status.success() {
                 return Err(git_err(&out, "git branch -D failed"));
@@ -884,7 +956,7 @@ fn parse_porcelain_worktrees(bytes: &[u8]) -> Vec<GitWorktreeEntry> {
                 continue;
             }
             let raw = PathBuf::from(OsString::from_vec(raw_path.to_vec()));
-            let path = fs::canonicalize(&raw).unwrap_or(raw);
+            let path = krill_proto::os::canonicalize(&raw).unwrap_or(raw);
             entries.push(GitWorktreeEntry {
                 path,
                 branch: None,
@@ -1118,6 +1190,15 @@ fn check_worktree_dirty_status(
     worktree: &Path,
     symlinks: &[String],
 ) -> Result<(bool, usize), String> {
+    check_worktree_dirty_status_with_options(repo, worktree, symlinks, false)
+}
+
+fn check_worktree_dirty_status_with_options(
+    repo: &Path,
+    worktree: &Path,
+    symlinks: &[String],
+    allow_ignored: bool,
+) -> Result<(bool, usize), String> {
     if !worktree.is_dir() {
         return Err(format!(
             "worktree directory does not exist: {}",
@@ -1132,6 +1213,7 @@ fn check_worktree_dirty_status(
         OsString::from("-z"),
         OsString::from("--untracked-files=all"),
         OsString::from("--ignored=matching"),
+        OsString::from("--ignore-submodules=none"),
     ];
     let out = run_git(repo, args)?;
     if !out.status.success() {
@@ -1140,7 +1222,8 @@ fn check_worktree_dirty_status(
     if out.stdout.is_empty() {
         return Ok((false, 0));
     }
-    let wt_real = fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
+    let wt_real =
+        krill_proto::os::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
     let active_symlinks: Vec<&str> = symlinks
         .iter()
         .map(|s| s.trim().trim_end_matches('/'))
@@ -1165,6 +1248,9 @@ fn check_worktree_dirty_status(
             // rename/copy의 원본 경로 토큰 소비
             let _ = fields.next();
             count = count.saturating_add(1);
+            continue;
+        }
+        if allow_ignored && [*x, *y] == *b"!!" {
             continue;
         }
         if ([*x, *y] == *b"??" || [*x, *y] == *b"!!")
@@ -1269,11 +1355,21 @@ fn load_metadata_store(state_dir: &Path) -> Option<MetadataStore> {
 
 fn path_aliases(worktree: &Path) -> Vec<String> {
     let mut out = vec![worktree.to_string_lossy().into_owned()];
-    if let Ok(canon) = fs::canonicalize(worktree) {
+    for canon in [
+        fs::canonicalize(worktree).ok(),
+        krill_proto::os::canonicalize(worktree).ok(),
+    ]
+    .into_iter()
+    .flatten()
+    {
         let s = canon.to_string_lossy().into_owned();
         if !out.contains(&s) {
             out.push(s);
         }
+    }
+    let key = krill_proto::orchestration::worktree_key(worktree);
+    if !out.contains(&key) {
+        out.push(key);
     }
     if let Ok(rest) = worktree.strip_prefix("/private") {
         let s = Path::new("/").join(rest).to_string_lossy().into_owned();
@@ -1955,7 +2051,7 @@ mod tests {
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-m", "init"]);
 
-        let repo_canon = fs::canonicalize(&repo).unwrap();
+        let repo_canon = krill_proto::os::canonicalize(&repo).unwrap();
         let repo_key = repo_canon.to_string_lossy().into_owned();
         krill_proto::orchestration::WorktreeStore::mutate(&state_dir, |store| {
             store.add_symlink(&repo_key, ".env.local")?;
@@ -1981,7 +2077,7 @@ mod tests {
                 wt_linked.to_str().unwrap(),
             ],
         );
-        let wt_canon = fs::canonicalize(&wt_linked).unwrap();
+        let wt_canon = krill_proto::os::canonicalize(&wt_linked).unwrap();
         symlink(repo_canon.join(".env"), wt_canon.join(".env")).unwrap();
         symlink(repo_canon.join(".env.local"), wt_canon.join(".env.local")).unwrap();
         fs::create_dir_all(wt_canon.join("secret")).unwrap();
@@ -2119,7 +2215,7 @@ mod tests {
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-m", "init with tracked symlink"]);
 
-        let repo_canon = fs::canonicalize(&repo).unwrap();
+        let repo_canon = krill_proto::os::canonicalize(&repo).unwrap();
         fs::write(repo.join(".env"), "SECRET=1\n").unwrap();
 
         let wt = root.join("wt-tracked");
@@ -2133,7 +2229,7 @@ mod tests {
                 wt.to_str().unwrap(),
             ],
         );
-        let wt_canon = fs::canonicalize(&wt).unwrap();
+        let wt_canon = krill_proto::os::canonicalize(&wt).unwrap();
         symlink(repo_canon.join(".env"), wt_canon.join(".env")).unwrap();
 
         // Rollback check: if `git worktree remove` fails after unlinking `.env`, `.env` is restored.
@@ -2168,6 +2264,54 @@ mod tests {
         assert_eq!(res.branch.as_deref(), Some("feat-tracked"));
         assert!(!wt.exists());
         assert_eq!(fs::read_to_string(repo.join(".env")).unwrap(), "SECRET=1\n");
+
+        // Squash-merged PR branch deletion: requires configured upstream with 0 unpushed commits.
+        let wt_sq = root.join("wt-squash");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat-squash-unpushed",
+                wt_sq.to_str().unwrap(),
+            ],
+        );
+        fs::write(wt_sq.join("a.txt"), "pushed\n").unwrap();
+        git(&wt_sq, &["add", "."]);
+        git(&wt_sq, &["commit", "-m", "pushed"]);
+        git(&repo, &["branch", "remote-sq", "feat-squash-unpushed"]);
+        git(
+            &repo,
+            &[
+                "branch",
+                "--set-upstream-to=remote-sq",
+                "feat-squash-unpushed",
+            ],
+        );
+        fs::write(wt_sq.join("b.txt"), "unpushed\n").unwrap();
+        git(&wt_sq, &["add", "."]);
+        git(&wt_sq, &["commit", "-m", "unpushed"]);
+
+        let sq_state = root.join("sq-state");
+        fs::create_dir_all(&sq_state).unwrap();
+        let wt_sq_canon = krill_proto::os::canonicalize(&wt_sq).unwrap();
+        let sq_key = krill_proto::orchestration::worktree_key(&wt_sq_canon);
+        krill_proto::orchestration::WorktreeStore::mutate(&sq_state, |store| {
+            store.pr_states.insert(sq_key, "merged".into());
+            Ok(())
+        })
+        .unwrap();
+        let sq_req = RemoveWorktree {
+            repo: repo_canon.as_os_str().as_bytes().to_vec(),
+            path: wt_sq_canon.as_os_str().as_bytes().to_vec(),
+            force: false,
+        };
+        let sq_res = remove_worktree_git(&sq_req, Some(&sq_state)).unwrap();
+        assert!(
+            !sq_res.branch_deleted,
+            "squash-merged branch with unpushed commits ahead of upstream must be preserved"
+        );
 
         fs::remove_dir_all(&root).ok();
     }

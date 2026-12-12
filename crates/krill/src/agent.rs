@@ -501,12 +501,144 @@ fn read_signed_file(path: &Path) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+fn valid_rules_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && matches!(port.parse::<u16>(), Ok(1..=u16::MAX))
+}
+
+fn split_authority_host_port(authority: &str) -> Option<(&str, Option<&str>)> {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    if let Some(inside_and_rest) = authority.strip_prefix('[') {
+        let (inside, rest) = inside_and_rest.split_once(']')?;
+        if inside.is_empty() || inside.contains(['[', ']']) {
+            return None;
+        }
+        let host = authority.get(..inside.len().saturating_add(2))?;
+        let port = if rest.is_empty() {
+            None
+        } else {
+            let p = rest.strip_prefix(':')?;
+            if !valid_rules_port(p) {
+                return None;
+            }
+            Some(p)
+        };
+        Some((host, port))
+    } else {
+        if authority.contains(['[', ']']) {
+            return None;
+        }
+        match authority.split_once(':') {
+            Some((host, port)) => {
+                if host.is_empty() || port.contains(':') || !valid_rules_port(port) {
+                    return None;
+                }
+                Some((host, Some(port)))
+            }
+            None => Some((authority, None)),
+        }
+    }
+}
+
 fn allowed_rules_url(url: &str) -> bool {
-    url.starts_with("https://")
-        || url.starts_with("http://127.0.0.1:")
-        || url.starts_with("http://127.0.0.1/")
-        || url.starts_with("http://localhost:")
-        || url.starts_with("http://localhost/")
+    if url.is_empty()
+        || url.trim() != url
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    if let Some(rest) = url.strip_prefix("https://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        return split_authority_host_port(authority).is_some();
+    }
+    if let Some(rest) = url.strip_prefix("http://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let Some((host, _port)) = split_authority_host_port(authority) else {
+            return false;
+        };
+        return matches!(host, "127.0.0.1" | "localhost" | "[::1]");
+    }
+    false
+}
+
+#[cfg(any(windows, test))]
+fn is_windows_or_native_abs(path: &Path) -> bool {
+    path.is_absolute()
+        || path.to_str().is_some_and(|s| {
+            let b = s.as_bytes();
+            b.first().is_some_and(u8::is_ascii_alphabetic)
+                && b.get(1) == Some(&b':')
+                && matches!(b.get(2), Some(b'\\' | b'/'))
+        })
+}
+
+#[cfg(any(windows, test))]
+fn resolve_windows_system_curl(
+    system_root: Option<&std::ffi::OsStr>,
+    is_file: impl Fn(&Path) -> bool,
+) -> std::path::PathBuf {
+    if let Some(root) =
+        system_root.filter(|v| !v.is_empty() && is_windows_or_native_abs(Path::new(v)))
+    {
+        let candidate = std::path::PathBuf::from(root)
+            .join("System32")
+            .join("curl.exe");
+        if is_file(&candidate) {
+            return candidate;
+        }
+    }
+    std::path::PathBuf::from(r"C:\Windows\System32\curl.exe")
+}
+
+#[cfg(windows)]
+fn rules_curl_program() -> OsString {
+    resolve_windows_system_curl(std::env::var_os("SystemRoot").as_deref(), Path::is_file)
+        .into_os_string()
+}
+
+#[cfg(not(windows))]
+fn rules_curl_program() -> OsString {
+    std::env::var_os("KRILL_CURL_BIN")
+        .filter(|p| !p.is_empty() && Path::new(p).is_absolute())
+        .unwrap_or_else(|| {
+            if Path::new("/usr/bin/curl").exists() {
+                "/usr/bin/curl".into()
+            } else {
+                "curl".into()
+            }
+        })
+}
+
+fn rules_curl_args<'a>(url: &'a str, max_filesize: &'a str) -> [&'a str; 15] {
+    let proto_redir = if url.starts_with("https://") {
+        "=https"
+    } else {
+        "=https,http"
+    };
+    [
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--globoff",
+        "--proto",
+        "=https,http",
+        "--proto-redir",
+        proto_redir,
+        "--max-time",
+        "15",
+        "--max-filesize",
+        max_filesize,
+        "--",
+        url,
+    ]
 }
 
 fn fetch_signed_url(url: &str) -> io::Result<Vec<u8>> {
@@ -516,29 +648,13 @@ fn fetch_signed_url(url: &str) -> io::Result<Vec<u8>> {
             "rules URL must use https:// (or loopback http://127.0.0.1 for local tests)",
         ));
     }
-    let curl = std::env::var_os("KRILL_CURL_BIN").unwrap_or_else(|| {
-        if Path::new("/usr/bin/curl").exists() {
-            "/usr/bin/curl".into()
-        } else {
-            "curl".into()
-        }
-    });
+    let curl = rules_curl_program();
+    let max_bytes = MAX_SIGNED_BYTES.to_string();
     let mut cmd = krill_proto::os::background_command(&curl);
-    cmd.args([
-        "--fail",
-        "--silent",
-        "--show-error",
-        "--location",
-        "--max-time",
-        "15",
-        "--max-filesize",
-        &MAX_SIGNED_BYTES.to_string(),
-        "--",
-        url,
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    cmd.args(rules_curl_args(url, &max_bytes))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let output = cmd.output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
@@ -787,4 +903,97 @@ pub fn agent_list() -> ExitCode {
         println!("{id:<10} {:<12} {status}{badge}", p.name);
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+
+    #[test]
+    fn allowed_rules_url_enforces_strict_authority_and_loopback_hosts() {
+        // Valid HTTPS and loopback HTTP URLs.
+        assert!(allowed_rules_url(
+            "https://github.com/craftowen/krill/releases/latest/download/agent-rules.signed"
+        ));
+        assert!(allowed_rules_url(
+            "https://rules.krill.page:8443/v1/agent-rules.signed?channel=stable"
+        ));
+        assert!(allowed_rules_url(
+            "http://127.0.0.1:8080/agent-rules.signed"
+        ));
+        assert!(allowed_rules_url("http://127.0.0.1/agent-rules.signed"));
+        assert!(allowed_rules_url("http://localhost:9000/rules"));
+        assert!(allowed_rules_url("http://localhost/rules"));
+        assert!(allowed_rules_url("http://[::1]:8080/rules"));
+        assert!(allowed_rules_url("http://[::1]/rules"));
+
+        // Reject userinfo (`@`) SSRF/host-spoofing bypasses, non-loopback HTTP, bad ports,
+        // leading/trailing/embedded whitespace, control chars, and non-HTTP(S) schemes.
+        for bad in [
+            "",
+            "http://127.0.0.1:80@attacker.tld/agent-rules.signed",
+            "http://localhost@attacker.tld/agent-rules.signed",
+            "http://[::1]:80@attacker.tld/agent-rules.signed",
+            "https://user@github.com/agent-rules.signed",
+            "https://user:pass@github.com/agent-rules.signed",
+            "https:///agent-rules.signed",
+            "https://:443/agent-rules.signed",
+            "http://127.0.0.1.attacker.tld/rules",
+            "http://localhost.attacker.tld/rules",
+            "http://127.0.0.2:8080/rules",
+            "http://0.0.0.0:8080/rules",
+            "http://127.0.0.1:0/rules",
+            "http://127.0.0.1:65536/rules",
+            "http://127.0.0.1:abc/rules",
+            "http://127.0.0.1:/rules",
+            "http://[::1]:0/rules",
+            "http://127.0.0.1\\@attacker.tld/rules",
+            " https://github.com/rules",
+            "https://github.com/rules ",
+            "https://github.com/rules\n",
+            "https://github.com/bad path/rules",
+            "file:///etc/passwd",
+            "smb://127.0.0.1/share/rules",
+        ] {
+            assert!(
+                !allowed_rules_url(bad),
+                "expected rejected rules URL: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rules_curl_args_and_windows_system32_resolution_prevent_downgrade_and_cwd_hijack() {
+        let https_args = rules_curl_args("https://krill.page/agent-rules.signed", "65536");
+        assert!(https_args.contains(&"--globoff"));
+        let proto_pos = https_args.iter().position(|&a| a == "--proto").unwrap();
+        assert_eq!(https_args[proto_pos + 1], "=https,http");
+        let redir_pos = https_args
+            .iter()
+            .position(|&a| a == "--proto-redir")
+            .unwrap();
+        assert_eq!(https_args[redir_pos + 1], "=https");
+
+        let http_args = rules_curl_args("http://[::1]:8080/agent-rules.signed", "65536");
+        let http_redir_pos = http_args
+            .iter()
+            .position(|&a| a == "--proto-redir")
+            .unwrap();
+        assert_eq!(http_args[http_redir_pos + 1], "=https,http");
+
+        let custom_root = resolve_windows_system_curl(Some(OsStr::new(r"D:\Windows")), |p| {
+            p == Path::new(r"D:\Windows").join("System32").join("curl.exe")
+        });
+        assert_eq!(
+            custom_root,
+            Path::new(r"D:\Windows").join("System32").join("curl.exe")
+        );
+        let fallback_root = resolve_windows_system_curl(None, |_| false);
+        assert_eq!(
+            fallback_root,
+            PathBuf::from(r"C:\Windows\System32\curl.exe")
+        );
+    }
 }

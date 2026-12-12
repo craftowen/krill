@@ -522,6 +522,43 @@ impl Control {
         krill_proto::agent::rules::validate_osc_resume_argv(&argv).then_some(argv)
     }
 
+    /// Returns `true` when `prog` matches `launch.first()` of any currently configured agent
+    /// profile (built-in + signed rules + user `agents.toml`), comparing either exact path or
+    /// lowercase executable basename with `.exe`/`.cmd` stripped.
+    pub fn is_configured_agent_program(&self, prog: &str) -> bool {
+        let trimmed = prog.trim();
+        let Some(prog_base) = osc_program_basename(trimmed) else {
+            return false;
+        };
+        let _guard = lock(&self.config);
+        let agents = if let Ok(agents) = self.user().and_then(|u| self.agents_locked(u.as_deref()))
+        {
+            agents
+        } else {
+            let Ok(mut fallback) = Agents::load(None) else {
+                return false;
+            };
+            if let Some(signed) = self.signed() {
+                signed.apply(&mut fallback);
+            }
+            fallback
+        };
+        agents.profiles.values().any(|profile| {
+            let Some(cfg_prog) = profile
+                .launch
+                .first()
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return false;
+            };
+            trimmed == cfg_prog
+                || (cfg!(windows) && trimmed.eq_ignore_ascii_case(cfg_prog))
+                || osc_program_basename(cfg_prog).as_deref() == Some(prog_base.as_str())
+        })
+    }
+
     fn read_fallback_sid_locked(&self, session: SessionId) -> Option<String> {
         if let Some(cached) = lock(&self.fallback_bindings).get(&session) {
             return cached.clone();
@@ -1454,14 +1491,18 @@ impl Control {
             return (sids, paths);
         };
         let skip_name = format!("{}.json", exclude.0);
-        for entry in entries.take(512).flatten() {
-            if entry
-                .file_name()
-                .to_str()
-                .is_some_and(|n| n == skip_name || n.ends_with(".cleared.json"))
-            {
-                continue;
-            }
+        for entry in entries
+            .flatten()
+            .filter(|entry| {
+                entry.file_name().to_str().is_some_and(|n| {
+                    n != skip_name
+                        && n.strip_suffix(".json")
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .is_some()
+                })
+            })
+            .take(512)
+        {
             let Ok(bytes) = fs::read(entry.path()) else {
                 continue;
             };
@@ -1595,6 +1636,7 @@ impl Control {
                 .and_then(|name| {
                     name.strip_suffix(".cleared.json")
                         .or_else(|| name.strip_suffix(".fallback.json"))
+                        .or_else(|| name.strip_suffix(".osc-resume.json"))
                         .or_else(|| name.strip_suffix(".json"))
                 })
                 .and_then(|name| name.parse::<u64>().ok())
@@ -1980,6 +2022,23 @@ pub(crate) fn valid_session_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn osc_program_basename(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    if base.is_empty() {
+        return None;
+    }
+    let lower = base.to_ascii_lowercase();
+    let stem = lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".cmd"))
+        .unwrap_or(&lower);
+    (!stem.is_empty()).then(|| stem.to_owned())
 }
 
 fn check_limits(agents: &Agents) -> io::Result<()> {

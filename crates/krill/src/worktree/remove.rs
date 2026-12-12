@@ -149,6 +149,8 @@ fn remove(target: &Target, req: RemoveWorktree) -> Result<(), String> {
         return Err("krilld does not support worktree removal; update the daemon".to_owned());
     }
     let removed_path = PathBuf::from(std::ffi::OsStr::from_bytes(&req.path));
+    let pre_key =
+        (!target.is_remote()).then(|| krill_proto::orchestration::worktree_key(&removed_path));
     conn.stream
         .write_all(
             &Request::RemoveWorktree(req)
@@ -165,6 +167,9 @@ fn remove(target: &Target, req: RemoveWorktree) -> Result<(), String> {
                 && let Some(state_dir) = daemon::state_dir()
             {
                 krill_proto::orchestration::WorktreeStore::mutate(&state_dir, |store| {
+                    if let Some(ref pre_key) = pre_key {
+                        store.remove_worktree_lineage(pre_key);
+                    }
                     store.remove_worktree_lineage(&removed_path.to_string_lossy());
                     Ok(())
                 })

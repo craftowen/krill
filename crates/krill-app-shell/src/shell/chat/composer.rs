@@ -2663,29 +2663,34 @@ impl Shell {
         let permission_picker_open = self.chat.permission_picker.contains(&key);
         let agy_auth_open = self.chat.agy_auth_picker.contains(&key);
         let bot_permission = bot.as_ref().map(|(_, perm, _, _)| *perm);
+        let is_primary_pane = self.is_primary_chat_pane_for_key(pane, &key, cx);
 
-        let popovers = self.render_chat_composer_popovers(
-            &ComposerPopoverParams {
-                pane,
-                key: &key,
-                input_state,
-                effective_model: effective_model.as_deref(),
-                effective_effort: effective_effort.as_deref(),
-                effort_choices: &effort_choices,
-                supported,
-                effort_supported,
-                show_effort,
-                bot_perm: bot.as_ref().map(|(id, perm, _, _)| (id, *perm)),
-                quick_menu_open,
-                model_picker_open,
-                effort_picker_open,
-                permission_picker_open,
-                agy_auth_open,
-                autocomplete_open,
-            },
-            window,
-            cx,
-        );
+        let popovers = if is_primary_pane {
+            self.render_chat_composer_popovers(
+                &ComposerPopoverParams {
+                    pane,
+                    key: &key,
+                    input_state,
+                    effective_model: effective_model.as_deref(),
+                    effective_effort: effective_effort.as_deref(),
+                    effort_choices: &effort_choices,
+                    supported,
+                    effort_supported,
+                    show_effort,
+                    bot_perm: bot.as_ref().map(|(id, perm, _, _)| (id, *perm)),
+                    quick_menu_open,
+                    model_picker_open,
+                    effort_picker_open,
+                    permission_picker_open,
+                    agy_auth_open,
+                    autocomplete_open,
+                },
+                window,
+                cx,
+            )
+        } else {
+            ComposerPopovers::default()
+        };
         let (image_paths, image_thumbs, attachment_chips) =
             self.render_chat_composer_attachments(pane, &key, cx);
 
@@ -3188,15 +3193,12 @@ impl Shell {
                 gpui::MouseButton::Left,
                 cx.listener({
                     let focus_input = input_state.clone();
-                    let card_key = key;
+                    let card_key = key.clone();
                     move |this, _, window, cx| {
                         if this.close_all_composer_popovers(&card_key) {
                             cx.notify();
                         }
-                        if this.layout.focused() != Some(pane) {
-                            this.change(false, cx, |l| l.focus(pane));
-                            this.files.refocus = false;
-                        }
+                        this.focus_chat_pane_for_input(pane, cx);
                         if !focus_input.read(cx).focus_handle(cx).is_focused(window) {
                             focus_input.update(cx, |state, cx| state.focus(window, cx));
                         }
@@ -3225,36 +3227,97 @@ impl Shell {
             .children(side_chat_pill)
             .children(image_thumbs)
             .children(attachment_chips)
-            .child(
-                Textarea::new(input_state)
-                    .small()
-                    .appearance(false)
-                    // Orca `NativeChatImageReferencePill`: an image sits in the prompt as a chip
-                    // numbered like its thumbnail, "이미지가 제거됨" once the thumbnail is gone.
-                    .token({
-                        move |token, _, cx| {
-                            let number = token
-                                .token()
-                                .id()
-                                .strip_prefix(super::IMAGE_TOKEN_PREFIX)
-                                .and_then(|path| {
-                                    image_paths
-                                        .iter()
-                                        .position(|p| p.as_os_str() == std::ffi::OsStr::new(path))
-                                })
-                                .map(|ix| ix + 1);
-                            super::image_token_pill(number, token.is_selected(), cx)
-                        }
-                    })
-                    .w_full()
-                    .min_w_0()
-                    .accessibility_id("chat-composer-input")
-                    .aria_label(if stop_cooling_down {
-                        ctext::SEND_AFTER_STOP.get()
-                    } else {
-                        ctext::PROMPT_PLACEHOLDER.get()
-                    }),
-            )
+            .child({
+                let input_aria_label = if stop_cooling_down {
+                    ctext::SEND_AFTER_STOP.get()
+                } else {
+                    ctext::PROMPT_PLACEHOLDER.get()
+                };
+                if is_primary_pane {
+                    Textarea::new(input_state)
+                        .small()
+                        .appearance(false)
+                        // Orca `NativeChatImageReferencePill`: an image sits in the prompt as a chip
+                        // numbered like its thumbnail, "이미지가 제거됨" once the thumbnail is gone.
+                        .token({
+                            move |token, _, cx| {
+                                let number = token
+                                    .token()
+                                    .id()
+                                    .strip_prefix(super::IMAGE_TOKEN_PREFIX)
+                                    .and_then(|path| {
+                                        image_paths.iter().position(|p| {
+                                            p.as_os_str() == std::ffi::OsStr::new(path)
+                                        })
+                                    })
+                                    .map(|ix| ix + 1);
+                                super::image_token_pill(number, token.is_selected(), cx)
+                            }
+                        })
+                        .w_full()
+                        .min_w_0()
+                        .accessibility_id("chat-composer-input")
+                        .aria_label(input_aria_label)
+                        .into_any_element()
+                } else {
+                    let (draft_text, placeholder) = {
+                        let state = input_state.read(cx);
+                        (
+                            state.value().to_string(),
+                            state.presentation().placeholder().clone(),
+                        )
+                    };
+                    let draft_empty = draft_text.is_empty();
+                    let slot_input_down = input_state.clone();
+                    let slot_input_click = input_state.clone();
+                    let slot_key_down = key.clone();
+                    let slot_key_click = key;
+                    div()
+                        .id(SharedString::from(format!(
+                            "chat-composer-input-slot-{}",
+                            pane.get()
+                        )))
+                        .debug_selector(|| "chat-composer-input-slot".into())
+                        .role(gpui::Role::Button)
+                        .aria_label(input_aria_label)
+                        .w_full()
+                        .min_w_0()
+                        .min_h(px(40.))
+                        .px_2()
+                        .py_1()
+                        .cursor_text()
+                        .text_size(ui::TEXT_SM)
+                        .text_color(if draft_empty {
+                            muted_fg
+                        } else {
+                            palette.foreground
+                        })
+                        .line_clamp(8)
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                this.close_all_composer_popovers(&slot_key_down);
+                                this.focus_chat_pane_for_input(pane, cx);
+                                slot_input_down.update(cx, |state, cx| state.focus(window, cx));
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.close_all_composer_popovers(&slot_key_click);
+                            this.focus_chat_pane_for_input(pane, cx);
+                            slot_input_click.update(cx, |state, cx| state.focus(window, cx));
+                            cx.notify();
+                            cx.stop_propagation();
+                        }))
+                        .child(if draft_empty {
+                            placeholder
+                        } else {
+                            SharedString::from(draft_text)
+                        })
+                        .into_any_element()
+                }
+            })
             .child(toolbar);
 
         let account_switch_block_strip = match blocked_reason {

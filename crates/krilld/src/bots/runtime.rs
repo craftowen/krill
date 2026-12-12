@@ -72,6 +72,7 @@ const RUNTIME_BINDINGS_FILE: &str = "runtime-bindings.json";
 const RESTART_CUTS_FILE: &str = "restart-cuts.json";
 const MAX_BINDINGS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESTART_CUTS: usize = 256;
+const MAX_RECENTLY_RESET_HOME: usize = 128;
 const RATE_LIMIT_RESUME_GRACE_SECS: u64 = 5;
 const TITLE_GEN_STACK_SIZE: usize = 512 * 1024;
 const MAX_BACKFILL_PER_LIST: usize = title_gen::MAX_CONCURRENT_TITLE_GENS;
@@ -391,6 +392,7 @@ struct RuntimeInner {
     turn_controls: Mutex<HashMap<SessionId, Arc<SessionTurnControl>>>,
     turn_meta: Mutex<HashMap<SessionId, SessionTurnMeta>>,
     taken_over_sessions: Mutex<HashSet<SessionId>>,
+    recently_reset_home: Mutex<VecDeque<(SessionId, BotId)>>,
     callbacks: Mutex<Option<RuntimeCallbacks>>,
     #[cfg(all(test, unix))]
     title_cli_override: Mutex<Option<PathBuf>>,
@@ -407,6 +409,7 @@ impl Default for RuntimeInner {
             turn_controls: Mutex::new(HashMap::new()),
             turn_meta: Mutex::new(HashMap::new()),
             taken_over_sessions: Mutex::new(HashSet::new()),
+            recently_reset_home: Mutex::new(VecDeque::new()),
             callbacks: Mutex::new(None),
             #[cfg(all(test, unix))]
             title_cli_override: Mutex::new(None),
@@ -3702,6 +3705,7 @@ impl BotRuntime {
             self.on_session_removed(relay, sid);
         }
         lock(&self.inner.home_launch_locks).remove(bot_id);
+        lock(&self.inner.recently_reset_home).retain(|(_, bid)| bid != bot_id);
         targets
     }
 
@@ -3758,10 +3762,10 @@ impl BotRuntime {
                 format!("bot not found: {}", bot_id.as_str()),
             ));
         }
-        let targets: Vec<SessionId> = lock(&self.inner.sessions)
+        let targets: Vec<(SessionId, BotSessionKind)> = lock(&self.inner.sessions)
             .iter()
             .filter(|(sid, b)| &b.bot_id == bot_id && session_id.is_none_or(|want| want == **sid))
-            .map(|(sid, _)| *sid)
+            .map(|(&sid, b)| (sid, b.kind))
             .collect();
         if let Some(want) = session_id
             && targets.is_empty()
@@ -3771,12 +3775,40 @@ impl BotRuntime {
                 format!("session {} is not bound to bot {}", want.0, bot_id.as_str()),
             ));
         }
-        for &sid in &targets {
+        for &(sid, kind) in &targets {
+            if kind == BotSessionKind::Home {
+                self.record_recently_reset_home(sid, bot_id);
+            }
             registry.kill_bot_session(sid).ok();
             self.on_session_removed(relay, sid);
         }
         let _ = now_ms;
-        Ok(targets)
+        Ok(targets.into_iter().map(|(sid, _)| sid).collect())
+    }
+
+    pub(crate) fn record_recently_reset_home(&self, session_id: SessionId, bot_id: &BotId) {
+        let mut q = lock(&self.inner.recently_reset_home);
+        q.retain(|(sid, _)| *sid != session_id);
+        if q.len() >= MAX_RECENTLY_RESET_HOME {
+            q.pop_front();
+        }
+        q.push_back((session_id, bot_id.clone()));
+    }
+
+    #[must_use]
+    pub(crate) fn was_recently_reset_home(&self, session_id: SessionId, bot_id: &BotId) -> bool {
+        lock(&self.inner.recently_reset_home)
+            .iter()
+            .any(|(sid, bid)| *sid == session_id && bid == bot_id)
+    }
+
+    #[must_use]
+    pub(crate) fn session_pid(&self, registry: &Registry, session_id: SessionId) -> u32 {
+        registry.session_pid(session_id).unwrap_or_else(|| {
+            lock(&self.inner.sessions)
+                .get(&session_id)
+                .map_or(0, |b| b.pid)
+        })
     }
 
     /// Returns the safe active-turn cancel byte sequence for `agent_id`, matching

@@ -640,6 +640,52 @@ pub(super) fn write_interrupt(
     }
 }
 
+impl Tap {
+    /// Internal synthetic probe write (such as `handle_capture_ex` SGR wheel scroll probing)
+    /// that writes to the PTY under the session input lock without mutating `live.input_since_done`,
+    /// `live.last_input_ns`, or `live.last_human_input_ns` so idle hibernation is never blocked.
+    pub(crate) fn write_probe_input(
+        &self,
+        bytes: &[u8],
+    ) -> Result<(), krill_proto::control::Failure> {
+        let mut state = turn(self, None).map_err(|e| {
+            krill_proto::control::Failure::Os(e.raw_os_error().unwrap_or(libc::EIO))
+        })?;
+        let owner = thread::current().id();
+        if state.orphaned(owner) {
+            state.finish(self).map_err(|e| {
+                krill_proto::control::Failure::Os(e.raw_os_error().unwrap_or(libc::EIO))
+            })?;
+            state.matched = 0;
+            state.matched_at = None;
+            state.peer = None;
+        }
+        state.expire_stale_start_prefix();
+        if state.paste || state.matched != 0 {
+            return Err(krill_proto::control::Failure::BadRequest);
+        }
+        {
+            let clients = self
+                .0
+                .clients
+                .lock()
+                .map_err(|_| krill_proto::control::Failure::Os(libc::EIO))?;
+            if clients.sleeping {
+                return Err(krill_proto::control::Failure::Os(libc::EPIPE));
+            }
+        }
+        state.owner = Some(owner);
+        state.peer = None;
+        let result = write_all(self, bytes, None, &mut state);
+        if (result.is_err() && state.owner == Some(owner)) || state.orphaned(owner) {
+            state.finish(self).ok();
+        } else if !state.paste && state.matched == 0 {
+            state.owner = None;
+        }
+        result.map_err(|e| krill_proto::control::Failure::Os(e.raw_os_error().unwrap_or(libc::EIO)))
+    }
+}
+
 pub(super) fn finish_input(tap: &Tap) {
     let mut state = match tap.0.input.try_lock() {
         Ok(state) => state,
