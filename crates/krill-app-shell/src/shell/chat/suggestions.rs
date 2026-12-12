@@ -15,7 +15,7 @@ use krill_proto::agent_history::ChatItemKind;
 
 use super::super::{PaneId, Shell};
 use super::turn_diff::TurnDiffSummary;
-use super::{ChatKey, body};
+use super::{ChatKey, body, keywords};
 
 const MAX_SUGGESTIONS: usize = 2;
 const MAX_EXPLICIT_SUGGESTION_CHARS: usize = 120;
@@ -183,25 +183,9 @@ pub(super) fn parse_explicit_suggestions(text: &str) -> Vec<PromptSuggestion> {
 }
 
 fn turn_presents_plan_or_options(assistant_text: &str) -> bool {
-    [
-        "## plan",
-        "### plan",
-        "implementation plan",
-        "proposed plan",
-        "## 계획",
-        "이대로 진행할까요",
-        "option 1",
-        "option a",
-        "approach 1",
-        "alternatives:",
-        "which option",
-        "would you like me to proceed",
-        "shall i proceed",
-        "should i proceed",
-        "ready to proceed",
-    ]
-    .iter()
-    .any(|needle| assistant_text.contains(needle))
+    keywords::PLAN_OR_OPTIONS_KEYWORDS
+        .iter()
+        .any(|needle| assistant_text.contains(needle))
 }
 
 /// Only suggest actions supported by the request and the answer. Tool failures can be
@@ -221,62 +205,31 @@ pub(super) fn derive_suggestions(
     let request = bounded_utf8_prefix(request, MAX_SUGGESTION_PARSE_BYTES).to_ascii_lowercase();
     let mentions = |text: &str, words: &[&str]| words.iter().any(|w| text.contains(w));
     let mut add = |msg| push_msg(&mut out, msg, lang);
-    if mentions(
-        &request,
-        &[
-            "수익", "손익", "매출", "성과", "비용", "profit", "revenue", "earnings", "cost",
-        ],
-    ) && mentions(
-        &reply,
-        &[
-            "수익", "손익", "손실", "매출", "비용", "profit", "loss", "revenue", "cost",
-        ],
-    ) && reply.contains(|c: char| c.is_ascii_digit())
+    if mentions(&request, keywords::FINANCE_REQUEST_KEYWORDS)
+        && mentions(&reply, keywords::FINANCE_REPLY_KEYWORDS)
+        && reply.contains(|c: char| c.is_ascii_digit())
     {
-        if mentions(&reply, &["손실", "loss"])
-            && !mentions(&reply, &["손실 없", "손실이 없", "no loss"])
+        if mentions(&reply, keywords::LOSS_KEYWORDS)
+            && !mentions(&reply, keywords::NO_LOSS_KEYWORDS)
         {
             add(&ctext::SUGGESTION_LOSS);
         }
         add(&ctext::SUGGESTION_CALC);
-    } else if mentions(
-        &request,
-        &[
-            "안내문",
-            "문서",
-            "문장",
-            "초안",
-            "공지",
-            "rewrite",
-            "document",
-            "draft",
-        ],
-    ) && mentions(
-        &reply,
-        &[
-            "수정", "다듬", "변경", "고쳤", "revised", "rewrote", "updated",
-        ],
-    ) {
+    } else if mentions(&request, keywords::WRITING_REQUEST_KEYWORDS)
+        && mentions(&reply, keywords::WRITING_REPLY_KEYWORDS)
+    {
         add(&ctext::SUGGESTION_CHANGES);
         add(&ctext::SUGGESTION_SHORTEN);
-    } else if mentions(&request, &["비교", "compare"])
-        && mentions(&reply, &["비교", "대비", "compared", " vs "])
+    } else if mentions(&request, keywords::COMPARE_REQUEST_KEYWORDS)
+        && mentions(&reply, keywords::COMPARE_REPLY_KEYWORDS)
     {
         add(&ctext::SUGGESTION_COMPARE);
     } else if turn_presents_plan_or_options(&reply) {
         add(&ctext::SUGGESTION_PROCEED_PLAN);
         add(&ctext::SUGGESTION_SHOW_ALTERNATIVES);
-    } else if mentions(&request, &["test", "테스트", "빌드", "build"])
-        && mentions(
-            &reply,
-            &[
-                "tests failed",
-                "test result: failed",
-                "테스트 실패",
-                "테스트가 실패",
-            ],
-        )
-        && !mentions(&reply, &["passed", "fixed", "통과", "해결"])
+    } else if mentions(&request, keywords::BUILD_TEST_REQUEST_KEYWORDS)
+        && mentions(&reply, keywords::TEST_FAIL_REPLY_KEYWORDS)
+        && !mentions(&reply, keywords::TEST_PASS_REPLY_KEYWORDS)
     {
         add(&ctext::SUGGESTION_FIX_TESTS);
         add(&ctext::SUGGESTION_EXPLAIN_ROOT_CAUSE);

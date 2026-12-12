@@ -442,6 +442,10 @@ fn strip_cfg_test(source: &str) -> String {
 }
 
 fn violations(source: &str) -> Vec<usize> {
+    violations_inner(source, true)
+}
+
+fn violations_inner(source: &str, reject_hangul: bool) -> Vec<usize> {
     let code = tokens(source);
     let mut violations = Vec::new();
     for (i, token) in code.iter().enumerate().filter(|(_, t)| t.literal) {
@@ -449,7 +453,7 @@ fn violations(source: &str) -> Vec<usize> {
         if previous.starts_with(&["=", "reason"]) {
             continue;
         }
-        let hangul = has_hangul(token.value);
+        let hangul = reject_hangul && has_hangul(token.value);
         let sink = |name: &str| {
             matches!(
                 name,
@@ -508,19 +512,32 @@ fn violations(source: &str) -> Vec<usize> {
     violations
 }
 
-fn check_dir(path: &Path, failures: &mut Vec<String>) {
+fn check_dir(crates: &Path, path: &Path, failures: &mut Vec<String>) {
+    const ALLOWED_UI_KOREAN_PARSER_FILES: &[&str] = &["krill-app-shell/src/shell/chat/keywords.rs"];
     for entry in fs::read_dir(path).unwrap() {
         let path = entry.unwrap().path();
         if path.is_dir() {
-            check_dir(&path, failures);
+            check_dir(crates, &path, failures);
         } else if path.extension().is_some_and(|ext| ext == "rs")
             && path
                 .file_name()
                 .is_some_and(|name| name != "i18n.rs" && !name.to_string_lossy().contains("tests"))
         {
+            let rel = path
+                .strip_prefix(crates)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
             let source = fs::read_to_string(&path).unwrap();
             let production = strip_cfg_test(&source);
-            for line in violations(&production) {
+            let is_parser_only = ALLOWED_UI_KOREAN_PARSER_FILES.contains(&rel.as_str());
+            if is_parser_only && production.contains("gpui") {
+                failures.push(format!(
+                    "{}:1 (parser file must not reference gpui)",
+                    path.display()
+                ));
+            }
+            for line in violations_inner(&production, !is_parser_only) {
                 failures.push(format!("{}:{line}", path.display()));
             }
         }
@@ -646,7 +663,7 @@ fn app_ui_copy_uses_the_catalog() {
         "krill-app-shell",
         "krill-app",
     ] {
-        check_dir(&crates.join(crate_name).join("src"), &mut failures);
+        check_dir(crates, &crates.join(crate_name).join("src"), &mut failures);
     }
     assert!(
         failures.is_empty(),

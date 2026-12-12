@@ -224,8 +224,13 @@ class WorkflowTests(unittest.TestCase):
     def test_patch_version_is_newer_than_both_workspace_and_latest_release(self):
         self.assertEqual(nightly.bump_version("0.1.2", "0.1.4"), "0.1.5")
         self.assertEqual(nightly.bump_version("0.2.0", "0.1.4"), "0.2.1")
+        self.assertEqual(nightly.bump_version("0.4.36", "0.4.36", "0.5.0"), "0.5.0")
+        self.assertEqual(nightly.bump_version("0.4.36", "0.4.36", "v0.5.0"), "0.5.0")
         with self.assertRaises(nightly.NightlyError):
             nightly.bump_version("0.1.0-beta", "0.1.0")
+        for stale in ("0.4.36", "0.4.35", "0.5", "0.5.0-rc1"):
+            with self.assertRaises(nightly.NightlyError):
+                nightly.bump_version("0.4.36", "0.4.36", stale)
 
 
 class PublicationTests(unittest.TestCase):
@@ -912,9 +917,10 @@ class StartTests(unittest.TestCase):
 
     def test_runner_is_detached_from_the_caller_session_and_receives_the_reason(self):
         self.install_runner(
-            f"json.dump({{'argv': sys.argv[1:], 'sid': os.getsid(0), 'reason': os.environ.get({nightly.REASON_ENV!r})}},"
+            f"json.dump({{'argv': sys.argv[1:], 'sid': os.getsid(0), 'reason': os.environ.get({nightly.REASON_ENV!r}),"
+            f" 'version': os.environ.get({nightly.VERSION_ENV!r})}},"
             f" open({str(self.report)!r}, 'w'))\ntime.sleep(30)\n")
-        pid = nightly.start(self.config, "사용자 지시: 릴리스")
+        pid = nightly.start(self.config, "사용자 지시: 릴리스", "v0.5.0")
         self.addCleanup(lambda: os.kill(pid, signal.SIGKILL))
         for _ in range(100):
             if self.report.exists() and self.report.stat().st_size:
@@ -923,6 +929,7 @@ class StartTests(unittest.TestCase):
         report = json.loads(self.report.read_text())
         self.assertEqual(report["argv"], ["run", "--config", str(self.config)])
         self.assertEqual(report["reason"], "사용자 지시: 릴리스")
+        self.assertEqual(report["version"], "0.5.0")
         self.assertNotEqual(report["sid"], os.getsid(0))
         self.assertEqual(report["sid"], pid)
 

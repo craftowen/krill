@@ -46,6 +46,7 @@ mod code_view;
 mod composer;
 mod images;
 mod inline_visual;
+mod keywords;
 mod presentation;
 mod prompt;
 #[cfg(test)]

@@ -1,5 +1,5 @@
 //! Conservative, local presentation of completed replies. Never alter transcript text.
-use super::{ChatItemKind, SessionChatLog, body::ChatBodySegment, ui};
+use super::{ChatItemKind, SessionChatLog, body::ChatBodySegment, keywords, ui};
 use gpui::{
     AnyElement, InteractiveElement as _, IntoElement as _, ParentElement as _, Styled as _, div,
     relative,
@@ -7,36 +7,9 @@ use gpui::{
 
 pub(super) fn code_requested(prompt: &str) -> bool {
     let prompt = prompt.to_ascii_lowercase();
-    [
-        "코드 예시",
-        "코드 짜",
-        "코드를 짜",
-        "코드 보여",
-        "코드를 보여",
-        "코드 작성",
-        "코드를 작성",
-        "소스 코드",
-        "명령어 알려",
-        "명령어를 알려",
-        "코드로",
-        "코드만",
-        "예제 코드",
-        "명령어 보여",
-        "명령어를 보여",
-        "show code",
-        "show the code",
-        "write code",
-        "write the code",
-        "show me code",
-        "source code",
-        "code snippet",
-        "write a script",
-        "give me the command",
-        "show me the code",
-        "code example",
-    ]
-    .iter()
-    .any(|needle| prompt.contains(needle))
+    keywords::CODE_REQUEST_KEYWORDS
+        .iter()
+        .any(|needle| prompt.contains(needle))
 }
 
 /// Keep the complete lead section. Only fold at a heading boundary, never inside a
@@ -50,18 +23,9 @@ pub(super) fn summary(text: &str) -> Option<&str> {
         return None;
     }
     let lower = text.to_ascii_lowercase();
-    if [
-        "주의",
-        "경고",
-        "실패",
-        "미확인",
-        "확인 필요",
-        "warning",
-        "failed",
-        "unverified",
-    ]
-    .iter()
-    .any(|s| lower.contains(s))
+    if keywords::SUMMARY_CAVEAT_KEYWORDS
+        .iter()
+        .any(|s| lower.contains(s))
     {
         return None;
     }
@@ -125,10 +89,7 @@ fn metrics(text: &str) -> Option<(String, Vec<Metric<'_>>)> {
         } else {
             let split = unsigned.find(|c: char| !c.is_ascii_digit() && c != '.')?;
             let u = unsigned.get(split..)?.trim();
-            if !matches!(
-                u,
-                "%" | "원" | "달러" | "건" | "명" | "개" | "초" | "ms" | "kg" | "GB" | "MB"
-            ) {
+            if !keywords::METRIC_SUFFIX_UNITS.contains(&u) {
                 return None;
             }
             (u, unsigned.get(..split)?)
