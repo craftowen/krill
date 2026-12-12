@@ -405,7 +405,96 @@ pub(super) fn guarded_enter(
     ))
 }
 
+/// Returns true when `bytes` consists solely of non-typing terminal reports (mouse events,
+/// focus in/out, cursor/device query replies, or OSC replies) so clicking, hovering, or terminal
+/// auto-responses never trip Draft Wait.
+pub(super) fn is_non_typing_terminal_report(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let Some(after_esc) = rest.strip_prefix(b"\x1b") else {
+            return false;
+        };
+        if let Some(csi) = after_esc.strip_prefix(b"[") {
+            if let Some(after_focus) = csi.strip_prefix(b"I").or_else(|| csi.strip_prefix(b"O")) {
+                rest = after_focus;
+                continue;
+            }
+            // X10 mouse report: ESC [ M <cb> <cx> <cy>
+            if let Some(after_m) = csi.strip_prefix(b"M") {
+                if let Some(tail) = after_m.get(3..) {
+                    rest = tail;
+                    continue;
+                }
+                return false;
+            }
+            // SGR mouse (ESC [ < ... M/m) or DA/DSR/CPR reply (ESC [ ? ... c / ESC [ ... R / n)
+            let (is_sgr_mouse, scan) = if let Some(s) = csi.strip_prefix(b"<") {
+                (true, s)
+            } else {
+                (false, csi)
+            };
+            let Some(pos) = scan.iter().position(|&b| (0x40..=0x7e).contains(&b)) else {
+                return false;
+            };
+            let Some(&final_byte) = scan.get(pos) else {
+                return false;
+            };
+            let params = scan.get(..pos).unwrap_or_default();
+            let params_ok = params
+                .iter()
+                .all(|&b| b.is_ascii_digit() || matches!(b, b';' | b'?' | b'>' | b'='));
+            if !params_ok {
+                return false;
+            }
+            let valid_final = if is_sgr_mouse {
+                matches!(final_byte, b'M' | b'm')
+            } else {
+                matches!(final_byte, b'R' | b'c' | b'n')
+            };
+            if !valid_final {
+                return false;
+            }
+            rest = scan.get(pos.saturating_add(1)..).unwrap_or_default();
+            continue;
+        }
+        if let Some(osc) = after_esc.strip_prefix(b"]") {
+            // OSC reply terminated by BEL (\x07) or ST (\x1b\\).
+            if let Some(bel_pos) = osc.iter().position(|&b| b == 0x07) {
+                rest = osc.get(bel_pos.saturating_add(1)..).unwrap_or_default();
+                continue;
+            }
+            if let Some(st_pos) = osc.windows(2).position(|w| w == b"\x1b\\") {
+                rest = osc.get(st_pos.saturating_add(2)..).unwrap_or_default();
+                continue;
+            }
+            return false;
+        }
+        return false;
+    }
+    true
+}
+
 pub(super) fn write_input(tap: &Tap, bytes: &[u8], peer: Option<BorrowedFd<'_>>) -> io::Result<()> {
+    write_input_with_source(tap, bytes, peer, false)
+}
+
+pub(super) fn write_human_input(
+    tap: &Tap,
+    bytes: &[u8],
+    peer: Option<BorrowedFd<'_>>,
+) -> io::Result<()> {
+    write_input_with_source(tap, bytes, peer, true)
+}
+
+fn write_input_with_source(
+    tap: &Tap,
+    bytes: &[u8],
+    peer: Option<BorrowedFd<'_>>,
+    human: bool,
+) -> io::Result<()> {
     let mut state = turn(tap, peer)?;
     {
         let clients = tap
@@ -416,9 +505,13 @@ pub(super) fn write_input(tap: &Tap, bytes: &[u8], peer: Option<BorrowedFd<'_>>)
         if clients.sleeping {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
+        let now = crate::status::now_ns();
         let mut live = tap.0.live();
         live.input_since_done = true;
-        live.last_input_ns = crate::status::now_ns();
+        live.last_input_ns = now;
+        if human && !is_non_typing_terminal_report(bytes) {
+            live.last_human_input_ns = now;
+        }
     }
     let owner = thread::current().id();
     // 이전 연결의 정리가 다른 입력과 경합해 잠금을 못 얻었어도, 그 연결의 paste를 이어받지 않는다.

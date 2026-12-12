@@ -2017,3 +2017,443 @@ fn statusline_stays_within_its_budget_when_stdin_never_closes() {
     assert!(status.success(), "{status:?}");
     assert!(elapsed < Duration::from_secs(12), "{elapsed:?}");
 }
+
+#[test]
+fn tier1_retry_launch_and_retry_request_idempotency() {
+    let d = Daemon::new("tier1-retry");
+    let first: serde_json::Value = serde_json::from_str(&d.ok(&[
+        "new",
+        "--retry-launch",
+        "op-tier1-1",
+        "--json",
+        "--",
+        "/bin/sh",
+        "-c",
+        "stty -echo; count=0; printf 'ready\\n'; while IFS= read -r line; do count=$((count + 1)); printf 'got:%s:%s\\n' \"$count\" \"$line\"; done",
+    ]))
+    .unwrap();
+    let sid = first["session"].as_u64().unwrap().to_string();
+    assert_eq!(first["replayed"], false);
+    d.wait_text(&sid, "ready");
+
+    // Repeating `--retry-launch` with the same operation ID replays without spawning a duplicate.
+    let second: serde_json::Value = serde_json::from_str(&d.ok(&[
+        "new",
+        "--retry-launch",
+        "op-tier1-1",
+        "--json",
+        "--",
+        "/bin/sh",
+        "-c",
+        "exec sleep 30",
+    ]))
+    .unwrap();
+    assert_eq!(second["session"], first["session"]);
+    assert_eq!(second["replayed"], true);
+
+    // Repeating `--retry-request` with the same request ID replays without double-typing.
+    let r1: serde_json::Value = serde_json::from_str(&d.ok(&[
+        "send",
+        &sid,
+        "--enter",
+        "--wait-submit=3",
+        "--retry-request",
+        "req-once-1",
+        "--json",
+        "--",
+        "ping-once",
+    ]))
+    .unwrap();
+    assert_eq!(r1["replayed"], false);
+    assert_eq!(r1["stage"], "turn_started");
+    d.wait_text(&sid, "got:1:ping-once");
+
+    let r2: serde_json::Value = serde_json::from_str(&d.ok(&[
+        "send",
+        &sid,
+        "--enter",
+        "--wait-submit=3",
+        "--retry-request",
+        "req-once-1",
+        "--json",
+        "--",
+        "ping-once",
+    ]))
+    .unwrap();
+    assert_eq!(r2["replayed"], true);
+    let screen = d.ok(&["read", &sid]);
+    assert!(
+        !screen.contains("got:2:"),
+        "replayed --retry-request must never double-write to PTY: {screen}"
+    );
+}
+
+#[test]
+fn tier1_parent_child_lifecycle_and_wait_children() {
+    let d = Daemon::new("tier1-lineage");
+    let parent = d.ok(&["new", "--", "/bin/sleep", "60"]);
+    let parent = parent.trim();
+
+    let bound: serde_json::Value = serde_json::from_str(&d.ok(&[
+        "new",
+        "--parent",
+        parent,
+        "--json",
+        "--",
+        "/bin/sleep",
+        "60",
+    ]))
+    .unwrap();
+    let bound_id = bound["session"].as_u64().unwrap().to_string();
+    assert_eq!(bound["outlive_parent"], false);
+
+    let outliving: serde_json::Value = serde_json::from_str(&d.ok(&[
+        "new",
+        "--parent",
+        parent,
+        "--outlive-parent",
+        "--json",
+        "--",
+        "/bin/sleep",
+        "60",
+    ]))
+    .unwrap();
+    let outliving_id = outliving["session"].as_u64().unwrap().to_string();
+    assert_eq!(outliving["outlive_parent"], true);
+
+    // Wait-children with a short timeout before killing parent should return exit 2.
+    let short_parent = d.ok(&["new", "--", "/bin/sleep", "60"]);
+    let short_parent = short_parent.trim();
+    let short_child = d.ok(&[
+        "new",
+        "--parent",
+        short_parent,
+        "--",
+        "/bin/sh",
+        "-c",
+        "sleep 0.3",
+    ]);
+    assert!(!short_child.trim().is_empty());
+    let waited: serde_json::Value = serde_json::from_str(&d.ok(&[
+        "wait",
+        "--children",
+        "all",
+        "--parent",
+        short_parent,
+        "--timeout",
+        "10",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(waited["settled"], true);
+
+    // Killing parent terminates the bound child while preserving the `--outlive-parent` child.
+    d.ok(&["kill", parent]);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let ls = d.ok(&["ls"]);
+        if !ls_has_session(&ls, &bound_id) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "bound child {bound_id} did not terminate after parent {parent} closed: {ls}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let ls = d.ok(&["ls"]);
+    assert!(
+        ls_has_session(&ls, &outliving_id),
+        "--outlive-parent child {outliving_id} must survive parent close: {ls}"
+    );
+    d.ok(&["kill", &outliving_id]);
+}
+
+#[test]
+fn tier1_agent_blocked_rejection_and_activity_gate_stalled() {
+    let d = Daemon::new("tier1-blocked-stalled");
+    let script = format!(
+        "stty -echo; \
+         printf '{{\"hook_event_name\":\"PermissionRequest\",\"session_id\":\"s-gate\"}}' | '{MK}' hook claude >/dev/null; \
+         printf 'gate-blocked\\n'; \
+         while IFS= read -r line; do \
+           printf 'typed:%s\\n' \"$line\"; \
+           if [ \"$line\" = go-done ]; then \
+             printf '{{\"hook_event_name\":\"Stop\",\"session_id\":\"s-gate\"}}' | '{MK}' hook claude >/dev/null; \
+             printf 'gate-done\\n'; \
+           fi; \
+         done"
+    );
+    fs::write(
+        d.dir.join("agents.toml"),
+        format!(
+            "[agent.gate_fixture]\nname = \"Gate fixture\"\nlaunch = [\"/bin/sh\", \"-c\", {}]\n",
+            serde_json::to_string(&script).unwrap()
+        ),
+    )
+    .unwrap();
+    let sid = d.ok(&["new", "--agent", "gate_fixture"]);
+    let sid = sid.trim();
+    d.wait_text(sid, "gate-blocked");
+    d.ok(&["wait", sid, "--for", "waiting", "--timeout", "5"]);
+
+    // 1. Blocked session must pre-reject `krill send --enter` with 0 bytes written.
+    let blocked = d.run(&["send", sid, "--enter", "--json", "--", "must-not-write"]);
+    assert!(!blocked.status.success());
+    let blocked_json: serde_json::Value = serde_json::from_slice(&blocked.stdout).unwrap();
+    assert_eq!(blocked_json["stage"], "blocked");
+    let screen = d.ok(&["read", sid]);
+    assert!(
+        !screen.contains("typed:must-not-write"),
+        "agent_blocked must write zero bytes: {screen}"
+    );
+
+    // 2. `--force` intentionally bypasses `agent_blocked` to transition the fixture to Done.
+    d.ok(&["send", sid, "--enter", "--force", "--", "go-done"]);
+    d.wait_text(sid, "gate-done");
+    d.ok(&[
+        "wait",
+        sid,
+        "--for",
+        "idle",
+        "--quiet-ms",
+        "100",
+        "--timeout",
+        "5",
+    ]);
+
+    // 3. Done agent that never transitions to Working/Blocked within activity gate returns Stalled (exit 2).
+    let stalled = d.run(&[
+        "send",
+        sid,
+        "--enter",
+        "--wait-submit=1",
+        "--activity-gate",
+        "0.3",
+        "--json",
+        "--",
+        "no-turn",
+    ]);
+    assert_eq!(stalled.status.code(), Some(2));
+    let stalled_json: serde_json::Value = serde_json::from_slice(&stalled.stdout).unwrap();
+    assert_eq!(stalled_json["stage"], "stalled");
+}
+
+#[test]
+fn tier1_orchestration_fencing_and_overlap_guard() {
+    let d = Daemon::new("tier1-orch-fence");
+    let run: serde_json::Value = serde_json::from_str(&d.ok(&[
+        "orchestration",
+        "run-create",
+        "--title",
+        "Tier1 fencing",
+        "--json",
+    ]))
+    .unwrap();
+    let run_id = run["id"].as_str().unwrap().to_owned();
+    let task: serde_json::Value = serde_json::from_str(&d.ok(&[
+        "orchestration",
+        "task-create",
+        "--run",
+        &run_id,
+        "--title",
+        "Single-writer task",
+        "--json",
+    ]))
+    .unwrap();
+    let task_id = task["id"].as_str().unwrap().to_owned();
+
+    // Start a live shell session and bind it as worker w1 on task_id.
+    let sid1 = d.ok(&["new", "--", "/bin/sh", "-c", "sleep 60"]);
+    let sid1 = sid1.trim().to_owned();
+    let d1: serde_json::Value = serde_json::from_str(&d.ok(&[
+        "orchestration",
+        "worker-start",
+        "--run",
+        &run_id,
+        "--task",
+        &task_id,
+        "--worker",
+        "w1",
+        "--session",
+        &sid1,
+        "--cwd",
+        d.dir.to_str().unwrap(),
+        "--no-preamble",
+        "--prompt",
+        "first",
+        "--json",
+    ]))
+    .unwrap();
+    let d1_id = d1["id"].as_str().unwrap().to_owned();
+
+    // Abandon fences ownership without stopping the live session.
+    let abandoned: serde_json::Value =
+        serde_json::from_str(&d.ok(&["orchestration", "worker-abandon", &d1_id, "--json"]))
+            .unwrap();
+    assert_eq!(abandoned["status"], "abandoned");
+    assert_eq!(abandoned["stop_outcome"], "abandoned_fenced");
+    assert_eq!(abandoned["liveness"], "alive");
+    assert!(ls_has_session(&d.ok(&["ls"]), &sid1));
+
+    // worker-show exposes honest liveness + stop_outcome.
+    let shown: serde_json::Value =
+        serde_json::from_str(&d.ok(&["orchestration", "worker-show", &d1_id, "--json"])).unwrap();
+    assert_eq!(shown["liveness"], "alive");
+    assert_eq!(shown["stop_outcome"], "abandoned_fenced");
+
+    // Replacing w1 on the same task while sid1 is still alive is refused.
+    let refused = d.run(&[
+        "orchestration",
+        "worker-start",
+        "--run",
+        &run_id,
+        "--task",
+        &task_id,
+        "--worker",
+        "w2",
+        "--cwd",
+        d.dir.to_str().unwrap(),
+        "--no-spawn",
+        "--prompt",
+        "overlap",
+    ]);
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("refusing overlapping worker") && stderr.contains("abandoned_fenced"),
+        "expected overlap refusal, got: {stderr}"
+    );
+
+    // Once sid1 is actually closed (exited), replacement succeeds cleanly without --force-overlap.
+    d.ok(&["kill", &sid1]);
+    let d2: serde_json::Value = serde_json::from_str(&d.ok(&[
+        "orchestration",
+        "worker-start",
+        "--run",
+        &run_id,
+        "--task",
+        &task_id,
+        "--worker",
+        "w2",
+        "--cwd",
+        d.dir.to_str().unwrap(),
+        "--no-spawn",
+        "--prompt",
+        "replacement",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(d2["worker_name"], "w2");
+}
+
+#[test]
+fn tier1_agent_explain_live_offline_and_osc_7501_7577() {
+    let d = Daemon::new("tier1-explain-osc");
+
+    // 1. Offline explain from a captured screen file without contacting a session.
+    let capture_path = d.dir.join("captured-screen.txt");
+    fs::write(
+        &capture_path,
+        "Do you want to proceed with this edit?\n❯ 1. Yes\n  2. No\n",
+    )
+    .unwrap();
+    let offline: serde_json::Value = serde_json::from_str(&d.ok(&[
+        "agent",
+        "explain",
+        "--file",
+        capture_path.to_str().unwrap(),
+        "--title",
+        "✳ demo",
+        "--agent",
+        "claude",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(offline["mode"], "offline");
+    assert_eq!(offline["inferred_state"], "waiting");
+    assert_eq!(offline["screen"]["menu_hit"], "waiting");
+    assert_eq!(offline["screen"]["title_state"], "done");
+
+    // 2. Live session emitting OSC 7501 status + OSC 7577 resume argv.
+    let sid = d
+        .ok(&[
+            "new",
+            "--",
+            "/bin/sh",
+            "-c",
+            r#"printf '\033]7501;working\007\033]7577;["claude","--resume","osc-sess-42"]\007'; sleep 30"#,
+        ])
+        .trim()
+        .to_owned();
+
+    // Poll until monitor applies the OSC 7501 + OSC 7577 signals (100ms tick).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut explained = serde_json::Value::Null;
+    while Instant::now() < deadline {
+        let out = d.ok(&["agent", "explain", &sid, "--json"]);
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        if v["state"] == "working" && v["osc_status"] == "working" {
+            explained = v;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(explained["mode"], "live");
+    assert_eq!(explained["state"], "working");
+    assert_eq!(explained["osc_status"], "working");
+    assert_eq!(
+        explained["osc_resume_argv"],
+        serde_json::json!(["claude", "--resume", "osc-sess-42"])
+    );
+
+    // 3. Rules status & reload work over IPC and fail closed when installing without pubkey.
+    let status: serde_json::Value =
+        serde_json::from_str(&d.ok(&["agent", "rules", "status", "--json"])).unwrap();
+    assert_eq!(status["status"]["source"], "builtin");
+    assert_eq!(status["status"]["has_public_key"], false);
+    let reloaded: serde_json::Value =
+        serde_json::from_str(&d.ok(&["agent", "rules", "reload", "--json"])).unwrap();
+    assert_eq!(reloaded["status"]["source"], "builtin");
+
+    let bogus = d.dir.join("bogus.signed");
+    fs::write(&bogus, b"not-a-valid-signed-bundle").unwrap();
+    let failed = d.run(&[
+        "agent",
+        "rules",
+        "update",
+        "--file",
+        bogus.to_str().unwrap(),
+    ]);
+    assert!(!failed.status.success());
+
+    d.ok(&["kill", &sid]);
+}
+
+#[test]
+fn tier1_read_unwrap_joins_wrapped_lines_over_daemon() {
+    let d = Daemon::new("tier1-read-unwrap");
+    let long_url = format!("https://example.com/{}", "a".repeat(90));
+    let cmd = format!("printf '{long_url}\\nDONE_MARKER\\n'; sleep 30");
+    let sid = d
+        .ok(&["new", "--", "/bin/sh", "-c", &cmd])
+        .trim()
+        .to_owned();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut unwrapped = String::new();
+    while Instant::now() < deadline {
+        let out = d.ok(&["read", &sid, "--unwrap"]);
+        if out.contains("DONE_MARKER") {
+            unwrapped = out;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    assert!(
+        unwrapped.lines().any(|line| line.contains(&long_url)),
+        "expected unwrapped logical line containing full URL, got: {unwrapped:?}"
+    );
+    let last_one = d.ok(&["read", &sid, "--unwrap", "--lines", "1"]);
+    assert_eq!(last_one.trim(), "DONE_MARKER");
+    d.ok(&["kill", &sid]);
+}

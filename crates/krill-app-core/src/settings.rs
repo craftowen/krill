@@ -183,6 +183,48 @@ pub enum RunningSessionSwitchPolicy {
     Keep,
 }
 
+/// 원격 터미널 예측 로컬 에코 모드(기본값 `Off`, 옵트인).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemotePredictiveEcho {
+    #[default]
+    Off,
+    Auto,
+    Always,
+}
+
+impl RemotePredictiveEcho {
+    #[must_use]
+    pub const fn to_mode(self) -> krill_term::predict::PredictMode {
+        match self {
+            Self::Off => krill_term::predict::PredictMode::Off,
+            Self::Auto => krill_term::predict::PredictMode::Auto,
+            Self::Always => krill_term::predict::PredictMode::Always,
+        }
+    }
+}
+
+/// 원격 예측 로컬 에코의 미확정 글자 표시 스타일.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemotePredictiveEchoStyle {
+    #[default]
+    Underline,
+    Dim,
+    None,
+}
+
+impl RemotePredictiveEchoStyle {
+    #[must_use]
+    pub const fn to_style(self) -> krill_term::predict::PredictStyle {
+        match self {
+            Self::Underline => krill_term::predict::PredictStyle::Underline,
+            Self::Dim => krill_term::predict::PredictStyle::Dim,
+            Self::None => krill_term::predict::PredictStyle::None,
+        }
+    }
+}
+
 /// `settings.toml`. 빠진 키는 기본값.
 #[expect(
     clippy::struct_excessive_bools,
@@ -381,6 +423,12 @@ pub struct Settings {
     /// 프롬프트 캐시 TTL(밀리초, 기본 `300_000` = 5분, Orca parity).
     #[serde(default = "default_prompt_cache_ttl_ms")]
     pub prompt_cache_ttl_ms: u64,
+    /// 원격 예측 로컬 에코 모드(`off` | `auto` | `always`, 기본 `off`).
+    #[serde(default)]
+    pub remote_predictive_echo: RemotePredictiveEcho,
+    /// 원격 예측 로컬 에코 표시 스타일(`underline` | `dim` | `none`, 기본 `underline`).
+    #[serde(default)]
+    pub remote_predictive_echo_style: RemotePredictiveEchoStyle,
     /// 워크스페이스 자동 정리 정책(Orca `workspaceCleanupPolicy`, 기본 모든 규칙 꺼짐).
     /// TOML 테이블은 스칼라 키 뒤에 와야 하므로 구조체 끝부분에 둔다.
     #[serde(default, alias = "workspaceCleanupPolicy")]
@@ -618,6 +666,8 @@ impl Default for Settings {
             orchestration_worker_auto_release_enabled: true,
             prompt_cache_timer_enabled: false,
             prompt_cache_ttl_ms: DEFAULT_PROMPT_CACHE_TTL_MS,
+            remote_predictive_echo: RemotePredictiveEcho::Off,
+            remote_predictive_echo_style: RemotePredictiveEchoStyle::Underline,
             workspace_cleanup_policy:
                 krill_proto::workspace_cleanup::WorkspaceCleanupPolicy::default(),
             terminal_custom_themes: Vec::new(),
@@ -2088,6 +2138,28 @@ pub fn terminal_cursor(cx: &App) -> krill_proto::screen::CursorStyle {
             shape: c.settings.terminal_cursor_shape.to_shape(),
             blink: c.settings.terminal_cursor_blink,
         })
+}
+
+/// 원격 예측 로컬 에코 모드 및 스타일. `init` 전이면 `(Off, Underline)`.
+#[must_use]
+pub fn remote_predictive_echo(
+    cx: &App,
+) -> (
+    krill_term::predict::PredictMode,
+    krill_term::predict::PredictStyle,
+) {
+    cx.try_global::<Config>().map_or(
+        (
+            krill_term::predict::PredictMode::Off,
+            krill_term::predict::PredictStyle::Underline,
+        ),
+        |c| {
+            (
+                c.settings.remote_predictive_echo.to_mode(),
+                c.settings.remote_predictive_echo_style.to_style(),
+            )
+        },
+    )
 }
 
 /// Option+키를 Meta(ESC+키)로 보낼지(OWE-658). `init` 전이면 false.
@@ -7700,7 +7772,6 @@ impl SettingsView {
                 )
                 .into_any_element(),
         ];
-        rows.extend(terminal_rows);
         rows.push(
             crate::ui::group_row()
                 .child(search_focus.label(
@@ -7722,6 +7793,7 @@ impl SettingsView {
                 )
                 .into_any_element(),
         );
+        rows.extend(terminal_rows);
         div()
             .flex()
             .flex_col()
@@ -8233,6 +8305,86 @@ impl SettingsView {
             |s| s.unfocused_pane_veil = s.unfocused_pane_veil_step(1),
             |s| s.unfocused_pane_veil = DEFAULT_UNFOCUSED_PANE_VEIL,
         ));
+        let predict_mode = s.remote_predictive_echo;
+        rows.push(
+            crate::ui::group_row()
+                .child(search_focus.label(
+                    p,
+                    text::REMOTE_PREDICTIVE_ECHO.get(),
+                    text::REMOTE_PREDICTIVE_ECHO_DESC.get(),
+                ))
+                .child(
+                    layout::controls().child(crate::ui::segmented_control(
+                        p,
+                        [
+                            (
+                                RemotePredictiveEcho::Off,
+                                "remote-predict-off",
+                                text::REMOTE_PREDICTIVE_ECHO_OFF.get(),
+                            ),
+                            (
+                                RemotePredictiveEcho::Auto,
+                                "remote-predict-auto",
+                                text::REMOTE_PREDICTIVE_ECHO_AUTO.get(),
+                            ),
+                            (
+                                RemotePredictiveEcho::Always,
+                                "remote-predict-always",
+                                text::REMOTE_PREDICTIVE_ECHO_ALWAYS.get(),
+                            ),
+                        ]
+                        .into_iter()
+                        .map(|(choice, id, label)| {
+                            layout::segment(p, id, label, predict_mode == choice)
+                                .debug_selector(move || id.to_owned())
+                                .on_click(move |_, _, cx| {
+                                    edit(cx, move |s| s.remote_predictive_echo = choice);
+                                })
+                        }),
+                    )),
+                )
+                .into_any_element(),
+        );
+        let predict_style = s.remote_predictive_echo_style;
+        rows.push(
+            crate::ui::group_row()
+                .child(search_focus.label(
+                    p,
+                    text::REMOTE_PREDICTIVE_ECHO_STYLE.get(),
+                    text::REMOTE_PREDICTIVE_ECHO_STYLE_DESC.get(),
+                ))
+                .child(
+                    layout::controls().child(crate::ui::segmented_control(
+                        p,
+                        [
+                            (
+                                RemotePredictiveEchoStyle::Underline,
+                                "remote-predict-style-underline",
+                                text::REMOTE_PREDICTIVE_ECHO_STYLE_UNDERLINE.get(),
+                            ),
+                            (
+                                RemotePredictiveEchoStyle::Dim,
+                                "remote-predict-style-dim",
+                                text::REMOTE_PREDICTIVE_ECHO_STYLE_DIM.get(),
+                            ),
+                            (
+                                RemotePredictiveEchoStyle::None,
+                                "remote-predict-style-none",
+                                text::REMOTE_PREDICTIVE_ECHO_STYLE_NONE.get(),
+                            ),
+                        ]
+                        .into_iter()
+                        .map(|(choice, id, label)| {
+                            layout::segment(p, id, label, predict_style == choice)
+                                .debug_selector(move || id.to_owned())
+                                .on_click(move |_, _, cx| {
+                                    edit(cx, move |s| s.remote_predictive_echo_style = choice);
+                                })
+                        }),
+                    )),
+                )
+                .into_any_element(),
+        );
         rows
     }
 

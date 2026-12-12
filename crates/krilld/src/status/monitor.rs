@@ -73,6 +73,10 @@ struct Tracked {
     /// [`Registry::wrapped`] 결과. 세션 수명 동안 바뀌지 않아 한 번만 읽는다.
     #[cfg(unix)]
     launched: Option<bool>,
+    /// Last applied OSC 7501 status sequence from [`Tap::osc_status`].
+    osc_status_seq: u64,
+    /// Last persisted OSC 7577 resume argv sequence from [`Tap::osc_resume_argv`].
+    osc_resume_seq: u64,
     #[cfg(test)]
     idle_composer_evals: usize,
 }
@@ -237,6 +241,7 @@ fn tick(
     rules_cache: &mut RulesCache,
 ) {
     reg.gc_due(Instant::now(), SystemTime::now());
+    reg.retry_held_orchestration_mail();
     let exits = watch.and_then(|w| w.drain().ok()).unwrap_or_default();
     for (&id, t) in &mut *tracked {
         if t.ended(&exits, Instant::now(), crate::sys::start_us) {
@@ -254,6 +259,16 @@ fn tick(
     let rules = rules_cache.current(reg.screen_rules());
     for (id, root, tap) in sessions {
         let t = tracked.entry(id).or_default();
+        let (osc_seq, osc_status) = tap.osc_status();
+        if osc_seq != t.osc_status_seq {
+            t.osc_status_seq = osc_seq;
+            reg.with_status(id, |s| s.apply_osc_status(id, osc_status, super::now_ns()));
+        }
+        let (resume_seq, osc_resume) = tap.osc_resume_argv();
+        if resume_seq != t.osc_resume_seq {
+            t.osc_resume_seq = resume_seq;
+            reg.remember_osc_resume_argv(id, osc_resume);
+        }
         let Some(status) = reg.with_status(id, |s| s.get(id)) else {
             continue;
         };

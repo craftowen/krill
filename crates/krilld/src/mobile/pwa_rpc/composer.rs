@@ -568,6 +568,7 @@ impl Backend {
         if let Ok(context) = self.composer_context(session) {
             match context.agent.as_str() {
                 "agy" => agy::prewarm(&context),
+                "codex" => native::prewarm_codex(&context),
                 "pi" => pi::prewarm(&context),
                 "opencode" | "opencode2" => opencode::prewarm(&context),
                 _ => {}

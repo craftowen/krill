@@ -14,8 +14,9 @@ use std::time::Duration;
 
 use krill_proto::SessionId;
 use krill_proto::control::{
-    AgentState, CaptureFormat, Create, FEAT_CLI, FEAT_CONTROL, FEAT_SESSION_FORK, FEAT_SIDEBAR,
-    NewWorktree, Program, Reply, Request, Setup,
+    AgentState, CaptureFormat, Create, CreateManagedRequest, DEFAULT_ACTIVITY_GATE_MS,
+    DEFAULT_DRAFT_WAIT_MS, DEFAULT_NOTES_QUIET_MS, FEAT_CLI, FEAT_CONTROL, FEAT_SESSION_FORK,
+    FEAT_SIDEBAR, NewWorktree, Program, PromptStage, Reply, Request, SendPromptRequest, Setup,
 };
 use krill_proto::daemon::{self, Connection};
 use krill_proto::hook::FEAT_HOOK;
@@ -25,7 +26,7 @@ use krill_proto::screen::{self, Attach, Attached, Msg, Seq, Stream};
 
 use crate::remote::Target;
 
-const USAGE: &str = "usage: krill [--host <user@host>] ls [--worktree <path>] [--json] | krill new [--cwd <path>] [--worktree <name>] [--agent <profile> [--model <id>] [--effort <level>] | -- <program> <args>...] [--account <id>] [--prompt <text>] [--cols N --rows N] [--json]\n       krill fork [<id>] [--from <id>] [--cwd <path>] [--prompt <text>] [--cols N --rows N] [--json]\n       krill send <id> [--enter] [--wait-submit] [--text <text>] [--stdin | -- <text>...]\n       krill read <id> [--lines N] | krill wait <id> [--for idle|waiting|blocked|pattern|quiet|exited|working|done|unknown] [--pattern <regex>] [--quiet-ms|--idle-ms N] [--timeout <seconds>]\n       krill kill <id> | krill attach <id> (Ctrl-] detaches; stdin EOF detaches)\n       remote (--host): SSH Unix-socket forwarding to the remote krilld; --cwd must be absolute on the remote host";
+const USAGE: &str = "usage: krill [--host <user@host>] ls [--worktree <path>] [--json] | krill new [--cwd <path>] [--worktree <name>] [--agent <profile> [--model <id>] [--effort <level>] | -- <program> <args>...] [--account <id>] [--prompt <text>] [--retry-launch <id>] [--parent <id> | --no-parent] [--outlive-parent] [--cols N --rows N] [--json]\n       krill fork [<id>] [--from <id>] [--cwd <path>] [--prompt <text>] [--cols N --rows N] [--json]\n       krill send <id> [--enter] [--wait-submit[=<secs>]] [--retry-request <id>] [--draft-wait <secs>] [--force] [--json] [--text <text>] [--stdin | -- <text>...]\n       krill read <id> [--lines N] | krill wait <id> [--for idle|waiting|blocked|pattern|quiet|exited|working|done|unknown] [--pattern <regex>] [--quiet-ms|--idle-ms N] [--timeout <seconds>]\n       krill wait --children all|any [--parent <id>] [--timeout <seconds>] [--json]\n       krill kill <id> | krill attach <id> (Ctrl-] detaches; stdin EOF detaches)\n       remote (--host): SSH Unix-socket forwarding to the remote krilld; --cwd must be absolute on the remote host";
 /// capture→attach 사이 세션 종료와 권한 거부를 구분할 수 없어 둘 다 이 문구로 나온다.
 /// "방금 kill한 세션에 send" 같은 레이스에서 권한 문제로 오인하지 않게 닫힘 가능성을 먼저 적는다(C5).
 const RAW_REFUSED_MSG: &str =
@@ -103,12 +104,20 @@ fn option_takes_value(cmd: &str, flag: &str) -> bool {
                 | "--model"
                 | "--effort"
                 | "--agent"
+                | "--retry-launch"
+                | "--parent"
         ),
         "fork" => matches!(flag, "--from" | "--cwd" | "--cols" | "--rows" | "--prompt"),
         "read" => flag == "--lines",
         "wait" => matches!(
             flag,
-            "--for" | "--pattern" | "--quiet-ms" | "--idle-ms" | "--timeout"
+            "--for"
+                | "--pattern"
+                | "--quiet-ms"
+                | "--idle-ms"
+                | "--timeout"
+                | "--children"
+                | "--parent"
         ),
         _ => false,
     }
@@ -154,10 +163,13 @@ fn has_help_before_literal(args: &[OsString]) -> bool {
                 continue;
             }
             match s {
-                Some("--text") => {
+                Some(
+                    "--text" | "--retry-request" | "--draft-wait" | "--notes-quiet"
+                    | "--activity-gate",
+                ) => {
                     it.next();
                 }
-                Some("--enter" | "--wait-submit" | "--stdin") => {}
+                Some("--enter" | "--wait-submit" | "--stdin" | "--force" | "--json") => {}
                 Some("--help") => return true,
                 Some(flag) if flag.starts_with("--") => {}
                 _ => return false,
@@ -509,6 +521,10 @@ fn create(target: &Target, args: &[OsString]) -> Result<()> {
     let mut prompt: Option<String> = None;
     let mut overrides = krill_proto::agent::LaunchOverrides::default();
     let mut json = false;
+    let mut operation_id: Option<String> = None;
+    let mut parent_session: Option<SessionId> = None;
+    let mut no_parent = false;
+    let mut outlive_parent = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -578,6 +594,20 @@ fn create(target: &Target, args: &[OsString]) -> Result<()> {
                 );
             }
             Some("--json") => json = true,
+            Some("--retry-launch") if operation_id.is_none() => {
+                operation_id = Some(
+                    args.next()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(usage)?
+                        .to_owned(),
+                );
+            }
+            Some("--parent") if parent_session.is_none() && !no_parent => {
+                parent_session = Some(id(args.next().ok_or_else(usage)?)?);
+            }
+            Some("--no-parent") if parent_session.is_none() => no_parent = true,
+            Some("--outlive-parent") => outlive_parent = true,
             Some("--agent") if c.program == Program::Login => {
                 c.program = Program::Agent {
                     id: args
@@ -654,35 +684,82 @@ fn create(target: &Target, args: &[OsString]) -> Result<()> {
         Program::Custom { program, .. } => Some(String::from_utf8_lossy(program).into_owned()),
         _ => None,
     };
-    let reply = request(&mut conn.stream, &Request::Create(c))
-        .map_err(|e| prefix_create_error(program_label.as_deref(), e))
-        .map_err(|e| keep_worktree_note(e, &cwd_str, created_worktree))?;
-    drop(conn);
-    match reply {
-        Reply::Created { session, pid } => {
-            if let Some(prompt_text) = prompt.filter(|s| !s.is_empty()) {
-                if is_agent {
-                    send_initial_agent_prompt(target, session.0, &prompt_text)
-                } else {
-                    send_session_line(target, session.0, &prompt_text)
+    let wants_managed = operation_id.is_some()
+        || parent_session.is_some()
+        || no_parent
+        || outlive_parent
+        || (!target.is_remote() && std::env::var_os("MK_PANE_ID").is_some());
+    let (session, pid, managed_meta) = if wants_managed {
+        let managed_req = Request::CreateManaged(CreateManagedRequest {
+            create: c.clone(),
+            operation_id: operation_id.clone(),
+            parent_session,
+            no_parent,
+            outlive_parent,
+        });
+        match request(&mut conn.stream, &managed_req) {
+            Ok(Reply::ManagedCreated(m)) => (m.session, m.pid, Some(m)),
+            Ok(_) => return Err(fail("unexpected create reply")),
+            Err(e) if e.text == "bad request" && operation_id.is_none() => {
+                let fallback = request(&mut conn.stream, &Request::Create(c))
+                    .map_err(|e| prefix_create_error(program_label.as_deref(), e))
+                    .map_err(|e| keep_worktree_note(e, &cwd_str, created_worktree))?;
+                match fallback {
+                    Reply::Created { session, pid } => (session, pid, None),
+                    _ => return Err(fail("unexpected create reply")),
                 }
-                .map_err(|e| prompt_failed(session.0, &e))?;
             }
-            if json {
-                let out = serde_json::to_string_pretty(&serde_json::json!({
-                    "session": session.0,
-                    "pid": pid,
-                    "cwd": cwd_str,
-                }))
-                .map_err(fail)?;
-                println!("{out}");
-            } else {
-                println!("{}", session.0);
+            Err(e) => {
+                return Err(keep_worktree_note(
+                    prefix_create_error(program_label.as_deref(), e),
+                    &cwd_str,
+                    created_worktree,
+                ));
             }
-            Ok(())
         }
-        _ => Err(fail("unexpected create reply")),
+    } else {
+        let reply = request(&mut conn.stream, &Request::Create(c))
+            .map_err(|e| prefix_create_error(program_label.as_deref(), e))
+            .map_err(|e| keep_worktree_note(e, &cwd_str, created_worktree))?;
+        match reply {
+            Reply::Created { session, pid } => (session, pid, None),
+            _ => return Err(fail("unexpected create reply")),
+        }
+    };
+    drop(conn);
+    let replayed = managed_meta.as_ref().is_some_and(|m| m.replayed);
+    if !replayed && let Some(prompt_text) = prompt.filter(|s| !s.is_empty()) {
+        if is_agent {
+            send_initial_agent_prompt(target, session.0, &prompt_text)
+        } else {
+            send_session_line(target, session.0, &prompt_text)
+        }
+        .map_err(|e| prompt_failed(session.0, &e))?;
     }
+    if json {
+        let mut obj = serde_json::json!({
+            "session": session.0,
+            "pid": pid,
+            "cwd": cwd_str,
+        });
+        if let Some(m) = managed_meta
+            && let Some(map) = obj.as_object_mut()
+        {
+            map.insert("replayed".into(), serde_json::json!(m.replayed));
+            if let Some(op) = m.operation_id {
+                map.insert("operation_id".into(), serde_json::json!(op));
+            }
+            if let Some(parent) = m.parent_session {
+                map.insert("parent_session".into(), serde_json::json!(parent.0));
+            }
+            map.insert("outlive_parent".into(), serde_json::json!(m.outlive_parent));
+        }
+        let out = serde_json::to_string_pretty(&obj).map_err(fail)?;
+        println!("{out}");
+    } else {
+        println!("{}", session.0);
+    }
+    Ok(())
 }
 
 struct ForkArgs {
@@ -879,6 +956,8 @@ fn read(target: &Target, args: &[OsString]) -> Result<()> {
     let (session, rest) = args.split_first().ok_or_else(usage)?;
     let session = id(session)?;
     let mut lines_limit: Option<usize> = None;
+    let mut unwrap = false;
+    let mut scroll_history = false;
     let mut it = rest.iter();
     while let Some(arg) = it.next() {
         match arg.to_str() {
@@ -891,22 +970,41 @@ fn read(target: &Target, args: &[OsString]) -> Result<()> {
                     .ok_or_else(usage)?;
                 lines_limit = Some(n);
             }
+            Some("--unwrap") => unwrap = true,
+            Some("--scroll-history") => scroll_history = true,
             _ => return Err(usage()),
         }
     }
     let mut c = connect(target, FEAT_CONTROL | FEAT_CLI)?;
-    let (_, bytes) = capture(&mut c.stream, session, CaptureFormat::Plain)?;
-    let output = if let Some(limit) = lines_limit {
-        let text = String::from_utf8_lossy(&bytes);
-        let all: Vec<&str> = text.lines().collect();
-        let start = all.len().saturating_sub(limit);
-        let mut s = all.get(start..).unwrap_or_default().join("\n");
-        if !s.is_empty() {
-            s.push('\n');
+    let output = if unwrap || scroll_history {
+        let max_lines = lines_limit.map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX));
+        match request(
+            &mut c.stream,
+            &Request::CaptureEx {
+                session,
+                format: CaptureFormat::Plain,
+                unwrap,
+                scroll_history,
+                max_lines,
+            },
+        )? {
+            Reply::CapturedEx { bytes, .. } => bytes,
+            _ => return Err(fail("unexpected capture reply")),
         }
-        s.into_bytes()
     } else {
-        bytes
+        let (_, bytes) = capture(&mut c.stream, session, CaptureFormat::Plain)?;
+        if let Some(limit) = lines_limit {
+            let text = String::from_utf8_lossy(&bytes);
+            let all: Vec<&str> = text.lines().collect();
+            let start = all.len().saturating_sub(limit);
+            let mut s = all.get(start..).unwrap_or_default().join("\n");
+            if !s.is_empty() {
+                s.push('\n');
+            }
+            s.into_bytes()
+        } else {
+            bytes
+        }
     };
     match io::stdout().lock().write_all(&output) {
         Ok(()) => Ok(()),
@@ -1009,29 +1107,83 @@ fn read_stdin_bounded(
     }
 }
 
+fn parse_seconds_ms(raw: &str) -> Result<u32> {
+    let trimmed = raw.strip_suffix('s').unwrap_or(raw);
+    let secs = trimmed.parse::<f64>().map_err(|_| usage())?;
+    if !secs.is_finite() || secs < 0.0 || secs > 300.0 {
+        return Err(usage());
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "secs is bounded within 0.0..=300.0"
+    )]
+    Ok((secs * 1000.0).round() as u32)
+}
+
 fn send(target: &Target, args: &[OsString]) -> Result<()> {
     let (session, args) = args.split_first().ok_or_else(usage)?;
     let session = id(session)?;
     let mut enter = false;
     let mut wait_submit = false;
+    let mut wait_submit_ms: Option<u32> = None;
+    let mut request_id: Option<String> = None;
+    let mut draft_wait_ms: Option<u32> = None;
+    let mut notes_quiet_ms: Option<u32> = None;
+    let mut activity_gate_ms: Option<u32> = None;
+    let mut force = false;
+    let mut json = false;
     let mut stdin = false;
     let mut text = Vec::new();
     let mut literal = false;
-    let mut it = args.iter();
+    let mut it = args.iter().peekable();
     while let Some(arg) = it.next() {
-        if !literal && arg == "--enter" {
+        let s = arg.to_str();
+        if !literal && s == Some("--enter") {
             enter = true;
-        } else if !literal && arg == "--wait-submit" {
+        } else if !literal && s == Some("--wait-submit") {
             wait_submit = true;
-        } else if !literal && arg == "--stdin" {
+            // Consume a following duration only when unambiguous (explicit `--text`/`--stdin`
+            // or additional arguments remain so `krill send 1 --enter --wait-submit 42` still
+            // treats `42` as text when it is the sole payload token).
+            if let Some(next) = it.peek().and_then(|v| v.to_str())
+                && parse_seconds_ms(next).is_ok()
+                && (!text.is_empty() || stdin || it.clone().count() > 1)
+            {
+                let consumed = it.next().and_then(|v| v.to_str()).ok_or_else(usage)?;
+                wait_submit_ms = Some(parse_seconds_ms(consumed)?);
+            }
+        } else if !literal && let Some(val) = s.and_then(|v| v.strip_prefix("--wait-submit=")) {
+            wait_submit = true;
+            wait_submit_ms = Some(parse_seconds_ms(val)?);
+        } else if !literal && s == Some("--retry-request") {
+            let val = it.next().and_then(|v| v.to_str()).ok_or_else(usage)?;
+            if val.is_empty() {
+                return Err(usage());
+            }
+            request_id = Some(val.to_owned());
+        } else if !literal && s == Some("--draft-wait") {
+            let val = it.next().and_then(|v| v.to_str()).ok_or_else(usage)?;
+            draft_wait_ms = Some(parse_seconds_ms(val)?);
+        } else if !literal && s == Some("--notes-quiet") {
+            let val = it.next().and_then(|v| v.to_str()).ok_or_else(usage)?;
+            notes_quiet_ms = Some(parse_seconds_ms(val)?);
+        } else if !literal && s == Some("--activity-gate") {
+            let val = it.next().and_then(|v| v.to_str()).ok_or_else(usage)?;
+            activity_gate_ms = Some(parse_seconds_ms(val)?);
+        } else if !literal && s == Some("--force") {
+            force = true;
+        } else if !literal && s == Some("--json") {
+            json = true;
+        } else if !literal && s == Some("--stdin") {
             stdin = true;
-        } else if !literal && arg == "--text" {
+        } else if !literal && s == Some("--text") {
             let val = it.next().ok_or_else(usage)?;
             if !text.is_empty() {
                 text.push(b' ');
             }
             text.extend_from_slice(val.as_bytes());
-        } else if !literal && arg == "--" {
+        } else if !literal && s == Some("--") {
             literal = true;
         } else {
             if !literal && arg.as_bytes().starts_with(b"--") {
@@ -1054,6 +1206,89 @@ fn send(target: &Target, args: &[OsString]) -> Result<()> {
         return Err(fail("send requires 1..=65536 bytes (including --enter)"));
     }
     let mut ctrl = connect(target, FEAT_CONTROL | FEAT_CLI)?;
+    let effective_wait_ms = if wait_submit {
+        wait_submit_ms.unwrap_or(DEFAULT_ACTIVITY_GATE_MS)
+    } else {
+        0
+    };
+    let effective_draft_wait_ms = if force {
+        0
+    } else {
+        draft_wait_ms.unwrap_or(if enter { DEFAULT_DRAFT_WAIT_MS } else { 0 })
+    };
+    let effective_notes_quiet_ms = if force {
+        0
+    } else {
+        notes_quiet_ms.unwrap_or(DEFAULT_NOTES_QUIET_MS)
+    };
+    let effective_activity_gate_ms = activity_gate_ms.unwrap_or(DEFAULT_ACTIVITY_GATE_MS);
+    // Allow sufficient socket timeout when awaiting draft wait or turn observation.
+    let wait_budget = Duration::from_millis(
+        u64::from(effective_draft_wait_ms)
+            .saturating_add(u64::from(effective_wait_ms))
+            .saturating_add(10_000),
+    );
+    let io_timeout = IO_TIMEOUT.max(wait_budget);
+    ctrl.stream
+        .set_read_timeout(Some(io_timeout))
+        .map_err(fail)?;
+    ctrl.stream
+        .set_write_timeout(Some(IO_TIMEOUT))
+        .map_err(fail)?;
+
+    let durable_req = Request::SendPrompt(SendPromptRequest {
+        session,
+        bytes: text.clone(),
+        submit: enter,
+        wait_submit_ms: effective_wait_ms,
+        request_id: request_id.clone(),
+        draft_wait_ms: effective_draft_wait_ms,
+        notes_quiet_ms: effective_notes_quiet_ms,
+        reject_if_blocked: enter && !force,
+        activity_gate_ms: effective_activity_gate_ms,
+    });
+    match request(&mut ctrl.stream, &durable_req) {
+        Ok(Reply::PromptReceipt(receipt)) => {
+            if json {
+                let out = serde_json::to_string_pretty(&serde_json::json!({
+                    "request_id": receipt.request_id,
+                    "stage": receipt.stage.as_str(),
+                    "replayed": receipt.replayed,
+                    "waited_draft_ms": receipt.waited_draft_ms,
+                    "warnings": receipt.warnings,
+                }))
+                .map_err(fail)?;
+                println!("{out}");
+            }
+            return match receipt.stage {
+                PromptStage::InputAccepted | PromptStage::TurnStarted => Ok(()),
+                PromptStage::Blocked => Err(Error {
+                    code: 1,
+                    text: receipt
+                        .warnings
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "agent_blocked: target agent is blocked".to_owned()),
+                }),
+                PromptStage::Stalled => Err(Error {
+                    code: 2,
+                    text: receipt.warnings.first().cloned().unwrap_or_else(|| {
+                        "agent_prompt_stalled: no activity observed within gate".to_owned()
+                    }),
+                }),
+                PromptStage::DraftBusy => Err(Error {
+                    code: 2,
+                    text: receipt.warnings.first().cloned().unwrap_or_else(|| {
+                        "draft_busy: active human typing or unsent draft".to_owned()
+                    }),
+                }),
+            };
+        }
+        Ok(_) => return Err(fail("unexpected send reply")),
+        Err(e) if e.text == "bad request" && request_id.is_none() => {}
+        Err(e) => return Err(e),
+    }
+
     match request(
         &mut ctrl.stream,
         &Request::SendInput {
@@ -1462,7 +1697,18 @@ pub(crate) fn send_session_line(
     session_id: u64,
     line: &str,
 ) -> std::result::Result<(), String> {
-    send(target, &session_line_args(session_id, line, true)).map_err(|e| e.text)
+    let mut args = vec![
+        OsString::from(session_id.to_string()),
+        OsString::from("--enter"),
+        OsString::from("--wait-submit=0.5"),
+        OsString::from("--activity-gate"),
+        OsString::from("0"),
+    ];
+    if !line.is_empty() {
+        args.push(OsString::from("--"));
+        args.push(OsString::from(line));
+    }
+    send(target, &args).map_err(|e| e.text)
 }
 
 fn session_line_args(session_id: u64, line: &str, wait_submit: bool) -> Vec<OsString> {

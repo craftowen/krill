@@ -13217,3 +13217,67 @@ fn hiding_settings_cancels_shortcut_recording_and_releases_keystroke_intercept(
 
     fs::remove_dir_all(d).ok();
 }
+
+#[test]
+fn tier1_remote_predictive_echo_settings_defaults_and_roundtrip() {
+    let def = Settings::default();
+    assert_eq!(def.remote_predictive_echo, RemotePredictiveEcho::Off);
+    assert_eq!(
+        def.remote_predictive_echo_style,
+        RemotePredictiveEchoStyle::Underline
+    );
+    for (mode, style) in [
+        (
+            RemotePredictiveEcho::Off,
+            RemotePredictiveEchoStyle::Underline,
+        ),
+        (RemotePredictiveEcho::Auto, RemotePredictiveEchoStyle::Dim),
+        (
+            RemotePredictiveEcho::Always,
+            RemotePredictiveEchoStyle::None,
+        ),
+    ] {
+        let s = Settings {
+            remote_predictive_echo: mode,
+            remote_predictive_echo_style: style,
+            ..Settings::default()
+        };
+        let encoded = s.to_toml();
+        let decoded = Settings::parse(&encoded).unwrap();
+        assert_eq!(decoded.remote_predictive_echo, mode);
+        assert_eq!(decoded.remote_predictive_echo_style, style);
+    }
+}
+
+#[test]
+fn tier1_disk_history_scan_and_cleanup_policy_settings_roundtrip() {
+    use krill_proto::workspace_cleanup::{
+        CleanupInactiveAction, CleanupKeepWhen, CleanupRule, WorkspaceCleanupPolicy,
+    };
+
+    assert_eq!(
+        space::HISTORY_CLEANUP_BANNER_THRESHOLD_BYTES,
+        5 * 1024 * 1024 * 1024
+    );
+    let d = dir("tier1-disk-history-scan");
+    let rec = d.join("sessions/1.noindex");
+    fs::create_dir_all(&rec).unwrap();
+    fs::write(rec.join("seg.zst"), vec![0u8; 2048]).unwrap();
+    assert_eq!(space::scan_history_bytes(Some(&d)), Some(2048));
+    fs::remove_dir_all(&d).ok();
+
+    let s = Settings {
+        workspace_cleanup_policy: WorkspaceCleanupPolicy {
+            keep_when: CleanupKeepWhen::Uncommitted,
+            merged: CleanupRule::toggle(true),
+            unchanged: CleanupRule::after_days(true, 3),
+            inactive: CleanupRule::inactive(true, 14, CleanupInactiveAction::Delete),
+            automation_runs: CleanupRule::toggle(true),
+            orchestration_workers: CleanupRule::toggle(true),
+        },
+        ..Settings::default()
+    };
+    let encoded = s.to_toml();
+    let decoded = Settings::parse(&encoded).unwrap();
+    assert_eq!(decoded.workspace_cleanup_policy, s.workspace_cleanup_policy);
+}

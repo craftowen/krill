@@ -1809,3 +1809,198 @@ fn search_sessions_wire_roundtrip_and_additive_tags() {
     );
     roundtrip(&reply);
 }
+
+#[test]
+fn tier1_prompt_and_lineage_wire_roundtrip_and_additive_tags() {
+    let send_req = Request::SendPrompt(SendPromptRequest {
+        session: SessionId(7),
+        bytes: b"run tests".to_vec(),
+        submit: true,
+        wait_submit_ms: 5_000,
+        request_id: Some("req-abc-123".into()),
+        draft_wait_ms: DEFAULT_DRAFT_WAIT_MS,
+        notes_quiet_ms: DEFAULT_NOTES_QUIET_MS,
+        reject_if_blocked: true,
+        activity_gate_ms: DEFAULT_ACTIVITY_GATE_MS,
+    });
+    assert_eq!(postcard::to_stdvec(&send_req).unwrap()[0], 35);
+    roundtrip(&send_req);
+
+    let create_req = Request::CreateManaged(CreateManagedRequest {
+        create: Create {
+            program: Program::Login,
+            cwd: b"/tmp".to_vec(),
+            cols: 80,
+            rows: 24,
+            account: None,
+        },
+        operation_id: Some("op-launch-1".into()),
+        parent_session: Some(SessionId(3)),
+        no_parent: false,
+        outlive_parent: false,
+    });
+    assert_eq!(postcard::to_stdvec(&create_req).unwrap()[0], 36);
+    roundtrip(&create_req);
+
+    let wait_req = Request::WaitChildren(WaitChildrenRequest {
+        parent: Some(SessionId(3)),
+        mode: WaitChildrenMode::All,
+    });
+    assert_eq!(postcard::to_stdvec(&wait_req).unwrap()[0], 37);
+    roundtrip(&wait_req);
+
+    let receipt_reply = Reply::PromptReceipt(PromptReceipt {
+        request_id: "req-abc-123".into(),
+        stage: PromptStage::TurnStarted,
+        replayed: false,
+        waited_draft_ms: 420,
+        warnings: vec!["waited for human typing to settle".into()],
+    });
+    assert_eq!(postcard::to_stdvec(&receipt_reply).unwrap()[0], 39);
+    roundtrip(&receipt_reply);
+
+    let created_reply = Reply::ManagedCreated(ManagedCreatedReply {
+        session: SessionId(9),
+        pid: 4321,
+        operation_id: Some("op-launch-1".into()),
+        replayed: true,
+        parent_session: Some(SessionId(3)),
+        outlive_parent: false,
+    });
+    assert_eq!(postcard::to_stdvec(&created_reply).unwrap()[0], 40);
+    roundtrip(&created_reply);
+
+    let children_reply = Reply::ChildrenStatus(ChildrenStatusReply {
+        parent: SessionId(3),
+        children: vec![ChildSessionStatus {
+            session: SessionId(9),
+            state: AgentState::Done,
+            exited: false,
+            outlive_parent: false,
+            quiet_ms: 4_500,
+        }],
+        settled: true,
+    });
+    assert_eq!(postcard::to_stdvec(&children_reply).unwrap()[0], 41);
+    roundtrip(&children_reply);
+}
+
+#[test]
+fn tier1_pillar4_agent_explain_and_rules_wire_roundtrip() {
+    let explain_req = Request::AgentExplain {
+        session: SessionId(7),
+    };
+    assert_eq!(postcard::to_stdvec(&explain_req).unwrap()[0], 38);
+    roundtrip(&explain_req);
+
+    let rules_req = Request::AgentRules(AgentRulesRequest::Install {
+        bytes: vec![1, 2, 3, 4],
+    });
+    assert_eq!(postcard::to_stdvec(&rules_req).unwrap()[0], 39);
+    roundtrip(&rules_req);
+    roundtrip(&Request::AgentRules(AgentRulesRequest::Status));
+    roundtrip(&Request::AgentRules(AgentRulesRequest::Reload));
+
+    let explain_reply = Reply::AgentExplain(Box::new(AgentExplainReport {
+        session: SessionId(7),
+        state: AgentState::Waiting,
+        source: Some(Source::Screen),
+        confidence: Confidence::Medium,
+        agent: "claude".into(),
+        since_unix_ns: 123_456,
+        turn_error: None,
+        rules: AgentRulesStatus {
+            source: RulesSourceKind::Signed,
+            serial: 4,
+            published_at: Some("2026-12-12T00:00:00Z".into()),
+            has_public_key: true,
+            signed_profiles: 2,
+            last_error: None,
+        },
+        title: Some("✳ demo".into()),
+        foreground: Some("claude".into()),
+        last_hook_event: Some("Stop".into()),
+        last_hook_unix_ns: 99_000,
+        osc_status: Some("waiting".into()),
+        osc_status_detail: Some("approval needed".into()),
+        osc_resume_argv: vec!["claude".into(), "--resume".into(), "sess-1".into()],
+        screen: ScreenExplain {
+            menu_hit: Some("waiting".into()),
+            matched_select_prefixes: vec!["❯ 1.".into()],
+            matched_blocked_phrases: Vec::new(),
+            matched_waiting_phrases: vec!["do you want to proceed".into()],
+            matched_waiting_combo: false,
+            is_prompt: false,
+            has_pending_question: false,
+            title_state: Some("done".into()),
+            title_glyph: Some("✳".into()),
+        },
+        notes: vec!["hook did not override".into()],
+    }));
+    assert_eq!(postcard::to_stdvec(&explain_reply).unwrap()[0], 42);
+    roundtrip(&explain_reply);
+
+    // Also test all-None / empty variant to guard against any accidental skip_serializing_if.
+    let empty_explain = Reply::AgentExplain(Box::new(AgentExplainReport {
+        session: SessionId(1),
+        state: AgentState::Unknown,
+        source: None,
+        confidence: Confidence::Low,
+        agent: String::new(),
+        since_unix_ns: 0,
+        turn_error: None,
+        rules: AgentRulesStatus {
+            source: RulesSourceKind::Builtin,
+            serial: 0,
+            published_at: None,
+            has_public_key: false,
+            signed_profiles: 0,
+            last_error: None,
+        },
+        title: None,
+        foreground: None,
+        last_hook_event: None,
+        last_hook_unix_ns: 0,
+        osc_status: None,
+        osc_status_detail: None,
+        osc_resume_argv: Vec::new(),
+        screen: ScreenExplain::default(),
+        notes: Vec::new(),
+    }));
+    roundtrip(&empty_explain);
+
+    let rules_reply = Reply::AgentRules(AgentRulesReply {
+        status: AgentRulesStatus {
+            source: RulesSourceKind::Builtin,
+            serial: 0,
+            published_at: None,
+            has_public_key: false,
+            signed_profiles: 0,
+            last_error: Some("bad signature".into()),
+        },
+        updated: false,
+    });
+    assert_eq!(postcard::to_stdvec(&rules_reply).unwrap()[0], 43);
+    roundtrip(&rules_reply);
+}
+
+#[test]
+fn tier1_pillar5_capture_ex_wire_roundtrip() {
+    let req = Request::CaptureEx {
+        session: SessionId(11),
+        format: CaptureFormat::Plain,
+        unwrap: true,
+        scroll_history: true,
+        max_lines: 200,
+    };
+    assert_eq!(postcard::to_stdvec(&req).unwrap()[0], 40);
+    roundtrip(&req);
+
+    let reply = Reply::CapturedEx {
+        seq: 99,
+        bytes: b"unwrapped logical line\n".to_vec(),
+        truncated: true,
+    };
+    assert_eq!(postcard::to_stdvec(&reply).unwrap()[0], 44);
+    roundtrip(&reply);
+}

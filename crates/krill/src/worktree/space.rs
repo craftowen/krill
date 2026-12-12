@@ -779,8 +779,17 @@ pub fn remove_worktree_git(
         branch_deleted: false,
         warnings: Vec::new(),
     };
+    let pr_merged = state_dir
+        .and_then(|dir| krill_proto::orchestration::WorktreeStore::load(dir).ok())
+        .and_then(|store| {
+            store
+                .pr_states
+                .get(&krill_proto::orchestration::worktree_key(&path))
+                .and_then(|s| CleanupPrState::parse(s))
+        })
+        == Some(CleanupPrState::Merged);
     if let Some(branch) = &result.branch {
-        match delete_merged_branch_git(repo, branch) {
+        match delete_merged_branch_git(repo, branch, pr_merged) {
             Ok(()) => result.branch_deleted = true,
             Err(e) => result
                 .warnings
@@ -828,8 +837,15 @@ fn offline_transaction(repo: &Path) -> Result<fs::File, String> {
     Ok(file)
 }
 
-fn delete_merged_branch_git(repo: &Path, branch: &str) -> Result<(), String> {
+fn delete_merged_branch_git(repo: &Path, branch: &str, pr_merged: bool) -> Result<(), String> {
     if !is_branch_merged_into_head(repo, branch) {
+        if pr_merged {
+            let out = run_git(repo, ["branch", "-D", "--", branch])?;
+            if !out.status.success() {
+                return Err(git_err(&out, "git branch -D failed"));
+            }
+            return Ok(());
+        }
         return Err("not merged into the main worktree HEAD".to_owned());
     }
     let out = run_git(repo, ["branch", "-d", "--", branch])?;

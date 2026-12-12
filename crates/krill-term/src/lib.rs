@@ -4,5 +4,6 @@
 pub mod grid;
 pub mod ime;
 pub mod paste;
+pub mod predict;
 pub mod select;
 pub mod width;

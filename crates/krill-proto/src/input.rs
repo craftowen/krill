@@ -334,26 +334,42 @@ impl Journal {
     /// krilld의 답. 그 입력(과 krilld가 순서대로 이미 처리한 앞 입력)을 장부에서 지운다. 세션이 끝나 쓰지
     /// 않았으면 [`Fate::SessionClosed`]. 모르는 id는 무시한다.
     pub fn ack(&mut self, ack: &InputAck) -> Option<Notice> {
+        self.ack_with_rtt(ack, Instant::now()).0
+    }
+
+    /// [`Self::ack`]과 같되 `Applied` 응답일 때 전송 시각(`Entry.awake`)부터 `now`까지의 왕복 시간(RTT)을
+    /// 함께 돌려준다(원격 예측 로컬 에코 자동 임계값 산출용).
+    pub fn ack_with_rtt(
+        &mut self,
+        ack: &InputAck,
+        now: Instant,
+    ) -> (Option<Notice>, Option<Duration>) {
         // Ephemeral reports share the ID sequence, but their ACKs cannot settle typing.
         if !self.sent.iter().any(|entry| entry.id == ack.id) {
-            return None;
+            return (None, None);
         }
         let n = self.sent.iter().take_while(|e| e.id <= ack.id).count();
         let done: Vec<Entry> = self.sent.drain(..n).collect();
-        let acked = done.last().filter(|e| e.id == ack.id)?;
+        let Some(acked) = done.last().filter(|e| e.id == ack.id) else {
+            return (None, None);
+        };
         let fate = match ack.result {
             InputResult::Closed => Fate::SessionClosed,
             InputResult::Denied => Fate::Unsupported,
             InputResult::Applied => {
                 self.applied = self.applied.max(ack.id.0);
-                return None;
+                let rtt = now.saturating_duration_since(acked.awake);
+                return (None, Some(rtt));
             }
         };
         self.generation = self.generation.wrapping_add(1);
-        Some(Notice {
-            fate,
-            bytes: acked.bytes.clone(),
-        })
+        (
+            Some(Notice {
+                fate,
+                bytes: acked.bytes.clone(),
+            }),
+            None,
+        )
     }
 
     /// 연결이 끊겼다. ack를 못 받은 입력은 결과를 모른다([`Fate::Uncertain`], 다시 보내지 않음).

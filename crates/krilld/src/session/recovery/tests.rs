@@ -28,6 +28,7 @@ fn fixture() -> (OwnedFd, Tap) {
             last_output: Instant::now(),
             input_since_done: true,
             last_input_ns: 0,
+            last_human_input_ns: 0,
             done_ns: 0,
             viewers: 0,
             epoch: 0,

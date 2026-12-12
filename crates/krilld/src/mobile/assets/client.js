@@ -441,9 +441,10 @@
             },
             selectRoute(url) {
               const host = current();
-              if (!host || !routeUrls(host, hash).some((route) => route.url === url))
-                return false;
+              const chosen = host && routeUrls(host, hash).find((route) => route.url === url);
+              if (!chosen) return false;
               selectedRoute = url;
+              save({ preferred_route: chosen.kind });
               return true;
             },
             authenticated(reply) {
@@ -1393,6 +1394,12 @@
         authBlocked = !pair && !!credentials?.auth_blocked,
         retryCount = 0,
         nextRetryAt = 0,
+        upgradeTimer = null,
+        upgradeGen = 0,
+        upgradeDelay = 15000,
+        upgradeCooldownUntil = 0,
+        manualRelayPin = !1,
+        pendingUpgradeUrl = null,
         routeAlternative = false,
         explicitRouteUrl = null;
       const WARM_MAX_AGE = 45000,
@@ -1670,6 +1677,7 @@
           clearTimeout(timer),
           clearTimeout(resumeTimer),
           (resumeTimer = null),
+          cancelTailscaleUpgrade(),
           clearWarm(!0));
         for (const terminal of terminalSockets) terminal.close();
         terminalSockets.clear();
@@ -1802,7 +1810,10 @@
                 );
               throw surface(error, current === generation);
             })
-            .finally(() => pendingRpc--)
+            .finally(() => {
+              pendingRpc--;
+              if (pendingRpc === 0 && pendingUpgradeUrl) maybeApplyPendingUpgrade();
+            })
         );
       }
       function rpcLatest(key, request) {
@@ -1914,8 +1925,109 @@
         );
       }
       // 숨기면 피드를 멈춘다(feed:0). 진행 중인 갱신이 옛 간격을 실었을 수 있어 그 뒤에 맞춘다.
+      const UPGRADE_BASE_MS = 15000,
+        UPGRADE_MAX_MS = 120000,
+        UPGRADE_1013_COOLDOWN_MS = 60000;
+      function cancelTailscaleUpgrade() {
+        clearTimeout(upgradeTimer);
+        upgradeTimer = null;
+        upgradeGen++;
+        pendingUpgradeUrl = null;
+      }
+      function tailscaleCandidate() {
+        if (
+          !connected ||
+          stopped ||
+          pair ||
+          authBlocked ||
+          manualRelayPin ||
+          timing?.route !== "relay" ||
+          !credentials?.device_id ||
+          !credentials?.credential ||
+          globalThis.document?.hidden
+        )
+          return null;
+        const routes = options.endpoint?.availableRoutes?.() || [];
+        const ts = routes.find((r) => r.kind === "tailscale");
+        if (!ts || rejectedRoutes.has(ts.url) || isAuthInterrupted(ts.url)) return null;
+        return ts;
+      }
+      function maybeApplyPendingUpgrade() {
+        const url = pendingUpgradeUrl;
+        if (
+          !url ||
+          !connected ||
+          stopped ||
+          connecting ||
+          pendingRpc > 0 ||
+          uncertainMutation ||
+          manualRelayPin ||
+          timing?.route !== "relay"
+        )
+          return false;
+        pendingUpgradeUrl = null;
+        if (!options.endpoint?.selectRoute?.(url)) return false;
+        explicitRouteUrl = url;
+        upgradeDelay = UPGRADE_BASE_MS;
+        reconnect(false);
+        return true;
+      }
+      function scheduleTailscaleUpgrade(reset = !1) {
+        clearTimeout(upgradeTimer);
+        upgradeTimer = null;
+        if (reset) upgradeDelay = UPGRADE_BASE_MS;
+        const ts = tailscaleCandidate();
+        if (!ts) return;
+        const current = generation,
+          probeGen = ++upgradeGen,
+          wait = Math.max(upgradeDelay, upgradeCooldownUntil - Date.now());
+        upgradeTimer = setTimeout(async () => {
+          upgradeTimer = null;
+          if (probeGen !== upgradeGen || current !== generation) return;
+          const target = tailscaleCandidate();
+          if (!target) return;
+          try {
+            const reply = await authenticateRoute(target.url, credentials);
+            if (probeGen !== upgradeGen || current !== generation || !connected || stopped)
+              return;
+            if (
+              (reply?.device_id &&
+                credentials?.device_id &&
+                reply.device_id !== credentials.device_id) ||
+              (reply?.desktop?.host_id &&
+                credentials?.host_id &&
+                reply.desktop.host_id !== credentials.host_id)
+            ) {
+              rejectedRoutes.add(target.url);
+              return;
+            }
+            if (!tailscaleCandidate()) return;
+            pendingUpgradeUrl = target.url;
+            if (!maybeApplyPendingUpgrade() && connected && current === generation) {
+              // Deferred until in-flight RPCs / uncertain mutation clear.
+            }
+          } catch (error) {
+            if (probeGen !== upgradeGen || current !== generation || !connected || stopped)
+              return;
+            if (error?.authenticationRejected) {
+              rejectedRoutes.add(target.url);
+              return;
+            }
+            if (error?.message?.includes("temporarily limited")) {
+              upgradeCooldownUntil = Date.now() + UPGRADE_1013_COOLDOWN_MS;
+            }
+            upgradeDelay = Math.min(upgradeDelay * 2, UPGRADE_MAX_MS);
+            scheduleTailscaleUpgrade(!1);
+          }
+        }, wait);
+      }
       function visibility() {
-        if (!globalThis.document?.hidden) visibleAt = Date.now();
+        if (!globalThis.document?.hidden) {
+          visibleAt = Date.now();
+          if (connected && timing?.route === "relay") scheduleTailscaleUpgrade(!0);
+        } else {
+          cancelTailscaleUpgrade();
+        }
         const current = generation;
         if (connected && armed > 0 && globalThis.document?.hidden)
           Promise.resolve(refreshing)
@@ -2627,6 +2739,8 @@
               established = true;
               for (const fn of routeListeners) fn();
               poll();
+              if (timing?.route === "relay") scheduleTailscaleUpgrade(!0);
+              else cancelTailscaleUpgrade();
             });
           } finally {
             cleanupRace?.();
@@ -2704,6 +2818,8 @@
         }
       }
       function reconnect(acknowledge = !0) {
+        if (acknowledge) manualRelayPin = !1;
+        cancelTailscaleUpgrade();
         if (authBlocked) {
           last = null;
           options.endpoint?.setAuthBlocked?.(false);
@@ -2726,6 +2842,8 @@
         const routes = options.endpoint?.availableRoutes?.() || [];
         const target = routes.find((r) => r.kind === kind);
         if (!target || !options.endpoint?.selectRoute?.(target.url)) return false;
+        manualRelayPin = kind === "relay";
+        cancelTailscaleUpgrade();
         retryNotBefore = nextRetryAt = 0;
         rejectedRoutes.clear();
         authInterruptedRoutes.clear();
@@ -2882,6 +3000,7 @@
           clearTimeout(timer);
           clearTimeout(retryTimer);
           clearTimeout(resumeTimer);
+          cancelTailscaleUpgrade();
           clearWarm(true);
           failReconnectWaiters();
           disconnect(transportClosed("Disconnected"));

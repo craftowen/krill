@@ -12,7 +12,8 @@ use krill_proto::SessionId;
 use krill_proto::agent::rules::{PUBLIC_KEY_FILE_NAME, RULES_FILE_NAME, RulesPayload, ScreenRules};
 use krill_proto::agent::{Agents, FILE_NAME, Permission};
 use krill_proto::control::{
-    AgentLaunch, AgentProfile, AgentSettings, MAX_AGENT_PROFILES, MAX_AGENT_TEXT,
+    AgentLaunch, AgentProfile, AgentRulesReply, AgentRulesStatus, AgentSettings,
+    MAX_AGENT_PROFILES, MAX_AGENT_TEXT, RulesSourceKind,
 };
 use krill_proto::usage::ProviderKind;
 
@@ -170,6 +171,8 @@ pub(crate) struct Control {
     /// Bounded cache of `agy` transcript paths verified to contain a real user turn (`USER_EXPLICIT`),
     /// avoiding repeated disk reads during steady-state chat polling.
     verified_agy_user_transcripts: Mutex<std::collections::HashSet<String>>,
+    /// Last signed-rules verification/install error for `krill agent rules status` and `explain`.
+    rules_last_error: Mutex<Option<String>>,
 }
 
 impl Control {
@@ -185,6 +188,7 @@ impl Control {
             cleared: Mutex::default(),
             fallback_bindings: Mutex::default(),
             verified_agy_user_transcripts: Mutex::default(),
+            rules_last_error: Mutex::default(),
         }
     }
 
@@ -264,6 +268,86 @@ impl Control {
             .unwrap_or_default()
     }
 
+    /// Inspect current signed/builtin agent rules metadata.
+    pub fn rules_status(&self) -> AgentRulesStatus {
+        let _guard = lock(&self.config);
+        self.rules_status_locked()
+    }
+
+    /// Force-reload signed rules from disk immediately without daemon restart.
+    pub fn reload_rules(&self) -> AgentRulesStatus {
+        let _guard = lock(&self.config);
+        *lock(&self.signed_cache) = None;
+        *lock(&self.rules_last_error) = None;
+        self.rules_status_locked()
+    }
+
+    /// Verify Ed25519 signature + anti-rollback serial, atomically install `agent-rules.signed`,
+    /// and hot-reload immediately. Fails closed if trust anchor is absent or verification fails.
+    pub fn install_signed_rules(&self, bytes: &[u8]) -> io::Result<AgentRulesReply> {
+        let _guard = lock(&self.config);
+        let dir = self.dir.as_ref().ok_or(io::ErrorKind::NotFound)?;
+        let key_path = dir.join(PUBLIC_KEY_FILE_NAME);
+        let key_text = fs::read_to_string(&key_path).map_err(|_| {
+            *lock(&self.rules_last_error) = Some("missing agent-rules.pub trust anchor".into());
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "signed rules trust anchor (agent-rules.pub) is missing",
+            )
+        })?;
+        let public = krill_proto::agent::rules::decode_public_key(&key_text).ok_or_else(|| {
+            *lock(&self.rules_last_error) = Some("invalid agent-rules.pub trust anchor".into());
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "signed rules trust anchor (agent-rules.pub) is invalid",
+            )
+        })?;
+        let current_serial = self.signed().map_or(0, |s| s.serial);
+        let parsed = krill_proto::agent::rules::load_signed_checked(&public, bytes, current_serial)
+            .map_err(|reason| {
+                *lock(&self.rules_last_error) = Some(reason.to_string());
+                io::Error::new(io::ErrorKind::InvalidData, reason.to_string())
+            })?;
+        write_atomic_0600(&dir.join(RULES_FILE_NAME), bytes)?;
+        *lock(&self.signed_cache) = None;
+        *lock(&self.rules_last_error) = None;
+        // Re-verify through `signed()` so cache is hot right away.
+        let _ = parsed;
+        let status = self.rules_status_locked();
+        Ok(AgentRulesReply {
+            status,
+            updated: true,
+        })
+    }
+
+    fn rules_status_locked(&self) -> AgentRulesStatus {
+        let has_public_key = self
+            .dir
+            .as_ref()
+            .and_then(|d| fs::read_to_string(d.join(PUBLIC_KEY_FILE_NAME)).ok())
+            .and_then(|t| krill_proto::agent::rules::decode_public_key(&t))
+            .is_some();
+        if let Some(signed) = self.signed() {
+            AgentRulesStatus {
+                source: RulesSourceKind::Signed,
+                serial: signed.serial,
+                published_at: signed.published_at.clone(),
+                has_public_key,
+                signed_profiles: u32::try_from(signed.profiles.len()).unwrap_or(u32::MAX),
+                last_error: None,
+            }
+        } else {
+            AgentRulesStatus {
+                source: RulesSourceKind::Builtin,
+                serial: 0,
+                published_at: None,
+                has_public_key,
+                signed_profiles: 0,
+                last_error: lock(&self.rules_last_error).clone(),
+            }
+        }
+    }
+
     /// 서명 규칙(있고 서명이 맞을 때). 없거나 틀리면 `None` → 호출자는 내장을 유지한다.
     fn signed(&self) -> Option<Arc<RulesPayload>> {
         let dir = self.dir.as_ref()?;
@@ -281,11 +365,18 @@ impl Control {
         // Fail closed on deletion/read failures. Do not cache an unknown stamp.
         *cached = None;
         let key_text = fs::read_to_string(&key_path).ok()?;
-        let public = krill_proto::agent::rules::decode_public_key(&key_text)?;
+        let Some(public) = krill_proto::agent::rules::decode_public_key(&key_text) else {
+            *lock(&self.rules_last_error) = Some("invalid agent-rules.pub trust anchor".into());
+            return None;
+        };
         let bytes = fs::read(&rules_path).ok()?;
         let payload = match krill_proto::agent::rules::load_signed(&public, &bytes) {
-            Ok(signed) => Some(Arc::new(signed)),
+            Ok(signed) => {
+                *lock(&self.rules_last_error) = None;
+                Some(Arc::new(signed))
+            }
             Err(reason) => {
+                *lock(&self.rules_last_error) = Some(reason.to_string());
                 tracing::warn!(?reason, "signed agent rules rejected, keeping builtin");
                 None
             }
@@ -381,6 +472,54 @@ impl Control {
             .ok_or(io::ErrorKind::NotFound)?
             .join("agent-launches")
             .join(format!("{}.fallback.json", session.0)))
+    }
+
+    fn osc_resume_path(&self, session: SessionId) -> io::Result<PathBuf> {
+        Ok(self
+            .dir
+            .as_ref()
+            .ok_or(io::ErrorKind::NotFound)?
+            .join("agent-launches")
+            .join(format!("{}.osc-resume.json", session.0)))
+    }
+
+    /// Persist or clear a validated OSC 7577 resume argv for cold/reboot session resume.
+    pub fn remember_osc_resume_argv(
+        &self,
+        session: SessionId,
+        argv: Option<Vec<String>>,
+    ) -> io::Result<()> {
+        let _guard = lock(&self.config);
+        let path = self.osc_resume_path(session)?;
+        match argv {
+            None => {
+                if let Err(e) = fs::remove_file(path)
+                    && e.kind() != io::ErrorKind::NotFound
+                {
+                    return Err(e);
+                }
+                Ok(())
+            }
+            Some(args) => {
+                if !krill_proto::agent::rules::validate_osc_resume_argv(&args) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid OSC 7577 resume argv",
+                    ));
+                }
+                let bytes = serde_json::to_vec(&args).map_err(io::Error::other)?;
+                write_atomic_0600(&path, &bytes)
+            }
+        }
+    }
+
+    /// Read and re-validate any persisted OSC 7577 resume argv for `session`.
+    pub fn osc_resume_argv(&self, session: SessionId) -> Option<Vec<String>> {
+        let _guard = lock(&self.config);
+        let path = self.osc_resume_path(session).ok()?;
+        let bytes = fs::read(path).ok()?;
+        let argv: Vec<String> = serde_json::from_slice(&bytes).ok()?;
+        krill_proto::agent::rules::validate_osc_resume_argv(&argv).then_some(argv)
     }
 
     fn read_fallback_sid_locked(&self, session: SessionId) -> Option<String> {
@@ -1500,6 +1639,9 @@ impl Control {
             fs::remove_file(path).ok();
         }
         if let Ok(path) = self.fallback_path(session) {
+            fs::remove_file(path).ok();
+        }
+        if let Ok(path) = self.osc_resume_path(session) {
             fs::remove_file(path).ok();
         }
     }

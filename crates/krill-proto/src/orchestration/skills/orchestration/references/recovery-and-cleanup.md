@@ -98,14 +98,21 @@ pending questions instead of waiting blindly or creating another worker.
   closed. Read needed reports first and do not replace a refused release with `kill`.
 - `worker-stop <dispatch-id>` closes an owned session. This destroys the running
   worker; preserve needed output and changes first. It refuses borrowed sessions.
+  If session close fails or cannot be confirmed, `worker-stop` leaves the dispatch
+  unclaimed and records `stop_outcome: "stop_unknown"` with honest `liveness`
+  (`alive` | `exited` | `unverifiable`) rather than falsely marking it stopped.
 - `worker-abandon <dispatch-id>` fences orchestration ownership without closing
-  the process. A late `worker_done` is rejected, but file edits and external actions
-  can continue. It changes the Dispatch outcome to abandoned; use retain, rather
-  than abandon, to preserve an already accepted success/failure on a borrowed session.
+  the process and records `stop_outcome: "abandoned_fenced"`. A late `worker_done`
+  is rejected, but file edits and external actions can continue. It changes the
+  Dispatch outcome to abandoned; use retain, rather than abandon, to preserve an
+  already accepted success/failure on a borrowed session.
 
-Ending ownership is not stopping execution. Before assigning overlapping writes,
-confirm the former editor stopped or arrange an explicit conflict-free handoff.
-Logical Task readiness alone is insufficient.
+Ending ownership is not stopping execution. `worker-start --task <task-id>`
+refuses to spawn a replacement when a prior `stop_unknown` or `abandoned_fenced`
+dispatch on the same Task still has an `alive` or `unverifiable` session. Confirm
+the former editor exited (`worker-stop`) or pass `--force-overlap` only after
+arranging an explicit conflict-free handoff. Logical Task readiness alone is
+insufficient.
 
 ## Bounded retries and re-verification
 

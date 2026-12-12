@@ -24,6 +24,7 @@ macro_rules! println {
 }
 
 mod account;
+mod agent;
 mod artifacts;
 mod bot;
 mod changes;
@@ -56,12 +57,11 @@ mod worktree;
 
 use std::process::ExitCode;
 
-use krill_proto::agent::{self, Agents, Permission};
 use krill_proto::daemon;
 
 const USAGE: &str = "\
 usage: krill [--host <user@host>] <command> [options]
-  (--host <user@host> applies to session, worktree, bot, and orchestration commands)
+  (--host <user@host> applies to session, worktree, bot, agent, and orchestration commands)
 
 Sessions:
   krill ls/new/fork/send/read/wait/attach | krill kill|close <id>
@@ -99,7 +99,7 @@ Mobile, Hosts & Drop:
 
 Accounts, Agents & Hooks:
   krill account [list|switch|add|rm]
-  krill agent list
+  krill agent list|explain|rules
   krill hook <agent>
   krill hook install|uninstall <claude|codex|agy|cursor|opencode|pi>
   krill statusline [--chain <command>] | krill statusline install|uninstall
@@ -251,6 +251,14 @@ fn run(raw: Vec<std::ffi::OsString>) -> ExitCode {
         forwarded.extend_from_slice(&raw[3..]);
         return bot::run(&forwarded);
     }
+    if raw.first().is_some_and(|s| s == "--host") && raw.get(2).is_some_and(|s| s == "agent") {
+        let mut forwarded = vec![raw[0].clone(), raw[1].clone()];
+        forwarded.extend_from_slice(&raw[3..]);
+        return agent::run(&forwarded);
+    }
+    if raw.first().is_some_and(|s| s == "agent") {
+        return agent::run(&raw[1..]);
+    }
     if raw.first().is_some_and(|s| s == "bot" || s == "bots") {
         return bot::run(&raw[1..]);
     }
@@ -372,11 +380,6 @@ fn run(raw: Vec<std::ffi::OsString>) -> ExitCode {
             println!("usage: krill doctor [--bundle|--json [--no-start]]");
             ExitCode::SUCCESS
         }
-        ["agent", "list"] => agent_list(),
-        ["agent", "-h" | "--help" | "help"] | ["agent", _, "-h" | "--help" | "help"] => {
-            println!("usage: krill agent list");
-            ExitCode::SUCCESS
-        }
         ["hook", action @ ("install" | "uninstall"), ref rest @ ..] => {
             hook_install::run(action, rest)
         }
@@ -385,79 +388,6 @@ fn run(raw: Vec<std::ffi::OsString>) -> ExitCode {
             ExitCode::from(2)
         }
     }
-}
-
-/// 프로필마다 PATH 감지·버전을 보이고, 없으면 설치 명령을 안내한다. 미설치는 실패가 아니다.
-fn agent_list() -> ExitCode {
-    let file = daemon::state_dir().map(|d| d.join(agent::FILE_NAME));
-    let user = match file.as_deref().map(std::fs::read_to_string) {
-        Some(Ok(text)) => Some(text),
-        Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => {
-            println!("profiles   FAIL: {e}");
-            return ExitCode::FAILURE;
-        }
-        _ => None,
-    };
-    let agents = match Agents::load(user.as_deref()) {
-        Ok(a) => a,
-        Err(e) => {
-            println!("profiles   FAIL: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    if let Some(f) = &file {
-        let state = if user.is_some() {
-            ""
-        } else {
-            " (none, built-in only)"
-        };
-        println!("profiles   {}{state}", f.display());
-    }
-    let yolo = agents.permission == Permission::Yolo;
-    println!(
-        "permission {}",
-        if yolo {
-            "[YOLO] permission checks bypassed where supported"
-        } else {
-            "manual (agent default)"
-        }
-    );
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    #[cfg(windows)]
-    let path = krill_proto::os::augment_windows_path(Some(&path)).unwrap_or(path);
-    let all_profiles = agents.all_profiles_with_presets();
-    let mut rows: Vec<_> = all_profiles.iter().collect();
-    rows.sort_by(|(a, _), (b, _)| {
-        agent::profile_rank(a)
-            .cmp(&agent::profile_rank(b))
-            .then_with(|| a.cmp(b))
-    });
-    for (id, p) in rows {
-        let exe = p.program().and_then(|prog| agent::which(prog, &path));
-        let status = match &exe {
-            Some(exe) => format!(
-                "{}  {}",
-                agent::version(exe).as_deref().unwrap_or("version unknown"),
-                exe.display()
-            ),
-            None => {
-                if !p.install_command().trim().is_empty() {
-                    format!("not installed. install: {}", p.install_command())
-                } else if let Some(url) = agent::agent_homepage(id) {
-                    format!("not installed. docs: {url}")
-                } else {
-                    "not installed".to_owned()
-                }
-            }
-        };
-        let badge = match (yolo, p.yolo_args.is_empty()) {
-            (false, _) => "",
-            (true, false) => " [YOLO]",
-            (true, true) => " (no YOLO flag)",
-        };
-        println!("{id:<10} {:<12} {status}{badge}", p.name);
-    }
-    ExitCode::SUCCESS
 }
 
 /// Return the command name to log for rare/mutating CLI invocations.

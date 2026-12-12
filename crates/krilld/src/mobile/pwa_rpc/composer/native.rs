@@ -4,9 +4,35 @@ use super::{
     Value, io, json, no_current_model, observe_live_model, read, set, validate_effort,
     validate_model,
 };
+use crate::session::lock;
 use krill_proto::screen::{Flags, Screen};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
 
 pub(super) struct Codex;
+
+const CODEX_CATALOG_TTL: Duration = Duration::from_mins(15);
+
+type FileStamp = Option<(u64, Option<SystemTime>)>;
+
+struct CodexCacheSlot {
+    stamps: (FileStamp, FileStamp),
+    loaded: Instant,
+    catalog: Value,
+}
+
+static CODEX_CACHE: Mutex<BTreeMap<PathBuf, CodexCacheSlot>> = Mutex::new(BTreeMap::new());
+
+fn file_stamp(path: &Path) -> FileStamp {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+pub(super) fn prewarm_codex(context: &Context) {
+    let _ = Codex.catalog(context);
+}
 
 const BANNER: &str = ">_ OpenAI Codex (v";
 const FLOOR: &[u64] = &[0, 164, 0];
@@ -55,13 +81,24 @@ pub(super) fn words(rows: &[String]) -> String {
 
 impl Adapter for Codex {
     fn catalog(&self, context: &Context) -> Value {
-        let mut models = Discovered::default();
         let root = context
             .config
             .clone()
             .unwrap_or_else(|| context.home.join(".codex"));
-        if let Some(cache) = read(&root.join("models_cache.json"))
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        let cache_path = root.join("models_cache.json");
+        let config_path = root.join("config.toml");
+        let stamps = (file_stamp(&cache_path), file_stamp(&config_path));
+        {
+            let cache = lock(&CODEX_CACHE);
+            if let Some(slot) = cache.get(&root)
+                && slot.stamps == stamps
+                && slot.loaded.elapsed() < CODEX_CATALOG_TTL
+            {
+                return slot.catalog.clone();
+            }
+        }
+        let mut models = Discovered::default();
+        if let Some(cache) = read(&cache_path).and_then(|s| serde_json::from_str::<Value>(&s).ok())
         {
             for model in cache
                 .get("models")
@@ -90,7 +127,7 @@ impl Adapter for Codex {
             }
         }
         if let Some(config) =
-            read(&root.join("config.toml")).and_then(|s| toml::from_str::<toml::Table>(&s).ok())
+            read(&config_path).and_then(|s| toml::from_str::<toml::Table>(&s).ok())
         {
             if let Some(id) = config.get("model").and_then(toml::Value::as_str) {
                 models.add(id, id, None);
@@ -107,7 +144,20 @@ impl Adapter for Codex {
                 }
             }
         }
-        models.into_catalog("codex", "This running Codex session does not expose a verified model control connection. Discovered models are from local configuration/cache; no model was changed.")
+        let catalog = models.into_catalog("codex", "This running Codex session does not expose a verified model control connection. Discovered models are from local configuration/cache; no model was changed.");
+        let mut cache = lock(&CODEX_CACHE);
+        if cache.len() >= 16 && !cache.contains_key(&root) {
+            cache.pop_first();
+        }
+        cache.insert(
+            root,
+            CodexCacheSlot {
+                stamps,
+                loaded: Instant::now(),
+                catalog: catalog.clone(),
+            },
+        );
+        catalog
     }
 
     fn control(&self, _context: &Context, live: &Live<'_>, models: &mut Value) {

@@ -23,6 +23,10 @@ mod handoff;
 mod history_view;
 pub(crate) use handoff::Handoff;
 mod input;
+#[cfg(test)]
+pub(crate) fn input_tests_is_report(bytes: &[u8]) -> bool {
+    input::is_non_typing_terminal_report(bytes)
+}
 mod park;
 pub(crate) use park::purge_soon;
 mod recovery;
@@ -175,6 +179,8 @@ struct Live {
     /// 완료 뒤 미전송 프롬프트도 보호하는 입력 시각.
     input_since_done: bool,
     last_input_ns: u64,
+    /// 인간(인터랙티브) 입력 시각. 마우스·포커스 리포트와 자동화 입력은 갱신하지 않는다(Draft Wait).
+    last_human_input_ns: u64,
     done_ns: u64,
     /// 화면 구독자 수([`Viewer`]).
     viewers: usize,
@@ -371,6 +377,7 @@ impl Session {
                 last_output: Instant::now(),
                 input_since_done: true,
                 last_input_ns: 0,
+                last_human_input_ns: 0,
                 done_ns: 0,
                 viewers: 0,
                 epoch: 0,
@@ -633,6 +640,31 @@ impl Tap {
         self.0.live().last_input_ns
     }
 
+    /// Milliseconds elapsed since the last non-report human keystroke (`u64::MAX` if never typed).
+    pub(crate) fn human_quiet_ms(&self) -> u64 {
+        let last = self.0.live().last_human_input_ns;
+        if last == 0 {
+            return u64::MAX;
+        }
+        crate::status::now_ns().saturating_sub(last) / 1_000_000
+    }
+
+    /// Returns true if a recognized coding agent's composer currently holds unsent draft text.
+    pub(crate) fn has_composer_draft(&self, agent: &str) -> bool {
+        let canonical = krill_proto::agent::canonical_id(agent);
+        if !matches!(
+            canonical,
+            "claude" | "codex" | "agy" | "pi" | "opencode" | "opencode2"
+        ) {
+            return false;
+        }
+        let screen = self.0.live().engine.screen();
+        matches!(
+            crate::registry::prompt_delivery::composer_state(canonical, &screen),
+            crate::registry::prompt_delivery::ComposerState::HasDraft(_)
+        )
+    }
+
     #[cfg_attr(
         windows,
         expect(clippy::unnecessary_wraps, reason = "Unix size queries the kernel")
@@ -704,6 +736,22 @@ impl Tap {
         (live.engine.screen_text(), live.engine.input_modes())
     }
 
+    /// Snapshot title and plain screen text for `krill agent explain`.
+    pub(crate) fn title_and_screen(&self) -> (String, String) {
+        let live = self.0.live();
+        (live.engine.title().to_owned(), live.engine.screen_text())
+    }
+
+    /// Latest live OSC 7501 program status and its monotonic sequence.
+    pub(crate) fn osc_status(&self) -> (u64, Option<crate::term::OscStatus>) {
+        self.0.live().engine.osc_status()
+    }
+
+    /// Latest live OSC 7577 validated program resume argv and its monotonic sequence.
+    pub(crate) fn osc_resume_argv(&self) -> (u64, Option<Vec<String>>) {
+        self.0.live().engine.osc_resume_argv()
+    }
+
     /// 보조 상태 감지용 제목·평문·revision. `seen`과 revision이 같으면 문자열화 없이 `None`이다.
     /// 제목·화면이 바뀌면 revision도 오르므로(출력·리사이즈) 캐시 무효화에 revision 하나로 충분하다.
     pub(crate) fn evidence_since(&self, seen: Option<u64>) -> Option<(String, String, u64)> {
@@ -770,6 +818,17 @@ impl Tap {
         // subscriber a future position while that same-daemon publish is still in flight.
         self.wait(|p| p.end >= seq.0 || p.closed);
         Ok((seq, bytes))
+    }
+
+    /// Capture hot scrollback + viewport with `Flags::WRAPLINE` soft-wrap unwrapping.
+    pub fn capture_unwrapped(&self, max_lines: usize) -> (Seq, Vec<u8>, bool) {
+        let live = self.0.live();
+        let (bytes, truncated) = live.engine.capture_unwrapped(max_lines);
+        let rewind = u64::try_from(live.engine.capture_rewind()).unwrap_or(u64::MAX);
+        let seq = Seq(live.seq.saturating_sub(rewind));
+        drop(live);
+        self.wait(|p| p.end >= seq.0 || p.closed);
+        (seq, bytes, truncated)
     }
 
     #[cfg(all(test, unix))]
@@ -988,6 +1047,12 @@ impl Tap {
     // 엔진·연결 장부는 잠그지 않으며 다른 입력 대기자는 HUP으로 취소할 수 있다. 세션 쓰기 큐가 생기면 그리로 옮긴다.
     pub fn write_input(&self, bytes: &[u8], peer: Option<BorrowedFd<'_>>) -> io::Result<()> {
         input::write_input(self, bytes, peer)
+    }
+
+    /// Interactive human input path (Attach stream / direct terminal UI). Records
+    /// `last_human_input_ns` unless `bytes` is a mouse/focus/terminal report.
+    pub fn write_human_input(&self, bytes: &[u8], peer: Option<BorrowedFd<'_>>) -> io::Result<()> {
+        input::write_human_input(self, bytes, peer)
     }
 
     /// Writes `bytes` only if `last_input_ns` still equals `expected_last_input_ns` and no

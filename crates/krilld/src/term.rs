@@ -134,7 +134,19 @@ impl ClearTrack {
     }
 }
 
-/// alacritty가 버리는 것을 원본 바이트에서 따로 본다: 모드 2031 상태와 셸의 cwd 보고.
+/// Structured program status announced via OSC 7501 (`\x1b]7501;<state>[;detail=<msg>]\x07`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OscStatus {
+    pub state: krill_proto::control::AgentState,
+    pub detail: Option<String>,
+}
+
+enum OscStatusUpdate {
+    Clear,
+    Set(OscStatus),
+}
+
+/// alacritty가 버리는 것을 원본 바이트에서 따로 본다: 모드 2031 상태와 셸의 cwd 보고, OSC 7501·7577.
 #[derive(Default)]
 struct RawScan {
     on: bool,
@@ -146,6 +158,10 @@ struct RawScan {
     asked: VecDeque<bool>,
     /// 마지막으로 보고된 절대 경로 cwd.
     cwd: Option<PathBuf>,
+    /// Last OSC 7501 program status update seen during the current `feed()` call.
+    osc_status_update: Option<OscStatusUpdate>,
+    /// Last OSC 7577 program resume argv update seen during the current `feed()` call.
+    osc_resume_update: Option<krill_proto::agent::rules::OscResumeUpdate>,
 }
 
 impl Perform for RawScan {
@@ -228,6 +244,21 @@ impl Perform for RawScan {
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+        match params {
+            [b"7501", rest @ ..] => {
+                if let Some(update) = parse_osc_7501(rest) {
+                    self.osc_status_update = Some(update);
+                }
+                return;
+            }
+            [b"7577", rest @ ..] => {
+                if let Some(update) = krill_proto::agent::rules::parse_osc_resume_payload(rest) {
+                    self.osc_resume_update = Some(update);
+                }
+                return;
+            }
+            _ => {}
+        }
         let cwd = match params {
             [b"7", rest @ ..] => file_url_path(&rest.join(&b';')),
             [b"9", b"9", rest @ ..] => {
@@ -338,6 +369,75 @@ pub(crate) struct Engine {
     /// 살아 있는 바이트로 받은 OSC 52 쓰기 수와 마지막 값(MK-033).
     clips: u64,
     clip: String,
+    /// Live OSC 7501 program status signal and monotonic update sequence.
+    osc_status: Option<OscStatus>,
+    osc_status_seq: u64,
+    /// Live OSC 7577 validated program resume argv and monotonic update sequence.
+    osc_resume_argv: Option<Vec<String>>,
+    osc_resume_seq: u64,
+}
+
+/// Parse OSC 7501 (`\x1b]7501;<state>[;detail=<msg>]\x07`) payload.
+/// Queries (`?`) and unrecognized tokens return `None` silently.
+fn parse_osc_7501(params: &[&[u8]]) -> Option<OscStatusUpdate> {
+    use krill_proto::control::{AgentState, MAX_TITLE_TEXT};
+    if params.is_empty() {
+        return Some(OscStatusUpdate::Clear);
+    }
+    let mut raw_state: Option<&str> = None;
+    let mut detail: Option<String> = None;
+    for (idx, part) in params.iter().enumerate() {
+        let text = std::str::from_utf8(part).ok()?.trim();
+        if idx == 0 && text == "?" {
+            return None;
+        }
+        if let Some((k, v)) = text.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            match key.as_str() {
+                "state" | "status" => raw_state = Some(val),
+                "detail" | "message" | "msg" | "error" if !val.is_empty() => {
+                    let clean = krill_proto::screen::sanitize_title_max(val, MAX_TITLE_TEXT);
+                    if !clean.is_empty() {
+                        detail = Some(clean);
+                    }
+                }
+                _ => {}
+            }
+        } else if idx == 0 {
+            raw_state = Some(text);
+        } else if detail.is_none() && !text.is_empty() {
+            let clean = krill_proto::screen::sanitize_title_max(text, MAX_TITLE_TEXT);
+            if !clean.is_empty() {
+                detail = Some(clean);
+            }
+        }
+    }
+    let token = raw_state?.trim().to_ascii_lowercase();
+    match token.as_str() {
+        "" | "clear" | "reset" | "none" => Some(OscStatusUpdate::Clear),
+        "working" | "busy" | "running" => Some(OscStatusUpdate::Set(OscStatus {
+            state: AgentState::Working,
+            detail,
+        })),
+        "done" | "idle" | "ready" => Some(OscStatusUpdate::Set(OscStatus {
+            state: AgentState::Done,
+            detail,
+        })),
+        "blocked" | "permission" => Some(OscStatusUpdate::Set(OscStatus {
+            state: AgentState::Blocked,
+            detail,
+        })),
+        "waiting" | "question" | "input" => Some(OscStatusUpdate::Set(OscStatus {
+            state: AgentState::Waiting,
+            detail,
+        })),
+        "error" | "failed" => Some(OscStatusUpdate::Set(OscStatus {
+            state: AgentState::Done,
+            detail: Some(detail.unwrap_or_else(|| "Program reported error".to_owned())),
+        })),
+        _ => None,
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -490,6 +590,10 @@ impl Engine {
             bells: 0,
             clips: 0,
             clip: String::new(),
+            osc_status: None,
+            osc_status_seq: 0,
+            osc_resume_argv: None,
+            osc_resume_seq: 0,
         }
     }
 
@@ -612,6 +716,24 @@ impl Engine {
             }
             self.parser.advance(&mut self.term, bytes);
         }
+        let osc_status_update = self.scheme.osc_status_update.take();
+        let osc_resume_update = self.scheme.osc_resume_update.take();
+        if feed == Feed::Live {
+            if let Some(next_status) = osc_status_update {
+                self.osc_status = match next_status {
+                    OscStatusUpdate::Clear => None,
+                    OscStatusUpdate::Set(s) => Some(s),
+                };
+                self.osc_status_seq = self.osc_status_seq.saturating_add(1);
+            }
+            if let Some(next_argv) = osc_resume_update {
+                self.osc_resume_argv = match next_argv {
+                    krill_proto::agent::rules::OscResumeUpdate::Clear => None,
+                    krill_proto::agent::rules::OscResumeUpdate::Set(a) => Some(a),
+                };
+                self.osc_resume_seq = self.osc_resume_seq.saturating_add(1);
+            }
+        }
         let out = self.replies(feed, look);
         if temp_hot {
             if !self.term.mode().contains(TermMode::ALT_SCREEN) && self.history_len() > 0 {
@@ -690,6 +812,24 @@ impl Engine {
         self.scheme.clear = ClearTrack::None;
         self.scheme.stop = StopReason::None;
         self.pre_2j_hot = None;
+        let osc_status_update = self.scheme.osc_status_update.take();
+        let osc_resume_update = self.scheme.osc_resume_update.take();
+        if feed == Feed::Live {
+            if let Some(next_status) = osc_status_update {
+                self.osc_status = match next_status {
+                    OscStatusUpdate::Clear => None,
+                    OscStatusUpdate::Set(s) => Some(s),
+                };
+                self.osc_status_seq = self.osc_status_seq.saturating_add(1);
+            }
+            if let Some(next_argv) = osc_resume_update {
+                self.osc_resume_argv = match next_argv {
+                    krill_proto::agent::rules::OscResumeUpdate::Clear => None,
+                    krill_proto::agent::rules::OscResumeUpdate::Set(a) => Some(a),
+                };
+                self.osc_resume_seq = self.osc_resume_seq.saturating_add(1);
+            }
+        }
         let out = self.replies(feed, look);
         if temp_hot {
             if !self.term.mode().contains(TermMode::ALT_SCREEN) && self.history_len() > 0 {
@@ -861,6 +1001,14 @@ impl Engine {
     /// 셸이 마지막으로 알린 현재 디렉터리(OSC 7·OSC 9;9). 엔진을 새로 만들면 다음 보고까지 없다.
     pub(crate) fn cwd(&self) -> Option<&Path> {
         self.scheme.cwd.as_deref()
+    }
+
+    pub(crate) fn osc_status(&self) -> (u64, Option<OscStatus>) {
+        (self.osc_status_seq, self.osc_status.clone())
+    }
+
+    pub(crate) fn osc_resume_argv(&self) -> (u64, Option<Vec<String>>) {
+        (self.osc_resume_seq, self.osc_resume_argv.clone())
     }
 
     /// OSC 52 쓰기 수와 마지막 값.
@@ -1257,6 +1405,22 @@ impl Engine {
             format,
             &cell(&self.term.grid().cursor.template, self.term.colors()),
         )
+    }
+
+    /// Capture hot scrollback + visible screen joining `Flags::WRAPLINE` soft-wrapped rows.
+    pub(crate) fn capture_unwrapped(&self, max_lines: usize) -> (Vec<u8>, bool) {
+        let history = if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            Vec::new()
+        } else {
+            let len = self.history_len();
+            if len > 0 {
+                self.history_rows(0, len).1
+            } else {
+                Vec::new()
+            }
+        };
+        let screen = self.screen();
+        crate::cli::capture_unwrapped(&history, &screen, max_lines)
     }
 
     /// 화면에 아직 반영되지 않은 sync 버퍼 또는 미완성 제어·UTF-8 꼬리.

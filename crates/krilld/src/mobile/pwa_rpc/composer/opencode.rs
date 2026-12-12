@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
-const TTL: Duration = Duration::from_mins(10);
+const TTL: Duration = Duration::from_mins(15);
 const LIST_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 30 } else { 15 });
 const RETRY: Duration = LIST_TIMEOUT.saturating_add(Duration::from_secs(10));
 const SETTLE: Duration = Duration::from_secs(if cfg!(test) { 30 } else { 10 });

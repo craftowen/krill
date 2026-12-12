@@ -73,6 +73,85 @@ pub(crate) fn capture(
     Ok(out.into_bytes())
 }
 
+/// Join soft-wrapped terminal rows (`Flags::WRAPLINE`) across hot scrollback and the current
+/// viewport into logical lines, bounded by `max_lines` (when `> 0`) and `MAX_CAPTURE`.
+/// Returns `(bytes, truncated)`.
+pub(crate) fn capture_unwrapped(
+    history_rows: &[Vec<Cell>],
+    screen: &Screen,
+    max_lines: usize,
+) -> (Vec<u8>, bool) {
+    let mut logical: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_wrap = false;
+
+    for row in history_rows.iter().chain(screen.rows.iter()) {
+        let mut row_text = String::new();
+        let mut wraps = false;
+        for cell in row {
+            if cell.flags.contains(Flags::WRAPLINE) {
+                wraps = true;
+            }
+            if cell.flags.contains(Flags::SPACER) {
+                continue;
+            }
+            row_text.push(if cell.ch.is_control() { ' ' } else { cell.ch });
+            row_text.extend(cell.zerowidth.iter().copied().filter(|c| !c.is_control()));
+        }
+        if wraps {
+            current.push_str(&row_text);
+            in_wrap = true;
+        } else {
+            let trimmed = row_text.trim_end_matches(' ');
+            current.push_str(trimmed);
+            logical.push(std::mem::take(&mut current));
+            in_wrap = false;
+        }
+    }
+    if in_wrap && !current.is_empty() {
+        let trimmed = current.trim_end_matches(' ').to_owned();
+        logical.push(trimmed);
+    }
+
+    // Trim trailing empty viewport rows while keeping intentional inner blank lines.
+    while logical.last().is_some_and(String::is_empty) {
+        logical.pop();
+    }
+
+    let mut truncated = false;
+    let slice = if max_lines > 0 && logical.len() > max_lines {
+        truncated = true;
+        logical
+            .get(logical.len().saturating_sub(max_lines)..)
+            .unwrap_or_default()
+    } else {
+        logical.as_slice()
+    };
+
+    // Keep the most recent lines within MAX_CAPTURE when output exceeds the byte cap.
+    let mut kept_rev: Vec<&str> = Vec::with_capacity(slice.len());
+    let mut total_bytes = 0usize;
+    for line in slice.iter().rev() {
+        let need = line.len().saturating_add(1);
+        if total_bytes.saturating_add(need) > MAX_CAPTURE {
+            truncated = true;
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(need);
+        kept_rev.push(line.as_str());
+    }
+    kept_rev.reverse();
+    let mut out = String::with_capacity(total_bytes.max(1));
+    for line in kept_rev {
+        out.push_str(line);
+        out.push('\n');
+    }
+    if out.is_empty() {
+        out.push('\n');
+    }
+    (out.into_bytes(), truncated)
+}
+
 fn bounded(out: &str) -> io::Result<()> {
     if out.len() > MAX_CAPTURE {
         Err(io::Error::other("screen capture exceeds byte limit"))
@@ -145,6 +224,29 @@ mod tests {
             "한글e\u{301}\nnext\n".as_bytes()
         );
         assert!(bytes.windows(5).any(|b| b == b"\x1b[?1h"));
+    }
+
+    #[test]
+    fn tier1_capture_unwrapped_joins_soft_wraps() {
+        let size = WinSize { cols: 10, rows: 4 };
+        let mut engine = Engine::new(size);
+        let look = Appearance::load(std::path::PathBuf::new());
+        // 22-char URL wraps across 3 visual rows on a 10-col screen; next line is a hard newline.
+        engine.feed(
+            b"https://example.com/ab\r\nsecond line\r\n",
+            Feed::Live,
+            &look,
+        );
+        let (bytes, truncated) = engine.capture_unwrapped(0);
+        assert!(!truncated);
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            "https://example.com/ab\nsecond line\n"
+        );
+        // Line cap returns only the tail logical line and marks truncated=true.
+        let (limited, truncated) = engine.capture_unwrapped(1);
+        assert!(truncated);
+        assert_eq!(String::from_utf8(limited).unwrap(), "second line\n");
     }
     proptest::proptest! {
         #[test]

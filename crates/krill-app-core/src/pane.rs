@@ -1252,6 +1252,8 @@ pub struct Pane<W> {
     /// 이 연결이 `FEAT_ROLES`를 협상했다.
     roles: bool,
     account_input: AccountInput,
+    /// `INPUT_ACK` 왕복 시간의 지수 이동 평균(ms). 원격 예측 로컬 에코 자동 활성화 기준.
+    input_rtt_ewma_ms: Option<f32>,
 }
 
 impl<W> Default for Pane<W> {
@@ -1275,6 +1277,7 @@ impl<W> Default for Pane<W> {
             reclaim: false,
             roles: false,
             account_input: AccountInput::Normal,
+            input_rtt_ewma_ms: None,
         }
     }
 }
@@ -1342,6 +1345,12 @@ impl<W: Write> Pane<W> {
 
     pub fn screen(&self) -> &Screen {
         &self.view.screen
+    }
+
+    /// 최근 `INPUT_ACK` 왕복 시간의 지수 이동 평균(ms). 아직 측정 전이면 `None`.
+    #[must_use]
+    pub fn input_rtt_ewma_ms(&self) -> Option<f32> {
+        self.input_rtt_ewma_ms
     }
 
     /// 재접속 때 [`attach`]에 줄 값. 이 세션의 화면을 끝까지 받았을 때만.
@@ -1980,7 +1989,17 @@ impl<W: Write> Pane<W> {
                 }
             }
             input::kind::INPUT_ACK => {
-                ev.notice = self.journal.ack(&InputAck::decode(k, body)?);
+                let (notice, rtt) = self
+                    .journal
+                    .ack_with_rtt(&InputAck::decode(k, body)?, std::time::Instant::now());
+                ev.notice = notice;
+                if let Some(rtt) = rtt {
+                    let sample = rtt.as_secs_f32() * 1000.0;
+                    self.input_rtt_ewma_ms = Some(match self.input_rtt_ewma_ms {
+                        Some(prev) => prev * 0.75 + sample * 0.25,
+                        None => sample,
+                    });
+                }
                 if self.account_input == AccountInput::Delivering
                     && !self.journal.has_pending_input()
                 {
@@ -1990,6 +2009,7 @@ impl<W: Write> Pane<W> {
             kind::CLOSED => {
                 krill_proto::screen::Closed::decode(k, body)?;
                 self.state = State::Closed;
+                self.input_rtt_ewma_ms = None;
                 ev.notice = self.unlink();
                 self.history.fixed = true;
                 self.history.phase = Phase::Done;

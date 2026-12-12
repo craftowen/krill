@@ -200,6 +200,10 @@ struct Live {
     ime: Ime,
     /// 출력이 멈춰도 확정 에코 대기 표시를 만료시킨다.
     ime_expiry: Option<(Instant, Task<()>)>,
+    /// 원격 예측 로컬 에코 상태기계(SSH/iroh 원격 칸 전용).
+    predict: krill_term::predict::PredictEngine,
+    /// 원격 응답이 없을 때 예측 글자 만료 타이머.
+    predict_expiry: Option<(Instant, Task<()>)>,
     echo: EchoDraw,
     /// 마지막으로 그린 자리와 칸 크기(IME 후보창).
     painted: Painted,
@@ -245,6 +249,8 @@ impl Live {
             sock: None,
             ime: Ime::default(),
             ime_expiry: None,
+            predict: krill_term::predict::PredictEngine::default(),
+            predict_expiry: None,
             echo: EchoDraw::default(),
             painted: Rc::default(),
             scrollbar_track: Rc::default(),
@@ -6407,6 +6413,8 @@ impl Shell {
             l.cut();
             l.error = None;
             l.ime = Ime::default();
+            l.predict.reset();
+            l.predict_expiry = None;
             l.echo = EchoDraw::default();
             l.clear_selection();
         }
@@ -6425,6 +6433,10 @@ impl Shell {
             );
             // 커서 전진으로 확인하지 못한 확정 글자는 시간으로 지운다(OWE-615 원인 1).
             l.ime.expire_pending(Instant::now());
+            let rtt = l.pane.input_rtt_ewma_ms();
+            let modes = l.pane.modes();
+            l.predict
+                .on_screen(l.pane.screen(), modes, rtt, Instant::now());
             let title = krill_app_core::security::sanitize_title(&s.title);
             let search_res = l.pane.search_result().cloned();
             if let Some(w) = self.window {
@@ -6572,6 +6584,38 @@ impl Shell {
         l.ime_expiry = Some((at, task));
     }
 
+    fn sync_predict_expiry(&mut self, pane: PaneId, cx: &mut Context<Self>) {
+        let Some(l) = self.live.get_mut(&pane) else {
+            return;
+        };
+        let rtt = l.pane.input_rtt_ewma_ms();
+        let Some(at) = l.predict.next_expiry(rtt) else {
+            l.predict_expiry = None;
+            return;
+        };
+        if l.predict_expiry
+            .as_ref()
+            .is_some_and(|(armed, _)| *armed == at)
+        {
+            return;
+        }
+        let delay = at.saturating_duration_since(Instant::now());
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            this.update(cx, |s, cx| {
+                if let Some(l) = s.live.get_mut(&pane) {
+                    let rtt = l.pane.input_rtt_ewma_ms();
+                    if l.predict.expire(rtt, Instant::now()) {
+                        l.predict_expiry = None;
+                        s.notify_pane(pane, cx);
+                    }
+                }
+            })
+            .ok();
+        });
+        l.predict_expiry = Some((at, task));
+    }
+
     fn send_inner(
         &mut self,
         out: &Output,
@@ -6598,12 +6642,29 @@ impl Shell {
             self.notify_pane(pane, cx);
             return true;
         }
+        let (predict_mode, _) = krill_app_core::settings::remote_predictive_echo(cx);
+        let is_remote = !self.layout.host(pane).is_local();
         let Some(l) = self.ensure_input_live(pane) else {
             return false;
         };
         l.clear_selection();
-        l.echo.key_sent(Instant::now());
+        let now = Instant::now();
+        l.echo.key_sent(now);
+        let rtt = l.pane.input_rtt_ewma_ms();
+        let modes = l.pane.modes();
+        let composing = l.ime.is_composing();
+        l.predict.on_input(
+            &out.pty,
+            l.pane.screen(),
+            modes,
+            is_remote,
+            predict_mode,
+            rtt,
+            composing,
+            now,
+        );
         let n = l.pane.input(&out.pty, Now::get());
+        self.sync_predict_expiry(pane, cx);
         self.show(n.as_ref(), cx);
         self.notify_pane(pane, cx);
         n.is_none()
@@ -8932,6 +8993,11 @@ impl Shell {
                         columns: p.columns,
                         selected: None,
                     });
+                let (_, predict_style) = krill_app_core::settings::remote_predictive_echo(cx);
+                el.prediction =
+                    (focused && at_bottom && el.preedit.is_none() && el.pending.is_none())
+                        .then(|| l.predict.overlay(predict_style))
+                        .flatten();
                 if l.pane.is_cold() || l.pane.is_closed() {
                     div()
                         .size_full()
@@ -11880,6 +11946,7 @@ impl EntityInputHandler for Shell {
                 l.pane.scroll_to_offset(0, false);
             }
             l.clear_selection();
+            l.predict.clear_pending();
         }
         l.ime.set_marked(new_text, new_selected_range);
         self.notify_pane(pane, cx);

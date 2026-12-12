@@ -50,6 +50,8 @@ pub struct CleanupContext {
     pub released_orchestration_worktrees: BTreeSet<PathBuf>,
     /// Extra worktrees still used by non-released dispatches; never matched as released workers.
     pub active_orchestration_worktrees: BTreeSet<PathBuf>,
+    /// Extra worktrees currently held by bots (merged with `<state_dir>/bots/bots.json`).
+    pub bot_held_worktrees: BTreeSet<PathBuf>,
     pub now_unix_secs: u64,
     pub project_off: bool,
     pub state_dir: Option<PathBuf>,
@@ -65,6 +67,7 @@ impl Default for CleanupContext {
             finished_automation_worktrees: BTreeSet::new(),
             released_orchestration_worktrees: BTreeSet::new(),
             active_orchestration_worktrees: BTreeSet::new(),
+            bot_held_worktrees: BTreeSet::new(),
             now_unix_secs: now_unix_secs(),
             project_off: false,
             state_dir: None,
@@ -113,6 +116,11 @@ pub fn evaluate_repo(
     let canonical_live_cwds = canonicalize_paths(&ctx.live_session_cwds);
     let canonical_pinned = canonicalize_set(&ctx.pinned_worktrees);
     let canonical_automations = canonicalize_set(&ctx.finished_automation_worktrees);
+    let mut bot_held = ctx.bot_held_worktrees.clone();
+    if let Some(dir) = ctx.state_dir.as_deref() {
+        bot_held.extend(krill_proto::workspace_cleanup::bot_held_worktrees(dir));
+    }
+    let canonical_bot_held = canonicalize_set(&bot_held);
     let worker_use = orchestration_worktree_use(ctx);
 
     let policy = ctx.policy.normalize();
@@ -137,6 +145,7 @@ pub fn evaluate_repo(
             &canonical_live_cwds,
             &canonical_pinned,
             &canonical_automations,
+            &canonical_bot_held,
             &worker_use,
             ctx,
         );
@@ -260,6 +269,18 @@ pub fn run_repo_cleanup(
                 // trust, archive hook errors, and dirty-file protection remain strictly enforced.
                 let allow_ignored =
                     policy.keep_when == CleanupKeepWhen::Uncommitted && has_only_ignored;
+                let pr_merged = verdict.reason == Some(CleanupRuleReason::Merged)
+                    && ctx
+                        .state_dir
+                        .as_deref()
+                        .and_then(|dir| WorktreeStore::load(dir).ok())
+                        .and_then(|store| {
+                            store
+                                .pr_states
+                                .get(&krill_proto::orchestration::worktree_key(&verdict.path))
+                                .and_then(|s| CleanupPrState::parse(s))
+                        })
+                        == Some(CleanupPrState::Merged);
                 let req = RemoveWorktree {
                     repo: verdict.repo.as_os_str().as_bytes().to_vec(),
                     path: verdict.path.as_os_str().as_bytes().to_vec(),
@@ -270,7 +291,10 @@ pub fn run_repo_cleanup(
                     q,
                     &req,
                     ctx.state_dir.as_deref(),
-                    super::remove::RemoveOptions { allow_ignored },
+                    super::remove::RemoveOptions {
+                        allow_ignored,
+                        pr_merged,
+                    },
                 ) {
                     Ok(removed) => {
                         if let Some(dir) = ctx.state_dir.as_deref() {
@@ -390,6 +414,7 @@ fn collect_facts(
     canonical_live_cwds: &[PathBuf],
     canonical_pinned: &BTreeSet<PathBuf>,
     canonical_automations: &BTreeSet<PathBuf>,
+    canonical_bot_held: &BTreeSet<PathBuf>,
     worker_use: &OrchestrationWorktreeUse,
     ctx: &CleanupContext,
 ) -> WorktreePolicyFacts {
@@ -408,6 +433,7 @@ fn collect_facts(
         has_nested_worktrees,
         has_live_session: has_live_session_in(&entry.path, canonical_live_cwds),
         session_state_unknown: ctx.session_state_unknown,
+        has_bot_hold: set_contains_path(canonical_bot_held, &entry.path),
         is_finished_automation_run: set_contains_path(canonical_automations, &entry.path),
         is_released_orchestration_worker: worker_use.is_released_child_worker(
             &entry.path,
@@ -430,11 +456,12 @@ fn collect_facts(
         facts.is_already_archived = true;
     }
 
-    let pr_merged = wt_store
+    let pr_state = wt_store
         .pr_states
         .get(&wt_key)
-        .and_then(|s| CleanupPrState::parse(s))
-        == Some(CleanupPrState::Merged);
+        .and_then(|s| CleanupPrState::parse(s));
+    let pr_merged = pr_state == Some(CleanupPrState::Merged);
+    facts.has_open_pr = matches!(pr_state, Some(CleanupPrState::Open | CleanupPrState::Draft));
 
     let last_active_secs = wt_store
         .updated_at
@@ -495,20 +522,31 @@ fn recheck_before_action(
         None => (false, true),
     };
     let is_main = krill_proto::path::equivalent(&original.path, &original.repo);
+    let wt_store = ctx
+        .state_dir
+        .as_deref()
+        .and_then(|dir| WorktreeStore::load(dir).ok())
+        .unwrap_or_default();
+    let wt_key = krill_proto::orchestration::worktree_key(&original.path);
+    let has_open_pr = matches!(
+        wt_store
+            .pr_states
+            .get(&wt_key)
+            .and_then(|s| CleanupPrState::parse(s)),
+        Some(CleanupPrState::Open | CleanupPrState::Draft)
+    );
+    let mut bot_held = ctx.bot_held_worktrees.clone();
+    if let Some(dir) = ctx.state_dir.as_deref() {
+        bot_held.extend(krill_proto::workspace_cleanup::bot_held_worktrees(dir));
+    }
+    let has_bot_hold = set_contains_path(&canonicalize_set(&bot_held), &original.path);
     // A worker's worktree may have been re-used by a new dispatch since evaluation.
     let still_released_worker = original.reason == Some(CleanupRuleReason::OrchestrationWorker)
-        && {
-            let wt_store = ctx
-                .state_dir
-                .as_deref()
-                .and_then(|dir| WorktreeStore::load(dir).ok())
-                .unwrap_or_default();
-            orchestration_worktree_use(ctx).is_released_child_worker(
-                &original.path,
-                is_main,
-                &wt_store,
-            )
-        };
+        && orchestration_worktree_use(ctx).is_released_child_worker(
+            &original.path,
+            is_main,
+            &wt_store,
+        );
     let mut facts = WorktreePolicyFacts {
         repo: original.repo.clone(),
         repo_name: original.repo_name.clone(),
@@ -518,6 +556,8 @@ fn recheck_before_action(
         is_main,
         has_live_session,
         session_state_unknown,
+        has_bot_hold,
+        has_open_pr,
         has_active_git_operation: has_active_git_operation(q, &original.repo, &original.path),
         // Preserve the matched rule trigger so evaluation only re-checks safety guards.
         is_merged: original.reason == Some(CleanupRuleReason::Merged),

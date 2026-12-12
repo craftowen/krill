@@ -537,6 +537,7 @@ impl View {
             self.settings.models_loading_for = None;
             self.settings.models_retry_after.clear();
             self.settings.agent_models = None;
+            self.settings.agent_models_fetched_at = None;
             self.settings.models_error = None;
             self.sessions_task = None;
             self.item_task = None;

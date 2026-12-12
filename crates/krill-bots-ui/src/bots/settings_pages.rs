@@ -673,13 +673,19 @@ impl View {
 
     /// The agent's own model list, as the chat composer and New bot show it.
     pub(super) fn ensure_agent_models(&mut self, agent_id: &str, cx: &mut Context<Self>) {
+        const AGENT_MODELS_TTL_MS: u64 = 15 * 60 * 1000;
         let canon = krill_proto::agent::canonical_id(agent_id);
         let now = super::now_unix_ms();
-        if self
+        let fresh_cache = self
             .settings
             .agent_models
             .as_ref()
             .is_some_and(|(a, _)| krill_proto::agent::canonical_id(a) == canon)
+            && self
+                .settings
+                .agent_models_fetched_at
+                .is_some_and(|at| now.saturating_sub(at) < AGENT_MODELS_TTL_MS);
+        if fresh_cache
             || self.settings.models_loading_for.as_deref() == Some(canon)
             || self
                 .settings
@@ -716,6 +722,7 @@ impl View {
                         this.settings.models_retry_after.remove(&agent);
                         this.settings.models_error = None;
                         this.settings.agent_models = Some((agent, models));
+                        this.settings.agent_models_fetched_at = Some(super::now_unix_ms());
                     }
                     Ok(_) => {
                         this.settings.models_error =

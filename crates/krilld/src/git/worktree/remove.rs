@@ -51,6 +51,9 @@ pub(super) struct RemoveOptions {
     /// modifications, no untracked files), while still requiring archive hooks to be trusted
     /// and succeed cleanly.
     pub allow_ignored: bool,
+    /// When `true`, the associated PR has been confirmed merged (including squash/rebase merges
+    /// where `merge-base --is-ancestor` returns 1), allowing local branch deletion via `-D`.
+    pub pr_merged: bool,
 }
 
 /// 상태 디렉터리의 워크트리 심링크·훅 설정을 함께 반영해 링크된 워크트리를 삭제한다(MK-174).
@@ -220,7 +223,7 @@ pub(super) fn remove_with_state_options(
         warnings,
     };
     if let Some(branch) = &result.branch {
-        match delete_merged_branch(q, repo, branch) {
+        match delete_merged_branch(q, repo, branch, options.pr_merged) {
             Ok(()) => result.branch_deleted = true,
             Err(e) => result
                 .warnings
@@ -874,7 +877,12 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn delete_merged_branch(q: &GitQueue, repo: &Path, branch: &str) -> Result<(), String> {
+fn delete_merged_branch(
+    q: &GitQueue,
+    repo: &Path,
+    branch: &str,
+    pr_merged: bool,
+) -> Result<(), String> {
     // branch -d는 upstream이 있으면 HEAD 대신 upstream만 검사한다. 주 워크트리 HEAD에도 합쳐졌는지
     // 먼저 확인해, 자기 upstream에만 올라간 커밋이 마지막 로컬 브랜치와 함께 사라지는 것을 막는다.
     let reference = format!("refs/heads/{branch}");
@@ -884,6 +892,13 @@ fn delete_merged_branch(q: &GitQueue, repo: &Path, branch: &str) -> Result<(), S
         ["merge-base", "--is-ancestor", "--", &reference, "HEAD"],
     )?;
     if merged.status.code() == Some(1) {
+        if pr_merged {
+            text(
+                git(q, repo, ["branch", "-D", "--", branch])?,
+                "git branch -D failed",
+            )?;
+            return Ok(());
+        }
         return Err("not merged into the main worktree HEAD".to_owned());
     }
     text(merged, "cannot check whether branch is merged")?;
@@ -1391,6 +1406,7 @@ exec git "$@"
             Some(&state),
             RemoveOptions {
                 allow_ignored: true,
+                pr_merged: false,
             },
         )
         .unwrap_err();
@@ -1410,6 +1426,7 @@ exec git "$@"
             Some(&state),
             RemoveOptions {
                 allow_ignored: true,
+                pr_merged: false,
             },
         )
         .unwrap_err();
@@ -1425,6 +1442,7 @@ exec git "$@"
             Some(&state),
             RemoveOptions {
                 allow_ignored: true,
+                pr_merged: false,
             },
         )
         .unwrap_err();
@@ -1439,9 +1457,102 @@ exec git "$@"
             Some(&state),
             RemoveOptions {
                 allow_ignored: true,
+                pr_merged: false,
             },
         )
         .unwrap();
         assert!(!wt.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tier1_squash_merged_branch_deleted_only_when_pr_merged_confirmed() {
+        let (f, wt1, mut req1) = fixture_worktree("tier1-squash-keep");
+        req1.force = false;
+        fs::write(wt1.join("feat.txt"), b"hello").unwrap();
+        let status = std::process::Command::new("git")
+            .current_dir(&wt1)
+            .args(["add", "feat.txt"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = std::process::Command::new("git")
+            .current_dir(&wt1)
+            .args(["commit", "-m", "squash candidate 1"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let branch1 = {
+            let out = std::process::Command::new("git")
+                .current_dir(&wt1)
+                .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        // Without pr_merged=true, non-ancestor local branch must be preserved.
+        let res1 = remove_with_state_options(
+            &f.queue,
+            &req1,
+            None,
+            RemoveOptions {
+                allow_ignored: false,
+                pr_merged: false,
+            },
+        )
+        .unwrap();
+        assert!(!res1.branch_deleted);
+        let check1 = std::process::Command::new("git")
+            .current_dir(&f.repo)
+            .args(["show-ref", "--verify", &format!("refs/heads/{branch1}")])
+            .status()
+            .unwrap();
+        assert!(check1.success());
+
+        // With pr_merged=true, squash/rebase-merged local branch is deleted cleanly.
+        let (f2, wt2, mut req2) = fixture_worktree("tier1-squash-drop");
+        req2.force = false;
+        fs::write(wt2.join("feat2.txt"), b"hello2").unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&wt2)
+                .args(["add", "feat2.txt"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&wt2)
+                .args(["commit", "-m", "squash candidate 2"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let branch2 = {
+            let out = std::process::Command::new("git")
+                .current_dir(&wt2)
+                .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let res2 = remove_with_state_options(
+            &f2.queue,
+            &req2,
+            None,
+            RemoveOptions {
+                allow_ignored: false,
+                pr_merged: true,
+            },
+        )
+        .unwrap();
+        assert!(res2.branch_deleted);
+        let check2 = std::process::Command::new("git")
+            .current_dir(&f2.repo)
+            .args(["show-ref", "--verify", &format!("refs/heads/{branch2}")])
+            .status()
+            .unwrap();
+        assert!(!check2.success());
     }
 }

@@ -175,7 +175,7 @@ impl Client {
         clients.entries.push(e);
         clients.apply(&self.tap)?;
         drop(clients);
-        self.tap.write_input(bytes, Some(peer))
+        self.tap.write_human_input(bytes, Some(peer))
     }
 
     pub(super) fn can_modify(&self) -> bool {
