@@ -6243,6 +6243,8 @@ mod snapshot_fallback_tests {
         let dir =
             std::env::temp_dir().join(format!("krill-tier1-orch-overlap-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir)?;
+        let cwd = dir.to_string_lossy().into_owned();
         let (run_id, task_id, dispatch) = OrchestrationStore::mutate(&dir, |store| {
             let run = store.create_run("Overlap guard", None)?;
             let task = store.create_task(&run.id, "Edit core", "", Vec::new())?;
@@ -6252,7 +6254,7 @@ mod snapshot_fallback_tests {
                 "w1",
                 "codex",
                 Some(555),
-                "/tmp",
+                &cwd,
                 "first",
             )?;
             Ok((run.id, task.id, disp))
@@ -6298,7 +6300,7 @@ mod snapshot_fallback_tests {
                 "--worker",
                 "w2",
                 "--cwd",
-                "/tmp",
+                &cwd,
                 "--prompt",
                 "second",
                 "--no-spawn",
@@ -6323,7 +6325,7 @@ mod snapshot_fallback_tests {
                 "--worker",
                 "w2",
                 "--cwd",
-                "/tmp",
+                &cwd,
                 "--prompt",
                 "second",
                 "--no-spawn",

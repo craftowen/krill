@@ -606,7 +606,11 @@ pub fn validate_osc_resume_argv(argv: &[String]) -> bool {
     }) {
         return false;
     }
-    let is_simple_name = !prog.contains('/') && !prog.contains('\\') && prog != "." && prog != "..";
+    let is_simple_name = !prog.contains('/')
+        && !prog.contains('\\')
+        && !prog.contains(':')
+        && prog != "."
+        && prog != "..";
     let is_safe_abs = std::path::Path::new(prog).is_absolute()
         && !std::path::Path::new(prog)
             .components()
@@ -633,6 +637,7 @@ pub fn validate_osc_resume_argv(argv: &[String]) -> bool {
             | "powershell"
             | "powershell.exe"
             | "pwsh"
+            | "pwsh.exe"
             | "osascript"
     ) {
         return false;

@@ -271,14 +271,19 @@ fn tier1_osc_resume_argv_validation_is_strict() {
         "--resume".into(),
         "abc-123".into()
     ]));
-    assert!(validate_osc_resume_argv(
-        &["/usr/local/bin/my-agent".into()]
-    ));
-    // Reject shell injection, relative path traversal, control bytes, empty argv.
+    #[cfg(windows)]
+    let abs_agent = r"C:\Tools\my-agent.exe";
+    #[cfg(not(windows))]
+    let abs_agent = "/usr/local/bin/my-agent";
+    assert!(validate_osc_resume_argv(&[abs_agent.into()]));
+    // Reject shell injection, relative path traversal, drive-relative paths, control bytes, empty argv.
     assert!(!validate_osc_resume_argv(&[]));
     assert!(!validate_osc_resume_argv(&["sh;rm -rf /".into()]));
     assert!(!validate_osc_resume_argv(&["../evil".into()]));
     assert!(!validate_osc_resume_argv(&["/bin/../sh".into()]));
+    assert!(!validate_osc_resume_argv(&["C:evil.exe".into()]));
+    #[cfg(windows)]
+    assert!(!validate_osc_resume_argv(&[r"C:\Tools\..\cmd.exe".into()]));
     assert!(!validate_osc_resume_argv(&[
         "claude".into(),
         "bad\narg".into()
