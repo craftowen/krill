@@ -736,6 +736,22 @@ impl Tap {
         (live.engine.screen_text(), live.engine.input_modes())
     }
 
+    /// Snapshot title and plain screen text for `krill agent explain`.
+    pub(crate) fn title_and_screen(&self) -> (String, String) {
+        let live = self.0.live();
+        (live.engine.title().to_owned(), live.engine.screen_text())
+    }
+
+    /// Latest live OSC 7501 program status and its monotonic sequence.
+    pub(crate) fn osc_status(&self) -> (u64, Option<crate::term::OscStatus>) {
+        self.0.live().engine.osc_status()
+    }
+
+    /// Latest live OSC 7577 validated program resume argv and its monotonic sequence.
+    pub(crate) fn osc_resume_argv(&self) -> (u64, Option<Vec<String>>) {
+        self.0.live().engine.osc_resume_argv()
+    }
+
     /// 보조 상태 감지용 제목·평문·revision. `seen`과 revision이 같으면 문자열화 없이 `None`이다.
     /// 제목·화면이 바뀌면 revision도 오르므로(출력·리사이즈) 캐시 무효화에 revision 하나로 충분하다.
     pub(crate) fn evidence_since(&self, seen: Option<u64>) -> Option<(String, String, u64)> {

@@ -2346,3 +2346,86 @@ fn tier1_orchestration_fencing_and_overlap_guard() {
     .unwrap();
     assert_eq!(d2["worker_name"], "w2");
 }
+
+#[test]
+fn tier1_agent_explain_live_offline_and_osc_7501_7577() {
+    let d = Daemon::new("tier1-explain-osc");
+
+    // 1. Offline explain from a captured screen file without contacting a session.
+    let capture_path = d.dir.join("captured-screen.txt");
+    fs::write(
+        &capture_path,
+        "Do you want to proceed with this edit?\n❯ 1. Yes\n  2. No\n",
+    )
+    .unwrap();
+    let offline: serde_json::Value = serde_json::from_str(&d.ok(&[
+        "agent",
+        "explain",
+        "--file",
+        capture_path.to_str().unwrap(),
+        "--title",
+        "✳ demo",
+        "--agent",
+        "claude",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(offline["mode"], "offline");
+    assert_eq!(offline["inferred_state"], "waiting");
+    assert_eq!(offline["screen"]["menu_hit"], "waiting");
+    assert_eq!(offline["screen"]["title_state"], "done");
+
+    // 2. Live session emitting OSC 7501 status + OSC 7577 resume argv.
+    let sid = d
+        .ok(&[
+            "new",
+            "--",
+            "/bin/sh",
+            "-c",
+            r#"printf '\033]7501;working\007\033]7577;["claude","--resume","osc-sess-42"]\007'; sleep 30"#,
+        ])
+        .trim()
+        .to_owned();
+
+    // Poll until monitor applies the OSC 7501 + OSC 7577 signals (100ms tick).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut explained = serde_json::Value::Null;
+    while Instant::now() < deadline {
+        let out = d.ok(&["agent", "explain", &sid, "--json"]);
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        if v["state"] == "working" && v["osc_status"] == "working" {
+            explained = v;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(explained["mode"], "live");
+    assert_eq!(explained["state"], "working");
+    assert_eq!(explained["osc_status"], "working");
+    assert_eq!(
+        explained["osc_resume_argv"],
+        serde_json::json!(["claude", "--resume", "osc-sess-42"])
+    );
+
+    // 3. Rules status & reload work over IPC and fail closed when installing without pubkey.
+    let status: serde_json::Value =
+        serde_json::from_str(&d.ok(&["agent", "rules", "status", "--json"])).unwrap();
+    assert_eq!(status["status"]["source"], "builtin");
+    assert_eq!(status["status"]["has_public_key"], false);
+    let reloaded: serde_json::Value =
+        serde_json::from_str(&d.ok(&["agent", "rules", "reload", "--json"])).unwrap();
+    assert_eq!(reloaded["status"]["source"], "builtin");
+
+    let bogus = d.dir.join("bogus.signed");
+    fs::write(&bogus, b"not-a-valid-signed-bundle").unwrap();
+    let failed = d.run(&[
+        "agent",
+        "rules",
+        "update",
+        "--file",
+        bogus.to_str().unwrap(),
+    ]);
+    assert!(!failed.status.success());
+
+    d.ok(&["kill", &sid]);
+}

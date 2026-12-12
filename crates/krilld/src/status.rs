@@ -69,6 +69,15 @@ impl Record {
     }
 }
 
+/// Memory-only per-session diagnostic trace exposed by `krill agent explain`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ExplainMeta {
+    pub last_hook_event: Option<String>,
+    pub last_hook_unix_ns: u64,
+    pub osc_status: Option<crate::term::OscStatus>,
+    pub osc_active: bool,
+}
+
 /// krilld 전체에 하나.
 #[derive(Debug)]
 pub struct Statuses {
@@ -81,6 +90,8 @@ pub struct Statuses {
     /// 마지막 턴이 프로바이더 오류(예: Antigravity `Stop` + `terminationReason: "ERROR"`)로 끝났을 때의 오류 문구.
     /// 저장하지 않는다(`agent-state` v1 형식 유지).
     turn_errors: Mutex<BTreeMap<SessionId, String>>,
+    /// Memory-only explain metadata (last hook event name, OSC 7501 status).
+    explain_meta: Mutex<BTreeMap<SessionId, ExplainMeta>>,
 }
 
 const STATUS_SAVE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -103,6 +114,7 @@ impl Statuses {
             map: Mutex::new(map),
             subagents: Mutex::default(),
             turn_errors: Mutex::default(),
+            explain_meta: Mutex::default(),
         }
     }
 
@@ -155,6 +167,7 @@ impl Statuses {
         let mut next = lock(&self.map).clone();
         let mut n = 0;
         let mut error_updates: Vec<(SessionId, Option<String>)> = Vec::new();
+        let mut hook_meta_updates: Vec<(SessionId, Option<String>, u64)> = Vec::new();
         for &(session, e) in events {
             let state = if let Some(state) = normalize(&e.payload) {
                 state
@@ -181,6 +194,10 @@ impl Statuses {
             r.set(state, Source::Hook, e.id.unix_ns);
             r.status.agent.clone_from(&e.agent);
             r.last.push(e.id);
+            let event_name = serde_json::from_slice::<Fields>(&e.payload)
+                .ok()
+                .and_then(|f| f.hook_event_name);
+            hook_meta_updates.push((session, event_name, e.id.unix_ns));
             if state == AgentState::Done && is_agy_stop_failed(&e.payload) {
                 let msg =
                     agy_stop_error_message(&e.payload).unwrap_or_else(|| "Turn failed".to_owned());
@@ -213,14 +230,107 @@ impl Statuses {
                     }
                 }
             }
+            let mut meta = lock(&self.explain_meta);
+            for (session, event_name, unix_ns) in hook_meta_updates {
+                let entry = meta.entry(session).or_default();
+                entry.last_hook_event = event_name;
+                entry.last_hook_unix_ns = unix_ns;
+                entry.osc_active = false;
+            }
         }
         Ok(n)
+    }
+
+    /// Snapshot memory-only explain metadata for `session`.
+    pub(crate) fn explain_meta(&self, session: SessionId) -> ExplainMeta {
+        lock(&self.explain_meta)
+            .get(&session)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Apply a live OSC 7501 program status signal additively.
+    /// Never overrides `Source::Process` or `Source::Hook` so hook-backed agents are unaffected.
+    pub(crate) fn apply_osc_status(
+        &self,
+        session: SessionId,
+        next: Option<crate::term::OscStatus>,
+        ns: u64,
+    ) -> bool {
+        let _commit = lock(&self.commit);
+        let was_active = {
+            let mut meta = lock(&self.explain_meta);
+            let entry = meta.entry(session).or_default();
+            entry.osc_status.clone_from(&next);
+            entry.osc_active
+        };
+        let mut map = lock(&self.map).clone();
+        if let Some(osc) = next {
+            if let Some(r) = map.get(&session)
+                && matches!(r.status.source, Some(Source::Process | Source::Hook))
+            {
+                return false;
+            }
+            let r = map.entry(session).or_insert_with(|| Record {
+                status: AgentStatus::UNKNOWN,
+                last: Vec::new(),
+                last_ns: 0,
+            });
+            let hook_ns = r.last_ns;
+            r.set(osc.state, Source::Title, ns);
+            r.last_ns = hook_ns;
+            r.status.confidence = Confidence::High;
+            *lock(&self.map) = map.clone();
+            if osc.state == AgentState::Done {
+                let mut errors = lock(&self.turn_errors);
+                match osc.detail {
+                    Some(msg) => {
+                        errors.insert(session, msg);
+                    }
+                    None => {
+                        errors.remove(&session);
+                    }
+                }
+            } else {
+                lock(&self.turn_errors).remove(&session);
+            }
+            lock(&self.explain_meta)
+                .entry(session)
+                .or_default()
+                .osc_active = true;
+            self.save_best_effort(&map);
+            true
+        } else {
+            lock(&self.explain_meta)
+                .entry(session)
+                .or_default()
+                .osc_active = false;
+            if !was_active {
+                return false;
+            }
+            if let Some(r) = map.get_mut(&session)
+                && r.status.source == Some(Source::Title)
+            {
+                r.status.state = AgentState::Unknown;
+                r.status.source = None;
+                r.status.confidence = Confidence::Low;
+                r.status.since_unix_ns = ns;
+                *lock(&self.map) = map.clone();
+                lock(&self.turn_errors).remove(&session);
+                self.save_best_effort(&map);
+                return true;
+            }
+            false
+        }
     }
 
     /// 세션 루트 프로세스가 끝났다(holder `Exited`). 그 전에 시작한 hook 이벤트는 더는 상태를 바꾸지 않는다.
     pub fn exited(&self, session: SessionId) {
         lock(&self.subagents).remove(&session);
         lock(&self.turn_errors).remove(&session);
+        if let Some(meta) = lock(&self.explain_meta).get_mut(&session) {
+            meta.osc_active = false;
+        }
         let _commit = lock(&self.commit);
         let mut map = lock(&self.map).clone();
         let r = map.entry(session).or_insert_with(|| Record {
@@ -242,6 +352,13 @@ impl Statuses {
     /// finalize their active turn cleanly.
     pub fn inferred(&self, session: SessionId, evidence: detect::Evidence, ns: u64) -> bool {
         let _commit = lock(&self.commit);
+        if lock(&self.explain_meta)
+            .get(&session)
+            .is_some_and(|m| m.osc_active)
+            && !matches!(evidence.state, AgentState::Waiting | AgentState::Blocked)
+        {
+            return false;
+        }
         let prev_state = {
             let map = lock(&self.map);
             if let Some(r) = map.get(&session) {
@@ -304,6 +421,7 @@ impl Statuses {
     pub fn remove(&self, session: SessionId) {
         lock(&self.subagents).remove(&session);
         lock(&self.turn_errors).remove(&session);
+        lock(&self.explain_meta).remove(&session);
         let _commit = lock(&self.commit);
         let mut map = lock(&self.map).clone();
         if map.remove(&session).is_some() {
@@ -315,6 +433,7 @@ impl Statuses {
     /// `live`에 없는 세션의 상태를 버린다(krilld 기동 때: 그사이 사라진 세션).
     pub fn retain(&self, live: &[SessionId]) {
         lock(&self.turn_errors).retain(|id, _| live.contains(id));
+        lock(&self.explain_meta).retain(|id, _| live.contains(id));
         let _commit = lock(&self.commit);
         let mut map = lock(&self.map).clone();
         let before = map.len();

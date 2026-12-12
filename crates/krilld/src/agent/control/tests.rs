@@ -1762,3 +1762,84 @@ fn repair_agy_hijacked_binding_restores_parent_and_prunes_poisoned_cleared() {
 
     fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn tier1_signed_rules_install_hot_reload_and_anti_rollback() {
+    let dir = std::env::temp_dir().join(format!("tier1-rules-hotpatch-{}", std::process::id()));
+    fs::remove_dir_all(&dir).ok();
+    fs::create_dir_all(&dir).unwrap();
+    let control = Control::new(Some(&dir));
+
+    // Without agent-rules.pub, install fails closed.
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let mut pub_hex = String::with_capacity(64);
+    for b in key.public_key().as_ref() {
+        use std::fmt::Write as _;
+        write!(&mut pub_hex, "{b:02x}").unwrap();
+    }
+    let sign = |payload: &str| {
+        let sig: [u8; 64] = key.sign(payload.as_bytes()).as_ref().try_into().unwrap();
+        krill_proto::agent::rules::pack(payload.as_bytes(), &sig).unwrap()
+    };
+
+    let v2 = sign(
+        r#"
+version = 1
+serial = 2
+published_at = "2026-12-12T00:00:00Z"
+
+[screen]
+waiting_phrases = ["confirm deploy"]
+
+[agent.custom_tool]
+name = "Custom"
+launch = ["custom-tool"]
+"#,
+    );
+    assert!(control.install_signed_rules(&v2).is_err());
+
+    // Configure trust anchor and install serial 2.
+    fs::write(dir.join(PUBLIC_KEY_FILE_NAME), format!("{pub_hex}\n")).unwrap();
+    let reply = control.install_signed_rules(&v2).unwrap();
+    assert!(reply.updated);
+    assert_eq!(reply.status.source, RulesSourceKind::Signed);
+    assert_eq!(reply.status.serial, 2);
+    assert_eq!(reply.status.signed_profiles, 1);
+    assert!(
+        control
+            .agents()
+            .unwrap()
+            .profiles
+            .contains_key("custom_tool")
+    );
+
+    // Anti-rollback rejects serial 1 while keeping serial 2 live.
+    let v1 = sign("version = 1\nserial = 1\n");
+    let err = control.install_signed_rules(&v1).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(control.rules_status().serial, 2);
+
+    // Tampered signature is rejected and keeps serial 2 intact.
+    let mut tampered = v2.clone();
+    *tampered.last_mut().unwrap() ^= 0xff;
+    assert!(control.install_signed_rules(&tampered).is_err());
+    assert_eq!(control.rules_status().serial, 2);
+
+    // OSC 7577 resume argv persists atomically and clears on forget.
+    control
+        .remember_osc_resume_argv(
+            SessionId(77),
+            Some(vec!["claude".into(), "--resume".into(), "abc".into()]),
+        )
+        .unwrap();
+    assert_eq!(
+        control.osc_resume_argv(SessionId(77)),
+        Some(vec!["claude".into(), "--resume".into(), "abc".into()])
+    );
+    control.forget(SessionId(77));
+    assert_eq!(control.osc_resume_argv(SessionId(77)), None);
+
+    fs::remove_dir_all(dir).ok();
+}

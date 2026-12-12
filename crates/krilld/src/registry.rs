@@ -696,6 +696,174 @@ impl Registry {
         self.agents.screen_rules()
     }
 
+    pub(crate) fn remember_osc_resume_argv(&self, id: SessionId, argv: Option<Vec<String>>) {
+        if let Err(err) = self.agents.remember_osc_resume_argv(id, argv) {
+            tracing::warn!(
+                session = id.0,
+                kind = ?err.kind(),
+                "failed to persist OSC 7577 resume argv"
+            );
+        }
+    }
+
+    fn explain_agent_session(
+        &self,
+        peer: &Peer,
+        session: SessionId,
+    ) -> Result<control::AgentExplainReport, Failure> {
+        if !peer.authorize("agent-explain", session, &self.audit) {
+            return Err(Failure::Denied);
+        }
+        let (tap, root, is_exited) = {
+            let st = lock(&self.state);
+            let Some(entry) = st.sessions.get(&session) else {
+                return Err(Failure::NoSession);
+            };
+            (
+                entry.session.tap(),
+                entry.pid,
+                st.exited.contains_key(&session),
+            )
+        };
+        let mut status = self.status.get(session);
+        if is_exited {
+            status.state = control::AgentState::Exited;
+            status.source = Some(control::Source::Process);
+            status.confidence = control::Confidence::High;
+        }
+        let meta = self.status.explain_meta(session);
+        let (raw_title, screen_text) = tap.title_and_screen();
+        let screen_rules = self.agents.screen_rules();
+        let rules_status = self.agents.rules_status();
+        let screen_explain = screen_rules.explain(&raw_title, &screen_text);
+        let (_, live_osc_status) = tap.osc_status();
+        let osc_status = live_osc_status.or(meta.osc_status);
+        let (_, live_osc_resume) = tap.osc_resume_argv();
+        let osc_resume_argv = live_osc_resume
+            .or_else(|| self.agents.osc_resume_argv(session))
+            .unwrap_or_default()
+            .into_iter()
+            .take(control::MAX_EXPLAIN_ITEMS)
+            .map(|s| clip_explain_text(&s, control::MAX_EXPLAIN_TEXT))
+            .collect::<Vec<_>>();
+        let fg_pid = crate::status::effective_foreground(root, tap.foreground());
+        let foreground = fg_pid
+            .and_then(|pid| crate::sys::process_name(pid).ok())
+            .filter(|name| !name.is_empty())
+            .map(|name| clip_explain_text(&name, control::MAX_AGENT_TEXT));
+        let title =
+            (!raw_title.is_empty()).then(|| clip_explain_text(&raw_title, control::MAX_AGENT_TEXT));
+        let last_hook_event = meta
+            .last_hook_event
+            .as_deref()
+            .map(|s| clip_explain_text(s, control::MAX_AGENT_TEXT));
+        let osc_state_str = osc_status
+            .as_ref()
+            .map(|o| agent_state_label(o.state).to_owned());
+        let osc_detail = osc_status
+            .as_ref()
+            .and_then(|o| o.detail.as_deref())
+            .map(|s| clip_explain_text(s, control::MAX_AGENT_TEXT));
+        let turn_error = status
+            .turn_error
+            .as_deref()
+            .map(|s| clip_explain_text(s, control::MAX_AGENT_TEXT));
+
+        let mut notes = Vec::new();
+        match status.source {
+            Some(control::Source::Hook) => {
+                notes.push("authoritative state from agent hook".to_owned());
+                if osc_status.is_some() {
+                    notes.push("OSC 7501 signal observed but hook takes precedence".to_owned());
+                }
+            }
+            Some(control::Source::Process) => {
+                notes.push("process exit confirmed by daemon/holder".to_owned());
+            }
+            Some(control::Source::Title) if meta.osc_active => {
+                notes.push("state supplied by live OSC 7501 program status".to_owned());
+            }
+            Some(control::Source::Title) => {
+                notes.push("state inferred from terminal title rules".to_owned());
+            }
+            Some(control::Source::Screen) => {
+                notes.push("state inferred from visible screen rules".to_owned());
+            }
+            None => {
+                notes.push("no hook, OSC 7501, title, or screen rule matched yet".to_owned());
+            }
+        }
+        if rules_status.source == control::RulesSourceKind::Signed {
+            notes.push(format!(
+                "using signed rules serial {} ({} custom profiles)",
+                rules_status.serial, rules_status.signed_profiles
+            ));
+        }
+        if !osc_resume_argv.is_empty() {
+            notes.push("validated OSC 7577 resume argv persisted for cold resume".to_owned());
+        }
+
+        Ok(control::AgentExplainReport {
+            session,
+            state: status.state,
+            source: status.source,
+            confidence: status.confidence,
+            agent: clip_explain_text(&status.agent, control::MAX_AGENT_TEXT),
+            since_unix_ns: status.since_unix_ns,
+            turn_error,
+            rules: rules_status,
+            title,
+            foreground,
+            last_hook_event,
+            last_hook_unix_ns: meta.last_hook_unix_ns,
+            osc_status: osc_state_str,
+            osc_status_detail: osc_detail,
+            osc_resume_argv,
+            screen: screen_explain,
+            notes,
+        })
+    }
+
+    fn handle_agent_rules(
+        &self,
+        peer: &Peer,
+        role: Role,
+        action: control::AgentRulesRequest,
+    ) -> Result<Reply, Failure> {
+        match action {
+            control::AgentRulesRequest::Status => {
+                if !peer.scope.full() {
+                    peer.deny("agent-rules-status", &self.audit);
+                    return Err(Failure::Denied);
+                }
+                Ok(Reply::AgentRules(control::AgentRulesReply {
+                    status: self.agents.rules_status(),
+                    updated: false,
+                }))
+            }
+            control::AgentRulesRequest::Reload => {
+                if !peer.scope.full() || role == Role::Observer {
+                    peer.deny("agent-rules-reload", &self.audit);
+                    return Err(Failure::Denied);
+                }
+                Ok(Reply::AgentRules(control::AgentRulesReply {
+                    status: self.agents.reload_rules(),
+                    updated: false,
+                }))
+            }
+            control::AgentRulesRequest::Install { bytes } => {
+                if !peer.scope.full() || role == Role::Observer {
+                    peer.deny("agent-rules-install", &self.audit);
+                    return Err(Failure::Denied);
+                }
+                self.agents
+                    .install_signed_rules(&bytes)
+                    .map(Reply::AgentRules)
+                    .map_err(|e| os(&e))
+            }
+        }
+    }
+
     /// 루트가 에이전트 셸 복귀 래퍼인 세션인가([`Entry::wrapped`]).
     #[cfg(unix)]
     pub(crate) fn wrapped(&self, id: SessionId) -> bool {
@@ -1574,6 +1742,10 @@ impl Registry {
                         .map_err(|e| os(&e))
                 })
             }
+            Request::AgentExplain { session } => self
+                .explain_agent_session(peer, session)
+                .map(|report| Reply::AgentExplain(Box::new(report))),
+            Request::AgentRules(action) => self.handle_agent_rules(peer, role, action),
             Request::WaitStatus { session } => self
                 .tap(peer, session)
                 .ok_or(Failure::NoSession)
@@ -3457,7 +3629,20 @@ impl Registry {
                         revoke_bot_grant(&mut bot_launch);
                         return Err(Failure::UnknownAgent);
                     }
-                    crate::agent::login_in(state.as_deref())
+                    if let Some(osc_argv) = self.agents.osc_resume_argv(old)
+                        && let Some((prog, args)) = osc_argv.split_first()
+                    {
+                        self.agents
+                            .remember_osc_resume_argv(session, Some(osc_argv.clone()))
+                            .ok();
+                        Shell::Custom {
+                            program: prog.as_bytes().to_vec(),
+                            args: args.iter().map(|a| a.as_bytes().to_vec()).collect(),
+                        }
+                        .launch()
+                    } else {
+                        crate::agent::login_in(state.as_deref())
+                    }
                 }
                 Program::Custom { program, args } => Shell::Custom { program, args }.launch(),
                 Program::Agent { id } => {
@@ -9110,6 +9295,28 @@ fn is_terminal_control_seq(payload: &[u8]) -> bool {
     false
 }
 
+fn clip_explain_text(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    input.get(..end).unwrap_or_default().to_owned()
+}
+
+const fn agent_state_label(state: control::AgentState) -> &'static str {
+    match state {
+        control::AgentState::Unknown => "unknown",
+        control::AgentState::Working => "working",
+        control::AgentState::Waiting => "waiting",
+        control::AgentState::Blocked => "blocked",
+        control::AgentState::Done => "done",
+        control::AgentState::Exited => "exited",
+    }
+}
+
 fn read_only(req: &Request) -> bool {
     matches!(
         req,
@@ -9124,6 +9331,8 @@ fn read_only(req: &Request) -> bool {
             | Request::Sidebar
             | Request::AgentLaunch { .. }
             | Request::AgentSettings { permission: None }
+            | Request::AgentExplain { .. }
+            | Request::AgentRules(control::AgentRulesRequest::Status)
             | Request::Cold { .. }
             | Request::Resources(Action::Query)
             | Request::GitWatch(_)

@@ -228,3 +228,85 @@ fn codex_pending_questions_require_the_queue_footer() {
     );
     assert!(!has_pending_question(&old));
 }
+
+#[test]
+fn tier1_signed_rules_serial_anti_rollback_and_explain() {
+    let k = keys();
+    let v5 = r#"
+version = 1
+serial = 5
+published_at = "2026-12-12T00:00:00Z"
+
+[screen]
+waiting_phrases = ["deploy to production"]
+"#;
+    let v4 = "version = 1\nserial = 4\n";
+    let bytes5 = sign(&k.key, v5.as_bytes());
+    let bytes4 = sign(&k.key, v4.as_bytes());
+    let parsed = load_signed_checked(&k.public, &bytes5, 5).unwrap();
+    assert_eq!(parsed.serial, 5);
+    assert_eq!(parsed.published_at.as_deref(), Some("2026-12-12T00:00:00Z"));
+    assert_eq!(
+        load_signed_checked(&k.public, &bytes4, 5).unwrap_err(),
+        RulesError::Rollback
+    );
+
+    let explained = parsed
+        .screen
+        .explain("✳ build task", "Deploy to production?\n❯ 1. Yes\n  2. No\n");
+    assert_eq!(explained.menu_hit.as_deref(), Some("waiting"));
+    assert_eq!(explained.matched_select_prefixes, vec!["❯ 1.", "2. No"]);
+    assert_eq!(
+        explained.matched_waiting_phrases,
+        vec!["deploy to production"]
+    );
+    assert_eq!(explained.title_state.as_deref(), Some("done"));
+    assert_eq!(explained.title_glyph.as_deref(), Some("✳"));
+}
+
+#[test]
+fn tier1_osc_resume_argv_validation_is_strict() {
+    assert!(validate_osc_resume_argv(&[
+        "claude".into(),
+        "--resume".into(),
+        "abc-123".into()
+    ]));
+    assert!(validate_osc_resume_argv(
+        &["/usr/local/bin/my-agent".into()]
+    ));
+    // Reject shell injection, relative path traversal, control bytes, empty argv.
+    assert!(!validate_osc_resume_argv(&[]));
+    assert!(!validate_osc_resume_argv(&["sh;rm -rf /".into()]));
+    assert!(!validate_osc_resume_argv(&["../evil".into()]));
+    assert!(!validate_osc_resume_argv(&["/bin/../sh".into()]));
+    assert!(!validate_osc_resume_argv(&[
+        "claude".into(),
+        "bad\narg".into()
+    ]));
+
+    assert_eq!(
+        parse_osc_resume_payload(&[br#"["codex","resume","id-9"]"#]),
+        Some(OscResumeUpdate::Set(vec![
+            "codex".into(),
+            "resume".into(),
+            "id-9".into()
+        ]))
+    );
+    assert_eq!(
+        parse_osc_resume_payload(&[b"claude", b"--resume", b"s1"]),
+        Some(OscResumeUpdate::Set(vec![
+            "claude".into(),
+            "--resume".into(),
+            "s1".into()
+        ]))
+    );
+    assert_eq!(
+        parse_osc_resume_payload(&[b"clear"]),
+        Some(OscResumeUpdate::Clear)
+    );
+    assert_eq!(
+        parse_osc_resume_payload(&[b""]),
+        Some(OscResumeUpdate::Clear)
+    );
+    assert_eq!(parse_osc_resume_payload(&[b"rm;ls"]), None);
+}

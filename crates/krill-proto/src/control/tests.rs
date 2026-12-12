@@ -1884,3 +1884,102 @@ fn tier1_prompt_and_lineage_wire_roundtrip_and_additive_tags() {
     assert_eq!(postcard::to_stdvec(&children_reply).unwrap()[0], 41);
     roundtrip(&children_reply);
 }
+
+#[test]
+fn tier1_pillar4_agent_explain_and_rules_wire_roundtrip() {
+    let explain_req = Request::AgentExplain {
+        session: SessionId(7),
+    };
+    assert_eq!(postcard::to_stdvec(&explain_req).unwrap()[0], 38);
+    roundtrip(&explain_req);
+
+    let rules_req = Request::AgentRules(AgentRulesRequest::Install {
+        bytes: vec![1, 2, 3, 4],
+    });
+    assert_eq!(postcard::to_stdvec(&rules_req).unwrap()[0], 39);
+    roundtrip(&rules_req);
+    roundtrip(&Request::AgentRules(AgentRulesRequest::Status));
+    roundtrip(&Request::AgentRules(AgentRulesRequest::Reload));
+
+    let explain_reply = Reply::AgentExplain(Box::new(AgentExplainReport {
+        session: SessionId(7),
+        state: AgentState::Waiting,
+        source: Some(Source::Screen),
+        confidence: Confidence::Medium,
+        agent: "claude".into(),
+        since_unix_ns: 123_456,
+        turn_error: None,
+        rules: AgentRulesStatus {
+            source: RulesSourceKind::Signed,
+            serial: 4,
+            published_at: Some("2026-12-12T00:00:00Z".into()),
+            has_public_key: true,
+            signed_profiles: 2,
+            last_error: None,
+        },
+        title: Some("✳ demo".into()),
+        foreground: Some("claude".into()),
+        last_hook_event: Some("Stop".into()),
+        last_hook_unix_ns: 99_000,
+        osc_status: Some("waiting".into()),
+        osc_status_detail: Some("approval needed".into()),
+        osc_resume_argv: vec!["claude".into(), "--resume".into(), "sess-1".into()],
+        screen: ScreenExplain {
+            menu_hit: Some("waiting".into()),
+            matched_select_prefixes: vec!["❯ 1.".into()],
+            matched_blocked_phrases: Vec::new(),
+            matched_waiting_phrases: vec!["do you want to proceed".into()],
+            matched_waiting_combo: false,
+            is_prompt: false,
+            has_pending_question: false,
+            title_state: Some("done".into()),
+            title_glyph: Some("✳".into()),
+        },
+        notes: vec!["hook did not override".into()],
+    }));
+    assert_eq!(postcard::to_stdvec(&explain_reply).unwrap()[0], 42);
+    roundtrip(&explain_reply);
+
+    // Also test all-None / empty variant to guard against any accidental skip_serializing_if.
+    let empty_explain = Reply::AgentExplain(Box::new(AgentExplainReport {
+        session: SessionId(1),
+        state: AgentState::Unknown,
+        source: None,
+        confidence: Confidence::Low,
+        agent: String::new(),
+        since_unix_ns: 0,
+        turn_error: None,
+        rules: AgentRulesStatus {
+            source: RulesSourceKind::Builtin,
+            serial: 0,
+            published_at: None,
+            has_public_key: false,
+            signed_profiles: 0,
+            last_error: None,
+        },
+        title: None,
+        foreground: None,
+        last_hook_event: None,
+        last_hook_unix_ns: 0,
+        osc_status: None,
+        osc_status_detail: None,
+        osc_resume_argv: Vec::new(),
+        screen: ScreenExplain::default(),
+        notes: Vec::new(),
+    }));
+    roundtrip(&empty_explain);
+
+    let rules_reply = Reply::AgentRules(AgentRulesReply {
+        status: AgentRulesStatus {
+            source: RulesSourceKind::Builtin,
+            serial: 0,
+            published_at: None,
+            has_public_key: false,
+            signed_profiles: 0,
+            last_error: Some("bad signature".into()),
+        },
+        updated: false,
+    });
+    assert_eq!(postcard::to_stdvec(&rules_reply).unwrap()[0], 43);
+    roundtrip(&rules_reply);
+}

@@ -29,6 +29,9 @@ use super::{Agents, Profile};
 pub const RULES_FILE_NAME: &str = "agent-rules.signed";
 /// 신뢰 앵커(공개키 hex 64자) 파일 이름. 없으면 서명 규칙을 쓰지 않고 내장 규칙만 쓴다.
 pub const PUBLIC_KEY_FILE_NAME: &str = "agent-rules.pub";
+/// 기본 원격 서명 규칙 배포 URL(MK-091).
+pub const DEFAULT_RULES_URL: &str =
+    "https://github.com/craftowen/krill/releases/latest/download/agent-rules.signed";
 /// 서명 파일 전체 상한.
 pub const MAX_SIGNED_BYTES: usize = 64 * 1024;
 /// 페이로드(TOML) 상한.
@@ -64,6 +67,8 @@ pub enum RulesError {
     UnsupportedVersion,
     /// 프로필·문구 수나 길이가 상한을 넘는다.
     OverLimit,
+    /// 설치된 시리얼보다 낮은 시리얼로 되돌리려 한다(안티 롤백).
+    Rollback,
 }
 
 impl fmt::Display for RulesError {
@@ -75,6 +80,7 @@ impl fmt::Display for RulesError {
             Self::BadPayload => f.write_str("signed rules payload unreadable"),
             Self::UnsupportedVersion => f.write_str("signed rules version unsupported"),
             Self::OverLimit => f.write_str("signed rules exceed entry limit"),
+            Self::Rollback => f.write_str("signed rules serial rollback rejected"),
         }
     }
 }
@@ -283,6 +289,120 @@ impl ScreenRules {
                 || trimmed.starts_with("> Plan mode:")
         })
     }
+
+    /// Explain why a screen/title matches (or does not match) these rules.
+    /// Shared by live `krill agent explain <id>` and offline `krill agent explain --file`.
+    #[must_use]
+    pub fn explain(&self, title: &str, screen: &str) -> crate::control::ScreenExplain {
+        let mut matched_select_prefixes = Vec::new();
+        for line in screen.lines() {
+            let trimmed =
+                line.trim_start_matches(|c: char| c.is_whitespace() || c == '│' || c == '┃');
+            for prefix in &self.select_prefixes {
+                if trimmed.starts_with(prefix.as_str())
+                    && !matched_select_prefixes.iter().any(|p| p == prefix)
+                    && matched_select_prefixes.len() < crate::control::MAX_EXPLAIN_ITEMS
+                {
+                    matched_select_prefixes.push(prefix.clone());
+                }
+            }
+        }
+        let lower = screen.to_lowercase();
+        let matched_blocked_phrases: Vec<String> = self
+            .blocked_phrases
+            .iter()
+            .filter(|phrase| lower.contains(&phrase.to_lowercase()))
+            .take(crate::control::MAX_EXPLAIN_ITEMS)
+            .cloned()
+            .collect();
+        let matched_waiting_phrases: Vec<String> = self
+            .waiting_phrases
+            .iter()
+            .filter(|phrase| lower.contains(&phrase.to_lowercase()))
+            .take(crate::control::MAX_EXPLAIN_ITEMS)
+            .cloned()
+            .collect();
+        let matched_waiting_combo = !self.waiting_combo.is_empty()
+            && self
+                .waiting_combo
+                .iter()
+                .all(|phrase| lower.contains(&phrase.to_lowercase()));
+        let menu_hit = self.menu_hit(screen).map(|hit| match hit {
+            MenuHit::Blocked => "blocked".to_owned(),
+            MenuHit::Waiting => "waiting".to_owned(),
+        });
+        let (title_state, title_glyph) = self.explain_title(title);
+        crate::control::ScreenExplain {
+            menu_hit,
+            matched_select_prefixes,
+            matched_blocked_phrases,
+            matched_waiting_phrases,
+            matched_waiting_combo,
+            is_prompt: self.is_prompt(screen),
+            has_pending_question: has_pending_question(screen),
+            title_state,
+            title_glyph,
+        }
+    }
+
+    fn explain_title(&self, title: &str) -> (Option<String>, Option<String>) {
+        let title = title.trim();
+        if title.is_empty() {
+            return (None, None);
+        }
+        if title == "π !" || title.starts_with("π ! ") {
+            return (Some("waiting".to_owned()), Some("π !".to_owned()));
+        }
+        let mut chars = title.chars();
+        if let Some(glyph) = chars.next()
+            && chars.as_str().starts_with(char::is_whitespace)
+        {
+            let glyph_str = glyph.to_string();
+            if glyph == self.done_glyph || glyph == '◇' {
+                return (Some("done".to_owned()), Some(glyph_str));
+            }
+            if self.waiting_glyphs.contains(&glyph) {
+                return (Some("waiting".to_owned()), Some(glyph_str));
+            }
+            if self.working_glyphs.contains(&glyph) || self.spinner_glyphs.contains(&glyph) {
+                return (Some("working".to_owned()), Some(glyph_str));
+            }
+        }
+        let lower = title.to_ascii_lowercase();
+        if let Some(rest) = lower
+            .strip_prefix("[ ! ]")
+            .or_else(|| lower.strip_prefix("[ . ]"))
+            && rest.trim_start().starts_with("action required")
+        {
+            return (
+                Some("waiting".to_owned()),
+                Some("action required".to_owned()),
+            );
+        }
+        if (lower.contains("action required") || lower.contains("permission"))
+            && [
+                "claude",
+                "codex",
+                "agy",
+                "antigravity",
+                "gemini",
+                "cursor",
+                "opencode",
+                "pi",
+                "copilot",
+                "aider",
+                "kimi",
+                "qwen",
+                "droid",
+                "hermes",
+            ]
+            .iter()
+            .any(|agent| lower.contains(agent))
+        {
+            return (Some("waiting".to_owned()), None);
+        }
+        (None, None)
+    }
 }
 
 /// 서명 페이로드. `[agent.<id>]`는 [`Agents`]와 같은 모양이다.
@@ -290,6 +410,12 @@ impl ScreenRules {
 pub struct RulesPayload {
     #[serde(default)]
     pub version: u32,
+    /// 단조 증가하는 배포 시리얼(안티 롤백). 구 페이로드는 0으로 읽힌다.
+    #[serde(default)]
+    pub serial: u64,
+    /// 배포 시각 문자열(예: RFC 3339). 표시용 메타데이터.
+    #[serde(default)]
+    pub published_at: Option<String>,
     #[serde(default)]
     pub screen: ScreenRules,
     #[serde(default, rename = "agent")]
@@ -355,7 +481,27 @@ pub fn load_signed(public: &PublicKey, bytes: &[u8]) -> Result<RulesPayload, Rul
     Ok(parsed)
 }
 
+/// 서명 파일 바이트를 검증하고 시리얼 하한(`min_serial`)까지 검사한다(안티 롤백).
+pub fn load_signed_checked(
+    public: &PublicKey,
+    bytes: &[u8],
+    min_serial: u64,
+) -> Result<RulesPayload, RulesError> {
+    let parsed = load_signed(public, bytes)?;
+    if parsed.serial < min_serial {
+        return Err(RulesError::Rollback);
+    }
+    Ok(parsed)
+}
+
 fn check_limits(payload: &RulesPayload) -> Result<(), RulesError> {
+    if payload
+        .published_at
+        .as_ref()
+        .is_some_and(|s| s.len() > MAX_RULE_TEXT || s.chars().any(char::is_control))
+    {
+        return Err(RulesError::OverLimit);
+    }
     if payload.profiles.len() > MAX_SIGNED_PROFILES {
         return Err(RulesError::OverLimit);
     }
@@ -415,6 +561,130 @@ fn nibble(byte: u8) -> Option<u8> {
         b'A'..=b'F' => Some(byte.saturating_sub(b'A').saturating_add(10)),
         _ => None,
     }
+}
+
+/// Maximum number of argv elements accepted via OSC 7577 program resume announcements.
+pub const MAX_OSC_RESUME_ARGS: usize = 32;
+/// Maximum byte length of a single OSC 7577 argument.
+pub const MAX_OSC_RESUME_ARG_BYTES: usize = 512;
+
+/// Validate a program-declared resume argv received via OSC 7577.
+///
+/// Rejects empty argv, shell metacharacters or control bytes in the program path, relative path
+/// traversal (`..`), and overlong argument lists so cold resume never executes untrusted shell code.
+#[must_use]
+pub fn validate_osc_resume_argv(argv: &[String]) -> bool {
+    if argv.is_empty() || argv.len() > MAX_OSC_RESUME_ARGS {
+        return false;
+    }
+    let Some(prog) = argv.first() else {
+        return false;
+    };
+    if prog.is_empty() || prog.len() > 256 {
+        return false;
+    }
+    if prog.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                ';' | '&'
+                    | '|'
+                    | '$'
+                    | '`'
+                    | '>'
+                    | '<'
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
+                    | '*'
+                    | '?'
+                    | '\''
+                    | '"'
+            )
+    }) {
+        return false;
+    }
+    let is_simple_name = !prog.contains('/') && !prog.contains('\\') && prog != "." && prog != "..";
+    let is_safe_abs = std::path::Path::new(prog).is_absolute()
+        && !std::path::Path::new(prog)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+    if !is_simple_name && !is_safe_abs {
+        return false;
+    }
+    let basename = std::path::Path::new(prog)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(prog)
+        .to_ascii_lowercase();
+    if matches!(
+        basename.as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "dash"
+            | "fish"
+            | "ksh"
+            | "csh"
+            | "tcsh"
+            | "cmd"
+            | "cmd.exe"
+            | "powershell"
+            | "powershell.exe"
+            | "pwsh"
+            | "osascript"
+    ) {
+        return false;
+    }
+    argv.iter()
+        .skip(1)
+        .all(|arg| arg.len() <= MAX_OSC_RESUME_ARG_BYTES && !arg.chars().any(char::is_control))
+}
+
+/// Parsed result of an OSC 7577 (`\x1b]7577;<payload>\x07`) announcement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OscResumeUpdate {
+    Clear,
+    Set(Vec<String>),
+}
+
+/// Parse OSC 7577 (`\x1b]7577;<payload>\x07`) parameters.
+///
+/// Returns `Some(OscResumeUpdate::Clear)` on explicit clear (`""` or `"clear"`),
+/// `Some(OscResumeUpdate::Set(argv))` on a validated resume argv (JSON array or `;`-delimited tokens),
+/// or `None` if malformed/rejected.
+#[must_use]
+pub fn parse_osc_resume_payload(params: &[&[u8]]) -> Option<OscResumeUpdate> {
+    if params.is_empty() {
+        return Some(OscResumeUpdate::Clear);
+    }
+    if let [single] = params {
+        let text = std::str::from_utf8(single).ok()?.trim();
+        if text.is_empty() || text.eq_ignore_ascii_case("clear") {
+            return Some(OscResumeUpdate::Clear);
+        }
+        if text.starts_with('[') {
+            let parsed: Vec<String> = serde_json::from_str(text).ok()?;
+            return validate_osc_resume_argv(&parsed).then_some(OscResumeUpdate::Set(parsed));
+        }
+        let argv = vec![text.to_owned()];
+        return validate_osc_resume_argv(&argv).then_some(OscResumeUpdate::Set(argv));
+    }
+    let joined = params.join(&b';');
+    if let Ok(text) = std::str::from_utf8(&joined) {
+        let trimmed = text.trim();
+        if trimmed.starts_with('[') {
+            let parsed: Vec<String> = serde_json::from_str(trimmed).ok()?;
+            return validate_osc_resume_argv(&parsed).then_some(OscResumeUpdate::Set(parsed));
+        }
+    }
+    let mut argv = Vec::with_capacity(params.len());
+    for part in params {
+        let s = std::str::from_utf8(part).ok()?;
+        argv.push(s.to_owned());
+    }
+    validate_osc_resume_argv(&argv).then_some(OscResumeUpdate::Set(argv))
 }
 
 #[cfg(test)]

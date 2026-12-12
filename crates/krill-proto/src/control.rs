@@ -295,6 +295,12 @@ pub enum Request {
     CreateManaged(CreateManagedRequest),
     /// Poll child sessions bound to a parent session (`krill wait --children all|any`).
     WaitChildren(WaitChildrenRequest),
+    /// Live diagnostic breakdown of why a session has its current agent state (Tier 1 Pillar 4).
+    AgentExplain {
+        session: SessionId,
+    },
+    /// Inspect, reload, or atomically install Ed25519-signed agent rules (MK-091 / Tier 1 Pillar 4).
+    AgentRules(AgentRulesRequest),
 }
 
 /// Default maximum wait for human typing / unsent composer draft before injecting a prompt.
@@ -1563,6 +1569,129 @@ pub enum Reply {
     ManagedCreated(ManagedCreatedReply),
     /// [`Request::WaitChildren`]의 응답.
     ChildrenStatus(ChildrenStatusReply),
+    /// [`Request::AgentExplain`]의 응답.
+    AgentExplain(Box<AgentExplainReport>),
+    /// [`Request::AgentRules`]의 응답.
+    AgentRules(AgentRulesReply),
+}
+
+/// Maximum number of diagnostic string entries attached to an explain trace.
+pub const MAX_EXPLAIN_ITEMS: usize = 64;
+/// Maximum byte length of one diagnostic string entry.
+pub const MAX_EXPLAIN_TEXT: usize = 512;
+
+/// Source of the currently active agent screen/profile ruleset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RulesSourceKind {
+    Builtin,
+    Signed,
+}
+
+impl RulesSourceKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Builtin => "builtin",
+            Self::Signed => "signed",
+        }
+    }
+}
+
+/// Active signed/builtin agent rules metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRulesStatus {
+    pub source: RulesSourceKind,
+    pub serial: u64,
+    #[serde(default, deserialize_with = "optional_agent_text")]
+    pub published_at: Option<String>,
+    pub has_public_key: bool,
+    pub signed_profiles: u32,
+    #[serde(default, deserialize_with = "optional_agent_text")]
+    pub last_error: Option<String>,
+}
+
+/// Request payload for [`Request::AgentRules`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentRulesRequest {
+    Status,
+    Reload,
+    Install {
+        #[serde(deserialize_with = "signed_rules_bytes")]
+        bytes: Vec<u8>,
+    },
+}
+
+/// Reply payload for [`Reply::AgentRules`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRulesReply {
+    pub status: AgentRulesStatus,
+    pub updated: bool,
+}
+
+/// Pure screen/title rule match breakdown shared between live daemon and offline CLI.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenExplain {
+    #[serde(default, deserialize_with = "optional_agent_text")]
+    pub menu_hit: Option<String>,
+    #[serde(default, deserialize_with = "bounded_explain_strings")]
+    pub matched_select_prefixes: Vec<String>,
+    #[serde(default, deserialize_with = "bounded_explain_strings")]
+    pub matched_blocked_phrases: Vec<String>,
+    #[serde(default, deserialize_with = "bounded_explain_strings")]
+    pub matched_waiting_phrases: Vec<String>,
+    pub matched_waiting_combo: bool,
+    pub is_prompt: bool,
+    pub has_pending_question: bool,
+    #[serde(default, deserialize_with = "optional_agent_text")]
+    pub title_state: Option<String>,
+    #[serde(default, deserialize_with = "optional_agent_text")]
+    pub title_glyph: Option<String>,
+}
+
+/// Live diagnostic report for [`Request::AgentExplain`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentExplainReport {
+    pub session: SessionId,
+    pub state: AgentState,
+    pub source: Option<Source>,
+    pub confidence: Confidence,
+    #[serde(default, deserialize_with = "agent_text")]
+    pub agent: String,
+    pub since_unix_ns: u64,
+    #[serde(default, deserialize_with = "optional_agent_text")]
+    pub turn_error: Option<String>,
+    pub rules: AgentRulesStatus,
+    #[serde(default, deserialize_with = "optional_agent_text")]
+    pub title: Option<String>,
+    #[serde(default, deserialize_with = "optional_agent_text")]
+    pub foreground: Option<String>,
+    #[serde(default, deserialize_with = "optional_agent_text")]
+    pub last_hook_event: Option<String>,
+    pub last_hook_unix_ns: u64,
+    #[serde(default, deserialize_with = "optional_agent_text")]
+    pub osc_status: Option<String>,
+    #[serde(default, deserialize_with = "optional_agent_text")]
+    pub osc_status_detail: Option<String>,
+    #[serde(default, deserialize_with = "bounded_explain_strings")]
+    pub osc_resume_argv: Vec<String>,
+    pub screen: ScreenExplain,
+    #[serde(default, deserialize_with = "bounded_explain_strings")]
+    pub notes: Vec<String>,
+}
+
+fn signed_rules_bytes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+    bounded::<D, u8, { crate::agent::rules::MAX_SIGNED_BYTES }>(d)
+}
+
+fn bounded_explain_strings<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<String>, D::Error> {
+    let items = bounded::<D, String, MAX_EXPLAIN_ITEMS>(d)?;
+    if items.iter().any(|s| s.len() > MAX_EXPLAIN_TEXT) {
+        return Err(serde::de::Error::custom("explain item exceeds byte limit"));
+    }
+    Ok(items)
 }
 
 fn worktree_refs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {

@@ -1454,3 +1454,114 @@ fn ris_clears_engine_title_and_allows_cold_keyframe() {
     assert_eq!(engine.screen().title, "");
     assert!(engine.cold_keyframe().unwrap().is_some());
 }
+
+#[test]
+fn tier1_osc_7501_and_7577_live_only_and_query_silent() {
+    use krill_proto::control::AgentState;
+
+    let look = Appearance::load(PathBuf::new());
+    let mut engine = Engine::new(WinSize { cols: 40, rows: 4 });
+
+    // Query `?` stays completely silent and leaves osc_status untouched.
+    assert!(
+        engine
+            .feed(b"\x1b]7501;?\x07", Feed::Live, &look)
+            .is_empty()
+    );
+    assert_eq!(engine.osc_status(), (0, None));
+
+    // Replay ignores OSC 7501 and OSC 7577 so cold history cannot forge live state.
+    assert!(
+        engine
+            .feed(
+                b"\x1b]7501;working\x07\x1b]7577;[\"claude\",\"--resume\",\"old\"]\x07",
+                Feed::Replay,
+                &look
+            )
+            .is_empty()
+    );
+    assert_eq!(engine.osc_status(), (0, None));
+    assert_eq!(engine.osc_resume_argv(), (0, None));
+
+    // Live OSC 7501 transitions working -> blocked -> error -> clear.
+    assert!(
+        engine
+            .feed(b"\x1b]7501;working\x07", Feed::Live, &look)
+            .is_empty()
+    );
+    assert_eq!(
+        engine.osc_status(),
+        (
+            1,
+            Some(OscStatus {
+                state: AgentState::Working,
+                detail: None,
+            })
+        )
+    );
+    assert!(
+        engine
+            .feed(
+                b"\x1b]7501;error;detail=build failed\x07",
+                Feed::Live,
+                &look
+            )
+            .is_empty()
+    );
+    assert_eq!(
+        engine.osc_status(),
+        (
+            2,
+            Some(OscStatus {
+                state: AgentState::Done,
+                detail: Some("build failed".into()),
+            })
+        )
+    );
+    assert!(
+        engine
+            .feed(b"\x1b]7501;clear\x07", Feed::Live, &look)
+            .is_empty()
+    );
+    assert_eq!(engine.osc_status(), (3, None));
+
+    // Live OSC 7577 rejects shells and traversal paths, accepts validated agent argv.
+    assert!(
+        engine
+            .feed(b"\x1b]7577;[\"sh\",\"-c\",\"id\"]\x07", Feed::Live, &look)
+            .is_empty()
+    );
+    assert_eq!(engine.osc_resume_argv(), (0, None));
+    assert!(
+        engine
+            .feed(
+                b"\x1b]7577;[\"claude\",\"--resume\",\"sess-9\"]\x07",
+                Feed::Live,
+                &look
+            )
+            .is_empty()
+    );
+    assert_eq!(
+        engine.osc_resume_argv(),
+        (
+            1,
+            Some(vec!["claude".into(), "--resume".into(), "sess-9".into()])
+        )
+    );
+    assert!(
+        engine
+            .feed(
+                b"\x1b]7577;[\"/bin/../sh\",\"-c\",\"id\"]\x07",
+                Feed::Live,
+                &look
+            )
+            .is_empty()
+    );
+    assert_eq!(engine.osc_resume_argv().0, 1);
+    assert!(
+        engine
+            .feed(b"\x1b]7577;clear\x07", Feed::Live, &look)
+            .is_empty()
+    );
+    assert_eq!(engine.osc_resume_argv(), (2, None));
+}
