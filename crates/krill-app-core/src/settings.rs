@@ -7772,7 +7772,6 @@ impl SettingsView {
                 )
                 .into_any_element(),
         ];
-        rows.extend(terminal_rows);
         rows.push(
             crate::ui::group_row()
                 .child(search_focus.label(
@@ -7794,6 +7793,7 @@ impl SettingsView {
                 )
                 .into_any_element(),
         );
+        rows.extend(terminal_rows);
         div()
             .flex()
             .flex_col()

@@ -1697,7 +1697,18 @@ pub(crate) fn send_session_line(
     session_id: u64,
     line: &str,
 ) -> std::result::Result<(), String> {
-    send(target, &session_line_args(session_id, line, true)).map_err(|e| e.text)
+    let mut args = vec![
+        OsString::from(session_id.to_string()),
+        OsString::from("--enter"),
+        OsString::from("--wait-submit=0.5"),
+        OsString::from("--activity-gate"),
+        OsString::from("0"),
+    ];
+    if !line.is_empty() {
+        args.push(OsString::from("--"));
+        args.push(OsString::from(line));
+    }
+    send(target, &args).map_err(|e| e.text)
 }
 
 fn session_line_args(session_id: u64, line: &str, wait_submit: bool) -> Vec<OsString> {

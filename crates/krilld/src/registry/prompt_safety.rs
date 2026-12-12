@@ -10,9 +10,8 @@ use std::time::{Duration, Instant};
 use krill_proto::SessionId;
 use krill_proto::control::{
     self, AgentState, ChildSessionStatus, ChildrenStatusReply, CreateManagedRequest,
-    DEFAULT_ACTIVITY_GATE_MS, DEFAULT_NOTES_QUIET_MS, Failure, MAX_DRAFT_WAIT_MS,
-    ManagedCreatedReply, PromptReceipt, PromptStage, Reply, SendPromptRequest, WaitChildrenMode,
-    WaitChildrenRequest,
+    DEFAULT_NOTES_QUIET_MS, Failure, MAX_DRAFT_WAIT_MS, ManagedCreatedReply, PromptReceipt,
+    PromptStage, Reply, SendPromptRequest, WaitChildrenMode, WaitChildrenRequest,
 };
 use krill_proto::holder::{FromHolder, ToHolder};
 use serde::{Deserialize, Serialize};
@@ -344,11 +343,7 @@ impl Registry {
         let wait_submit_ms = req.wait_submit_ms.min(MAX_WAIT_SUBMIT_MS);
         let draft_wait_ms = req.draft_wait_ms.min(MAX_DRAFT_WAIT_MS);
         let notes_quiet_ms = req.notes_quiet_ms.min(MAX_DRAFT_WAIT_MS);
-        let activity_gate_ms = if req.activity_gate_ms == 0 {
-            DEFAULT_ACTIVITY_GATE_MS
-        } else {
-            req.activity_gate_ms.min(MAX_WAIT_SUBMIT_MS)
-        };
+        let activity_gate_ms = req.activity_gate_ms.min(MAX_WAIT_SUBMIT_MS);
 
         match self
             .prompt_ledger
@@ -599,8 +594,12 @@ impl Registry {
     ) -> (PromptStage, Vec<String>) {
         let now = Instant::now();
         let observe_deadline = now + Duration::from_millis(u64::from(wait_submit_ms));
-        let gate_deadline =
-            observe_deadline.min(now + Duration::from_millis(u64::from(activity_gate_ms)));
+        let gate_enabled = activity_gate_ms > 0;
+        let gate_deadline = if gate_enabled {
+            observe_deadline.min(now + Duration::from_millis(u64::from(activity_gate_ms)))
+        } else {
+            observe_deadline
+        };
         let initial_status = self.status.get(session);
         let is_agent =
             !initial_status.agent.is_empty() || initial_status.state != AgentState::Unknown;
@@ -624,10 +623,10 @@ impl Registry {
                         vec!["agent immediately requested approval/input (blocked)".to_owned()],
                     );
                 }
-                if was_working && p.end > before_end {
+                if (was_working || !gate_enabled) && p.end > before_end {
                     return (PromptStage::TurnStarted, Vec::new());
                 }
-                if !was_working && Instant::now() >= gate_deadline {
+                if gate_enabled && !was_working && Instant::now() >= gate_deadline {
                     return (
                         PromptStage::Stalled,
                         vec![format!(
@@ -642,7 +641,7 @@ impl Registry {
             std::thread::sleep(Duration::from_millis(20));
         }
 
-        if is_agent && !was_working {
+        if is_agent && gate_enabled && !was_working {
             (
                 PromptStage::Stalled,
                 vec![format!(
