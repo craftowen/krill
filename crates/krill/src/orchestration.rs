@@ -4,6 +4,7 @@
 //! blocking ask/reply, and decision gates backed by `state_dir/orchestration.json`.
 
 use krill_proto::os::ffi::OsStrExt;
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -17,10 +18,11 @@ use krill_proto::daemon;
 use krill_proto::ipc::{self, ClientRole};
 use krill_proto::orchestration::{
     DEFAULT_MAX_WORKER_DEPTH, Dispatch, DispatchSessionOrigin, DispatchStatus,
-    FEAT_ORCH_SNAPSHOT_PAGE, FIRST_WORKER_DEPTH, FRAME_LIMIT_ERROR, GateStatus, MessageType,
-    NESTED_WORKER_DEPTH_EXCEEDED_CODE, OrchAction, OrchMessage, OrchResponse, OrchestrationStore,
-    Run, RunStatus, SendParams, TaskStatus, WorkerOperation, WorkerStartSpec,
-    canonical_sender_name, is_background_wake_sender, load_auto_release_enabled,
+    FEAT_ORCH_SNAPSHOT_PAGE, FIRST_WORKER_DEPTH, FRAME_LIMIT_ERROR, GateStatus, LivenessState,
+    MailDeliveryNotice, MailDeliveryStatus, MessageType, NESTED_WORKER_DEPTH_EXCEEDED_CODE,
+    OrchAction, OrchMessage, OrchResponse, OrchestrationStore, Run, RunStatus, SendParams,
+    StopOutcome, TaskStatus, WorkerFenceRecord, WorkerFencingStore, WorkerOperation,
+    WorkerStartSpec, canonical_sender_name, is_background_wake_sender, load_auto_release_enabled,
     load_configured_nested_worker_max_depth, worker_preamble,
 };
 use krill_proto::screen::Msg;
@@ -37,9 +39,9 @@ usage: krill [--host <user@host>] orchestration <subcommand> [options]
   task-create [--run <run-id>] --title <title> [--desc <text>] [--deps <t1,t2>] [--json]
   task-list [--run <run-id>] [--json]
   task-update <task-id> --status <pending|ready|dispatched|completed|failed|blocked> [--summary <text>] [--json]
-  worker-start [--spec <json|text>] [--run <run-id>] [--task <task-id>] --worker <name> [--agent <agent>] [--account <id>] [--session <id>] [--cwd <dir>] [--worktree current|<path>|new-child] [--name <name>] [--base <ref>] [--setup run|skip] [--trust-setup <hash>] [--model <str>] [--effort <minimal|low|medium|high|xhigh|max>] [--retry-of <dispatch-id>] [--retry-request <req-id>] [--depth <N>] [--max-depth <N>] [--preamble <full|minimal|none>|--no-preamble] --prompt <text> [--json]
+  worker-start [--spec <json|text>] [--run <run-id>] [--task <task-id>] --worker <name> [--agent <agent>] [--account <id>] [--session <id>] [--cwd <dir>] [--worktree current|<path>|new-child] [--name <name>] [--base <ref>] [--setup run|skip] [--trust-setup <hash>] [--model <str>] [--effort <minimal|low|medium|high|xhigh|max>] [--retry-of <dispatch-id>] [--retry-request <req-id>] [--force-overlap] [--depth <N>] [--max-depth <N>] [--preamble <full|minimal|none>|--no-preamble] --prompt <text> [--json]
     new-child requires --name, uses the enclosing worktree of --cwd (default: current directory) as parent, and does not support --host.
-  send --from <name> [--to <target>] [--type <type>] --summary <text> [--body <text>] [--run <id>] [--task <id>] [--dispatch <id>] [--outcome <succeeded|failed>] [--json]
+  send --from <name> [--to <target>] [--type <type>] --summary <text> [--body <text>] [--run <id>] [--task <id>] [--dispatch <id>] [--outcome <succeeded|failed>] [--notes-quiet <secs>] [--json]
   check [--to <name>] [--run <id>] [--types <t1,t2>] [--unread] [--ack [<delivery-id>]|--ack-ids <id1,id2,...>] [--wait [<secs>]] [--timeout-ms <N>] [--json]
   inbox [--to <name>] [--run <id>] [--all] [--json]
   ask (--from <name> [--to <target>] --summary <question> [--body <text>] | --question-id <msg-id>) [--wait] [--timeout-ms <N>] [--json]
@@ -286,6 +288,34 @@ impl<'a> OrchCtx<'a> {
                 }
             }
             other => other,
+        }
+    }
+
+    /// Loads sidecar worker fencing/liveness records via daemon IPC (with N-1/local fallback).
+    fn load_fencing(&self) -> BTreeMap<String, WorkerFenceRecord> {
+        match self.try_ipc(
+            &OrchAction::WorkerFencing { dispatch_id: None },
+            Duration::from_secs(2),
+        ) {
+            Ok(Some(OrchResponse::WorkerFencing { records })) => records
+                .into_iter()
+                .map(|r| (r.dispatch_id.clone(), r))
+                .collect(),
+            Ok(None) => {
+                if self.is_remote() {
+                    BTreeMap::new()
+                } else {
+                    WorkerFencingStore::load(self.state_dir)
+                        .map(|s| s.records)
+                        .unwrap_or_default()
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Unsupported && !self.is_remote() => {
+                WorkerFencingStore::load(self.state_dir)
+                    .map(|s| s.records)
+                    .unwrap_or_default()
+            }
+            _ => BTreeMap::new(),
         }
     }
 }
@@ -894,6 +924,7 @@ struct WorkerStartArgs {
     explicit_max_depth: Option<u32>,
     preamble_mode: PreambleMode,
     auto_create_task: bool,
+    force_overlap: bool,
     json: bool,
     child_name: Option<String>,
     worktree_options: Vec<OsString>,
@@ -919,6 +950,7 @@ const WORKER_START_FLAGS: &[&str] = &[
     "--effort",
     "--retry-of",
     "--retry-request",
+    "--force-overlap",
     "--prompt",
     "--depth",
     "--max-depth",
@@ -938,6 +970,7 @@ fn parse_worker_start(args: &[String], remote: bool) -> io::Result<WorkerStartAr
     let mut explicit_max_depth: Option<u32> = None;
     let mut preamble_mode = PreambleMode::Full;
     let mut auto_create_task = false;
+    let mut force_overlap = false;
     let mut json = false;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -1058,6 +1091,7 @@ fn parse_worker_start(args: &[String], remote: bool) -> io::Result<WorkerStartAr
             }
             "--no-preamble" => preamble_mode = PreambleMode::None,
             "--no-spawn" => spec.no_spawn = true,
+            "--force-overlap" => force_overlap = true,
             "--json" => json = true,
             _ => return Err(bad_arg(format!("unexpected argument {arg}"))),
         }
@@ -1109,10 +1143,61 @@ fn parse_worker_start(args: &[String], remote: bool) -> io::Result<WorkerStartAr
         explicit_max_depth,
         preamble_mode,
         auto_create_task,
+        force_overlap,
         json,
         child_name,
         worktree_options,
     })
+}
+
+fn check_task_overlap_fencing(
+    store: &OrchestrationStore,
+    fencing: &BTreeMap<String, WorkerFenceRecord>,
+    observed: Option<&[crate::session::ObservedSession]>,
+    run_id: &str,
+    task_id: &str,
+    force_overlap: bool,
+) -> io::Result<()> {
+    use krill_proto::control::AgentState;
+    if force_overlap {
+        return Ok(());
+    }
+    for prev in store.dispatches.iter().rev() {
+        if prev.run_id != run_id || prev.task_id.as_deref() != Some(task_id) {
+            continue;
+        }
+        let Some(sid) = prev.session_id else {
+            continue;
+        };
+        let fence = fencing.get(&prev.id);
+        let outcome = match fence.map(|f| f.stop_outcome) {
+            Some(o @ (StopOutcome::StopUnknown | StopOutcome::AbandonedFenced)) => o,
+            None if prev.status == DispatchStatus::Abandoned => StopOutcome::AbandonedFenced,
+            Some(StopOutcome::ConfirmedStopped) | None => continue,
+        };
+        let liveness = match observed {
+            Some(list) => match list.iter().find(|s| s.id == sid) {
+                None => LivenessState::Exited,
+                Some(obs)
+                    if obs.exit_code.is_some() || obs.agent_state == Some(AgentState::Exited) =>
+                {
+                    LivenessState::Exited
+                }
+                Some(_) => LivenessState::Alive,
+            },
+            None => fence.map_or(LivenessState::Unverifiable, |f| f.liveness),
+        };
+        if liveness != LivenessState::Exited {
+            return Err(bad_arg(format!(
+                "refusing overlapping worker for task {task_id}: prior dispatch {} ({}) on session {sid} is {} ({}); confirm it stopped with `worker-stop` or pass --force-overlap",
+                prev.id,
+                prev.worker_name,
+                liveness.as_str(),
+                outcome.as_str()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn cmd_worker_start_ctx(ctx: &OrchCtx<'_>, args: &[String]) -> io::Result<()> {
@@ -1123,6 +1208,7 @@ fn cmd_worker_start_ctx(ctx: &OrchCtx<'_>, args: &[String]) -> io::Result<()> {
         explicit_max_depth,
         preamble_mode,
         auto_create_task,
+        force_overlap,
         json,
         child_name,
         worktree_options,
@@ -1240,6 +1326,18 @@ fn cmd_worker_start_ctx(ctx: &OrchCtx<'_>, args: &[String]) -> io::Result<()> {
         depth,
         max_depth,
     )?;
+    if let Some(ref tid) = spec.task_id {
+        let fencing = ctx.load_fencing();
+        let observed = observe_daemon_sessions(ctx);
+        check_task_overlap_fencing(
+            &store,
+            &fencing,
+            observed.as_deref(),
+            &run_id,
+            tid,
+            force_overlap,
+        )?;
+    }
     let target = ctx.effective_target()?;
     let session_id = spec.session_id;
     if let Some(sid) = session_id {
@@ -1653,6 +1751,7 @@ fn cmd_send_ctx(ctx: &OrchCtx<'_>, args: &[String]) -> io::Result<()> {
     let mut task_id = None;
     let mut dispatch_id = None;
     let mut outcome = None;
+    let mut notes_quiet_ms: Option<u64> = None;
     let mut json = false;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -1686,6 +1785,22 @@ fn cmd_send_ctx(ctx: &OrchCtx<'_>, args: &[String]) -> io::Result<()> {
             "--task" | "--task-id" => task_id = Some(take_opt(&mut it, arg)?.clone()),
             "--dispatch" | "--dispatch-id" => dispatch_id = Some(take_opt(&mut it, arg)?.clone()),
             "--outcome" | "--status" => outcome = Some(take_opt(&mut it, arg)?.clone()),
+            "--notes-quiet" => {
+                let raw = take_opt(&mut it, "--notes-quiet")?;
+                let secs: f64 = raw
+                    .parse()
+                    .map_err(|_| bad_arg("invalid --notes-quiet (expected seconds)"))?;
+                if !secs.is_finite() || secs < 0.0 {
+                    return Err(bad_arg("--notes-quiet must be >= 0"));
+                }
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "clamped to finite non-negative 0..=60_000 ms"
+                )]
+                let ms = (secs * 1000.0).round().clamp(0.0, 60_000.0) as u64;
+                notes_quiet_ms = Some(ms);
+            }
             "--json" => json = true,
             _ => return Err(bad_arg(format!("unexpected argument {arg}"))),
         }
@@ -1749,21 +1864,77 @@ fn cmd_send_ctx(ctx: &OrchCtx<'_>, args: &[String]) -> io::Result<()> {
         outcome,
         reply_to: None,
     };
-    let created = match ctx.try_ipc(
-        &OrchAction::SendMessage(params.clone()),
+    let (created, deliveries): (Vec<OrchMessage>, Vec<MailDeliveryNotice>) = match ctx.try_ipc(
+        &OrchAction::SendMessageEx {
+            params: params.clone(),
+            notes_quiet_ms,
+        },
         Duration::from_secs(2),
-    )? {
-        Some(OrchResponse::Messages(m)) => m,
-        Some(OrchResponse::Error(error)) => return Err(bad_arg(error)),
-        Some(_) => return Err(io::Error::other("unexpected orchestration mutation reply")),
-        None => OrchestrationStore::mutate(ctx.state_dir, |s| s.send_message(&params))?,
+    ) {
+        Ok(Some(OrchResponse::MessageSentV2 {
+            messages,
+            deliveries,
+        })) => (messages, deliveries),
+        Ok(Some(OrchResponse::Messages(m))) => (m, Vec::new()),
+        Ok(Some(OrchResponse::Error(error))) => return Err(bad_arg(error)),
+        Ok(Some(_)) => return Err(io::Error::other("unexpected orchestration mutation reply")),
+        Ok(None) => (
+            OrchestrationStore::mutate(ctx.state_dir, |s| s.send_message(&params))?,
+            Vec::new(),
+        ),
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+            match ctx.try_ipc(
+                &OrchAction::SendMessage(params.clone()),
+                Duration::from_secs(2),
+            )? {
+                Some(OrchResponse::Messages(m)) => (m, Vec::new()),
+                Some(OrchResponse::Error(error)) => return Err(bad_arg(error)),
+                Some(_) => return Err(io::Error::other("unexpected orchestration mutation reply")),
+                None => (
+                    OrchestrationStore::mutate(ctx.state_dir, |s| s.send_message(&params))?,
+                    Vec::new(),
+                ),
+            }
+        }
+        Err(e) => return Err(e),
     };
+    let notice_map: BTreeMap<&str, &MailDeliveryNotice> = deliveries
+        .iter()
+        .map(|d| (d.message_id.as_str(), d))
+        .collect();
     if json {
-        print_json(&created)?;
+        #[derive(serde::Serialize)]
+        struct SentMessageReport<'a> {
+            #[serde(flatten)]
+            message: &'a OrchMessage,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            delivery_status: Option<MailDeliveryStatus>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            held_reason: Option<&'a str>,
+        }
+        let reports: Vec<SentMessageReport<'_>> = created
+            .iter()
+            .map(|m| {
+                let notice = notice_map.get(m.id.as_str()).copied();
+                SentMessageReport {
+                    message: m,
+                    delivery_status: notice.map(|n| n.status),
+                    held_reason: notice.and_then(|n| n.held_reason.as_deref()),
+                }
+            })
+            .collect();
+        print_json(&reports)?;
     } else {
-        for m in created {
+        for m in &created {
+            let suffix = match notice_map.get(m.id.as_str()).copied() {
+                Some(n) if n.status == MailDeliveryStatus::RecipientDeliveryHeld => {
+                    let reason = n.held_reason.as_deref().unwrap_or("held");
+                    format!("\trecipient_delivery_held({reason})")
+                }
+                _ => String::new(),
+            };
             println!(
-                "{}\t{}\t->{}\t{}\t{}",
+                "{}\t{}\t->{}\t{}\t{}{suffix}",
                 m.id,
                 m.from,
                 m.to,
@@ -2449,6 +2620,11 @@ struct WorkerReport {
     dispatch: Dispatch,
     session_state: &'static str,
     session_live: Option<bool>,
+    liveness: LivenessState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop_outcome: Option<StopOutcome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop_detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     agent_state: Option<&'static str>,
     terminal_state: &'static str,
@@ -2637,10 +2813,20 @@ fn auto_release_acked_workers(ctx: &OrchCtx<'_>, acked: &[OrchMessage]) -> Vec<S
     released
 }
 
+#[cfg(test)]
 fn build_worker_report(
     disp: &Dispatch,
     all_dispatches: &[Dispatch],
     observed: Option<&[crate::session::ObservedSession]>,
+) -> WorkerReport {
+    build_worker_report_with_fencing(disp, all_dispatches, observed, None)
+}
+
+fn build_worker_report_with_fencing(
+    disp: &Dispatch,
+    all_dispatches: &[Dispatch],
+    observed: Option<&[crate::session::ObservedSession]>,
+    fence: Option<&WorkerFenceRecord>,
 ) -> WorkerReport {
     use krill_proto::control::AgentState;
     let owns_session = dispatch_owns_session(all_dispatches, disp);
@@ -2659,6 +2845,15 @@ fn build_worker_report(
             }
         },
     };
+    let liveness = match (disp.session_id, session_live) {
+        (Some(_), Some(true)) => LivenessState::Alive,
+        (None, _) | (Some(_), Some(false)) => LivenessState::Exited,
+        (Some(_), None) => fence.map_or(LivenessState::Unverifiable, |f| f.liveness),
+    };
+    let stop_outcome = fence.map(|f| f.stop_outcome).or_else(|| {
+        (disp.status == DispatchStatus::Abandoned).then_some(StopOutcome::AbandonedFenced)
+    });
+    let stop_detail = fence.and_then(|f| f.detail.clone());
     let terminal_state = if disp.is_released() {
         if disp.session_id.is_some() && !owns_session {
             "reassigned"
@@ -2706,7 +2901,15 @@ fn build_worker_report(
             }
         }
     };
-    let next_action = if terminal_state == "active" && owns_session && session_live == Some(false) {
+    let next_action = if stop_outcome == Some(StopOutcome::StopUnknown)
+        && liveness != LivenessState::Exited
+    {
+        Some(WorkerNextAction {
+            action: "verify_stop",
+            reason: "previous worker-stop could not confirm session close; inspect liveness before retrying",
+            command: format!("krill orchestration worker-stop {}", disp.id),
+        })
+    } else if terminal_state == "active" && owns_session && session_live == Some(false) {
         Some(WorkerNextAction {
             action: "abandon_or_release",
             reason: "dispatch is still marked active, but its worker session is no longer running",
@@ -2733,6 +2936,9 @@ fn build_worker_report(
         dispatch: disp.clone(),
         session_state,
         session_live,
+        liveness,
+        stop_outcome,
+        stop_detail,
         agent_state,
         terminal_state,
         next_action,
@@ -2785,11 +2991,19 @@ fn cmd_worker_list_ctx(ctx: &OrchCtx<'_>, args: &[String]) -> io::Result<()> {
         }
     }
     let store = ctx.load_store()?;
+    let fencing = ctx.load_fencing();
     let observed = observe_daemon_sessions(ctx);
     let reports: Vec<WorkerReport> = store
         .dispatches
         .iter()
-        .map(|d| build_worker_report(d, &store.dispatches, observed.as_deref()))
+        .map(|d| {
+            build_worker_report_with_fencing(
+                d,
+                &store.dispatches,
+                observed.as_deref(),
+                fencing.get(&d.id),
+            )
+        })
         .filter(|r| {
             run_filter
                 .as_ref()
@@ -2864,18 +3078,25 @@ fn cmd_worker_show_ctx(ctx: &OrchCtx<'_>, args: &[String]) -> io::Result<()> {
             format!("worker not found: {target}"),
         ));
     };
+    let fencing = ctx.load_fencing();
     let observed = observe_daemon_sessions(ctx);
-    let report = build_worker_report(disp, &store.dispatches, observed.as_deref());
+    let report = build_worker_report_with_fencing(
+        disp,
+        &store.dispatches,
+        observed.as_deref(),
+        fencing.get(&disp.id),
+    );
     if json {
         print_json(&report)?;
     } else {
         println!(
-            "dispatch:       {}\nworker:         {}\nagent:          {}\nstatus:         {}\nterminal_state: {}\nrun:            {}\ntask:           {}\nsession:        {} ({})\ncwd:            {}\nprompt:         {}",
+            "dispatch:       {}\nworker:         {}\nagent:          {}\nstatus:         {}\nterminal_state: {}\nliveness:       {}\nrun:            {}\ntask:           {}\nsession:        {} ({})\ncwd:            {}\nprompt:         {}",
             disp.id,
             disp.worker_name,
             disp.agent,
             disp.status.as_str(),
             report.terminal_state,
+            report.liveness.as_str(),
             disp.run_id,
             disp.task_id.as_deref().unwrap_or("-"),
             disp.session_id
@@ -2884,6 +3105,13 @@ fn cmd_worker_show_ctx(ctx: &OrchCtx<'_>, args: &[String]) -> io::Result<()> {
             disp.cwd,
             disp.prompt
         );
+        if let Some(outcome) = report.stop_outcome {
+            if let Some(ref detail) = report.stop_detail {
+                println!("stop_outcome:   {} ({detail})", outcome.as_str());
+            } else {
+                println!("stop_outcome:   {}", outcome.as_str());
+            }
+        }
         if let Some(na) = &report.next_action {
             println!("next_action:    {} ({})", na.action, na.command);
         }
@@ -3219,27 +3447,98 @@ fn cmd_worker_abandon_ctx(ctx: &OrchCtx<'_>, args: &[String]) -> io::Result<()> 
                 format!("worker not found: {target_name}"),
             )
         })?;
-    let disp = match ctx.try_ipc(
-        &OrchAction::ManageWorker {
+    let observed_liveness = selected.session_id.map_or(LivenessState::Exited, |sid| {
+        match observe_daemon_sessions(ctx) {
+            Some(list) => match list.iter().find(|s| s.id == sid) {
+                None => LivenessState::Exited,
+                Some(obs)
+                    if obs.exit_code.is_some()
+                        || obs.agent_state == Some(krill_proto::control::AgentState::Exited) =>
+                {
+                    LivenessState::Exited
+                }
+                Some(_) => LivenessState::Alive,
+            },
+            None => LivenessState::Unverifiable,
+        }
+    });
+    let (disp, fence): (Dispatch, Option<WorkerFenceRecord>) = match ctx.try_ipc(
+        &OrchAction::ManageWorkerV2 {
             worker_or_dispatch: selected.id.clone(),
             operation: WorkerOperation::Abandon,
             archived_output: None,
+            stop_outcome: Some(StopOutcome::AbandonedFenced),
+            liveness: Some(observed_liveness),
+            detail: (observed_liveness != LivenessState::Exited)
+                .then(|| "abandoned_fenced: process not stopped".to_owned()),
         },
         Duration::from_secs(2),
-    )? {
-        Some(OrchResponse::Dispatch(d) | OrchResponse::DispatchV2(d)) => *d,
-        Some(OrchResponse::Error(error)) => return Err(bad_arg(error)),
-        Some(_) => return Err(io::Error::other("unexpected orchestration mutation reply")),
-        None => OrchestrationStore::mutate(ctx.state_dir, |s| s.abandon_worker(&selected.id))?,
+    ) {
+        Ok(Some(OrchResponse::WorkerManagedV2 { dispatch, fencing })) => (*dispatch, fencing),
+        Ok(Some(OrchResponse::Dispatch(d) | OrchResponse::DispatchV2(d))) => (*d, None),
+        Ok(Some(OrchResponse::Error(error))) => return Err(bad_arg(error)),
+        Ok(Some(_)) => return Err(io::Error::other("unexpected orchestration mutation reply")),
+        Ok(None) => {
+            let d = OrchestrationStore::mutate(ctx.state_dir, |s| s.abandon_worker(&selected.id))?;
+            let rec = WorkerFencingStore::record(
+                ctx.state_dir,
+                WorkerFenceRecord {
+                    dispatch_id: d.id.clone(),
+                    task_id: d.task_id.clone(),
+                    session_id: d.session_id,
+                    stop_outcome: StopOutcome::AbandonedFenced,
+                    liveness: observed_liveness,
+                    detail: (observed_liveness != LivenessState::Exited)
+                        .then(|| "abandoned_fenced: process not stopped".to_owned()),
+                    updated_at_ms: 0,
+                },
+            )
+            .ok();
+            (d, rec)
+        }
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => match ctx.try_ipc(
+            &OrchAction::ManageWorker {
+                worker_or_dispatch: selected.id.clone(),
+                operation: WorkerOperation::Abandon,
+                archived_output: None,
+            },
+            Duration::from_secs(2),
+        )? {
+            Some(OrchResponse::Dispatch(d) | OrchResponse::DispatchV2(d)) => (*d, None),
+            Some(OrchResponse::Error(error)) => return Err(bad_arg(error)),
+            Some(_) => return Err(io::Error::other("unexpected orchestration mutation reply")),
+            None => (
+                OrchestrationStore::mutate(ctx.state_dir, |s| s.abandon_worker(&selected.id))?,
+                None,
+            ),
+        },
+        Err(e) => return Err(e),
     };
     if json {
-        print_json(&disp)?;
+        #[derive(serde::Serialize)]
+        struct AbandonReport<'a> {
+            #[serde(flatten)]
+            dispatch: &'a Dispatch,
+            stop_outcome: StopOutcome,
+            liveness: LivenessState,
+        }
+        print_json(&AbandonReport {
+            dispatch: &disp,
+            stop_outcome: fence
+                .as_ref()
+                .map_or(StopOutcome::AbandonedFenced, |f| f.stop_outcome),
+            liveness: fence.as_ref().map_or(observed_liveness, |f| f.liveness),
+        })?;
     } else {
         println!(
-            "{}\t{}\t{}",
+            "{}\t{}\t{}\t{}",
             disp.id,
             disp.worker_name,
-            disp.status.as_str()
+            disp.status.as_str(),
+            fence
+                .as_ref()
+                .map_or(StopOutcome::AbandonedFenced, |f| f.stop_outcome)
+                .as_str()
         );
     }
     Ok(())
@@ -3261,6 +3560,66 @@ fn complete_worker_stop(
     )
 }
 
+fn record_stop_unknown(
+    ctx: &OrchCtx<'_>,
+    dispatch: Option<&Dispatch>,
+    dispatch_id: &str,
+    release: bool,
+    detail: &str,
+) {
+    let op = if release {
+        WorkerOperation::Release
+    } else {
+        WorkerOperation::Stop
+    };
+    let liveness = dispatch
+        .and_then(|d| d.session_id)
+        .map_or(
+            LivenessState::Unverifiable,
+            |sid| match observe_daemon_sessions(ctx) {
+                Some(list) => match list.iter().find(|s| s.id == sid) {
+                    None => LivenessState::Exited,
+                    Some(obs)
+                        if obs.exit_code.is_some()
+                            || obs.agent_state
+                                == Some(krill_proto::control::AgentState::Exited) =>
+                    {
+                        LivenessState::Exited
+                    }
+                    Some(_) => LivenessState::Alive,
+                },
+                None => LivenessState::Unverifiable,
+            },
+        );
+    let action = OrchAction::ManageWorkerV2 {
+        worker_or_dispatch: dispatch_id.to_owned(),
+        operation: op,
+        archived_output: None,
+        stop_outcome: Some(StopOutcome::StopUnknown),
+        liveness: Some(liveness),
+        detail: Some(detail.to_owned()),
+    };
+    match ctx.try_ipc(&action, Duration::from_secs(2)) {
+        Ok(Some(_)) => {}
+        _ if !ctx.is_remote() => {
+            WorkerFencingStore::record(
+                ctx.state_dir,
+                WorkerFenceRecord {
+                    dispatch_id: dispatch_id.to_owned(),
+                    task_id: dispatch.and_then(|d| d.task_id.clone()),
+                    session_id: dispatch.and_then(|d| d.session_id),
+                    stop_outcome: StopOutcome::StopUnknown,
+                    liveness,
+                    detail: Some(detail.to_owned()),
+                    updated_at_ms: 0,
+                },
+            )
+            .ok();
+        }
+        _ => {}
+    }
+}
+
 fn complete_worker_stop_ctx(
     ctx: &OrchCtx<'_>,
     dispatch_id: &str,
@@ -3268,39 +3627,91 @@ fn complete_worker_stop_ctx(
     archived_output: Option<String>,
     close: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<krill_proto::orchestration::Dispatch> {
+    let snapshot_dispatch = ctx
+        .load_store()
+        .ok()
+        .and_then(|s| s.dispatches.into_iter().find(|d| d.id == dispatch_id));
     if release {
-        let store = ctx.load_store()?;
-        let selected = store
-            .dispatches
-            .iter()
-            .find(|d| d.id == dispatch_id)
+        let selected = snapshot_dispatch
+            .as_ref()
             .ok_or_else(|| bad_arg("dispatch not found"))?;
         selected.validate_release()?;
     }
-    close()?;
+    if let Err(close_err) = close() {
+        record_stop_unknown(
+            ctx,
+            snapshot_dispatch.as_ref(),
+            dispatch_id,
+            release,
+            &close_err.to_string(),
+        );
+        return Err(close_err);
+    }
+    let operation = if release {
+        WorkerOperation::Release
+    } else {
+        WorkerOperation::Stop
+    };
     match ctx.try_ipc(
-        &OrchAction::ManageWorker {
+        &OrchAction::ManageWorkerV2 {
             worker_or_dispatch: dispatch_id.to_owned(),
-            operation: if release {
-                WorkerOperation::Release
-            } else {
-                WorkerOperation::Stop
-            },
+            operation,
             archived_output: archived_output.clone(),
+            stop_outcome: Some(StopOutcome::ConfirmedStopped),
+            liveness: Some(LivenessState::Exited),
+            detail: None,
         },
         Duration::from_secs(2),
-    )? {
-        Some(OrchResponse::Dispatch(d) | OrchResponse::DispatchV2(d)) => Ok(*d),
-        Some(OrchResponse::Error(error)) => Err(bad_arg(error)),
-        Some(_) => Err(io::Error::other("unexpected orchestration mutation reply")),
-        None => OrchestrationStore::mutate(ctx.state_dir, |s| {
-            if let Some(text) = archived_output
-                && let Some(stored) = s.dispatches.iter_mut().find(|d| d.id == dispatch_id)
-            {
-                stored.archived_output = Some(text);
-            }
-            s.stop_or_release_worker(dispatch_id, release)
-        }),
+    ) {
+        Ok(Some(OrchResponse::WorkerManagedV2 { dispatch, .. })) => Ok(*dispatch),
+        Ok(Some(OrchResponse::Dispatch(d) | OrchResponse::DispatchV2(d))) => Ok(*d),
+        Ok(Some(OrchResponse::Error(error))) => Err(bad_arg(error)),
+        Ok(Some(_)) => Err(io::Error::other("unexpected orchestration mutation reply")),
+        Ok(None) => {
+            let d = OrchestrationStore::mutate(ctx.state_dir, |s| {
+                if let Some(text) = archived_output
+                    && let Some(stored) = s.dispatches.iter_mut().find(|d| d.id == dispatch_id)
+                {
+                    stored.archived_output = Some(text);
+                }
+                s.stop_or_release_worker(dispatch_id, release)
+            })?;
+            WorkerFencingStore::record(
+                ctx.state_dir,
+                WorkerFenceRecord {
+                    dispatch_id: d.id.clone(),
+                    task_id: d.task_id.clone(),
+                    session_id: d.session_id,
+                    stop_outcome: StopOutcome::ConfirmedStopped,
+                    liveness: LivenessState::Exited,
+                    detail: None,
+                    updated_at_ms: 0,
+                },
+            )
+            .ok();
+            Ok(d)
+        }
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => match ctx.try_ipc(
+            &OrchAction::ManageWorker {
+                worker_or_dispatch: dispatch_id.to_owned(),
+                operation,
+                archived_output: archived_output.clone(),
+            },
+            Duration::from_secs(2),
+        )? {
+            Some(OrchResponse::Dispatch(d) | OrchResponse::DispatchV2(d)) => Ok(*d),
+            Some(OrchResponse::Error(error)) => Err(bad_arg(error)),
+            Some(_) => Err(io::Error::other("unexpected orchestration mutation reply")),
+            None => OrchestrationStore::mutate(ctx.state_dir, |s| {
+                if let Some(text) = archived_output
+                    && let Some(stored) = s.dispatches.iter_mut().find(|d| d.id == dispatch_id)
+                {
+                    stored.archived_output = Some(text);
+                }
+                s.stop_or_release_worker(dispatch_id, release)
+            }),
+        },
+        Err(e) => Err(e),
     }
 }
 
@@ -5821,6 +6232,105 @@ mod snapshot_fallback_tests {
         assert_eq!(wake.run_id.as_deref(), Some(run_a.id.as_str()));
         assert!(wake.task_id.is_none());
         assert!(wake.dispatch_id.is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn tier1_close_failure_records_stop_unknown_and_task_overlap_fencing_blocks_until_forced()
+    -> io::Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("krill-tier1-orch-overlap-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let (run_id, task_id, dispatch) = OrchestrationStore::mutate(&dir, |store| {
+            let run = store.create_run("Overlap guard", None)?;
+            let task = store.create_task(&run.id, "Edit core", "", Vec::new())?;
+            let disp = store.start_worker(
+                &run.id,
+                Some(&task.id),
+                "w1",
+                "codex",
+                Some(555),
+                "/tmp",
+                "first",
+            )?;
+            Ok((run.id, task.id, disp))
+        })?;
+
+        // 1. Failed close records StopUnknown in sidecar fencing without claiming Stopped.
+        let before = OrchestrationStore::load(&dir)?;
+        let err = complete_worker_stop(&dir, &dispatch.id, false, || {
+            Err(io::Error::other("close rpc timed out"))
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "close rpc timed out");
+        assert_eq!(OrchestrationStore::load(&dir)?, before);
+
+        let fencing = WorkerFencingStore::load(&dir)?;
+        let rec = fencing
+            .records
+            .get(&dispatch.id)
+            .expect("stop_unknown fence recorded");
+        assert_eq!(rec.stop_outcome, StopOutcome::StopUnknown);
+        assert_eq!(rec.liveness, LivenessState::Unverifiable);
+
+        // 2. Abandoning fences ownership, still leaving session_id=555 unverifiable offline.
+        let args = |raw: &[&str]| -> Vec<String> { raw.iter().map(|s| (*s).to_owned()).collect() };
+        let ctx = OrchCtx::local(&dir);
+        cmd_worker_abandon_ctx(&ctx, &args(&[&dispatch.id, "--json"]))?;
+        let after_abandon = WorkerFencingStore::load(&dir)?;
+        let ab = after_abandon
+            .records
+            .get(&dispatch.id)
+            .expect("abandoned_fenced recorded");
+        assert_eq!(ab.stop_outcome, StopOutcome::AbandonedFenced);
+        assert_eq!(ab.liveness, LivenessState::Unverifiable);
+
+        // 3. Starting replacement on the same task is refused without --force-overlap.
+        let refused = cmd_worker_start_ctx(
+            &ctx,
+            &args(&[
+                "--run",
+                &run_id,
+                "--task",
+                &task_id,
+                "--worker",
+                "w2",
+                "--cwd",
+                "/tmp",
+                "--prompt",
+                "second",
+                "--no-spawn",
+                "--json",
+            ]),
+        )
+        .unwrap_err();
+        assert!(
+            refused.to_string().contains("refusing overlapping worker")
+                && refused.to_string().contains("--force-overlap"),
+            "unexpected refusal: {refused}"
+        );
+
+        // 4. --force-overlap explicitly overrides the overlap guard.
+        cmd_worker_start_ctx(
+            &ctx,
+            &args(&[
+                "--run",
+                &run_id,
+                "--task",
+                &task_id,
+                "--worker",
+                "w2",
+                "--cwd",
+                "/tmp",
+                "--prompt",
+                "second",
+                "--no-spawn",
+                "--force-overlap",
+                "--json",
+            ]),
+        )?;
 
         std::fs::remove_dir_all(&dir).ok();
         Ok(())

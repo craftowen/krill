@@ -2238,3 +2238,111 @@ fn tier1_agent_blocked_rejection_and_activity_gate_stalled() {
     let stalled_json: serde_json::Value = serde_json::from_slice(&stalled.stdout).unwrap();
     assert_eq!(stalled_json["stage"], "stalled");
 }
+
+#[test]
+fn tier1_orchestration_fencing_and_overlap_guard() {
+    let d = Daemon::new("tier1-orch-fence");
+    let run: serde_json::Value = serde_json::from_str(&d.ok(&[
+        "orchestration",
+        "run-create",
+        "--title",
+        "Tier1 fencing",
+        "--json",
+    ]))
+    .unwrap();
+    let run_id = run["id"].as_str().unwrap().to_owned();
+    let task: serde_json::Value = serde_json::from_str(&d.ok(&[
+        "orchestration",
+        "task-create",
+        "--run",
+        &run_id,
+        "--title",
+        "Single-writer task",
+        "--json",
+    ]))
+    .unwrap();
+    let task_id = task["id"].as_str().unwrap().to_owned();
+
+    // Start a live shell session and bind it as worker w1 on task_id.
+    let sid1 = d.ok(&["new", "--", "/bin/sh", "-c", "sleep 60"]);
+    let sid1 = sid1.trim().to_owned();
+    let d1: serde_json::Value = serde_json::from_str(&d.ok(&[
+        "orchestration",
+        "worker-start",
+        "--run",
+        &run_id,
+        "--task",
+        &task_id,
+        "--worker",
+        "w1",
+        "--session",
+        &sid1,
+        "--cwd",
+        d.dir.to_str().unwrap(),
+        "--no-preamble",
+        "--prompt",
+        "first",
+        "--json",
+    ]))
+    .unwrap();
+    let d1_id = d1["id"].as_str().unwrap().to_owned();
+
+    // Abandon fences ownership without stopping the live session.
+    let abandoned: serde_json::Value =
+        serde_json::from_str(&d.ok(&["orchestration", "worker-abandon", &d1_id, "--json"]))
+            .unwrap();
+    assert_eq!(abandoned["status"], "abandoned");
+    assert_eq!(abandoned["stop_outcome"], "abandoned_fenced");
+    assert_eq!(abandoned["liveness"], "alive");
+    assert!(ls_has_session(&d.ok(&["ls"]), &sid1));
+
+    // worker-show exposes honest liveness + stop_outcome.
+    let shown: serde_json::Value =
+        serde_json::from_str(&d.ok(&["orchestration", "worker-show", &d1_id, "--json"])).unwrap();
+    assert_eq!(shown["liveness"], "alive");
+    assert_eq!(shown["stop_outcome"], "abandoned_fenced");
+
+    // Replacing w1 on the same task while sid1 is still alive is refused.
+    let refused = d.run(&[
+        "orchestration",
+        "worker-start",
+        "--run",
+        &run_id,
+        "--task",
+        &task_id,
+        "--worker",
+        "w2",
+        "--cwd",
+        d.dir.to_str().unwrap(),
+        "--no-spawn",
+        "--prompt",
+        "overlap",
+    ]);
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("refusing overlapping worker") && stderr.contains("abandoned_fenced"),
+        "expected overlap refusal, got: {stderr}"
+    );
+
+    // Once sid1 is actually closed (exited), replacement succeeds cleanly without --force-overlap.
+    d.ok(&["kill", &sid1]);
+    let d2: serde_json::Value = serde_json::from_str(&d.ok(&[
+        "orchestration",
+        "worker-start",
+        "--run",
+        &run_id,
+        "--task",
+        &task_id,
+        "--worker",
+        "w2",
+        "--cwd",
+        d.dir.to_str().unwrap(),
+        "--no-spawn",
+        "--prompt",
+        "replacement",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(d2["worker_name"], "w2");
+}

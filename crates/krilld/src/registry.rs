@@ -335,6 +335,8 @@ pub struct Registry {
     orch_signal: (Mutex<u64>, std::sync::Condvar),
     orch_cache: Mutex<orch_cache::Cache>,
     orch_mail_notified_done: Mutex<BTreeMap<IdleMailScope, MailEpochState>>,
+    /// Sessions whose idle orchestration mail pointer was held due to active human typing or composer draft.
+    orch_mail_held_sessions: Mutex<HashSet<SessionId>>,
     /// Serializes concurrent worker launches for the same `dispatch_id` without holding
     /// the global `orchestration.json` flock across holder spawn.
     orch_launching: (Mutex<HashSet<String>>, std::sync::Condvar),
@@ -442,6 +444,7 @@ impl Registry {
             orch_signal: (Mutex::new(0), std::sync::Condvar::new()),
             orch_cache: Mutex::default(),
             orch_mail_notified_done: Mutex::default(),
+            orch_mail_held_sessions: Mutex::default(),
             orch_launching: (Mutex::default(), std::sync::Condvar::new()),
             codex_servers: Arc::new(crate::agent::codex_server::SharedCodexServerManager::new(
                 crate::agent::codex_server::SharedCodexServerConfig {
@@ -4447,6 +4450,7 @@ impl Registry {
             let status = self.status.get(id);
             if status.state != control::AgentState::Done {
                 lock(&self.orch_mail_notified_done).retain(|(sid, _, _), _| *sid != id.0);
+                lock(&self.orch_mail_held_sessions).remove(&id);
             }
             if status.state == control::AgentState::Working {
                 self.agents.clear_rate_limited(id);
@@ -4766,6 +4770,7 @@ impl Registry {
         self.prompt_ledger.forget_session(id);
         lock(&self.lineage).forget_session(id);
         lock(&self.orch_mail_notified_done).retain(|(sid, _, _), _| *sid != id.0);
+        lock(&self.orch_mail_held_sessions).remove(&id);
         self.clear_sleeping(id);
         self.forget_failed_account_handoff(id, ids_durable);
         // D-15: Release global `hook_commit` before bot cleanup runs disk writes and bot mutexes,
@@ -7420,7 +7425,12 @@ impl Registry {
     /// Submit only a mailbox pointer to an idle live PTY, once per unacknowledged mail.
     /// Message content stays in the durable mailbox, not in terminal input.
     fn notify_idle_orchestration_mail(&self, dir: &Path) -> io::Result<()> {
-        self.notify_idle_orchestration_mail_for(dir, None)
+        let _ = self.notify_idle_orchestration_mail_detailed(
+            dir,
+            None,
+            krill_proto::orchestration::DEFAULT_ORCH_MAIL_QUIET_MS,
+        )?;
+        Ok(())
     }
 
     fn notify_idle_orchestration_mail_for(
@@ -7428,16 +7438,95 @@ impl Registry {
         dir: &Path,
         only_session: Option<SessionId>,
     ) -> io::Result<()> {
-        use krill_proto::orchestration::{
-            DispatchReleaseState, DispatchStatus, ORCH_FILE, OrchestrationStore,
+        let _ = self.notify_idle_orchestration_mail_detailed(
+            dir,
+            only_session,
+            krill_proto::orchestration::DEFAULT_ORCH_MAIL_QUIET_MS,
+        )?;
+        Ok(())
+    }
+
+    /// Retries previously held idle orchestration mail pointers once human typing quiets down and
+    /// any composer draft clears. Called from the 100ms status monitor tick; zero disk I/O when idle.
+    pub(crate) fn retry_held_orchestration_mail(&self) {
+        self.retry_held_orchestration_mail_with_quiet(
+            krill_proto::orchestration::DEFAULT_ORCH_MAIL_QUIET_MS,
+        );
+    }
+
+    fn retry_held_orchestration_mail_with_quiet(&self, notes_quiet_ms: u64) {
+        let held: Vec<SessionId> = {
+            let guard = lock(&self.orch_mail_held_sessions);
+            if guard.is_empty() {
+                return;
+            }
+            guard.iter().copied().collect()
         };
+        let Some(dir) = self.state_dir() else {
+            return;
+        };
+        for sid in held {
+            let tap = lock(&self.state)
+                .sessions
+                .get(&sid)
+                .map(|entry| entry.session.tap());
+            let Some(tap) = tap.filter(|t| !t.pulse().closed) else {
+                lock(&self.orch_mail_held_sessions).remove(&sid);
+                continue;
+            };
+            let current = self.status.get(sid);
+            if current.state != control::AgentState::Done {
+                continue;
+            }
+            if tap.human_quiet_ms() < notes_quiet_ms {
+                continue;
+            }
+            if self
+                .idle_mail_composer_hold_reason(sid, &current.agent, &tap)
+                .is_some()
+            {
+                continue;
+            }
+            if let Err(error) =
+                self.notify_idle_orchestration_mail_detailed(&dir, Some(sid), notes_quiet_ms)
+            {
+                tracing::warn!(
+                    session = sid.0,
+                    kind = ?error.kind(),
+                    "held orchestration mail retry failed"
+                );
+            }
+        }
+    }
+
+    fn notify_idle_orchestration_mail_detailed(
+        &self,
+        dir: &Path,
+        only_session: Option<SessionId>,
+        notes_quiet_ms: u64,
+    ) -> io::Result<
+        BTreeMap<
+            String,
+            (
+                krill_proto::orchestration::MailDeliveryStatus,
+                Option<String>,
+            ),
+        >,
+    > {
+        use krill_proto::orchestration::{
+            DispatchReleaseState, DispatchStatus, MailDeliveryStatus, ORCH_FILE, OrchestrationStore,
+        };
+        let mut outcomes: BTreeMap<String, (MailDeliveryStatus, Option<String>)> = BTreeMap::new();
         if !dir.join(ORCH_FILE).exists() {
-            return Ok(());
+            if let Some(sid) = only_session {
+                lock(&self.orch_mail_held_sessions).remove(&sid);
+            }
+            return Ok(outcomes);
         }
         if let Some(session) = only_session
             && self.status.get(session).state != control::AgentState::Done
         {
-            return Ok(());
+            return Ok(outcomes);
         }
         let store = OrchestrationStore::load(dir)?;
         let mut targets: BTreeMap<IdleMailScope, Vec<String>> = BTreeMap::new();
@@ -7485,9 +7574,14 @@ impl Registry {
                 .push(message.id.clone());
         }
         if targets.is_empty() {
-            return Ok(());
+            if let Some(sid) = only_session {
+                lock(&self.orch_mail_held_sessions).remove(&sid);
+            }
+            return Ok(outcomes);
         }
         let mut delivered: Vec<(u64, Vec<String>)> = Vec::new();
+        let mut held_sessions: HashSet<SessionId> = HashSet::new();
+        let mut cleared_sessions: HashSet<SessionId> = HashSet::new();
         for (scope, ids) in targets {
             let (sid, ref recipient, ref run_id) = scope;
             let session = SessionId(sid);
@@ -7514,10 +7608,30 @@ impl Registry {
                 }
                 epochs.insert(scope.clone(), MailEpochState::InFlight(epoch));
             }
-            if !self.wait_for_idle_mail_prompt(session, epoch, &tap) {
+            if let Err(reason) =
+                self.wait_for_idle_mail_prompt(session, epoch, &tap, notes_quiet_ms)
+            {
                 let mut epochs = lock(&self.orch_mail_notified_done);
                 if epochs.get(&scope) == Some(&MailEpochState::InFlight(epoch)) {
                     epochs.remove(&scope);
+                }
+                if matches!(
+                    reason,
+                    "human_typing"
+                        | "composer_draft"
+                        | "auth_screen"
+                        | "blocking_or_loading_screen"
+                ) {
+                    held_sessions.insert(session);
+                    for id in &ids {
+                        outcomes.insert(
+                            id.clone(),
+                            (
+                                MailDeliveryStatus::RecipientDeliveryHeld,
+                                Some(reason.to_owned()),
+                            ),
+                        );
+                    }
                 }
                 continue;
             }
@@ -7544,7 +7658,32 @@ impl Registry {
                 quote(recipient),
                 run_flag
             );
-            let sent = Self::deliver_input_to_tap(&tap, pointer.as_bytes(), true).is_ok();
+            let expected_input_ns = tap.last_input_ns();
+            if tap.human_quiet_ms() < notes_quiet_ms {
+                let mut epochs = lock(&self.orch_mail_notified_done);
+                if epochs.get(&scope) == Some(&MailEpochState::InFlight(epoch)) {
+                    epochs.remove(&scope);
+                }
+                held_sessions.insert(session);
+                for id in &ids {
+                    outcomes.insert(
+                        id.clone(),
+                        (
+                            MailDeliveryStatus::RecipientDeliveryHeld,
+                            Some("human_typing".to_owned()),
+                        ),
+                    );
+                }
+                continue;
+            }
+            let write_outcome = Self::deliver_input_to_tap_if_untouched(
+                &tap,
+                pointer.as_bytes(),
+                true,
+                expected_input_ns,
+            );
+            let sent = matches!(write_outcome, Ok(true));
+            let interleaved = matches!(write_outcome, Ok(false));
             {
                 let mut epochs = lock(&self.orch_mail_notified_done);
                 if epochs.get(&scope) == Some(&MailEpochState::InFlight(epoch)) {
@@ -7556,7 +7695,33 @@ impl Registry {
                 }
             }
             if sent {
+                cleared_sessions.insert(session);
+                for id in &ids {
+                    outcomes.insert(id.clone(), (MailDeliveryStatus::PointerDelivered, None));
+                }
                 delivered.push((sid, ids));
+            } else if interleaved {
+                held_sessions.insert(session);
+                for id in &ids {
+                    outcomes.insert(
+                        id.clone(),
+                        (
+                            MailDeliveryStatus::RecipientDeliveryHeld,
+                            Some("input_interleaved".to_owned()),
+                        ),
+                    );
+                }
+            }
+        }
+        {
+            let mut held = lock(&self.orch_mail_held_sessions);
+            for sid in cleared_sessions {
+                if !held_sessions.contains(&sid) {
+                    held.remove(&sid);
+                }
+            }
+            for sid in held_sessions {
+                held.insert(sid);
             }
         }
         if !delivered.is_empty() {
@@ -7578,10 +7743,15 @@ impl Registry {
                 Ok(())
             })?;
         }
-        Ok(())
+        Ok(outcomes)
     }
 
-    fn idle_mail_composer_ready(&self, session: SessionId, status_agent: &str, tap: &Tap) -> bool {
+    fn idle_mail_composer_hold_reason(
+        &self,
+        session: SessionId,
+        status_agent: &str,
+        tap: &Tap,
+    ) -> Option<&'static str> {
         let stored_profile = self
             .agents
             .stored(session)
@@ -7597,48 +7767,85 @@ impl Registry {
             if prompt_delivery::has_structured_composer(canon) {
                 let screen = tap.capture().0;
                 if krill_proto::screen::agy::auth_login_screen(&screen) {
-                    return false;
+                    return Some("auth_screen");
                 }
                 let plain = prompt_delivery::screen_plain_text(&screen);
                 if prompt_delivery::blocking_or_loading_screen(canon, &plain) {
-                    return false;
+                    return Some("blocking_or_loading_screen");
                 }
-                return !matches!(
+                if matches!(
                     prompt_delivery::composer_state(canon, &screen),
                     prompt_delivery::ComposerState::HasDraft(_)
-                );
+                ) {
+                    return Some("composer_draft");
+                }
             }
         }
-        true
+        None
     }
 
-    fn wait_for_idle_mail_prompt(&self, session: SessionId, epoch: u64, tap: &Tap) -> bool {
+    fn wait_for_idle_mail_prompt(
+        &self,
+        session: SessionId,
+        epoch: u64,
+        tap: &Tap,
+        notes_quiet_ms: u64,
+    ) -> Result<(), &'static str> {
         const MIN_DONE_AGE_NS: u64 = 250_000_000;
         const MIN_QUIET_MS: u64 = 200;
         const MAX_SETTLE: Duration = Duration::from_millis(450);
         const POLL: Duration = Duration::from_millis(20);
 
+        if tap.human_quiet_ms() < notes_quiet_ms {
+            return Err("human_typing");
+        }
         let started = Instant::now();
         loop {
             if tap.pulse().closed {
-                return false;
+                return Err("session_closed");
+            }
+            if tap.human_quiet_ms() < notes_quiet_ms {
+                return Err("human_typing");
             }
             let current = self.status.get(session);
             if current.state != control::AgentState::Done || current.since_unix_ns != epoch {
-                return false;
+                return Err("state_changed");
             }
             let done_age_ns = status::now_ns().saturating_sub(epoch);
             let settled = (done_age_ns >= MIN_DONE_AGE_NS && tap.quiet_ms() >= MIN_QUIET_MS)
                 || started.elapsed() >= MAX_SETTLE;
             if settled {
-                if self.idle_mail_composer_ready(session, &current.agent, tap) {
-                    return true;
-                }
-                if started.elapsed() >= MAX_SETTLE {
-                    return false;
+                match self.idle_mail_composer_hold_reason(session, &current.agent, tap) {
+                    None => return Ok(()),
+                    Some(reason) if started.elapsed() >= MAX_SETTLE => return Err(reason),
+                    Some(_) => {}
                 }
             }
             std::thread::sleep(POLL);
+        }
+    }
+
+    fn observe_session_liveness(
+        &self,
+        session_id: Option<u64>,
+    ) -> krill_proto::orchestration::LivenessState {
+        use krill_proto::orchestration::LivenessState;
+        let Some(sid) = session_id else {
+            return LivenessState::Exited;
+        };
+        let session = SessionId(sid);
+        let st = lock(&self.state);
+        let Some(entry) = st.sessions.get(&session) else {
+            return LivenessState::Exited;
+        };
+        if entry.session.is_closed() || st.exited.contains_key(&session) {
+            return LivenessState::Exited;
+        }
+        drop(st);
+        if self.status.get(session).state == control::AgentState::Exited {
+            LivenessState::Exited
+        } else {
+            LivenessState::Alive
         }
     }
 
@@ -8122,12 +8329,222 @@ impl Registry {
             }
             OrchAction::Reset { run_id } => OrchestrationStore::mutate(&dir, |s| {
                 s.reset(run_id.as_deref());
-                Ok(())
+                let live_ids: std::collections::BTreeSet<String> =
+                    s.dispatches.iter().map(|d| d.id.clone()).collect();
+                Ok(live_ids)
             })
-            .map(|()| {
+            .map(|live_ids| {
+                krill_proto::orchestration::WorkerFencingStore::retain_dispatches(&dir, &live_ids)
+                    .ok();
                 self.notify_orch();
                 OrchResponse::Reset
             }),
+            OrchAction::SendMessageEx {
+                params,
+                notes_quiet_ms,
+            } => {
+                use krill_proto::orchestration::{
+                    DEFAULT_ORCH_MAIL_QUIET_MS, MailDeliveryNotice, MailDeliveryStatus,
+                };
+                if has_control_chars(&params.from)
+                    || has_control_chars(&params.to)
+                    || params.run_id.as_deref().is_some_and(has_control_chars)
+                {
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "orchestration message identifiers must not contain control characters",
+                    ))
+                } else {
+                    OrchestrationStore::mutate(&dir, |s| s.send_message(&params)).map(|msgs| {
+                        self.notify_orch();
+                        let quiet = notes_quiet_ms.unwrap_or(DEFAULT_ORCH_MAIL_QUIET_MS);
+                        let map =
+                            match self.notify_idle_orchestration_mail_detailed(&dir, None, quiet) {
+                                Ok(m) => m,
+                                Err(error) => {
+                                    tracing::warn!(
+                                        kind = ?error.kind(),
+                                        "orchestration idle mail notification failed"
+                                    );
+                                    BTreeMap::new()
+                                }
+                            };
+                        let deliveries = msgs
+                            .iter()
+                            .map(|m| {
+                                let (status, held_reason) = map
+                                    .get(&m.id)
+                                    .cloned()
+                                    .unwrap_or((MailDeliveryStatus::Queued, None));
+                                MailDeliveryNotice {
+                                    message_id: m.id.clone(),
+                                    status,
+                                    held_reason,
+                                }
+                            })
+                            .collect();
+                        OrchResponse::MessageSentV2 {
+                            messages: msgs,
+                            deliveries,
+                        }
+                    })
+                }
+            }
+            OrchAction::ManageWorkerV2 {
+                worker_or_dispatch,
+                operation,
+                archived_output,
+                stop_outcome,
+                liveness,
+                detail,
+            } => {
+                use krill_proto::orchestration::{
+                    LivenessState, StopOutcome, WorkerFenceRecord, WorkerFencingStore,
+                    WorkerOperation,
+                };
+                if matches!(operation, WorkerOperation::Stop | WorkerOperation::Release)
+                    && stop_outcome == Some(StopOutcome::StopUnknown)
+                {
+                    OrchestrationStore::mutate(&dir, |store| {
+                        let current_run = store.current_run_id.as_deref();
+                        let idx = store
+                            .dispatches
+                            .iter()
+                            .rposition(|d| d.id == worker_or_dispatch)
+                            .or_else(|| {
+                                current_run.and_then(|run_id| {
+                                    store.dispatches.iter().rposition(|d| {
+                                        d.worker_name == worker_or_dispatch && d.run_id == run_id
+                                    })
+                                })
+                            })
+                            .or_else(|| {
+                                store
+                                    .dispatches
+                                    .iter()
+                                    .rposition(|d| d.worker_name == worker_or_dispatch)
+                            })
+                            .ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::NotFound,
+                                    format!("worker not found: {worker_or_dispatch}"),
+                                )
+                            })?;
+                        let stored = store
+                            .dispatches
+                            .get_mut(idx)
+                            .ok_or_else(|| io::Error::other("dispatch missing"))?;
+                        if archived_output.is_some() {
+                            stored.archived_output = archived_output;
+                        }
+                        Ok(stored.clone())
+                    })
+                    .and_then(|dispatch| {
+                        let resolved_liveness = liveness
+                            .unwrap_or_else(|| self.observe_session_liveness(dispatch.session_id));
+                        let rec = WorkerFencingStore::record(
+                            &dir,
+                            WorkerFenceRecord {
+                                dispatch_id: dispatch.id.clone(),
+                                task_id: dispatch.task_id.clone(),
+                                session_id: dispatch.session_id,
+                                stop_outcome: StopOutcome::StopUnknown,
+                                liveness: resolved_liveness,
+                                detail,
+                                updated_at_ms: 0,
+                            },
+                        )?;
+                        self.notify_orch();
+                        Ok(OrchResponse::WorkerManagedV2 {
+                            dispatch: Box::new(dispatch),
+                            fencing: Some(rec),
+                        })
+                    })
+                } else {
+                    OrchestrationStore::mutate(&dir, |store| {
+                        let result = match operation {
+                            WorkerOperation::Stop => {
+                                store.stop_or_release_worker(&worker_or_dispatch, false)
+                            }
+                            WorkerOperation::Release => {
+                                store.stop_or_release_worker(&worker_or_dispatch, true)
+                            }
+                            WorkerOperation::Retain => store.retain_worker(&worker_or_dispatch),
+                            WorkerOperation::Abandon => store.abandon_worker(&worker_or_dispatch),
+                        }?;
+                        let stored = store
+                            .dispatches
+                            .iter_mut()
+                            .find(|d| d.id == result.id)
+                            .ok_or_else(|| io::Error::other("dispatch missing"))?;
+                        if archived_output.is_some() {
+                            stored.archived_output = archived_output;
+                        }
+                        Ok(stored.clone())
+                    })
+                    .and_then(|dispatch| {
+                        let fencing = match operation {
+                            WorkerOperation::Stop | WorkerOperation::Release => {
+                                let resolved_liveness = liveness.unwrap_or_else(|| {
+                                    self.observe_session_liveness(dispatch.session_id)
+                                });
+                                let outcome = stop_outcome.unwrap_or(StopOutcome::ConfirmedStopped);
+                                Some(WorkerFencingStore::record(
+                                    &dir,
+                                    WorkerFenceRecord {
+                                        dispatch_id: dispatch.id.clone(),
+                                        task_id: dispatch.task_id.clone(),
+                                        session_id: dispatch.session_id,
+                                        stop_outcome: outcome,
+                                        liveness: resolved_liveness,
+                                        detail,
+                                        updated_at_ms: 0,
+                                    },
+                                )?)
+                            }
+                            WorkerOperation::Abandon => {
+                                let resolved_liveness = liveness.unwrap_or_else(|| {
+                                    self.observe_session_liveness(dispatch.session_id)
+                                });
+                                let note = detail.or_else(|| {
+                                    (resolved_liveness == LivenessState::Alive)
+                                        .then(|| "abandoned_fenced: process not stopped".to_owned())
+                                });
+                                Some(WorkerFencingStore::record(
+                                    &dir,
+                                    WorkerFenceRecord {
+                                        dispatch_id: dispatch.id.clone(),
+                                        task_id: dispatch.task_id.clone(),
+                                        session_id: dispatch.session_id,
+                                        stop_outcome: stop_outcome
+                                            .unwrap_or(StopOutcome::AbandonedFenced),
+                                        liveness: resolved_liveness,
+                                        detail: note,
+                                        updated_at_ms: 0,
+                                    },
+                                )?)
+                            }
+                            WorkerOperation::Retain => WorkerFencingStore::load(&dir)
+                                .ok()
+                                .and_then(|s| s.records.get(&dispatch.id).cloned()),
+                        };
+                        self.notify_orch();
+                        Ok(OrchResponse::WorkerManagedV2 {
+                            dispatch: Box::new(dispatch),
+                            fencing,
+                        })
+                    })
+                }
+            }
+            OrchAction::WorkerFencing { dispatch_id } => {
+                krill_proto::orchestration::WorkerFencingStore::load(&dir).map(|store| {
+                    let records = match dispatch_id {
+                        Some(id) => store.records.get(&id).cloned().into_iter().collect(),
+                        None => store.records.into_values().collect(),
+                    };
+                    OrchResponse::WorkerFencing { records }
+                })
+            }
         };
         let resp = match res {
             Ok(resp) => resp,
@@ -8719,11 +9136,13 @@ fn read_only(req: &Request) -> bool {
                 krill_proto::orchestration::OrchAction::Snapshot
                     | krill_proto::orchestration::OrchAction::SnapshotV2
                     | krill_proto::orchestration::OrchAction::SnapshotPage { .. }
+                    | krill_proto::orchestration::OrchAction::WorkerFencing { .. }
                     | krill_proto::orchestration::OrchAction::CheckMessagesFiltered {
                         ack: false,
                         ..
                     }
             )
+            | Request::WaitChildren(_)
             | Request::RemoteFs(_)
             | Request::Bot(_)
             | Request::Voice(_)
@@ -11670,5 +12089,209 @@ mod spawn_observability_tests {
             "gpt-5-codex · 100% left",
         ]);
         assert!(!codex_auth_login_screen(&idle_composer));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tier1_orch_mail_holds_during_human_typing_and_auto_retries_when_quiet() -> io::Result<()> {
+        use krill_proto::orchestration::{
+            MailDeliveryStatus, MessageType, OrchAction, OrchResponse, OrchestrationStore,
+            SendParams,
+        };
+        use std::io::Read as _;
+        use std::os::unix::net::UnixStream;
+
+        let dir =
+            std::env::temp_dir().join(format!("krill-tier1-orch-mail-hold-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let reg = Arc::new(Registry::new(None, Some(&dir)));
+        let id = SessionId(701);
+        let (master, mut terminal) = UnixStream::pair()?;
+        terminal.set_nonblocking(true)?;
+        let session = Session::start(
+            id,
+            OwnedFd::from(master),
+            WinSize { cols: 80, rows: 24 },
+            Arc::clone(&reg.look),
+            None,
+        )?;
+        let tap = session.tap();
+        let root_pid = std::process::id();
+        {
+            let mut st = lock(&reg.state);
+            st.roots.insert(id, root_pid).unwrap();
+            st.sessions.insert(
+                id,
+                Entry {
+                    session,
+                    pid: root_pid,
+                    cwd: PathBuf::from("/tmp"),
+                    wrapped: false,
+                },
+            );
+        }
+        let done_ev = HookEvent {
+            id: hook::EventId {
+                pid: root_pid,
+                unix_ns: status::now_ns().saturating_sub(1_000_000_000),
+            },
+            agent: "claude".into(),
+            ppid: root_pid,
+            input: hook::Input::Complete,
+            payload: br#"{"hook_event_name":"Stop"}"#.to_vec(),
+        };
+        reg.status.hook(&[(id, &done_ev)])?;
+        let run = OrchestrationStore::mutate(&dir, |s| s.create_run("tier1-hold", Some(id.0)))?;
+
+        // Human types a character -> mail must be held with `recipient_delivery_held`.
+        tap.write_human_input(b"x", None)?;
+        let mut drain = [0_u8; 64];
+        assert_eq!(terminal.read(&mut drain)?, 1);
+
+        let peer = Peer {
+            pid: None,
+            scope: Scope::Full,
+        };
+        let reply = reg
+            .orchestration(
+                &peer,
+                OrchAction::SendMessageEx {
+                    params: SendParams {
+                        from: "worker-1".into(),
+                        to: "coordinator".into(),
+                        msg_type: MessageType::Status,
+                        summary: "ready".into(),
+                        body: "details".into(),
+                        run_id: Some(run.id.clone()),
+                        task_id: None,
+                        dispatch_id: None,
+                        outcome: None,
+                        reply_to: None,
+                    },
+                    notes_quiet_ms: Some(150),
+                },
+            )
+            .unwrap();
+        let Reply::Orchestration(OrchResponse::MessageSentV2 {
+            messages,
+            deliveries,
+        }) = reply
+        else {
+            panic!("expected MessageSentV2, got {reply:?}");
+        };
+        assert_eq!(messages.len(), 1);
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(
+            deliveries.first().map(|d| d.status),
+            Some(MailDeliveryStatus::RecipientDeliveryHeld)
+        );
+        assert_eq!(
+            deliveries.first().and_then(|d| d.held_reason.as_deref()),
+            Some("human_typing")
+        );
+        assert_eq!(
+            terminal.read(&mut drain).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "zero bytes must be written while recipient is typing"
+        );
+        assert!(lock(&reg.orch_mail_held_sessions).contains(&id));
+
+        // Wait past the quiet window and trigger monitor retry -> pointer delivers automatically.
+        std::thread::sleep(Duration::from_millis(180));
+        reg.retry_held_orchestration_mail_with_quiet(150);
+        let mut buf = [0_u8; 512];
+        let mut got = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            match terminal.read(&mut buf) {
+                Ok(n) if n > 0 => {
+                    got.extend_from_slice(&buf[..n]);
+                    if String::from_utf8_lossy(&got).contains(&run.id) {
+                        break;
+                    }
+                }
+                _ => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        let text = String::from_utf8_lossy(&got);
+        assert!(
+            text.contains("[Krill orchestration] Unread mail."),
+            "expected deferred mail pointer after quiet window, got {text:?}"
+        );
+        assert!(!lock(&reg.orch_mail_held_sessions).contains(&id));
+
+        drop(reg);
+        std::fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tier1_manage_worker_v2_records_stop_unknown_without_claiming_stopped() -> io::Result<()> {
+        use krill_proto::orchestration::{
+            DispatchStatus, LivenessState, OrchAction, OrchResponse, OrchestrationStore,
+            StopOutcome, WorkerOperation,
+        };
+
+        let dir =
+            std::env::temp_dir().join(format!("krill-tier1-stop-unknown-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let reg = Registry::new(None, Some(&dir));
+        let dispatch = OrchestrationStore::mutate(&dir, |s| {
+            let run = s.create_run("fence-test", None)?;
+            let task = s.create_task(&run.id, "T1", "", Vec::new())?;
+            s.start_worker(
+                &run.id,
+                Some(&task.id),
+                "w1",
+                "claude",
+                Some(888),
+                "/tmp",
+                "p",
+            )
+        })?;
+        let peer = Peer {
+            pid: None,
+            scope: Scope::Full,
+        };
+        let reply = reg
+            .orchestration(
+                &peer,
+                OrchAction::ManageWorkerV2 {
+                    worker_or_dispatch: dispatch.id.clone(),
+                    operation: WorkerOperation::Stop,
+                    archived_output: None,
+                    stop_outcome: Some(StopOutcome::StopUnknown),
+                    liveness: Some(LivenessState::Unverifiable),
+                    detail: Some("close RPC timed out".to_owned()),
+                },
+            )
+            .unwrap();
+        let Reply::Orchestration(OrchResponse::WorkerManagedV2 {
+            dispatch: after,
+            fencing: Some(fence),
+        }) = reply
+        else {
+            panic!("expected WorkerManagedV2 with fencing, got {reply:?}");
+        };
+        assert_eq!(after.status, DispatchStatus::Active);
+        assert_eq!(fence.stop_outcome, StopOutcome::StopUnknown);
+        assert_eq!(fence.liveness, LivenessState::Unverifiable);
+
+        let query = reg
+            .orchestration(
+                &peer,
+                OrchAction::WorkerFencing {
+                    dispatch_id: Some(dispatch.id.clone()),
+                },
+            )
+            .unwrap();
+        let Reply::Orchestration(OrchResponse::WorkerFencing { records }) = query else {
+            panic!("expected WorkerFencing reply, got {query:?}");
+        };
+        assert_eq!(records, vec![fence]);
+
+        std::fs::remove_dir_all(&dir).ok();
+        Ok(())
     }
 }

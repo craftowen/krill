@@ -6,6 +6,10 @@ assigned Run/Task/Dispatch and send to the coordinator, never to a group.
 
 A successful `send` records mail; it does not prove the recipient read it or
 accepted new work. An idle-session notification is only a pointer to that mail.
+If the recipient is actively typing or has an unsent composer draft, `krilld`
+holds the PTY pointer (`delivery_status: "recipient_delivery_held"`) and retries
+automatically once the recipient is quiet (`--notes-quiet`, default 3s) and the
+composer clears; zero bytes are written to the PTY while held.
 For a follow-up, inspect `worker-show <dispatch-id> --json`, then send to its
 unique worker name with the owning `--run`. Do not reuse worker names for later
 attempts. `--dispatch` is message metadata, not a `dispatch:<id>` mailbox address;

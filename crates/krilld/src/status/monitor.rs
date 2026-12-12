@@ -237,6 +237,7 @@ fn tick(
     rules_cache: &mut RulesCache,
 ) {
     reg.gc_due(Instant::now(), SystemTime::now());
+    reg.retry_held_orchestration_mail();
     let exits = watch.and_then(|w| w.drain().ok()).unwrap_or_default();
     for (&id, t) in &mut *tracked {
         if t.ended(&exits, Instant::now(), crate::sys::start_us) {

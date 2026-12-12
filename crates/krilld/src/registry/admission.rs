@@ -37,6 +37,7 @@ pub(super) fn protected(request: &krill_proto::control::Request) -> bool {
     matches!(
         request,
         Request::WaitStatus { .. }
+            | Request::WaitChildren { .. }
             | Request::GitWatch(_)
             | Request::Orchestration(
                 OrchAction::CheckMessages { wait_ms: 1.., .. }

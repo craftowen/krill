@@ -22,6 +22,12 @@ pub use offline::offline_archive_configured;
 
 pub const ORCH_FILE: &str = "orchestration.json";
 pub const ORCH_LOCK: &str = "orchestration.lock";
+pub const ORCH_FENCING_FILE: &str = "orchestration-fencing.json";
+pub const ORCH_FENCING_LOCK: &str = "orchestration-fencing.lock";
+pub const MAX_ORCH_FENCING_BYTES: u64 = 512 * 1024;
+const MAX_FENCING_RECORDS: usize = 2048;
+/// Default human quiet window (ms) before delivering an idle orchestration mail pointer.
+pub const DEFAULT_ORCH_MAIL_QUIET_MS: u64 = 3_000;
 pub const COMMENTS_FILE: &str = "worktree-comments.toml";
 pub const COMMENTS_LOCK: &str = "worktree-comments.lock";
 pub const MAX_ORCH_BYTES: u64 = 2 * 1024 * 1024;
@@ -363,6 +369,187 @@ pub enum DispatchSessionOrigin {
     #[default]
     Created,
     Borrowed,
+}
+
+/// Honest runtime liveness classification for a worker session (never conflates ownership with execution).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LivenessState {
+    Alive,
+    Exited,
+    Unverifiable,
+}
+
+impl LivenessState {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Alive => "alive",
+            Self::Exited => "exited",
+            Self::Unverifiable => "unverifiable",
+        }
+    }
+}
+
+/// Outcome of a worker stop/fencing action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopOutcome {
+    /// Session close or process exit was confirmed.
+    ConfirmedStopped,
+    /// Stop was attempted, but close failed or liveness could not be confirmed; dispatch is NOT claimed stopped.
+    StopUnknown,
+    /// Orchestration ownership was fenced via `worker-abandon` without stopping the underlying process.
+    AbandonedFenced,
+}
+
+impl StopOutcome {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ConfirmedStopped => "confirmed_stopped",
+            Self::StopUnknown => "stop_unknown",
+            Self::AbandonedFenced => "abandoned_fenced",
+        }
+    }
+}
+
+/// Delivery disposition of the best-effort idle-PTY mailbox pointer for a sent orchestration message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailDeliveryStatus {
+    /// Stored in durable mailbox; recipient was busy, unbound, or already notified.
+    Queued,
+    /// Non-intrusive mailbox pointer was delivered to the idle recipient PTY.
+    PointerDelivered,
+    /// Recipient had an active human draft or recent typing; pointer held and queued for automatic retry.
+    RecipientDeliveryHeld,
+}
+
+impl MailDeliveryStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::PointerDelivered => "pointer_delivered",
+            Self::RecipientDeliveryHeld => "recipient_delivery_held",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailDeliveryNotice {
+    pub message_id: String,
+    pub status: MailDeliveryStatus,
+    #[serde(default)]
+    pub held_reason: Option<String>,
+}
+
+/// Sidecar fencing/liveness record stored in `orchestration-fencing.json` so `Dispatch` /
+/// `OrchestrationStore` postcard payloads remain 100% N-1 wire compatible.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerFenceRecord {
+    pub dispatch_id: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<u64>,
+    pub stop_outcome: StopOutcome,
+    pub liveness: LivenessState,
+    #[serde(default)]
+    pub detail: Option<String>,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerFencingStore {
+    #[serde(default)]
+    pub records: BTreeMap<String, WorkerFenceRecord>,
+}
+
+impl WorkerFencingStore {
+    pub fn load(state_dir: &Path) -> io::Result<Self> {
+        let path = state_dir.join(ORCH_FENCING_FILE);
+        let file = match fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e),
+        };
+        let mut raw = String::new();
+        file.take(MAX_ORCH_FENCING_BYTES.saturating_add(1))
+            .read_to_string(&mut raw)?;
+        if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MAX_ORCH_FENCING_BYTES {
+            return Err(invalid("orchestration-fencing.json exceeds size limit"));
+        }
+        if raw.trim().is_empty() {
+            return Ok(Self::default());
+        }
+        serde_json::from_str(&raw).map_err(invalid)
+    }
+
+    pub fn save(&self, state_dir: &Path) -> io::Result<()> {
+        fs::create_dir_all(state_dir)?;
+        let body = serde_json::to_string_pretty(self).map_err(invalid)?;
+        if u64::try_from(body.len()).unwrap_or(u64::MAX) > MAX_ORCH_FENCING_BYTES {
+            return Err(invalid("orchestration-fencing.json exceeds size limit"));
+        }
+        crate::os::write_atomic_0600(&state_dir.join(ORCH_FENCING_FILE), body.as_bytes())
+    }
+
+    pub fn mutate<T, F>(state_dir: &Path, f: F) -> io::Result<T>
+    where
+        F: FnOnce(&mut Self) -> io::Result<T>,
+    {
+        fs::create_dir_all(state_dir)?;
+        let _guard = LockGuard::acquire(&state_dir.join(ORCH_FENCING_LOCK))?;
+        let mut store = Self::load(state_dir)?;
+        let before = store.clone();
+        let out = f(&mut store)?;
+        store.prune_if_needed();
+        if store != before {
+            store.save(state_dir)?;
+        }
+        Ok(out)
+    }
+
+    pub fn record(state_dir: &Path, mut rec: WorkerFenceRecord) -> io::Result<WorkerFenceRecord> {
+        if rec.updated_at_ms == 0 {
+            rec.updated_at_ms = now_ms();
+        }
+        Self::mutate(state_dir, |s| {
+            s.records.insert(rec.dispatch_id.clone(), rec.clone());
+            Ok(rec)
+        })
+    }
+
+    pub fn retain_dispatches(
+        state_dir: &Path,
+        live_dispatch_ids: &BTreeSet<String>,
+    ) -> io::Result<()> {
+        if !state_dir.join(ORCH_FENCING_FILE).exists() {
+            return Ok(());
+        }
+        Self::mutate(state_dir, |s| {
+            s.records.retain(|id, _| live_dispatch_ids.contains(id));
+            Ok(())
+        })
+    }
+
+    fn prune_if_needed(&mut self) {
+        if self.records.len() <= MAX_FENCING_RECORDS {
+            return;
+        }
+        let mut ordered: Vec<(u64, String)> = self
+            .records
+            .iter()
+            .map(|(k, v)| (v.updated_at_ms, k.clone()))
+            .collect();
+        ordered.sort();
+        let drop_count = self.records.len().saturating_sub(MAX_FENCING_RECORDS);
+        for (_, id) in ordered.into_iter().take(drop_count) {
+            self.records.remove(&id);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -771,6 +958,26 @@ pub enum OrchAction {
         generation: Option<u64>,
         offset: u32,
     },
+    /// Non-intrusive orchestration send returning per-message idle-pointer delivery status
+    /// (`queued` | `pointer_delivered` | `recipient_delivery_held`).
+    SendMessageEx {
+        params: SendParams,
+        #[serde(default)]
+        notes_quiet_ms: Option<u64>,
+    },
+    /// Manage a worker dispatch with explicit fencing/liveness tracking (`StopOutcome` + `LivenessState`).
+    ManageWorkerV2 {
+        worker_or_dispatch: String,
+        operation: WorkerOperation,
+        archived_output: Option<String>,
+        stop_outcome: Option<StopOutcome>,
+        liveness: Option<LivenessState>,
+        detail: Option<String>,
+    },
+    /// Read fencing/liveness records (optionally filtered to one `dispatch_id`).
+    WorkerFencing {
+        dispatch_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -797,6 +1004,9 @@ impl OrchAction {
                 | Self::WorkerStartFailed { .. }
                 | Self::ManageWorker { .. }
                 | Self::SnapshotPage { .. }
+                | Self::SendMessageEx { .. }
+                | Self::ManageWorkerV2 { .. }
+                | Self::WorkerFencing { .. }
         )
     }
 }
@@ -829,6 +1039,17 @@ pub enum OrchResponse {
         total: u32,
         offset: u32,
         bytes: Vec<u8>,
+    },
+    MessageSentV2 {
+        messages: Vec<OrchMessage>,
+        deliveries: Vec<MailDeliveryNotice>,
+    },
+    WorkerManagedV2 {
+        dispatch: Box<Dispatch>,
+        fencing: Option<WorkerFenceRecord>,
+    },
+    WorkerFencing {
+        records: Vec<WorkerFenceRecord>,
     },
 }
 
@@ -985,6 +1206,17 @@ enum WireOrchResponse {
         offset: u32,
         bytes: Vec<u8>,
     },
+    MessageSentV2 {
+        messages: Vec<OrchMessage>,
+        deliveries: Vec<MailDeliveryNotice>,
+    },
+    WorkerManagedV2 {
+        dispatch: Box<Dispatch>,
+        fencing: Option<WorkerFenceRecord>,
+    },
+    WorkerFencing {
+        records: Vec<WorkerFenceRecord>,
+    },
 }
 
 impl From<OrchResponse> for WireOrchResponse {
@@ -1015,6 +1247,17 @@ impl From<OrchResponse> for WireOrchResponse {
                 offset,
                 bytes,
             },
+            OrchResponse::MessageSentV2 {
+                messages,
+                deliveries,
+            } => Self::MessageSentV2 {
+                messages,
+                deliveries,
+            },
+            OrchResponse::WorkerManagedV2 { dispatch, fencing } => {
+                Self::WorkerManagedV2 { dispatch, fencing }
+            }
+            OrchResponse::WorkerFencing { records } => Self::WorkerFencing { records },
         }
     }
 }
@@ -1049,6 +1292,17 @@ impl From<WireOrchResponse> for OrchResponse {
                 offset,
                 bytes,
             },
+            WireOrchResponse::MessageSentV2 {
+                messages,
+                deliveries,
+            } => Self::MessageSentV2 {
+                messages,
+                deliveries,
+            },
+            WireOrchResponse::WorkerManagedV2 { dispatch, fencing } => {
+                Self::WorkerManagedV2 { dispatch, fencing }
+            }
+            WireOrchResponse::WorkerFencing { records } => Self::WorkerFencing { records },
         }
     }
 }
@@ -1070,7 +1324,9 @@ impl OrchResponse {
                 Self::Snapshot(store) | Self::SnapshotV2(store) => {
                     store.dispatches.iter_mut().for_each(downgrade);
                 }
-                Self::Dispatch(dispatch) | Self::DispatchV2(dispatch) => downgrade(dispatch),
+                Self::Dispatch(dispatch)
+                | Self::DispatchV2(dispatch)
+                | Self::WorkerManagedV2 { dispatch, .. } => downgrade(dispatch),
                 _ => {}
             }
         }
@@ -8395,6 +8651,103 @@ mod frame_bound_tests {
         assert_eq!(released.release_state, DispatchReleaseState::Released);
         assert_eq!(released.ended_at_ms, Some(12_345));
 
+        Ok(())
+    }
+
+    #[test]
+    fn tier1_orch_fencing_and_v2_wire_roundtrip() -> io::Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("krill-orch-fencing-wire-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir)?;
+
+        let rec = WorkerFenceRecord {
+            dispatch_id: "disp-7".to_owned(),
+            task_id: Some("task-2".to_owned()),
+            session_id: Some(42),
+            stop_outcome: StopOutcome::StopUnknown,
+            liveness: LivenessState::Unverifiable,
+            detail: Some("close timed out".to_owned()),
+            updated_at_ms: 123_456,
+        };
+        WorkerFencingStore::record(&dir, rec.clone())?;
+        let loaded = WorkerFencingStore::load(&dir)?;
+        assert_eq!(loaded.records.get("disp-7"), Some(&rec));
+
+        // Additive enum actions and responses round-trip over postcard without changing Dispatch.
+        let actions = [
+            OrchAction::SendMessageEx {
+                params: SendParams {
+                    from: "coord".to_owned(),
+                    to: "w1".to_owned(),
+                    msg_type: MessageType::Status,
+                    summary: "ping".to_owned(),
+                    body: String::new(),
+                    run_id: Some("run-1".to_owned()),
+                    task_id: None,
+                    dispatch_id: None,
+                    outcome: None,
+                    reply_to: None,
+                },
+                notes_quiet_ms: Some(3_000),
+            },
+            OrchAction::ManageWorkerV2 {
+                worker_or_dispatch: "disp-7".to_owned(),
+                operation: WorkerOperation::Stop,
+                archived_output: None,
+                stop_outcome: Some(StopOutcome::StopUnknown),
+                liveness: Some(LivenessState::Unverifiable),
+                detail: Some("timeout".to_owned()),
+            },
+            OrchAction::WorkerFencing {
+                dispatch_id: Some("disp-7".to_owned()),
+            },
+        ];
+        for action in actions {
+            assert!(action.requires_v2());
+            let bytes = postcard::to_stdvec(&action).map_err(invalid)?;
+            let back: OrchAction = postcard::from_bytes(&bytes).map_err(invalid)?;
+            assert_eq!(back, action);
+        }
+
+        let responses = [
+            OrchResponse::MessageSentV2 {
+                messages: Vec::new(),
+                deliveries: vec![
+                    MailDeliveryNotice {
+                        message_id: "msg-1".to_owned(),
+                        status: MailDeliveryStatus::RecipientDeliveryHeld,
+                        held_reason: Some("human_typing".to_owned()),
+                    },
+                    MailDeliveryNotice {
+                        message_id: "msg-2".to_owned(),
+                        status: MailDeliveryStatus::Queued,
+                        held_reason: None,
+                    },
+                ],
+            },
+            OrchResponse::WorkerFencing {
+                records: vec![
+                    rec,
+                    WorkerFenceRecord {
+                        dispatch_id: "disp-8".to_owned(),
+                        task_id: None,
+                        session_id: None,
+                        stop_outcome: StopOutcome::ConfirmedStopped,
+                        liveness: LivenessState::Exited,
+                        detail: None,
+                        updated_at_ms: 0,
+                    },
+                ],
+            },
+        ];
+        for resp in responses {
+            let bytes = postcard::to_stdvec(&resp).map_err(invalid)?;
+            let back: OrchResponse = postcard::from_bytes(&bytes).map_err(invalid)?;
+            assert_eq!(back, resp);
+        }
+
+        fs::remove_dir_all(&dir).ok();
         Ok(())
     }
 }
