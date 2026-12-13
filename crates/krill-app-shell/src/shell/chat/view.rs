@@ -3747,7 +3747,7 @@ impl Shell {
     fn render_bot_chat_top_controls(
         pane: super::super::PaneId,
         bot_id: krill_proto::bots::BotId,
-        is_split: bool,
+        can_close_pane: bool,
         muted_fg: gpui::Hsla,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
@@ -3815,7 +3815,7 @@ impl Shell {
                 format!("chat-bot-settings-{}", pane.get()),
                 krill_app_core::i18n::catalog::bots::SB_BOT_SETTINGS.get(),
             ))
-            .when(is_split, |d| {
+            .when(can_close_pane, |d| {
                 d.child(
                     div()
                         .flex_none()
@@ -3842,7 +3842,7 @@ impl Shell {
     #[inline(never)]
     fn render_standard_chat_top_controls(
         pane: super::super::PaneId,
-        is_split: bool,
+        can_close_pane: bool,
         focused: bool,
         palette: &ui::Palette,
         cx: &mut Context<Self>,
@@ -3920,7 +3920,7 @@ impl Shell {
                     })
                     .child(split_right_btn),
             )
-            .when(is_split, |d| {
+            .when(can_close_pane, |d| {
                 d.child(
                     div()
                         .flex_none()
@@ -6263,11 +6263,14 @@ impl Shell {
                 log.revision = log.revision.wrapping_add(1);
                 cx.notify();
             }));
+        let can_close_pane = is_split && !self.is_bot_home_pane(pane);
         let top_controls = match chat_bot_id {
             Some(bot_id) => {
-                Self::render_bot_chat_top_controls(pane, bot_id, is_split, muted_fg, cx)
+                Self::render_bot_chat_top_controls(pane, bot_id, can_close_pane, muted_fg, cx)
             }
-            None => Self::render_standard_chat_top_controls(pane, is_split, focused, palette, cx),
+            None => {
+                Self::render_standard_chat_top_controls(pane, can_close_pane, focused, palette, cx)
+            }
         };
 
         let find_bar = self.chat.finds.get(&key).map(|find| {

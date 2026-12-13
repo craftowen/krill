@@ -1803,6 +1803,7 @@ catalog! {
         ACCOUNT_SWITCH_FAILED_DETAIL_BANNER => ("{next} 계정으로 전환하지 못했습니다: {error}", "Could not switch to {next}: {error}"),
         LAUNCHER_TAB_TITLE => ("새 탭", "New tab"),
         LAUNCHER_SEARCH_PLACEHOLDER => ("에이전트 및 파일 검색", "Search agents and files"),
+        LAUNCHER_BOT_SEARCH_PLACEHOLDER => ("파일 및 터미널 검색", "Search files and terminal"),
         LAUNCHER_NEW_NAMED_AGENT => ("새 {agent} 에이전트", "New {agent} agent"),
         LAUNCHER_NEW_AGENT => ("새 에이전트", "New Agent"),
         LAUNCHER_CHOOSE_AGENT => ("에이전트 선택", "Choose agent"),

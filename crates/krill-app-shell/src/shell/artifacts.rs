@@ -806,6 +806,7 @@ impl Shell {
             self.sidebar_groups = groups;
             self.bot_ui.loaded = next_loaded;
             self.bot_ui.panel.stale = true;
+            self.deduplicate_bot_home_panes(cx);
             // A restored chat may only now turn out to be a bot's: root its Files there.
             self.sync_diff_workspace(cx);
             cx.notify();

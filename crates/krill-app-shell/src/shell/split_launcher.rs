@@ -156,22 +156,20 @@ fn launcher_list_child_index(
     let mut shown_new_heading = false;
     let mut shown_files_heading = false;
     for (idx, row) in rows.iter().enumerate() {
-        if searching {
-            match row {
-                LauncherRow::Agent { .. } if !shown_agents_heading => {
-                    shown_agents_heading = true;
-                    child_idx += 1;
-                }
-                LauncherRow::Terminal if !shown_new_heading => {
-                    shown_new_heading = true;
-                    child_idx += 1;
-                }
-                LauncherRow::File { .. } if !shown_files_heading => {
-                    shown_files_heading = true;
-                    child_idx += 1;
-                }
-                _ => {}
+        match row {
+            LauncherRow::Agent { .. } if searching && !shown_agents_heading => {
+                shown_agents_heading = true;
+                child_idx += 1;
             }
+            LauncherRow::Terminal if searching && !shown_new_heading => {
+                shown_new_heading = true;
+                child_idx += 1;
+            }
+            LauncherRow::File { .. } if !shown_files_heading => {
+                shown_files_heading = true;
+                child_idx += 1;
+            }
+            _ => {}
         }
         if idx == selected {
             return Some(child_idx);
@@ -202,6 +200,13 @@ fn fallback_agent_display_name(agent_id: &str) -> String {
 impl Shell {
     pub(super) fn is_split_launcher(&self, pane: PaneId) -> bool {
         self.split_launchers.contains_key(&pane)
+    }
+
+    pub(super) fn is_bot_launcher_pane(&self, pane: PaneId) -> bool {
+        self.split_launchers
+            .get(&pane)
+            .is_some_and(|l| l.bot_id.is_some())
+            || self.bot_for_pane(pane).is_some()
     }
 
     pub(super) fn focused_split_launcher_pane(&self) -> Option<PaneId> {
@@ -242,8 +247,8 @@ impl Shell {
         }
     }
 
-    /// Splits `pane` along `axis`. In a bot workspace, opens Orca's empty split launcher in the
-    /// new pane so the user can pick a bot conversation, terminal, agent, or file.
+    /// Splits `pane` along `axis`. In a bot workspace, opens the split launcher for terminals and
+    /// bot files (never duplicating the bot's single Home conversation).
     pub(super) fn split_pane(&mut self, pane: PaneId, axis: Axis, cx: &mut Context<Self>) {
         if !self.layout.pane_exists(pane) {
             return;
@@ -256,6 +261,7 @@ impl Shell {
                 .as_ref()
                 .map(|p| p.as_os_str().as_bytes().to_vec())
                 .unwrap_or_default();
+            let mut created = None;
             self.change_with_launcher(Some(bot.id), bot_folder, cx, |l| {
                 l.focus(pane);
                 l.split(axis);
@@ -271,8 +277,12 @@ impl Shell {
                         rows: pane::SIZE.1,
                     },
                 );
+                created = Some(new_pane);
                 Some(new_pane)
             });
+            if let Some(new_pane) = created {
+                self.load_split_launcher_files(new_pane, cx);
+            }
             return;
         }
         self.change(true, cx, |l| {
@@ -281,18 +291,34 @@ impl Shell {
         });
     }
 
-    /// Opens a new tab in the active bot workspace showing the empty launcher card.
+    /// Opens a new tab in the active bot workspace showing the terminal/file launcher card,
+    /// reusing any existing single-pane empty launcher tab in the workspace instead of piling up
+    /// duplicate `+ New tab` tabs.
     pub(super) fn new_bot_launcher_tab(&mut self, cx: &mut Context<Self>) {
         let Some(bot) = self.focused_bot().cloned() else {
             self.new_tab_on_launch_host(cx);
             return;
         };
+        if let Some((tab_idx, existing_launcher)) =
+            self.workspace_tabs(cx).into_iter().find_map(|idx| {
+                let panes = self.layout.tab_panes(idx);
+                (panes.len() == 1 && self.is_split_launcher(panes[0])).then_some((idx, panes[0]))
+            })
+        {
+            self.change(true, cx, |l| {
+                l.activate(tab_idx);
+                l.focus(existing_launcher);
+            });
+            self.load_split_launcher_files(existing_launcher, cx);
+            return;
+        }
         let host = bot.host.clone();
         let bot_folder = self.bot_folder(&bot);
         let cwd_bytes = bot_folder
             .as_ref()
             .map(|p| p.as_os_str().as_bytes().to_vec())
             .unwrap_or_default();
+        let mut created = None;
         self.change_with_launcher(Some(bot.id), bot_folder, cx, |l| {
             l.new_tab();
             let new_pane = l.focused()?;
@@ -307,8 +333,12 @@ impl Shell {
                     rows: pane::SIZE.1,
                 },
             );
+            created = Some(new_pane);
             Some(new_pane)
         });
+        if let Some(new_pane) = created {
+            self.load_split_launcher_files(new_pane, cx);
+        }
     }
 
     /// Tab bar `+` button handler: opens a new launcher tab in bot workspaces, or a terminal tab elsewhere.
@@ -376,26 +406,24 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<InputState>> {
+        let placeholder = if self.is_bot_launcher_pane(pane) {
+            text::LAUNCHER_BOT_SEARCH_PLACEHOLDER.get()
+        } else {
+            text::LAUNCHER_SEARCH_PLACEHOLDER.get()
+        };
         if let Some(existing) = self
             .split_launchers
             .get(&pane)
             .and_then(|l| l.input.as_ref())
             .map(|(input, _)| input.clone())
         {
-            krill_app_core::i18n::sync_input_placeholder(
-                &existing,
-                text::LAUNCHER_SEARCH_PLACEHOLDER.get(),
-                window,
-                cx,
-            );
+            krill_app_core::i18n::sync_input_placeholder(&existing, placeholder, window, cx);
             return Some(existing);
         }
         if !self.split_launchers.contains_key(&pane) {
             return None;
         }
-        let input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(text::LAUNCHER_SEARCH_PLACEHOLDER.get())
-        });
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         // Observe input directly so Korean IME preedit updates live (Input does not emit
         // InputEvent::Change while composing); skip cursor-blink notifications when unchanged.
         let sub = cx.observe(&input, move |this, input, cx| {
@@ -549,7 +577,39 @@ impl Shell {
         let Some(launcher) = self.split_launchers.get(&pane) else {
             return Vec::new();
         };
+        let is_bot_launcher = self.is_bot_launcher_pane(pane);
         let query = launcher.query.trim();
+        if is_bot_launcher {
+            // Option B: Bot workspaces keep a single Home conversation and expose only Terminals
+            // and bot files in split/new-tab launchers so duplicate Home chats can never spawn.
+            let mut rows = Vec::new();
+            if query.is_empty() {
+                rows.push(LauncherRow::Terminal);
+                for rel_path in launcher.files.iter().take(MAX_FILE_RESULTS) {
+                    let (directory, filename) = split_trailing_segment(rel_path);
+                    rows.push(LauncherRow::File {
+                        rel_path: rel_path.clone(),
+                        filename,
+                        directory,
+                    });
+                }
+                return rows;
+            }
+            if landing_query_matches(text::LAUNCHER_TERMINAL.get(), query)
+                || alias_message_matches(text::LAUNCHER_ALIAS_TERMINAL, query)
+            {
+                rows.push(LauncherRow::Terminal);
+            }
+            for rel_path in rank_launcher_files(&launcher.files, query) {
+                let (directory, filename) = split_trailing_segment(rel_path);
+                rows.push(LauncherRow::File {
+                    rel_path: rel_path.clone(),
+                    filename,
+                    directory,
+                });
+            }
+            return rows;
+        }
         if query.is_empty() {
             let default_agent_id = self.launcher_default_agent_id(pane, cx);
             let label = self.launcher_default_agent_label(pane, default_agent_id.as_deref());
@@ -701,6 +761,33 @@ impl Shell {
         }
     }
 
+    fn focus_or_open_single_bot_home_from_launcher(
+        &mut self,
+        pane: PaneId,
+        bot: krill_bots_ui::bots::SidebarBot,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .bot_ui
+            .opening
+            .contains(&(bot.host.clone(), bot.id.clone()))
+        {
+            return;
+        }
+        if let Some((_, home_pane)) =
+            self.find_open_bot_home_pane(&bot.host, &bot.id, Some(&bot), None, cx)
+            && home_pane != pane
+        {
+            self.detach_pane_preserving_session(pane, Some(home_pane), cx);
+            self.open_bot_home_on(&bot.host, bot.id, None, cx);
+            return;
+        }
+        if let Some(launcher) = self.split_launchers.get_mut(&pane) {
+            launcher.launching = true;
+        }
+        self.start_bot_session_in_on(&bot.host, bot.id, None, Some(pane), cx);
+    }
+
     pub(super) fn launch_default_agent_in_launcher_pane(
         &mut self,
         pane: PaneId,
@@ -717,17 +804,7 @@ impl Shell {
             return;
         }
         if let Some(bot) = self.bot_for_pane(pane).cloned() {
-            if self
-                .bot_ui
-                .opening
-                .contains(&(bot.host.clone(), bot.id.clone()))
-            {
-                return;
-            }
-            if let Some(launcher) = self.split_launchers.get_mut(&pane) {
-                launcher.launching = true;
-            }
-            self.start_bot_session_in_on(&bot.host, bot.id, None, Some(pane), cx);
+            self.focus_or_open_single_bot_home_from_launcher(pane, bot, cx);
             return;
         }
         if let Some(agent_id) = self.launcher_default_agent_id(pane, cx) {
@@ -756,17 +833,7 @@ impl Shell {
                 || krill_proto::agent::canonical_id(&bot.agent_id)
                     .eq_ignore_ascii_case(krill_proto::agent::canonical_id(&agent_id)))
         {
-            if self
-                .bot_ui
-                .opening
-                .contains(&(bot.host.clone(), bot.id.clone()))
-            {
-                return;
-            }
-            if let Some(launcher) = self.split_launchers.get_mut(&pane) {
-                launcher.launching = true;
-            }
-            self.start_bot_session_in_on(&bot.host, bot.id, None, Some(pane), cx);
+            self.focus_or_open_single_bot_home_from_launcher(pane, bot, cx);
             return;
         }
         let cwd = self.launcher_cwd(pane);
@@ -961,22 +1028,20 @@ impl Shell {
             let mut shown_files_heading = false;
             for (idx, row) in rows.iter().enumerate() {
                 let is_selected = idx == selected;
-                if searching {
-                    match row {
-                        LauncherRow::Agent { .. } if !shown_agents_heading => {
-                            shown_agents_heading = true;
-                            list = list.child(group_heading(p, text::LAUNCHER_GROUP_AGENTS.get()));
-                        }
-                        LauncherRow::Terminal if !shown_new_heading => {
-                            shown_new_heading = true;
-                            list = list.child(group_heading(p, text::LAUNCHER_GROUP_NEW.get()));
-                        }
-                        LauncherRow::File { .. } if !shown_files_heading => {
-                            shown_files_heading = true;
-                            list = list.child(group_heading(p, text::LAUNCHER_GROUP_FILES.get()));
-                        }
-                        _ => {}
+                match row {
+                    LauncherRow::Agent { .. } if searching && !shown_agents_heading => {
+                        shown_agents_heading = true;
+                        list = list.child(group_heading(p, text::LAUNCHER_GROUP_AGENTS.get()));
                     }
+                    LauncherRow::Terminal if searching && !shown_new_heading => {
+                        shown_new_heading = true;
+                        list = list.child(group_heading(p, text::LAUNCHER_GROUP_NEW.get()));
+                    }
+                    LauncherRow::File { .. } if !shown_files_heading => {
+                        shown_files_heading = true;
+                        list = list.child(group_heading(p, text::LAUNCHER_GROUP_FILES.get()));
+                    }
+                    _ => {}
                 }
                 let row_el = self.render_launcher_row(
                     id,
@@ -1009,18 +1074,23 @@ impl Shell {
             .child(list);
 
         let close_btn = is_split.then(|| {
-            div().mt_3().flex().justify_center().child(
-                Button::new(("split-launcher-close", id.get()))
-                    .debug_selector(move || format!("split-launcher-close-{}", id.get()))
-                    .label(text::LAUNCHER_CLOSE_PANE.get())
-                    .ghost()
-                    .xsmall()
-                    .text_color(p.muted_foreground)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.do_close_pane(id, cx);
-                    })),
-            )
+            div()
+                .mt_3()
+                .flex()
+                .justify_center()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    Button::new(("split-launcher-close", id.get()))
+                        .debug_selector(move || format!("split-launcher-close-{}", id.get()))
+                        .label(text::LAUNCHER_CLOSE_PANE.get())
+                        .ghost()
+                        .xsmall()
+                        .text_color(p.muted_foreground)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.do_close_pane(id, cx);
+                        })),
+                )
         });
 
         let pane_strip = is_split.then(|| {
@@ -1028,6 +1098,7 @@ impl Shell {
             div()
                 .id(("split-launcher-strip", id.get()))
                 .debug_selector(move || format!("split-launcher-strip-{}", id.get()))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .h(ui::TITLEBAR_HEIGHT)
                 .w_full()
                 .flex_none()
@@ -1166,7 +1237,9 @@ impl Shell {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
-                    this.change(true, cx, |l| l.focus(id));
+                    if this.layout.focused() != Some(id) {
+                        this.change(true, cx, |l| l.focus(id));
+                    }
                     this.focus_split_launcher(id, window, cx);
                 }),
             )
@@ -1239,12 +1312,30 @@ impl Shell {
                 format!("split-launcher-row-file-{filename}-{}", pane.get())
             }
         };
+        let row_aria_label: SharedString = match row {
+            LauncherRow::DefaultAgent { label, .. } | LauncherRow::Agent { label, .. } => {
+                label.clone().into()
+            }
+            LauncherRow::Terminal => text::LAUNCHER_TERMINAL.get().into(),
+            LauncherRow::File {
+                filename,
+                directory,
+                ..
+            } => {
+                if directory.is_empty() {
+                    filename.clone().into()
+                } else {
+                    format!("{filename} ({directory})").into()
+                }
+            }
+        };
         let base = div()
             .id(ElementId::Name(
                 format!("split-launcher-row-{}-{index}", pane.get()).into(),
             ))
             .debug_selector(move || row_selector.clone())
             .role(gpui::Role::Button)
+            .aria_label(row_aria_label)
             .w_full()
             .h(px(LAUNCHER_ROW_HEIGHT))
             .px(px(10.))
@@ -1259,6 +1350,7 @@ impl Shell {
                 d.text_color(p.popover_foreground)
                     .hover(|s| s.bg(p.accent).text_color(p.accent_foreground))
             })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_move(cx.listener(move |this, _, _, cx| {
                 if this
                     .split_launchers
@@ -1535,27 +1627,51 @@ mod tests {
         });
         vcx.run_until_parked();
 
-        let (visible, focused, is_launcher, rows) = shell.read_with(vcx, |s, cx| {
-            let focused = s.layout.focused().unwrap();
-            (
-                s.layout.visible(),
-                focused,
-                s.is_split_launcher(focused),
-                s.launcher_rows(focused, cx),
-            )
-        });
+        let (visible, focused, is_launcher, rows, tab0_is_home, tab0_unclosable, tab0_label) =
+            shell.read_with(vcx, |s, cx| {
+                let focused = s.layout.focused().unwrap();
+                (
+                    s.layout.visible(),
+                    focused,
+                    s.is_split_launcher(focused),
+                    s.launcher_rows(focused, cx),
+                    s.is_bot_home_tab(0),
+                    s.is_tab_unclosable(0),
+                    s.tab_display_label(0, cx),
+                )
+            });
         assert_eq!(visible.len(), 2);
         assert_ne!(focused, original_pane);
         assert!(is_launcher, "split pane in bot workspace opens launcher");
         assert!(
-            matches!(
-                rows.first(),
-                Some(LauncherRow::DefaultAgent { agent_id, label })
-                    if agent_id == "claude" && label.contains("KrillBot")
-            ),
-            "bot split launcher prioritizes Open chat with {{bot}}: {rows:?}"
+            matches!(rows.first(), Some(LauncherRow::Terminal)),
+            "bot split launcher prioritizes Terminal and never offers duplicate bot chat: {rows:?}"
         );
-        assert!(matches!(rows.get(1), Some(LauncherRow::Terminal)));
+        assert!(
+            !rows.iter().any(|r| matches!(
+                r,
+                LauncherRow::DefaultAgent { .. } | LauncherRow::Agent { .. }
+            )),
+            "bot split launcher must omit DefaultAgent/Agent rows: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| matches!(r, LauncherRow::File { filename, .. } if filename == "SOUL.md")),
+            "bot split launcher preloads bot folder files below Terminal: {rows:?}"
+        );
+        assert!(tab0_is_home, "split Home tab stays the canonical Home tab");
+        assert!(
+            tab0_unclosable,
+            "split Home tab never renders a dead close button"
+        );
+        assert_eq!(
+            tab0_label,
+            krill_app_core::i18n::catalog::bots::BP_HOME.get()
+        );
+        assert!(
+            vcx.debug_bounds("close-tab-0").is_none(),
+            "split Home tab must never render close-tab-0 button"
+        );
 
         let card_sel: &'static str =
             Box::leak(format!("split-launcher-card-{}", focused.get()).into_boxed_str());
@@ -1592,6 +1708,11 @@ mod tests {
         vcx.dispatch_action(super::super::NewTab);
         vcx.run_until_parked();
 
+        // Clicking `+` while an unused single-pane launcher tab is already open focuses it
+        // rather than piling up duplicate `+ New tab` tabs.
+        shell.update(vcx, Shell::on_new_tab_button);
+        vcx.run_until_parked();
+
         let (tabs_after, visible_workspace_tabs, focused, is_launcher) =
             shell.read_with(vcx, |s, cx| {
                 let focused = s.layout.focused().unwrap();
@@ -1623,11 +1744,12 @@ mod tests {
         vcx.dispatch_action(super::super::NewTab);
         vcx.run_until_parked();
 
-        let (still_launcher, launch, chat_view) = shell.read_with(vcx, |s, _| {
+        let (still_launcher, launch, chat_view, tab1_unclosable) = shell.read_with(vcx, |s, _| {
             (
                 s.is_split_launcher(focused),
                 s.layout.launch(focused).cloned(),
                 s.layout.chat_view(focused),
+                s.is_tab_unclosable(1),
             )
         });
         assert!(!still_launcher);
@@ -1639,39 +1761,48 @@ mod tests {
         };
         assert_eq!(cwd, home);
         assert_eq!(chat_view, Some(false));
+        assert!(
+            !tab1_unclosable,
+            "auxiliary Terminal tab in bot workspace must be normally closable"
+        );
+        assert!(
+            vcx.debug_bounds("close-tab-1").is_some(),
+            "auxiliary Terminal tab renders close-tab-1 button"
+        );
+
+        // Closing the auxiliary Terminal tab works cleanly and leaves the single Home tab.
+        shell.update(vcx, |s, cx| s.request_close_tab(1, cx));
+        vcx.run_until_parked();
+        assert_eq!(shell.read_with(vcx, |s, _| s.layout.tabs().len()), 1);
+        assert!(shell.read_with(vcx, |s, _| s.is_bot_home_tab(0)));
     }
 
     #[gpui::test]
-    fn launcher_reuses_live_bot_home_in_place_without_prompt_modal(cx: &mut TestAppContext) {
-        let (shell, vcx, calls, _home) = setup_bot_shell(cx, "new-bot-chat");
+    fn bot_cmd_alt_t_in_split_or_new_tab_launcher_closes_launcher_and_focuses_single_home(
+        cx: &mut TestAppContext,
+    ) {
+        let (shell, vcx, calls, _home) = setup_bot_shell(cx, "single-bot-home");
         let original_pane = shell.read_with(vcx, |s, _| s.layout.focused().unwrap());
 
+        // 1. Split launcher + Cmd+Alt+T collapses unused split and focuses existing Home pane.
         shell.update(vcx, |s, cx| {
             s.split_active(Axis::Horizontal, cx);
         });
         vcx.run_until_parked();
-        let launcher_pane = shell.read_with(vcx, |s, _| s.layout.focused().unwrap());
-
+        let split_launcher_pane = shell.read_with(vcx, |s, _| s.layout.focused().unwrap());
         let row_sel: &'static str = Box::leak(
-            format!("split-launcher-row-default-agent-{}", launcher_pane.get()).into_boxed_str(),
+            format!(
+                "split-launcher-row-default-agent-{}",
+                split_launcher_pane.get()
+            )
+            .into_boxed_str(),
         );
-        let picker_sel: &'static str = Box::leak(
-            format!("split-launcher-agent-picker-{}", launcher_pane.get()).into_boxed_str(),
-        );
-        let row_bounds = vcx
-            .debug_bounds(row_sel)
-            .expect("default agent row rendered");
-        let picker_bounds = vcx
-            .debug_bounds(picker_sel)
-            .expect("agent picker chevron rendered");
-        // Click the left label side of the row rather than row_bounds.center(), which
-        // can land on the inline agent-picker chevron depending on system font metrics.
-        let click_point = gpui::point(row_bounds.origin.x + px(32.), row_bounds.center().y);
         assert!(
-            !picker_bounds.contains(&click_point),
-            "click point {click_point:?} must not hit agent picker {picker_bounds:?}"
+            vcx.debug_bounds(row_sel).is_none(),
+            "bot launcher must never render Open chat with {{bot}} row"
         );
-        vcx.simulate_click(click_point, Modifiers::default());
+
+        vcx.dispatch_action(super::super::NewAgentTab);
         vcx.run_until_parked();
 
         assert!(
@@ -1681,22 +1812,34 @@ mod tests {
                 .iter()
                 .any(|r| matches!(r, BotRpcRequest::StartBotSession { .. }))
         );
-
-        let (visible, still_launcher, session, chat_view) = shell.read_with(vcx, |s, _| {
+        let (visible, focused, launchers_left) = shell.read_with(vcx, |s, _| {
             (
                 s.layout.visible(),
-                s.is_split_launcher(launcher_pane),
-                s.layout.session(launcher_pane),
-                s.layout.chat_view(launcher_pane),
+                s.layout.focused(),
+                s.split_launchers.len(),
             )
         });
-        assert_eq!(visible, vec![original_pane, launcher_pane]);
-        assert!(
-            !still_launcher,
-            "launcher transitions into live bot chat pane"
-        );
-        assert_eq!(session, Some(SessionId(42)));
-        assert_eq!(chat_view, Some(true));
+        assert_eq!(visible, vec![original_pane]);
+        assert_eq!(focused, Some(original_pane));
+        assert_eq!(launchers_left, 0);
+
+        // 2. Cmd+T (new launcher tab) + Cmd+Alt+T closes unused tab and focuses existing Home tab.
+        vcx.dispatch_action(super::super::NewTab);
+        vcx.run_until_parked();
+        assert_eq!(shell.read_with(vcx, |s, _| s.layout.tabs().len()), 2);
+
+        vcx.dispatch_action(super::super::NewAgentTab);
+        vcx.run_until_parked();
+        let (tab_count, focused_after_tab, home_session) = shell.read_with(vcx, |s, _| {
+            (
+                s.layout.tabs().len(),
+                s.layout.focused(),
+                s.layout.session(original_pane),
+            )
+        });
+        assert_eq!(tab_count, 1);
+        assert_eq!(focused_after_tab, Some(original_pane));
+        assert_eq!(home_session, Some(SessionId(42)));
     }
 
     #[gpui::test]
@@ -1746,7 +1889,17 @@ mod tests {
         vcx.run_until_parked();
         let pane = shell.read_with(vcx, |s, _| s.layout.focused().unwrap());
 
-        // Keyboard MoveDown wraps between DefaultAgent (0) and Terminal (1).
+        // Seed deterministic 2-file list so keyboard navigation wraps across Terminal(0) + 2 files.
+        shell.update(vcx, |s, cx| {
+            if let Some(l) = s.split_launchers.get_mut(&pane) {
+                l.files = vec![PathBuf::from("SOUL.md"), PathBuf::from("notes/plan.md")];
+                l.files_loaded = true;
+                l.selected = 0;
+            }
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
         vcx.dispatch_action(MoveDown);
         vcx.run_until_parked();
         assert_eq!(
@@ -1757,21 +1910,24 @@ mod tests {
         vcx.run_until_parked();
         assert_eq!(
             shell.read_with(vcx, |s, _| s.split_launchers.get(&pane).map(|l| l.selected)),
+            Some(2)
+        );
+        vcx.dispatch_action(MoveDown);
+        vcx.run_until_parked();
+        assert_eq!(
+            shell.read_with(vcx, |s, _| s.split_launchers.get(&pane).map(|l| l.selected)),
             Some(0)
         );
 
-        // Search for "codex" -> only Codex agent
+        // Searching for an agent name in a bot launcher returns no Agent rows (Terminal/Files only).
         shell.update(vcx, |s, cx| {
             if let Some(l) = s.split_launchers.get_mut(&pane) {
                 l.query = "codex".to_owned();
-                l.files = vec![PathBuf::from("SOUL.md"), PathBuf::from("notes/plan.md")];
-                l.files_loaded = true;
             }
             cx.notify();
         });
         let rows = shell.read_with(vcx, |s, cx| s.launcher_rows(pane, cx));
-        assert_eq!(rows.len(), 1);
-        assert!(matches!(&rows[0], LauncherRow::Agent { agent_id, .. } if agent_id == "codex"));
+        assert!(rows.is_empty(), "bot launcher must not match agent rows");
 
         // Escape clears non-empty query
         vcx.dispatch_action(Escape);
@@ -1829,16 +1985,69 @@ mod tests {
     }
 
     #[gpui::test]
+    fn non_bot_launcher_keeps_default_agent_and_agent_search(cx: &mut TestAppContext) {
+        let (shell, vcx, _calls, _home) = setup_bot_shell(cx, "non-bot-launcher");
+        let project_dir =
+            std::env::temp_dir().join(format!("krill-non-bot-proj-{}", std::process::id()));
+        std::fs::create_dir_all(&project_dir).unwrap();
+
+        let pane = shell.update(vcx, |s, cx| {
+            use krill_proto::os::ffi::OsStrExt as _;
+            let mut created = None;
+            let cwd_bytes = project_dir.as_os_str().as_bytes().to_vec();
+            s.change_with_launcher(None, Some(project_dir.clone()), cx, |l| {
+                l.new_tab();
+                let p = l.focused()?;
+                l.set_launch(
+                    p,
+                    Create {
+                        account: None,
+                        program: Program::Login,
+                        cwd: cwd_bytes,
+                        cols: pane::SIZE.0,
+                        rows: pane::SIZE.1,
+                    },
+                );
+                created = Some(p);
+                Some(p)
+            });
+            created.unwrap()
+        });
+        vcx.run_until_parked();
+
+        let initial_rows = shell.read_with(vcx, |s, cx| {
+            assert!(!s.is_bot_launcher_pane(pane));
+            s.launcher_rows(pane, cx)
+        });
+        assert!(matches!(
+            initial_rows.first(),
+            Some(LauncherRow::DefaultAgent { .. })
+        ));
+        assert!(matches!(initial_rows.get(1), Some(LauncherRow::Terminal)));
+
+        shell.update(vcx, |s, cx| {
+            if let Some(l) = s.split_launchers.get_mut(&pane) {
+                l.query = "codex".to_owned();
+            }
+            cx.notify();
+        });
+        let filtered = shell.read_with(vcx, |s, cx| s.launcher_rows(pane, cx));
+        assert_eq!(filtered.len(), 1);
+        assert!(matches!(
+            &filtered[0],
+            LauncherRow::Agent { agent_id, .. } if agent_id == "codex"
+        ));
+    }
+
+    #[gpui::test]
     fn launcher_enter_and_shortcuts_launch_and_close_correctly(cx: &mut TestAppContext) {
         let (shell, vcx, calls, home) = setup_bot_shell(cx, "keys-shortcuts");
         let original_pane = shell.read_with(vcx, |s, _| s.layout.focused().unwrap());
 
-        // Split -> MoveDown to Terminal -> Enter opens terminal in bot home
+        // Split -> row 0 is Terminal -> Enter opens terminal in bot home
         shell.update(vcx, |s, cx| s.split_active(Axis::Horizontal, cx));
         vcx.run_until_parked();
         let term_pane = shell.read_with(vcx, |s, _| s.layout.focused().unwrap());
-        vcx.dispatch_action(MoveDown);
-        vcx.run_until_parked();
         vcx.dispatch_action(Enter {
             secondary: false,
             shift: false,
@@ -1866,7 +2075,7 @@ mod tests {
         vcx.run_until_parked();
         assert!(!shell.read_with(vcx, |s, _| s.layout.pane_exists(empty_pane)));
 
-        // Split from original -> Cmd+Alt+T launches bot conversation in place
+        // Split from original -> Cmd+Alt+T detaches unused split launcher and focuses original Home
         shell.update(vcx, |s, cx| {
             s.split_pane(original_pane, Axis::Horizontal, cx);
         });
@@ -1875,10 +2084,10 @@ mod tests {
         assert!(shell.read_with(vcx, |s, _| s.is_split_launcher(chat_pane)));
         vcx.dispatch_action(super::super::NewAgentTab);
         vcx.run_until_parked();
-        assert!(!shell.read_with(vcx, |s, _| s.is_split_launcher(chat_pane)));
+        assert!(!shell.read_with(vcx, |s, _| s.layout.pane_exists(chat_pane)));
         assert_eq!(
-            shell.read_with(vcx, |s, _| s.layout.chat_view(chat_pane)),
-            Some(true)
+            shell.read_with(vcx, |s, _| s.layout.focused()),
+            Some(original_pane)
         );
         assert!(
             !calls
@@ -1886,23 +2095,7 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|r| matches!(r, BotRpcRequest::StartBotSession { .. })),
-            "Cmd+Alt+T in launcher must reuse Home"
-        );
-
-        // Selecting a different agent profile (codex) from picker launches it in bot home
-        shell.update(vcx, Shell::new_bot_launcher_tab);
-        vcx.run_until_parked();
-        let other_agent_pane = shell.read_with(vcx, |s, _| s.layout.focused().unwrap());
-        shell.update(vcx, |s, cx| {
-            s.launch_agent_in_launcher_pane(other_agent_pane, "codex".to_owned(), cx);
-        });
-        vcx.run_until_parked();
-        let other_launch = shell.read_with(vcx, |s, _| s.layout.launch(other_agent_pane).cloned());
-        assert_eq!(
-            other_launch.as_ref().map(|l| &l.program),
-            Some(&Program::Agent {
-                id: "codex".to_owned()
-            })
+            "Cmd+Alt+T in launcher must focus existing Home without starting a new session"
         );
     }
 
@@ -1911,6 +2104,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let (shell, vcx, calls, _home) = setup_bot_shell(cx, "guards-remote-canonical");
+        let original_pane = shell.read_with(vcx, |s, _| s.layout.focused().unwrap());
         shell.update(vcx, |s, cx| {
             // Bot configured with alias `claude-code` should match `claude` via canonical_id.
             s.sidebar_bots[0].agent_id = "claude-code".to_owned();
@@ -1921,6 +2115,11 @@ mod tests {
 
         // Remote host launcher must NOT run local quick_open::list.
         shell.update(vcx, |s, cx| {
+            if let Some(l) = s.split_launchers.get_mut(&pane) {
+                l.files.clear();
+                l.files_loaded = false;
+                l.files_loading = false;
+            }
             s.layout.set_host(pane, HostId::Remote("remote-box".into()));
             s.load_split_launcher_files(pane, cx);
         });
@@ -1951,7 +2150,8 @@ mod tests {
             "launching guard must prevent duplicate StartBotSession RPCs"
         );
 
-        // Clear launching flag and pick `"claude"` against bot with `"claude-code"` -> reuses Home.
+        // Clear launching flag and pick `"claude"` against bot with `"claude-code"` -> detaches
+        // duplicate launcher and focuses the single Home pane without any RPC.
         shell.update(vcx, |s, cx| {
             s.clear_split_launcher_launching(pane);
             s.launch_agent_in_launcher_pane(pane, "claude".to_owned(), cx);
@@ -1965,10 +2165,90 @@ mod tests {
                 .any(|r| matches!(r, BotRpcRequest::StartBotSession { .. })),
             "canonical_id must match claude-code bot when claude is selected"
         );
+        assert!(!shell.read_with(vcx, |s, _| s.layout.pane_exists(pane)));
         assert_eq!(
-            shell.read_with(vcx, |s, _| s.layout.session(pane)),
-            Some(SessionId(42))
+            shell.read_with(vcx, |s, _| s.layout.focused()),
+            Some(original_pane)
         );
+    }
+
+    #[gpui::test]
+    fn persisted_duplicate_bot_home_tabs_and_splits_auto_deduplicate_without_closing_pty(
+        cx: &mut TestAppContext,
+    ) {
+        let (shell, vcx, _calls, home) = setup_bot_shell(cx, "auto-heal-dup-home");
+        let (primary_pane, dup_tab_pane, dup_split_pane, aux_term_pane) =
+            shell.update(vcx, |s, cx| {
+                use krill_proto::os::ffi::OsStrExt as _;
+                let launch = Create {
+                    account: None,
+                    program: Program::Login,
+                    cwd: home.as_os_str().as_bytes().to_vec(),
+                    cols: pane::SIZE.0,
+                    rows: pane::SIZE.1,
+                };
+                let primary = s.layout.focused().unwrap();
+
+                // Simulate stuck duplicate Home tab 1 from an earlier version's layout.bin.
+                s.layout.new_tab();
+                let dup_tab = s.layout.focused().unwrap();
+                s.layout.set_session(dup_tab, SessionId(42));
+                s.layout.set_launch(dup_tab, launch.clone());
+                s.layout.set_chat_view(dup_tab, true);
+
+                // Simulate stuck duplicate Home + auxiliary Terminal split on tab 2.
+                s.layout.new_tab();
+                let dup_split = s.layout.focused().unwrap();
+                s.layout.set_session(dup_split, SessionId(42));
+                s.layout.set_launch(dup_split, launch.clone());
+                s.layout.set_chat_view(dup_split, true);
+                s.layout.split(Axis::Horizontal);
+                let aux_term = s.layout.focused().unwrap();
+                s.layout.set_session(aux_term, SessionId(77));
+                s.layout.set_launch(aux_term, launch);
+                s.layout.set_chat_view(aux_term, false);
+
+                // Focus was on the duplicate Home tab when layout loaded.
+                s.layout.activate(1);
+                s.layout.focus(dup_tab);
+
+                s.deduplicate_bot_home_panes(cx);
+                (primary, dup_tab, dup_split, aux_term)
+            });
+        vcx.run_until_parked();
+
+        shell.read_with(vcx, |s, _| {
+            assert_eq!(s.layout.tabs().len(), 2);
+            assert!(s.layout.pane_exists(primary_pane));
+            assert!(
+                !s.layout.pane_exists(dup_tab_pane),
+                "duplicate Home tab must be removed"
+            );
+            assert!(
+                !s.layout.pane_exists(dup_split_pane),
+                "duplicate Home split must be removed while preserving auxiliary sibling"
+            );
+            assert!(
+                s.layout.pane_exists(aux_term_pane),
+                "auxiliary Terminal pane must stay open"
+            );
+            assert_eq!(
+                s.layout.focused(),
+                Some(primary_pane),
+                "focus on removed duplicate Home redirects to primary Home"
+            );
+            assert!(s.is_bot_home_tab(0));
+            assert!(s.is_tab_unclosable(0));
+            assert!(!s.is_bot_home_tab(1));
+            assert!(
+                !s.is_tab_unclosable(1),
+                "remaining auxiliary Terminal tab must be closable"
+            );
+            assert!(
+                !s.closed_sessions.contains(&SessionId(42)),
+                "auto-deduplication must preserve the live Home PTY session"
+            );
+        });
     }
 
     #[test]
@@ -1980,6 +2260,35 @@ mod tests {
         assert!(landing_query_matches(nfd_korean, "한글"));
         let hits = rank_launcher_files(&files, "한글");
         assert_eq!(hits, vec![&files[1]]);
+
+        // Non-bot default rows without searching have no headings.
+        let default_rows = vec![
+            LauncherRow::DefaultAgent {
+                agent_id: "claude".into(),
+                label: "New Claude agent".into(),
+            },
+            LauncherRow::Terminal,
+        ];
+        assert_eq!(launcher_list_child_index(&default_rows, 0, false), Some(0));
+        assert_eq!(launcher_list_child_index(&default_rows, 1, false), Some(1));
+
+        // Bot default rows without searching insert the Files heading before the first File row.
+        let bot_rows = vec![
+            LauncherRow::Terminal,
+            LauncherRow::File {
+                rel_path: PathBuf::from("SOUL.md"),
+                filename: "SOUL.md".into(),
+                directory: String::new(),
+            },
+            LauncherRow::File {
+                rel_path: PathBuf::from("notes/plan.md"),
+                filename: "plan.md".into(),
+                directory: "notes".into(),
+            },
+        ];
+        assert_eq!(launcher_list_child_index(&bot_rows, 0, false), Some(0));
+        assert_eq!(launcher_list_child_index(&bot_rows, 1, false), Some(2));
+        assert_eq!(launcher_list_child_index(&bot_rows, 2, false), Some(3));
 
         // When searching, group headings are inserted before each section (Agents, New, Files).
         let rows = vec![
@@ -2003,9 +2312,6 @@ mod tests {
                 directory: "src".into(),
             },
         ];
-        // Without searching, no group headings are inserted.
-        assert_eq!(launcher_list_child_index(&rows, 0, false), Some(0));
-        assert_eq!(launcher_list_child_index(&rows, 4, false), Some(4));
         // With searching: [Agents heading(0), Claude(1), Codex(2), New heading(3), Terminal(4), Files heading(5), main.rs(6), lib.rs(7)].
         assert_eq!(launcher_list_child_index(&rows, 0, true), Some(1));
         assert_eq!(launcher_list_child_index(&rows, 1, true), Some(2));

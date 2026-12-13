@@ -1923,6 +1923,7 @@ impl Shell {
                 }
                 this.sync(cx);
                 this.reconcile_workspace_sessions(cx);
+                this.deduplicate_bot_home_panes(cx);
                 this.sync_diff_workspace(cx);
                 let restore_chat = this.restore_session_chat;
                 this.restore_session_chat = false;
