@@ -125,7 +125,7 @@
     if (!host.fixed && !direct) routes.push({ kind: "direct", url: directSocket(host.origin || location.origin) });
     return routes;
   }
-  function authenticateRoute(url, credential) {
+  function authenticateRouteOnce(url, credential) {
     return new Promise((resolve, reject) => {
       const probeClock = () => globalThis.performance?.now?.() ?? Date.now(),
         startedAt = probeClock(),
@@ -140,11 +140,11 @@
         socket.close();
         error ? reject(error) : resolve(reply);
       };
-      const timer = setTimeout(() => finish(Error("Desktop route authentication timed out.")), 10000);
+      const timer = setTimeout(() => finish(Object.assign(Error("Desktop route authentication timed out."), { transient: true })), 10000);
       // Let a trailing `close` event deliver its RFC 6455 close code (e.g. 1008) before falling back to generic error.
       socket.addEventListener("error", () => {
         if (!finished && !errorTimer) {
-          errorTimer = setTimeout(() => finish(Error("Could not connect to desktop backup.")), 50);
+          errorTimer = setTimeout(() => finish(Object.assign(Error("Could not connect to desktop backup."), { transient: true })), 50);
         }
       });
       socket.addEventListener("close", (event) => {
@@ -153,7 +153,7 @@
         } else if (event.code === 1013) {
           finish(Error("Connection temporarily limited. Wait before reconnecting."));
         } else {
-          finish(Error("Could not connect to desktop backup."));
+          finish(Object.assign(Error("Could not connect to desktop backup."), { transient: true }));
         }
       });
       socket.addEventListener("message", (event) => {
@@ -180,6 +180,19 @@
         }
       });
     });
+  }
+  async function authenticateRoute(url, credential, { retries = 0 } = {}) {
+    let lastError;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        return await authenticateRouteOnce(url, credential);
+      } catch (error) {
+        lastError = error;
+        if (!error?.transient || attempt >= retries) throw error;
+        await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 350 : 900));
+      }
+    }
+    throw lastError;
   }
   function pairingToken(fragment) {
     const compact = fragment.get("p");
@@ -498,7 +511,7 @@
                 timeout = setTimeout(() => {
                   timedOut = true;
                   abort();
-                }, 5e3);
+                }, 2500);
               (signal?.addEventListener("abort", abort, { once: !0 }),
                 signal?.aborted && abort());
               try {
@@ -813,14 +826,22 @@
             );
           const candidate = { rid: r, fixed: true, routes: d ? { tailscale: { origin: d } } : null };
           const route = d ? directSocket(d) : routeUrls(candidate, hash)[0]?.url;
+          const alreadyHasRoute = Boolean(
+            existing &&
+              (d
+                ? existing.routes?.tailscale?.origin === d
+                : validRid(r) &&
+                  (existing.routes?.relay?.rid === r || existing.rid === r)),
+          );
           return {
             ticket: ticket2,
             secret: secret2,
             existingId: existing?.id,
+            alreadyHasRoute,
             get routeUrl() { return route; },
             async attach() {
               if (!existing || !stillSaved(existing)) throw Error("Desktop is no longer saved.");
-              const paired = { ...existing }, auth = await authenticateRoute(route, paired);
+              const paired = { ...existing }, auth = await authenticateRoute(route, paired, { retries: 2 });
               if (auth.device_id !== paired.device_id || auth.credential ||
                   !auth.desktop || auth.desktop.host_id !== (paired.host_id || paired.rid))
                 throw Error("Desktop identity changed.");
@@ -1077,7 +1098,7 @@
           signal,
           diagnosticsTrace: trace,
         } = {}) {
-          if ((pairingPending && pairingDirect) || !destinationFixed || !validRid(rid)) return !1;
+          if (pairingPending || !destinationFixed || !validRid(rid)) return !1;
           let timedOut = false;
           const requestRid = rid,
             controller = new AbortController(),
@@ -1093,7 +1114,7 @@
           const timeout = setTimeout(() => {
             timedOut = true;
             abort();
-          }, 5e3);
+          }, 2500);
           try {
             const response = await relayFetch(
               "/r/" + encodeURIComponent(requestRid),
@@ -1680,12 +1701,16 @@
           nextRetryAt = 0;
           connect();
         }, wait);
-        retryDelay = Math.min(retryDelay * 2, 15000);
+        retryDelay = Math.min(retryDelay * 2, 8000);
       }
       function disconnect(error, fallback = true) {
         if (failed) return;
         const wasConnected = connected;
-        if (wasConnected && fallback && !routeAlternative) options.endpoint?.fallback?.(socket?.url || socketUrl());
+        const switched =
+          wasConnected &&
+          fallback &&
+          !routeAlternative &&
+          Boolean(options.endpoint?.fallback?.(socket?.url || socketUrl()));
         ((failed = error),
           (connected = !1),
           clearTimeout(timer),
@@ -1696,9 +1721,16 @@
         for (const terminal of terminalSockets) terminal.close();
         terminalSockets.clear();
         for (const w of waiters.splice(0)) w.reject(error);
+        const initialDelay = wasConnected
+          ? switched
+            ? 0
+            : Number.isFinite(error?.retryDelayMs)
+              ? error.retryDelayMs
+              : 0
+          : retryDelay;
         (status("disconnected", error.message),
           socket?.close(),
-          connecting || retry(wasConnected ? 0 : retryDelay));
+          connecting || retry(initialDelay));
       }
       const ask = (request) =>
         send(frame(69, C.concat(v(7), text(JSON.stringify(request)))));
@@ -2328,8 +2360,9 @@
                   if (cooldown) retryNotBefore = Date.now() + 65000;
                   const tailscaleUnreachable =
                     !denied && !cooldown && !capacity && timing.route === "tailscale" && stage === 0;
-                  const temporaryServerClose =
-                    !denied && !cooldown && !capacity && (e?.code === 1011 || e?.code === 1012);
+                  const hostRestartClose =
+                    !denied && !cooldown && !capacity && e?.code === 1012;
+                  const hasPendingActions = pendingRpc > 0;
                   const error = Error(
                     capacity
                       ? "Desktop device limit reached. Revoke an unused device in desktop Settings → Mobile, then scan a new QR code."
@@ -2341,13 +2374,14 @@
                             : "Desktop rejected authentication. Access may have been revoked; scan a fresh QR code."
                           : tailscaleUnreachable
                             ? "Could not connect to desktop over Tailscale. Check that Tailscale is connected on both devices."
-                            : temporaryServerClose
-                              ? "Disconnected. Reconnecting…"
-                              : "Disconnected. Pending actions were not resent. If desktop access was revoked, scan a fresh QR code.",
+                            : hasPendingActions
+                              ? "Disconnected. Pending actions were not resent."
+                              : "Disconnected. Reconnecting…",
                   );
                   error.diagnosticReason = diagnosticReason;
                   error.diagnosticReported = true;
                   error.transport = !denied;
+                  if (hostRestartClose) error.retryDelayMs = 350;
                   if (denied && failed) {
                     failed = error;
                     status("disconnected", error.message);
@@ -2890,7 +2924,12 @@
         (acknowledge && (uncertainMutation = !1),
           connectController?.abort(),
           disconnect(
-            transportClosed("Reconnecting\u2026 Pending actions were not resent."), false,
+            transportClosed(
+              pendingRpc > 0
+                ? "Reconnecting\u2026 Pending actions were not resent."
+                : "Reconnecting\u2026",
+            ),
+            false,
           ),
           generation++,
           (connecting = !1),

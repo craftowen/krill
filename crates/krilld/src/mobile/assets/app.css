@@ -1581,3 +1581,4 @@ html.ios-home-indicator:not(.keyboard-open) .workspaces:not(:has(>.tab-bar))>.wo
 .chat-memory-line.removed{color:var(--status-blocked)}
 .bot-color-chip{min-width:44px;min-height:44px;justify-content:center}
 .bot-color-dot{width:18px;height:18px;border-radius:50%;display:inline-block;border:1px solid rgba(255,255,255,.25)}
+.home-connecting-status{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:24px}
