@@ -1079,19 +1079,19 @@ t("Load earlier messages"),
 () => run(loadEarlier),
 "ghost small",
 );
-function returnToLatest() {
+function returnToLatest(opts = {}) {
 if (!active()) return;
-followLatest();
+followLatest(opts);
 renderItems();
 pollNow();
 }
-const latestBtn = button(t("Back to latest"), returnToLatest, "ghost small");
+const latestBtn = button(t("Back to latest"), () => returnToLatest(), "ghost small");
 history.append(earlierBtn, latestBtn);
 const jumpBtn = button(
 t("Jump to latest"),
 () => {
 if (!active()) return;
-returnToLatest();
+returnToLatest({ preserveHistory: true });
 pinLatestSoon();
 },
 "chat-jump-bottom",
@@ -1237,9 +1237,15 @@ if (doc.documentElement?.style && doc.documentElement !== app)
 targets.push(doc.documentElement);
 return targets;
 }
+let lastComposerH = null,
+lastFloatBottom = null,
+rootComposerH = null,
+rootFloatBottom = null;
 function clearRootComposerVars() {
 if (composerVarOwner !== shell) return;
 composerVarOwner = null;
+rootComposerH = null;
+rootFloatBottom = null;
 for (const target of rootComposerTargets()) {
 target.style.removeProperty?.("--chat-composer-h");
 target.style.removeProperty?.("--chat-float-bottom");
@@ -1248,7 +1254,6 @@ target.style.removeProperty?.("--chat-float-bottom");
 function syncComposerHeight() {
 if (shell.style && composer.offsetHeight) {
 const composerH = composer.offsetHeight;
-shell.style.setProperty("--chat-composer-h", composerH + "px");
 const floatBottom =
 composerH +
 (floatLiveCard && !floatLiveCard.hidden && floatLiveCard.offsetHeight
@@ -1259,12 +1264,28 @@ composerH +
 floatRateBanner.offsetHeight
 ? floatRateBanner.offsetHeight + 4
 : 0);
+if (composerH !== lastComposerH) {
+lastComposerH = composerH;
+shell.style.setProperty("--chat-composer-h", composerH + "px");
+}
+if (floatBottom !== lastFloatBottom) {
+lastFloatBottom = floatBottom;
 shell.style.setProperty("--chat-float-bottom", floatBottom + "px");
+}
 if (visible && !disposed) {
+const ownerChanged = composerVarOwner !== shell;
 composerVarOwner = shell;
+if (
+ownerChanged ||
+composerH !== rootComposerH ||
+floatBottom !== rootFloatBottom
+) {
+rootComposerH = composerH;
+rootFloatBottom = floatBottom;
 for (const target of rootComposerTargets()) {
 target.style.setProperty?.("--chat-composer-h", composerH + "px");
 target.style.setProperty?.("--chat-float-bottom", floatBottom + "px");
+}
 }
 }
 }
@@ -1408,19 +1429,26 @@ top < lastTop - 1 &&
 lastViewport === feed.clientHeight));
 const prevTop = lastTop;
 syncScroll();
-// A reader back at the newest row resumes live updates. A trimmed window keeps its place.
-if (gap <= 1 && entry.live && !earlierPending && entry.items.at(-1)?.id === entry.live.items.at(-1)?.id) {
-returnToLatest();
+const downward = top > prevTop + 1;
+// A reader back at the newest row resumes live updates without discarding loaded history. A trimmed window keeps its place.
+if (gap <= 2 && entry.live && !earlierPending && entry.items.at(-1)?.id === entry.live.items.at(-1)?.id) {
+returnToLatest({ preserveHistory: true });
 return;
 }
-if (gap <= 1) {
+if (gap <= 2) {
 following = true;
 if (entry.unreadFromId) {
 entry.unreadFromId = null;
 unreadDivider?.remove();
 }
 } else if (upward) following = false;
-else if (gap < 60 && top >= prevTop) following = true;
+else if (downward && gap <= 24 && !entry.live) {
+following = true;
+if (entry.unreadFromId) {
+entry.unreadFromId = null;
+unreadDivider?.remove();
+}
+}
 syncLiveCardVisibility();
 syncJumpButton();
 if (!canReadEarlier()) return;
@@ -1443,7 +1471,8 @@ feed.addEventListener("touchmove", e => {markUserScroll(); if (e.touches && e.to
 feed.addEventListener("touchend", () => {touchStartX = touchStartY = null;}, {passive:true});
 feed.addEventListener("touchcancel", () => {touchStartX = touchStartY = null;}, {passive:true});
 feed.addEventListener("wheel", e => {markUserScroll(); const now = Date.now(), continuing = now - wheelAt < 250; wheelAt = now; if (e.deltaY < 0 && !continuing) earlierGesture();}, {passive:true});
-function followLatest() {
+function followLatest(opts = {}) {
+const preserveHistory = Boolean(opts?.preserveHistory);
 if (failedEarlier) requestLatest();
 earlierEpoch++;
 prefetchedEarlier = null;
@@ -1455,9 +1484,35 @@ entry.unreadFromId = null;
 unreadDivider?.remove();
 pollStatus.hidden = true;
 if (entry.live && !resetHistory) {
-entry.items = entry.live.items;
+const liveItems = Array.isArray(entry.live.items) ? entry.live.items : [];
+let keptHistory = false;
+if (preserveHistory) {
+if (!liveItems.length) {
+keptHistory = true;
+} else {
+const lastId = entry.items.at(-1)?.id;
+const tailIdx =
+lastId !== undefined
+? liveItems.findIndex((item) => item.id === lastId)
+: -1;
+if (tailIdx >= 0) {
+if (tailIdx + 1 < liveItems.length) {
+const seen = new Set(entry.items.map((item) => item.id));
+entry.items = [
+...entry.items,
+...liveItems
+.slice(tailIdx + 1)
+.filter((item) => !seen.has(item.id)),
+];
+}
+keptHistory = true;
+}
+}
+}
+if (!keptHistory) entry.items = liveItems;
 entry.offset = entry.live.offset;
 entry.live = null;
+if (keptHistory) trimItems(true);
 }
 following = true;
 syncLiveCardVisibility();
@@ -3843,7 +3898,7 @@ return;
 }
 if (!String(text || "").trim() && !attList.length) return;
 const hadLive = !!entry.live;
-followLatest();
+followLatest({ preserveHistory: true });
 const photoAtts = attList.filter((a) => !isFileAttachment(a));
 const fileAtts = attList.filter((a) => isFileAttachment(a));
 const progress = {
@@ -4952,6 +5007,7 @@ panel.root.closest?.("dialog")?.open !== false;
 function setQuestion(question, status = {}) {
 if (disposed) return;
 if (!question && status.settled) entry.questionDraft = null;
+if (!question && !liveQuestion && !status.settled && !activeQuestionKey) return;
 liveQuestion = question;
 const prevActive = activeQuestionKey;
 syncQuestionCards();
@@ -5262,14 +5318,25 @@ if (panelOpen(panel)) renderReplyPanel(panel);
 function itemKey(item, idx) {
 return `${entry.generation || ""}:${item.id || `${item._pageStart || 0}:${idx}:${item.tool_id || ""}:${item.text}`}`;
 }
+function isStableAnchorNode(card) {
+const cls = String(card?.className || "");
+if (!cls) return true;
+return (
+!cls.includes("chat-bot-note") &&
+!cls.includes("chat-unread-divider") &&
+!cls.includes("chat-empty") &&
+!cls.includes("chat-optimistic")
+);
+}
 function readerAnchor() {
 if (following || !(feed.clientHeight > 0)) return null;
 const top = feed.getBoundingClientRect?.().top,
-node = Array.from(feed.children || []).find((card) =>
+visibleNodes = Array.from(feed.children || []).filter((card) =>
 card.getBoundingClientRect
 ? card.getBoundingClientRect().bottom > top
 : (card.offsetTop || 0) + (card.clientHeight || 0) > feed.scrollTop,
-);
+),
+node = visibleNodes.find(isStableAnchorNode) || visibleNodes[0] || null;
 return node
 ? {
 node,
@@ -5284,7 +5351,9 @@ if (!following && anchor && anchor.node.parentElement) {
 const top = anchor.node.getBoundingClientRect
 ? anchor.node.getBoundingClientRect().top
 : (anchor.node.offsetTop || 0) - feed.scrollTop;
-setFeedScrollTop((feed.scrollTop || 0) + top - anchor.top);
+const delta = top - anchor.top;
+if (Math.abs(delta) < 0.5) return;
+setFeedScrollTop((feed.scrollTop || 0) + delta);
 }
 }
 function optimisticText() {
@@ -5445,42 +5514,114 @@ if (note.detail) row.append(el("span", note.detail, "chat-bot-note-detail muted"
 card.append(row);
 return card;
 }
-function syncBotNotes() {
+function nextSiblingOf(parent, node) {
+if ("nextSibling" in node) return node.nextSibling;
+const kids = parent?.children;
+if (!kids) return null;
+const i = kids.indexOf(node);
+return i >= 0 && i + 1 < kids.length ? kids[i + 1] : null;
+}
+function buildFeedTimeline(sourceNodes) {
+const timeline = [];
+for (const node of sourceNodes) {
+if (!node) continue;
+const cls = String(node.className || "");
+if (
+cls.includes("chat-bot-note") ||
+cls.includes("chat-unread-divider") ||
+cls.includes("chat-empty") ||
+cls.includes("chat-optimistic") ||
+node.dataset?.livePermission === "true"
+)
+continue;
+if (node._item) {
+const ms = parseItemMs(node._item.at);
+timeline.push({
+node,
+item: node._item,
+kind: node._item.kind || "assistant",
+ms,
+minMs: ms,
+maxMs: ms,
+});
+} else if (cls.includes("chat-tool-run")) {
+const minMs = Number(node._minAtMs) || 0;
+const maxMs = Number(node._maxAtMs) || minMs;
+timeline.push({
+node,
+item: null,
+kind: "tool_run",
+ms: minMs,
+minMs,
+maxMs,
+});
+}
+}
+return timeline;
+}
+function planBotNotes(timeline) {
 const notes = Array.isArray(entry.botNotes) ? entry.botNotes : [];
-const liveIds = new Set(notes.map((n) => String(n.id || "")));
-for (const [id, node] of botNoteCards) {
-if (!liveIds.has(id)) {
-node.remove();
-resize?.unobserve(node);
-botNoteCards.delete(id);
-}
-}
-if (!notes.length) return;
-const orderedItems = [];
+const beforeMap = new Map();
+const trailing = [];
+const visibleIds = new Set();
+let earliestLoadedMs = Infinity;
 for (let i = 0; i < entry.items.length; i++) {
-const item = entry.items[i];
-const k = itemKey(item, i);
-const node = cards.get(k);
-if (!node || node.parentElement !== feed) continue;
-orderedItems.push({ idx: i, item, node, ms: parseItemMs(item.at) });
+const ms = parseItemMs(entry.items[i]?.at);
+if (ms > 0 && ms < earliestLoadedMs) earliestLoadedMs = ms;
 }
+if (!Number.isFinite(earliestLoadedMs)) earliestLoadedMs = 0;
+const hasEarlier = Boolean(earlierPage());
 const turns = [];
 let curTurn = null;
-for (const rec of orderedItems) {
-if (rec.item.kind === "user" || rec.item.kind === "bot_decision_answer") {
-curTurn = { startMs: rec.ms, finalAssistant: null };
+for (const rec of timeline) {
+if (rec.kind === "user" || rec.kind === "bot_decision_answer") {
+curTurn = {
+startMs: rec.ms,
+firstMs: rec.ms,
+firstNode: rec.node,
+finalAssistant: null,
+};
 turns.push(curTurn);
-} else if (rec.item.kind === "assistant" && !isPureQuietAssistant(rec.item)) {
+} else if (rec.kind === "assistant" && !isPureQuietAssistant(rec.item)) {
 if (!curTurn) {
-curTurn = { startMs: 0, finalAssistant: rec };
+curTurn = {
+startMs: 0,
+firstMs: rec.ms,
+firstNode: rec.node,
+finalAssistant: rec,
+};
 turns.push(curTurn);
 } else {
 curTurn.finalAssistant = rec;
+if (!curTurn.firstMs && rec.ms) curTurn.firstMs = rec.ms;
+}
+} else {
+if (!curTurn) {
+curTurn = {
+startMs: 0,
+firstMs: rec.minMs || rec.ms,
+firstNode: rec.node,
+finalAssistant: null,
+};
+turns.push(curTurn);
+} else if (!curTurn.firstMs && (rec.minMs || rec.ms)) {
+curTurn.firstMs = rec.minMs || rec.ms;
 }
 }
 }
+const hasFinalAssistant = turns.some((turn) => Boolean(turn.finalAssistant));
 for (const note of notes) {
 const id = String(note.id || "");
+const noteMs = Number(note.at_ms) || 0;
+if (
+hasEarlier &&
+noteMs > 0 &&
+((earliestLoadedMs > 0 && noteMs < earliestLoadedMs - 5000) ||
+(earliestLoadedMs === 0 && !hasFinalAssistant))
+) {
+continue;
+}
+visibleIds.add(id);
 const sig = JSON.stringify(note);
 let node = botNoteCards.get(id);
 if (!node || node._sig !== sig) {
@@ -5494,35 +5635,108 @@ botNoteCards.set(id, next);
 resize?.observe(next);
 node = next;
 }
-const noteMs = Number(note.at_ms) || 0;
 let anchorNode = null;
+let matchedTurn = false;
 // Place each turn's item/memory notes directly BEFORE that turn's final assistant reply (P0-2).
 for (let ti = turns.length - 1; ti >= 0; ti--) {
 const turn = turns[ti];
-const nextStart = ti + 1 < turns.length ? turns[ti + 1].startMs : Infinity;
-if (noteMs + 2000 >= turn.startMs && (nextStart === 0 || noteMs < nextStart + 1000)) {
-if (turn.finalAssistant?.node?.parentElement === feed) {
+const turnStart = turn.startMs || turn.firstMs || 0;
+const nextTurn = ti + 1 < turns.length ? turns[ti + 1] : null;
+const nextStart = nextTurn
+? nextTurn.startMs || nextTurn.firstMs || 0
+: Infinity;
+if (
+turnStart > 0 &&
+noteMs + 2000 >= turnStart &&
+(nextStart === 0 || noteMs < nextStart + 1000)
+) {
+matchedTurn = true;
+if (turn.finalAssistant?.node) {
 anchorNode = turn.finalAssistant.node;
+} else if (nextTurn?.firstNode) {
+anchorNode = nextTurn.firstNode;
 }
 break;
 }
 }
-if (!anchorNode) {
-const after = orderedItems.find((rec) => rec.item.kind === "assistant" && !isPureQuietAssistant(rec.item) && rec.ms >= noteMs - 5000);
-if (after?.node?.parentElement === feed) anchorNode = after.node;
+if (!matchedTurn && !anchorNode) {
+const afterAny = timeline.find(
+(rec) => rec.ms > 0 && rec.ms >= noteMs - 5000,
+);
+if (afterAny) {
+anchorNode = afterAny.node;
+} else if (timeline.length && earliestLoadedMs === 0) {
+const anyAssistant = timeline.find((rec) => rec.kind === "assistant");
+if (anyAssistant) anchorNode = anyAssistant.node;
 }
-if (!anchorNode && optimisticCard?.parentElement === feed) anchorNode = optimisticCard;
+}
 if (anchorNode) {
-if (node.parentElement !== feed || node.nextSibling !== anchorNode) {
-feed.insertBefore(node, anchorNode);
+let list = beforeMap.get(anchorNode);
+if (!list) {
+list = [];
+beforeMap.set(anchorNode, list);
 }
-} else if (node.parentElement !== feed) {
-feed.append(node);
+list.push(node);
+} else {
+trailing.push(node);
 }
 }
+for (const [id, node] of botNoteCards) {
+if (!visibleIds.has(id)) {
+node.remove();
+resize?.unobserve(node);
+botNoteCards.delete(id);
 }
-function renderItems(appendFrom) {
-const anchor = readerAnchor(),
+}
+return { beforeMap, trailing };
+}
+function syncBotNotes() {
+const plan = planBotNotes(buildFeedTimeline(Array.from(feed.children || [])));
+for (const [anchorNode, list] of plan.beforeMap) {
+if (anchorNode.parentElement !== feed) continue;
+let before = anchorNode;
+for (let i = list.length - 1; i >= 0; i--) {
+const node = list[i];
+if (node.parentElement !== feed || nextSiblingOf(feed, node) !== before) {
+feed.insertBefore(node, before);
+resize?.observe(node);
+}
+before = node;
+}
+}
+let tailBefore =
+fallbackPermCard?.parentElement === feed
+? fallbackPermCard
+: optimisticCard?.parentElement === feed
+? optimisticCard
+: null;
+for (let i = plan.trailing.length - 1; i >= 0; i--) {
+const node = plan.trailing[i];
+if (node.parentElement !== feed || nextSiblingOf(feed, node) !== tailBefore) {
+feed.insertBefore(node, tailBefore);
+resize?.observe(node);
+}
+tailBefore = node;
+}
+}
+function syncHistoryControls() {
+const first = entry.items[0];
+const start = first?._pageStart || 0;
+earlierBtn.hidden =
+!(entry.pages.findIndex((page) => page.start === start) > 0) &&
+!first?._clipped &&
+!(first && start > 0);
+earlierBtn.disabled = earlierPending;
+latestBtn.hidden =
+!entry.live &&
+!earlierPending &&
+!failedEarlier &&
+!entry.latestRecovery;
+history.hidden = earlierBtn.hidden && latestBtn.hidden;
+}
+function renderItems(appendFrom, renderOpts) {
+const anchor =
+renderOpts && "anchor" in renderOpts ? renderOpts.anchor : readerAnchor(),
 foldable = computeFoldableNotes(entry.items);
 let prevPromotedToRun = false;
 if (appendFrom > 0) {
@@ -5645,11 +5859,15 @@ pairs: new Map(),
 memberKeys: new Set(),
 discloseKey: "run:" + key,
 };
+details._minAtMs = null;
+details._maxAtMs = null;
 rememberDetails(details, () => group.discloseKey);
 details.append(summary, body);
 toolRuns.set(key, group);
 } else {
 group.memberKeys.clear();
+group.details._minAtMs = null;
+group.details._maxAtMs = null;
 }
 const nodeSet = new Set(),
 activePairs = new Set();
@@ -5702,6 +5920,8 @@ const atMs = parseItemAtMs(item.at);
 if (atMs !== null) {
 if (run.minAtMs === null || atMs < run.minAtMs) run.minAtMs = atMs;
 if (run.maxAtMs === null || atMs > run.maxAtMs) run.maxAtMs = atMs;
+run.details._minAtMs = run.minAtMs;
+run.details._maxAtMs = run.maxAtMs;
 }
 let node = card;
 if (isFoldedNote) {
@@ -5821,17 +6041,6 @@ pushUnreadDivider();
 nodes.push(card);
 }
 }
-for (const [idx, node] of nodes.entries()) {
-const at = incremental
-? optimisticCard?.parentElement === feed
-? optimisticCard
-: null
-: feed.children?.[idx];
-if (at !== node) {
-feed.insertBefore(node, at || null);
-resize?.observe(node);
-}
-}
 for (const [key, group] of toolRuns)
 if (!incremental) {
 if (!wantedRuns.has(key)) {
@@ -5877,13 +6086,44 @@ cards.has(dKey.slice(10).replace(/:\d+$/, "")));
 if (!keep) entry.disclosures.delete(dKey);
 }
 }
+if (incremental) {
+for (const node of nodes) {
+const at =
+fallbackPermCard?.parentElement === feed
+? fallbackPermCard
+: optimisticCard?.parentElement === feed
+? optimisticCard
+: null;
+if (at !== node) {
+feed.insertBefore(node, at || null);
+resize?.observe(node);
+}
+}
+} else {
+const notePlan = planBotNotes(buildFeedTimeline(nodes));
+const desired = [];
+for (const node of nodes) {
+const beforeNotes = notePlan.beforeMap.get(node);
+if (beforeNotes) desired.push(...beforeNotes);
+desired.push(node);
+}
+if (notePlan.trailing.length) desired.push(...notePlan.trailing);
+for (let idx = 0; idx < desired.length; idx++) {
+const node = desired[idx];
+const at = feed.children?.[idx];
+if (at !== node) {
+feed.insertBefore(node, at || null);
+resize?.observe(node);
+}
+}
+}
 tailRun = run;
 syncTailRunSummary();
 renderedCount = entry.items.length;
 renderedItems = entry.items;
 if (
 !entry.items.some((item) => !isPureQuietAssistant(item)) &&
-!(entry.botNotes && entry.botNotes.length) &&
+!botNoteCards.size &&
 entry.loaded &&
 !optimisticText()
 ) {
@@ -5894,23 +6134,12 @@ feed.append(empty);
 syncJumpButton();
 syncProcessToggleButton();
 applySearch(false);
-const first = entry.items[0];
-const start = first?._pageStart || 0;
-earlierBtn.hidden =
-!(entry.pages.findIndex((page) => page.start === start) > 0) &&
-!first?._clipped &&
-!(first && start > 0);
-earlierBtn.disabled = earlierPending;
-latestBtn.hidden =
-!entry.live &&
-!earlierPending &&
-!failedEarlier &&
-!entry.latestRecovery;
-history.hidden = earlierBtn.hidden && latestBtn.hidden;
+syncHistoryControls();
 syncQuestionCards();
 syncLiveFallbackPrompt();
 syncLiveCardVisibility();
 syncOptimistic();
+if (incremental && ((entry.botNotes && entry.botNotes.length) || botNoteCards.size))
 syncBotNotes();
 skeleton.hidden = !(
 !entry.loaded &&
@@ -7361,16 +7590,29 @@ const prepared = {key:page.key, promise:Promise.resolve().then(() => ctx.rpc({ac
 prepared.promise.then(() => prepared.settled = true, () => prepared.settled = true);
 prefetchedEarlier = prepared; return prepared;
 }
+function isUnscrollable() {
+return capability("chat_tail") && feed.scrollHeight <= feed.clientHeight + 1;
+}
+function needsHistoryFill() {
+if (!capability("chat_tail") || !(feed.clientHeight > 0)) return false;
+if (feed.scrollHeight <= feed.clientHeight + 1) return true;
+const padBottom =
+parseFloat(globalThis.getComputedStyle?.(feed)?.paddingBottom) || 0;
+const contentHeight = Math.max(0, (feed.scrollHeight || 0) - padBottom);
+const minRoom = Math.max(1, Math.floor(feed.clientHeight * 0.5));
+return contentHeight < feed.clientHeight + minRoom;
+}
 function fillHistory() {
 if (!capability("chat_tail") || !canReadEarlier() || inFlight || earlierPending || !earlierPage() || autoBlocked) return;
-if (feed.scrollHeight <= feed.clientHeight + 1 && fillPages < 4) {earlierQueued = true; drainEarlier();}
+const shouldFill = (following ? needsHistoryFill() : isUnscrollable()) && fillPages < 4;
+if (shouldFill) {earlierQueued = true; drainEarlier();}
 }
 function drainEarlier() {
 if (!earlierQueued || inFlight) return;
 earlierQueued = false;
-const short = capability("chat_tail") && feed.scrollHeight <= feed.clientHeight + 1;
-if (canReadEarlier() && (!following || short && fillPages < 4) && feed.scrollTop <= historyThreshold())
-loadEarlier(true, short && following).catch(() => {});
+const filling = following && needsHistoryFill() && fillPages < 4;
+if (canReadEarlier() && (!following || filling) && feed.scrollTop <= historyThreshold())
+loadEarlier(true, filling).catch(() => {});
 }
 async function loadEarlier(automatic = false, filling = false) {
 if (!canReadEarlier() || earlierPending || inFlight) return;
@@ -7391,11 +7633,13 @@ linkEpoch === state.connection?.generation;
 earlierQueued = false;
 earlierPending = true;
 failedEarlier = false;
-let loaded = false;
+let loaded = false,
+rendered = false;
 try {
 if (!filling) following = false;
-if (feed.scrollHeight <= feed.clientHeight + 1) fillPages++;
-renderItems();
+if (filling || isUnscrollable()) fillPages++;
+syncHistoryControls();
+syncJumpButton();
 const res = await (prepared?.key === page.key ? prepared.promise : ctx.rpc({
 action: "chat_poll",
 session: sessionId,
@@ -7466,8 +7710,9 @@ if (filling && !loaded) fillPages = 4;
 failures = 0;
 pollStatus.hidden = true;
 autoBlocked = null;
-renderItems();
-restoreReader(anchor);
+earlierPending = false;
+renderItems(undefined, { anchor });
+rendered = true;
 } catch (error) {
 if (current()) {
 autoBlocked = page.key;
@@ -7477,7 +7722,10 @@ if (!filling) {failedEarlier = true; showPollError(error);}
 earlierPending = false;
 if (epoch === earlierEpoch && (loaded || !filling)) prefetchedEarlier = null;
 if (active()) {
-renderItems();
+if (!rendered) {
+syncHistoryControls();
+syncJumpButton();
+}
 if (epoch === earlierEpoch && loaded) {prefetchEarlier(); fillHistory();}
 if (epoch !== earlierEpoch && canReadEarlier() && !entry.live)
 pollNow();
