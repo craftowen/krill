@@ -1712,11 +1712,15 @@
       }, retryDelay);
       retryDelay = Math.min(retryDelay * 2, 15000);
     }
-    // Rex-style phones: the tab pill sits in the terminal dock, right above the key bar.
+    // Rex-style phones (<600px): the tab pill sits in the terminal dock, right above the key bar.
+    // Tablet widths (>=600px) keep the top tab strip consistently across portrait and landscape.
     function placeTabs() {
       if (disposed || !tabsPlaceable) return;
       const slot =
-        viewMode === "term" && !splitSession && !wide.matches
+        viewMode === "term" &&
+        !splitSession &&
+        !tablet.matches &&
+        !wide.matches
           ? handle?.dockSlot
           : null;
       if (slot) {
@@ -1866,7 +1870,10 @@
       placeTabs();
     }
 
-    const wide = globalThis.matchMedia?.("(min-width:1000px)") || {
+    const tablet = globalThis.matchMedia?.("(min-width:600px)") || {
+        matches: false,
+      },
+      wide = globalThis.matchMedia?.("(min-width:1000px)") || {
         matches: false,
       },
       splitKey = ctx.sessionKey?.("tabletSplit") ?? "tabletSplit",
@@ -2213,25 +2220,219 @@
       });
       if (activePane === 1) M.activeTerminal = secondaryHandle;
     }
+    let splitCreating = false;
+    function sessionGroupOf(s) {
+      if (!s) return null;
+      if (s.groupKey && state.groups.has(s.groupKey))
+        return state.groups.get(s.groupKey);
+      if (s.worktree_key && state.groups.has(s.worktree_key))
+        return state.groups.get(s.worktree_key);
+      for (const g of state.groups.values()) {
+        if (g.sessions?.some((x) => x.id === s.id)) return g;
+      }
+      return null;
+    }
+    function sessionRepoKeyOf(s, g = sessionGroupOf(s)) {
+      return g?.repoKey || g?.repo_key || s?.repo_key || "";
+    }
+    function openInSplit(target) {
+      if (disposed || !target || !live(target) || target.id === selectedId)
+        return;
+      stopSecondary();
+      splitSession = target;
+      activePane = 1;
+      if (viewMode === "chat") setViewMode("term");
+      syncSplit();
+      persistSplit();
+      draw();
+    }
+    async function createSplitSession(agent = "") {
+      if (disposed || splitCreating) return;
+      const primary = state.sessions.get(selectedId) || session;
+      if (!primary || !live(primary)) return;
+      if (state.connection.phase !== "ready" || state.cached) {
+        ctx.error?.(Error("Reconnect to desktop first"));
+        return;
+      }
+      const targetGroup = sessionGroupOf(primary) || group,
+        createGen = generation;
+      splitCreating = true;
+      splitButton.disabled = true;
+      ctx.transport?.prewarmTerminal?.();
+      try {
+        const result = await ctx.rpc({
+          action: "create_terminal",
+          cwd_session: primary.id,
+          ...(agent ? { agent } : {}),
+        });
+        if (disposed || ctx.signal?.aborted || createGen !== generation) return;
+        const id = Number(result?.session);
+        if (!Number.isSafeInteger(id) || id <= 0)
+          throw Error("Unexpected daemon response");
+        let target = state.sessions.get(id);
+        if (!target) {
+          const gKey = targetGroup?.key || primary.groupKey || group.key;
+          target = {
+            id,
+            agent: agent || "",
+            title: "",
+            state: "Unknown",
+            exited: false,
+            lines: [],
+            cwd: primary.cwd || targetGroup?.path || "",
+            worktree_key: gKey,
+            repo_key: targetGroup?.repoKey || primary.repo_key,
+            group_label: targetGroup?.label || primary.group_label,
+            group_path: targetGroup?.path || primary.group_path,
+            branch: primary.branch ?? targetGroup?.branch ?? null,
+            state_since_unix_ns: `${Date.now()}000000`,
+            groupKey: gKey,
+          };
+          (state.expected ||= new Map()).set(id, {
+            session: target,
+            at: Date.now(),
+          });
+          state.sessions.set(id, target);
+          if (targetGroup && !targetGroup.sessions.some((x) => x.id === id)) {
+            targetGroup.sessions.push(target);
+          }
+        }
+        openInSplit(target);
+        ctx.refresh?.().catch(() => {});
+      } catch (e) {
+        if (!disposed && !ctx.signal?.aborted) ctx.error?.(e);
+      } finally {
+        splitCreating = false;
+        if (!disposed) splitButton.disabled = false;
+      }
+    }
     function chooseSplit() {
-      const candidates = [...state.sessions.values()].filter(
-        (s) => s.id !== selectedId && live(s),
-      );
+      const primary = state.sessions.get(selectedId) || session,
+        primaryGroup = sessionGroupOf(primary) || group,
+        primaryRepoKey = sessionRepoKeyOf(primary, primaryGroup),
+        primaryGroupKey = primaryGroup?.key || primary?.groupKey || "",
+        projectLabel =
+          (primaryRepoKey &&
+            state.snapshot?.repositories?.find((r) => r.key === primaryRepoKey)
+              ?.label) ||
+          primaryGroup?.label ||
+          group?.label ||
+          "",
+        canCreate = !!state.snapshot?.capabilities?.session_create;
+      if (canCreate) ctx.transport?.prewarmTerminal?.();
+      const candidates = [...state.sessions.values()]
+        .filter((s) => {
+          if (s.id === selectedId || !live(s)) return false;
+          const sg = sessionGroupOf(s);
+          if (primaryRepoKey)
+            return sessionRepoKeyOf(s, sg) === primaryRepoKey;
+          return (sg?.key || s.groupKey || "") === primaryGroupKey;
+        })
+        .sort((a, b) => {
+          const aSame =
+              (sessionGroupOf(a)?.key || a.groupKey || "") === primaryGroupKey
+                ? 0
+                : 1,
+            bSame =
+              (sessionGroupOf(b)?.key || b.groupKey || "") === primaryGroupKey
+                ? 0
+                : 1;
+          return aSame - bSame;
+        });
+      const dotClass = (s) =>
+        s.state === "Waiting"
+          ? "waiting"
+          : s.state === "Blocked"
+            ? "blocked"
+            : s.state === "Working"
+              ? "working"
+              : s.state === "Done"
+                ? "done"
+                : "unknown";
+      const items = candidates.map((s) => {
+        const sg = sessionGroupOf(s),
+          wsLabel = sg?.label || "",
+          agent = sessionAgent(s),
+          provider = agent ? agentName(agent) || agent : t("Terminal"),
+          itemTitle = cleanTitle(s.title) || titles.get(s.id) || provider,
+          meta = [wsLabel, provider, `#${s.id}`].filter(Boolean).join(" · ");
+        return {
+          label: [wsLabel, `${itemTitle} #${s.id}`].filter(Boolean).join(" · "),
+          title: itemTitle,
+          meta,
+          agent,
+          status: dotClass(s),
+          current: splitSession?.id === s.id,
+          action: () => openInSplit(s),
+        };
+      });
+      const description =
+        canCreate || candidates.length
+          ? projectLabel || undefined
+          : t("No other sessions in this project.");
       ctx.sheet(
         t("Open beside this terminal"),
-        candidates.map((s) => ({
-          label: `${state.groups.get(s.groupKey)?.label || ""} · ${cleanTitle(s.title) || titles.get(s.id) || agentName(sessionAgent(s)) || t("Terminal")} #${s.id}`,
-          action: () => {
-            stopSecondary();
-            splitSession = s;
-            activePane = 1;
-            if (viewMode === "chat") setViewMode("term");
-            syncSplit();
-            persistSplit();
-            draw();
-          },
-        })),
-        candidates.length ? undefined : t("No other terminals available."),
+        items,
+        description,
+        (body) => {
+          const existingGroup = Array.from(body.children || []).find((n) =>
+            String(n.className || "")
+              .split(/\s+/)
+              .includes("sheet-group"),
+          );
+          let sectionHeading = null;
+          if (existingGroup && canCreate) {
+            sectionHeading = el(
+              "p",
+              t("Sessions in this project"),
+              "eyebrow sheet-section-label",
+            );
+            body.insertBefore(sectionHeading, existingGroup);
+          }
+          if (canCreate) {
+            const newGroup = el("div", undefined, "sheet-group split-new-group"),
+              newBtn = button(
+                "",
+                async () => {
+                  ctx.closeSheet();
+                  await createSplitSession("");
+                },
+                "sheet-action split-session-row split-new-terminal",
+              ),
+              badge = el("span", undefined, "agent-row-badge split-new-badge"),
+              copy = el("span", undefined, "split-session-copy"),
+              plus = el("span", undefined, "split-new-plus");
+            newBtn.disabled =
+              state.connection.phase !== "ready" ||
+              !!state.cached ||
+              splitCreating;
+            newBtn.setAttribute("aria-label", t("New terminal"));
+            badge.append(agentIcon(""));
+            copy.append(
+              el("strong", t("New terminal"), "split-session-title"),
+              el(
+                "small",
+                primaryGroup?.label || group.label,
+                "split-session-meta muted",
+              ),
+            );
+            plus.append(ctx.icon("plus"));
+            newBtn.append(badge, copy, plus);
+            newGroup.append(newBtn);
+            const anchor = sectionHeading || existingGroup;
+            if (anchor) body.insertBefore(newGroup, anchor);
+            else body.append(newGroup);
+          }
+          if (!candidates.length && canCreate) {
+            body.append(
+              el(
+                "p",
+                t("No other sessions in this project."),
+                "muted split-empty-note",
+              ),
+            );
+          }
+        },
       );
     }
     function closeSplit() {
@@ -2351,6 +2552,7 @@
     globalThis.addEventListener?.("online", resumeTerminal, {
       signal: splitAbort.signal,
     });
+    tablet.addEventListener?.("change", placeTabs);
     wide.addEventListener?.("change", syncSplit);
     const panelObserver = globalThis.ResizeObserver
       ? new ResizeObserver((entries) => {
@@ -2364,6 +2566,7 @@
       disposed = true;
       generation++;
       splitAbort.abort();
+      tablet.removeEventListener?.("change", placeTabs);
       wide.removeEventListener?.("change", syncSplit);
       panelObserver?.disconnect();
       stopSecondary();
