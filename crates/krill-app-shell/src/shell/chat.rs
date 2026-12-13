@@ -29,6 +29,10 @@ use krill_proto::screen::Cell;
 
 use super::{PaneId, Shell};
 
+#[cfg(test)]
+pub(super) type LaunchReadyHook =
+    Arc<dyn Fn(SessionId) -> Result<(), super::handoff::FailKind> + Send + Sync>;
+
 /// 채팅 상태의 키. 세션 ID는 데몬마다 따로 세므로 로컬과 원격 세션 번호가 겹친다.
 pub(super) type ChatKey = (krill_app_core::hosts::HostId, SessionId);
 pub(super) type BotKey = (krill_app_core::hosts::HostId, krill_proto::bots::BotId);
@@ -66,6 +70,8 @@ mod worker_dock;
 use actions::{RequestIdentity, Submission};
 #[cfg(test)]
 mod action_tests;
+#[cfg(test)]
+mod empty_provider_tests;
 #[cfg(test)]
 mod poll_tests;
 
@@ -105,6 +111,7 @@ pub(crate) struct ComposerMeta {
 pub(crate) enum ComposerPopoverMode {
     ModelAndEffort,
     EffortOnly,
+    Provider,
 }
 
 pub(crate) struct ModelPickerState {
@@ -1058,6 +1065,14 @@ pub(crate) struct ChatState {
     /// Local resolution state for Orca bot offer/setup cards (`NativeChatCardFrame`),
     /// scoped per `(ChatKey, abs_idx)` so static/default card IDs never collide across chats.
     pub(super) resolved_bot_cards: BTreeMap<(ChatKey, usize), BotCardResolution>,
+    /// User-chosen provider ID for an agentless chat pane (empty string = explicitly unselected).
+    pub(super) selected_providers: BTreeMap<ChatKey, String>,
+    /// In-flight first-prompt delivery waiting for a provider launched from an empty chat pane.
+    pub(super) launch_prompt_tasks: BTreeMap<PaneId, Task<()>>,
+    /// Unsent composer draft carried across an in-place empty-shell -> provider replacement.
+    pub(super) carried_drafts: BTreeMap<PaneId, (String, Vec<DraftAttachment>)>,
+    #[cfg(test)]
+    pub(super) launch_ready_hook: Option<LaunchReadyHook>,
     #[cfg(test)]
     pub now_override: Option<u64>,
     #[cfg(test)]
@@ -2502,6 +2517,14 @@ impl Shell {
                 ChatSubmitBlock::AccountSwitching
             });
         }
+        if self.is_chat_without_agent(key, cx) {
+            if self.resolved_selected_chat_provider(key, cx).is_none() {
+                return Some(ChatSubmitBlock::NoAgent);
+            }
+            // A provider is selected to replace this empty shell on first submit; submission
+            // spawns a new agent session instead of typing into the bare shell PTY.
+            return None;
+        }
         // When routing via daemon Bot RPC (`SendBotChatPrompt`), `krilld` awaits `preamble_gate`
         // server-side even before the desktop PTY viewer finishes attaching. Otherwise, guard a
         // freshly attaching unlinked pane so Enter never clears & drops the draft (`CHAT-3`).
@@ -2849,7 +2872,8 @@ impl Shell {
         if self.chat.prompt_tasks.contains_key(key) || self.chat.prompt_review.contains(key) {
             return;
         }
-        if self.chat_submit_blocked_reason(key, cx).is_some() {
+        if self.chat_submit_blocked_reason(key, cx).is_some() || self.is_chat_without_agent(key, cx)
+        {
             return;
         }
         let Some(pane) = self.chat_pane(key) else {
@@ -2992,7 +3016,8 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.chat_submit_blocked_reason(key, cx).is_some() {
+        if self.chat_submit_blocked_reason(key, cx).is_some() || self.is_chat_without_agent(key, cx)
+        {
             return;
         }
         if let Some((input, _)) = self.chat.inputs.get(key) {
@@ -3270,6 +3295,7 @@ impl Shell {
         chat.stop_cooldown.remove(&old_key);
         chat.stop_cooldown_timers.remove(&old_key);
         chat.auto_continue.remove(&old_key);
+        chat.selected_providers.remove(&old_key);
 
         let carried_epoch = chat.logs.get(&old_key).map_or(0, |l| l.epoch);
         if let Some(mut log) = chat.logs.remove(&old_key) {
@@ -3581,6 +3607,11 @@ impl Shell {
         let chat = &mut self.chat;
         let keep = |key: &ChatKey| shown.contains(key);
         chat.pane_widths.retain(|pane, _| live_panes.contains(pane));
+        chat.launch_prompt_tasks
+            .retain(|pane, _| live_panes.contains(pane));
+        chat.carried_drafts
+            .retain(|pane, _| live_panes.contains(pane));
+        chat.selected_providers.retain(|key, _| keep(key));
         chat.poll_failed.retain(keep);
         chat.poll_failure_reasons.retain(|key, _| keep(key));
         chat.poll_tasks.retain(|key, _| keep(key));
@@ -5022,6 +5053,63 @@ impl Shell {
             .is_some_and(|p| p.mode == ComposerPopoverMode::EffortOnly)
     }
 
+    pub(super) fn is_provider_picker_open(&self, key: &ChatKey) -> bool {
+        self.chat
+            .composer_popover
+            .get(key)
+            .is_some_and(|p| p.mode == ComposerPopoverMode::Provider)
+    }
+
+    pub(super) fn toggle_chat_provider_picker(&mut self, key: &ChatKey, cx: &mut Context<Self>) {
+        if self.is_provider_picker_open(key) {
+            self.chat.composer_popover.remove(key);
+            cx.notify();
+            return;
+        }
+        self.close_all_composer_popovers(key);
+        if let Some(ac) = self.chat.autocomplete.get_mut(key) {
+            ac.dismiss_current();
+        }
+        let providers = self.available_chat_providers(&key.0, cx);
+        let active = self.resolved_selected_chat_provider(key, cx);
+        let initial_idx = active
+            .as_ref()
+            .and_then(|(active_id, _)| providers.iter().position(|(id, _)| id == active_id))
+            .unwrap_or(0);
+        let list_scroll = gpui::ScrollHandle::new();
+        list_scroll.scroll_to_item(initial_idx);
+        self.chat.composer_popover.insert(
+            key.clone(),
+            ModelPickerState {
+                mode: ComposerPopoverMode::Provider,
+                query: String::new(),
+                search_input: None,
+                _search_sub: None,
+                selected_idx: initial_idx,
+                list_scroll,
+            },
+        );
+        cx.notify();
+    }
+
+    pub(super) fn select_chat_provider(
+        &mut self,
+        key: &ChatKey,
+        provider_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = provider_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.chat.quick_menu.remove(key);
+        self.chat.composer_popover.remove(key);
+        self.chat
+            .selected_providers
+            .insert(key.clone(), trimmed.to_owned());
+        cx.notify();
+    }
+
     pub(super) fn close_all_composer_popovers(&mut self, key: &ChatKey) -> bool {
         let mut closed = false;
         closed |= self.chat.quick_menu.remove(key);
@@ -5038,6 +5126,10 @@ impl Shell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        if self.is_chat_without_agent(key, cx) {
+            self.toggle_chat_provider_picker(key, cx);
+            return;
+        }
         if self.is_model_picker_open(key) {
             let search_had_focus = window
                 .as_deref()
@@ -5197,7 +5289,755 @@ impl Shell {
                 return resolve_name(fg);
             }
         }
+        if let Some(pane) = self.chat_pane(key) {
+            if let Some(profile) = self
+                .live
+                .get(&pane)
+                .and_then(|l| l.launch.as_ref())
+                .map(|launch| launch.profile.trim())
+                .filter(|profile| !profile.is_empty())
+            {
+                return resolve_name(profile);
+            }
+            if let Some(krill_proto::control::Program::Agent { id }) =
+                self.layout.launch(pane).map(|l| &l.program)
+            {
+                let base = super::tabs::launch_agent_id(id);
+                let decoded = krill_proto::agent::decode_agent_program_id(base)
+                    .map_or(base, |(agent, _)| agent);
+                if !decoded.trim().is_empty() {
+                    return resolve_name(decoded);
+                }
+            }
+        }
         String::new()
+    }
+
+    /// Returns `true` when `(host, session)` is a plain shell session in Chat view with no bot
+    /// binding, no active or configured agent profile, and no bound transcript/history.
+    pub(super) fn is_chat_without_agent(&self, key: &ChatKey, cx: &gpui::App) -> bool {
+        if self.chat_bot(key).is_some()
+            || self.bound_bot_id_for_chat(key, cx).is_some()
+            || self.is_bot_chat_worker_session(&key.0, key.1, cx)
+        {
+            return false;
+        }
+        if !self.chat_agent_id(key, cx).trim().is_empty() {
+            return false;
+        }
+        if self
+            .chat
+            .logs
+            .get(key)
+            .is_some_and(|l| l.bound || !l.items.is_empty())
+        {
+            return false;
+        }
+        if self.chat.prompt_tasks.contains_key(key)
+            || self
+                .chat
+                .pending_prompts
+                .get(key)
+                .is_some_and(|entries| !entries.is_empty())
+        {
+            return false;
+        }
+        if matches!(
+            self.session_agent_state(&key.0, key.1, cx),
+            krill_proto::control::AgentState::Working
+                | krill_proto::control::AgentState::Waiting
+                | krill_proto::control::AgentState::Blocked
+                | krill_proto::control::AgentState::Done
+        ) {
+            return false;
+        }
+        // Only classify as an agentless plain shell when we have positive evidence of a plain shell
+        // or default-chat empty shell: default view is Chat, pane launch is explicitly
+        // `Program::Login`, or the daemon reported this session (sidebar / chat poll) with no agent.
+        let is_default_chat = krill_app_core::settings::default_view_mode(cx)
+            == krill_app_core::settings::DefaultViewMode::Chat;
+        let is_explicit_login = self.chat_pane(key).is_some_and(|pane| {
+            matches!(
+                self.layout.launch(pane).map(|l| &l.program),
+                Some(krill_proto::control::Program::Login)
+            )
+        });
+        let daemon_reported_plain = self.sidebar.read(cx).session_on(&key.0, key.1).is_some()
+            || self.chat.logs.contains_key(key);
+        is_default_chat || is_explicit_login || daemon_reported_plain
+    }
+
+    /// Returns `(agent_id, display_name)` providers available to launch on `host`.
+    /// On the local host, built-in and preset profiles are filtered by `InstalledAgents` once
+    /// background PATH detection completes; custom user profiles in `self.agents` stay listed.
+    pub(super) fn available_chat_providers(
+        &self,
+        host: &krill_app_core::hosts::HostId,
+        cx: &gpui::App,
+    ) -> Vec<(String, String)> {
+        let local = host.is_local();
+        if let Some(settings) = &self.agents
+            && !settings.profiles.is_empty()
+        {
+            let has_agy = settings.profiles.iter().any(|p| p.id == "agy");
+            return settings
+                .profiles
+                .iter()
+                .filter(|p| !(has_agy && p.id == "gemini"))
+                .filter(|p| {
+                    !local
+                        || krill_proto::agent::agent_homepage(&p.id).is_none()
+                        || krill_app_core::accounts::installed::agent_maybe_installed(cx, &p.id)
+                })
+                .map(|p| {
+                    let label = if p.name.trim().is_empty() {
+                        composer::agent_display_name(&p.id)
+                    } else {
+                        p.name.clone()
+                    };
+                    (p.id.clone(), label)
+                })
+                .collect();
+        }
+        if local
+            && let Some(found) = cx
+                .try_global::<krill_app_core::accounts::installed::InstalledAgents>()
+                .and_then(|i| i.0.as_ref())
+        {
+            const BUILTIN_ORDER: &[&str] = &["claude", "codex", "agy", "opencode", "cursor"];
+            let mut out = Vec::new();
+            for &id in BUILTIN_ORDER
+                .iter()
+                .chain(krill_proto::agent::PRESET_ORDER.iter())
+            {
+                if found.contains(id) {
+                    out.push((id.to_owned(), composer::agent_display_name(id)));
+                }
+            }
+            return out;
+        }
+        Vec::new()
+    }
+
+    /// Returns the currently selected `(agent_id, display_name)` for an agentless chat composer.
+    /// Defaults to configured `default_agent` (when available) or the first installed provider,
+    /// returning `None` if no providers are available or selection was explicitly cleared (`""`).
+    pub(super) fn resolved_selected_chat_provider(
+        &self,
+        key: &ChatKey,
+        cx: &gpui::App,
+    ) -> Option<(String, String)> {
+        let providers = self.available_chat_providers(&key.0, cx);
+        if providers.is_empty() {
+            return None;
+        }
+        if let Some(chosen) = self.chat.selected_providers.get(key) {
+            let trimmed = chosen.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Some(found) = providers.iter().find(|(id, _)| {
+                id.eq_ignore_ascii_case(trimmed)
+                    || krill_proto::agent::canonical_id(id)
+                        .eq_ignore_ascii_case(krill_proto::agent::canonical_id(trimmed))
+            }) {
+                return Some(found.clone());
+            }
+        }
+        let configured = krill_app_core::settings::current(cx).default_agent;
+        let preferred = configured.trim();
+        if !preferred.is_empty()
+            && let Some(found) = providers.iter().find(|(id, _)| {
+                id.eq_ignore_ascii_case(preferred)
+                    || krill_proto::agent::canonical_id(id)
+                        .eq_ignore_ascii_case(krill_proto::agent::canonical_id(preferred))
+            })
+        {
+            return Some(found.clone());
+        }
+        providers.into_iter().next()
+    }
+
+    fn can_close_daemon_session(&self, host: &krill_app_core::hosts::HostId) -> bool {
+        #[cfg(test)]
+        if self.close_call.is_some() {
+            return true;
+        }
+        self.target_for_host(host).is_some()
+    }
+
+    /// Replaces an empty (no-agent) shell pane in place with a fresh `Program::Agent` session in
+    /// the pane's current working directory, preserving Chat view and optionally delivering the
+    /// user's first prompt once the agent CLI finishes booting.
+    fn launch_chat_provider_in_pane(
+        &mut self,
+        pane: PaneId,
+        provider_id: &str,
+        first_prompt: Option<ChatFirstPrompt>,
+        window: Option<gpui::AnyWindowHandle>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.layout.pane_exists(pane) || self.layout.file(pane).is_some() {
+            return;
+        }
+        let provider_id = provider_id.trim().to_owned();
+        if provider_id.is_empty() {
+            return;
+        }
+        if self.layout.session(pane).is_none()
+            && matches!(
+                self.layout.launch(pane).map(|l| &l.program),
+                Some(krill_proto::control::Program::Agent { .. })
+            )
+        {
+            return;
+        }
+        let host = self.layout.host(pane).clone();
+        let old_session = self.layout.session(pane);
+        let cwd_bytes = self.pane_cwd_bytes(pane, cx);
+        let (cols, rows) = self
+            .live
+            .get(&pane)
+            .and_then(|l| l.pane.grid())
+            .or_else(|| self.initial_pane_grid(pane))
+            .unwrap_or(krill_app_core::pane::SIZE);
+
+        if let Some(old_sid) = old_session {
+            let old_key = (host.clone(), old_sid);
+            self.close_all_composer_popovers(&old_key);
+            self.chat.selected_providers.remove(&old_key);
+            if first_prompt.is_none() {
+                let draft_text = self
+                    .chat
+                    .inputs
+                    .get(&old_key)
+                    .map(|(inp, _)| {
+                        let state = inp.read(cx);
+                        strip_image_token_spans(state.value().as_ref(), state.tokens())
+                    })
+                    .unwrap_or_default();
+                let draft_atts = self
+                    .chat
+                    .draft_attachments
+                    .get(&old_key)
+                    .cloned()
+                    .unwrap_or_default();
+                if !draft_text.trim().is_empty() || !draft_atts.is_empty() {
+                    self.chat
+                        .carried_drafts
+                        .insert(pane, (draft_text, draft_atts));
+                }
+            }
+        }
+
+        self.drop_stale_pastes_for_pane(pane, None, cx);
+        self.chat.launch_prompt_tasks.remove(&pane);
+        if let Some(mut live) = self.live.remove(&pane) {
+            live.cut();
+        }
+        self.creations.remove(&pane);
+        self.outcome_unknown.remove(&pane);
+        self.restarting_panes.remove(&pane);
+        self.titles.remove(&pane);
+
+        krill_app_core::star_nag::record_agent_start(cx);
+        self.change(true, cx, |l| {
+            l.clear_session(pane);
+            l.set_launch(
+                pane,
+                krill_proto::control::Create {
+                    account: None,
+                    program: krill_proto::control::Program::Agent {
+                        id: provider_id.clone(),
+                    },
+                    cwd: cwd_bytes,
+                    cols,
+                    rows,
+                },
+            );
+            l.set_chat_view(pane, true);
+            if let Some(tab) = l.tab_of_pane(pane) {
+                l.activate(tab);
+            }
+            l.focus(pane);
+        });
+
+        if let Some(old_sid) = old_session
+            && !self.layout.sessions_for_host(&host).contains(&old_sid)
+            && !self.is_bot_bound_session(&host, old_sid, cx)
+            && self.can_close_daemon_session(&host)
+        {
+            self.close_daemon_session(&host, old_sid, cx);
+        }
+
+        if let Some(first) = first_prompt {
+            self.start_chat_launch_first_prompt(
+                pane,
+                host,
+                old_session,
+                provider_id,
+                first,
+                window,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn restore_failed_launch_first_prompt(
+        &mut self,
+        failure: &FailedLaunchPrompt<'_>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.chat.launch_prompt_tasks.remove(&failure.pane);
+        let agent_name = self.agent_display_name(failure.provider_id);
+        let err_msg = super::handoff::fail_text(failure.kind, &agent_name);
+        if let Some(key) = failure.key {
+            if let Some(pid) = failure.pending_id {
+                self.remove_pending_prompt_by_id(key, pid);
+            }
+            self.restore_chat_draft_if_empty(
+                failure.pane,
+                key,
+                &failure.first.display_text,
+                &failure.first.attachments,
+                window,
+                cx,
+            );
+            self.chat.prompt_failed.insert(key.clone());
+            self.chat.prompt_error_messages.insert(key.clone(), err_msg);
+        } else {
+            self.chat.carried_drafts.insert(
+                failure.pane,
+                (
+                    failure.first.display_text.clone(),
+                    failure.first.attachments.clone(),
+                ),
+            );
+            self.notice = Some(err_msg);
+        }
+        cx.notify();
+    }
+
+    fn remove_pending_prompt_by_id(&mut self, key: &ChatKey, pending_id: u64) {
+        if let Some(entries) = self.chat.pending_prompts.get_mut(key) {
+            entries.retain(|entry| entry.id != pending_id);
+            if entries.is_empty() {
+                self.chat.pending_prompts.remove(key);
+            }
+        }
+        self.chat.pending_epochs.remove(&(key.clone(), pending_id));
+        self.chat
+            .rebased_pending_prompts
+            .remove(&(key.clone(), pending_id));
+        self.chat
+            .pending_origin_at_ms
+            .remove(&(key.clone(), pending_id));
+        self.chat
+            .pending_origin_was_working
+            .remove(&(key.clone(), pending_id));
+        self.chat
+            .pending_saw_working
+            .remove(&(key.clone(), pending_id));
+        self.chat.turn_tasks.remove(&(key.clone(), pending_id));
+        self.chat.pending_revision = self.chat.pending_revision.wrapping_add(1);
+    }
+
+    fn restore_chat_draft_if_empty(
+        &mut self,
+        pane: PaneId,
+        key: &ChatKey,
+        draft_text: &str,
+        attachments: &[DraftAttachment],
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let has_existing_text = self
+            .chat
+            .inputs
+            .get(key)
+            .is_some_and(|(inp, _)| !inp.read(cx).value().trim().is_empty());
+        let has_existing_atts = self
+            .chat
+            .draft_attachments
+            .get(key)
+            .is_some_and(|atts| !atts.is_empty());
+        if has_existing_text || has_existing_atts {
+            return;
+        }
+        if let Some(window) = window {
+            if !attachments.is_empty() {
+                self.chat
+                    .draft_attachments
+                    .insert(key.clone(), attachments.to_vec());
+            }
+            let input = self.ensure_chat_input(key.clone(), window, cx);
+            input.update(cx, |state, cx| {
+                state.set_placeholder(ctext::PROMPT_PLACEHOLDER.get(), window, cx);
+                state.set_value(draft_text.to_owned(), window, cx);
+            });
+            if !attachments.is_empty() {
+                self.sync_chat_image_tokens(key, &input, window, cx);
+            }
+        } else {
+            self.chat
+                .carried_drafts
+                .insert(pane, (draft_text.to_owned(), attachments.to_vec()));
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "first-prompt launch task needs pane, host, retired session, provider, draft, and window handle"
+    )]
+    fn start_chat_launch_first_prompt(
+        &mut self,
+        pane: PaneId,
+        host: krill_app_core::hosts::HostId,
+        old_session: Option<SessionId>,
+        provider_id: String,
+        first: ChatFirstPrompt,
+        window: Option<gpui::AnyWindowHandle>,
+        cx: &mut Context<Self>,
+    ) {
+        const SESSION_POLL: Duration = Duration::from_millis(50);
+        let win = window.or(self.window);
+        let timeout = super::handoff::BOOT_TIMEOUT;
+        let task = cx.spawn(async move |this, cx| {
+            struct WaitReady {
+                sid: SessionId,
+                pending_id: u64,
+                target: Option<krill_app_core::hosts::HostTarget>,
+                #[cfg(test)]
+                ready_hook: Option<LaunchReadyHook>,
+                #[cfg(test)]
+                has_test_send: bool,
+            }
+            enum WaitStep {
+                Ready(Box<WaitReady>),
+                Wait,
+                Dropped,
+                Failed(Option<(ChatKey, u64)>, super::handoff::FailKind),
+            }
+
+            let start = Instant::now();
+            let mut recorded_pending: Option<(SessionId, u64)> = None;
+            let (new_sid, pending_id, target, test_ready_hook, test_send_present) = loop {
+                let step = this.update(cx, |this, cx| {
+                    if !this.layout.pane_exists(pane)
+                        || this.layout.host(pane) != &host
+                        || !matches!(
+                            this.layout.launch(pane).map(|l| &l.program),
+                            Some(krill_proto::control::Program::Agent { id }) if id == &provider_id
+                        )
+                    {
+                        return WaitStep::Dropped;
+                    }
+                    if let Some(live) = this.live.get(&pane) {
+                        if let Some(err) = live.error.clone() {
+                            return WaitStep::Failed(
+                                recorded_pending.map(|(sid, pid)| ((host.clone(), sid), pid)),
+                                super::handoff::FailKind::Transport(err),
+                            );
+                        }
+                        if live.pane.is_closed() || live.pane.is_cold() {
+                            return WaitStep::Failed(
+                                recorded_pending.map(|(sid, pid)| ((host.clone(), sid), pid)),
+                                super::handoff::FailKind::Exited,
+                            );
+                        }
+                    }
+                    if let Some(sid) = this
+                        .layout
+                        .session(pane)
+                        .filter(|&s| Some(s) != old_session)
+                    {
+                        let new_key = (host.clone(), sid);
+                        let pid = if let Some((rec_sid, rec_pid)) = recorded_pending
+                            && rec_sid == sid
+                        {
+                            rec_pid
+                        } else {
+                            this.chat.next_pending_id = this.chat.next_pending_id.wrapping_add(1);
+                            let pid = this.chat.next_pending_id;
+                            let submitted_at_ms = this.chat_now_epoch_ms();
+                            let log = this.chat.logs.entry(new_key.clone()).or_default();
+                            if log.agent.is_empty() {
+                                log.agent.clone_from(&provider_id);
+                            }
+                            let origin_epoch = log.epoch;
+                            this.chat
+                                .pending_prompts
+                                .entry(new_key.clone())
+                                .or_default()
+                                .push(PendingChatPrompt {
+                                    id: pid,
+                                    origin_item: 0,
+                                    submitted_payload: first.submitted_payload.clone(),
+                                    display_text: first.display_text.clone(),
+                                    attachments: first.attachments.clone(),
+                                    status: PendingStatus::Sending,
+                                    submitted_at_ms,
+                                });
+                            this.chat
+                                .pending_epochs
+                                .insert((new_key.clone(), pid), origin_epoch);
+                            this.record_pending_origin_meta(&new_key, pid, false);
+                            this.record_chat_prompt_history(&new_key, &first.display_text);
+                            this.notify_voice_sent(
+                                &super::voice::VoiceComposerTarget::Chat(new_key.clone()),
+                                &first.display_text,
+                                cx,
+                            );
+                            this.chat.pending_revision = this.chat.pending_revision.wrapping_add(1);
+                            recorded_pending = Some((sid, pid));
+                            cx.notify();
+                            pid
+                        };
+                        #[cfg(test)]
+                        let has_test_send = this.chat.send_input.is_some();
+                        let linked = this.live.get(&pane).is_some_and(|l| {
+                            l.pane.is_linked() && l.pane.session() == Some(sid) && !l.suspended
+                        });
+                        #[cfg(test)]
+                        let ready_to_boot = linked || has_test_send;
+                        #[cfg(not(test))]
+                        let ready_to_boot = linked;
+                        if ready_to_boot {
+                            return WaitStep::Ready(Box::new(WaitReady {
+                                sid,
+                                pending_id: pid,
+                                target: this
+                                    .live
+                                    .get(&pane)
+                                    .and_then(|l| l.target.clone())
+                                    .or_else(|| this.target_for_pane(pane)),
+                                #[cfg(test)]
+                                ready_hook: this.chat.launch_ready_hook.clone(),
+                                #[cfg(test)]
+                                has_test_send,
+                            }));
+                        }
+                    }
+                    if start.elapsed() >= timeout {
+                        return WaitStep::Failed(
+                            recorded_pending.map(|(sid, pid)| ((host.clone(), sid), pid)),
+                            super::handoff::FailKind::Timeout,
+                        );
+                    }
+                    WaitStep::Wait
+                });
+                match step {
+                    Ok(WaitStep::Ready(ready)) => {
+                        let WaitReady {
+                            sid,
+                            pending_id,
+                            target,
+                            #[cfg(test)]
+                            ready_hook,
+                            #[cfg(test)]
+                            has_test_send,
+                        } = *ready;
+                        #[cfg(test)]
+                        let hook_and_send = (ready_hook, has_test_send);
+                        #[cfg(not(test))]
+                        let hook_and_send = ((), false);
+                        break (sid, pending_id, target, hook_and_send.0, hook_and_send.1);
+                    }
+                    Ok(WaitStep::Wait) => cx.background_executor().timer(SESSION_POLL).await,
+                    Ok(WaitStep::Dropped) | Err(_) => {
+                        this.update(cx, |this, _| {
+                            this.chat.launch_prompt_tasks.remove(&pane);
+                        })
+                        .ok();
+                        return;
+                    }
+                    Ok(WaitStep::Failed(pending_ctx, kind)) => {
+                        prompt::update_with_optional_window(&this, win, cx, |this, window, cx| {
+                            this.restore_failed_launch_first_prompt(
+                                &FailedLaunchPrompt {
+                                    pane,
+                                    key: pending_ctx.as_ref().map(|(k, _)| k),
+                                    pending_id: pending_ctx.as_ref().map(|(_, pid)| *pid),
+                                    provider_id: &provider_id,
+                                    first: &first,
+                                    kind: &kind,
+                                },
+                                window,
+                                cx,
+                            );
+                        });
+                        return;
+                    }
+                }
+            };
+
+            let remaining = timeout.saturating_sub(start.elapsed());
+            let boot_result = {
+                #[cfg(test)]
+                let test_hook = test_ready_hook;
+                #[cfg(not(test))]
+                let _ = (test_ready_hook, test_send_present);
+                #[cfg(test)]
+                if let Some(hook) = test_hook {
+                    cx.background_executor()
+                        .spawn(async move { hook(new_sid) })
+                        .await
+                } else if let Some(target) = target {
+                    cx.background_executor()
+                        .spawn(async move {
+                            super::handoff::wait_agent_ready(&target, new_sid, remaining)
+                        })
+                        .await
+                } else if test_send_present {
+                    Ok(())
+                } else {
+                    Err(super::handoff::FailKind::Transport(
+                        "daemon not connected".to_owned(),
+                    ))
+                }
+                #[cfg(not(test))]
+                if let Some(target) = target {
+                    cx.background_executor()
+                        .spawn(async move {
+                            super::handoff::wait_agent_ready(&target, new_sid, remaining)
+                        })
+                        .await
+                } else {
+                    Err(super::handoff::FailKind::Transport(
+                        "daemon not connected".to_owned(),
+                    ))
+                }
+            };
+
+            let new_key = (host.clone(), new_sid);
+            if let Err(kind) = boot_result {
+                prompt::update_with_optional_window(&this, win, cx, |this, window, cx| {
+                    this.restore_failed_launch_first_prompt(
+                        &FailedLaunchPrompt {
+                            pane,
+                            key: Some(&new_key),
+                            pending_id: Some(pending_id),
+                            provider_id: &provider_id,
+                            first: &first,
+                            kind: &kind,
+                        },
+                        window,
+                        cx,
+                    );
+                });
+                return;
+            }
+
+            prompt::update_with_optional_window(&this, win, cx, |this, window, cx| {
+                this.chat.launch_prompt_tasks.remove(&pane);
+                if !this.layout.pane_exists(pane)
+                    || this.layout.host(pane) != &host
+                    || this.layout.session(pane) != Some(new_sid)
+                {
+                    this.remove_pending_prompt_by_id(&new_key, pending_id);
+                    return;
+                }
+                #[cfg(test)]
+                let transport_ready = this.chat.send_input.is_some()
+                    || this.live.get(&pane).is_some_and(|l| {
+                        l.pane.is_linked()
+                            && l.pane.session() == Some(new_sid)
+                            && !l.pane.is_closed()
+                            && !l.pane.is_cold()
+                            && !l.suspended
+                    });
+                #[cfg(not(test))]
+                let transport_ready = this.live.get(&pane).is_some_and(|l| {
+                    l.pane.is_linked()
+                        && l.pane.session() == Some(new_sid)
+                        && !l.pane.is_closed()
+                        && !l.pane.is_cold()
+                        && !l.suspended
+                });
+                if !transport_ready {
+                    let kind =
+                        super::handoff::FailKind::Transport("pane is not attached".to_owned());
+                    this.restore_failed_launch_first_prompt(
+                        &FailedLaunchPrompt {
+                            pane,
+                            key: Some(&new_key),
+                            pending_id: Some(pending_id),
+                            provider_id: &provider_id,
+                            first: &first,
+                            kind: &kind,
+                        },
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+                let agent_for_norm = this.chat_agent_id(&new_key, cx);
+                let submitted_payload =
+                    if first.attachments.is_empty() && first.side_prefix.is_none() {
+                        catalog::normalize_local_slash_payload(
+                            &agent_for_norm,
+                            &first.submitted_payload,
+                        )
+                    } else {
+                        first.submitted_payload.clone()
+                    };
+                let modes = this
+                    .live
+                    .get(&pane)
+                    .map_or_else(Default::default, |live| live.pane.modes());
+                let (origin_epoch, _origin_item, opens_terminal, mut local_slash) = this
+                    .pending_prompt_meta(
+                        &new_key,
+                        &submitted_payload,
+                        first.attachments.is_empty(),
+                        cx,
+                    );
+                if first.side_prefix.is_some() {
+                    local_slash = true;
+                }
+                let krill_app_core::security::PastePlan::Immediate(bytes) =
+                    this.plan_terminal_paste(pane, submitted_payload.as_bytes(), modes, cx)
+                else {
+                    this.remove_pending_prompt_by_id(&new_key, pending_id);
+                    this.restore_chat_draft_if_empty(
+                        pane,
+                        &new_key,
+                        &first.display_text,
+                        &first.attachments,
+                        window,
+                        cx,
+                    );
+                    this.chat.multiline_blocked.insert(new_key.clone());
+                    cx.notify();
+                    return;
+                };
+                this.chat
+                    .pending_epochs
+                    .insert((new_key.clone(), pending_id), origin_epoch);
+                if let Some(list) = this.chat.lists.get_mut(&(pane, new_sid)) {
+                    list.state.set_follow_mode(gpui::FollowMode::Tail);
+                }
+                this.dispatch_pending_chat_prompt(
+                    PendingDispatch {
+                        key: new_key,
+                        pane,
+                        session: new_sid,
+                        pending_id,
+                        submitted_payload,
+                        bytes,
+                        modes,
+                        opens_terminal,
+                        local_slash,
+                        steer: false,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        self.chat.launch_prompt_tasks.insert(pane, task);
     }
 
     pub(super) fn filtered_model_choices(
@@ -5237,11 +6077,13 @@ impl Shell {
         delta: isize,
         cx: &gpui::App,
     ) -> bool {
-        if !self.is_model_picker_open(key) {
+        let len = if self.is_provider_picker_open(key) {
+            self.available_chat_providers(&key.0, cx).len()
+        } else if self.is_model_picker_open(key) {
+            self.filtered_model_choices(key, cx).len()
+        } else {
             return false;
-        }
-        let models = self.filtered_model_choices(key, cx);
-        let len = models.len();
+        };
         if len == 0 {
             return false;
         }
@@ -5266,6 +6108,20 @@ impl Shell {
         key: &ChatKey,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.is_provider_picker_open(key) {
+            let providers = self.available_chat_providers(&key.0, cx);
+            if providers.is_empty() {
+                return false;
+            }
+            let idx = self
+                .chat
+                .composer_popover
+                .get(key)
+                .map_or(0, |p| p.selected_idx.min(providers.len() - 1));
+            let provider_id = providers[idx].0.clone();
+            self.select_chat_provider(key, &provider_id, cx);
+            return true;
+        }
         if !self.is_model_picker_open(key) {
             return false;
         }
@@ -6121,6 +6977,84 @@ impl Shell {
         if self.chat_submit_blocked_reason(key, cx).is_some() {
             return;
         }
+        if self
+            .chat_pane(key)
+            .is_some_and(|pane| self.chat.launch_prompt_tasks.contains_key(&pane))
+        {
+            return;
+        }
+        if self.is_chat_without_agent(key, cx) {
+            let Some((provider_id, _)) = self.resolved_selected_chat_provider(key, cx) else {
+                return;
+            };
+            let Some(pane) = self.chat_pane(key) else {
+                return;
+            };
+            let Some((input, _)) = self.chat.inputs.get(key) else {
+                return;
+            };
+            let input = input.clone();
+            if Self::chat_input_is_composing(&input, window, cx) {
+                return;
+            }
+            let (raw_text, tokens) = {
+                let state = input.read(cx);
+                (state.value().to_string(), state.tokens().to_vec())
+            };
+            let attachments = self
+                .chat
+                .draft_attachments
+                .get(key)
+                .cloned()
+                .unwrap_or_default();
+            let drop_policy = self.chat_drop_policy(key, cx);
+            let Some(base_payload) = build_chat_payload_with_tokens_for_policy(
+                &raw_text,
+                &tokens,
+                &attachments,
+                drop_policy,
+            ) else {
+                return;
+            };
+            let base_display = strip_image_token_spans(&raw_text, &tokens);
+            let side_prefix = self.chat.side_chat_mode.get(key).cloned();
+            if side_prefix.is_some() && base_display.trim().is_empty() {
+                return;
+            }
+            let (display_text, submitted_payload) = match &side_prefix {
+                Some(prefix) => (prefix.compose(&base_display), prefix.compose(&base_payload)),
+                None => (base_display, base_payload),
+            };
+            self.chat.multiline_blocked.remove(key);
+            self.chat.side_chat_mode.remove(key);
+            self.chat.side_chat_had_text.remove(key);
+            self.chat.editing_queued.remove(key);
+            self.chat.editing_queued_pos.remove(key);
+            self.chat.editing_queued_saved_draft.remove(key);
+            self.chat.draft_attachments.remove(key);
+            self.chat.image_tokens.remove(key);
+            input.update(cx, |state, cx| {
+                state.set_placeholder(ctext::PROMPT_PLACEHOLDER.get(), window, cx);
+                state.set_value(String::new(), window, cx);
+            });
+            if let Some(ac) = self.chat.autocomplete.get_mut(key) {
+                ac.close();
+                ac.dismissed = None;
+            }
+            self.launch_chat_provider_in_pane(
+                pane,
+                &provider_id,
+                Some(ChatFirstPrompt {
+                    display_text,
+                    submitted_payload,
+                    attachments,
+                    side_prefix,
+                }),
+                Some(window.window_handle()),
+                cx,
+            );
+            return;
+        }
         let working = agent_state == krill_proto::control::AgentState::Working;
         let has_pending_paste = self
             .chat_pane(key)
@@ -6488,6 +7422,22 @@ enum ChatSubmitMode {
     Steer,
 }
 
+struct ChatFirstPrompt {
+    display_text: String,
+    submitted_payload: String,
+    attachments: Vec<DraftAttachment>,
+    side_prefix: Option<side_chat::SideChatPrefix>,
+}
+
+struct FailedLaunchPrompt<'a> {
+    pane: PaneId,
+    key: Option<&'a ChatKey>,
+    pending_id: Option<u64>,
+    provider_id: &'a str,
+    first: &'a ChatFirstPrompt,
+    kind: &'a super::handoff::FailKind,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ChatSubmitBlock {
     PausedBot,
@@ -6495,6 +7445,7 @@ pub(super) enum ChatSubmitBlock {
     Starting,
     AccountSwitching,
     AccountSwitchFailed,
+    NoAgent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6633,7 +7584,8 @@ impl Shell {
         if self.chat.prompt_tasks.contains_key(key) || self.chat.prompt_review.contains(key) {
             return;
         }
-        if self.chat_submit_blocked_reason(key, cx).is_some() {
+        if self.chat_submit_blocked_reason(key, cx).is_some() || self.is_chat_without_agent(key, cx)
+        {
             return;
         }
         let agent_state = self.session_agent_state(&key.0, key.1, cx);
@@ -8796,6 +9748,7 @@ impl Shell {
     ) {
         if self.chat.prompt_tasks.contains_key(key)
             || self.chat_submit_blocked_reason(key, cx).is_some()
+            || self.is_chat_without_agent(key, cx)
         {
             return;
         }
@@ -9565,6 +10518,7 @@ impl Shell {
         // (`S-12`); for non-bot chats, require a linked PTY pane.
         if self.chat_submit_blocked_reason(key, cx).is_some()
             || self.is_chat_session_exited(key, cx)
+            || self.is_chat_without_agent(key, cx)
         {
             return;
         }

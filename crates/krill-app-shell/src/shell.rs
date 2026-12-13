@@ -1466,6 +1466,10 @@ impl Shell {
             .detach();
         cx.observe_global::<krill_app_core::accounts::installed::Installed>(|_, cx| cx.notify())
             .detach();
+        cx.observe_global::<krill_app_core::accounts::installed::InstalledAgents>(|_, cx| {
+            cx.notify();
+        })
+        .detach();
         let diff = cx.new(|cx| {
             let mut panel = krill_app_core::diff::Panel::unconnected(folder, cx);
             panel.set_tab(panel_tab, cx);
@@ -5469,6 +5473,7 @@ impl Shell {
         self.pane_views.retain(|p, _| layout.pane_exists(*p));
         let split_launchers = &self.split_launchers;
         let chat_prompt_tasks = &self.chat.prompt_tasks;
+        let chat_launch_prompt_tasks = &self.chat.launch_prompt_tasks;
         self.live.retain(|p, live| {
             layout.file(*p).is_none()
                 && !split_launchers.contains_key(p)
@@ -5478,6 +5483,7 @@ impl Shell {
                             || live.pane.has_pending_input()
                             || live.pane.session().is_none()
                             || paste_queue.has_pending_for(*p)
+                            || chat_launch_prompt_tasks.contains_key(p)
                             || layout.session(*p).is_some_and(|sid| {
                                 chat_prompt_tasks.contains_key(&(layout.host(*p).clone(), sid))
                             })))
