@@ -967,6 +967,7 @@ impl Shell {
     pub(super) fn continue_after_rate_limit(&mut self, key: &ChatKey, cx: &mut Context<Self>) {
         if self.chat_submit_blocked_reason(key, cx).is_some()
             || self.session_agent_state(&key.0, key.1, cx) == AgentState::Exited
+            || self.is_chat_without_agent(key, cx)
         {
             return;
         }
@@ -1033,6 +1034,7 @@ impl Shell {
         };
         if !self.is_pane_chat_view(pane, cx)
             || self.chat_submit_blocked_reason(key, cx).is_some()
+            || self.is_chat_without_agent(key, cx)
             || matches!(
                 self.session_agent_state(&key.0, key.1, cx),
                 AgentState::Working
