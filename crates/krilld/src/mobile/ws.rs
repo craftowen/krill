@@ -499,11 +499,17 @@ pub fn connect_client(
             .filter(|c| c.len() == 3 && c.bytes().all(|b| b.is_ascii_digit()))
             .unwrap_or("unknown");
         tracing::warn!(http_status = code, "mobile relay upgrade rejected");
+        let is_transient_http = code
+            .parse::<u16>()
+            .is_ok_and(|n| n == 429 || (500..=599).contains(&n));
         return Err(io::Error::new(
             // Only 401 means the sign-in is invalid. The relay answers 403 for an origin, account or
-            // host-key mismatch, and a proxy can answer 403 for a temporary block.
+            // host-key mismatch, and a proxy can answer 403 for a temporary block. 429/5xx are
+            // transient edge/origin failures that should retry smoothly before failing QR mint.
             if status.starts_with("HTTP/1.1 401") {
                 io::ErrorKind::PermissionDenied
+            } else if is_transient_http {
+                io::ErrorKind::Other
             } else {
                 io::ErrorKind::ConnectionRefused
             },

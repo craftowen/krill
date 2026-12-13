@@ -673,7 +673,34 @@ impl Shell {
             cx.notify();
             return;
         }
-        // A split is another view of the same conversation, including on older hosts.
+        let mut target_pane = target_pane;
+        let redirect_to_existing_home = if kickoff.is_none()
+            && let Some(pane) = target_pane.filter(|p| self.is_split_launcher(*p))
+            && let Some((_, home_pane)) = self.find_open_bot_home_pane(host, &bot_id, bot, None, cx)
+            && home_pane != pane
+        {
+            Some((pane, home_pane))
+        } else {
+            None
+        };
+        if let Some((pane, home_pane)) = redirect_to_existing_home {
+            self.clear_split_launcher_launching(pane);
+            self.detach_pane_preserving_session(pane, Some(home_pane), cx);
+            target_pane = Some(home_pane);
+        }
+        let bot = self
+            .sidebar_bots
+            .iter()
+            .find(|b| &b.host == host && b.id == bot_id);
+        if redirect_to_existing_home.is_some()
+            && let Some(live) = bot.and_then(live_bot_home_session)
+            && self.session_agent_state(host, live.session_id, cx)
+                != krill_proto::control::AgentState::Exited
+        {
+            let sid = live.session_id;
+            self.open_bot_session_on(host, &bot_id, sid, cx);
+            return;
+        }
         if kickoff.is_none()
             && let Some(pane) = target_pane.filter(|p| self.is_split_launcher(*p))
             && let Some(live) = bot.and_then(live_bot_home_session)
@@ -1060,6 +1087,20 @@ impl Shell {
                     cx,
                 )
         });
+        let is_home_target = bot
+            .as_ref()
+            .and_then(|b| b.sessions.iter().find(|s| s.session_id == session))
+            .is_none_or(krill_bots_ui::bots::rpc::is_home_chat_session);
+        if is_home_target
+            && replacing_old_sid.is_none()
+            && let Some((_, existing_pane)) = self.tab_pane_for_machine_session(host, session, cx)
+            && existing_pane != pane
+        {
+            self.detach_pane_preserving_session(pane, Some(existing_pane), cx);
+            self.set_pane_chat_view(existing_pane, true, cx);
+            self.files.refocus = true;
+            return;
+        }
         if let Some(old_sid) = replacing_old_sid {
             self.sidebar.update(cx, |sb, cx| {
                 sb.rebind_bot_session(host, old_sid, session, cx);
@@ -1141,9 +1182,133 @@ impl Shell {
             self.on_chat_session_rebound(host, old_sid, session, cx);
         }
         for p in chat_panes {
-            self.set_pane_chat_view(p, true, cx);
+            if self.layout.pane_exists(p) {
+                self.set_pane_chat_view(p, true, cx);
+            }
         }
+        self.deduplicate_bot_home_panes(cx);
         self.files.refocus = true;
+    }
+
+    /// Detaches `pane` from `self.layout` without sending `Request::Close` to `krilld` or
+    /// recording an entry in `closed_tabs`, optionally transferring focus to `focus_after`.
+    pub(super) fn detach_pane_preserving_session(
+        &mut self,
+        pane: krill_app_core::layout::PaneId,
+        focus_after: Option<krill_app_core::layout::PaneId>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.layout.pane_exists(pane) {
+            if let Some(target) = focus_after.filter(|p| self.layout.pane_exists(*p)) {
+                self.change_with_policy(true, super::close::Policy::Preserve, cx, |l| {
+                    if let Some(tab_idx) = l.tab_of_pane(target) {
+                        l.activate(tab_idx);
+                    }
+                    l.focus(target);
+                });
+            }
+            return;
+        }
+        let prev_focused = self.layout.focused().filter(|&p| p != pane);
+        self.split_launchers.remove(&pane);
+        self.live.remove(&pane);
+        self.creations.remove(&pane);
+        self.layout.set_zoomed_pane(None);
+        self.change_with_policy(true, super::close::Policy::Preserve, cx, |l| {
+            if let Some(tab_idx) = l.tab_of_pane(pane) {
+                l.activate(tab_idx);
+                l.focus(pane);
+                l.close_pane();
+            }
+            if let Some(target) = focus_after.or(prev_focused).filter(|p| l.pane_exists(*p)) {
+                if let Some(tab_idx) = l.tab_of_pane(target) {
+                    l.activate(tab_idx);
+                }
+                l.focus(target);
+            }
+        });
+    }
+
+    /// Ensures each bot's Home Chat session is displayed in at most one pane across `self.layout`,
+    /// auto-healing any duplicate Home tabs or splits persisted from earlier sessions without
+    /// terminating the live daemon PTY.
+    pub(super) fn deduplicate_bot_home_panes(&mut self, cx: &mut Context<Self>) {
+        if self.layout_loading || self.sidebar_bots.is_empty() {
+            return;
+        }
+        let mut primaries: Vec<(
+            HostId,
+            krill_proto::SessionId,
+            krill_app_core::layout::PaneId,
+        )> = Vec::new();
+        let mut duplicates: Vec<(
+            krill_app_core::layout::PaneId,
+            krill_app_core::layout::PaneId,
+        )> = Vec::new();
+        {
+            let sb = self.sidebar.read(cx);
+            for tab_idx in 0..self.layout.tabs().len() {
+                for pane in self.layout.tab_panes(tab_idx) {
+                    if self.is_split_launcher(pane)
+                        || self.is_group_pane(pane)
+                        || self.layout.file(pane).is_some()
+                    {
+                        continue;
+                    }
+                    let Some(sid) = self.layout.session(pane) else {
+                        continue;
+                    };
+                    let pane_host = self.layout.host(pane);
+                    let is_home = self.sidebar_bots.iter().any(|bot| {
+                        (&bot.host == pane_host || sb.same_machine_host(&bot.host, pane_host))
+                            && is_bot_home_session_record(bot, sid)
+                    });
+                    if !is_home {
+                        continue;
+                    }
+                    if let Some((_, _, primary)) = primaries.iter().find(|(h, s, _)| {
+                        *s == sid && (h == pane_host || sb.same_machine_host(h, pane_host))
+                    }) {
+                        duplicates.push((pane, *primary));
+                    } else {
+                        primaries.push((pane_host.clone(), sid, pane));
+                    }
+                }
+            }
+        }
+        if duplicates.is_empty() {
+            return;
+        }
+        let prev_focused = self.layout.focused();
+        let redirect_focus = prev_focused.and_then(|fp| {
+            duplicates
+                .iter()
+                .find_map(|(dup, primary)| (*dup == fp).then_some(*primary))
+        });
+        for &(dup, _) in &duplicates {
+            self.split_launchers.remove(&dup);
+            self.live.remove(&dup);
+            self.creations.remove(&dup);
+        }
+        self.layout.set_zoomed_pane(None);
+        self.change_with_policy(true, super::close::Policy::Preserve, cx, |l| {
+            for &(dup, _) in &duplicates {
+                if let Some(tab_idx) = l.tab_of_pane(dup) {
+                    l.activate(tab_idx);
+                    l.focus(dup);
+                    l.close_pane();
+                }
+            }
+            if let Some(target_pane) = redirect_focus
+                .or(prev_focused)
+                .filter(|p| l.pane_exists(*p))
+            {
+                if let Some(tab_idx) = l.tab_of_pane(target_pane) {
+                    l.activate(tab_idx);
+                }
+                l.focus(target_pane);
+            }
+        });
     }
 
     /// Returns whether `old_sid` (`old_sid != new_sid`) belongs to `(host, bot_id)`'s Home Chat
@@ -1181,7 +1346,7 @@ impl Shell {
 
     /// Finds an open pane in `self.layout` currently displaying a Home lineage session for
     /// `(host, bot_id)`, preferring the currently focused pane when it matches.
-    fn find_open_bot_home_pane(
+    pub(super) fn find_open_bot_home_pane(
         &self,
         host: &HostId,
         bot_id: &BotId,
@@ -1377,6 +1542,7 @@ impl Shell {
                 self.sync_diff_workspace(cx);
             }
             self.set_pane_chat_view(pane, true, cx);
+            self.deduplicate_bot_home_panes(cx);
         }
     }
 
@@ -2338,8 +2504,8 @@ mod split_rebind_tests {
                     state.set_value("유지될 홈 드래프트".to_owned(), window, cx);
                 });
 
-                // 1. Resume from `Some(p1)` must rebind BOTH `p1` and sibling `p2` to `802`,
-                // while leaving secondary chat `p3` on `899`.
+                // 1. Resume from `Some(p1)` must rebind `p1` to `802`, auto-deduplicate
+                // duplicate Home split `p2`, and leave secondary chat `p3` on `899`.
                 s.start_bot_session_in_on(&HostId::Local, bot_id.clone(), None, Some(p1), cx);
                 (p1, p2, p3)
             })
@@ -2349,10 +2515,9 @@ mod split_rebind_tests {
         cx.update(|_, cx| {
             let s = shell.read(cx);
             assert_eq!(s.layout.session(pane_1), Some(resumed_home));
-            assert_eq!(
-                s.layout.session(pane_2),
-                Some(resumed_home),
-                "sibling split pane sharing Home session must rebind together"
+            assert!(
+                !s.layout.pane_exists(pane_2),
+                "duplicate Home split pane must be auto-deduplicated while preserving primary Home"
             );
             assert_eq!(
                 s.layout.session(pane_secondary),
@@ -2370,7 +2535,7 @@ mod split_rebind_tests {
 
         // 2. Simulate `ResetBotChat` having removed `802` from `bot.sessions` and a `target_pane == None`
         // restart (`open_bot_session_on` / `start_bot_session_in_on(..., None, ...)`) arriving with `803`:
-        // all split Home panes (`pane_1` & `pane_2`) must rebind in place to `803` without opening a new tab.
+        // the single open Home pane (`pane_1`) must rebind in place to `803` without opening a new tab.
         let tabs_before = cx.update(|_, cx| shell.read(cx).layout.tabs().len());
         cx.update(|_, cx| {
             shell.update(cx, |s, cx| {
@@ -2392,10 +2557,10 @@ mod split_rebind_tests {
             assert_eq!(
                 s.layout.tabs().len(),
                 tabs_before,
-                "target_pane == None restart must rebind open Home panes in place instead of opening a duplicate tab"
+                "target_pane == None restart must rebind open Home pane in place instead of opening a duplicate tab"
             );
             assert_eq!(s.layout.session(pane_1), Some(restarted_home));
-            assert_eq!(s.layout.session(pane_2), Some(restarted_home));
+            assert!(!s.layout.pane_exists(pane_2));
             assert_eq!(s.layout.session(pane_secondary), Some(secondary_chat));
         });
     }

@@ -1803,6 +1803,7 @@ catalog! {
         ACCOUNT_SWITCH_FAILED_DETAIL_BANNER => ("{next} 계정으로 전환하지 못했습니다: {error}", "Could not switch to {next}: {error}"),
         LAUNCHER_TAB_TITLE => ("새 탭", "New tab"),
         LAUNCHER_SEARCH_PLACEHOLDER => ("에이전트 및 파일 검색", "Search agents and files"),
+        LAUNCHER_BOT_SEARCH_PLACEHOLDER => ("파일 및 터미널 검색", "Search files and terminal"),
         LAUNCHER_NEW_NAMED_AGENT => ("새 {agent} 에이전트", "New {agent} agent"),
         LAUNCHER_NEW_AGENT => ("새 에이전트", "New Agent"),
         LAUNCHER_CHOOSE_AGENT => ("에이전트 선택", "Choose agent"),
@@ -3701,6 +3702,15 @@ catalog! {
         VISUAL_SERIES_ITEMS => ("{n}개 항목", "{n} items"),
         VISUAL_EMPTY_PREVIEW => ("미리보기할 항목이 없습니다", "Nothing to preview"),
         VISUAL_HTML_SUMMARY => ("HTML/SVG 시각 자료 ({lines}줄)", "HTML/SVG visual ({lines} lines)"),
+        NO_AGENT_TITLE => ("실행 중인 에이전트가 없습니다", "No agent running"),
+        NO_AGENT_SUBTITLE => ("사용할 에이전트를 선택해 바로 시작하거나, 아래에서 에이전트를 고른 뒤 메시지를 보내세요.", "Pick an agent to launch here, or select one below and send your first message."),
+        NO_AGENT_NONE_INSTALLED => ("설치된 에이전트 CLI를 찾지 못했습니다. 터미널로 전환하거나 설정에서 에이전트를 설치해 주세요.", "No installed agent CLI was found. Switch to Terminal or install an agent in Settings."),
+        NO_AGENT_NONE_INSTALLED_SHORT => ("설치된 에이전트가 없습니다", "No installed agents found"),
+        NO_AGENT_SUBMIT_BLOCKED => ("실행할 에이전트를 먼저 선택하거나 터미널로 전환하세요.", "Select an agent to start or switch to Terminal before sending."),
+        SWITCH_TO_TERMINAL => ("터미널로 전환", "Switch to Terminal"),
+        PROVIDER_PICKER_TITLE => ("에이전트 선택", "Select agent"),
+        PROVIDER_CHIP_LABEL => ("에이전트 선택: {provider}", "Select agent: {provider}"),
+        START_AND_SEND => ("{agent} 시작 후 전송", "Start {agent} and send"),
     }
     updater_relaunch {
         ROLLBACK_DONE_TITLE => ("업데이트 실패로 이전 버전으로 롤백했습니다", "Update failed; restored the previous version"),

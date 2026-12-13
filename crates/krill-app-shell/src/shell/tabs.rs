@@ -214,16 +214,18 @@ impl Shell {
             .map(|(position, (i, label))| {
                 let tab = &self.layout.tabs()[i];
                 let selected = i == active;
-                let host = self.layout.host(tab.focused);
+                let home_pane = self.bot_home_pane_in_tab(i);
+                let tab_pane = home_pane.unwrap_or(tab.focused);
+                let host = self.layout.host(tab_pane);
                 let session = self
                     .layout
-                    .session(tab.focused)
+                    .session(tab_pane)
                     .and_then(|id| self.sidebar.read(cx).session_on(host, id));
                 let bot_meta = self
                     .layout
-                    .session(tab.focused)
+                    .session(tab_pane)
                     .and_then(|id| self.sidebar.read(cx).bot_session_meta_on(host, id).cloned());
-                let launch_agent = match self.layout.launch(tab.focused).map(|l| &l.program) {
+                let launch_agent = match self.layout.launch(tab_pane).map(|l| &l.program) {
                     Some(Program::Agent { id }) => launch_agent_id(id),
                     _ => "",
                 };
@@ -239,9 +241,9 @@ impl Shell {
                 let state = session.map_or(AgentState::Unknown, |s| s.status.state);
                 let unread = self
                     .layout
-                    .session(tab.focused)
+                    .session(tab_pane)
                     .is_some_and(|id| self.sidebar.read(cx).is_unread_on(host, id))
-                    || self.layout.group_pane(tab.focused).is_some_and(|g| {
+                    || self.layout.group_pane(tab_pane).is_some_and(|g| {
                         self.sidebar_groups
                             .iter()
                             .find(|s| &s.host == host && s.group.id == g.group_id)
@@ -292,28 +294,28 @@ impl Shell {
                         String::new()
                     }
                 );
-                let bot_dot_color =
-                    if tab.color.is_some() || self.layout.file(tab.focused).is_some() {
-                        None
-                    } else {
-                        bot_meta
-                            .as_ref()
-                            .map(|m| m.tab_color().map_or(p.primary, ui::tab_tag_color))
-                    };
+                let bot_dot_color = if tab.color.is_some() || self.layout.file(tab_pane).is_some() {
+                    None
+                } else {
+                    bot_meta
+                        .as_ref()
+                        .map(|m| m.tab_color().map_or(p.primary, ui::tab_tag_color))
+                };
                 let tab_bot_meta = bot_meta.clone();
                 let description = if let Some(meta) = &bot_meta {
                     format!("{description} · {}", meta.display_prefix())
                 } else {
                     description
                 };
-                let pane = tab.focused;
+                let drag_pane = tab.focused;
+                let pane = tab_pane;
                 let is_launcher = self.is_split_launcher(pane);
                 let is_group = self.is_group_pane(pane);
                 let bot_for_tab = (!is_launcher && !is_group && self.layout.file(pane).is_none())
                     .then(|| self.bot_for_pane(pane))
                     .flatten();
-                let is_bot_home = self.is_bot_home_pane(pane);
-                let unclosable = self.role == WindowRole::Floating || tab.pinned || is_bot_home;
+                let is_bot_home = home_pane.is_some();
+                let unclosable = self.is_tab_unclosable(i);
                 let display_label = if is_bot_home {
                     krill_app_core::i18n::catalog::bots::BP_HOME
                         .get()
@@ -712,7 +714,7 @@ impl Shell {
                     )
                     .on_drag(
                         TabDrag {
-                            pane,
+                            pane: drag_pane,
                             title: label.into(),
                             agent: agent.to_owned(),
                         },
@@ -1098,6 +1100,32 @@ impl Shell {
         }
     }
 
+    pub(super) fn primary_bot_home_pane_for_bot(
+        &self,
+        host: &krill_app_core::hosts::HostId,
+        bot_id: &krill_proto::bots::BotId,
+        home_sid: krill_proto::SessionId,
+    ) -> Option<PaneId> {
+        for tab_idx in 0..self.layout.tabs().len() {
+            for pane in self.layout.tab_panes(tab_idx) {
+                if self.is_split_launcher(pane)
+                    || self.is_group_pane(pane)
+                    || self.layout.file(pane).is_some()
+                {
+                    continue;
+                }
+                if self.layout.session(pane) == Some(home_sid)
+                    && self
+                        .bot_for_pane(pane)
+                        .is_some_and(|b| &b.host == host && &b.id == bot_id)
+                {
+                    return Some(pane);
+                }
+            }
+        }
+        None
+    }
+
     pub(super) fn is_bot_home_pane(&self, pane: PaneId) -> bool {
         if self.is_split_launcher(pane)
             || self.is_group_pane(pane)
@@ -1105,22 +1133,29 @@ impl Shell {
         {
             return false;
         }
-        self.bot_for_pane(pane).is_some_and(|bot| {
-            self.layout
-                .session(pane)
-                .is_some_and(|sid| super::bot_section::is_bot_home_session_record(bot, sid))
-        })
+        let Some(bot) = self.bot_for_pane(pane) else {
+            return false;
+        };
+        let Some(sid) = self.layout.session(pane) else {
+            return false;
+        };
+        super::bot_section::is_bot_home_session_record(bot, sid)
+            && self.primary_bot_home_pane_for_bot(&bot.host, &bot.id, sid) == Some(pane)
+    }
+
+    pub(super) fn bot_home_pane_in_tab(&self, index: usize) -> Option<PaneId> {
+        let tab = self.layout.tabs().get(index)?;
+        if self.is_bot_home_pane(tab.focused) {
+            return Some(tab.focused);
+        }
+        self.layout
+            .tab_panes(index)
+            .into_iter()
+            .find(|&pane| self.is_bot_home_pane(pane))
     }
 
     pub(super) fn is_bot_home_tab(&self, index: usize) -> bool {
-        self.layout.tabs().get(index).is_some_and(|tab| {
-            self.is_bot_home_pane(tab.focused)
-                || self
-                    .layout
-                    .tab_panes(index)
-                    .iter()
-                    .any(|&pane| self.is_bot_home_pane(pane))
-        })
+        self.bot_home_pane_in_tab(index).is_some()
     }
 
     pub(super) fn is_tab_unclosable(&self, index: usize) -> bool {

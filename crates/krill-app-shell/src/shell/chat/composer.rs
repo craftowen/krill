@@ -408,6 +408,7 @@ pub(super) fn resolved_composer_choices(
 struct ComposerPopovers {
     quick_menu: Option<AnyElement>,
     model_picker: Option<AnyElement>,
+    provider_picker: Option<AnyElement>,
     effort_picker: Option<AnyElement>,
     permission_popover: Option<AnyElement>,
     agy_auth_popover: Option<AnyElement>,
@@ -426,12 +427,14 @@ struct ComposerPopoverParams<'a> {
     effective_model: Option<&'a str>,
     effective_effort: Option<&'a str>,
     effort_choices: &'a [String],
+    selected_provider_id: Option<&'a str>,
     supported: bool,
     effort_supported: bool,
     show_effort: bool,
     bot_perm: Option<(&'a krill_proto::bots::BotId, krill_proto::agent::Permission)>,
     quick_menu_open: bool,
     model_picker_open: bool,
+    provider_picker_open: bool,
     effort_picker_open: bool,
     permission_picker_open: bool,
     agy_auth_open: bool,
@@ -446,12 +449,15 @@ struct ComposerToolbarParams {
     pane: super::super::PaneId,
     key: ChatKey,
     input_state: gpui::Entity<TextareaState>,
+    no_agent: bool,
+    selected_provider_id: Option<String>,
     model_label: String,
     effort_label: String,
     is_pending: bool,
     show_effort: bool,
     quick_menu_open: bool,
     model_picker_open: bool,
+    provider_picker_open: bool,
     effort_picker_open: bool,
     permission_picker_open: bool,
     bot_permission: Option<krill_proto::agent::Permission>,
@@ -779,6 +785,7 @@ impl Shell {
         let has_resume_search = self.chat.resume_search.contains_key(params.key);
         if !(params.quick_menu_open
             || params.model_picker_open
+            || params.provider_picker_open
             || params.permission_picker_open
             || params.agy_auth_open
             || params.autocomplete_open
@@ -917,6 +924,99 @@ impl Shell {
             } else {
                 (None, None)
             };
+
+        let provider_picker = params.provider_picker_open.then(|| {
+            let providers = self.available_chat_providers(&key.0, cx);
+            let (kbd_selected_idx, list_scroll) = self.chat.composer_popover.get(key).map_or_else(
+                || (0, gpui::ScrollHandle::new()),
+                |p| (p.selected_idx, p.list_scroll.clone()),
+            );
+            let active_provider = params.selected_provider_id.map(str::to_owned);
+            let close_key = key.clone();
+            let list_el = div()
+                .id(SharedString::from(format!(
+                    "chat-provider-list-{}",
+                    pane.get()
+                )))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .track_scroll(&list_scroll)
+                .max_h(px(220.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap_0p5();
+            let list_el = if providers.is_empty() {
+                list_el.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "chat-provider-picker-empty-{}",
+                            pane.get()
+                        )))
+                        .debug_selector(|| "chat-provider-picker-empty".into())
+                        .px_2()
+                        .py_1p5()
+                        .text_size(ui::TEXT_XS)
+                        .text_color(muted_fg)
+                        .child(ctext::NO_AGENT_NONE_INSTALLED_SHORT.get()),
+                )
+            } else {
+                list_el.children(providers.into_iter().enumerate().map(|(idx, (id, label))| {
+                    let is_selected = active_provider
+                        .as_deref()
+                        .is_some_and(|cur| cur.eq_ignore_ascii_case(&id));
+                    let is_kbd = kbd_selected_idx == idx;
+                    let key = key.clone();
+                    let option_id = id.clone();
+                    let selector_id = id.clone();
+                    let focus_input = input_state.clone();
+                    popup_row(
+                        palette,
+                        SharedString::from(format!("chat-provider-option-{id}-{}", pane.get())),
+                        true,
+                    )
+                    .debug_selector(move || format!("chat-provider-option-{selector_id}"))
+                    .when(is_kbd, |row| row.bg(palette.muted))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(ui::icons::agent_brand_icon(
+                                &id,
+                                ui::ICON_SM,
+                                palette.foreground,
+                            ))
+                            .child(div().min_w_0().truncate().child(label)),
+                    )
+                    .when(is_selected, |row| {
+                        row.child(Icon::new(IconName::Check).size(px(ui::ICON_SM)))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_chat_provider(&key, &option_id, cx);
+                        if !focus_input.read(cx).focus_handle(cx).is_focused(window) {
+                            focus_input.update(cx, |state, cx| state.focus(window, cx));
+                        }
+                    }))
+                }))
+            };
+            composer_popup_at(palette, true)
+                .w(px(240.))
+                .id(SharedString::from(format!(
+                    "chat-provider-picker-{}",
+                    pane.get()
+                )))
+                .debug_selector(|| "chat-provider-picker".into())
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                    this.chat.composer_popover.remove(&close_key);
+                    cx.notify();
+                }))
+                .child(popup_heading(palette, ctext::PROVIDER_PICKER_TITLE.get()))
+                .child(list_el)
+                .into_any_element()
+        });
 
         let autocomplete_popover = params.autocomplete_open.then(|| {
             let Some(ac) = self.chat.autocomplete.get(key) else {
@@ -1417,6 +1517,7 @@ impl Shell {
         ComposerPopovers {
             quick_menu,
             model_picker,
+            provider_picker,
             effort_picker,
             permission_popover,
             agy_auth_popover,
@@ -1840,12 +1941,15 @@ impl Shell {
             pane,
             key,
             input_state,
+            no_agent,
+            selected_provider_id,
             model_label,
             effort_label,
             is_pending,
             show_effort,
             quick_menu_open,
             model_picker_open,
+            provider_picker_open,
             effort_picker_open,
             permission_picker_open,
             bot_permission,
@@ -2016,7 +2120,18 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .child(
+                    .child({
+                        let chip_picker_open = model_picker_open || provider_picker_open;
+                        let chip_aria = if no_agent {
+                            if selected_provider_id.is_some() {
+                                ctext::PROVIDER_CHIP_LABEL
+                                    .format(&[("provider", model_label.as_str())])
+                            } else {
+                                ctext::PROVIDER_PICKER_TITLE.get().to_owned()
+                            }
+                        } else {
+                            ctext::MODEL_CHIP_LABEL.format(&[("model", model_label.as_str())])
+                        };
                         div()
                             .id(SharedString::from(format!(
                                 "chat-composer-model-{}",
@@ -2024,9 +2139,7 @@ impl Shell {
                             )))
                             .debug_selector(|| "chat-composer-model".into())
                             .role(gpui::Role::Button)
-                            .aria_label(
-                                ctext::MODEL_CHIP_LABEL.format(&[("model", model_label.as_str())]),
-                            )
+                            .aria_label(chip_aria)
                             .tab_index(0)
                             // A-14: Keep at least 56px of readable model label in split panes
                             // (>= 360px) so `[Opus 5.5]` never collapses to an empty chevron,
@@ -2048,7 +2161,7 @@ impl Shell {
                                 move |_, _, cx| {
                                     cx.stop_propagation();
                                     cx.default_global::<DismissedComposerPopovers>()
-                                        .model_picker = model_picker_open.then(|| down_key.clone());
+                                        .model_picker = chip_picker_open.then(|| down_key.clone());
                                 }
                             })
                             .on_click(cx.listener({
@@ -2069,6 +2182,13 @@ impl Shell {
                                     this.toggle_chat_model_picker(&key, Some(window), cx);
                                 }
                             }))
+                            .children(selected_provider_id.as_deref().map(|prov_id| {
+                                ui::icons::agent_brand_icon(
+                                    prov_id,
+                                    ui::ICON_XS,
+                                    palette.foreground,
+                                )
+                            }))
                             .child(
                                 div()
                                     .when(!ultra_narrow_toolbar, |d| d.min_w(px(56.)))
@@ -2078,14 +2198,14 @@ impl Shell {
                                     .text_size(ui::TEXT_XS)
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(palette.foreground)
-                                    .child(model_label),
+                                    .child(model_label.clone()),
                             )
                             .child(
                                 Icon::new(IconName::ChevronDown)
                                     .size(px(11.))
                                     .text_color(muted_fg),
-                            ),
-                    )
+                            )
+                    })
                     .children(show_effort.then(|| {
                         let eff_down_key = key.clone();
                         let eff_click_key = key.clone();
@@ -2375,24 +2495,35 @@ impl Shell {
                                 } else {
                                     palette.foreground.opacity(0.4)
                                 };
-                                let send_tooltip = match blocked_reason {
+                                let send_tooltip: SharedString = match blocked_reason {
                                     Some(super::ChatSubmitBlock::PausedBot) => {
                                         krill_app_core::i18n::catalog::bots::OPEN_CHAT_PAUSED_TOOLTIP
                                             .get()
+                                            .into()
                                     }
                                     Some(super::ChatSubmitBlock::ExitedSession) => {
-                                        krill_app_core::i18n::catalog::detached::EXITED.get()
+                                        krill_app_core::i18n::catalog::detached::EXITED.get().into()
                                     }
                                     Some(super::ChatSubmitBlock::Starting) => {
-                                        krill_app_core::i18n::catalog::bots::GRP_STARTING.get()
+                                        krill_app_core::i18n::catalog::bots::GRP_STARTING
+                                            .get()
+                                            .into()
                                     }
                                     Some(super::ChatSubmitBlock::AccountSwitching) => {
-                                        ctext::ACCOUNT_SWITCHING_BLOCKED.get()
+                                        ctext::ACCOUNT_SWITCHING_BLOCKED.get().into()
                                     }
                                     Some(super::ChatSubmitBlock::AccountSwitchFailed) => {
-                                        ctext::ACCOUNT_SWITCH_FAILED_BLOCKED.get()
+                                        ctext::ACCOUNT_SWITCH_FAILED_BLOCKED.get().into()
                                     }
-                                    None => ctext::SEND.get(),
+                                    Some(super::ChatSubmitBlock::NoAgent) => {
+                                        ctext::NO_AGENT_SUBMIT_BLOCKED.get().into()
+                                    }
+                                    None if no_agent && selected_provider_id.is_some() => {
+                                        ctext::START_AND_SEND
+                                            .format(&[("agent", model_label.as_str())])
+                                            .into()
+                                    }
+                                    None => ctext::SEND.get().into(),
                                 };
                                 Button::new(SharedString::from(format!(
                                     "desktop-chat-send-{}",
@@ -2400,7 +2531,7 @@ impl Shell {
                                 )))
                                 .debug_selector(|| "desktop-chat-send".into())
                                 .icon(Icon::new(IconName::ArrowUp).size(px(ui::ICON_MD)))
-                                .tooltip(send_tooltip)
+                                .tooltip(send_tooltip.clone())
                                 .accessibility_label(send_tooltip)
                                 .custom(
                                     ButtonCustomVariant::new(cx)
@@ -2448,6 +2579,11 @@ impl Shell {
         let muted_fg = palette.muted_foreground;
         let log = self.chat.logs.get(&key);
         let meta = log.map(|l| &l.meta);
+        let no_agent = self.is_chat_without_agent(&key, cx);
+        let selected_provider = no_agent
+            .then(|| self.resolved_selected_chat_provider(&key, cx))
+            .flatten();
+        let selected_provider_id = selected_provider.as_ref().map(|(id, _)| id.clone());
         let agent_id = self.chat_agent_id(&key, cx);
         let (model_choices, _) = resolved_composer_choices(&agent_id, meta);
         let apply = self.chat.composer_applies.get(&key);
@@ -2467,8 +2603,14 @@ impl Shell {
 
         let supported = meta.is_some_and(|m| m.supported);
         let effort_supported = meta.is_some_and(|m| m.supported && m.effort_supported);
-        let show_effort = effort_choices.len() > 1 && meta.is_some_and(|m| m.effort_supported);
-        let model_label = if let Some(label) = optimistic_label {
+        let show_effort =
+            !no_agent && effort_choices.len() > 1 && meta.is_some_and(|m| m.effort_supported);
+        let model_label = if no_agent {
+            selected_provider.as_ref().map_or_else(
+                || ctext::AGENT_FALLBACK.get().to_string(),
+                |(_, name)| name.clone(),
+            )
+        } else if let Some(label) = optimistic_label {
             short_model_name(label)
         } else if let Some(m) = optimistic_model {
             model_choices
@@ -2619,6 +2761,7 @@ impl Shell {
 
         let quick_menu_open = self.chat.quick_menu.contains(&key);
         let model_picker_open = self.is_model_picker_open(&key);
+        let provider_picker_open = self.is_provider_picker_open(&key);
         let effort_picker_open = self.is_effort_picker_open(&key);
         let has_attachments = self
             .chat
@@ -2674,12 +2817,14 @@ impl Shell {
                     effective_model: effective_model.as_deref(),
                     effective_effort: effective_effort.as_deref(),
                     effort_choices: &effort_choices,
+                    selected_provider_id: selected_provider_id.as_deref(),
                     supported,
                     effort_supported,
                     show_effort,
                     bot_perm: bot.as_ref().map(|(id, perm, _, _)| (id, *perm)),
                     quick_menu_open,
                     model_picker_open,
+                    provider_picker_open,
                     effort_picker_open,
                     permission_picker_open,
                     agy_auth_open,
@@ -2704,7 +2849,9 @@ impl Shell {
             && !self.paste_queue.has_pending_for(pane)
             && self.chat.prompt_tasks.contains_key(&key);
         let submission = if !bot_working_with_rpc
-            && (self.chat.prompt_tasks.contains_key(&key) || self.paste_queue.has_pending_for(pane))
+            && (self.chat.prompt_tasks.contains_key(&key)
+                || self.chat.launch_prompt_tasks.contains_key(&pane)
+                || self.paste_queue.has_pending_for(pane))
         {
             super::ComposerSubmissionState::InFlight
         } else if self.chat.prompt_review.contains(&key) {
@@ -2917,12 +3064,15 @@ impl Shell {
                 pane,
                 key: key.clone(),
                 input_state: input_state.clone(),
+                no_agent,
+                selected_provider_id,
                 model_label,
                 effort_label,
                 is_pending,
                 show_effort,
                 quick_menu_open,
                 model_picker_open,
+                provider_picker_open,
                 effort_picker_open,
                 permission_picker_open,
                 bot_permission,
@@ -3219,6 +3369,7 @@ impl Shell {
             .gap_1()
             .children(popovers.quick_menu)
             .children(popovers.model_picker)
+            .children(popovers.provider_picker)
             .children(popovers.effort_picker)
             .children(popovers.permission_popover)
             .children(popovers.agy_auth_popover)
@@ -3391,6 +3542,56 @@ impl Shell {
             _ => None,
         };
 
+        let no_agent_block_strip =
+            (blocked_reason == Some(super::ChatSubmitBlock::NoAgent)).then(|| {
+                div()
+                    .id(SharedString::from(format!(
+                        "chat-no-agent-block-{}",
+                        pane.get()
+                    )))
+                    .debug_selector(|| "chat-no-agent-block".into())
+                    .w_full()
+                    .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
+                    .min_w_0()
+                    .mb_1p5()
+                    .px_3()
+                    .py_1p5()
+                    .rounded(ui::RADIUS_SM)
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.muted.opacity(0.45))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(ui::TEXT_XS)
+                            .text_color(muted_fg)
+                            .child(ctext::NO_AGENT_SUBMIT_BLOCKED.get()),
+                    )
+                    .child(
+                        ui::ghost(
+                            SharedString::from(format!(
+                                "chat-no-agent-switch-terminal-{}",
+                                pane.get()
+                            )),
+                            ctext::SWITCH_TO_TERMINAL.get(),
+                        )
+                        .xsmall()
+                        .debug_selector(|| "chat-no-agent-switch-terminal".into())
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                if this.layout.focused() != Some(pane) {
+                                    this.change(false, cx, |l| l.focus(pane));
+                                }
+                                this.switch_pane_to_terminal(pane, window, cx);
+                            },
+                        )),
+                    )
+            });
+
         self.sync_prompt_cache_timer(&cache_timer_key, cache_timer_active, cx);
 
         div()
@@ -3408,6 +3609,7 @@ impl Shell {
             .children(worker_dock)
             .children(queued_strip)
             .children(account_switch_block_strip)
+            .children(no_agent_block_strip)
             .child(inner_card)
             .children(workspace_footer)
             .into_any_element()

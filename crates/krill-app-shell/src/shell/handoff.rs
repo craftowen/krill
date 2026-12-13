@@ -53,8 +53,8 @@ enum Outcome {
 }
 
 /// 전달 실패 분류. UI에서 카탈로그 문구로 바꾼다.
-#[derive(Debug, PartialEq, Eq)]
-enum FailKind {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum FailKind {
     Timeout,
     Exited,
     Blocked,
@@ -110,7 +110,7 @@ fn roundtrip(stream: &mut UnixStream, req: &Request) -> io::Result<Reply> {
 
 /// 새 에이전트 세션이 프롬프트 대기 상태가 될 때까지 기다린다(백그라운드 스레드에서만 호출).
 /// 시작 중 종료·trust/권한 메뉴·시간 초과는 오류다.
-fn wait_agent_ready(
+pub(super) fn wait_agent_ready(
     target: &HostTarget,
     sid: SessionId,
     timeout: Duration,
@@ -202,7 +202,7 @@ fn send_brief(
     }
 }
 
-fn fail_text(kind: &FailKind, agent: &str) -> String {
+pub(super) fn fail_text(kind: &FailKind, agent: &str) -> String {
     match kind {
         FailKind::Timeout => text::HANDOFF_ERR_TIMEOUT.format(&[("agent", agent)]),
         FailKind::Exited => text::HANDOFF_ERR_EXITED.format(&[("agent", agent)]),
@@ -438,7 +438,7 @@ impl Shell {
         target_pane
     }
 
-    fn pane_cwd_bytes(&self, pane: PaneId, cx: &App) -> Vec<u8> {
+    pub(super) fn pane_cwd_bytes(&self, pane: PaneId, cx: &App) -> Vec<u8> {
         use krill_proto::os::ffi::OsStrExt as _;
         let host = self.layout.host(pane);
         if let Some(cwd) = self
