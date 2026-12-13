@@ -2897,7 +2897,7 @@ impl Shell {
                 false
             }
             jump::ActionKind::NewTab => {
-                self.new_tab_on_launch_host(cx);
+                self.on_new_tab_button(cx);
                 true
             }
             jump::ActionKind::SplitRight => {
@@ -7438,6 +7438,7 @@ impl Shell {
         self.change_with_policy(save, close::Policy::Preserve, cx, f);
     }
 
+    #[cfg(test)]
     pub(super) fn change_with_launcher(
         &mut self,
         bot_id: Option<krill_proto::bots::BotId>,
