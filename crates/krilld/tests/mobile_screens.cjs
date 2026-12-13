@@ -6286,6 +6286,79 @@ async function botHomeReturnPromptIsolationAndWorkingStatusRegressions(){
   assert.equal(d2.find('.header-sub').textContent,'Codex · 2 working','Detail header shows 2 working for 2 delegated working items');
   d2.abort.abort();
  }
+ // Cause 5: bots.js background sync/draw/poll never writes scrollTop on unchanged panelBody, bots-list, or scrolled-up bot-group-messages.
+ {
+  const botsList=[{id:'b1',name:'Krill',agent_id:'agy',description:'Helper',paused:false}];
+  const grpMessages=[
+   {message_id:'gm1',sender_id:'owner',sender_name:'owner',body:'Hello team',created_at_ms:1000},
+   {message_id:'gm2',sender_id:'b1',sender_name:'Krill',body:'Working on it',created_at_ms:2000},
+  ];
+  let silentReadDeferred=null;
+  const f=fixture('bots',{
+   route:{groupId:'g1'},
+   state:{snapshot:{capabilities:{bots:true,bots_bundle:true},bots:{rev:'r1'}}},
+   rpc:async req=>{
+    if(req.action==='bots.hub')return {bots:botsList,items:[],requests:[],statuses:[],groups:[{id:'g1',name:'Team',bot_ids:['b1']}],sessions:[],etag:'e1'};
+    if(req.action==='bots.groups.read'){
+     if(silentReadDeferred){const d=silentReadDeferred;silentReadDeferred=null;return d.promise;}
+     return {group:{group:{id:'g1',name:'Team',bot_ids:['b1']},messages:grpMessages.slice(),threads:[{thread_id:'t1'}],active_thread_id:'t1',has_earlier:false}};
+    }
+    return {};
+   },
+  });
+  await f.flush();
+  const msgBox=f.find('.bot-group-messages');
+  assert(msgBox,'Cause 5: group messages container rendered');
+  const firstChildBefore=msgBox.children[0];
+  let msgScrollWrites=0;
+  let rawMsgTop=120;
+  Object.defineProperty(msgBox,'scrollTop',{configurable:true,get:()=>rawMsgTop,set:v=>{msgScrollWrites++;rawMsgTop=v;}});
+  Object.defineProperty(msgBox,'scrollHeight',{configurable:true,get:()=>1200});
+  Object.defineProperty(msgBox,'clientHeight',{configurable:true,get:()=>400});
+  // Unchanged background update must NOT rebuild groupMsgBox DOM or write scrollTop
+  f.view.update();
+  await f.flush();
+  assert.equal(msgBox.children[0],firstChildBefore,'Cause 5: unchanged group poll preserves existing message DOM nodes');
+  assert.equal(msgScrollWrites,0,'Cause 5: unchanged background update does not touch groupMsgBox.scrollTop');
+  // In-flight silent group poll while user scrolls up must NOT yank back to bottom
+  const pendingRead=deferred();
+  silentReadDeferred=pendingRead;
+  rawMsgTop=790; // initially near bottom (gap=10)
+  msgScrollWrites=0;
+  f.state.snapshot={capabilities:{bots:true,bots_bundle:true},bots:{rev:'r2'}};
+  f.view.update();
+  // Fire 300ms snap refresh timer
+  for(const tm of [...f.timers.values()])if(tm?.ms===300)(typeof tm==='function'?tm:tm.fn)();
+  await f.flush();
+  // User scrolls up while silent read is in flight!
+  rawMsgTop=150;
+  pendingRead.resolve({group:{group:{id:'g1',name:'Team',bot_ids:['b1']},messages:[...grpMessages,{message_id:'gm3',sender_id:'b1',sender_name:'Krill',body:'New reply',created_at_ms:3000}],threads:[{thread_id:'t1'}],active_thread_id:'t1',has_earlier:false}});
+  await f.flush();
+  assert.equal(rawMsgTop,150,'Cause 5: silent group poll checks nearBottom after await and does not yank scrolled-up reader');
+  f.abort.abort();
+
+  // Bot detail panelBody unchanged background draw does not write panelBody.scrollTop
+  const df=fixture('bots',{
+   route:{botId:'b1'},
+   state:{snapshot:{capabilities:{bots:true,bots_bundle:true}}},
+   rpc:async req=>{
+    if(req.action==='bots.workspace')return {bot:botsList[0],bots:botsList,items:[{uid:'it1',owner_bot_id:'b1',title:'Task 1',status:'waiting'}],statuses:[],suggestions:[],requests:[],sessions:[],etag:'ew1'};
+    return {};
+   },
+  });
+  await df.flush();
+  await df.find('.bot-panel-btn').action();
+  const sheetBody=df.ctx.el('div');
+  df.sheets.at(-1)[3](sheetBody);
+  const pBody=sheetBody.descendants().find(n=>n.className==='bot-panel-body');
+  let pScrollWrites=0;
+  let pTop=180;
+  Object.defineProperty(pBody,'scrollTop',{configurable:true,get:()=>pTop,set:v=>{pScrollWrites++;pTop=v;}});
+  df.view.update();
+  await df.flush();
+  assert.equal(pScrollWrites,0,'Cause 5: unchanged Bot Panel draw skips writing panelBody.scrollTop');
+  df.abort.abort();
+ }
  console.log('PASS botHomeReturnPromptIsolationAndWorkingStatusRegressions');
 }
 async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}

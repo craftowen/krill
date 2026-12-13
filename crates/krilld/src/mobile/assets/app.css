@@ -1439,9 +1439,7 @@ html,body{overscroll-behavior:none;touch-action:pan-y}
 .chat-queued-item{min-width:0}
 .chat-queued-actions{display:flex;flex-wrap:wrap;gap:4px;flex:none}
 .chat-table-wrap :is(th,td){overflow-wrap:break-word}
-.chat-view:has(>.chat-jump-bottom:not([hidden]))>.chat-feed{padding-bottom:64px}
-.chat-view:has(>.chat-process-toggle:not([hidden]))>.chat-feed{padding-bottom:108px}
-#mobile-app .chat-view:has(>.chat-process-toggle:not([hidden]),>.chat-jump-bottom:not([hidden])) .chat-card.chat-user{padding-right:52px}
+.chat-view>.chat-feed{padding-bottom:64px}
 @media(max-width:360px){.workspace-bottom-bar{gap:6px;padding-inline:10px}.workspace-bottom-bar>.filter-chip,.workspace-bottom-bar>.new-workspace-fab{width:44px;height:44px;min-width:44px}.workspace-bottom-bar>.workspace-search{min-height:44px;padding-right:4px}.workspace-bottom-bar>.workspace-search:before{margin-left:10px}.workspace-bottom-bar>.workspace-search input{min-height:44px;min-width:44px}}
 .composer-leading{overflow:hidden;max-width:100%}
 #mobile-app .composer-pill::after{inset:-3px 0}

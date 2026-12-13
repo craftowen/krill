@@ -9,11 +9,18 @@ const active = document.activeElement;
 const scroll = [];
 for (let p = parent; p; p = p.parentElement) scroll.push([p, p.scrollTop, p.scrollLeft]);
 const wanted = new Set(nodes);
-for (const n of [...parent.children]) if (!wanted.has(n)) n.remove();
+let mutated = false;
+for (const n of [...parent.children]) {
+if (!wanted.has(n)) {
+n.remove();
+mutated = true;
+}
+}
 let before = null;
 for (const n of [...nodes].reverse()) {
 if (n.parentElement !== parent || (n.nextSibling !== before && n !== active && !n.contains(active))) {
 parent.insertBefore(n, before);
+mutated = true;
 }
 before = n;
 }
@@ -21,8 +28,9 @@ if (active && parent.contains(active) && document.activeElement !== active) {
 active.focus({ preventScroll: true });
 }
 for (const [p, top, left] of scroll) {
-p.scrollTop = top;
-p.scrollLeft = isVertOnlyScroll(p) ? 0 : left;
+if (mutated && p.scrollTop !== top) p.scrollTop = top;
+const nextLeft = isVertOnlyScroll(p) ? 0 : left;
+if (p.scrollLeft !== nextLeft) p.scrollLeft = nextLeft;
 }
 };
 const text = (n, v) => {
@@ -40,7 +48,8 @@ return node ? { node, top: node.getBoundingClientRect().top } : null;
 }
 function restoreAnchor(port, anchor) {
 if (anchor && anchor.node.isConnected !== false && port.contains(anchor.node)) {
-port.scrollTop += anchor.node.getBoundingClientRect().top - anchor.top;
+const delta = anchor.node.getBoundingClientRect().top - anchor.top;
+if (Math.abs(delta) >= 0.5) port.scrollTop += delta;
 }
 }
 const formatText = (ctx) => (s, ...v) =>
@@ -3322,9 +3331,8 @@ groupReplyUserSet = false;
 }
 const rGen = groupRoomGen;
 const readSeq = ++groupReadSeq;
-const nearBottom =
-!opts.silent ||
-(groupMsgBox.scrollHeight || 0) - (groupMsgBox.scrollTop || 0) - (groupMsgBox.clientHeight || 0) <= 64;
+const prevMsgCount = groupView?.messages?.length || 0;
+const prevLastId = groupView?.messages?.at?.(-1)?.message_id || null;
 try {
 const res = await rpcHost(ctx, hostId, {
 action: "bots.groups.read",
@@ -3334,6 +3342,9 @@ limit: 60,
 });
 if (ctx.signal.aborted || rGen !== groupRoomGen || readSeq !== groupReadSeq) return;
 if (hostId && !filteredHosts().some((h) => (h.id ?? null) === (hostId ?? null))) return;
+const nearBottom =
+!opts.silent ||
+(groupMsgBox.scrollHeight || 0) - (groupMsgBox.scrollTop || 0) - (groupMsgBox.clientHeight || 0) <= 24;
 groupFailure = null;
 groupView = res?.group || null;
 activeGroupId = groupView?.group?.id || groupId;
@@ -3345,8 +3356,11 @@ groupView?.active_thread_id ||
 groupView?.threads?.[0]?.thread_id ||
 groupView?.messages?.at?.(-1)?.thread_id ||
 null;
+const nextMsgCount = groupView?.messages?.length || 0;
+const nextLastId = groupView?.messages?.at?.(-1)?.message_id || null;
+const changed = !opts.silent || nextLastId !== prevLastId || nextMsgCount !== prevMsgCount;
 draw();
-if (nearBottom) groupMsgBox.scrollTop = groupMsgBox.scrollHeight;
+if (nearBottom && changed) groupMsgBox.scrollTop = groupMsgBox.scrollHeight;
 } finally {
 if (!ctx.signal.aborted && activeGroupId) syncGroupPolling();
 }
@@ -3359,10 +3373,9 @@ const rGen = groupRoomGen;
 const gid = activeGroupId;
 const tid = activeThreadId;
 const hid = activeGroupHost;
-const prevHeight = groupMsgBox.scrollHeight || 0;
-const prevTop = groupMsgBox.scrollTop || 0;
 loadingEarlierGroup = true;
 draw();
+let drawnAfter = false;
 try {
 const res = await rpcHost(ctx, hid, {
 action: "bots.groups.read",
@@ -3372,6 +3385,8 @@ before_message_id: oldestId,
 limit: 60,
 });
 if (ctx.signal.aborted || rGen !== groupRoomGen) return;
+const prevHeight = groupMsgBox.scrollHeight || 0;
+const prevTop = groupMsgBox.scrollTop || 0;
 const older = res?.group?.messages || [];
 const existing = groupView?.messages || [];
 const seen = new Set(existing.map((m) => m.message_id));
@@ -3381,12 +3396,14 @@ groupView = {
 messages: merged,
 has_earlier: Boolean(res?.group?.has_earlier),
 };
+loadingEarlierGroup = false;
 draw();
+drawnAfter = true;
 const delta = (groupMsgBox.scrollHeight || 0) - prevHeight;
 if (delta > 0) groupMsgBox.scrollTop = prevTop + delta;
 } finally {
 loadingEarlierGroup = false;
-if (!ctx.signal.aborted) draw();
+if (!drawnAfter && !ctx.signal.aborted) draw();
 }
 }
 async function load(reset = false, loadOpts = {}) {
@@ -3774,6 +3791,24 @@ stopBtn.disabled = !ready() || groupStopping;
 topNodes.push(stopBtn);
 }
 sync(groupTop, topNodes);
+const msgs = groupView.messages || [];
+const groupMsgSig = JSON.stringify([
+activeGroupId,
+activeThreadId,
+Boolean(groupView.has_earlier),
+Boolean(loadingEarlierGroup),
+ready(),
+msgs.map((m) => [
+m.message_id,
+m.sender_id,
+m.sender_name,
+Boolean(m.in_progress),
+m.created_at_ms,
+m.body,
+]),
+]);
+if (groupMsgBox._msgSig !== groupMsgSig || !groupMsgBox.children.length) {
+groupMsgBox._msgSig = groupMsgSig;
 const msgNodes = [];
 if (groupView.has_earlier) {
 const earlierBtn = button(
@@ -3784,7 +3819,6 @@ loadEarlierGroupMessages,
 earlierBtn.disabled = !ready() || loadingEarlierGroup;
 msgNodes.push(earlierBtn);
 }
-const msgs = groupView.messages || [];
 if (!msgs.length) {
 msgNodes.push(el("p", t("No messages yet."), "muted"));
 } else {
@@ -3808,6 +3842,7 @@ msgNodes.push(item);
 }
 }
 sync(groupMsgBox, msgNodes);
+}
 syncGroupPolling();
 const draftKey = currentGroupDraftKey();
 if (draftKey !== lastGroupDraftKey) {

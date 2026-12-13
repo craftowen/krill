@@ -126,6 +126,7 @@ function fixture(options = {}) {
     KrillMobile: {},
     MkKeyboard: options.MkKeyboard,
     ResizeObserver: options.ResizeObserver,
+    getComputedStyle: options.getComputedStyle,
   };
   vm.createContext(sandbox);
   vm.runInContext(
@@ -9795,6 +9796,284 @@ async function unboundEmptyAndVisibilityTransitions() {
       }
 
       console.log("PASS mobile bot audit M-01..M-17 JS regressions");
+    }
+
+    // Bot chat scroll regressions (causes 1..4: bottom history retention, botNotes gating/reconcile/anchor/single scrollTop write, short-feed fillHistory, static CSS padding & snapback guard)
+    {
+      // Cause 1: scrolling to bottom (gap <= 2) & clicking jumpBtn preserve contiguous loaded history and resume live polling/push.
+      {
+        const allItems = Array.from({ length: 40 }, (_, i) => ({
+          id: `b1-${i}`,
+          kind: i % 2 === 0 ? "user" : "assistant",
+          text: `Turn ${i}`,
+          at: new Date(Date.parse("2026-12-13T08:00:00Z") + i * 60_000).toISOString(),
+        }));
+        let extraPushed = false;
+        const f1 = fixture({
+          capabilities: { chat_tail: true, chat_push: true },
+          handler: async (req) => {
+            if (req.action === "chat_subscribe" || req.action === "chat_unsubscribe") return { ok: true };
+            if (req.action !== "chat_poll") return {};
+            if (req.end_offset !== undefined) {
+              const s = Math.max(0, req.end_offset - 15);
+              return { generation: "gb1", agent: "agy", bound: true, page_start: s, next_offset: req.end_offset, items: allItems.slice(s, req.end_offset) };
+            }
+            if (req.latest) {
+              return { generation: "gb1", agent: "agy", bound: true, page_start: 30, next_offset: 40, items: allItems.slice(30, 40) };
+            }
+            if (req.offset === 40 && !extraPushed) {
+              extraPushed = true;
+              return {
+                generation: "gb1",
+                agent: "agy",
+                bound: true,
+                page_start: 40,
+                next_offset: 41,
+                items: [{ id: "b1-40", kind: "assistant", text: "Live arrived while reading", at: "2026-12-13T09:00:00Z" }],
+              };
+            }
+            return { generation: "gb1", agent: "agy", bound: true, page_start: req.offset, next_offset: req.offset, items: [] };
+          },
+        });
+        await flush();
+        const feed1 = f1.find("chat-feed");
+        assert.equal(f1.entry.items.length, 10);
+        scroll(feed1, 600);
+        scroll(feed1, 100);
+        await flush();
+        assert.equal(f1.entry.items.length, 25, "Cause 1: earlier page prepended to 25 items");
+        assert(f1.entry.live, "Cause 1: historical reading holds live snapshot while scrolled up");
+        const heightBeforeBottom = feed1.scrollHeight;
+        // Scroll back to bottom (gap === 0): must NOT collapse 25 items back down to 10!
+        scroll(feed1, feed1.scrollHeight - feed1.clientHeight);
+        await flush();
+        assert.equal(f1.entry.live, null, "Cause 1: reaching bottom clears entry.live and resumes live mode");
+        assert.equal(f1.entry.items[0].id, "b1-15", "Cause 1: reaching bottom keeps all earlier loaded items");
+        assert.equal(f1.entry.items.at(-1).id, "b1-40", "Cause 1: live poll seamlessly appends newly arrived item onto preserved history");
+        assert.equal(f1.entry.items.length, 26);
+        assert(feed1.scrollHeight >= heightBeforeBottom, "Cause 1: scrollHeight does not collapse at bottom");
+        // Push delta also appends seamlessly onto preserved history
+        f1.M.chat.onPush({
+          push: "chat_delta",
+          session: 7,
+          data: {
+            generation: "gb1",
+            agent: "agy",
+            bound: true,
+            page_start: 41,
+            next_offset: 42,
+            items: [{ id: "b1-41", kind: "assistant", text: "Pushed delta", at: "2026-12-13T09:01:00Z" }],
+          },
+        });
+        await flush();
+        assert.equal(f1.entry.items.length, 27, "Cause 1: chat_delta push continues appending after bottom resume");
+        assert.equal(f1.entry.items[0].id, "b1-15");
+        // Scrolling up again to load oldest page, then clicking floating jumpBtn also preserves contiguous history
+        scroll(feed1, 200);
+        scroll(feed1, 50);
+        await flush();
+        assert.equal(f1.entry.items[0].id, "b1-0", "Cause 1: oldest page loaded");
+        assert(f1.entry.live);
+        f1.find("chat-jump-bottom").action();
+        await flush();
+        assert.equal(f1.entry.live, null, "Cause 1: jumpBtn resumes live mode");
+        assert.equal(f1.entry.items[0].id, "b1-0", "Cause 1: jumpBtn preserves contiguous earlier history");
+        assert.equal(f1.entry.items.at(-1).id, "b1-41");
+        f1.dispose();
+      }
+
+      // Cause 2: botNotes gating for unloaded past turns, unified DOM reconcile (zero thrashing), stable readerAnchor, single scrollTop write in loadEarlier
+      {
+        const t = (iso) => iso;
+        const page0 = [
+          { id: "u0", kind: "user", text: "Oldest task", at: t("2026-12-13T08:00:00Z") },
+          { id: "a0", kind: "assistant", text: "Oldest reply", at: t("2026-12-13T08:01:00Z") },
+        ];
+        const page1 = [
+          { id: "u1", kind: "user", text: "Mid task", at: t("2026-12-13T09:30:00Z") },
+          { id: "a1", kind: "assistant", text: "Mid reply line 1\nMid reply line 2", at: t("2026-12-13T09:32:00Z") },
+          { id: "u2", kind: "user", text: "Latest task", at: t("2026-12-13T10:49:55Z") },
+        ];
+        const page2 = [
+          { id: "tc2", kind: "tool_call", call_id: "c2", tool_name: "read_file", file_path: "/work/a.rs", at: t("2026-12-13T10:50:00Z") },
+          { id: "tr2", kind: "tool_result", call_id: "c2", text: "ok", at: t("2026-12-13T10:50:02Z") },
+        ];
+        const notes = [
+          { id: "item:old:1", kind: "item", at_ms: Date.parse("2026-12-13T08:00:30Z"), action: "made", title: "Old item", detail: "" },
+          { id: "item:mid:1", kind: "item", at_ms: Date.parse("2026-12-13T09:31:00Z"), action: "status", status: "done", title: "Mid item", detail: "" },
+          { id: "mem:mid:1", kind: "memory", at_ms: Date.parse("2026-12-13T09:32:01Z"), added: ["Mid fact"], removed: [] },
+        ];
+        const deferredP1 = deferred();
+        const deferredP0 = deferred();
+        const f2 = fixture({
+          capabilities: { chat_tail: true },
+          botSession: true,
+          handler: async (req) => {
+            if (req.action !== "chat_poll") return {};
+            if (req.end_offset === 200) return deferredP1.promise;
+            if (req.end_offset === 100) return deferredP0.promise;
+            if (req.latest) {
+              return { generation: "gb2", agent: "agy", bound: true, page_start: 200, next_offset: 300, items: page2, bot_notes: notes };
+            }
+            return { generation: "gb2", agent: "agy", bound: true, page_start: req.offset, next_offset: req.offset, items: [], bot_notes: notes };
+          },
+        });
+        await flush();
+        const feed2 = f2.find("chat-feed");
+        // Initial tail has only collapsed tool_run (10:50Z) and page_start=200 > 0: past notes (08:00, 09:31) must NOT dangle below tool_run!
+        const initialNoteCards = feed2.children.filter((c) => String(c.className || "").includes("chat-bot-note"));
+        assert.equal(initialNoteCards.length, 0, "Cause 2a: unloaded past botNotes must not attach below latest tool_run");
+        assert.equal(feed2.children.length, 1);
+        assert.equal(feed2.children[0].className, "chat-tool-run");
+        // Resolve page 1 (auto-fill loads page 1): mid notes appear strictly BEFORE a1 and ABOVE tool_run; old 08:00 note stays gated until page 0 loads!
+        deferredP1.resolve({ generation: "gb2", agent: "agy", bound: true, page_start: 100, next_offset: 200, items: page1, bot_notes: notes });
+        await flush();
+        const kidsAfterP1 = feed2.children;
+        assert.equal(kidsAfterP1.some((c) => c.dataset?.botNoteId === "item:old:1"), false, "Cause 2a: still-unloaded 08:00 note stays deferred");
+        const midItemIdx = kidsAfterP1.findIndex((c) => c.dataset?.botNoteId === "item:mid:1");
+        const midMemIdx = kidsAfterP1.findIndex((c) => c.dataset?.botNoteId === "mem:mid:1");
+        const a1Idx = kidsAfterP1.findIndex((c) => c._item?.id === "a1");
+        const runIdx = kidsAfterP1.findIndex((c) => c.className === "chat-tool-run");
+        assert(midItemIdx >= 0 && midMemIdx >= 0 && midItemIdx < a1Idx && midMemIdx < a1Idx && a1Idx < runIdx, "Cause 2a: mid turn notes sit strictly before a1 and above latest tool_run");
+
+        // Cause 2b: repeated full re-renders do ZERO DOM moves when order is already reconciled (including multi-note turns)
+        let insertCalls = 0;
+        const origInsertBefore = feed2.insertBefore.bind(feed2);
+        feed2.insertBefore = (node, next) => {
+          insertCalls++;
+          return origInsertBefore(node, next);
+        };
+        // Trigger a poll that changes agent/meta to force a full renderItems() with identical DOM order
+        await f2.poll({ generation: "gb2", agent: "agy", bound: true, page_start: 300, next_offset: 300, items: [], bot_notes: notes });
+        assert.equal(insertCalls, 0, "Cause 2b: unchanged poll performs zero DOM moves");
+
+        // Cause 2c: readerAnchor skips botNote and picks stable message card, and loadEarlier writes feed.scrollTop at most ONCE
+        feed2.insertBefore = origInsertBefore;
+        // Position scrollTop right over midItem (botNote at index 1, offsetTop=100) so visible nodes start with botNote followed by a1
+        const noteTop = kidsAfterP1[midItemIdx].offsetTop;
+        let scrollWrites = 0;
+        let rawTop = feed2.scrollTop;
+        Object.defineProperty(feed2, "scrollTop", {
+          configurable: true,
+          get: () => rawTop,
+          set: (v) => {
+            scrollWrites++;
+            rawTop = v;
+          },
+        });
+        // Upward scroll to noteTop triggers automatic loadEarlier for page0 (held on deferredP0)
+        rawTop = noteTop;
+        feed2.dispatchEvent(new Event("scroll"));
+        // Before RPC resolves: ZERO programmatic scrollTop writes!
+        assert.equal(scrollWrites, 0, "Cause 2c: loadEarlier does not write feed.scrollTop before RPC settles");
+        const a1Node = kidsAfterP1[a1Idx];
+        const a1RelBefore = a1Node.offsetTop - feed2.scrollTop;
+        deferredP0.resolve({ generation: "gb2", agent: "agy", bound: true, page_start: 0, next_offset: 100, items: page0, bot_notes: notes });
+        await flush();
+        assert.equal(scrollWrites, 1, `Cause 2c: loadEarlier writes feed.scrollTop exactly once (got ${scrollWrites})`);
+        assert.equal(a1Node.offsetTop - feed2.scrollTop, a1RelBefore, "Cause 2c: stable message card stays pixel-anchored when botNote was at top of viewport");
+        const oldNoteIdx = feed2.children.findIndex((c) => c.dataset?.botNoteId === "item:old:1");
+        const a0Idx = feed2.children.findIndex((c) => c._item?.id === "a0");
+        assert(oldNoteIdx >= 0 && oldNoteIdx < a0Idx, "Cause 2a: oldest note appears strictly before a0 once page 0 loads");
+        f2.dispose();
+      }
+
+      // Cause 3: fillHistory does not stop early when padding-bottom makes scrollHeight barely exceed clientHeight
+      {
+        let fillScrollHeight = 623;
+        const f3 = fixture({
+          capabilities: { chat_tail: true },
+          getComputedStyle: () => ({ paddingBottom: "64px" }),
+          handler: async (req) => {
+            if (req.action !== "chat_poll") return {};
+            if (req.end_offset === 100) {
+              fillScrollHeight = 2400;
+              return {
+                generation: "gb3",
+                agent: "agy",
+                bound: true,
+                page_start: 0,
+                next_offset: 100,
+                items: Array.from({ length: 12 }, (_, i) => ({
+                  id: `prev-${i}`,
+                  kind: i % 2 === 0 ? "user" : "assistant",
+                  text: `Earlier conversation ${i}`,
+                  at: new Date(Date.parse("2026-12-13T09:00:00Z") + i * 30_000).toISOString(),
+                })),
+              };
+            }
+            if (req.latest) {
+              return {
+                generation: "gb3",
+                agent: "agy",
+                bound: true,
+                page_start: 100,
+                next_offset: 110,
+                items: [{ id: "t-tail", kind: "tool_call", tool_name: "read_file", file_path: "/a", at: "2026-12-13T10:50:00Z" }],
+              };
+            }
+            return { generation: "gb3", agent: "agy", bound: true, page_start: req.offset, next_offset: req.offset, items: [] };
+          },
+        });
+        const feed3 = f3.find("chat-feed");
+        feed3.clientHeight = 577;
+        Object.defineProperty(feed3, "scrollHeight", { configurable: true, get: () => fillScrollHeight });
+        await flush();
+        assert.equal(f3.entry.items[0].id, "prev-0", "Cause 3: fillHistory backfills when scrollHeight(623) - paddingBottom(64) lacks scroll room");
+        assert.equal(f3.entry.live ?? null, null, "Cause 3: initial fillHistory keeps live polling active");
+        assert.equal(f3.find("chat-jump-bottom").hidden, true, "Cause 3: initial fillHistory stays in following mode at bottom");
+        f3.dispose();
+      }
+
+      // Cause 4: static CSS bottom padding (no dynamic :has jumpBtn/processToggle padding reflow) and no snapback within 60px band
+      {
+        const css = fs.readFileSync(path.join(__dirname, "../src/mobile/assets/app.css"), "utf8");
+        assert(!css.includes(":has(>.chat-jump-bottom:not([hidden]))>.chat-feed"), "Cause 4: jumpBtn visibility must not dynamically change .chat-feed padding-bottom");
+        assert(!css.includes(":has(>.chat-process-toggle:not([hidden]))>.chat-feed"), "Cause 4: processToggle visibility must not dynamically change .chat-feed padding-bottom");
+        assert(!css.includes(".chat-card.chat-user{padding-right:52px}"), "Cause 4: floating buttons must not dynamically change .chat-user padding-right");
+        assert(css.includes(".chat-view>.chat-feed{padding-bottom:64px}"), "Cause 4: .chat-feed uses static 64px bottom clearance");
+
+        let roCb = null;
+        const f4 = fixture({
+          capabilities: { chat_tail: true },
+          ResizeObserver: class {
+            constructor(fn) { roCb = fn; }
+            observe() {}
+            unobserve() {}
+            disconnect() {}
+          },
+          handler: async (req) =>
+            req.action === "chat_poll"
+              ? {
+                  generation: "gb4",
+                  agent: "agy",
+                  bound: true,
+                  page_start: 0,
+                  next_offset: 20,
+                  items: Array.from({ length: 20 }, (_, i) => ({ id: `s-${i}`, kind: i % 2 === 0 ? "user" : "assistant", text: `Line ${i}` })),
+                }
+              : {},
+        });
+        await flush();
+        const feed4 = f4.find("chat-feed");
+        const maxTop = feed4.scrollHeight - feed4.clientHeight;
+        scroll(feed4, maxTop);
+        // Drag up 30px from bottom (within the old 60px snapback trap)
+        scroll(feed4, maxTop - 30);
+        assert.equal(f4.find("chat-jump-bottom").hidden, false, "Cause 4: 30px upward scroll disengages following");
+        // Finger stop / micro-jitter scroll events (top === prevTop, top === prevTop + 0.5) must NOT snap back to following=true
+        scroll(feed4, maxTop - 30);
+        scroll(feed4, maxTop - 29.5);
+        assert.equal(f4.find("chat-jump-bottom").hidden, false, "Cause 4: stopping or micro-jitter at gap=30 must not snap back to following");
+        roCb?.([]);
+        assert.equal(feed4.scrollTop, maxTop - 29.5, "Cause 4: ResizeObserver must not snap scrollTop back to bottom");
+        // Explicit downward scroll into gap <= 24 restores following
+        scroll(feed4, maxTop - 18);
+        assert.equal(f4.find("chat-jump-bottom").hidden, true, "Cause 4: deliberate downward scroll to gap<=24 restores following");
+        f4.dispose();
+      }
+
+      console.log("PASS bot chat scroll regressions (causes 1..4)");
     }
   }
 }
