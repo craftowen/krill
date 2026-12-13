@@ -1106,3 +1106,91 @@ fn stale_qr_clears_on_failed_current_offer_and_signed_out_relay_switch_resists_s
         );
     });
 }
+
+#[gpui::test]
+fn tunnel_auto_mint_recovers_automatically_when_relay_offer_becomes_ready(
+    cx: &mut gpui::TestAppContext,
+) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let relay_ready = Arc::new(AtomicBool::new(false));
+    let mint_calls = Arc::new(AtomicUsize::new(0));
+    let ready_bg = Arc::clone(&relay_ready);
+    let mint_bg = Arc::clone(&mint_calls);
+    let call: Call = Arc::new(move |req| match req {
+        MobileRequest::Status => Ok(MobileReply::GatewayStatus {
+            listening: true,
+            bind_addrs: Vec::new(),
+            mode: ConnectMode::Tunnel,
+            tunnel_url: None,
+            // Daemon keeps the minted ticket alive while reconnecting relay in background.
+            active_offer: true,
+            devices: Vec::new(),
+        }),
+        MobileRequest::ConnectedDevices => Ok(MobileReply::ConnectedDevices(Vec::new())),
+        MobileRequest::CurrentPairingOffer => {
+            if ready_bg.load(Ordering::Relaxed) {
+                Ok(MobileReply::PairingOffer {
+                    url: "https://krill-mobile.pages.dev/m/0123456789abcdef/#p=abc&key=def&r=0123456789abcdef0123456789abcdef".into(),
+                    host: "krill-mobile.pages.dev".into(),
+                    port: 443,
+                    expires_at_ms: u64::MAX,
+                    mode: ConnectMode::Tunnel,
+                    interfaces: Vec::new(),
+                })
+            } else {
+                Err("Couldn't connect to the mobile relay. Check your network and try again".into())
+            }
+        }
+        MobileRequest::MintPairingTicket { .. } => {
+            mint_bg.fetch_add(1, Ordering::Relaxed);
+            Err("Couldn't connect to the mobile relay. Check your network and try again".into())
+        }
+        MobileRequest::Workflow(_) => Ok(MobileReply::Workflow(
+            serde_json::json!({
+                "ok": true,
+                "data": {"requires_sign_in": true, "signed_in": true, "email": "owen@example.test"}
+            })
+            .to_string(),
+        )),
+        other => Err(format!("unexpected: {other:?}")),
+    });
+
+    cx.update(gpui_component::init);
+    let (view, vcx) = cx.add_window_view(|_, cx| {
+        let mut view = SettingsView::new(cx);
+        view.mobile = Panel::new(call);
+        view.mobile.mode = ConnectMode::Tunnel;
+        view.set_mobile_page(true, cx);
+        view
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        let m = &view.read(cx).mobile;
+        assert!(m.offer.is_none());
+        assert!(m.error.is_some());
+    });
+    assert_eq!(mint_calls.load(Ordering::Relaxed), 1);
+
+    // Relay reconnects in the background; the next poll picks up CurrentPairingOffer without mint storm.
+    relay_ready.store(true, Ordering::Relaxed);
+    vcx.executor().advance_clock(Duration::from_secs(2));
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        let m = &view.read(cx).mobile;
+        assert!(
+            m.offer.is_some(),
+            "QR offer must appear automatically once background relay reconnect finishes"
+        );
+        assert!(
+            m.error.is_none(),
+            "transient relay error must clear automatically once QR recovers, got {:?}",
+            m.error
+        );
+    });
+    assert_eq!(
+        mint_calls.load(Ordering::Relaxed),
+        1,
+        "recovery should read CurrentPairingOffer without triggering extra MintPairingTicket calls"
+    );
+}

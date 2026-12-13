@@ -40,6 +40,29 @@ pub fn detect() -> io::Result<Vec<NetworkInterface>> {
         .collect())
 }
 
+/// 비-루프백·비-링크로컬 로컬 IPv4 목록(정렬·중복 제거). Wi-Fi/이더넷 전환 시 릴레이 재연결을 깨우는 데 쓴다.
+pub fn local_ipv4s() -> Vec<Ipv4Addr> {
+    #[cfg(unix)]
+    let mut ips: Vec<Ipv4Addr> = crate::sys::ipv4_interfaces()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(name, ip)| {
+            (!excluded(&name) && !ip.is_loopback() && !ip.is_link_local()).then_some(ip)
+        })
+        .collect();
+    #[cfg(windows)]
+    let mut ips: Vec<Ipv4Addr> = crate::sys::ipv4_interfaces()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(name, ip, _)| {
+            (!excluded(&name) && !ip.is_loopback() && !ip.is_link_local()).then_some(ip)
+        })
+        .collect();
+    ips.sort_unstable();
+    ips.dedup();
+    ips
+}
+
 /// 수동 주소가 지정되면 자동 인터페이스 후보보다 우선한다.
 pub fn select(
     interfaces: &[NetworkInterface],

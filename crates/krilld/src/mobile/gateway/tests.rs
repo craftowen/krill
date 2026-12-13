@@ -2747,3 +2747,69 @@ fn last_tailscale_origin_remains_allowed_during_brief_serve_restart() {
         String::from_utf8_lossy(&head[..n])
     );
 }
+
+#[test]
+fn relay_mint_recovers_from_initial_transient_503_without_failing() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let (_registry, gateway) = start();
+    {
+        let mut state = lock(&gateway.shared.state);
+        state.publication.origin = format!("http://{}", listener.local_addr().unwrap());
+        state.account.session = Some(super::super::relay_auth::Session {
+            token: "test-session".into(),
+            expires_at_ms: u64::MAX,
+            email: "test@example.test".into(),
+            origin: state.publication.origin.clone(),
+        });
+    }
+    let server = thread::spawn(move || {
+        // 1) Manifest probe succeeds.
+        let (mut manifest, _) = listener.accept().unwrap();
+        read_http_head(&mut manifest);
+        manifest
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            .unwrap();
+        drop(manifest);
+        // 2) First host WebSocket upgrade hits a transient 503 edge blip.
+        let (mut first_ws, _) = listener.accept().unwrap();
+        read_http_head(&mut first_ws);
+        first_ws
+            .write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        drop(first_ws);
+        // 3) Background retry connects cleanly with 101 Switching Protocols.
+        let (mut host_ws, _) = listener.accept().unwrap();
+        let head = read_http_head(&mut host_ws);
+        let key = head
+            .lines()
+            .find_map(|l| l.strip_prefix("Sec-WebSocket-Key: "))
+            .unwrap()
+            .trim();
+        let accept = ws::base64(
+            digest::digest(
+                &digest::SHA1_FOR_LEGACY_USE_ONLY,
+                format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
+            )
+            .as_ref(),
+            false,
+        );
+        write!(
+            host_ws,
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        )
+        .unwrap();
+        host_ws
+    });
+    let reply = gateway.request(MobileRequest::MintPairingTicket {
+        mode: ConnectMode::Tunnel,
+        custom_address: None,
+        rotate: true,
+    });
+    assert!(
+        matches!(reply, MobileReply::PairingOffer { .. }),
+        "transient initial 503 must retry inside MintPairingTicket and return a QR offer, got {reply:?}"
+    );
+    let _host_ws = server.join().unwrap();
+}

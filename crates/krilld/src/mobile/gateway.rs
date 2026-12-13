@@ -34,7 +34,7 @@ pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const AUTH_TIMEOUT: Duration = Duration::from_secs(15);
 /// 수락 스레드가 일이 없어도 깨어 reconcile(릴레이·Tailscale 감시)하는 최대 간격.
 const RECONCILE: Duration = Duration::from_secs(1);
-const NETWORK_RECHECK: Duration = Duration::from_secs(10);
+const NETWORK_RECHECK: Duration = Duration::from_secs(3);
 /// Cloudflare·모바일 CGNAT은 양방향 무전송 WS를 끊는다. 20초 주기로 ping해 NAT 매핑을 유지하고,
 /// 응답 없는 주기가 `IDLE_PINGS`번 이어지면(LTE 전환 등으로 죽은 연결) 닫는다.
 const PING: Duration = Duration::from_secs(20);
@@ -169,6 +169,7 @@ pub(super) struct State {
     tailscale_failures: u32,
     last_tailscale_origin: Option<String>,
     interfaces: Vec<NetworkInterface>,
+    local_ips: Vec<Ipv4Addr>,
     network_checked: Instant,
     selected: Option<SocketAddrV4>,
     listeners: Vec<TcpListener>,
@@ -425,6 +426,7 @@ impl Gateway {
                 tailscale_failures: 0,
                 last_tailscale_origin: None,
                 interfaces: net::detect()?,
+                local_ips: net::local_ipv4s(),
                 network_checked: Instant::now(),
                 selected: None,
                 listeners: Vec::new(),
@@ -599,7 +601,7 @@ impl Gateway {
                     self.shared.wake();
                     let started = Instant::now();
                     let deadline = started + MINT_WAIT;
-                    let relay_reconnect_grace = Duration::from_secs(3);
+                    let relay_reconnect_grace = Duration::from_secs(6);
                     let mut disconnected_wait_start: Option<Instant> = None;
                     let clear_on_err = |state: &mut State| {
                         if (!had_ticket_before || rotate)
@@ -660,21 +662,32 @@ impl Gateway {
                         if relay_pairing(&state) {
                             return pairing_offer(&state, now_ms());
                         }
-                        // 첫 시도부터 연결에 실패했거나 고정 출처에 이 버전 PWA가 404면 즉시 알린다.
-                        // 이미 정상 연결된 적이 있는 릴레이가 순간 200ms 재연결 중일 때만 최대 3초 복구를 기다린다.
+                        if !state.account.session.as_ref().is_some_and(|session| {
+                            session.valid(&state.publication.origin, now_ms())
+                        }) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "Sign in with Google to use the relay",
+                            ));
+                        }
+                        // 고정 출처에 이 버전 PWA가 404거나 비일시적(거절/403 등) 초기 연결 실패면 즉시 알린다.
+                        // 일시적 네트워크·엣지 오류(5xx/타임아웃)나 기존 릴레이 재연결 중에는 최대 6초 백그라운드 재시도를 기다린다.
                         let confirmed_assets_missing = state
                             .relay
                             .as_ref()
-                            .is_some_and(|r| r.connected() && r.assets_missing());
-                        let initial_connect_failed = state
-                            .relay
-                            .as_ref()
-                            .is_some_and(|r| r.settled() && !r.ever_connected() && !r.connected());
-                        let reconnecting = state
-                            .relay
-                            .as_ref()
-                            .is_some_and(|r| r.settled() && r.ever_connected() && !r.connected());
-                        if reconnecting {
+                            .is_some_and(super::relay::RelayClient::assets_missing);
+                        let initial_permanent_failed = state.relay.as_ref().is_some_and(|r| {
+                            r.settled()
+                                && !r.ever_connected()
+                                && !r.connected()
+                                && !r.last_error_transient()
+                        });
+                        let transient_retry_wait = state.relay.as_ref().is_some_and(|r| {
+                            r.settled()
+                                && !r.connected()
+                                && (r.ever_connected() || r.last_error_transient())
+                        });
+                        if transient_retry_wait {
                             disconnected_wait_start.get_or_insert_with(Instant::now);
                         } else {
                             disconnected_wait_start = None;
@@ -683,7 +696,7 @@ impl Gateway {
                             .is_some_and(|at| at.elapsed() >= relay_reconnect_grace);
                         if Instant::now() >= deadline
                             || confirmed_assets_missing
-                            || initial_connect_failed
+                            || initial_permanent_failed
                             || disconnect_timed_out
                         {
                             // 티켓을 유지해야 reconcile이 릴레이 백그라운드 재시도를 종료하지 않는다.
@@ -976,7 +989,7 @@ fn relay_unavailable(state: &State) -> io::Error {
     let message = if state
         .relay
         .as_ref()
-        .is_some_and(super::relay::RelayClient::connected)
+        .is_some_and(|r| r.assets_missing() || r.connected())
     {
         "This version's mobile web app isn't deployed yet, so new devices can't connect"
     } else {
@@ -1030,10 +1043,12 @@ fn reconcile(s: &mut State, now: u64) -> io::Result<()> {
     }
     if s.network_checked.elapsed() >= NETWORK_RECHECK {
         s.network_checked = Instant::now();
+        let mut network_changed = false;
         if let Ok(interfaces) = net::detect() {
             let changed = s.interfaces != interfaces;
             s.interfaces = interfaces;
             if changed {
+                network_changed = true;
                 s.tailscale_failures = 0;
                 if s.tailscale_serve
                     .as_ref()
@@ -1041,10 +1056,15 @@ fn reconcile(s: &mut State, now: u64) -> io::Result<()> {
                 {
                     s.tailscale_serve = None;
                 }
-                if let Some(relay) = s.relay.as_ref() {
-                    relay.nudge(true);
-                }
             }
+        }
+        let local_ips = net::local_ipv4s();
+        if s.local_ips != local_ips {
+            s.local_ips = local_ips;
+            network_changed = true;
+        }
+        if network_changed && let Some(relay) = s.relay.as_ref() {
+            relay.nudge(true);
         }
     }
     if s.mode == ConnectMode::Tailscale

@@ -49,6 +49,9 @@ pub struct Panel {
     account: AccountView,
     /// 자동 QR 발급이 실패한 `(mode, address)` 키. 사용자가 직접 누르거나 경로를 바꾸기 전까지 1초 폴링 재폭주를 막는다.
     auto_mint_failed: Option<(ConnectMode, Option<String>)>,
+    /// Tunnel(릴레이) 일시 실패 후 백그라운드 자동 재발급까지 남은 1초 폴링 틱 수와 다음 간격(초).
+    tunnel_retry_ticks: u32,
+    tunnel_retry_interval: u32,
     /// 새 기기 연결을 펼쳤는지. 살아 있는 QR이 있거나 기기가 없으면 이 값과 상관없이 펼친다.
     pair_open: bool,
     /// 폴링이 마지막으로 그리게 한 값.
@@ -144,6 +147,8 @@ impl Panel {
             generation: 0,
             account: AccountView::default(),
             auto_mint_failed: None,
+            tunnel_retry_ticks: 0,
+            tunnel_retry_interval: 8,
             pair_open: false,
             last_shown: None,
         }
@@ -222,6 +227,10 @@ impl Panel {
                     if let Some((_, expires, _)) = &mut self.offer {
                         *expires = expires_at_ms;
                     }
+                    self.error = None;
+                    self.auto_mint_failed = None;
+                    self.tunnel_retry_ticks = 0;
+                    self.tunnel_retry_interval = 8;
                     self.interfaces = interfaces;
                     return;
                 }
@@ -231,6 +240,8 @@ impl Panel {
                         self.copied = false;
                         self.error = None;
                         self.auto_mint_failed = None;
+                        self.tunnel_retry_ticks = 0;
+                        self.tunnel_retry_interval = 8;
                     }
                     Err(e) => self.error = Some(e.into()),
                 }
@@ -458,6 +469,10 @@ impl SettingsView {
                             this.mobile.error = Some(e);
                             this.mobile.auto_mint_failed =
                                 Some((this.mobile.mode, this.mobile.address.clone()));
+                            if this.mobile.mode == ConnectMode::Tunnel {
+                                this.mobile.tunnel_retry_interval = 8;
+                                this.mobile.tunnel_retry_ticks = 8;
+                            }
                         }
                     }
                     Some(Ok(reply)) => {
@@ -487,6 +502,9 @@ impl SettingsView {
                             && (this.mobile_page || this.tab == super::AdminTab::Mobile);
                         let key = (this.mobile.mode, this.mobile.address.clone());
                         let blocked_by_error = this.mobile.auto_mint_failed.as_ref() == Some(&key);
+                        let tunnel_retry_due = blocked_by_error
+                            && this.mobile.mode == ConnectMode::Tunnel
+                            && this.mobile.tunnel_retry_ticks == 0;
                         (
                             this.mobile.generation,
                             on_screen
@@ -495,7 +513,7 @@ impl SettingsView {
                             this.mobile.offer.is_some(),
                             this.visible
                                 && this.mobile_page
-                                && !blocked_by_error
+                                && (!blocked_by_error || tunnel_retry_due)
                                 && (this.mobile.mode != ConnectMode::Tunnel
                                     || !this.mobile.account.required
                                     || this.mobile.account.email.is_some()),
@@ -516,7 +534,15 @@ impl SettingsView {
                     .spawn(async move {
                         let status = call(MobileRequest::Status);
                         let connected = call(MobileRequest::ConnectedDevices);
-                        let (minted, offer) = if had_offer || auto_mint {
+                        let active_offer_ready = matches!(
+                            &status,
+                            Ok(MobileReply::GatewayStatus {
+                                active_offer: true,
+                                mode: status_mode,
+                                ..
+                            }) if *status_mode == mode
+                        );
+                        let (minted, offer) = if had_offer || auto_mint || active_offer_ready {
                             let offer = call(MobileRequest::CurrentPairingOffer);
                             if auto_mint
                                 && !matches!(
@@ -564,12 +590,28 @@ impl SettingsView {
                                 if was_mint {
                                     this.mobile.error = Some(e);
                                     this.mobile.auto_mint_failed = Some((data.4, data.5));
+                                    if data.4 == ConnectMode::Tunnel {
+                                        let next =
+                                            (this.mobile.tunnel_retry_interval.saturating_mul(2))
+                                                .clamp(8, 30);
+                                        this.mobile.tunnel_retry_ticks =
+                                            this.mobile.tunnel_retry_interval;
+                                        this.mobile.tunnel_retry_interval = next;
+                                    }
                                 }
                             }
                             Some(Ok(reply)) => {
                                 this.mobile.accept(reply);
                             }
                             None => {}
+                        }
+                        if !was_mint
+                            && this.mobile.mode == ConnectMode::Tunnel
+                            && this.mobile.offer.is_none()
+                            && this.mobile.auto_mint_failed.is_some()
+                            && this.mobile.tunnel_retry_ticks > 0
+                        {
+                            this.mobile.tunnel_retry_ticks -= 1;
                         }
                         if this.mobile.offer.as_ref().is_some_and(|(_, expires, _)| {
                             *expires <= krill_proto::mobile::client::now_ms()
@@ -599,6 +641,8 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         self.mobile.auto_mint_failed = None;
+        self.mobile.tunnel_retry_ticks = 0;
+        self.mobile.tunnel_retry_interval = 8;
         if mode == ConnectMode::Tunnel
             && self.mobile.account.required
             && self.mobile.account.email.is_none()

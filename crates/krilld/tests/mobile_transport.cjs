@@ -3833,3 +3833,112 @@ test("stage === 3 ServerHello failure or timeout records interrupted route and i
     h.transport.close();
   }
 });
+
+test("QR attach retries transient 503/close in background, auto-pairs on 1008 without modal, and distinguishes existing route toast", async () => {
+  const rid = "a".repeat(32);
+  const saved = { device_id: "phone", credential: "11".repeat(32), rid, hash: "0123456789abcdef" };
+  const app = fs.readFileSync(path.join(__dirname, "../src/mobile/assets/app.js"), "utf8");
+  const pairLine = app.split("\n").find((l) => l.includes("async function pairWith("));
+
+  // 1) Transient close on attach() retries automatically in background and succeeds without error.
+  {
+    const h = harness(saved, undefined, true);
+    const next = h.endpoint.adopt(secureQr(rid));
+    assert.equal(next.alreadyHasRoute, false);
+    const attaching = next.attach();
+    await flush();
+    h.sockets.at(-1).emit("close", { code: 1006 });
+    await flush();
+    await h.tick(350);
+    await flush();
+    await candidateReply(h, { device_id: "phone", credential: null, desktop: desktopManifest(rid) });
+    await attaching;
+    assert.equal(h.sockets.length, 2, "attach retried once after transient close");
+    h.transport.close();
+  }
+
+  // 2) Re-scanning the same relay route sets alreadyHasRoute=true and toasts "Connected to desktop."
+  {
+    const h = harness(saved, undefined, true);
+    const pool = h.context.KrillMobile.transport.pool({ endpoint: h.endpoint });
+    pool.sync();
+    await flush();
+    const toasts = [];
+    Object.assign(h.context, {
+      pool,
+      update() {},
+      toast(msg) { toasts.push(msg); },
+      t: (s) => s,
+      sheet() { throw Error("unexpected sheet"); },
+      startPairing() {},
+    });
+    vm.runInContext(pairLine + ";globalThis.runPairWith=pairWith;", h.context);
+    const sameRelayQr = `https://phone.test/m/0123456789abcdef/#pair=ab&key=secret&r=${rid}`;
+    const adopted = h.endpoint.adopt(sameRelayQr);
+    assert.equal(adopted.alreadyHasRoute, true);
+    const p = h.context.runPairWith("", adopted);
+    await candidateReply(h, { device_id: "phone", credential: null, desktop: desktopManifest(rid) });
+    await p;
+    assert.deepEqual(toasts, ["Connected to desktop."]);
+    pool.close();
+    h.transport.close();
+  }
+
+  // 3) 1008 auth rejection on scanned QR automatically calls next.use({replace:true}) + startPairing() with ZERO modal.
+  {
+    const h = harness(saved, undefined, true);
+    const pool = h.context.KrillMobile.transport.pool({ endpoint: h.endpoint });
+    pool.sync();
+    await flush();
+    let sheetCalls = 0, startCalls = 0;
+    Object.assign(h.context, {
+      pool,
+      pairing: null,
+      update() {},
+      toast() {},
+      t: (s) => s,
+      sheet() { sheetCalls++; },
+      startPairing() { startCalls++; },
+    });
+    vm.runInContext(pairLine + ";globalThis.runPairWith=pairWith;", h.context);
+    const adopted = h.endpoint.adopt(secureQr(rid));
+    const p = h.context.runPairWith("", adopted);
+    await flush();
+    h.sockets.at(-1).emit("close", { code: 1008 });
+    await p;
+    assert.equal(sheetCalls, 0, "fresh QR scan must not block behind a confirmation modal");
+    assert.equal(startCalls, 1, "fresh QR scan immediately re-pairs with the scanned ticket");
+    pool.close();
+    h.transport.close();
+  }
+});
+
+test("idle 1006 reports calm reconnecting copy and sole-route 1012 delays 350ms to avoid host reconnect 503", async () => {
+  // 1) Idle 1006 close without pending RPCs does not show revoked QR guidance.
+  {
+    const h = harness();
+    const { pending, socket } = await h.start(4);
+    h.response(socket, { sessions: [] });
+    await pending;
+    socket.emit("close", { code: 1006 });
+    await flush();
+    assert.equal(h.transport.state.message, "Disconnected. Reconnecting…");
+    h.transport.close();
+  }
+
+  // 2) Active sole-route 1012 ("Host disconnected") waits 350ms before reconnecting so krilld finishes its 200ms reconnect.
+  {
+    const h = harness();
+    const { pending, socket } = await h.start(4);
+    h.response(socket, { sessions: [] });
+    await pending;
+    const before = h.sockets.length;
+    socket.emit("close", { code: 1012 });
+    await flush();
+    await h.tick(100);
+    assert.equal(h.sockets.length, before, "1012 waits past immediate 0ms host-reconnect window");
+    await h.tick(300);
+    assert.equal(h.sockets.length, before + 1, "1012 reconnects cleanly after ~350ms");
+    h.transport.close();
+  }
+});

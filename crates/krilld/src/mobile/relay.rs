@@ -54,6 +54,9 @@ const PONG_TIMEOUT: Duration = Duration::from_secs(10);
 const SLEEP_JUMP: Duration = Duration::from_secs(5);
 const NUDGE_COOLDOWN: Duration = Duration::from_secs(2);
 const HTTP_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+/// TLS + Pages/DO 업그레이드 핸드셰이크 읽기 예산. Cloudflare 콜드 경로에서 5초 `WouldBlock` 타임아웃을 막는다.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Close code for a full relay. client.js reads 1013 as an auth cooldown and waits 65s.
 const RETRY_CLOSE: u16 = 1011;
 
@@ -143,6 +146,7 @@ pub(super) struct RelayClient {
     connected: Arc<AtomicBool>,
     ever_connected: Arc<AtomicBool>,
     settled: Arc<AtomicBool>,
+    last_error_transient: Arc<AtomicBool>,
     assets: Arc<AtomicBool>,
     assets_missing: Arc<AtomicBool>,
     probe_now: Arc<AtomicBool>,
@@ -461,14 +465,16 @@ impl RelayClient {
         let connected = Arc::new(AtomicBool::new(false));
         let ever_connected = Arc::new(AtomicBool::new(false));
         let settled = Arc::new(AtomicBool::new(false));
+        let last_error_transient = Arc::new(AtomicBool::new(false));
         let assets = Arc::new(AtomicBool::new(false));
         let assets_missing = Arc::new(AtomicBool::new(false));
         let probe_now = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(Stop::default());
-        let (c_flag, ec_flag, set_flag, a_flag, am_flag, p_flag, s_flag) = (
+        let (c_flag, ec_flag, set_flag, tr_flag, a_flag, am_flag, p_flag, s_flag) = (
             Arc::clone(&connected),
             Arc::clone(&ever_connected),
             Arc::clone(&settled),
+            Arc::clone(&last_error_transient),
             Arc::clone(&assets),
             Arc::clone(&assets_missing),
             Arc::clone(&probe_now),
@@ -494,6 +500,7 @@ impl RelayClient {
                         &c_flag,
                         &ec_flag,
                         &set_flag,
+                        &tr_flag,
                         &a_flag,
                         &am_flag,
                         &p_flag,
@@ -512,6 +519,7 @@ impl RelayClient {
             connected,
             ever_connected,
             settled,
+            last_error_transient,
             assets,
             assets_missing,
             probe_now,
@@ -528,6 +536,9 @@ impl RelayClient {
     }
     pub fn settled(&self) -> bool {
         self.settled.load(Ordering::Acquire)
+    }
+    pub fn last_error_transient(&self) -> bool {
+        self.last_error_transient.load(Ordering::Acquire)
     }
     /// 고정 출처가 이 빌드의 manifest.json에 404를 명시적으로 응답했는지(일시적 네트워크 오류와 구별).
     pub fn assets_missing(&self) -> bool {
@@ -576,7 +587,20 @@ enum CloseSource {
 /// 30초 버틴 쪽이 다시 200ms로 돌아가 밀어내기가 두 배로 잦아진다(연결마다 `AuthStore` RPC 3번).
 const MIN_HEALTHY_UPTIME: Duration = Duration::from_secs(60);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+/// 일반 네트워크 단절·DO 엣지 재활용(1012/권한 거부 외)의 빠른 복구 임계치 및 백오프 상한.
+const MIN_TRANSIENT_HEALTHY_UPTIME: Duration = Duration::from_secs(5);
+const MAX_TRANSIENT_RETRY_DELAY: Duration = Duration::from_secs(10);
 const _: () = assert!(MIN_HEALTHY_UPTIME.as_secs() > MAX_RETRY_DELAY.as_secs());
+
+fn is_transient_connect_error(err: &io::Error) -> bool {
+    !matches!(
+        err.kind(),
+        io::ErrorKind::PermissionDenied
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::InvalidData
+            | io::ErrorKind::InvalidInput
+    )
+}
 
 fn jittered_delay(base: Duration) -> Duration {
     let ms = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
@@ -599,6 +623,7 @@ fn supervise_loop(
     connected: &Arc<AtomicBool>,
     ever_connected: &Arc<AtomicBool>,
     settled: &Arc<AtomicBool>,
+    last_error_transient: &Arc<AtomicBool>,
     assets: &Arc<AtomicBool>,
     assets_missing: &Arc<AtomicBool>,
     probe_now: &Arc<AtomicBool>,
@@ -640,6 +665,7 @@ fn supervise_loop(
                 connected,
                 ever_connected,
                 settled,
+                last_error_transient,
                 assets,
                 probe_now,
                 &mut connected_at,
@@ -654,6 +680,12 @@ fn supervise_loop(
             tracing::error!("mobile-relay run_once panicked; backing off");
             Err(io::Error::other("mobile relay panicked"))
         };
+        let transient = match &res {
+            Err(err) => is_transient_connect_error(err),
+            Ok(CloseSource::WsClose(Some(1012))) => false,
+            Ok(_) => true,
+        };
+        last_error_transient.store(transient, Ordering::Release);
         let first_settle = !settled.swap(true, Ordering::AcqRel);
         let was_connected = connected.swap(false, Ordering::AcqRel);
         let uptime_ms = connected_at.map_or(0, |at| {
@@ -662,7 +694,17 @@ fn supervise_loop(
         if was_connected || first_settle {
             shared.wake();
         }
-        if was_connected && connected_at.is_some_and(|at| at.elapsed() >= MIN_HEALTHY_UPTIME) {
+        let healthy_threshold = if transient {
+            MIN_TRANSIENT_HEALTHY_UPTIME
+        } else {
+            MIN_HEALTHY_UPTIME
+        };
+        let max_delay = if transient {
+            MAX_TRANSIENT_RETRY_DELAY
+        } else {
+            MAX_RETRY_DELAY
+        };
+        if was_connected && connected_at.is_some_and(|at| at.elapsed() >= healthy_threshold) {
             delay = Duration::from_millis(200);
         }
         if stop.cancelled() {
@@ -674,7 +716,7 @@ fn supervise_loop(
             Ok(CloseSource::Cancelled) => ("cancelled", None),
             Err(_) => ("error", None),
         };
-        let wait_delay = jittered_delay(delay);
+        let wait_delay = jittered_delay(delay.min(max_delay));
         // 호스트 소켓이 끊기면 DO가 붙어 있던 휴대폰을 모두 1012로 닫으므로, 원인과 유지 시간을 남긴다.
         tracing::info!(
             ok = res.is_ok(),
@@ -694,7 +736,7 @@ fn supervise_loop(
         if nudged {
             delay = Duration::from_millis(200);
         } else {
-            delay = (delay * 2).min(MAX_RETRY_DELAY);
+            delay = (delay * 2).min(max_delay);
         }
     }
 }
@@ -711,7 +753,7 @@ fn watch_assets(
         .name("mobile-assets".into())
         .stack_size(128 * 1024)
         .spawn(move || {
-            let mut wait = Duration::from_secs(2);
+            let mut wait = Duration::from_secs(1);
             let mut seen_assets_gen = stop.assets_gen();
             loop {
                 let (stopped, nudged) = stop.wait_assets(wait, &mut seen_assets_gen);
@@ -732,7 +774,7 @@ fn watch_assets(
                     }
                     _ => {
                         wait = if nudged {
-                            Duration::from_secs(2)
+                            Duration::from_secs(1)
                         } else {
                             (wait * 2).min(Duration::from_secs(60))
                         };
@@ -805,6 +847,7 @@ fn run_once(
     connected: &Arc<AtomicBool>,
     ever_connected: &Arc<AtomicBool>,
     settled: &Arc<AtomicBool>,
+    last_error_transient: &Arc<AtomicBool>,
     assets: &Arc<AtomicBool>,
     probe_now: &Arc<AtomicBool>,
     connected_at: &mut Option<Instant>,
@@ -830,8 +873,8 @@ fn run_once(
     let tcp = connect_any_addr(&addrs, TIMEOUT)?;
     tcp.set_nodelay(true)?;
     ws::set_tcp_keepalive(&tcp);
-    tcp.set_read_timeout(Some(TIMEOUT))?;
-    tcp.set_write_timeout(Some(TIMEOUT))?;
+    tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    tcp.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let mut transport = if tls {
         let cfg = tls_config()?;
         let server_name = rustls_pki_types::ServerName::try_from(host).map_err(|_| invalid())?;
@@ -868,6 +911,7 @@ fn run_once(
     }
     *connected_at = Some(Instant::now());
     probe_now.store(false, Ordering::Release);
+    last_error_transient.store(false, Ordering::Release);
     ever_connected.store(true, Ordering::Release);
     connected.store(true, Ordering::Release);
     settled.store(true, Ordering::Release);
@@ -1303,17 +1347,30 @@ fn handle_mux_frame(
                         })) {
                             Ok(Ok(())) => 1000,
                             Ok(Err(err)) => {
-                                // 폰이 1011을 받은 원인(예산 만료·종류)을 가릴 수 있게 남긴다. 비밀값은 없다.
-                                let close_code = super::gateway::auth_close_code(&err);
-                                if close_code.is_none() {
-                                    tracing::warn!(
+                                if matches!(
+                                    err.kind(),
+                                    io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionAborted
+                                ) {
+                                    tracing::debug!(
                                         conn_id,
                                         elapsed_ms = opened.elapsed().as_millis(),
                                         kind = ?err.kind(),
-                                        "mobile relay connection closed with 1011"
+                                        "mobile relay client closed before completing handshake"
                                     );
+                                    1000
+                                } else {
+                                    // 폰이 1011을 받은 원인(예산 만료·종류)을 가릴 수 있게 남긴다. 비밀값은 없다.
+                                    let close_code = super::gateway::auth_close_code(&err);
+                                    if close_code.is_none() {
+                                        tracing::warn!(
+                                            conn_id,
+                                            elapsed_ms = opened.elapsed().as_millis(),
+                                            kind = ?err.kind(),
+                                            "mobile relay connection closed with 1011"
+                                        );
+                                    }
+                                    close_code.unwrap_or(1011)
                                 }
-                                close_code.unwrap_or(1011)
                             }
                             Err(_) => {
                                 tracing::error!(conn_id, "mobile-relay-ws thread panicked");
@@ -2136,5 +2193,32 @@ mod tests {
         drop(guard);
         assert!(outbox.tx.try_recv().is_err());
         assert!(lock(&outbox.closes).is_empty());
+    }
+
+    #[test]
+    fn transient_connect_error_classification_separates_edge_blips_from_rejections() {
+        for kind in [
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::Other,
+        ] {
+            assert!(
+                is_transient_connect_error(&io::Error::new(kind, "transient")),
+                "{kind:?} must be treated as transient"
+            );
+        }
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::InvalidInput,
+        ] {
+            assert!(
+                !is_transient_connect_error(&io::Error::new(kind, "permanent")),
+                "{kind:?} must not be treated as transient"
+            );
+        }
     }
 }
