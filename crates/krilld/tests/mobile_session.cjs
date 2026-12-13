@@ -1870,7 +1870,42 @@ function testRexDockTabs() {
   f.wide.matches = false;
   f.wide.dispatchEvent(new Event("change"));
   assert.equal(tabs.parentElement, f.mounts.at(-1).dockSlot);
-  console.log("PASS Rex dock tabs: phone pill above the key bar, follows tabs, wide keeps the top bar");
+
+  // Tablet portrait (820px: >=600px, <1000px) and landscape (1180px: >=1000px) both keep the top tab bar without jumping on rotation.
+  {
+    const m600 = new EventTarget(),
+      m1000 = new EventTarget();
+    m600.matches = true;
+    m1000.matches = false;
+    const f2 = fixture(
+      [
+        { id: 7, agent: "claude", state: "Working" },
+        { id: 8, agent: "codex", state: "Waiting" },
+      ],
+      undefined,
+      false,
+      {},
+      { dockSlot: true },
+    );
+    f2.view.cleanup();
+    f2.sandbox.matchMedia = (q) => (String(q).includes("600") ? m600 : m1000);
+    f2.root.replaceChildren();
+    f2.mounts.length = 0;
+    const v2 = f2.sandbox.KrillMobile.screens.session(f2.root, f2.ctx);
+    const tabs2 = f2.root
+      .descendants()
+      .find((n) => String(n.className || "").split(" ").includes("session-tabs"));
+    assert.equal(tabs2.dataset.dock, undefined, "iPad portrait (>=600px) keeps top tab bar");
+    m1000.matches = true;
+    m1000.dispatchEvent(new Event("change"));
+    assert.equal(tabs2.dataset.dock, undefined, "iPad landscape (>=1000px) keeps top tab bar");
+    m600.matches = false;
+    m1000.matches = false;
+    m600.dispatchEvent(new Event("change"));
+    assert.equal(tabs2.dataset.dock, "true", "phone (<600px) uses bottom dock pill");
+    v2.cleanup();
+  }
+  console.log("PASS Rex dock tabs: phone (<600px) pill above key bar, tablet portrait/landscape (>=600px) keep top bar");
 }
 function testTabSwitchKeepsScreen() {
   const f = fixture([
@@ -3076,6 +3111,7 @@ async function main() {
   await testHybridChatToggleAndQuestionCards();
   await testInstantCreate();
   await testSplitChatTabSwitchVisibility();
+  await testSplitPickerProjectScopeIconsAndNewTerminal();
   await require("./mobile_quick_commands.cjs").main(fixture);
   console.log(
     "PASS Hybrid Chat visibility, chat_poll cards, historical answers remain notes until Terminal review, and current diff modal",
@@ -4129,4 +4165,193 @@ if (require.main === module)
     console.error(e);
     process.exitCode = 1;
   });
+
+async function testSplitPickerProjectScopeIconsAndNewTerminal() {
+  // 1) Project-scoped filtering: includes same-workspace first, sibling worktree in same repo second,
+  //    excludes other repos and unrelated standalone folders, and carries provider icon + status metadata.
+  {
+    const sPrimary = {
+        id: 7,
+        agent: "claude",
+        title: "Primary Claude",
+        state: "Working",
+        groupKey: "wt-main",
+        repo_key: "repo-krill",
+      },
+      sSibling = {
+        id: 9,
+        agent: "codex",
+        title: "Sibling Codex",
+        state: "Waiting",
+        groupKey: "wt-feat",
+        repo_key: "repo-krill",
+      },
+      sSameWs = {
+        id: 8,
+        agent: "agy",
+        title: "Same WS Agy",
+        state: "Done",
+        groupKey: "wt-main",
+        repo_key: "repo-krill",
+      },
+      sOtherRepo = {
+        id: 10,
+        agent: "claude",
+        title: "Other Repo",
+        state: "Working",
+        groupKey: "wt-api",
+        repo_key: "repo-api",
+      },
+      sOutside = {
+        id: 11,
+        agent: "",
+        title: "Notes Shell",
+        state: "Unknown",
+        groupKey: "dir-notes",
+      };
+    const f = fixture(
+      [sPrimary],
+      {
+        capabilities: { session_create: true },
+        repositories: [
+          { key: "repo-krill", label: "krill" },
+          { key: "repo-api", label: "api" },
+        ],
+      },
+      true,
+    );
+    f.state.groups.clear();
+    f.state.groups.set("wt-main", {
+      key: "wt-main",
+      label: "main",
+      repoKey: "repo-krill",
+      sessions: [sPrimary, sSameWs],
+    });
+    f.state.groups.set("wt-feat", {
+      key: "wt-feat",
+      label: "fix-error-2",
+      repoKey: "repo-krill",
+      sessions: [sSibling],
+    });
+    f.state.groups.set("wt-api", {
+      key: "wt-api",
+      label: "api",
+      repoKey: "repo-api",
+      sessions: [sOtherRepo],
+    });
+    f.state.groups.set("dir-notes", {
+      key: "dir-notes",
+      label: "notes",
+      sessions: [sOutside],
+    });
+    f.state.sessions.clear();
+    // Deliberately insert sibling before same-workspace to verify same-workspace sorting comes first.
+    for (const s of [sPrimary, sSibling, sSameWs, sOtherRepo, sOutside])
+      f.state.sessions.set(s.id, s);
+    f.view.update();
+    f.buttons.find((b) => b.textContent === "Split terminal").action();
+    const sheet = f.sheets.at(-1);
+    assert.equal(sheet.description, "krill");
+    assert.equal(sheet.length, 2, "only sessions in the selected project appear");
+    assert.equal(sheet[0].title, "Same WS Agy");
+    assert.equal(sheet[0].agent, "agy");
+    assert.equal(sheet[0].status, "done");
+    assert.equal(sheet[0].meta, "main · Antigravity · #8");
+    assert(sheet[0].label.endsWith("#8"));
+    assert.equal(sheet[1].title, "Sibling Codex");
+    assert.equal(sheet[1].agent, "codex");
+    assert.equal(sheet[1].status, "waiting");
+    assert.equal(sheet[1].meta, "fix-error-2 · Codex · #9");
+    assert(sheet[1].label.endsWith("#9"));
+    assert(!sheet.some((item) => item.label.includes("#10") || item.label.includes("#11")));
+    f.view.cleanup();
+  }
+
+  // 2) Standalone folder (no repoKey): only shows sessions in the same workspace group.
+  {
+    const sHere = { id: 7, agent: "", state: "Working", groupKey: "dir-notes" },
+      sHere2 = { id: 8, agent: "opencode", state: "Blocked", groupKey: "dir-notes" },
+      sOtherDir = { id: 9, agent: "claude", state: "Working", groupKey: "dir-other" };
+    const f = fixture([sHere], { capabilities: { session_create: true } }, true);
+    f.state.groups.clear();
+    f.state.groups.set("dir-notes", { key: "dir-notes", label: "notes", sessions: [sHere, sHere2] });
+    f.state.groups.set("dir-other", { key: "dir-other", label: "other", sessions: [sOtherDir] });
+    f.state.sessions.clear();
+    for (const s of [sHere, sHere2, sOtherDir]) f.state.sessions.set(s.id, s);
+    f.view.update();
+    f.buttons.find((b) => b.textContent === "Split terminal").action();
+    const sheet = f.sheets.at(-1);
+    assert.equal(sheet.length, 1);
+    assert.equal(sheet[0].agent, "opencode");
+    assert.equal(sheet[0].status, "blocked");
+    assert(sheet[0].meta.endsWith("#8"));
+    f.view.cleanup();
+  }
+
+  // 3) New terminal in side pane works even when there are 0 other sessions in the project,
+  //    stays on the current session route, mounts the new PTY in secondary-pane, and persists split state.
+  {
+    let refreshes = 0;
+    const f = fixture(
+      [{ id: 7, agent: "claude", title: "Solo Claude", state: "Working", groupKey: "g", repo_key: "repo-solo" }],
+      { capabilities: { session_create: true }, repositories: [{ key: "repo-solo", label: "solo-proj" }] },
+      true,
+    );
+    f.state.groups.get("g").repoKey = "repo-solo";
+    f.ctx.rpc = async (req) => {
+      f.calls.push(req);
+      if (req.action === "create_terminal") return { session: 42 };
+      return {};
+    };
+    f.ctx.refresh = async () => {
+      refreshes++;
+    };
+    f.buttons.find((b) => b.textContent === "Split terminal").action();
+    const sheet = f.sheets.at(-1);
+    assert.equal(sheet.length, 0);
+    assert.equal(sheet.description, "solo-proj");
+    const body = new Element("div");
+    sheet.render(body);
+    const newBtn = body
+      .descendants()
+      .find((n) => String(n.className || "").includes("split-new-terminal"));
+    assert(newBtn, "New terminal button must be rendered in split sheet");
+    assert.equal(newBtn.getAttribute("aria-label"), "New terminal");
+    assert.equal(newBtn.disabled, false);
+    assert(
+      body
+        .descendants()
+        .some((n) => String(n.className || "").includes("split-empty-note")),
+      "empty project sessions hint shown below New terminal",
+    );
+    await newBtn.action();
+    assert.deepEqual(JSON.parse(JSON.stringify(f.calls)), [
+      { action: "create_terminal", cwd_session: 7 },
+    ]);
+    assert.equal(f.routes.length, 0, "creating a split terminal stays on the session screen");
+    assert.equal(f.state.sessions.has(42), true);
+    assert.equal(f.state.expected.has(42), true);
+    assert.equal(f.mounts.length, 2);
+    assert.equal(f.mounts[1].options.sessionId, 42);
+    assert.equal(f.sandbox.KrillMobile.activeTerminal, f.mounts[1]);
+    assert.equal(f.state.preferences.tabletSplits.tabletSplit.session, 42);
+    assert.equal(f.state.preferences.tabletSplits.tabletSplit.active, 1);
+    assert.equal(refreshes, 1);
+
+    // Offline disables New terminal button.
+    f.state.connection.phase = "disconnected";
+    f.buttons.find((b) => b.textContent === "Split terminal").action();
+    const offBody = new Element("div");
+    f.sheets.at(-1).render(offBody);
+    const offNewBtn = offBody
+      .descendants()
+      .find((n) => String(n.className || "").includes("split-new-terminal"));
+    assert.equal(offNewBtn.disabled, true);
+    f.view.cleanup();
+  }
+
+  console.log(
+    "PASS split picker: project-scoped sessions, Agents-tab provider icon/status metadata, and New terminal side-pane launch",
+  );
+}
 module.exports = { fixture, main };

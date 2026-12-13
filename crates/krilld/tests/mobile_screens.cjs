@@ -767,6 +767,12 @@ async function tabBarAndLayoutContracts(){
  assert(/\.tab-icon-wrap\{[^}]*width:\s*30px;height:\s*26px/.test(css)&&/\.tab-icon-wrap>svg\{[^}]*width:\s*25px;height:\s*25px/.test(css),'.tab-icon-wrap matches Orca 30x26 container and 25px glyph');
  assert(/\.tab-bar-item:active \.tab-icon-wrap,\.tab-bar-item\.is-pressed \.tab-icon-wrap\{[^}]*transform:\s*scale\(\.88\)/.test(css),'tab press scales icon glyph only to 0.88');
  assert(/\.tab-badge\{[^}]*top:\s*-4px;left:\s*20px;min-width:\s*17px;height:\s*17px[^}]*background:\s*var\(--status-amber\);border:\s*1\.5px solid var\(--bg-base\);color:\s*#000/.test(css),'.tab-badge matches Orca amber pill spec');
+ assert(css.includes('--workspace-width:var(--reading-width)'),'.workspaces shares --reading-width (720px) with all other bottom tabs');
+ assert(css.includes('.home,.settings,.details,.workspaces,.screen:has(>.tab-bar){width:100%;max-width:var(--reading-width);align-self:center}'),'all five top-level tabs and tab-bar screens use consistent max-width: var(--reading-width) at >=600px');
+ assert(css.includes('.workspaces .page-header.projects-header{flex-wrap:wrap;border:0;background:transparent;padding:8px 20px 4px;gap:8px}'),'Projects tab header horizontal padding matches other title-header tabs (20px)');
+ assert(css.includes('#mobile-app .tablet-shell:not(.sidebar-collapsed) .tablet-body .session.screen>.page-header>.session-back,.sidebar-collapsed .tablet-sidebar{display:none}'),'collapsing tablet sidebar restores .session-back navigation button');
+ assert(css.includes('html.keyboard-open:has(input:focus,textarea:focus,[contenteditable]:focus) .screen>.tab-bar,html.keyboard-open:has(input:focus,textarea:focus,[contenteditable]:focus) .workspace-bottom-bar:not(:focus-within){display:none}'),'keyboard-open only hides root .screen>.tab-bar while a text field actually has focus (never hides sidebar tab bar or spurious viewport deltas)');
+ assert(css.includes('.tablet-sidebar .sidebar-tab-bar{background:var(--surface-panel);padding-inline:4px}'),'tablet sidebar mounts styled 5-tab bar');
  const renderStart=source.indexOf(' function render(){'),renderEnd=source.indexOf(' // IME',renderStart),syncTabLine=source.split('\n').find(l=>l.includes('function syncTabBar('));
  assert(renderStart>=0&&renderEnd>renderStart&&syncTabLine,'app.js render() and syncTabBar() slice markers must stay intact');
  const renderSrc=syncTabLine+'\n'+source.slice(renderStart,renderEnd);
@@ -844,6 +850,38 @@ async function tabBarAndLayoutContracts(){
  // Legacy tab normalization contract
  for(const [raw,expected] of [['home','bots'],['feed','bots'],['bots','bots'],['workspaces','projects'],['projects','projects'],['agents','agents'],['up-next','agents'],['todo','agents'],['accounts','usage'],['usage','usage'],['me','settings'],['settings','settings'],['unknown','bots']]){
   assert.equal(badged.box.M.normalizeTab(raw),expected,`normalizeTab(${raw}) -> ${expected}`);
+ }
+ // 1c) Tablet session sidebar mounts the 5-tab navigation bar with live badges and non-replacing navigation.
+ {const syncTabletLine=source.split('\n').find(l=>l.includes('function syncTablet('));
+  assert(syncTabletLine,'app.js defines syncTablet()');
+  const f=fixture('home'),E=f.root.constructor,root=new E('main'),navCalls=[];
+  const shell=new E('div',undefined,'tablet-shell'),sidebar=new E('aside',undefined,'tablet-sidebar');
+  shell.append(sidebar);root.append(shell);
+  const sbConns=[{id:'pc',active:true,connection:{phase:'ready'},snapshot:{capabilities:{bots:true},bots:{needs_you:1,pending_access:0},sessions:[{id:2,state:'Waiting'}],orchestration:{}}}];
+  const box={
+   root,document:{hidden:false},AbortController,tabletMedia:{matches:true},
+   tabletShell:shell,tabletSidebar:sidebar,tabletList:null,tabletAbort:null,tabletHost:null,tabletCollapsed:false,
+   state:{preferences:{tabletSidebarCollapsed:false}},
+   tabletContext:{hosts:[{id:'pc',active:true}]},tabletCtxRef:{ctx:{refresh(){},createSession(){}},rpc(){}},
+   M:{screens:{workspaces:(el)=>{el.append(new E('section',undefined,'workspaces screen'));return {cleanup(){}}; }},todoCounts:f.M.todoCounts},
+   el:(...v)=>new E(...v),icon:()=>new E('svg'),t:s=>s,filteredConnections:()=>sbConns,
+   go:(p,r)=>navCalls.push([p,r]),
+   button:(label,action,cls='')=>{const b=new E('button',label,cls);b.setAttribute('aria-label',label);b.action=action;return b;},
+  };
+  vm.createContext(box);vm.runInContext(syncTabLine+'\n'+syncTabletLine+'\nglobalThis.syncTablet=syncTablet;',box);
+  box.syncTablet();
+  const sbBar=sidebar.querySelector('.tab-bar');
+  assert(sbBar&&sbBar.className.includes('sidebar-tab-bar'),'tablet sidebar includes 5-tab navigation bar');
+  const sbTabs=sbBar.querySelectorAll('.tab-bar-item');
+  assert.deepEqual(sbTabs.map(b=>b.dataset.tab),['bots','projects','agents','usage','settings']);
+  assert.equal(sbTabs.find(b=>b.dataset.tab==='projects').getAttribute('aria-selected'),'true');
+  assert.equal(sbTabs.find(b=>b.dataset.tab==='bots').querySelector('.tab-badge').textContent,'1');
+  assert.equal(sbTabs.find(b=>b.dataset.tab==='agents').querySelector('.tab-badge').textContent,'1');
+  sbTabs.find(b=>b.dataset.tab==='bots').action();
+  assert.deepEqual(navCalls,[['/',false]],'sidebar tab navigates without replacing session history');
+  box.state.preferences.tabletSidebarCollapsed=true;box.syncTablet();
+  assert.equal(sidebar.children.length,0,'collapsing sidebar cleans up sidebar tab bar');
+  f.abort.abort();
  }
  badged.cleanup();
  // 2) Rapid tab switching while loadScreen is pending suppresses stale double-render.
@@ -4333,8 +4371,8 @@ async function uiMobileAuditRegressions(){
   dlg.close=()=>{dlg.open=false;dlg.dispatchEvent(new Event('close'));};
   const gumPending=[];
   const box=vm.createContext({
-   M:{agentIcon:()=>new E('svg')},document:f.doc,dialog:dlg,sheetBody:body,notice,lastFocus:null,lastTrigger:null,
-   el:(t,tx,c)=>new E(t,tx,c),t:s=>s,
+   M:{agentIcon:(agent)=>{const s=new E('svg');s.className=`agent-icon ${agent||''}`.trim();return s;}},document:f.doc,dialog:dlg,sheetBody:body,notice,lastFocus:null,lastTrigger:null,
+   el:(t,tx,c)=>new E(t,tx,c),icon:(name)=>{const s=new E('svg');s.dataset.icon=name;return s;},t:s=>s,
    button:(l,a,c)=>{const b=new E('button',l,c);b.action=a;return b;},
    error:()=>{},AbortController,
    navigator:{vibrate:()=>{},mediaDevices:{getUserMedia:()=>new Promise((resolve,reject)=>gumPending.push({resolve,reject}))}},
@@ -4371,6 +4409,17 @@ async function uiMobileAuditRegressions(){
   assert.equal(box.M.voice.pill.parentElement,dlg,'Bug 1: opening sheet while voicePill visible reparents it into dialog');
   dlg.close();
   assert.equal(box.M.voice.pill.parentElement,mobileApp,'Bug 1: native Escape/close returns voicePill to #mobile-app');
+  // Split sheet rich items render Agents-tab style badge (provider icon + status dot), title, meta, and active checkmark.
+  box.S.sheet('Open beside this terminal',[{label:'main · Fix auth #12',title:'Fix auth',meta:'main · Claude · #12',agent:'claude',status:'working',current:true,action:()=>{}}]);
+  const splitRow=body.descendants().find(n=>String(n.className||'').includes('split-session-row'));
+  assert(splitRow,'sheet() renders .split-session-row for items with meta');
+  assert.equal(splitRow.getAttribute('aria-current'),'true');
+  const splitBadge=splitRow.descendants().find(n=>n.className==='agent-row-badge');
+  assert(splitBadge,'split row uses .agent-row-badge like Agents tab');
+  assert(splitBadge.descendants().some(n=>n.className==='agent-icon claude'),'split badge embeds provider icon');
+  assert(splitBadge.descendants().some(n=>n.className==='agent-row-dot working'),'split badge embeds status dot');
+  assert(splitRow.descendants().some(n=>n.className==='tab-sheet-check'),'active split session shows checkmark');
+  box.S.closeSheet();
   await ctl.stop(true);
   gumPending.shift()?.resolve({getTracks:()=>[{stop(){}}]});
   await startP;

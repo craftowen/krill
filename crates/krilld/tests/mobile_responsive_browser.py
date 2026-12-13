@@ -54,9 +54,11 @@ def problems(m):
     if bad_tabs:
         issues.append('tab label wrap/clip: ' + ', '.join(bad_tabs))
     for item in m['reading']:
-        limit = 960 if 'workspace-list' in item['name'] else 720
+        limit = 720
         if m['width'] >= 600 and item['w'] > limit + 1:
             issues.append(f'reading width {item["name"]}: {item["w"]:.0f}>{limit}')
+    if m.get('tabBar') and m['width'] >= 600 and m['tabBar']['w'] > 721:
+        issues.append(f'tab bar width: {m["tabBar"]["w"]:.0f}>720')
     if m['sheet'] and m['width'] >= 600:
         if m['sheet']['w'] > 513:
             issues.append('sheet width >512')
@@ -436,18 +438,26 @@ def main():
                 wait('document.querySelector(".terminal-mount")?.dataset.phase==="ready"')
                 evaluate('globalThis.sidebarTerminal=KrillMobile.activeTerminal;true')
                 assert evaluate('document.querySelector(".tablet-sidebar-toggle").title') == 'Hide session list'
+                assert evaluate('document.querySelectorAll(".tablet-sidebar .sidebar-tab-bar .tab-bar-item").length') == 5
+                assert evaluate('!document.querySelector(".tablet-body .session-back").getClientRects().length')
                 assert evaluate('document.querySelector(".tablet-sidebar-toggle path").getAttribute("d")') != evaluate('document.querySelector(".tablet-sidebar .page-header button path").getAttribute("d")')
                 named('Hide session list')
                 assert evaluate('!document.querySelector(".tablet-sidebar").getClientRects().length')
+                assert evaluate('!!document.querySelector(".tablet-body .session-back").getClientRects().length')
                 assert evaluate('document.querySelector(".tablet-sidebar-toggle").title') == 'Show session list'
                 assert evaluate('document.querySelector(".tablet-sidebar-toggle").getAttribute("aria-expanded")') == 'false'
                 named('Show session list')
+                assert evaluate('document.querySelectorAll(".tablet-sidebar .sidebar-tab-bar .tab-bar-item").length') == 5
                 browser('set', 'viewport', '830', '690')
                 browser('set', 'viewport', '1180', '820')
                 assert evaluate('sidebarTerminal===KrillMobile.activeTerminal')
                 named('Split terminal')
                 capture('tablet-split-picker', 1180, 820)
+                assert evaluate('!!document.querySelector(".split-new-terminal:not(:disabled)")')
+                assert evaluate('[...document.querySelectorAll(".sheet-action.split-session-row:not(.split-new-terminal)")].every(n=>!!n.querySelector(".agent-row-badge .agent-icon")&&!!n.querySelector(".agent-row-dot"))')
                 assert not evaluate(f'[...document.querySelectorAll(".sheet-action")].some(n=>n.textContent.endsWith("#{sid}"))')
+                for outside_sid in cfg['extraSessions'][2:]:
+                    assert not evaluate(f'[...document.querySelectorAll(".sheet-action")].some(n=>n.textContent.endsWith("#{outside_sid}"))')
                 evaluate(f'[...document.querySelectorAll(".sheet-action")].find(n=>n.textContent.endsWith("#{other}")).click();true')
                 pane_ready()
                 assert evaluate('getComputedStyle(document.querySelector(".terminal-pane[data-active=true]"),"::after").borderTopWidth') == '2px'
