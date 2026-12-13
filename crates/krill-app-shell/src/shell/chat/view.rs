@@ -5793,147 +5793,151 @@ impl Shell {
                                         .child(ctext::BOT_HOW_TO_ASK_HINT.get()),
                                 )
                             }),
-                        None if no_agent => empty
-                            .pb_12()
-                            .child(
-                                div()
-                                    .size_10()
-                                    .rounded_full()
-                                    .bg(palette.accent)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(ui::icons::svg_icon(
-                                        ui::icons::BOT_SVG,
-                                        ui::ICON_LG,
-                                        muted_fg,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .debug_selector(|| "chat-empty-no-agent".into())
-                                            .text_align(gpui::TextAlign::Center)
-                                            .text_size(ui::TEXT_LG)
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(palette.foreground)
-                                            .child(ctext::NO_AGENT_TITLE.get()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_align(gpui::TextAlign::Center)
-                                            .text_size(ui::TEXT_SM)
-                                            .text_color(muted_fg)
-                                            .child(if available_providers.is_empty() {
-                                                ctext::NO_AGENT_NONE_INSTALLED.get()
-                                            } else {
-                                                ctext::NO_AGENT_SUBTITLE.get()
-                                            }),
-                                    ),
-                            )
-                            .when(!available_providers.is_empty(), |d| {
-                                d.child(
+                        None if no_agent => {
+                            let has_providers = !available_providers.is_empty();
+                            empty
+                                .child(
                                     div()
-                                        .id(SharedString::from(format!(
-                                            "chat-empty-providers-{}",
-                                            pane.get()
-                                        )))
-                                        .debug_selector(|| "chat-empty-providers".into())
-                                        .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
+                                        .size_10()
+                                        .rounded_full()
+                                        .bg(palette.accent)
                                         .flex()
-                                        .flex_wrap()
                                         .items_center()
                                         .justify_center()
-                                        .gap_2()
-                                        .children(available_providers.into_iter().map(
-                                            |(prov_id, prov_name)| {
-                                                let selector_id = prov_id.clone();
-                                                let click_id = prov_id.clone();
-                                                let hover_bg = palette.accent;
-                                                let hover_fg = palette.accent_foreground;
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "chat-empty-provider-{prov_id}-{}",
-                                                        pane.get()
-                                                    )))
-                                                    .debug_selector(move || {
-                                                        format!("chat-empty-provider-{selector_id}")
-                                                    })
-                                                    .role(gpui::Role::Button)
-                                                    .tab_index(0)
-                                                    .aria_label(prov_name.clone())
-                                                    .cursor_pointer()
-                                                    .h(gpui::px(32.))
-                                                    .px_3()
-                                                    .rounded(ui::RADIUS_MD)
-                                                    .border_1()
-                                                    .border_color(border)
-                                                    .bg(palette.secondary)
-                                                    .text_color(palette.secondary_foreground)
-                                                    .hover(move |s| {
-                                                        s.bg(hover_bg).text_color(hover_fg)
-                                                    })
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .text_size(ui::TEXT_SM)
-                                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .on_mouse_down(
-                                                        gpui::MouseButton::Left,
-                                                        |_, _, cx| cx.stop_propagation(),
-                                                    )
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            cx.stop_propagation();
-                                                            this.launch_chat_provider_in_pane(
-                                                                pane,
-                                                                &click_id,
-                                                                None,
-                                                                Some(window.window_handle()),
-                                                                cx,
-                                                            );
-                                                        },
-                                                    ))
-                                                    .child(ui::icons::agent_brand_icon(
-                                                        &prov_id,
-                                                        ui::ICON_MD,
-                                                        palette.secondary_foreground,
-                                                    ))
-                                                    .child(prov_name)
-                                            },
+                                        .child(ui::icons::svg_icon(
+                                            ui::icons::BOT_SVG,
+                                            ui::ICON_LG,
+                                            muted_fg,
                                         )),
                                 )
-                            })
-                            .child(
-                                ui::secondary(
-                                    SharedString::from(format!(
-                                        "chat-empty-switch-terminal-{}",
-                                        pane.get()
-                                    )),
-                                    ctext::SWITCH_TO_TERMINAL.get(),
+                                .child(
+                                    div()
+                                        .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .debug_selector(|| "chat-empty-no-agent".into())
+                                                .text_align(gpui::TextAlign::Center)
+                                                .text_size(ui::TEXT_LG)
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(palette.foreground)
+                                                .child(ctext::NO_AGENT_TITLE.get()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_align(gpui::TextAlign::Center)
+                                                .text_size(ui::TEXT_SM)
+                                                .text_color(muted_fg)
+                                                .child(if has_providers {
+                                                    ctext::NO_AGENT_SUBTITLE.get()
+                                                } else {
+                                                    ctext::NO_AGENT_NONE_INSTALLED.get()
+                                                }),
+                                        ),
                                 )
-                                .small()
-                                .debug_selector(|| "chat-empty-switch-terminal".into())
-                                .icon(IconName::SquareTerminal)
-                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
+                                .when(has_providers, |d| {
+                                    d.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "chat-empty-providers-{}",
+                                                pane.get()
+                                            )))
+                                            .debug_selector(|| "chat-empty-providers".into())
+                                            .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap_2()
+                                            .children(available_providers.into_iter().map(
+                                                |(prov_id, prov_name)| {
+                                                    let selector_id = prov_id.clone();
+                                                    let click_id = prov_id.clone();
+                                                    let hover_bg = palette.accent;
+                                                    let hover_fg = palette.accent_foreground;
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "chat-empty-provider-{prov_id}-{}",
+                                                            pane.get()
+                                                        )))
+                                                        .debug_selector(move || {
+                                                            format!(
+                                                                "chat-empty-provider-{selector_id}"
+                                                            )
+                                                        })
+                                                        .role(gpui::Role::Button)
+                                                        .tab_index(0)
+                                                        .aria_label(prov_name.clone())
+                                                        .cursor_pointer()
+                                                        .h(gpui::px(32.))
+                                                        .px_3()
+                                                        .rounded(ui::RADIUS_MD)
+                                                        .border_1()
+                                                        .border_color(border)
+                                                        .bg(palette.secondary)
+                                                        .text_color(palette.secondary_foreground)
+                                                        .hover(move |s| {
+                                                            s.bg(hover_bg).text_color(hover_fg)
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .text_size(ui::TEXT_SM)
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .on_mouse_down(
+                                                            gpui::MouseButton::Left,
+                                                            |_, _, cx| cx.stop_propagation(),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                cx.stop_propagation();
+                                                                this.launch_chat_provider_in_pane(
+                                                                    pane,
+                                                                    &click_id,
+                                                                    None,
+                                                                    Some(window.window_handle()),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(ui::icons::agent_brand_icon(
+                                                            &prov_id,
+                                                            ui::ICON_MD,
+                                                            palette.secondary_foreground,
+                                                        ))
+                                                        .child(prov_name)
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        ui::secondary(
+                                            SharedString::from(format!(
+                                                "chat-empty-switch-terminal-{}",
+                                                pane.get()
+                                            )),
+                                            ctext::SWITCH_TO_TERMINAL.get(),
+                                        )
+                                        .small()
+                                        .debug_selector(|| "chat-empty-switch-terminal".into())
+                                        .icon(IconName::SquareTerminal)
+                                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                if this.layout.focused() != Some(pane) {
+                                                    this.change(false, cx, |l| l.focus(pane));
+                                                }
+                                                this.switch_pane_to_terminal(pane, window, cx);
+                                            }),
+                                        ),
+                                    )
                                 })
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        if this.layout.focused() != Some(pane) {
-                                            this.change(false, cx, |l| l.focus(pane));
-                                        }
-                                        this.switch_pane_to_terminal(pane, window, cx);
-                                    },
-                                )),
-                            ),
+                        }
                         None => empty
                             .child(
                                 div()

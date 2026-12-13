@@ -759,6 +759,56 @@ fn chat_composer_blocks_submit_when_no_provider_available_or_selected(cx: &mut T
     });
 }
 
+#[gpui::test]
+fn chat_empty_overlay_center_click_focuses_pane_without_switching_terminal_in_en_and_ko(
+    cx: &mut TestAppContext,
+) {
+    for (idx, lang) in [Language::En, Language::Ko].into_iter().enumerate() {
+        let (view, cx) = open(cx, state_path(&format!("chat-empty-center-focus-{idx}")));
+        cx.update(|window, cx| {
+            krill_app_core::settings::set_language(lang, cx);
+            window.activate_window();
+        });
+        cx.run_until_parked();
+
+        let p0 = view.read_with(cx, |s, _| s.layout.active_tab().focused);
+        cx.simulate_keystrokes("cmd-d");
+        cx.run_until_parked();
+        let term_pane = view.read_with(cx, |s, _| s.layout.active_tab().focused);
+        assert_ne!(p0, term_pane);
+
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        cx.update(|_, cx| {
+            view.update(cx, |s, cx| {
+                s.attach_test(term_pane, SessionId(770 + idx as u64), ours, cx);
+                s.layout.set_session(term_pane, SessionId(770 + idx as u64));
+                s.layout.set_chat_view(term_pane, true);
+                s.layout.focus(p0);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+
+        let overlay = cx.debug_bounds("desktop-chat-overlay").unwrap();
+        cx.simulate_click(overlay.center(), Modifiers::default());
+        cx.run_until_parked();
+
+        assert_eq!(
+            view.read_with(cx, |s, _| s.layout.focused()),
+            Some(term_pane),
+            "clicking center of inactive empty chat pane must focus it ({lang:?})"
+        );
+        assert!(
+            view.read_with(cx, |s, cx| s.is_pane_chat_view(term_pane, cx)),
+            "clicking center of empty chat pane must not hit Switch to Terminal ({lang:?})"
+        );
+        assert!(
+            cx.update(|window, cx| view.read(cx).chat_pane_has_focus(term_pane, window, cx)),
+            "chat composer must receive focus when clicking empty chat center ({lang:?})"
+        );
+    }
+}
+
 #[test]
 fn chat_empty_provider_i18n_ko_and_en_messages_are_present() {
     for msg in [
