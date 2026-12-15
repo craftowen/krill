@@ -62,7 +62,7 @@ const NativeWebSocket=WebSocket;globalThis.recoverySockets=[];
 globalThis.WebSocket=class extends NativeWebSocket {
  constructor(...args){super(...args);recoverySockets.push(this);let received=0;
  this.addEventListener('message',e=>{if((++received===3&&!sessionStorage.getItem('interrupted'))||this.dropReply){this.dropReply=false;sessionStorage.setItem('interrupted','yes');e.stopImmediatePropagation();this.close();}});}
- send(data){if(globalThis.dropNextSend){globalThis.dropNextSend=false;this.dropReply=true;globalThis.droppedSocket=this;}return super.send(data);}
+ send(data){if(globalThis.dropSealedFrame&&data===globalThis.dropSealedFrame){globalThis.dropSealedFrame=null;this.dropReply=true;globalThis.droppedSocket=this;globalThis.promptSendIntercepts=(globalThis.promptSendIntercepts||0)+1;}return super.send(data);}
 };
 """)
                 browser('--init-script', str(fault), 'open', cfg['url'])
@@ -111,8 +111,12 @@ globalThis.WebSocket=class extends NativeWebSocket {
                 # Observe the user-facing uncertainty notice before a successful
                 # reconnect replaces transient connection status text.
                 evaluate('globalThis.mutationNotices=[];globalThis.noticeObserver=new MutationObserver(()=>{const n=document.getElementById("notice");if(!n.hidden&&n.textContent)mutationNotices.push(n.textContent);});noticeObserver.observe(document.getElementById("notice"),{subtree:true,childList:true,characterData:true,attributes:true});true')
-                evaluate('globalThis.dropNextSend=true;globalThis.beforeDropSockets=recoverySockets.length;document.querySelector(".chat-composer").requestSubmit();true')
+                # Intercept the encrypted prompt RPC at Channel.prototype.seal so earlier
+                # background reads in client.js's serial queue (e.g. chat_poll) cannot consume
+                # the fault before the prompt frame is actually sent over the WebSocket.
+                evaluate('(()=>{const orig=MkCrypto.Channel.prototype.seal;const dec=new TextDecoder();globalThis.promptSealIntercepts=0;globalThis.promptSendIntercepts=0;globalThis.dropNextSend=true;globalThis.dropSealedFrame=null;globalThis.restorePromptSeal=()=>{if(MkCrypto.Channel.prototype.seal!==orig)MkCrypto.Channel.prototype.seal=orig;};MkCrypto.Channel.prototype.seal=function(plain){const sealed=orig.call(this,plain);if(globalThis.dropNextSend){const text=dec.decode(plain);if(text.includes("\\"action\\":\\"prompt\\"")&&text.includes("mobile-reconnect-once")){globalThis.dropNextSend=false;globalThis.dropSealedFrame=sealed;globalThis.promptSealIntercepts++;MkCrypto.Channel.prototype.seal=orig;}}return sealed;};globalThis.beforeDropSockets=recoverySockets.length;document.querySelector(".chat-composer").requestSubmit();return true;})()')
                 wait('globalThis.droppedSocket?.readyState===3&&recoverySockets.length>beforeDropSockets&&KrillMobile.store.connection.phase==="ready"')
+                assert evaluate('globalThis.restorePromptSeal();({seal:globalThis.promptSealIntercepts,send:globalThis.promptSendIntercepts})') == {'seal': 1, 'send': 1}
                 until(lambda:'got:mobile-reconnect-once' in cli('read',str(cfg['session'])))
                 assert cli('read',str(cfg['session'])).count('got:mobile-reconnect-once') == 1
                 assert evaluate('document.querySelector(".chat-input").value') == 'mobile-reconnect-once'

@@ -1317,48 +1317,70 @@ fn ensure_port_forward_with_idle(
         .name(format!("krill-pf-{remote_port}-{local_port}"))
         .spawn(move || {
             loop {
-                if !alive_loop.load(Ordering::Acquire) || !target_cloned.is_current() {
-                    break;
-                }
-                match listener.accept() {
-                    Ok((tcp, _)) => {
-                        tcp.set_nonblocking(false).ok();
-                        tcp.set_nodelay(true).ok();
-                        last_active_loop.store(now_ms(), Ordering::Release);
-                        active_conns.fetch_add(1, Ordering::AcqRel);
-                        let conn_target = target_cloned.clone();
-                        let conn_active = active_conns.clone();
-                        let conn_last = last_active_loop.clone();
-                        thread::spawn(move || {
-                            let _guard = ConnGuard {
-                                active_conns: conn_active,
-                                last_active_ms: conn_last.clone(),
-                            };
-                            bridge_forwarded_conn(tcp, &conn_target, remote_port, &conn_last).ok();
-                        });
+                let mut idle_exit = false;
+                loop {
+                    if !alive_loop.load(Ordering::Acquire) || !target_cloned.is_current() {
+                        break;
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        let conns = active_conns.load(Ordering::Acquire);
-                        let elapsed =
-                            now_ms().saturating_sub(last_active_loop.load(Ordering::Acquire));
-                        if conns == 0 && elapsed >= idle_ms {
-                            break;
+                    match listener.accept() {
+                        Ok((tcp, _)) => {
+                            tcp.set_nonblocking(false).ok();
+                            tcp.set_nodelay(true).ok();
+                            last_active_loop.store(now_ms(), Ordering::Release);
+                            active_conns.fetch_add(1, Ordering::AcqRel);
+                            let conn_target = target_cloned.clone();
+                            let conn_active = active_conns.clone();
+                            let conn_last = last_active_loop.clone();
+                            thread::spawn(move || {
+                                let _guard = ConnGuard {
+                                    active_conns: conn_active,
+                                    last_active_ms: conn_last.clone(),
+                                };
+                                bridge_forwarded_conn(tcp, &conn_target, remote_port, &conn_last)
+                                    .ok();
+                            });
                         }
-                        thread::sleep(Duration::from_millis(40));
-                    }
-                    Err(_) => {
-                        thread::sleep(Duration::from_millis(100));
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            let conns = active_conns.load(Ordering::Acquire);
+                            let elapsed =
+                                now_ms().saturating_sub(last_active_loop.load(Ordering::Acquire));
+                            if conns == 0 && elapsed >= idle_ms {
+                                idle_exit = true;
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(40));
+                        }
+                        Err(_) => {
+                            thread::sleep(Duration::from_millis(100));
+                        }
                     }
                 }
-            }
-            alive_loop.store(false, Ordering::Release);
-            if let Some(map) = FORWARDS.get()
-                && let Ok(mut guard) = map.lock()
-                && guard
-                    .get(&key)
-                    .is_some_and(|cur| Arc::ptr_eq(&cur.alive, &alive_loop))
-            {
-                guard.remove(&key);
+                // On self-teardown, close the listening socket before publishing `alive = false`
+                // or releasing `FORWARDS` (replacement writes clear `prev.alive` before this
+                // thread wakes to exit). Re-check idle state under the lock so a concurrent caller
+                // that just reused this entry cannot receive a listener about to be closed.
+                let mut guard = FORWARDS.get().and_then(|map| map.lock().ok());
+                if idle_exit
+                    && alive_loop.load(Ordering::Acquire)
+                    && target_cloned.is_current()
+                    && (active_conns.load(Ordering::Acquire) != 0
+                        || now_ms().saturating_sub(last_active_loop.load(Ordering::Acquire))
+                            < idle_ms)
+                {
+                    drop(guard);
+                    continue;
+                }
+                if let Some(entries) = guard.as_mut()
+                    && entries
+                        .get(&key)
+                        .is_some_and(|cur| Arc::ptr_eq(&cur.alive, &alive_loop))
+                {
+                    entries.remove(&key);
+                }
+                drop(listener);
+                alive_loop.store(false, Ordering::Release);
+                drop(guard);
+                break;
             }
         })?;
 

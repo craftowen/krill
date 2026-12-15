@@ -8066,10 +8066,10 @@ fn remote_poll_pacing_backs_off_failures_and_sluggish_polls_and_reconnect_resets
         }
     }
 
-    // Unit-level schedule check: exponential failure backoff (2s..=60s) and sluggish ok cooldown (5s..=30s).
+    // Unit-level schedule check: exponential failure backoff (2s..=300s) and sluggish ok cooldown (5s..=30s).
     let t0 = std::time::Instant::now();
     let mut pacing = RemotePollPacing::default();
-    let expected_delays = [2, 4, 8, 16, 32, 60, 60];
+    let expected_delays = [2, 4, 8, 16, 32, 64, 128, 256, 300, 300];
     for secs in expected_delays {
         pacing.record(false, Duration::from_secs(5), t0);
         assert_eq!(pacing.remaining(t0), Some(Duration::from_secs(secs)));
@@ -8109,7 +8109,19 @@ fn remote_poll_pacing_backs_off_failures_and_sluggish_polls_and_reconnect_resets
     vcx.run_until_parked();
     assert_eq!(polls.load(Ordering::SeqCst), 2);
 
-    vcx.executor().advance_clock(Duration::from_secs(3));
+    // General refresh (e.g. window focus return or local worktree edit) must preserve failure
+    // backoff even when every configured remote host is currently failing (empty forced set).
+    vcx.executor().advance_clock(Duration::from_secs(1));
+    vcx.run_until_parked();
+    view.update(vcx, super::Sidebar::refresh);
+    vcx.run_until_parked();
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        2,
+        "refresh must not bypass failure backoff when forced_remote_hosts is empty"
+    );
+
+    vcx.executor().advance_clock(Duration::from_secs(2));
     vcx.run_until_parked();
     assert_eq!(polls.load(Ordering::SeqCst), 2, "must honor 4s backoff");
 
@@ -8117,12 +8129,97 @@ fn remote_poll_pacing_backs_off_failures_and_sluggish_polls_and_reconnect_resets
     vcx.run_until_parked();
     assert_eq!(polls.load(Ordering::SeqCst), 3);
 
-    // Manual reconnect clears the 8s backoff and polls immediately.
+    // Explicit per-host refresh clears failure backoff and polls immediately.
+    view.update(vcx, |s, cx| {
+        s.refresh_host(&HostId::Remote("studio".into()), cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        4,
+        "refresh_host must clear failure backoff for the targeted host"
+    );
+
+    // Manual reconnect also clears failure backoff and polls immediately.
     view.update(vcx, |s, cx| {
         s.reconnect_host(HostId::Remote("studio".into()), cx);
     });
     vcx.run_until_parked();
-    assert_eq!(polls.load(Ordering::SeqCst), 4);
+    assert_eq!(polls.load(Ordering::SeqCst), 5);
+}
+
+#[gpui::test]
+fn refresh_forces_healthy_remote_host_while_preserving_failing_host_backoff(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingSource {
+        polls: Arc<AtomicUsize>,
+        ok: bool,
+    }
+    impl Source for CountingSource {
+        fn fetch(&self) -> io::Result<Snapshot> {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            if self.ok {
+                Ok(Snapshot::default())
+            } else {
+                Err(io::ErrorKind::TimedOut.into())
+            }
+        }
+    }
+
+    cx.update(gpui_component::init);
+    let healthy_polls = Arc::new(AtomicUsize::new(0));
+    let failing_polls = Arc::new(AtomicUsize::new(0));
+    let (view, vcx) = cx.add_window_view(|_, _| Sidebar::new_loaded(None));
+    view.update(vcx, |s, cx| {
+        s.set_remote_host_source(
+            "healthy",
+            "Healthy",
+            HostStatus::Connected,
+            Arc::new(CountingSource {
+                polls: Arc::clone(&healthy_polls),
+                ok: true,
+            }),
+            cx,
+        );
+        s.set_remote_host_source(
+            "offline",
+            "Offline",
+            HostStatus::Connecting,
+            Arc::new(CountingSource {
+                polls: Arc::clone(&failing_polls),
+                ok: false,
+            }),
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+    assert_eq!(healthy_polls.load(Ordering::SeqCst), 1);
+    assert_eq!(failing_polls.load(Ordering::SeqCst), 1);
+
+    // Put the healthy host under a slow-ok cooldown while offline stays in failure backoff.
+    let now = vcx.executor().now();
+    view.update(vcx, |s, _| {
+        s.remote_poll_pacing
+            .entry("healthy".into())
+            .or_default()
+            .record(true, Duration::from_secs(3), now);
+    });
+
+    view.update(vcx, super::Sidebar::refresh);
+    vcx.run_until_parked();
+    assert_eq!(
+        healthy_polls.load(Ordering::SeqCst),
+        2,
+        "refresh must clear slow-ok cooldown and poll healthy remote host"
+    );
+    assert_eq!(
+        failing_polls.load(Ordering::SeqCst),
+        1,
+        "refresh must keep failing remote host in exponential failure backoff"
+    );
 }
 
 #[gpui::test]
