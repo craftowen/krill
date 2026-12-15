@@ -57,6 +57,7 @@ jobs:
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: "1.98"
+          components: clippy
 
       # nextest(test 프로필)와 동일한 의존성·vendor 캐시를 읽기 전용으로 재사용해 추가 캐시 용량을 쓰지 않는다.
       - name: Stage cacheable vendored dependencies
@@ -84,8 +85,9 @@ jobs:
         shell: bash
         run: python packaging/ci_shards.py verify
 
-      - name: Check workspace
-        run: cargo check --workspace --all-targets --locked
+      - name: Clippy workspace
+        timeout-minutes: 45
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   build:
     name: release app (fxc shaders)
