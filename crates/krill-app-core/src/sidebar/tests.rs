@@ -4405,6 +4405,166 @@ fn workspace_options_project_filter_search_keyboard_hover_and_selection_preserva
     assert!(vcx.debug_bounds("sidebar-options-menu").is_none());
 }
 
+/// 사이드바 키바인딩(`bind_keys`)이 활성화된 상태에서 워크스페이스 옵션·프로젝트 검색 입력창에
+/// 단일 키 단축키 문자(`r`, `p`, `o`, `v`, `c`, `z`)와 `F2`를 눌러도 가로채지지 않고 입력된다.
+#[gpui::test]
+fn project_filter_search_accepts_sidebar_shortcut_keys_when_bound(cx: &mut TestAppContext) {
+    use gpui::{ParentElement as _, Styled as _};
+    struct MenuHost(gpui::Entity<Sidebar>);
+    impl gpui::Render for MenuHost {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            gpui::div()
+                .size_full()
+                .child(gpui::div().w(gpui::px(420.)).h_full().child(self.0.clone()))
+        }
+    }
+
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        bind_keys(cx);
+    });
+    let (host, vcx) = cx.add_window_view(|_, cx| MenuHost(cx.new(|_| Sidebar::new_loaded(None))));
+    let view = vcx.update(|_, cx| host.read(cx).0.clone());
+    let back = vcx.update(|_, cx| cx.focus_handle());
+    vcx.simulate_resize(gpui::size(gpui::px(1100.), gpui::px(900.)));
+
+    let repo_bigup = PathBuf::from("/work/bigup");
+    let repo_proczv = PathBuf::from("/work/proczv");
+    let repo_rigup = PathBuf::from("/work/rigup");
+    let wt_bigup = repo_bigup.join("main");
+
+    vcx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.snapshot = Snapshot {
+                sessions: Vec::new(),
+                trees: BTreeMap::from([
+                    (repo_bigup.clone(), vec![wt_bigup.clone()]),
+                    (repo_proczv.clone(), vec![repo_proczv.join("main")]),
+                    (repo_rigup.clone(), vec![repo_rigup.join("main")]),
+                ]),
+            };
+            s.rebuild(cx);
+            s.focus(back.clone(), window, cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    vcx.run_until_parked();
+
+    let select_wt_bigup = |vcx: &mut gpui::VisualTestContext| {
+        vcx.update(|_, cx| {
+            view.update(cx, |s, cx| {
+                let idx = s
+                    .rows
+                    .iter()
+                    .position(|r| matches!(r, Row::Worktree(path) if path == &wt_bigup))
+                    .expect("worktree row must exist");
+                s.cursor = Some(idx);
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+    };
+
+    // 1. 메뉴가 닫힌 상태에서는 사이드바 단일 키 단축키가 그대로 동작한다.
+    select_wt_bigup(vcx);
+    vcx.simulate_keystrokes("p");
+    vcx.run_until_parked();
+    assert!(vcx.update(|_, cx| view.read(cx).prefs[&wt_bigup].pinned));
+    vcx.simulate_keystrokes("p");
+    vcx.run_until_parked();
+    assert!(!vcx.update(|_, cx| view.read(cx).prefs[&wt_bigup].pinned));
+    select_wt_bigup(vcx);
+
+    // 2. 워크스페이스 옵션 메뉴(`PopupMenu`)가 열린 상태에서는 배경 사이드바 단축키가 실행되지 않는다.
+    let options_btn = vcx.debug_bounds("sidebar-options").unwrap();
+    vcx.simulate_click(options_btn.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("sidebar-options-menu").is_some());
+
+    vcx.simulate_keystrokes("r p o v c z f2");
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(
+            s.editing.is_none(),
+            "r/f2 must not start rename while popup menu is open"
+        );
+        assert!(!s.prefs.get(&wt_bigup).is_some_and(|p| p.pinned));
+        assert!(s.last_open_in.is_none());
+    });
+
+    // 3. 프로젝트 검색 입력창에서 `rigup` 입력 시 `r`/`p`가 가로채지지 않아 `bigup`이 제외된다.
+    let projects_trigger = vcx.debug_bounds("sidebar-submenu-projects").unwrap();
+    vcx.simulate_click(projects_trigger.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("sidebar-projects-panel").is_some());
+
+    vcx.simulate_keystrokes("r i g u p");
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("sidebar-project-item-rigup").is_some());
+    assert!(
+        vcx.debug_bounds("sidebar-project-item-bigup").is_none(),
+        "leading 'r' must not be swallowed (otherwise 'igup'/'igu' still matches 'bigup')"
+    );
+    assert!(vcx.debug_bounds("sidebar-project-item-proczv").is_none());
+    vcx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(s.editing.is_none());
+        assert!(!s.prefs.get(&wt_bigup).is_some_and(|p| p.pinned));
+        assert!(s.last_open_in.is_none());
+    });
+
+    // 4. 사이드바 단일 키 6종(`p,r,o,c,z,v`) 모두와 `F2`가 검색창에서 가로채지지 않는다.
+    let clear_btn = vcx.debug_bounds("sidebar-projects-search-clear").unwrap();
+    vcx.simulate_click(clear_btn.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("p r o c z v f2");
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("sidebar-project-item-proczv").is_some());
+    assert!(vcx.debug_bounds("sidebar-project-item-rigup").is_none());
+    assert!(vcx.debug_bounds("sidebar-project-item-bigup").is_none());
+    assert!(vcx.debug_bounds("sidebar-projects-panel").is_some());
+    vcx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(s.editing.is_none());
+        assert!(!s.prefs.get(&wt_bigup).is_some_and(|p| p.pinned));
+        assert!(s.last_open_in.is_none());
+    });
+
+    // 5. Esc 1회로 검색어 초기화, 2회로 서브메뉴와 옵션 메뉴가 닫힌다.
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("sidebar-projects-panel").is_some());
+    assert!(vcx.debug_bounds("sidebar-projects-search-clear").is_none());
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("sidebar-projects-panel").is_none());
+    assert!(vcx.debug_bounds("sidebar-options-menu").is_none());
+
+    // 6. 사이드바 커서가 없는 상태에서도 프로젝트 검색 입력창에서 `r`/`p`가 가로채지지 않는다.
+    vcx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.cursor = None;
+            cx.notify();
+        });
+    });
+    vcx.run_until_parked();
+    let options_btn = vcx.debug_bounds("sidebar-options").unwrap();
+    vcx.simulate_click(options_btn.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    let projects_trigger = vcx.debug_bounds("sidebar-submenu-projects").unwrap();
+    vcx.simulate_click(projects_trigger.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("r i g u p");
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("sidebar-project-item-rigup").is_some());
+    assert!(vcx.debug_bounds("sidebar-project-item-bigup").is_none());
+}
+
 /// OWE-900: Orca 이관 직후(16개 프로젝트·122개 이상 워크트리·세션 없음)에도 워크트리 행이
 /// 평문 1줄이 아니라 카드(상태·브랜치·들여쓰기)로 렌더되고, 16개 프로젝트가 모두 보인다.
 ///

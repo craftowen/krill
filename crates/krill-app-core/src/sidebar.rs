@@ -81,6 +81,9 @@ actions!(
 );
 
 const KEY_CONTEXT: &str = "Sidebar";
+/// 입력창(`Input`)·드롭다운 메뉴(`PopupMenu`)가 포커스를 가질 때는 사이드바 단일 키 단축키가
+/// 글자 입력(`r`, `p`, `o`, `v`, `c`, `z` 등)을 가로채지 못하게 제외한다.
+const KEY_BINDING_CONTEXT: &str = "Sidebar && !Input && !PopupMenu";
 /// 기본 세션·프로젝트 행 높이. 상세 카드는 가변 높이 목록에서 별도로 측정한다.
 const ROW_HEIGHT: f32 = 32.;
 /// 프로젝트(저장소·폴더·그룹) 아래 워크트리·세션 행의 들여쓰기(px).
@@ -98,7 +101,7 @@ const POLL_INTERVAL_INACTIVE: Duration = Duration::from_millis(2000);
 /// 사이드바가 포커스를 가졌을 때의 키(↑↓ 이동, Enter 열기·새 터미널, ←→ 접기, p 핀, r/F2 이름 변경,
 /// o/v/c/z Open in, ⌥⌘1~4 새 에이전트, Esc 터미널로).
 pub fn bind_keys(cx: &mut App) {
-    let ctx = Some(KEY_CONTEXT);
+    let ctx = Some(KEY_BINDING_CONTEXT);
     cx.bind_keys([
         KeyBinding::new("up", SelectPrev, ctx),
         KeyBinding::new("down", SelectNext, ctx),
