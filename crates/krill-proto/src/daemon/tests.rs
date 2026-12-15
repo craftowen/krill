@@ -1413,6 +1413,25 @@ fn spawn_flock_holder(lock_path: &Path, ignore_term: bool) -> std::process::Chil
 }
 
 #[cfg(unix)]
+fn wait_for_flock_holder(sock: &Path, lock: &Path, pid: u32) {
+    let started = Instant::now();
+    loop {
+        let locked = socket_lock_held(sock);
+        let file_pid = std::fs::read_to_string(lock)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        if locked && file_pid == Some(pid) {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "flock holder {pid} did not lock and write pid (locked={locked}, file_pid={file_pid:?})"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn recover_wedged_lock_terminates_via_term_and_kill_fallback_but_refuses_unverified() {
     let d = dir("recover-wedged");
@@ -1422,11 +1441,7 @@ fn recover_wedged_lock_terminates_via_term_and_kill_fallback_but_refuses_unverif
 
     // 1) Refuses to kill unverified process (e.g. krill-holder or non-krilld).
     let mut unverified = spawn_flock_holder(&lock, false);
-    let wait_deadline = Instant::now() + Duration::from_secs(5);
-    while !socket_lock_held(&sock) {
-        assert!(Instant::now() < wait_deadline, "flock holder did not lock");
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_flock_holder(&sock, &lock, unverified.id());
     let recovered = recover_wedged_lock_with(
         &sock,
         &lock,
@@ -1444,11 +1459,7 @@ fn recover_wedged_lock_terminates_via_term_and_kill_fallback_but_refuses_unverif
     // 2) Recovers via SIGTERM when verified.
     let mut termable = spawn_flock_holder(&lock, false);
     let term_pid = termable.id();
-    let wait_deadline = Instant::now() + Duration::from_secs(5);
-    while !socket_lock_held(&sock) {
-        assert!(Instant::now() < wait_deadline, "term holder did not lock");
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_flock_holder(&sock, &lock, term_pid);
     let recovered = recover_wedged_lock_with(
         &sock,
         &lock,
@@ -1468,11 +1479,7 @@ fn recover_wedged_lock_terminates_via_term_and_kill_fallback_but_refuses_unverif
     // 3) Escalates to SIGKILL when SIGTERM is ignored (deadlocked/unresponsive process).
     let mut stuck = spawn_flock_holder(&lock, true);
     let stuck_pid = stuck.id();
-    let wait_deadline = Instant::now() + Duration::from_secs(5);
-    while !socket_lock_held(&sock) {
-        assert!(Instant::now() < wait_deadline, "stuck holder did not lock");
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_flock_holder(&sock, &lock, stuck_pid);
     let recovered = recover_wedged_lock_with(
         &sock,
         &lock,
@@ -1502,11 +1509,7 @@ fn recover_wedged_lock_succeeds_when_successor_immediately_reacquires_lock() {
 
     let mut stuck = spawn_flock_holder(&lock, true);
     let stuck_pid = stuck.id();
-    let wait_deadline = Instant::now() + Duration::from_secs(5);
-    while !socket_lock_held(&sock) {
-        assert!(Instant::now() < wait_deadline, "stuck holder did not lock");
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_flock_holder(&sock, &lock, stuck_pid);
 
     // Live krill-holder reaps the killed krilld and immediately respawns a successor that
     // re-acquires <socket>.lock before the caller's next poll tick.
