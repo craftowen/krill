@@ -7438,7 +7438,7 @@ impl Shell {
         self.change_with_policy(save, close::Policy::Preserve, cx, f);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn change_with_launcher(
         &mut self,
         bot_id: Option<krill_proto::bots::BotId>,
