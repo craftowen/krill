@@ -3631,7 +3631,14 @@ fn chat_poll_discovers_claude_from_process_record_when_transcript_closed() {
         .env("TZ", "UTC")
         .output()
         .unwrap();
+    assert!(
+        ps_out.status.success(),
+        "ps failed for pid {pid}: status={:?} stderr={:?}",
+        ps_out.status,
+        String::from_utf8_lossy(&ps_out.stderr)
+    );
     let birth = String::from_utf8_lossy(&ps_out.stdout).trim().to_owned();
+    assert!(!birth.is_empty(), "ps returned empty lstart for pid {pid}");
     fs::write(
         sessions_dir.join(format!("{pid}.json")),
         serde_json::json!({
@@ -3688,6 +3695,33 @@ fn chat_poll_discovers_claude_from_process_record_when_transcript_closed() {
         .unwrap();
 
     let poll = reg.chat_poll(SessionId(88), 0);
+    let failure_diag = (!poll.bound).then(|| {
+        let (exited, closed, detail) = {
+            let st = lock(&reg.state);
+            (
+                st.exited.get(&SessionId(88)).copied(),
+                st.sessions
+                    .get(&SessionId(88))
+                    .map(|e| e.session.is_closed()),
+                st.sessions
+                    .get(&SessionId(88))
+                    .map(|e| e.session.diagnose_close()),
+            )
+        };
+        let proc_name = crate::sys::process_name(pid);
+        let start_us = crate::sys::start_us(pid);
+        let child_status = child.try_wait();
+        let ps_after = std::process::Command::new("/bin/ps")
+            .args(["-p", &pid.to_string(), "-o", "lstart="])
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+        format!(
+            "exited={exited:?} closed={closed:?} detail={detail:?} proc_name={proc_name:?} start_us={start_us:?} child={child_status:?} birth={birth:?} ps_after={ps_after:?}"
+        )
+    });
     child.kill().ok();
     child.wait().ok();
     drop(holder_link);
@@ -3696,7 +3730,7 @@ fn chat_poll_discovers_claude_from_process_record_when_transcript_closed() {
 
     assert!(
         poll.bound,
-        "chat_poll must recover Claude session identity via process record when transcript is closed: {poll:?}"
+        "chat_poll must recover Claude session identity via process record when transcript is closed: {poll:?} ({failure_diag:?})"
     );
     assert_eq!(poll.session_id, sid);
     assert_eq!(

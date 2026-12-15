@@ -491,6 +491,37 @@ impl Session {
             .is_none_or(JoinHandle::is_finished)
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn diagnose_close(&self) -> String {
+        let out_closed = lock(&self.shared.out).closed;
+        let finished = {
+            let mut slot = lock(&self.shared.reader);
+            match slot.as_ref() {
+                None => Some(None),
+                Some(h) if h.is_finished() => Some(slot.take()),
+                Some(_) => None,
+            }
+        };
+        let reader_state = match finished {
+            None => "running".to_owned(),
+            Some(None) => "none".to_owned(),
+            Some(Some(handle)) => match handle.join() {
+                Ok(Ok(())) => "ok".to_owned(),
+                Ok(Err(err)) => format!("err({err})"),
+                Err(payload) => {
+                    let msg = payload
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("<non-string panic>");
+                    format!("panic({msg})")
+                }
+            },
+        };
+        let cause = last_close_cause(close_cause_key(&self.shared));
+        format!("out_closed={out_closed} reader={reader_state} cause={cause:?}")
+    }
+
     pub(crate) fn is_paused(&self) -> bool {
         self.shared.paused.load(Ordering::SeqCst)
     }
@@ -1280,6 +1311,10 @@ impl SessionRecorder {
 }
 
 fn read_loop(shared: &Arc<Shared>, source: Source<'_>, rec: Option<Recorder>) -> io::Result<()> {
+    #[cfg(all(test, unix))]
+    let cause_key = close_cause_key(shared);
+    #[cfg(all(test, unix))]
+    clear_close_cause(cause_key);
     let mut rec = rec.map(|r| SessionRecorder::start(r, shared));
     let look = &*shared.look;
     let mut buf = vec![0u8; BATCH];
@@ -1321,7 +1356,14 @@ fn read_loop(shared: &Arc<Shared>, source: Source<'_>, rec: Option<Recorder>) ->
             .min();
         let timeout = deadline.map(|at| at.saturating_duration_since(Instant::now()));
         #[cfg(unix)]
-        let ready = read_ready(&shared.master, source, &mut buf, timeout);
+        let ready = read_ready(
+            #[cfg(test)]
+            cause_key,
+            &shared.master,
+            source,
+            &mut buf,
+            timeout,
+        );
         #[cfg(windows)]
         let ready = source.read(&mut buf, timeout);
         let Some(n) = (match ready {
@@ -1516,8 +1558,41 @@ fn seal_sync_with_resize(shared: &Shared, rec: &mut Recorder, size: WinSize) {
     }
 }
 
+#[cfg(all(test, unix))]
+type CloseCauseKey = (SessionId, usize);
+
+#[cfg(all(test, unix))]
+static LAST_CLOSE_CAUSE: OnceLock<Mutex<std::collections::HashMap<CloseCauseKey, String>>> =
+    OnceLock::new();
+
+#[cfg(all(test, unix))]
+fn close_cause_key(shared: &Arc<Shared>) -> CloseCauseKey {
+    (shared.id, Arc::as_ptr(shared).addr())
+}
+
+#[cfg(all(test, unix))]
+fn clear_close_cause(key: CloseCauseKey) {
+    if let Some(map) = LAST_CLOSE_CAUSE.get() {
+        lock(map).remove(&key);
+    }
+}
+
+#[cfg(all(test, unix))]
+fn record_close_cause(key: CloseCauseKey, cause: String) {
+    let map = LAST_CLOSE_CAUSE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    lock(map).insert(key, cause);
+}
+
+#[cfg(all(test, unix))]
+fn last_close_cause(key: CloseCauseKey) -> Option<String> {
+    LAST_CLOSE_CAUSE
+        .get()
+        .and_then(|map| lock(map).get(&key).cloned())
+}
+
 #[cfg(unix)]
 fn read_ready(
+    #[cfg(test)] cause_key: CloseCauseKey,
     master: &OwnedFd,
     halt: BorrowedFd<'_>,
     buf: &mut [u8],
@@ -1531,7 +1606,22 @@ fn read_ready(
     match poll(&mut fds, timeout.as_ref()) {
         Ok(0) | Err(Errno::INTR) => Ok(Some(0)),
         Ok(_) if HALTED.load(Ordering::SeqCst) => Ok(Some(0)),
-        Ok(_) => read_batch(master, buf),
+        Ok(_) => {
+            #[cfg(test)]
+            let revents = (fds[0].revents(), fds[1].revents());
+            let res = read_batch(master, buf);
+            #[cfg(test)]
+            if matches!(res, Ok(None)) {
+                record_close_cause(
+                    cause_key,
+                    format!(
+                        "eof master_revents={:?} halt_revents={:?}",
+                        revents.0, revents.1
+                    ),
+                );
+            }
+            res
+        }
         Err(e) => Err(e.into()),
     }
 }
