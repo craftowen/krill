@@ -50,7 +50,7 @@ pub(super) struct SplitLauncher {
     pub(super) launching: bool,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl SplitLauncher {
     pub(super) fn new(bot_id: Option<BotId>, root_folder: Option<PathBuf>) -> Self {
         Self {
@@ -232,7 +232,7 @@ impl Shell {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn register_split_launcher(
         &mut self,
         pane: PaneId,
