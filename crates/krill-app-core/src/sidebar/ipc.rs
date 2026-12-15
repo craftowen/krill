@@ -168,7 +168,7 @@ const SLOW_POLL: Duration = Duration::from_secs(1);
 /// `ok=true` 느린 폴링의 호스트별 로그 재출력 최소 간격.
 const SLOW_OK_LOG_COOLDOWN: Duration = Duration::from_secs(60);
 /// `ok=false` 장애 상태가 계속될 때 호스트별 요약 로그 재출력 최소 간격.
-const SLOW_FAILURE_RELOG_COOLDOWN: Duration = Duration::from_secs(300);
+const SLOW_FAILURE_RELOG_COOLDOWN: Duration = Duration::from_mins(30);
 /// 일시적인 단발 `ok=true` 한 번으로 장애 로그 억제를 풀지 않고 연속 성공 횟수를 요구한다.
 const FAILURE_RECOVERY_POLLS: u8 = 2;
 /// 원격 호스트의 `GitWatch` 폴링 최소 간격(로컬 Unix 소켓은 제한 없음).

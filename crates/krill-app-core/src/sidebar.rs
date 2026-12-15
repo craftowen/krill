@@ -306,7 +306,7 @@ enum Row {
 }
 
 const REMOTE_POLL_FAIL_BASE: Duration = Duration::from_secs(2);
-const REMOTE_POLL_FAIL_MAX: Duration = Duration::from_secs(60);
+const REMOTE_POLL_FAIL_MAX: Duration = Duration::from_secs(300);
 const REMOTE_POLL_SLOW_THRESHOLD: Duration = Duration::from_secs(1);
 const REMOTE_POLL_SLOW_COOLDOWN_MIN: Duration = Duration::from_secs(5);
 const REMOTE_POLL_SLOW_COOLDOWN_MAX: Duration = Duration::from_secs(30);
@@ -342,7 +342,7 @@ impl RemotePollPacing {
             }
             return;
         }
-        let shift = self.consecutive_failures.min(5);
+        let shift = self.consecutive_failures.min(8);
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         let delay = REMOTE_POLL_FAIL_BASE
             .saturating_mul(1u32 << shift)
@@ -2058,13 +2058,11 @@ impl Sidebar {
                                 }
                             });
                         let label = spec.display_name().to_owned();
-                        // Only clear failure backoff when a disconnected host actually becomes
+                        // Only clear failure backoff when a non-connected host actually becomes
                         // Connected; transient Disconnected -> Connecting probes must preserve
                         // exponential backoff so offline SSH hosts don't spin at 2s.
-                        let reconnected = matches!(
-                            entry.status,
-                            HostStatus::Disconnected | HostStatus::AuthFailed
-                        ) && status == HostStatus::Connected;
+                        let reconnected = entry.status != HostStatus::Connected
+                            && status == HostStatus::Connected;
                         changed |= entry.label != label || entry.status != status;
                         entry.label = label;
                         entry.status = status;
@@ -4603,7 +4601,8 @@ impl Sidebar {
         self.disk.poll_generation = self.disk.poll_generation.wrapping_add(1);
         self.task = None;
         self.spawn_local_polling(true, cx);
-        self.spawn_remote_polling(true, cx);
+        let force_remote = !self.forced_remote_hosts.is_empty();
+        self.spawn_remote_polling(force_remote, cx);
     }
 
     /// 특정 호스트의 스냅샷 캐시와 느린 폴링 쿨다운을 비우고 즉시 갱신한다(새 세션 생성·닫기 직후).
