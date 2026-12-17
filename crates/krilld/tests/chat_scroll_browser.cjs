@@ -239,7 +239,50 @@ async function main(){
   assert(listLayout.botsScrolledTop>200&&listLayout.lastBotVisible,'scrolling bots-list brings the 16th bot cleanly into view');
   assert(listLayout.agentMin>=64,`agent-list-row must keep >=64px height with 16 agents (got ${listLayout.agentMin})`);
   assert(listLayout.agentsScrollHeight>listLayout.agentsClientHeight+250,`agents-list must scroll vertically (${listLayout.agentsScrollHeight} vs ${listLayout.agentsClientHeight})`);
-  console.log('PASS Chromium 390x844 chat prefetch, automatic pagination, no manual earlier button, bots/agents 64px scroll layout, stable reader anchor, trusted touch, dictation stability, immediate scroll-to-bottom on submit and bulk work-process toggle');
+
+  // Real Chromium 390x844 & 320x844 verification of Active Jobs Strip + Inline Completion Card + Next Action Chips
+  for (const vw of [390, 320]) {
+   await browser('set','viewport',String(vw),'844');
+   const inlineCheck = await evaluate(`
+    const app=document.getElementById("mobile-app");
+    app.innerHTML='<div class="session screen"><main class="terminal-mount"></main></div>';
+    const root=app.querySelector("main");
+    const calls=[];
+    const el=(tag,text,cls)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;};
+    const button=(label,fn,cls)=>{const b=el("button",label,cls);b.type="button";b.addEventListener("click",fn);return b;};
+    const state={sessions:new Map([[9,{id:9,state:"Done",cwd:"/repo"}]]),connection:{phase:"ready"},drafts:new Map(),chatCache:new Map(),snapshot:{capabilities:{chat_tail:true},orchestration:{runs:[{id:"r1",title:"Parallel",status:"active",coordinator_session_id:9}],tasks:[],dispatches:[{id:"d1",run_id:"r1",worker_name:"fix-login-long-worker",agent:"claude",status:"active",started_at_ms:1000}],gates:[],questions:[]}}};
+    const items=[
+     {uid:"u1",number:15,title:"모바일 채팅 인라인 액션 카드 및 상단 진행 바 구현",status:"needs_you",last_activity_at_ms:2000,events:[{id:1,kind:"commented",text:"Worker 'fix-login' finished: unit and browser tests passed",decisions:[]}]},
+     {uid:"u2",number:16,title:"백그라운드 캐시 최적화 작업 진행 중",status:"working",last_activity_at_ms:1500,events:[]}
+    ];
+    const ctx={el,button,t:s=>s,icon:()=>el("span"),state,signal:new AbortController().signal,toast:()=>{},rpc:async req=>{calls.push(req);if(req.action==="chat_poll")return {generation:"gi",agent:"claude",bound:true,page_start:0,next_offset:2,session_state:"Done",items:[{id:"0:0",kind:"user",text:"확인해줘"},{id:"0:1",kind:"assistant",text:"완료했습니다.\\n<!-- suggestion: v0.5.9 릴리스 시작 -->\\n<!-- suggestion: 추가 테스트 보강 -->"}]};if(req.action==="bots.item.update")return {item:{...items[0],status:"done"}};return {ok:true};}};
+    const handle=window.KrillMobile.chat.mount(root,{ctx,sessionId:9,botId:"krill",botSession:true,visible:true,getBotItems:()=>items});
+    await new Promise(r=>setTimeout(r,80));
+    await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+    const strip=root.querySelector(".chat-jobs-strip");
+    const toggle=strip?.querySelector(".chat-jobs-toggle");
+    const beforeExpandedOverflow=document.documentElement.scrollWidth;
+    toggle?.click();
+    await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+    const drawerVisible=Boolean(strip?.querySelector(".chat-jobs-drawer"));
+    const afterExpandedOverflow=document.documentElement.scrollWidth;
+    const card=root.querySelector(".chat-action-card.is-completion");
+    const chips=[...root.querySelectorAll(".chat-next-chip")];
+    const doneBtn=[...(card?.querySelectorAll("button")||[])].find(b=>b.textContent==="Mark done");
+    doneBtn?.click();
+    await new Promise(r=>setTimeout(r,40));
+    const cardAfterDone=root.querySelector(".chat-action-card.is-completion");
+    handle.unmount();
+    return {vw:window.innerWidth,beforeExpandedOverflow,afterExpandedOverflow,drawerVisible,hasCard:Boolean(card),chipCount:chips.length,doneRemovedCard:!cardAfterDone,doneSent:calls.some(c=>c.action==="bots.item.update"&&c.status==="done")};
+   `);
+   assert.equal(inlineCheck.beforeExpandedOverflow, vw, `no horizontal overflow collapsed at ${vw}px (got ${inlineCheck.beforeExpandedOverflow})`);
+   assert.equal(inlineCheck.afterExpandedOverflow, vw, `no horizontal overflow expanded at ${vw}px (got ${inlineCheck.afterExpandedOverflow})`);
+   assert(inlineCheck.drawerVisible, `Active Jobs Strip drawer must expand at ${vw}px`);
+   assert(inlineCheck.hasCard, `Inline Completion Confirm Card must render in Chromium at ${vw}px`);
+   assert.equal(inlineCheck.chipCount, 2, `Next action chips must render in Chromium at ${vw}px`);
+   assert(inlineCheck.doneSent && inlineCheck.doneRemovedCard, `1-tap Mark done must send bots.item.update and dismiss card at ${vw}px`);
+  }
+  console.log('PASS Chromium 390x844 & 320x844 chat prefetch, automatic pagination, no manual earlier button, bots/agents 64px scroll layout, Active Jobs Strip + Inline Action Cards + Next Action Chips, stable reader anchor, trusted touch, dictation stability, immediate scroll-to-bottom on submit and bulk work-process toggle');
  }finally{for(const p of pending.values()){clearTimeout(p.timer);p.reject(Error('CDP closed'));}socket?.close();await browser('close').catch(()=>{});await new Promise(resolve=>server.close(resolve));}
 }
 main().catch(error=>{console.error(error);process.exitCode=1;});

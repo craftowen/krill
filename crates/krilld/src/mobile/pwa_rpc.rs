@@ -1998,12 +1998,18 @@ fn decorate_chat_page(
 ) {
     let cleared_at_ms = registry.chat_cleared_at_ms(session_id);
     let state_str = agent_state_label(registry.session_agent_state(session_id));
+    let bot_id = registry
+        .bots_if_configured()
+        .and_then(|mgr| mgr.bot_id_for_session_in(registry, session_id));
     let bot_notes =
         include_bot_notes.then(|| collect_bot_chat_notes(registry, session_id, cleared_at_ms));
     if let Some(object) = value.as_object_mut() {
         object.insert("session_state".into(), state_str.into());
         if let Some(ms) = cleared_at_ms {
             object.insert("cleared_at_ms".into(), ms.into());
+        }
+        if let Some(ref bid) = bot_id {
+            object.insert("bot_id".into(), bid.as_str().into());
         }
         if let Some(Some(notes)) = bot_notes {
             object.insert("bot_notes".into(), Value::Array(notes));

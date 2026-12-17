@@ -5459,6 +5459,7 @@ ensureBotSessionEntry(wantSid);
 if (chatMountedSid === wantSid && chatHandle) {
 chatHandle.setVisible?.(true);
 chatHandle.setQuestion?.(botLiveQuestion(wantSid));
+chatHandle.setBotItems?.(items);
 chatHandle.update?.();
 return;
 }
@@ -5469,9 +5470,28 @@ chatMountedSid = wantSid;
 chatHandle = M.chat.mount(chatStage, {
 ctx,
 sessionId: wantSid,
+botId,
 agentIcon: M.agentIcon,
 visible: true,
 botSession: true,
+getBotItems: () => items,
+onBotItemUpdated: (updated) => {
+if (!updated?.uid) return;
+const idx = items.findIndex((it) => it.uid === updated.uid);
+if (idx >= 0) items[idx] = updated;
+else items.unshift(updated);
+const bucket = botsCacheBucket(ctx, activeHostId());
+const fKey = detailFilterKey();
+const cached = bucket.details.get(fKey);
+if (cached) {
+cached.items = items;
+saveWorkspaceToLocalDb(bucket, fKey, cached);
+}
+if (!ctx.signal.aborted) {
+draw();
+load(true).catch(() => {});
+}
+},
 isSessionExited: () => isBotSessionExited(wantSid),
 getBotModel: () => getBotModelMeta(),
 loadBotModels: () => loadBotModels(),
@@ -5526,6 +5546,7 @@ onSendExited: async (text) => startOrOpenBotChat(text, { sessionId: wantSid }),
 onSwitchTerm: () => openBotTerminalSession(ctx, t, wantSid, null),
 });
 chatHandle?.setQuestion?.(botLiveQuestion(wantSid));
+chatHandle?.setBotItems?.(items);
 }
 async function startOrOpenBotChat(promptText, startOpts = {}) {
 if (!ready()) {
@@ -7721,4 +7742,5 @@ unmountChat();
 },
 };
 }
+M.botsUi = { waitingQuestion, buildDecisionNodes };
 })();

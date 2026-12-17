@@ -3051,7 +3051,8 @@ impl Shell {
             .cloned()
             .map(|prefix| super::side_chat::render_side_chat_pill(pane, &key, &prefix, cx));
 
-        let home_work = self.render_home_work(pane, &key, cx);
+        let inline_action_card = self.render_bot_inline_action_card(pane, &key, cx);
+        let home_work = self.render_active_jobs_strip(pane, &key, cx);
         let worker_dock = self.render_chat_worker_dock(pane, &key, cx);
         let ultra_narrow_toolbar = window.viewport_size().width <= px(360.)
             || self
@@ -3605,6 +3606,7 @@ impl Shell {
             .flex()
             .flex_col()
             .items_center()
+            .children(inline_action_card)
             .children(home_work)
             .children(worker_dock)
             .children(queued_strip)

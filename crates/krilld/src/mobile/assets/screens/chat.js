@@ -863,11 +863,51 @@ rest = rest.slice(0, -BOT_QUIET_MARKER.length).trimEnd();
 }
 return rest.trim() ? rest : "";
 }
+function extractChatSuggestions(raw) {
+const lines = String(raw || "").split(/\r?\n/);
+const kept = [];
+const chips = [];
+const seen = new Set();
+let inBlock = false;
+for (const line of lines) {
+const trimmed = line.trim();
+if (/^```suggestions\s*$/i.test(trimmed)) {
+inBlock = true;
+continue;
+}
+if (inBlock) {
+if (/^```\s*$/.test(trimmed)) {
+inBlock = false;
+continue;
+}
+const item = trimmed.replace(/^[-*•]\s+/, "").trim();
+if (item && !seen.has(item.toLowerCase()) && chips.length < 3) {
+seen.add(item.toLowerCase());
+chips.push(item);
+}
+continue;
+}
+const htmlMatch = trimmed.match(/^<!--\s*suggestion\s*:\s*(.+?)\s*-->$/i);
+const brkMatch = !htmlMatch ? trimmed.match(/^\[suggestion\s*:\s*(.+?)\]$/i) : null;
+const found = htmlMatch?.[1] || brkMatch?.[1];
+if (found) {
+const val = found.trim();
+if (val && !seen.has(val.toLowerCase()) && chips.length < 3) {
+seen.add(val.toLowerCase());
+chips.push(val);
+}
+continue;
+}
+kept.push(line);
+}
+return { cleanText: kept.join("\n").trimEnd(), chips };
+}
 function assistantDisplayText(item) {
 const raw = String(item?.text ?? "");
 if ((item?.kind || "assistant") !== "assistant") return raw;
 const stripped = stripQuietMarker(raw);
-return stripped === null ? raw : stripped;
+const base = stripped === null ? raw : stripped;
+return extractChatSuggestions(base).cleanText;
 }
 function isPureQuietAssistant(item) {
 return (
@@ -4746,7 +4786,379 @@ floatLiveCard = liveCard;
 floatRateBanner = rateLimitBanner;
 resize?.observe(liveCard);
 resize?.observe(rateLimitBanner);
-shell.append(history, pollStatus, searchBar, feed, skeleton, streamingDots, processToggleBtn, jumpBtn, liveCard, rateLimitBanner, composer, actionsDialog);
+const jobsStrip = el("section", undefined, "chat-jobs-strip");
+jobsStrip.hidden = true;
+let botItemsList = Array.isArray(opts.getBotItems?.()) ? opts.getBotItems() : [];
+let resolvedBotId = opts.botId || null;
+let jobsExpanded = false;
+let inlineActionIdx = 0;
+let inlineCardNode = null;
+let nextChipsNode = null;
+let botItemsFetchedAt = 0;
+const itemActionBusy = new Set();
+const canSend = () => !disposed && !state.cached && state.connection?.phase === "ready";
+function openBotItemsForChat() {
+const now = Date.now();
+const rank = { needs_you: 0, working: 1, waiting: 2, planned: 3 };
+return (Array.isArray(botItemsList) ? botItemsList : [])
+.filter((it) => {
+if (!it || !(it.status in rank)) return false;
+const until = Number(it.snoozed_until_ms || 0);
+return !(until > now);
+})
+.sort(
+(a, b) =>
+rank[a.status] - rank[b.status] ||
+Number(b.last_activity_at_ms || 0) - Number(a.last_activity_at_ms || 0) ||
+Number(b.number || 0) - Number(a.number || 0),
+);
+}
+function activeDispatchesForChat() {
+const orch = state.snapshot?.orchestration;
+if (!orch || !Array.isArray(orch.runs) || !Array.isArray(orch.dispatches)) return [];
+const runIds = new Set(
+orch.runs
+.filter((r) => Number(r.coordinator_session_id) === Number(sessionId))
+.map((r) => r.id),
+);
+if (!runIds.size) return [];
+return orch.dispatches.filter((d) => runIds.has(d.run_id) && d.status === "active");
+}
+function latestBotItemSummary(item) {
+const evs = Array.isArray(item?.events) ? item.events : [];
+for (let i = evs.length - 1; i >= 0; i--) {
+const txt = String(evs[i]?.text || "").trim();
+if (!txt || /^status\s*(?:->|:)/i.test(txt)) continue;
+return txt.length > 200 ? `${txt.slice(0, 199)}…` : txt;
+}
+const fb = String(item?.description || item?.done_means || "").trim();
+return fb.length > 200 ? `${fb.slice(0, 199)}…` : fb;
+}
+function prefillForBotItem(item) {
+const title = String(item?.title || "").trim();
+const shortTitle = title.length > 44 ? `${title.slice(0, 43)}…` : title;
+insertText(`[#${item.number} ${shortTitle}] `);
+}
+function applyUpdatedBotItem(updated) {
+if (!updated?.uid) return;
+const next = Array.isArray(botItemsList) ? botItemsList.slice() : [];
+const idx = next.findIndex((it) => it.uid === updated.uid);
+if (idx >= 0) next[idx] = updated;
+else next.unshift(updated);
+botItemsList = next;
+opts.onBotItemUpdated?.(updated);
+syncJobsAndActionCards();
+}
+async function mutateBotItem(item, payload, toastMsg) {
+if (!item?.uid || itemActionBusy.has(item.uid) || !canSend()) return;
+itemActionBusy.add(item.uid);
+syncJobsAndActionCards();
+try {
+const res = await ctx.rpc(payload);
+if (res?.item) applyUpdatedBotItem(res.item);
+if (toastMsg) ctx.toast?.(toastMsg);
+} catch (err) {
+ctx.toast?.(String(err?.message || err || t("Request failed")), "error");
+} finally {
+itemActionBusy.delete(item.uid);
+if (!disposed) syncJobsAndActionCards();
+}
+}
+async function fetchBotItemsIfStandalone() {
+if (opts.getBotItems || !resolvedBotId || !canSend()) return;
+if (Date.now() - botItemsFetchedAt < 15000) return;
+botItemsFetchedAt = Date.now();
+try {
+const res = await ctx.rpc({
+action: "bots.items",
+bot_id: resolvedBotId,
+include_closed: false,
+include_snoozed: false,
+capabilities: ["item_waiting"],
+});
+if (!disposed && Array.isArray(res?.items)) {
+botItemsList = res.items;
+syncJobsAndActionCards();
+}
+} catch {}
+}
+function renderActiveJobsStrip() {
+const openItems = openBotItemsForChat();
+const dispatches = activeDispatchesForChat();
+const total = openItems.length + dispatches.length;
+jobsStrip.replaceChildren();
+if (!total) {
+jobsStrip.hidden = true;
+return;
+}
+jobsStrip.hidden = false;
+const needsCnt = openItems.filter((it) => it.status === "needs_you").length;
+const bar = el("div", undefined, "chat-jobs-bar");
+const dot = el(
+"span",
+undefined,
+`status-dot ${needsCnt > 0 ? "waiting" : "working"}`,
+);
+const summaryLbl =
+total === 1 ? t("1 active job") : t("{0} active jobs", total);
+const pills = el("div", undefined, "chat-jobs-pills");
+for (const it of openItems.slice(0, 4)) {
+const shortTitle =
+String(it.title || "").length > 18
+? `${String(it.title).slice(0, 17)}…`
+: String(it.title || "");
+const pill = button(
+`#${it.number} ${shortTitle}`,
+() => prefillForBotItem(it),
+`chat-jobs-pill${it.status === "needs_you" ? " is-needs" : ""}`,
+);
+pill.type = "button";
+pills.append(pill);
+}
+for (const d of dispatches.slice(0, 2)) {
+const wPill = el("span", d.worker_name || d.id, "chat-jobs-pill is-worker");
+pills.append(wPill);
+}
+const toggleLbl = t(jobsExpanded ? "Collapse active jobs" : "Expand active jobs");
+const toggleBtn = button(
+jobsExpanded ? "▴" : "▾",
+() => {
+jobsExpanded = !jobsExpanded;
+renderActiveJobsStrip();
+},
+"ghost small chat-jobs-toggle",
+);
+toggleBtn.type = "button";
+toggleBtn.setAttribute("aria-expanded", String(jobsExpanded));
+toggleBtn.setAttribute("aria-label", toggleLbl);
+bar.append(dot, el("span", summaryLbl, "chat-jobs-summary"), pills, toggleBtn);
+jobsStrip.append(bar);
+if (!jobsExpanded) return;
+const drawer = el("div", undefined, "chat-jobs-drawer");
+for (const it of openItems.slice(0, 8)) {
+const row = el("div", undefined, "chat-jobs-row");
+const info = el("div", undefined, "chat-jobs-row-info");
+info.append(el("span", `#${it.number} ${it.title || ""}`, "chat-jobs-row-title"));
+const metaText = it.waiting_reason
+? `${it.status} · ${it.waiting_reason}`
+: it.status;
+info.append(el("span", metaText, "chat-jobs-row-meta muted"));
+const acts = el("div", undefined, "chat-jobs-row-actions");
+const busy = itemActionBusy.has(it.uid);
+const fuBtn = button(t("Follow up"), () => prefillForBotItem(it), "ghost small");
+fuBtn.type = "button";
+fuBtn.disabled = busy;
+const doneBtn = button(
+t("Done"),
+() =>
+mutateBotItem(
+it,
+{ action: "bots.item.update", item_id: it.uid, status: "done" },
+t("Marked #{0} done", it.number),
+),
+"secondary small",
+);
+doneBtn.type = "button";
+doneBtn.disabled = busy;
+acts.append(fuBtn, doneBtn);
+row.append(info, acts);
+drawer.append(row);
+}
+for (const d of dispatches.slice(0, 4)) {
+const row = el("div", undefined, "chat-jobs-row");
+const info = el("div", undefined, "chat-jobs-row-info");
+info.append(el("span", d.worker_name || d.id, "chat-jobs-row-title"));
+info.append(el("span", d.agent || "worker", "chat-jobs-row-meta muted"));
+row.append(info);
+drawer.append(row);
+}
+jobsStrip.append(drawer);
+}
+function syncInlineActionCards() {
+if (inlineCardNode) {
+resize?.unobserve?.(inlineCardNode);
+inlineCardNode.remove();
+inlineCardNode = null;
+}
+const needsItems = openBotItemsForChat().filter((it) => it.status === "needs_you");
+if (!needsItems.length) return;
+const total = needsItems.length;
+const idx = ((inlineActionIdx % total) + total) % total;
+inlineActionIdx = idx;
+const item = needsItems[idx];
+const busy = itemActionBusy.has(item.uid);
+const waiting = M.botsUi?.waitingQuestion?.(item) || null;
+const decNodes =
+typeof M.botsUi?.buildDecisionNodes === "function"
+? M.botsUi.buildDecisionNodes(ctx, t, {
+item,
+disabled: busy,
+ready: canSend,
+onSubmitAnswer: async (answerPayload) => {
+await mutateBotItem(item, {
+action: "bots.item.answer",
+item_id: item.uid,
+...answerPayload,
+});
+},
+onRerender: () => syncInlineActionCards(),
+})
+: [];
+const isDecision = Boolean(waiting || decNodes.length);
+const card = el(
+"article",
+undefined,
+`chat-card chat-action-card ${isDecision ? "is-decision" : "is-completion"}`,
+);
+card.dataset.itemUid = item.uid;
+const head = el("div", undefined, "chat-action-head");
+head.append(
+el("span", t(isDecision ? "Decision needed" : "Confirm done"), "chat-action-badge"),
+el("span", `#${item.number} ${item.title || ""}`, "chat-action-title"),
+);
+if (total > 1) {
+const nav = el("div", undefined, "chat-action-nav");
+const prev = button(
+"‹",
+() => {
+inlineActionIdx = (idx - 1 + total) % total;
+syncInlineActionCards();
+},
+"ghost small",
+);
+prev.type = "button";
+const next = button(
+"›",
+() => {
+inlineActionIdx = (idx + 1) % total;
+syncInlineActionCards();
+},
+"ghost small",
+);
+next.type = "button";
+nav.append(prev, el("span", `${idx + 1}/${total}`, "chat-action-step muted"), next);
+head.append(nav);
+}
+card.append(head);
+if (isDecision) {
+for (const n of decNodes) card.append(n);
+const foot = el("div", undefined, "chat-action-btns");
+const replyBtn = button(t("Reply in chat"), () => prefillForBotItem(item), "ghost small");
+replyBtn.type = "button";
+replyBtn.disabled = busy;
+const doneBtn = button(
+t("Mark done"),
+() =>
+mutateBotItem(
+item,
+{ action: "bots.item.update", item_id: item.uid, status: "done" },
+t("Marked #{0} done", item.number),
+),
+"ghost small",
+);
+doneBtn.type = "button";
+doneBtn.disabled = busy;
+foot.append(replyBtn, doneBtn);
+card.append(foot);
+} else {
+const summary = latestBotItemSummary(item);
+if (summary) card.append(el("p", summary, "chat-action-summary muted"));
+const btns = el("div", undefined, "chat-action-btns");
+const doneBtn = button(
+t("Mark done"),
+() =>
+mutateBotItem(
+item,
+{ action: "bots.item.update", item_id: item.uid, status: "done" },
+t("Marked #{0} done", item.number),
+),
+"primary small",
+);
+doneBtn.type = "button";
+doneBtn.disabled = busy;
+const changesBtn = button(
+t("Request changes"),
+() => prefillForBotItem(item),
+"secondary small",
+);
+changesBtn.type = "button";
+changesBtn.disabled = busy;
+const snoozeBtn = button(
+t("Snooze 4h"),
+() =>
+mutateBotItem(
+item,
+{
+action: "bots.item.update",
+item_id: item.uid,
+snoozed_until_ms: { set: Date.now() + 4 * 3600 * 1000 },
+},
+t("Snoozed #{0} for 4h", item.number),
+),
+"ghost small",
+);
+snoozeBtn.type = "button";
+snoozeBtn.disabled = busy;
+btns.append(doneBtn, changesBtn, snoozeBtn);
+card.append(btns);
+}
+const anchorBefore =
+(fallbackPermCard?.parentElement === feed ? fallbackPermCard : null) ||
+(optimisticCard?.parentElement === feed ? optimisticCard : null);
+if (anchorBefore) feed.insertBefore(card, anchorBefore);
+else feed.append(card);
+resize?.observe?.(card);
+inlineCardNode = card;
+}
+function syncNextActionChips() {
+if (nextChipsNode) {
+resize?.unobserve?.(nextChipsNode);
+nextChipsNode.remove();
+nextChipsNode = null;
+}
+if (isWorkingSession() || liveQuestion || !entry.items.length) return;
+let latestAssistant = null;
+for (let i = entry.items.length - 1; i >= 0; i--) {
+const it = entry.items[i];
+if (it.kind === "assistant" && !isPureQuietAssistant(it)) {
+latestAssistant = it;
+break;
+}
+if (it.kind === "user") break;
+}
+if (!latestAssistant) return;
+const { chips } = extractChatSuggestions(latestAssistant.text);
+if (!chips.length) return;
+const wrap = el("div", undefined, "chat-next-chips");
+wrap.setAttribute("role", "group");
+wrap.setAttribute("aria-label", t("Next actions"));
+for (const promptText of chips) {
+const chip = button(
+promptText,
+() => {
+if (!active() || !canSend()) return;
+dispatchPrompt({ text: promptText, photos: [], steer: false, fromDraft: false });
+},
+"secondary small chat-next-chip",
+);
+chip.type = "button";
+wrap.append(chip);
+}
+const anchorBefore =
+(inlineCardNode?.parentElement === feed ? inlineCardNode : null) ||
+(fallbackPermCard?.parentElement === feed ? fallbackPermCard : null) ||
+(optimisticCard?.parentElement === feed ? optimisticCard : null);
+if (anchorBefore) feed.insertBefore(wrap, anchorBefore);
+else feed.append(wrap);
+resize?.observe?.(wrap);
+nextChipsNode = wrap;
+}
+function syncJobsAndActionCards() {
+renderActiveJobsStrip();
+syncInlineActionCards();
+syncNextActionChips();
+}
+shell.append(history, pollStatus, searchBar, jobsStrip, feed, skeleton, streamingDots, processToggleBtn, jumpBtn, liveCard, rateLimitBanner, composer, actionsDialog);
 root.replaceChildren(shell);
 // Only a complete live terminal screen supplies an answer target. Historical cards stay inert.
 let liveQuestion = null,
@@ -5580,6 +5992,8 @@ if (!node) continue;
 const cls = String(node.className || "");
 if (
 cls.includes("chat-bot-note") ||
+cls.includes("chat-action-card") ||
+cls.includes("chat-next-chips") ||
 cls.includes("chat-unread-divider") ||
 cls.includes("chat-empty") ||
 cls.includes("chat-optimistic") ||
@@ -6182,6 +6596,7 @@ syncLiveCardVisibility();
 syncOptimistic();
 if (incremental && ((entry.botNotes && entry.botNotes.length) || botNoteCards.size))
 syncBotNotes();
+syncJobsAndActionCards();
 skeleton.hidden = !(
 !entry.loaded &&
 !entry.items.length &&
@@ -7281,6 +7696,10 @@ const firstUnread = entry.items.find(
 );
 if (firstUnread) entry.unreadFromId ||= firstUnread.id;
 }
+if (typeof res.bot_id === "string" && res.bot_id) {
+resolvedBotId = res.bot_id;
+fetchBotItemsIfStandalone();
+}
 if (typeof res.next_offset === "number") entry.offset = res.next_offset;
 if (fromPush && subscribed) {
 subscribedOffset = entry.offset;
@@ -7846,6 +8265,10 @@ pollNow,
 refreshStatus,
 setQuestion,
 openQuestion,
+setBotItems(nextItems) {
+botItemsList = Array.isArray(nextItems) ? nextItems : [];
+if (!disposed) syncJobsAndActionCards();
+},
 setVisible(next) {
 const changed = visible !== !!next;
 visible = !!next;
@@ -7864,6 +8287,7 @@ pollQueued = true;
 if (picker && picker.scope !== scope()) closeSuggestions();
 updateStatus();
 updateComposer();
+syncJobsAndActionCards();
 syncChatSubscription();
 pollNow(); refreshStatus();
 },

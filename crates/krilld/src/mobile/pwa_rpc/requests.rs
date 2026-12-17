@@ -11,6 +11,8 @@ struct MobileRunSummary<'a> {
     id: &'a str,
     title: &'a str,
     status: RunStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coordinator_session_id: Option<u64>,
 }
 
 #[derive(serde::Serialize)]
@@ -19,6 +21,40 @@ struct MobileTaskSummary<'a> {
     run_id: &'a str,
     title: &'a str,
     status: TaskStatus,
+}
+
+#[derive(serde::Serialize)]
+struct MobileDispatchSummary<'a> {
+    id: &'a str,
+    run_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_id: Option<&'a str>,
+    worker_name: &'a str,
+    agent: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<u64>,
+    status: DispatchStatus,
+    started_at_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ended_at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<String>,
+}
+
+fn cap_dispatch_summary(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for (idx, ch) in trimmed.chars().enumerate() {
+        if idx >= 180 {
+            out.push('…');
+            break;
+        }
+        out.push(if ch == '\n' || ch == '\r' { ' ' } else { ch });
+    }
+    Some(out)
 }
 
 fn run_active(store: &OrchestrationStore, id: &str) -> bool {
@@ -89,6 +125,7 @@ pub(super) fn snapshot(store: &OrchestrationStore) -> Value {
             id: &r.id,
             title: &r.title,
             status: r.status,
+            coordinator_session_id: r.coordinator_session_id,
         })
         .collect();
     let tasks: Vec<_> = store
@@ -102,7 +139,24 @@ pub(super) fn snapshot(store: &OrchestrationStore) -> Value {
             status: t.status,
         })
         .collect();
-    json!({"runs":runs,"tasks":tasks,"gates":gates,"questions":questions})
+    let dispatches: Vec<_> = store
+        .dispatches
+        .iter()
+        .filter(|d| active_runs.contains(d.run_id.as_str()))
+        .map(|d| MobileDispatchSummary {
+            id: &d.id,
+            run_id: &d.run_id,
+            task_id: d.task_id.as_deref(),
+            worker_name: &d.worker_name,
+            agent: &d.agent,
+            session_id: d.session_id,
+            status: d.status,
+            started_at_ms: d.started_at_ms,
+            ended_at_ms: d.ended_at_ms,
+            summary: d.summary.as_deref().and_then(cap_dispatch_summary),
+        })
+        .collect();
+    json!({"runs":runs,"tasks":tasks,"dispatches":dispatches,"gates":gates,"questions":questions})
 }
 
 #[cfg(test)]
@@ -175,7 +229,7 @@ mod tests {
         for status in [RunStatus::Completed, RunStatus::Archived] {
             store.runs.first_mut().unwrap().status = status;
             let data = snapshot(&store);
-            for key in ["runs", "tasks", "questions", "gates"] {
+            for key in ["runs", "tasks", "dispatches", "questions", "gates"] {
                 assert!(data[key].as_array().unwrap().is_empty(), "{key}");
             }
         }
@@ -275,7 +329,7 @@ mod tests {
         assert_eq!(
             data["runs"],
             json!([
-                {"id": active_first.id, "title": "First active", "status": "active"},
+                {"id": active_first.id, "title": "First active", "status": "active", "coordinator_session_id": 7},
                 {"id": active_second.id, "title": "Second active", "status": "active"},
             ])
         );
@@ -287,6 +341,7 @@ mod tests {
                 {"id": task_c.id, "run_id": active_second.id, "title": "Verify mobile", "status": "ready"},
             ])
         );
+        assert_eq!(data["dispatches"], json!([]));
         assert_eq!(data["gates"], json!([gate]));
         assert_eq!(data["questions"], json!([question]));
 
