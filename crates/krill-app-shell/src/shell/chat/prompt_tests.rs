@@ -1913,6 +1913,8 @@ fn daemon2_and_chat3_bot_chat_prompt_rpc_errors_fallback_and_starting_guard(
         created_at_ms: 1_700_000_000_001,
         kind: BotSessionKind::Home,
         last_error: Some("Claude auth expired".into()),
+        last_message: None,
+        last_activity_at_ms: 0,
     };
     let row = krill_bots_ui::bots::rpc::sidebar_snapshot(&[cfg], &[], &[], &[summary])
         .bots

@@ -1882,6 +1882,8 @@ impl View {
                                 created_at_ms: now_unix_ms(),
                                 kind: krill_proto::bots::BotSessionKind::Home,
                                 last_error: None,
+                                last_message: None,
+                                last_activity_at_ms: 0,
                             });
                         }
                         this.emit_sessions_changed(cx);
@@ -2108,6 +2110,8 @@ impl View {
                                 created_at_ms: now_unix_ms(),
                                 kind: krill_proto::bots::BotSessionKind::Home,
                                 last_error: None,
+                                last_message: None,
+                                last_activity_at_ms: 0,
                             });
                         }
                         this.emit_sessions_changed(cx);
@@ -3934,6 +3938,8 @@ mod host_switch_tests {
                         created_at_ms: 1_700_000_000_000,
                         kind: krill_proto::bots::BotSessionKind::Home,
                         last_error: None,
+                        last_message: None,
+                        last_activity_at_ms: 0,
                     });
                     Ok(BotRpcResponse::SessionStarted {
                         bot_id: bot_id.clone(),

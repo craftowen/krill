@@ -383,6 +383,25 @@ struct RuntimeCallbacks {
 /// `bindings_io_lock -> sessions -> turn_controls -> turn_meta`.
 type GroupLaunchLocks = Mutex<HashMap<(BotId, String, String), Arc<Mutex<()>>>>;
 
+const MESSAGE_PREVIEW_CACHE_CAP: usize = 256;
+const MESSAGE_PREVIEW_RECHECK_INTERVAL: Duration = Duration::from_secs(15);
+const MESSAGE_PREVIEW_UNBOUND_RETRY: Duration = Duration::from_secs(5);
+
+type PreviewFileStamp = Option<(Option<SystemTime>, u64)>;
+
+#[derive(Debug, Clone)]
+struct MessagePreviewCacheEntry {
+    checked_at: Instant,
+    cleared_at_ms: Option<u64>,
+    transcript_path: Option<String>,
+    transcript_agent: String,
+    transcript_session_id: String,
+    file_stamp: PreviewFileStamp,
+    wal_stamp: PreviewFileStamp,
+    preview: Option<String>,
+    file_mtime_ms: u64,
+}
+
 struct RuntimeInner {
     bots_root: Option<PathBuf>,
     bindings_io_lock: Mutex<()>,
@@ -393,6 +412,7 @@ struct RuntimeInner {
     turn_meta: Mutex<HashMap<SessionId, SessionTurnMeta>>,
     taken_over_sessions: Mutex<HashSet<SessionId>>,
     recently_reset_home: Mutex<VecDeque<(SessionId, BotId)>>,
+    message_preview_cache: Mutex<HashMap<SessionId, MessagePreviewCacheEntry>>,
     callbacks: Mutex<Option<RuntimeCallbacks>>,
     #[cfg(all(test, unix))]
     title_cli_override: Mutex<Option<PathBuf>>,
@@ -410,6 +430,7 @@ impl Default for RuntimeInner {
             turn_meta: Mutex::new(HashMap::new()),
             taken_over_sessions: Mutex::new(HashSet::new()),
             recently_reset_home: Mutex::new(VecDeque::new()),
+            message_preview_cache: Mutex::new(HashMap::new()),
             callbacks: Mutex::new(None),
             #[cfg(all(test, unix))]
             title_cli_override: Mutex::new(None),
@@ -1523,7 +1544,7 @@ impl BotRuntime {
         agent_by_bot: Option<&HashMap<BotId, String>>,
     ) -> Vec<BotSessionSummary> {
         // Canonical lock order: sessions -> turn_meta (MB-01).
-        let snapshot: Vec<(SessionId, BotSessionBinding, Option<FailedTurnState>, u64)> = {
+        let snapshot: Vec<_> = {
             let sessions = lock(&self.inner.sessions);
             let meta_map = lock(&self.inner.turn_meta);
             sessions
@@ -1533,84 +1554,98 @@ impl BotRuntime {
                     let meta = meta_map.get(&sid);
                     let failed_turn = meta.and_then(|m| m.failed_turn.clone());
                     let last_activity_at_ms = meta.map_or(0, |m| m.last_activity_at_ms);
-                    (sid, b.clone(), failed_turn, last_activity_at_ms)
+                    let last_reply = meta.and_then(|m| m.last_reply.clone());
+                    (sid, b.clone(), failed_turn, last_activity_at_ms, last_reply)
                 })
                 .collect()
         };
         let mut any_cleared = false;
         let mut out: Vec<BotSessionSummary> = snapshot
             .into_iter()
-            .map(|(session_id, b, failed_turn, last_activity_at_ms)| {
-                let live = registry.is_bot_session_live(session_id);
-                let last_error = if let Some(ft) = failed_turn {
-                    if live && Self::is_startup_failure(&ft) {
-                        let canonical_agent = agent_by_bot
-                            .and_then(|map| map.get(&b.bot_id).cloned())
-                            .or_else(|| {
-                                registry
-                                    .session_agent_profile(session_id)
-                                    .map(|a| krill_proto::agent::canonical_id(&a).to_owned())
-                            })
-                            .or_else(|| {
-                                registry
-                                    .mobile_session_status_nonblocking(session_id)
-                                    .map(|s| s.agent)
-                                    .filter(|a| !a.is_empty())
-                                    .map(|a| krill_proto::agent::canonical_id(&a).to_owned())
-                            })
-                            .unwrap_or_default();
-                        let err_text = ft.error_text.as_deref().unwrap_or("");
-                        if Self::session_recovered_from_startup_failure_or_state(
-                            registry,
-                            session_id,
-                            &canonical_agent,
-                            err_text,
-                        ) {
-                            let mut meta_map = lock(&self.inner.turn_meta);
-                            if let Some(meta) = meta_map.get_mut(&session_id)
-                                && meta.failed_turn.as_ref() == Some(&ft)
-                            {
-                                meta.failed_turn = None;
-                                any_cleared = true;
+            .map(
+                |(session_id, b, failed_turn, last_activity_at_ms, stored_reply)| {
+                    let live = registry.is_bot_session_live(session_id);
+                    let last_error = if let Some(ft) = failed_turn {
+                        if live && Self::is_startup_failure(&ft) {
+                            let canonical_agent = agent_by_bot
+                                .and_then(|map| map.get(&b.bot_id).cloned())
+                                .or_else(|| {
+                                    registry
+                                        .session_agent_profile(session_id)
+                                        .map(|a| krill_proto::agent::canonical_id(&a).to_owned())
+                                })
+                                .or_else(|| {
+                                    registry
+                                        .mobile_session_status_nonblocking(session_id)
+                                        .map(|s| s.agent)
+                                        .filter(|a| !a.is_empty())
+                                        .map(|a| krill_proto::agent::canonical_id(&a).to_owned())
+                                })
+                                .unwrap_or_default();
+                            let err_text = ft.error_text.as_deref().unwrap_or("");
+                            if Self::session_recovered_from_startup_failure_or_state(
+                                registry,
+                                session_id,
+                                &canonical_agent,
+                                err_text,
+                            ) {
+                                let mut meta_map = lock(&self.inner.turn_meta);
+                                if let Some(meta) = meta_map.get_mut(&session_id)
+                                    && meta.failed_turn.as_ref() == Some(&ft)
+                                {
+                                    meta.failed_turn = None;
+                                    any_cleared = true;
+                                }
+                                None
+                            } else {
+                                ft.error_text
                             }
-                            None
                         } else {
                             ft.error_text
                         }
                     } else {
-                        ft.error_text
+                        None
+                    };
+                    let pid = registry.session_pid(session_id).unwrap_or(b.pid);
+                    // A-08: Synchronize `working` with live agent status so a finished turn whose
+                    // `AgentState::Done` already settled after `last_activity_at_ms` never leaves a
+                    // stale working spinner in the desktop sidebar or mobile header.
+                    let settled_done = b.owner_turn_pending
+                        && !registry.agent_working(session_id)
+                        && registry
+                            .mobile_session_status_nonblocking(session_id)
+                            .is_some_and(|st| {
+                                st.state == krill_proto::control::AgentState::Done
+                                    && st.source.is_some()
+                                    && last_activity_at_ms > 0
+                                    && (st.since_unix_ns / 1_000_000) > last_activity_at_ms
+                            });
+                    let working = live && b.owner_turn_pending && !settled_done;
+                    let (last_message, preview_mtime_ms) =
+                        self.inner.resolve_latest_message_preview(
+                            registry,
+                            session_id,
+                            stored_reply.as_deref(),
+                            b.last_prompt.as_deref(),
+                            last_activity_at_ms,
+                        );
+                    let effective_activity_at_ms = last_activity_at_ms.max(preview_mtime_ms);
+                    BotSessionSummary {
+                        session_id,
+                        bot_id: b.bot_id,
+                        link_id: b.link_id,
+                        pid,
+                        live,
+                        working,
+                        label: b.label,
+                        created_at_ms: b.created_at_ms,
+                        kind: b.kind,
+                        last_error,
+                        last_message,
+                        last_activity_at_ms: effective_activity_at_ms,
                     }
-                } else {
-                    None
-                };
-                let pid = registry.session_pid(session_id).unwrap_or(b.pid);
-                // A-08: Synchronize `working` with live agent status so a finished turn whose
-                // `AgentState::Done` already settled after `last_activity_at_ms` never leaves a
-                // stale working spinner in the desktop sidebar or mobile header.
-                let settled_done = b.owner_turn_pending
-                    && !registry.agent_working(session_id)
-                    && registry
-                        .mobile_session_status_nonblocking(session_id)
-                        .is_some_and(|st| {
-                            st.state == krill_proto::control::AgentState::Done
-                                && st.source.is_some()
-                                && last_activity_at_ms > 0
-                                && (st.since_unix_ns / 1_000_000) > last_activity_at_ms
-                        });
-                let working = live && b.owner_turn_pending && !settled_done;
-                BotSessionSummary {
-                    session_id,
-                    bot_id: b.bot_id,
-                    link_id: b.link_id,
-                    pid,
-                    live,
-                    working,
-                    label: b.label,
-                    created_at_ms: b.created_at_ms,
-                    kind: b.kind,
-                    last_error,
-                }
-            })
+                },
+            )
             .collect();
         if any_cleared {
             self.inner.persist_bindings();
@@ -4087,6 +4122,7 @@ impl BotRuntime {
         };
         lock(&self.inner.turn_controls).remove(&session_id);
         lock(&self.inner.turn_meta).remove(&session_id);
+        lock(&self.inner.message_preview_cache).remove(&session_id);
         if let Some(b) = binding
             && let Some(token) = b.launch_token
         {
@@ -5781,6 +5817,7 @@ impl BotRuntime {
             lock(&self.inner.taken_over_sessions).remove(&session_id);
             sessions.remove(&session_id)
         };
+        lock(&self.inner.message_preview_cache).remove(&session_id);
         if let Some(binding) = removed {
             if let Some(token) = binding.launch_token {
                 relay.revoke_token(&token);
@@ -6634,6 +6671,130 @@ impl RuntimeInner {
         recent_chats::select_recent_chats(candidates, exclude_session_id, now_ms)
     }
 
+    fn resolve_latest_message_preview(
+        &self,
+        registry: &Registry,
+        session_id: SessionId,
+        stored_reply: Option<&str>,
+        stored_prompt: Option<&str>,
+        last_activity_at_ms: u64,
+    ) -> (Option<String>, u64) {
+        let cleared_at_ms = registry.chat_cleared_at_ms(session_id);
+        let fallback = || {
+            fallback_message_preview(
+                stored_reply,
+                stored_prompt,
+                last_activity_at_ms,
+                cleared_at_ms,
+            )
+        };
+        let cached = lock(&self.message_preview_cache).get(&session_id).cloned();
+        if let Some(entry) = cached
+            && entry.cleared_at_ms == cleared_at_ms
+        {
+            if let Some(ref path_str) = entry.transcript_path {
+                let (file_stamp, wal_stamp, file_mtime_ms) =
+                    transcript_file_stamps(std::path::Path::new(path_str));
+                if file_stamp == entry.file_stamp && wal_stamp == entry.wal_stamp {
+                    if entry.checked_at.elapsed() < MESSAGE_PREVIEW_RECHECK_INTERVAL {
+                        return (entry.preview.or_else(fallback), entry.file_mtime_ms);
+                    }
+                } else if file_stamp.is_some() {
+                    let preview =
+                        if cleared_at_ms.is_some_and(|c| file_mtime_ms > 0 && file_mtime_ms <= c) {
+                            None
+                        } else {
+                            let resolved = krill_proto::agent_history::ChatPollSnapshot {
+                                agent: entry.transcript_agent.clone(),
+                                session_id: entry.transcript_session_id.clone(),
+                                transcript_path: path_str.clone(),
+                                bound: true,
+                                ..krill_proto::agent_history::ChatPollSnapshot::default()
+                            };
+                            poll_latest_message_from_resolved(resolved)
+                        };
+                    self.store_message_preview_cache(
+                        session_id,
+                        MessagePreviewCacheEntry {
+                            checked_at: Instant::now(),
+                            cleared_at_ms,
+                            transcript_path: Some(path_str.clone()),
+                            transcript_agent: entry.transcript_agent,
+                            transcript_session_id: entry.transcript_session_id,
+                            file_stamp,
+                            wal_stamp,
+                            preview: preview.clone(),
+                            file_mtime_ms,
+                        },
+                    );
+                    return (preview.or_else(fallback), file_mtime_ms);
+                }
+            } else if entry.checked_at.elapsed() < MESSAGE_PREVIEW_UNBOUND_RETRY {
+                return (fallback(), 0);
+            }
+        }
+
+        let resolved = registry.resolve_chat_transcript(session_id);
+        if resolved.bound && !resolved.transcript_path.is_empty() {
+            let path = std::path::Path::new(&resolved.transcript_path);
+            let (file_stamp, wal_stamp, file_mtime_ms) = transcript_file_stamps(path);
+            let transcript_path = resolved.transcript_path.clone();
+            let transcript_agent = resolved.agent.clone();
+            let transcript_session_id = resolved.session_id.clone();
+            let preview = if cleared_at_ms.is_some_and(|c| file_mtime_ms > 0 && file_mtime_ms <= c)
+            {
+                None
+            } else {
+                poll_latest_message_from_resolved(resolved)
+            };
+            self.store_message_preview_cache(
+                session_id,
+                MessagePreviewCacheEntry {
+                    checked_at: Instant::now(),
+                    cleared_at_ms,
+                    transcript_path: Some(transcript_path),
+                    transcript_agent,
+                    transcript_session_id,
+                    file_stamp,
+                    wal_stamp,
+                    preview: preview.clone(),
+                    file_mtime_ms,
+                },
+            );
+            (preview.or_else(fallback), file_mtime_ms)
+        } else {
+            self.store_message_preview_cache(
+                session_id,
+                MessagePreviewCacheEntry {
+                    checked_at: Instant::now(),
+                    cleared_at_ms,
+                    transcript_path: None,
+                    transcript_agent: String::new(),
+                    transcript_session_id: String::new(),
+                    file_stamp: None,
+                    wal_stamp: None,
+                    preview: None,
+                    file_mtime_ms: 0,
+                },
+            );
+            (fallback(), 0)
+        }
+    }
+
+    fn store_message_preview_cache(&self, session_id: SessionId, entry: MessagePreviewCacheEntry) {
+        let mut cache = lock(&self.message_preview_cache);
+        if cache.len() >= MESSAGE_PREVIEW_CACHE_CAP
+            && !cache.contains_key(&session_id)
+            && let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, v)| v.checked_at)
+                .map(|(&k, _)| k)
+        {
+            cache.remove(&oldest);
+        }
+        cache.insert(session_id, entry);
+    }
+
     /// Writes extracted fallback replies into `turn_meta` under canonical `sessions -> turn_meta`
     /// lock order, skipping any session removed concurrently while polling disk so dead sessions
     /// are never resurrected in `turn_meta`.
@@ -6949,6 +7110,190 @@ fn last_non_quiet_assistant_text(items: &[krill_proto::agent_history::ChatItem])
             .trim();
         (!cleaned.is_empty()).then(|| cleaned.to_owned())
     })
+}
+
+fn transcript_file_stamps(path: &std::path::Path) -> (PreviewFileStamp, PreviewFileStamp, u64) {
+    let stat = |p: &std::path::Path| -> (PreviewFileStamp, u64) {
+        let Ok(meta) = fs::metadata(p) else {
+            return (None, 0);
+        };
+        let modified = meta.modified().ok();
+        let mtime_ms = modified
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+            .unwrap_or(0);
+        (Some((modified, meta.len())), mtime_ms)
+    };
+    let (file_stamp, file_mtime_ms) = stat(path);
+    let is_db = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("db"));
+    if is_db {
+        let mut wal_os = path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let (wal_stamp, wal_mtime_ms) = stat(std::path::Path::new(&wal_os));
+        (file_stamp, wal_stamp, file_mtime_ms.max(wal_mtime_ms))
+    } else {
+        (file_stamp, None, file_mtime_ms)
+    }
+}
+
+fn format_message_preview(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    for (line_idx, raw_line) in raw.lines().enumerate() {
+        let mut line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('#') {
+            line = rest.trim_start_matches('#').trim_start();
+        } else if let Some(rest) = line.strip_prefix("> ") {
+            line = rest.trim_start();
+        } else if let Some(rest) = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| line.strip_prefix("+ "))
+        {
+            line = rest.trim_start();
+        }
+        if line.is_empty() {
+            continue;
+        }
+        if line_idx > 0 && !out.is_empty() && !out.ends_with(' ') {
+            out.push(' ');
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let Some(&ch) = chars.get(i) else {
+                break;
+            };
+            if ch == '['
+                && let Some(rel_close) = chars
+                    .get(i + 1..)
+                    .and_then(|s| s.iter().position(|&c| c == ']'))
+            {
+                let cb = i + 1 + rel_close;
+                if chars.get(cb + 1) == Some(&'(')
+                    && let Some(rel_paren) = chars
+                        .get(cb + 2..)
+                        .and_then(|s| s.iter().position(|&c| c == ')'))
+                {
+                    if let Some(label) = chars.get(i + 1..cb) {
+                        for &lc in label {
+                            if !matches!(lc, '`' | '*' | '~') {
+                                out.push(lc);
+                            }
+                        }
+                    }
+                    i = cb + 2 + rel_paren + 1;
+                    continue;
+                }
+            }
+            if !matches!(ch, '`' | '*' | '~') {
+                out.push(ch);
+            }
+            i += 1;
+        }
+    }
+    let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(max_chars).collect()
+}
+
+fn last_visible_chat_message(items: &[krill_proto::agent_history::ChatItem]) -> Option<String> {
+    items.iter().rev().find_map(|item| match item.kind {
+        ChatItemKind::Assistant => {
+            let cleaned = krill_proto::bots::strip_quiet_marker(&item.text)
+                .unwrap_or(&item.text)
+                .trim();
+            let preview = format_message_preview(cleaned, recent_chats::RECENT_CHATS_REPLY_CHARS);
+            (!preview.is_empty()).then_some(preview)
+        }
+        ChatItemKind::User => {
+            let cleaned = title_gen::strip_launch_preamble_from_prompt(&item.text)?;
+            let preview = format_message_preview(&cleaned, recent_chats::RECENT_CHATS_REPLY_CHARS);
+            (!preview.is_empty()).then_some(preview)
+        }
+        _ => None,
+    })
+}
+
+fn fallback_message_preview(
+    stored_reply: Option<&str>,
+    stored_prompt: Option<&str>,
+    last_activity_at_ms: u64,
+    cleared_at_ms: Option<u64>,
+) -> Option<String> {
+    if let Some(cleared) = cleared_at_ms
+        && last_activity_at_ms <= cleared
+    {
+        return None;
+    }
+    if let Some(reply) = stored_reply {
+        let preview = format_message_preview(reply, recent_chats::RECENT_CHATS_REPLY_CHARS);
+        if !preview.is_empty() {
+            return Some(preview);
+        }
+    }
+    if let Some(prompt) = stored_prompt
+        && let Some(cleaned) = title_gen::strip_launch_preamble_from_prompt(prompt)
+    {
+        let preview = format_message_preview(&cleaned, recent_chats::RECENT_CHATS_REPLY_CHARS);
+        if !preview.is_empty() {
+            return Some(preview);
+        }
+    }
+    None
+}
+
+fn poll_latest_message_from_resolved(
+    resolved: krill_proto::agent_history::ChatPollSnapshot,
+) -> Option<String> {
+    const BOT_CHAT_LOG_TAIL_WINDOW: u64 = 512 * 1024;
+    const BOT_CHAT_LOG_MAX_PAGES: usize = 16;
+
+    if !resolved.bound || resolved.transcript_path.is_empty() {
+        return None;
+    }
+    if chat_log::is_bot_chat_log_session_id(&resolved.session_id) {
+        let path = std::path::Path::new(&resolved.transcript_path);
+        let file_len = fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| !m.file_type().is_symlink() && m.file_type().is_file())?
+            .len();
+        let mut offset = file_len.saturating_sub(BOT_CHAT_LOG_TAIL_WINDOW);
+        if offset > 0 {
+            use std::io::{BufRead as _, Seek as _, SeekFrom};
+            let mut file = fs::File::open(path).ok()?;
+            file.seek(SeekFrom::Start(offset)).ok()?;
+            let mut reader = io::BufReader::new(file);
+            let mut discard = Vec::new();
+            let skipped = reader.read_until(b'\n', &mut discard).ok()?;
+            offset = offset.saturating_add(u64::try_from(skipped).unwrap_or(0));
+        }
+        let mut latest: Option<String> = None;
+        for _ in 0..BOT_CHAT_LOG_MAX_PAGES {
+            let Some(snap) = chat_log::poll_bot_chat_log(
+                &resolved.agent,
+                &resolved.session_id,
+                path,
+                offset,
+                None,
+            ) else {
+                break;
+            };
+            if let Some(text) = last_visible_chat_message(&snap.items) {
+                latest = Some(text);
+            }
+            if snap.next_offset <= offset || snap.next_offset >= file_len {
+                break;
+            }
+            offset = snap.next_offset;
+        }
+        return latest;
+    }
+    let (page, _) = crate::agent_history::chat::latest_page(resolved, None).ok()?;
+    last_visible_chat_message(&page.items)
 }
 
 fn extract_first_user_prompt(registry: &Registry, session_id: SessionId) -> Option<String> {
@@ -13847,5 +14192,51 @@ mod tests {
         );
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn latest_message_preview_prefers_newest_message_over_initial_prompt_and_strips_markdown() {
+        use krill_proto::agent_history::ChatItem;
+        let mk = |kind: ChatItemKind, text: &str| ChatItem {
+            kind,
+            text: text.to_owned(),
+            ..ChatItem::default()
+        };
+
+        // 1. Assistant reply after earlier user "ㅎㅇ" wins and strips markdown + quiet markers.
+        let items = vec![
+            mk(ChatItemKind::User, "ㅎㅇ"),
+            mk(
+                ChatItemKind::Assistant,
+                "## 완료\n**Krill v0.5.7** [릴리스](https://example.com) 배포 `완료`했습니다.",
+            ),
+            mk(ChatItemKind::ToolCall, "run_command"),
+            mk(ChatItemKind::Assistant, "[[KRILL_QUIET]]"),
+        ];
+        assert_eq!(
+            last_visible_chat_message(&items).as_deref(),
+            Some("완료 Krill v0.5.7 릴리스 배포 완료했습니다.")
+        );
+
+        // 2. When a newer user message arrives after the assistant reply, that newest message shows.
+        let mut with_followup = items;
+        with_followup.push(mk(
+            ChatItemKind::User,
+            "<USER_REQUEST>\n/tmp/img.png 다음 작업 진행해줘\n</USER_REQUEST>",
+        ));
+        assert_eq!(
+            last_visible_chat_message(&with_followup).as_deref(),
+            Some("다음 작업 진행해줘")
+        );
+
+        // 3. Fallback respects cleared_at_ms and prefers stored reply over prompt.
+        assert_eq!(
+            fallback_message_preview(Some("최신 답변입니다"), Some("ㅎㅇ"), 5_000, None).as_deref(),
+            Some("최신 답변입니다")
+        );
+        assert_eq!(
+            fallback_message_preview(Some("이전 답변"), Some("ㅎㅇ"), 5_000, Some(6_000)),
+            None
+        );
     }
 }

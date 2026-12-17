@@ -53,6 +53,8 @@ fn chat(bot: &str, sid: u64, label: &str) -> BotSessionSummary {
         created_at_ms: 1_700_000_000_000,
         kind: krill_proto::bots::BotSessionKind::Home,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     }
 }
 
@@ -1466,6 +1468,8 @@ fn sidebar_snapshot_drops_stale_pre_creation_chats_from_reused_bot_id() {
             created_at_ms: 1_795_340_556_317, // 27h before cfg_new was created
             kind: krill_proto::bots::BotSessionKind::Home,
             last_error: None,
+            last_message: None,
+            last_activity_at_ms: 0,
         },
         BotSessionSummary {
             session_id: SessionId(41801),
@@ -1478,6 +1482,8 @@ fn sidebar_snapshot_drops_stale_pre_creation_chats_from_reused_bot_id() {
             created_at_ms: 1_795_438_259_692,
             kind: krill_proto::bots::BotSessionKind::Home,
             last_error: None,
+            last_message: None,
+            last_activity_at_ms: 0,
         },
         BotSessionSummary {
             session_id: SessionId(41774),
@@ -1490,6 +1496,8 @@ fn sidebar_snapshot_drops_stale_pre_creation_chats_from_reused_bot_id() {
             created_at_ms: 1_795_388_014_183,
             kind: krill_proto::bots::BotSessionKind::Home,
             last_error: None,
+            last_message: None,
+            last_activity_at_ms: 0,
         },
     ];
 
@@ -1590,6 +1598,8 @@ fn opening_new_bot_from_existing_bot_tab_switches_right_panel_and_folder(cx: &mu
         created_at_ms: 1_795_409_209_582,
         kind: krill_proto::bots::BotSessionKind::Home,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     };
     let sess_fixer = BotSessionSummary {
         session_id: SessionId(41801),
@@ -1602,6 +1612,8 @@ fn opening_new_bot_from_existing_bot_tab_switches_right_panel_and_folder(cx: &mu
         created_at_ms: 1_795_438_259_692,
         kind: krill_proto::bots::BotSessionKind::Home,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     };
 
     let sb_bots = krill_bots_ui::bots::rpc::sidebar_snapshot(
@@ -1718,6 +1730,8 @@ fn remote_bots_load_and_open_while_launch_host_is_local_with_zero_local_bots(
         created_at_ms: 1_700_000_001_000,
         kind: krill_proto::bots::BotSessionKind::Home,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     };
 
     let local_rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(|req| match req {
@@ -3094,6 +3108,8 @@ fn multi_host_bots_show_host_badge_route_actions_isolate_same_id_and_prune_on_di
         created_at_ms: 1_700_000_001_000,
         kind: krill_proto::bots::BotSessionKind::Home,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     };
     let remote_session = BotSessionSummary {
         session_id: SessionId(501),
@@ -3106,6 +3122,8 @@ fn multi_host_bots_show_host_badge_route_actions_isolate_same_id_and_prune_on_di
         created_at_ms: 1_700_000_001_000,
         kind: krill_proto::bots::BotSessionKind::Home,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     };
     let remote_group = BotGroupSummary {
         group: BotGroupChat {
@@ -4932,6 +4950,8 @@ fn bot_chat_titles_menu_inline_rename_and_regenerate_flow(cx: &mut TestAppContex
             created_at_ms: 100,
             kind: BotSessionKind::Home,
             last_error: None,
+            last_message: None,
+            last_activity_at_ms: 0,
         },
         BotSessionSummary {
             session_id: side_sid,
@@ -4944,6 +4964,8 @@ fn bot_chat_titles_menu_inline_rename_and_regenerate_flow(cx: &mut TestAppContex
             created_at_ms: 200,
             kind: BotSessionKind::Chat,
             last_error: None,
+            last_message: None,
+            last_activity_at_ms: 0,
         },
     ];
 
@@ -5626,6 +5648,8 @@ fn s01_s05_s07_s13_s14_s17_s19_u19_bot_section_and_lifecycle_regressions(cx: &mu
                 created_at_ms: 2_000,
                 kind: krill_proto::bots::BotSessionKind::Group,
                 last_error: None,
+                last_message: None,
+                last_activity_at_ms: 0,
             });
             s.apply_sidebar_state(0, vec![b], Vec::new(), cx);
             let pane = s.layout.focused().unwrap();
@@ -6095,4 +6119,55 @@ fn s03_s04_s11_s15_group_chat_ui_and_rpc_regressions(cx: &mut TestAppContext) {
         1,
         "S-15: Cmd+K clear_group_pane_thread must invoke ClearGroupThread RPC"
     );
+}
+
+#[gpui::test]
+fn bot_row_line_shows_latest_message_instead_of_stale_terminal_title(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx, "bot-row-latest-message-preview");
+    let sess_with_msg = session(10, AgentState::Done, Some("ㅎㅇ"), Some("/repo/krill"));
+    let sess_legacy = session(11, AgentState::Done, Some("ㅎㅇㅎㅇ"), Some("/repo/remote"));
+    let snapshot = sidebar::Snapshot {
+        sessions: vec![sess_with_msg, sess_legacy],
+        trees: std::collections::BTreeMap::new(),
+    };
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.sidebar.update(cx, |sb, cx| {
+                sb.connect_source(Arc::new(Memory(snapshot)), cx);
+            });
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            let mut c1 = chat("krill", 10, "");
+            c1.last_message = Some("**배포 완료**: v0.5.7 릴리스 끝났습니다.".to_owned());
+            c1.last_activity_at_ms = 1_700_000_099_000;
+            let b1 = bot("krill", "크릴", "개발 봇", vec![c1]);
+
+            let c2 = chat("legacy", 11, "");
+            let b2 = bot("legacy", "구버전봇", "원격 봇", vec![c2]);
+
+            let f1 = s.bot_facts(&b1, None, cx);
+            assert_eq!(
+                f1.line,
+                Some(krill_bots_ui::bots::sidebar_view::RowLine::Activity {
+                    place: None,
+                    text: "배포 완료: v0.5.7 릴리스 끝났습니다.".to_owned(),
+                    at: Some(1_700_000_099_000),
+                }),
+                "bot sidebar must prefer latest message over stale terminal title 'ㅎㅇ'"
+            );
+            let f2 = s.bot_facts(&b2, None, cx);
+            assert_eq!(
+                f2.line,
+                Some(krill_bots_ui::bots::sidebar_view::RowLine::Activity {
+                    place: None,
+                    text: "ㅎㅇㅎㅇ".to_owned(),
+                    at: Some(1_700_000_000_000),
+                }),
+                "legacy daemon without last_message must still fall back to session title"
+            );
+        });
+    });
 }

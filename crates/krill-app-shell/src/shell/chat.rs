@@ -11664,6 +11664,8 @@ mod turn_index_guard_tests {
                         created_at_ms: 1_000,
                         kind: krill_proto::bots::BotSessionKind::Home,
                         last_error: None,
+                        last_message: None,
+                        last_activity_at_ms: 0,
                     }],
                     updated_at_ms: 1_000,
                     schedules: Vec::new(),

@@ -1516,6 +1516,8 @@ mod tests {
                 created_at_ms: 0,
                 kind: krill_proto::bots::BotSessionKind::Home,
                 last_error: None,
+                last_message: None,
+                last_activity_at_ms: 0,
             }],
             updated_at_ms: 0,
             schedules: Vec::new(),

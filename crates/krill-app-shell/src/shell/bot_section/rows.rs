@@ -368,8 +368,14 @@ impl Shell {
                     at_ms: session
                         .map(|x| ms_of_ns(x.status.since_unix_ns))
                         .filter(|&at| at > 0)
-                        .unwrap_or(s.created_at_ms),
-                    status: session.and_then(|x| status_text(x, &bot.name)),
+                        .unwrap_or(s.created_at_ms)
+                        .max(s.last_activity_at_ms),
+                    status: s
+                        .last_message
+                        .as_deref()
+                        .map(view::strip_inline_markdown)
+                        .filter(|t| !t.is_empty())
+                        .or_else(|| session.and_then(|x| status_text(x, &bot.name))),
                     stop: self.chat_usage_stop(&(host.clone(), s.session_id), cx).map(
                         |(auto, time)| UsageStop {
                             place: None,

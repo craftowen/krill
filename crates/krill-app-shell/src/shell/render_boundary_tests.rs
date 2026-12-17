@@ -1918,6 +1918,8 @@ fn bot_panel_chat_rename_blur_clears_input_and_updates_right_panel_view(cx: &mut
                     created_at_ms: 1_700_000_000_000,
                     kind: BotSessionKind::Home,
                     last_error: None,
+                    last_message: None,
+                    last_activity_at_ms: 0,
                 },
                 BotSessionSummary {
                     session_id: side_sid,
@@ -1930,6 +1932,8 @@ fn bot_panel_chat_rename_blur_clears_input_and_updates_right_panel_view(cx: &mut
                     created_at_ms: 1_700_000_000_100,
                     kind: BotSessionKind::Chat,
                     last_error: None,
+                    last_message: None,
+                    last_activity_at_ms: 0,
                 },
             ];
             let mut row = krill_bots_ui::bots::rpc::sidebar_snapshot(&[cfg], &[], &[], &sessions)
