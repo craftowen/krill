@@ -1237,15 +1237,16 @@
                 }),
                 entries.set(profile.id, entry));
               const cached = entry.cache?.peek();
-              (cached && ((entry.snapshot = cached), (entry.cached = !0)),
-                entry.cache?.hydrate().then((data) => {
-                  data &&
-                    entries.get(entry.id) === entry &&
-                    (!entry.snapshot || entry.cached) &&
-                    ((entry.snapshot = data),
-                    (entry.cached = !0),
-                    notify(entry));
-                }),
+              (cached
+                ? ((entry.snapshot = cached), (entry.cached = !0))
+                : entry.cache?.hydrate().then((data) => {
+                    data &&
+                      entries.get(entry.id) === entry &&
+                      (!entry.snapshot || entry.cached) &&
+                      ((entry.snapshot = data),
+                      (entry.cached = !0),
+                      notify(entry));
+                  }),
                 (entry.transport = (create || M.transport.create)({
                   endpoint: peer,
                   credentials: auth,
@@ -1411,6 +1412,7 @@
         queue = [],
         waiters = [],
         serial = Promise.resolve(),
+        mutationBarrier = Promise.resolve(),
         refreshing,
         timer,
         retryTimer,
@@ -1816,9 +1818,15 @@
           mutation && submitted && !error.definitive && (uncertainMutation = !0);
           return error;
         };
-        // The deadline starts when the request is sent: time queued behind earlier requests is
-        // bounded by their own deadlines, which drop a dead socket and reject this one.
-        const operation = serial.then(() => {
+        // Fast reads pipeline in FIFO order while mutations, snapshots, probes, coalesced and long RPCs serialize.
+        const canPipeline =
+          !mutation &&
+          !silent &&
+          !latest &&
+          request?.action !== "snapshot" &&
+          !LONG_RPC_ACTIONS.has(request?.action);
+        const gate = canPipeline ? mutationBarrier : serial;
+        const operation = gate.then(() => {
           if (!connected || current !== generation)
             throw transportClosed("Disconnected. The action was not resent.");
           rpcStarted = Date.now();
@@ -1834,9 +1842,14 @@
             current,
           );
         });
-        return (
-          (serial = operation.catch(() => {})),
-          operation
+        const settled = operation.catch(() => {});
+        if (canPipeline) {
+          serial = Promise.all([serial, settled]).then(() => {});
+        } else {
+          serial = settled;
+          mutationBarrier = settled;
+        }
+        return operation
             .catch((error) => {
               if (
                 !silent &&
@@ -1859,8 +1872,7 @@
             .finally(() => {
               pendingRpc--;
               if (pendingRpc === 0 && pendingUpgradeUrl) maybeApplyPendingUpgrade();
-            })
-        );
+            });
       }
       function rpcLatest(key, request) {
         if (!isRead(request))
@@ -2216,6 +2228,7 @@
         timing = { started: clock() };
         status("connecting", "Connecting…");
         await serial;
+        mutationBarrier = Promise.resolve();
         if (!isCurrent()) return;
         mark("queueMs");
         let stage = 0,
@@ -2797,6 +2810,7 @@
                 ),
               );
               serial = first.catch(() => {});
+              mutationBarrier = serial;
               const pending = snapshot(current, first),
                 resumed = !!last;
               if (resumed) {

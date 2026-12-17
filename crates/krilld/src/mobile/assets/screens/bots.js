@@ -1139,9 +1139,11 @@ async function openBotTerminalSession(ctx, t, sessionId, hostId) {
 const sid = Number(sessionId);
 if (!Number.isSafeInteger(sid) || sid <= 0) throw Error(t("Could not open bot chat"));
 if (hostId && ctx.activateHost) ctx.activateHost(hostId);
+if (!ctx.state.sessions?.get?.(sid)) {
 try {
 await refreshHost(ctx, hostId);
 } catch {}
+}
 if (ctx.signal.aborted) return;
 const session = ctx.state.sessions?.get?.(sid);
 const group =
@@ -5552,7 +5554,7 @@ try {
 const fKey = detailFilterKey();
 if (hostSupportsBotsBundle(ctx, hid)) {
 const cachedDetail = bucket.details.get(fKey);
-const needRail = !bucket.hub || force || Date.now() - (bucket.hub.at || 0) > 15000;
+const needRail = !bucket.hub || force || Date.now() - (bucket.hub.at || 0) > 60000;
 const etagKey = `${fKey}:${needRail ? 1 : 0}`;
 const wsReq = withWaitingCap(ctx, null, {
 action: "bots.workspace",

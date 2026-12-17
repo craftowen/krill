@@ -1,12 +1,35 @@
 //! 선택한 CLI의 설치된 스킬·사용자 명령 메타데이터만 읽는다. 본문 실행·임의 경로 요청은 없다.
 use serde::Serialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 const MAX_ENTRIES: usize = 512;
 const MAX_VISITS: usize = 4096;
+const CATALOG_CACHE_TTL: Duration = Duration::from_secs(30);
+const CATALOG_CACHE_CAP: usize = 32;
+
+type CatalogKey = (PathBuf, PathBuf, String, Option<PathBuf>);
+type CatalogCache = Mutex<HashMap<CatalogKey, CachedCatalog>>;
+
+#[derive(Clone)]
+struct CachedCatalog {
+    at: Instant,
+    watched: Vec<(PathBuf, Option<SystemTime>)>,
+    value: serde_json::Value,
+}
+
+fn catalog_cache() -> &'static CatalogCache {
+    static CACHE: OnceLock<CatalogCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn dir_mtime(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
 
 #[derive(Debug, Serialize)]
 pub(super) struct Item {
@@ -20,6 +43,7 @@ pub(super) struct Item {
 struct Scan {
     items: BTreeMap<String, Item>,
     visited: HashSet<PathBuf>,
+    watched: Vec<(PathBuf, Option<SystemTime>)>,
     remaining: usize,
     truncated: bool,
     frontmatter_names: bool,
@@ -109,6 +133,21 @@ pub(super) fn load(
     let Some(provider) = krill_proto::agent::infer_provider(agent) else {
         return serde_json::json!({"agent":agent,"items":[],"supported":false,"truncated":false});
     };
+    let cache_key = (
+        home.to_path_buf(),
+        cwd.to_path_buf(),
+        provider.to_owned(),
+        config.map(Path::to_path_buf),
+    );
+    {
+        let guard = crate::session::lock(catalog_cache());
+        if let Some(entry) = guard.get(&cache_key)
+            && entry.at.elapsed() < CATALOG_CACHE_TTL
+            && entry.watched.iter().all(|(p, m)| dir_mtime(p) == *m)
+        {
+            return entry.value.clone();
+        }
+    }
     let (directory, skill_prefix) = match provider {
         "claude" => (".claude", "/"),
         "codex" => (".codex", "$"),
@@ -124,6 +163,7 @@ pub(super) fn load(
     let mut scan = Scan {
         items: BTreeMap::new(),
         visited: HashSet::new(),
+        watched: Vec::new(),
         remaining: MAX_VISITS,
         truncated: false,
         frontmatter_names: provider != "claude",
@@ -230,11 +270,33 @@ pub(super) fn load(
             "Global",
         );
     }
-    serde_json::json!({"agent":provider,"items":scan.items.into_values().collect::<Vec<_>>(),"supported":true,"truncated":scan.truncated})
+    let value = serde_json::json!({"agent":provider,"items":scan.items.into_values().collect::<Vec<_>>(),"supported":true,"truncated":scan.truncated});
+    let mut guard = crate::session::lock(catalog_cache());
+    if guard.len() >= CATALOG_CACHE_CAP {
+        guard.retain(|_, v| v.at.elapsed() < CATALOG_CACHE_TTL);
+        if guard.len() >= CATALOG_CACHE_CAP
+            && let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.at)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest);
+        }
+    }
+    guard.insert(
+        cache_key,
+        CachedCatalog {
+            at: Instant::now(),
+            watched: scan.watched,
+            value: value.clone(),
+        },
+    );
+    value
 }
 
 impl Scan {
     fn root(&mut self, root: &Path, skills: bool, prefix: &str, scope: &'static str) {
+        self.watched.push((root.to_path_buf(), dir_mtime(root)));
         self.walk(root, root, skills, prefix, scope, 0);
     }
 

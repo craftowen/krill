@@ -815,6 +815,12 @@ pub(crate) fn latest_page(
                     max_windows.observe(&u);
                 }
             }
+            if observed_model.is_some()
+                && pending_nameless_usages.is_empty()
+                && latest_context_usage.as_ref().is_none_or(|(_, exp)| *exp)
+            {
+                break;
+            }
         }
     }
     for mut u in pending_nameless_usages {

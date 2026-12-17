@@ -8,6 +8,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
+const PREFIX_FINGERPRINT_BYTES: usize = 64;
 const CACHE_TTL: Duration = Duration::from_secs(300);
 const CACHE_CAP: usize = 64;
 
@@ -18,6 +19,8 @@ type StatusCache = Mutex<HashMap<StatusKey, CachedStatus>>;
 #[derive(Clone)]
 struct CachedStatus {
     stamp: FileStamp,
+    read_end: u64,
+    prefix_hash: [u8; 32],
     at: Instant,
     value: Value,
 }
@@ -121,6 +124,45 @@ fn observe(record: &Value, state: &mut Value) {
     }
 }
 
+fn line_might_affect_status(line: &str) -> bool {
+    line.contains("\"model\"")
+        || line.contains("\"info\"")
+        || line.contains("turn_context")
+        || line.contains("model_change")
+        || line.contains("thinking_level_change")
+        || line.contains("\"thinkingLevel\"")
+}
+
+fn prefix_hash(file: &mut fs::File) -> io::Result<[u8; 32]> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut buf = [0u8; PREFIX_FINGERPRINT_BYTES];
+    let n = file.read(&mut buf)?;
+    let digest = ring::digest::digest(&ring::digest::SHA256, buf.get(..n).unwrap_or(&buf));
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    Ok(out)
+}
+
+fn observe_chunk(bytes: &[u8], skip_first: bool, state: &mut Value) {
+    for line in String::from_utf8_lossy(bytes)
+        .lines()
+        .skip(usize::from(skip_first))
+    {
+        if line_might_affect_status(line)
+            && let Ok(record) = serde_json::from_str::<Value>(line)
+        {
+            observe(&record, state);
+        }
+    }
+}
+
+fn complete_line_end(start: u64, bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map_or(start, |idx| start.saturating_add((idx + 1) as u64))
+}
+
 fn same_provider(snapshot_agent: &str, context_agent: &str) -> bool {
     let snap = krill_proto::agent::canonical_id(snapshot_agent);
     let ctx = krill_proto::agent::canonical_id(context_agent);
@@ -162,28 +204,39 @@ pub(super) fn read(snapshot: &ChatPollSnapshot, context: &Context) -> io::Result
         && let Ok(mut file) = fs::File::open(&snapshot.transcript_path)
     {
         let stamp = file_stamp(&file);
-        {
+        let cached_entry = {
             let guard = crate::session::lock(status_cache());
-            if let Some(entry) = guard.get(&cache_key)
-                && entry.at.elapsed() < CACHE_TTL
-                && entry.stamp == stamp
-            {
-                return Ok(entry.value.clone());
-            }
+            guard.get(&cache_key).cloned()
+        };
+        if let Some(ref entry) = cached_entry
+            && entry.at.elapsed() < CACHE_TTL
+            && entry.stamp == stamp
+        {
+            return Ok(entry.value.clone());
         }
         let len = file.metadata()?.len();
-        let start = len.saturating_sub(MAX_BYTES);
-        file.seek(SeekFrom::Start(start))?;
-        let mut bytes = Vec::new();
-        file.take(MAX_BYTES).read_to_end(&mut bytes)?;
-        for line in String::from_utf8_lossy(&bytes)
-            .lines()
-            .skip(usize::from(start > 0))
+        let file_prefix = prefix_hash(&mut file)?;
+        let read_end = if let Some(entry) = cached_entry
+            && entry.at.elapsed() < CACHE_TTL
+            && entry.read_end > 0
+            && len >= entry.read_end
+            && len.saturating_sub(entry.read_end) <= MAX_BYTES
+            && entry.prefix_hash == file_prefix
         {
-            if let Ok(record) = serde_json::from_str::<Value>(line) {
-                observe(&record, &mut state);
-            }
-        }
+            state = entry.value;
+            file.seek(SeekFrom::Start(entry.read_end))?;
+            let mut delta = Vec::new();
+            file.take(MAX_BYTES).read_to_end(&mut delta)?;
+            observe_chunk(&delta, false, &mut state);
+            complete_line_end(entry.read_end, &delta)
+        } else {
+            let start = len.saturating_sub(MAX_BYTES);
+            file.seek(SeekFrom::Start(start))?;
+            let mut bytes = Vec::new();
+            file.take(MAX_BYTES).read_to_end(&mut bytes)?;
+            observe_chunk(&bytes, start > 0, &mut state);
+            complete_line_end(start, &bytes)
+        };
         let mut guard = crate::session::lock(status_cache());
         if guard.len() >= CACHE_CAP {
             guard.retain(|_, v| v.at.elapsed() < CACHE_TTL);
@@ -200,6 +253,8 @@ pub(super) fn read(snapshot: &ChatPollSnapshot, context: &Context) -> io::Result
             cache_key,
             CachedStatus {
                 stamp,
+                read_end,
+                prefix_hash: file_prefix,
                 at: Instant::now(),
                 value: state.clone(),
             },
@@ -293,6 +348,86 @@ mod tests {
         assert_eq!(refreshed["model"], "claude-beta-newer");
         snap.bound = false;
         assert!(read(&snap, &ctx).unwrap()["model"].is_null());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn incremental_append_updates_state_and_rewrite_or_truncation_falls_back_cleanly() {
+        use std::fmt::Write as _;
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("krill-cs-inc-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let transcript = dir.join("codex.jsonl");
+        let mut body = String::from(
+            "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5-a\",\"effort\":\"medium\"}}\n",
+        );
+        let pad = "x".repeat(512);
+        for i in 0..400 {
+            writeln!(
+                body,
+                "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"tool_output\",\"idx\":{i},\"data\":\"{pad}\"}}}}"
+            )
+            .unwrap();
+        }
+        fs::write(&transcript, &body).unwrap();
+
+        let ctx = Context::test_context(dir.clone(), dir.clone(), "codex");
+        let snap = ChatPollSnapshot {
+            bound: true,
+            agent: "codex".into(),
+            session_id: "inc-s1".into(),
+            transcript_path: transcript.to_string_lossy().into_owned(),
+            ..ChatPollSnapshot::default()
+        };
+
+        invalidate_all();
+        let first = read(&snap, &ctx).unwrap();
+        assert_eq!(first["model"], "gpt-5-a");
+        assert_eq!(first["effort"], "medium");
+        assert!(first["context"].is_null());
+
+        // Appending a new token_count + model switch uses incremental tail scan and resets stale context.
+        {
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript)
+                .unwrap();
+            writeln!(
+                f,
+                "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"model_context_window\":1000,\"last_token_usage\":{{\"total_tokens\":400}}}}}}}}"
+            )
+            .unwrap();
+        }
+        let appended = read(&snap, &ctx).unwrap();
+        assert_eq!(appended["model"], "gpt-5-a");
+        assert_eq!(appended["context"]["percent"], 40.0);
+
+        {
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript)
+                .unwrap();
+            writeln!(
+                f,
+                "{{\"type\":\"turn_context\",\"payload\":{{\"model\":\"gpt-5-b\",\"effort\":\"high\"}}}}"
+            )
+            .unwrap();
+        }
+        let switched = read(&snap, &ctx).unwrap();
+        assert_eq!(switched["model"], "gpt-5-b");
+        assert_eq!(switched["effort"], "high");
+        assert!(switched["context"].is_null());
+
+        // Truncation or prefix rewrite falls back to a full scan cleanly.
+        fs::write(
+            &transcript,
+            "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5-reset\",\"effort\":\"low\"}}\n",
+        )
+        .unwrap();
+        let reset = read(&snap, &ctx).unwrap();
+        assert_eq!(reset["model"], "gpt-5-reset");
+        assert_eq!(reset["effort"], "low");
         fs::remove_dir_all(&dir).ok();
     }
 }

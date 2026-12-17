@@ -778,6 +778,11 @@ fn agent_profile_installed(profile: &krill_proto::agent::Profile) -> bool {
 /// `create_terminal`이 받는 에이전트 프로필(`registry` create와 같은 출처) id·이름·설치 여부, 표준 순서. 설정을 못 읽으면 빈 목록.
 /// 미설치 CLI도 싣는다 — 띄우면 로그인 셸 preflight가 설치 안내를 보여 준다.
 fn format_agents_json(agents: Option<&krill_proto::agent::Agents>) -> Value {
+    const AGENTS_CACHE_TTL: Duration = Duration::from_secs(60);
+    type AgentsKey = Vec<(String, String, Vec<String>, Vec<(String, String)>)>;
+    type AgentsCache = Mutex<Option<(AgentsKey, Instant, Value)>>;
+    static CACHE: std::sync::OnceLock<AgentsCache> = std::sync::OnceLock::new();
+
     let Some(agents) = agents else {
         return json!([]);
     };
@@ -785,7 +790,25 @@ fn format_agents_json(agents: Option<&krill_proto::agent::Agents>) -> Value {
     entries.sort_by(|(a, _), (b, _)| {
         (krill_proto::agent::profile_rank(a), *a).cmp(&(krill_proto::agent::profile_rank(b), *b))
     });
-    entries
+    let key: AgentsKey = entries
+        .iter()
+        .map(|(id, p)| {
+            let mut env: Vec<_> = p.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            env.sort();
+            ((*id).clone(), p.name.clone(), p.launch.clone(), env)
+        })
+        .collect();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = crate::session::lock(cache);
+        if let Some((cached_key, at, value)) = guard.as_ref()
+            && at.elapsed() < AGENTS_CACHE_TTL
+            && *cached_key == key
+        {
+            return value.clone();
+        }
+    }
+    let value: Value = entries
         .into_iter()
         .map(|(id, p)| {
             json!({
@@ -794,7 +817,9 @@ fn format_agents_json(agents: Option<&krill_proto::agent::Agents>) -> Value {
                 "installed": agent_profile_installed(p),
             })
         })
-        .collect()
+        .collect();
+    *crate::session::lock(cache) = Some((key, Instant::now(), value.clone()));
+    value
 }
 
 pub(super) struct Backend {
@@ -1718,6 +1743,13 @@ fn collect_bot_chat_notes(
     session_id: SessionId,
     cleared_at_ms: Option<u64>,
 ) -> Option<Vec<Value>> {
+    const BOT_NOTES_TTL: Duration = Duration::from_secs(15);
+    const BOT_NOTES_CAP: usize = 64;
+    type BotNotesKey = (String, u64, bool, u64);
+    type BotNotesStamp = (u64, Vec<FileStamp>);
+    type BotNotesCache = Mutex<HashMap<BotNotesKey, (BotNotesStamp, Instant, Vec<Value>)>>;
+    static CACHE: std::sync::OnceLock<BotNotesCache> = std::sync::OnceLock::new();
+
     let mgr = registry.bots_if_configured()?;
     let bot_id = mgr.bot_id_for_session_in(registry, session_id)?;
     let sessions = mgr
@@ -1727,6 +1759,32 @@ fn collect_bot_chat_notes(
     let is_home = sess_rec.is_none_or(|s| s.kind == krill_proto::bots::BotSessionKind::Home);
     let created_at_ms = sess_rec.map_or(0, |s| s.created_at_ms);
     let since = created_at_ms.max(cleared_at_ms.map_or(0, |ms| ms.saturating_add(1)));
+
+    let (db_path, total_changes) = mgr.items().cache_stamp();
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_path = PathBuf::from(wal_os);
+    let mut stamp_paths = vec![db_path.to_path_buf(), wal_path];
+    if let Ok(Some(bot_cfg)) = mgr.store().get_bot(&bot_id) {
+        stamp_paths.push(
+            mgr.store()
+                .bot_home(&bot_cfg)
+                .join("memory")
+                .join(".history.jsonl"),
+        );
+    }
+    let stamp = (total_changes, file_stamps(&stamp_paths));
+    let cache_key = (bot_id.as_str().to_owned(), session_id.0, is_home, since);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let guard = crate::session::lock(cache);
+        if let Some((cached_stamp, at, cached_notes)) = guard.get(&cache_key)
+            && at.elapsed() < BOT_NOTES_TTL
+            && *cached_stamp == stamp
+        {
+            return Some(cached_notes.clone());
+        }
+    }
 
     let mut notes: Vec<(u64, Value)> = Vec::new();
     let items = mgr
@@ -1832,7 +1890,21 @@ fn collect_bot_chat_notes(
     if notes.len() > 40 {
         notes.drain(..notes.len() - 40);
     }
-    Some(notes.into_iter().map(|(_, v)| v).collect())
+    let out: Vec<Value> = notes.into_iter().map(|(_, v)| v).collect();
+    let mut guard = crate::session::lock(cache);
+    if guard.len() >= BOT_NOTES_CAP {
+        guard.retain(|_, (_, at, _)| at.elapsed() < BOT_NOTES_TTL);
+        if guard.len() >= BOT_NOTES_CAP
+            && let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, (_, at, _))| *at)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest);
+        }
+    }
+    guard.insert(cache_key, (stamp, Instant::now(), out.clone()));
+    Some(out)
 }
 
 #[cfg(test)]
@@ -1840,7 +1912,9 @@ fn chat_page_value(
     snapshot: krill_proto::agent_history::ChatPollSnapshot,
     offset: u64,
 ) -> io::Result<Value> {
-    chat_page_value_for(snapshot, offset, false)
+    let mut value = chat_page_value_for(snapshot, offset, false)?;
+    bound_chat_page_value(&mut value);
+    Ok(value)
 }
 
 fn chat_page_value_for(
@@ -1913,20 +1987,25 @@ fn chat_page_value_for(
             }
         }
     }
-    bound_chat_page_value(&mut value);
     Ok(value)
 }
 
-fn decorate_chat_page(registry: &Registry, session_id: SessionId, value: &mut Value) {
+fn decorate_chat_page(
+    registry: &Registry,
+    session_id: SessionId,
+    value: &mut Value,
+    include_bot_notes: bool,
+) {
     let cleared_at_ms = registry.chat_cleared_at_ms(session_id);
     let state_str = agent_state_label(registry.session_agent_state(session_id));
-    let bot_notes = collect_bot_chat_notes(registry, session_id, cleared_at_ms);
+    let bot_notes =
+        include_bot_notes.then(|| collect_bot_chat_notes(registry, session_id, cleared_at_ms));
     if let Some(object) = value.as_object_mut() {
         object.insert("session_state".into(), state_str.into());
         if let Some(ms) = cleared_at_ms {
             object.insert("cleared_at_ms".into(), ms.into());
         }
-        if let Some(notes) = bot_notes {
+        if let Some(Some(notes)) = bot_notes {
             object.insert("bot_notes".into(), Value::Array(notes));
         }
     }
@@ -2770,7 +2849,7 @@ impl Backend {
                             (start > 0 || already_has_earlier).into(),
                         );
                     }
-                    decorate_chat_page(&registry, sid, &mut value);
+                    decorate_chat_page(&registry, sid, &mut value, end_offset.is_none());
                     if end_offset.is_none() {
                         feed::note_chat_poll(session, next_offset);
                     }
@@ -2784,7 +2863,7 @@ impl Backend {
                 };
                 let next_offset = snapshot.next_offset;
                 let mut value = chat_page_value_for(snapshot, offset, is_bot_session)?;
-                decorate_chat_page(&registry, sid, &mut value);
+                decorate_chat_page(&registry, sid, &mut value, end_offset.is_none());
                 if end_offset.is_none() {
                     feed::note_chat_poll(session, next_offset);
                 }
@@ -4895,23 +4974,19 @@ impl Backend {
         }))
     }
 
-    fn bundle_etag(data: &Value) -> io::Result<String> {
-        let bytes = serde_json::to_vec(data).map_err(io::Error::other)?;
-        Ok(
-            hex(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref())
-                .chars()
-                .take(16)
-                .collect(),
-        )
-    }
-
     fn finish_bundle_with_etag(mut data: Value, since: Option<&str>) -> io::Result<Value> {
         // Reserve space for `,"etag":"<16hex>"` (+26 bytes) inserted after the shrink loop.
+        // `{"data":<data>,"ok":true}` adds exactly 19 wrapper bytes around serialized `data`.
         const BUNDLE_ETAG_OVERHEAD: usize = 26;
+        const OK_WRAPPER_OVERHEAD: usize = 19;
         let max_wrapped =
             ipc::MAX_FRAME.saturating_sub(MOBILE_FRAME_HEADROOM + BUNDLE_ETAG_OVERHEAD);
-        // Shrink optional/large arrays first so composite bundles never overflow the 1 MiB frame limit.
-        while wrapped_ok_len(&data) >= max_wrapped {
+        // Serialize once per shrink iteration and reuse the final bytes directly for SHA-256 ETag.
+        let final_bytes = loop {
+            let bytes = serde_json::to_vec(&data).map_err(io::Error::other)?;
+            if bytes.len().saturating_add(OK_WRAPPER_OVERHEAD) < max_wrapped {
+                break bytes;
+            }
             let mut shrank = false;
             if let Some(obj) = data.as_object_mut() {
                 for key in [
@@ -4973,8 +5048,11 @@ impl Backend {
             if !shrank {
                 return Err(io::Error::other("response exceeds mobile frame limit"));
             }
-        }
-        let etag = Self::bundle_etag(&data)?;
+        };
+        let etag: String = hex(ring::digest::digest(&ring::digest::SHA256, &final_bytes).as_ref())
+            .chars()
+            .take(16)
+            .collect();
         if since == Some(etag.as_str()) {
             return Ok(json!({"unchanged": true, "etag": etag}));
         }
@@ -5745,7 +5823,7 @@ impl Backend {
             .and_then(|mgr| mgr.bot_id_for_session_in(&registry, sid))
             .is_some();
         let mut delta = chat_page_value_for(snapshot, offset, is_bot_session)?;
-        decorate_chat_page(&registry, sid, &mut delta);
+        decorate_chat_page(&registry, sid, &mut delta, true);
         Ok(feed::ChatFeedPoll {
             delta: Some(delta),
             next_offset,

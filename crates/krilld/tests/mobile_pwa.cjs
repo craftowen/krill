@@ -42,7 +42,7 @@ for(const name of ['screens/details.js','screens/home.js','screens/settings.js']
  assert.equal(T.pairingLink('#p=abc&key=def'),true);assert.equal(T.pairingLink('#pair=abc&key=def'),true);assert.equal(T.pairingLink('#r=rid'),true);assert.equal(T.pairingLink('#t=krill.example.com'),false);assert.equal(T.pairingLink('#/host/local/group/x/s/1'),false);assert.equal(T.pairingLink('#/pair-confirm'),false);assert.equal(T.pairingLink(''),false);}
 console.log('PASS mobile screens: account usage/reset/status, Needs You, toast auto-hide and same-tab pairing link detection');
 for(const name of ['index.html','app.js','app.css','i18n.js','manifest.json','icon.svg','icon-192.png','icon-512.png','icon-maskable-512.png','apple-touch-icon.png','crypto.js','storage.js','client.js','terminal.js','qr.js','sw.js','screens/bots.js','screens/chat.js','screens/home.js','screens/workspaces.js','screens/session.js','screens/details.js','screens/settings.js'])assert.deepEqual(zlib.gunzipSync(fs.readFileSync(path.join(assets,name+'.gz'))),fs.readFileSync(path.join(assets,name)));
-const html=fs.readFileSync(path.join(assets,'index.html'),'utf8');let scriptAt=-1;for(const name of ['crypto.js','i18n.js','storage.js','client.js','terminal.js','screens/home.js','screens/workspaces.js','screens/session.js','app.js']){const at=html.indexOf('src="'+name+'" defer');assert(at>scriptAt,name);scriptAt=at;assert(!fs.readFileSync(path.join(assets,name),'utf8').includes('innerHTML'));}
+const html=fs.readFileSync(path.join(assets,'index.html'),'utf8');let scriptAt=-1;for(const name of ['diagnostics.js','crypto.js','i18n.js','storage.js','client.js','updates.js','screens/home.js','screens/bots.js','app.js']){const at=html.indexOf('src="'+name+'" defer');assert(at>scriptAt,name);scriptAt=at;}for(const name of ['crypto.js','i18n.js','storage.js','client.js','terminal.js','screens/home.js','screens/workspaces.js','screens/session.js','app.js'])assert(!fs.readFileSync(path.join(assets,name),'utf8').includes('innerHTML'),name);
 // Direct-origin offline shell service worker: v6 icon inventory, 5xx fallback and fetch timeout.
 async function serviceWorkerTests(){
  const swSource=fs.readFileSync(path.join(assets,'sw.js'),'utf8');
@@ -63,7 +63,7 @@ async function serviceWorkerTests(){
   return {stores,signals,get skipped(){return skipped;},get claimed(){return claimed;},setResponder(fn){responder=fn;},
    async install(){let p;listeners.get('install')({waitUntil:v=>{p=v;}});await p;},
    async activate(){let p;listeners.get('activate')({waitUntil:v=>{p=v;}});await p;},
-   async get(pathname,method='GET',origin='https://desktop.tail123.ts.net:18449'){let p;listeners.get('fetch')({request:{url:origin+pathname,method},respondWith:v=>{p=v;}});return p?await p:null;}
+   async get(pathname,method='GET',origin='https://desktop.tail123.ts.net:18449'){let p,bg;listeners.get('fetch')({request:{url:origin+pathname,method},respondWith:v=>{p=v;},waitUntil:v=>{bg=v;}});const res=p?await p:null;if(bg)await bg;return res;}
   };
  }
  const sw=swFixture();
@@ -79,12 +79,15 @@ async function serviceWorkerTests(){
  assert(sw.stores.has('krill-direct-shell-v6'));
  assert(sw.stores.has('unrelated-cache'));
  assert.equal(sw.claimed,1);
- const liveShell=await sw.get('/');
- assert.equal(liveShell.body,'live:https://desktop.tail123.ts.net:18449/');
+ // SWR: first request returns cached shell immediately while background revalidation updates the cache.
+ const firstShell=await sw.get('/');
+ assert.equal(firstShell.body,'precached:/');
  const fetchCall=sw.signals.find(x=>x.url==='https://desktop.tail123.ts.net:18449/');
  assert.equal(fetchCall.init.cache,'no-store');
  assert.equal(fetchCall.init.signal.timeoutMs,3500);
- // Upstream 502/503 during daemon restart falls back to cached shell/icons without overwriting cache.
+ const refreshedShell=await sw.get('/');
+ assert.equal(refreshedShell.body,'live:https://desktop.tail123.ts.net:18449/');
+ // Upstream 502/503 during daemon restart keeps serving cached shell/icons without overwriting cache.
  for(const status of [502,503]){
   sw.setResponder(async()=>({status,ok:false,redirected:false,body:'proxy-error-'+status,clone(){return {...this};}}));
   assert.equal((await sw.get('/')).body,'live:https://desktop.tail123.ts.net:18449/');
@@ -100,7 +103,7 @@ async function serviceWorkerTests(){
  sw.setResponder(async()=>({status:200,ok:true,redirected:false,body:'auth-page'}));
  assert.equal((await sw.get('/?pair=abc&key=def')).body,'auth-page');
  assert.equal(sw.stores.get('krill-direct-shell-v6').get('https://desktop.tail123.ts.net:18449/').body,'live:https://desktop.tail123.ts.net:18449/');
- console.log('PASS service worker v6: raster icons precached, 3500ms fetch timeout, 5xx and timeout fallback to cache, auth bypass');
+ console.log('PASS service worker v6: SWR cached hit + background 3500ms refresh, 5xx/timeout cache preservation, auth bypass');
 }
 // Fixed-origin bootstrap and transport, with real crypto and deterministic sockets.
 async function fixedOriginTests(){

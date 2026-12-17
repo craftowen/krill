@@ -1079,6 +1079,7 @@ fn model_6_resolve_model_selection_preserves_live_footer_effort_before_default()
         registry: &weak,
         dir: Some(&root),
         session: sid,
+        screen_cache: std::sync::OnceLock::new(),
     };
     let resolved = Agy
         .resolve_model_selection(&context, &live, "gemini-3.8-flash", None)
