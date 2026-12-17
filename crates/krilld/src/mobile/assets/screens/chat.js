@@ -2156,6 +2156,12 @@ choiceList.setAttribute("role", "listbox");
 choiceList.setAttribute("aria-label", t("Commands, skills and files"));
 const box = el("div", undefined, "chat-composer-box"),
 queuedStrip = el("div", undefined, "chat-queued-strip"),
+parallelFollowUpPill = el("div", undefined, "chat-parallel-followup-pill"),
+parallelFollowUpLabel = el("span", "", "chat-parallel-followup-label"),
+parallelFollowUpClear = button("×", () => {
+entry.parallelFollowUp = null;
+syncParallelFollowUpPill();
+}, "ghost small"),
 workingActions = el("div", undefined, "chat-working-actions"),
 queueBtn = button(
 t("Queue"),
@@ -2175,6 +2181,10 @@ fromDraft: true,
 ),
 rateLimitBanner = el("div", undefined, "chat-rate-limit-banner");
 queuedStrip.hidden = true;
+parallelFollowUpPill.hidden = true;
+parallelFollowUpClear.type = "button";
+parallelFollowUpClear.setAttribute("aria-label", t("Cancel"));
+parallelFollowUpPill.append(parallelFollowUpLabel, parallelFollowUpClear);
 workingActions.hidden = true;
 queueBtn.type = "button";
 queueBtn.hidden = true;
@@ -2206,7 +2216,7 @@ sizeInput(true);
 syncWorkingControls();
 },
 });
-box.append(suggestions, statusLine, queuedStrip, attachment, input, workingActions, statusRow);
+box.append(suggestions, statusLine, queuedStrip, parallelFollowUpPill, attachment, input, workingActions, statusRow);
 box.addEventListener("click", (event) => {
 if (!active() || liveQuestion || input.disabled) return;
 const target = event?.target;
@@ -3989,6 +3999,31 @@ openModelCommand(0, text.length);
 return;
 }
 if (!String(text || "").trim() && !attList.length) return;
+const trimmedText = String(text || "").trim();
+if (
+!steer &&
+fromDraft &&
+entry.parallelFollowUp &&
+trimmedText &&
+!trimmedText.startsWith("/") &&
+!attList.length
+) {
+sendParallelFollowUp(entry.parallelFollowUp.turnId, trimmedText);
+return;
+}
+const homeBusy =
+state.sessions?.get(sessionId)?.state === "Working" || isWorkingSession();
+if (
+!steer &&
+fromDraft &&
+homeBusy &&
+canUseParallelTurns() &&
+trimmedText &&
+!trimmedText.startsWith("/")
+) {
+sendParallelTurn(text, attList);
+return;
+}
 const hadLive = !!entry.live;
 followLatest({ preserveHistory: true });
 const photoAtts = attList.filter((a) => !isFileAttachment(a));
@@ -4797,6 +4832,389 @@ let nextChipsNode = null;
 let botItemsFetchedAt = 0;
 const itemActionBusy = new Set();
 const canSend = () => !disposed && !state.cached && state.connection?.phase === "ready";
+const parallelTurnsBox = el("div", undefined, "chat-parallel-turns");
+parallelTurnsBox.hidden = true;
+let parallelPollTimer = null;
+let parallelPollInFlight = false;
+let parallelSeq = 0;
+const parallelActionBusy = new Set();
+function clearParallelPollTimer() {
+if (parallelPollTimer) {
+clearTimeout(parallelPollTimer);
+parallelPollTimer = null;
+}
+}
+function isParallelActiveStatus(st) {
+return st === "starting" || st === "running";
+}
+function isUnsupportedParallelErr(err) {
+const msg = String(err?.message || err || "").toLowerCase();
+return (
+msg.includes("unknown variant") ||
+msg.includes("invalid") ||
+msg.includes("unsupported") ||
+msg.includes("deserialize")
+);
+}
+function canUseParallelTurns() {
+const bid = resolvedBotId || opts.botId;
+if (!bid || entry.parallelUnsupported) return false;
+const isHome =
+typeof opts.isHomeSession === "function"
+? Boolean(opts.isHomeSession())
+: Boolean(entry.isBotHome);
+if (!isHome) return false;
+const enabled =
+typeof opts.parallelTurnsEnabled === "function"
+? Boolean(opts.parallelTurnsEnabled())
+: entry.parallelTurnsEnabled !== false;
+return enabled;
+}
+function syncParallelFollowUpPill() {
+const fu = entry.parallelFollowUp;
+parallelFollowUpPill.hidden = !fu;
+if (fu) {
+parallelFollowUpLabel.textContent = `${t("Follow up")}: ${fu.preview || fu.turnId}`;
+}
+syncComposerHeight();
+}
+function mergeServerParallelTurns(serverTurns) {
+const incoming = Array.isArray(serverTurns) ? serverTurns : [];
+const optimistic = (Array.isArray(entry.parallelTurns) ? entry.parallelTurns : []).filter(
+(pt) => String(pt?.turn_id || "").startsWith("pending-pt-"),
+);
+entry.parallelTurns = [...incoming, ...optimistic];
+}
+function scheduleParallelPoll() {
+clearParallelPollTimer();
+if (disposed || !visible) return;
+const hasActive = (entry.parallelTurns || []).some((pt) =>
+isParallelActiveStatus(pt?.status),
+);
+if (!hasActive) return;
+parallelPollTimer = setTimeout(() => {
+parallelPollTimer = null;
+pollParallelTurns();
+}, 2000);
+}
+function pollParallelTurns() {
+const bid = resolvedBotId || opts.botId;
+if (disposed || !visible || !bid || !canSend() || parallelPollInFlight) return;
+parallelPollInFlight = true;
+Promise.resolve(
+ctx.rpc({
+action: "bots.chat.parallel_turns",
+bot_id: bid,
+home_session_id: sessionId,
+include_finished: true,
+}),
+)
+.then((res) => {
+if (disposed) return;
+if (Array.isArray(res?.parallel_turns)) {
+mergeServerParallelTurns(res.parallel_turns);
+syncParallelTurns();
+}
+})
+.catch((err) => {
+if (isUnsupportedParallelErr(err)) entry.parallelUnsupported = true;
+})
+.finally(() => {
+parallelPollInFlight = false;
+if (!disposed) scheduleParallelPoll();
+});
+}
+function cancelParallelTurn(turnId) {
+const bid = resolvedBotId || opts.botId;
+if (!bid || !turnId || parallelActionBusy.has(turnId)) return;
+if (String(turnId).startsWith("pending-pt-")) {
+entry.parallelTurns = (entry.parallelTurns || []).filter((t) => t.turn_id !== turnId);
+syncParallelTurns();
+return;
+}
+parallelActionBusy.add(turnId);
+syncParallelTurns();
+Promise.resolve(
+ctx.rpc({ action: "bots.chat.parallel_cancel", bot_id: bid, turn_id: turnId }),
+)
+.then((res) => {
+if (disposed) return;
+if (res?.parallel_turn) {
+entry.parallelTurns = (entry.parallelTurns || []).map((t) =>
+t.turn_id === res.parallel_turn.turn_id ? res.parallel_turn : t,
+);
+syncParallelTurns();
+}
+})
+.catch((err) => {
+if (!disposed) ctx.toast?.(err?.message || t("Request failed"));
+})
+.finally(() => {
+parallelActionBusy.delete(turnId);
+if (!disposed) syncParallelTurns();
+});
+}
+function sendParallelTurn(rawText, attList) {
+const trimmed = String(rawText || "").trim();
+if (!trimmed && !attList.length) return;
+const photoAtts = attList.filter((a) => !isFileAttachment(a));
+const fileAtts = attList.filter((a) => isFileAttachment(a));
+const tempId = `pending-pt-${++parallelSeq}`;
+const nowMs = Date.now();
+const preview = trimmed.replace(/\s+/g, " ").slice(0, 72);
+entry.parallelTurns ||= [];
+entry.parallelTurns.push({
+turn_id: tempId,
+bot_id: resolvedBotId || opts.botId,
+home_session_id: sessionId,
+worker_session_id: null,
+prompt: trimmed,
+reply_to_preview: preview,
+status: "starting",
+reply_text: null,
+error: null,
+warm_start: false,
+started_at_ms: nowMs,
+updated_at_ms: nowMs,
+});
+entry.draftVersion = (entry.draftVersion || 0) + 1;
+input.value = "";
+drafts.delete(sessionId);
+saveDrafts();
+if (attList.length) {
+entry.photoVersion++;
+entry.attachments = [];
+syncEntryPhoto();
+}
+closeSuggestions();
+sizeInput();
+followLatest({ preserveHistory: true });
+syncParallelTurns();
+updateComposer();
+pinLatestSoon();
+const photoFields =
+photoAtts.length > 1
+? { photos: photoAtts.map((a) => a.prepared) }
+: photoAtts.length === 1
+? { photo: photoAtts[0].prepared }
+: {};
+const attachmentFields = fileAtts.length
+? { attachments: fileAtts.map((a) => a.prepared.attachmentId) }
+: {};
+Promise.resolve(
+ctx.rpc({
+action: "prompt",
+session: sessionId,
+text: rawText,
+mode: "parallel",
+...photoFields,
+...attachmentFields,
+}),
+)
+.then((res) => {
+if (disposed) return;
+if (res?.parallel_turn) {
+entry.parallelTurns = (entry.parallelTurns || []).map((t) =>
+t.turn_id === tempId ? res.parallel_turn : t,
+);
+syncParallelTurns();
+scheduleParallelPoll();
+pinLatestSoon();
+} else {
+entry.parallelTurns = (entry.parallelTurns || []).filter((t) => t.turn_id !== tempId);
+syncParallelTurns();
+}
+})
+.catch((err) => {
+if (disposed) return;
+entry.parallelTurns = (entry.parallelTurns || []).filter((t) => t.turn_id !== tempId);
+syncParallelTurns();
+if (isUnsupportedParallelErr(err)) {
+entry.parallelUnsupported = true;
+entry.queuedPrompts ||= [];
+entry.queuedPrompts.push({
+id: ++queueSeq,
+text: rawText,
+attachments: attList.slice(),
+photo: attList[0] || null,
+});
+updateComposer();
+} else {
+ctx.toast?.(err?.message || t("Request failed"));
+}
+});
+}
+function sendParallelFollowUp(turnId, trimmedPrompt) {
+const bid = resolvedBotId || opts.botId;
+if (!bid || !turnId || !trimmedPrompt) return;
+entry.parallelFollowUp = null;
+syncParallelFollowUpPill();
+entry.draftVersion = (entry.draftVersion || 0) + 1;
+input.value = "";
+drafts.delete(sessionId);
+saveDrafts();
+closeSuggestions();
+sizeInput();
+parallelActionBusy.add(turnId);
+const nowMs = Date.now();
+entry.parallelTurns = (entry.parallelTurns || []).map((pt) =>
+pt.turn_id === turnId
+? {
+...pt,
+prompt: trimmedPrompt,
+reply_to_preview: trimmedPrompt.replace(/\s+/g, " ").slice(0, 72),
+status: "running",
+reply_text: null,
+error: null,
+started_at_ms: nowMs,
+updated_at_ms: nowMs,
+}
+: pt,
+);
+syncParallelTurns();
+updateComposer();
+pinLatestSoon();
+Promise.resolve(
+ctx.rpc({
+action: "bots.chat.parallel_followup",
+bot_id: bid,
+turn_id: turnId,
+prompt: trimmedPrompt,
+}),
+)
+.then((res) => {
+if (disposed) return;
+if (res?.parallel_turn) {
+const updated = res.parallel_turn;
+const exists = (entry.parallelTurns || []).some((pt) => pt.turn_id === updated.turn_id);
+entry.parallelTurns = exists
+? (entry.parallelTurns || []).map((pt) =>
+pt.turn_id === updated.turn_id ? updated : pt,
+)
+: [...(entry.parallelTurns || []), updated];
+syncParallelTurns();
+scheduleParallelPoll();
+pinLatestSoon();
+}
+})
+.catch((err) => {
+if (!disposed) {
+ctx.toast?.(err?.message || t("Request failed"));
+pollParallelTurns();
+}
+})
+.finally(() => {
+parallelActionBusy.delete(turnId);
+if (!disposed) syncParallelTurns();
+});
+}
+function syncParallelTurns() {
+const turns = Array.isArray(entry.parallelTurns) ? entry.parallelTurns : [];
+parallelTurnsBox.replaceChildren();
+if (!turns.length) {
+parallelTurnsBox.hidden = true;
+if (parallelTurnsBox.parentElement === feed) parallelTurnsBox.remove();
+clearParallelPollTimer();
+return;
+}
+parallelTurnsBox.hidden = false;
+for (const turn of turns) {
+const row = el("div", undefined, "chat-parallel-entry");
+row.dataset.turnId = String(turn.turn_id || "");
+const userWrap = el("div", undefined, "chat-parallel-user");
+const userMeta = el("div", undefined, "chat-parallel-user-meta");
+userMeta.append(el("span", t("Parallel"), "chat-parallel-badge"));
+if (turn.warm_start) {
+userMeta.append(el("span", t("Warm"), "chat-parallel-badge is-warm"));
+}
+userWrap.append(userMeta, el("p", String(turn.prompt || ""), "chat-parallel-user-text"));
+const activeTurn = isParallelActiveStatus(turn.status);
+const cardCls = activeTurn
+? "chat-parallel-card is-active"
+: turn.status === "done"
+? "chat-parallel-card is-done"
+: turn.status === "failed"
+? "chat-parallel-card is-failed"
+: "chat-parallel-card is-canceled";
+const card = el("section", undefined, cardCls);
+const head = el("div", undefined, "chat-parallel-head");
+const quote = el(
+"span",
+`\u21AA ${String(turn.reply_to_preview || turn.prompt || "").trim()}`,
+"chat-parallel-quote",
+);
+const statusText =
+turn.status === "starting"
+? t("Starting worker…")
+: turn.status === "running"
+? t("Working in parallel")
+: turn.status === "done"
+? t("Done")
+: turn.status === "failed"
+? t("Failed")
+: t("Canceled");
+head.append(quote, el("span", statusText, "chat-parallel-status"));
+const replyText = String(turn.reply_text || "").trim();
+let bodyNode;
+if (replyText) {
+bodyNode = el("p", replyText, "chat-parallel-body");
+} else if (turn.status === "failed") {
+bodyNode = el(
+"p",
+String(turn.error || t("Failed")),
+"chat-parallel-body is-error",
+);
+} else if (activeTurn) {
+bodyNode = el(
+"p",
+t("Running in parallel alongside Home"),
+"chat-parallel-body muted",
+);
+} else if (turn.status === "canceled") {
+bodyNode = el("p", t("Canceled"), "chat-parallel-body muted");
+} else {
+bodyNode = el("p", t("Parallel turn completed."), "chat-parallel-body muted");
+}
+const actions = el("div", undefined, "chat-parallel-actions");
+const busy = parallelActionBusy.has(turn.turn_id);
+if (activeTurn) {
+const cancelBtn = button(
+t("Cancel"),
+() => cancelParallelTurn(turn.turn_id),
+"ghost small danger",
+);
+cancelBtn.disabled = busy;
+actions.append(cancelBtn);
+} else if (!String(turn.turn_id || "").startsWith("pending-pt-")) {
+const fuBtn = button(
+t("Follow up"),
+() => {
+entry.parallelFollowUp = {
+turnId: turn.turn_id,
+preview: String(turn.reply_to_preview || turn.prompt || "").trim(),
+};
+syncParallelFollowUpPill();
+try {
+input.focus();
+} catch {}
+},
+"ghost small",
+);
+fuBtn.disabled = busy;
+actions.append(fuBtn);
+}
+card.append(head, bodyNode, actions);
+row.append(userWrap, card);
+parallelTurnsBox.append(row);
+}
+if (parallelTurnsBox.parentElement !== feed) {
+feed.append(parallelTurnsBox);
+resize?.observe(parallelTurnsBox);
+} else if (feed.lastElementChild !== parallelTurnsBox) {
+feed.append(parallelTurnsBox);
+}
+scheduleParallelPoll();
+}
 function openBotItemsForChat() {
 const now = Date.now();
 const rank = { needs_you: 0, working: 1, waiting: 2, planned: 3 };
@@ -4848,11 +5266,15 @@ else next.unshift(updated);
 botItemsList = next;
 opts.onBotItemUpdated?.(updated);
 syncJobsAndActionCards();
+syncParallelTurns();
+syncParallelFollowUpPill();
 }
 async function mutateBotItem(item, payload, toastMsg) {
 if (!item?.uid || itemActionBusy.has(item.uid) || !canSend()) return;
 itemActionBusy.add(item.uid);
 syncJobsAndActionCards();
+syncParallelTurns();
+syncParallelFollowUpPill();
 try {
 const res = await ctx.rpc(payload);
 if (res?.item) applyUpdatedBotItem(res.item);
@@ -4862,6 +5284,8 @@ ctx.toast?.(String(err?.message || err || t("Request failed")), "error");
 } finally {
 itemActionBusy.delete(item.uid);
 if (!disposed) syncJobsAndActionCards();
+syncParallelTurns();
+syncParallelFollowUpPill();
 }
 }
 async function fetchBotItemsIfStandalone() {
@@ -4879,6 +5303,8 @@ capabilities: ["item_waiting"],
 if (!disposed && Array.isArray(res?.items)) {
 botItemsList = res.items;
 syncJobsAndActionCards();
+syncParallelTurns();
+syncParallelFollowUpPill();
 }
 } catch {}
 }
@@ -5994,6 +6420,7 @@ if (
 cls.includes("chat-bot-note") ||
 cls.includes("chat-action-card") ||
 cls.includes("chat-next-chips") ||
+cls.includes("chat-parallel-turns") ||
 cls.includes("chat-unread-divider") ||
 cls.includes("chat-empty") ||
 cls.includes("chat-optimistic") ||
@@ -6579,6 +7006,7 @@ renderedItems = entry.items;
 if (
 !entry.items.some((item) => !isPureQuietAssistant(item)) &&
 !botNoteCards.size &&
+!(entry.parallelTurns && entry.parallelTurns.length) &&
 entry.loaded &&
 !optimisticText()
 ) {
@@ -6597,6 +7025,8 @@ syncOptimistic();
 if (incremental && ((entry.botNotes && entry.botNotes.length) || botNoteCards.size))
 syncBotNotes();
 syncJobsAndActionCards();
+syncParallelTurns();
+syncParallelFollowUpPill();
 skeleton.hidden = !(
 !entry.loaded &&
 !entry.items.length &&
@@ -7611,6 +8041,21 @@ res,
 if (typeof res.session_state === "string" && res.session_state) {
 applyAuthoritativeSessionState(res.session_state);
 }
+if (typeof res.is_bot_home === "boolean") {
+entry.isBotHome = res.is_bot_home;
+}
+if (typeof res.parallel_turns_enabled === "boolean") {
+entry.parallelTurnsEnabled = res.parallel_turns_enabled;
+}
+let parallelTurnsChanged = false;
+if (Array.isArray(res.parallel_turns)) {
+const pSig = JSON.stringify(res.parallel_turns);
+if (pSig !== (entry.parallelTurnsSig || "")) {
+entry.parallelTurnsSig = pSig;
+mergeServerParallelTurns(res.parallel_turns);
+parallelTurnsChanged = true;
+}
+}
 let botNotesChanged = false;
 if (Array.isArray(res.bot_notes)) {
 const sig = JSON.stringify(res.bot_notes);
@@ -7714,6 +8159,7 @@ entry.items.length !== before ||
 trimmed ||
 metaChanged ||
 botNotesChanged ||
+parallelTurnsChanged ||
 !wasLoaded ||
 (reset && (hadItems || !renderedItems))
 )
@@ -8268,6 +8714,8 @@ openQuestion,
 setBotItems(nextItems) {
 botItemsList = Array.isArray(nextItems) ? nextItems : [];
 if (!disposed) syncJobsAndActionCards();
+syncParallelTurns();
+syncParallelFollowUpPill();
 },
 setVisible(next) {
 const changed = visible !== !!next;
@@ -8288,6 +8736,8 @@ if (picker && picker.scope !== scope()) closeSuggestions();
 updateStatus();
 updateComposer();
 syncJobsAndActionCards();
+syncParallelTurns();
+syncParallelFollowUpPill();
 syncChatSubscription();
 pollNow(); refreshStatus();
 },
@@ -8338,6 +8788,7 @@ clearCopiedCode();
 clearTimeout(pollTimer);
 clearTimeout(appliedTimer);
 clearTimeout(stopCooldownTimer);
+clearParallelPollTimer();
 clearRunElapsedTimer();
 clearStatusRetry();
 clearProgrammaticScroll();

@@ -1521,6 +1521,7 @@ mod tests {
             }],
             updated_at_ms: 0,
             schedules: Vec::new(),
+            parallel_turns_enabled: true,
         }
     }
 

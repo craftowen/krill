@@ -3050,6 +3050,7 @@ impl Shell {
             .get(&key)
             .cloned()
             .map(|prefix| super::side_chat::render_side_chat_pill(pane, &key, &prefix, cx));
+        let parallel_followup_pill = self.render_parallel_followup_pill(pane, &key, cx);
 
         let inline_action_card = self.render_bot_inline_action_card(pane, &key, cx);
         let home_work = self.render_active_jobs_strip(pane, &key, cx);
@@ -3242,6 +3243,10 @@ impl Shell {
                         this.close_chat_find(&escape_key, window, cx);
                         window.prevent_default();
                         cx.stop_propagation();
+                    } else if this.dismiss_parallel_followup_target(&escape_key) {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        cx.notify();
                     } else if this.dismiss_chat_selection_quote(&escape_key, window, cx)
                         || ((this.session_agent_state(&escape_key.0, escape_key.1, cx)
                             == krill_proto::control::AgentState::Working
@@ -3278,6 +3283,10 @@ impl Shell {
                     } else if this.chat.finds.contains_key(&escape_key) {
                         this.close_chat_find(&escape_key, window, cx);
                         cx.stop_propagation();
+                    } else if this.dismiss_parallel_followup_target(&escape_key) {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        cx.notify();
                     } else if this.dismiss_chat_selection_quote(&escape_key, window, cx)
                         || ((this.session_agent_state(&escape_key.0, escape_key.1, cx)
                             == krill_proto::control::AgentState::Working
@@ -3377,6 +3386,7 @@ impl Shell {
             .children(popovers.resume_search_popover)
             .children(popovers.autocomplete_popover)
             .children(side_chat_pill)
+            .children(parallel_followup_pill)
             .children(image_thumbs)
             .children(attachment_chips)
             .child({

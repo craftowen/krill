@@ -4074,3 +4074,160 @@ fn bot_session_summary_v058_last_message_roundtrip_and_n_minus_1_compat() {
     let json_decoded: BotRpcResponse = serde_json::from_str(&json).unwrap();
     assert_eq!(json_decoded, sessions);
 }
+
+#[test]
+fn bot_config_v0510_worker_meta_roundtrip_and_n_minus_1_compat() {
+    let mut bot_default = sample_bot_config();
+    assert_eq!(bot_default.worker_model, None);
+    assert_eq!(bot_default.worker_effort, None);
+    assert!(bot_default.parallel_turns_enabled);
+
+    // Default v0.5.10 fields emit zero extra wire bytes so N-1 golden bytes stay identical.
+    let raw_default =
+        postcard::to_stdvec(&BotRpcResponse::Bot(Box::new(bot_default.clone()))).unwrap();
+    let frame_default = BotRpcResponse::Bot(Box::new(bot_default.clone()))
+        .encode()
+        .unwrap();
+    let (_, body_default) = crate::ipc::read_frame(&mut frame_default.as_slice())
+        .unwrap()
+        .unwrap();
+    assert_eq!(body_default, raw_default);
+
+    // Non-default worker config roundtrips via trailing wire meta on Bot and Bots.
+    let mut bot_custom = sample_bot_config();
+    bot_custom.worker_model = Some("claude-opus-4-6".to_owned());
+    bot_custom.worker_effort = Some("high".to_owned());
+    bot_custom.parallel_turns_enabled = false;
+
+    for resp in [
+        BotRpcResponse::Bot(Box::new(bot_custom.clone())),
+        BotRpcResponse::Bots(vec![bot_default.clone(), bot_custom.clone()]),
+        BotRpcResponse::ImportedExternalBots {
+            imported: vec![bot_custom.clone()],
+            candidates: Vec::new(),
+        },
+    ] {
+        let frame = resp.encode().unwrap();
+        let (kind, body) = crate::ipc::read_frame(&mut frame.as_slice())
+            .unwrap()
+            .unwrap();
+        assert_eq!(kind, BOT_REPLY);
+        let decoded = BotRpcResponse::decode(kind, &body).unwrap();
+        assert_eq!(decoded, resp);
+
+        // N-1 decoder reads only the frozen WireV044 prefix and gets default worker config.
+        let (legacy, _tail) = postcard::take_from_bytes::<BotRpcResponse>(&body).unwrap();
+        match legacy {
+            BotRpcResponse::Bot(b) => {
+                assert_eq!(b.id, bot_custom.id);
+                assert_eq!(b.worker_model, None);
+                assert!(b.parallel_turns_enabled);
+            }
+            BotRpcResponse::Bots(list) => {
+                assert_eq!(list.len(), 2);
+                assert_eq!(list[1].worker_model, None);
+                assert!(list[1].parallel_turns_enabled);
+            }
+            BotRpcResponse::ImportedExternalBots { imported, .. } => {
+                assert_eq!(imported.len(), 1);
+                assert_eq!(imported[0].worker_model, None);
+            }
+            other => panic!("unexpected legacy variant: {other:?}"),
+        }
+    }
+
+    // Legacy JSON without v0.5.10 keys deserializes with parallel_turns_enabled = true.
+    let legacy_json = serde_json::to_string(&bot_default).unwrap();
+    assert!(!legacy_json.contains("worker_model"));
+    assert!(!legacy_json.contains("parallel_turns_enabled"));
+    let from_legacy: BotConfig = serde_json::from_str(&legacy_json).unwrap();
+    assert!(from_legacy.parallel_turns_enabled);
+    assert_eq!(from_legacy.worker_model, None);
+
+    // Custom JSON roundtrip preserves all three fields.
+    bot_default.worker_model = Some("o3".to_owned());
+    bot_default.worker_effort = Some("max".to_owned());
+    bot_default.parallel_turns_enabled = false;
+    let custom_json = serde_json::to_string(&bot_default).unwrap();
+    let decoded_json: BotConfig = serde_json::from_str(&custom_json).unwrap();
+    assert_eq!(decoded_json, bot_default);
+}
+
+#[test]
+fn bot_parallel_turns_rpc_roundtrip() {
+    let bot_id = BotId::new("bot-parallel").unwrap();
+    let requests = [
+        BotRpcRequest::SendBotParallelTurn {
+            bot_id: bot_id.clone(),
+            home_session_id: crate::SessionId(11),
+            prompt: "음악 틀어줘".to_owned(),
+        },
+        BotRpcRequest::ListBotParallelTurns {
+            bot_id: bot_id.clone(),
+            home_session_id: Some(crate::SessionId(11)),
+            include_finished: true,
+        },
+        BotRpcRequest::CancelBotParallelTurn {
+            bot_id: bot_id.clone(),
+            turn_id: "pt-1".to_owned(),
+        },
+        BotRpcRequest::SendBotParallelTurnFollowUp {
+            bot_id: bot_id.clone(),
+            turn_id: "pt-1".to_owned(),
+            prompt: "볼륨 조금 낮춰줘".to_owned(),
+        },
+        BotRpcRequest::UpdateBotWorkerConfig {
+            bot_id: bot_id.clone(),
+            worker_model: Some("claude-opus-4-6".to_owned()),
+            clear_worker_model: false,
+            worker_effort: Some("high".to_owned()),
+            clear_worker_effort: false,
+            parallel_turns_enabled: Some(true),
+        },
+    ];
+    assert!(requests[1].is_read_only());
+    assert!(!requests[0].is_read_only());
+    assert!(!requests[2].is_read_only());
+    assert!(!requests[3].is_read_only());
+    assert!(!requests[4].is_read_only());
+
+    for req in requests {
+        let frame = req.encode().unwrap();
+        let (kind, body) = crate::ipc::read_frame(&mut frame.as_slice())
+            .unwrap()
+            .unwrap();
+        assert_eq!(kind, BOT_REQ);
+        let decoded = BotRpcRequest::decode(kind, &body).unwrap();
+        assert_eq!(decoded, req);
+    }
+
+    let turn = BotParallelTurn {
+        turn_id: "pt-1".to_owned(),
+        bot_id,
+        home_session_id: crate::SessionId(11),
+        worker_session_id: Some(crate::SessionId(22)),
+        prompt: "음악 틀어줘".to_owned(),
+        reply_to_preview: "음악 틀어줘".to_owned(),
+        status: BotParallelTurnStatus::Running,
+        reply_text: Some("재생 목록을 준비하고 있습니다.".to_owned()),
+        error: None,
+        model: Some("claude-opus-4-6".to_owned()),
+        warm_start: true,
+        synced_to_home: false,
+        started_at_ms: 1_700_000_000_000,
+        updated_at_ms: 1_700_000_001_000,
+        finished_at_ms: None,
+    };
+    assert!(turn.status.is_active());
+    for resp in [
+        BotRpcResponse::ParallelTurn(Box::new(turn.clone())),
+        BotRpcResponse::ParallelTurns(vec![turn]),
+    ] {
+        let frame = resp.encode().unwrap();
+        let (kind, body) = crate::ipc::read_frame(&mut frame.as_slice())
+            .unwrap()
+            .unwrap();
+        let decoded = BotRpcResponse::decode(kind, &body).unwrap();
+        assert_eq!(decoded, resp);
+    }
+}

@@ -225,13 +225,13 @@ mod tests {
     use super::*;
     #[test]
     fn embedded_routes_and_gzip_budget() {
-        // Measured total across 25 gzipped assets: ~426 KiB (budget 432 KiB keeps ~6 KiB headroom).
+        // Measured total across 25 gzipped assets: ~435 KiB (budget 444 KiB keeps headroom).
         assert!(
             ASSETS
                 .iter()
                 .map(|(_, _, _, compressed)| compressed.len())
                 .sum::<usize>()
-                <= 432 * 1024
+                <= 444 * 1024
         );
         for (name, mime, plain, compressed) in ASSETS {
             let route = route(name);

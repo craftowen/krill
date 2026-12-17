@@ -23,10 +23,10 @@ use super::types::{
     BotId, BotItem, BotItemDecision, BotItemLink, BotItemStatus, BotItemsPage, BotItemsStale,
     BotLookAroundConfig, BotMcpOAuthState, BotMcpToolConfig, BotMember, BotMemoryHistoryEntry,
     BotMemoryTidyConfig, BotMemoryTidyStatus, BotMemoryTopicInfo, BotNotifications, BotOffer,
-    BotRecentChat, BotScheduleConfig, BotSessionKind, BotSessionSummary, BotSettingsExtras,
-    BotSlug, BotSuggestion, BotToolRelayStatus, BotToolServerStatus, ComposioConnectionInfo,
-    DefaultTrackerBots, ExternalBotCandidate, ExternalBotSourceApp, ExternalSource,
-    LookAroundEvery, TidyEvery,
+    BotParallelTurn, BotRecentChat, BotScheduleConfig, BotSessionKind, BotSessionSummary,
+    BotSettingsExtras, BotSlug, BotSuggestion, BotToolRelayStatus, BotToolServerStatus,
+    ComposioConnectionInfo, DefaultTrackerBots, ExternalBotCandidate, ExternalBotSourceApp,
+    ExternalSource, LookAroundEvery, TidyEvery,
 };
 
 /// Dedicated client-to-daemon frame kind for Krill Bots RPC.
@@ -964,6 +964,47 @@ pub enum BotRpcRequest {
         #[serde(default)]
         link: Option<String>,
     },
+    /// Launches an immediate non-blocking parallel turn for a busy personal `Home` chat.
+    /// Appended at end for N-1 postcard safety (tag 103).
+    SendBotParallelTurn {
+        bot_id: BotId,
+        home_session_id: SessionId,
+        prompt: String,
+    },
+    /// Lists active and recent parallel turns for a bot's personal `Home` chat (tag 104).
+    ListBotParallelTurns {
+        bot_id: BotId,
+        #[serde(default)]
+        home_session_id: Option<SessionId>,
+        #[serde(default)]
+        include_finished: bool,
+    },
+    /// Cancels an active parallel turn and stops its worker session (tag 105).
+    CancelBotParallelTurn {
+        bot_id: BotId,
+        turn_id: String,
+    },
+    /// Sends a follow-up prompt directly to an existing parallel turn (reusing its live worker if
+    /// still warm, or continuing with prior turn context) (tag 106).
+    SendBotParallelTurnFollowUp {
+        bot_id: BotId,
+        turn_id: String,
+        prompt: String,
+    },
+    /// Updates 2-tier worker model/effort overrides and parallel-turns toggle on a bot (tag 107).
+    UpdateBotWorkerConfig {
+        bot_id: BotId,
+        #[serde(default)]
+        worker_model: Option<String>,
+        #[serde(default)]
+        clear_worker_model: bool,
+        #[serde(default)]
+        worker_effort: Option<String>,
+        #[serde(default)]
+        clear_worker_effort: bool,
+        #[serde(default)]
+        parallel_turns_enabled: Option<bool>,
+    },
 }
 
 impl BotRpcRequest {
@@ -1006,6 +1047,7 @@ impl BotRpcRequest {
                 | Self::ListGroupSummaries
                 | Self::ReadGroupRoom { .. }
                 | Self::ListBotRecentChats { .. }
+                | Self::ListBotParallelTurns { .. }
         )
     }
 }
@@ -1629,6 +1671,57 @@ impl fmt::Debug for BotRpcRequest {
                 .field("ask", ask)
                 .field("link", link)
                 .finish(),
+            Self::SendBotParallelTurn {
+                bot_id,
+                home_session_id,
+                prompt,
+            } => f
+                .debug_struct("SendBotParallelTurn")
+                .field("bot_id", bot_id)
+                .field("home_session_id", home_session_id)
+                .field("prompt_bytes", &prompt.len())
+                .finish(),
+            Self::ListBotParallelTurns {
+                bot_id,
+                home_session_id,
+                include_finished,
+            } => f
+                .debug_struct("ListBotParallelTurns")
+                .field("bot_id", bot_id)
+                .field("home_session_id", home_session_id)
+                .field("include_finished", include_finished)
+                .finish(),
+            Self::CancelBotParallelTurn { bot_id, turn_id } => f
+                .debug_struct("CancelBotParallelTurn")
+                .field("bot_id", bot_id)
+                .field("turn_id", turn_id)
+                .finish(),
+            Self::SendBotParallelTurnFollowUp {
+                bot_id,
+                turn_id,
+                prompt,
+            } => f
+                .debug_struct("SendBotParallelTurnFollowUp")
+                .field("bot_id", bot_id)
+                .field("turn_id", turn_id)
+                .field("prompt_bytes", &prompt.len())
+                .finish(),
+            Self::UpdateBotWorkerConfig {
+                bot_id,
+                worker_model,
+                clear_worker_model,
+                worker_effort,
+                clear_worker_effort,
+                parallel_turns_enabled,
+            } => f
+                .debug_struct("UpdateBotWorkerConfig")
+                .field("bot_id", bot_id)
+                .field("worker_model", worker_model)
+                .field("clear_worker_model", clear_worker_model)
+                .field("worker_effort", worker_effort)
+                .field("clear_worker_effort", clear_worker_effort)
+                .field("parallel_turns_enabled", parallel_turns_enabled)
+                .finish(),
         }
     }
 }
@@ -1789,6 +1882,10 @@ pub enum BotRpcResponse {
     SessionRefused(Box<super::BotSessionRefusal>),
     /// Reply to [`BotRpcRequest::ListBotRecentChats`]. Appended at end for N-1 postcard safety.
     BotRecentChats(Vec<BotRecentChat>),
+    /// Single parallel turn returned by send/cancel/follow-up RPCs (tag 48).
+    ParallelTurn(Box<BotParallelTurn>),
+    /// Active and recent parallel turns returned by [`BotRpcRequest::ListBotParallelTurns`] (tag 49).
+    ParallelTurns(Vec<BotParallelTurn>),
 }
 
 impl fmt::Debug for BotRpcResponse {
@@ -1979,16 +2076,30 @@ impl fmt::Debug for BotRpcResponse {
             Self::BotRecentChats(chats) => {
                 f.debug_tuple("BotRecentChats").field(&chats.len()).finish()
             }
+            Self::ParallelTurn(turn) => f
+                .debug_struct("ParallelTurn")
+                .field("turn_id", &turn.turn_id)
+                .field("status", &turn.status)
+                .finish(),
+            Self::ParallelTurns(turns) => {
+                f.debug_tuple("ParallelTurns").field(&turns.len()).finish()
+            }
         }
     }
 }
 
+/// Postcard variant discriminant for [`BotRpcResponse::Bots`] (0-indexed variant 2).
+pub(crate) const BOTS_RESPONSE_TAG: u8 = 2;
+/// Postcard variant discriminant for [`BotRpcResponse::Bot`] (0-indexed variant 3).
+pub(crate) const BOT_RESPONSE_TAG: u8 = 3;
 /// Postcard variant discriminant for [`BotRpcResponse::Items`] (0-indexed variant 10).
 pub(crate) const ITEMS_RESPONSE_TAG: u8 = 10;
 /// Postcard variant discriminant for [`BotRpcResponse::Item`] (0-indexed variant 11).
 pub(crate) const ITEM_RESPONSE_TAG: u8 = 11;
 /// Postcard variant discriminant for [`BotRpcResponse::ToolRelayStatus`] (0-indexed variant 21).
 pub(crate) const TOOL_RELAY_STATUS_RESPONSE_TAG: u8 = 21;
+/// Postcard variant discriminant for [`BotRpcResponse::ImportedExternalBots`] (0-indexed variant 23).
+pub(crate) const IMPORTED_EXTERNAL_BOTS_RESPONSE_TAG: u8 = 23;
 /// Postcard variant discriminant for [`BotRpcResponse::ItemsPage`] (0-indexed variant 25).
 pub(crate) const ITEMS_PAGE_RESPONSE_TAG: u8 = 25;
 /// Postcard variant discriminant for [`BotRpcResponse::BotSessions`] (0-indexed variant 30).
@@ -2170,6 +2281,38 @@ fn decode_tool_server_v045_meta<'a>(
     Ok(next)
 }
 
+fn bot_has_v0510_worker_meta(bot: &BotConfig) -> bool {
+    bot.worker_model.is_some() || bot.worker_effort.is_some() || !bot.parallel_turns_enabled
+}
+
+fn append_bot_v0510_worker_meta(
+    body: &mut Vec<u8>,
+    bot: &BotConfig,
+) -> Result<(), crate::ipc::Error> {
+    body.extend(
+        postcard::to_stdvec(&(
+            &bot.worker_model,
+            &bot.worker_effort,
+            bot.parallel_turns_enabled,
+        ))
+        .map_err(crate::ipc::Error::Codec)?,
+    );
+    Ok(())
+}
+
+fn decode_bot_v0510_worker_meta<'a>(
+    tail: &'a [u8],
+    bot: &mut BotConfig,
+) -> Result<&'a [u8], crate::ipc::Error> {
+    let ((worker_model, worker_effort, parallel_turns_enabled), next) =
+        postcard::take_from_bytes::<(Option<String>, Option<String>, bool)>(tail)
+            .map_err(crate::ipc::Error::Codec)?;
+    bot.worker_model = worker_model;
+    bot.worker_effort = worker_effort;
+    bot.parallel_turns_enabled = parallel_turns_enabled;
+    Ok(next)
+}
+
 impl BotRpcResponse {
     /// Encodes this response into postcard body bytes, preserving frozen N-1 layouts while
     /// appending trailing extensions (`waiting_reason`/`waiting_since_ms` on
@@ -2178,6 +2321,21 @@ impl BotRpcResponse {
     pub(crate) fn encode_wire_body(&self) -> Result<Vec<u8>, crate::ipc::Error> {
         let mut body = postcard::to_stdvec(self).map_err(crate::ipc::Error::Codec)?;
         match self {
+            Self::Bot(bot) if bot_has_v0510_worker_meta(bot) => {
+                append_bot_v0510_worker_meta(&mut body, bot)?;
+            }
+            Self::Bots(bots) if bots.iter().any(bot_has_v0510_worker_meta) => {
+                for bot in bots {
+                    append_bot_v0510_worker_meta(&mut body, bot)?;
+                }
+            }
+            Self::ImportedExternalBots { imported, .. }
+                if imported.iter().any(bot_has_v0510_worker_meta) =>
+            {
+                for bot in imported {
+                    append_bot_v0510_worker_meta(&mut body, bot)?;
+                }
+            }
             Self::Item(item) if item_has_waiting_meta(item) || item_has_multi_meta(item) => {
                 append_waiting_meta(&mut body, item)?;
                 if item_has_multi_meta(item) {
@@ -2244,9 +2402,12 @@ impl BotRpcResponse {
         if matches!(
             body.first().copied(),
             Some(
-                ITEMS_RESPONSE_TAG
+                BOTS_RESPONSE_TAG
+                    | BOT_RESPONSE_TAG
+                    | ITEMS_RESPONSE_TAG
                     | ITEM_RESPONSE_TAG
                     | TOOL_RELAY_STATUS_RESPONSE_TAG
+                    | IMPORTED_EXTERNAL_BOTS_RESPONSE_TAG
                     | ITEMS_PAGE_RESPONSE_TAG
                     | BOT_SESSIONS_RESPONSE_TAG
             )
@@ -2255,6 +2416,19 @@ impl BotRpcResponse {
                 postcard::take_from_bytes::<Self>(body).map_err(crate::ipc::Error::Codec)?;
             if !tail.is_empty() {
                 match &mut resp {
+                    Self::Bot(bot) => {
+                        let _ = decode_bot_v0510_worker_meta(tail, bot)?;
+                    }
+                    Self::Bots(bots) => {
+                        for bot in bots.iter_mut() {
+                            tail = decode_bot_v0510_worker_meta(tail, bot)?;
+                        }
+                    }
+                    Self::ImportedExternalBots { imported, .. } => {
+                        for bot in imported.iter_mut() {
+                            tail = decode_bot_v0510_worker_meta(tail, bot)?;
+                        }
+                    }
                     Self::Item(item) => {
                         let rest = decode_waiting_meta(tail, item)?;
                         if !rest.is_empty() {

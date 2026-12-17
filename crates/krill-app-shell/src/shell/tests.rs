@@ -3637,6 +3637,7 @@ fn account_switch_closed_frame_keeps_bot_chat_tab_and_draft_in_place(cx: &mut Te
                 }],
                 updated_at_ms: 1,
                 schedules: Vec::new(),
+                parallel_turns_enabled: true,
             });
 
             // Seed chat transcript and unsent composer draft.

@@ -1771,6 +1771,14 @@ impl Shell {
         self.chat.home_work.remove(&key);
         self.chat.bot_souls.remove(&key);
         self.chat.bot_notes_tasks.remove(&key);
+        for sid in &sessions {
+            let ck = (host.clone(), *sid);
+            self.chat.parallel_turns.remove(&ck);
+            self.chat.parallel_poll_tasks.remove(&ck);
+            self.chat.parallel_poll_timers.remove(&ck);
+            self.chat.parallel_last_poll.remove(&ck);
+            self.chat.parallel_followup_target.remove(&ck);
+        }
         let mut emptied_groups: Vec<String> = Vec::new();
         for g in &mut self.sidebar_groups {
             if &g.host == host {

@@ -281,6 +281,46 @@ async function main(){
    assert(inlineCheck.hasCard, `Inline Completion Confirm Card must render in Chromium at ${vw}px`);
    assert.equal(inlineCheck.chipCount, 2, `Next action chips must render in Chromium at ${vw}px`);
    assert(inlineCheck.doneSent && inlineCheck.doneRemovedCard, `1-tap Mark done must send bots.item.update and dismiss card at ${vw}px`);
+
+   // Real Chromium 390x844 & 320x844 verification of Inline Parallel Turn Cards + Follow-up Pill
+   const parallelCheck = await evaluate(`
+    const app=document.getElementById("mobile-app");
+    app.innerHTML='<div class="session screen"><main class="terminal-mount"></main></div>';
+    const root=app.querySelector("main");
+    const calls=[];
+    const el=(tag,text,cls)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;};
+    const button=(label,fn,cls)=>{const b=el("button",label,cls);b.type="button";b.addEventListener("click",fn);return b;};
+    const state={sessions:new Map([[21,{id:21,state:"Working",cwd:"/repo"}]]),connection:{phase:"ready"},drafts:new Map(),chatCache:new Map(),snapshot:{capabilities:{chat_tail:true}}};
+    const ctx={el,button,t:s=>s,icon:()=>el("span"),state,signal:new AbortController().signal,toast:()=>{},rpc:async req=>{
+     calls.push(req);
+     if(req.action==="chat_poll")return {generation:"gp",agent:"claude",bound:true,page_start:0,next_offset:1,session_state:"Working",bot_id:"krill",is_bot_home:true,parallel_turns_enabled:true,parallel_turns:[{turn_id:"pt-1",bot_id:"krill",home_session_id:21,worker_session_id:88,prompt:"음악 틀어주고 오늘 일정도 같이 요약해서 보여줘",reply_to_preview:"음악 틀어주고 오늘 일정도 같이 요약해서 보여줘",status:"done",reply_text:"재즈 플레이리스트를 시작했고 오후 3시 디자인 리뷰가 예정되어 있습니다.",warm_start:true,started_at_ms:1000,updated_at_ms:2000}],items:[{id:"0:0",kind:"user",text:"긴 코드 리팩토링 진행해줘"}]};
+     if(req.action==="prompt"&&req.mode==="parallel")return {sent:true,parallel_turn:{turn_id:"pt-2",bot_id:"krill",home_session_id:21,worker_session_id:89,prompt:req.text,reply_to_preview:req.text,status:"running",reply_text:"날씨 정보를 확인 중입니다.",warm_start:true,started_at_ms:3000,updated_at_ms:3100}};
+     return {ok:true};
+    }};
+    const handle=window.KrillMobile.chat.mount(root,{ctx,sessionId:21,botId:"krill",botSession:true,visible:true,isHomeSession:()=>true,parallelTurnsEnabled:()=>true});
+    await new Promise(r=>setTimeout(r,80));
+    await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+    const ta=root.querySelector("textarea");
+    ta.value="오늘 서울 날씨도 알려줘";
+    ta.dispatchEvent(new Event("input",{bubbles:true}));
+    root.querySelector("form").dispatchEvent(new Event("submit",{bubbles:true,cancelable:true}));
+    await new Promise(r=>setTimeout(r,80));
+    await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+    const cards=[...root.querySelectorAll(".chat-parallel-card")];
+    const fuBtn=[...(cards[0]?.querySelectorAll("button")||[])].find(b=>b.textContent==="Follow up");
+    fuBtn?.click();
+    await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+    const fuPill=root.querySelector(".chat-parallel-followup-pill");
+    const overflow=document.documentElement.scrollWidth;
+    const composerRect=root.querySelector(".chat-composer").getBoundingClientRect();
+    handle.unmount();
+    return {vw:window.innerWidth,cardCount:cards.length,fuVisible:Boolean(fuPill&&!fuPill.hidden),overflow,composerBottom:Math.round(composerRect.bottom),parallelSent:calls.some(c=>c.action==="prompt"&&c.mode==="parallel")};
+   `);
+   assert.equal(parallelCheck.overflow, vw, `parallel turn cards must have zero horizontal overflow at ${vw}px (got ${parallelCheck.overflow})`);
+   assert.equal(parallelCheck.cardCount, 2, `both completed and newly-sent parallel turn cards must render at ${vw}px`);
+   assert(parallelCheck.parallelSent, `submitting on busy Home must send mode:"parallel" in Chromium at ${vw}px`);
+   assert(parallelCheck.fuVisible, `clicking Follow up must reveal follow-up pill above composer at ${vw}px`);
+   assert(parallelCheck.composerBottom <= 845, `composer must stay pinned within 844px viewport at ${vw}px (got ${parallelCheck.composerBottom})`);
   }
   console.log('PASS Chromium 390x844 & 320x844 chat prefetch, automatic pagination, no manual earlier button, bots/agents 64px scroll layout, Active Jobs Strip + Inline Action Cards + Next Action Chips, stable reader anchor, trusted touch, dictation stability, immediate scroll-to-bottom on submit and bulk work-process toggle');
  }finally{for(const p of pending.values()){clearTimeout(p.timer);p.reject(Error('CDP closed'));}socket?.close();await browser('close').catch(()=>{});await new Promise(resolve=>server.close(resolve));}

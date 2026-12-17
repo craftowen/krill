@@ -5474,6 +5474,12 @@ botId,
 agentIcon: M.agentIcon,
 visible: true,
 botSession: true,
+isHomeSession: () => {
+const target = botSessions.find((s) => Number(s.session_id) === Number(wantSid));
+if (!target) return true;
+return !target.link_id && (!target.kind || target.kind === "home");
+},
+parallelTurnsEnabled: () => bot?.parallel_turns_enabled !== false,
 getBotItems: () => items,
 onBotItemUpdated: (updated) => {
 if (!updated?.uid) return;
@@ -6127,7 +6133,61 @@ modelSelect.setAttribute("aria-label", t("Model"));
 const effortLabel = el("label", t("Effort"), "sheet-field-label");
 const effortSelect = el("select");
 effortSelect.setAttribute("aria-label", t("Effort"));
+const parallelCheck = el("input");
+parallelCheck.type = "checkbox";
+parallelCheck.checked = bot.parallel_turns_enabled !== false;
+parallelCheck.setAttribute("aria-label", t("Home chat parallel turns"));
+const parallelRow = el("label", undefined, "sheet-toggle-row");
+parallelRow.append(el("span", t("Home chat parallel turns")), parallelCheck);
+const workerModelLabel = el("label", t("Worker model (Tier 2)"), "sheet-field-label");
+const workerModelSelect = el("select");
+workerModelSelect.setAttribute("aria-label", t("Worker model (Tier 2)"));
+const workerEffortLabel = el("label", t("Worker effort"), "sheet-field-label");
+const workerEffortSelect = el("select");
+workerEffortSelect.setAttribute("aria-label", t("Worker effort"));
+let userTouchedWorkerModel = false;
 const EFFORT_LABEL = BOT_EFFORT_LABEL;
+const fillWorkerEfforts = (agentId, selected, modelVal = "", listItems = []) => {
+const canon = canonicalBotAgent(agentId);
+const allowed = allowedEffortsForAgent(canon);
+workerEffortSelect.replaceChildren();
+if (!allowed) {
+workerEffortLabel.hidden = workerEffortSelect.hidden = workerEffortSelect.disabled = true;
+workerEffortSelect.value = "";
+return;
+}
+workerEffortLabel.hidden = workerEffortSelect.hidden = workerEffortSelect.disabled = false;
+const agyConstrained = canon === "agy" && modelVal ? agyFamilyEfforts(modelVal, listItems) : null;
+const levels = agyConstrained || allowed;
+for (const lvl of levels) {
+const opt = el("option", t(EFFORT_LABEL[lvl] || lvl));
+opt.value = lvl;
+workerEffortSelect.append(opt);
+}
+workerEffortSelect.value = levels.includes(selected) ? selected : "";
+};
+const fillWorkerModels = (canon, listItems, wantModel, wantEffort) => {
+workerModelSelect.replaceChildren();
+const d = el("option", t("Use bot default model"));
+d.value = "";
+workerModelSelect.append(d);
+const ids = new Set([""]);
+for (const m of listItems) {
+if (!m?.id || ids.has(m.id)) continue;
+ids.add(m.id);
+const opt = el("option", m.label || m.id);
+opt.value = m.id;
+workerModelSelect.append(opt);
+}
+const resolved = wantModel ? resolveBotModelChoiceId(canon, wantModel, wantEffort, listItems) : "";
+if (resolved && !ids.has(resolved)) {
+const curOpt = el("option", formatBotModelSlug(resolved));
+curOpt.value = resolved;
+workerModelSelect.append(curOpt);
+}
+workerModelSelect.value = resolved || "";
+fillWorkerEfforts(canon, wantEffort || "", workerModelSelect.value, listItems);
+};
 const fillEfforts = (agentId, selected, modelVal = "", listItems = []) => {
 const canon = canonicalBotAgent(agentId);
 const allowed = allowedEffortsForAgent(canon);
@@ -6188,6 +6248,12 @@ const parsed = stripAgyEffortSuffix(modelSelect.value || "");
 const effTarget = wantEffort || parsed.effort || "";
 fillEfforts(canon, effTarget, modelSelect.value, listItems);
 }
+fillWorkerModels(
+canon,
+listItems,
+userTouchedWorkerModel ? workerModelSelect.value : (agentId === curAgent ? bot.worker_model || "" : ""),
+userTouchedWorkerModel ? workerEffortSelect.value : (agentId === curAgent ? bot.worker_effort || "" : ""),
+);
 };
 const cachedList = getBotModelCatalogEntry(canon)?.items;
 if (cachedList?.length) {
@@ -6227,11 +6293,22 @@ userTouchedModel ? effortSelect.value : selectedEffort,
 };
 fillModels(curAgent, bot.model || "", bot.effort || "");
 fillEfforts(curAgent, bot.effort || "", modelSelect.value, currentModelItems);
+fillWorkerModels(curAgent, currentModelItems, bot.worker_model || "", bot.worker_effort || "");
 agentSelect.addEventListener("change", () => {
 userTouchedModel = false;
+userTouchedWorkerModel = false;
 const next = agentSelect.value || "claude";
 fillModels(next, "", "");
 fillEfforts(next, "");
+fillWorkerModels(next, [], "", "");
+});
+workerModelSelect.addEventListener("change", () => {
+userTouchedWorkerModel = true;
+const activeAgent = agentSelect.value || "claude";
+fillWorkerEfforts(activeAgent, workerEffortSelect.value || "", workerModelSelect.value || "", currentModelItems);
+});
+workerEffortSelect.addEventListener("change", () => {
+userTouchedWorkerModel = true;
 });
 modelSelect.addEventListener("change", () => {
 userTouchedModel = true;
@@ -6269,6 +6346,9 @@ async () => {
 const nextAgent = agentSelect.value || "claude";
 const nextModel = modelSelect.value || "";
 const nextEffort = allowedEffortsForAgent(nextAgent) ? effortSelect.value || "" : "";
+const nextWorkerModel = workerModelSelect.value || "";
+const nextWorkerEffort = allowedEffortsForAgent(nextAgent) ? workerEffortSelect.value || "" : "";
+const nextParallel = Boolean(parallelCheck.checked);
 const agentChanged = nextAgent !== curAgent;
 const res = await ctx.rpc({
 action: "bots.update",
@@ -6278,6 +6358,16 @@ agent_id: nextAgent,
 ...(nextEffort ? { effort: nextEffort } : { clear_effort: true }),
 });
 if (res?.bot) bot = res.bot;
+try {
+const wRes = await ctx.rpc({
+action: "bots.worker_config.update",
+bot_id: botId,
+...(nextWorkerModel ? { worker_model: nextWorkerModel } : { clear_worker_model: true }),
+...(nextWorkerEffort ? { worker_effort: nextWorkerEffort } : { clear_worker_effort: true }),
+parallel_turns_enabled: nextParallel,
+});
+if (wRes?.bot) bot = wRes.bot;
+} catch {}
 if (!sheetSignal?.aborted) ctx.closeSheet?.();
 if (agentChanged && !bot?.paused) {
 const refusal = await ensureBotHomeChat(ctx, t, botId);
@@ -6305,6 +6395,11 @@ el("label", t("Model"), "sheet-field-label"),
 modelSelect,
 effortLabel,
 effortSelect,
+parallelRow,
+workerModelLabel,
+workerModelSelect,
+workerEffortLabel,
+workerEffortSelect,
 saveBtn,
 );
 body.append(form);

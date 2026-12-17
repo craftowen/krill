@@ -209,6 +209,8 @@ function fixture(options = {}) {
     ctx,
     sessionId: 7,
     botId: options.botId,
+    isHomeSession: options.isHomeSession,
+    parallelTurnsEnabled: options.parallelTurnsEnabled,
     getBotItems: options.getBotItems,
     onBotItemUpdated: options.onBotItemUpdated,
     visible: options.visible,
@@ -10298,6 +10300,124 @@ async function unboundEmptyAndVisibilityTransitions() {
       assert(updatedItems.length >= 2, "onBotItemUpdated notified for both inline mutations");
       f.dispose();
       console.log("PASS mobile inline action cards (decision + completion confirm), Active Jobs Strip, and next-action chips");
+    }
+
+    // Inline Parallel Turns on busy personal bot Home chat: non-blocking send, reply_to card, Cancel, Follow-up pill, and N-1 fallback.
+    {
+      let parallelTurns = [];
+      let unsupported = false;
+      const fp = fixture({
+        lang: "ko",
+        session: { id: 7, agent: "claude", cwd: "/repo", state: "Working" },
+        botSession: true,
+        botId: "krill",
+        isHomeSession: () => true,
+        parallelTurnsEnabled: () => true,
+        handler: async (req) => {
+          if (req.action === "chat_poll") {
+            return {
+              generation: "g-pt",
+              agent: "claude",
+              bound: true,
+              page_start: 0,
+              next_offset: 1,
+              session_state: "Working",
+              bot_id: "krill",
+              is_bot_home: true,
+              parallel_turns_enabled: true,
+              parallel_turns: parallelTurns,
+              items: [{ id: "u0", kind: "user", text: "긴 리팩토링 작업해줘" }],
+            };
+          }
+          if (req.action === "prompt" && req.mode === "parallel") {
+            if (unsupported) throw Error("unknown variant `parallel`");
+            const turn = {
+              turn_id: "pt-1",
+              bot_id: "krill",
+              home_session_id: 7,
+              worker_session_id: 99,
+              prompt: req.text,
+              reply_to_preview: req.text,
+              status: "running",
+              reply_text: "음악을 재생 중입니다.",
+              error: null,
+              warm_start: true,
+              started_at_ms: 1000,
+              updated_at_ms: 1500,
+            };
+            parallelTurns = [turn];
+            return { sent: true, parallel_turn: turn };
+          }
+          if (req.action === "bots.chat.parallel_cancel") {
+            parallelTurns = parallelTurns.map((t) =>
+              t.turn_id === req.turn_id ? { ...t, status: "canceled" } : t,
+            );
+            return { ok: true, parallel_turn: parallelTurns[0] };
+          }
+          if (req.action === "bots.chat.parallel_followup") {
+            const next = {
+              ...parallelTurns[0],
+              prompt: req.prompt,
+              reply_to_preview: req.prompt,
+              status: "running",
+              reply_text: "볼륨을 낮췄습니다.",
+            };
+            parallelTurns = [next];
+            return { ok: true, parallel_turn: next };
+          }
+          return { ok: true };
+        },
+      });
+      await flush();
+
+      // 1) Sending while Home is Working dispatches mode:"parallel" instead of queueing.
+      fp.input("음악 틀어줘");
+      fp.submit();
+      await flush();
+      assert.equal(fp.entry.queuedPrompts?.length || 0, 0, "busy Home parallel submit bypasses queuedPrompts");
+      assert(
+        fp.calls.some((c) => c.action === "prompt" && c.mode === "parallel" && c.text === "음악 틀어줘"),
+        "sends prompt with mode: parallel",
+      );
+      const ptBox = fp.find("chat-parallel-turns");
+      assert(ptBox && !ptBox.hidden, "renders .chat-parallel-turns inline");
+      assert(ptBox.textContent.includes("음악 틀어줘"), "shows prompt & reply_to preview");
+      assert(ptBox.textContent.includes("즉시 시작"), "shows warm-start badge");
+      assert(ptBox.textContent.includes("음악을 재생 중입니다."), "shows live reply preview");
+
+      // 2) Cancel active parallel turn -> status becomes canceled and Follow up button appears.
+      const cancelBtn = ptBox.descendants().find((n) => n.tag === "button" && n.textContent === "취소");
+      assert(cancelBtn, "active parallel turn exposes Cancel button");
+      await cancelBtn.action();
+      await flush();
+      assert(
+        fp.calls.some((c) => c.action === "bots.chat.parallel_cancel" && c.turn_id === "pt-1"),
+        "Cancel dispatches bots.chat.parallel_cancel",
+      );
+      const fuBtn = ptBox.descendants().find((n) => n.tag === "button" && n.textContent === "이어서");
+      assert(fuBtn, "finished/canceled parallel turn exposes Follow up button");
+      await fuBtn.action();
+      await flush();
+      const fuPill = fp.find("chat-parallel-followup-pill");
+      assert(fuPill && !fuPill.hidden, "clicking Follow up shows reply-target pill above composer");
+      fp.input("볼륨 낮춰줘");
+      fp.submit();
+      await flush();
+      assert(
+        fp.calls.some((c) => c.action === "bots.chat.parallel_followup" && c.turn_id === "pt-1" && c.prompt === "볼륨 낮춰줘"),
+        "submitting with follow-up pill sends bots.chat.parallel_followup",
+      );
+      assert.equal(fuPill.hidden, true, "follow-up pill clears after send");
+
+      // 3) N-1 unsupported daemon falls back gracefully to queuedPrompts without dropping user text.
+      unsupported = true;
+      fp.input("레거시 폴백 메시지");
+      fp.submit();
+      await flush();
+      assert.equal(fp.entry.queuedPrompts?.length || 0, 1, "unsupported daemon falls back to queuedPrompts");
+      assert.equal(fp.entry.queuedPrompts[0].text, "레거시 폴백 메시지");
+      fp.dispose();
+      console.log("PASS mobile inline parallel turns: busy Home non-blocking send, reply_to card, Cancel, Follow-up pill, and N-1 queue fallback");
     }
   }
 }
