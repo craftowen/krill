@@ -203,9 +203,14 @@ function fixture(options = {}) {
     },
   };
   if (options.voice) sandbox.KrillMobile.voice = options.voice;
+  if (options.botsUi) sandbox.KrillMobile.botsUi = options.botsUi;
+  if (options.orchestration) state.snapshot.orchestration = options.orchestration;
   let view = sandbox.KrillMobile.chat.mount(root, {
     ctx,
     sessionId: 7,
+    botId: options.botId,
+    getBotItems: options.getBotItems,
+    onBotItemUpdated: options.onBotItemUpdated,
     visible: options.visible,
     botSession: options.botSession,
     isSessionExited: options.isSessionExited,
@@ -225,6 +230,7 @@ function fixture(options = {}) {
         .find((n) => n.tag === "button" && n.textContent === label);
   return {
     setQuestion: (...args) => view.setQuestion(...args),
+    setBotItems: (...args) => view.setBotItems?.(...args),
     openQuestion: () => view.openQuestion(),
     insertText: (text) => view.insertText(text),
     root,
@@ -10105,6 +10111,193 @@ async function unboundEmptyAndVisibilityTransitions() {
       }
 
       console.log("PASS bot chat scroll regressions (causes 1..4)");
+    }
+    // Inline action cards (decision / completion confirm), Active Jobs Strip, and next-action chips.
+    {
+      const updatedItems = [];
+      let currentItems = [
+        {
+          uid: "item-dec-1",
+          number: 15,
+          title: "Deploy release",
+          status: "needs_you",
+          last_activity_at_ms: 2000,
+          events: [
+            {
+              id: 50,
+              kind: "commented",
+              actor: { type: "bot", bot_id: "krill" },
+              text: "CI passed",
+              decisions: [
+                {
+                  question: "Ship v0.5.9 now?",
+                  options: ["Ship now", "Hold"],
+                  recommended: 0,
+                  multi: false,
+                },
+              ],
+            },
+          ],
+        },
+        {
+          uid: "item-work-2",
+          number: 16,
+          title: "Cache audit",
+          status: "working",
+          last_activity_at_ms: 1500,
+          events: [],
+        },
+      ];
+      const f = fixture({
+        botSession: true,
+        botId: "krill",
+        lang: "ko",
+        getBotItems: () => currentItems,
+        onBotItemUpdated: (u) => updatedItems.push(u),
+        orchestration: {
+          runs: [{ id: "run-1", title: "Parallel", status: "active", coordinator_session_id: 7 }],
+          tasks: [],
+          dispatches: [
+            {
+              id: "d-1",
+              run_id: "run-1",
+              worker_name: "fix-auth",
+              agent: "claude",
+              status: "active",
+              started_at_ms: 1000,
+            },
+          ],
+          gates: [],
+          questions: [],
+        },
+        botsUi: {
+          waitingQuestion: (item) => {
+            const ev = (item.events || []).find((e) => Array.isArray(e.decisions) && e.decisions.length);
+            return ev ? { event: ev, decisions: ev.decisions, answered: [] } : null;
+          },
+          buildDecisionNodes: (c, tr, o) => {
+            const ev = (o.item?.events || []).find((e) => Array.isArray(e.decisions) && e.decisions.length);
+            if (!ev) return [];
+            const box = c.el("div", undefined, "bot-decision-box");
+            const b = c.button("Ship now", () => o.onSubmitAnswer({ option_index: 0, answer_text: "Ship now", decision_id: "50:0" }), "primary small bot-opt-btn");
+            box.append(b);
+            return [box];
+          },
+        },
+        handler: async (req) => {
+          if (req.action === "chat_poll") {
+            return {
+              generation: "g-inline-1",
+              agent: "claude",
+              bound: true,
+              page_start: 0,
+              next_offset: 2,
+              session_state: "Done",
+              items: [
+                { id: "0:0", kind: "user", text: "Deploy check" },
+                {
+                  id: "0:1",
+                  kind: "assistant",
+                  text: "All green.\n<!-- suggestion: Run live verify -->\n<!-- suggestion: Start v0.5.9 -->",
+                },
+              ],
+            };
+          }
+          if (req.action === "bots.item.answer") {
+            return {
+              item: {
+                ...currentItems[0],
+                status: "working",
+              },
+            };
+          }
+          if (req.action === "bots.item.update") {
+            const target = currentItems.find((i) => i.uid === req.item_id) || currentItems[0];
+            return {
+              item: {
+                ...target,
+                status: req.status || target.status,
+                snoozed_until_ms: req.snoozed_until_ms?.set || null,
+              },
+            };
+          }
+          return { ok: true };
+        },
+      });
+      await flush();
+
+      // 1) Suggestion directives are stripped from assistant bubble and rendered as tap-to-send chips.
+      const assistantCard = f.root.descendants().find((n) => n.className === "chat-card chat-assistant");
+      assert(assistantCard && !assistantCard.textContent.includes("suggestion:"), "suggestion HTML comments must be stripped from bubble");
+      const chips = f.root.descendants().filter((n) => n.tag === "button" && String(n.className).includes("chat-next-chip"));
+      assert.equal(chips.length, 2, "must render 2 follow-up next-action chips");
+      await chips[0].action();
+      await flush();
+      assert(
+        f.calls.some((c) => c.action === "prompt" && c.text === "Run live verify"),
+        "tapping next-action chip dispatches follow-up prompt",
+      );
+
+      // 2) Active Jobs Strip renders open items + active worker dispatch, expands, and marks item Done.
+      const jobsStrip = f.root.descendants().find((n) => n.className === "chat-jobs-strip");
+      assert(jobsStrip && !jobsStrip.hidden, "Active Jobs Strip must be visible with open items and worker");
+      assert(jobsStrip.textContent.includes("fix-auth"), "Active Jobs Strip must include active worker dispatch");
+      const toggle = jobsStrip.descendants().find((n) => String(n.className).includes("chat-jobs-toggle"));
+      await toggle.action();
+      await flush();
+      const drawer = jobsStrip.descendants().find((n) => n.className === "chat-jobs-drawer");
+      assert(drawer, "expanding Active Jobs Strip renders drawer");
+
+      // 3) Inline Decision Card renders and dispatches bots.item.answer.
+      const decCard = f.root.descendants().find((n) => String(n.className).includes("chat-action-card is-decision"));
+      assert(decCard, "must render inline Decision Card for needs_you item with decision");
+      const shipBtn = decCard.descendants().find((n) => n.tag === "button" && n.textContent === "Ship now");
+      await shipBtn.action();
+      await flush();
+      assert(
+        f.calls.some((c) => c.action === "bots.item.answer" && c.item_id === "item-dec-1" && c.option_index === 0),
+        "clicking inline decision button calls bots.item.answer",
+      );
+
+      // 4) Inline Completion Confirm Card renders for plain needs_you item (no decisions) and handles Mark done / Request changes.
+      currentItems = [
+        {
+          uid: "item-comp-3",
+          number: 17,
+          title: "Optimize PWA",
+          status: "needs_you",
+          last_activity_at_ms: 3000,
+          events: [
+            {
+              id: 60,
+              kind: "commented",
+              actor: { type: "bot", bot_id: "krill" },
+              text: "Worker 'pwa-opt' finished: IndexedDB cache verified",
+              decisions: [],
+            },
+          ],
+        },
+      ];
+      f.setBotItems(currentItems);
+      await flush();
+      const compCard = f.root.descendants().find((n) => String(n.className).includes("chat-action-card is-completion"));
+      assert(compCard, "must render inline Completion Confirm Card for plain needs_you item");
+      assert(compCard.textContent.includes("IndexedDB cache verified"));
+      const reqChangesBtn = compCard.descendants().find((n) => n.tag === "button" && n.textContent === "추가 수정");
+      await reqChangesBtn.action();
+      await flush();
+      const textarea = f.root.descendants().find((n) => n.tag === "textarea");
+      assert(textarea.value.includes("[#17 Optimize PWA]"), "Request changes prefills composer with item tag");
+      const markDoneBtn = compCard.descendants().find((n) => n.tag === "button" && n.textContent === "완료 처리");
+      await markDoneBtn.action();
+      await flush();
+      assert(
+        f.calls.some((c) => c.action === "bots.item.update" && c.item_id === "item-comp-3" && c.status === "done"),
+        "Mark done calls bots.item.update with status done",
+      );
+      assert(updatedItems.length >= 2, "onBotItemUpdated notified for both inline mutations");
+      f.dispose();
+      console.log("PASS mobile inline action cards (decision + completion confirm), Active Jobs Strip, and next-action chips");
     }
   }
 }
