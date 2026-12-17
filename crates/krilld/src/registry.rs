@@ -8203,6 +8203,297 @@ impl Registry {
         }
     }
 
+    fn current_unix_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+            .unwrap_or(0)
+    }
+
+    fn cap_inline_text(text: &str, max_chars: usize) -> String {
+        let mut out = String::new();
+        let mut prev_ws = false;
+        for ch in text.trim().chars() {
+            let ws = ch.is_whitespace();
+            if ws {
+                if !prev_ws && !out.is_empty() {
+                    out.push(' ');
+                }
+                prev_ws = true;
+                continue;
+            }
+            prev_ws = false;
+            if out.chars().count() >= max_chars {
+                out.push('…');
+                break;
+            }
+            out.push(ch);
+        }
+        out
+    }
+
+    fn worker_item_title(
+        task_title: Option<&str>,
+        dispatch: &krill_proto::orchestration::Dispatch,
+    ) -> String {
+        if let Some(title) = task_title.map(str::trim).filter(|t| !t.is_empty()) {
+            return Self::cap_inline_text(title, 80);
+        }
+        let first_prompt_line = dispatch
+            .prompt
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('#'));
+        let worker = dispatch.worker_name.trim();
+        match first_prompt_line {
+            Some(line) if !worker.is_empty() => {
+                Self::cap_inline_text(&format!("{worker}: {line}"), 80)
+            }
+            Some(line) => Self::cap_inline_text(line, 80),
+            None if !worker.is_empty() => Self::cap_inline_text(worker, 80),
+            None => format!("Worker {}", dispatch.id),
+        }
+    }
+
+    /// Keeps a bot's tracked `BotItem` in sync whenever a bot coordinator session dispatches a
+    /// background worker: reuses an already-linked or freshly created unlinked open item, or
+    /// auto-creates a `Working` item linked to `dispatch:<id>` so it shows live in chat.
+    fn sync_bot_item_on_worker_start(
+        &self,
+        coord_sid: Option<u64>,
+        dispatch: &krill_proto::orchestration::Dispatch,
+        task_title: Option<&str>,
+    ) {
+        use krill_proto::bots::{
+            BotItemActor, BotItemLink, BotItemStatus, CreateBotItemParams, FieldPatch,
+            UpdateBotItemParams,
+        };
+        let Some(coord_sid) = coord_sid else {
+            return;
+        };
+        let Some(bots) = self.bots_if_configured() else {
+            return;
+        };
+        let session_id = SessionId(coord_sid);
+        let Some(bot_id) = bots.bot_id_for_session_in(self, session_id) else {
+            return;
+        };
+        let now_ms = Self::current_unix_ms();
+        let actor = BotItemActor::Bot {
+            bot_id: bot_id.clone(),
+            session_id: Some(session_id),
+        };
+        let dispatch_link = BotItemLink::Dispatch(dispatch.id.clone());
+        if let Ok(Some(_)) = bots.items().find_item_by_link(&bot_id, &dispatch_link) {
+            return;
+        }
+        if let Some(retry_of) = dispatch.retry_of.as_deref()
+            && let Ok(Some(existing)) = bots
+                .items()
+                .find_item_by_link(&bot_id, &BotItemLink::Dispatch(retry_of.to_owned()))
+        {
+            if let Err(err) = bots
+                .items()
+                .add_link(&existing.uid, &dispatch_link, &actor, now_ms)
+            {
+                tracing::warn!(error = %err, "auto-link retry dispatch to bot item failed");
+            }
+            if existing.status != BotItemStatus::Working
+                && let Err(err) = bots.items().update_item(
+                    &UpdateBotItemParams {
+                        item_id: existing.uid,
+                        title: None,
+                        description: None,
+                        done_means: None,
+                        status: Some(BotItemStatus::Working),
+                        comment: None,
+                        decisions: Vec::new(),
+                        close_note: None,
+                        snoozed_until_ms: FieldPatch::Unchanged,
+                        waiting_reason: None,
+                    },
+                    &actor,
+                    now_ms,
+                )
+            {
+                tracing::warn!(error = %err, "auto-mark retried bot item working failed");
+            }
+            return;
+        }
+        // If the coordinator created an open unlinked item just seconds before calling
+        // `worker-start`, attach this dispatch to it instead of duplicating the deliverable.
+        if let Ok(open_items) = bots
+            .items()
+            .list_items(Some(&bot_id), None, false, true, now_ms)
+            && let Some(recent) = open_items.into_iter().find(|item| {
+                matches!(item.status, BotItemStatus::Planned | BotItemStatus::Working)
+                    && now_ms.saturating_sub(item.created_at_ms) <= 30_000
+                    && !item
+                        .links
+                        .iter()
+                        .any(|link| matches!(link, BotItemLink::Dispatch(_)))
+            })
+        {
+            if let Err(err) = bots
+                .items()
+                .add_link(&recent.uid, &dispatch_link, &actor, now_ms)
+            {
+                tracing::warn!(error = %err, "auto-link recent bot item to dispatch failed");
+            }
+            if recent.status != BotItemStatus::Working
+                && let Err(err) = bots.items().update_item(
+                    &UpdateBotItemParams {
+                        item_id: recent.uid,
+                        title: None,
+                        description: None,
+                        done_means: None,
+                        status: Some(BotItemStatus::Working),
+                        comment: None,
+                        decisions: Vec::new(),
+                        close_note: None,
+                        snoozed_until_ms: FieldPatch::Unchanged,
+                        waiting_reason: None,
+                    },
+                    &actor,
+                    now_ms,
+                )
+            {
+                tracing::warn!(error = %err, "auto-mark recent bot item working failed");
+            }
+            return;
+        }
+        let params = CreateBotItemParams {
+            bot_id: bot_id.clone(),
+            title: Self::worker_item_title(task_title, dispatch),
+            description: None,
+            done_means: None,
+            status: Some(BotItemStatus::Working),
+            links: vec![dispatch_link],
+            waiting_reason: None,
+        };
+        match bots.items().create_item(&params, &actor, now_ms) {
+            Ok(item) => {
+                if let Err(err) = bots
+                    .items()
+                    .record_session_and_group_provenance(&item.uid, session_id, None)
+                {
+                    tracing::warn!(error = %err, "record provenance for auto-created bot item failed");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "auto-create bot item for worker dispatch failed");
+            }
+        }
+    }
+
+    /// Surfaces a worker completion or launch failure on its linked `BotItem` so chat immediately
+    /// offers a one-tap completion/follow-up card to the owner.
+    fn sync_bot_item_on_worker_outcome(
+        &self,
+        coord_sid: Option<u64>,
+        dispatch_id: &str,
+        worker_name: &str,
+        failed: bool,
+        summary: &str,
+    ) {
+        use krill_proto::bots::{
+            BotItemActor, BotItemLink, BotItemStatus, FieldPatch, UpdateBotItemParams,
+        };
+        let Some(coord_sid) = coord_sid else {
+            return;
+        };
+        let Some(bots) = self.bots_if_configured() else {
+            return;
+        };
+        let session_id = SessionId(coord_sid);
+        let Some(bot_id) = bots.bot_id_for_session_in(self, session_id) else {
+            return;
+        };
+        let link = BotItemLink::Dispatch(dispatch_id.to_owned());
+        let Ok(Some(item)) = bots.items().find_item_by_link(&bot_id, &link) else {
+            return;
+        };
+        if !matches!(
+            item.status,
+            BotItemStatus::Planned | BotItemStatus::Working | BotItemStatus::Waiting
+        ) {
+            return;
+        }
+        let clean_summary = Self::cap_inline_text(summary, 240);
+        let label = if failed { "failed" } else { "finished" };
+        let comment = if clean_summary.is_empty() {
+            format!("Worker '{worker_name}' {label}.")
+        } else {
+            format!("Worker '{worker_name}' {label}: {clean_summary}")
+        };
+        let actor = BotItemActor::Bot {
+            bot_id,
+            session_id: Some(session_id),
+        };
+        let now_ms = Self::current_unix_ms();
+        if let Err(err) = bots.items().update_item(
+            &UpdateBotItemParams {
+                item_id: item.uid,
+                title: None,
+                description: None,
+                done_means: None,
+                status: Some(BotItemStatus::NeedsYou),
+                comment: Some(comment),
+                decisions: Vec::new(),
+                close_note: None,
+                snoozed_until_ms: FieldPatch::Clear,
+                waiting_reason: None,
+            },
+            &actor,
+            now_ms,
+        ) {
+            tracing::warn!(error = %err, "auto-update bot item on worker outcome failed");
+        }
+    }
+
+    fn sync_bot_item_on_worker_done_message(
+        &self,
+        params: &krill_proto::orchestration::SendParams,
+    ) {
+        use krill_proto::orchestration::MessageType;
+        if params.msg_type != MessageType::WorkerDone {
+            return;
+        }
+        let Some(dispatch_id) = params.dispatch_id.as_deref() else {
+            return;
+        };
+        let Ok(store) = self.orchestration_snapshot() else {
+            return;
+        };
+        let dispatch = store.dispatches.iter().find(|d| d.id == dispatch_id);
+        let run_id = params
+            .run_id
+            .as_deref()
+            .or_else(|| dispatch.map(|d| d.run_id.as_str()));
+        let coord_sid = run_id.and_then(|rid| {
+            store
+                .runs
+                .iter()
+                .find(|r| r.id == rid)
+                .and_then(|r| r.coordinator_session_id)
+        });
+        let worker_name = dispatch
+            .map(|d| d.worker_name.as_str())
+            .filter(|w| !w.is_empty())
+            .unwrap_or(params.from.as_str());
+        let failed = params
+            .outcome
+            .as_deref()
+            .is_some_and(|o| o.eq_ignore_ascii_case("failed"));
+        let summary = if params.summary.trim().is_empty() {
+            params.body.as_str()
+        } else {
+            params.summary.as_str()
+        };
+        self.sync_bot_item_on_worker_outcome(coord_sid, dispatch_id, worker_name, failed, summary);
+    }
+
     fn orchestration(
         &self,
         peer: &Peer,
@@ -8302,7 +8593,7 @@ impl Registry {
                     let effective_depth = s
                         .inferred_child_depth(caller_session_id)
                         .map_or(depth, |lineage_depth| depth.max(lineage_depth));
-                    s.start_worker_with_depth(
+                    let dispatch = s.start_worker_with_depth(
                         &run_id,
                         task_id.as_deref(),
                         &worker_name,
@@ -8312,9 +8603,23 @@ impl Registry {
                         &prompt,
                         effective_depth,
                         effective_max,
-                    )
+                    )?;
+                    let coord_sid = s
+                        .runs
+                        .iter()
+                        .find(|r| r.id == dispatch.run_id)
+                        .and_then(|r| r.coordinator_session_id)
+                        .or(caller_session_id);
+                    let task_title = dispatch.task_id.as_deref().and_then(|tid| {
+                        s.tasks
+                            .iter()
+                            .find(|t| t.id == tid)
+                            .map(|t| t.title.clone())
+                    });
+                    Ok((dispatch, coord_sid, task_title))
                 })
-                .map(|d| {
+                .map(|(d, coord_sid, task_title)| {
+                    self.sync_bot_item_on_worker_start(coord_sid, &d, task_title.as_deref());
                     self.notify_orch();
                     OrchResponse::Dispatch(Box::new(d))
                 })
@@ -8334,9 +8639,23 @@ impl Registry {
                                 .map_or(lineage_depth, |req| req.max(lineage_depth)),
                         );
                     }
-                    s.start_worker_configured(&spec)
+                    let dispatch = s.start_worker_configured(&spec)?;
+                    let coord_sid = s
+                        .runs
+                        .iter()
+                        .find(|r| r.id == dispatch.run_id)
+                        .and_then(|r| r.coordinator_session_id)
+                        .or(caller_session_id);
+                    let task_title = dispatch.task_id.as_deref().and_then(|tid| {
+                        s.tasks
+                            .iter()
+                            .find(|t| t.id == tid)
+                            .map(|t| t.title.clone())
+                    });
+                    Ok((dispatch, coord_sid, task_title))
                 })
-                .map(|dispatch| {
+                .map(|(dispatch, coord_sid, task_title)| {
+                    self.sync_bot_item_on_worker_start(coord_sid, &dispatch, task_title.as_deref());
                     self.notify_orch();
                     OrchResponse::DispatchV2(Box::new(dispatch))
                 })
@@ -8355,6 +8674,11 @@ impl Registry {
                 reason,
             } => OrchestrationStore::mutate(&dir, |s| {
                 let dispatch = s.worker_start_failed(&dispatch_id, &reason)?;
+                let coord_sid = s
+                    .runs
+                    .iter()
+                    .find(|r| r.id == dispatch.run_id)
+                    .and_then(|r| r.coordinator_session_id);
                 let orphan_session = (dispatch.session_origin
                     == krill_proto::orchestration::DispatchSessionOrigin::Created)
                     .then_some(dispatch.session_id)
@@ -8368,9 +8692,9 @@ impl Registry {
                         })
                     })
                     .map(SessionId);
-                Ok((dispatch, orphan_session))
+                Ok((dispatch, orphan_session, coord_sid))
             })
-            .map(|(dispatch, orphan_session)| {
+            .map(|(dispatch, orphan_session, coord_sid)| {
                 if let Some(orphan) = orphan_session {
                     self.close(
                         &Peer {
@@ -8381,6 +8705,13 @@ impl Registry {
                     )
                     .ok();
                 }
+                self.sync_bot_item_on_worker_outcome(
+                    coord_sid,
+                    &dispatch.id,
+                    &dispatch.worker_name,
+                    true,
+                    &reason,
+                );
                 self.notify_orch();
                 OrchResponse::DispatchV2(Box::new(dispatch))
             }),
@@ -8427,6 +8758,7 @@ impl Registry {
                     ))
                 } else {
                     OrchestrationStore::mutate(&dir, |s| s.send_message(&params)).map(|msgs| {
+                        self.sync_bot_item_on_worker_done_message(&params);
                         self.notify_orch();
                         // Mail is committed even when a best-effort PTY pointer cannot be sent.
                         if let Err(error) = self.notify_idle_orchestration_mail(&dir) {
@@ -8699,6 +9031,7 @@ impl Registry {
                     ))
                 } else {
                     OrchestrationStore::mutate(&dir, |s| s.send_message(&params)).map(|msgs| {
+                        self.sync_bot_item_on_worker_done_message(&params);
                         self.notify_orch();
                         let quiet = notes_quiet_ms.unwrap_or(DEFAULT_ORCH_MAIL_QUIET_MS);
                         let map =
@@ -12683,6 +13016,194 @@ mod spawn_observability_tests {
             panic!("expected WorkerFencing reply, got {query:?}");
         };
         assert_eq!(records, vec![fence]);
+
+        std::fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bot_worker_dispatch_auto_tracks_and_transitions_bot_item() -> io::Result<()> {
+        use krill_proto::bots::{
+            BotItemActor, BotItemLink, BotItemStatus, BotSessionKind, CreateBotItemParams,
+        };
+        use krill_proto::orchestration::{MessageType, OrchAction, OrchResponse, SendParams};
+
+        let dir =
+            std::env::temp_dir().join(format!("krill-bot-worker-auto-item-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir)?;
+
+        let reg = Arc::new(Registry::new(None, Some(&dir)));
+        let bots = reg.bots().unwrap();
+        let created = bots.store().create_bot(
+            krill_proto::bots::CreateBotParams {
+                name: "Coordinator".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: String::new(),
+                emoji: None,
+                avatar: None,
+                model: None,
+                effort: None,
+                permission_mode: None,
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            },
+            1_000,
+        )?;
+        let bot_id = created.id;
+        let coord_sid = SessionId(77);
+        bots.runtime().register_live_session_for_test(
+            coord_sid,
+            bot_id.clone(),
+            BotSessionKind::Home,
+            None,
+        );
+
+        let peer = Peer {
+            pid: None,
+            scope: Scope::Session(coord_sid),
+        };
+        let run = match reg
+            .orchestration(
+                &peer,
+                OrchAction::CreateRun {
+                    title: "Parallel work".to_owned(),
+                    coordinator_session_id: Some(coord_sid.0),
+                },
+            )
+            .unwrap()
+        {
+            Reply::Orchestration(OrchResponse::Run(r)) => r,
+            other => panic!("expected Run, got {other:?}"),
+        };
+
+        // 1) Start a worker without creating a BotItem first -> auto-creates a Working item linked to dispatch.
+        let dispatch1 = match reg
+            .orchestration(
+                &peer,
+                OrchAction::StartWorker {
+                    run_id: run.id.clone(),
+                    task_id: None,
+                    worker_name: "fix-login".to_owned(),
+                    agent: "claude".to_owned(),
+                    session_id: None,
+                    cwd: dir.to_string_lossy().into_owned(),
+                    prompt: "Fix login token refresh bug".to_owned(),
+                    depth: 1,
+                    max_depth: 2,
+                },
+            )
+            .unwrap()
+        {
+            Reply::Orchestration(OrchResponse::Dispatch(d)) => *d,
+            other => panic!("expected Dispatch, got {other:?}"),
+        };
+
+        let items_after_start = bots.items().list_items(
+            Some(&bot_id),
+            None,
+            false,
+            true,
+            Registry::current_unix_ms(),
+        )?;
+        assert_eq!(items_after_start.len(), 1);
+        let auto_item = &items_after_start[0];
+        assert_eq!(auto_item.status, BotItemStatus::Working);
+        assert!(auto_item.title.contains("fix-login"));
+        assert!(
+            auto_item
+                .links
+                .contains(&BotItemLink::Dispatch(dispatch1.id.clone()))
+        );
+
+        // 2) Worker reports WorkerDone -> auto-transitions linked item to NeedsYou with summary comment.
+        let _ = reg
+            .orchestration(
+                &peer,
+                OrchAction::SendMessage(SendParams {
+                    from: "fix-login".to_owned(),
+                    to: "coordinator".to_owned(),
+                    msg_type: MessageType::WorkerDone,
+                    summary: "Login refresh fixed and unit tests pass".to_owned(),
+                    body: String::new(),
+                    run_id: Some(run.id.clone()),
+                    task_id: None,
+                    dispatch_id: Some(dispatch1.id.clone()),
+                    outcome: Some("succeeded".to_owned()),
+                    reply_to: None,
+                }),
+            )
+            .unwrap();
+
+        let refreshed = bots.items().get_item(&auto_item.uid)?.unwrap();
+        assert_eq!(refreshed.status, BotItemStatus::NeedsYou);
+        assert!(
+            refreshed
+                .events
+                .iter()
+                .any(|e| e.text.contains("Login refresh fixed and unit tests pass"))
+        );
+
+        // 3) If coordinator created a Planned item just before worker-start, reuse and link it (no duplicate).
+        let now_ms = Registry::current_unix_ms();
+        let manual = bots.items().create_item(
+            &CreateBotItemParams {
+                bot_id: bot_id.clone(),
+                title: "Refactor cache".to_owned(),
+                description: None,
+                done_means: None,
+                status: Some(BotItemStatus::Planned),
+                links: Vec::new(),
+                waiting_reason: None,
+            },
+            &BotItemActor::Bot {
+                bot_id: bot_id.clone(),
+                session_id: Some(coord_sid),
+            },
+            now_ms,
+        )?;
+        let dispatch2 = match reg
+            .orchestration(
+                &peer,
+                OrchAction::StartWorker {
+                    run_id: run.id.clone(),
+                    task_id: None,
+                    worker_name: "refactor-cache".to_owned(),
+                    agent: "claude".to_owned(),
+                    session_id: None,
+                    cwd: dir.to_string_lossy().into_owned(),
+                    prompt: "Refactor cache layer".to_owned(),
+                    depth: 1,
+                    max_depth: 2,
+                },
+            )
+            .unwrap()
+        {
+            Reply::Orchestration(OrchResponse::Dispatch(d)) => *d,
+            other => panic!("expected Dispatch, got {other:?}"),
+        };
+
+        let all_open = bots.items().list_items(
+            Some(&bot_id),
+            None,
+            false,
+            true,
+            Registry::current_unix_ms(),
+        )?;
+        assert_eq!(
+            all_open.len(),
+            2,
+            "must reuse recent unlinked item instead of duplicating"
+        );
+        let linked_manual = bots.items().get_item(&manual.uid)?.unwrap();
+        assert_eq!(linked_manual.status, BotItemStatus::Working);
+        assert!(
+            linked_manual
+                .links
+                .contains(&BotItemLink::Dispatch(dispatch2.id))
+        );
 
         std::fs::remove_dir_all(&dir).ok();
         Ok(())

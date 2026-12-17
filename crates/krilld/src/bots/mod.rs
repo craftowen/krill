@@ -2723,6 +2723,7 @@ impl BotsManager {
                         } else {
                             item
                         };
+                        registry.notify_orch();
                         BotRpcResponse::Item(Box::new(item))
                     }
                     Err(err) => BotRpcResponse::Error(err.to_string()),
@@ -4403,6 +4404,7 @@ impl BotsManager {
         outcome: items::AnswerItemOutcome,
         ts: u64,
     ) -> BotRpcResponse {
+        registry.notify_orch();
         if outcome.item.status != krill_proto::bots::BotItemStatus::NeedsYou {
             look_around::dismiss_unblock_suggestions_for_item(
                 &self.store,
