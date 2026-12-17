@@ -1867,6 +1867,8 @@ fn v2_rpc_roundtrip_read_only_and_debug_redaction() {
             created_at_ms: 500,
             kind: BotSessionKind::External,
             last_error: None,
+            last_message: None,
+            last_activity_at_ms: 0,
         }]),
         BotRpcResponse::GroupView(BotGroupView {
             group,
@@ -3557,6 +3559,8 @@ fn v045_send_bot_chat_prompt_and_session_tool_wire_compat() {
             created_at_ms: 10,
             kind: BotSessionKind::Home,
             last_error: None,
+            last_message: None,
+            last_activity_at_ms: 0,
         },
         BotSessionSummary {
             session_id: crate::SessionId(2),
@@ -3569,6 +3573,8 @@ fn v045_send_bot_chat_prompt_and_session_tool_wire_compat() {
             created_at_ms: 20,
             kind: BotSessionKind::External,
             last_error: None,
+            last_message: None,
+            last_activity_at_ms: 0,
         },
     ]);
     assert_eq!(decoded_legacy_sessions, expected_default_sessions);
@@ -3593,6 +3599,8 @@ fn v045_send_bot_chat_prompt_and_session_tool_wire_compat() {
             created_at_ms: 30,
             kind: BotSessionKind::Group,
             last_error: Some("Sign-in required".to_owned()),
+            last_message: None,
+            last_activity_at_ms: 0,
         },
         BotSessionSummary {
             session_id: crate::SessionId(11),
@@ -3605,6 +3613,8 @@ fn v045_send_bot_chat_prompt_and_session_tool_wire_compat() {
             created_at_ms: 40,
             kind: BotSessionKind::Schedule,
             last_error: None,
+            last_message: None,
+            last_activity_at_ms: 0,
         },
     ]);
     let ext_frame = extended_sessions.encode().unwrap();
@@ -3997,4 +4007,70 @@ fn home_coordination_stays_private_and_out_of_the_transcript() {
             assert_eq!(strip_launch_preamble(&turn), Some("어제 작업 이어서 해 줘"));
         }
     }
+}
+
+#[test]
+fn bot_session_summary_v058_last_message_roundtrip_and_n_minus_1_compat() {
+    let bot_id = BotId::new("bot-preview").unwrap();
+    let sessions = BotRpcResponse::BotSessions(vec![
+        BotSessionSummary {
+            session_id: crate::SessionId(1),
+            bot_id: bot_id.clone(),
+            link_id: None,
+            pid: 100,
+            live: true,
+            working: false,
+            label: "Home".to_owned(),
+            created_at_ms: 1_000,
+            kind: BotSessionKind::Home,
+            last_error: None,
+            last_message: Some("Krill v0.5.7 배포 완료했습니다.".to_owned()),
+            last_activity_at_ms: 5_000,
+        },
+        BotSessionSummary {
+            session_id: crate::SessionId(2),
+            bot_id,
+            link_id: Some("slack:C1:T1".to_owned()),
+            pid: 101,
+            live: false,
+            working: false,
+            label: "Slack".to_owned(),
+            created_at_ms: 2_000,
+            kind: BotSessionKind::External,
+            last_error: Some("Disconnected".to_owned()),
+            last_message: None,
+            last_activity_at_ms: 0,
+        },
+    ]);
+    // Binary postcard frame roundtrip preserves v0.5.8 fields.
+    let frame = sessions.encode().unwrap();
+    let (kind, body) = crate::ipc::read_frame(&mut frame.as_slice())
+        .unwrap()
+        .unwrap();
+    assert_eq!(kind, BOT_REPLY);
+    let decoded = BotRpcResponse::decode(kind, &body).unwrap();
+    assert_eq!(decoded, sessions);
+
+    // An N-1 v0.4.5 client reads base WireV044 + v045_meta and ignores trailing v058 bytes.
+    let (mut legacy_resp, mut tail) = postcard::take_from_bytes::<BotRpcResponse>(&body).unwrap();
+    if let BotRpcResponse::BotSessions(ref mut list) = legacy_resp {
+        for s in list.iter_mut() {
+            let ((k, err), next) =
+                postcard::take_from_bytes::<(BotSessionKind, Option<String>)>(tail).unwrap();
+            s.kind = k;
+            s.last_error = err;
+            tail = next;
+        }
+        assert_eq!(list[0].kind, BotSessionKind::Home);
+        assert_eq!(list[0].last_message, None);
+        assert_eq!(list[1].last_error.as_deref(), Some("Disconnected"));
+    } else {
+        panic!("expected BotSessions");
+    }
+
+    // Human-readable JSON roundtrip (used by mobile PWA).
+    let json = serde_json::to_string(&sessions).unwrap();
+    assert!(json.contains("Krill v0.5.7 배포 완료했습니다."));
+    let json_decoded: BotRpcResponse = serde_json::from_str(&json).unwrap();
+    assert_eq!(json_decoded, sessions);
 }

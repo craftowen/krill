@@ -3534,6 +3534,8 @@ fn bot_for(session: SessionId, paused: bool) -> krill_bots_ui::bots::SidebarBot 
         created_at_ms: 0,
         kind: krill_proto::bots::BotSessionKind::Home,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     };
     let mut row = krill_bots_ui::bots::rpc::sidebar_snapshot(
         &[cfg],
@@ -4606,6 +4608,8 @@ fn wave2b_bot_chat_flush_stage_banner_autohide_side_chat_and_resume_search(
             created_at_ms: 0,
             kind: krill_proto::bots::BotSessionKind::Home,
             last_error: None,
+            last_message: None,
+            last_activity_at_ms: 0,
         };
         let mut row = krill_bots_ui::bots::rpc::sidebar_snapshot(
             &[cfg],
@@ -5027,6 +5031,8 @@ fn s2_16_18_19_20_wave2b_permission_host_cards_steer_queue_and_lifecycle(cx: &mu
             created_at_ms: 0,
             kind: krill_proto::bots::BotSessionKind::Home,
             last_error: None,
+            last_message: None,
+            last_activity_at_ms: 0,
         };
         let mut row = krill_bots_ui::bots::rpc::sidebar_snapshot(
             &[cfg],
@@ -8996,6 +9002,8 @@ fn chat8_paused_and_exited_sessions_block_submit_preserve_draft_and_show_exited_
                 created_at_ms: 2_000,
                 kind: krill_proto::bots::BotSessionKind::Chat,
                 last_error: None,
+                last_message: None,
+                last_activity_at_ms: 0,
             });
             s.sidebar_bots = vec![b];
             s.bot_ui.resume_bot_session_override = Some(Arc::new(move |_host, old| {

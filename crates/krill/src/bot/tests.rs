@@ -1769,6 +1769,8 @@ fn parses_and_executes_v2_items_memory_schedules_tools_groups_sessions_avatar_co
             created_at_ms: 1,
             kind: krill_proto::bots::BotSessionKind::Home,
             last_error: None,
+            last_message: None,
+            last_activity_at_ms: 0,
         }]),
         BotRpcResponse::Bot(Box::new(bot.clone())),
         BotRpcResponse::Ok,

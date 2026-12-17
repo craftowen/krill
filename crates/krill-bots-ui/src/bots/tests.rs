@@ -255,6 +255,8 @@ fn make_mock_rpc(state: Arc<Mutex<MockState>>) -> BotRpcCall {
                     created_at_ms: 1_700_000_000_000,
                     kind: krill_proto::bots::BotSessionKind::Home,
                     last_error: None,
+                    last_message: None,
+                    last_activity_at_ms: 0,
                 });
                 Ok(BotRpcResponse::SessionStarted {
                     bot_id: bot_id.clone(),
@@ -1408,6 +1410,8 @@ fn v2_groups_settings_memory_undo_decisions_and_connectors(cx: &mut TestAppConte
         created_at_ms: 1_700_000_000_000,
         kind: krill_proto::bots::BotSessionKind::Home,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     });
 
     let state = Arc::new(Mutex::new(mock));
@@ -2274,6 +2278,8 @@ fn home_panel_selects_rows_steps_items_and_lists_asks(cx: &mut TestAppContext) {
         created_at_ms: now,
         kind: krill_proto::bots::BotSessionKind::Home,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     });
     mock.upcoming = Some(krill_proto::bots::BotUpcoming {
         look_around_next_ms: Some(now + 3_600_000),
@@ -3029,6 +3035,8 @@ fn switching_bot_provider_in_settings_refreshes_models_and_clears_old_sessions(
         created_at_ms: 1_000,
         kind: krill_proto::bots::BotSessionKind::Home,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     });
     mock.agent_models.insert(
         "agy".to_owned(),
@@ -4779,6 +4787,8 @@ fn start_bot_chat_prefers_live_home_chat_over_earlier_linked_session(cx: &mut Te
         created_at_ms: 1_700_000_001_000,
         kind: krill_proto::bots::BotSessionKind::External,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     };
     let older_home_session = BotSessionSummary {
         session_id: SessionId(202),
@@ -4791,6 +4801,8 @@ fn start_bot_chat_prefers_live_home_chat_over_earlier_linked_session(cx: &mut Te
         created_at_ms: 1_700_000_002_000,
         kind: krill_proto::bots::BotSessionKind::Home,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     };
     let newest_home_session = BotSessionSummary {
         session_id: SessionId(303),
@@ -4803,6 +4815,8 @@ fn start_bot_chat_prefers_live_home_chat_over_earlier_linked_session(cx: &mut Te
         created_at_ms: 1_700_000_005_000,
         kind: krill_proto::bots::BotSessionKind::Home,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     };
     let state = Arc::new(Mutex::new(MockState {
         bots: vec![bot.clone()],
@@ -5295,6 +5309,8 @@ fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppCo
         created_at_ms: 9_000,
         kind: krill_proto::bots::BotSessionKind::Home,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     });
     // 2. Worker / linked session -> must skip
     mock.sessions.push(BotSessionSummary {
@@ -5308,6 +5324,8 @@ fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppCo
         created_at_ms: 9_500,
         kind: krill_proto::bots::BotSessionKind::Schedule,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     });
     // 3. Group session (typed Group kind and/or legacy "(group:" label) -> must skip
     mock.sessions.push(BotSessionSummary {
@@ -5321,6 +5339,8 @@ fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppCo
         created_at_ms: 9_800,
         kind: krill_proto::bots::BotSessionKind::Group,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     });
     // 3b. Secondary chat session (typed Chat kind) -> must skip
     mock.sessions.push(BotSessionSummary {
@@ -5334,6 +5354,8 @@ fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppCo
         created_at_ms: 9_900,
         kind: krill_proto::bots::BotSessionKind::Chat,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     });
     // 4. Stale pre-creation session (created_at_ms < bot.created_at_ms) -> must skip
     mock.sessions.push(BotSessionSummary {
@@ -5347,6 +5369,8 @@ fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppCo
         created_at_ms: 1_000,
         kind: krill_proto::bots::BotSessionKind::Home,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     });
     // 5. Real live Home Chat session -> MUST select!
     mock.sessions.push(BotSessionSummary {
@@ -5360,6 +5384,8 @@ fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppCo
         created_at_ms: 6_000,
         kind: krill_proto::bots::BotSessionKind::Home,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     });
 
     let state = Arc::new(Mutex::new(mock));
@@ -6064,6 +6090,8 @@ fn u09_u16_group_panel_walk_order_uses_sessions_and_multi_picks_preserved_on_fai
         created_at_ms: 1_700_000_000_000,
         kind: krill_proto::bots::BotSessionKind::Group,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     });
 
     // Custom RPC that fails AnswerBotItem to verify U-16 preserves multi_picks on Err.

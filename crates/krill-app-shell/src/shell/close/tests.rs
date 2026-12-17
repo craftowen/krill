@@ -109,6 +109,8 @@ fn daemon5_closing_bot_bound_tab_detaches_without_sending_request_close(cx: &mut
             created_at_ms: 1_700_000_000_001,
             kind: BotSessionKind::Home,
             last_error: None,
+            last_message: None,
+            last_activity_at_ms: 0,
         };
         let chat_summary = BotSessionSummary {
             session_id: bot_chat_sid,
@@ -121,6 +123,8 @@ fn daemon5_closing_bot_bound_tab_detaches_without_sending_request_close(cx: &mut
             created_at_ms: 1_700_000_000_002,
             kind: BotSessionKind::Chat,
             last_error: None,
+            last_message: None,
+            last_activity_at_ms: 0,
         };
         let row = krill_bots_ui::bots::rpc::sidebar_snapshot(
             &[cfg],

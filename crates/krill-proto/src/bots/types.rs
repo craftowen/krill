@@ -1884,6 +1884,18 @@ pub struct BotSessionSummary {
     pub kind: BotSessionKind,
     /// Most recent startup or turn failure reason for this session (`DAEMON-2`), if any.
     pub last_error: Option<String>,
+    /// Single-line preview of the most recent visible chat message (assistant reply or user message).
+    pub last_message: Option<String>,
+    /// Epoch milliseconds of the most recent message or turn activity in this session (0 if unknown).
+    pub last_activity_at_ms: u64,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires a reference argument"
+)]
+const fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 impl Serialize for BotSessionSummary {
@@ -1918,6 +1930,10 @@ impl Serialize for BotSessionSummary {
             kind: BotSessionKind,
             #[serde(default, skip_serializing_if = "Option::is_none")]
             last_error: &'a Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            last_message: &'a Option<String>,
+            #[serde(default, skip_serializing_if = "is_zero_u64")]
+            last_activity_at_ms: u64,
         }
         if serializer.is_human_readable() {
             Human {
@@ -1931,6 +1947,8 @@ impl Serialize for BotSessionSummary {
                 created_at_ms: self.created_at_ms,
                 kind: self.kind,
                 last_error: &self.last_error,
+                last_message: &self.last_message,
+                last_activity_at_ms: self.last_activity_at_ms,
             }
             .serialize(serializer)
         } else {
@@ -1986,6 +2004,10 @@ impl<'de> Deserialize<'de> for BotSessionSummary {
             kind: Option<BotSessionKind>,
             #[serde(default)]
             last_error: Option<String>,
+            #[serde(default)]
+            last_message: Option<String>,
+            #[serde(default)]
+            last_activity_at_ms: u64,
         }
         if deserializer.is_human_readable() {
             let h = Human::deserialize(deserializer)?;
@@ -2007,6 +2029,8 @@ impl<'de> Deserialize<'de> for BotSessionSummary {
                 created_at_ms: h.created_at_ms,
                 kind,
                 last_error: h.last_error,
+                last_message: h.last_message,
+                last_activity_at_ms: h.last_activity_at_ms,
             })
         } else {
             let w = WireV044::deserialize(deserializer)?;
@@ -2026,6 +2050,8 @@ impl<'de> Deserialize<'de> for BotSessionSummary {
                 created_at_ms: w.created_at_ms,
                 kind,
                 last_error: None,
+                last_message: None,
+                last_activity_at_ms: 0,
             })
         }
     }

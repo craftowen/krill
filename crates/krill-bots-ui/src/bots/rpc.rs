@@ -1449,6 +1449,8 @@ mod tests {
             created_at_ms: 1_700_000_000_100,
             kind: krill_proto::bots::BotSessionKind::Home,
             last_error: None,
+            last_message: None,
+            last_activity_at_ms: 0,
         };
         let sessions = vec![session];
 
@@ -1858,6 +1860,8 @@ mod tests {
             created_at_ms: 1_700_000_001_000,
             kind: krill_proto::bots::BotSessionKind::Home,
             last_error: None,
+            last_message: None,
+            last_activity_at_ms: 0,
         };
         let live_other = BotSessionSummary {
             session_id: SessionId(41_900),
@@ -1870,6 +1874,8 @@ mod tests {
             created_at_ms: 1_700_000_002_000,
             kind: krill_proto::bots::BotSessionKind::External,
             last_error: None,
+            last_message: None,
+            last_activity_at_ms: 0,
         };
 
         let snap = sidebar_snapshot(&[bot], &[], &[], &[live_other, dormant_home]);
@@ -1919,6 +1925,8 @@ mod tests {
                 created_at_ms: 1_700_000_000_000 + id,
                 kind,
                 last_error: None,
+                last_message: None,
+                last_activity_at_ms: 0,
             };
 
         let non_home_sessions = vec![

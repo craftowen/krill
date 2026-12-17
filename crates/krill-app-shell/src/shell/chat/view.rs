@@ -8378,6 +8378,8 @@ mod view_regression_tests {
             created_at_ms: 1_700_000_000_000,
             kind,
             last_error: None,
+            last_message: None,
+            last_activity_at_ms: 0,
         }
     }
 

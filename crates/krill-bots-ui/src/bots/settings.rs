@@ -2033,6 +2033,8 @@ mod tests {
                     created_at_ms: 1_700_000_000_000,
                     kind: krill_proto::bots::BotSessionKind::Home,
                     last_error: None,
+                    last_message: None,
+                    last_activity_at_ms: 0,
                 });
                 v.settings.workspace = Some("/work/repo-b".to_owned());
                 if let Some(i) = &v.settings.workspace_input {

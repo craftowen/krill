@@ -2094,6 +2094,10 @@ fn session_has_v045_meta(session: &BotSessionSummary) -> bool {
     session.kind != session_default_kind(session) || session.last_error.is_some()
 }
 
+fn session_has_v058_meta(session: &BotSessionSummary) -> bool {
+    session.last_message.is_some() || session.last_activity_at_ms > 0
+}
+
 fn append_session_v045_meta(
     body: &mut Vec<u8>,
     session: &BotSessionSummary,
@@ -2114,6 +2118,29 @@ fn decode_session_v045_meta<'a>(
             .map_err(crate::ipc::Error::Codec)?;
     session.kind = kind;
     session.last_error = last_error;
+    Ok(next)
+}
+
+fn append_session_v058_meta(
+    body: &mut Vec<u8>,
+    session: &BotSessionSummary,
+) -> Result<(), crate::ipc::Error> {
+    body.extend(
+        postcard::to_stdvec(&(&session.last_message, session.last_activity_at_ms))
+            .map_err(crate::ipc::Error::Codec)?,
+    );
+    Ok(())
+}
+
+fn decode_session_v058_meta<'a>(
+    tail: &'a [u8],
+    session: &mut BotSessionSummary,
+) -> Result<&'a [u8], crate::ipc::Error> {
+    let ((last_message, last_activity_at_ms), next) =
+        postcard::take_from_bytes::<(Option<String>, u64)>(tail)
+            .map_err(crate::ipc::Error::Codec)?;
+    session.last_message = last_message;
+    session.last_activity_at_ms = last_activity_at_ms;
     Ok(next)
 }
 
@@ -2186,9 +2213,18 @@ impl BotRpcResponse {
                     }
                 }
             }
-            Self::BotSessions(sessions) if sessions.iter().any(session_has_v045_meta) => {
+            Self::BotSessions(sessions)
+                if sessions
+                    .iter()
+                    .any(|s| session_has_v045_meta(s) || session_has_v058_meta(s)) =>
+            {
                 for session in sessions {
                     append_session_v045_meta(&mut body, session)?;
+                }
+                if sessions.iter().any(session_has_v058_meta) {
+                    for session in sessions {
+                        append_session_v058_meta(&mut body, session)?;
+                    }
                 }
             }
             Self::ToolRelayStatus(status)
@@ -2246,8 +2282,13 @@ impl BotRpcResponse {
                         }
                     }
                     Self::BotSessions(sessions) => {
-                        for session in sessions {
+                        for session in sessions.iter_mut() {
                             tail = decode_session_v045_meta(tail, session)?;
+                        }
+                        if !tail.is_empty() {
+                            for session in sessions.iter_mut() {
+                                tail = decode_session_v058_meta(tail, session)?;
+                            }
                         }
                     }
                     Self::ToolRelayStatus(status) => {

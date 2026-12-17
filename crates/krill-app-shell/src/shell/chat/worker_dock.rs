@@ -1482,6 +1482,8 @@ mod tests {
                 created_at_ms: 1_700_000_000_010,
                 kind: BotSessionKind::Home,
                 last_error: None,
+                last_message: None,
+                last_activity_at_ms: 0,
             },
             BotSessionSummary {
                 session_id: side_sid,
@@ -1494,6 +1496,8 @@ mod tests {
                 created_at_ms: 1_700_000_000_020,
                 kind: BotSessionKind::Chat,
                 last_error: None,
+                last_message: None,
+                last_activity_at_ms: 0,
             },
         ];
         let mut row = krill_bots_ui::bots::rpc::sidebar_snapshot(&[cfg], &[], &[], &sessions)

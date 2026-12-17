@@ -1691,6 +1691,8 @@ mod tests {
                 created_at_ms: now,
                 kind: BotSessionKind::Group,
                 last_error: None,
+                last_message: None,
+                last_activity_at_ms: 0,
             },
             BotSessionSummary {
                 session_id: SessionId(10),
@@ -1703,6 +1705,8 @@ mod tests {
                 created_at_ms: now,
                 kind: BotSessionKind::Home,
                 last_error: None,
+                last_message: None,
+                last_activity_at_ms: 0,
             },
         ];
 

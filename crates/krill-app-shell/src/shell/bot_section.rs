@@ -781,6 +781,8 @@ impl Shell {
                                 krill_proto::bots::BotSessionKind::Home
                             },
                             last_error: None,
+                            last_message: None,
+                            last_activity_at_ms: 0,
                         };
                         if let Some(row) = this
                             .sidebar_bots
@@ -2435,6 +2437,8 @@ mod split_rebind_tests {
             created_at_ms: 1_700_000_000_000,
             kind,
             last_error: None,
+            last_message: None,
+            last_activity_at_ms: 0,
         }
     }
 

@@ -1473,18 +1473,30 @@ impl Shell {
             (None, false)
         };
         let is_new = !home && now.saturating_sub(s.created_at_ms / 1000) < 600;
-        let preview: SharedString = if home {
-            text::BP_SAY_HI.format(&[("name", &bot.name)]).into()
-        } else {
-            s.link_id.clone().unwrap_or_default().into()
-        };
+        let preview: SharedString = s
+            .last_message
+            .as_deref()
+            .map(krill_bots_ui::bots::sidebar_view::strip_inline_markdown)
+            .filter(|t| !t.is_empty())
+            .map_or_else(
+                || {
+                    if home {
+                        text::BP_SAY_HI.format(&[("name", &bot.name)]).into()
+                    } else {
+                        s.link_id.clone().unwrap_or_default().into()
+                    }
+                },
+                SharedString::from,
+            );
         let since_unix_ns = self
             .sidebar
             .read(cx)
             .session_on(&bot.host, s.session_id)
             .map(|x| x.status.since_unix_ns);
-        let age =
-            ui::format_short_time_ago_secs(chat_activity_secs(since_unix_ns, s.created_at_ms), now);
+        let age = ui::format_short_time_ago_secs(
+            chat_activity_secs(since_unix_ns, s.created_at_ms.max(s.last_activity_at_ms)),
+            now,
+        );
         let status_dot: Option<AnyElement> = if is_waiting || waiting_workers > 0 {
             Some(
                 div()

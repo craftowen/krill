@@ -3632,6 +3632,8 @@ fn account_switch_closed_frame_keeps_bot_chat_tab_and_draft_in_place(cx: &mut Te
                     created_at_ms: 1,
                     kind: krill_proto::bots::BotSessionKind::Home,
                     last_error: None,
+                    last_message: None,
+                    last_activity_at_ms: 0,
                 }],
                 updated_at_ms: 1,
                 schedules: Vec::new(),
@@ -7537,6 +7539,8 @@ fn live_chat(bot: &str, sid: u64, link: Option<&str>) -> krill_proto::bots::BotS
             krill_proto::bots::BotSessionKind::Home
         },
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     }
 }
 
@@ -14773,6 +14777,8 @@ fn bots_link_up_refreshes_attention_badge_and_sidebar_sessions(cx: &mut TestAppC
                     created_at_ms: 1_700_000_000_000,
                     kind: krill_proto::bots::BotSessionKind::Home,
                     last_error: None,
+                    last_message: None,
+                    last_activity_at_ms: 0,
                 }]))
             }
             _ => Ok(BotRpcResponse::Ok),
