@@ -626,14 +626,195 @@ persistable: Boolean(realScope),
 seeded: false,
 hub: null,
 details: new Map(),
+groups: new Map(),
 avatars: new Map(),
 avatarInFlight: new Set(),
 activeSessions: new Map(),
+prefetchedAt: 0,
+prefetching: false,
 };
 botsCacheBuckets.set(key, bucket);
 loadBotsSeed(bucket);
+if (bucket.persistable && M.localDb) {
+const dbHub = !bucket.hub ? M.localDb.get(bucket.hostId, bucket.scope, "hub", "main") : null;
+if (dbHub && Array.isArray(dbHub.bots)) {
+bucket.hub = dbHub;
+rememberActiveSessions(bucket, dbHub.sessions);
+}
+M.localDb.warm(bucket.hostId, bucket.scope);
+}
 }
 return bucket;
+}
+function compactGroupForDb(gv) {
+if (!gv || typeof gv !== "object") return null;
+const msgs = Array.isArray(gv.messages) ? gv.messages.slice(-40) : [];
+return { ...gv, messages: msgs };
+}
+function savePrefetchedChatToDb(ctx, bucket, sid, res) {
+if (!res || !res.bound) return;
+const start = res.page_start ?? (res.reset ? 0 : 0);
+const rawItems = Array.isArray(res.items) ? res.items : [];
+const incoming = rawItems.map((item, idx) => ({
+...item,
+id: item.id || `${start}:${idx}`,
+_pageStart: start,
+}));
+const prev = bucket.persistable ? M.localDb?.get?.(bucket.hostId, bucket.scope, "chat", String(sid)) : null;
+let merged = incoming;
+if (!res.reset && prev && Array.isArray(prev.items) && (!prev.generation || !res.generation || prev.generation === res.generation)) {
+const seen = new Set(prev.items.map((x) => x.id));
+merged = [...prev.items, ...incoming.filter((x) => !seen.has(x.id))];
+}
+const tail = merged.slice(-40).map((it) => {
+if (typeof it.text === "string" && it.text.length > 12000) return { ...it, text: it.text.slice(0, 12000) };
+return it;
+});
+const snap = {
+items: tail,
+offset: typeof res.next_offset === "number" ? res.next_offset : (prev?.offset || 0),
+generation: res.generation || prev?.generation || "",
+agent: res.agent || prev?.agent || "",
+bound: true,
+clearedAtMs: typeof res.cleared_at_ms === "number" ? res.cleared_at_ms : prev?.clearedAtMs,
+botNotes: Array.isArray(res.bot_notes) ? res.bot_notes.slice(-20) : (prev?.botNotes || []),
+pages: typeof res.next_offset === "number" ? [[start, res.next_offset]] : (prev?.pages || []),
+at: Date.now(),
+};
+if (bucket.persistable) M.localDb?.set?.(bucket.hostId, bucket.scope, "chat", String(sid), snap);
+const activeHost = (ctx.getConnections?.() || []).find((h) => h.active)?.id ?? null;
+if ((bucket.hostId === activeHost || bucket.hostId === "local") && ctx.state) {
+const cm = ctx.state.chatCache || (ctx.state.chatCache = new Map());
+const cur = cm.get(sid);
+if (!cur || (!cur.loaded && !cur.items?.length)) {
+cm.set(sid, {
+offset: snap.offset,
+items: snap.items.map((it) => ({ ...it, _retainedBytes: JSON.stringify(it).length * 2 })),
+agent: snap.agent,
+bound: true,
+initialized: true,
+loaded: true,
+generation: snap.generation,
+clearedAtMs: snap.clearedAtMs,
+botNotes: snap.botNotes,
+pages: snap.pages,
+});
+}
+}
+}
+function scheduleBotsPrefetch(ctx, hostOutcomes) {
+if (ctx.signal?.aborted || globalThis.document?.hidden || typeof setTimeout !== "function") return;
+const timer = setTimeout(async () => {
+if (ctx.signal?.aborted || globalThis.document?.hidden) return;
+const now = Date.now();
+for (const outcome of hostOutcomes || []) {
+const hid = outcome?.host?.id ?? null;
+const bucket = botsCacheBucket(ctx, hid);
+if (!bucket?.hub || bucket.prefetching || now - (bucket.prefetchedAt || 0) < 25000) continue;
+bucket.prefetching = true;
+try {
+const tasks = [];
+const hBots = (bucket.hub.bots || []).filter((b) => b && !b.paused);
+const hSessions = bucket.hub.sessions || [];
+const hItems = bucket.hub.items || [];
+const scoreBot = (b) => {
+const needs = hItems.some((i) => i.owner_bot_id === b.id && i.status === "needs_you") ? 2e13 : 0;
+const work = hSessions.some((s) => s.bot_id === b.id && s.live && s.working) ? 1e13 : 0;
+let ts = Number(b.updated_at_ms || b.created_at_ms || 0);
+for (const s of hSessions) {
+if (s.bot_id === b.id) ts = Math.max(ts, Number(s.last_activity_at_ms || s.created_at_ms || 0));
+}
+return needs + work + ts;
+};
+const topBots = [...hBots].sort((a, b) => scoreBot(b) - scoreBot(a)).slice(0, 6);
+const supportsBundle = hostSupportsBotsBundle(ctx, hid);
+for (const b of topBots) {
+const fKey = `${b.id}:0:0`;
+const cachedWs = bucket.details.get(fKey) || (bucket.persistable ? M.localDb?.get?.(bucket.hostId, bucket.scope, "ws", fKey) : null);
+if (supportsBundle && (!cachedWs || now - (cachedWs.at || 0) > 20000)) {
+tasks.push(async () => {
+const etagKey = `${fKey}:0`;
+const req = withWaitingCap(ctx, hid, {
+action: "bots.workspace",
+bot_id: b.id,
+include_closed: false,
+include_snoozed: false,
+include_rail: false,
+...(cachedWs?.etagKey === etagKey && cachedWs?.etag ? { since: cachedWs.etag } : {}),
+});
+const res = await rpcHost(ctx, hid, req);
+if (ctx.signal?.aborted) return;
+if (res?.unchanged && cachedWs) {
+cachedWs.at = Date.now();
+bucket.details.set(fKey, cachedWs);
+return;
+}
+if (!res || !res.bot) return;
+const detailRec = {
+bot: res.bot,
+items: res.items || [],
+itemsCursor: res.items_next_cursor || null,
+statuses: res.statuses || [],
+suggestions: res.suggestions || [],
+offers: Array.isArray(res.offers) ? res.offers : [],
+requests: res.requests || [],
+upcoming: res.upcoming && typeof res.upcoming === "object" ? res.upcoming : null,
+sessions: (res.sessions || []).filter((s) => s.bot_id === b.id),
+etag: typeof res.etag === "string" ? res.etag : null,
+etagKey,
+at: Date.now(),
+};
+bucket.details.set(fKey, detailRec);
+if (bucket.persistable) M.localDb?.set?.(bucket.hostId, bucket.scope, "ws", fKey, detailRec);
+});
+}
+const bSess = hSessions.filter((s) => s.bot_id === b.id);
+const homeSid = pickDefaultBotSession(bSess, bucket.activeSessions.get(b.id));
+if (Number.isSafeInteger(homeSid) && homeSid > 0) {
+const prevChat = bucket.persistable ? M.localDb?.get?.(bucket.hostId, bucket.scope, "chat", String(homeSid)) : null;
+if (!prevChat || now - (prevChat.at || 0) > 20000) {
+tasks.push(async () => {
+const prevOff = prevChat?.bound && typeof prevChat.offset === "number" ? prevChat.offset : 0;
+const res = await rpcHost(ctx, hid, {
+action: "chat_poll",
+session: homeSid,
+offset: prevOff,
+...(prevOff ? {} : { latest: true }),
+});
+if (ctx.signal?.aborted) return;
+savePrefetchedChatToDb(ctx, bucket, homeSid, res);
+});
+}
+}
+}
+const topGroups = [...(bucket.hub.groups || [])]
+.sort((a, b) => Number(b?.updated_at_ms || 0) - Number(a?.updated_at_ms || 0))
+.slice(0, 2);
+for (const g of topGroups) {
+if (!g?.id) continue;
+const prevGrp = bucket.groups.get(g.id) || (bucket.persistable ? M.localDb?.get?.(bucket.hostId, bucket.scope, "group", g.id) : null);
+if (!prevGrp || now - (prevGrp._at || 0) > 20000) {
+tasks.push(async () => {
+const res = await rpcHost(ctx, hid, { action: "bots.groups.read", group_id: g.id, limit: 40 });
+if (ctx.signal?.aborted || !res?.group) return;
+const compact = { ...compactGroupForDb(res.group), _at: Date.now() };
+bucket.groups.set(g.id, compact);
+if (bucket.persistable) M.localDb?.set?.(bucket.hostId, bucket.scope, "group", g.id, compact);
+});
+}
+}
+for (let i = 0; i < tasks.length; i += 3) {
+if (ctx.signal?.aborted || globalThis.document?.hidden) break;
+await Promise.allSettled(tasks.slice(i, i + 3).map((fn) => fn()));
+if (i + 3 < tasks.length) await new Promise((r) => setTimeout(r, 60));
+}
+bucket.prefetchedAt = Date.now();
+} finally {
+bucket.prefetching = false;
+}
+}
+}, 200);
+timer.unref?.();
 }
 function invalidateBotsCache(ctx, hostId, botId) {
 const bucket = botsCacheBucket(ctx, hostId);
@@ -732,12 +913,14 @@ for (const bucket of botsCacheBuckets.values()) {
 safeStorageRemove(`${BOTS_SEED_PREFIX}${bucket.hostId}`);
 }
 botsCacheBuckets.clear();
+M.localDb?.clear?.();
 return;
 }
 for (const [k, bucket] of botsCacheBuckets.entries()) {
 if (bucket.hostId === hostId) botsCacheBuckets.delete(k);
 }
 safeStorageRemove(`${BOTS_SEED_PREFIX}${hostId}`);
+M.localDb?.purgeHost?.(hostId);
 },
 invalidate: invalidateBotsCache,
 };
@@ -3373,6 +3556,19 @@ groupReplyUserSet = false;
 }
 const rGen = groupRoomGen;
 const readSeq = ++groupReadSeq;
+const grpBucket = botsCacheBucket(ctx, hostId);
+if (isSwitch && !threadId && grpBucket) {
+const cachedGrp = grpBucket.groups.get(groupId) || (grpBucket.persistable ? M.localDb?.get?.(grpBucket.hostId, grpBucket.scope, "group", groupId) : null);
+if (cachedGrp) {
+groupView = cachedGrp;
+activeGroupId = cachedGrp.group?.id || groupId;
+activeGroupHost = hostId ?? null;
+syncAudienceFromView(groupView, true);
+activeThreadId = cachedGrp.active_thread_id || cachedGrp.threads?.[0]?.thread_id || cachedGrp.messages?.at?.(-1)?.thread_id || null;
+draw();
+setGroupMsgScrollTop(groupMsgBox.scrollHeight);
+}
+}
 const prevMsgCount = groupView?.messages?.length || 0;
 const prevLastId = groupView?.messages?.at?.(-1)?.message_id || null;
 try {
@@ -3391,6 +3587,11 @@ groupFailure = null;
 groupView = res?.group || null;
 activeGroupId = groupView?.group?.id || groupId;
 activeGroupHost = hostId ?? null;
+if (groupView && grpBucket && !threadId) {
+const compact = { ...compactGroupForDb(groupView), _at: Date.now() };
+grpBucket.groups.set(activeGroupId, compact);
+if (grpBucket.persistable) M.localDb?.set?.(grpBucket.hostId, grpBucket.scope, "group", activeGroupId, compact);
+}
 syncAudienceFromView(groupView, isSwitch);
 activeThreadId =
 threadId ||
@@ -3550,6 +3751,7 @@ at: Date.now(),
 bucket.hub = nextHub;
 rememberActiveSessions(bucket, nextHub.sessions);
 saveBotsSeed(bucket);
+if (bucket.persistable) M.localDb?.set?.(bucket.hostId, bucket.scope, "hub", "main", nextHub);
 return {
 host: h,
 bots: tag(nextHub.bots),
@@ -3583,6 +3785,7 @@ at: Date.now(),
 bucket.hub = nextHub;
 rememberActiveSessions(bucket, nextHub.sessions);
 saveBotsSeed(bucket);
+if (bucket.persistable) M.localDb?.set?.(bucket.hostId, bucket.scope, "hub", "main", nextHub);
 return {
 host: h,
 bots: tag(nextHub.bots),
@@ -3625,6 +3828,7 @@ botSessions = perHost.flatMap((r) => r.sessions);
 lastSnapSig = botSnapSig();
 syncAvatarsFromCache(perHost.map((r) => r.host));
 loaded = true;
+scheduleBotsPrefetch(ctx, perHost);
 const matchedGroup = activeGroupId
 ? groups.find((g) => g.id === activeGroupId && (!activeGroupHost || (g._hostId ?? null) === (activeGroupHost ?? null)))
 : null;
@@ -4081,7 +4285,13 @@ previewTone = " is-waiting";
 } else if (workingCount > 0) {
 previewText = workingCount === 1 ? t("Working") : t("{0} working", workingCount);
 } else {
-previewText = bot.description || t("Idle");
+const latestMsg = botAllSessions.reduce((best, s) => {
+const msg = String(s.last_message || "").trim();
+if (!msg) return best;
+const ts = Number(s.last_activity_at_ms || s.created_at_ms || 0);
+return !best || ts > best.ts ? { msg, ts } : best;
+}, null)?.msg;
+previewText = latestMsg || bot.description || t("Idle");
 }
 text(entry.previewEl, previewText);
 const prevCls = `orca-bot-preview${previewTone}`;
@@ -5183,7 +5393,15 @@ allBotSessions = bucket.hub.sessions || [];
 allRequests = bucket.hub.requests || [];
 allStatuses = bucket.hub.statuses || [];
 }
-const exact = bucket.details.get(detailFilterKey());
+const fKey = detailFilterKey();
+let exact = bucket.details.get(fKey);
+if (!exact && bucket.persistable && M.localDb) {
+const dbExact = M.localDb.get(bucket.hostId, bucket.scope, "ws", fKey);
+if (dbExact) {
+exact = dbExact;
+bucket.details.set(fKey, dbExact);
+}
+}
 if (exact) {
 bot = exact.bot || allBots.find((b) => b.id === botId) || null;
 items = exact.items || [];
@@ -5645,7 +5863,7 @@ bucket.activeSessions.set(botId, Number(activeSessionId));
 } else {
 bucket.activeSessions.delete(botId);
 }
-bucket.details.set(fKey, {
+const detailRec = {
 bot,
 items,
 itemsCursor,
@@ -5658,7 +5876,9 @@ sessions: botSessions,
 etag: typeof res?.etag === "string" ? res.etag : null,
 etagKey,
 at: Date.now(),
-});
+};
+bucket.details.set(fKey, detailRec);
+if (bucket.persistable) M.localDb?.set?.(bucket.hostId, bucket.scope, "ws", fKey, detailRec);
 saveBotsSeed(bucket);
 }
 lastDetailSnapSig = detailSnapSig();

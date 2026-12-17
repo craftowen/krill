@@ -132,3 +132,33 @@ test('MB-31 & MB-57: activateEntrySilent bumps hostGeneration/clears expected, a
  const busyLine=app.split('\n').find(l=>l.includes('e.queuedPrompts?.length'));
  assert(busyLine&&busyLine.includes('e.stopping')&&busyLine.includes('e.queuedPrompts?.length'),'MB-57: updates.busy checks stopping and queuedPrompts');
 });
+test('localDb persists hub/workspace/chat/group records across cold reload, warms into sync RAM cache, and purges on host removal/clear',async()=>{
+ const rows=new Map(),queue=[];let initialized=false;
+ const localIdb={
+  open(name,version){const req={};queue.push(()=>{const db={objectStoreNames:{contains:()=>initialized},createObjectStore(){initialized=true;return {createIndex(){}};},close(){db.closed=true;},transaction(){const tx={abort(){tx.aborted=true;tx.onabort?.();},objectStore(){const cursorOver=list=>{const req={};let at=0;const step=()=>{const k=list[at++];req.result=k===undefined?null:{value:clone(rows.get(k)),delete:()=>rows.delete(k),continue:()=>queue.unshift(step)};req.onsuccess?.();};queue.push(step);return req;};return {put(rec){queue.push(()=>rows.set(rec.k,clone(rec)));},delete(k){queue.push(()=>rows.delete(k));},clear(){queue.push(()=>rows.clear());},openCursor(){return cursorOver([...rows.keys()]);},index(){return {openCursor(h){return cursorOver([...rows.keys()].filter(k=>rows.get(k)?.host===h));}};}};}};queueMicrotask(()=>queue.push(()=>{if(!tx.aborted)tx.oncomplete?.();}));return tx;}};req.result=db;if(!initialized)req.onupgradeneeded?.();req.onsuccess?.();});return req;},
+  async drain(){for(let i=0;i<80;i++){await Promise.resolve();if(queue.length)queue.shift()();}},
+ };
+ const f=fixture();
+ const scope=f.context.KrillMobile.storage.identity(host,auth).scope;
+ const db1=f.context.KrillMobile.storage.createLocalDb({indexedDB:localIdb,now:f.at});
+ const w1=db1.set(host,scope,'chat','42',{items:[{id:'0:0',kind:'assistant',text:'배포 완료'}],offset:128,bound:true});
+ const w2=db1.set(host,scope,'ws','bot-1:0:0',{bot:{id:'bot-1',name:'Krill'},items:[],etag:'abc'});
+ await localIdb.drain();await w1;await w2;
+ assert.equal(db1.get(host,scope,'chat','42').items[0].text,'배포 완료');
+ assert.equal(await db1.set(host,scope,'chat','huge',{text:'x'.repeat(200000)}),false,'oversized entry rejected');
+ db1.close();
+ // Cold reload: fresh localDb warms from IndexedDB into synchronous RAM cache.
+ const db2=f.context.KrillMobile.storage.createLocalDb({indexedDB:localIdb,now:f.at});
+ assert.equal(db2.get(host,scope,'chat','42'),null);
+ const warmed=db2.warm(host,scope);
+ await localIdb.drain();
+ assert.equal(await warmed,2);
+ assert.equal(db2.get(host,scope,'chat','42').items[0].text,'배포 완료');
+ assert.equal(db2.get(host,scope,'ws','bot-1:0:0').bot.name,'Krill');
+ // Credential rotation / host removal purges old scope records completely.
+ const p=db2.purgeHost(host,'other-scope');
+ await localIdb.drain();await p;
+ assert.equal(db2.get(host,scope,'chat','42'),null);
+ assert.equal(rows.size,0);
+ db2.close();f.cache.close();
+});

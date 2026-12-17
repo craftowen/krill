@@ -1056,6 +1056,59 @@ items: [],
 agent: "",
 bound: false,
 };
+const resolveChatDbScope = () => {
+const conns = typeof ctx.getConnections === "function" ? ctx.getConnections() : [];
+const activeConn = conns.find((h) => h?.active) || conns[0];
+const scope = typeof activeConn?.cacheScope === "string" && activeConn.cacheScope ? activeConn.cacheScope : null;
+return scope && activeConn?.id ? { hostId: activeConn.id, scope } : null;
+};
+const hydrateEntryFromLocalDb = (snap) => {
+if (!snap || entry.loaded || entry.items.length || !Array.isArray(snap.items) || !snap.items.length) return false;
+entry.items = snap.items.slice(-40).map((it) => ({
+...it,
+_retainedBytes: it._retainedBytes || JSON.stringify(it).length * 2,
+}));
+entry.retainedBytes = entry.items.reduce((sum, it) => sum + (it._retainedBytes || 0), 0);
+entry.offset = typeof snap.offset === "number" ? snap.offset : 0;
+entry.generation = snap.generation || "";
+entry.agent = snap.agent || "";
+entry.bound = Boolean(snap.bound);
+entry.initialized = Boolean(snap.bound);
+entry.loaded = true;
+if (typeof snap.clearedAtMs === "number") entry.clearedAtMs = snap.clearedAtMs;
+if (Array.isArray(snap.botNotes)) {
+entry.botNotes = snap.botNotes;
+entry.botNotesSig = JSON.stringify(snap.botNotes);
+}
+if (Array.isArray(snap.pages)) entry.pages = snap.pages.slice(-2);
+return true;
+};
+const persistEntryToLocalDb = () => {
+const sc = resolveChatDbScope();
+if (!sc || !M.localDb || !entry.bound || !entry.loaded) return;
+const tail = entry.items.slice(-40).map((it) => {
+const copy = { ...it };
+delete copy._retainedBytes;
+if (typeof copy.text === "string" && copy.text.length > 12000) copy.text = copy.text.slice(0, 12000);
+return copy;
+});
+M.localDb.set(sc.hostId, sc.scope, "chat", String(sessionId), {
+items: tail,
+offset: entry.offset || 0,
+generation: entry.generation || "",
+agent: entry.agent || "",
+bound: true,
+clearedAtMs: entry.clearedAtMs,
+botNotes: Array.isArray(entry.botNotes) ? entry.botNotes.slice(-20) : [],
+pages: Array.isArray(entry.pages) ? entry.pages.slice(-2) : [],
+at: Date.now(),
+});
+};
+const dbScope = resolveChatDbScope();
+if (dbScope && M.localDb && !entry.loaded && !entry.items.length) {
+const dbHit = M.localDb.get(dbScope.hostId, dbScope.scope, "chat", String(sessionId));
+hydrateEntryFromLocalDb(dbHit);
+}
 entry.pages ||= [];
 entry.photoVersion ||= 0;
 entry.attachments ||= entry.photo ? [entry.photo] : [];
@@ -7249,6 +7302,7 @@ renderItems(!reset && !trimmed && !reconciled ? before : undefined);
 updateStatus();
 restoreReader(anchor);
 pruneCache(state);
+persistEntryToLocalDb();
 refreshStatus(
 incoming.some(
 (item) => item.kind === "permission" || item.kind === "question",
@@ -7300,6 +7354,10 @@ entry.initialized = false;
 entry.loaded = true;
 entry.latestRecovery = false;
 if (!keepProgress) entry.progress = null;
+{
+const sc = resolveChatDbScope();
+if (sc && M.localDb) M.localDb.del(sc.hostId, sc.scope, "chat", String(sessionId));
+}
 subscribed = false;
 subscribedOffset = null;
 subscribedConn = null;
@@ -7769,6 +7827,16 @@ active();
 renderItems();
 updateStatus();
 updateComposer();
+if (dbScope && M.localDb && !entry.loaded && !entry.items.length) {
+M.localDb.ready(dbScope.hostId, dbScope.scope).then(() => {
+if (disposed || entry.loaded || entry.items.length) return;
+const lateHit = M.localDb.get(dbScope.hostId, dbScope.scope, "chat", String(sessionId));
+if (hydrateEntryFromLocalDb(lateHit)) {
+renderItems();
+updateStatus();
+}
+}).catch(() => {});
+}
 pollNow(true);
 refreshStatus();
 schedule();
