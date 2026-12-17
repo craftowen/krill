@@ -543,7 +543,7 @@ impl HomeWork {
         counts
     }
 
-    fn label(self) -> String {
+    pub(super) fn label(self) -> String {
         use krill_app_core::i18n::catalog::bots as text;
         [
             (self.needs, text::STATUS_NEEDS_YOU.get()),
@@ -568,42 +568,6 @@ impl Shell {
         self.bot_ui.panel.tab = super::super::bot_panel::BotPanelTab::Home;
         self.bot_ui.panel.settings = None;
         cx.notify();
-    }
-
-    pub(super) fn render_home_work(
-        &self,
-        pane: PaneId,
-        key: &ChatKey,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let bot = self.chat_bot(key)?;
-        if !super::super::bot_section::is_bot_home_session_record(bot, key.1) {
-            return None;
-        }
-        let work = self.chat.home_work.get(&(key.0.clone(), bot.id.clone()))?;
-        let label = work.label();
-        if label.is_empty() {
-            return None;
-        }
-        Some(
-            div()
-                .w_full()
-                .min_w_0()
-                .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
-                .mb_1()
-                .child(
-                    Button::new(("bot-home-work", pane.get()))
-                        .debug_selector(|| "bot-home-work".into())
-                        .ghost()
-                        .small()
-                        .icon(Icon::new(IconName::ListChecks))
-                        .label(label)
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.show_chat_items(pane, cx)),
-                        ),
-                )
-                .into_any_element(),
-        )
     }
 
     /// True when `session` on `host` is an orchestration worker whose ancestor coordinator is a

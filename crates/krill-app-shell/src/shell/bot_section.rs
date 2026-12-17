@@ -1767,6 +1767,7 @@ impl Shell {
         // S-13: Purge per-bot chat notes/souls/tasks and prune deleted bot from group caches,
         // closing any group tabs whose last member was deleted.
         self.chat.bot_notes.remove(&key);
+        self.chat.bot_items.remove(&key);
         self.chat.home_work.remove(&key);
         self.chat.bot_souls.remove(&key);
         self.chat.bot_notes_tasks.remove(&key);

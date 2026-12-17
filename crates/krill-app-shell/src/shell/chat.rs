@@ -44,6 +44,7 @@ pub(super) fn local_key(session: SessionId) -> ChatKey {
 
 mod actions;
 mod body;
+mod bot_action_cards;
 mod bot_rows;
 mod catalog;
 mod code_view;
@@ -917,6 +918,11 @@ type InlineVisualCacheEntry = (
 pub(crate) struct ChatState {
     /// Each bot's item changes, as chat lines, and when they were read (Orca's item note rows).
     pub(super) bot_notes: BTreeMap<BotKey, (std::time::Instant, Vec<BotNote>)>,
+    /// Full `BotItem` snapshot per bot for inline decision/completion cards and active-jobs strip.
+    pub(super) bot_items: BTreeMap<BotKey, Vec<krill_proto::bots::BotItem>>,
+    pub(super) active_jobs_expanded: BTreeSet<ChatKey>,
+    pub(super) inline_action_index: BTreeMap<ChatKey, usize>,
+    pub(super) bot_item_actions_in_flight: BTreeSet<String>,
     pub(super) home_work: BTreeMap<BotKey, worker_dock::HomeWork>,
     pub(super) bot_notes_tasks: BTreeMap<BotKey, Task<()>>,
     /// Each bot's SOUL.md first paragraph, the persona line its empty chat says (Orca).
@@ -2344,6 +2350,10 @@ impl Shell {
                     let notes = match (items, memory) {
                         (Ok(BotRpcResponse::Items(items)), memory) => {
                             let now = this.chat_now_epoch_ms();
+                            changed |= this.chat.bot_items.get(&task_bot_key) != Some(&items);
+                            this.chat
+                                .bot_items
+                                .insert(task_bot_key.clone(), items.clone());
                             let work = worker_dock::HomeWork::from_statuses(
                                 items
                                     .iter()
@@ -9924,6 +9934,7 @@ impl Shell {
                 }
                 // Read the cards again now rather than on the next refresh.
                 this.chat.bot_notes.retain(|(h, _), _| h != &host);
+                this.chat.bot_items.retain(|(h, _), _| h != &host);
                 this.chat.home_work.retain(|(h, _), _| h != &host);
                 cx.notify();
             })
@@ -9996,6 +10007,7 @@ impl Shell {
                     this.notice = Some(err);
                 }
                 this.chat.bot_notes.retain(|(h, _), _| h != &host);
+                this.chat.bot_items.retain(|(h, _), _| h != &host);
                 this.chat.home_work.retain(|(h, _), _| h != &host);
                 this.refresh_bots_for_host(&host, true, cx);
                 cx.notify();
