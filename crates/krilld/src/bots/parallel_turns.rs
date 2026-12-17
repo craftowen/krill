@@ -902,7 +902,7 @@ impl BotParallelTurnsStore {
     fn persist_snapshot(&self, snapshot: &PersistedParallelTurns) {
         let _io = lock(&self.io_lock);
         if let Err(err) = self.write_atomic(snapshot) {
-            tracing::warn!(error = %err, "failed to persist bot parallel-turns.json");
+            tracing::warn!(kind = ?err.kind(), "failed to persist bot parallel-turns.json");
         }
     }
 
