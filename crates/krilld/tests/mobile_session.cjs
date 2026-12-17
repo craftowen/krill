@@ -199,6 +199,13 @@ function fixture(
   vm.runInContext(longPressCode, sandbox);
   vm.runInContext(
     fs.readFileSync(
+      path.join(__dirname, "../src/mobile/assets/screens/home.js"),
+      "utf8",
+    ),
+    sandbox,
+  );
+  vm.runInContext(
+    fs.readFileSync(
       path.join(__dirname, "../src/mobile/assets/screens/session.js"),
       "utf8",
     ),
@@ -3499,6 +3506,13 @@ async function testHybridChatToggleAndQuestionCards() {
   vm.runInContext(
     fs.readFileSync(
       path.join(__dirname, "../src/mobile/assets/screens/chat.js"),
+      "utf8",
+    ),
+    sandbox,
+  );
+  vm.runInContext(
+    fs.readFileSync(
+      path.join(__dirname, "../src/mobile/assets/screens/home.js"),
       "utf8",
     ),
     sandbox,

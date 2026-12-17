@@ -101,6 +101,7 @@ struct Live<'a> {
     registry: &'a Weak<Registry>,
     dir: Option<&'a Path>,
     session: SessionId,
+    screen_cache: std::sync::OnceLock<Option<Screen>>,
 }
 
 impl Live<'_> {
@@ -118,9 +119,11 @@ impl Live<'_> {
             .is_some_and(|registry| registry.agent_working(self.session))
     }
 
-    /// Read-only, so it also works while the agent is busy.
+    /// Read-only, so it also works while the agent is busy. Cached per Live instance.
     fn screen(&self) -> Option<Screen> {
-        self.registry.upgrade()?.session_capture(self.session)
+        self.screen_cache
+            .get_or_init(|| self.registry.upgrade()?.session_capture(self.session))
+            .clone()
     }
 }
 
@@ -248,11 +251,21 @@ impl Backend {
     }
 
     fn composer_catalog(&self, context: &Context, session: u64) -> Value {
+        let live = self.live(session);
+        self.composer_catalog_with_live(context, session, &live)
+    }
+
+    fn composer_catalog_with_live(
+        &self,
+        context: &Context,
+        session: u64,
+        live: &Live<'_>,
+    ) -> Value {
         let mut models = context.models();
         if cfg!(windows) {
             set(&mut models, "reason", WINDOWS_UNAVAILABLE.into());
         } else if let Some(adapter) = adapter(&context.agent) {
-            adapter.control(context, &self.live(session), &mut models);
+            adapter.control(context, live, &mut models);
         }
         if let Some(pending) = self.pending_model_for(SessionId(session), &context.agent) {
             if let Some(model) = pending.model {
@@ -420,7 +433,8 @@ impl Backend {
         let registry = self.registry.upgrade().ok_or_else(invalid)?;
         let snapshot = registry.resolve_chat_transcript(SessionId(session));
         let mut value = super::composer_status::read(&snapshot, &context)?;
-        let catalog = self.composer_catalog(&context, session);
+        let live = self.live(session);
+        let catalog = self.composer_catalog_with_live(&context, session, &live);
         set(
             &mut value,
             "models",
@@ -441,7 +455,6 @@ impl Backend {
         }
         set(&mut value, "effort_supported", false.into());
         if let Some(adapter) = adapter(&context.agent) {
-            let live = self.live(session);
             adapter.observe(&context, &live, &catalog, &snapshot, &mut value);
         }
         if let Some(pending) = self.pending_model_for(SessionId(session), &context.agent) {
@@ -561,6 +574,7 @@ impl Backend {
             registry: &self.registry,
             dir: self.dir.as_deref(),
             session: SessionId(session),
+            screen_cache: std::sync::OnceLock::new(),
         }
     }
 
@@ -739,6 +753,7 @@ fn run_pending_model_worker(
             registry,
             dir,
             session: id,
+            screen_cache: std::sync::OnceLock::new(),
         };
         let outcome = if matches!(pending.context.agent.as_str(), "claude" | "pi") {
             if let Some(ref model) = pending.model {

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -90,6 +90,15 @@ impl BotItemsStore {
             db_path,
             conn: Mutex::new(None),
         }
+    }
+
+    /// Returns `(db_path, total_changes)` for O(1) cache validation without opening SQLite.
+    #[must_use]
+    pub fn cache_stamp(&self) -> (&Path, u64) {
+        let changes = lock(&self.conn)
+            .as_ref()
+            .map_or(0, Connection::total_changes);
+        (&self.db_path, changes)
     }
 
     /// Returns `true` if a SQLite connection is currently open.
