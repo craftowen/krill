@@ -6407,6 +6407,39 @@ async function botHomeReturnPromptIsolationAndWorkingStatusRegressions(){
   await df.flush();
   assert.equal(pScrollWrites,0,'Cause 5: unchanged Bot Panel draw skips writing panelBody.scrollTop');
   df.abort.abort();
+
+  // Group chat omits manual "Load earlier" button and auto-loads earlier messages on upward scroll near top.
+  const grpReads=[];
+  const gf=fixture('bots',{
+   route:{groupId:'g1'},
+   state:{snapshot:{capabilities:{bots:true,bots_bundle:true},bots:{rev:'r1'}}},
+   rpc:async req=>{
+    if(req.action==='bots.hub')return {bots:botsList,items:[],requests:[],statuses:[],groups:[{id:'g1',name:'Team',bot_ids:['b1']}],sessions:[],etag:'e1'};
+    if(req.action==='bots.groups.read'){
+     grpReads.push(req);
+     if(req.before_message_id==='gm1'){
+      return {group:{group:{id:'g1',name:'Team',bot_ids:['b1']},messages:[{message_id:'gm0',sender_id:'owner',sender_name:'owner',body:'Earlier hello',created_at_ms:500}],threads:[{thread_id:'t1'}],active_thread_id:'t1',has_earlier:false}};
+     }
+     return {group:{group:{id:'g1',name:'Team',bot_ids:['b1']},messages:grpMessages.slice(),threads:[{thread_id:'t1'}],active_thread_id:'t1',has_earlier:true}};
+    }
+    return {};
+   },
+  });
+  await gf.flush();
+  const gBox=gf.find('.bot-group-messages');
+  assert(!gBox.descendants().some(n=>String(n.className||'').includes('bot-group-load-earlier')),'group chat must omit manual load-earlier button');
+  let gTop=300,gHeight=1200;
+  Object.defineProperty(gBox,'scrollTop',{configurable:true,get:()=>gTop,set:v=>{gTop=v;}});
+  Object.defineProperty(gBox,'scrollHeight',{configurable:true,get:()=>gHeight});
+  gBox.dispatchEvent(new Event('scroll'));
+  gTop=40;
+  gHeight=1450;
+  gBox.dispatchEvent(new Event('scroll'));
+  await gf.flush();
+  assert(grpReads.some(r=>r.before_message_id==='gm1'),'upward scroll near top automatically loads earlier group messages');
+  assert.equal(gBox.children.length,3,'earlier group message prepended into groupMsgBox');
+  assert(gBox.children[0].textContent.includes('Earlier hello'),'prepended earlier message is first');
+  gf.abort.abort();
  }
  console.log('PASS botHomeReturnPromptIsolationAndWorkingStatusRegressions');
 }

@@ -2965,6 +2965,46 @@ groupPromotedHead.append(groupBackBtn, groupPromotedTitleWrap, groupManageBtn);
 const groupTop = el("div", undefined, "bot-group-toolbar");
 const threadBar = el("div", undefined, "bot-decision-options");
 const groupMsgBox = el("div", undefined, `bot-group-messages promoted${ctx.route?.groupId ? " is-group-route" : ""}`);
+let lastGroupMsgTop = 0;
+let groupMsgTouchX = null, groupMsgTouchY = null, groupMsgTouchHistory = false, groupMsgWheelAt = -Infinity;
+function setGroupMsgScrollTop(next) {
+groupMsgBox.scrollTop = next;
+lastGroupMsgTop = groupMsgBox.scrollTop || 0;
+}
+function triggerGroupEarlier() {
+if (!ready() || !activeGroupId || !groupView?.has_earlier || loadingEarlierGroup) return;
+loadEarlierGroupMessages().catch(() => {});
+}
+groupMsgBox.addEventListener("scroll", () => {
+const top = groupMsgBox.scrollTop || 0;
+const upward = top < lastGroupMsgTop - 1;
+lastGroupMsgTop = top;
+if (upward && top <= 120) triggerGroupEarlier();
+});
+groupMsgBox.addEventListener("touchstart", (e) => {
+if (e.touches && e.touches.length !== 1) { groupMsgTouchX = groupMsgTouchY = null; return; }
+groupMsgTouchX = e.touches?.[0]?.clientX ?? null;
+groupMsgTouchY = e.touches?.[0]?.clientY ?? null;
+groupMsgTouchHistory = false;
+}, { passive: true });
+groupMsgBox.addEventListener("touchmove", (e) => {
+if (e.touches && e.touches.length !== 1) { groupMsgTouchX = groupMsgTouchY = null; return; }
+if (groupMsgTouchY !== null && !groupMsgTouchHistory) {
+const dy = (e.touches?.[0]?.clientY ?? groupMsgTouchY) - groupMsgTouchY;
+const dx = groupMsgTouchX !== null ? Math.abs((e.touches?.[0]?.clientX ?? groupMsgTouchX) - groupMsgTouchX) : 0;
+if (dy > 12 && dy > dx && (groupMsgBox.scrollTop || 0) <= 2) {
+groupMsgTouchHistory = true;
+triggerGroupEarlier();
+}
+}
+}, { passive: true });
+groupMsgBox.addEventListener("touchend", () => { groupMsgTouchX = groupMsgTouchY = null; }, { passive: true });
+groupMsgBox.addEventListener("touchcancel", () => { groupMsgTouchX = groupMsgTouchY = null; }, { passive: true });
+groupMsgBox.addEventListener("wheel", (e) => {
+const now = Date.now(), continuing = now - groupMsgWheelAt < 250;
+groupMsgWheelAt = now;
+if (e.deltaY < 0 && !continuing && (groupMsgBox.scrollTop || 0) <= 2) triggerGroupEarlier();
+}, { passive: true });
 const groupSendForm = el("form", undefined, "bot-item-form");
 const groupMentions = el("div", undefined, "bot-decision-options");
 const groupTextarea = el("textarea");
@@ -3088,7 +3128,7 @@ const created = (groupView.threads || []).find((th) => !prevIds.has(th.thread_id
 activeThreadId = groupView.active_thread_id || created?.thread_id || groupView.threads?.[0]?.thread_id || null;
 draw();
 syncGroupPolling();
-groupMsgBox.scrollTop = groupMsgBox.scrollHeight;
+setGroupMsgScrollTop(groupMsgBox.scrollHeight);
 } else {
 await loadGroup(gid, null, hid);
 }
@@ -3123,7 +3163,7 @@ if (dk) deleteBotDraft(ctx, dk);
 if (rGen !== groupRoomGen) return;
 groupTextarea.value = "";
 await loadGroup(gid, tid, hid);
-groupMsgBox.scrollTop = groupMsgBox.scrollHeight;
+setGroupMsgScrollTop(groupMsgBox.scrollHeight);
 } finally {
 if (sendSeq === groupSendSeq) {
 groupSending = false;
@@ -3360,7 +3400,7 @@ const nextMsgCount = groupView?.messages?.length || 0;
 const nextLastId = groupView?.messages?.at?.(-1)?.message_id || null;
 const changed = !opts.silent || nextLastId !== prevLastId || nextMsgCount !== prevMsgCount;
 draw();
-if (nearBottom && changed) groupMsgBox.scrollTop = groupMsgBox.scrollHeight;
+if (nearBottom && changed) setGroupMsgScrollTop(groupMsgBox.scrollHeight);
 } finally {
 if (!ctx.signal.aborted && activeGroupId) syncGroupPolling();
 }
@@ -3400,7 +3440,7 @@ loadingEarlierGroup = false;
 draw();
 drawnAfter = true;
 const delta = (groupMsgBox.scrollHeight || 0) - prevHeight;
-if (delta > 0) groupMsgBox.scrollTop = prevTop + delta;
+if (delta > 0) setGroupMsgScrollTop(prevTop + delta);
 } finally {
 loadingEarlierGroup = false;
 if (!drawnAfter && !ctx.signal.aborted) draw();
@@ -3795,9 +3835,6 @@ const msgs = groupView.messages || [];
 const groupMsgSig = JSON.stringify([
 activeGroupId,
 activeThreadId,
-Boolean(groupView.has_earlier),
-Boolean(loadingEarlierGroup),
-ready(),
 msgs.map((m) => [
 m.message_id,
 m.sender_id,
@@ -3810,15 +3847,6 @@ m.body,
 if (groupMsgBox._msgSig !== groupMsgSig || !groupMsgBox.children.length) {
 groupMsgBox._msgSig = groupMsgSig;
 const msgNodes = [];
-if (groupView.has_earlier) {
-const earlierBtn = button(
-t(loadingEarlierGroup ? "Loading…" : "Load earlier"),
-loadEarlierGroupMessages,
-"secondary small bot-group-load-earlier",
-);
-earlierBtn.disabled = !ready() || loadingEarlierGroup;
-msgNodes.push(earlierBtn);
-}
 if (!msgs.length) {
 msgNodes.push(el("p", t("No messages yet."), "muted"));
 } else {

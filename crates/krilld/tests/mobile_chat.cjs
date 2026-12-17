@@ -326,7 +326,7 @@ async function historyRace() {
     live = deferred();
   f.handler = (q) =>
     q.end_offset !== undefined ? earlier.promise : live.promise;
-  f.button("Load earlier messages").action();
+  triggerEarlier(f);
   await flush();
   f.update();
   await flush();
@@ -353,6 +353,22 @@ async function historyRace() {
 function scroll(feed, top) {
   feed.scrollTop = top;
   feed.dispatchEvent(new Event("scroll"));
+}
+function pullTop(feed) {
+  const start = new Event("touchstart");
+  start.touches = [{ clientX: 0, clientY: 10 }];
+  const move = new Event("touchmove");
+  move.touches = [{ clientX: 0, clientY: 40 }];
+  const end = new Event("touchend");
+  end.touches = [];
+  feed.dispatchEvent(start);
+  feed.dispatchEvent(move);
+  feed.dispatchEvent(end);
+}
+function triggerEarlier(f) {
+  const feed = f.find("chat-feed");
+  if ((feed.scrollTop || 0) <= 2) pullTop(feed);
+  else scroll(feed, 0);
 }
 const historyPage = (start, end) => ({
   generation: "g1",
@@ -406,7 +422,9 @@ async function automaticHistory() {
   );
   assert.equal(f.calls.at(-1).end_offset, 200);
   assert.equal(f.calls.at(-1).latest, true);
-  assert.equal(f.button("Load earlier messages").disabled, true);
+  assert.equal(f.button("Load earlier messages"), undefined);
+  assert.equal(f.find("chat-actions chat-history").hidden, true);
+  assert.equal(f.find("chat-jump-bottom").hidden, false);
   // The reader keeps moving while the page is in flight: preserve the partial card now visible.
   scroll(feed, 450);
   const anchor = feed.children[4],
@@ -484,11 +502,11 @@ async function automaticHistory() {
   scroll(cfeed, 100);
   await flush();
   assert.equal(
-    cancel.button("Back to latest").hidden,
+    cancel.find("chat-jump-bottom").hidden,
     false,
-    "latest is available during the first earlier request",
+    "latest jump button is available during the first earlier request",
   );
-  cancel.button("Back to latest").action();
+  cancel.find("chat-jump-bottom").action();
   late.resolve(historyPage(190, 200));
   await flush();
   assert.equal(cancel.entry.live, undefined);
@@ -568,7 +586,7 @@ async function automaticHistoryFailures() {
   await flush();
   assert.equal(attempts, 1);
   assert.equal(f.entry.live, undefined);
-  assert.equal(f.button("Load earlier messages").disabled, false);
+  assert.equal(f.button("Load earlier messages"), undefined);
   scroll(feed, 70);
   scroll(feed, 20);
   scroll(feed, 0);
@@ -605,12 +623,13 @@ async function automaticHistoryFailures() {
   scroll(mfeed, 100);
   await flush();
   manual.handler = historyHandler;
-  manual.button("Load earlier messages").action();
+  mfeed.scrollTop = 0;
+  pullTop(mfeed);
   await flush();
   assert.equal(
     manual.entry.items[0].id,
     "message190",
-    "manual fallback can retry a blocked automatic boundary",
+    "pull-down at top can retry a blocked automatic boundary",
   );
   manual.dispose();
   // Reject the whole page without changing items/pages/live, including missing generation.
@@ -632,7 +651,8 @@ async function automaticHistoryFailures() {
     assert.deepEqual(invalid.entry.items, before);
     assert.equal(JSON.stringify(invalid.entry.pages), pages);
     assert.equal(invalid.entry.live, undefined);
-    assert.equal(invalid.button("Load earlier messages").disabled, false);
+    assert.equal(invalid.button("Load earlier messages"), undefined);
+    assert.equal(invalid.button("Retry").parentElement.hidden, false);
     invalid.dispose();
   }
   const duplicate = fixture({ handler: historyHandler });
@@ -687,7 +707,8 @@ async function inactiveHistory() {
       entry = f.entry;
     deactivate(f);
     scroll(feed, 100);
-    f.button("Load earlier messages").action();
+    feed.scrollTop = 0;
+    pullTop(feed);
     await flush();
     assert.equal(f.calls.length, 1, `${name} does not request older pages`);
     assert.equal(entry.items[0].id, "message200");
@@ -884,7 +905,7 @@ async function renderBudgets() {
   assert(pages.entry.pages.length <= 2048);
   assert.equal(pages.entry.items.length, 1000);
   assert.equal(pages.entry.items[0].text, "Message 1400");
-  pages.button("Load earlier messages").action();
+  triggerEarlier(pages);
   await flush();
   assert.equal(
     pages.entry.items[0].text,
@@ -2269,7 +2290,7 @@ async function opaqueCursorReplay() {
       items: rows(end, 128),
     };
   };
-  f.button("Load earlier messages").action();
+  triggerEarlier(f);
   await flush();
   assert.equal(f.errors.length, 0);
   assert.equal(f.entry.items[0].id, `${end}:0`);
@@ -2286,7 +2307,7 @@ async function opaqueCursorReplay() {
       items: rows(0, 1),
     };
   };
-  f.button("Load earlier messages").action();
+  triggerEarlier(f);
   await flush();
   assert.equal(f.entry.items[0].id, "0:0");
   assert.equal(
@@ -2361,7 +2382,7 @@ async function opaqueCursorReplay() {
     next_offset: 0,
     items: [],
   });
-  stale.button("Load earlier messages").action();
+  triggerEarlier(stale);
   await flush();
   assert.deepEqual(stale.entry.items, old);
   assert.equal(stale.entry.live, undefined);
@@ -2448,13 +2469,13 @@ async function recoveryPaint() {
       await flush();
       if (origin === "nested-history") {
         f.handler = async () => page(P - 1, P, [row(4)]);
-        f.button("Load earlier messages").action();
+        triggerEarlier(f);
         await flush();
         assert(f.entry.live);
       }
       if (origin === "history" || origin === "nested-history") {
         f.handler = async () => page(0, 0, [], { bound: false, reset: true });
-        f.button("Load earlier messages").action();
+        triggerEarlier(f);
         await flush();
       }
       if (origin === "legacy") {
@@ -2574,7 +2595,7 @@ async function recoveryOwnership() {
         sess = f.state.sessions.get(7),
         original = sess[field];
       f.handler = () => pending.promise;
-      if (earlier) f.button("Load earlier messages").action();
+      if (earlier) triggerEarlier(f);
       else f.update();
       await flush();
       sess[field] = "other";
@@ -2633,7 +2654,7 @@ async function recoveryOwnership() {
         stage === "tail" && !req.latest
           ? Promise.resolve({ ...oldPage, reset: true, items: [] })
           : pending.promise;
-      if (stage === "earlier") f.button("Load earlier messages").action();
+      if (stage === "earlier") triggerEarlier(f);
       else f.update();
       await flush();
       if (change === "link") f.state.connection.generation = 1;
@@ -4584,12 +4605,13 @@ async function main() {
   }
   assert.equal(f.entry.items.length, 1000);
   assert.equal(f.entry.items[0].id, "row50");
-  assert.equal(f.button("Load earlier messages").hidden, false);
+  assert.equal(f.button("Load earlier messages"), undefined);
+  assert.equal(f.find("chat-actions chat-history").hidden, true);
   const feed = f.find("chat-feed"),
     anchor = feed.children[0];
   feed.scrollTop = 0;
   const oldTop = anchor.offsetTop;
-  f.button("Load earlier messages").action();
+  triggerEarlier(f);
   await flush();
   assert.equal(f.entry.items.length, 1000);
   assert.equal(f.entry.items[0].id, "row0");
@@ -4633,10 +4655,10 @@ async function main() {
     await flush();
   }
   assert.equal(f.entry.items[0].id, "long350");
-  f.button("Load earlier messages").action();
+  triggerEarlier(f);
   await flush();
   assert.equal(f.entry.items[0].id, "long256");
-  f.button("Load earlier messages").action();
+  triggerEarlier(f);
   await flush();
   assert.equal(f.entry.items[0].id, "long128");
   assert.equal(f.calls.at(-1).offset, 128);
@@ -4644,17 +4666,22 @@ async function main() {
   f.handler = async () => {
     throw new Error("earlier page failed");
   };
-  f.button("Load earlier messages").action();
+  triggerEarlier(f);
   await flush();
   assert.equal(f.entry.items[0], before);
-  assert.equal(f.button("Load earlier messages").disabled, false);
+  assert.equal(f.button("Load earlier messages"), undefined);
   f.handler = longPage;
-  f.button("Load earlier messages").action();
+  f.find("chat-feed").scrollTop = 0;
+  pullTop(f.find("chat-feed"));
   await flush();
   assert.equal(f.entry.items[0].id, "long0");
   assert.equal(f.entry.items.at(-1).id, "long999");
   assert.equal(f.entry.items.length, 1000);
-  assert.equal(f.button("Load earlier messages").hidden, true);
+  const callsAtStart = f.calls.length;
+  f.find("chat-feed").scrollTop = 0;
+  pullTop(f.find("chat-feed"));
+  await flush();
+  assert.equal(f.calls.length, callsAtStart);
   f.dispose();
   console.log(
     "PASS TR-A14 visible 1000 cap, real earlier RPC, stable anchor, history pause and latest restore",
@@ -4705,7 +4732,7 @@ async function main() {
   const firstCard = f.find("chat-feed").children[0];
   f.find("chat-feed").scrollTop = 0;
   for (let start = 49; start >= 0; start--) {
-    f.button("Load earlier messages").action();
+    triggerEarlier(f);
     await flush();
     assert.equal(f.calls.at(-1).offset, offsets[start]);
     assert.equal(f.calls.at(-1).end_offset, offsets[start + 1]);
@@ -4725,7 +4752,10 @@ async function main() {
       assert.notEqual(f.entry.items[0].id, f.entry.items[1].id);
     }
   }
-  assert.equal(f.button("Load earlier messages").hidden, true);
+  const callsAtEnd = f.calls.length;
+  triggerEarlier(f);
+  await flush();
+  assert.equal(f.calls.length, callsAtEnd);
   assert.equal(new Set(f.entry.items.map((item) => item.id)).size, 1000);
   f.button("Back to latest").action();
   await flush();
@@ -4783,7 +4813,7 @@ async function main() {
   });
   const feedEl = f.find("chat-feed");
   feedEl.scrollTop = 0;
-  f.button("Load earlier messages").action();
+  triggerEarlier(f);
   await flush();
   assert(f.entry.live, "entered historical reading mode");
   feedEl.scrollTop = 0;
@@ -8331,7 +8361,8 @@ async function unboundEmptyAndVisibilityTransitions() {
       feed.dispatchEvent(new Event("scroll"));
       await flush();
       assert.equal(readerFx.calls.length, callsBefore, "async fractional-DPR scroll after restoreReader triggers no spurious fetch");
-      assert.equal(readerFx.button("Back to latest").hidden, false, "async fractional-DPR scroll keeps reader unpinned");
+      assert.equal(readerFx.find("chat-jump-bottom").hidden, false, "async fractional-DPR scroll keeps reader unpinned");
+      assert.equal(readerFx.find("chat-actions chat-history").hidden, true, "normal history reading keeps top history bar hidden");
       readerFx.dispose();
 
       // BC-11..18 & live dogfood #11 (#6, #15, #16): Escape dismisses model picker, search unpins following,

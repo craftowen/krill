@@ -1074,11 +1074,6 @@ statusLine.setAttribute("role", "status");
 statusLine.setAttribute("aria-live", "polite");
 statusLine.append(statusBadge, statusText);
 const history = el("div", undefined, "chat-actions chat-history");
-const earlierBtn = button(
-t("Load earlier messages"),
-() => run(loadEarlier),
-"ghost small",
-);
 function returnToLatest(opts = {}) {
 if (!active()) return;
 followLatest(opts);
@@ -1086,7 +1081,7 @@ renderItems();
 pollNow();
 }
 const latestBtn = button(t("Back to latest"), () => returnToLatest(), "ghost small");
-history.append(earlierBtn, latestBtn);
+history.append(latestBtn);
 const jumpBtn = button(
 t("Jump to latest"),
 () => {
@@ -1456,15 +1451,19 @@ const threshold = historyThreshold();
 if (top > threshold) {
 autoBlocked = null;
 earlierQueued = false;
-} else if (upward && !following && !earlierPending) {
+} else if (upward && !following) {
 earlierQueued = true;
-drainEarlier();
+if (!earlierPending) drainEarlier();
 }
 });
 let touchStartX = null, touchStartY = null, touchHistory = false, wheelAt = -Infinity;
 function earlierGesture() {
-if (!capability("chat_tail") || !canReadEarlier() || feed.scrollHeight > feed.clientHeight + 1) return;
-following = false; syncLiveCardVisibility(); fillPages = 0; autoBlocked = null; earlierQueued = true; drainEarlier();
+if (!canReadEarlier()) return;
+const unscrollable = feed.scrollHeight <= feed.clientHeight + 1;
+if (!unscrollable && (feed.scrollTop || 0) > 2) return;
+if (!earlierPage()) return;
+following = false; syncLiveCardVisibility(); fillPages = 0; autoBlocked = null; earlierQueued = true;
+if (!earlierPending) drainEarlier();
 }
 feed.addEventListener("touchstart", e => {markUserScroll(); if (e.touches && e.touches.length !== 1) {touchStartX = touchStartY = null; return;} touchStartX = e.touches?.[0]?.clientX ?? null; touchStartY = e.touches?.[0]?.clientY ?? null; touchHistory = false;}, {passive:true});
 feed.addEventListener("touchmove", e => {markUserScroll(); if (e.touches && e.touches.length !== 1) {touchStartX = touchStartY = null; return;} if (touchStartY !== null && !touchHistory) {const dy = (e.touches?.[0]?.clientY ?? touchStartY) - touchStartY, dx = touchStartX !== null ? Math.abs((e.touches?.[0]?.clientX ?? touchStartX) - touchStartX) : 0; if (dy > 12 && dy > dx) {touchHistory = true; earlierGesture();}}}, {passive:true});
@@ -5720,19 +5719,8 @@ tailBefore = node;
 }
 }
 function syncHistoryControls() {
-const first = entry.items[0];
-const start = first?._pageStart || 0;
-earlierBtn.hidden =
-!(entry.pages.findIndex((page) => page.start === start) > 0) &&
-!first?._clipped &&
-!(first && start > 0);
-earlierBtn.disabled = earlierPending;
-latestBtn.hidden =
-!entry.live &&
-!earlierPending &&
-!failedEarlier &&
-!entry.latestRecovery;
-history.hidden = earlierBtn.hidden && latestBtn.hidden;
+latestBtn.hidden = !failedEarlier && !entry.latestRecovery;
+history.hidden = latestBtn.hidden;
 }
 function renderItems(appendFrom, renderOpts) {
 const anchor =
@@ -7726,7 +7714,11 @@ if (!rendered) {
 syncHistoryControls();
 syncJumpButton();
 }
-if (epoch === earlierEpoch && loaded) {prefetchEarlier(); fillHistory();}
+if (epoch === earlierEpoch && loaded) {
+prefetchEarlier();
+fillHistory();
+if (earlierQueued && !earlierPending) drainEarlier();
+}
 if (epoch !== earlierEpoch && canReadEarlier() && !entry.live)
 pollNow();
 }
