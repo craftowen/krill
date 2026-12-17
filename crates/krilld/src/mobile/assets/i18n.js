@@ -1232,6 +1232,17 @@
     "In progress": "작업 중",
     Submit: "제출",
     "No bots could reply. Targeted bots may be paused or unavailable.": "응답할 수 있는 봇이 없습니다. 대상 봇이 일시정지되었거나 사용할 수 없는 상태일 수 있습니다.",
+    Parallel: "병렬 처리",
+    Warm: "즉시 시작",
+    "Starting worker…": "워커 준비 중…",
+    "Working in parallel": "병렬 작업 중",
+    "Running in parallel alongside Home": "홈 작업과 동시에 병렬 처리 중",
+    "Parallel turns": "병렬 턴",
+    "Home chat parallel turns": "홈 채팅 병렬 턴",
+    "Worker model (Tier 2)": "워커 모델 (2단)",
+    "Use bot default model": "봇 기본 모델 사용",
+    "Worker effort": "워커 추론 강도",
+    "Parallel turn completed.": "병렬 작업이 완료되었습니다.",
   };
   function detectLanguage() {
     const nav = globalThis.navigator;

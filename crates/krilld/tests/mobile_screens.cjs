@@ -1234,7 +1234,7 @@ async function botsScreens(){
  df.sheets.at(-1)[3](agentBody);
  await df.flush();
  const selects=agentBody.querySelectorAll('select');
- assert.equal(selects.length,3);
+ assert.equal(selects.length,5,'Agent sheet renders provider, model, effort, worker model, and worker effort selects');
  selects[0].value='agy';
  emit(selects[0],'change');
  await df.flush();
@@ -1244,6 +1244,7 @@ async function botsScreens(){
  await saveBtn.action();
  await df.flush();
  assert(df.calls.some(c=>c.action==='bots.update'&&c.bot_id==='b1'&&c.agent_id==='agy'&&c.model==='gemini-3.8-flash-low'));
+ assert(df.calls.some(c=>c.action==='bots.worker_config.update'&&c.bot_id==='b1'&&c.parallel_turns_enabled===true),'Agent save persists 2-tier worker config & parallel turns toggle');
  assert(df.find('.bot-session-header').textContent.includes('Antigravity'),'header displays Antigravity for agy bot');
  panelAbort.abort();
  panelHost.remove();
