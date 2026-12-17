@@ -37,6 +37,7 @@ use crate::bots::connectors::{
     ConnectorManager, ExternalResumeResult, InboundExternalMessage, OutboundBotReply,
 };
 use crate::bots::groups::GroupCoordinator;
+use crate::bots::parallel_turns::BotParallelTurnsStore;
 use crate::bots::recent_chats::{self, RecentChatsContext};
 use crate::bots::secrets::{SecretVault, ensure_no_symlink_path};
 use crate::bots::store::BotStore;
@@ -374,6 +375,14 @@ struct RuntimeCallbacks {
     store: Weak<BotStore>,
     groups: Weak<GroupCoordinator>,
     connectors: Mutex<Weak<ConnectorManager>>,
+    parallel_turns: Mutex<Weak<BotParallelTurnsStore>>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct ParallelLaunchOptions<'a> {
+    model_override: Option<&'a str>,
+    effort_override: Option<&'a str>,
+    internal_parallel: bool,
 }
 
 /// Shared interior state of [`BotRuntime`].
@@ -527,8 +536,56 @@ impl BotRuntime {
                 store,
                 groups,
                 connectors: Mutex::new(Weak::new()),
+                parallel_turns: Mutex::new(Weak::new()),
             });
         }
+    }
+
+    /// Wires the [`BotParallelTurnsStore`] weak reference into runtime callbacks.
+    pub(crate) fn attach_parallel_turns(&self, parallel_turns: Weak<BotParallelTurnsStore>) {
+        if let Some(cb) = lock(&self.inner.callbacks).as_ref() {
+            *lock(&cb.parallel_turns) = parallel_turns;
+        }
+    }
+
+    /// Returns a compact `(last_prompt, last_reply)` snapshot of a `Home` session for parent context.
+    #[must_use]
+    pub(crate) fn home_context_snapshot(
+        &self,
+        session_id: SessionId,
+    ) -> (Option<String>, Option<String>) {
+        let sessions = lock(&self.inner.sessions);
+        let meta_map = lock(&self.inner.turn_meta);
+        let last_prompt = sessions
+            .get(&session_id)
+            .and_then(|b| b.last_prompt.clone());
+        let last_reply = meta_map.get(&session_id).and_then(|m| m.last_reply.clone());
+        (last_prompt, last_reply)
+    }
+
+    /// Reads the latest assistant reply text from a running parallel worker session (non-blocking).
+    #[must_use]
+    pub(crate) fn live_parallel_reply_preview(
+        &self,
+        registry: &Registry,
+        session_id: SessionId,
+    ) -> Option<String> {
+        let chat_offset = lock(&self.inner.sessions)
+            .get(&session_id)
+            .map_or(0, |b| b.chat_offset);
+        let snap = registry.chat_poll_fresh(session_id, chat_offset);
+        if snap.bound
+            && !chat_log::is_bot_chat_log_session_id(&snap.session_id)
+            && let Some(text) = last_assistant_text(&snap.items)
+        {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() && !is_quiet_reply(trimmed) {
+                return Some(trimmed.to_owned());
+            }
+        }
+        lock(&self.inner.turn_meta)
+            .get(&session_id)
+            .and_then(|m| m.last_reply.clone())
     }
 
     /// Updates only the weak [`Registry`] reference once `Registry::bind_self_arc` runs (`DAEMON-8`).
@@ -1166,6 +1223,13 @@ impl BotRuntime {
     ) -> Option<String> {
         let cleaned_prompt = title_gen::strip_launch_preamble_from_prompt(prompt)?;
         let fallback = title_gen::fallback_title_from_prompt(&cleaned_prompt)?;
+        if self
+            .inner
+            .parallel_turns_store()
+            .is_some_and(|pt| pt.is_internal_session(session_id))
+        {
+            return None;
+        }
         let (bot_id, epoch, should_spawn, prompt_for_gen, returned_label) = {
             // Canonical lock order: sessions -> turn_meta (MB-01).
             let mut sessions = lock(&self.inner.sessions);
@@ -1543,13 +1607,19 @@ impl BotRuntime {
         bot_id: Option<&BotId>,
         agent_by_bot: Option<&HashMap<BotId, String>>,
     ) -> Vec<BotSessionSummary> {
+        let internal_sessions = self
+            .inner
+            .parallel_turns_store()
+            .map_or_else(HashSet::new, |pt| pt.internal_sessions_snapshot());
         // Canonical lock order: sessions -> turn_meta (MB-01).
         let snapshot: Vec<_> = {
             let sessions = lock(&self.inner.sessions);
             let meta_map = lock(&self.inner.turn_meta);
             sessions
                 .iter()
-                .filter(|(_, b)| bot_id.is_none_or(|id| &b.bot_id == id))
+                .filter(|(sid, b)| {
+                    !internal_sessions.contains(sid) && bot_id.is_none_or(|id| &b.bot_id == id)
+                })
                 .map(|(&sid, b)| {
                     let meta = meta_map.get(&sid);
                     let failed_turn = meta.and_then(|m| m.failed_turn.clone());
@@ -2077,6 +2147,43 @@ impl BotRuntime {
             link_id,
             None,
             kind,
+            ParallelLaunchOptions::default(),
+            None,
+        )
+    }
+
+    /// Starts an isolated internal parallel worker session with optional 2-tier model/effort
+    /// overrides (`worker_model` / `worker_effort`). Hidden from sidebar & recent-chats.
+    #[expect(clippy::too_many_arguments, reason = "parallel worker launch inputs")]
+    pub(crate) fn start_parallel_worker_session(
+        &self,
+        registry: &Registry,
+        store: &BotStore,
+        secrets: &SecretVault,
+        relay: &BotToolRelay,
+        composio_base_url: &str,
+        bot_id: &BotId,
+        prompt: Option<&str>,
+        model_override: Option<&str>,
+        effort_override: Option<&str>,
+    ) -> Result<(SessionId, u32), BotStartError> {
+        self.start_bot_session_inner(
+            registry,
+            store,
+            secrets,
+            relay,
+            composio_base_url,
+            bot_id,
+            None,
+            prompt,
+            None,
+            None,
+            BotSessionKind::Chat,
+            ParallelLaunchOptions {
+                model_override,
+                effort_override,
+                internal_parallel: true,
+            },
             None,
         )
     }
@@ -2095,6 +2202,7 @@ impl BotRuntime {
         link_id: Option<String>,
         group_key: Option<(String, String)>,
         kind: BotSessionKind,
+        parallel_opts: ParallelLaunchOptions<'_>,
         on_bound: Option<&mut dyn FnMut(SessionId, u64)>,
     ) -> Result<(SessionId, u32), BotStartError> {
         let bot = store
@@ -2121,7 +2229,8 @@ impl BotRuntime {
             Some(&launch_cwd),
             kind == BotSessionKind::Home && link_id.is_none() && group_key.is_none(),
         );
-        let initial_recent_chats = if is_owner_private_chat_session(kind, link_id.as_deref())
+        let initial_recent_chats = if !parallel_opts.internal_parallel
+            && is_owner_private_chat_session(kind, link_id.as_deref())
             && group_key.is_none()
         {
             let chats =
@@ -2189,10 +2298,12 @@ impl BotRuntime {
         let mut mcp_cfg = build_bot_mcp_launch_config(&bot, &home, grant.as_ref(), secrets);
         mcp_cfg.instructions = Some(preamble.clone());
 
+        let effective_model = parallel_opts.model_override.or(bot.model.as_deref());
+        let effective_effort = parallel_opts.effort_override.or(bot.effort.as_deref());
         let spawn_res = registry.spawn_bot_agent_session(
             &bot.agent_id,
-            bot.model.as_deref(),
-            bot.effort.as_deref(),
+            effective_model,
+            effective_effort,
             bot.permission_mode,
             &launch_cwd,
             extra_env,
@@ -2225,19 +2336,26 @@ impl BotRuntime {
 
         let ctrl = SessionTurnControl::new(false);
         let initial_seq = u64::from(initial_pending);
-        let mut label = if let Some(ref l) = link_id {
+        let mut label = if parallel_opts.internal_parallel {
+            format!("{} (parallel)", bot.name)
+        } else if let Some(ref l) = link_id {
             format!("{} ({l})", bot.name)
         } else if let Some((ref gid, ref tid)) = group_key {
             format!("{} (group:{gid}:{tid})", bot.name)
         } else {
             bot.name.clone()
         };
-        let mut label_source = BotChatLabelSource::Default;
+        let mut label_source = if parallel_opts.internal_parallel {
+            BotChatLabelSource::User
+        } else {
+            BotChatLabelSource::Default
+        };
         let mut first_prompt: Option<String> = None;
         let mut initial_label_epoch = 0_u64;
-        let mut initial_title_gen_attempted = false;
+        let mut initial_title_gen_attempted = parallel_opts.internal_parallel;
         let mut initial_title_gen_prompt: Option<String> = None;
-        if kind == BotSessionKind::Chat
+        if !parallel_opts.internal_parallel
+            && kind == BotSessionKind::Chat
             && link_id.is_none()
             && let Some(ref raw_prompt) = trimmed_prompt
             && let Some(cleaned) = title_gen::strip_launch_preamble_from_prompt(raw_prompt)
@@ -2249,6 +2367,11 @@ impl BotRuntime {
             initial_label_epoch = 1;
             initial_title_gen_attempted = true;
             initial_title_gen_prompt = Some(cleaned);
+        }
+        if parallel_opts.internal_parallel
+            && let Some(pt) = self.inner.parallel_turns_store()
+        {
+            pt.register_internal_session(session_id);
         }
         let binding = BotSessionBinding {
             bot_id: bot.id.clone(),
@@ -2611,6 +2734,7 @@ impl BotRuntime {
                 Some(link.id.clone()),
                 None,
                 BotSessionKind::External,
+                ParallelLaunchOptions::default(),
                 bound_bridge
                     .as_mut()
                     .map(|f| f as &mut dyn FnMut(SessionId, u64)),
@@ -2821,6 +2945,7 @@ impl BotRuntime {
                 None,
                 Some((group_id.to_owned(), thread_id.to_owned())),
                 BotSessionKind::Group,
+                ParallelLaunchOptions::default(),
                 Some(&mut bound_wrapper),
             )
             .map_err(|err| err.message())?;
@@ -4536,6 +4661,12 @@ impl BotRuntime {
                     drop(meta_map);
                     drop(sessions);
                     self.inner.persist_bindings();
+                } else {
+                    drop(meta_map);
+                    drop(sessions);
+                }
+                if let Some(pt) = self.inner.parallel_turns_store() {
+                    pt.fail_worker_session(session_id, &err_text, ts);
                 }
                 return None;
             }
@@ -4571,6 +4702,9 @@ impl BotRuntime {
         let _ = (registry, store);
         let fail_note = format!("[turn failed: {err_text}]");
         if was_pending {
+            if let Some(pt) = self.inner.parallel_turns_store() {
+                pt.fail_worker_session(session_id, &err_text, ts);
+            }
             if let Some(g) = groups {
                 g.on_bot_turn_finished_seq(&bot_id, session_id, completed_seq, &fail_note, ts)
                     .ok();
@@ -4777,6 +4911,17 @@ impl BotRuntime {
         }
         let final_reply = if explicit_posted { None } else { cleaned_reply };
 
+        let is_internal_parallel = if let Some(pt) = self.inner.parallel_turns_store() {
+            if pt.is_internal_session(session_id) {
+                pt.complete_worker_turn(session_id, final_reply.clone(), ts);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
         if let Some(g) = groups {
             // D-02 / D-18: Populate `@mention`s & display name on group replies. Only pass `""`
             // (which deletes the placeholder) when the bot already posted explicitly or returned
@@ -4803,7 +4948,8 @@ impl BotRuntime {
             let workers_running = has_running_helper_workers(registry, session_id);
             let allow_desktop_mirror =
                 is_owner_private_chat_session(binding.kind, binding.link_id.as_deref())
-                    && !has_group_key;
+                    && !has_group_key
+                    && !is_internal_parallel;
             mgr.on_turn_complete_with_mirror(
                 &binding.bot_id,
                 session_id,
@@ -5573,6 +5719,7 @@ impl BotRuntime {
                     Some(link.id.clone()),
                     None,
                     BotSessionKind::External,
+                    ParallelLaunchOptions::default(),
                     on_bound,
                 )
                 .map_err(|err| io::Error::other(err.message()))?;
@@ -6211,6 +6358,12 @@ impl RuntimeInner {
         completed_seq
     }
 
+    fn parallel_turns_store(&self) -> Option<Arc<BotParallelTurnsStore>> {
+        lock(&self.callbacks)
+            .as_ref()
+            .and_then(|c| lock(&c.parallel_turns).upgrade())
+    }
+
     fn finish_initial_prompt_failure(
         &self,
         bot_id: &BotId,
@@ -6218,7 +6371,7 @@ impl RuntimeInner {
         completed_seq: Option<u64>,
         reason: &str,
     ) {
-        let (reg, store, groups, connectors) = {
+        let (reg, store, groups, connectors, parallel_turns) = {
             let cb = lock(&self.callbacks);
             match cb.as_ref() {
                 Some(c) => (
@@ -6226,11 +6379,15 @@ impl RuntimeInner {
                     c.store.upgrade(),
                     c.groups.upgrade(),
                     lock(&c.connectors).upgrade(),
+                    lock(&c.parallel_turns).upgrade(),
                 ),
-                None => (None, None, None, None),
+                None => (None, None, None, None, None),
             }
         };
         let ts = now_ms();
+        if let Some(ref pt) = parallel_turns {
+            pt.fail_worker_session(session_id, reason, ts);
+        }
         let fail_note = format!("[dispatch failed: {reason}]");
         let link_id = lock(&self.sessions)
             .get(&session_id)
@@ -6574,6 +6731,10 @@ impl RuntimeInner {
             .flatten()
             .map(|b| b.created_at_ms);
 
+        let internal_sessions = self
+            .parallel_turns_store()
+            .map_or_else(HashSet::new, |pt| pt.internal_sessions_snapshot());
+
         // Canonical lock order: sessions -> turn_meta (MB-01).
         let mut snapshot: Vec<CandidateRow> = {
             let sessions = lock(&self.sessions);
@@ -6581,7 +6742,8 @@ impl RuntimeInner {
             sessions
                 .iter()
                 .filter_map(|(&sid, b)| {
-                    if &b.bot_id != bot_id
+                    if internal_sessions.contains(&sid)
+                        || &b.bot_id != bot_id
                         || exclude_session_id.is_some_and(|ex| sid == ex)
                         || !is_owner_private_chat_session(b.kind, b.link_id.as_deref())
                     {

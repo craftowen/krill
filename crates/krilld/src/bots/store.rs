@@ -699,13 +699,16 @@ impl BotStore {
             bot.agent_id = next;
         }
         if agent_changed {
-            // Clear stale provider-specific model/effort unless the caller explicitly sets new ones.
+            // Clear stale provider-specific model/effort (and 2-tier worker overrides) unless
+            // the caller explicitly sets new ones.
             if matches!(params.model, FieldPatch::Unchanged) {
                 bot.model = None;
             }
             if matches!(params.effort, FieldPatch::Unchanged) {
                 bot.effort = None;
             }
+            bot.worker_model = None;
+            bot.worker_effort = None;
         }
         params.model.apply(&mut bot.model);
         params.effort.apply(&mut bot.effort);
@@ -747,6 +750,35 @@ impl BotStore {
         bot.validate()
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
 
+        let updated = bot.clone();
+        init_bot_home(&self.root, &updated, None)?;
+        self.write_json(BOTS_INDEX_FILE, &bots)?;
+        Ok(updated)
+    }
+
+    /// Updates 2-tier parallel worker model/effort overrides and the parallel-turns toggle on a bot.
+    pub fn update_bot_worker_config(
+        &self,
+        bot_id: &BotId,
+        worker_model: FieldPatch<String>,
+        worker_effort: FieldPatch<String>,
+        parallel_turns_enabled: Option<bool>,
+        now_ms: u64,
+    ) -> io::Result<BotConfig> {
+        let _guard = lock(&self.io_lock);
+        let mut bots: Vec<BotConfig> = self.read_bots()?;
+        let bot = bots
+            .iter_mut()
+            .find(|b| &b.id == bot_id)
+            .ok_or_else(|| not_found_bot(bot_id))?;
+        worker_model.apply(&mut bot.worker_model);
+        worker_effort.apply(&mut bot.worker_effort);
+        if let Some(enabled) = parallel_turns_enabled {
+            bot.parallel_turns_enabled = enabled;
+        }
+        bot.updated_at_ms = now_ms;
+        bot.validate()
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
         let updated = bot.clone();
         init_bot_home(&self.root, &updated, None)?;
         self.write_json(BOTS_INDEX_FILE, &bots)?;

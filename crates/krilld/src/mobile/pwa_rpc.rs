@@ -888,6 +888,7 @@ enum PromptMode {
     #[default]
     Normal,
     Steer,
+    Parallel,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1200,6 +1201,39 @@ enum Action {
     BotsChatRegenerateTitle {
         bot_id: String,
         session_id: u64,
+    },
+    #[serde(rename = "bots.chat.parallel_turns")]
+    BotsChatParallelTurns {
+        bot_id: String,
+        #[serde(default)]
+        home_session_id: Option<u64>,
+        #[serde(default)]
+        include_finished: bool,
+    },
+    #[serde(rename = "bots.chat.parallel_cancel")]
+    BotsChatParallelCancel {
+        bot_id: String,
+        turn_id: String,
+    },
+    #[serde(rename = "bots.chat.parallel_followup")]
+    BotsChatParallelFollowUp {
+        bot_id: String,
+        turn_id: String,
+        prompt: String,
+    },
+    #[serde(rename = "bots.worker_config.update")]
+    BotsWorkerConfigUpdate {
+        bot_id: String,
+        #[serde(default)]
+        worker_model: Option<String>,
+        #[serde(default)]
+        clear_worker_model: bool,
+        #[serde(default)]
+        worker_effort: Option<String>,
+        #[serde(default)]
+        clear_worker_effort: bool,
+        #[serde(default)]
+        parallel_turns_enabled: Option<bool>,
     },
     #[serde(rename = "bots.items")]
     BotsItems {
@@ -1998,9 +2032,23 @@ fn decorate_chat_page(
 ) {
     let cleared_at_ms = registry.chat_cleared_at_ms(session_id);
     let state_str = agent_state_label(registry.session_agent_state(session_id));
-    let bot_id = registry
-        .bots_if_configured()
-        .and_then(|mgr| mgr.bot_id_for_session_in(registry, session_id));
+    let bot_info = registry.bots_if_configured().and_then(|mgr| {
+        let bid = mgr.bot_id_for_session_in(registry, session_id)?;
+        let is_home = mgr.is_bot_home_session(session_id);
+        let parallel_enabled = is_home
+            && mgr
+                .store()
+                .get_bot(&bid)
+                .ok()
+                .flatten()
+                .is_some_and(|b| b.parallel_turns_enabled);
+        let parallel_turns = if is_home {
+            mgr.list_bot_parallel_turns(registry, &bid, Some(session_id), true)
+        } else {
+            Vec::new()
+        };
+        Some((bid, is_home, parallel_enabled, parallel_turns))
+    });
     let bot_notes =
         include_bot_notes.then(|| collect_bot_chat_notes(registry, session_id, cleared_at_ms));
     if let Some(object) = value.as_object_mut() {
@@ -2008,8 +2056,20 @@ fn decorate_chat_page(
         if let Some(ms) = cleared_at_ms {
             object.insert("cleared_at_ms".into(), ms.into());
         }
-        if let Some(ref bid) = bot_id {
+        if let Some((ref bid, is_home, parallel_enabled, ref parallel_turns)) = bot_info {
             object.insert("bot_id".into(), bid.as_str().into());
+            if is_home {
+                object.insert("is_bot_home".into(), Value::Bool(true));
+                object.insert(
+                    "parallel_turns_enabled".into(),
+                    Value::Bool(parallel_enabled),
+                );
+                if !parallel_turns.is_empty()
+                    && let Ok(val) = serde_json::to_value(parallel_turns)
+                {
+                    object.insert("parallel_turns".into(), val);
+                }
+            }
         }
         if let Some(Some(notes)) = bot_notes {
             object.insert("bot_notes".into(), Value::Array(notes));
@@ -2622,6 +2682,20 @@ impl Backend {
                     } else {
                         self.send_prompt(session, send_text).map(|()| None)
                     }
+                } else if mode == PromptMode::Parallel
+                    && let Some((reg, bots, bot_id)) = bot_binding
+                {
+                    let parallel_res = bots
+                        .send_bot_parallel_turn(&reg, &bot_id, SessionId(session), send_text)
+                        .map_err(map_bot_err);
+                    if parallel_res.is_err() {
+                        for path in saved_paths {
+                            fs::remove_file(path).ok();
+                        }
+                    }
+                    let turn = parallel_res?;
+                    let turn_val = serde_json::to_value(&turn).map_err(|_| invalid())?;
+                    return Ok(json!({"sent": true, "parallel_turn": turn_val}));
                 } else if let Some((reg, bots, bot_id)) = bot_binding {
                     self.ensure_not_agy_auth_screen(session).and_then(|()| {
                         bots.deliver_or_resume_owner_prompt_in(
@@ -3532,6 +3606,88 @@ impl Backend {
                         Ok(json!({"ok": true, "title": new_title}))
                     }
                     krill_proto::bots::BotRpcResponse::Ok => Ok(json!({"ok": true})),
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsChatParallelTurns {
+                bot_id,
+                home_session_id,
+                include_finished,
+            } => {
+                self.ensure_bots_active()?;
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::ListBotParallelTurns {
+                    bot_id,
+                    home_session_id: home_session_id.filter(|&id| id > 0).map(SessionId),
+                    include_finished,
+                })? {
+                    krill_proto::bots::BotRpcResponse::ParallelTurns(turns) => {
+                        let val = serde_json::to_value(&turns).map_err(|_| invalid())?;
+                        Ok(json!({"parallel_turns": val}))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsChatParallelCancel { bot_id, turn_id } => {
+                self.ensure_bots_active()?;
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                let turn_id = validate_bot_text(turn_id.trim(), 128, false, false)?;
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::CancelBotParallelTurn {
+                    bot_id,
+                    turn_id,
+                })? {
+                    krill_proto::bots::BotRpcResponse::ParallelTurn(turn) => {
+                        let val = serde_json::to_value(&*turn).map_err(|_| invalid())?;
+                        Ok(json!({"ok": true, "parallel_turn": val}))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsChatParallelFollowUp {
+                bot_id,
+                turn_id,
+                prompt,
+            } => {
+                self.ensure_bots_active()?;
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                let turn_id = validate_bot_text(turn_id.trim(), 128, false, false)?;
+                let prompt = validate_bot_text(prompt.trim(), 16_384, false, true)?;
+                match self.bot_rpc(
+                    krill_proto::bots::BotRpcRequest::SendBotParallelTurnFollowUp {
+                        bot_id,
+                        turn_id,
+                        prompt,
+                    },
+                )? {
+                    krill_proto::bots::BotRpcResponse::ParallelTurn(turn) => {
+                        let val = serde_json::to_value(&*turn).map_err(|_| invalid())?;
+                        Ok(json!({"ok": true, "parallel_turn": val}))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsWorkerConfigUpdate {
+                bot_id,
+                worker_model,
+                clear_worker_model,
+                worker_effort,
+                clear_worker_effort,
+                parallel_turns_enabled,
+            } => {
+                self.ensure_bots_active()?;
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::UpdateBotWorkerConfig {
+                    bot_id,
+                    worker_model,
+                    clear_worker_model,
+                    worker_effort,
+                    clear_worker_effort,
+                    parallel_turns_enabled,
+                })? {
+                    krill_proto::bots::BotRpcResponse::Bot(bot) => {
+                        let val = serde_json::to_value(&*bot).map_err(|_| invalid())?;
+                        Ok(json!({"ok": true, "bot": val}))
+                    }
                     _ => Err(invalid()),
                 }
             }
