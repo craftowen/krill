@@ -321,6 +321,8 @@ fn wakes_session(req: &BotRpcRequest) -> bool {
             | BotRpcRequest::SendBotRunAgain { .. }
             | BotRpcRequest::SendBotMail { .. }
             | BotRpcRequest::ResetBotChat { .. }
+            | BotRpcRequest::SendBotParallelTurn { .. }
+            | BotRpcRequest::SendBotParallelTurnFollowUp { .. }
     )
 }
 
@@ -820,6 +822,8 @@ pub struct SidebarBot {
     pub updated_at_ms: u64,
     /// Its schedules' names and prompts: a turn one started reads as Orca's "Scheduled · name".
     pub schedules: Vec<(String, String)>,
+    /// Whether personal `Home` chats immediately dispatch new prompts to parallel workers when busy.
+    pub parallel_turns_enabled: bool,
 }
 
 impl SidebarBot {
@@ -957,6 +961,7 @@ pub fn sidebar_snapshot_on(
                         .iter()
                         .map(|s| (s.name.clone(), s.prompt.clone()))
                         .collect(),
+                    parallel_turns_enabled: bot.parallel_turns_enabled,
                 }
             })
             .collect(),

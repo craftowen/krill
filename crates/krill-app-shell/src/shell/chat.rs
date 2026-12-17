@@ -52,6 +52,7 @@ mod composer;
 mod images;
 mod inline_visual;
 mod keywords;
+mod parallel_turns;
 mod presentation;
 mod prompt;
 #[cfg(test)]
@@ -923,6 +924,13 @@ pub(crate) struct ChatState {
     pub(super) active_jobs_expanded: BTreeSet<ChatKey>,
     pub(super) inline_action_index: BTreeMap<ChatKey, usize>,
     pub(super) bot_item_actions_in_flight: BTreeSet<String>,
+    pub(super) parallel_turns: BTreeMap<ChatKey, Vec<krill_proto::bots::BotParallelTurn>>,
+    pub(super) parallel_poll_tasks: BTreeMap<ChatKey, Task<()>>,
+    pub(super) parallel_poll_timers: BTreeMap<ChatKey, Task<()>>,
+    pub(super) parallel_last_poll: BTreeMap<ChatKey, std::time::Instant>,
+    pub(super) parallel_actions_in_flight: BTreeSet<String>,
+    pub(super) parallel_followup_target: BTreeMap<ChatKey, (String, String)>,
+    pub(super) parallel_rpc_unsupported: BTreeSet<krill_app_core::hosts::HostId>,
     pub(super) home_work: BTreeMap<BotKey, worker_dock::HomeWork>,
     pub(super) bot_notes_tasks: BTreeMap<BotKey, Task<()>>,
     /// Each bot's SOUL.md first paragraph, the persona line its empty chat says (Orca).
@@ -2254,6 +2262,9 @@ impl Shell {
         let bot_id = bot.id.clone();
         let bot_key: BotKey = (key.0.clone(), bot_id.clone());
         let home = super::bot_section::is_bot_home_session_record(&bot, key.1);
+        if home {
+            self.refresh_bot_parallel_turns(key, false, cx);
+        }
         let created_at_ms = bot
             .sessions
             .iter()
@@ -7065,6 +7076,57 @@ impl Shell {
             );
             return;
         }
+        // Route pinned parallel-turn follow-up (`[이어서 지시]`) directly to the targeted turn
+        // regardless of whether the primary `Home` session is currently working or idle.
+        if mode == ChatSubmitMode::Auto
+            && self.chat.parallel_followup_target.contains_key(key)
+            && let Some(input) = self.chat.inputs.get(key).map(|(input, _)| input.clone())
+            && !Self::chat_input_is_composing(&input, window, cx)
+        {
+            let (raw_text, tokens) = {
+                let state = input.read(cx);
+                (state.value().to_string(), state.tokens().to_vec())
+            };
+            let attachments = self
+                .chat
+                .draft_attachments
+                .get(key)
+                .cloned()
+                .unwrap_or_default();
+            let drop_policy = self.chat_drop_policy(key, cx);
+            if let Some(base_payload) = build_chat_payload_with_tokens_for_policy(
+                &raw_text,
+                &tokens,
+                &attachments,
+                drop_policy,
+            ) {
+                let base_display = strip_image_token_spans(&raw_text, &tokens);
+                if let Some((bot_id, turn_id)) =
+                    self.pending_parallel_followup_target(key, mode, &base_display)
+                {
+                    self.record_chat_prompt_history(key, &base_display);
+                    self.chat.draft_attachments.remove(key);
+                    self.chat.image_tokens.remove(key);
+                    input.update(cx, |state, cx| {
+                        state.set_placeholder(ctext::PROMPT_PLACEHOLDER.get(), window, cx);
+                        state.set_value(String::new(), window, cx);
+                    });
+                    if let Some(ac) = self.chat.autocomplete.get_mut(key) {
+                        ac.close();
+                        ac.dismissed = None;
+                    }
+                    self.dispatch_bot_parallel_followup(
+                        key,
+                        bot_id,
+                        turn_id,
+                        base_display,
+                        base_payload,
+                        cx,
+                    );
+                    return;
+                }
+            }
+        }
         let working = agent_state == krill_proto::control::AgentState::Working;
         let has_pending_paste = self
             .chat_pane(key)
@@ -7126,6 +7188,10 @@ impl Shell {
                 return;
             }
             let side_prefix = self.chat.side_chat_mode.remove(key);
+            let parallel_bot_id = side_prefix
+                .is_none()
+                .then(|| self.should_dispatch_bot_parallel_turn(key, mode, &base_display))
+                .flatten();
             let (display_text, submitted_payload) = match side_prefix {
                 Some(prefix) => (prefix.compose(&base_display), prefix.compose(&base_payload)),
                 None => (base_display, base_payload),
@@ -7135,8 +7201,6 @@ impl Shell {
             let saved_draft = self.chat.editing_queued_saved_draft.remove(key);
             self.cancel_auto_continue(key, cx);
             self.mark_auto_continue_resolved_by_user(key, cx);
-            self.chat.next_pending_id = self.chat.next_pending_id.wrapping_add(1);
-            let queued_id = self.chat.next_pending_id;
             self.record_chat_prompt_history(key, &display_text);
             self.notify_voice_sent(
                 &super::voice::VoiceComposerTarget::Chat(key.clone()),
@@ -7166,6 +7230,20 @@ impl Shell {
                 ac.close();
                 ac.dismissed = None;
             }
+            if let Some(bot_id) = parallel_bot_id {
+                self.dispatch_bot_parallel_turn(
+                    key,
+                    bot_id,
+                    display_text,
+                    submitted_payload,
+                    attachments,
+                    insert_pos,
+                    cx,
+                );
+                return;
+            }
+            self.chat.next_pending_id = self.chat.next_pending_id.wrapping_add(1);
+            let queued_id = self.chat.next_pending_id;
             let entry = QueuedChatPrompt {
                 id: queued_id,
                 display_text,
@@ -11681,6 +11759,7 @@ mod turn_index_guard_tests {
                     }],
                     updated_at_ms: 1_000,
                     schedules: Vec::new(),
+                    parallel_turns_enabled: true,
                 });
                 let pending_id = 77;
                 s.chat
