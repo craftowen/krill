@@ -845,57 +845,367 @@ impl BotConnectorConfig {
     }
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires a reference argument"
+)]
+const fn is_true_bool(v: &bool) -> bool {
+    *v
+}
+
 /// Persistent bot configuration stored in `<bots_root>/<slug>/bot.json` and daemon registry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// On binary postcard wire formats, `worker_model`, `worker_effort`, and `parallel_turns_enabled`
+/// are omitted from the frozen v0.4.4 26-field layout and carried as optional trailing wire
+/// metadata by [`super::BotRpcResponse::encode_wire_body`] /
+/// [`super::BotRpcResponse::decode_wire_body`] to preserve N-1 compatibility.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotConfig {
     pub id: BotId,
     pub slug: BotSlug,
     pub name: String,
-    #[serde(default)]
     pub description: String,
-    #[serde(default)]
     pub emoji: Option<String>,
-    #[serde(default)]
     pub avatar: Option<String>,
-    #[serde(default)]
     pub avatar_color: Option<String>,
     pub agent_id: String,
-    #[serde(default)]
     pub model: Option<String>,
-    #[serde(default)]
     pub effort: Option<String>,
-    #[serde(default)]
     pub permission_mode: crate::agent::Permission,
     /// Home folder name under `<bots_root>` (typically matches `slug`) or custom workspace path.
     pub folder: String,
-    #[serde(default)]
     pub workspace: Option<String>,
-    #[serde(default)]
     pub template_id: Option<String>,
-    #[serde(default)]
     pub paused: bool,
-    #[serde(default)]
     pub first_run_completed: bool,
-    #[serde(default)]
     pub notifications: BotNotifications,
-    #[serde(default)]
     pub schedules: Vec<BotScheduleConfig>,
-    #[serde(default)]
     pub look_around: BotLookAroundConfig,
-    #[serde(default)]
     pub memory_tidy: BotMemoryTidyConfig,
-    #[serde(default)]
     pub mcp_tools: Vec<BotMcpToolConfig>,
-    #[serde(default)]
     pub connectors: BotConnectorConfig,
-    #[serde(default)]
     pub skills: Vec<String>,
-    #[serde(default)]
     pub members: Vec<BotMember>,
-    #[serde(default)]
     pub created_at_ms: u64,
-    #[serde(default)]
     pub updated_at_ms: u64,
+    /// Optional 2-tier deep worker model override for parallel turns & sub-workers (falls back to `model`).
+    pub worker_model: Option<String>,
+    /// Optional 2-tier deep worker effort override for parallel turns & sub-workers (falls back to `effort`).
+    pub worker_effort: Option<String>,
+    /// When true (default), sending a new message while personal `Home` is busy immediately launches
+    /// an inline parallel turn instead of blocking in the wait queue.
+    pub parallel_turns_enabled: bool,
+}
+
+impl Serialize for BotConfig {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct WireV044<'a> {
+            id: &'a BotId,
+            slug: &'a BotSlug,
+            name: &'a str,
+            description: &'a str,
+            emoji: &'a Option<String>,
+            avatar: &'a Option<String>,
+            avatar_color: &'a Option<String>,
+            agent_id: &'a str,
+            model: &'a Option<String>,
+            effort: &'a Option<String>,
+            permission_mode: crate::agent::Permission,
+            folder: &'a str,
+            workspace: &'a Option<String>,
+            template_id: &'a Option<String>,
+            paused: bool,
+            first_run_completed: bool,
+            notifications: &'a BotNotifications,
+            schedules: &'a [BotScheduleConfig],
+            look_around: &'a BotLookAroundConfig,
+            memory_tidy: &'a BotMemoryTidyConfig,
+            mcp_tools: &'a [BotMcpToolConfig],
+            connectors: &'a BotConnectorConfig,
+            skills: &'a [String],
+            members: &'a [BotMember],
+            created_at_ms: u64,
+            updated_at_ms: u64,
+        }
+        #[derive(Serialize)]
+        struct Human<'a> {
+            id: &'a BotId,
+            slug: &'a BotSlug,
+            name: &'a str,
+            description: &'a str,
+            emoji: &'a Option<String>,
+            avatar: &'a Option<String>,
+            avatar_color: &'a Option<String>,
+            agent_id: &'a str,
+            model: &'a Option<String>,
+            effort: &'a Option<String>,
+            permission_mode: crate::agent::Permission,
+            folder: &'a str,
+            workspace: &'a Option<String>,
+            template_id: &'a Option<String>,
+            paused: bool,
+            first_run_completed: bool,
+            notifications: &'a BotNotifications,
+            schedules: &'a [BotScheduleConfig],
+            look_around: &'a BotLookAroundConfig,
+            memory_tidy: &'a BotMemoryTidyConfig,
+            mcp_tools: &'a [BotMcpToolConfig],
+            connectors: &'a BotConnectorConfig,
+            skills: &'a [String],
+            members: &'a [BotMember],
+            created_at_ms: u64,
+            updated_at_ms: u64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            worker_model: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            worker_effort: &'a Option<String>,
+            #[serde(skip_serializing_if = "is_true_bool")]
+            parallel_turns_enabled: bool,
+        }
+        if serializer.is_human_readable() {
+            Human {
+                id: &self.id,
+                slug: &self.slug,
+                name: &self.name,
+                description: &self.description,
+                emoji: &self.emoji,
+                avatar: &self.avatar,
+                avatar_color: &self.avatar_color,
+                agent_id: &self.agent_id,
+                model: &self.model,
+                effort: &self.effort,
+                permission_mode: self.permission_mode,
+                folder: &self.folder,
+                workspace: &self.workspace,
+                template_id: &self.template_id,
+                paused: self.paused,
+                first_run_completed: self.first_run_completed,
+                notifications: &self.notifications,
+                schedules: &self.schedules,
+                look_around: &self.look_around,
+                memory_tidy: &self.memory_tidy,
+                mcp_tools: &self.mcp_tools,
+                connectors: &self.connectors,
+                skills: &self.skills,
+                members: &self.members,
+                created_at_ms: self.created_at_ms,
+                updated_at_ms: self.updated_at_ms,
+                worker_model: &self.worker_model,
+                worker_effort: &self.worker_effort,
+                parallel_turns_enabled: self.parallel_turns_enabled,
+            }
+            .serialize(serializer)
+        } else {
+            WireV044 {
+                id: &self.id,
+                slug: &self.slug,
+                name: &self.name,
+                description: &self.description,
+                emoji: &self.emoji,
+                avatar: &self.avatar,
+                avatar_color: &self.avatar_color,
+                agent_id: &self.agent_id,
+                model: &self.model,
+                effort: &self.effort,
+                permission_mode: self.permission_mode,
+                folder: &self.folder,
+                workspace: &self.workspace,
+                template_id: &self.template_id,
+                paused: self.paused,
+                first_run_completed: self.first_run_completed,
+                notifications: &self.notifications,
+                schedules: &self.schedules,
+                look_around: &self.look_around,
+                memory_tidy: &self.memory_tidy,
+                mcp_tools: &self.mcp_tools,
+                connectors: &self.connectors,
+                skills: &self.skills,
+                members: &self.members,
+                created_at_ms: self.created_at_ms,
+                updated_at_ms: self.updated_at_ms,
+            }
+            .serialize(serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BotConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct WireV044 {
+            id: BotId,
+            slug: BotSlug,
+            name: String,
+            #[serde(default)]
+            description: String,
+            #[serde(default)]
+            emoji: Option<String>,
+            #[serde(default)]
+            avatar: Option<String>,
+            #[serde(default)]
+            avatar_color: Option<String>,
+            agent_id: String,
+            #[serde(default)]
+            model: Option<String>,
+            #[serde(default)]
+            effort: Option<String>,
+            #[serde(default)]
+            permission_mode: crate::agent::Permission,
+            folder: String,
+            #[serde(default)]
+            workspace: Option<String>,
+            #[serde(default)]
+            template_id: Option<String>,
+            #[serde(default)]
+            paused: bool,
+            #[serde(default)]
+            first_run_completed: bool,
+            #[serde(default)]
+            notifications: BotNotifications,
+            #[serde(default)]
+            schedules: Vec<BotScheduleConfig>,
+            #[serde(default)]
+            look_around: BotLookAroundConfig,
+            #[serde(default)]
+            memory_tidy: BotMemoryTidyConfig,
+            #[serde(default)]
+            mcp_tools: Vec<BotMcpToolConfig>,
+            #[serde(default)]
+            connectors: BotConnectorConfig,
+            #[serde(default)]
+            skills: Vec<String>,
+            #[serde(default)]
+            members: Vec<BotMember>,
+            #[serde(default)]
+            created_at_ms: u64,
+            #[serde(default)]
+            updated_at_ms: u64,
+        }
+        #[derive(Deserialize)]
+        struct Human {
+            id: BotId,
+            slug: BotSlug,
+            name: String,
+            #[serde(default)]
+            description: String,
+            #[serde(default)]
+            emoji: Option<String>,
+            #[serde(default)]
+            avatar: Option<String>,
+            #[serde(default)]
+            avatar_color: Option<String>,
+            agent_id: String,
+            #[serde(default)]
+            model: Option<String>,
+            #[serde(default)]
+            effort: Option<String>,
+            #[serde(default)]
+            permission_mode: crate::agent::Permission,
+            folder: String,
+            #[serde(default)]
+            workspace: Option<String>,
+            #[serde(default)]
+            template_id: Option<String>,
+            #[serde(default)]
+            paused: bool,
+            #[serde(default)]
+            first_run_completed: bool,
+            #[serde(default)]
+            notifications: BotNotifications,
+            #[serde(default)]
+            schedules: Vec<BotScheduleConfig>,
+            #[serde(default)]
+            look_around: BotLookAroundConfig,
+            #[serde(default)]
+            memory_tidy: BotMemoryTidyConfig,
+            #[serde(default)]
+            mcp_tools: Vec<BotMcpToolConfig>,
+            #[serde(default)]
+            connectors: BotConnectorConfig,
+            #[serde(default)]
+            skills: Vec<String>,
+            #[serde(default)]
+            members: Vec<BotMember>,
+            #[serde(default)]
+            created_at_ms: u64,
+            #[serde(default)]
+            updated_at_ms: u64,
+            #[serde(default)]
+            worker_model: Option<String>,
+            #[serde(default)]
+            worker_effort: Option<String>,
+            #[serde(default = "default_true")]
+            parallel_turns_enabled: bool,
+        }
+        if deserializer.is_human_readable() {
+            let h = Human::deserialize(deserializer)?;
+            Ok(Self {
+                id: h.id,
+                slug: h.slug,
+                name: h.name,
+                description: h.description,
+                emoji: h.emoji,
+                avatar: h.avatar,
+                avatar_color: h.avatar_color,
+                agent_id: h.agent_id,
+                model: h.model,
+                effort: h.effort,
+                permission_mode: h.permission_mode,
+                folder: h.folder,
+                workspace: h.workspace,
+                template_id: h.template_id,
+                paused: h.paused,
+                first_run_completed: h.first_run_completed,
+                notifications: h.notifications,
+                schedules: h.schedules,
+                look_around: h.look_around,
+                memory_tidy: h.memory_tidy,
+                mcp_tools: h.mcp_tools,
+                connectors: h.connectors,
+                skills: h.skills,
+                members: h.members,
+                created_at_ms: h.created_at_ms,
+                updated_at_ms: h.updated_at_ms,
+                worker_model: h.worker_model,
+                worker_effort: h.worker_effort,
+                parallel_turns_enabled: h.parallel_turns_enabled,
+            })
+        } else {
+            let w = WireV044::deserialize(deserializer)?;
+            Ok(Self {
+                id: w.id,
+                slug: w.slug,
+                name: w.name,
+                description: w.description,
+                emoji: w.emoji,
+                avatar: w.avatar,
+                avatar_color: w.avatar_color,
+                agent_id: w.agent_id,
+                model: w.model,
+                effort: w.effort,
+                permission_mode: w.permission_mode,
+                folder: w.folder,
+                workspace: w.workspace,
+                template_id: w.template_id,
+                paused: w.paused,
+                first_run_completed: w.first_run_completed,
+                notifications: w.notifications,
+                schedules: w.schedules,
+                look_around: w.look_around,
+                memory_tidy: w.memory_tidy,
+                mcp_tools: w.mcp_tools,
+                connectors: w.connectors,
+                skills: w.skills,
+                members: w.members,
+                created_at_ms: w.created_at_ms,
+                updated_at_ms: w.updated_at_ms,
+                worker_model: None,
+                worker_effort: None,
+                parallel_turns_enabled: true,
+            })
+        }
+    }
 }
 
 impl BotConfig {
@@ -936,6 +1246,9 @@ impl BotConfig {
             members: Vec::new(),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
+            worker_model: None,
+            worker_effort: None,
+            parallel_turns_enabled: true,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -2072,6 +2385,65 @@ pub struct BotRecentChat {
     pub kind: BotSessionKind,
     #[serde(default)]
     pub live: bool,
+}
+
+/// Lifecycle state of an inline parallel turn launched while a bot's `Home` chat is busy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotParallelTurnStatus {
+    #[default]
+    Starting,
+    Running,
+    Done,
+    Failed,
+    Canceled,
+}
+
+impl BotParallelTurnStatus {
+    /// Returns true while the parallel turn is still actively executing.
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Starting | Self::Running)
+    }
+}
+
+/// One inline parallel turn executed on a dedicated worker session while a bot's primary `Home`
+/// session is busy, rendered directly in the unified chat stream with `reply_to` attribution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotParallelTurn {
+    pub turn_id: String,
+    pub bot_id: BotId,
+    pub home_session_id: crate::SessionId,
+    /// Underlying PTY session executing this parallel turn (hidden from sidebar & recent-chats).
+    #[serde(default)]
+    pub worker_session_id: Option<crate::SessionId>,
+    /// Original user request that spawned this parallel turn.
+    pub prompt: String,
+    /// Short one-line summary of the user prompt used as the `reply_to` badge.
+    #[serde(default)]
+    pub reply_to_preview: String,
+    #[serde(default)]
+    pub status: BotParallelTurnStatus,
+    /// Live streaming preview while running, or final assistant reply once finished.
+    #[serde(default)]
+    pub reply_text: Option<String>,
+    /// Error summary when `status == BotParallelTurnStatus::Failed`.
+    #[serde(default)]
+    pub error: Option<String>,
+    /// Effective model used by this parallel worker (e.g. `worker_model` or `model`), if configured.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Whether the worker came from the warm standby pool (sub-second startup).
+    #[serde(default)]
+    pub warm_start: bool,
+    /// Whether this finished turn's summary has been bridged back into the `Home` session's context.
+    #[serde(default)]
+    pub synced_to_home: bool,
+    pub started_at_ms: u64,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+    #[serde(default)]
+    pub finished_at_ms: Option<u64>,
 }
 
 /// Reply target selection mode when sending a message in a bot group chat.
