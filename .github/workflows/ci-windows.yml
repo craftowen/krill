@@ -1,7 +1,7 @@
 # Windows 네이티브 검사: check, 릴리스 앱 빌드, 워크스페이스 nextest.
 # 2026-11-04 Windows 실기에서 처음 돌린 nextest가 8건 실패했다(그 전까지 Windows 테스트를 한 번도 돌리지 않음).
 # 같은 회귀가 쌓이지 않게 PR·dev·main·release push마다 실행한다(공개 저장소라 러너 비용 없음).
-# main push는 release/** 동일 SHA 검증 증거가 있으면 reuse-windows-ci로 중복 실행을 건너뛴다.
+# main·dev push는 release/** 동일 SHA 검증 증거가 있으면 reuse-windows-ci로 중복 실행을 건너뛴다.
 name: ci-windows
 
 on:
