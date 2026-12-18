@@ -2073,6 +2073,30 @@ body.append(...nodes);
 drawSheet();
 }, { closeLabel: t("Close") });
 }
+function cleanLegacyWorkerContext(raw, t) {
+const text = String(raw || "").trim();
+if (!text) return "";
+const m = /^Worker\s+'[^']+'\s+(finished|failed):\s*(.+)$/is.exec(text);
+if (!m) return text;
+const body = m[2].trim();
+if (!body) return text;
+return m[1].toLowerCase() === "failed" ? `${t("Failed")}: ${body}` : body;
+}
+function cleanLegacyWorkerTitle(raw) {
+const text = String(raw || "").trim();
+if (!text) return "";
+if (!/(?:^|\s)(?:worktree|cwd|repo)\s+[~./\\]|(?:^|\s)\/(?:Users|Volumes|private|var)\//i.test(text)) {
+return text;
+}
+let out = text.replace(/^[a-z0-9][a-z0-9_-]{2,}:\s*/i, "");
+out = out
+.replace(/(?:^|\s)(?:worktree|cwd|repo|repository|dir|path)\s+[^\s]+/gi, " ")
+.replace(/(?:^|\s)(?:\/|~\/|\.\.?\/|[A-Za-z]:\\)[^\s]+/g, " ")
+.replace(/\s+/g, " ")
+.replace(/[\s.:,;…-]+$/g, "")
+.trim();
+return out || text;
+}
 function renderItemsList(ctx, t, opts) {
 const { el, button } = ctx;
 const { items, bots, showBot, ready, onReload, cardMap, multiHost, hideEmpty, container, collapsible, expandedIds, collapsedIds, onToggleExpand, onSubSheet, onBeforeSubSheet } = opts;
@@ -2124,6 +2148,8 @@ const contextTime = el("span");
 contextHead.append(contextWho, contextTime);
 const contextText = el("p", undefined, "bot-item-context-text");
 contextBox.append(contextHead, contextText);
+const plainConfirmHint = el("p", t("Review this update, then mark it done or reply with what to change."), "bot-plain-confirm-hint");
+plainConfirmHint.hidden = true;
 const decisionsBox = el("div", undefined, "bot-item-decisions");
 const detailsWrap = el("div", undefined, "bot-item-details");
 const desc = el("p", undefined, "bot-item-desc muted");
@@ -2152,10 +2178,15 @@ const snoozeBtn = button(t("Snooze 4h"), () => entry.onSnooze(), "ghost small");
 const cancelBtn = button(t("Cancel item"), () => entry.onCancel(), "ghost small");
 const linkBtn = button(t("Add link"), () => entry.onLink(), "ghost small");
 const activityBtn = button(t("Activity"), () => entry.onOpenSheet?.(), "ghost small");
-controls.append(submit, doneBtn, waitBtn, snoozeBtn, linkBtn, activityBtn, cancelBtn);
-form.append(input, controls);
-detailsWrap.append(desc, doneMeans, form);
-card.append(header, title, waitLine, contextBox, links, decisionsBox, detailsWrap);
+controls.append(doneBtn, submit, snoozeBtn);
+const moreActions = el("details", undefined, "bot-item-more-actions");
+const moreSummary = el("summary", t("More options"), "bot-item-more-summary");
+const moreControls = el("div", undefined, "bot-item-more-controls");
+moreControls.append(waitBtn, linkBtn, activityBtn, cancelBtn);
+moreActions.append(moreSummary, moreControls);
+form.append(input, controls, moreActions);
+detailsWrap.append(desc, doneMeans, links, form);
+card.append(header, title, waitLine, contextBox, plainConfirmHint, decisionsBox, detailsWrap);
 entry = {
 card,
 badge,
@@ -2168,6 +2199,7 @@ contextBox,
 contextWho,
 contextTime,
 contextText,
+plainConfirmHint,
 detailsWrap,
 desc,
 doneMeans,
@@ -2183,6 +2215,7 @@ snoozeBtn,
 cancelBtn,
 linkBtn,
 activityBtn,
+moreActions,
 cardVoice,
 busy: false,
 current: item,
@@ -2386,7 +2419,7 @@ const isExpanded =
 !collapsible ||
 Boolean(expandedIds?.has(cardKey)) ||
 (autoExpandNeeds && !collapsedIds?.has(cardKey));
-entry.card.className = `bot-item-card${collapsible ? " is-collapsible" : ""}${cur.status === "needs_you" ? " waiting" : cur.status === "waiting" ? " item-waiting" : ""}`;
+entry.card.className = `bot-item-card${collapsible ? " is-collapsible" : ""}${isExpanded ? " is-expanded" : ""}${cur.status === "needs_you" ? " waiting" : cur.status === "waiting" ? " item-waiting" : ""}`;
 entry.badge.textContent = statusLabel(cur.status, t);
 entry.badge.className = `bot-status-pill ${statusTone(cur.status)}`;
 entry.hostBadge.hidden = !multiHost || !cur._hostName;
@@ -2400,7 +2433,7 @@ entry.toggleBtn.textContent = lbl;
 entry.toggleBtn.setAttribute("aria-label", lbl);
 entry.toggleBtn.setAttribute("aria-expanded", String(isExpanded));
 }
-entry.title.textContent = cur.title || "";
+entry.title.textContent = cleanLegacyWorkerTitle(cur.title || "");
 const waitSnoozed = Number(cur.snoozed_until_ms || 0) > Date.now();
 const waitReason = cur.status === "waiting" && !waitSnoozed ? String(cur.waiting_reason || "").trim() : "";
 entry.waitLine.hidden = !waitReason;
@@ -2409,7 +2442,7 @@ const latestCtx = latestBotContext(cur);
 if (latestCtx) {
 entry.contextWho.textContent = `${eventActorName(latestCtx.event, bots, t, cur._hostId)} · ${t("Latest update")}`;
 entry.contextTime.textContent = formatTimestamp(latestCtx.event.created_at_ms, t);
-entry.contextText.textContent = latestCtx.text;
+entry.contextText.textContent = cleanLegacyWorkerContext(latestCtx.text, t);
 entry.contextBox.hidden = false;
 } else {
 entry.contextBox.hidden = true;
@@ -2423,12 +2456,14 @@ onSubmitAnswer: (payload) => entry.submitAnswer(payload, false),
 });
 entry.decisionsBox.replaceChildren(...decisionNodes);
 entry.decisionsBox.hidden = !decisionNodes.length;
+entry.plainConfirmHint.hidden = !(cur.status === "needs_you" && !decisionNodes.length);
 entry.detailsWrap.hidden = !isExpanded;
 entry.desc.hidden = !cur.description;
 entry.desc.textContent = cur.description || "";
 entry.doneMeans.hidden = !cur.done_means;
 entry.doneMeans.textContent = cur.done_means ? `${t("Done means")}: ${cur.done_means}` : "";
 const linkNodes = (cur.links || [])
+.filter((link) => !(link && (Object.hasOwn(link, "dispatch") || link.kind === "dispatch")))
 .map((link) => formatItemLinkNode(el, link, t, false))
 .filter(Boolean);
 entry.links.replaceChildren(...linkNodes);
@@ -2439,12 +2474,13 @@ const snoozeLabel = t(isSnoozed ? "Unsnooze" : "Snooze 4h");
 const submitLbl = t(cur.status === "needs_you" ? "Send answer" : "Comment");
 entry.submit.textContent = submitLbl;
 entry.submit.setAttribute("aria-label", submitLbl);
-entry.submit.className = cur.status === "needs_you" ? "primary small" : "secondary small";
+entry.submit.className = cur.status === "needs_you" && decisionNodes.length ? "primary small" : "secondary small";
 entry.input.placeholder = t(cur.status === "needs_you" ? "Type your answer…" : "Add a comment or answer…");
 entry.snoozeBtn.textContent = snoozeLabel;
 entry.snoozeBtn.setAttribute("aria-label", snoozeLabel);
 entry.submit.disabled = disabled;
 entry.doneBtn.disabled = disabled || isClosed;
+entry.waitBtn.hidden = cur.status === "needs_you" || isClosed;
 entry.waitBtn.disabled = disabled || isClosed || cur.status === "needs_you";
 entry.snoozeBtn.disabled = disabled || isClosed;
 entry.cancelBtn.disabled = disabled || isClosed;
@@ -4668,7 +4704,7 @@ b.setAttribute("aria-pressed", String(key === "all"));
 statusFilterBtns.set(key, b);
 itemStatusTabs.append(b);
 }
-const itemFilters = el("div", undefined, "bot-decision-options");
+const itemFilters = el("div", undefined, "bot-decision-options bot-item-filters");
 const closedBtn = button(t("Include closed"), () => {
 includeClosed = !includeClosed;
 return load(true);
@@ -7134,6 +7170,14 @@ body.append(panelWrap);
 renderBotPanel();
 panelBody.scrollTop = savedTop;
 panelBody.scrollLeft = 0;
+if (typeof requestAnimationFrame === "function") {
+requestAnimationFrame(() => {
+if (!sheetSignal?.aborted) {
+panelBody.scrollTop = savedTop;
+panelBody.scrollLeft = 0;
+}
+});
+}
 sheetSignal?.addEventListener?.(
 "abort",
 () => {

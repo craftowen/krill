@@ -2616,6 +2616,44 @@ async function sweepW2MobileRegressions(){
   af.abort.abort();
  }
 
+ // MB-58: Plain needs_you confirmation card strips legacy worker prefix/worktree path, stays expanded (unclamped), shows clear guidance hint, hides disabled Waiting button, and tucks secondary controls under More options.
+ {
+  const cf=fixture('bots',{
+   route:{botId:'b1'},
+   state:{snapshot:{capabilities:{bots:true}}},
+   rpc:req=>{
+    if(req.action==='bots.list')return {bots:[{id:'b1',name:'해솔',agent_id:'claude'}]};
+    if(req.action==='bots.items')return {items:[{
+     uid:'it-legacy-confirm',
+     number:4,
+     owner_bot_id:'b1',
+     title:'haesol-gcal-fix: 해솔 ERP 작업자. worktree /Users/owen/Documents/wProject/haesol-tax-system',
+     status:'needs_you',
+     events:[{id:1,kind:'commented',actor:{type:'bot',bot_id:'b1'},text:"Worker 'haesol-gcal-fix' finished: Fixed and confirmed in production. Cause: 6 all-day education events were edited cleanly.",created_at_ms:Date.now(),decisions:[]}],
+     links:[{kind:'dispatch',target:'disp-99'}],
+    }]};
+    return {requests:[],suggestions:[],statuses:[],sessions:[],groups:[]};
+   },
+  });
+  await cf.flush();
+  await cf.find('.bot-panel-btn').action();
+  const workRoot=cf.ctx.el('div');
+  cf.sheets.at(-1)[3](workRoot);
+  const card=workRoot.querySelector('.bot-item-card');
+  assert(card&&card.className.includes('is-expanded'),'MB-58: plain needs_you card gets is-expanded so context text is never 3-line clamped');
+  const titleEl=card.querySelector('.bot-item-title');
+  assert(!titleEl.textContent.includes('/Users/owen')&&!titleEl.textContent.includes('worktree'),'MB-58: legacy worktree path stripped from card title');
+  const ctxEl=card.querySelector('.bot-item-context-text');
+  assert(!ctxEl.textContent.includes("Worker 'haesol-gcal-fix' finished:")&&ctxEl.textContent.includes('Fixed and confirmed in production'),'MB-58: legacy worker prefix stripped from latest update');
+  const hint=card.querySelector('.bot-plain-confirm-hint');
+  assert(hint&&!hint.hidden,'MB-58: plain needs_you confirmation card shows clear guidance prompt');
+  const waitBtn=card.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Waiting');
+  assert(waitBtn&&waitBtn.hidden,'MB-58: disabled Waiting button is hidden on needs_you cards');
+  const moreBox=card.querySelector('.bot-item-more-actions');
+  assert(moreBox&&moreBox.querySelectorAll('button').some(b=>b.getAttribute('aria-label')==='Activity'),'MB-58: secondary controls live inside More options disclosure');
+  cf.abort.abort();
+ }
+
  // MB-56: i18n.js has zero duplicate keys and consistent translations.
  {
   const koStart=i18nSrc.indexOf('const ko = {');

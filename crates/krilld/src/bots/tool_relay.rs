@@ -1265,7 +1265,7 @@ fn builtin_tools_schema() -> Value {
         },
         {
             "name": "items_update",
-            "description": "Update an existing tracked item (status, waiting_reason/note, comment, title, description, done_means, close_note, ask/question). Use 'waiting' with waiting_reason only for external waits (CI, review, deploy, external reply, usage-limit reset); your own running worker counts as 'working'.",
+            "description": "Update an existing tracked item (status, waiting_reason/note, comment, title, description, done_means, close_note, ask/question). Use 'waiting' with waiting_reason only for external waits (CI, review, deploy, external reply, usage-limit reset); your own running worker counts as 'working'. When setting status to 'needs_you', ALWAYS provide a plain-language title (no paths/worker slugs), a brief comment explaining what happened and what the owner needs to decide, an explicit ask/question, and concrete options with recommended.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1360,7 +1360,7 @@ fn builtin_tools_schema() -> Value {
         },
         {
             "name": "ask_owner",
-            "description": "Escalate a question or structured decision gate (NeedsYou item) to the human owner.",
+            "description": "Escalate a clear, low-cognitive-load decision gate (NeedsYou item) to the human owner in their language. Always include a plain-language title (no worker slugs or file paths), brief context stating what happened and why their decision is needed, a concrete question, and 2-4 selectable options with recommended.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -75,6 +75,24 @@ pub(super) fn active_decision_for_item(item: &BotItem) -> Option<ActiveItemDecis
     })
 }
 
+/// Strips legacy machine prefixes like `Worker 'name' finished: ` so human summaries stay readable.
+fn strip_legacy_worker_prefix(text: &str) -> &str {
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed.strip_prefix("Worker '")
+        && let Some((_, after_name)) = rest.split_once("' ")
+    {
+        for tag in ["finished:", "failed:"] {
+            if let Some(body) = after_name.strip_prefix(tag) {
+                let body = body.trim();
+                if !body.is_empty() {
+                    return body;
+                }
+            }
+        }
+    }
+    trimmed
+}
+
 /// Extracts a concise latest summary line for a completion-confirmation card.
 pub(super) fn latest_item_summary(item: &BotItem) -> Option<String> {
     for ev in item.events.iter().rev() {
@@ -82,14 +100,14 @@ pub(super) fn latest_item_summary(item: &BotItem) -> Option<String> {
         if t.is_empty() || t.starts_with("status ->") || t.starts_with("status:") {
             continue;
         }
-        return Some(truncate_single_line(t, 220));
+        return Some(truncate_single_line(strip_legacy_worker_prefix(t), 360));
     }
     item.description
         .as_deref()
         .or(item.done_means.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| truncate_single_line(s, 220))
+        .map(|s| truncate_single_line(strip_legacy_worker_prefix(s), 360))
 }
 
 fn truncate_single_line(text: &str, max_chars: usize) -> String {

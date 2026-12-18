@@ -5242,15 +5242,24 @@ orch.runs
 if (!runIds.size) return [];
 return orch.dispatches.filter((d) => runIds.has(d.run_id) && d.status === "active");
 }
+function cleanWorkerSummaryText(raw) {
+const text = String(raw || "").trim();
+if (!text) return "";
+const m = /^Worker\s+'[^']+'\s+(finished|failed):\s*(.+)$/is.exec(text);
+if (!m) return text;
+const body = m[2].trim();
+return body || text;
+}
 function latestBotItemSummary(item) {
 const evs = Array.isArray(item?.events) ? item.events : [];
 for (let i = evs.length - 1; i >= 0; i--) {
 const txt = String(evs[i]?.text || "").trim();
 if (!txt || /^status\s*(?:->|:)/i.test(txt)) continue;
-return txt.length > 200 ? `${txt.slice(0, 199)}…` : txt;
+const clean = cleanWorkerSummaryText(txt);
+return clean.length > 360 ? `${clean.slice(0, 359)}…` : clean;
 }
-const fb = String(item?.description || item?.done_means || "").trim();
-return fb.length > 200 ? `${fb.slice(0, 199)}…` : fb;
+const fb = cleanWorkerSummaryText(item?.description || item?.done_means || "");
+return fb.length > 360 ? `${fb.slice(0, 359)}…` : fb;
 }
 function prefillForBotItem(item) {
 const title = String(item?.title || "").trim();
