@@ -5255,7 +5255,12 @@ return fb.length > 200 ? `${fb.slice(0, 199)}…` : fb;
 function prefillForBotItem(item) {
 const title = String(item?.title || "").trim();
 const shortTitle = title.length > 44 ? `${title.slice(0, 43)}…` : title;
+if (jobsExpanded) {
+jobsExpanded = false;
+renderActiveJobsStrip();
+}
 insertText(`[#${item.number} ${shortTitle}] `);
+input?.focus?.();
 }
 function applyUpdatedBotItem(updated) {
 if (!updated?.uid) return;
@@ -5308,66 +5313,100 @@ syncParallelFollowUpPill();
 }
 } catch {}
 }
+function setJobsDrawerOpen(nextOpen) {
+const want = Boolean(nextOpen);
+if (jobsExpanded === want) return;
+jobsExpanded = want;
+renderActiveJobsStrip();
+}
 function renderActiveJobsStrip() {
 const openItems = openBotItemsForChat();
 const dispatches = activeDispatchesForChat();
 const total = openItems.length + dispatches.length;
 jobsStrip.replaceChildren();
 if (!total) {
+jobsExpanded = false;
 jobsStrip.hidden = true;
+jobsStrip.classList?.remove?.("is-open");
 return;
 }
 jobsStrip.hidden = false;
+jobsStrip.classList?.toggle?.("is-open", jobsExpanded);
 const needsCnt = openItems.filter((it) => it.status === "needs_you").length;
-const bar = el("div", undefined, "chat-jobs-bar");
+const summaryLbl =
+total === 1 ? t("1 active job") : t("{0} active jobs", total);
+if (!jobsExpanded) {
+const tabBtn = button(
+"",
+() => setJobsDrawerOpen(true),
+`chat-jobs-tab chat-jobs-toggle${needsCnt > 0 ? " is-needs" : ""}`,
+);
+tabBtn.type = "button";
+tabBtn.setAttribute("aria-expanded", "false");
+tabBtn.setAttribute("aria-label", summaryLbl);
+tabBtn.setAttribute("title", summaryLbl);
 const dot = el(
 "span",
 undefined,
 `status-dot ${needsCnt > 0 ? "waiting" : "working"}`,
 );
-const summaryLbl =
-total === 1 ? t("1 active job") : t("{0} active jobs", total);
-const pills = el("div", undefined, "chat-jobs-pills");
-for (const it of openItems.slice(0, 4)) {
-const shortTitle =
-String(it.title || "").length > 18
-? `${String(it.title).slice(0, 17)}…`
-: String(it.title || "");
-const pill = button(
-`#${it.number} ${shortTitle}`,
-() => prefillForBotItem(it),
-`chat-jobs-pill${it.status === "needs_you" ? " is-needs" : ""}`,
-);
-pill.type = "button";
-pills.append(pill);
+dot.setAttribute("aria-hidden", "true");
+const cnt = el("span", total > 99 ? "99+" : String(total), "chat-jobs-tab-count");
+tabBtn.append(dot, cnt);
+jobsStrip.append(tabBtn);
+return;
 }
-for (const d of dispatches.slice(0, 2)) {
-const wPill = el("span", d.worker_name || d.id, "chat-jobs-pill is-worker");
-pills.append(wPill);
-}
-const toggleLbl = t(jobsExpanded ? "Collapse active jobs" : "Expand active jobs");
-const toggleBtn = button(
-jobsExpanded ? "▴" : "▾",
-() => {
-jobsExpanded = !jobsExpanded;
-renderActiveJobsStrip();
+const backdrop = el("div", undefined, "chat-jobs-backdrop");
+backdrop.addEventListener("click", () => setJobsDrawerOpen(false));
+const drawer = el("aside", undefined, "chat-jobs-drawer");
+drawer.setAttribute("role", "dialog");
+drawer.setAttribute("aria-label", summaryLbl);
+let drawerTouch = null;
+drawer.addEventListener(
+"touchstart",
+(ev) => {
+const pt = ev?.touches?.[0];
+drawerTouch = pt ? { x: pt.clientX, y: pt.clientY } : null;
 },
-"ghost small chat-jobs-toggle",
+{ passive: true },
 );
-toggleBtn.type = "button";
-toggleBtn.setAttribute("aria-expanded", String(jobsExpanded));
-toggleBtn.setAttribute("aria-label", toggleLbl);
-bar.append(dot, el("span", summaryLbl, "chat-jobs-summary"), pills, toggleBtn);
-jobsStrip.append(bar);
-if (!jobsExpanded) return;
-const drawer = el("div", undefined, "chat-jobs-drawer");
-for (const it of openItems.slice(0, 8)) {
-const row = el("div", undefined, "chat-jobs-row");
+drawer.addEventListener(
+"touchend",
+(ev) => {
+const pt = ev?.changedTouches?.[0];
+if (!drawerTouch || !pt) return;
+const dx = pt.clientX - drawerTouch.x;
+const dy = pt.clientY - drawerTouch.y;
+drawerTouch = null;
+if (dx > 48 && Math.abs(dx) > Math.abs(dy) * 1.4) setJobsDrawerOpen(false);
+},
+{ passive: true },
+);
+const head = el("div", undefined, "chat-jobs-drawer-head");
+const dot = el(
+"span",
+undefined,
+`status-dot ${needsCnt > 0 ? "waiting" : "working"}`,
+);
+dot.setAttribute("aria-hidden", "true");
+const closeBtn = button(
+"×",
+() => setJobsDrawerOpen(false),
+"ghost small chat-jobs-toggle chat-jobs-close",
+);
+closeBtn.type = "button";
+closeBtn.setAttribute("aria-expanded", "true");
+closeBtn.setAttribute("aria-label", t("Close"));
+head.append(dot, el("strong", summaryLbl, "chat-jobs-summary"), closeBtn);
+const list = el("div", undefined, "chat-jobs-drawer-list");
+for (const it of openItems.slice(0, 12)) {
+const row = el("div", undefined, `chat-jobs-row${it.status === "needs_you" ? " is-needs" : ""}`);
 const info = el("div", undefined, "chat-jobs-row-info");
 info.append(el("span", `#${it.number} ${it.title || ""}`, "chat-jobs-row-title"));
+const statusLbl = t(it.status) || it.status;
 const metaText = it.waiting_reason
-? `${it.status} · ${it.waiting_reason}`
-: it.status;
+? `${statusLbl} · ${it.waiting_reason}`
+: statusLbl;
 info.append(el("span", metaText, "chat-jobs-row-meta muted"));
 const acts = el("div", undefined, "chat-jobs-row-actions");
 const busy = itemActionBusy.has(it.uid);
@@ -5388,17 +5427,30 @@ doneBtn.type = "button";
 doneBtn.disabled = busy;
 acts.append(fuBtn, doneBtn);
 row.append(info, acts);
-drawer.append(row);
+list.append(row);
 }
-for (const d of dispatches.slice(0, 4)) {
-const row = el("div", undefined, "chat-jobs-row");
+for (const d of dispatches.slice(0, 6)) {
+const row = el("div", undefined, "chat-jobs-row is-worker");
 const info = el("div", undefined, "chat-jobs-row-info");
 info.append(el("span", d.worker_name || d.id, "chat-jobs-row-title"));
 info.append(el("span", d.agent || "worker", "chat-jobs-row-meta muted"));
 row.append(info);
-drawer.append(row);
+list.append(row);
 }
-jobsStrip.append(drawer);
+drawer.append(head, list);
+if (typeof opts.onOpenBotPanel === "function") {
+const manageBtn = button(
+t("Manage all tasks"),
+() => {
+setJobsDrawerOpen(false);
+opts.onOpenBotPanel();
+},
+"secondary chat-jobs-manage-btn",
+);
+manageBtn.type = "button";
+drawer.append(manageBtn);
+}
+jobsStrip.append(backdrop, drawer);
 }
 function syncInlineActionCards() {
 if (inlineCardNode) {
@@ -5584,8 +5636,54 @@ renderActiveJobsStrip();
 syncInlineActionCards();
 syncNextActionChips();
 }
-shell.append(history, pollStatus, searchBar, jobsStrip, feed, skeleton, streamingDots, processToggleBtn, jumpBtn, liveCard, rateLimitBanner, composer, actionsDialog);
+shell.append(history, pollStatus, searchBar, feed, skeleton, streamingDots, processToggleBtn, jumpBtn, liveCard, rateLimitBanner, composer, jobsStrip, actionsDialog);
 root.replaceChildren(shell);
+let edgeSwipeStart = null;
+shell.addEventListener?.(
+"touchstart",
+(ev) => {
+if (jobsExpanded) return;
+const pt = ev?.touches?.[0];
+if (!pt) return;
+const rightEdge = shell.getBoundingClientRect?.().right || globalThis.innerWidth || 0;
+if (rightEdge > 0 && rightEdge - pt.clientX <= 28) {
+edgeSwipeStart = { x: pt.clientX, y: pt.clientY };
+} else {
+edgeSwipeStart = null;
+}
+},
+{ passive: true, signal: ctx.signal },
+);
+shell.addEventListener?.(
+"touchend",
+(ev) => {
+if (!edgeSwipeStart || jobsExpanded) {
+edgeSwipeStart = null;
+return;
+}
+const pt = ev?.changedTouches?.[0];
+const dx = pt ? pt.clientX - edgeSwipeStart.x : 0;
+const dy = pt ? pt.clientY - edgeSwipeStart.y : 0;
+edgeSwipeStart = null;
+if (
+dx < -36 &&
+Math.abs(dx) > Math.abs(dy) * 1.4 &&
+openBotItemsForChat().length + activeDispatchesForChat().length > 0
+) {
+setJobsDrawerOpen(true);
+}
+},
+{ passive: true, signal: ctx.signal },
+);
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+document.addEventListener(
+"keydown",
+(ev) => {
+if (ev?.key === "Escape" && jobsExpanded) setJobsDrawerOpen(false);
+},
+{ signal: ctx.signal },
+);
+}
 // Only a complete live terminal screen supplies an answer target. Historical cards stay inert.
 let liveQuestion = null,
 activeQuestionKey = null,

@@ -1077,6 +1077,8 @@
     "Bot settings": "봇 설정",
     "More actions": "더보기",
     "Items, {0} need you": "작업 목록, 확인 필요 {0}건",
+    "Items, {0} active": "작업 목록, 진행 중 {0}건",
+    "Manage all tasks": "전체 작업 관리",
     "1 item needs you": "1개 항목 확인 필요",
     "{0} items need you": "{0}개 항목 확인 필요",
     View: "보기",
