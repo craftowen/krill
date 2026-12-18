@@ -766,6 +766,8 @@
     "Snooze 4h": "4시간 보류",
     "Decision needed": "결정 필요",
     "Confirm done": "완료 확인",
+    "Review this update, then mark it done or reply with what to change.": "아래 내용을 확인한 뒤 완료 처리하거나, 수정할 내용을 답변으로 보내주세요.",
+    "More options": "더보기",
     "Mark done": "완료 처리",
     "Request changes": "추가 수정",
     "Reply in chat": "직접 입력",

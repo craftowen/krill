@@ -8237,23 +8237,49 @@ impl Registry {
         task_title: Option<&str>,
         dispatch: &krill_proto::orchestration::Dispatch,
     ) -> String {
+        use crate::bots::title_sanitize::{
+            is_worker_role_preamble, strip_paths_and_worktree_tokens,
+        };
         if let Some(title) = task_title.map(str::trim).filter(|t| !t.is_empty()) {
-            return Self::cap_inline_text(title, 80);
+            let clean = strip_paths_and_worktree_tokens(title);
+            let candidate = if clean.is_empty() {
+                title
+            } else {
+                clean.as_str()
+            };
+            return Self::cap_inline_text(candidate, 72);
         }
-        let first_prompt_line = dispatch
-            .prompt
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty() && !l.starts_with('#'));
-        let worker = dispatch.worker_name.trim();
-        match first_prompt_line {
-            Some(line) if !worker.is_empty() => {
-                Self::cap_inline_text(&format!("{worker}: {line}"), 80)
+        let mut fallback_line: Option<String> = None;
+        for raw_line in dispatch.prompt.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("```") {
+                continue;
             }
-            Some(line) => Self::cap_inline_text(line, 80),
-            None if !worker.is_empty() => Self::cap_inline_text(worker, 80),
-            None => format!("Worker {}", dispatch.id),
+            // Split sentence clauses separated by ". " so role/path prefixes like
+            // "해솔 ERP 작업자. worktree /Users/... 실제 작업 내용" yield the actual task.
+            for clause in trimmed.split(". ") {
+                let cleaned = strip_paths_and_worktree_tokens(clause);
+                if cleaned.is_empty() {
+                    continue;
+                }
+                if is_worker_role_preamble(&cleaned) {
+                    if fallback_line.is_none() {
+                        fallback_line = Some(cleaned);
+                    }
+                    continue;
+                }
+                return Self::cap_inline_text(&cleaned, 72);
+            }
         }
+        let worker = dispatch.worker_name.trim();
+        if !worker.is_empty() {
+            let humanized = worker.replace(['-', '_'], " ");
+            return Self::cap_inline_text(&humanized, 72);
+        }
+        if let Some(line) = fallback_line {
+            return Self::cap_inline_text(&line, 72);
+        }
+        format!("Worker {}", dispatch.id)
     }
 
     /// Keeps a bot's tracked `BotItem` in sync whenever a bot coordinator session dispatches a
@@ -8387,8 +8413,10 @@ impl Registry {
         }
     }
 
-    /// Surfaces a worker completion or launch failure on its linked `BotItem` so chat immediately
-    /// offers a one-tap completion/follow-up card to the owner.
+    /// Records a worker completion or launch failure as an activity comment on its linked
+    /// `BotItem` without auto-escalating to `NeedsYou`. The coordinator bot receives the
+    /// `worker_done` mail, verifies the outcome, summarizes it in the owner's language, and
+    /// either marks the item `Done` or opens a structured `--ask`/`--option` decision gate.
     fn sync_bot_item_on_worker_outcome(
         &self,
         coord_sid: Option<u64>,
@@ -8420,12 +8448,14 @@ impl Registry {
         ) {
             return;
         }
-        let clean_summary = Self::cap_inline_text(summary, 240);
-        let label = if failed { "failed" } else { "finished" };
+        let clean_summary = Self::cap_inline_text(summary, 480);
         let comment = if clean_summary.is_empty() {
+            let label = if failed { "failed" } else { "finished" };
             format!("Worker '{worker_name}' {label}.")
+        } else if failed {
+            format!("Failed ({worker_name}): {clean_summary}")
         } else {
-            format!("Worker '{worker_name}' {label}: {clean_summary}")
+            clean_summary
         };
         let actor = BotItemActor::Bot {
             bot_id,
@@ -8438,17 +8468,17 @@ impl Registry {
                 title: None,
                 description: None,
                 done_means: None,
-                status: Some(BotItemStatus::NeedsYou),
+                status: None,
                 comment: Some(comment),
                 decisions: Vec::new(),
                 close_note: None,
-                snoozed_until_ms: FieldPatch::Clear,
+                snoozed_until_ms: FieldPatch::Unchanged,
                 waiting_reason: None,
             },
             &actor,
             now_ms,
         ) {
-            tracing::warn!(error = %err, "auto-update bot item on worker outcome failed");
+            tracing::warn!(kind = ?err.kind(), "auto-update bot item on worker outcome failed");
         }
     }
 
@@ -13111,14 +13141,20 @@ mod spawn_observability_tests {
         assert_eq!(items_after_start.len(), 1);
         let auto_item = &items_after_start[0];
         assert_eq!(auto_item.status, BotItemStatus::Working);
-        assert!(auto_item.title.contains("fix-login"));
+        assert_eq!(auto_item.title, "Fix login token refresh bug");
+        assert!(
+            !auto_item.title.contains("fix-login:"),
+            "auto-created title must not leak raw worker slug prefix"
+        );
         assert!(
             auto_item
                 .links
                 .contains(&BotItemLink::Dispatch(dispatch1.id.clone()))
         );
 
-        // 2) Worker reports WorkerDone -> auto-transitions linked item to NeedsYou with summary comment.
+        // 2) Worker reports WorkerDone -> records clean summary comment while keeping status
+        // Working so the coordinator bot reviews, reports in owner language, and decides whether
+        // to mark Done or ask a structured NeedsYou question (never auto-creating bare NeedsYou).
         let _ = reg
             .orchestration(
                 &peer,
@@ -13138,13 +13174,26 @@ mod spawn_observability_tests {
             .unwrap();
 
         let refreshed = bots.items().get_item(&auto_item.uid)?.unwrap();
-        assert_eq!(refreshed.status, BotItemStatus::NeedsYou);
+        assert_eq!(
+            refreshed.status,
+            BotItemStatus::Working,
+            "worker_done must not auto-escalate raw worker output into bare NeedsYou"
+        );
         assert!(
             refreshed
                 .events
                 .iter()
-                .any(|e| e.text.contains("Login refresh fixed and unit tests pass"))
+                .any(|e| e.text == "Login refresh fixed and unit tests pass")
         );
+
+        // 2b) Path-heavy role-preamble prompts sanitize cleanly without leaking worktree paths.
+        let mut path_dispatch = dispatch1.clone();
+        path_dispatch.worker_name = "haesol-gcal-fix".to_owned();
+        path_dispatch.prompt = "해솔 ERP 작업자. worktree /Users/owen/Documents/wProject/haesol-tax-system\n구글 캘린더 종일 교육 일정 수정".to_owned();
+        let sanitized = Registry::worker_item_title(None, &path_dispatch);
+        assert_eq!(sanitized, "구글 캘린더 종일 교육 일정 수정");
+        assert!(!sanitized.contains("/Users/"));
+        assert!(!sanitized.contains("worktree"));
 
         // 3) If coordinator created a Planned item just before worker-start, reuse and link it (no duplicate).
         let now_ms = Registry::current_unix_ms();

@@ -21,6 +21,7 @@ pub mod runtime;
 pub mod secrets;
 pub mod store;
 pub mod title_gen;
+pub mod title_sanitize;
 pub mod tool_relay;
 pub mod trackers;
 
