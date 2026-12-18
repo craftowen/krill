@@ -8233,81 +8233,15 @@ impl Registry {
         out
     }
 
-    fn looks_like_fs_path_token(token: &str) -> bool {
-        let trimmed = token.trim_matches(|c: char| {
-            matches!(
-                c,
-                '"' | '\'' | '`' | '(' | ')' | '[' | ']' | ',' | ';' | '.'
-            )
-        });
-        trimmed.starts_with('/')
-            || trimmed.starts_with("~/")
-            || trimmed.starts_with("./")
-            || trimmed.starts_with("../")
-            || matches!(
-                trimmed.as_bytes(),
-                [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic()
-            )
-    }
-
-    fn strip_paths_and_worktree_tokens(line: &str) -> String {
-        let mut kept: Vec<&str> = Vec::new();
-        let mut skip_next_path = false;
-        for raw_tok in line.split_whitespace() {
-            let lower = raw_tok
-                .trim_matches(|c: char| matches!(c, ':' | '=' | ',' | '.' | '(' | ')' | '`'))
-                .to_ascii_lowercase();
-            if skip_next_path {
-                skip_next_path = false;
-                if Self::looks_like_fs_path_token(raw_tok) {
-                    continue;
-                }
-            }
-            if matches!(
-                lower.as_str(),
-                "worktree" | "cwd" | "repo" | "repository" | "dir" | "path"
-            ) {
-                skip_next_path = true;
-                continue;
-            }
-            if lower.starts_with("worktree=")
-                || lower.starts_with("cwd=")
-                || lower.starts_with("repo=")
-                || lower.starts_with("path=")
-                || Self::looks_like_fs_path_token(raw_tok)
-            {
-                continue;
-            }
-            kept.push(raw_tok);
-        }
-        kept.join(" ")
-            .trim_matches(|c: char| matches!(c, ' ' | '\t' | '.' | ':' | '-' | ',' | ';'))
-            .to_owned()
-    }
-
-    fn is_worker_role_preamble(text: &str) -> bool {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return true;
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        if trimmed.ends_with("작업자")
-            || trimmed.ends_with("워커")
-            || trimmed.ends_with("담당자")
-            || lower.starts_with("you are ")
-            || lower.starts_with("act as ")
-        {
-            return true;
-        }
-        false
-    }
-
     fn worker_item_title(
         task_title: Option<&str>,
         dispatch: &krill_proto::orchestration::Dispatch,
     ) -> String {
+        use crate::bots::title_sanitize::{
+            is_worker_role_preamble, strip_paths_and_worktree_tokens,
+        };
         if let Some(title) = task_title.map(str::trim).filter(|t| !t.is_empty()) {
-            let clean = Self::strip_paths_and_worktree_tokens(title);
+            let clean = strip_paths_and_worktree_tokens(title);
             let candidate = if clean.is_empty() {
                 title
             } else {
@@ -8324,11 +8258,11 @@ impl Registry {
             // Split sentence clauses separated by ". " so role/path prefixes like
             // "해솔 ERP 작업자. worktree /Users/... 실제 작업 내용" yield the actual task.
             for clause in trimmed.split(". ") {
-                let cleaned = Self::strip_paths_and_worktree_tokens(clause);
+                let cleaned = strip_paths_and_worktree_tokens(clause);
                 if cleaned.is_empty() {
                     continue;
                 }
-                if Self::is_worker_role_preamble(&cleaned) {
+                if is_worker_role_preamble(&cleaned) {
                     if fallback_line.is_none() {
                         fallback_line = Some(cleaned);
                     }

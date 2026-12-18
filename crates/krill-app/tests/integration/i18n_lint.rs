@@ -549,6 +549,7 @@ fn check_dir(crates: &Path, path: &Path, failures: &mut Vec<String>) {
 #[test]
 fn cli_and_daemon_messages_are_english() {
     const ALLOWED_KOREAN_PARSER_FILES: &[&str] = &[
+        "krilld/src/bots/title_sanitize.rs",
         "krilld/src/usage/accounts.rs",
         "krilld/src/voice/vocab.rs",
         "krill-proto/src/git.rs",
