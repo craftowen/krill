@@ -156,6 +156,15 @@ def bump_version(current, published, target=None):
     return f"{major}.{minor}.{patch + 1}"
 
 
+def workflow_filename(run, workflow=None):
+    if workflow:
+        return Path(str(workflow).split("@")[0]).name
+    path = run.get("path") if isinstance(run, dict) else None
+    if path:
+        return Path(str(path).split("@")[0]).name
+    return ""
+
+
 def workflow_results(runs, sha, branch, expected):
     # API 순서에 기대지 않고 같은 워크플로의 최신 실행·재시도를 고른다.
     latest = {}
@@ -347,7 +356,7 @@ class Release:
                 except Pending as pending:
                     waiting.append(str(pending))
                 except FailedRun as failed:
-                    self.rerun_once(failed.run)
+                    self.rerun_once(failed.run, workflow=workflow)
                     waiting.append(f"rerunning {workflow} run {failed.run['id']}")
             if not waiting:
                 self.update(ci={**self.state.get("ci", {}), branch: results})
@@ -356,16 +365,28 @@ class Release:
             time.sleep(30)
         raise NightlyError(f"CI timed out at {sha} ({branch})")
 
-    def rerun_once(self, run):
-        """실패한 workflow 실행 전체를 한 번만 다시 돌린다. 불안정 테스트 하나 때문에 후보를 버리고 사이클을
-        처음부터 다시 돌지 않게 한다. 다시 돌린 실행이 또 실패하면 실제 실패로 보고 멈춘다.
-        --failed는 이전 attempt의 성공 잡이 새 attempt 증거에 없어서 쓰지 않는다."""
+    def rerun_once(self, run, workflow=None):
+        """실패한 workflow 실행을 한 번만 다시 돌린다. 불안정 테스트나 러너 큐 취소 때문에 후보를 버리고
+        사이클을 처음부터 다시 돌지 않게 한다. 다시 돌린 실행이 또 실패하면 실제 실패로 보고 멈춘다.
+
+        CI 검증 워크플로(release.yml 외)는 --failed를 우선 사용해 이미 통과한 잡이 러너를 다시 점유하지
+        않게 한다. GitHub Actions /attempts/<n>/jobs 응답은 이전 attempt에서 성공한 잡도 원래
+        started_at/completed_at을 유지한 채 run_attempt=<n>, conclusion=success로 포함하므로
+        ci_evidence의 단일 attempt 신뢰 경계와 호환된다. --failed가 실패하면 전체 재실행으로 1회 폴백한다.
+        release.yml은 build-windows가 krill-windows-{version}-attempt-{attempt} 아티팩트를 올리므로
+        attempt 정합성을 위해 항상 전체 재실행을 유지한다."""
         run_id, attempt = run["id"], run.get("run_attempt", 1)
         if run_id in self.reruns:
             if attempt <= self.reruns[run_id]:
                 return  # 재실행 요청이 아직 API에 반영되지 않았다.
             raise NightlyError(f"run {run_id} failed again after one rerun: {run.get('html_url', '')}")
-        self.run("gh", "run", "rerun", str(run_id), "--repo", self.config["repo"])
+        if workflow_filename(run, workflow) == "release.yml":
+            self.run("gh", "run", "rerun", str(run_id), "--repo", self.config["repo"])
+        else:
+            try:
+                self.run("gh", "run", "rerun", str(run_id), "--failed", "--repo", self.config["repo"])
+            except NightlyError:
+                self.run("gh", "run", "rerun", str(run_id), "--repo", self.config["repo"])
         self.reruns[run_id] = attempt
         self.update(ci_reruns=sorted(self.reruns))
         notify(f"Krill 릴리스 CI 실패, 한 번 다시 실행합니다: {run.get('html_url') or run_id}")
@@ -380,7 +401,7 @@ class Release:
             waiting = [run for run in runs if run["status"] != "completed"]
             for run in runs:
                 if run["status"] == "completed" and run["conclusion"] not in ("success", "skipped"):
-                    self.rerun_once(run)
+                    self.rerun_once(run, workflow=workflow_filename(run) or None)
                     waiting.append(run)
             if not waiting:
                 return
@@ -575,7 +596,7 @@ class Release:
                 try:
                     evidence.proof(workflow, sha, branch)
                 except FailedRun as failed:
-                    self.rerun_once(failed.run)
+                    self.rerun_once(failed.run, workflow=workflow)
                 except Pending:
                     pass
         native_exists = False
@@ -586,7 +607,7 @@ class Release:
             except Pending as waiting:
                 native_exists = waiting.run is not None
             except FailedRun as failed:
-                self.rerun_once(failed.run)
+                self.rerun_once(failed.run, workflow="release.yml")
                 native_exists = True
         if not native_exists:
             self.run("gh", "workflow", "run", "release.yml", "--repo", self.config["repo"], "--ref", branch,

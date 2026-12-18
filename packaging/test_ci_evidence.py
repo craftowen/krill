@@ -62,6 +62,25 @@ class ProofTests(unittest.TestCase):
             self.assertEqual(set(proof["jobs"]), CHECKS[filename])
             self.assertTrue(any("/attempts/2/jobs" in call for call in fixture.calls))
 
+    def test_failed_only_rerun_with_copied_prior_success_jobs_passes_single_attempt_proof(self):
+        # GitHub Actions `gh run rerun --failed` includes previously succeeded jobs in /attempts/2/jobs
+        # with run_attempt=2 and their original started_at/completed_at timestamps preserved.
+        fixture = Fixture("ci-macos.yml")
+        prior_started = (NOW - timedelta(minutes=30)).isoformat()
+        prior_completed = (NOW - timedelta(minutes=18)).isoformat()
+        rerun_started = (NOW - timedelta(minutes=12)).isoformat()
+        rerun_completed = NOW.isoformat()
+        for job in fixture.jobs:
+            if job["name"] == "nextest (macos-15, core)":
+                job.update(started_at=rerun_started, completed_at=rerun_completed)
+            else:
+                job.update(started_at=prior_started, completed_at=prior_completed)
+        proof = fixture.evidence().proof("ci-macos.yml", SHA, CANDIDATE_BRANCH)
+        self.assertEqual(proof["mode"], "full")
+        self.assertEqual((proof["run_id"], proof["attempt"]), (100, 2))
+        self.assertEqual(set(proof["jobs"]), CHECKS["ci-macos.yml"])
+        self.assertTrue(any("/attempts/2/jobs" in call for call in fixture.calls))
+
     def test_wrong_repository_path_sha_branch_workflow_and_event_are_rejected(self):
         changes = [("head_sha", "b" * 40), ("head_branch", "fork"), ("path", "untrusted/ci-macos.yml"),
                    ("workflow_id", 11), ("repository", {"full_name": "attacker/fork"}),

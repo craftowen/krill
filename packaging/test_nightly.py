@@ -355,7 +355,33 @@ class PublicationTests(unittest.TestCase):
         ])
         release.settle_checks(SHA)
         self.assertEqual([call for call in self.calls if call[:3] == ("gh", "run", "rerun")],
-                         [("gh", "run", "rerun", "2", "--repo", "o/r")])
+                         [("gh", "run", "rerun", "2", "--failed", "--repo", "o/r")])
+
+    def test_settle_checks_reruns_ci_with_failed_filter_and_release_in_full(self):
+        def page(*runs):
+            return [{"workflow_runs": [
+                {"id": run_id, "status": status, "conclusion": conclusion, "run_attempt": attempt,
+                 **({"path": path} if path is not None else {})}
+                for run_id, status, conclusion, attempt, path in runs
+            ]}]
+        release = self.settle_release([
+            page(
+                (1, "completed", "failure", 1, ".github/workflows/ci-macos.yml"),
+                (2, "completed", "cancelled", 1, ".github/workflows/release.yml"),
+                (3, "completed", "failure", 1, None),
+            ),
+            page(
+                (1, "completed", "success", 2, ".github/workflows/ci-macos.yml"),
+                (2, "completed", "success", 2, ".github/workflows/release.yml"),
+                (3, "completed", "success", 2, None),
+            ),
+        ])
+        release.settle_checks(SHA)
+        self.assertEqual([call for call in self.calls if call[:3] == ("gh", "run", "rerun")], [
+            ("gh", "run", "rerun", "1", "--failed", "--repo", "o/r"),
+            ("gh", "run", "rerun", "2", "--repo", "o/r"),
+            ("gh", "run", "rerun", "3", "--failed", "--repo", "o/r"),
+        ])
 
     def test_moved_dev_gets_a_merge_and_a_failed_sync_does_not_block_publication(self):
         self.dev = "d" * 40
@@ -370,16 +396,21 @@ class PublicationTests(unittest.TestCase):
         self.assertNotIn(("git", "push", "origin", "HEAD:refs/heads/dev"), self.calls)
         self.assertTrue(self.release.state["dev_sync"].startswith("failed:"))
 
-    def test_resumed_failed_ci_is_restarted_once_without_failed_job_filter(self):
+    def test_resumed_failed_ci_uses_failed_filter_while_release_reruns_in_full(self):
         original = self.release.git
         self.release.git = lambda *args: (SHA + "\trefs/heads/release/nightly-test" if args[:1] == ("ls-remote",) else original(*args))
-        failed = nightly.FailedRun({"id": 12, "conclusion": "failure"})
+        failed_ci = nightly.FailedRun({"id": 12, "conclusion": "failure"})
+        failed_release = nightly.FailedRun({"id": 34, "conclusion": "failure"})
         with patch.object(nightly, "Evidence") as evidence:
-            evidence.return_value.proof.side_effect = [failed, nightly.Pending("running"), nightly.Pending("running"), {"run_id": 123, "attempt": 2}]
+            evidence.return_value.proof.side_effect = [
+                failed_ci, nightly.Pending("running"), nightly.Pending("running"), failed_release,
+            ]
             self.release.publish()
         reruns = [call for call in self.calls if call[:3] == ("gh", "run", "rerun")]
-        self.assertEqual(len(reruns), 1)
-        self.assertNotIn("--failed", reruns[0])
+        self.assertEqual(reruns, [
+            ("gh", "run", "rerun", "12", "--failed", "--repo", "o/r"),
+            ("gh", "run", "rerun", "34", "--repo", "o/r"),
+        ])
         self.assertFalse(any(call[:3] == ("gh", "workflow", "run") for call in self.calls))
 
     def quiet_lock_free(self):
@@ -422,7 +453,31 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(release.wait_ci(SHA, "release/nightly", {"ci-macos.yml"}),
                          {"ci-macos.yml": {"run_id": 7, "attempt": 2}})
         reruns = [call for call in self.calls if call[:3] == ("gh", "run", "rerun")]
-        self.assertEqual(reruns, [("gh", "run", "rerun", "7", "--repo", "o/r")])
+        self.assertEqual(reruns, [("gh", "run", "rerun", "7", "--failed", "--repo", "o/r")])
+        self.assertEqual(release.state["ci_reruns"], [7])
+
+    def test_failed_release_workflow_reruns_all_jobs_without_failed_filter(self):
+        first = {"id": 9, "run_attempt": 1, "conclusion": "failure", "html_url": "https://example.invalid/9"}
+        release = self.ci_release([nightly.FailedRun(first), nightly.Pending("rerun queued"),
+                                   {"run_id": 9, "attempt": 2}])
+        self.assertEqual(release.wait_ci(SHA, "release/nightly", {"release.yml"}),
+                         {"release.yml": {"run_id": 9, "attempt": 2}})
+        reruns = [call for call in self.calls if call[:3] == ("gh", "run", "rerun")]
+        self.assertEqual(reruns, [("gh", "run", "rerun", "9", "--repo", "o/r")])
+        self.assertEqual(release.state["ci_reruns"], [9])
+
+    def test_ci_rerun_falls_back_to_full_rerun_when_failed_filter_errors(self):
+        first = {"id": 7, "run_attempt": 1, "conclusion": "failure", "html_url": "https://example.invalid/7"}
+        release = self.ci_release([nightly.FailedRun(first), nightly.Pending("rerun queued"),
+                                   {"run_id": 7, "attempt": 2}])
+        self.failure = "--failed"
+        self.assertEqual(release.wait_ci(SHA, "release/nightly", {"ci-macos.yml"}),
+                         {"ci-macos.yml": {"run_id": 7, "attempt": 2}})
+        reruns = [call for call in self.calls if call[:3] == ("gh", "run", "rerun")]
+        self.assertEqual(reruns, [
+            ("gh", "run", "rerun", "7", "--failed", "--repo", "o/r"),
+            ("gh", "run", "rerun", "7", "--repo", "o/r"),
+        ])
         self.assertEqual(release.state["ci_reruns"], [7])
 
     def test_several_failed_workflows_are_rerun_in_the_same_poll(self):

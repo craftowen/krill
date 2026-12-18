@@ -204,7 +204,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
         timeout-minutes: 45
 
-  # 동시 macOS 러너 5대 무료 한도 준수: clippy(1) + nextest 3샤드(gui·daemon·core) + packaging(1) = 5대.
+  # 동시 macOS 러너 5대 무료 한도에 여유를 두기 위해 nextest 샤드를 max-parallel: 2로 제한한다:
+  # 피크 clippy(1) + nextest(최대 2) + packaging(1) = 4대(1분짜리 packaging 종료 후 3대)로 15분 큐 미할당 취소를 완화한다.
   # 캐시 10 GiB 한도 보호: 전체 외부·vendor 의존성을 포함하는 gui 샤드만 캐시를 저장하고 나머지는 읽기 전용으로 쓴다.
   test:
     name: nextest (macos-15, ${{ matrix.shard }})
@@ -212,6 +213,7 @@ jobs:
     if: (github.event_name != 'push' || github.ref != 'refs/heads/dev') && needs.changes.outputs.rust == 'true' && needs.reuse.outputs.reuse != 'true'
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         shard: [gui, daemon, core]
     runs-on: macos-15
