@@ -1143,9 +1143,10 @@ async function botsScreens(){
  const switchSheetBody=df.ctx.el('div');
  df.sheets.at(-1)[3](switchSheetBody);
  assert(switchSheetBody.textContent.includes('Agy Bot'),'bot switcher sheet lists other bots');
- // Conditional slim 1-line needs strip renders when needsCount > 0
- const needsStrip=df.find('.bot-needs-strip');
- assert(needsStrip&&needsStrip.textContent.includes('1 item needs you'),'conditional needs strip shows count');
+ // Minimal mobile chat: no permanently pinned needs strip above the chat feed; header badge + right slide-over drawer carry it.
+ assert(!df.find('.bot-needs-strip'),'minimal mobile chat omits pinned needs strip above chat feed');
+ await df.find('.bot-panel-btn').action();
+ assert.equal(df.sheets.at(-1)[4]?.side,'right','Bot Panel opens as right slide-over drawer');
  // Ordinary entry is a single conversation. Older sessions stay in More.
  assert(!df.find('.bot-session-tabbar'),'Home has no tab switcher or new chat action');
  assert(mountedChatSessions.includes(99),'M.chat.mount embeds live bot session');
@@ -1185,8 +1186,8 @@ async function botsScreens(){
   assert(moreItems.includes(reqLabel),`More menu missing ${reqLabel}`);
  }
 
- // Bot Panel Bottom Sheet (Work / Automations / Settings) via View button on needs strip
- await df.find('.bot-needs-view').action();
+ // Bot Panel Right Slide-Over Drawer (Work / Automations / Settings) via header checklist button
+ await df.find('.bot-panel-btn').action();
  const panelSheet=df.sheets.at(-1);
  assert.equal(panelSheet[0],'Triage Bot');
  const panelHost=df.ctx.el('div');
@@ -2455,10 +2456,11 @@ async function sweepW2MobileRegressions(){
   df.state.sessions=new Map();
   df.view.update();
   assert(df.state.sessions.has(77),'MB-27: synthetic bot session re-ensured on update() after snapshot wipe');
-  // MB-52: Header badge, needs strip, and Bot Panel Work badge count only unsnoozed needs_you (1, not 2).
+  // MB-52: Header badge and Bot Panel Work badge count only unsnoozed needs_you (1, not 2), with no top banner cluttering chat.
   assert.equal(df.find('.bot-header-badge').textContent,'1','MB-52: header badge excludes actively snoozed needs_you items');
-  assert(df.find('.bot-needs-strip').textContent.includes('1 item needs you'),'MB-52: needs strip excludes actively snoozed needs_you items');
+  assert(!df.find('.bot-needs-strip'),'MB-52: needs strip stays omitted to keep mobile chat minimal');
   await df.find('.bot-panel-btn').action();
+  assert.equal(df.sheets.at(-1)[4]?.side,'right','MB-52: Bot Panel opens as right slide-over drawer');
   const pBody=df.ctx.el('div');
   df.sheets.at(-1)[3](pBody);
   const workTab=pBody.descendants().find(n=>n.dataset?.botTab==='work');

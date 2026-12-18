@@ -10240,15 +10240,23 @@ async function unboundEmptyAndVisibilityTransitions() {
         "tapping next-action chip dispatches follow-up prompt",
       );
 
-      // 2) Active Jobs Strip renders open items + active worker dispatch, expands, and marks item Done.
-      const jobsStrip = f.root.descendants().find((n) => n.className === "chat-jobs-strip");
-      assert(jobsStrip && !jobsStrip.hidden, "Active Jobs Strip must be visible with open items and worker");
-      assert(jobsStrip.textContent.includes("fix-auth"), "Active Jobs Strip must include active worker dispatch");
-      const toggle = jobsStrip.descendants().find((n) => String(n.className).includes("chat-jobs-toggle"));
+      // 2) Active Jobs stay hidden behind a right-edge slide tab by default, expand into right drawer on demand, and dismiss cleanly.
+      const jobsStrip = f.root.descendants().find((n) => String(n.className).includes("chat-jobs-strip"));
+      assert(jobsStrip && !jobsStrip.hidden, "Active Jobs overlay must be active with open items and worker");
+      assert(!jobsStrip.descendants().find((n) => String(n.className).includes("chat-jobs-bar")), "top jobs bar must not clutter chat viewport");
+      assert(!jobsStrip.descendants().find((n) => String(n.className).includes("chat-jobs-drawer")), "jobs drawer starts collapsed by default");
+      const toggle = jobsStrip.descendants().find((n) => String(n.className).includes("chat-jobs-tab"));
+      assert(toggle && toggle.textContent.includes("3"), "right-edge slide tab shows active job count");
       await toggle.action();
       await flush();
-      const drawer = jobsStrip.descendants().find((n) => n.className === "chat-jobs-drawer");
-      assert(drawer, "expanding Active Jobs Strip renders drawer");
+      const drawer = jobsStrip.descendants().find((n) => String(n.className).includes("chat-jobs-drawer"));
+      assert(drawer, "tapping right-edge slide tab opens Active Jobs right drawer");
+      assert(drawer.textContent.includes("fix-auth"), "Active Jobs drawer includes active worker dispatch");
+      const closeDrawerBtn = drawer.descendants().find((n) => String(n.className).includes("chat-jobs-close"));
+      assert(closeDrawerBtn, "Active Jobs drawer exposes close button");
+      await closeDrawerBtn.action();
+      await flush();
+      assert(!jobsStrip.descendants().find((n) => String(n.className).includes("chat-jobs-drawer")), "closing drawer returns to minimal chat");
 
       // 3) Inline Decision Card renders and dispatches bots.item.answer.
       const decCard = f.root.descendants().find((n) => String(n.className).includes("chat-action-card is-decision"));

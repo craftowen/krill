@@ -4429,13 +4429,6 @@ panelBtn.append(panelBtnBadge);
 const moreBtn = button(t("More actions"), () => openBotMoreSheet(), "icon-button bot-more-btn", "more");
 moreBtn.dataset.botMoreTrigger = "true";
 header.append(panelBtn, moreBtn);
-// Conditional 1-line needs strip (Orca Nz — omitted from DOM when needsCount === 0)
-const needsStrip = el("div", undefined, "bot-needs-strip");
-const needsDot = el("span", undefined, "bot-needs-dot");
-needsDot.setAttribute("aria-hidden", "true");
-const needsMsg = el("span", "", "bot-needs-msg");
-const needsViewBtn = button(t("View"), () => openBotPanelSheet("work"), "bot-needs-view");
-needsStrip.append(needsDot, needsMsg, needsViewBtn);
 const offerStrip = el("div", undefined, "bot-offer-strip");
 // Orca 1.4.274 MobileSessionTabBar (single 44px bar, shown only when >=1 live session)
 const sessionTabBar = el("nav", undefined, "bot-session-tabbar");
@@ -5065,6 +5058,16 @@ items.filter((i) => i.status === "needs_you" && !isActivelySnoozed(i, now)).leng
 requests.filter((r) => r.status === "pending").length
 );
 }
+function currentActiveWorkCount() {
+const now = Date.now();
+return (
+items.filter(
+(i) =>
+["working", "planned", "waiting", "needs_you"].includes(i.status) &&
+!isActivelySnoozed(i, now),
+).length + requests.filter((r) => r.status === "pending").length
+);
+}
 function currentAutoErrCount() {
 return (upcoming?.schedules || []).filter((s) => s?.last_refusal || s?.last_error).length;
 }
@@ -5550,6 +5553,7 @@ chatHandle?.refreshStatus?.(true)?.catch?.(() => {});
 },
 onSendExited: async (text) => startOrOpenBotChat(text, { sessionId: wantSid }),
 onSwitchTerm: () => openBotTerminalSession(ctx, t, wantSid, null),
+onOpenBotPanel: () => openBotPanelSheet("work"),
 });
 chatHandle?.setQuestion?.(botLiveQuestion(wantSid));
 chatHandle?.setBotItems?.(items);
@@ -7138,7 +7142,7 @@ panelBtn.classList.toggle("active", false);
 },
 { once: true },
 );
-}, { closeLabel: t("Close") });
+}, { side: "right", closeLabel: t("Close") });
 panelBtn.classList.toggle("active", true);
 }
 let lookAroundBusy = false;
@@ -7723,20 +7727,22 @@ statusWord === "Working"
 : "";
 panelBtn.disabled = loaded && !bot;
 moreBtn.disabled = loaded && !bot;
-panelBtnBadge.hidden = !(needsCount > 0);
-if (needsCount > 0) panelBtnBadge.textContent = needsCount > 99 ? "99+" : String(needsCount);
+const activeWorkCount = currentActiveWorkCount();
+const badgeCount = needsCount > 0 ? needsCount : activeWorkCount;
+panelBtnBadge.hidden = !(badgeCount > 0);
+panelBtnBadge.classList.toggle("is-active", needsCount === 0 && activeWorkCount > 0);
+if (badgeCount > 0) panelBtnBadge.textContent = badgeCount > 99 ? "99+" : String(badgeCount);
 panelBtn.setAttribute(
 "aria-label",
-needsCount > 0 ? t("Items, {0} need you", needsCount) : t("Items"),
+needsCount > 0
+? t("Items, {0} need you", needsCount)
+: activeWorkCount > 0
+? t("Items, {0} active", activeWorkCount)
+: t("Items"),
 );
 panelBtn.classList.toggle("active", panelOpen);
-// Build top chrome stack: Header -> conditional 1-line needs strip (0px if 0) -> history switcher for multiple private chats -> chatStage
+// Keep top chrome minimal so the chat feed stays maximal; tasks live in the right slide-over drawer.
 const screenNodes = [header];
-if (needsCount > 0) {
-needsMsg.textContent =
-needsCount === 1 ? t("1 item needs you") : t("{0} items need you", needsCount);
-screenNodes.push(needsStrip);
-}
 const activeOfferCards = renderOffersCards();
 if (activeOfferCards.length) {
 sync(offerStrip, activeOfferCards);
