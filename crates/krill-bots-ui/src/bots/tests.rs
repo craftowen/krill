@@ -2241,6 +2241,9 @@ fn home_panel_selects_rows_steps_items_and_lists_asks(cx: &mut TestAppContext) {
         prompt: "triage".to_owned(),
         enabled: true,
         timezone: None,
+        once: false,
+        run_at_ms: None,
+        last_fired_ms: None,
     });
     mock.bots.push(bot);
     for (uid, n, status) in [
@@ -3159,6 +3162,9 @@ fn bot_refusal_text_and_automation_rows_surface_specific_reasons() {
         prompt: "Triage issues".to_owned(),
         enabled: true,
         timezone: None,
+        once: false,
+        run_at_ms: None,
+        last_fired_ms: None,
     });
     let up = BotUpcoming {
         schedules: vec![BotScheduleUpcoming {

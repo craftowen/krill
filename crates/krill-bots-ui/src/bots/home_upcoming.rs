@@ -1534,6 +1534,9 @@ mod tests {
                 prompt: String::new(),
                 enabled: true,
                 timezone: None,
+                once: false,
+                run_at_ms: None,
+                last_fired_ms: None,
             });
         }
         bot

@@ -10437,6 +10437,9 @@ mod revision_tests {
             prompt: "Check status".into(),
             enabled: true,
             timezone: None,
+            once: false,
+            run_at_ms: None,
+            last_fired_ms: None,
         };
         let add_sched = mgr.handle_rpc(
             &registry,

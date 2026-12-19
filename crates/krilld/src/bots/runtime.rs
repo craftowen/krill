@@ -267,6 +267,7 @@ struct QueuedBotTurn {
     prompt: String,
     turn_seq: u64,
     link_id: Option<String>,
+    mail_hop: u32,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -274,6 +275,7 @@ struct SessionTurnMeta {
     group_key: Option<(String, String)>,
     turn_seq: u64,
     active_turn_seq: Option<u64>,
+    active_mail_hop: u32,
     pending_turns: VecDeque<QueuedBotTurn>,
     failed_turn: Option<FailedTurnState>,
     label_epoch: u64,
@@ -422,6 +424,7 @@ struct RuntimeInner {
     taken_over_sessions: Mutex<HashSet<SessionId>>,
     recently_reset_home: Mutex<VecDeque<(SessionId, BotId)>>,
     message_preview_cache: Mutex<HashMap<SessionId, MessagePreviewCacheEntry>>,
+    mail_hops: Mutex<HashMap<String, (u32, u64)>>,
     callbacks: Mutex<Option<RuntimeCallbacks>>,
     #[cfg(all(test, unix))]
     title_cli_override: Mutex<Option<PathBuf>>,
@@ -440,6 +443,7 @@ impl Default for RuntimeInner {
             taken_over_sessions: Mutex::new(HashSet::new()),
             recently_reset_home: Mutex::new(VecDeque::new()),
             message_preview_cache: Mutex::new(HashMap::new()),
+            mail_hops: Mutex::new(HashMap::new()),
             callbacks: Mutex::new(None),
             #[cfg(all(test, unix))]
             title_cli_override: Mutex::new(None),
@@ -924,6 +928,7 @@ impl BotRuntime {
                         prompt,
                         turn_seq,
                         link_id: rec.link_id.clone(),
+                        mail_hop: 0,
                     });
                 }
                 let inferred_kind = rec.kind.unwrap_or_else(|| {
@@ -2401,6 +2406,7 @@ impl BotRuntime {
                     group_key,
                     turn_seq: initial_seq,
                     active_turn_seq: initial_pending.then_some(initial_seq),
+                    active_mail_hop: 0,
                     pending_turns: VecDeque::new(),
                     failed_turn: None,
                     label_epoch: initial_label_epoch,
@@ -2646,6 +2652,8 @@ impl BotRuntime {
         )?;
 
         let formatted = format_external_prompt(msg);
+        // Any new owner/external message resets bot-to-bot mail hop counters for this bot.
+        self.reset_mail_hops_for_bot(&msg.bot_id);
         // Any new message in this external conversation supersedes older restart-cut Resume buttons.
         self.clear_restart_cuts_for_link(&msg.bot_id, &link.id);
 
@@ -2760,6 +2768,32 @@ impl BotRuntime {
         prompt: &str,
         now_ms: u64,
     ) -> Result<(SessionId, bool), String> {
+        self.deliver_or_wake_bot_with_mail_hop(
+            registry,
+            store,
+            secrets,
+            relay,
+            composio_base_url,
+            bot_id,
+            prompt,
+            0,
+            now_ms,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "bot wake context")]
+    fn deliver_or_wake_bot_with_mail_hop(
+        &self,
+        registry: &Registry,
+        store: &BotStore,
+        secrets: &SecretVault,
+        relay: &BotToolRelay,
+        composio_base_url: &str,
+        bot_id: &BotId,
+        prompt: &str,
+        mail_hop: u32,
+        now_ms: u64,
+    ) -> Result<(SessionId, bool), String> {
         let bot = store.get_bot(bot_id).ok().flatten();
         // FLOW-12: Always honor `bot.paused` before waking or injecting into a live session.
         if let Some(ref b) = bot
@@ -2774,7 +2808,9 @@ impl BotRuntime {
         let home_guard = lock(&home_lock);
         if let Some(sid) = self.live_session_for_bot_since(registry, bot_id, bot_created_at_ms) {
             drop(home_guard);
-            self.deliver_turn(registry, store, sid, bot_id, prompt)?;
+            self.deliver_or_queue_turn_with_link_hooks_and_hop(
+                registry, store, sid, bot_id, prompt, None, mail_hop, None, None,
+            )?;
             let _ = now_ms;
             return Ok((sid, false));
         }
@@ -2788,6 +2824,12 @@ impl BotRuntime {
         {
             match registry.resume_bot_session_with_prompt(dormant_sid, Some(prompt)) {
                 Ok((resumed_sid, _pid)) => {
+                    if mail_hop > 0 {
+                        lock(&self.inner.turn_meta)
+                            .entry(resumed_sid)
+                            .or_default()
+                            .active_mail_hop = mail_hop;
+                    }
                     drop(home_guard);
                     let _ = now_ms;
                     return Ok((resumed_sid, true));
@@ -2817,6 +2859,12 @@ impl BotRuntime {
                 BotSessionKind::Home,
             )
             .map_err(|err| err.message())?;
+        if mail_hop > 0 {
+            lock(&self.inner.turn_meta)
+                .entry(sid)
+                .or_default()
+                .active_mail_hop = mail_hop;
+        }
         if let Some(old_home_sid) = failed_dormant_home {
             self.demote_home_binding(old_home_sid);
         }
@@ -3115,6 +3163,7 @@ impl BotRuntime {
                     prompt: trimmed.to_owned(),
                     turn_seq: seq,
                     link_id: None,
+                    mail_hop: 0,
                 });
                 true
             } else {
@@ -3162,6 +3211,9 @@ impl BotRuntime {
                 failed_turn: meta.failed_turn.take(),
             };
             meta.last_activity_at_ms = turn_now_ms;
+            if !is_slash {
+                meta.active_mail_hop = 0;
+            }
             // D-06: TUI-local slash commands (`/clear`, `/new`, `/status`, `/help`, `/model`, ...)
             // never emit a `Stop` hook, so they must NOT wedge `owner_turn_pending = true` or
             // allocate an uncompletable `active_turn_seq`.
@@ -3508,6 +3560,35 @@ impl BotRuntime {
         on_bound: Option<&mut dyn FnMut(SessionId, u64)>,
         on_rollback: Option<&mut dyn FnMut(SessionId, u64)>,
     ) -> Result<u64, String> {
+        self.deliver_or_queue_turn_with_link_hooks_and_hop(
+            registry,
+            store,
+            sid,
+            bot_id,
+            prompt,
+            link_id,
+            0,
+            on_bound,
+            on_rollback,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "turn delivery with lifecycle hooks and mail hop"
+    )]
+    fn deliver_or_queue_turn_with_link_hooks_and_hop(
+        &self,
+        registry: &Registry,
+        store: &BotStore,
+        sid: SessionId,
+        bot_id: &BotId,
+        prompt: &str,
+        link_id: Option<String>,
+        mail_hop: u32,
+        on_bound: Option<&mut dyn FnMut(SessionId, u64)>,
+        on_rollback: Option<&mut dyn FnMut(SessionId, u64)>,
+    ) -> Result<u64, String> {
         struct PrevTurnState {
             explicit_reply_posted: bool,
             owner_turn_pending: bool,
@@ -3516,6 +3597,7 @@ impl BotRuntime {
             status_message_id: Option<String>,
             rate_limit_pause: Option<PersistedRateLimitPause>,
             active_turn_seq: Option<u64>,
+            active_mail_hop: u32,
             failed_turn: Option<FailedTurnState>,
         }
         enum Action {
@@ -3569,6 +3651,7 @@ impl BotRuntime {
                     prompt: prompt.to_owned(),
                     turn_seq: seq,
                     link_id,
+                    mail_hop,
                 });
                 Action::Queued(seq)
             } else {
@@ -3580,6 +3663,7 @@ impl BotRuntime {
                     status_message_id: binding.status_message_id.take(),
                     rate_limit_pause: binding.rate_limit_pause.take(),
                     active_turn_seq: meta.active_turn_seq,
+                    active_mail_hop: meta.active_mail_hop,
                     failed_turn: meta.failed_turn.take(),
                 });
                 binding.explicit_reply_posted = false;
@@ -3592,6 +3676,7 @@ impl BotRuntime {
                     binding.memory_snapshot = MemorySnapshot::capture(mem);
                 }
                 meta.active_turn_seq = Some(seq);
+                meta.active_mail_hop = mail_hop;
                 meta.last_activity_at_ms = turn_now_ms;
                 if !is_owner_private_chat_session(binding.kind, binding.link_id.as_deref())
                     || meta.group_key.is_some()
@@ -3643,6 +3728,7 @@ impl BotRuntime {
                         if let Some(meta) = meta_map.get_mut(&sid) {
                             if meta.active_turn_seq == Some(seq) {
                                 meta.active_turn_seq = prev.active_turn_seq;
+                                meta.active_mail_hop = prev.active_mail_hop;
                             }
                             meta.failed_turn = prev.failed_turn;
                             !meta.pending_turns.is_empty()
@@ -4759,12 +4845,27 @@ impl BotRuntime {
         completed_seq: Option<u64>,
         ts: u64,
     ) {
-        // Heal any silent fact deletions against pre-turn snapshot.
+        // Heal any silent fact deletions against pre-turn snapshot, then apply the 14-day Re-add Guard.
         if let Ok(current_mem) = store.get_memory(&binding.bot_id) {
             let (restored_content, restored_facts) =
                 binding.memory_snapshot.restore_missing(&current_mem);
             // What this turn changed itself, said in its chat. Read before the heal is recorded.
             let before = binding.memory_snapshot.content();
+            // Ignore schedule, mail, event-trigger, and system prompts as owner authorization.
+            let owner_prompt = binding.last_prompt.as_deref().filter(|p| {
+                binding.kind != BotSessionKind::Schedule
+                    && !p.trim_start().starts_with("[Krill bot mail")
+                    && !p.trim_start().starts_with("[Krill event trigger")
+                    && !p.trim_start().starts_with("[Krill:")
+                    && !p.trim_start().starts_with("[Owner answered item")
+            });
+            let (guarded_content, blocked_readds) = store.filter_readd_guarded(
+                &binding.bot_id,
+                before,
+                &restored_content,
+                owner_prompt,
+                ts,
+            );
             if before != restored_content {
                 store
                     .record_turn_memory(
@@ -4793,8 +4894,25 @@ impl BotRuntime {
                     "restored silently deleted MEMORY.md facts after bot turn"
                 );
             }
+            if !blocked_readds.is_empty() {
+                store
+                    .apply_memory_with_history(
+                        &binding.bot_id,
+                        &guarded_content,
+                        true,
+                        "system:readd_guard",
+                        "readd_guard",
+                        ts,
+                    )
+                    .ok();
+                tracing::info!(
+                    session = session_id.0,
+                    blocked = blocked_readds.len(),
+                    "blocked re-addition of recently removed MEMORY.md facts"
+                );
+            }
             if let Some(entry) = lock(&self.inner.sessions).get_mut(&session_id) {
-                entry.memory_snapshot = MemorySnapshot::capture(&restored_content);
+                entry.memory_snapshot = MemorySnapshot::capture(&guarded_content);
             }
         }
 
@@ -5740,6 +5858,7 @@ impl BotRuntime {
                         prompt: queued_prompt,
                         turn_seq: qseq,
                         link_id: Some(link.id.clone()),
+                        mail_hop: 0,
                     });
                 }
                 active
@@ -5973,6 +6092,27 @@ impl BotRuntime {
         }
     }
 
+    /// Resets bot-to-bot mail hop counters associated with `bot_id` on owner/external/schedule input.
+    pub fn reset_mail_hops_for_bot(&self, bot_id: &BotId) {
+        let id = bot_id.as_str();
+        let mut hops = lock(&self.inner.mail_hops);
+        hops.retain(|key, _| {
+            let Some(rest) = key.strip_prefix("pair:") else {
+                return true;
+            };
+            let mut parts = rest.split(':');
+            parts.next() != Some(id) && parts.next() != Some(id)
+        });
+    }
+
+    fn mail_hop_pair_key(sender_id: &str, target_id: &str) -> String {
+        if sender_id <= target_id {
+            format!("pair:{sender_id}:{target_id}")
+        } else {
+            format!("pair:{target_id}:{sender_id}")
+        }
+    }
+
     /// Sends inter-bot mail (`bot:<name>`, `<bot_id>`, or a [`BotGroupChat`] name/ID) via
     /// [`OrchestrationStore`] and notifies or wakes target bot sessions.
     #[expect(clippy::too_many_arguments, reason = "inter-bot mail routing context")]
@@ -5989,6 +6129,42 @@ impl BotRuntime {
         body: &str,
         thread_id: Option<&str>,
     ) -> Result<String, String> {
+        self.send_bot_mail_from_session(
+            registry,
+            store,
+            secrets,
+            relay,
+            composio_base_url,
+            None,
+            from,
+            to_bot,
+            subject,
+            body,
+            thread_id,
+        )
+    }
+
+    /// Sends inter-bot mail with caller session tracking so bot-to-bot mail chains are capped at
+    /// [`crate::bots::groups::MAX_BOT_TO_BOT_HOPS`] hops and self-mail is blocked.
+    #[expect(clippy::too_many_arguments, reason = "inter-bot mail routing context")]
+    pub fn send_bot_mail_from_session(
+        &self,
+        registry: &Registry,
+        store: &BotStore,
+        secrets: &SecretVault,
+        relay: &BotToolRelay,
+        composio_base_url: &str,
+        caller_session: Option<SessionId>,
+        from: &str,
+        to_bot: &str,
+        subject: &str,
+        body: &str,
+        thread_id: Option<&str>,
+    ) -> Result<String, String> {
+        const MAIL_HOP_WINDOW_MS: u64 = 10 * 60 * 1_000;
+        const MAX_MAIL_HOP_KEYS: usize = 1024;
+        let max_hops = crate::bots::groups::MAX_BOT_TO_BOT_HOPS;
+
         let dir = registry
             .state_dir()
             .ok_or_else(|| "daemon state directory unavailable".to_owned())?;
@@ -6011,9 +6187,84 @@ impl BotRuntime {
                 return Err(format!("recipient bot or group not found: {to_bot}"));
             };
 
-        let mut first_msg_id = None;
+        let sender_bot_id: Option<BotId> = caller_session
+            .and_then(|sid| self.bot_for_session(sid))
+            .or_else(|| {
+                let trimmed = from.trim();
+                let candidate = trimmed.strip_prefix("bot:").unwrap_or(trimmed);
+                store.resolve_bot(candidate).ok().flatten().map(|b| b.id)
+            });
+
+        let session_hop = caller_session
+            .and_then(|sid| {
+                lock(&self.inner.turn_meta)
+                    .get(&sid)
+                    .map(|m| m.active_mail_hop)
+            })
+            .unwrap_or(0);
+
         let ts = now_ms();
-        for target in &targets {
+        let mut target_hops: Vec<u32> = Vec::with_capacity(targets.len());
+        if let Some(ref sender_id) = sender_bot_id {
+            for target in &targets {
+                if sender_id == &target.id {
+                    return Err(format!(
+                        "bot '{}' cannot send mail to itself",
+                        target.slug.as_str()
+                    ));
+                }
+            }
+            let mut hops = lock(&self.inner.mail_hops);
+            hops.retain(|_, (_, last_ts)| ts.saturating_sub(*last_ts) <= MAIL_HOP_WINDOW_MS);
+            for target in &targets {
+                let pair_key = Self::mail_hop_pair_key(sender_id.as_str(), target.id.as_str());
+                let pair_hop = hops.get(&pair_key).map_or(0, |(c, _)| *c);
+                let thread_hop = thread_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|tid| hops.get(&format!("thread:{tid}")).map(|(c, _)| *c))
+                    .unwrap_or(0);
+                let current_hop = session_hop.max(pair_hop).max(thread_hop);
+                if current_hop >= max_hops {
+                    return Err(format!(
+                        "bot-to-bot mail hop limit reached ({max_hops}/{max_hops}); waiting for owner input to reset"
+                    ));
+                }
+                let next_hop = current_hop.saturating_add(1);
+                target_hops.push(next_hop);
+            }
+            for (target, &next_hop) in targets.iter().zip(target_hops.iter()) {
+                let pair_key = Self::mail_hop_pair_key(sender_id.as_str(), target.id.as_str());
+                if !hops.contains_key(&pair_key)
+                    && hops.len() >= MAX_MAIL_HOP_KEYS
+                    && let Some(oldest_key) = hops
+                        .iter()
+                        .min_by_key(|(_, (_, last_ts))| *last_ts)
+                        .map(|(k, _)| k.clone())
+                {
+                    hops.remove(&oldest_key);
+                }
+                hops.insert(pair_key, (next_hop, ts));
+                if let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+                    let tkey = format!("thread:{tid}");
+                    if !hops.contains_key(&tkey)
+                        && hops.len() >= MAX_MAIL_HOP_KEYS
+                        && let Some(oldest_key) = hops
+                            .iter()
+                            .min_by_key(|(_, (_, last_ts))| *last_ts)
+                            .map(|(k, _)| k.clone())
+                    {
+                        hops.remove(&oldest_key);
+                    }
+                    hops.insert(tkey, (next_hop, ts));
+                }
+            }
+        } else {
+            target_hops.resize(targets.len(), 0);
+        }
+
+        let mut first_msg_id = None;
+        for (target, next_hop) in targets.iter().zip(target_hops) {
             let recipient = format!("bot:{}", target.slug.as_str());
             let params = SendParams {
                 from: from.to_owned(),
@@ -6033,9 +6284,15 @@ impl BotRuntime {
                 first_msg_id = sent.first().map(|m| m.id.clone());
             }
 
-            let notice = format!("[Krill bot mail from {from}] Subject: {subject}\n{body}");
+            let notice = if next_hop > 0 {
+                format!(
+                    "[Krill bot mail from {from}] [hop {next_hop}/{max_hops}] Subject: {subject}\n{body}"
+                )
+            } else {
+                format!("[Krill bot mail from {from}] Subject: {subject}\n{body}")
+            };
             if !target.paused {
-                self.deliver_or_wake_bot(
+                self.deliver_or_wake_bot_with_mail_hop(
                     registry,
                     store,
                     secrets,
@@ -6043,6 +6300,7 @@ impl BotRuntime {
                     composio_base_url,
                     &target.id,
                     &notice,
+                    next_hop,
                     ts,
                 )
                 .ok();
@@ -6483,6 +6741,7 @@ impl RuntimeInner {
                 }
                 if let Some(meta) = meta_map.get_mut(&session_id) {
                     meta.active_turn_seq = Some(queued.turn_seq);
+                    meta.active_mail_hop = queued.mail_hop;
                     meta.last_activity_at_ms = ts;
                 }
                 let effective_link_id = queued
@@ -8697,6 +8956,7 @@ mod tests {
                     prompt: "Turn 2".to_owned(),
                     turn_seq: 2,
                     link_id: None,
+                    mail_hop: 0,
                 }]),
                 failed_turn: None,
                 ..SessionTurnMeta::default()
@@ -10174,6 +10434,7 @@ mod tests {
                 prompt: "Follow up after CI".to_owned(),
                 turn_seq: 5,
                 link_id: Some(slack_link.id.clone()),
+                mail_hop: 0,
             });
             meta.insert(SessionId(1001), m);
         }
@@ -11085,6 +11346,7 @@ mod tests {
                 prompt: "queued follow-up".to_owned(),
                 turn_seq: 3,
                 link_id: None,
+                mail_hop: 0,
             });
         }
         let exit_err =
@@ -12757,6 +13019,7 @@ mod tests {
                 prompt: "queued after restart".to_owned(),
                 turn_seq: 2,
                 link_id: None,
+                mail_hop: 0,
             });
             lock(&rt.inner.turn_meta).insert(sid, meta);
         }
@@ -13406,6 +13669,7 @@ mod tests {
                     prompt: "queued follow-up".to_owned(),
                     turn_seq: 2,
                     link_id: None,
+                    mail_hop: 0,
                 });
         }
         assert_eq!(rt.try_session_quiescent(sid), Some(false));
@@ -14400,5 +14664,171 @@ mod tests {
             fallback_message_preview(Some("이전 답변"), Some("ㅎㅇ"), 5_000, Some(6_000)),
             None
         );
+    }
+
+    #[test]
+    fn p3_send_bot_mail_hop_cap_self_mail_and_owner_reset() {
+        use krill_proto::bots::{FieldPatch, UpdateBotParams};
+        let root = std::env::temp_dir().join(format!(
+            "krilld-mail-hop-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::remove_dir_all(&root).ok();
+        fs::create_dir_all(&root).unwrap();
+        let store = BotStore::new(root.join("bots"));
+        let mk = |name: &str| {
+            store
+                .create_bot(
+                    CreateBotParams {
+                        name: name.to_owned(),
+                        agent_id: "claude".to_owned(),
+                        description: String::new(),
+                        emoji: None,
+                        avatar: None,
+                        model: None,
+                        effort: None,
+                        permission_mode: None,
+                        workspace: None,
+                        template_id: None,
+                        initial_soul: None,
+                    },
+                    1_000,
+                )
+                .unwrap()
+        };
+        let mut a = mk("Alpha");
+        let mut b = mk("Beta");
+        a.paused = true;
+        b.paused = true;
+        store
+            .update_bot(
+                UpdateBotParams {
+                    bot_id: a.id.clone(),
+                    name: None,
+                    description: None,
+                    emoji: FieldPatch::Unchanged,
+                    avatar: FieldPatch::Unchanged,
+                    agent_id: None,
+                    model: FieldPatch::Unchanged,
+                    effort: FieldPatch::Unchanged,
+                    permission_mode: None,
+                    workspace: FieldPatch::Unchanged,
+                    paused: Some(true),
+                    first_run_completed: None,
+                    notifications: None,
+                    schedules: None,
+                    look_around: None,
+                    memory_tidy: None,
+                    mcp_tools: None,
+                },
+                1_100,
+            )
+            .unwrap();
+        store
+            .update_bot(
+                UpdateBotParams {
+                    bot_id: b.id.clone(),
+                    name: None,
+                    description: None,
+                    emoji: FieldPatch::Unchanged,
+                    avatar: FieldPatch::Unchanged,
+                    agent_id: None,
+                    model: FieldPatch::Unchanged,
+                    effort: FieldPatch::Unchanged,
+                    permission_mode: None,
+                    workspace: FieldPatch::Unchanged,
+                    paused: Some(true),
+                    first_run_completed: None,
+                    notifications: None,
+                    schedules: None,
+                    look_around: None,
+                    memory_tidy: None,
+                    mcp_tools: None,
+                },
+                1_100,
+            )
+            .unwrap();
+
+        let reg = Registry::new(None, Some(&root));
+        let secrets = Arc::new(SecretVault::with_static_key(root.join("bots"), [7u8; 32]));
+        let relay = BotToolRelay::new(Arc::clone(&secrets));
+        let rt = BotRuntime::new();
+
+        // Self-mail blocked.
+        let self_err = rt
+            .send_bot_mail_from_session(
+                &reg,
+                &store,
+                &secrets,
+                &relay,
+                "http://127.0.0.1:9",
+                None,
+                a.id.as_str(),
+                a.id.as_str(),
+                "loop",
+                "hi",
+                Some("t1"),
+            )
+            .unwrap_err();
+        assert!(self_err.contains("cannot send mail to itself"));
+
+        // 4 hops succeed; 5th hop is blocked.
+        for hop in 1..=crate::bots::groups::MAX_BOT_TO_BOT_HOPS {
+            let (from, to) = if hop % 2 == 1 {
+                (a.id.as_str(), b.id.as_str())
+            } else {
+                (b.id.as_str(), a.id.as_str())
+            };
+            rt.send_bot_mail_from_session(
+                &reg,
+                &store,
+                &secrets,
+                &relay,
+                "http://127.0.0.1:9",
+                None,
+                from,
+                to,
+                "ping",
+                "body",
+                Some("thr-cap"),
+            )
+            .unwrap();
+        }
+        let fifth_err = rt
+            .send_bot_mail_from_session(
+                &reg,
+                &store,
+                &secrets,
+                &relay,
+                "http://127.0.0.1:9",
+                None,
+                a.id.as_str(),
+                b.id.as_str(),
+                "ping",
+                "body",
+                Some("thr-cap"),
+            )
+            .unwrap_err();
+        assert!(fifth_err.contains("hop limit reached"));
+
+        // Owner input resets hop counter so a fresh thread succeeds.
+        rt.reset_mail_hops_for_bot(&a.id);
+        rt.send_bot_mail_from_session(
+            &reg,
+            &store,
+            &secrets,
+            &relay,
+            "http://127.0.0.1:9",
+            None,
+            a.id.as_str(),
+            b.id.as_str(),
+            "fresh",
+            "body",
+            None,
+        )
+        .unwrap();
+
+        fs::remove_dir_all(&root).ok();
     }
 }

@@ -25,9 +25,15 @@ use zeroize::Zeroizing;
 
 use crate::bots::connectors::policy_for_api_base;
 use crate::bots::connectors::router::{
-    ConversationRouter, DeliveryTarget, PlatformSender, ResumeCallbackOutcome,
-    SLACK_RESUME_ACTION_ID, classify_error, now_ms, sanitize_error_for_status,
+    ConversationRouter, DeliveryTarget, ItemAnswerCallbackOutcome, PlatformSender,
+    ResumeCallbackOutcome, SLACK_RESUME_ACTION_ID, classify_error, encode_item_answer_callback,
+    now_ms, sanitize_error_for_status,
 };
+
+/// Action ID prefix used on Slack Block Kit buttons for answering `NeedsYou` bot items.
+pub const SLACK_ITEM_ANSWER_ACTION_PREFIX: &str = "krill_item_answer_";
+const SLACK_MAX_BUTTON_LABEL_CHARS: usize = 75;
+const SLACK_MAX_ACTIONS_PER_BLOCK: usize = 5;
 use crate::bots::connectors::ws_client::{WsClient, WsEvent};
 use crate::bots::connectors::{
     ConnectorBridge, INBOUND_DISPATCH_DRAIN_TIMEOUT, InboundDispatcher, InboundExternalMessage,
@@ -417,6 +423,143 @@ impl SlackSender {
         self.post_api("chat.update", self.bot_token.as_str(), &payload)?;
         Ok(())
     }
+
+    /// Truncates a Slack Block Kit button label safely to 75 Unicode scalar values.
+    #[must_use]
+    pub fn truncate_button_label(raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.chars().count() <= SLACK_MAX_BUTTON_LABEL_CHARS {
+            return trimmed.to_owned();
+        }
+        let mut out: String = trimmed
+            .chars()
+            .take(SLACK_MAX_BUTTON_LABEL_CHARS.saturating_sub(1))
+            .collect();
+        out.push('\u{2026}');
+        out
+    }
+
+    /// Builds Slack Block Kit blocks for a `NeedsYou` [`krill_proto::bots::BotItem`] question card.
+    /// - Chunks options into groups of at most 5 buttons per `actions` block.
+    /// - Truncates button labels to 75 characters.
+    /// - Marks the recommended option with `"style": "primary"`.
+    /// - Renders answered/settled items as checkmark context text with no interactive buttons.
+    #[must_use]
+    pub fn build_item_question_blocks(item: &krill_proto::bots::BotItem) -> Value {
+        let mut blocks: Vec<Value> = Vec::new();
+        blocks.push(json!({
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": format!("*#{} — {}*", item.number, item.title)
+            }
+        }));
+
+        let ask_event = item.events.iter().rev().find(|ev| !ev.decisions.is_empty());
+
+        if item.status != krill_proto::bots::BotItemStatus::NeedsYou {
+            let answer_summary = item
+                .events
+                .iter()
+                .rev()
+                .find(|ev| {
+                    matches!(ev.actor, krill_proto::bots::BotItemActor::Owner { .. })
+                        && !ev.text.trim().is_empty()
+                })
+                .map_or("Answered", |ev| ev.text.trim());
+            blocks.push(json!({
+                "type": "context",
+                "elements": [
+                    {
+                        "type": "mrkdwn",
+                        "text": format!(":white_check_mark: {answer_summary}")
+                    }
+                ]
+            }));
+            return json!(blocks);
+        }
+
+        let Some(ask_ev) = ask_event else {
+            return json!(blocks);
+        };
+        if !ask_ev.text.trim().is_empty()
+            && ask_ev
+                .decisions
+                .first()
+                .is_none_or(|d| d.question.trim() != ask_ev.text.trim())
+        {
+            blocks.push(json!({
+                "type": "context",
+                "elements": [
+                    {
+                        "type": "mrkdwn",
+                        "text": ask_ev.text.trim()
+                    }
+                ]
+            }));
+        }
+
+        for (d_idx, decision) in ask_ev.decisions.iter().enumerate() {
+            let answered_text = item.events.iter().find_map(|ev| {
+                if ev.id <= ask_ev.id
+                    || !matches!(ev.actor, krill_proto::bots::BotItemActor::Owner { .. })
+                {
+                    return None;
+                }
+                let q_prefix = format!("[d{d_idx}]");
+                if ev.text.contains(&q_prefix) || ev.text.contains(decision.question.trim()) {
+                    Some(ev.text.trim().to_owned())
+                } else {
+                    None
+                }
+            });
+            if let Some(ans) = answered_text {
+                blocks.push(json!({
+                    "type": "context",
+                    "elements": [
+                        {
+                            "type": "mrkdwn",
+                            "text": format!(":white_check_mark: *{}* — {ans}", decision.question.trim())
+                        }
+                    ]
+                }));
+                continue;
+            }
+            blocks.push(json!({
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": decision.question.trim()
+                }
+            }));
+            let mut buttons: Vec<Value> = Vec::with_capacity(decision.options.len());
+            for (o_idx, opt) in decision.options.iter().enumerate() {
+                let label = Self::truncate_button_label(opt);
+                let mut btn = json!({
+                    "type": "button",
+                    "text": {
+                        "type": "plain_text",
+                        "text": label
+                    },
+                    "action_id": format!("{SLACK_ITEM_ANSWER_ACTION_PREFIX}{d_idx}_{o_idx}"),
+                    "value": encode_item_answer_callback(&item.uid, d_idx, o_idx)
+                });
+                if decision.recommended == Some(o_idx)
+                    && let Some(obj) = btn.as_object_mut()
+                {
+                    obj.insert("style".to_owned(), json!("primary"));
+                }
+                buttons.push(btn);
+            }
+            for chunk in buttons.chunks(SLACK_MAX_ACTIONS_PER_BLOCK) {
+                blocks.push(json!({
+                    "type": "actions",
+                    "elements": chunk
+                }));
+            }
+        }
+        json!(blocks)
+    }
 }
 
 impl PlatformSender for SlackSender {
@@ -458,6 +601,49 @@ impl PlatformSender for SlackSender {
             "channel": target.channel_id,
             "ts": message_id,
             "text": text,
+        });
+        self.post_api("chat.update", self.bot_token.as_str(), &payload)?;
+        Ok(())
+    }
+
+    fn send_blocks(
+        &self,
+        target: &DeliveryTarget,
+        text: &str,
+        blocks: &Value,
+    ) -> io::Result<String> {
+        let mut payload = json!({
+            "channel": target.channel_id,
+            "text": text,
+            "blocks": blocks,
+        });
+        if let Some(ref ts) = target.thread_id
+            && !ts.trim().is_empty()
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("thread_ts".to_owned(), json!(ts));
+        }
+        let parsed = self.post_api("chat.postMessage", self.bot_token.as_str(), &payload)?;
+        let ts = parsed
+            .get("ts")
+            .and_then(Value::as_str)
+            .unwrap_or("0")
+            .to_owned();
+        Ok(ts)
+    }
+
+    fn edit_blocks(
+        &self,
+        target: &DeliveryTarget,
+        message_id: &str,
+        text: &str,
+        blocks: &Value,
+    ) -> io::Result<()> {
+        let payload = json!({
+            "channel": target.channel_id,
+            "ts": message_id,
+            "text": text,
+            "blocks": blocks,
         });
         self.post_api("chat.update", self.bot_token.as_str(), &payload)?;
         Ok(())
@@ -1455,6 +1641,52 @@ fn handle_interactive(
                     continue;
                 }
                 sender.send_message(&target, &notice).ok();
+            }
+            continue;
+        }
+
+        if action_id.starts_with(SLACK_ITEM_ANSWER_ACTION_PREFIX)
+            || action_val.is_some_and(|v| v.starts_with("item_answer:"))
+        {
+            let answer_payload = action_val
+                .filter(|v| v.starts_with("item_answer:"))
+                .unwrap_or(action_id);
+            let outcome = router.handle_item_answer_callback_with_context(
+                bot_id,
+                ExternalSource::Slack,
+                workspace_id.as_deref(),
+                sender_id,
+                sender_name,
+                channel_id,
+                thread_ts.as_deref(),
+                message_ts.as_deref(),
+                answer_payload,
+            );
+            if !channel_id.is_empty() {
+                let target = DeliveryTarget {
+                    source: ExternalSource::Slack,
+                    workspace_id: workspace_id.clone(),
+                    channel_id: channel_id.to_owned(),
+                    thread_id: thread_ts.clone(),
+                    reply_to_message_id: None,
+                };
+                match outcome {
+                    ItemAnswerCallbackOutcome::Answered { ref item } => {
+                        let updated_blocks = SlackSender::build_item_question_blocks(item);
+                        let fallback = format!("Item #{}: {}", item.number, item.title);
+                        if let Some(ref mts) = message_ts
+                            && sender
+                                .edit_blocks(&target, mts, &fallback, &updated_blocks)
+                                .is_ok()
+                        {
+                            continue;
+                        }
+                        sender.send_message(&target, &outcome.user_notice()).ok();
+                    }
+                    other => {
+                        sender.send_message(&target, &other.user_notice()).ok();
+                    }
+                }
             }
             continue;
         }
@@ -3486,5 +3718,284 @@ mod tests {
         t_slow.join().unwrap();
         api_stop.store(true, Ordering::Release);
         api_thread.join().unwrap();
+    }
+
+    #[test]
+    fn p5_slack_item_question_blocks_chunking_truncation_and_callback_auth() {
+        use crate::bots::connectors::AccessDecision;
+        use crate::bots::connectors::router::{
+            ConversationRouter, ItemAnswerCallbackOutcome, encode_item_answer_callback,
+            parse_item_answer_callback,
+        };
+        use krill_proto::bots::{
+            ActsFor, BotItem, BotItemActor, BotItemDecision, BotItemEvent, BotItemEventKind,
+            BotItemStatus, ExternalConversationLink,
+        };
+
+        struct CardBridge {
+            bot: BotConfig,
+            link: ExternalConversationLink,
+            item: BotItem,
+            requests: Mutex<Vec<String>>,
+        }
+        impl ConnectorBridge for CardBridge {
+            fn dispatch_external_message(
+                &self,
+                _msg: InboundExternalMessage,
+            ) -> io::Result<crate::bots::connectors::DispatchOutcome> {
+                Err(io::Error::other("unused"))
+            }
+            fn check_or_request_access(
+                &self,
+                _bot_id: &BotId,
+                _source: ExternalSource,
+                sender_id: &str,
+                _sender_name: &str,
+                _channel_id: &str,
+            ) -> io::Result<AccessDecision> {
+                if sender_id == "U_OWNER" {
+                    Ok(AccessDecision::Allowed)
+                } else {
+                    Ok(AccessDecision::Denied("nope".to_owned()))
+                }
+            }
+            fn resolve_secret(
+                &self,
+                _bot_id: &BotId,
+                _explicit_ref: Option<&str>,
+                _fallback_key: &str,
+            ) -> io::Result<Option<Zeroizing<String>>> {
+                Ok(None)
+            }
+            fn lookup_or_create_link(
+                &self,
+                _bot_id: &BotId,
+                _source: ExternalSource,
+                _workspace_id: Option<&str>,
+                _channel_id: &str,
+                _thread_id: Option<&str>,
+                _acts_for: ActsFor,
+            ) -> io::Result<ExternalConversationLink> {
+                Ok(self.link.clone())
+            }
+            fn reply_orchestration_gate(
+                &self,
+                _gate_id: &str,
+                _decision: &str,
+                _rationale: Option<String>,
+                _resolved_by: &str,
+            ) -> io::Result<()> {
+                Ok(())
+            }
+            fn update_connector_status(&self, _status: BotConnectorStatus) {}
+            fn get_bot_config(&self, _bot_id: &BotId) -> Option<BotConfig> {
+                Some(self.bot.clone())
+            }
+            fn list_bots(&self) -> Vec<BotConfig> {
+                vec![self.bot.clone()]
+            }
+            fn get_link(&self, link_id: &str) -> io::Result<Option<ExternalConversationLink>> {
+                Ok((link_id == self.link.id).then(|| self.link.clone()))
+            }
+            fn get_item_origin_link(&self, item_uid: &str) -> io::Result<Option<String>> {
+                Ok((item_uid == self.item.uid).then(|| self.link.id.clone()))
+            }
+            fn answer_bot_item(
+                &self,
+                _item_id: &str,
+                _option_index: u32,
+                _decision_id: Option<&str>,
+                request_id: &str,
+            ) -> io::Result<BotItem> {
+                let mut seen = lock(&self.requests);
+                if !seen.iter().any(|r| r == request_id) {
+                    seen.push(request_id.to_owned());
+                }
+                Ok(self.item.clone())
+            }
+        }
+
+        let bot_id = BotId::new("bot-slack-card").unwrap();
+        let long_opt = "A".repeat(120);
+        let item = BotItem {
+            uid: "item-card-1".to_owned(),
+            number: 7,
+            owner_bot_id: bot_id.clone(),
+            title: "Deploy strategy".to_owned(),
+            description: None,
+            done_means: None,
+            status: BotItemStatus::NeedsYou,
+            close_note: None,
+            links: Vec::new(),
+            events: vec![BotItemEvent {
+                id: 1,
+                item_uid: "item-card-1".to_owned(),
+                kind: BotItemEventKind::Commented,
+                actor: BotItemActor::Bot {
+                    bot_id: bot_id.clone(),
+                    session_id: None,
+                },
+                text: "Pick rollout settings".to_owned(),
+                decisions: vec![
+                    BotItemDecision {
+                        question: "Which target?".to_owned(),
+                        options: vec![
+                            long_opt,
+                            "Opt2".to_owned(),
+                            "Opt3".to_owned(),
+                            "Opt4".to_owned(),
+                            "Opt5".to_owned(),
+                            "Opt6".to_owned(),
+                            "Opt7".to_owned(),
+                        ],
+                        recommended: Some(1),
+                        multi: false,
+                    },
+                    BotItemDecision {
+                        question: "Notify team?".to_owned(),
+                        options: vec!["Yes".to_owned(), "No".to_owned()],
+                        recommended: Some(0),
+                        multi: false,
+                    },
+                ],
+                created_at_ms: 1_000,
+            }],
+            snoozed_until_ms: None,
+            version: 1,
+            last_activity_at_ms: 1_000,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            closed_at_ms: None,
+            waiting_reason: None,
+            waiting_since_ms: None,
+        };
+
+        let blocks = SlackSender::build_item_question_blocks(&item);
+        let arr = blocks.as_array().unwrap();
+        let action_blocks: Vec<&Value> = arr
+            .iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("actions"))
+            .collect();
+        // 7 options -> 2 action blocks (5 + 2), plus 1 action block for 2nd question = 3 total.
+        assert_eq!(action_blocks.len(), 3);
+        assert_eq!(action_blocks[0]["elements"].as_array().unwrap().len(), 5);
+        assert_eq!(action_blocks[1]["elements"].as_array().unwrap().len(), 2);
+        assert_eq!(action_blocks[2]["elements"].as_array().unwrap().len(), 2);
+
+        // 75-char truncation on first button label.
+        let btn0_text = action_blocks[0]["elements"][0]["text"]["text"]
+            .as_str()
+            .unwrap();
+        assert_eq!(btn0_text.chars().count(), 75);
+        assert!(btn0_text.ends_with('\u{2026}'));
+
+        // Primary style applied only to recommended option.
+        assert_eq!(action_blocks[0]["elements"][1]["style"], "primary");
+        assert!(action_blocks[0]["elements"][0].get("style").is_none());
+
+        // Callback encode/parse roundtrip.
+        let encoded = encode_item_answer_callback("item-card-1", 0, 1);
+        assert_eq!(
+            parse_item_answer_callback(&encoded),
+            Some(("item-card-1", 0, 1))
+        );
+        assert_eq!(parse_item_answer_callback("gate:1:approve"), None);
+
+        // Settled item renders checkmark context with zero action blocks.
+        let mut settled = item.clone();
+        settled.status = BotItemStatus::Working;
+        settled.events.push(BotItemEvent {
+            id: 2,
+            item_uid: "item-card-1".to_owned(),
+            kind: BotItemEventKind::Commented,
+            actor: BotItemActor::Owner {
+                device: Some("slack".to_owned()),
+            },
+            text: "Selected Opt2".to_owned(),
+            decisions: Vec::new(),
+            created_at_ms: 2_000,
+        });
+        let settled_blocks = SlackSender::build_item_question_blocks(&settled);
+        assert!(
+            settled_blocks
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|b| b["type"] != "actions")
+        );
+
+        // Callback authorization & origin-thread fencing.
+        let mut bot = BotConfig::new(bot_id.clone(), "CardBot", "claude", 1_000).unwrap();
+        bot.connectors.slack.enabled = true;
+        bot.connectors.slack.allowed_channel_ids = vec!["C1".to_owned()];
+        bot.connectors.slack.allowed_user_ids = vec!["U_OWNER".to_owned()];
+        let link = ExternalConversationLink {
+            id: "link-1".to_owned(),
+            bot_id: bot_id.clone(),
+            source: ExternalSource::Slack,
+            workspace_id: Some("T1".to_owned()),
+            channel_id: "C1".to_owned(),
+            thread_id: Some("100.1".to_owned()),
+            session_id: None,
+            acts_for: ActsFor::Owner,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+        let bridge = Arc::new(CardBridge {
+            bot,
+            link,
+            item,
+            requests: Mutex::new(Vec::new()),
+        });
+        let router = ConversationRouter::new(bridge.clone());
+
+        // Unauthorized user denied.
+        assert!(matches!(
+            router.handle_item_answer_callback_with_context(
+                &bot_id,
+                ExternalSource::Slack,
+                Some("T1"),
+                "U_INTRUDER",
+                "Bad",
+                "C1",
+                Some("100.1"),
+                Some("200.1"),
+                &encoded,
+            ),
+            ItemAnswerCallbackOutcome::Denied
+        ));
+        // Cross-thread click denied.
+        assert!(matches!(
+            router.handle_item_answer_callback_with_context(
+                &bot_id,
+                ExternalSource::Slack,
+                Some("T1"),
+                "U_OWNER",
+                "Owner",
+                "C1",
+                Some("999.9"),
+                Some("200.1"),
+                &encoded,
+            ),
+            ItemAnswerCallbackOutcome::Denied
+        ));
+        // Authorized click succeeds and duplicate click keeps a single idempotent request_id.
+        for _ in 0..2 {
+            assert!(matches!(
+                router.handle_item_answer_callback_with_context(
+                    &bot_id,
+                    ExternalSource::Slack,
+                    Some("T1"),
+                    "U_OWNER",
+                    "Owner",
+                    "C1",
+                    Some("100.1"),
+                    Some("200.1"),
+                    &encoded,
+                ),
+                ItemAnswerCallbackOutcome::Answered { .. }
+            ));
+        }
+        assert_eq!(lock(&bridge.requests).len(), 1);
     }
 }

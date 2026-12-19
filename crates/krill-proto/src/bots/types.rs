@@ -396,17 +396,141 @@ impl Default for BotNotifications {
     }
 }
 
-/// A recurring cron schedule attached to a bot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A recurring cron or native one-shot schedule attached to a bot.
+///
+/// On binary postcard wire formats, `once`, `run_at_ms`, and `last_fired_ms` are omitted from
+/// the frozen 6-field layout and carried as optional trailing wire metadata by
+/// [`super::BotRpcRequest::encode_wire_body`] / [`super::BotRpcResponse::encode_wire_body`]
+/// to preserve N-1 compatibility.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotScheduleConfig {
     pub id: String,
     pub name: String,
     pub cron: String,
     pub prompt: String,
-    #[serde(default)]
     pub enabled: bool,
-    #[serde(default)]
     pub timezone: Option<String>,
+    /// When true, this schedule runs once and auto-disables after successful delivery/spawn.
+    pub once: bool,
+    /// Optional exact Unix timestamp (ms) when a one-shot schedule should fire.
+    pub run_at_ms: Option<u64>,
+    /// Unix timestamp (ms) of the last successful run.
+    pub last_fired_ms: Option<u64>,
+}
+
+impl Serialize for BotScheduleConfig {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct WireV044<'a> {
+            id: &'a str,
+            name: &'a str,
+            cron: &'a str,
+            prompt: &'a str,
+            enabled: bool,
+            timezone: &'a Option<String>,
+        }
+        #[derive(Serialize)]
+        struct Human<'a> {
+            id: &'a str,
+            name: &'a str,
+            cron: &'a str,
+            prompt: &'a str,
+            #[serde(default)]
+            enabled: bool,
+            #[serde(default)]
+            timezone: &'a Option<String>,
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            once: bool,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            run_at_ms: Option<u64>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            last_fired_ms: Option<u64>,
+        }
+        if serializer.is_human_readable() {
+            Human {
+                id: &self.id,
+                name: &self.name,
+                cron: &self.cron,
+                prompt: &self.prompt,
+                enabled: self.enabled,
+                timezone: &self.timezone,
+                once: self.once,
+                run_at_ms: self.run_at_ms,
+                last_fired_ms: self.last_fired_ms,
+            }
+            .serialize(serializer)
+        } else {
+            WireV044 {
+                id: &self.id,
+                name: &self.name,
+                cron: &self.cron,
+                prompt: &self.prompt,
+                enabled: self.enabled,
+                timezone: &self.timezone,
+            }
+            .serialize(serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BotScheduleConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct WireV044 {
+            id: String,
+            name: String,
+            cron: String,
+            prompt: String,
+            #[serde(default)]
+            enabled: bool,
+            #[serde(default)]
+            timezone: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Human {
+            id: String,
+            name: String,
+            cron: String,
+            prompt: String,
+            #[serde(default)]
+            enabled: bool,
+            #[serde(default)]
+            timezone: Option<String>,
+            #[serde(default)]
+            once: bool,
+            #[serde(default)]
+            run_at_ms: Option<u64>,
+            #[serde(default)]
+            last_fired_ms: Option<u64>,
+        }
+        if deserializer.is_human_readable() {
+            let h = Human::deserialize(deserializer)?;
+            Ok(Self {
+                id: h.id,
+                name: h.name,
+                cron: h.cron,
+                prompt: h.prompt,
+                enabled: h.enabled,
+                timezone: h.timezone,
+                once: h.once,
+                run_at_ms: h.run_at_ms,
+                last_fired_ms: h.last_fired_ms,
+            })
+        } else {
+            let w = WireV044::deserialize(deserializer)?;
+            Ok(Self {
+                id: w.id,
+                name: w.name,
+                cron: w.cron,
+                prompt: w.prompt,
+                enabled: w.enabled,
+                timezone: w.timezone,
+                once: false,
+                run_at_ms: None,
+                last_fired_ms: None,
+            })
+        }
+    }
 }
 
 /// Periodic proactive "Look around" configuration.
@@ -1281,6 +1405,15 @@ impl BotConfig {
             });
         }
         for sched in &self.schedules {
+            if sched.run_at_ms == Some(0) {
+                return Err(BotValidationError::InvalidField {
+                    field: "schedules.run_at_ms",
+                    reason: format!("{}: must be greater than 0", sched.id),
+                });
+            }
+            if sched.once && sched.run_at_ms.is_some() && sched.cron.trim().is_empty() {
+                continue;
+            }
             crate::schedule::Cron::parse(&sched.cron).map_err(|err| {
                 BotValidationError::InvalidField {
                     field: "schedules.cron",
@@ -1819,6 +1952,29 @@ impl<'de> Deserialize<'de> for BotItem {
             })
         }
     }
+}
+
+/// Maximum number of persistent sidebar folders organizing bots and groups.
+pub const MAX_BOT_FOLDERS: usize = 64;
+
+/// A persistent sidebar folder organizing bots and group chats.
+/// Each bot or group belongs to at most one folder at a time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotFolder {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default)]
+    pub bot_ids: Vec<BotId>,
+    #[serde(default)]
+    pub group_ids: Vec<String>,
+    #[serde(default)]
+    pub created_at_ms: u64,
+    #[serde(default)]
+    pub updated_at_ms: u64,
 }
 
 /// A named multi-bot group chat room.

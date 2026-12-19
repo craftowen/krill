@@ -1369,12 +1369,12 @@ fn builtin_tools_schema() -> Value {
                     "question": { "type": "string" },
                     "comment": { "type": "string" },
                     "context": { "type": "string" },
-                    "options": { "type": "array", "items": { "type": "string" } },
+                    "options": { "type": "array", "items": { "type": "string" }, "minItems": 2 },
                     "recommended": { "type": "integer" },
                     "multi": { "type": "boolean", "description": "Set true to allow selecting multiple options." },
                     "done_means": { "type": "string" }
                 },
-                "required": ["question"]
+                "required": ["question", "options"]
             }
         },
         {

@@ -391,21 +391,25 @@ pub fn strip_launch_preamble_from_prompt(raw: &str) -> Option<String> {
     (!final_prompt.is_empty()).then(|| final_prompt.to_owned())
 }
 
-fn isolated_title_gen_dir() -> io::Result<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("krill-bot-title-gen-{}", crate::os::euid()));
+pub(crate) fn isolated_temp_dir(subdir_name: &str) -> io::Result<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("{subdir_name}-{}", crate::os::euid()));
     ensure_no_symlink_path(&dir)?;
     DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
     let meta = fs::symlink_metadata(&dir)?;
     if meta.file_type().is_symlink() || !meta.is_dir() || !crate::os::private_to_me(&meta, 0o077) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "title generation temp directory is not a safe private directory",
+            "temp directory is not a safe private directory",
         ));
     }
     Ok(dir)
 }
 
-fn resolve_cli_binary(program: &str) -> Option<PathBuf> {
+fn isolated_title_gen_dir() -> io::Result<PathBuf> {
+    isolated_temp_dir("krill-bot-title-gen")
+}
+
+pub(crate) fn resolve_cli_binary(program: &str) -> Option<PathBuf> {
     if program.contains(std::path::is_separator) {
         return krill_proto::agent::which(program, OsStr::new(""));
     }
@@ -545,7 +549,7 @@ fn build_cli_invocation(cli: &str, program: &Path, prompt: &str) -> (Vec<String>
     }
 }
 
-fn effective_title_path() -> Option<std::ffi::OsString> {
+pub(crate) fn effective_title_path() -> Option<std::ffi::OsString> {
     let login = OsStr::from_bytes(crate::shell::login_path());
     match (std::env::var_os("PATH"), !login.is_empty()) {
         (Some(existing), true) => {
@@ -565,12 +569,15 @@ fn effective_title_path() -> Option<std::ffi::OsString> {
     }
 }
 
-fn run_title_command(
+/// Executes a hardened single-shot CLI command inside `cwd` with `background_command`,
+/// bounded stdout capture, empty/isolated environment flags, and process-group kill on timeout.
+pub(crate) fn run_oneshot_cli(
     program: &Path,
     args: &[String],
     stdin_prompt: Option<&str>,
     cwd: &Path,
     timeout: Duration,
+    max_stdout_bytes: usize,
 ) -> io::Result<String> {
     let mut cmd = krill_proto::os::background_command(program);
     cmd.args(args)
@@ -609,7 +616,7 @@ fn run_title_command(
     let reader_handle = stdout.map(|out| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            out.take(MAX_STDOUT_BYTES as u64).read_to_end(&mut buf).ok();
+            out.take(max_stdout_bytes as u64).read_to_end(&mut buf).ok();
             buf
         })
     });
@@ -626,7 +633,7 @@ fn run_title_command(
             drop(reader_handle);
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "title generation command timed out",
+                "one-shot CLI command timed out",
             ));
         }
         std::thread::sleep(POLL_SLEEP);
@@ -640,10 +647,20 @@ fn run_title_command(
         .unwrap_or_default();
     if !status.success() {
         return Err(io::Error::other(format!(
-            "title generator exited with status {status}"
+            "one-shot CLI exited with status {status}"
         )));
     }
-    let raw = String::from_utf8_lossy(&output_bytes);
+    Ok(String::from_utf8_lossy(&output_bytes).into_owned())
+}
+
+fn run_title_command(
+    program: &Path,
+    args: &[String],
+    stdin_prompt: Option<&str>,
+    cwd: &Path,
+    timeout: Duration,
+) -> io::Result<String> {
+    let raw = run_oneshot_cli(program, args, stdin_prompt, cwd, timeout, MAX_STDOUT_BYTES)?;
     sanitize_generated_title(&raw).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,

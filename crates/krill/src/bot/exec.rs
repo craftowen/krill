@@ -796,6 +796,8 @@ where
             prompt,
             timezone,
             enabled,
+            once,
+            run_at_ms,
             json,
         } => {
             let cfg = resolve_bot(client, &bot)?;
@@ -829,6 +831,9 @@ where
                 prompt,
                 enabled,
                 timezone,
+                once,
+                run_at_ms,
+                last_fired_ms: None,
             });
             update_bot_schedules(client, cfg.id, schedules, json)
         }
@@ -2169,7 +2174,8 @@ fn exec_items_add(args: ItemsAddArgs, client: &mut dyn BotClient) -> Result<Stri
         &args.decisions,
     );
     let needs_followup = !args.decisions.is_empty() || comment.is_some();
-    let defer_needs_you = needs_followup && args.status == Some(BotItemStatus::NeedsYou);
+    let defer_needs_you =
+        !args.decisions.is_empty() && args.status == Some(BotItemStatus::NeedsYou);
     let create_status = if defer_needs_you { None } else { args.status };
 
     let bot_id = resolve_bot_id(client, &args.bot)?;

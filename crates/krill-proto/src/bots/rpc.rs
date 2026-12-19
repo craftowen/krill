@@ -18,7 +18,7 @@ use crate::screen::Msg;
 use super::package::BotPackageExportOptions;
 use super::types::{
     BotAccessRequest, BotAvatarData, BotConfig, BotConnectorConfig, BotConnectorStatus,
-    BotConnectorTestResult, BotEventRuleConfig, BotGroupChat, BotGroupMessage,
+    BotConnectorTestResult, BotEventRuleConfig, BotFolder, BotGroupChat, BotGroupMessage,
     BotGroupReplyAudience, BotGroupReplyMode, BotGroupRoomView, BotGroupSummary, BotGroupView,
     BotId, BotItem, BotItemDecision, BotItemLink, BotItemStatus, BotItemsPage, BotItemsStale,
     BotLookAroundConfig, BotMcpOAuthState, BotMcpToolConfig, BotMember, BotMemoryHistoryEntry,
@@ -1005,6 +1005,44 @@ pub enum BotRpcRequest {
         #[serde(default)]
         parallel_turns_enabled: Option<bool>,
     },
+    /// Lists event-triggered automation rules configured in `<bot>/events.json` (tag 108).
+    GetBotEvents {
+        bot_id: BotId,
+    },
+    /// Lists sidebar bot folders in persisted order (tag 109).
+    ListBotFolders,
+    /// Creates a new sidebar bot folder (tag 110, owner-only).
+    CreateBotFolder {
+        name: String,
+        #[serde(default)]
+        color: Option<String>,
+        #[serde(default)]
+        bot_ids: Vec<BotId>,
+        #[serde(default)]
+        group_ids: Vec<String>,
+    },
+    /// Updates an existing sidebar bot folder (tag 111, owner-only).
+    UpdateBotFolder {
+        folder_id: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        color: FieldPatch<String>,
+        #[serde(default)]
+        collapsed: Option<bool>,
+        #[serde(default)]
+        bot_ids: Option<Vec<BotId>>,
+        #[serde(default)]
+        group_ids: Option<Vec<String>>,
+    },
+    /// Deletes a sidebar bot folder without deleting its bots or groups (tag 112, owner-only).
+    DeleteBotFolder {
+        folder_id: String,
+    },
+    /// Reorders sidebar bot folders according to `folder_ids` (tag 113, owner-only).
+    ReorderBotFolders {
+        folder_ids: Vec<String>,
+    },
 }
 
 impl BotRpcRequest {
@@ -1048,6 +1086,8 @@ impl BotRpcRequest {
                 | Self::ReadGroupRoom { .. }
                 | Self::ListBotRecentChats { .. }
                 | Self::ListBotParallelTurns { .. }
+                | Self::GetBotEvents { .. }
+                | Self::ListBotFolders
         )
     }
 }
@@ -1722,6 +1762,47 @@ impl fmt::Debug for BotRpcRequest {
                 .field("clear_worker_effort", clear_worker_effort)
                 .field("parallel_turns_enabled", parallel_turns_enabled)
                 .finish(),
+            Self::GetBotEvents { bot_id } => f
+                .debug_struct("GetBotEvents")
+                .field("bot_id", bot_id)
+                .finish(),
+            Self::ListBotFolders => f.write_str("ListBotFolders"),
+            Self::CreateBotFolder {
+                name,
+                color,
+                bot_ids,
+                group_ids,
+            } => f
+                .debug_struct("CreateBotFolder")
+                .field("name", name)
+                .field("color", color)
+                .field("bot_ids", bot_ids)
+                .field("group_ids", group_ids)
+                .finish(),
+            Self::UpdateBotFolder {
+                folder_id,
+                name,
+                color,
+                collapsed,
+                bot_ids,
+                group_ids,
+            } => f
+                .debug_struct("UpdateBotFolder")
+                .field("folder_id", folder_id)
+                .field("name", name)
+                .field("color", color)
+                .field("collapsed", collapsed)
+                .field("bot_ids", bot_ids)
+                .field("group_ids", group_ids)
+                .finish(),
+            Self::DeleteBotFolder { folder_id } => f
+                .debug_struct("DeleteBotFolder")
+                .field("folder_id", folder_id)
+                .finish(),
+            Self::ReorderBotFolders { folder_ids } => f
+                .debug_struct("ReorderBotFolders")
+                .field("folder_ids", folder_ids)
+                .finish(),
         }
     }
 }
@@ -1886,6 +1967,12 @@ pub enum BotRpcResponse {
     ParallelTurn(Box<BotParallelTurn>),
     /// Active and recent parallel turns returned by [`BotRpcRequest::ListBotParallelTurns`] (tag 49).
     ParallelTurns(Vec<BotParallelTurn>),
+    /// Event trigger rules returned by [`BotRpcRequest::GetBotEvents`] (tag 50).
+    BotEvents(Vec<BotEventRuleConfig>),
+    /// Sidebar bot folders returned by list/delete/reorder RPCs (tag 51).
+    BotFolders(Vec<BotFolder>),
+    /// Single sidebar bot folder returned by create/update RPCs (tag 52).
+    BotFolder(BotFolder),
 }
 
 impl fmt::Debug for BotRpcResponse {
@@ -2084,6 +2171,9 @@ impl fmt::Debug for BotRpcResponse {
             Self::ParallelTurns(turns) => {
                 f.debug_tuple("ParallelTurns").field(&turns.len()).finish()
             }
+            Self::BotEvents(events) => f.debug_tuple("BotEvents").field(&events.len()).finish(),
+            Self::BotFolders(folders) => f.debug_tuple("BotFolders").field(&folders.len()).finish(),
+            Self::BotFolder(folder) => f.debug_tuple("BotFolder").field(&folder.id).finish(),
         }
     }
 }
@@ -2285,6 +2375,50 @@ fn bot_has_v0510_worker_meta(bot: &BotConfig) -> bool {
     bot.worker_model.is_some() || bot.worker_effort.is_some() || !bot.parallel_turns_enabled
 }
 
+fn schedule_has_v0514_meta(sched: &BotScheduleConfig) -> bool {
+    sched.once || sched.run_at_ms.is_some() || sched.last_fired_ms.is_some()
+}
+
+fn bot_has_v0514_schedule_meta(bot: &BotConfig) -> bool {
+    bot.schedules.iter().any(schedule_has_v0514_meta)
+}
+
+type ScheduleV0514Meta = Vec<(bool, Option<u64>, Option<u64>)>;
+
+fn collect_schedule_v0514_meta(schedules: &[BotScheduleConfig]) -> ScheduleV0514Meta {
+    schedules
+        .iter()
+        .map(|s| (s.once, s.run_at_ms, s.last_fired_ms))
+        .collect()
+}
+
+fn apply_schedule_v0514_meta(schedules: &mut [BotScheduleConfig], meta: ScheduleV0514Meta) {
+    for (sched, (once, run_at_ms, last_fired_ms)) in schedules.iter_mut().zip(meta) {
+        sched.once = once;
+        sched.run_at_ms = run_at_ms;
+        sched.last_fired_ms = last_fired_ms;
+    }
+}
+
+fn append_bot_v0514_schedule_meta(
+    body: &mut Vec<u8>,
+    bot: &BotConfig,
+) -> Result<(), crate::ipc::Error> {
+    let meta = collect_schedule_v0514_meta(&bot.schedules);
+    body.extend(postcard::to_stdvec(&meta).map_err(crate::ipc::Error::Codec)?);
+    Ok(())
+}
+
+fn decode_bot_v0514_schedule_meta<'a>(
+    tail: &'a [u8],
+    bot: &mut BotConfig,
+) -> Result<&'a [u8], crate::ipc::Error> {
+    let (meta, next) =
+        postcard::take_from_bytes::<ScheduleV0514Meta>(tail).map_err(crate::ipc::Error::Codec)?;
+    apply_schedule_v0514_meta(&mut bot.schedules, meta);
+    Ok(next)
+}
+
 fn append_bot_v0510_worker_meta(
     body: &mut Vec<u8>,
     bot: &BotConfig,
@@ -2321,19 +2455,40 @@ impl BotRpcResponse {
     pub(crate) fn encode_wire_body(&self) -> Result<Vec<u8>, crate::ipc::Error> {
         let mut body = postcard::to_stdvec(self).map_err(crate::ipc::Error::Codec)?;
         match self {
-            Self::Bot(bot) if bot_has_v0510_worker_meta(bot) => {
+            Self::Bot(bot)
+                if bot_has_v0510_worker_meta(bot) || bot_has_v0514_schedule_meta(bot) =>
+            {
                 append_bot_v0510_worker_meta(&mut body, bot)?;
+                if bot_has_v0514_schedule_meta(bot) {
+                    append_bot_v0514_schedule_meta(&mut body, bot)?;
+                }
             }
-            Self::Bots(bots) if bots.iter().any(bot_has_v0510_worker_meta) => {
+            Self::Bots(bots)
+                if bots
+                    .iter()
+                    .any(|b| bot_has_v0510_worker_meta(b) || bot_has_v0514_schedule_meta(b)) =>
+            {
                 for bot in bots {
                     append_bot_v0510_worker_meta(&mut body, bot)?;
                 }
+                if bots.iter().any(bot_has_v0514_schedule_meta) {
+                    for bot in bots {
+                        append_bot_v0514_schedule_meta(&mut body, bot)?;
+                    }
+                }
             }
             Self::ImportedExternalBots { imported, .. }
-                if imported.iter().any(bot_has_v0510_worker_meta) =>
+                if imported
+                    .iter()
+                    .any(|b| bot_has_v0510_worker_meta(b) || bot_has_v0514_schedule_meta(b)) =>
             {
                 for bot in imported {
                     append_bot_v0510_worker_meta(&mut body, bot)?;
+                }
+                if imported.iter().any(bot_has_v0514_schedule_meta) {
+                    for bot in imported {
+                        append_bot_v0514_schedule_meta(&mut body, bot)?;
+                    }
                 }
             }
             Self::Item(item) if item_has_waiting_meta(item) || item_has_multi_meta(item) => {
@@ -2417,16 +2572,29 @@ impl BotRpcResponse {
             if !tail.is_empty() {
                 match &mut resp {
                     Self::Bot(bot) => {
-                        let _ = decode_bot_v0510_worker_meta(tail, bot)?;
+                        let rest = decode_bot_v0510_worker_meta(tail, bot)?;
+                        if !rest.is_empty() {
+                            let _ = decode_bot_v0514_schedule_meta(rest, bot)?;
+                        }
                     }
                     Self::Bots(bots) => {
                         for bot in bots.iter_mut() {
                             tail = decode_bot_v0510_worker_meta(tail, bot)?;
                         }
+                        if !tail.is_empty() {
+                            for bot in bots.iter_mut() {
+                                tail = decode_bot_v0514_schedule_meta(tail, bot)?;
+                            }
+                        }
                     }
                     Self::ImportedExternalBots { imported, .. } => {
                         for bot in imported.iter_mut() {
                             tail = decode_bot_v0510_worker_meta(tail, bot)?;
+                        }
+                        if !tail.is_empty() {
+                            for bot in imported.iter_mut() {
+                                tail = decode_bot_v0514_schedule_meta(tail, bot)?;
+                            }
                         }
                     }
                     Self::Item(item) => {
@@ -2479,6 +2647,8 @@ impl BotRpcResponse {
     }
 }
 
+/// Postcard variant discriminant for [`BotRpcRequest::UpdateBot`] (0-indexed variant 3).
+pub(crate) const UPDATE_BOT_REQUEST_TAG: u8 = 3;
 /// Postcard variant discriminant for [`BotRpcRequest::CreateItem`] (0-indexed variant 14).
 pub(crate) const CREATE_ITEM_REQUEST_TAG: u8 = 14;
 /// Postcard variant discriminant for [`BotRpcRequest::UpdateItem`] (0-indexed variant 15).
@@ -2515,6 +2685,17 @@ impl BotRpcRequest {
         };
         let mut body = postcard::to_stdvec(self).map_err(crate::ipc::Error::Codec)?;
         match inner {
+            Self::UpdateBot(params)
+                if params
+                    .schedules
+                    .as_ref()
+                    .is_some_and(|list| list.iter().any(schedule_has_v0514_meta)) =>
+            {
+                if let Some(ref schedules) = params.schedules {
+                    let meta = collect_schedule_v0514_meta(schedules);
+                    body.extend(postcard::to_stdvec(&meta).map_err(crate::ipc::Error::Codec)?);
+                }
+            }
             Self::CreateItem(params) if params.waiting_reason.is_some() => {
                 body.extend(
                     postcard::to_stdvec(&params.waiting_reason)
@@ -2566,6 +2747,25 @@ impl BotRpcRequest {
             return Err(crate::ipc::Error::Codec(
                 postcard::Error::DeserializeBadEncoding,
             ));
+        }
+        if body.first() == Some(&UPDATE_BOT_REQUEST_TAG) {
+            let (mut req, tail) =
+                postcard::take_from_bytes::<Self>(body).map_err(crate::ipc::Error::Codec)?;
+            if !tail.is_empty() {
+                let (meta, rest) = postcard::take_from_bytes::<ScheduleV0514Meta>(tail)
+                    .map_err(crate::ipc::Error::Codec)?;
+                if !rest.is_empty() {
+                    return Err(crate::ipc::Error::Codec(
+                        postcard::Error::DeserializeBadEncoding,
+                    ));
+                }
+                if let Self::UpdateBot(params) = &mut req
+                    && let Some(ref mut schedules) = params.schedules
+                {
+                    apply_schedule_v0514_meta(schedules, meta);
+                }
+            }
+            return Ok(req);
         }
         if matches!(
             body.first().copied(),
