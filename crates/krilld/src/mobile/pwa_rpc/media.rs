@@ -512,9 +512,13 @@ mod tests {
         let png = tiny_png();
         fs::write(&spaced, &png).unwrap();
 
-        let encoded = spaced
-            .to_str()
-            .unwrap()
+        let raw_path = spaced.to_str().unwrap().replace('\\', "/");
+        let uri_path = if raw_path.starts_with('/') {
+            raw_path
+        } else {
+            format!("/{raw_path}")
+        };
+        let encoded = uri_path
             .replace(' ', "%20")
             .replace("한글", "%ED%95%9C%EA%B8%80");
         let uri1 = format!("file://{encoded}#L1");
