@@ -138,4 +138,60 @@
   };
  }
  M.storage={create,createLocalDb,identity,metadata};
+ // Persistent offline send queue with strict zero-duplicate boot recovery.
+ const OUTBOX_KEY='krill-mobile-outbox-v1',OUTBOX_PER_HOST=32,OUTBOX_MAX_HOSTS=8,OUTBOX_MAX_BYTES=32*1024;
+ const outboxByteLen=s=>{const str=String(s||'');if(typeof TextEncoder!=='undefined')return new TextEncoder().encode(str).length;try{return encodeURIComponent(str).replace(/%[0-9A-Fa-f]{2}/g,'x').length;}catch{return str.length*3;}};
+ const outboxId=(seq)=>{const c=globalThis.crypto;if(c?.getRandomValues){const b=new Uint8Array(8);c.getRandomValues(b);return 'ob_'+Array.from(b,x=>x.toString(16).padStart(2,'0')).join('');}return `ob_${Date.now().toString(36)}_${seq}`;};
+ function createOutbox({storage,now=()=>Date.now()}={}){
+  let ls;try{ls=storage??globalThis.localStorage;}catch{ls=null;}
+  let seq=0;const listeners=new Set();let map=new Map();
+  const emit=()=>{for(const fn of listeners)try{fn();}catch{}};
+  const persist=()=>{try{const obj={};for(const [k,list] of map)if(list.length)obj[k]=list;if(Object.keys(obj).length)ls?.setItem(OUTBOX_KEY,JSON.stringify(obj));else ls?.removeItem(OUTBOX_KEY);}catch{}};
+  const load=()=>{
+   map=new Map();let dirty=false;
+   try{
+    const raw=JSON.parse(ls?.getItem(OUTBOX_KEY)||'{}');
+    if(!raw||typeof raw!=='object'||Array.isArray(raw))return;
+    for(const [scopeKey,items] of Object.entries(raw)){
+     if(!Array.isArray(items))continue;
+     const clean=[];
+     for(const it of items.slice(0,OUTBOX_PER_HOST)){
+      if(!it||typeof it.id!=='string'||typeof it.text!=='string'||typeof it.kind!=='string'||typeof it.targetKey!=='string')continue;
+      const st=it.status==='sending'?'failed':(it.status==='failed'?'failed':'queued');
+      const err=it.status==='sending'?'Interrupted while sending. Verify before retrying.':(typeof it.error==='string'?it.error:null);
+      if(it.status==='sending')dirty=true;
+      clean.push({...it,scopeKey,status:st,error:err,createdAt:Number(it.createdAt)||now()});
+     }
+     if(clean.length)map.set(scopeKey,clean);
+    }
+    while(map.size>OUTBOX_MAX_HOSTS){map.delete(map.keys().next().value);dirty=true;}
+   }catch{}
+   if(dirty)persist();
+  };
+  load();
+  const findEntry=id=>{for(const [scopeKey,list] of map){const idx=list.findIndex(e=>e.id===id);if(idx>=0)return {scopeKey,list,idx,item:list[idx]};}return null;};
+  const listAll=scopeKey=>scopeKey?(map.get(scopeKey)||[]).slice():[...map.values()].flat();
+  const list=(scopeKey,targetKey)=>listAll(scopeKey).filter(e=>!targetKey||e.targetKey===targetKey);
+  const enqueue=input=>{
+   const scopeKey=String(input?.scopeKey||''),hostId=String(input?.hostId||''),text=String(input?.text||''),targetKey=String(input?.targetKey||''),kind=input?.kind==='group_send'?'group_send':'chat_prompt';
+   if(!scopeKey||!targetKey||!text.trim())throw Error('Cannot queue empty message');
+   if(outboxByteLen(text)>OUTBOX_MAX_BYTES)throw Error('Offline message exceeds 32 KiB limit.');
+   let arr=map.get(scopeKey);
+   if(!arr){while(map.size>=OUTBOX_MAX_HOSTS)map.delete(map.keys().next().value);arr=[];map.set(scopeKey,arr);}
+   if(arr.length>=OUTBOX_PER_HOST)throw Error('Offline queue is full for this desktop.');
+   const entry={id:outboxId(++seq),scopeKey,hostId,deviceId:input.deviceId||'',kind,targetKey,botId:input.botId||null,sessionId:input.sessionId||null,groupId:input.groupId||null,threadId:input.threadId||null,text,replyMode:input.replyMode||null,replyAudience:input.replyAudience||null,status:'queued',error:null,createdAt:now()};
+   arr.push(entry);persist();emit();return {...entry};
+  };
+  const update=(id,patch)=>{const hit=findEntry(id);if(!hit)return null;Object.assign(hit.item,patch);persist();emit();return {...hit.item};};
+  const remove=id=>{const hit=findEntry(id);if(!hit)return false;hit.list.splice(hit.idx,1);if(!hit.list.length)map.delete(hit.scopeKey);persist();emit();return true;};
+  const retry=id=>{const hit=findEntry(id);if(!hit)return null;hit.item.status='queued';hit.item.error=null;persist();emit();return {...hit.item};};
+  const purgeHost=(hostId,keepScopeKey=null)=>{let changed=false;for(const [k,arr] of [...map]){if(k===keepScopeKey)continue;let h=arr[0]?.hostId;if(!h){try{h=JSON.parse(k)[0];}catch{}}if(h===hostId){map.delete(k);changed=true;}}if(changed){persist();emit();}return changed;};
+  const purgeScope=scopeKey=>{if(map.delete(scopeKey)){persist();emit();return true;}return false;};
+  const hasSending=()=>{for(const arr of map.values())if(arr.some(e=>e.status==='sending'))return true;return false;};
+  const nextReady=scopeKey=>{const arr=map.get(scopeKey)||[],blocked=new Set();const ordered=arr.slice().sort((a,b)=>a.createdAt-b.createdAt);for(const e of ordered){if(e.status==='sending'||e.status==='failed'){blocked.add(e.targetKey);continue;}if(e.status==='queued'&&!blocked.has(e.targetKey))return {...e};}return null;};
+  const hostScopes=hostId=>{const out=[];for(const [k,arr] of map){let h=arr[0]?.hostId;if(!h){try{h=JSON.parse(k)[0];}catch{}}if(h===hostId)out.push(k);}return out;};
+  return {KEY:OUTBOX_KEY,createOutbox,list,listAll,hostScopes,enqueue,update,remove,retry,purgeHost,purgeScope,hasSending,nextReady,reload:load,onChange(fn){listeners.add(fn);return ()=>listeners.delete(fn);}};
+ }
+ M.outbox=createOutbox();
+ M.createOutbox=createOutbox;
 })();

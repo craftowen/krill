@@ -6765,5 +6765,189 @@ async function imageViewerRegressions(){
  }
  console.log('PASS imageViewerRegressions: lightbox blob/chunks/zoom/ESC/backdrop/revoke + all 6 entry points');
 }
-async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();await imageViewerRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
+async function wave2bRegressions(){
+ const assets=path.join(__dirname,'../src/mobile/assets');
+ // 1. client.js read-only & long RPC tables include every Wave 2B action.
+ {
+  const clientSrc=fs.readFileSync(path.join(assets,'client.js'),'utf8');
+  for(const act of ['bots.folders.list','bots.events.list','bots.tools.list','bots.memory.topics.list','bots.memory.topics.get','bots.memory.tidy.status']){
+   assert(clientSrc.includes(`"${act}"`),`client.js isRead missing ${act}`);
+  }
+  const longBlock=/LONG_RPC_ACTIONS\s*=\s*new Set\(\[([\s\S]*?)\]\)/.exec(clientSrc)?.[1]||'';
+  for(const act of ['bots.connectors.configure','bots.memory.tidy']){
+   assert(longBlock.includes(`"${act}"`),`client.js LONG_RPC_ACTIONS missing ${act}`);
+  }
+ }
+ // 2. sw.js has notificationclick handler sending krill-navigate.
+ {
+  const swSrc=fs.readFileSync(path.join(assets,'sw.js'),'utf8');
+  assert(swSrc.includes('notificationclick'),'sw.js missing notificationclick');
+  assert(swSrc.includes('krill-navigate'),'sw.js missing krill-navigate');
+ }
+ // 3. Persistent offline outbox: enqueue, FIFO, boot recovery, target blocking, retry, cancel, purgeHost, 32 KiB limit.
+ {
+  const store=new Map();
+  const fakeLS={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)};
+  const storageSrc=fs.readFileSync(path.join(assets,'storage.js'),'utf8');
+  const ctx={KrillMobile:{},localStorage:fakeLS,globalThis:null,console,JSON,Object,Array,Map,Set,Number,String,Error,Date,Uint8Array,TextEncoder,Math,Boolean,encodeURIComponent,Promise};
+  ctx.globalThis=ctx;
+  vm.runInNewContext(storageSrc,ctx,{filename:'assets/storage.js'});
+  const ob=ctx.KrillMobile.createOutbox({storage:fakeLS,now:()=>1000});
+  const scopeA=JSON.stringify(['hA','d1']),scopeB=JSON.stringify(['hB','d2']);
+  const e1=ob.enqueue({scopeKey:scopeA,hostId:'hA',deviceId:'d1',kind:'chat_prompt',targetKey:'session:1',sessionId:1,text:'first'});
+  const e2=ob.enqueue({scopeKey:scopeA,hostId:'hA',deviceId:'d1',kind:'chat_prompt',targetKey:'session:1',sessionId:1,text:'second'});
+  const e3=ob.enqueue({scopeKey:scopeA,hostId:'hA',deviceId:'d1',kind:'group_send',targetKey:'group:g1:',groupId:'g1',text:'group msg'});
+  ob.enqueue({scopeKey:scopeB,hostId:'hB',deviceId:'d2',kind:'chat_prompt',targetKey:'session:2',sessionId:2,text:'other host'});
+  assert.throws(()=>ob.enqueue({scopeKey:scopeA,hostId:'hA',deviceId:'d1',kind:'chat_prompt',targetKey:'session:9',text:'x'.repeat(33*1024)}),/32 KiB/);
+  // Mark e1 as sending and simulate reboot -> boot recovery converts sending to failed (never auto-replayed).
+  ob.update(e1.id,{status:'sending'});
+  assert.equal(ob.hasSending(),true);
+  const ob2=ctx.KrillMobile.createOutbox({storage:fakeLS,now:()=>2000});
+  assert.equal(ob2.hasSending(),false,'reboot must clear sending state');
+  const recovered=ob2.list(scopeA,'session:1')[0];
+  assert.equal(recovered.status,'failed');
+  assert.match(recovered.error,/Interrupted while sending/);
+  // Failed head blocks e2 on session:1, while group:g1: continues FIFO!
+  assert.equal(ob2.nextReady(scopeA).id,e3.id);
+  ob2.remove(e3.id);
+  assert.equal(ob2.nextReady(scopeA),null,'failed head must block targetKey');
+  ob2.retry(e1.id);
+  assert.equal(ob2.nextReady(scopeA).id,e1.id,'retried head resumes FIFO');
+  assert.equal(e2.text,'second');
+  // Purge hA leaves hB intact.
+  ob2.purgeHost('hA');
+  assert.equal(ob2.listAll(scopeA).length,0);
+  assert.equal(ob2.listAll(scopeB).length,1);
+ }
+ // 4. Notifications settings section: honest note, permission button, toggle persistence.
+ {
+  const perms={permission:'default',requested:0};
+  class FakeNotification{static get permission(){return perms.permission;}static async requestPermission(){perms.requested++;perms.permission='granted';return 'granted';}}
+  const f=fixture('settings',{route:{subpage:null},globals:{Notification:FakeNotification}});
+  await f.flush();
+  assert(f.all().some(n=>String(n.textContent||'').includes('Locked-screen push when the app is closed is not supported.')),'honest notification note missing');
+  const enBtn=f.all('button').find(b=>b.textContent==='Enable'&&b.className.includes('primary'));
+  assert(enBtn,'Enable notifications button present');
+  await enBtn.action();await f.flush();
+  assert.equal(perms.requested,1);
+  assert.equal(f.state.preferences.notifications.enabled,true);
+  const doneChk=f.all('input').find(n=>n.dataset.notifKey==='sessionDone');
+  assert(doneChk,'sessionDone switch present');
+  doneChk.checked=false;doneChk.dispatchEvent(new Event('change'));
+  assert.equal(f.state.preferences.notifications.sessionDone,false);
+  f.abort.abort();
+ }
+ // 5. Mobile folders create / collapse / rollup badge + unfoldered bots.
+ {
+  const savedPrefs=[];
+  const f=fixture('bots',{
+   state:{connection:{phase:'ready',message:'Connected'},cached:false,preferences:{},snapshot:{capabilities:{bots:true,bots_bundle:true,bot_folders:true},repositories:[],workspaces:[],sessions:[]}},
+   rpc:req=>{
+    if(req.action==='bots.hub')return {bots:[{id:'b1',name:'Alpha',agent_id:'claude',paused:false},{id:'b2',name:'Beta',agent_id:'claude',paused:false}],items:[{id:'i1',owner_bot_id:'b1',status:'needs_you',title:'Check'}],requests:[],statuses:[],groups:[],folders:[{id:'f1',name:'Ops',bot_ids:['b1'],group_ids:[],collapsed:false}],sessions:[],etag:'e1'};
+    return {};
+   },
+   extraCtx:{savePreferences:p=>{savedPrefs.push(p);Object.assign(f.state.preferences,p);}},
+  });
+  await f.flush();
+  const folderSec=f.find('.bot-folder-section');
+  assert(folderSec,'folder section rendered');
+  assert.equal(folderSec.dataset.folderId,'f1');
+  assert(folderSec.descendants().some(n=>n.className==='orca-bot-needs-count'&&n.textContent==='1'),'rolled-up attention badge missing');
+  const toggleBtn=folderSec.descendants().find(n=>n.className==='bot-folder-toggle');
+  await toggleBtn.action();await f.flush();
+  const collapsedVals=Object.values(f.state.preferences?.collapsedBotFolders||{});
+  assert(collapsedVals.includes(true),`collapsed state persisted: ${JSON.stringify(f.state.preferences)}`);
+  f.abort.abort();
+ }
+ // 6. Full Bot Settings Edit: Automations (one-shot schedule + event rules) & Settings (connector configure, MCP tools, topics, tidy).
+ {
+  const calls=[];
+  const f=fixture('bots',{
+   route:{botId:'b1',tab:'automations'},
+   state:{connection:{phase:'ready',message:'Connected'},cached:false,preferences:{},snapshot:{capabilities:{bots:true,bots_bundle:true,bot_settings_full:true,bot_events:true,bot_oneshot_schedules:true},repositories:[],workspaces:[],sessions:[]}},
+   rpc:req=>{
+    calls.push(req);
+    if(req.action==='bots.workspace')return {bot:{id:'b1',name:'Alpha',agent_id:'claude',paused:false,schedules:[{id:'s1',name:'Once Ping',cron:'',prompt:'hi',enabled:true,once:true,run_at_ms:Date.now()+60000}],mcp_tools:[{id:'t1',name:'Docs',endpoint_url:'https://example.com/mcp',enabled:true}],connectors:{}},items:[],statuses:[{bot_id:'b1',source:'github',enabled:true,state:'connected'}],suggestions:[],offers:[],requests:[],events:[{id:'ev1',source:'github',event:'pr.opened',prompt:'Review',enabled:true}],upcoming:{schedules:[]},sessions:[]};
+    if(req.action==='bots.soul.get')return {content:'SOUL'};
+    if(req.action==='bots.memory.get')return {content:'- fact'};
+    if(req.action==='bots.memory.topics.list')return {topics:[{topic:'deploy',bytes:12,updated_at_ms:1000}]};
+    if(req.action==='bots.memory.tidy.status')return {status:{enabled:false,interval_secs:3600,last_run_ms:1000,last_tidy_id:'td1',undoable:true}};
+    if(req.action==='bots.memory.tidy')return {summary:'Tidied 1 dup'};
+    if(req.action==='bots.memory.tidy.undo')return {content:'- restored'};
+    if(req.action==='bots.tools.list')return {mcp_tools:[{id:'t1',name:'Docs',endpoint_url:'https://example.com/mcp',enabled:true}],composio_connections:[]};
+    if(req.action==='bots.events.set')return {events:req.events};
+    return {};
+   },
+  });
+  await f.flush();
+  const panelBtn=f.all('button').find(b=>b.dataset?.botPanelTrigger==='true');
+  assert(panelBtn,'Bot panel trigger button present');
+  await panelBtn.action();await f.flush();
+  const panelHost=f.root.ownerDocument?f.root.ownerDocument.createElement('div'):f.root;
+  const lastSheet=f.sheets.at(-1);
+  if(typeof lastSheet?.[3]==='function')lastSheet[3](panelHost);
+  else if(lastSheet?.body)panelHost.append(lastSheet.body);
+  await f.flush();
+  const autoTab=panelHost.descendants().find(n=>n.dataset?.botTab==='automations');
+  assert(autoTab,'Automations tab present');
+  await autoTab.action();await f.flush();
+  assert(panelHost.textContent.includes('One-shot'),'one-shot badge missing');
+  assert(panelHost.textContent.includes('Event Rules'),'Event Rules section missing');
+  assert(panelHost.descendants().some(b=>b.tagName==='BUTTON'&&b.textContent==='+ New schedule'),'Add schedule button missing');
+  assert(panelHost.descendants().some(b=>b.tagName==='BUTTON'&&b.textContent==='+ Add rule'),'Add event rule button missing');
+  const setTab=panelHost.descendants().find(n=>n.dataset?.botTab==='settings');
+  assert(setTab,'Settings tab present');
+  await setTab.action();await f.flush();await f.flush();
+  assert(panelHost.descendants().some(b=>b.tagName==='BUTTON'&&b.textContent==='Configure'),'Connector Configure button missing');
+  assert(panelHost.textContent.includes('MCP Tools & Composio'),'MCP Tools section missing');
+  assert(panelHost.textContent.includes('New OAuth sign-ins are completed on Krill desktop.'),'honest OAuth note missing');
+  assert(panelHost.textContent.includes('memory/deploy.md'),'topic memory row missing');
+  const tidyBtn=panelHost.descendants().find(b=>b.tagName==='BUTTON'&&b.textContent==='Run tidy');
+  assert(tidyBtn,'Run tidy button missing');
+  await tidyBtn.action();await f.flush();
+  assert(calls.some(c=>c.action==='bots.memory.tidy'),'bots.memory.tidy RPC not called');
+  assert(panelHost.descendants().some(b=>b.tagName==='BUTTON'&&b.textContent==='Undo tidy'),'Undo tidy button missing');
+  f.abort.abort();
+ }
+ console.log('PASS wave2bRegressions: outbox/boot-recovery/notifications/folders/schedules/events/connectors/MCP/topics/tidy');
+ // 7. Bare URL autolink & angle-bracket autolink & parallel turn rich rendering (msg-7894).
+ {
+  const chatSrc=fs.readFileSync(path.join(assets,'screens/chat.js'),'utf8');
+  const appCss=fs.readFileSync(path.join(assets,'app.css'),'utf8');
+  assert(appCss.includes('.chat-md a{color:var(--accent-text);text-decoration:underline;text-underline-offset:.2em;overflow-wrap:anywhere;cursor:pointer;touch-action:manipulation}'),'tappable .chat-md a styling missing');
+  assert(chatSrc.includes('renderRichText(el, replyText, richOptsFor(`parallel:${turn.id}`))'),'parallel turn reply must use renderRichText');
+  const fakeDoc=()=>({
+   createElement(tag){
+    const kids=[],attrs=new Map();
+    const node={tagName:tag.toUpperCase(),className:'',textContent:'',children:kids,append:(...xs)=>kids.push(...xs),setAttribute:(k,v)=>attrs.set(k,String(v)),getAttribute:k=>attrs.get(k)??null,classList:{add(){}},addEventListener(){},descendants(){return kids.flatMap(k=>typeof k==='object'&&k?[k,...(k.descendants?.()||[])]:[]);}};
+    return node;
+   },
+  });
+  const doc=fakeDoc(),el=(tag,txt,cls)=>{const n=doc.createElement(tag);if(txt!==undefined)n.textContent=txt;if(cls)n.className=cls;return n;};
+  const sandbox={KrillMobile:{},console,RegExp,String,Array,Map,Set,Object,Number,Boolean,Math};
+  vm.runInNewContext(chatSrc,sandbox,{filename:'assets/screens/chat.js'});
+  const render=s=>sandbox.KrillMobile.chat.renderRichText(el,s,{t:x=>x});
+  const linksOf=node=>node.descendants().filter(n=>n.tagName==='A').map(a=>({href:a.getAttribute('href'),target:a.getAttribute('target'),rel:a.getAttribute('rel'),cls:a.className,text:a.textContent}));
+  // bare https URL
+  const r1=render('See https://krill.page/docs now');
+  assert.deepEqual(linksOf(r1),[{href:'https://krill.page/docs',target:'_blank',rel:'noopener noreferrer',cls:'chat-link',text:'https://krill.page/docs'}]);
+  // bare URL inside parens with Korean trailing comma
+  const r2=render('(https://github.com/craftowen/krill/releases/tag/v0.5.13, 정식 공개)');
+  assert.deepEqual(linksOf(r2),[{href:'https://github.com/craftowen/krill/releases/tag/v0.5.13',target:'_blank',rel:'noopener noreferrer',cls:'chat-link',text:'https://github.com/craftowen/krill/releases/tag/v0.5.13'}]);
+  // balanced parens URL
+  const r3=render('Docs: https://en.wikipedia.org/wiki/Rust_(programming_language).');
+  assert.deepEqual(linksOf(r3),[{href:'https://en.wikipedia.org/wiki/Rust_(programming_language)',target:'_blank',rel:'noopener noreferrer',cls:'chat-link',text:'https://en.wikipedia.org/wiki/Rust_(programming_language)'}]);
+  // angle-bracket autolink
+  const r4=render('Link: <https://example.com/path?a=1>');
+  assert.deepEqual(linksOf(r4),[{href:'https://example.com/path?a=1',target:'_blank',rel:'noopener noreferrer',cls:'chat-link',text:'https://example.com/path?a=1'}]);
+  // inline code URL NOT linkified
+  const r5=render('Run `https://example.com/code` only');
+  assert.equal(linksOf(r5).length,0,'inline code URL must not be linkified');
+  // javascript:/data: NOT linkified
+  const r6=render('Bad <javascript:alert(1)> and data:text/html,hi');
+  assert.equal(linksOf(r6).length,0,'non-http schemes must not be linkified');
+  console.log('PASS autolinkRegressions: bare URLs, Korean parens comma, balanced parens, angle autolink, inline code exclusion, scheme safety, parallel turn');
+ }
+}
+async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();await imageViewerRegressions();await wave2bRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};
