@@ -54,7 +54,14 @@ impl Shell {
             let lines = settings
                 .copy_context_lines
                 .clamp(1, krill_app_core::commands::MAX_CONTEXT_LINES);
-            let commands = Arc::new(settings.quick_commands);
+            let mut merged_commands = settings.quick_commands;
+            for pq in krill_app_core::plugins::active_quick_commands(cx) {
+                merged_commands.push(QuickCommand {
+                    name: format!("{} [{}]", pq.name, pq.plugin_name),
+                    text: pq.text,
+                });
+            }
+            let commands = Arc::new(merged_commands);
             let (can_inject, can_copy, chat_view, panel_open) = this
                 .read_with(cx, |s, cx| {
                     let live = s.layout.focused().and_then(|p| s.live.get(&p));

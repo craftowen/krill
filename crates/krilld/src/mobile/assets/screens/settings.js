@@ -97,8 +97,64 @@ M.screens.settings=(root,ctx)=>{
   vocabAdd.addEventListener('submit',ev=>{ev.preventDefault();if(vocabComposing||voiceSaving||!lastCfg||lastSt?.status==='not_installed')return;const w=vocabIn.value.trim();if(!w)return;ctx.act(async()=>{await saveVoice({add_pinned:w});if(!ctx.signal.aborted&&vocabIn.value.trim()===w)vocabIn.value='';});},{signal:ctx.signal});
   function ensureVoice(){const h=voiceHost(),ok=!!h;voiceSec.hidden=!ok;if(ok){if(!voiceLoaded||voiceTargetId!==(h.id??null))loadVoice();}else{voiceGen++;voiceBusy=false;voiceSaving=false;voiceLoaded=false;voiceTargetId=null;lastSt=null;lastCfg=null;voiceReload.disabled=false;clearVoiceBody();}}
 
-  function syncSettings(){const hosts=ctx.getConnections?.()||[];text(deskCount,hosts.length?`${hosts.filter(h=>h.connection?.phase==='ready').length}/${hosts.length}`:'0');deskEmpty.hidden=hosts.length>0;sync(deskCards,hosts.map(hostRow));for(const [id,e] of hostRows)if(!hosts.some(h=>h.id===id)){e.card.remove();hostRows.delete(id);}ensureVoice();}
-  syncSettings();updateSettings=syncSettings;list.append(voiceSec);
+  function syncSettings(){const hosts=ctx.getConnections?.()||[];text(deskCount,hosts.length?`${hosts.filter(h=>h.connection?.phase==='ready').length}/${hosts.length}`:'0');deskEmpty.hidden=hosts.length>0;sync(deskCards,hosts.map(hostRow));for(const [id,e] of hostRows)if(!hosts.some(h=>h.id===id)){e.card.remove();hostRows.delete(id);}ensureVoice();ensurePlugins();}
+
+  // 3.5) Plugins disclosure card (read-only install/consent, toggle enabled plugins)
+  let pluginsOpen=false,pluginsBusy=false,pluginsData=null,pluginsTargetId=null,pluginsGen=0;
+  const pluginsSec=el('section',undefined,'settings-group settings-disclosure me-plugins-section');
+  const pluginsPanelId='plugins-settings-panel';
+  const pluginsSub=el('small',t('{0} installed',0),'muted settings-disclosure-sub');
+  const pluginsIcon=el('span',undefined,'settings-disclosure-icon');pluginsIcon.append(icon('terminal'));
+  const pluginsCopy=el('span',undefined,'settings-disclosure-copy');pluginsCopy.append(el('strong',t('Plugins')),pluginsSub);
+  const pluginsCaret=el('span',undefined,'settings-disclosure-caret');pluginsCaret.append(icon('chevronDown'));
+  const pluginsTrigger=button('',()=>{pluginsOpen=!pluginsOpen;syncPluginsDisclosure();if(pluginsOpen)loadPlugins(false);},'settings-disclosure-trigger');
+  pluginsTrigger.append(pluginsIcon,pluginsCopy,pluginsCaret);
+  pluginsTrigger.setAttribute('aria-controls',pluginsPanelId);
+  pluginsTrigger.setAttribute('aria-expanded','false');
+  pluginsTrigger.setAttribute('aria-label',t('Plugins'));
+  const pluginsBox=el('div',undefined,'settings-disclosure-body plugins-settings-card');
+  pluginsBox.id=pluginsPanelId;pluginsBox.hidden=true;
+  const pluginsHeadRow=el('div',undefined,'setting-row'),pluginsMeta=el('small',t('Manage installation and consent in desktop Settings → Plugins.'),'muted'),pluginsReload=button(t('Refresh'),()=>loadPlugins(true),'icon-button refresh-button','activity');
+  pluginsHeadRow.append(pluginsMeta,pluginsReload);
+  const pluginsListEl=el('div',undefined,'plugins-mobile-list');
+  pluginsBox.append(pluginsHeadRow,pluginsListEl);
+  pluginsSec.append(pluginsTrigger,pluginsBox);
+  const syncPluginsDisclosure=()=>{pluginsTrigger.setAttribute('aria-expanded',String(pluginsOpen));pluginsSec.classList.toggle('is-open',pluginsOpen);pluginsBox.hidden=!pluginsOpen;};
+  const drawPlugins=(data)=>{
+   pluginsData=data;
+   const items=Array.isArray(data?.plugins)?data.plugins:[];
+   const active=Number(data?.active_count??0),installed=Number(data?.installed_count??items.length),sysOn=data?.system_enabled!==false;
+   text(pluginsSub,!sysOn?t('Plugins off'):active>0?`${t('{0} active plugins',active)} · ${t('{0} installed',installed)}`:t('{0} installed',installed));
+   pluginsTrigger.setAttribute('aria-label',`${t('Plugins')} · ${pluginsSub.textContent}`);
+   pluginsListEl.replaceChildren();
+   if(!items.length){pluginsListEl.append(el('p',t('No plugins installed.'),'muted'));return;}
+   for(const p of items){
+    const row=el('div',undefined,'setting-row plugin-mobile-row'),info=el('div',undefined,'plugin-mobile-info');
+    info.style.display='flex';info.style.flexDirection='column';info.style.gap='2px';info.style.minWidth='0';
+    const title=el('strong',`${p.name||p.key}`);
+    const statusText=p.load_error?`${t('Error')}: ${p.load_error}`:p.consent_state==='pending'?t('Pending approval'):p.enabled&&sysOn?t('Active'):t('Disabled');
+    const sub=el('small',`v${p.version||''} · ${p.execution||''} · ${statusText}`,'muted');
+    info.append(title,sub);
+    const chk=el('input',undefined,'ios-switch');
+    chk.type='checkbox';chk.checked=!!p.enabled;chk.disabled=pluginsBusy||p.consent_state==='pending'||!sysOn;
+    chk.setAttribute('aria-label',`${p.name||p.key}`);
+    chk.addEventListener('change',()=>{const next=chk.checked;ctx.act(async()=>{const h=voiceHost();if(!h)return;pluginsBusy=true;try{const res=await voiceRpcFor(h,{action:'plugins.set_enabled',plugin_key:p.key,enabled:next});pluginsBusy=false;if(!ctx.signal.aborted&&res)drawPlugins(res);}catch(e){pluginsBusy=false;chk.checked=!next;throw e;}});},{signal:ctx.signal});
+    row.append(info,chk);
+    pluginsListEl.append(row);
+   }
+  };
+  const loadPlugins=async(reload=false)=>{
+   const h=voiceHost();if(!h)return;
+   const gen=++pluginsGen;pluginsBusy=true;pluginsReload.disabled=true;
+   try{const res=await voiceRpcFor(h,{action:reload?'plugins.reload':'plugins.list'});if(ctx.signal.aborted||gen!==pluginsGen)return;pluginsBusy=false;if(res)drawPlugins(res);}catch{}finally{if(gen===pluginsGen){pluginsBusy=false;pluginsReload.disabled=false;}}
+  };
+  function ensurePlugins(){
+   const h=voiceHost(),ok=!!h;pluginsSec.hidden=!ok;
+   if(!ok){pluginsTargetId=null;pluginsData=null;return;}
+   if(h.snapshot?.plugins&&(!pluginsData||pluginsTargetId!==(h.id??null))){pluginsTargetId=h.id??null;drawPlugins(h.snapshot.plugins);}
+   else if(pluginsTargetId!==(h.id??null)){pluginsTargetId=h.id??null;loadPlugins(false);}
+  }
+  syncSettings();updateSettings=syncSettings;list.append(voiceSec,pluginsSec);
 
   // 4) Preferences section
   list.append(sectionHead('Preferences'));

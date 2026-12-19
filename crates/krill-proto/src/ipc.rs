@@ -108,6 +108,12 @@ pub const FEATURES: u64 = crate::screen::FEAT_HISTORY_VIEW
     | FEAT_BOTS;
 // 기능 비트는 서로 겹치면 안 된다(2026-10-15 번호 충돌 사고 방지). 비트가 모두 다르면 합의 1 비트 수가 항목 수와 같다.
 const _: () = assert!(FEATURES.count_ones() == 64);
+/// Extended feature bitmask negotiated via optional `KFE1` trailing tag in `ServerHello` /
+/// `ClientHello` (added after all 64 primary `FEATURES` bits were allocated).
+pub const EXT_FEAT_PLUGINS: u64 = 1 << 0;
+/// All extended feature bits supported by this build.
+pub const EXT_FEATURES: u64 = EXT_FEAT_PLUGINS;
+const _: () = assert!(EXT_FEATURES.is_power_of_two());
 /// 프레임 최대 길이(`len` 값 기준).
 pub const MAX_FRAME: usize = 1 << 20;
 /// [`ClientHello::name`] 최대 바이트.
@@ -163,15 +169,27 @@ pub enum ClientRole {
 pub struct Negotiated {
     pub proto: u16,
     pub features: u64,
+    pub ext_features: u64,
 }
 
 /// 겹치는 최대 버전과 feature 교집합. 겹치는 버전이 없으면 `None`.
 pub fn negotiate(server: &ServerHello, client: &ClientHello) -> Option<Negotiated> {
+    negotiate_ext(server, 0, client, 0)
+}
+
+/// Negotiates protocol version, primary 64-bit features, and `KFE1` extended feature bits.
+pub fn negotiate_ext(
+    server: &ServerHello,
+    server_ext: u64,
+    client: &ClientHello,
+    client_ext: u64,
+) -> Option<Negotiated> {
     let lo = server.proto_min.max(client.proto_min);
     let hi = server.proto_max.min(client.proto_max);
     (lo <= hi).then_some(Negotiated {
         proto: hi,
         features: server.features & client.features,
+        ext_features: server_ext & client_ext,
     })
 }
 
@@ -231,12 +249,29 @@ impl ServerHello {
         daemon: DaemonIdentity,
         machine: Option<MachineIdentity>,
     ) -> Result<Vec<u8>, Error> {
+        self.encode_with_identities_and_ext(Some(daemon), machine, 0)
+    }
+
+    /// Appends optional `KDI1`, `KMI1`, and `KFE1` (extended features) tail tags after
+    /// the frozen postcard `ServerHello` body. Legacy decoders ignore unknown trailing tags.
+    pub fn encode_with_identities_and_ext(
+        &self,
+        daemon: Option<DaemonIdentity>,
+        machine: Option<MachineIdentity>,
+        ext_features: u64,
+    ) -> Result<Vec<u8>, Error> {
         let mut body = postcard::to_stdvec(self).map_err(Error::Codec)?;
-        body.extend_from_slice(b"KDI1");
-        body.extend(postcard::to_stdvec(&daemon).map_err(Error::Codec)?);
-        if let Some(machine) = machine {
-            body.extend_from_slice(b"KMI1");
-            body.extend(postcard::to_stdvec(&machine).map_err(Error::Codec)?);
+        if let Some(daemon) = daemon {
+            body.extend_from_slice(b"KDI1");
+            body.extend(postcard::to_stdvec(&daemon).map_err(Error::Codec)?);
+            if let Some(machine) = machine {
+                body.extend_from_slice(b"KMI1");
+                body.extend(postcard::to_stdvec(&machine).map_err(Error::Codec)?);
+            }
+        }
+        if ext_features != 0 {
+            body.extend_from_slice(b"KFE1");
+            body.extend_from_slice(&ext_features.to_le_bytes());
         }
         encode_frame(kind::SERVER_HELLO, &body)
     }
@@ -267,23 +302,36 @@ impl ServerHello {
         kind: u8,
         body: &[u8],
     ) -> Result<(Self, Option<DaemonIdentity>, Option<MachineIdentity>), Error> {
+        let (hello, daemon, machine, _) = Self::decode_with_extensions(kind, body)?;
+        Ok((hello, daemon, machine))
+    }
+
+    /// Decodes `ServerHello` along with optional `KDI1`, `KMI1`, and `KFE1` tail tags.
+    pub fn decode_with_extensions(
+        kind: u8,
+        body: &[u8],
+    ) -> Result<(Self, Option<DaemonIdentity>, Option<MachineIdentity>, u64), Error> {
         if kind != kind::SERVER_HELLO {
             return Err(Error::UnexpectedKind {
                 want: kind::SERVER_HELLO,
                 got: kind,
             });
         }
-        let (hello, tail) = postcard::take_from_bytes(body).map_err(Error::Codec)?;
-        let Some(tail) = tail.strip_prefix(b"KDI1") else {
-            return Ok((hello, None, None));
-        };
-        let (daemon, tail) = postcard::take_from_bytes(tail).map_err(Error::Codec)?;
-        let machine = tail
-            .strip_prefix(b"KMI1")
-            .map(|tail| postcard::take_from_bytes::<MachineIdentity>(tail).map(|(id, _)| id))
-            .transpose()
-            .map_err(Error::Codec)?;
-        Ok((hello, Some(daemon), machine))
+        let (hello, mut tail) = postcard::take_from_bytes(body).map_err(Error::Codec)?;
+        let mut daemon = None;
+        let mut machine = None;
+        if let Some(after_kdi) = tail.strip_prefix(b"KDI1") {
+            let (d, rest) = postcard::take_from_bytes(after_kdi).map_err(Error::Codec)?;
+            daemon = Some(d);
+            tail = rest;
+            if let Some(after_kmi) = tail.strip_prefix(b"KMI1") {
+                let (m, rest) = postcard::take_from_bytes(after_kmi).map_err(Error::Codec)?;
+                machine = Some(m);
+                tail = rest;
+            }
+        }
+        let ext_features = decode_kfe1_tail(tail)?;
+        Ok((hello, daemon, machine, ext_features))
     }
 }
 
@@ -293,6 +341,17 @@ impl ClientHello {
         encode(kind::CLIENT_HELLO, self)
     }
 
+    /// Encodes `ClientHello` with an optional `KFE1` extended feature bitmask tail.
+    /// Legacy `ClientHello::decode` ignores trailing bytes beyond the postcard struct.
+    pub fn encode_with_ext(&self, ext_features: u64) -> Result<Vec<u8>, Error> {
+        let mut body = postcard::to_stdvec(self).map_err(Error::Codec)?;
+        if ext_features != 0 {
+            body.extend_from_slice(b"KFE1");
+            body.extend_from_slice(&ext_features.to_le_bytes());
+        }
+        encode_frame(kind::CLIENT_HELLO, &body)
+    }
+
     pub fn decode(kind: u8, body: &[u8]) -> Result<Self, Error> {
         let h: Self = decode(kind::CLIENT_HELLO, kind, body)?;
         if h.name.len() > NAME_MAX {
@@ -300,6 +359,33 @@ impl ClientHello {
         }
         Ok(h)
     }
+
+    /// Decodes `ClientHello` plus an optional `KFE1` extended feature bitmask tail.
+    pub fn decode_with_ext(kind: u8, body: &[u8]) -> Result<(Self, u64), Error> {
+        if kind != kind::CLIENT_HELLO {
+            return Err(Error::UnexpectedKind {
+                want: kind::CLIENT_HELLO,
+                got: kind,
+            });
+        }
+        let (h, tail): (Self, &[u8]) = postcard::take_from_bytes(body).map_err(Error::Codec)?;
+        if h.name.len() > NAME_MAX {
+            return Err(Error::TooLong(h.name.len()));
+        }
+        let ext = decode_kfe1_tail(tail)?;
+        Ok((h, ext))
+    }
+}
+
+fn decode_kfe1_tail(tail: &[u8]) -> Result<u64, Error> {
+    let Some(after) = tail.strip_prefix(b"KFE1") else {
+        return Ok(0);
+    };
+    let bytes: [u8; 8] = after
+        .get(..8)
+        .and_then(|slice| slice.try_into().ok())
+        .ok_or(Error::Codec(postcard::Error::DeserializeUnexpectedEnd))?;
+    Ok(u64::from_le_bytes(bytes))
 }
 
 pub(crate) fn encode<T: Serialize>(kind: u8, v: &T) -> Result<Vec<u8>, Error> {

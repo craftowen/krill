@@ -235,6 +235,7 @@ impl DaemonBotClient {
                 negotiated: krill_proto::ipc::Negotiated {
                     proto: 1,
                     features: FEAT_CONTROL | FEAT_BOTS,
+                    ext_features: 0,
                 },
                 launched: false,
                 holder_status: None,

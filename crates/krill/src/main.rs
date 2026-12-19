@@ -44,6 +44,7 @@ mod import;
 mod mobile;
 mod orca_import;
 mod orchestration;
+mod plugins;
 mod remote;
 mod schedule;
 mod search;
@@ -90,6 +91,7 @@ Bots, Orchestration & Automations:
   krill orchestration|orch <cmd>
   krill schedule|automations add/edit/run/rm/list/runs
   krill skills list/get/install
+  krill plugin|plugins ls|validate|inspect|install|enable|disable|rollback|remove|reload|set-master|dev|logs
   krill artifacts|artifact init|lint|share|update|retention|unshare|status|list|delete
 
 Mobile, Hosts & Drop:
@@ -350,6 +352,9 @@ fn run(raw: Vec<std::ffi::OsString>) -> ExitCode {
     if raw.first().is_some_and(|s| s == "skills") {
         return skills::run_skills(&raw[1..]);
     }
+    if raw.first().is_some_and(|s| s == "plugin" || s == "plugins") {
+        return plugins::run(&raw[1..]);
+    }
     if raw.first().is_some_and(|s| s == "handoff") {
         return skills::run_handoff(&raw[1..]);
     }
@@ -410,6 +415,7 @@ fn logged_cli_command(raw: &[std::ffi::OsString]) -> Option<&'static str> {
         "hook" => Some("hook"),
         "import" => Some("import"),
         "mobile" => Some("mobile"),
+        "plugin" | "plugins" => Some("plugin"),
         "statusline" => Some("statusline"),
         "update" => Some("update"),
         _ => None,
@@ -572,6 +578,7 @@ mod tests {
             vec!["import", "--help"],
             vec!["bot", "--help"],
             vec!["skills", "--help"],
+            vec!["plugin", "--help"],
             vec!["handoff", "--help"],
             vec!["reference", "--help"],
             vec!["ports", "--help"],

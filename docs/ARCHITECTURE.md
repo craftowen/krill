@@ -102,6 +102,8 @@ Windows **원격** 호스트(macOS 앱·CLI → Windows PC)는 원격 krill이 �
 
 같은 꼬리의 `KDI1` 페이로드 뒤에는 선택 확장 `KMI1` + 16바이트 `MachineIdentity`가 올 수 있다. `MachineIdentity`는 실제 listen 소켓 옆 `<socket>.machine-id`에 저장하는 설치 단위 난수이며 재시작 뒤에도 유지한다. 프로세스 식별자인 `DaemonIdentity`와 구분한다. 구 디코더는 추가 꼬리를 무시한다. 새 디코더는 알려진 태그의 잘린 페이로드를 거부하고, 없거나 알 수 없는 확장은 신원 미확인으로 둔다. 저장 실패나 손상은 원본을 보존하고 확장을 생략하며 세션 서빙을 계속한다. 머신 설정은 확인한 영구 ID로 접속 경로를 묶으며 기존 세션 투영과 연결 수명은 유지한다. 복사한 설치 상태는 같은 영구 ID를 가질 수 있으므로 물리 하드웨어 식별이나 전송 인증 수단으로 쓰지 않는다.
 
+기본 `features: u64` 64비트가 모두 배정된 뒤에는 `ServerHello`(`KDI1`/`KMI1` 뒤)와 `ClientHello` 뒤에 선택 확장 꼬리 `KFE1` + 8바이트 LE `ext_features: u64`를 붙여 N-1 호환 확장 기능을 협상한다(`EXT_FEAT_PLUGINS = 1 << 0`). 구 디코더는 `KFE1` 꼬리를 무시하며, 새 디코더는 잘린 `KFE1` 페이로드를 거부한다.
+
 | 기능 비트 | 값 | 모듈 |
 |---|---|---|
 | FEAT_SCREEN | `1 << 0` | `krill_proto::screen` |
@@ -215,6 +217,8 @@ OWE-722(MK-159)의 `SetProvisioning`·`GetProvisioning`/`UsageReply::Provisionin
 | `daemon::PONG` | `0x63` | 데몬→클라 (감시 연결만, FEAT_HEARTBEAT, OWE-586) |
 | `bots::BOT_REQ` | `0x48` | 클라→데몬 (FEAT_BOTS 필요) |
 | `bots::BOT_REPLY` | `0x68` | 데몬→클라 (FEAT_BOTS 필요) |
+| `plugins::PLUGIN_REQ` | `0x49` | 클라→데몬 (`KFE1` `EXT_FEAT_PLUGINS` 필요) |
+| `plugins::PLUGIN_REPLY` | `0x69` | 데몬→클라 (`KFE1` `EXT_FEAT_PLUGINS` 필요) |
 
 `term_modes::Modes.flags`는 bit 0 APP_CURSOR, 1 MOUSE_CLICK, 2 MOUSE_DRAG, 3 MOUSE_MOTION, 4 SGR_MOUSE, 5 BRACKETED_PASTE, 6 ALT_SCREEN, 7 ALTERNATE_SCROLL(DEC 1007)을 사용한다. 알 수 없는 비트는 무시한다. 대체 화면에서 마우스 보고가 꺼져 있고 DEC 1007이 켜져 있으면 클라이언트는 휠을 커서 모드에 맞는 위/아래 키로 보낸다.
 

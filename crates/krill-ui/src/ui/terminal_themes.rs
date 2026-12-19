@@ -43,6 +43,35 @@ pub const KRILL_DUSK: &str = "Krill Dusk";
 pub const GITHUB_DARK: &str = "GitHub Dark";
 /// 사용자 가져오기 테마 선택값 접두사(`custom:<id>`).
 pub const CUSTOM_TERMINAL_THEME_PREFIX: &str = "custom:";
+/// 커뮤니티 플러그인 터미널 테마 선택값 접두사(`plugin:<plugin_key>:<theme_id>`).
+pub const PLUGIN_TERMINAL_THEME_PREFIX: &str = "plugin:";
+
+static ACTIVE_PLUGIN_TERMINAL_THEMES: std::sync::OnceLock<
+    std::sync::RwLock<Vec<krill_proto::plugins::rpc::ResolvedPluginTerminalTheme>>,
+> = std::sync::OnceLock::new();
+
+fn plugin_terminal_store()
+-> &'static std::sync::RwLock<Vec<krill_proto::plugins::rpc::ResolvedPluginTerminalTheme>> {
+    ACTIVE_PLUGIN_TERMINAL_THEMES.get_or_init(|| std::sync::RwLock::new(Vec::new()))
+}
+
+/// Replaces the set of active community plugin terminal themes.
+pub fn set_plugin_terminal_themes(
+    themes: &[krill_proto::plugins::rpc::ResolvedPluginTerminalTheme],
+) {
+    if let Ok(mut guard) = plugin_terminal_store().write() {
+        *guard = themes.to_vec();
+    }
+}
+
+/// Lists all currently active community plugin terminal themes.
+#[must_use]
+pub fn plugin_terminal_themes() -> Vec<krill_proto::plugins::rpc::ResolvedPluginTerminalTheme> {
+    plugin_terminal_store()
+        .read()
+        .map(|guard| guard.clone())
+        .unwrap_or_default()
+}
 /// 사용자 가져오기 테마 최대 보관 개수(Orca `MAX_TERMINAL_CUSTOM_THEMES`).
 pub const MAX_TERMINAL_CUSTOM_THEMES: usize = 200;
 
@@ -1365,6 +1394,14 @@ pub fn resolve_terminal_theme(
     if trimmed.is_empty() {
         return None;
     }
+    if trimmed.starts_with(PLUGIN_TERMINAL_THEME_PREFIX)
+        && let Ok(guard) = plugin_terminal_store().read()
+        && let Some(found) = guard
+            .iter()
+            .find(|p| p.selection_key.eq_ignore_ascii_case(trimmed))
+    {
+        return Some(found.theme);
+    }
     if let Some(custom_id) = trimmed.strip_prefix(CUSTOM_TERMINAL_THEME_PREFIX)
         && let Some(found) = custom_themes
             .iter()
@@ -1388,6 +1425,14 @@ pub fn terminal_theme_display_label(
     custom_themes: &[CustomTerminalTheme],
 ) -> String {
     let trimmed = selection.trim();
+    if trimmed.starts_with(PLUGIN_TERMINAL_THEME_PREFIX)
+        && let Ok(guard) = plugin_terminal_store().read()
+        && let Some(found) = guard
+            .iter()
+            .find(|p| p.selection_key.eq_ignore_ascii_case(trimmed))
+    {
+        return found.title.clone();
+    }
     if let Some(custom_id) = trimmed.strip_prefix(CUSTOM_TERMINAL_THEME_PREFIX)
         && let Some(found) = custom_themes
             .iter()

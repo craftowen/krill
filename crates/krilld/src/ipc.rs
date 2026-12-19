@@ -290,16 +290,16 @@ fn daemon_identity() -> Option<ipc::DaemonIdentity> {
 pub fn handshake(s: &mut UnixStream, hello: &ServerHello) -> io::Result<(ClientHello, Negotiated)> {
     s.set_read_timeout(Some(HELLO_TIMEOUT))?;
     s.set_write_timeout(Some(HELLO_TIMEOUT))?;
-    let frame = match daemon_identity() {
-        Some(identity) => {
-            hello.encode_with_identities(identity, MACHINE_IDENTITY.get().copied().flatten())?
-        }
-        None => hello.encode()?,
-    };
+    let frame = hello.encode_with_identities_and_ext(
+        daemon_identity(),
+        MACHINE_IDENTITY.get().copied().flatten(),
+        ipc::EXT_FEATURES,
+    )?;
     s.write_all(&frame)?;
     let (kind, body) = ipc::read_frame(s)?.ok_or(io::ErrorKind::UnexpectedEof)?;
-    let client = ClientHello::decode(kind, &body)?;
-    let n = ipc::negotiate(hello, &client).ok_or(ipc::Error::Incompatible)?;
+    let (client, client_ext) = ClientHello::decode_with_ext(kind, &body)?;
+    let n = ipc::negotiate_ext(hello, ipc::EXT_FEATURES, &client, client_ext)
+        .ok_or(ipc::Error::Incompatible)?;
     // macOS는 피어가 이미 닫은 소켓의 setsockopt를 EINVAL로 거부한다(OWE-487). 협상은 끝났고 닫힘은 다음
     // 읽기에서 EOF로 드러나므로 실패로 보지 않는다.
     s.set_read_timeout(None).ok();

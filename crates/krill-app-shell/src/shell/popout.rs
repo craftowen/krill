@@ -1907,6 +1907,54 @@ impl Shell {
                     .items_center()
                     .flex_none()
                     .gap_2()
+                    .children({
+                        let items = krill_app_core::plugins::active_status_bar_items(cx);
+                        let plugin_weak = cx.weak_entity();
+                        items.into_iter().enumerate().map(move |(idx, item)| {
+                            let tone_color = match item.tone {
+                                krill_proto::plugins::manifest::StatusBarTone::Neutral => {
+                                    p.muted_foreground
+                                }
+                                krill_proto::plugins::manifest::StatusBarTone::Accent => p.primary,
+                                krill_proto::plugins::manifest::StatusBarTone::Warning => p.warning,
+                                krill_proto::plugins::manifest::StatusBarTone::Success => p.success,
+                                krill_proto::plugins::manifest::StatusBarTone::Danger => {
+                                    p.destructive
+                                }
+                            };
+                            let id = format!("status-plugin-item-{idx}");
+                            let tip = item
+                                .tooltip
+                                .clone()
+                                .unwrap_or_else(|| format!("{}: {}", item.plugin_name, item.text));
+                            let plugin_key = item.plugin_key.clone();
+                            let command_id = item.command_id.clone();
+                            let weak = plugin_weak.clone();
+                            let btn = Button::new(gpui::ElementId::Name(id.clone().into()))
+                                .label(item.text.clone())
+                                .ghost()
+                                .xsmall()
+                                .h(ui::STATUS_BAR_BUTTON_HEIGHT)
+                                .text_color(tone_color)
+                                .debug_selector(move || id.clone())
+                                .when_some(command_id, move |b, cid| {
+                                    let pkey = plugin_key.clone();
+                                    let w = weak.clone();
+                                    b.on_click(move |_, window, cx| {
+                                        w.update(cx, |this, cx| {
+                                            this.run_plugin_command(&pkey, &cid, window, cx);
+                                        })
+                                        .ok();
+                                    })
+                                });
+                            ui::button_with_tooltip_when(
+                                tooltips_on,
+                                btn,
+                                format!("status-plugin-item-{idx}"),
+                                tip,
+                            )
+                        })
+                    })
                     .children(krill_app_core::recording::warning(self.recording, cx))
                     .children({
                         let sending_count = self.paste_queue.sending_remote_count();
