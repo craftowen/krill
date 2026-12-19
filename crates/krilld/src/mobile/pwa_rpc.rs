@@ -1657,6 +1657,17 @@ enum Action {
     VoiceStreamCancel {
         stream_id: String,
     },
+    #[serde(rename = "plugins.list")]
+    PluginsList {},
+    #[serde(rename = "plugins.set_enabled")]
+    PluginsSetEnabled {
+        plugin_key: String,
+        enabled: bool,
+        #[serde(default)]
+        approve_fingerprint: Option<String>,
+    },
+    #[serde(rename = "plugins.reload")]
+    PluginsReload {},
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -4959,6 +4970,42 @@ impl Backend {
                 self.voice_service().stream_cancel(&stream_id)?;
                 Ok(json!({"ok": true}))
             }
+            Action::PluginsList {} => Ok(self.snapshot_plugins_summary()),
+            Action::PluginsSetEnabled {
+                plugin_key,
+                enabled,
+                approve_fingerprint,
+            } => {
+                if plugin_key.trim().is_empty() || plugin_key.len() > 130 {
+                    return Err(invalid());
+                }
+                let reg = self.registry.upgrade().ok_or_else(invalid)?;
+                match reg.on_plugin_rpc(krill_proto::plugins::rpc::PluginRpcRequest::SetEnabled {
+                    plugin_key,
+                    enabled,
+                    approve_fingerprint,
+                }) {
+                    krill_proto::plugins::rpc::PluginRpcReply::Snapshot(_) => {
+                        Ok(self.snapshot_plugins_summary())
+                    }
+                    krill_proto::plugins::rpc::PluginRpcReply::Error { message, .. } => {
+                        Err(io::Error::new(io::ErrorKind::InvalidInput, message))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::PluginsReload {} => {
+                let reg = self.registry.upgrade().ok_or_else(invalid)?;
+                match reg.on_plugin_rpc(krill_proto::plugins::rpc::PluginRpcRequest::Reload) {
+                    krill_proto::plugins::rpc::PluginRpcReply::Snapshot(_) => {
+                        Ok(self.snapshot_plugins_summary())
+                    }
+                    krill_proto::plugins::rpc::PluginRpcReply::Error { message, .. } => {
+                        Err(io::Error::new(io::ErrorKind::InvalidInput, message))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
             Action::VoiceFeedback {
                 before,
                 after,
@@ -6419,12 +6466,91 @@ impl Backend {
             .resolve_swr(&catalog.icon_targets(), self.dir.as_deref());
         let mut data = json!({"sessions":cards,"orchestration":self.orchestration()?,
             "bots":self.snapshot_bots_summary()?,
+            "plugins":self.snapshot_plugins_summary(),
             "repositories":catalog.repositories_json_with_icons(&repo_icons),"workspaces":catalog.workspaces_json_with_icons(&workspace_titles, &ranks, &awake, &repo_icons),"truncated":truncated,
-            "capabilities":{"snapshot_groups":true,"session_create":true,"session_close":true,"workspace_create":true,"worktree_create":true,"hybrid_chat":true,"chat_tail":true,"chat_push":true,"chat_interrupt":true,"live_prompt_reply":true,"prompt_steer":true,"quick_commands":true,"command_catalog":true,"mention_files":true,"composer_models":true,"chat_composer":true,"model_set":cfg!(unix),"change_feed":true,"drop":true,"file_attachments":true,"bots":true,"bots_item_waiting":true,"bots_bundle":true,"repo_icons":true},
-            "quick_commands":quick_commands_json(self.dir.as_deref()),
+            "capabilities":{"snapshot_groups":true,"session_create":true,"session_close":true,"workspace_create":true,"worktree_create":true,"hybrid_chat":true,"chat_tail":true,"chat_push":true,"chat_interrupt":true,"live_prompt_reply":true,"prompt_steer":true,"quick_commands":true,"command_catalog":true,"mention_files":true,"composer_models":true,"chat_composer":true,"model_set":cfg!(unix),"change_feed":true,"drop":true,"file_attachments":true,"bots":true,"bots_item_waiting":true,"bots_bundle":true,"repo_icons":true,"plugins":true},
+            "quick_commands":self.merged_quick_commands_json(),
             "host":self.host,"agents":agents_value});
         bound_snapshot_payload(&mut data);
         Ok(data)
+    }
+    fn snapshot_plugins_summary(&self) -> Value {
+        let Some(dir) = self.dir.as_deref() else {
+            return json!({"system_enabled":true,"installed_count":0,"active_count":0,"error_count":0,"plugins":[]});
+        };
+        // Strictly lazy: skip initializing PluginsManager if no lockfile exists yet.
+        if !krill_proto::plugins::plugins_lockfile_path(dir).exists() {
+            return json!({"system_enabled":true,"installed_count":0,"active_count":0,"error_count":0,"plugins":[]});
+        }
+        let Some(mgr) = self.registry.upgrade().and_then(|r| r.plugins_manager()) else {
+            return json!({"system_enabled":true,"installed_count":0,"active_count":0,"error_count":0,"plugins":[]});
+        };
+        let snap = mgr.snapshot();
+        let active_count = snap
+            .plugins
+            .iter()
+            .filter(|p| {
+                snap.system_enabled
+                    && p.enabled
+                    && p.consent_state
+                        == krill_proto::plugins::consent::PluginConsentState::Approved
+                    && p.load_error.is_none()
+            })
+            .count();
+        let error_count = snap
+            .plugins
+            .iter()
+            .filter(|p| p.load_error.is_some())
+            .count();
+        let items: Vec<Value> = snap
+            .plugins
+            .iter()
+            .take(64)
+            .map(|p| {
+                json!({
+                    "key": p.key,
+                    "name": p.name,
+                    "version": p.version,
+                    "execution": p.execution.as_str(),
+                    "enabled": p.enabled,
+                    "consent_state": p.consent_state,
+                    "consent_fingerprint": p.consent_fingerprint,
+                    "load_error": p.load_error,
+                    "summary": p.summary,
+                })
+            })
+            .collect();
+        json!({
+            "system_enabled": snap.system_enabled,
+            "revision": snap.revision,
+            "installed_count": snap.plugins.len(),
+            "active_count": active_count,
+            "error_count": error_count,
+            "plugins": items,
+            "keybinding_conflicts": snap.keybinding_conflicts.len(),
+        })
+    }
+    fn merged_quick_commands_json(&self) -> Value {
+        let mut arr = match quick_commands_json(self.dir.as_deref()) {
+            Value::Array(items) => items,
+            _ => Vec::new(),
+        };
+        if let Some(dir) = self.dir.as_deref()
+            && krill_proto::plugins::plugins_lockfile_path(dir).exists()
+            && let Some(mgr) = self.registry.upgrade().and_then(|r| r.plugins_manager())
+        {
+            let snap = mgr.snapshot();
+            for qc in snap.active_quick_commands.into_iter().take(32) {
+                arr.push(json!({
+                    "name": qc.name,
+                    "text": qc.text,
+                    "plugin_key": qc.plugin_key,
+                    "plugin_name": qc.plugin_name,
+                    "read_only": true,
+                }));
+            }
+        }
+        Value::Array(arr)
     }
     fn orchestration(&self) -> io::Result<Value> {
         let store = self

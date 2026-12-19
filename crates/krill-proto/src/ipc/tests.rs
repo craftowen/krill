@@ -92,7 +92,8 @@ fn negotiate_picks_highest_common_version_and_feature_intersection() {
         negotiate(&server, &old),
         Some(Negotiated {
             proto: 1,
-            features: 0b0010
+            features: 0b0010,
+            ext_features: 0,
         })
     );
     // 같은 세대, 데몬이 모르는 feature 비트는 버린다
@@ -105,7 +106,8 @@ fn negotiate_picks_highest_common_version_and_feature_intersection() {
         negotiate(&server, &same),
         Some(Negotiated {
             proto: 2,
-            features: 0b0110
+            features: 0b0110,
+            ext_features: 0,
         })
     );
     // N-2 이하·미래 전용 클라이언트는 겹치지 않는다
@@ -154,7 +156,8 @@ fn trailing_fields_are_ignored() {
         negotiate(&server_hello(), &got),
         Some(Negotiated {
             proto: 1,
-            features: server_hello().features
+            features: server_hello().features,
+            ext_features: 0,
         })
     );
 }
@@ -478,6 +481,8 @@ fn client_channel_kinds() -> Vec<(&'static str, u8)> {
         ("daemon::PONG", crate::daemon::PONG),
         ("bots::BOT_REQ", crate::bots::BOT_REQ),
         ("bots::BOT_REPLY", crate::bots::BOT_REPLY),
+        ("plugins::PLUGIN_REQ", crate::plugins::PLUGIN_REQ),
+        ("plugins::PLUGIN_REPLY", crate::plugins::PLUGIN_REPLY),
     ]
 }
 
@@ -620,6 +625,47 @@ fn machine_identity_tail_preserves_legacy_decoders_and_epoch() {
         ServerHello::decode_with_identities(kind, &body).unwrap(),
         (server_hello(), None, None)
     );
+}
+
+#[test]
+fn kfe1_extended_features_tail_preserves_n_minus_1_compatibility() {
+    let epoch = DaemonIdentity([5; 16]);
+    let machine = MachineIdentity([9; 16]);
+    let s_frame = server_hello()
+        .encode_with_identities_and_ext(Some(epoch), Some(machine), EXT_FEATURES)
+        .unwrap();
+    let (sk, sbody) = frame(&s_frame);
+    // Legacy decoders still read ServerHello, KDI1, and KMI1 cleanly.
+    assert_eq!(ServerHello::decode(sk, &sbody).unwrap(), server_hello());
+    assert_eq!(
+        ServerHello::decode_with_identities(sk, &sbody).unwrap(),
+        (server_hello(), Some(epoch), Some(machine))
+    );
+    assert_eq!(
+        ServerHello::decode_with_extensions(sk, &sbody).unwrap(),
+        (server_hello(), Some(epoch), Some(machine), EXT_FEATURES)
+    );
+    // Truncated KFE1 payload must be rejected.
+    assert!(ServerHello::decode_with_extensions(sk, &sbody[..sbody.len() - 1]).is_err());
+
+    let c_frame = client_hello_v1().encode_with_ext(EXT_FEAT_PLUGINS).unwrap();
+    let (ck, cbody) = frame(&c_frame);
+    // Legacy ClientHello::decode ignores KFE1 tail.
+    assert_eq!(ClientHello::decode(ck, &cbody).unwrap(), client_hello_v1());
+    assert_eq!(
+        ClientHello::decode_with_ext(ck, &cbody).unwrap(),
+        (client_hello_v1(), EXT_FEAT_PLUGINS)
+    );
+    assert!(ClientHello::decode_with_ext(ck, &cbody[..cbody.len() - 1]).is_err());
+
+    let neg = negotiate_ext(
+        &server_hello(),
+        EXT_FEATURES,
+        &client_hello_v1(),
+        EXT_FEAT_PLUGINS,
+    )
+    .unwrap();
+    assert_eq!(neg.ext_features, EXT_FEAT_PLUGINS);
 }
 
 #[test]

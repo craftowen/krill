@@ -1,0 +1,49 @@
+{
+  "$schema": "../krill-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "data",
+  "id": "example-ocean-theme",
+  "name": "Ocean Horizon Pack",
+  "version": "1.0.0",
+  "description": "Sample Tier 0 (data) plugin contributing dark/light app UI themes, a terminal ANSI theme, a Japanese language pack, and an agent skill.",
+  "author": { "name": "Krill Community Examples" },
+  "license": "MIT",
+  "engines": {
+    "krill": ">=0.5.0"
+  },
+  "contributes": {
+    "themes": [
+      {
+        "id": "ocean-dark",
+        "title": "Ocean Horizon Dark",
+        "path": "themes/ocean-dark.json"
+      },
+      {
+        "id": "ocean-light",
+        "title": "Ocean Horizon Light",
+        "path": "themes/ocean-light.json"
+      }
+    ],
+    "terminalThemes": [
+      {
+        "id": "ocean-terminal",
+        "title": "Ocean Horizon Terminal",
+        "path": "themes/ocean-terminal.json"
+      }
+    ],
+    "languagePacks": [
+      {
+        "locale": "ja",
+        "displayName": "日本語 (Sample)",
+        "path": "locales/ja.json"
+      }
+    ],
+    "skills": [
+      {
+        "id": "ocean-code-review",
+        "title": "Ocean Structured Code Review",
+        "path": "skills/ocean-code-review.md"
+      }
+    ]
+  }
+}

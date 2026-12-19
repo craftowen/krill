@@ -329,6 +329,7 @@ pub struct Registry {
     mobile: OnceLock<Arc<crate::mobile::gateway::Gateway>>,
     self_ref: OnceLock<std::sync::Weak<Self>>,
     bots: OnceLock<Arc<crate::bots::BotsManager>>,
+    plugins: OnceLock<Arc<crate::plugins::PluginsManager>>,
     bots_boot_started: OnceLock<()>,
     worker_boot_started: OnceLock<()>,
     voice: OnceLock<Arc<crate::voice::VoiceService>>,
@@ -440,6 +441,7 @@ impl Registry {
             mobile: OnceLock::new(),
             self_ref: OnceLock::new(),
             bots: OnceLock::new(),
+            plugins: OnceLock::new(),
             bots_boot_started: OnceLock::new(),
             worker_boot_started: OnceLock::new(),
             voice: OnceLock::new(),
@@ -1535,6 +1537,39 @@ impl Registry {
                 Err(krill_proto::ipc::Error::BadLength(bytes)) => {
                     BotRpcResponse::Error(krill_proto::orchestration::frame_limit_error(bytes))
                         .encode()?
+                }
+                Err(e) => return Err(e.into()),
+            };
+            return s.write_all(&frame);
+        }
+        if k == krill_proto::plugins::PLUGIN_REQ && n.ext_features & ipc::EXT_FEAT_PLUGINS != 0 {
+            use krill_proto::plugins::rpc::{PluginRpcReply, PluginRpcRequest};
+            let req = krill_proto::plugins::decode_request(k, &body)?;
+            let is_observer = role == Role::Observer;
+            let read_only = matches!(
+                req,
+                PluginRpcRequest::List
+                    | PluginRpcRequest::GetLogs { .. }
+                    | PluginRpcRequest::InspectSource { .. }
+                    | PluginRpcRequest::ReadLanguagePack { .. }
+                    | PluginRpcRequest::ReadSkill { .. }
+            );
+            let reply = if !peer.scope.full() || (is_observer && !read_only) {
+                peer.deny("plugins", &self.audit);
+                PluginRpcReply::Error {
+                    code: "permission_denied".to_owned(),
+                    message: "permission denied".to_owned(),
+                }
+            } else {
+                self.on_plugin_rpc(req)
+            };
+            let frame = match krill_proto::plugins::encode_reply(&reply) {
+                Ok(f) => f,
+                Err(krill_proto::ipc::Error::BadLength(bytes)) => {
+                    krill_proto::plugins::encode_reply(&PluginRpcReply::Error {
+                        code: "frame_too_large".to_owned(),
+                        message: krill_proto::orchestration::frame_limit_error(bytes),
+                    })?
                 }
                 Err(e) => return Err(e.into()),
             };
@@ -6624,6 +6659,30 @@ impl Registry {
         }
         let sid = id.trim().parse::<u64>().ok()?;
         self.session_cwd(SessionId(sid))
+    }
+
+    /// Lazily returns the daemon plugin manager if a persistent `state_dir` is configured.
+    #[must_use]
+    pub fn plugins_manager(&self) -> Option<Arc<crate::plugins::PluginsManager>> {
+        let state_dir = self.dir.as_ref()?;
+        Some(Arc::clone(self.plugins.get_or_init(|| {
+            Arc::new(crate::plugins::PluginsManager::new(state_dir.clone()))
+        })))
+    }
+
+    /// Dispatches a [`krill_proto::plugins::rpc::PluginRpcRequest`].
+    #[must_use]
+    pub fn on_plugin_rpc(
+        &self,
+        req: krill_proto::plugins::rpc::PluginRpcRequest,
+    ) -> krill_proto::plugins::rpc::PluginRpcReply {
+        let Some(mgr) = self.plugins_manager() else {
+            return krill_proto::plugins::rpc::PluginRpcReply::Error {
+                code: "unavailable".to_owned(),
+                message: "plugins require a persistent daemon state directory".to_owned(),
+            };
+        };
+        mgr.handle_rpc(req)
     }
 
     /// Dispatches a [`krill_proto::bots::BotRpcRequest`] carrying connection peer/observer context.

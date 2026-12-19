@@ -2,7 +2,11 @@
 //! Only settings owns the active language; views resolve keys when rendering.
 
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::collections::HashMap;
+use std::sync::{
+    OnceLock, RwLock,
+    atomic::{AtomicBool, AtomicU8, Ordering},
+};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -17,6 +21,82 @@ pub struct Locale(Language);
 impl gpui::Global for Locale {}
 
 static ACTIVE: AtomicU8 = AtomicU8::new(0);
+static HAS_LANGUAGE_PACK: AtomicBool = AtomicBool::new(false);
+
+const MAX_INTERNED_TRANSLATION_BYTES: usize = 512 * 1024;
+
+#[derive(Debug, Default)]
+struct LanguagePackState {
+    active_meta: Option<(String, String, String)>,
+    active_overrides: HashMap<String, &'static str>,
+    interned_pool: HashMap<String, &'static str>,
+    interned_bytes: usize,
+}
+
+static LANGUAGE_PACK: OnceLock<RwLock<LanguagePackState>> = OnceLock::new();
+
+fn language_pack_state() -> &'static RwLock<LanguagePackState> {
+    LANGUAGE_PACK.get_or_init(|| RwLock::new(LanguagePackState::default()))
+}
+
+/// Applies or clears a community plugin language pack overlay (`Message.id -> text`).
+/// Uses a bounded, content-deduplicated intern pool so repeated reloads allocate zero extra memory.
+pub fn set_plugin_language_pack(
+    pack: Option<&krill_proto::plugins::rpc::ResolvedPluginLanguagePack>,
+) {
+    let Ok(mut state) = language_pack_state().write() else {
+        return;
+    };
+    state.active_overrides.clear();
+    let Some(pack) = pack else {
+        state.active_meta = None;
+        HAS_LANGUAGE_PACK.store(false, Ordering::Release);
+        return;
+    };
+    state.active_meta = Some((
+        pack.plugin_key.clone(),
+        pack.locale.clone(),
+        pack.display_name.clone(),
+    ));
+    for (id, text) in &pack.strings {
+        if id.is_empty() || text.is_empty() {
+            continue;
+        }
+        let static_str: &'static str = if let Some(&existing) = state.interned_pool.get(text) {
+            existing
+        } else {
+            let next = state.interned_bytes.saturating_add(text.len());
+            if next > MAX_INTERNED_TRANSLATION_BYTES {
+                continue;
+            }
+            let leaked: &'static str = Box::leak(text.clone().into_boxed_str());
+            state.interned_bytes = next;
+            state.interned_pool.insert(text.clone(), leaked);
+            leaked
+        };
+        state.active_overrides.insert(id.clone(), static_str);
+    }
+    HAS_LANGUAGE_PACK.store(!state.active_overrides.is_empty(), Ordering::Release);
+}
+
+/// Returns `(plugin_key, locale, display_name)` for the currently active plugin language pack.
+#[must_use]
+pub fn active_plugin_language_pack() -> Option<(String, String, String)> {
+    language_pack_state()
+        .read()
+        .ok()
+        .and_then(|s| s.active_meta.clone())
+}
+
+fn lookup_plugin_translation(id: &str) -> Option<&'static str> {
+    if !HAS_LANGUAGE_PACK.load(Ordering::Acquire) {
+        return None;
+    }
+    language_pack_state()
+        .read()
+        .ok()
+        .and_then(|s| s.active_overrides.get(id).copied())
+}
 
 pub fn language() -> Language {
     if ACTIVE.load(Ordering::Relaxed) == 0 {
@@ -87,6 +167,9 @@ impl Message {
     }
 
     pub fn get(self) -> &'static str {
+        if let Some(translated) = lookup_plugin_translation(self.id) {
+            return translated;
+        }
         self.in_language(language())
     }
 
@@ -2678,6 +2761,46 @@ catalog! {
         RESOURCES_TITLE => ("개인정보 · 기록", "Privacy & History"),
         TAB_APPEARANCE => ("모양", "Appearance"),
         TAB_APPEARANCE_DESC => ("언어, 테마, 화면 배율과 터미널 글꼴을 설정합니다.", "Set language, theme, UI scale, and terminal font."),
+        TAB_PLUGINS => ("플러그인", "Plugins"),
+        TAB_PLUGINS_DESC => ("커뮤니티 테마, 번역, 단축키, 빠른 명령과 스킬 플러그인을 설치하고 관리합니다.", "Install and manage community theme, translation, shortcut, quick command, and skill plugins."),
+        PLUGINS_MASTER_TITLE => ("플러그인 시스템", "Plugin system"),
+        PLUGINS_MASTER_DESC => ("끄면 설치된 모든 플러그인의 테마, 번역, 명령과 단축키가 즉시 중단됩니다.", "When off, all installed plugin themes, translations, commands, and shortcuts stop immediately."),
+        PLUGINS_INSTALL_TITLE => ("플러그인 설치", "Install plugin"),
+        PLUGINS_INSTALL_DESC => ("로컬 폴더 경로 또는 Git 저장소 URL(선택: 태그/브랜치)을 입력해 설치 전 검증과 동의를 거칩니다.", "Enter a local folder path or Git repository URL (optional tag/branch) to inspect and approve before enabling."),
+        PLUGINS_SOURCE_PLACEHOLDER => ("/경로/플러그인 또는 https://github.com/owner/repo.git", "/path/to/plugin or https://github.com/owner/repo.git"),
+        PLUGINS_REF_PLACEHOLDER => ("선택: 태그 또는 브랜치 (예: v1.0.0)", "Optional tag or branch (e.g. v1.0.0)"),
+        PLUGINS_INSPECT_BTN => ("검토하기", "Inspect"),
+        PLUGINS_INSTALL_APPROVE_BTN => ("승인 후 설치", "Approve & install"),
+        PLUGINS_INSTALL_DATA_BTN => ("설치 및 활성화", "Install & enable"),
+        PLUGINS_CANCEL_BTN => ("취소", "Cancel"),
+        PLUGINS_RELOAD_BTN => ("다시 불러오기", "Reload"),
+        PLUGINS_ENABLE_BTN => ("켜기", "Enable"),
+        PLUGINS_APPROVE_ENABLE_BTN => ("권한 승인 및 켜기", "Approve & enable"),
+        PLUGINS_DISABLE_BTN => ("끄기", "Disable"),
+        PLUGINS_ROLLBACK_BTN => ("이전 버전 복원", "Rollback"),
+        PLUGINS_REMOVE_BTN => ("삭제", "Remove"),
+        PLUGINS_INSTALLED_TITLE => ("설치된 플러그인 ({count})", "Installed plugins ({count})"),
+        PLUGINS_EMPTY => ("설치된 플러그인이 없습니다. 위에서 로컬 폴더나 Git URL로 첫 플러그인을 설치해 보세요.", "No plugins installed yet. Install one from a local folder or Git URL above."),
+        PLUGINS_CONSENT_TITLE => ("플러그인 승인 검토 (보안 표면)", "Plugin approval review (Security surface)"),
+        PLUGINS_CONSENT_DECL_WARN => ("이 플러그인은 선언적 명령, 단축키, 빠른 명령 또는 상태바 항목을 추가합니다. 내용을 확인한 뒤 승인하세요.", "This plugin adds declarative commands, shortcuts, quick commands, or status bar items. Review before approving."),
+        PLUGINS_CONSENT_DATA_INFO => ("이 플러그인은 코드 실행이 없는 정적 데이터(테마, 번역, 프리셋, 스킬)만 포함합니다.", "This plugin contains static data only (themes, translations, presets, skills) with no code execution."),
+        PLUGINS_TRUST_LOCAL => ("로컬 설치", "Local"),
+        PLUGINS_TRUST_DEV => ("개발 폴더", "Dev"),
+        PLUGINS_TRUST_GIT => ("미검증 Git", "Unverified Git"),
+        PLUGINS_TRUST_OFFICIAL => ("공식", "Official"),
+        PLUGINS_TIER_DATA => ("data (정적 데이터)", "data (static)"),
+        PLUGINS_TIER_DECL => ("declarative (선언적)", "declarative"),
+        PLUGINS_STATUS_ACTIVE => ("활성", "Active"),
+        PLUGINS_STATUS_PENDING => ("승인 대기", "Pending approval"),
+        PLUGINS_STATUS_DISABLED => ("비활성", "Disabled"),
+        PLUGINS_STATUS_ERROR => ("로드 오류 (격리됨)", "Load error (isolated)"),
+        PLUGINS_CONFLICTS_TITLE => ("단축키 충돌 ({count}건 격리됨)", "Shortcut conflicts ({count} isolated)"),
+        PLUGINS_LOGS_TITLE => ("최근 플러그인 감사·오류 로그", "Recent plugin audit & error logs"),
+        PLUGINS_APP_THEMES_SECTION => ("커뮤니티 플러그인 앱 테마", "Community plugin app themes"),
+        PLUGINS_TERM_THEMES_SECTION => ("커뮤니티 플러그인 터미널 테마", "Community plugin terminal themes"),
+        PLUGINS_LANG_PACK_TITLE => ("플러그인 번역 팩", "Plugin language pack"),
+        PLUGINS_LANG_PACK_NONE => ("사용 안 함 (내장 한국어/영어)", "None (built-in ko/en)"),
+        PLUGINS_UNSUPPORTED_DAEMON => ("실행 중인 데몬이 플러그인 IPC(KFE1)를 지원하지 않습니다. Krill을 다시 시작하거나 업데이트하세요.", "Running daemon does not support plugin IPC (KFE1). Restart or update Krill."),
         TAB_REMOTE => ("원격", "Remote"),
         TAB_REMOTE_DESC => ("이 컴퓨터와 다른 컴퓨터의 원격 접속 및 SSH 호스트를 관리합니다.", "Manage incoming access to this computer and outgoing SSH or remote machine connections."),
         TAB_SYSTEM => ("시스템", "System"),
@@ -5011,6 +5134,23 @@ pub const SETTINGS_SEARCH_INDEX: &[(crate::admin_tab::AdminTab, Message, &[&str]
         crate::admin_tab::AdminTab::Appearance,
         catalog::settings::ZOOM,
         &["확대", "축소", "크기", "scale"],
+    ),
+    (
+        crate::admin_tab::AdminTab::Plugins,
+        catalog::settings::PLUGINS_MASTER_TITLE,
+        &[
+            "플러그인",
+            "커뮤니티",
+            "테마",
+            "번역",
+            "언어팩",
+            "단축키",
+            "plugin",
+            "plugins",
+            "extension",
+            "extensions",
+            "language pack",
+        ],
     ),
     (
         crate::admin_tab::AdminTab::Appearance,

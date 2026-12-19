@@ -12,7 +12,17 @@
       .filter(
         (c) => c && typeof c.name === "string" && typeof c.text === "string",
       )
-      .map((c) => ({ name: c.name.trim(), text: quickText(c.text) }))
+      .map((c) => ({
+        name: c.name.trim(),
+        text: quickText(c.text),
+        ...(c.plugin_key
+          ? {
+              plugin_key: String(c.plugin_key),
+              plugin_name: String(c.plugin_name || c.plugin_key),
+              read_only: true,
+            }
+          : {}),
+      }))
       .filter((c) => c.name && c.text);
   const commandScope = (ctx) => ctx.sessionKey?.("quickCommands"),
     snapshotHost = (s) =>
@@ -83,12 +93,15 @@
     const owner = commandOwner(ctx);
     if (!ownsCommands(ctx, owner)) return;
     const next = cacheCommands(ctx, commands),
+      userOnly = next
+        .filter((c) => !c.plugin_key && !c.read_only)
+        .map(({ name, text }) => ({ name, text })),
       scopeKey = commandScope(ctx) ?? "";
     if (ctx.state.snapshot) ctx.state.snapshot.quick_commands = next;
     try {
       const res = await ctx.rpc({
         action: "save_quick_commands",
-        commands: next,
+        commands: userOnly,
       });
       if (ownsCommands(ctx, owner)) {
         dirtyCommandScopes.delete(scopeKey);
@@ -176,15 +189,27 @@
         );
       }
       commands.forEach((cmd, index) => {
-        const row = el("div", undefined, "quick-action-card"),
+        const isPlugin = !!(cmd.plugin_key || cmd.read_only),
+          row = el("div", undefined, "quick-action-card"),
           copy = onInsert
             ? action("", () => onInsert(cmd.text), "quick-action-insert")
             : el("div", undefined, "quick-action-insert");
         if (onInsert) copy.setAttribute("aria-label", cmd.name);
+        const titleEl = el("strong", cmd.name);
+        if (isPlugin) {
+          titleEl.append(
+            el("small", ` [${cmd.plugin_name || t("Plugin")}]`, "muted"),
+          );
+        }
         copy.append(
-          el("strong", cmd.name),
+          titleEl,
           el("pre", cmd.text, "quick-action-preview"),
         );
+        if (isPlugin) {
+          row.append(copy);
+          list.append(row);
+          return;
+        }
         const controls = el("div", undefined, "quick-action-controls");
         if (commands.length > 1)
           for (const [step, glyph, label] of [

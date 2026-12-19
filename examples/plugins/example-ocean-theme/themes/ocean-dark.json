@@ -1,0 +1,17 @@
+{
+  "base": "dark",
+  "tokens": {
+    "--background": "#091526",
+    "--foreground": "#e6f4ff",
+    "--card": "#0e1f38",
+    "--sidebar": "#07101e",
+    "--primary": "#38bdf8",
+    "--primary-foreground": "#041220",
+    "--secondary": "#162d4d",
+    "--accent": "#1a385e",
+    "--muted": "#122642",
+    "--muted-foreground": "#9cc2e6",
+    "--border": "#22446e",
+    "--ring": "#38bdf8"
+  }
+}

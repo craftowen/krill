@@ -77,12 +77,13 @@ fn preview(id: &str, theme: &Palette, terminal_name: &str) -> Div {
 pub fn theme_swatch(
     p: &Palette,
     id: impl Into<SharedString>,
-    name: &'static str,
+    name: impl Into<SharedString>,
     theme: &Palette,
     terminal_name: &str,
     selected: bool,
 ) -> Stateful<Div> {
     let id: SharedString = id.into();
+    let name: SharedString = name.into();
     let selector = id.to_string();
     let check_selector = format!("{id}-check");
     let inner = preview(&id, theme, terminal_name);
@@ -90,7 +91,7 @@ pub fn theme_swatch(
         .id(id)
         .debug_selector(move || selector.clone())
         .role(gpui::Role::RadioButton)
-        .aria_label(name)
+        .aria_label(name.clone())
         .aria_toggled(if selected {
             gpui::Toggled::True
         } else {

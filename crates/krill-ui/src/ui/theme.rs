@@ -1164,6 +1164,8 @@ pub trait TerminalThemeSource {
 pub struct UiThemeSettings {
     pub ui_theme_dark: DarkUiTheme,
     pub ui_theme_light: LightUiTheme,
+    pub plugin_ui_theme_dark: Option<String>,
+    pub plugin_ui_theme_light: Option<String>,
     pub zoom: f32,
     pub editor_font_size: u16,
     pub terminal_use_separate_light_theme: bool,
@@ -1177,6 +1179,8 @@ impl Default for UiThemeSettings {
         Self {
             ui_theme_dark: DarkUiTheme::default(),
             ui_theme_light: LightUiTheme::default(),
+            plugin_ui_theme_dark: None,
+            plugin_ui_theme_light: None,
             zoom: 1.0,
             editor_font_size: 13,
             terminal_use_separate_light_theme: false,
@@ -1326,9 +1330,15 @@ pub fn apply(mode: ThemeMode, cx: &mut App) {
     Theme::change(mode, None, cx);
     let s = current_theme_settings(cx);
     let p = if mode.is_dark() {
-        s.ui_theme_dark.palette()
+        s.plugin_ui_theme_dark
+            .as_deref()
+            .and_then(|key| super::plugin_themes::resolve_plugin_palette(key, true))
+            .unwrap_or_else(|| s.ui_theme_dark.palette())
     } else {
-        s.ui_theme_light.palette()
+        s.plugin_ui_theme_light
+            .as_deref()
+            .and_then(|key| super::plugin_themes::resolve_plugin_palette(key, false))
+            .unwrap_or_else(|| s.ui_theme_light.palette())
     };
     cx.set_global(ActivePalette(p));
     let zoom = s.zoom;

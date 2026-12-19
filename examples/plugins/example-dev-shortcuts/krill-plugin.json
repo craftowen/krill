@@ -1,0 +1,63 @@
+{
+  "$schema": "../krill-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "declarative",
+  "id": "example-dev-shortcuts",
+  "name": "Dev Shortcuts Pack",
+  "version": "1.0.0",
+  "description": "Sample Tier 1 (declarative) plugin contributing quick terminal commands, command palette actions, keybindings, and a status bar button.",
+  "author": { "name": "Krill Community Examples" },
+  "license": "MIT",
+  "engines": {
+    "krill": ">=0.5.0"
+  },
+  "contributes": {
+    "quickCommands": [
+      {
+        "id": "git-status-short",
+        "name": "Git Status (Short)",
+        "text": "git status -sb"
+      },
+      {
+        "id": "git-recent-log",
+        "name": "Git Recent Commits",
+        "text": "git log --oneline -n 10"
+      }
+    ],
+    "commands": [
+      {
+        "id": "insert-git-status",
+        "title": "Insert Git Status Command",
+        "when": "workspace",
+        "quickCommand": "git-status-short"
+      },
+      {
+        "id": "open-plugin-settings",
+        "title": "Open Plugin Settings",
+        "when": "global",
+        "action": "settings.plugins"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "insert-git-status",
+        "key": "mod+alt+g",
+        "when": "workspace"
+      },
+      {
+        "command": "open-plugin-settings",
+        "key": "mod+alt+p",
+        "when": "global"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "plugins-quick-open",
+        "text": "Plugins",
+        "tone": "accent",
+        "tooltip": "Open Krill Plugin Settings",
+        "command": "open-plugin-settings"
+      }
+    ]
+  }
+}

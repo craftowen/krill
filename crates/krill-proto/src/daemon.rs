@@ -1886,12 +1886,18 @@ fn handshake_stream(
     let (kind, body) = ipc::read_frame(&mut stream)
         .map_err(map_blocking_timeout)?
         .ok_or(io::ErrorKind::UnexpectedEof)?;
-    let (server, daemon_identity, machine_identity) =
-        ServerHello::decode_with_identities(kind, &body)?;
+    let (server, daemon_identity, machine_identity, server_ext) =
+        ServerHello::decode_with_extensions(kind, &body)?;
+    let client_ext = if is_watch(hello.features) {
+        0
+    } else {
+        ipc::EXT_FEATURES & server_ext
+    };
     stream
-        .write_all(&hello.encode()?)
+        .write_all(&hello.encode_with_ext(client_ext)?)
         .map_err(map_blocking_timeout)?;
-    let negotiated = ipc::negotiate(&server, hello).ok_or(ipc::Error::Incompatible)?;
+    let negotiated = ipc::negotiate_ext(&server, server_ext, hello, client_ext)
+        .ok_or(ipc::Error::Incompatible)?;
     let holder_status = if is_watch(hello.features) && negotiated.features & FEAT_HOLDER_WATCH != 0
     {
         let (kind, body) = ipc::read_frame(&mut stream)

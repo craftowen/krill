@@ -34,6 +34,7 @@ pub mod menu_bar;
 pub mod onboarding;
 pub mod open_in;
 pub mod pane;
+pub mod plugins;
 pub mod recording;
 pub mod remote_fs;
 pub mod resources;

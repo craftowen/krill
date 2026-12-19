@@ -6484,5 +6484,78 @@ async function botHomeReturnPromptIsolationAndWorkingStatusRegressions(){
  }
  console.log('PASS botHomeReturnPromptIsolationAndWorkingStatusRegressions');
 }
-async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
+async function pluginsMobileRegressions(){
+ const rpcs=[];
+ const pluginsPayload={
+  system_enabled:true,revision:1,installed_count:2,active_count:1,error_count:0,keybinding_conflicts:0,
+  plugins:[
+   {key:'local.example-ocean-theme',name:'Ocean Horizon Pack',version:'1.0.0',execution:'data',enabled:true,consent_state:'approved',consent_fingerprint:'fp1',load_error:null,summary:{themes:2}},
+   {key:'local.example-dev-shortcuts',name:'Dev Shortcuts Pack',version:'1.0.0',execution:'declarative',enabled:false,consent_state:'pending',consent_fingerprint:'fp2',load_error:null,summary:{quick_commands:2}},
+  ],
+ };
+ const f=fixture('settings',{
+  route:{name:'settings'},
+  rpc:async(req)=>{
+   rpcs.push(req);
+   if(req.action==='plugins.list'||req.action==='plugins.reload')return pluginsPayload;
+   if(req.action==='plugins.set_enabled'){
+    const updated={...pluginsPayload,active_count:req.enabled?1:0,plugins:pluginsPayload.plugins.map(p=>p.key===req.plugin_key?{...p,enabled:req.enabled}:p)};
+    return updated;
+   }
+   if(req.action==='save_quick_commands')return {quick_commands:req.commands};
+   return {};
+  },
+ });
+ f.ctx.connections=[{id:'pc',name:'Mac',active:true,connection:{phase:'ready'},snapshot:{plugins:pluginsPayload}}];
+ f.view.update();
+ await f.flush();
+ const sec=f.find('.me-plugins-section');
+ assert(sec&&!sec.hidden,'plugins section is visible when desktop is connected');
+ const trig=sec.descendants().find(n=>String(n.className||'').includes('settings-disclosure-trigger'));
+ trig.action();
+ await f.flush();
+ assert(rpcs.some(r=>r.action==='plugins.list'),'opening plugins disclosure requests plugins.list');
+ const rows=sec.descendants().filter(n=>String(n.className||'').includes('plugin-mobile-row'));
+ assert.equal(rows.length,2,'both plugins rendered');
+ const switches=rows.map(r=>r.descendants().find(n=>n.tagName==='INPUT'&&n.type==='checkbox'));
+ assert.equal(switches[0].checked,true);
+ assert.equal(switches[0].disabled,false);
+ assert.equal(switches[1].disabled,true,'pending-consent declarative plugin cannot be enabled from mobile');
+ switches[0].checked=false;
+ emit(switches[0],'change');
+ await f.flush();
+ assert(rpcs.some(r=>r.action==='plugins.set_enabled'&&r.plugin_key==='local.example-ocean-theme'&&r.enabled===false),'toggling approved plugin calls plugins.set_enabled');
+ f.abort.abort();
+
+ // Quick actions sheet keeps plugin commands runnable and strips them on user save.
+ const savedPayloads=[];
+ const qf=fixture('settings',{
+  route:{subpage:'terminal'},
+  state:{
+   snapshot:{
+    quick_commands:[
+     {name:'My Cmd',text:'echo hi'},
+     {name:'Git Status (Short)',text:'git status -sb',plugin_key:'local.example-dev-shortcuts',plugin_name:'Dev Shortcuts Pack',read_only:true},
+    ],
+   },
+  },
+  rpc:async(req)=>{
+   if(req.action==='save_quick_commands'){savedPayloads.push(req.commands);return {quick_commands:req.commands};}
+   return {};
+  },
+ });
+ await qf.flush();
+ const cards=qf.root.descendants().filter(n=>String(n.className||'').includes('quick-action-card'));
+ assert.equal(cards.length,2,'both user and plugin quick actions rendered');
+ assert(cards[1].textContent.includes('[Dev Shortcuts Pack]'),'plugin quick action shows plugin badge');
+ assert(!cards[1].descendants().some(n=>String(n.className||'').includes('quick-action-controls')),'plugin quick action is read-only');
+ const delBtn=cards[0].descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Delete');
+ await delBtn.action({stopPropagation(){}});
+ await qf.flush();
+ assert.equal(savedPayloads.length,1);
+ assert.deepEqual(savedPayloads[0],[],'saving user quick actions never persists plugin quick commands');
+ qf.abort.abort();
+ console.log('PASS pluginsMobileRegressions');
+}
+async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};
