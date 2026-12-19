@@ -25,6 +25,8 @@ pub enum AdminTab {
     Disk,
     /// 내비 아래 '피드백 보내기' 행과 Help 메뉴에서 여는 단독 페이지.
     Feedback,
+    /// 플러그인 발견·활성화 상태를 관리하는 탭.
+    Plugins,
 }
 
 // 기본 번들 밖 탭 아이콘. 지정한 SVG만 바이너리에 싣는다.
@@ -36,7 +38,7 @@ gpui_kit_assets::icon_assets!(
 );
 
 impl AdminTab {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Appearance,
         Self::Agents,
         Self::Accounts,
@@ -46,6 +48,7 @@ impl AdminTab {
         Self::Shortcuts,
         Self::Updates,
         Self::System,
+        Self::Plugins,
     ];
 
     /// 내비에 없고 부모 탭 안에서 여는 페이지.
@@ -80,6 +83,7 @@ impl AdminTab {
             Self::Updates => "admin-tab-updates",
             Self::Disk => "admin-tab-disk",
             Self::Feedback => "admin-tab-feedback",
+            Self::Plugins => "admin-tab-plugins",
             Self::Mobile => "admin-tab-mobile",
             Self::Voice => "admin-tab-voice",
         }
@@ -103,6 +107,7 @@ impl AdminTab {
             Self::Updates => text::TAB_UPDATES,
             Self::Disk => text::TAB_DISK,
             Self::Feedback => text::TAB_FEEDBACK,
+            Self::Plugins => text::TAB_PLUGINS,
             Self::Mobile => crate::i18n::catalog::mobile::TAB,
             Self::Voice => text::TAB_VOICE,
         }
@@ -122,6 +127,7 @@ impl AdminTab {
             Self::Updates => text::TAB_UPDATES_DESC,
             Self::Disk => text::TAB_DISK_DESC,
             Self::Feedback => text::TAB_FEEDBACK_DESC,
+            Self::Plugins => text::TAB_PLUGINS_DESC,
             Self::Mobile => text::TAB_MOBILE_DESC,
             Self::Voice => text::TAB_VOICE_DESC,
         }
@@ -146,6 +152,7 @@ impl AdminTab {
             Self::Updates => IconName::RefreshCw,
             Self::Disk => IconName::CircleCheck,
             Self::Feedback => IconName::MessageSquare,
+            Self::Plugins => IconName::Plug,
             Self::Mobile => IconName::Smartphone,
         }
     }

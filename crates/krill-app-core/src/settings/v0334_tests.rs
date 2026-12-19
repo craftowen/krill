@@ -283,6 +283,8 @@ fn settings_search_index_resolves_every_entry_and_includes_quick_commands_and_fe
     );
     assert!(search::search_hits("feedback").contains(&(AdminTab::Feedback, text::TAB_FEEDBACK)));
     assert!(search::search_hits("피드백").contains(&(AdminTab::Feedback, text::TAB_FEEDBACK)));
+    assert!(search::search_hits("plugin").contains(&(AdminTab::Plugins, text::TAB_PLUGINS)));
+    assert!(search::search_hits("플러그인").contains(&(AdminTab::Plugins, text::TAB_PLUGINS)));
 
     let (view, vcx) = cx.add_window_view(|_, cx| SettingsView::new(cx));
     // Verify every index entry resolves to a rendered search_focus anchor on macOS (and on

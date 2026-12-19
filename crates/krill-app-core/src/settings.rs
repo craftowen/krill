@@ -3800,6 +3800,8 @@ pub struct SettingsView {
     space: space::Panel,
     /// 프론티어 CLI·개발 도구 설치 및 에일리어스 패널.
     install: install::Panel,
+    /// 플러그인 발견·활성화 상태 캐시.
+    plugins: plugins::Panel,
     /// 스케줄 추가/편집 모달 상태(OWE-740).
     schedule_modal: Option<schedules::ScheduleModal>,
     schedule_form_generation: u64,
@@ -4273,6 +4275,7 @@ impl SettingsView {
             quick_form: None,
             space: space::Panel::default(),
             install: install::Panel::default(),
+            plugins: plugins::Panel::default(),
             schedule_modal: None,
             schedule_form_generation: 0,
             schedule_log_generation: 0,
@@ -4785,6 +4788,10 @@ impl SettingsView {
         }
         if tab == AdminTab::Updates {
             self.refresh_release_notes(cx);
+        }
+        if tab == AdminTab::Plugins {
+            // 탭을 다시 열 때 디스크의 최신 플러그인 상태를 읽도록 캐시를 무효화한다.
+            self.plugins.reset();
         }
         cx.notify();
     }
@@ -13898,6 +13905,7 @@ impl Render for SettingsView {
                 }
                 AdminTab::Disk => div().child(self.render_space_section(window, cx)),
                 AdminTab::Feedback => self.render_feedback_page(window, cx),
+                AdminTab::Plugins => self.render_plugins_page(window, cx),
                 AdminTab::Updates => self.render_updates_tab(&settings(cx), cx),
                 AdminTab::Mobile => self.render_mobile_tab(window, cx),
                 AdminTab::Voice => self.render_voice_tab(window, cx),
@@ -14216,6 +14224,7 @@ mod feedback;
 pub mod install;
 pub(crate) mod layout;
 mod mobile;
+mod plugins;
 pub mod schedules;
 mod search;
 mod shortcuts;
