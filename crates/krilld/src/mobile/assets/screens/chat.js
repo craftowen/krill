@@ -128,27 +128,30 @@ if (["default", "opus", "sonnet", "haiku", "fable"].includes(stripped))
 return titleWord(stripped);
 return stripped;
 }
+const IMG_RE = /\.(?:png|jpe?g|gif|webp|bmp|svg|avif|heic|heif|ico)(?:[?#].*)?$/i;
+const isImgRef = (p) => M.isImagePath ? M.isImagePath(p) : IMG_RE.test(String(p || ""));
+const decUri = (h) => { const [r, f] = String(h || "").replace(/^file:\/\/(?:localhost)?/i, "").split("#"); let d = r; try { d = decodeURIComponent(r); } catch {} return [d, f && /^L\d+(?:-L?\d+)?/i.test(f) ? `#${f}` : "", d.split(/[\\/]/).filter(Boolean).pop() || d]; };
+const imgAria = (o, l) => `${o?.t ? o.t("View image") : "View image"}: ${l}`;
+function makeImageTrigger(el, src, alt, o) {
+const [d, , base] = decUri(src), l = String(alt || "").trim() || base, b = el("button", undefined, "chat-md-image-trigger"), g = svgIcon("image");
+b.type = "button"; b.setAttribute("title", d); b.setAttribute("aria-label", imgAria(o, l));
+if (g) b.append(g); b.append(el("span", l));
+b.addEventListener("click", () => o?.onImageChip ? o.onImageChip(d, base) : M.openImageViewer ? M.openImageViewer({ path: d, name: base }) : o?.onFileChip?.(d, d));
+return b;
+}
 function makeFileChip(el, rawHref, label, richOpts) {
-const [rawPath, hashPart] = rawHref.replace(/^file:\/\/(?:localhost)?/i, "").split("#");
-let decoded = rawPath;
-try { decoded = decodeURIComponent(rawPath); } catch {}
-const base = decoded.split(/[\\/]/).filter(Boolean).pop() || decoded;
-const lineBadge = hashPart && /^L\d+(?:-L?\d+)?/i.test(hashPart) ? `#${hashPart}` : "";
-const cleanLabel = label && !/^file:\/\//i.test(label) ? (lineBadge && !label.includes("#") ? `${label}${lineBadge}` : label) : `${base}${lineBadge}`;
-const chip = el("span", cleanLabel, "chat-file-chip");
-chip.setAttribute("role", "button");
-chip.setAttribute("title", `${decoded}${lineBadge}`);
+const [decoded, lineBadge, base] = decUri(rawHref), isImg = isImgRef(decoded),
+cleanLabel = label && !/^file:\/\//i.test(label) ? (lineBadge && !label.includes("#") ? `${label}${lineBadge}` : label) : `${base}${lineBadge}`,
+chip = el("span", cleanLabel, isImg ? "chat-file-chip chat-file-chip-image" : "chat-file-chip");
+chip.setAttribute("role", "button"); chip.setAttribute("title", `${decoded}${lineBadge}`);
+if (isImg) { chip.setAttribute("aria-label", imgAria(richOpts, cleanLabel)); const g = svgIcon("image"); if (g) chip.insertBefore(g, chip.children?.[0] || null); }
 chip.tabIndex = 0;
-const copyPath = () => {
-if (richOpts?.onFileChip) { richOpts.onFileChip(`${decoded}${lineBadge}`, decoded); return; }
-try { globalThis.navigator?.clipboard?.writeText?.(`${decoded}${lineBadge}`); } catch {}
-};
-chip.addEventListener("click", copyPath);
-chip.addEventListener("keydown", (e) => {
-if (e.key === "Enter" || e.key === " ") { e.preventDefault(); copyPath(); }
-});
+const act = () => isImg && richOpts?.onImageChip ? richOpts.onImageChip(decoded, base) : richOpts?.onFileChip ? richOpts.onFileChip(`${decoded}${lineBadge}`, decoded) : isImg && M.openImageViewer ? M.openImageViewer({ path: decoded, name: base }) : (() => { try { globalThis.navigator?.clipboard?.writeText?.(`${decoded}${lineBadge}`); } catch {} })();
+chip.addEventListener("click", act);
+chip.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); act(); } });
 return chip;
 }
+const isLocalImgSrc = (s) => /^file:\/\//i.test(s = String(s || "").trim()) || Boolean(s) && !(/^[a-z][a-z0-9+.-]*:/i.test(s) && !/^[a-z]:[\\/]/i.test(s));
 // Build inline formatting with text nodes/elements only; transcript HTML never becomes markup.
 function renderInline(el, parent, text, depth = 0, richOpts = null) {
 if (depth >= 8) {
@@ -156,12 +159,12 @@ parent.append(el("span", text));
 return;
 }
 const tokens =
-/\\([\\`*_~[\]])|(`+)(.*?)\2(?!`)|(\*\*|__|~~|\*)(?=\S)(.+?\S|\S)\4|(?<![A-Za-z0-9_])_(?=\S)(.+?\S|\S)_(?![A-Za-z0-9_])|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|(file:\/\/[^\s<>)\]]+)/gi;
+/\\([\\`*_~[\]])|(`+)(.*?)\2(?!`)|(\*\*|__|~~|\*)(?=\S)(.+?\S|\S)\4|(?<![A-Za-z0-9_])_(?=\S)(.+?\S|\S)_(?![A-Za-z0-9_])|!\[([^\]\n]*)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|(file:\/\/[^\s<>)\]]+)/gi;
 let end = 0;
 for (const match of text.matchAll(tokens)) {
 if (match.index > end)
 parent.append(el("span", text.slice(end, match.index)));
-const [, escaped, ticks, code, mark, body, ubody, label, href, bareFile] = match;
+const [, escaped, ticks, code, mark, body, ubody, imgAlt, imgSrc, label, href, bareFile] = match;
 let trailing = "";
 if (escaped) parent.append(el("span", escaped));
 else if (ticks) parent.append(el("code", code, "chat-inline-code"));
@@ -171,6 +174,19 @@ mark === "~~" ? "del" : mark === "**" || mark === "__" ? "strong" : "em",
 node = el(tag);
 renderInline(el, node, ubody ?? body, depth + 1, richOpts);
 parent.append(node);
+} else if (imgSrc !== undefined) {
+if (isLocalImgSrc(imgSrc)) {
+parent.append(makeImageTrigger(el, imgSrc, imgAlt, richOpts));
+} else if (/^https?:\/\//i.test(imgSrc)) {
+const node = el("a");
+node.setAttribute("href", imgSrc);
+node.setAttribute("target", "_blank");
+node.setAttribute("rel", "noopener noreferrer");
+node.append(el("span", imgAlt || imgSrc));
+parent.append(node);
+} else {
+parent.append(el("span", match[0]));
+}
 } else if (bareFile) {
 let cleanHref = bareFile;
 while (cleanHref.length > 7 && /[.,;:!?]$/.test(cleanHref)) {
@@ -195,6 +211,11 @@ if (end < text.length) parent.append(el("span", text.slice(end)));
 }
 const SVG_NS = "http://www.w3.org/2000/svg";
 const CHAT_SVG_SHAPES = {
+image: [
+{ tag: "rect", x: "3", y: "3", width: "18", height: "18", rx: "2", ry: "2" },
+{ tag: "circle", cx: "9", cy: "9", r: "1.5" },
+{ tag: "path", d: "m21 15-5-5L5 21" },
+],
 stop: [{ tag: "rect", x: "6", y: "6", width: "12", height: "12", rx: "2" }],
 textWrap: [
 { tag: "path", d: "m16 16-3 3 3 3" },
@@ -3529,14 +3550,28 @@ if (wrapped) pre.dataset.wrapped = "true";
 else delete pre.dataset.wrapped;
 }
 }
+function copyChatPath(target) {
+run(async () => {
+await writeClipboardText(el, t, target);
+if (!disposed) ctx.toast?.(t("Path copied"));
+});
+}
+function openChatImage(path, name) {
+if (!M.openImageViewer) return false;
+const sid = +sessionId;
+const hostId = resolveChatDbScope()?.hostId || (ctx.getConnections?.() || []).find((h) => h?.active)?.id || null;
+M.openImageViewer({ path, name: name || String(path || "").split(/[\\/]/).filter(Boolean).pop() || undefined, sessionId: Number.isSafeInteger(sid) && sid > 0 ? sid : undefined, hostId, rpc: (req) => ctx.rpc(req) });
+return true;
+}
 function richOptsFor(key) {
 return {
 t,
+onImageChip: (path, name) => {
+if (!openChatImage(path, name)) copyChatPath(path || name);
+},
 onFileChip: (label, path) => {
-run(async () => {
-await writeClipboardText(el, t, path || label);
-if (!disposed) ctx.toast?.(t("Path copied"));
-});
+const target = path || label;
+if (!isImgRef(target) || !openChatImage(target)) copyChatPath(target);
 },
 renderCodeWrap: (block, pre) => {
 const wrapKey = `code-wrap:${key}:${block.blockIndex}`,
@@ -7205,12 +7240,21 @@ const attRow = el("div", undefined, "chat-user-attachments");
 let imgNum = 0;
 for (const rawPath of attPaths) {
 const base = rawPath.split(/[\\/]/).filter(Boolean).pop() || rawPath,
-isImg = /\.(?:png|jpe?g|gif|webp|bmp|heic|heif|svg)$/i.test(base),
+isImg = isImgRef(base),
 isMobileHashImg = isImg && /^mobile-[0-9a-f]{24,}\.[a-z0-9]+$/i.test(base),
 label = isImg ? (isMobileHashImg ? t("Photo #{0}", ++imgNum) : `#${++imgNum} ${base}`) : base,
-chip = el("span", label, "chat-file-chip chat-user-attachment-chip");
+chip = el(isImg ? "button" : "span", label, isImg ? "chat-file-chip chat-user-attachment-chip chat-file-chip-image" : "chat-file-chip chat-user-attachment-chip");
 chip.setAttribute("title", rawPath);
 chip.dataset.attachmentPath = rawPath;
+if (isImg) {
+chip.type = "button";
+chip.setAttribute("aria-label", imgAria(richOpts, label));
+const glyph = svgIcon("image");
+if (glyph) chip.insertBefore(glyph, chip.children?.[0] || null);
+chip.addEventListener("click", () => {
+if (!openChatImage(rawPath, base)) copyChatPath(rawPath);
+});
+}
 attRow.append(chip);
 }
 bubble.append(attRow);
