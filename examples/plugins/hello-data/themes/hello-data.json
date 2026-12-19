@@ -1,0 +1,10 @@
+{
+  "name": "Hello Data",
+  "colors": {
+    "background": "#1b1d22",
+    "foreground": "#e6e6e6",
+    "cursor": "#e5482f",
+    "selection": "#3a4050",
+    "accent": "#7aa2f7"
+  }
+}

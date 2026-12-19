@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "id": "hello-data",
+  "name": "Hello Data",
+  "version": "0.1.0",
+  "author": "Krill community",
+  "description": "Example data-tier plugin (theme colors).",
+  "tier": "data",
+  "permissions": []
+}

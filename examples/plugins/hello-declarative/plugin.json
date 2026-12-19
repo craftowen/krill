@@ -1,0 +1,36 @@
+{
+  "commands": [
+    {
+      "id": "hello-declarative.greet",
+      "title": "Hello Declarative: Greet",
+      "description": "Shows a sample notification.",
+      "action": "notification",
+      "message": "Hello from the Hello Declarative plugin!"
+    }
+  ],
+  "shortcuts": [
+    {
+      "command": "hello-declarative.greet",
+      "key": "ctrl+alt+g"
+    }
+  ],
+  "settings_page": {
+    "id": "hello-declarative",
+    "title": "Hello Declarative",
+    "description": "Example declarative settings page metadata.",
+    "groups": [
+      {
+        "id": "general",
+        "title": "General",
+        "fields": [
+          {
+            "id": "greeting",
+            "type": "string",
+            "title": "Greeting",
+            "default": "Hello"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "id": "hello-declarative",
+  "name": "Hello Declarative",
+  "version": "0.1.0",
+  "author": "Krill community",
+  "description": "Example declarative plugin (commands + settings page metadata).",
+  "tier": "declarative",
+  "permissions": ["config_read", "notifications"],
+  "entry": "plugin.json"
+}
