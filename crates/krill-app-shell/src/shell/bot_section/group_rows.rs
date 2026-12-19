@@ -399,7 +399,7 @@ impl Shell {
                     )
                     .children(trailing_working),
             )
-            .context_menu(Self::group_row_menu(summary, cx.weak_entity()))
+            .context_menu(self.group_row_menu(summary, cx.weak_entity()))
             .into_any_element()
     }
 
@@ -557,6 +557,7 @@ impl Shell {
     }
 
     fn group_row_menu(
+        &self,
         summary: &SidebarGroup,
         this: gpui::WeakEntity<Self>,
     ) -> impl Fn(
@@ -568,7 +569,9 @@ impl Shell {
         let host = summary.host.clone();
         let group = summary.group.clone();
         let audience = summary.reply_audience.clone();
-        move |menu, _, _| {
+        let member = super::FolderPendingMember::Group(group.id.clone());
+        let (folders, current_folder_id) = self.host_folders_for_menu(&host, &member);
+        move |menu, window, cx| {
             let t1 = this.clone();
             let t2 = this.clone();
             let t3 = this.clone();
@@ -611,6 +614,16 @@ impl Shell {
                         .ok();
                     }),
             )
+            .separator()
+            .item(Self::move_to_folder_submenu(
+                host.clone(),
+                member.clone(),
+                folders.clone(),
+                current_folder_id.clone(),
+                this.clone(),
+                window,
+                cx,
+            ))
             .separator()
             .item(
                 PopupMenuItem::new(text::GRP_DELETE_MENU.get())
@@ -948,6 +961,7 @@ impl Shell {
         });
         self.bot_ui.renaming = None;
         self.bot_ui.renaming_chat = None;
+        self.bot_ui.renaming_folder = None;
         self.bot_ui.renaming_group = Some((host.clone(), gid, input, sub));
         cx.notify();
     }

@@ -17,7 +17,7 @@ use super::home_time::{every_text, looked_text, quiet_line, ran_text, upcoming_a
 use super::rpc::{bot_refusal_text, call_checked, call_checked_on, local_host_label};
 use super::settings_root::{OpenSettingsPage, SettingsPage, computer_name};
 use super::{DetailTab, View, now_unix_ms};
-use crate::i18n::catalog::{bot_home as hm, bots as text};
+use crate::i18n::catalog::{automations as auto_text, bot_home as hm, bots as text};
 use crate::ui;
 
 /// A suggestion's source logo (Orca shows Slack, Linear and GitHub).
@@ -63,6 +63,10 @@ impl RowState {
 
 /// One Automations row with what the card ranks and says by (Orca `BotAutomationCardRow`).
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent automation row display flags: on, running, exact_next, and once"
+)]
 pub(super) struct AutoRow {
     pub key: String,
     pub kind: AutoKind,
@@ -79,6 +83,8 @@ pub(super) struct AutoRow {
     pub last_at: Option<u64>,
     /// Tidy memory and Look around run on an interval.
     pub interval_secs: u64,
+    /// True for one-shot schedules that auto-disable after completing.
+    pub once: bool,
 }
 
 impl AutoRow {
@@ -168,6 +174,7 @@ pub(super) fn automation_rows_on_with_tidy(
             exact_next: false,
             last_at: up.and_then(|u| u.tidy_last_ms),
             interval_secs: bot.memory_tidy.interval_secs,
+            once: false,
         },
         AutoRow {
             key: "look-around".to_owned(),
@@ -187,6 +194,7 @@ pub(super) fn automation_rows_on_with_tidy(
             exact_next: true,
             last_at: up.and_then(|u| u.look_around_last_ms),
             interval_secs: bot.look_around.interval_secs,
+            once: false,
         },
     ];
     rows.extend(bot.schedules.iter().map(|s| {
@@ -209,6 +217,7 @@ pub(super) fn automation_rows_on_with_tidy(
             exact_next: true,
             last_at: facts.and_then(|f| f.last_ms),
             interval_secs: 0,
+            once: s.once,
         }
     }));
     rows
@@ -838,12 +847,17 @@ impl View {
                     .find(|s| s.id == row.id)
                     .map(|s| s.cron.clone())
                     .unwrap_or_default();
+                let when_label = if row.once {
+                    format!("{} · {when}", auto_text::BADGE_ONCE.get())
+                } else {
+                    when
+                };
                 match row.next_at {
                     Some(at) if row.on => facts.push((
                         Some(hm::NEXT.get()),
-                        format!("{} · {when}", upcoming_at(at, now)),
+                        format!("{} · {when_label}", upcoming_at(at, now)),
                     )),
-                    _ => facts.push((None, when)),
+                    _ => facts.push((None, when_label)),
                 }
             }
         }
@@ -926,6 +940,19 @@ impl View {
                         this.run_row_action(&open_bot, RowAction::Settings(open_page), cx);
                     })),
             )
+            .when(row.once, |d| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("{}-once-badge", row.key)))
+                        .flex_none()
+                        .px_1()
+                        .rounded(ui::RADIUS_XS)
+                        .bg(p.sidebar_accent)
+                        .text_size(ui::TEXT_3XS)
+                        .text_color(p.muted_foreground)
+                        .child(auto_text::BADGE_ONCE.get()),
+                )
+            })
             .child(Self::render_automation_actions(
                 bot,
                 row,

@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 
 use krill_proto::SessionId;
 use krill_proto::bots::{
-    BotAccessRequest, BotAccessRequestStatus, BotAgentModel, BotConfig, BotId, BotItem,
-    BotItemStatus, BotRpcRequest, BotRpcResponse, BotSessionSummary, MAX_RPC_AVATAR_PNG_BYTES,
+    BotAccessRequest, BotAccessRequestStatus, BotAgentModel, BotConfig, BotFolder, BotId, BotItem,
+    BotItemStatus, BotRpcRequest, BotRpcResponse, BotSessionSummary, FieldPatch,
+    MAX_RPC_AVATAR_PNG_BYTES,
 };
 use krill_proto::control::{FEAT_CONTROL, Reply, Request};
 use krill_proto::daemon;
@@ -974,6 +975,7 @@ pub fn sidebar_snapshot_on(
 pub struct SidebarState {
     pub snapshot: SidebarSnapshot,
     pub groups: Vec<krill_proto::bots::BotGroupSummary>,
+    pub folders: Vec<BotFolder>,
     pub sessions: BTreeMap<SessionId, BotSessionMeta>,
     /// Newly read `avatar.png` bytes: bot, the config time they belong to, PNG (empty when
     /// it couldn't be read).
@@ -1021,6 +1023,7 @@ fn build_sidebar_state(
     SidebarState {
         snapshot: sidebar_snapshot_on(host, bots, items, access, summaries),
         groups,
+        folders: Vec::new(),
         sessions,
         avatars,
     }
@@ -1042,10 +1045,11 @@ fn wrap_legacy_groups(
 
 /// Pipelined, single-connection sidebar state fetch for a live [`HostTarget`].
 ///
-/// Pipelines `ListBots`, `ListItems`, `ListAccessRequests`, `ListBotSessions`, and
-/// `ListGroupSummaries` in one round-trip over a pooled control connection, falling back to
-/// `ListGroups` only when an older daemon rejects `ListGroupSummaries`. Never substitutes empty
-/// collections on a transport error (preserving previously loaded chats and badges).
+/// Pipelines `ListBots`, `ListItems`, `ListAccessRequests`, `ListBotSessions`,
+/// `ListGroupSummaries`, and `ListBotFolders` in one round-trip over a pooled control connection,
+/// falling back to `ListGroups` only when an older daemon rejects `ListGroupSummaries` and
+/// treating `ListBotFolders` errors from older daemons as an empty folder list. Never substitutes
+/// empty collections on a transport error (preserving previously loaded chats and badges).
 pub fn fetch_sidebar_state_for_target<S: std::hash::BuildHasher>(
     host: &HostId,
     target: &HostTarget,
@@ -1060,6 +1064,7 @@ pub fn fetch_sidebar_state_for_target<S: std::hash::BuildHasher>(
         BotRpcRequest::ListAccessRequests { bot_id: None },
         BotRpcRequest::ListBotSessions { bot_id: None },
         BotRpcRequest::ListGroupSummaries,
+        BotRpcRequest::ListBotFolders,
     ];
     let mut replies = call_daemon_bot_batch(target, &primary)
         .map_err(|e| classify_sidebar_error(e.to_string()))?
@@ -1130,6 +1135,12 @@ pub fn fetch_sidebar_state_for_target<S: std::hash::BuildHasher>(
         }
     };
 
+    let folders = match replies.next() {
+        Some(Ok(BotRpcResponse::BotFolders(folders))) => folders,
+        // Older `FEAT_BOTS` daemons predate `ListBotFolders`: treat missing/rejected slot as empty.
+        _ => Vec::new(),
+    };
+
     let missing_avatars: Vec<(BotId, u64)> = bots
         .iter()
         .filter(|b| super::avatar::Avatar::of(b) == super::avatar::Avatar::Upload)
@@ -1164,9 +1175,9 @@ pub fn fetch_sidebar_state_for_target<S: std::hash::BuildHasher>(
         }
     }
 
-    Ok(build_sidebar_state(
-        host, &bots, &items, &access, &summaries, groups, avatars,
-    ))
+    let mut state = build_sidebar_state(host, &bots, &items, &access, &summaries, groups, avatars);
+    state.folders = folders;
+    Ok(state)
 }
 
 /// Reads bots, open items, access requests and bot sessions for the sidebar via an injectable
@@ -1215,6 +1226,10 @@ pub fn fetch_sidebar_state_detailed_with_rpc<S: std::hash::BuildHasher>(
             _ => Vec::new(),
         },
     };
+    let folders = match call(&BotRpcRequest::ListBotFolders) {
+        Ok(BotRpcResponse::BotFolders(folders)) => folders,
+        _ => Vec::new(),
+    };
     let avatars = bots
         .iter()
         .filter(|b| super::avatar::Avatar::of(b) == super::avatar::Avatar::Upload)
@@ -1230,9 +1245,82 @@ pub fn fetch_sidebar_state_detailed_with_rpc<S: std::hash::BuildHasher>(
             (b.id.clone(), b.updated_at_ms, png)
         })
         .collect();
-    Ok(build_sidebar_state(
-        host, &bots, &items, &access, &summaries, groups, avatars,
-    ))
+    let mut state = build_sidebar_state(host, &bots, &items, &access, &summaries, groups, avatars);
+    state.folders = folders;
+    Ok(state)
+}
+
+/// Creates a sidebar bot folder on the daemon.
+pub fn create_bot_folder(
+    call: &BotRpcCall,
+    name: String,
+    color: Option<String>,
+    bot_ids: Vec<BotId>,
+    group_ids: Vec<String>,
+) -> Result<BotFolder, String> {
+    expect_variant(
+        call,
+        &BotRpcRequest::CreateBotFolder {
+            name,
+            color,
+            bot_ids,
+            group_ids,
+        },
+        |resp| match resp {
+            BotRpcResponse::BotFolder(folder) => Some(folder),
+            _ => None,
+        },
+        "BotFolder",
+    )
+}
+
+/// Updates an existing sidebar bot folder on the daemon.
+pub fn update_bot_folder(
+    call: &BotRpcCall,
+    folder_id: String,
+    name: Option<String>,
+    color: FieldPatch<String>,
+    collapsed: Option<bool>,
+    bot_ids: Option<Vec<BotId>>,
+    group_ids: Option<Vec<String>>,
+) -> Result<BotFolder, String> {
+    expect_variant(
+        call,
+        &BotRpcRequest::UpdateBotFolder {
+            folder_id,
+            name,
+            color,
+            collapsed,
+            bot_ids,
+            group_ids,
+        },
+        |resp| match resp {
+            BotRpcResponse::BotFolder(folder) => Some(folder),
+            _ => None,
+        },
+        "BotFolder",
+    )
+}
+
+/// Deletes a sidebar bot folder container without deleting its bots or groups.
+pub fn delete_bot_folder(call: &BotRpcCall, folder_id: String) -> Result<(), String> {
+    expect_ok(call, &BotRpcRequest::DeleteBotFolder { folder_id })
+}
+
+/// Reorders sidebar bot folders according to `folder_ids`.
+pub fn reorder_bot_folders(
+    call: &BotRpcCall,
+    folder_ids: Vec<String>,
+) -> Result<Vec<BotFolder>, String> {
+    expect_variant(
+        call,
+        &BotRpcRequest::ReorderBotFolders { folder_ids },
+        |resp| match resp {
+            BotRpcResponse::BotFolders(folders) => Some(folders),
+            _ => None,
+        },
+        "BotFolders",
+    )
 }
 
 /// Reads bots, open items, access requests and bot sessions for the sidebar, listing bots once.
@@ -2258,5 +2346,148 @@ mod tests {
         invalidate_host_connections(&legacy_host);
         invalidate_host_connections(&host);
         invalidate_host_connections(&mixed_host);
+    }
+
+    #[test]
+    fn fetch_sidebar_state_loads_folders_and_falls_back_on_legacy_daemon() {
+        let bot = BotConfig::new(
+            BotId::new("folder-bot").unwrap(),
+            "Folder Bot",
+            "claude",
+            1_700_000_000_000,
+        )
+        .unwrap();
+        let sample_folder = BotFolder {
+            id: "fld-1".into(),
+            name: "Work".into(),
+            color: None,
+            collapsed: false,
+            bot_ids: vec![bot.id.clone()],
+            group_ids: Vec::new(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+
+        // 1. Modern daemon returning BotFolders.
+        let bots_ok = vec![bot.clone()];
+        let folders_ok = vec![sample_folder.clone()];
+        let modern_daemon = MockBotDaemon::start(
+            FEAT_CONTROL | FEAT_BOTS,
+            "0.5.14",
+            Arc::new(move |_, req| match req {
+                BotRpcRequest::ListBots => Some(Reply::Bot(BotRpcResponse::Bots(bots_ok.clone()))),
+                BotRpcRequest::ListItems { .. } => {
+                    Some(Reply::Bot(BotRpcResponse::Items(Vec::new())))
+                }
+                BotRpcRequest::ListAccessRequests { .. } => {
+                    Some(Reply::Bot(BotRpcResponse::AccessRequests(Vec::new())))
+                }
+                BotRpcRequest::ListBotSessions { .. } => {
+                    Some(Reply::Bot(BotRpcResponse::BotSessions(Vec::new())))
+                }
+                BotRpcRequest::ListGroupSummaries => {
+                    Some(Reply::Bot(BotRpcResponse::GroupSummaries(Vec::new())))
+                }
+                BotRpcRequest::ListBotFolders => {
+                    Some(Reply::Bot(BotRpcResponse::BotFolders(folders_ok.clone())))
+                }
+                _ => Some(Reply::Bot(BotRpcResponse::Ok)),
+            }),
+        );
+        let modern_host = HostId::Remote("folders-modern".into());
+        let state = fetch_sidebar_state_for_target(
+            &modern_host,
+            &modern_daemon.target("folders-modern"),
+            &HashMap::new(),
+        )
+        .expect("modern fetch with folders must succeed");
+        assert_eq!(state.folders, vec![sample_folder.clone()]);
+        invalidate_host_connections(&modern_host);
+
+        // 2. Older daemon returning BadRequest for ListBotFolders degrades cleanly to empty.
+        let bots_legacy = vec![bot];
+        let legacy_daemon = MockBotDaemon::start(
+            FEAT_CONTROL | FEAT_BOTS,
+            "0.5.12+legacy",
+            Arc::new(move |_, req| match req {
+                BotRpcRequest::ListBots => {
+                    Some(Reply::Bot(BotRpcResponse::Bots(bots_legacy.clone())))
+                }
+                BotRpcRequest::ListItems { .. } => {
+                    Some(Reply::Bot(BotRpcResponse::Items(Vec::new())))
+                }
+                BotRpcRequest::ListAccessRequests { .. } => {
+                    Some(Reply::Bot(BotRpcResponse::AccessRequests(Vec::new())))
+                }
+                BotRpcRequest::ListBotSessions { .. } => {
+                    Some(Reply::Bot(BotRpcResponse::BotSessions(Vec::new())))
+                }
+                BotRpcRequest::ListGroupSummaries => {
+                    Some(Reply::Bot(BotRpcResponse::GroupSummaries(Vec::new())))
+                }
+                BotRpcRequest::ListBotFolders => Some(Reply::Failed(Failure::BadRequest)),
+                _ => Some(Reply::Bot(BotRpcResponse::Ok)),
+            }),
+        );
+        let legacy_host = HostId::Remote("folders-legacy".into());
+        let legacy_state = fetch_sidebar_state_for_target(
+            &legacy_host,
+            &legacy_daemon.target("folders-legacy"),
+            &HashMap::new(),
+        )
+        .expect("legacy fetch without ListBotFolders must succeed");
+        assert!(legacy_state.folders.is_empty());
+        invalidate_host_connections(&legacy_host);
+
+        // 3. Injectable RPC fallback + CRUD wrappers.
+        let sample_for_rpc = sample_folder.clone();
+        let rpc: BotRpcCall = Arc::new(move |req| match req {
+            BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(Vec::new())),
+            BotRpcRequest::ListItems { .. } => Ok(BotRpcResponse::Items(Vec::new())),
+            BotRpcRequest::ListAccessRequests { .. } => {
+                Ok(BotRpcResponse::AccessRequests(Vec::new()))
+            }
+            BotRpcRequest::ListBotSessions { .. } => Ok(BotRpcResponse::BotSessions(Vec::new())),
+            BotRpcRequest::ListGroupSummaries => Ok(BotRpcResponse::GroupSummaries(Vec::new())),
+            BotRpcRequest::ListBotFolders => Err("unsupported".into()),
+            BotRpcRequest::CreateBotFolder { name, .. } => {
+                let mut f = sample_for_rpc.clone();
+                f.name.clone_from(name);
+                Ok(BotRpcResponse::BotFolder(f))
+            }
+            BotRpcRequest::UpdateBotFolder { collapsed, .. } => {
+                let mut f = sample_for_rpc.clone();
+                if let Some(c) = collapsed {
+                    f.collapsed = *c;
+                }
+                Ok(BotRpcResponse::BotFolder(f))
+            }
+            BotRpcRequest::ReorderBotFolders { .. } => {
+                Ok(BotRpcResponse::BotFolders(vec![sample_for_rpc.clone()]))
+            }
+            _ => Ok(BotRpcResponse::Ok),
+        });
+        let rpc_state =
+            fetch_sidebar_state_detailed_with_rpc(&HostId::Local, &rpc, &HashMap::new())
+                .expect("injectable RPC fallback must succeed");
+        assert!(rpc_state.folders.is_empty());
+        let created = create_bot_folder(&rpc, "Projects".into(), None, Vec::new(), Vec::new())
+            .expect("create_bot_folder");
+        assert_eq!(created.name, "Projects");
+        let updated = update_bot_folder(
+            &rpc,
+            "fld-1".into(),
+            None,
+            FieldPatch::Unchanged,
+            Some(true),
+            None,
+            None,
+        )
+        .expect("update_bot_folder");
+        assert!(updated.collapsed);
+        delete_bot_folder(&rpc, "fld-1".into()).expect("delete_bot_folder");
+        let reordered =
+            reorder_bot_folders(&rpc, vec!["fld-1".into()]).expect("reorder_bot_folders");
+        assert_eq!(reordered.len(), 1);
     }
 }

@@ -397,6 +397,9 @@ pub struct Settings {
     /// 사이드바 봇 섹션에 표시할 봇 필터(`<host_key>:<bot_id>`). 비어 있으면 전체 표시.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub bot_sidebar_selected_bots: std::collections::BTreeSet<String>,
+    /// 사이드바 봇 섹션에서 접힌 폴더 키(`<host_key>:<folder_id>`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub bot_sidebar_collapsed_folders: std::collections::BTreeSet<String>,
     /// 봇 워커가 만든 워크스페이스를 프로젝트에서 숨기고 봇 아래에만 둔다(Orca `hideBotCreatedWorkspaces`, 기본 켬).
     pub hide_bot_workspaces: bool,
     /// 새 봇 만들기 상단의 외부 봇 가져오기 안내 배너를 다시 보지 않음(기본 거짓).
@@ -668,6 +671,7 @@ impl Default for Settings {
             bot_sidebar_hide_paused: false,
             bot_sidebar_hide_sleeping_workers: false,
             bot_sidebar_selected_bots: std::collections::BTreeSet::new(),
+            bot_sidebar_collapsed_folders: std::collections::BTreeSet::new(),
             hide_bot_workspaces: true,
             bot_import_nudge_dismissed: false,
             avatar_generation_agent: None,
@@ -2271,6 +2275,7 @@ pub fn bot_sidebar_view(cx: &App) -> krill_ui::bot_types::BotSidebarView {
             hide_paused: c.settings.bot_sidebar_hide_paused,
             hide_sleeping_workers: c.settings.bot_sidebar_hide_sleeping_workers,
             selected_bots: c.settings.bot_sidebar_selected_bots.clone(),
+            collapsed_folders: c.settings.bot_sidebar_collapsed_folders.clone(),
         })
 }
 
@@ -2282,6 +2287,8 @@ pub fn set_bot_sidebar_view(view: krill_ui::bot_types::BotSidebarView, cx: &mut 
             s.bot_sidebar_hide_paused = view.hide_paused;
             s.bot_sidebar_hide_sleeping_workers = view.hide_sleeping_workers;
             s.bot_sidebar_selected_bots.clone_from(&view.selected_bots);
+            s.bot_sidebar_collapsed_folders
+                .clone_from(&view.collapsed_folders);
         });
     }
 }

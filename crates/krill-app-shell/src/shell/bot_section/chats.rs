@@ -606,6 +606,7 @@ impl Shell {
     ) {
         self.bot_ui.renaming = None;
         self.bot_ui.renaming_group = None;
+        self.bot_ui.renaming_folder = None;
         self.bot_ui.renaming_chat = None;
         let initial = current_title.trim().to_owned();
         let input = cx.new(|cx| {
