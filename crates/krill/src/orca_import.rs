@@ -5945,6 +5945,9 @@ fn migrate_bot_scoped_automations(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
+            once: false,
+            run_at_ms: None,
+            last_fired_ms: None,
         });
         modified_bot_slugs.insert(bot.slug.as_str().to_owned());
         added = added.saturating_add(1);

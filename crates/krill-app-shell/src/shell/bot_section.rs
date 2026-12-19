@@ -19,11 +19,14 @@ use krill_app_core::hosts::{HostId, HostTarget};
 use krill_app_core::i18n::catalog::bots as text;
 use krill_app_core::ui;
 use krill_bots_ui::bots::{SidebarBot, avatar, new_bot, templates};
-use krill_proto::bots::{BotGroupSummary, BotId, BotRpcRequest, BotRpcResponse, BotTemplate};
+use krill_proto::bots::{
+    BotFolder, BotGroupSummary, BotId, BotRpcRequest, BotRpcResponse, BotTemplate,
+};
 
 use super::Shell;
 
 mod chats;
+mod folder_rows;
 mod group_rows;
 mod header;
 mod rows;
@@ -60,11 +63,25 @@ impl DerefMut for SidebarGroup {
     }
 }
 
+/// A persistent sidebar folder owned by a specific Krill host (`Local` or `Remote`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::shell) struct SidebarFolder {
+    pub host: HostId,
+    pub folder: BotFolder,
+}
+
+/// Optional bot/group to place inside a folder immediately upon creation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum FolderPendingMember {
+    Bot(BotId),
+    Group(String),
+}
+
 /// Per-host sidebar bots synchronization state (isolated retries, backoff, and capability cache).
 #[derive(Default)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "independent host sync flags for in_flight, dirty, probed, and groups_synced"
+    reason = "independent host sync flags for in_flight, dirty, probed, groups_synced, and folders_synced"
 )]
 pub(super) struct HostBotsState {
     pub target: Option<HostTarget>,
@@ -75,12 +92,15 @@ pub(super) struct HostBotsState {
     pub probed: bool,
     /// True once a healthy daemon refresh has synced `groups` for this host (`S-13`).
     pub groups_synced: bool,
+    /// True once a healthy daemon refresh has synced `folders` for this host.
+    pub folders_synced: bool,
     /// Cached daemon version when it lacks `FEAT_BOTS`, plus timestamp of check.
     pub unsupported: Option<(String, std::time::Instant)>,
     pub consecutive_failures: u32,
     pub next_retry_at: Option<std::time::Instant>,
     pub snapshot: krill_bots_ui::bots::SidebarSnapshot,
     pub groups: Vec<BotGroupSummary>,
+    pub folders: Vec<BotFolder>,
     pub last_error: Option<String>,
     pub retry_task: Option<Task<()>>,
 }
@@ -141,6 +161,8 @@ pub(super) struct BotUi {
     pub renaming: Option<(HostId, BotId, Entity<InputState>, Subscription)>,
     /// The group row being renamed in place.
     pub renaming_group: Option<(HostId, String, Entity<InputState>, Subscription)>,
+    /// The folder row being renamed in place.
+    pub renaming_folder: Option<(HostId, String, Entity<InputState>, Subscription)>,
     /// The non-home bot chat row being renamed in place (`in_panel` distinguishes the right
     /// bot panel from the left sidebar so only the originating view draws the inline input).
     pub renaming_chat: Option<(
@@ -176,6 +198,15 @@ pub(super) struct BotUi {
     pub delete: Option<SidebarBot>,
     /// Group waiting for "Delete group" confirmation.
     pub delete_group: Option<(HostId, krill_proto::bots::BotGroupChat)>,
+    /// Folder waiting for "Delete folder" confirmation.
+    pub delete_folder: Option<(HostId, BotFolder)>,
+    /// Folder creation modal state: `(host, name_input, subscription, optional_pending_member)`.
+    pub create_folder: Option<(
+        HostId,
+        Entity<InputState>,
+        Subscription,
+        Option<FolderPendingMember>,
+    )>,
     pub delete_focus: Option<FocusHandle>,
     /// Test hook for resuming a specific dormant secondary bot session (`S-02`).
     #[cfg(test)]
@@ -2272,6 +2303,17 @@ impl Shell {
         }
         if let Some((host, group)) = self.bot_ui.delete_group.clone() {
             out.push(self.render_group_delete(&host, &group, window, cx));
+        }
+        if let Some(input) = self
+            .bot_ui
+            .create_folder
+            .as_ref()
+            .map(|(_, input, _, _)| input.clone())
+        {
+            out.push(self.render_folder_create(&input, window, cx));
+        }
+        if let Some((host, folder)) = self.bot_ui.delete_folder.clone() {
+            out.push(self.render_folder_delete(&host, &folder, window, cx));
         }
         out
     }

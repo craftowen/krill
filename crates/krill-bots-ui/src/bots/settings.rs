@@ -906,6 +906,9 @@ impl View {
                 prompt,
                 enabled: true,
                 timezone,
+                once: false,
+                run_at_ms: None,
+                last_fired_ms: None,
             });
         }
         self.persist_schedules(bot_id, next, true, cx);
@@ -1889,6 +1892,9 @@ mod tests {
             prompt: "check".to_owned(),
             enabled: true,
             timezone: None,
+            once: false,
+            run_at_ms: None,
+            last_fired_ms: None,
         };
         vcx.update(|_, cx| {
             view.update(cx, |v, cx| {
@@ -1955,6 +1961,9 @@ mod tests {
             prompt: "Summarize".to_owned(),
             enabled: false,
             timezone: Some("Asia/Seoul".to_owned()),
+            once: false,
+            run_at_ms: None,
+            last_fired_ms: None,
         }];
         let bots_state = Arc::new(Mutex::new(vec![bot]));
         let bs = bots_state.clone();

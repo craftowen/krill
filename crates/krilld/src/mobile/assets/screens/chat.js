@@ -159,12 +159,12 @@ parent.append(el("span", text));
 return;
 }
 const tokens =
-/\\([\\`*_~[\]])|(`+)(.*?)\2(?!`)|(\*\*|__|~~|\*)(?=\S)(.+?\S|\S)\4|(?<![A-Za-z0-9_])_(?=\S)(.+?\S|\S)_(?![A-Za-z0-9_])|!\[([^\]\n]*)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|(file:\/\/[^\s<>)\]]+)/gi;
+/\\([\\`*_~[\]])|(`+)(.*?)\2(?!`)|(\*\*|__|~~|\*)(?=\S)(.+?\S|\S)\4|(?<![A-Za-z0-9_])_(?=\S)(.+?\S|\S)_(?![A-Za-z0-9_])|!\[([^\]\n]*)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|(file:\/\/[^\s<>)\]]+)|<(https?:\/\/[^\s<>]+)>|(https?:\/\/[^\s<>"'`\u3000-\u303f\uff00-\uffef]+)/gi;
 let end = 0;
 for (const match of text.matchAll(tokens)) {
 if (match.index > end)
 parent.append(el("span", text.slice(end, match.index)));
-const [, escaped, ticks, code, mark, body, ubody, imgAlt, imgSrc, label, href, bareFile] = match;
+const [, escaped, ticks, code, mark, body, ubody, imgAlt, imgSrc, label, href, bareFile, angleUrl, bareUrl] = match;
 let trailing = "";
 if (escaped) parent.append(el("span", escaped));
 else if (ticks) parent.append(el("code", code, "chat-inline-code"));
@@ -195,6 +195,43 @@ cleanHref = cleanHref.slice(0, -1);
 }
 parent.append(makeFileChip(el, cleanHref, "", richOpts));
 if (trailing) parent.append(el("span", trailing));
+} else if (angleUrl || bareUrl) {
+let cleanHref = angleUrl || bareUrl;
+if (bareUrl) {
+while (cleanHref.length > 8) {
+const last = cleanHref.slice(-1);
+if (/[.,;:!?]/.test(last)) {
+trailing = last + trailing;
+cleanHref = cleanHref.slice(0, -1);
+continue;
+}
+if (last === ")" || last === "]" || last === "}" || last === ">") {
+const openChar = last === ")" ? "(" : last === "]" ? "[" : last === "}" ? "{" : "<";
+let openCount = 0;
+let closeCount = 0;
+for (const ch of cleanHref) {
+if (ch === openChar) openCount++;
+else if (ch === last) closeCount++;
+}
+if (closeCount > openCount) {
+trailing = last + trailing;
+cleanHref = cleanHref.slice(0, -1);
+continue;
+}
+}
+break;
+}
+}
+if (/^https?:\/\//i.test(cleanHref)) {
+const node = el("a", cleanHref, "chat-link");
+node.setAttribute("href", cleanHref);
+node.setAttribute("target", "_blank");
+node.setAttribute("rel", "noopener noreferrer");
+parent.append(node);
+if (trailing) parent.append(el("span", trailing));
+} else {
+parent.append(el("span", match[0]));
+}
 } else if (/^(https?:\/\/|mailto:)/i.test(href)) {
 const node = el("a");
 node.setAttribute("href", href);
@@ -3847,17 +3884,51 @@ queueBtn.disabled = queueDisabled;
 steerBtn.disabled = steerDisabled;
 if (prevWorkingHidden !== workingActions.hidden) syncComposerHeight();
 }
+const outboxScopeKey = () => ctx.outboxScope?.() || null;
+const outboxTargetKey = () => (resolvedBotId || opts.botId ? `bot:${resolvedBotId || opts.botId}:${sessionId}` : `session:${sessionId}`);
+const unsubOutbox = M.outbox?.onChange?.(() => { if (!disposed) renderQueuedStrip(); });
 function renderQueuedStrip() {
 const items = entry.queuedPrompts || [];
+const outboxItems = M.outbox && outboxScopeKey() ? M.outbox.list(outboxScopeKey(), outboxTargetKey()) : [];
 queuedStrip.replaceChildren();
-queuedStrip.hidden = !items.length;
-if (!items.length) return;
+queuedStrip.hidden = !items.length && !outboxItems.length;
+if (!items.length && !outboxItems.length) return;
 const workingNow = isWorkingSession();
 const sendDisabled =
 entry.sending ||
 !!liveQuestion ||
 !!entry.modelPending ||
 state.connection?.phase !== "ready";
+for (const ob of outboxItems) {
+const row = el("div", undefined, `chat-queued-item outbox-item is-${ob.status}`);
+const copy = el("div", undefined, "outbox-copy");
+const pill = el("span", t(ob.status === "sending" ? "Sending…" : ob.status === "failed" ? "Failed" : "Queued offline"), `bot-status-pill ${ob.status === "failed" ? "blocked" : ob.status === "sending" ? "working" : "unknown"}`);
+const label = el("span", String(ob.text || "").trim(), "chat-queued-label");
+const top = el("div", undefined, "outbox-top");
+top.append(pill, label);
+copy.append(top);
+if (ob.status === "failed" && ob.error) copy.append(el("small", ob.error, "account-error"));
+const rowActions = el("div", undefined, "chat-queued-actions");
+if (ob.status === "failed") {
+rowActions.append(button(t("Retry"), () => M.outbox.retry(ob.id), "ghost small"));
+}
+if (ob.status !== "sending") {
+rowActions.append(button(t("Edit"), () => {
+M.outbox.remove(ob.id);
+entry.draftVersion = (entry.draftVersion || 0) + 1;
+input.value = ob.text || "";
+if (input.value) drafts.set(sessionId, input.value);
+else drafts.delete(sessionId);
+saveDrafts();
+sizeInput();
+updateComposer();
+input.focus?.();
+}, "ghost small"));
+rowActions.append(button(t("Cancel"), () => M.outbox.remove(ob.id), "ghost small"));
+}
+row.append(copy, rowActions);
+queuedStrip.append(row);
+}
 for (const [idx, item] of items.entries()) {
 const firstAtt = item.attachments?.[0] || item.photo,
 row = el("div", undefined, "chat-queued-item"),
@@ -4035,6 +4106,37 @@ return;
 }
 if (!String(text || "").trim() && !attList.length) return;
 const trimmedText = String(text || "").trim();
+if (
+!attList.length &&
+trimmedText &&
+(state.connection?.phase !== "ready" || state.cached) &&
+M.outbox &&
+outboxScopeKey()
+) {
+try {
+M.outbox.enqueue({
+scopeKey: outboxScopeKey(),
+hostId: ctx.activeHostId?.() || "",
+deviceId: ctx.activeDeviceId?.() || "",
+kind: "chat_prompt",
+targetKey: outboxTargetKey(),
+botId: resolvedBotId || opts.botId || null,
+sessionId,
+text,
+});
+entry.draftVersion = (entry.draftVersion || 0) + 1;
+input.value = "";
+drafts.delete(sessionId);
+saveDrafts();
+closeSuggestions();
+sizeInput();
+updateComposer();
+ctx.toast?.(t("Queued offline — will send when reconnected."));
+} catch (err) {
+ctx.error?.(err);
+}
+return;
+}
 if (
 !steer &&
 fromDraft &&
@@ -5192,7 +5294,8 @@ head.append(quote, el("span", statusText, "chat-parallel-status"));
 const replyText = String(turn.reply_text || "").trim();
 let bodyNode;
 if (replyText) {
-bodyNode = el("p", replyText, "chat-parallel-body");
+bodyNode = renderRichText(el, replyText, richOptsFor(`parallel:${turn.id}`));
+bodyNode.classList?.add?.("chat-parallel-body");
 } else if (turn.status === "failed") {
 bodyNode = el(
 "p",
@@ -8904,6 +9007,7 @@ closeSuggestions();
 discovery.clear();
 discovering.clear();
 disposed = true;
+unsubOutbox?.();
 pushHandlers.delete(handlePush);
 if (subscribed) {
 subscribed = false;

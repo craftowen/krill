@@ -78,6 +78,10 @@ struct PersistedSchedulerState {
     cron_claimed_minute: BTreeMap<String, u64>,
     #[serde(default)]
     schedule_last_error: BTreeMap<String, StoredScheduleError>,
+    #[serde(default)]
+    event_dedup: BTreeMap<String, u64>,
+    #[serde(default)]
+    event_rule_last_fired: BTreeMap<String, u64>,
 }
 
 /// What [`SchedulerStateStore::last_runs`] reads.
@@ -393,7 +397,69 @@ impl SchedulerStateStore {
                 .retain(|k, _| !k.starts_with(&prefix));
             st.schedule_last_error
                 .retain(|k, _| !k.starts_with(&prefix));
+            st.event_dedup.retain(|k, _| !k.starts_with(&prefix));
+            st.event_rule_last_fired
+                .retain(|k, _| !k.starts_with(&prefix));
             Ok(())
+        })
+    }
+
+    /// Claims a deduplication key for an external event (7-day TTL, max 2048 entries).
+    /// Returns `true` when the event has NOT been seen within the TTL window.
+    pub fn try_claim_event_dedup(
+        &self,
+        bot_id: &BotId,
+        dedup_key: &str,
+        now_ms: u64,
+    ) -> io::Result<bool> {
+        let trimmed = dedup_key.trim();
+        if trimmed.is_empty() {
+            return Ok(true);
+        }
+        let full_key = format!("{}:{trimmed}", bot_id.as_str());
+        self.with_state_mut(|st| {
+            let ttl = crate::bots::events::EVENT_DEDUP_TTL_MS;
+            let cap = crate::bots::events::MAX_EVENT_DEDUP_ENTRIES;
+            st.event_dedup
+                .retain(|_, ts| now_ms.saturating_sub(*ts) < ttl);
+            if st.event_dedup.contains_key(&full_key) {
+                return Ok(false);
+            }
+            while st.event_dedup.len() >= cap {
+                if let Some(oldest) = st
+                    .event_dedup
+                    .iter()
+                    .min_by_key(|(_, ts)| **ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    st.event_dedup.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            st.event_dedup.insert(full_key, now_ms);
+            Ok(true)
+        })
+    }
+
+    /// Enforces a per-`(bot_id, rule_id)` cooldown (60 seconds).
+    /// Returns `true` when the rule is allowed to fire now and records `now_ms`.
+    pub fn try_claim_event_rule(
+        &self,
+        bot_id: &BotId,
+        rule_id: &str,
+        now_ms: u64,
+    ) -> io::Result<bool> {
+        let full_key = format!("{}:{rule_id}", bot_id.as_str());
+        self.with_state_mut(|st| {
+            let cooldown = crate::bots::events::EVENT_RULE_COOLDOWN_MS;
+            if let Some(&prev) = st.event_rule_last_fired.get(&full_key)
+                && now_ms.saturating_sub(prev) < cooldown
+            {
+                return Ok(false);
+            }
+            st.event_rule_last_fired.insert(full_key, now_ms);
+            Ok(true)
         })
     }
 
@@ -1102,16 +1168,25 @@ pub fn bot_upcoming_with_extras(
         .schedules
         .iter()
         .map(|s| {
-            let next_ms = s
-                .enabled
-                .then(|| Cron::parse(&s.cron).ok())
-                .flatten()
-                .and_then(|cron| next_cron_utc_ms(&cron, now_secs, s.timezone.as_deref()));
+            let next_ms = if s.enabled {
+                if s.once && s.run_at_ms.is_some() {
+                    s.run_at_ms
+                } else {
+                    Cron::parse(&s.cron)
+                        .ok()
+                        .and_then(|cron| next_cron_utc_ms(&cron, now_secs, s.timezone.as_deref()))
+                }
+            } else {
+                None
+            };
+            let last_ms = s
+                .last_fired_ms
+                .or_else(|| crons.get(&s.id).map(|m| m.saturating_mul(60_000)));
             let last_err = cron_errors.get(&s.id);
             BotScheduleUpcoming {
                 id: s.id.clone(),
                 next_ms,
-                last_ms: crons.get(&s.id).map(|m| m.saturating_mul(60_000)),
+                last_ms,
                 running: running(&s.id),
                 last_error: last_err.map(|e| e.message.clone()),
                 last_refusal: last_err.and_then(|e| e.refusal.clone()),
@@ -2255,6 +2330,9 @@ mod tests {
             prompt: "hi".to_owned(),
             enabled: true,
             timezone: Some("+02:00".to_owned()),
+            once: false,
+            run_at_ms: None,
+            last_fired_ms: None,
         });
         // 2026-11-23 (a Monday) 06:30 UTC = 08:30 at +02:00.
         let now = 1_795_415_400_000;
@@ -3176,5 +3254,82 @@ mod tests {
             .as_deref(),
             Some("Asia/Seoul")
         );
+    }
+
+    #[test]
+    fn p1_event_dedup_cooldown_forget_bot_and_oneshot_upcoming() {
+        let dir = temp_dir("p1-events-oneshot");
+        let state = SchedulerStateStore::new(dir.clone());
+        let bot_id = BotId::new("bot-p1").unwrap();
+        let now = 1_800_000_000_000_u64;
+
+        // First dedup claim succeeds, duplicate within 7d is rejected.
+        assert!(
+            state
+                .try_claim_event_dedup(&bot_id, "gh:pr#1", now)
+                .unwrap()
+        );
+        assert!(
+            !state
+                .try_claim_event_dedup(&bot_id, "gh:pr#1", now + 1_000)
+                .unwrap()
+        );
+        // After 7d TTL expires, claim succeeds again.
+        assert!(
+            state
+                .try_claim_event_dedup(
+                    &bot_id,
+                    "gh:pr#1",
+                    now + crate::bots::events::EVENT_DEDUP_TTL_MS + 1
+                )
+                .unwrap()
+        );
+
+        // 60s cooldown per (bot_id, rule_id).
+        assert!(state.try_claim_event_rule(&bot_id, "r1", now).unwrap());
+        assert!(
+            !state
+                .try_claim_event_rule(&bot_id, "r1", now + 30_000)
+                .unwrap()
+        );
+        assert!(
+            state
+                .try_claim_event_rule(&bot_id, "r1", now + 61_000)
+                .unwrap()
+        );
+
+        // forget_bot prunes event_dedup and event_rule_last_fired.
+        state.forget_bot(&bot_id).unwrap();
+        assert!(
+            state
+                .try_claim_event_dedup(&bot_id, "gh:pr#1", now + 100)
+                .unwrap()
+        );
+        assert!(
+            state
+                .try_claim_event_rule(&bot_id, "r1", now + 100)
+                .unwrap()
+        );
+
+        // One-shot upcoming reports run_at_ms and last_fired_ms.
+        let mut bot = BotConfig::new(bot_id, "OnceBot", "claude", now).unwrap();
+        bot.schedules.push(krill_proto::bots::BotScheduleConfig {
+            id: "once-1".to_owned(),
+            name: "One shot".to_owned(),
+            cron: String::new(),
+            prompt: "Run once".to_owned(),
+            enabled: true,
+            timezone: Some("UTC".to_owned()),
+            once: true,
+            run_at_ms: Some(now + 3_600_000),
+            last_fired_ms: Some(now - 5_000),
+        });
+        let up =
+            bot_upcoming_with_extras(&bot, BotSettingsExtras::default(), &state, |_| false, now);
+        assert_eq!(up.schedules.len(), 1);
+        assert_eq!(up.schedules[0].next_ms, Some(now + 3_600_000));
+        assert_eq!(up.schedules[0].last_ms, Some(now - 5_000));
+
+        fs::remove_dir_all(&dir).ok();
     }
 }

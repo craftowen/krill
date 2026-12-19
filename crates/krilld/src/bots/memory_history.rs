@@ -1,7 +1,7 @@
 // Adapted from Orca (Copyright (c) 2026 Lovecast Inc., MIT License).
 //! Append-only `MEMORY.md` change history, single-fact editing, undo, and topic files (`memory/<topic>.md`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -519,6 +519,235 @@ fn write_entries_locked(path: &Path, entries: &mut Vec<BotMemoryHistoryEntry>) -
     }
 }
 
+/// Window during which recently forgotten/tidied facts are blocked from automatic re-addition (14 days).
+pub const READD_GUARD_MS: u64 = 14 * 24 * 60 * 60 * 1_000;
+/// Jaccard token similarity threshold above which a new fact is treated as a re-add.
+pub const READD_SIMILARITY_THRESHOLD: f64 = 0.8;
+/// Minimum fraction of removed fact tokens present in an owner prompt to authorize re-adding.
+pub const OWNER_TURN_OVERLAP_THRESHOLD: f64 = 0.5;
+const READD_ARCHIVE_FILE: &str = "archive-readd.md";
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{1100}'..='\u{11FF}'
+            | '\u{3040}'..='\u{30FF}'
+            | '\u{3130}'..='\u{318F}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+    )
+}
+
+/// Tokenizes `text` into lowercase Latin/ASCII words and CJK/Hangul tokens (with bigrams for
+/// unbroken multi-character CJK runs) for similarity and owner-prompt overlap checks.
+#[must_use]
+pub(crate) fn tokenize_words(text: &str) -> BTreeSet<String> {
+    let mut tokens = BTreeSet::new();
+    let mut buf = String::new();
+    let flush = |buf: &mut String, out: &mut BTreeSet<String>| {
+        if buf.is_empty() {
+            return;
+        }
+        let lower = buf.to_lowercase();
+        let has_cjk = lower.chars().any(is_cjk_char);
+        if has_cjk {
+            let chars: Vec<char> = lower.chars().collect();
+            if chars.len() == 1 {
+                out.insert(lower);
+            } else {
+                out.insert(lower.clone());
+                for pair in chars.windows(2) {
+                    if let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) {
+                        let mut bg = String::with_capacity(a.len_utf8() + b.len_utf8());
+                        bg.push(a);
+                        bg.push(b);
+                        out.insert(bg);
+                    }
+                }
+            }
+        } else if lower.len() >= 2 {
+            out.insert(lower);
+        }
+        buf.clear();
+    };
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            buf.push(ch);
+        } else {
+            flush(&mut buf, &mut tokens);
+        }
+    }
+    flush(&mut buf, &mut tokens);
+    tokens
+}
+
+/// Computes Jaccard similarity `|A ∩ B| / |A ∪ B|` in `[0.0, 1.0]`.
+#[must_use]
+pub(crate) fn jaccard(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(b).count();
+    let union = a.union(b).count();
+    if union == 0 {
+        0.0
+    } else {
+        let inter_f = f64::from(u32::try_from(inter).unwrap_or(u32::MAX));
+        let union_f = f64::from(u32::try_from(union).unwrap_or(u32::MAX));
+        inter_f / union_f
+    }
+}
+
+/// Computes owner-prompt overlap `|F ∩ P| / |F|` in `[0.0, 1.0]`.
+#[must_use]
+pub(crate) fn owner_overlap(
+    fact_tokens: &BTreeSet<String>,
+    prompt_tokens: &BTreeSet<String>,
+) -> f64 {
+    if fact_tokens.is_empty() || prompt_tokens.is_empty() {
+        return 0.0;
+    }
+    let inter = fact_tokens.intersection(prompt_tokens).count();
+    let total = fact_tokens.len();
+    let inter_f = f64::from(u32::try_from(inter).unwrap_or(u32::MAX));
+    let total_f = f64::from(u32::try_from(total).unwrap_or(u32::MAX));
+    inter_f / total_f
+}
+
+/// Scans `.history.jsonl` for facts removed by non-undone `forget`/`tidy` actions within the
+/// past [`READD_GUARD_MS`] (14 days), clearing any fact subsequently re-added by `actor == "owner"`.
+pub(crate) fn recent_removed_facts(bot_home: &Path, now_ms: u64) -> io::Result<Vec<String>> {
+    let _guard = lock(&HISTORY_IO_LOCK);
+    let history_path = bot_home.join("memory").join(HISTORY_FILE);
+    ensure_no_symlink_path(bot_home)?;
+    ensure_no_symlink_path(&bot_home.join("memory"))?;
+    ensure_no_symlink_path(&history_path)?;
+    let entries = read_entries_locked(&history_path)?;
+    let mut active: Vec<String> = Vec::new();
+    for entry in entries {
+        if entry.undone {
+            continue;
+        }
+        if entry.timestamp_ms > now_ms || now_ms.saturating_sub(entry.timestamp_ms) > READD_GUARD_MS
+        {
+            continue;
+        }
+        if matches!(entry.action.as_str(), "forget" | "tidy") {
+            for removed in &entry.removed {
+                let norm = normalize_fact_text(removed);
+                if norm.is_empty() {
+                    continue;
+                }
+                if !active.iter().any(|existing| existing == &norm) {
+                    active.push(norm);
+                }
+            }
+        }
+        if entry.actor == "owner" && !entry.added.is_empty() {
+            let readded_tokens: Vec<BTreeSet<String>> =
+                entry.added.iter().map(|s| tokenize_words(s)).collect();
+            active.retain(|fact| {
+                let ft = tokenize_words(fact);
+                !readded_tokens
+                    .iter()
+                    .any(|rt| jaccard(&ft, rt) >= READD_SIMILARITY_THRESHOLD)
+            });
+        }
+    }
+    Ok(active)
+}
+
+/// Filters newly added fact lines from `candidate` (relative to `before`) that match any
+/// recently removed fact (`jaccard >= READD_SIMILARITY_THRESHOLD`) unless authorized by
+/// `owner_prompt` (`owner_overlap >= OWNER_TURN_OVERLAP_THRESHOLD`).
+/// Returns `(filtered_content, blocked_raw_lines)`.
+#[must_use]
+pub(crate) fn filter_readd_guarded_facts(
+    before: &str,
+    candidate: &str,
+    removed_facts: &[String],
+    owner_prompt: Option<&str>,
+) -> (String, Vec<String>) {
+    if removed_facts.is_empty() {
+        return (candidate.to_owned(), Vec::new());
+    }
+    let before_keys: BTreeSet<String> = parse_memory_facts(before)
+        .into_iter()
+        .map(|f| normalize_fact_text(&f.text))
+        .filter(|k| !k.is_empty())
+        .collect();
+    let removed_tokens: Vec<(String, BTreeSet<String>)> = removed_facts
+        .iter()
+        .map(|s| (normalize_fact_text(s), tokenize_words(s)))
+        .filter(|(n, _)| !n.is_empty())
+        .collect();
+    let prompt_tokens = owner_prompt.map(tokenize_words).unwrap_or_default();
+
+    let parsed_after = parse_memory_facts(candidate);
+    let mut fact_by_line: BTreeMap<usize, String> = BTreeMap::new();
+    for fact in parsed_after {
+        fact_by_line.insert(fact.line, fact.text);
+    }
+
+    let mut kept_lines: Vec<&str> = Vec::new();
+    let mut blocked_lines: Vec<String> = Vec::new();
+    for (idx, line) in candidate.lines().enumerate() {
+        if let Some(fact_text) = fact_by_line.get(&idx) {
+            let norm = normalize_fact_text(fact_text);
+            if !norm.is_empty() && !before_keys.contains(&norm) {
+                let ft = tokenize_words(fact_text);
+                let is_readd = removed_tokens.iter().any(|(rem_norm, rt)| {
+                    *rem_norm == norm || jaccard(&ft, rt) >= READD_SIMILARITY_THRESHOLD
+                });
+                let owner_authorized = !prompt_tokens.is_empty()
+                    && owner_overlap(&ft, &prompt_tokens) >= OWNER_TURN_OVERLAP_THRESHOLD;
+                if is_readd && !owner_authorized {
+                    blocked_lines.push(line.to_owned());
+                    continue;
+                }
+            }
+        }
+        kept_lines.push(line);
+    }
+    if blocked_lines.is_empty() {
+        return (candidate.to_owned(), Vec::new());
+    }
+    let mut out = kept_lines.join("\n");
+    if candidate.ends_with('\n') && !out.is_empty() {
+        out.push('\n');
+    }
+    (out, blocked_lines)
+}
+
+/// Appends blocked re-added fact lines to `<bot_home>/memory/archive-readd.md` (`0o600`,
+/// line-exact dedup, symlink check).
+pub(crate) fn archive_readd_blocked(bot_home: &Path, blocked_lines: &[String]) -> io::Result<()> {
+    if blocked_lines.is_empty() {
+        return Ok(());
+    }
+    let _guard = lock(&HISTORY_IO_LOCK);
+    let mem_dir = ensure_memory_dir(bot_home, true)?;
+    let path = mem_dir.join(READD_ARCHIVE_FILE);
+    ensure_no_symlink_path(&path)?;
+    let mut body = match fs::read_to_string(&path) {
+        Ok(existing) => existing,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            "# Blocked Re-added Memory Facts\n\n".to_owned()
+        }
+        Err(err) => return Err(err),
+    };
+    if !body.is_empty() && !body.ends_with('\n') {
+        body.push('\n');
+    }
+    for line in blocked_lines {
+        if !body.lines().any(|existing| existing == line) {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    write_atomic_0600(&path, body.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -653,5 +882,94 @@ mod tests {
             removed.is_empty(),
             "stock seed placeholder line must not be reported as removed: {removed:?}"
         );
+    }
+
+    #[test]
+    fn p4_readd_guard_blocks_en_and_ko_within_14_days_and_allows_override() {
+        let home = std::env::temp_dir().join(format!("krilld-readd-guard-{}", std::process::id()));
+        fs::remove_dir_all(&home).ok();
+        fs::create_dir_all(home.join("memory")).unwrap();
+        let bot_id = BotId::new("bot-rg").unwrap();
+        let now = 1_800_000_000_000_u64;
+
+        let before_en = "# Memory\n\n- 2026-12-01 Always deploy staging before production\n- 2026-12-02 Keep Korean status updates concise\n";
+        let after_forget = "# Memory\n\n- 2026-12-02 Keep Korean status updates concise\n";
+        record_change(
+            &home,
+            &bot_id,
+            "owner",
+            "forget",
+            before_en,
+            after_forget,
+            now - 2 * 86_400_000,
+            true,
+        )
+        .unwrap();
+
+        let before_ko = "# Memory\n\n- 2026-12-01 배포 전에 스테이징 서버 테스트 필수\n";
+        let after_ko = "# Memory\n\n";
+        record_change(
+            &home,
+            &bot_id,
+            "system:tidy",
+            "tidy",
+            before_ko,
+            after_ko,
+            now - 86_400_000,
+            true,
+        )
+        .unwrap();
+
+        let removed = recent_removed_facts(&home, now).unwrap();
+        assert_eq!(removed.len(), 2);
+
+        // Blocked re-add without owner mention (both English and Korean).
+        let candidate = "# Memory\n\n- 2026-12-02 Keep Korean status updates concise\n- 2026-12-19 Always deploy staging before production\n- 2026-12-19 배포 전에 스테이징 서버 테스트 필수\n";
+        let (filtered, blocked) =
+            filter_readd_guarded_facts(after_forget, candidate, &removed, Some("Say hello"));
+        assert_eq!(blocked.len(), 2);
+        assert!(!filtered.contains("Always deploy staging"));
+        assert!(!filtered.contains("스테이징 서버"));
+
+        // Archived to archive-readd.md.
+        archive_readd_blocked(&home, &blocked).unwrap();
+        let archived = fs::read_to_string(home.join("memory/archive-readd.md")).unwrap();
+        assert!(archived.contains("Always deploy staging"));
+        assert!(archived.contains("스테이징 서버"));
+
+        // Allowed when owner prompt mentions >= 50% of keywords.
+        let (allowed_en, blocked_en) = filter_readd_guarded_facts(
+            after_forget,
+            candidate,
+            &removed,
+            Some("Please remember to always deploy staging before production"),
+        );
+        assert!(allowed_en.contains("Always deploy staging"));
+        assert_eq!(blocked_en.len(), 1); // Korean still blocked
+
+        // Allowed after 14 days.
+        assert!(
+            recent_removed_facts(&home, now + READD_GUARD_MS + 1_000)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Allowed after owner explicit re-add.
+        record_change(
+            &home,
+            &bot_id,
+            "owner",
+            "update",
+            after_forget,
+            "# Memory\n\n- 2026-12-02 Keep Korean status updates concise\n- 2026-12-19 Always deploy staging before production\n",
+            now,
+            true,
+        )
+        .unwrap();
+        let after_owner = recent_removed_facts(&home, now + 1).unwrap();
+        assert_eq!(after_owner.len(), 1);
+        assert!(after_owner[0].contains("스테이징"));
+
+        fs::remove_dir_all(&home).ok();
     }
 }

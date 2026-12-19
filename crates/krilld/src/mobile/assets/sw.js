@@ -10,3 +10,13 @@ self.addEventListener('fetch',event=>{
  if(!SHELL.includes(url.pathname))return;
  event.respondWith((async()=>{const cache=await caches.open(CACHE),key=url.origin+url.pathname,hit=await cache.match(key);const refresh=fetch(event.request,{cache:'no-store',...(globalThis.AbortSignal?.timeout?{signal:AbortSignal.timeout(3500)}:{})}).then(async response=>{if(response.ok&&!response.redirected)await cache.put(key,response.clone());return response;});if(hit){const bg=refresh.catch(()=>{});event.waitUntil?.(bg);return hit;}return refresh;})());
 });
+self.addEventListener('notificationclick',event=>{
+ event.notification?.close();
+ const hash=typeof event.notification?.data?.hash==='string'?event.notification.data.hash:'#/';
+ event.waitUntil((async()=>{
+  const wins=await self.clients.matchAll({type:'window',includeUncontrolled:true});
+  const target=wins.find(w=>'focus' in w);
+  if(target){await target.focus();target.postMessage({type:'krill-navigate',hash});return;}
+  if(self.clients.openWindow)await self.clients.openWindow('/'+hash);
+ })());
+});

@@ -334,6 +334,14 @@ impl Shell {
                             s.open_new_group_dialog(window, cx);
                         })),
                 )
+                .item(
+                    PopupMenuItem::new(text::SB_NEW_FOLDER.get())
+                        .icon(gpui_component::Icon::default().data(ui::icons::FOLDER_PLUS_SVG))
+                        .disabled(!groups_ok)
+                        .on_click(act(|s, window, cx| {
+                            s.open_create_folder_dialog(window, cx);
+                        })),
+                )
             })
     }
 

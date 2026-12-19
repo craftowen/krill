@@ -7,6 +7,7 @@
 pub mod chat_log;
 pub mod composio;
 pub mod connectors;
+pub mod events;
 pub mod google;
 pub mod groups;
 pub mod http_client;
@@ -92,6 +93,7 @@ pub struct BotsManager {
     look_around_tracker: LookAroundTracker,
     active_cron_sessions: Mutex<HashMap<(BotId, String), SessionId>>,
     in_flight_composio: Mutex<HashSet<BotId>>,
+    in_flight_tidies: Mutex<HashSet<BotId>>,
     in_flight_schedules: Mutex<HashSet<(BotId, String)>>,
     in_flight_suggestions: Mutex<HashSet<(BotId, String)>>,
     runtime_rehydrated: OnceLock<()>,
@@ -168,6 +170,7 @@ impl BotsManager {
             look_around_tracker: LookAroundTracker::default(),
             active_cron_sessions: Mutex::new(HashMap::new()),
             in_flight_composio: Mutex::new(HashSet::new()),
+            in_flight_tidies: Mutex::new(HashSet::new()),
             in_flight_schedules: Mutex::new(HashSet::new()),
             in_flight_suggestions: Mutex::new(HashSet::new()),
             runtime_rehydrated: OnceLock::new(),
@@ -961,6 +964,17 @@ impl BotsManager {
             ));
             let reg_w = self.registry_weak();
             let mgr_w = self.self_weak.get().cloned().unwrap_or_default();
+            checker.set_on_events(Arc::new({
+                let reg_w = reg_w.clone();
+                let mgr_w = mgr_w.clone();
+                move |bot, events| {
+                    if let (Some(reg), Some(mgr)) = (reg_w.upgrade(), mgr_w.upgrade()) {
+                        mgr.dispatch_detected_events(&reg, bot, events, now_ms())
+                    } else {
+                        0
+                    }
+                }
+            }));
             checker.set_on_new_items(Arc::new(move |bot, count| {
                 if let (Some(reg), Some(mgr)) = (reg_w.upgrade(), mgr_w.upgrade()) {
                     let prompt = format!(
@@ -994,6 +1008,17 @@ impl BotsManager {
             ));
             let reg_w = self.registry_weak();
             let mgr_w = self.self_weak.get().cloned().unwrap_or_default();
+            poller.set_on_events(Arc::new({
+                let reg_w = reg_w.clone();
+                let mgr_w = mgr_w.clone();
+                move |bot, _source, events| {
+                    if let (Some(reg), Some(mgr)) = (reg_w.upgrade(), mgr_w.upgrade()) {
+                        mgr.dispatch_detected_events(&reg, bot, events, now_ms())
+                    } else {
+                        0
+                    }
+                }
+            }));
             poller.set_on_new_items(Arc::new(move |bot, source, count| {
                 if let (Some(reg), Some(mgr)) = (reg_w.upgrade(), mgr_w.upgrade()) {
                     let prompt = format!(
@@ -1853,19 +1878,10 @@ impl BotsManager {
                     && self
                         .memory_tidy_tracker
                         .is_due(&bot.id, extras.tidy_every, bot_tz, ts_ms)
+                    && lock(&self.in_flight_tidies).insert(bot.id.clone())
                 {
-                    if memory_tidy::run_memory_tidy_tracked(
-                        &self.store,
-                        Some(&self.scheduler_state),
-                        &bot.id,
-                        ts_ms,
-                    )
-                    .is_ok()
-                        && let Ok(content) = self.store.get_memory(&bot.id)
-                    {
-                        self.runtime.refresh_memory_snapshot(&bot.id, &content);
-                    }
                     self.memory_tidy_tracker.record(&bot.id, ts_ms);
+                    self.spawn_scheduled_memory_tidy(bot.id.clone(), bot.slug.as_str(), ts_ms);
                 }
                 if bot.look_around.enabled
                     && self.scheduler_state.look_around_is_due(
@@ -1911,6 +1927,16 @@ impl BotsManager {
                     if !sched.enabled {
                         continue;
                     }
+                    if sched.once
+                        && let Some(run_at_ms) = sched.run_at_ms
+                        && ts_ms >= run_at_ms
+                    {
+                        self.spawn_due_schedule(bot.id.clone(), sched.clone(), minute);
+                        continue;
+                    }
+                    if sched.cron.trim().is_empty() {
+                        continue;
+                    }
                     let Ok(cal) =
                         look_around::cron_calendar_for_tz(secs, sched.timezone.as_deref())
                     else {
@@ -1925,6 +1951,54 @@ impl BotsManager {
             }
         }))
         .ok();
+    }
+
+    fn spawn_scheduled_memory_tidy(&self, bot_id: BotId, slug: &str, ts_ms: u64) {
+        let Some(mgr_w) = self.self_weak.get().cloned() else {
+            lock(&self.in_flight_tidies).remove(&bot_id);
+            return;
+        };
+        let bid_err = bot_id.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("bot-tidy-{slug}"))
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                struct InFlightGuard {
+                    mgr: Weak<BotsManager>,
+                    bot_id: BotId,
+                }
+                impl Drop for InFlightGuard {
+                    fn drop(&mut self) {
+                        if let Some(m) = self.mgr.upgrade() {
+                            lock(&m.in_flight_tidies).remove(&self.bot_id);
+                        }
+                    }
+                }
+                let _guard = InFlightGuard {
+                    mgr: mgr_w.clone(),
+                    bot_id: bot_id.clone(),
+                };
+                let Some(mgr) = mgr_w.upgrade() else {
+                    return;
+                };
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if memory_tidy::run_memory_tidy_tracked(
+                        &mgr.store,
+                        Some(&mgr.scheduler_state),
+                        &bot_id,
+                        ts_ms,
+                    )
+                    .is_ok()
+                        && let Ok(content) = mgr.store.get_memory(&bot_id)
+                    {
+                        mgr.runtime.refresh_memory_snapshot(&bot_id, &content);
+                    }
+                }))
+                .ok();
+            });
+        if spawned.is_err() {
+            lock(&self.in_flight_tidies).remove(&bid_err);
+        }
     }
 
     fn spawn_composio_poll(&self, bot: BotConfig, ts_ms: u64) {
@@ -1958,30 +2032,36 @@ impl BotsManager {
                     return;
                 };
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if let Ok(created) = composio::poll_composio_triggers(
+                    if let Ok((created, detected)) = composio::poll_composio_triggers_events(
                         &bot,
                         &mgr.secrets,
                         &mgr.items,
                         &mgr.composio_base_url,
                         ts_ms,
-                    ) && !created.is_empty()
-                    {
-                        let prompt = format!(
-                            "[{} new Composio trigger item(s) arrived. Review `items_list` and take action if needed.]",
-                            created.len()
-                        );
-                        mgr.runtime
-                            .deliver_or_wake_bot(
-                                &reg,
-                                &mgr.store,
-                                &mgr.secrets,
-                                &mgr.tool_relay,
-                                &mgr.composio_base_url,
-                                &bot.id,
-                                &prompt,
-                                ts_ms,
-                            )
-                            .ok();
+                    ) {
+                        let handled = if detected.is_empty() {
+                            0
+                        } else {
+                            mgr.dispatch_detected_events(&reg, &bot, &detected, ts_ms)
+                        };
+                        if created.len() > handled {
+                            let remaining = created.len() - handled;
+                            let prompt = format!(
+                                "[{remaining} new Composio trigger item(s) arrived. Review `items_list` and take action if needed.]"
+                            );
+                            mgr.runtime
+                                .deliver_or_wake_bot(
+                                    &reg,
+                                    &mgr.store,
+                                    &mgr.secrets,
+                                    &mgr.tool_relay,
+                                    &mgr.composio_base_url,
+                                    &bot.id,
+                                    &prompt,
+                                    ts_ms,
+                                )
+                                .ok();
+                        }
                     }
                 }))
                 .ok();
@@ -1989,6 +2069,85 @@ impl BotsManager {
         if spawned.is_err() {
             lock(&self.in_flight_composio).remove(&bid_err);
         }
+    }
+
+    /// Dispatches structured external events against `bot`'s `events.json` rules.
+    /// Skips paused bots, persists deduplication (7-day TTL) and 60s per-rule cooldown, coalesces
+    /// multiple matching events per `(bot_id, rule_id)` into one fenced prompt, and returns the
+    /// number of distinct events handled by a matched rule.
+    pub(crate) fn dispatch_detected_events(
+        &self,
+        registry: &Registry,
+        bot: &BotConfig,
+        events: &[events::DetectedBotEvent],
+        now_ms: u64,
+    ) -> usize {
+        if bot.paused || events.is_empty() {
+            return 0;
+        }
+        let Ok(rules) = self.store.get_events(&bot.id) else {
+            return 0;
+        };
+        if rules.iter().all(|r| !r.enabled) {
+            return 0;
+        }
+        let mut grouped: std::collections::BTreeMap<
+            String,
+            (
+                krill_proto::bots::BotEventRuleConfig,
+                Vec<events::DetectedBotEvent>,
+            ),
+        > = std::collections::BTreeMap::new();
+        let mut matched_event_keys = std::collections::BTreeSet::new();
+        for ev in events {
+            let matching_rules = events::match_event_rules(&rules, ev);
+            if matching_rules.is_empty() {
+                continue;
+            }
+            let claimed = self
+                .scheduler_state
+                .try_claim_event_dedup(&bot.id, &ev.dedup_key, now_ms)
+                .unwrap_or(true);
+            if !claimed {
+                // Already dispatched earlier within TTL; still suppress redundant generic sync wake.
+                matched_event_keys.insert(ev.dedup_key.clone());
+                continue;
+            }
+            matched_event_keys.insert(ev.dedup_key.clone());
+            for rule in matching_rules {
+                grouped
+                    .entry(rule.id.clone())
+                    .or_insert_with(|| (rule, Vec::new()))
+                    .1
+                    .push(ev.clone());
+            }
+        }
+        for (rule_id, (rule, batch)) in grouped {
+            if batch.is_empty() {
+                continue;
+            }
+            let cooldown_ok = self
+                .scheduler_state
+                .try_claim_event_rule(&bot.id, &rule_id, now_ms)
+                .unwrap_or(true);
+            if !cooldown_ok {
+                continue;
+            }
+            let prompt = events::build_event_trigger_prompt(&rule, &batch);
+            self.runtime
+                .deliver_or_wake_bot(
+                    registry,
+                    &self.store,
+                    &self.secrets,
+                    &self.tool_relay,
+                    &self.composio_base_url,
+                    &bot.id,
+                    &prompt,
+                    now_ms,
+                )
+                .ok();
+        }
+        matched_event_keys.len()
     }
 
     fn spawn_due_schedule(
@@ -2124,6 +2283,7 @@ impl BotsManager {
         if self.schedule_session_turn_running(registry, bot_id, &sched.id) {
             return Ok(());
         }
+        self.runtime.reset_mail_hops_for_bot(bot_id);
         let key = (bot_id.clone(), sched.id.clone());
         let target = {
             let mut active = lock(&self.active_cron_sessions);
@@ -2176,6 +2336,14 @@ impl BotsManager {
                 .deliver_turn(registry, &self.store, sid, bot_id, &sched.prompt)
             {
                 Ok(()) => {
+                    self.store
+                        .mark_schedule_fired(
+                            bot_id,
+                            &sched.id,
+                            minute.is_some() && sched.once,
+                            now_ms(),
+                        )
+                        .ok();
                     self.scheduler_state
                         .clear_schedule_error(bot_id, &sched.id)
                         .ok();
@@ -2216,6 +2384,14 @@ impl BotsManager {
         ) {
             Ok((sid, _)) => {
                 lock(&self.active_cron_sessions).insert(key, sid);
+                self.store
+                    .mark_schedule_fired(
+                        bot_id,
+                        &sched.id,
+                        minute.is_some() && sched.once,
+                        now_ms(),
+                    )
+                    .ok();
                 self.scheduler_state
                     .clear_schedule_error(bot_id, &sched.id)
                     .ok();
@@ -3010,32 +3186,57 @@ impl BotsManager {
                 bot_id,
                 content,
                 allow_deletions,
-            } => match self.store.apply_memory_with_history(
-                &bot_id,
-                &content,
-                allow_deletions,
-                &memory_actor,
-                "update",
-                ts,
-            ) {
-                Ok(_) => {
-                    if caller_bot.is_none() {
-                        self.runtime.refresh_memory_snapshot(&bot_id, &content);
+            } => {
+                // Apply 14-day Re-add Guard for bot sessions only (never blocking owner edits).
+                let (effective_content, blocked_readds) = if caller_bot.is_some() {
+                    let before = self.store.get_memory(&bot_id).unwrap_or_default();
+                    self.store
+                        .filter_readd_guarded(&bot_id, &before, &content, None, ts)
+                } else {
+                    (content, Vec::new())
+                };
+                match self.store.apply_memory_with_history(
+                    &bot_id,
+                    &effective_content,
+                    allow_deletions,
+                    &memory_actor,
+                    "update",
+                    ts,
+                ) {
+                    Ok(_) => {
+                        if !blocked_readds.is_empty() {
+                            let before_raw = self.store.get_memory(&bot_id).unwrap_or_default();
+                            self.store.record_readd_guard_entry(
+                                &bot_id,
+                                &before_raw,
+                                &effective_content,
+                                ts,
+                            );
+                            tracing::info!(
+                                bot_id = %bot_id,
+                                blocked = blocked_readds.len(),
+                                "blocked re-addition of recently removed MEMORY.md facts via UpdateMemory"
+                            );
+                        }
+                        if caller_bot.is_none() {
+                            self.runtime
+                                .refresh_memory_snapshot(&bot_id, &effective_content);
+                        }
+                        BotRpcResponse::MemoryUpdated {
+                            content: effective_content,
+                            restored_facts: Vec::new(),
+                            removed_count: 0,
+                        }
                     }
-                    BotRpcResponse::MemoryUpdated {
-                        content,
-                        restored_facts: Vec::new(),
-                        removed_count: 0,
+                    Err(MemoryUpdateError::DeletionBlocked(violation)) => {
+                        BotRpcResponse::Error(format!(
+                            "MemoryDeletionViolation: {violation} ({})",
+                            violation.deleted_facts.join("; ")
+                        ))
                     }
+                    Err(MemoryUpdateError::Io(err)) => BotRpcResponse::Error(err.to_string()),
                 }
-                Err(MemoryUpdateError::DeletionBlocked(violation)) => {
-                    BotRpcResponse::Error(format!(
-                        "MemoryDeletionViolation: {violation} ({})",
-                        violation.deleted_facts.join("; ")
-                    ))
-                }
-                Err(MemoryUpdateError::Io(err)) => BotRpcResponse::Error(err.to_string()),
-            },
+            }
             BotRpcRequest::ForgetMemoryFact { bot_id, fact } => {
                 match self.store.forget_memory_fact(&bot_id, &fact, &memory_actor) {
                     Ok((content, removed_count)) => {
@@ -3339,7 +3540,10 @@ impl BotsManager {
                 }
                 match self.items.create_item(&params, &default_actor, ts) {
                     Ok(item) => {
-                        let item = if let Some((_, sid)) = caller_bot {
+                        let item = if let Some((ref bot_id, sid)) = caller_bot {
+                            if let Some(lid) = self.runtime.session_link_for_bot(sid, bot_id) {
+                                self.items.set_origin_link(&item.uid, &lid).ok();
+                            }
                             self.items
                                 .record_session_and_group_provenance(&item.uid, sid, None)
                                 .ok()
@@ -3348,6 +3552,7 @@ impl BotsManager {
                         } else {
                             item
                         };
+                        self.maybe_post_slack_question_card(&item);
                         registry.notify_orch();
                         BotRpcResponse::Item(Box::new(item))
                     }
@@ -3364,7 +3569,10 @@ impl BotsManager {
                     .update_item_with_outcome(&params, &default_actor, allow_wake, ts)
                 {
                     Ok(mut outcome) => {
-                        if let Some((_, sid)) = caller_bot {
+                        if let Some((ref bot_id, sid)) = caller_bot {
+                            if let Some(lid) = self.runtime.session_link_for_bot(sid, bot_id) {
+                                self.items.set_origin_link(&outcome.item.uid, &lid).ok();
+                            }
                             let group_link =
                                 self.runtime.group_key_for_session(sid).map(|(gid, tid)| {
                                     krill_proto::bots::BotItemLink::Dispatch(format!(
@@ -3380,6 +3588,11 @@ impl BotsManager {
                             {
                                 outcome.item = updated;
                             }
+                        }
+                        if caller_bot.is_some()
+                            && outcome.item.status == krill_proto::bots::BotItemStatus::NeedsYou
+                        {
+                            self.maybe_post_slack_question_card(&outcome.item);
                         }
                         self.finish_owner_reply_on_item(registry, outcome, ts)
                     }
@@ -3715,12 +3928,13 @@ impl BotsManager {
                 subject,
                 body,
                 thread_id,
-            } => match self.runtime.send_bot_mail(
+            } => match self.runtime.send_bot_mail_from_session(
                 registry,
                 &self.store,
                 &self.secrets,
                 &self.tool_relay,
                 &self.composio_base_url,
+                peer_session,
                 &from,
                 &to_bot,
                 &subject,
@@ -4147,6 +4361,52 @@ impl BotsManager {
                 Ok(bot) => BotRpcResponse::Bot(Box::new(bot)),
                 Err(err) => BotRpcResponse::Error(err),
             },
+            BotRpcRequest::GetBotEvents { bot_id } => match self.store.get_events(&bot_id) {
+                Ok(events) => BotRpcResponse::BotEvents(events),
+                Err(err) => BotRpcResponse::Error(err.to_string()),
+            },
+            BotRpcRequest::ListBotFolders => match self.store.list_folders() {
+                Ok(folders) => BotRpcResponse::BotFolders(folders),
+                Err(err) => BotRpcResponse::Error(err.to_string()),
+            },
+            BotRpcRequest::CreateBotFolder {
+                name,
+                color,
+                bot_ids,
+                group_ids,
+            } => match self
+                .store
+                .create_folder(&name, color, bot_ids, group_ids, ts)
+            {
+                Ok(folder) => BotRpcResponse::BotFolder(folder),
+                Err(err) => BotRpcResponse::Error(err.to_string()),
+            },
+            BotRpcRequest::UpdateBotFolder {
+                folder_id,
+                name,
+                color,
+                collapsed,
+                bot_ids,
+                group_ids,
+            } => match self
+                .store
+                .update_folder(&folder_id, name, color, collapsed, bot_ids, group_ids, ts)
+            {
+                Ok(folder) => BotRpcResponse::BotFolder(folder),
+                Err(err) => BotRpcResponse::Error(err.to_string()),
+            },
+            BotRpcRequest::DeleteBotFolder { folder_id } => {
+                match self.store.delete_folder(&folder_id) {
+                    Ok(folders) => BotRpcResponse::BotFolders(folders),
+                    Err(err) => BotRpcResponse::Error(err.to_string()),
+                }
+            }
+            BotRpcRequest::ReorderBotFolders { folder_ids } => {
+                match self.store.reorder_folders(&folder_ids) {
+                    Ok(folders) => BotRpcResponse::BotFolders(folders),
+                    Err(err) => BotRpcResponse::Error(err.to_string()),
+                }
+            }
             BotRpcRequest::GetDefaultTrackerBots => match self.store.get_default_tracker_bots() {
                 Ok(defaults) => BotRpcResponse::DefaultTrackerBots(defaults),
                 Err(err) => BotRpcResponse::Error(err.to_string()),
@@ -5097,6 +5357,7 @@ impl BotsManager {
                 ts,
             )
             .ok();
+            self.maybe_update_slack_question_card(&outcome.item);
         }
         if outcome.should_wake_bot {
             if let (Some(mgr), Some(reg)) = (
@@ -5154,6 +5415,92 @@ impl BotsManager {
         BotRpcResponse::Item(Box::new(outcome.item))
     }
 
+    /// Asynchronously posts a Slack Block Kit quick-reply question card when a Slack-origin item
+    /// enters `NeedsYou` with decision options, persisting the posted `origin_card_ts`.
+    fn maybe_post_slack_question_card(&self, item: &krill_proto::bots::BotItem) {
+        if item.status != krill_proto::bots::BotItemStatus::NeedsYou {
+            return;
+        }
+        let has_options = item
+            .events
+            .iter()
+            .rev()
+            .find(|ev| !ev.decisions.is_empty())
+            .is_some_and(|ev| ev.decisions.iter().any(|d| d.options.len() >= 2));
+        if !has_options {
+            return;
+        }
+        let Ok((Some(link_id), existing_card_ts)) = self.items.get_origin_link_and_card(&item.uid)
+        else {
+            return;
+        };
+        if existing_card_ts.is_some() {
+            return;
+        }
+        let Ok(Some(link)) = self.store.get_link(&link_id) else {
+            return;
+        };
+        if link.source != ExternalSource::Slack {
+            return;
+        }
+        let Some(connectors) = self.connectors.get().cloned() else {
+            return;
+        };
+        let Some(mgr_w) = self.self_weak.get().cloned() else {
+            return;
+        };
+        let item_clone = item.clone();
+        let blocks = connectors::slack::SlackSender::build_item_question_blocks(&item_clone);
+        let fallback = format!("Item #{}: {}", item_clone.number, item_clone.title);
+        std::thread::Builder::new()
+            .name(format!("bot-slack-card-{}", item_clone.number))
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if let Ok(card_ts) =
+                        connectors.send_item_question_card(&link, &fallback, &blocks)
+                        && let Some(mgr) = mgr_w.upgrade()
+                    {
+                        mgr.items.set_origin_card_ts(&item_clone.uid, &card_ts).ok();
+                    }
+                }))
+                .ok();
+            })
+            .ok();
+    }
+
+    /// Asynchronously updates an existing Slack Block Kit question card (e.g. clearing buttons
+    /// after the owner answers from desktop or mobile).
+    fn maybe_update_slack_question_card(&self, item: &krill_proto::bots::BotItem) {
+        let Ok((Some(link_id), Some(card_ts))) = self.items.get_origin_link_and_card(&item.uid)
+        else {
+            return;
+        };
+        let Ok(Some(link)) = self.store.get_link(&link_id) else {
+            return;
+        };
+        if link.source != ExternalSource::Slack {
+            return;
+        }
+        let Some(connectors) = self.connectors.get().cloned() else {
+            return;
+        };
+        let blocks = connectors::slack::SlackSender::build_item_question_blocks(item);
+        let fallback = format!("Item #{}: {}", item.number, item.title);
+        std::thread::Builder::new()
+            .name(format!("bot-slack-card-upd-{}", item.number))
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    connectors
+                        .update_item_question_card(&link, &card_ts, &fallback, &blocks)
+                        .ok();
+                }))
+                .ok();
+            })
+            .ok();
+    }
+
     /// Delivers the owner's answer to the session that asked: its group thread (`FLOW-5`), the
     /// live session, or a dormant non-Home chat resumed in place (`FLOW-8`), falling back to the
     /// bot's Home session.
@@ -5168,6 +5515,7 @@ impl BotsManager {
             .get_bot(&outcome.item.owner_bot_id)
             .map_err(|err| err.to_string())?
             .ok_or_else(|| format!("bot not found: {}", outcome.item.owner_bot_id.as_str()))?;
+        self.runtime.reset_mail_hops_for_bot(&bot.id);
         let wake_prompt = format!(
             "[Owner answered item #{}: {}]\nDecision: {}",
             outcome.item.number, outcome.item.title, outcome.answer_summary
@@ -5459,7 +5807,13 @@ fn authorize_bot_session_rpc(
         | BotRpcRequest::ListBotParallelTurns { .. }
         | BotRpcRequest::CancelBotParallelTurn { .. }
         | BotRpcRequest::SendBotParallelTurnFollowUp { .. }
-        | BotRpcRequest::UpdateBotWorkerConfig { .. } => deny("owner-only bot RPC"),
+        | BotRpcRequest::UpdateBotWorkerConfig { .. }
+        | BotRpcRequest::GetBotEvents { .. }
+        | BotRpcRequest::ListBotFolders
+        | BotRpcRequest::CreateBotFolder { .. }
+        | BotRpcRequest::UpdateBotFolder { .. }
+        | BotRpcRequest::DeleteBotFolder { .. }
+        | BotRpcRequest::ReorderBotFolders { .. } => deny("owner-only bot RPC"),
     }
 }
 
@@ -5564,6 +5918,12 @@ const fn bot_rpc_variant_name(req: &BotRpcRequest) -> &'static str {
         BotRpcRequest::CancelBotParallelTurn { .. } => "CancelBotParallelTurn",
         BotRpcRequest::SendBotParallelTurnFollowUp { .. } => "SendBotParallelTurnFollowUp",
         BotRpcRequest::UpdateBotWorkerConfig { .. } => "UpdateBotWorkerConfig",
+        BotRpcRequest::GetBotEvents { .. } => "GetBotEvents",
+        BotRpcRequest::ListBotFolders => "ListBotFolders",
+        BotRpcRequest::CreateBotFolder { .. } => "CreateBotFolder",
+        BotRpcRequest::UpdateBotFolder { .. } => "UpdateBotFolder",
+        BotRpcRequest::DeleteBotFolder { .. } => "DeleteBotFolder",
+        BotRpcRequest::ReorderBotFolders { .. } => "ReorderBotFolders",
         BotRpcRequest::StopBotSession { .. } => "StopBotSession",
         BotRpcRequest::ResetBotChat { .. } => "ResetBotChat",
         BotRpcRequest::RetryBotKickoff { .. } => "RetryBotKickoff",
@@ -5769,7 +6129,7 @@ impl ConnectorBridge for DaemonConnectorBridge {
 
     fn dispatch_external_message_with_hooks(
         &self,
-        msg: InboundExternalMessage,
+        mut msg: InboundExternalMessage,
         on_bound: &mut dyn FnMut(SessionId, Option<u64>),
         on_rollback: &mut dyn FnMut(SessionId, Option<u64>),
     ) -> io::Result<DispatchOutcome> {
@@ -5781,6 +6141,14 @@ impl ConnectorBridge for DaemonConnectorBridge {
             .registry
             .upgrade()
             .ok_or_else(|| io::Error::other("daemon registry unavailable"))?;
+        // Fold matching messaging-connector event rules into this message after access allowed
+        // instead of double-waking the bot's Home session.
+        if let Ok(rules) = mgr.store.get_events(&msg.bot_id)
+            && let Some(rule_block) =
+                events::build_external_message_rules_block(&rules, msg.source, "message")
+        {
+            msg.text = format!("{rule_block}\n\n{}", msg.text);
+        }
         let (link, session_id, started_new_session) =
             mgr.runtime.dispatch_external_message_with_hooks(
                 &reg,
@@ -5944,6 +6312,50 @@ impl ConnectorBridge for DaemonConnectorBridge {
             .upgrade()
             .ok_or_else(|| io::Error::other("bots manager shut down"))?;
         mgr.store.get_link(link_id)
+    }
+
+    fn get_item_origin_link(&self, item_uid: &str) -> io::Result<Option<String>> {
+        let mgr = self
+            .manager
+            .upgrade()
+            .ok_or_else(|| io::Error::other("bots manager shut down"))?;
+        mgr.items
+            .get_origin_link_and_card(item_uid)
+            .map(|(lid, _)| lid)
+    }
+
+    fn answer_bot_item(
+        &self,
+        item_id: &str,
+        option_index: u32,
+        decision_id: Option<&str>,
+        request_id: &str,
+    ) -> io::Result<krill_proto::bots::BotItem> {
+        let mgr = self
+            .manager
+            .upgrade()
+            .ok_or_else(|| io::Error::other("bots manager shut down"))?;
+        let reg = self
+            .registry
+            .upgrade()
+            .ok_or_else(|| io::Error::other("daemon registry unavailable"))?;
+        let ts = now_ms();
+        let actor = krill_proto::bots::BotItemActor::Owner {
+            device: Some("slack".to_owned()),
+        };
+        let outcome = mgr.items.answer_item_with_options(
+            item_id,
+            None,
+            Some(option_index),
+            decision_id,
+            Some(request_id),
+            &actor,
+            ts,
+            false,
+        )?;
+        let item_copy = outcome.item.clone();
+        let _ = mgr.finish_owner_reply_on_item(&reg, outcome, ts);
+        Ok(item_copy)
     }
 
     fn list_links(&self, bot_id: Option<&BotId>) -> io::Result<Vec<ExternalConversationLink>> {
@@ -6136,6 +6548,9 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                     )
                     .map_err(|e| e.to_string())?;
                 let item = if let Some(sid) = ctx.session_id {
+                    if let Some(lid) = mgr.runtime.session_link_for_bot(sid, &ctx.bot_id) {
+                        mgr.items.set_origin_link(&item.uid, &lid).ok();
+                    }
                     mgr.items
                         .record_session_and_group_provenance(&item.uid, sid, group_link.as_ref())
                         .ok()
@@ -6144,6 +6559,7 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                 } else {
                     item
                 };
+                mgr.maybe_post_slack_question_card(&item);
                 reg.notify_orch();
                 let raw = serde_json::to_string(&item).map_err(|e| e.to_string())?;
                 Ok(tool_relay::attach_ask_advice_to_mcp_result(
@@ -6209,6 +6625,9 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                     .map_err(|e| e.to_string())?;
                 // D-22: Record `chat_id` + `group:{gid}:{tid}` provenance on MCP `items_update`.
                 let item = if let Some(sid) = ctx.session_id {
+                    if let Some(lid) = mgr.runtime.session_link_for_bot(sid, &ctx.bot_id) {
+                        mgr.items.set_origin_link(&item.uid, &lid).ok();
+                    }
                     let group_link = mgr.runtime.group_key_for_session(sid).map(|(gid, tid)| {
                         krill_proto::bots::BotItemLink::Dispatch(format!("group:{gid}:{tid}"))
                     });
@@ -6220,6 +6639,9 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                 } else {
                     item
                 };
+                if item.status == krill_proto::bots::BotItemStatus::NeedsYou {
+                    mgr.maybe_post_slack_question_card(&item);
+                }
                 reg.notify_orch();
                 let raw = serde_json::to_string(&item).map_err(|e| e.to_string())?;
                 Ok(tool_relay::attach_ask_advice_to_mcp_result(
@@ -6250,10 +6672,14 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                             .to_owned(),
                     );
                 }
+                let before = mgr.store.get_memory(&ctx.bot_id).unwrap_or_default();
+                let (effective_content, blocked_readds) =
+                    mgr.store
+                        .filter_readd_guarded(&ctx.bot_id, &before, content, None, ts);
                 mgr.store
                     .apply_memory_with_history(
                         &ctx.bot_id,
-                        content,
+                        &effective_content,
                         false,
                         &memory_actor,
                         "mcp_update",
@@ -6265,8 +6691,22 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                         }
                         MemoryUpdateError::Io(io_e) => io_e.to_string(),
                     })?;
-                mgr.runtime.refresh_memory_snapshot(&ctx.bot_id, content);
-                Ok(json!({ "ok": true }).to_string())
+                if !blocked_readds.is_empty() {
+                    mgr.store.record_readd_guard_entry(
+                        &ctx.bot_id,
+                        &before,
+                        &effective_content,
+                        ts,
+                    );
+                    tracing::info!(
+                        bot_id = %ctx.bot_id,
+                        blocked = blocked_readds.len(),
+                        "blocked re-addition of recently removed MEMORY.md facts via MCP memory_update"
+                    );
+                }
+                mgr.runtime
+                    .refresh_memory_snapshot(&ctx.bot_id, &effective_content);
+                Ok(json!({ "ok": true, "blocked_readds": blocked_readds.len() }).to_string())
             }
             "memory_forget" => {
                 let fact = arguments
@@ -6305,12 +6745,13 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                     .unwrap_or("Bot mail");
                 let body = arguments.get("body").and_then(Value::as_str).unwrap_or("");
                 let thread_id = arguments.get("thread_id").and_then(Value::as_str);
-                let msg_id = mgr.runtime.send_bot_mail(
+                let msg_id = mgr.runtime.send_bot_mail_from_session(
                     &reg,
                     &mgr.store,
                     &mgr.secrets,
                     &mgr.tool_relay,
                     &mgr.composio_base_url,
+                    ctx.session_id,
                     ctx.bot_id.as_str(),
                     to_raw,
                     subject,
@@ -6565,6 +7006,9 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                         .map_err(|e| e.to_string())?
                 };
                 let asked = if let Some(sid) = ctx.session_id {
+                    if let Some(lid) = mgr.runtime.session_link_for_bot(sid, &ctx.bot_id) {
+                        mgr.items.set_origin_link(&asked.uid, &lid).ok();
+                    }
                     mgr.items
                         .record_session_and_group_provenance(&asked.uid, sid, group_link.as_ref())
                         .ok()
@@ -6573,6 +7017,7 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                 } else {
                     asked
                 };
+                mgr.maybe_post_slack_question_card(&asked);
                 reg.notify_orch();
                 let raw = serde_json::to_string(&asked).map_err(|e| e.to_string())?;
                 Ok(tool_relay::attach_ask_advice_to_mcp_result(
@@ -7962,6 +8407,9 @@ mod tests {
             prompt: "Check the Poke thread".to_owned(),
             enabled: true,
             timezone: None,
+            once: false,
+            run_at_ms: None,
+            last_fired_ms: None,
         };
 
         // Add, list, and remove its own schedule.
@@ -8615,6 +9063,9 @@ mod tests {
                     prompt: "Check inbox".to_owned(),
                     enabled: true,
                     timezone: None,
+                    once: false,
+                    run_at_ms: None,
+                    last_fired_ms: None,
                 }]),
                 look_around: None,
                 memory_tidy: None,
@@ -9229,12 +9680,26 @@ mod tests {
         assert!(asked_item.title.len() <= krill_proto::bots::BOT_ITEM_TITLE_MAX_BYTES);
         assert_eq!(asked_item.status, BotItemStatus::NeedsYou);
 
-        // MB-09: `needs-you` accepted; unrecognized status errors cleanly.
+        // MB-09: `needs-you` accepted (with 2+ options); bare bot `needs-you` and unrecognized status error cleanly.
+        let bare_err = handler
+            .call_tool(
+                &ctx_a,
+                "items_create",
+                &json!({ "title": "Bare status", "status": "needs-you" }),
+            )
+            .unwrap_err();
+        assert!(bare_err.contains("needs_you requires"), "{bare_err}");
+
         let created_json = handler
             .call_tool(
                 &ctx_a,
                 "items_create",
-                &json!({ "title": "Hyphen status", "status": "needs-you" }),
+                &json!({
+                    "title": "Hyphen status",
+                    "status": "needs-you",
+                    "ask": "Proceed?",
+                    "options": ["Yes", "No"]
+                }),
             )
             .unwrap();
         let created_item: krill_proto::bots::BotItem = serde_json::from_str(&created_json).unwrap();
@@ -10336,6 +10801,9 @@ mod tests {
             prompt: "echo cron-check".to_owned(),
             enabled: true,
             timezone: None,
+            once: false,
+            run_at_ms: None,
+            last_fired_ms: None,
         };
 
         let sid = SessionId(981);
@@ -10790,7 +11258,8 @@ mod tests {
             session_id: Some(home_sid),
             link: None,
         };
-        let bad_ask = handler
+        // P3 hard validation rejects optionless ask_owner from bot; no_question advice fires with valid options.
+        let bare_ask_err = handler
             .call_tool(
                 &ctx,
                 "ask_owner",
@@ -10799,9 +11268,25 @@ mod tests {
                     "question": "Choose one: A) Staging B) Prod?"
                 }),
             )
+            .unwrap_err();
+        assert!(
+            bare_ask_err.contains("needs_you requires"),
+            "{bare_ask_err}"
+        );
+
+        let bad_ask = handler
+            .call_tool(
+                &ctx,
+                "ask_owner",
+                &json!({
+                    "title": "Decision",
+                    "question": "Pick deployment target now",
+                    "options": ["Staging", "Prod"]
+                }),
+            )
             .unwrap();
         let bad_val: Value = serde_json::from_str(&bad_ask).unwrap();
-        assert_eq!(bad_val["advice"]["code"], "prose_choices");
+        assert_eq!(bad_val["advice"]["code"], "no_question");
 
         let good_ask = handler
             .call_tool(
@@ -11288,6 +11773,9 @@ mod tests {
             prompt: "echo race".to_owned(),
             enabled: true,
             timezone: None,
+            once: false,
+            run_at_ms: None,
+            last_fired_ms: None,
         };
         let BotRpcResponse::Bot(_) = mgr.handle_rpc(
             &reg,
@@ -12095,6 +12583,9 @@ mod tests {
             prompt: "Run nightly check".to_owned(),
             enabled: true,
             timezone: None,
+            once: false,
+            run_at_ms: None,
+            last_fired_ms: None,
         };
         let sched_res = mgr.run_schedule_locked(&reg, &bot.id, &sched, Some(12_345));
         assert!(sched_res.is_err());

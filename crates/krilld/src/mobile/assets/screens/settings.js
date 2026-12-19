@@ -162,6 +162,51 @@ M.screens.settings=(root,ctx)=>{
   for(const [key,label,options,fallback] of [['defaultSessionView','Default session view',[['chat','Chat'],['term','Term']],'term'],['appearance','Theme',[['system','System'],['light','Light'],['dark','Dark']],'dark'],['language','Language',[['system','System'],['en','English',true],['ko','한국어',true]],'system'],['uiTextScale','UI text size',[[1,'100%'],[1.25,'125%'],[1.5,'150%']],1]])controls.append(segmented(key,label,options,key==='defaultSessionView'?(!['chat','term'].includes(state.preferences[key])?fallback:state.preferences[key]):(state.preferences[key]??fallback),v=>ctx.savePreferences({[key]:v})));
   list.append(controls);
 
+  // 4.5) Notifications section (honest browser/SW local notifications while connected)
+  list.append(sectionHead('Notifications'));
+  const notifCard=el('div',undefined,'settings-group settings-prefs-card settings-notify-card');
+  const getNotifPrefs=()=>({enabled:false,botNeeds:true,botAccess:true,sessionWaiting:true,sessionDone:true,whenVisible:false,...(state.preferences.notifications||{})});
+  const saveNotif=patch=>ctx.savePreferences({notifications:{...getNotifPrefs(),...patch}});
+  const permRow=el('div',undefined,'setting-row notify-perm-row');
+  const permCopy=el('div',undefined,'notify-perm-copy');
+  const permLabel=el('strong',t('Browser notifications'));
+  const permState=el('small','','muted');
+  permCopy.append(permLabel,permState);
+  const permBtn=button(t('Enable'),async()=>{
+   if(typeof Notification==='undefined'){ctx.toast?.(t('Browser notifications are not supported here.'));return;}
+   const res=await Notification.requestPermission();
+   if(res==='granted')saveNotif({enabled:true});
+   syncNotif();
+  },'primary small');
+  permRow.append(permCopy,permBtn);
+  notifCard.append(permRow);
+  const notifChecks=[];
+  for(const [k,label] of [['enabled','Enable notifications'],['botNeeds','Bot needs you'],['botAccess','Access requests'],['sessionWaiting','Session waiting'],['sessionDone','Session done']]){
+   const row=el('label',undefined,'setting-row'),chk=el('input',undefined,'ios-switch');
+   chk.type='checkbox';chk.dataset.notifKey=k;chk.setAttribute('aria-label',t(label));
+   chk.addEventListener('change',()=>{
+    if(k==='enabled'&&chk.checked&&typeof Notification!=='undefined'&&Notification.permission==='default'){
+     chk.checked=false;
+     ctx.act(async()=>{const res=await Notification.requestPermission();if(res==='granted')saveNotif({enabled:true});syncNotif();});
+     return;
+    }
+    saveNotif({[k]:chk.checked});syncNotif();
+   },{signal:ctx.signal});
+   row.append(el('span',t(label)),chk);
+   notifCard.append(row);
+   notifChecks.push([k,chk]);
+  }
+  const syncNotif=()=>{
+   const p=typeof Notification==='undefined'?'unsupported':Notification.permission;
+   const prefs=getNotifPrefs();
+   text(permState,t(p==='granted'?'Permission granted':p==='denied'?'Permission denied in browser settings':p==='unsupported'?'Not supported in this browser':'Not enabled yet'));
+   permBtn.hidden=p==='granted'||p==='unsupported';
+   permBtn.disabled=p==='denied';
+   for(const [k,chk] of notifChecks){chk.checked=!!prefs[k];chk.disabled=p==='unsupported'||(k!=='enabled'&&!prefs.enabled);}
+  };
+  syncNotif();
+  list.append(notifCard,el('p',t('Browser notifications fire while Krill Mobile is open or connected. Locked-screen push when the app is closed is not supported.'),'muted settings-footer-note'));
+
   // 5) Privacy & Diagnostics section
   if(M.diagnostics){
    list.append(sectionHead('Privacy & Diagnostics'));

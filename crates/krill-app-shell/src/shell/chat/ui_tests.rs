@@ -3522,6 +3522,9 @@ fn bot_for(session: SessionId, paused: bool) -> krill_bots_ui::bots::SidebarBot 
         prompt: "Triage new issues.".into(),
         enabled: true,
         timezone: None,
+        once: false,
+        run_at_ms: None,
+        last_fired_ms: None,
     }];
     let summary = krill_proto::bots::BotSessionSummary {
         session_id: session,

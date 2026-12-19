@@ -24,6 +24,7 @@ use krill_proto::bots::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::bots::events::DetectedBotEvent;
 use crate::bots::http_client::{self, HttpMethod, HttpRequest, SsrfPolicy};
 use crate::bots::items::BotItemsStore;
 use crate::bots::secrets::SecretVault;
@@ -590,6 +591,17 @@ pub fn poll_composio_triggers(
     base_url: &str,
     now_ms: u64,
 ) -> Result<Vec<BotItem>, BotErrorDetail> {
+    poll_composio_triggers_events(bot, secrets, items, base_url, now_ms).map(|(c, _)| c)
+}
+
+/// Polls `GET /trigger_instances/active` and returns `(created_items, detected_events)`.
+pub fn poll_composio_triggers_events(
+    bot: &BotConfig,
+    secrets: &SecretVault,
+    items: &BotItemsStore,
+    base_url: &str,
+    now_ms: u64,
+) -> Result<(Vec<BotItem>, Vec<DetectedBotEvent>), BotErrorDetail> {
     let api_key = read_api_key(bot, secrets)?;
     let base = base_url.trim_end_matches('/');
     let policy = policy_for_base_url(base);
@@ -611,6 +623,7 @@ pub fn poll_composio_triggers(
         .json()
         .map_err(|err| agent_err(format!("invalid Composio triggers JSON: {err}")))?;
     let mut created = Vec::new();
+    let mut detected_events = Vec::new();
     for entry in extract_array(&val) {
         let Some(trig_id) = entry
             .get("id")
@@ -645,15 +658,16 @@ pub fn poll_composio_triggers(
             .or_else(|| entry.get("data"))
             .map(std::string::ToString::to_string);
 
+        let title =
+            crate::bots::items::clamp_item_title(&format!("[Composio/{app_name}] {trigger_name}"));
+        let description = payload_summary
+            .as_deref()
+            .and_then(crate::bots::items::clamp_item_description);
         if let Ok(item) = items.create_item(
             &CreateBotItemParams {
                 bot_id: bot.id.clone(),
-                title: crate::bots::items::clamp_item_title(&format!(
-                    "[Composio/{app_name}] {trigger_name}"
-                )),
-                description: payload_summary
-                    .as_deref()
-                    .and_then(crate::bots::items::clamp_item_description),
+                title: title.clone(),
+                description: description.clone(),
                 done_means: None,
                 status: Some(BotItemStatus::Planned),
                 links: vec![link],
@@ -665,10 +679,21 @@ pub fn poll_composio_triggers(
             now_ms,
         ) {
             lock(seen_triggers()).insert(key);
+            detected_events.push(
+                DetectedBotEvent::new(
+                    "composio",
+                    trigger_name,
+                    format!("composio:{trig_id}"),
+                    title,
+                    description.unwrap_or_default(),
+                    None,
+                )
+                .with_alias(app_name),
+            );
             created.push(item);
         }
     }
-    Ok(created)
+    Ok((created, detected_events))
 }
 
 /// Tests Composio API key & `/toolkits` reachability for `TestConnector`.

@@ -951,6 +951,7 @@ pub struct Shell {
     pub(super) sidebar_bots: Vec<krill_bots_ui::bots::SidebarBot>,
     /// Multi-bot group rooms displayed in the sidebar Bots section and right panel.
     pub(in crate::shell) sidebar_groups: Vec<bot_section::SidebarGroup>,
+    pub(in crate::shell) sidebar_folders: Vec<bot_section::SidebarFolder>,
     /// Orca's sidebar Bots section, New bot and templates dialogs.
     bot_ui: bot_section::BotUi,
     voice: voice::ShellVoiceState,
@@ -1730,6 +1731,7 @@ impl Shell {
             bots_attention_count: 0,
             sidebar_bots: Vec::new(),
             sidebar_groups: Vec::new(),
+            sidebar_folders: Vec::new(),
             bot_ui: bot_section::BotUi::default(),
             voice: voice::ShellVoiceState::default(),
             split_launchers: HashMap::new(),
@@ -10137,7 +10139,9 @@ impl Render for Shell {
             || self.bot_ui.templates.is_some()
             || self.bot_ui.group_dialog.is_some()
             || self.bot_ui.delete.is_some()
-            || self.bot_ui.delete_group.is_some();
+            || self.bot_ui.delete_group.is_some()
+            || self.bot_ui.delete_folder.is_some()
+            || self.bot_ui.create_folder.is_some();
         if bot_dialog_open && self.bot_ui.dialog_restore_focus.is_none() {
             self.bot_ui.dialog_restore_focus = Some(
                 pre_bot_dialog_focus
@@ -10605,6 +10609,7 @@ impl Render for Shell {
                     || this.dashboard.is_some()
                     || this.bot_ui.renaming.is_some()
                     || this.bot_ui.renaming_group.is_some()
+                    || this.bot_ui.renaming_folder.is_some()
                     || this.tab_rename.is_some()
                     || this.pane_rename.is_some()
                 {
@@ -11393,6 +11398,8 @@ impl Shell {
             || self.bot_ui.group_dialog.is_some()
             || self.bot_ui.delete.is_some()
             || self.bot_ui.delete_group.is_some()
+            || self.bot_ui.delete_folder.is_some()
+            || self.bot_ui.create_folder.is_some()
             || self.has_chat_image_viewer()
             || self.confirm_close_tab.is_some()
             || self.pending_running_close.is_some()
@@ -11431,6 +11438,16 @@ impl Shell {
         }
         if self.has_chat_image_viewer() {
             self.close_chat_image_viewer(window, cx);
+            return true;
+        }
+        if self.bot_ui.delete_folder.is_some() {
+            self.bot_ui.delete_folder = None;
+            cx.notify();
+            return true;
+        }
+        if self.bot_ui.create_folder.is_some() {
+            self.bot_ui.create_folder = None;
+            cx.notify();
             return true;
         }
         if self.bot_ui.delete_group.is_some() {
