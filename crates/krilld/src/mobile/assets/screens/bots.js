@@ -1114,7 +1114,7 @@ if (!fallback) fallback = { event: ev, text: txt };
 }
 return fallback;
 };
-const formatItemLinkNode = (el, link, t, compact = false) => {
+const formatItemLinkNode = (el, link, t, compact = false, onOpenImage = null) => {
 const [kind, val] = Object.entries(link || {})[0] || [];
 if (!val) return null;
 const raw = String(val);
@@ -1147,6 +1147,18 @@ return a;
 }
 const base = kind === "file" ? raw.split(/[\\/]/).filter(Boolean).pop() || raw : raw;
 const kindLabel = LINK_KIND_LABEL[kind] ? t(LINK_KIND_LABEL[kind]) : t(kind);
+const isImg = kind === "file" && (M.isImagePath ? M.isImagePath(raw) : /\.(?:png|jpe?g|gif|webp|bmp|svg|avif|heic|heif|ico)(?:[?#].*)?$/i.test(raw.trim()));
+if (isImg && (onOpenImage || M.openImageViewer)) {
+const btn = el("button", `${kindLabel}: ${base}`, "bot-link-chip bot-link-image");
+btn.type = "button";
+btn.title = raw;
+btn.setAttribute("aria-label", `${t("View image")}: ${base}`);
+btn.addEventListener("click", () => {
+if (onOpenImage) onOpenImage(raw, base);
+else M.openImageViewer?.({ path: raw, name: base });
+});
+return btn;
+}
 return el("span", `${kindLabel}: ${base}`, "bot-link-chip muted");
 };
 const formatEventText = (ev, t) => {
@@ -1997,7 +2009,7 @@ function drawSheet() {
 const off = busy || !ready();
 statusPill.textContent = statusLabel(curItem.status, t);
 statusPill.className = `bot-status-pill ${statusTone(curItem.status)}`;
-const linkChips = (curItem.links || []).map((l) => formatItemLinkNode(el, l, t, false)).filter(Boolean);
+const linkChips = (curItem.links || []).map((l) => formatItemLinkNode(el, l, t, false, (rawPath, base) => M.openImageViewer?.({ path: rawPath, name: base, hostId: curItem._hostId, rpc: (req) => rpcHost(ctx, curItem._hostId, req) }))).filter(Boolean);
 linksWrap.replaceChildren(...linkChips);
 linksWrap.hidden = !linkChips.length;
 const decNodes = buildDecisionNodes(ctx, t, {
@@ -2464,7 +2476,7 @@ entry.doneMeans.hidden = !cur.done_means;
 entry.doneMeans.textContent = cur.done_means ? `${t("Done means")}: ${cur.done_means}` : "";
 const linkNodes = (cur.links || [])
 .filter((link) => !(link && (Object.hasOwn(link, "dispatch") || link.kind === "dispatch")))
-.map((link) => formatItemLinkNode(el, link, t, false))
+.map((link) => formatItemLinkNode(el, link, t, false, (rawPath, base) => M.openImageViewer?.({ path: rawPath, name: base, hostId: cur._hostId, rpc: (req) => rpcHost(ctx, cur._hostId, req) })))
 .filter(Boolean);
 entry.links.replaceChildren(...linkNodes);
 entry.links.hidden = !linkNodes.length;

@@ -1340,6 +1340,7 @@
             "accounts",
             "drop_list",
             "drop_get",
+            "media.image_read",
             "orchestration",
             "command_catalog",
             "mention_files",

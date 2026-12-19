@@ -34,6 +34,7 @@ pub(super) mod composer;
 pub(crate) mod composer_status;
 mod drops;
 pub(super) mod feed;
+mod media;
 mod mention_files;
 pub(crate) use mention_files::compose_hangul_nfc;
 mod requests;
@@ -1034,6 +1035,14 @@ enum Action {
     Git {
         session: u64,
         path: Option<String>,
+    },
+    #[serde(rename = "media.image_read")]
+    MediaImageRead {
+        path: String,
+        #[serde(default)]
+        session: Option<u32>,
+        #[serde(default)]
+        offset: Option<u64>,
     },
     /// Selected session CLI skills and custom command metadata.
     CommandCatalog {
@@ -3061,6 +3070,20 @@ impl Backend {
                 serde_json::from_slice(&output).map_err(io::Error::other)
             }
             Action::Git { session, path } => self.git(session, path.as_deref()),
+            Action::MediaImageRead {
+                path,
+                session,
+                offset,
+            } => {
+                let cwd = match session {
+                    Some(sid) if media::is_relative_input(&path) => Some(self.cwd(u64::from(sid))?),
+                    Some(sid) => self.cwd(u64::from(sid)).ok(),
+                    None => None,
+                };
+                media::image_read(&path, cwd.as_deref(), offset.unwrap_or(0), |base| {
+                    git_root(base).ok()
+                })
+            }
             Action::CommandCatalog { session } => {
                 let context = self.composer_context(session)?;
                 Ok(command_catalog::load(
@@ -6468,7 +6491,7 @@ impl Backend {
             "bots":self.snapshot_bots_summary()?,
             "plugins":self.snapshot_plugins_summary(),
             "repositories":catalog.repositories_json_with_icons(&repo_icons),"workspaces":catalog.workspaces_json_with_icons(&workspace_titles, &ranks, &awake, &repo_icons),"truncated":truncated,
-            "capabilities":{"snapshot_groups":true,"session_create":true,"session_close":true,"workspace_create":true,"worktree_create":true,"hybrid_chat":true,"chat_tail":true,"chat_push":true,"chat_interrupt":true,"live_prompt_reply":true,"prompt_steer":true,"quick_commands":true,"command_catalog":true,"mention_files":true,"composer_models":true,"chat_composer":true,"model_set":cfg!(unix),"change_feed":true,"drop":true,"file_attachments":true,"bots":true,"bots_item_waiting":true,"bots_bundle":true,"repo_icons":true,"plugins":true},
+            "capabilities":{"snapshot_groups":true,"session_create":true,"session_close":true,"workspace_create":true,"worktree_create":true,"hybrid_chat":true,"chat_tail":true,"chat_push":true,"chat_interrupt":true,"live_prompt_reply":true,"prompt_steer":true,"quick_commands":true,"command_catalog":true,"mention_files":true,"composer_models":true,"chat_composer":true,"model_set":cfg!(unix),"change_feed":true,"drop":true,"file_attachments":true,"image_viewer":true,"bots":true,"bots_item_waiting":true,"bots_bundle":true,"repo_icons":true,"plugins":true},
             "quick_commands":self.merged_quick_commands_json(),
             "host":self.host,"agents":agents_value});
         bound_snapshot_payload(&mut data);
@@ -11095,6 +11118,7 @@ value = "{}"
         let first: Value = serde_json::from_str(&first_raw).unwrap();
         assert_eq!(first["ok"], true);
         assert_eq!(first["data"]["capabilities"]["repo_icons"], true);
+        assert_eq!(first["data"]["capabilities"]["image_viewer"], true);
         let first_repo = &first["data"]["repositories"][0];
         assert!(
             first_repo["icon"].is_null(),
