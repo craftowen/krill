@@ -322,7 +322,7 @@ fn validate_git_ref(ref_name: &str) -> io::Result<()> {
 }
 
 fn hardened_git_cmd(repo_dir: &Path, empty_hooks: &Path) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = krill_proto::os::background_command("git");
     cmd.current_dir(repo_dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ALLOW_PROTOCOL", "https:ssh")
@@ -353,12 +353,6 @@ fn hardened_git_cmd(repo_dir: &Path, empty_hooks: &Path) -> Command {
         .arg("maintenance.auto=false")
         .arg("-c")
         .arg("fetch.unpackLimit=0");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
     cmd
 }
 
