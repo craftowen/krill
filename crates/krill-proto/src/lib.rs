@@ -31,6 +31,7 @@ pub mod mobile;
 pub mod orchestration;
 pub mod os;
 pub mod path;
+pub mod plugins;
 pub mod project_icon;
 pub mod remote_fs;
 pub mod resources;
