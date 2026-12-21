@@ -250,6 +250,63 @@ pub(super) fn streaming_command(
     write_command(tap, None, command, accepts)
 }
 
+/// Cleans up an abandoned slash command that was already written to the PTY before failing
+/// to confirm echo or submit `\r`, so leftover `/model ...` text never glues onto the next prompt.
+/// Caller holds `tap.0.input` (`state`) and must NOT hold `clients` or `live`.
+#[cfg(unix)]
+fn cleanup_abandoned_command(
+    tap: &Tap,
+    state: &mut State,
+    accepts: &impl Fn(&krill_proto::screen::Screen, bool) -> bool,
+) {
+    state.finish(tap).ok();
+    if tap.pulse().closed {
+        return;
+    }
+    write_all(tap, b"\x1b", None, state).ok();
+    state.matched = 0;
+    state.matched_at = None;
+    state.owner = None;
+    state.peer = None;
+    thread::sleep(Duration::from_millis(60));
+    if tap.pulse().closed {
+        return;
+    }
+    write_all(tap, b"\x15\x0b", None, state).ok();
+    state.matched = 0;
+    state.matched_at = None;
+    state.owner = None;
+    state.peer = None;
+    let started = Instant::now();
+    let mut sent_extra_ctrl_u = false;
+    loop {
+        if tap.pulse().closed {
+            break;
+        }
+        let empty = {
+            let live = tap.0.live();
+            accepts(&live.engine.screen(), false)
+        };
+        if empty || started.elapsed() >= Duration::from_millis(400) {
+            break;
+        }
+        if !sent_extra_ctrl_u && started.elapsed() >= Duration::from_millis(150) {
+            sent_extra_ctrl_u = true;
+            write_all(tap, b"\x15", None, state).ok();
+            state.matched = 0;
+            state.matched_at = None;
+            state.owner = None;
+            state.peer = None;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    state.matched = 0;
+    state.matched_at = None;
+    state.owner = None;
+    state.peer = None;
+    tap.0.live().last_input_ns = crate::status::now_ns();
+}
+
 #[cfg(unix)]
 fn write_command(
     tap: &Tap,
@@ -313,7 +370,11 @@ fn write_command(
     drop(live);
     drop(clients);
     if written != bytes.len() {
-        state.finish(tap).ok();
+        if written > 0 {
+            cleanup_abandoned_command(tap, &mut state, &accepts);
+        } else {
+            state.finish(tap).ok();
+        }
         return Err(io::Error::other(
             "Command delivery was partial; no Enter was sent",
         ));
@@ -329,14 +390,25 @@ fn write_command(
             continue;
         }
         if accepts(&live.engine.screen(), true) {
-            let written = write_once(tap, b"\r")?;
-            if written != 1 {
-                return Err(io::Error::other("Command submission was not confirmed"));
+            match write_once(tap, b"\r") {
+                Ok(1) => {
+                    live.last_input_ns = crate::status::now_ns();
+                    return Ok(());
+                }
+                Ok(_) => {
+                    drop(live);
+                    cleanup_abandoned_command(tap, &mut state, &accepts);
+                    return Err(io::Error::other("Command submission was not confirmed"));
+                }
+                Err(err) => {
+                    drop(live);
+                    cleanup_abandoned_command(tap, &mut state, &accepts);
+                    return Err(err);
+                }
             }
-            live.last_input_ns = crate::status::now_ns();
-            return Ok(());
         }
     }
+    cleanup_abandoned_command(tap, &mut state, &accepts);
     Err(io::Error::other(
         "Native command echo was not recognized; no Enter was sent",
     ))

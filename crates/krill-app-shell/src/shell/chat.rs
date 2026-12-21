@@ -105,6 +105,7 @@ pub(crate) struct ComposerMeta {
     /// Populated ONLY when a `set_model` or `set_effort` call fails or returns `applied == false`.
     pub apply_error: Option<String>,
     pub pending: bool,
+    pub model_queued: bool,
     pub rate_limited: bool,
     pub live_prompt: Option<krill_proto::screen::prompt::PromptKind>,
 }
@@ -137,6 +138,7 @@ pub(crate) struct ComposerRollbackSnapshot {
     pub model_label: Option<String>,
     pub current_model_id: Option<String>,
     pub effort: Option<String>,
+    pub model_queued: bool,
 }
 
 #[derive(Default)]
@@ -1914,6 +1916,10 @@ pub(crate) fn apply_composer_status_json(raw: &str, meta: &mut ComposerMeta) -> 
     {
         meta.rate_limited = rate_limited;
     }
+    meta.model_queued = data
+        .get("model_queued")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     if let Some(live_prompt) = data.get("live_prompt") {
         meta.live_prompt = if live_prompt.is_null() {
             None
@@ -1950,6 +1956,10 @@ pub(crate) fn apply_composer_models_json(raw: &str, meta: &mut ComposerMeta) {
             meta.models = parsed;
         }
     }
+    meta.model_queued = data
+        .get("model_queued")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     if meta.supported {
         meta.unavailable_reason = None;
     } else {
@@ -2017,6 +2027,11 @@ pub(crate) fn apply_composer_set_json(raw: &str, meta: &mut ComposerMeta) -> boo
             }
             _ => {}
         }
+        meta.model_queued = data
+            .get("queued")
+            .or_else(|| data.get("model_queued"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
         meta.apply_error = None;
         true
     } else {
@@ -2890,7 +2905,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.chat.prompt_tasks.contains_key(key) || self.chat.prompt_review.contains(key) {
+        if self.chat.prompt_tasks.contains_key(key)
+            || self.chat.prompt_review.contains(key)
+            || self.chat_composer_apply_in_flight(key)
+        {
             return;
         }
         if self.chat_submit_blocked_reason(key, cx).is_some() || self.is_chat_without_agent(key, cx)
@@ -6167,6 +6185,13 @@ impl Shell {
         true
     }
 
+    pub(super) fn chat_composer_apply_in_flight(&self, key: &ChatKey) -> bool {
+        self.chat
+            .composer_applies
+            .get(key)
+            .is_some_and(|a| a.in_flight.is_some())
+    }
+
     pub(super) fn select_chat_model(
         &mut self,
         key: &ChatKey,
@@ -6268,6 +6293,7 @@ impl Shell {
                 model_label: log.meta.model_label.clone(),
                 current_model_id: log.meta.current_model_id.clone(),
                 effort: log.meta.effort.clone(),
+                model_queued: log.meta.model_queued,
             }
         };
         self.chat.composer_poll_tasks.remove(key);
@@ -6323,6 +6349,7 @@ impl Shell {
                 model_label: log.meta.model_label.clone(),
                 current_model_id: log.meta.current_model_id.clone(),
                 effort: log.meta.effort.clone(),
+                model_queued: log.meta.model_queued,
             }
         };
         self.chat.composer_poll_tasks.remove(key);
@@ -6444,6 +6471,7 @@ impl Shell {
             if let Some(log) = self.chat.logs.get_mut(key) {
                 log.meta.pending = false;
             }
+            self.flush_queued_chat_prompt_if_ready(key, cx);
             cx.notify();
         } else {
             let rollback = self.chat.composer_applies.get_mut(key).and_then(|a| {
@@ -6463,8 +6491,10 @@ impl Shell {
                     log.meta.model_label = snap.model_label;
                     log.meta.current_model_id = snap.current_model_id;
                     log.meta.effort = snap.effort;
+                    log.meta.model_queued = snap.model_queued;
                 }
             }
+            self.flush_queued_chat_prompt_if_ready(key, cx);
             cx.notify();
         }
     }
@@ -7134,10 +7164,14 @@ impl Shell {
         let in_flight_delivery = !has_pending_paste
             && !self.chat.prompt_review.contains(key)
             && self.chat.prompt_tasks.contains_key(key);
-        if !has_pending_paste
-            && (working || in_flight_delivery)
-            && matches!(mode, ChatSubmitMode::Auto | ChatSubmitMode::Queue)
-        {
+        let composer_apply_in_flight =
+            !self.chat.prompt_review.contains(key) && self.chat_composer_apply_in_flight(key);
+        let queue_for_working_or_delivery = (working || in_flight_delivery)
+            && matches!(mode, ChatSubmitMode::Auto | ChatSubmitMode::Queue);
+        'queue_prompt: {
+            if has_pending_paste || !(queue_for_working_or_delivery || composer_apply_in_flight) {
+                break 'queue_prompt;
+            }
             let Some((input, _)) = self.chat.inputs.get(key) else {
                 return;
             };
@@ -7169,6 +7203,17 @@ impl Shell {
             if side_prefix.is_some() && base_display.trim().is_empty() {
                 return;
             }
+            // When serializing behind an in-flight model/effort apply while otherwise idle,
+            // let `/clear` and bare `/model` fall through to their immediate handlers below.
+            if !queue_for_working_or_delivery && attachments.is_empty() && side_prefix.is_none() {
+                let agent_for_norm = self.chat_agent_id(key, cx);
+                if catalog::is_clear_slash_command_for_agent(&agent_for_norm, &base_payload)
+                    || (base_payload.trim().eq_ignore_ascii_case("/model")
+                        && self.chat.logs.get(key).is_some_and(|l| l.meta.supported))
+                {
+                    break 'queue_prompt;
+                }
+            }
             // S-06: Enforce the A-03 `/btw` / `/side` bot guard BEFORE queueing during
             // `Working` or in-flight delivery so side-chat commands never enter `queued_prompts`
             // and get flushed into `SendBotChatPrompt`.
@@ -7188,8 +7233,7 @@ impl Shell {
                 return;
             }
             let side_prefix = self.chat.side_chat_mode.remove(key);
-            let parallel_bot_id = side_prefix
-                .is_none()
+            let parallel_bot_id = (queue_for_working_or_delivery && side_prefix.is_none())
                 .then(|| self.should_dispatch_bot_parallel_turn(key, mode, &base_display))
                 .flatten();
             let (display_text, submitted_payload) = match side_prefix {
@@ -7669,7 +7713,10 @@ impl Shell {
         key: &ChatKey,
         cx: &mut Context<Self>,
     ) {
-        if self.chat.prompt_tasks.contains_key(key) || self.chat.prompt_review.contains(key) {
+        if self.chat.prompt_tasks.contains_key(key)
+            || self.chat.prompt_review.contains(key)
+            || self.chat_composer_apply_in_flight(key)
+        {
             return;
         }
         if self.chat_submit_blocked_reason(key, cx).is_some() || self.is_chat_without_agent(key, cx)
@@ -10931,13 +10978,15 @@ impl Shell {
         };
         input.update(cx, |state, cx| {
             let current = state.value().to_string();
-            let start_u16 = catalog::utf8_to_utf16_offset(&current, replace_range.start);
-            let end_u16 = catalog::utf8_to_utf16_offset(&current, replace_range.end);
+            let (start, end, adjusted_insert) =
+                adjust_autocomplete_insertion(&current, replace_range, &insert_text);
+            let start_u16 = catalog::utf8_to_utf16_offset(&current, start);
+            let end_u16 = catalog::utf8_to_utf16_offset(&current, end);
             state.focus(window, cx);
             gpui::EntityInputHandler::replace_text_in_range(
                 state,
                 Some(start_u16..end_u16),
-                &insert_text,
+                &adjusted_insert,
                 window,
                 cx,
             );
@@ -10956,7 +11005,40 @@ impl Shell {
         cx.notify();
         true
     }
+}
 
+fn adjust_autocomplete_insertion(
+    current: &str,
+    replace_range: std::ops::Range<usize>,
+    insert_text: &str,
+) -> (usize, usize, String) {
+    let start = catalog::clamp_char_boundary(current, replace_range.start);
+    let mut end = catalog::clamp_char_boundary(current, replace_range.end).max(start);
+    let before = current.get(..start).unwrap_or("");
+    let after = current.get(end..).unwrap_or("");
+    let prev_char = before.chars().next_back();
+    let next_char = after.chars().next();
+
+    let mut adjusted = insert_text.to_owned();
+    if prev_char.is_some_and(|ch| !ch.is_whitespace()) && !adjusted.starts_with(char::is_whitespace)
+    {
+        adjusted.insert(0, ' ');
+    }
+    if adjusted.ends_with(' ') {
+        if next_char == Some(' ') {
+            end += 1;
+        } else if next_char == Some('\t') {
+            adjusted.pop();
+        }
+    } else if next_char.is_some_and(|ch| !ch.is_whitespace())
+        && !adjusted.ends_with(char::is_whitespace)
+    {
+        adjusted.push(' ');
+    }
+    (start, end, adjusted)
+}
+
+impl Shell {
     pub(super) fn chat_find_is_open(&self, _cx: &gpui::App) -> bool {
         let Some(pane) = self.layout.focused() else {
             return false;

@@ -1636,7 +1636,8 @@ async function composerDiscovery() {
     "Model",
     "pending request is not a model change",
   );
-  assert.equal(model.find("primary composer-send").disabled, true);
+  assert.equal(model.find("primary composer-send").disabled, false);
+  assert.equal(model.find("composer-pill").disabled, true);
   assert.equal(model.find("chat-input").value, "unsent draft");
   changing.resolve({ applied: false, reason: "Native composer busy" });
   await flush();
@@ -1951,21 +1952,24 @@ async function composerRaces() {
     await flush();
     const token = f.entry.modelPending;
     assert(token);
-    assert.equal(f.find("primary composer-send").disabled, true);
+    assert.equal(f.find("primary composer-send").disabled, false);
+    assert.equal(modelButton(f).disabled, true);
     f.remount();
     await flush();
     f.input("newer unsent draft");
     assert.equal(f.entry.modelPending, token);
     assert.equal(
       f.find("primary composer-send").disabled,
-      true,
-      "pending model operation locks remounted Send",
+      false,
+      "Send remains tappable during modelPending so prompts queue instead of being dropped",
     );
     assert.equal(modelButton(f).disabled, true);
     f.submit();
     modelButton(f).action();
     await flush();
     assert(!f.calls.some((q) => q.action === "prompt"));
+    assert.equal(f.entry.queuedPrompts.length, 1);
+    assert.equal(f.entry.queuedPrompts[0].text, "newer unsent draft");
     assert.equal(f.calls.filter((q) => q.action === "set_model").length, 1);
     assert.equal(
       f.calls.filter((q) => q.action === "composer_models").length,
@@ -1977,8 +1981,18 @@ async function composerRaces() {
     assert.equal(f.entry.modelPending, null);
     assert.equal(f.find("primary composer-send").disabled, false);
     assert.equal(f.find("composer-model-name").textContent, applied ? "Model B" : "Model A");
-    assert.equal(f.find("chat-input").value, "newer unsent draft");
-    assert.equal(f.state.drafts.get(7), "newer unsent draft");
+    assert.equal(f.find("chat-input").value, "");
+    assert.equal(f.state.drafts.get(7), undefined);
+    // Session default state is "Waiting", so queued prompt waits until session is idle ("Done").
+    assert.equal(f.entry.queuedPrompts.length, 1);
+    f.state.sessions.get(7).state = "Done";
+    f.update();
+    await flush();
+    assert.equal(
+      f.calls.filter((q) => q.action === "prompt" && q.text === "newer unsent draft").length,
+      1,
+      "queued prompt auto-flushes once modelPending clears and session is idle",
+    );
     f.dispose();
   }
   const changed = fixture({ capabilities });
@@ -2047,7 +2061,7 @@ async function composerRaces() {
     "old host completion cannot release the new host lock",
   );
   assert.equal(host.entry.model.id, "a");
-  assert.equal(host.find("primary composer-send").disabled, true);
+  assert.equal(modelButton(host).disabled, true);
   assert.equal(host.state.drafts.get(7), "new host draft");
   assert.equal(oldEntry.modelPending, null);
   newSet.resolve({ applied: true, model: "b" });
@@ -10426,6 +10440,296 @@ async function unboundEmptyAndVisibilityTransitions() {
       assert.equal(fp.entry.queuedPrompts[0].text, "레거시 폴백 메시지");
       fp.dispose();
       console.log("PASS mobile inline parallel turns: busy Home non-blocking send, reply_to card, Cancel, Follow-up pill, and N-1 queue fallback");
+    }
+
+    // Bug 6 + Bug 7 regressions:
+    // (a) Send while modelPending queues into queuedPrompts (never dropped, never concurrent) and auto-flushes after set_model resolves + triggers flushOutbox.
+    {
+      const setModelGate = deferred();
+      const events = [];
+      let flushOutboxCalls = 0;
+      const toasts = [];
+      const fQ = fixture({
+        capabilities: { chat_composer: true, composer_models: true, model_set: true },
+        session: { id: 7, agent: "agy", state: "Done", cwd: "/work" },
+        handler: async (req) => {
+          if (req.action === "chat_poll") return { bound: true, agent: "agy", generation: "g1", items: [], next_offset: 0 };
+          if (req.action === "chat_composer") return { agent: "agy", supported: true, model: "gemini-4-argon", effort: "high", effort_supported: true };
+          if (req.action === "composer_models") {
+            return {
+              supported: true,
+              current: "gemini-4-argon",
+              items: [
+                { id: "gemini-4-argon", label: "Gemini 4 Argon", efforts: ["low", "high"] },
+                { id: "gemini-4-neon", label: "Gemini 4 Neon", efforts: ["high"] },
+              ],
+            };
+          }
+          if (req.action === "set_model") {
+            events.push("set_model:start");
+            const res = await setModelGate.promise;
+            events.push("set_model:end");
+            return res;
+          }
+          if (req.action === "prompt") {
+            events.push(`prompt:${req.text}`);
+            return { sent: true };
+          }
+          return { ok: true };
+        },
+      });
+      fQ.ctx.toast = (msg) => toasts.push(msg);
+      fQ.ctx.flushOutbox = () => { flushOutboxCalls++; };
+      await flush();
+
+      // Open model picker and trigger set_model (in flight).
+      fQ.find("composer-pill").action();
+      await flush();
+      const neonOpt = fQ
+        .find("chat-composer-options")
+        .descendants()
+        .find((n) => n.attrs?.role === "option" && n.textContent.includes("Gemini 4 Neon"));
+      assert(neonOpt, "model option rendered");
+      neonOpt.action();
+      await flush();
+      assert(fQ.entry.modelPending, "modelPending active while set_model in flight");
+
+      // Dismiss picker locally (e.g. remount or user closes after picking) and send a prompt while modelPending.
+      fQ.remount();
+      await flush();
+      fQ.ctx.toast = (msg) => toasts.push(msg);
+      fQ.ctx.flushOutbox = () => { flushOutboxCalls++; };
+      fQ.input("대표님한테 슬랙 디엠으로 보고해줘");
+      assert.equal(fQ.find("primary composer-send").disabled, false, "Send stays tappable during modelPending");
+      fQ.submit();
+      await flush();
+
+      assert.equal(fQ.find("chat-input").value, "", "input cleared immediately upon queueing");
+      assert.equal(fQ.entry.queuedPrompts.length, 1, "prompt queued while modelPending");
+      assert.equal(fQ.entry.queuedPrompts[0].text, "대표님한테 슬랙 디엠으로 보고해줘");
+      assert.equal(fQ.find("chat-queued-strip").hidden, false, "queued strip shown immediately");
+      assert(
+        toasts.some((m) => m === "Queued — will send once model change finishes."),
+        `expected queued toast, got ${JSON.stringify(toasts)}`,
+      );
+      assert.deepEqual(events, ["set_model:start"], "prompt MUST NOT run concurrently with set_model");
+
+      // Bare `/model` during modelPending must NOT be queued as a prompt.
+      fQ.input("/model");
+      fQ.submit();
+      await flush();
+      assert.equal(fQ.entry.queuedPrompts.length, 1, "bare /model is not queued as a prompt");
+
+      // Verify Korean translation exists in i18n.js.
+      const i18nSrc = fs.readFileSync(path.join(__dirname, "../src/mobile/assets/i18n.js"), "utf8");
+      assert(
+        i18nSrc.includes('"Queued — will send once model change finishes.": "모델 변경이 끝나면 자동으로 전송됩니다."'),
+        "Korean i18n translation present for modelPending queued toast",
+      );
+
+      // Resolve set_model -> queued prompt auto-flushes strictly AFTER set_model ends and triggers flushOutbox.
+      setModelGate.resolve({ applied: true, model: "gemini-4-neon", label: "Gemini 4 Neon", effort: "high" });
+      await flush();
+      await flush();
+      assert.equal(fQ.entry.modelPending, null);
+      assert.equal(fQ.entry.queuedPrompts.length, 0, "queued prompt drained automatically");
+      assert.deepEqual(
+        events,
+        ["set_model:start", "set_model:end", "prompt:대표님한테 슬랙 디엠으로 보고해줘"],
+        "prompt fires strictly after set_model finishes",
+      );
+      assert(flushOutboxCalls >= 1, "applyModel finally triggers ctx.flushOutbox");
+      fQ.dispose();
+    }
+
+    // (b) selectChoice spacing edge cases: no double spaces before leading whitespace, leading space after non-whitespace.
+    {
+      const fSp = fixture({
+        capabilities: { command_catalog: true, mention_files: true },
+        session: { id: 7, agent: "agy", state: "Done", cwd: "/work" },
+        handler: async (req) => {
+          if (req.action === "command_catalog") {
+            return { items: [{ name: "help", text: "/help", kind: "Command" }] };
+          }
+          if (req.action === "mention_files") {
+            return { items: [{ path: "src/app.js" }], truncated: false };
+          }
+          return { bound: true, agent: "agy", items: [], next_offset: 0 };
+        },
+      });
+      await flush();
+
+      // Case 1: inserting before existing leading whitespace must NOT produce double space.
+      const ta = fSp.find("chat-input");
+      ta.value = "/he world";
+      ta.selectionStart = ta.selectionEnd = 3;
+      ta.dispatchEvent(new Event("input"));
+      await flush();
+      const helpOpt = fSp
+        .find("chat-composer-options")
+        .descendants()
+        .find((n) => n.attrs?.role === "option" && n.textContent.includes("/help"));
+      assert(helpOpt, "command option present");
+      helpOpt.action();
+      await flush();
+      assert.equal(ta.value, "/help world", "no double space when followed by whitespace");
+
+      const drainSuggestTimers = () => {
+        for (const [id, fn] of [...fSp.timers]) {
+          if (id === 1) continue;
+          fSp.timers.delete(id);
+          fn();
+        }
+      };
+
+      // Case 2: file mention before existing leading whitespace must NOT produce double space.
+      ta.value = "check @src next";
+      ta.selectionStart = ta.selectionEnd = 10;
+      ta.dispatchEvent(new Event("input"));
+      drainSuggestTimers();
+      await flush();
+      const fileOpt = fSp
+        .find("chat-composer-options")
+        .descendants()
+        .find((n) => n.attrs?.role === "option" && n.textContent.includes("src/app.js"));
+      assert(fileOpt, "file mention option present");
+      fileOpt.action();
+      await flush();
+      assert.equal(
+        ta.value,
+        'check "src/app.js" next',
+        "inserts file mention without creating double trailing space before whitespace",
+      );
+
+      // Case 3: file mention at end of input adds trailing space.
+      ta.value = "read @src";
+      ta.selectionStart = ta.selectionEnd = 9;
+      ta.dispatchEvent(new Event("input"));
+      drainSuggestTimers();
+      await flush();
+      const fileOpt2 = fSp
+        .find("chat-composer-options")
+        .descendants()
+        .find((n) => n.attrs?.role === "option" && n.textContent.includes("src/app.js"));
+      assert(fileOpt2, "second file mention option present");
+      fileOpt2.action();
+      await flush();
+      assert.equal(ta.value, 'read "src/app.js" ', "ensures trailing space at EOL");
+
+      // Case 4: file mention right before non-whitespace adds separating trailing space.
+      ta.value = "read @srcnext";
+      ta.selectionStart = ta.selectionEnd = 9;
+      ta.dispatchEvent(new Event("input"));
+      drainSuggestTimers();
+      await flush();
+      const fileOpt3 = fSp
+        .find("chat-composer-options")
+        .descendants()
+        .find((n) => n.attrs?.role === "option" && n.textContent.includes("src/app.js"));
+      assert(fileOpt3, "third file mention option present");
+      fileOpt3.action();
+      await flush();
+      assert.equal(
+        ta.value,
+        'read "src/app.js" next',
+        "adds separating space before non-whitespace tail",
+      );
+
+      // Also verify chat.js preserves the non-whitespace leading-space guard in selectChoice.
+      const chatSrc = fs.readFileSync(path.join(__dirname, "../src/mobile/assets/screens/chat.js"), "utf8");
+      assert(
+        chatSrc.includes('lead = token.start > 0 && !/\\s$/.test(before) ? " " : ""'),
+        "selectChoice guards leading space when token.start > 0 after non-whitespace",
+      );
+      fSp.dispose();
+    }
+
+    // (c) M.outbox drain respects entry.modelPending (defers while modelPending, drains once cleared, does not block other sessions).
+    {
+      const storageSrc = fs.readFileSync(path.join(__dirname, "../src/mobile/assets/storage.js"), "utf8");
+      const appSrc = fs.readFileSync(path.join(__dirname, "../src/mobile/assets/app.js"), "utf8");
+      assert(appSrc.includes("flushOutbox:typeof flushActiveOutbox==='function'?flushActiveOutbox:undefined"), "app.js exposes flushOutbox on ctx");
+      assert(appSrc.includes("isOutboxSessionModelPending"), "app.js checks modelPending before outbox drain");
+
+      // Exercise storage.js M.createOutbox().nextReady(scopeKey, skip) + flushOutboxEntry contract directly.
+      const storeMap = new Map();
+      const sandbox = {
+        KrillMobile: {},
+        localStorage: {
+          getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+          setItem: (k, v) => storeMap.set(k, String(v)),
+          removeItem: (k) => storeMap.delete(k),
+        },
+        JSON,
+        Date,
+        Map,
+        Set,
+        Array,
+        Object,
+        Number,
+        String,
+        Boolean,
+        Error,
+        TextEncoder,
+      };
+      sandbox.globalThis = sandbox;
+      vm.runInNewContext(storageSrc, sandbox, { filename: "storage.js" });
+      const outbox = sandbox.KrillMobile.createOutbox();
+      const scopeKey = JSON.stringify(["host-1", "dev-1"]);
+      const chatCache = new Map([
+        [7, { modelPending: { scope: "s7" } }],
+        [8, { modelPending: null }],
+      ]);
+      outbox.enqueue({
+        scopeKey,
+        hostId: "host-1",
+        deviceId: "dev-1",
+        kind: "chat_prompt",
+        targetKey: "session:7",
+        sessionId: 7,
+        text: "held for session 7",
+      });
+      outbox.enqueue({
+        scopeKey,
+        hostId: "host-1",
+        deviceId: "dev-1",
+        kind: "chat_prompt",
+        targetKey: "session:8",
+        sessionId: 8,
+        text: "ready for session 8",
+      });
+
+      const sent = [];
+      const flushWithModelGuard = async () => {
+        while (true) {
+          const item = outbox.nextReady(
+            scopeKey,
+            (e) => e.kind === "chat_prompt" && Boolean(chatCache.get(Number(e.sessionId))?.modelPending),
+          );
+          if (!item) break;
+          outbox.update(item.id, { status: "sending", error: null });
+          sent.push({ sessionId: item.sessionId, text: item.text });
+          outbox.remove(item.id);
+        }
+      };
+
+      await flushWithModelGuard();
+      assert.deepEqual(
+        sent,
+        [{ sessionId: 8, text: "ready for session 8" }],
+        "session 7 outbox item deferred while modelPending; session 8 still drains",
+      );
+      assert.equal(outbox.list(scopeKey, "session:7").length, 1, "session 7 item stays queued");
+
+      // Clear modelPending on session 7 and trigger flushOutbox -> drains immediately.
+      chatCache.get(7).modelPending = null;
+      await flushWithModelGuard();
+      assert.deepEqual(sent, [
+        { sessionId: 8, text: "ready for session 8" },
+        { sessionId: 7, text: "held for session 7" },
+      ]);
+      assert.equal(outbox.list(scopeKey, "session:7").length, 0, "session 7 outbox drained once modelPending cleared");
+      console.log("PASS Bug 6+7 regressions: modelPending Send queueing/auto-flush, selectChoice spacing, and outbox modelPending deferral");
     }
   }
 }

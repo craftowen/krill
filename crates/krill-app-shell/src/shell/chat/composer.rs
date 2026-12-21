@@ -898,12 +898,29 @@ impl Shell {
                                         if state.value().trim().is_empty()
                                             && state.tokens().is_empty()
                                         {
-                                            state.set_value(cmd_str.clone(), window, cx);
+                                            let len_u16 = state.value().encode_utf16().count();
+                                            gpui::EntityInputHandler::replace_text_in_range(
+                                                state,
+                                                Some(0..len_u16),
+                                                &format!("{cmd_str} "),
+                                                window,
+                                                cx,
+                                            );
                                         } else {
+                                            let prefix = if state
+                                                .value()
+                                                .chars()
+                                                .next()
+                                                .is_some_and(|ch| ch == ' ' || ch == '\t')
+                                            {
+                                                cmd_str.clone()
+                                            } else {
+                                                format!("{cmd_str} ")
+                                            };
                                             gpui::EntityInputHandler::replace_text_in_range(
                                                 state,
                                                 Some(0..0),
-                                                &format!("{cmd_str} "),
+                                                &prefix,
                                                 window,
                                                 cx,
                                             );
@@ -1916,7 +1933,10 @@ impl Shell {
                                     })
                                     .xsmall()
                                     .ghost()
-                                    .disabled(submission != super::ComposerSubmissionState::Ready)
+                                    .disabled(
+                                        submission != super::ComposerSubmissionState::Ready
+                                            || self.chat_composer_apply_in_flight(key),
+                                    )
                                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
@@ -2598,8 +2618,8 @@ impl Shell {
             .map(str::to_owned);
         let effort_choices =
             resolved_efforts_for_model(&agent_id, meta, effective_model.as_deref());
-        let is_pending =
-            meta.is_some_and(|m| m.pending) || apply.is_some_and(|a| a.in_flight.is_some());
+        let is_pending = meta.is_some_and(|m| m.pending || m.model_queued)
+            || apply.is_some_and(|a| a.in_flight.is_some());
 
         let supported = meta.is_some_and(|m| m.supported);
         let effort_supported = meta.is_some_and(|m| m.supported && m.effort_supported);

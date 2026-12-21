@@ -1293,6 +1293,7 @@
     "Offline message exceeds 32 KiB limit.": "오프라인 메시지가 32 KiB 제한을 초과했습니다.",
     "Offline queue is full for this desktop.": "이 데스크톱의 오프라인 대기열이 가득 찼습니다.",
     "Queued offline — will send when reconnected.": "오프라인 대기열에 저장됨. 다시 연결되면 자동 전송됩니다.",
+    "Queued — will send once model change finishes.": "모델 변경이 끝나면 자동으로 전송됩니다.",
     "Interrupted while sending. Verify before retrying.": "전송 중 중단되었습니다. 다시 시도하기 전에 확인하세요.",
     "New folder": "새 폴더",
     "Edit folder": "폴더 편집",

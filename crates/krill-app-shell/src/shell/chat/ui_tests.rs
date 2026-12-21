@@ -729,7 +729,7 @@ fn chat_orca_composer_controls_and_quick_menu_work_and_fit_narrow_pane(cx: &mut 
     assert!(cx.debug_bounds("chat-quick-model").is_none());
     shell.read_with(cx, |shell, cx| {
         let (input, _) = &shell.chat.inputs[&local_key(SESSION)];
-        assert_eq!(input.read(cx).value().as_ref(), "/compact");
+        assert_eq!(input.read(cx).value().as_ref(), "/compact ");
     });
 
     assert!(cx.debug_bounds("chat-model-picker").is_none());
@@ -10479,4 +10479,469 @@ fn chat_detail_mode_restores_technical_output_and_explicit_requests_keep_it_visi
         Some(1)
     );
     assert!(cx.debug_bounds("chat-retry-item").is_some());
+}
+
+#[gpui::test]
+fn chat_prompt_queues_while_composer_apply_in_flight_and_flushes_on_success_and_rollback(
+    cx: &mut TestAppContext,
+) {
+    use krill_proto::control::AgentState;
+    use std::sync::{Arc, Mutex};
+
+    let (shell, cx) = open(cx, state_path("chat-composer-apply-serialize"));
+    let sent: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = sent.clone();
+    let key = local_key(SESSION);
+    let input = cx.update(|window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.sidebar_collapsed = true;
+            shell.panel_collapsed = true;
+            let pane = shell.layout.focused().unwrap();
+            attach_live_test_pane(shell, pane, SESSION, cx);
+            shell.layout.set_session(pane, SESSION);
+            shell.layout.set_chat_view(pane, true);
+            shell.chat.send_input = Some(Box::new(move |bytes| {
+                recorded.lock().unwrap().push(bytes);
+                true
+            }));
+            shell.apply_chat_poll(SESSION, snapshot(Vec::new()));
+            let log = shell.chat.logs.entry(key.clone()).or_default();
+            log.agent = "claude".into();
+            log.meta = ComposerMeta {
+                model: Some("sonnet".into()),
+                model_label: Some("Sonnet".into()),
+                current_model_id: Some("sonnet".into()),
+                effort: Some("medium".into()),
+                supported: true,
+                effort_supported: true,
+                ..Default::default()
+            };
+            shell.ensure_chat_input(key.clone(), window, cx)
+        })
+    });
+    cx.run_until_parked();
+    set_phase2b_session_state(&shell, cx, AgentState::Done, 100);
+
+    // 1. Success path: while `composer_applies.in_flight` is `Some(Model)`, submitting a normal
+    // prompt queues it instead of dispatching raw PTY bytes concurrently with `/model ...`.
+    cx.update(|window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.chat.composer_applies.insert(
+                key.clone(),
+                ComposerApplyState {
+                    generation: 1,
+                    in_flight: Some(ComposerApplyOp::Model),
+                    optimistic_model: Some("opus".into()),
+                    optimistic_label: Some("Opus".into()),
+                    rollback: Some(ComposerRollbackSnapshot {
+                        model: Some("sonnet".into()),
+                        model_label: Some("Sonnet".into()),
+                        current_model_id: Some("sonnet".into()),
+                        effort: Some("medium".into()),
+                        model_queued: false,
+                    }),
+                    ..Default::default()
+                },
+            );
+            assert!(shell.chat_composer_apply_in_flight(&key));
+            input.update(cx, |state, cx| {
+                state.set_value("explain this diff", window, cx);
+            });
+            shell.submit_chat_prompt(&key, window, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(input.read_with(cx, |s, _| s.value().is_empty()));
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "0 PTY bytes may be sent while set_model is in flight"
+    );
+    assert!(cx.debug_bounds("chat-queued-strip").is_some());
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.chat.logs[&key].queued_prompts.len(), 1);
+        assert_eq!(
+            s.chat.logs[&key].queued_prompts[0].display_text,
+            "explain this diff"
+        );
+    });
+
+    // Explicit flush while `in_flight` is still active must remain a no-op.
+    shell.update(cx, |s, cx| {
+        s.flush_queued_chat_prompt_if_ready(&key, cx);
+    });
+    cx.run_until_parked();
+    assert!(sent.lock().unwrap().is_empty());
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.chat.logs[&key].queued_prompts.len(), 1);
+    });
+
+    // Bare `/model` while `in_flight` still opens the model picker instead of queueing.
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            input.update(cx, |state, cx| state.set_value("/model", window, cx));
+            s.submit_chat_prompt(&key, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("chat-model-picker").is_some());
+    assert!(sent.lock().unwrap().is_empty());
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.chat.logs[&key].queued_prompts.len(), 1);
+    });
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    // Completing `finish_composer_apply` on success automatically flushes the queued prompt.
+    shell.update(cx, |s, cx| {
+        s.finish_composer_apply(
+            &key,
+            1,
+            Ok(
+                r#"{"ok":true,"data":{"applied":true,"supported":true,"model":"opus","label":"Opus"}}"#
+                    .to_owned(),
+            ),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("chat-queued-strip").is_none());
+    shell.read_with(cx, |s, _| {
+        assert!(!s.chat_composer_apply_in_flight(&key));
+        assert!(s.chat.logs[&key].queued_prompts.is_empty());
+        assert_eq!(s.chat.logs[&key].meta.model.as_deref(), Some("opus"));
+    });
+    let dispatched_success = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .collect::<String>();
+    assert!(
+        dispatched_success.contains("explain this diff"),
+        "queued prompt must flush immediately when set_model succeeds: {dispatched_success:?}"
+    );
+
+    // 2. Failure / rollback path: queued prompt also flushes cleanly when `set_model` fails.
+    sent.lock().unwrap().clear();
+    cx.update(|window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.chat.prompt_tasks.remove(&key);
+            shell.chat.pending_prompts.remove(&key);
+            shell.chat.composer_applies.insert(
+                key.clone(),
+                ComposerApplyState {
+                    generation: 2,
+                    in_flight: Some(ComposerApplyOp::Model),
+                    optimistic_model: Some("haiku".into()),
+                    optimistic_label: Some("Haiku".into()),
+                    rollback: Some(ComposerRollbackSnapshot {
+                        model: Some("opus".into()),
+                        model_label: Some("Opus".into()),
+                        current_model_id: Some("opus".into()),
+                        effort: Some("medium".into()),
+                        model_queued: true,
+                    }),
+                    ..Default::default()
+                },
+            );
+            input.update(cx, |state, cx| {
+                state.set_value("after rollback prompt", window, cx);
+            });
+            shell.submit_chat_prompt(&key, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(sent.lock().unwrap().is_empty());
+    assert!(cx.debug_bounds("chat-queued-strip").is_some());
+
+    shell.update(cx, |s, cx| {
+        s.finish_composer_apply(
+            &key,
+            2,
+            Ok(r#"{"ok":true,"data":{"applied":false,"reason":"model switch failed"}}"#.to_owned()),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("chat-queued-strip").is_none());
+    shell.read_with(cx, |s, _| {
+        assert!(!s.chat_composer_apply_in_flight(&key));
+        assert!(s.chat.logs[&key].queued_prompts.is_empty());
+        assert_eq!(s.chat.logs[&key].meta.model.as_deref(), Some("opus"));
+        assert!(s.chat.logs[&key].meta.model_queued);
+        assert_eq!(
+            s.chat.logs[&key].meta.apply_error.as_deref(),
+            Some("model switch failed")
+        );
+    });
+    let dispatched_rollback = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .collect::<String>();
+    assert!(
+        dispatched_rollback.contains("after rollback prompt"),
+        "queued prompt must flush cleanly on set_model rollback: {dispatched_rollback:?}"
+    );
+}
+
+#[gpui::test]
+fn chat_quick_menu_and_autocomplete_preserve_clean_command_spacing(cx: &mut TestAppContext) {
+    use crate::shell::chat::catalog::{
+        AutocompleteCandidate, AutocompleteKind, AutocompleteSource, AutocompleteTrigger,
+    };
+    use std::sync::{Arc, Mutex};
+
+    let (shell, cx) = open(cx, state_path("chat-quick-menu-spacing"));
+    let sent: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = sent.clone();
+    let key = local_key(SESSION);
+    let input = cx.update(|window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.sidebar_collapsed = true;
+            shell.panel_collapsed = true;
+            let pane = shell.layout.focused().unwrap();
+            attach_live_test_pane(shell, pane, SESSION, cx);
+            shell.layout.set_session(pane, SESSION);
+            shell.layout.set_chat_view(pane, true);
+            shell.chat.send_input = Some(Box::new(move |bytes| {
+                recorded.lock().unwrap().push(bytes);
+                true
+            }));
+            shell.apply_chat_poll(SESSION, snapshot(Vec::new()));
+            let log = shell.chat.logs.entry(key.clone()).or_default();
+            log.agent = "claude".into();
+            log.meta = ComposerMeta {
+                model: Some("sonnet".into()),
+                current_model_id: Some("sonnet".into()),
+                supported: true,
+                ..Default::default()
+            };
+            shell.ensure_chat_input(key.clone(), window, cx)
+        })
+    });
+    cx.run_until_parked();
+
+    // Quick menu `/review` inserts `/review ` (with trailing space) when composer is empty,
+    // so immediately typing arguments produces `/review 이거 봐줘`.
+    let plus = cx.debug_bounds("chat-composer-plus").unwrap();
+    cx.simulate_click(plus.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    let review_btn = cx.debug_bounds("chat-quick-review").unwrap();
+    cx.simulate_click(review_btn.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(input.read_with(cx, |s, _| s.value()).as_ref(), "/review ");
+    cx.simulate_input("이거 봐줘");
+    cx.run_until_parked();
+    assert_eq!(
+        input.read_with(cx, |s, _| s.value()).as_ref(),
+        "/review 이거 봐줘"
+    );
+
+    // Quick menu `/model` still opens the model picker without inserting text.
+    let plus = cx.debug_bounds("chat-composer-plus").unwrap();
+    cx.simulate_click(plus.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    let model_btn = cx.debug_bounds("chat-quick-model").unwrap();
+    cx.simulate_click(model_btn.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("chat-model-picker").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    // `accept_chat_autocomplete` prevents double spaces when a space already follows
+    // `replace_range.end`, and prevents gluing before non-whitespace text.
+    let cases = [
+        (
+            "/rev 이거 봐줘",
+            AutocompleteKind::Slash,
+            "rev",
+            0..4,
+            "/review",
+            "/review ",
+            AutocompleteSource::Builtin,
+            "/review 이거 봐줘",
+        ),
+        (
+            "/rev/foo",
+            AutocompleteKind::Slash,
+            "rev",
+            0..4,
+            "/review",
+            "/review",
+            AutocompleteSource::Builtin,
+            "/review /foo",
+        ),
+        (
+            "check @src/m please",
+            AutocompleteKind::File,
+            "src/m",
+            6..12,
+            "@src/main.rs",
+            "@src/main.rs ",
+            AutocompleteSource::File,
+            "check @src/main.rs please",
+        ),
+        (
+            "check @src/mplease",
+            AutocompleteKind::File,
+            "src/m",
+            6..12,
+            "@src/main.rs",
+            "@src/main.rs",
+            AutocompleteSource::File,
+            "check @src/main.rs please",
+        ),
+        (
+            "/cl/foo",
+            AutocompleteKind::Slash,
+            "cl",
+            0..3,
+            "/clear",
+            "/clear ",
+            AutocompleteSource::Builtin,
+            "/clear /foo",
+        ),
+    ];
+
+    for (initial, kind, query, range, label, insert_text, source, expected) in cases {
+        cx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                input.update(cx, |state, cx| state.set_value(initial, window, cx));
+                let ac = s.chat.autocomplete.entry(key.clone()).or_default();
+                ac.loading = false;
+                ac.trigger = Some(AutocompleteTrigger {
+                    kind,
+                    query: query.into(),
+                    replace_range: range,
+                });
+                ac.items = vec![AutocompleteCandidate {
+                    label: label.into(),
+                    detail: String::new(),
+                    insert_text: insert_text.into(),
+                    source,
+                }];
+                ac.selected = 0;
+                assert!(s.accept_chat_autocomplete(&key, Some(0), false, window, cx));
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            input.read_with(cx, |s, _| s.value()).as_ref(),
+            expected,
+            "autocomplete spacing failed for initial={initial:?}"
+        );
+    }
+
+    // Quick menu `/clear` still executes directly instead of inserting text.
+    sent.lock().unwrap().clear();
+    let plus = cx.debug_bounds("chat-composer-plus").unwrap();
+    cx.simulate_click(plus.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    let clear_btn = cx.debug_bounds("chat-quick-clear").unwrap();
+    cx.simulate_click(clear_btn.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(input.read_with(cx, |s, _| s.value().is_empty()));
+    let clear_sent = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .collect::<String>();
+    assert!(
+        clear_sent.contains("/clear"),
+        "quick menu /clear must execute directly: {clear_sent:?}"
+    );
+}
+
+#[test]
+fn composer_meta_parses_model_queued_and_set_queued_flags() {
+    let mut meta = ComposerMeta::default();
+    assert!(!meta.model_queued);
+
+    // `chat_composer` status sets and clears `model_queued`.
+    let status_queued = serde_json::json!({
+        "ok": true,
+        "data": {
+            "agent": "claude",
+            "model": "opus",
+            "supported": true,
+            "model_queued": true
+        }
+    });
+    assert_eq!(
+        apply_composer_status_json(&status_queued.to_string(), &mut meta).as_deref(),
+        Some("claude")
+    );
+    assert!(meta.model_queued);
+
+    let status_cleared = serde_json::json!({
+        "ok": true,
+        "data": {
+            "agent": "claude",
+            "model": "opus",
+            "supported": true
+        }
+    });
+    apply_composer_status_json(&status_cleared.to_string(), &mut meta);
+    assert!(!meta.model_queued);
+
+    // `composer_models` sets and clears `model_queued`.
+    let models_queued = serde_json::json!({
+        "ok": true,
+        "data": {
+            "supported": true,
+            "current": "opus",
+            "model_queued": true,
+            "items": [{"id": "opus", "label": "Opus"}]
+        }
+    });
+    apply_composer_models_json(&models_queued.to_string(), &mut meta);
+    assert!(meta.model_queued);
+
+    let models_cleared = serde_json::json!({
+        "ok": true,
+        "data": {
+            "supported": true,
+            "current": "opus",
+            "items": [{"id": "opus", "label": "Opus"}]
+        }
+    });
+    apply_composer_models_json(&models_cleared.to_string(), &mut meta);
+    assert!(!meta.model_queued);
+
+    // `set_model` / `set_effort` reply parses `"queued"` into `meta.model_queued`.
+    let set_queued = serde_json::json!({
+        "ok": true,
+        "data": {
+            "applied": true,
+            "queued": true,
+            "supported": true,
+            "model": "sonnet",
+            "label": "Sonnet",
+            "effort": "high"
+        }
+    });
+    assert!(apply_composer_set_json(&set_queued.to_string(), &mut meta));
+    assert!(meta.model_queued);
+    assert_eq!(meta.model.as_deref(), Some("sonnet"));
+    assert_eq!(meta.effort.as_deref(), Some("high"));
+
+    let set_immediate = serde_json::json!({
+        "ok": true,
+        "data": {
+            "applied": true,
+            "supported": true,
+            "model": "opus",
+            "label": "Opus"
+        }
+    });
+    assert!(apply_composer_set_json(
+        &set_immediate.to_string(),
+        &mut meta
+    ));
+    assert!(!meta.model_queued);
+    assert_eq!(meta.model.as_deref(), Some("opus"));
 }

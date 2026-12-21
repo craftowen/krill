@@ -2856,6 +2856,13 @@ impl Backend {
                     None
                 };
                 let send_text = clear_cmd.as_deref().unwrap_or(&combined);
+                if clear_cmd.is_none()
+                    && mode != PromptMode::Parallel
+                    && mode != PromptMode::Steer
+                    && !send_text.trim().is_empty()
+                {
+                    self.flush_pending_model_before_prompt(session);
+                }
                 // MOB-1 / BOT-2 / MODEL-2: Route both normal prompts and `/clear` for bot-bound
                 // sessions through serialized bot delivery (preamble gate + delivery lock +
                 // startup error check + transparent resume for dormant/exited normal prompts).
@@ -3009,6 +3016,7 @@ impl Backend {
                 let mut resumed_session_id = None;
                 if trimmed_prompt.is_some() {
                     self.ensure_not_agy_auth_screen(session)?;
+                    self.flush_pending_model_before_prompt(session);
                     // MOB-14 / BOT-2: Route bot session photo+prompt submissions through serialized
                     // bot delivery (with transparent auto-resume for dormant/exited sessions).
                     let bot_binding = self.registry.upgrade().and_then(|reg| {
@@ -6787,12 +6795,54 @@ impl Backend {
         if let Some(reg) = self.registry.upgrade()
             && let Some(tap) = reg.session_tap(SessionId(session))
         {
+            let sid = SessionId(session);
+            let _composer_turn = tap.lock_composer_turn();
+            if krill_proto::screen::agy::auth_login_screen(&tap.capture().0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Antigravity session requires sign-in (auth_required).",
+                ));
+            }
+            let agent = reg
+                .mobile_session_status_nonblocking(sid)
+                .map(|s| s.agent)
+                .filter(|a| !a.is_empty())
+                .or_else(|| reg.session_agent_profile(sid))
+                .unwrap_or_default();
+            let canonical = krill_proto::agent::canonical_id(&agent);
+            let canonical_opt = (!canonical.is_empty()).then_some(canonical);
+            crate::registry::prompt_delivery::clear_orphaned_control_command_if_present(
+                &tap,
+                canonical_opt,
+            )?;
+            let should_confirm = !text.trim().is_empty()
+                && !text.trim_start().starts_with('/')
+                && crate::registry::prompt_delivery::has_structured_composer(canonical);
+            let was_already_working = should_confirm && reg.agent_working(sid);
+            let agy_baseline = if should_confirm && canonical == "agy" {
+                krill_proto::screen::agy::count_queued_matches(&tap.capture().0, text).count
+            } else {
+                0
+            };
             let before_end = tap.pulse().end;
             if !payload.is_empty() {
                 tap.write_input(&payload, None)?;
                 crate::registry::Registry::wait_for_paste_submit_settle(&tap, before_end);
             }
-            return tap.write_input(b"\r", None);
+            tap.write_input(b"\r", None)?;
+            if should_confirm {
+                let after_ns = tap.last_input_ns();
+                let _ = crate::registry::prompt_delivery::confirm_submit_or_nudge_with_working(
+                    &tap,
+                    Some(canonical),
+                    text,
+                    after_ns,
+                    agy_baseline,
+                    was_already_working,
+                    &|| reg.agent_working(sid),
+                );
+            }
+            return Ok(());
         }
         let delay = if bracketed {
             krill_proto::input::PASTE_SUBMIT_DELAY
