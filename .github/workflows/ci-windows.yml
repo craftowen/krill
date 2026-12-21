@@ -54,7 +54,7 @@ jobs:
           persist-credentials: false
 
       - name: Rust 1.98
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.98"
           components: clippy
@@ -104,7 +104,7 @@ jobs:
           persist-credentials: false
 
       - name: Rust 1.98
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.98"
 
@@ -172,7 +172,7 @@ jobs:
           persist-credentials: false
 
       - name: Rust 1.98
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.98"
 
@@ -199,7 +199,7 @@ jobs:
         run: python packaging/vendor_cache.py verify --directory "$RUNNER_TEMP/vendor-cache"
 
       - name: Install nextest
-        uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2.90.7
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: cargo-nextest
 
