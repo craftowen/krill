@@ -317,7 +317,8 @@ async function main(){
     root.querySelector("form").dispatchEvent(new Event("submit",{bubbles:true,cancelable:true}));
     await new Promise(r=>setTimeout(r,80));
     await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
-    const cards=[...root.querySelectorAll(".chat-parallel-card")];
+    const cards=[...root.querySelectorAll(".chat-parallel-reply")];
+    const hasLegacyBadge=Boolean(root.querySelector(".chat-parallel-badge,.chat-parallel-quote"));
     const fuBtn=[...(cards[0]?.querySelectorAll("button")||[])].find(b=>b.textContent==="Follow up");
     fuBtn?.click();
     await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
@@ -325,10 +326,11 @@ async function main(){
     const overflow=document.documentElement.scrollWidth;
     const composerRect=root.querySelector(".chat-composer").getBoundingClientRect();
     handle.unmount();
-    return {vw:window.innerWidth,cardCount:cards.length,fuVisible:Boolean(fuPill&&!fuPill.hidden),overflow,composerBottom:Math.round(composerRect.bottom),parallelSent:calls.some(c=>c.action==="prompt"&&c.mode==="parallel")};
+    return {vw:window.innerWidth,cardCount:cards.length,hasLegacyBadge,fuVisible:Boolean(fuPill&&!fuPill.hidden),overflow,composerBottom:Math.round(composerRect.bottom),parallelSent:calls.some(c=>c.action==="prompt"&&c.mode==="parallel")};
    `);
    assert.equal(parallelCheck.overflow, vw, `parallel turn cards must have zero horizontal overflow at ${vw}px (got ${parallelCheck.overflow})`);
    assert.equal(parallelCheck.cardCount, 2, `both completed and newly-sent parallel turn cards must render at ${vw}px`);
+   assert.equal(parallelCheck.hasLegacyBadge, false, `parallel turns must use native chat bubbles without legacy badge/quote chrome at ${vw}px`);
    assert(parallelCheck.parallelSent, `submitting on busy Home must send mode:"parallel" in Chromium at ${vw}px`);
    assert(parallelCheck.fuVisible, `clicking Follow up must reveal follow-up pill above composer at ${vw}px`);
    assert(parallelCheck.composerBottom <= 845, `composer must stay pinned within 844px viewport at ${vw}px (got ${parallelCheck.composerBottom})`);
