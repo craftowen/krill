@@ -1,14 +1,15 @@
 //! Inline parallel turns for personal bot `Home` chats in the Desktop GPUI chat stream.
 //!
-//! When the bot's primary `Home` session is busy (`Working` or in-flight prompt delivery),
-//! normal `ChatSubmitMode::Auto` submissions immediately dispatch to an isolated parallel worker
-//! via [`BotRpcRequest::SendBotParallelTurn`] instead of piling up in `queued_prompts`.
+//! When the bot's primary `Home` session is actively `Working`, normal `ChatSubmitMode::Auto`
+//! text submissions without attachments dispatch to an isolated parallel worker via
+//! [`BotRpcRequest::SendBotParallelTurn`] instead of piling up in `queued_prompts`.
 //!
-//! Each parallel turn renders inline in the `ChatList` tail segment as:
-//! - a right-aligned user bubble for the parallel request, and
-//! - an attributed parallel reply card with `reply_to` quote pill, live status / elapsed timer,
-//!   live streaming preview or final reply, `[중단]` while active, `[이어서 지시]` reply-target
-//!   pill when done/failed/canceled, and `[터미널]` when a worker session is bound.
+//! Each parallel turn renders inline in the `ChatList` tail segment inside the same centered
+//! `ui::CHAT_CONTENT_MAX_WIDTH` column as normal turns:
+//! - a right-aligned native user bubble matching `view.rs`, and
+//! - a flat native assistant flow with markdown rendering, subtle status line, minimal Done
+//!   footer (Copy, `이어서 지시`, icon-only Terminal), and a compact inline error banner only
+//!   when `Failed`.
 
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,7 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit_assets::IconName;
-use krill_app_core::i18n::catalog::chat as ctext;
+use krill_app_core::i18n::{Language, catalog::chat as ctext};
 use krill_app_core::ui;
 use krill_proto::bots::{
     BotId, BotParallelTurn, BotParallelTurnStatus, BotRpcRequest, BotRpcResponse,
@@ -31,9 +32,15 @@ use crate::shell::{PaneId, Shell};
 const PARALLEL_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 const PARALLEL_IDLE_REFRESH: Duration = Duration::from_secs(6);
 const OPTIMISTIC_ID_PREFIX: &str = "pending-pt-";
+const PARALLEL_ABS_IDX_BASE: usize = 1_000_000;
+const PARALLEL_ABS_IDX_MOD: u64 = 1_000_000_000;
 
 fn is_optimistic_turn_id(turn_id: &str) -> bool {
     turn_id.starts_with(OPTIMISTIC_ID_PREFIX)
+}
+
+fn is_home_session_idle_err(err: &str) -> bool {
+    err.to_ascii_lowercase().contains("home_session_idle")
 }
 
 fn is_unsupported_parallel_rpc_err(err: &str) -> bool {
@@ -43,6 +50,37 @@ fn is_unsupported_parallel_rpc_err(err: &str) -> bool {
         || lower.contains("unsupported")
         || lower.contains("deserialize")
         || lower.contains("unexpected eof")
+}
+
+/// Deterministic high `abs_idx` for a parallel turn so markdown/copy element IDs never collide
+/// with normal `0..rows.len()` chat feed indices.
+pub(super) fn parallel_turn_abs_idx(turn_id: &str) -> usize {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in turn_id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    PARALLEL_ABS_IDX_BASE.saturating_add((hash % PARALLEL_ABS_IDX_MOD) as usize)
+}
+
+/// Translates raw daemon error strings for parallel turns into friendly localized user copy.
+pub(super) fn format_parallel_turn_error(raw: Option<&str>) -> String {
+    format_parallel_turn_error_in(raw, krill_app_core::i18n::language())
+}
+
+pub(super) fn format_parallel_turn_error_in(raw: Option<&str>, lang: Language) -> String {
+    let lower = raw.unwrap_or_default().trim().to_ascii_lowercase();
+    if lower.contains("parallel worker exited before completing")
+        || lower.contains("bot agent exited")
+    {
+        ctext::PARALLEL_TURN_ERR_EXITED.in_language(lang).to_owned()
+    } else if lower.contains("parallel turn limit reached") {
+        ctext::PARALLEL_TURN_ERR_LIMIT.in_language(lang).to_owned()
+    } else {
+        ctext::PARALLEL_TURN_ERR_GENERIC
+            .in_language(lang)
+            .to_owned()
+    }
 }
 
 fn truncate_single_line(text: &str, max_chars: usize) -> String {
@@ -138,8 +176,73 @@ impl Shell {
         self.chat.parallel_followup_target.remove(key).is_some()
     }
 
+    /// Locally hides a failed parallel turn from the chat timeline.
+    pub(super) fn dismiss_parallel_turn(
+        &mut self,
+        key: &ChatKey,
+        turn_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.chat
+            .dismissed_parallel_turns
+            .insert(turn_id.to_owned());
+        if self
+            .chat
+            .parallel_followup_target
+            .get(key)
+            .is_some_and(|(tid, _)| tid == turn_id)
+        {
+            self.chat.parallel_followup_target.remove(key);
+        }
+        self.chat.pending_revision = self.chat.pending_revision.wrapping_add(1);
+        cx.notify();
+    }
+
+    /// Dismisses a failed parallel turn and re-submits its prompt into the chat queue, flushing
+    /// directly into the Home session immediately when Home is idle.
+    pub(super) fn retry_failed_parallel_turn(
+        &mut self,
+        key: &ChatKey,
+        turn_id: &str,
+        prompt: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.chat
+            .dismissed_parallel_turns
+            .insert(turn_id.to_owned());
+        if self
+            .chat
+            .parallel_followup_target
+            .get(key)
+            .is_some_and(|(tid, _)| tid == turn_id)
+        {
+            self.chat.parallel_followup_target.remove(key);
+        }
+        if prompt.trim().is_empty() {
+            self.chat.pending_revision = self.chat.pending_revision.wrapping_add(1);
+        } else {
+            self.chat.next_pending_id = self.chat.next_pending_id.wrapping_add(1);
+            let entry = QueuedChatPrompt {
+                id: self.chat.next_pending_id,
+                display_text: prompt.clone(),
+                submitted_payload: prompt,
+                attachments: Vec::new(),
+            };
+            self.chat
+                .logs
+                .entry(key.clone())
+                .or_default()
+                .queued_prompts
+                .push_back(entry);
+            self.chat.pending_revision = self.chat.pending_revision.wrapping_add(1);
+            self.flush_queued_chat_prompt_if_ready(key, cx);
+        }
+        cx.notify();
+    }
+
     /// Dispatches a new parallel turn optimistically, replacing the placeholder when the daemon
-    /// confirms and seamlessly falling back to `queued_prompts` if an N-1 daemon lacks support.
+    /// confirms and seamlessly falling back to `queued_prompts` when Home became idle before
+    /// arrival (`home_session_idle`) or an N-1 daemon lacks support.
     #[expect(clippy::too_many_arguments, reason = "chat submit fallback context")]
     pub(super) fn dispatch_bot_parallel_turn(
         &mut self,
@@ -207,16 +310,38 @@ impl Shell {
                         this.ensure_parallel_turns_poll_timer(&req_key, cx);
                     }
                     Ok(_) => {
-                        if let Some(list) = this.chat.parallel_turns.get_mut(&req_key) {
-                            list.retain(|t| t.turn_id != temp_id);
-                        }
+                        this.remove_parallel_turn_entry(&req_key, &temp_id);
                         this.notice = Some(krill_bots_ui::bots::rpc::unexpected_response_error());
                     }
                     Err(err) => {
-                        if let Some(list) = this.chat.parallel_turns.get_mut(&req_key) {
-                            list.retain(|t| t.turn_id != temp_id);
-                        }
-                        if is_unsupported_parallel_rpc_err(&err) {
+                        this.remove_parallel_turn_entry(&req_key, &temp_id);
+                        if is_home_session_idle_err(&err) {
+                            // Home became idle before the parallel RPC reached the daemon:
+                            // hand off cleanly to the normal Home queue and flush immediately.
+                            this.chat.next_pending_id = this.chat.next_pending_id.wrapping_add(1);
+                            let entry = QueuedChatPrompt {
+                                id: this.chat.next_pending_id,
+                                display_text,
+                                submitted_payload,
+                                attachments,
+                            };
+                            let queue = &mut this
+                                .chat
+                                .logs
+                                .entry(req_key.clone())
+                                .or_default()
+                                .queued_prompts;
+                            if let Some(pos) = insert_pos {
+                                let clamped = pos.min(queue.len());
+                                queue.insert(clamped, entry);
+                            } else {
+                                queue.push_back(entry);
+                            }
+                            this.chat.pending_revision = this.chat.pending_revision.wrapping_add(1);
+                            this.flush_queued_chat_prompt_if_ready(&req_key, cx);
+                            cx.notify();
+                            return;
+                        } else if is_unsupported_parallel_rpc_err(&err) {
                             // N-1 daemon compatibility: fall back cleanly to the FIFO wait queue
                             // without losing the user's message.
                             this.chat.parallel_rpc_unsupported.insert(req_key.0.clone());
@@ -240,7 +365,7 @@ impl Shell {
                                 queue.push_back(entry);
                             }
                         } else {
-                            this.notice = Some(err);
+                            this.notice = Some(format_parallel_turn_error(Some(&err)));
                         }
                     }
                 }
@@ -250,6 +375,18 @@ impl Shell {
             .ok();
         })
         .detach();
+    }
+
+    fn remove_parallel_turn_entry(&mut self, key: &ChatKey, turn_id: &str) {
+        let remove_key = if let Some(list) = self.chat.parallel_turns.get_mut(key) {
+            list.retain(|t| t.turn_id != turn_id);
+            list.is_empty()
+        } else {
+            false
+        };
+        if remove_key {
+            self.chat.parallel_turns.remove(key);
+        }
     }
 
     /// Sends a follow-up prompt directly to an existing parallel turn (`turn_id`).
@@ -312,7 +449,7 @@ impl Shell {
                         this.notice = Some(krill_bots_ui::bots::rpc::unexpected_response_error());
                     }
                     Err(err) => {
-                        this.notice = Some(err);
+                        this.notice = Some(format_parallel_turn_error(Some(&err)));
                         this.refresh_bot_parallel_turns(&req_key, true, cx);
                     }
                 }
@@ -332,9 +469,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if is_optimistic_turn_id(&turn_id) {
-            if let Some(list) = self.chat.parallel_turns.get_mut(key) {
-                list.retain(|t| t.turn_id != turn_id);
-            }
+            self.remove_parallel_turn_entry(key, &turn_id);
             cx.notify();
             return;
         }
@@ -368,7 +503,7 @@ impl Shell {
                         this.notice = Some(krill_bots_ui::bots::rpc::unexpected_response_error());
                     }
                     Err(err) => {
-                        this.notice = Some(err);
+                        this.notice = Some(format_parallel_turn_error(Some(&err)));
                     }
                 }
                 cx.notify();
@@ -511,7 +646,8 @@ impl Shell {
         self.chat.parallel_poll_timers.insert(key.clone(), task);
     }
 
-    /// Renders the dismissible `[이어서 지시: <preview> ×]` pill inside the composer when active.
+    /// Renders the dismissible `[이어서 지시: <preview> ×]` pill inside the composer box
+    /// (which is constrained to `ui::CHAT_CONTENT_MAX_WIDTH`).
     pub(super) fn render_parallel_followup_pill(
         &self,
         pane: PaneId,
@@ -532,10 +668,10 @@ impl Shell {
                 .min_w_0()
                 .px_2()
                 .py_1()
-                .rounded(ui::RADIUS_MD)
-                .bg(palette.primary.opacity(0.10))
+                .rounded(ui::RADIUS_SM)
+                .bg(palette.muted)
                 .border_1()
-                .border_color(palette.primary.opacity(0.30))
+                .border_color(palette.border)
                 .flex()
                 .items_center()
                 .justify_between()
@@ -550,13 +686,13 @@ impl Shell {
                         .child(
                             Icon::new(IconName::CornerDownRight)
                                 .size(px(ui::ICON_SM))
-                                .text_color(palette.primary),
+                                .text_color(palette.muted_foreground),
                         )
                         .child(
                             div()
                                 .text_size(ui::TEXT_XS)
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.primary)
+                                .text_color(palette.foreground)
                                 .flex_none()
                                 .child(ctext::PARALLEL_TURN_FOLLOW_UP.get()),
                         )
@@ -585,10 +721,10 @@ impl Shell {
         )
     }
 
-    /// Renders one inline parallel turn (user prompt bubble + attributed parallel reply card)
-    /// inside the virtualized `ChatList` tail segment.
+    /// Renders one inline parallel turn (native user bubble + flat native assistant reply flow)
+    /// centered inside `ui::CHAT_CONTENT_MAX_WIDTH` to match normal `view.rs` chat items.
     pub(super) fn render_parallel_turn_card(
-        &self,
+        &mut self,
         key: &ChatKey,
         pane: PaneId,
         turn: &BotParallelTurn,
@@ -597,45 +733,18 @@ impl Shell {
         let palette = ui::palette(cx);
         let now_ms = self.chat_now_epoch_ms();
         let active = turn.status.is_active();
+        let is_failed = turn.status == BotParallelTurnStatus::Failed;
+        let is_done = turn.status == BotParallelTurnStatus::Done;
         let busy_action = self.chat.parallel_actions_in_flight.contains(&turn.turn_id);
-
-        let (status_label, status_color) = match turn.status {
-            BotParallelTurnStatus::Starting => (
-                ctext::PARALLEL_TURN_STATUS_STARTING.get().to_owned(),
-                palette.primary,
-            ),
-            BotParallelTurnStatus::Running => (
-                format!(
-                    "{} {}",
-                    ctext::PARALLEL_TURN_STATUS_RUNNING.get(),
-                    format_elapsed_short(turn.started_at_ms, now_ms)
-                ),
-                palette.primary,
-            ),
-            BotParallelTurnStatus::Done => (
-                ctext::PARALLEL_TURN_STATUS_DONE.get().to_owned(),
-                palette.success,
-            ),
-            BotParallelTurnStatus::Failed => (
-                ctext::PARALLEL_TURN_STATUS_FAILED.get().to_owned(),
-                palette.destructive,
-            ),
-            BotParallelTurnStatus::Canceled => (
-                ctext::PARALLEL_TURN_STATUS_CANCELED.get().to_owned(),
-                palette.muted_foreground,
-            ),
-        };
-
-        let cancel_key = key.clone();
-        let cancel_bot = turn.bot_id.clone();
-        let cancel_tid = turn.turn_id.clone();
-
-        let fu_key = key.clone();
-        let fu_tid = turn.turn_id.clone();
-        let fu_preview = turn.reply_to_preview.clone();
-
-        let term_host = key.0.clone();
-        let term_sid = turn.worker_session_id;
+        let abs_idx = parallel_turn_abs_idx(&turn.turn_id);
+        let epoch = self.chat.logs.get(key).map_or(0, |log| log.epoch);
+        let is_copied = self
+            .chat
+            .copied_item
+            .as_ref()
+            .is_some_and(|(copied_key, idx, at)| {
+                copied_key == key && *idx == abs_idx && at.elapsed() < Duration::from_secs(2)
+            });
 
         let card_id = SharedString::from(format!(
             "chat-parallel-turn-{}-{}",
@@ -644,6 +753,11 @@ impl Shell {
         ));
         let cancel_btn_id = SharedString::from(format!(
             "chat-parallel-cancel-{}-{}",
+            pane.get(),
+            turn.turn_id
+        ));
+        let copy_btn_id = SharedString::from(format!(
+            "chat-parallel-copy-{}-{}",
             pane.get(),
             turn.turn_id
         ));
@@ -657,249 +771,375 @@ impl Shell {
             pane.get(),
             turn.turn_id
         ));
+        let retry_btn_id = SharedString::from(format!(
+            "chat-parallel-retry-{}-{}",
+            pane.get(),
+            turn.turn_id
+        ));
+        let dismiss_btn_id = SharedString::from(format!(
+            "chat-parallel-dismiss-{}-{}",
+            pane.get(),
+            turn.turn_id
+        ));
 
         let user_row = div().w_full().min_w_0().flex().justify_end().child(
             div()
-                .max_w(px(560.))
+                .debug_selector(|| "chat-parallel-user-bubble".into())
                 .min_w_0()
-                .px_3()
-                .py_2()
-                .rounded(ui::RADIUS_LG)
-                .bg(palette.secondary)
+                .max_w(gpui::relative(0.85))
+                .overflow_hidden()
+                .rounded(ui::RADIUS_XL)
                 .border_1()
                 .border_color(palette.border)
-                .flex()
-                .flex_col()
-                .gap_1()
+                .bg(palette.muted)
+                .px_3p5()
+                .py_2p5()
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .px_1p5()
-                                .py(px(1.))
-                                .rounded(ui::RADIUS_SM)
-                                .bg(palette.primary.opacity(0.14))
-                                .text_size(ui::TEXT_XS)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.primary)
-                                .child(ctext::PARALLEL_TURN_BADGE.get()),
-                        )
-                        .when(turn.warm_start, |d| {
-                            d.child(
-                                div()
-                                    .px_1p5()
-                                    .py(px(1.))
-                                    .rounded(ui::RADIUS_SM)
-                                    .bg(palette.success.opacity(0.14))
-                                    .text_size(ui::TEXT_XS)
-                                    .text_color(palette.success)
-                                    .child(ctext::PARALLEL_TURN_WARM_BADGE.get()),
-                            )
-                        }),
-                )
+                        .min_w_0()
+                        .text_size(ui::TEXT_MD)
+                        .text_color(palette.foreground)
+                        .whitespace_normal()
+                        .child(turn.prompt.clone()),
+                ),
+        );
+
+        let reply_text_trimmed = turn
+            .reply_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+
+        let markdown_body: Option<AnyElement> = reply_text_trimmed.map(|reply| {
+            self.append_chat_segments(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .id(SharedString::from(format!(
+                        "chat-parallel-body-{}-{abs_idx}",
+                        pane.get()
+                    )))
+                    .debug_selector(|| "chat-parallel-body".into()),
+                reply,
+                &super::view::SegmentStyle {
+                    pane,
+                    session: key.1,
+                    key,
+                    abs_idx,
+                    markdown: true,
+                    stream_fade: active,
+                    full_width: true,
+                    text_size: ui::TEXT_MD,
+                    text_color: palette.foreground,
+                    epoch,
+                    palette,
+                },
+                cx,
+            )
+            .into_any_element()
+        });
+
+        let assistant_section: AnyElement = if is_failed {
+            let retry_key = key.clone();
+            let retry_tid = turn.turn_id.clone();
+            let retry_prompt = turn.prompt.clone();
+            let dismiss_key = key.clone();
+            let dismiss_tid = turn.turn_id.clone();
+            let error_banner = div()
+                .debug_selector(|| "chat-parallel-error-banner".into())
+                .w_full()
+                .min_w_0()
+                .rounded(ui::RADIUS_LG)
+                .px_3()
+                .py_2p5()
+                .bg(palette.destructive.opacity(0.08))
+                .border_1()
+                .border_color(palette.destructive.opacity(0.28))
+                .flex()
+                .flex_col()
+                .gap_2()
                 .child(
                     div()
                         .w_full()
                         .min_w_0()
                         .text_size(ui::TEXT_SM)
-                        .text_color(palette.foreground)
-                        .child(turn.prompt.clone()),
-                ),
-        );
-
-        let body_element: AnyElement = if let Some(ref reply) = turn.reply_text
-            && !reply.trim().is_empty()
-        {
-            div()
-                .w_full()
-                .min_w_0()
-                .text_size(ui::TEXT_SM)
-                .text_color(palette.foreground)
-                .child(reply.clone())
-                .into_any_element()
-        } else if turn.status == BotParallelTurnStatus::Failed {
-            div()
-                .w_full()
-                .min_w_0()
-                .text_size(ui::TEXT_SM)
-                .text_color(palette.destructive)
-                .child(
-                    turn.error
-                        .clone()
-                        .unwrap_or_else(|| ctext::PARALLEL_TURN_STATUS_FAILED.get().to_owned()),
+                        .text_color(palette.destructive)
+                        .whitespace_normal()
+                        .child(format_parallel_turn_error(turn.error.as_deref())),
                 )
-                .into_any_element()
-        } else if active {
-            div()
-                .w_full()
-                .min_w_0()
-                .text_size(ui::TEXT_SM)
-                .text_color(palette.muted_foreground)
-                .child(ctext::PARALLEL_TURN_SEND_HINT.get())
-                .into_any_element()
-        } else if turn.status == BotParallelTurnStatus::Canceled {
-            div()
-                .w_full()
-                .min_w_0()
-                .text_size(ui::TEXT_SM)
-                .text_color(palette.muted_foreground)
-                .child(ctext::PARALLEL_TURN_STATUS_CANCELED.get())
-                .into_any_element()
-        } else {
-            div()
-                .w_full()
-                .min_w_0()
-                .text_size(ui::TEXT_SM)
-                .text_color(palette.muted_foreground)
-                .child(ctext::PARALLEL_TURN_EMPTY_REPLY.get())
-                .into_any_element()
-        };
-
-        let reply_card = div()
-            .id(card_id)
-            .debug_selector(|| "chat-parallel-turn-card".into())
-            .w_full()
-            .min_w_0()
-            .p_3()
-            .rounded(ui::RADIUS_LG)
-            .bg(palette.card)
-            .border_1()
-            .border_color(if active {
-                palette.primary.opacity(0.42)
-            } else if turn.status == BotParallelTurnStatus::Failed {
-                palette.destructive.opacity(0.42)
-            } else {
-                palette.border
-            })
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                Icon::new(IconName::CornerDownRight)
-                                    .size(px(ui::ICON_SM))
-                                    .text_color(palette.muted_foreground),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(ui::TEXT_XS)
-                                    .text_color(palette.muted_foreground)
-                                    .child(turn.reply_to_preview.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .px_2()
-                            .py(px(2.))
-                            .rounded(ui::RADIUS_SM)
-                            .bg(status_color.opacity(0.14))
-                            .text_size(ui::TEXT_XS)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(status_color)
-                            .child(status_label),
-                    ),
-            )
-            .child(body_element)
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1p5()
-                    .when(active, |d| {
-                        d.child(
-                            Button::new(cancel_btn_id)
-                                .debug_selector(|| "chat-parallel-cancel".into())
-                                .danger()
-                                .ghost()
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            ui::secondary(retry_btn_id, ctext::PARALLEL_TURN_RETRY.get())
                                 .xsmall()
-                                .disabled(busy_action)
-                                .label(ctext::PARALLEL_TURN_CANCEL.get())
+                                .debug_selector(|| "chat-parallel-retry".into())
+                                .icon(Icon::new(IconName::RotateCcw))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.cancel_bot_parallel_turn(
-                                        &cancel_key,
-                                        cancel_bot.clone(),
-                                        cancel_tid.clone(),
+                                    this.retry_failed_parallel_turn(
+                                        &retry_key,
+                                        &retry_tid,
+                                        retry_prompt.clone(),
                                         cx,
                                     );
                                 })),
                         )
-                    })
-                    .when(!active && !is_optimistic_turn_id(&turn.turn_id), |d| {
-                        d.child(
-                            Button::new(fu_btn_id)
-                                .debug_selector(|| "chat-parallel-followup".into())
-                                .ghost()
+                        .child(
+                            ui::ghost(dismiss_btn_id, ctext::PARALLEL_TURN_DISMISS.get())
                                 .xsmall()
-                                .disabled(busy_action)
-                                .icon(Icon::new(IconName::CornerDownRight))
-                                .label(ctext::PARALLEL_TURN_FOLLOW_UP.get())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.chat.parallel_followup_target.insert(
-                                        fu_key.clone(),
-                                        (fu_tid.clone(), fu_preview.clone()),
-                                    );
-                                    if let Some(input) = this
-                                        .chat
-                                        .inputs
-                                        .get(&fu_key)
-                                        .map(|(input, _)| input.clone())
-                                    {
-                                        input.update(cx, |state, cx| {
-                                            state.focus(window, cx);
-                                        });
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .when_some(term_sid, |d, sid| {
-                        d.child(
-                            Button::new(term_btn_id)
-                                .debug_selector(|| "chat-parallel-terminal".into())
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::new(IconName::Terminal))
-                                .label(ctext::PARALLEL_TURN_OPEN_TERMINAL.get())
+                                .debug_selector(|| "chat-parallel-dismiss".into())
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_worker_session_from_dock(term_host.clone(), sid, cx);
+                                    this.dismiss_parallel_turn(&dismiss_key, &dismiss_tid, cx);
                                 })),
-                        )
-                    }),
-            );
+                        ),
+                );
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .children(markdown_body)
+                .child(error_banner)
+                .into_any_element()
+        } else {
+            let status_text = match turn.status {
+                BotParallelTurnStatus::Starting => {
+                    ctext::PARALLEL_TURN_STATUS_STARTING.get().to_owned()
+                }
+                BotParallelTurnStatus::Running => format!(
+                    "{} {}",
+                    ctext::PARALLEL_TURN_STATUS_RUNNING.get(),
+                    format_elapsed_short(turn.started_at_ms, now_ms)
+                ),
+                BotParallelTurnStatus::Done => match turn.finished_at_ms {
+                    Some(finished) if finished >= turn.started_at_ms => {
+                        let secs = (finished - turn.started_at_ms) / 1_000;
+                        ctext::WORKED_FOR
+                            .format(&[("time", &super::work_run::format_turn_duration(secs))])
+                    }
+                    _ => ctext::PARALLEL_TURN_STATUS_DONE.get().to_owned(),
+                },
+                BotParallelTurnStatus::Canceled => {
+                    ctext::PARALLEL_TURN_STATUS_CANCELED.get().to_owned()
+                }
+                BotParallelTurnStatus::Failed => unreachable!(),
+            };
+
+            let cancel_key = key.clone();
+            let cancel_bot = turn.bot_id.clone();
+            let cancel_tid = turn.turn_id.clone();
+
+            let status_header = div()
+                .debug_selector(|| "chat-parallel-status-header".into())
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .when(active, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .size(ui::STATE_DOT)
+                            .rounded_full()
+                            .bg(palette.primary),
+                    )
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(ui::TEXT_SM)
+                        .text_color(palette.muted_foreground)
+                        .child(status_text),
+                )
+                .when(active, |d| {
+                    d.child(
+                        Button::new(cancel_btn_id)
+                            .debug_selector(|| "chat-parallel-cancel".into())
+                            .ghost()
+                            .xsmall()
+                            .disabled(busy_action)
+                            .text_color(palette.muted_foreground)
+                            .label(ctext::PARALLEL_TURN_CANCEL.get())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.cancel_bot_parallel_turn(
+                                    &cancel_key,
+                                    cancel_bot.clone(),
+                                    cancel_tid.clone(),
+                                    cx,
+                                );
+                            })),
+                    )
+                });
+
+            let body_el: Option<AnyElement> = if let Some(md) = markdown_body {
+                Some(md)
+            } else if active {
+                Some(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(ui::TEXT_SM)
+                        .text_color(palette.muted_foreground)
+                        .child(ctext::PARALLEL_TURN_SEND_HINT.get())
+                        .into_any_element(),
+                )
+            } else if is_done {
+                Some(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(ui::TEXT_SM)
+                        .text_color(palette.muted_foreground)
+                        .child(ctext::PARALLEL_TURN_EMPTY_REPLY.get())
+                        .into_any_element(),
+                )
+            } else {
+                None
+            };
+
+            let copy_button = (!active)
+                .then_some(reply_text_trimmed)
+                .flatten()
+                .map(|reply| {
+                    let copy_text = krill_term::select::clean_text(reply);
+                    let copy_key = key.clone();
+                    Button::new(copy_btn_id)
+                        .debug_selector(|| "chat-parallel-copy".into())
+                        .icon(if is_copied {
+                            IconName::Check
+                        } else {
+                            IconName::Copy
+                        })
+                        .tooltip(if is_copied {
+                            ctext::COPIED.get()
+                        } else {
+                            ctext::COPY_MESSAGE.get()
+                        })
+                        .accessibility_label(if is_copied {
+                            ctext::COPIED.get()
+                        } else {
+                            ctext::COPY_MESSAGE.get()
+                        })
+                        .ghost()
+                        .small()
+                        .text_color(if is_copied {
+                            palette.success
+                        } else {
+                            palette.muted_foreground
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                copy_text.clone(),
+                            ));
+                            this.mark_chat_item_copied(copy_key.clone(), abs_idx, cx);
+                            cx.notify();
+                        }))
+                });
+
+            let followup_button = (is_done && !is_optimistic_turn_id(&turn.turn_id)).then(|| {
+                let fu_key = key.clone();
+                let fu_tid = turn.turn_id.clone();
+                let fu_preview = turn.reply_to_preview.clone();
+                Button::new(fu_btn_id)
+                    .debug_selector(|| "chat-parallel-followup".into())
+                    .ghost()
+                    .xsmall()
+                    .disabled(busy_action)
+                    .text_color(palette.muted_foreground)
+                    .icon(Icon::new(IconName::CornerDownRight))
+                    .label(ctext::PARALLEL_TURN_FOLLOW_UP.get())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.chat
+                            .parallel_followup_target
+                            .insert(fu_key.clone(), (fu_tid.clone(), fu_preview.clone()));
+                        if let Some(input) = this
+                            .chat
+                            .inputs
+                            .get(&fu_key)
+                            .map(|(input, _)| input.clone())
+                        {
+                            input.update(cx, |state, cx| {
+                                state.focus(window, cx);
+                            });
+                        }
+                        cx.notify();
+                    }))
+            });
+
+            let terminal_button = turn.worker_session_id.map(|sid| {
+                let term_host = key.0.clone();
+                Button::new(term_btn_id)
+                    .debug_selector(|| "chat-parallel-terminal".into())
+                    .ghost()
+                    .small()
+                    .text_color(palette.muted_foreground)
+                    .icon(Icon::new(IconName::Terminal))
+                    .tooltip(ctext::PARALLEL_TURN_OPEN_TERMINAL.get())
+                    .accessibility_label(ctext::PARALLEL_TURN_OPEN_TERMINAL.get())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_worker_session_from_dock(term_host.clone(), sid, cx);
+                    }))
+            });
+
+            let show_footer =
+                copy_button.is_some() || followup_button.is_some() || terminal_button.is_some();
+
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(status_header)
+                .children(body_el)
+                .when(show_footer, |d| {
+                    d.child(
+                        div()
+                            .mt_0p5()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .children(copy_button)
+                            .children(followup_button)
+                            .children(terminal_button),
+                    )
+                })
+                .into_any_element()
+        };
 
         div()
             .w_full()
             .min_w_0()
-            .py_1()
             .flex()
-            .flex_col()
-            .gap_1p5()
-            .child(user_row)
-            .child(reply_card)
+            .justify_center()
+            .child(
+                div()
+                    .id(card_id)
+                    .debug_selector(|| "chat-parallel-turn-card".into())
+                    .w_full()
+                    .min_w_0()
+                    .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
+                    .pb_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(user_row)
+                    .child(assistant_section),
+            )
             .into_any_element()
     }
 }
@@ -907,22 +1147,38 @@ impl Shell {
 #[cfg(all(test, unix))]
 #[expect(clippy::unwrap_used, reason = "unit tests")]
 mod tests {
+    use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
 
-    use gpui::{Task, TestAppContext};
+    use gpui::{Context, Task, TestAppContext, px, size};
     use krill_app_core::hosts::HostId;
+    use krill_app_core::i18n::{Language, catalog::chat as ctext};
+    use krill_app_core::sidebar;
+    use krill_app_core::ui;
     use krill_proto::SessionId;
     use krill_proto::bots::{
         BotConfig, BotId, BotParallelTurn, BotParallelTurnStatus, BotRpcRequest, BotRpcResponse,
         BotSessionKind, BotSessionSummary,
     };
+    use krill_proto::control::{AgentState, AgentStatus};
 
+    use super::{format_parallel_turn_error_in, parallel_turn_abs_idx};
+    use crate::shell::Shell;
     use crate::shell::tests::{open, state_path};
 
+    struct Memory(sidebar::Snapshot);
+    impl sidebar::Source for Memory {
+        fn fetch(&self) -> std::io::Result<sidebar::Snapshot> {
+            Ok(self.0.clone())
+        }
+    }
+
     fn seed_home_bot(
-        s: &mut crate::shell::Shell,
+        s: &mut Shell,
         sid: SessionId,
         parallel_turns_enabled: bool,
+        agent_state: AgentState,
+        cx: &mut Context<Shell>,
     ) -> BotId {
         let bot_id = BotId::new("bot-parallel-ui").unwrap();
         let mut cfg = BotConfig::new(bot_id.clone(), "Krill", "claude", 1_700_000_000_000).unwrap();
@@ -933,7 +1189,7 @@ mod tests {
             link_id: None,
             pid: 9001,
             live: true,
-            working: true,
+            working: agent_state == AgentState::Working,
             label: "Home".to_owned(),
             created_at_ms: 1_700_000_000_000,
             kind: BotSessionKind::Home,
@@ -952,7 +1208,383 @@ mod tests {
         row.host = HostId::Local;
         row.sessions = vec![summary];
         s.sidebar_bots.push(row);
+        set_session_agent_state(s, sid, agent_state, cx);
         bot_id
+    }
+
+    fn set_session_agent_state(
+        s: &mut Shell,
+        sid: SessionId,
+        state: AgentState,
+        cx: &mut Context<Shell>,
+    ) {
+        s.sidebar.update(cx, |sidebar, cx| {
+            sidebar.connect_source(
+                Arc::new(Memory(krill_app_core::sidebar::Snapshot {
+                    sessions: vec![krill_app_core::sidebar::Session {
+                        id: sid,
+                        status: AgentStatus {
+                            state,
+                            agent: "claude".into(),
+                            ..AgentStatus::UNKNOWN
+                        },
+                        worktree: None,
+                        cwd: None,
+                        account: None,
+                    }],
+                    trees: BTreeMap::new(),
+                })),
+                cx,
+            );
+        });
+    }
+
+    #[test]
+    fn format_parallel_turn_error_localizes_known_and_unknown_errors() {
+        let ko_exited = format_parallel_turn_error_in(
+            Some("parallel worker exited before completing"),
+            Language::Ko,
+        );
+        assert_eq!(
+            ko_exited,
+            ctext::PARALLEL_TURN_ERR_EXITED.in_language(Language::Ko)
+        );
+        assert!(
+            !ko_exited.contains("parallel worker exited"),
+            "must not leak raw English in Korean locale: {ko_exited}"
+        );
+
+        let en_exited =
+            format_parallel_turn_error_in(Some("bot agent exited unexpectedly"), Language::En);
+        assert_eq!(
+            en_exited,
+            ctext::PARALLEL_TURN_ERR_EXITED.in_language(Language::En)
+        );
+
+        let ko_limit =
+            format_parallel_turn_error_in(Some("parallel turn limit reached (3)"), Language::Ko);
+        assert_eq!(
+            ko_limit,
+            ctext::PARALLEL_TURN_ERR_LIMIT.in_language(Language::Ko)
+        );
+
+        let en_limit =
+            format_parallel_turn_error_in(Some("parallel turn limit reached"), Language::En);
+        assert_eq!(
+            en_limit,
+            ctext::PARALLEL_TURN_ERR_LIMIT.in_language(Language::En)
+        );
+
+        let ko_unknown = format_parallel_turn_error_in(
+            Some("tokio::sync::oneshot::error::RecvError"),
+            Language::Ko,
+        );
+        assert_eq!(
+            ko_unknown,
+            ctext::PARALLEL_TURN_ERR_GENERIC.in_language(Language::Ko)
+        );
+        assert!(!ko_unknown.contains("tokio"));
+
+        let en_none = format_parallel_turn_error_in(None, Language::En);
+        assert_eq!(
+            en_none,
+            ctext::PARALLEL_TURN_ERR_GENERIC.in_language(Language::En)
+        );
+
+        assert!(parallel_turn_abs_idx("pt-42") >= super::PARALLEL_ABS_IDX_BASE);
+        assert_eq!(
+            parallel_turn_abs_idx("pt-42"),
+            parallel_turn_abs_idx("pt-42")
+        );
+        assert_ne!(
+            parallel_turn_abs_idx("pt-42"),
+            parallel_turn_abs_idx("pt-43")
+        );
+    }
+
+    #[gpui::test]
+    fn in_flight_delivery_when_not_working_does_not_trigger_parallel_turn(cx: &mut TestAppContext) {
+        let sid = SessionId(703);
+        let key = (HostId::Local, sid);
+        let seen_reqs: Arc<Mutex<Vec<BotRpcRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_cap = Arc::clone(&seen_reqs);
+
+        let (shell, cx) = open(cx, state_path("bot-parallel-no-false-positive"));
+        cx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                s.sidebar_collapsed = true;
+                s.panel_collapsed = true;
+                let _ = seed_home_bot(s, sid, true, AgentState::Done, cx);
+                let pane = s.layout.focused().unwrap();
+                s.layout.set_session(pane, sid);
+                s.layout.set_chat_view(pane, true);
+                let _ = s.ensure_chat_input(key.clone(), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                assert_eq!(s.session_agent_state(&key.0, key.1, cx), AgentState::Done);
+                // Only in-flight prompt delivery, while Home agent_state is Done (NOT Working).
+                s.chat.prompt_tasks.insert(key.clone(), Task::ready(()));
+                s.bot_rpc_override = Some(Arc::new(move |req| {
+                    let inner = match req {
+                        BotRpcRequest::WithCapabilities { request, .. } => request.as_ref(),
+                        other => other,
+                    };
+                    seen_cap.lock().unwrap().push(inner.clone());
+                    Ok(BotRpcResponse::Ok)
+                }));
+                let input = s.ensure_chat_input(key.clone(), window, cx);
+                input.update(cx, |st, cx| {
+                    st.set_value("잠깐 배달 중 메시지", window, cx);
+                });
+                s.submit_chat_prompt(&key, window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        shell.read_with(cx, |s, _| {
+            assert!(
+                !seen_reqs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|r| matches!(r, BotRpcRequest::SendBotParallelTurn { .. })),
+                "in_flight_delivery alone when !working must NOT dispatch SendBotParallelTurn"
+            );
+            assert!(
+                s.chat.parallel_turns.get(&key).is_none_or(Vec::is_empty),
+                "no parallel turn placeholder should be created when !working"
+            );
+            let queue = &s.chat.logs.get(&key).expect("log exists").queued_prompts;
+            assert_eq!(queue.len(), 1);
+            assert_eq!(queue[0].display_text, "잠깐 배달 중 메시지");
+        });
+    }
+
+    #[gpui::test]
+    fn home_session_idle_error_falls_back_seamlessly_to_home_delivery(cx: &mut TestAppContext) {
+        let sid = SessionId(704);
+        let key = (HostId::Local, sid);
+        let seen_reqs: Arc<Mutex<Vec<BotRpcRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_cap = Arc::clone(&seen_reqs);
+
+        let (shell, cx) = open(cx, state_path("bot-parallel-home-idle-fallback"));
+        cx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                s.sidebar_collapsed = true;
+                s.panel_collapsed = true;
+                let _ = seed_home_bot(s, sid, true, AgentState::Working, cx);
+                let pane = s.layout.focused().unwrap();
+                s.layout.set_session(pane, sid);
+                s.layout.set_chat_view(pane, true);
+                let _ = s.ensure_chat_input(key.clone(), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                assert_eq!(
+                    s.session_agent_state(&key.0, key.1, cx),
+                    AgentState::Working
+                );
+                s.bot_rpc_override = Some(Arc::new(move |req| {
+                    let inner = match req {
+                        BotRpcRequest::WithCapabilities { request, .. } => request.as_ref(),
+                        other => other,
+                    };
+                    seen_cap.lock().unwrap().push(inner.clone());
+                    match inner {
+                        BotRpcRequest::SendBotParallelTurn { .. } => {
+                            Err("home_session_idle: primary session is idle".to_owned())
+                        }
+                        _ => Ok(BotRpcResponse::Ok),
+                    }
+                }));
+                let input = s.ensure_chat_input(key.clone(), window, cx);
+                input.update(cx, |st, cx| {
+                    st.set_value("홈으로 바로 전달돼야 함", window, cx);
+                });
+                s.submit_chat_prompt(&key, window, cx);
+                // Home transitions to idle before the parallel RPC reply flushes.
+                set_session_agent_state(s, sid, AgentState::Done, cx);
+            });
+        });
+        cx.run_until_parked();
+        // Trigger a flush pass in case sidebar refresh completed after the RPC callback.
+        cx.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                s.flush_queued_chat_prompt_if_ready(&key, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        shell.read_with(cx, |s, _| {
+            assert!(
+                seen_reqs.lock().unwrap().iter().any(|r| matches!(
+                    r,
+                    BotRpcRequest::SendBotParallelTurn { prompt, .. }
+                        if prompt == "홈으로 바로 전달돼야 함"
+                )),
+                "must have attempted SendBotParallelTurn while Working"
+            );
+            assert!(
+                !s.chat.parallel_rpc_unsupported.contains(&HostId::Local),
+                "home_session_idle must NOT mark host parallel_rpc_unsupported"
+            );
+            assert!(
+                s.notice.is_none(),
+                "home_session_idle must NOT show an error notice: {:?}",
+                s.notice
+            );
+            assert!(
+                s.chat.parallel_turns.get(&key).is_none_or(Vec::is_empty),
+                "optimistic parallel card must be removed on home_session_idle"
+            );
+            let queue_len = s.chat.logs.get(&key).map_or(0, |l| l.queued_prompts.len());
+            assert_eq!(
+                queue_len, 0,
+                "queued prompt should flush immediately into Home when idle"
+            );
+            assert!(
+                seen_reqs.lock().unwrap().iter().any(|r| matches!(
+                    r,
+                    BotRpcRequest::SendBotChatPrompt { prompt, .. }
+                        if prompt == "홈으로 바로 전달돼야 함"
+                )),
+                "prompt must be delivered directly to Home via SendBotChatPrompt"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn failed_parallel_turn_dismiss_and_retry_work_cleanly(cx: &mut TestAppContext) {
+        let sid = SessionId(705);
+        let key = (HostId::Local, sid);
+        let seen_reqs: Arc<Mutex<Vec<BotRpcRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_cap = Arc::clone(&seen_reqs);
+
+        let (shell, cx) = open(cx, state_path("bot-parallel-failed-dismiss-retry"));
+        cx.simulate_resize(size(px(1280.), px(800.)));
+        cx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                s.sidebar_collapsed = true;
+                s.panel_collapsed = true;
+                let bot_id = seed_home_bot(s, sid, true, AgentState::Done, cx);
+                let pane = s.layout.focused().unwrap();
+                s.layout.set_session(pane, sid);
+                s.layout.set_chat_view(pane, true);
+                s.bot_rpc_override = Some(Arc::new(move |req| {
+                    let inner = match req {
+                        BotRpcRequest::WithCapabilities { request, .. } => request.as_ref(),
+                        other => other,
+                    };
+                    seen_cap.lock().unwrap().push(inner.clone());
+                    Ok(BotRpcResponse::Ok)
+                }));
+                let _ = s.ensure_chat_input(key.clone(), window, cx);
+                s.chat.parallel_turns.insert(
+                    key.clone(),
+                    vec![
+                        BotParallelTurn {
+                            turn_id: "pt-fail-1".to_owned(),
+                            bot_id: bot_id.clone(),
+                            home_session_id: sid,
+                            worker_session_id: Some(SessionId(910)),
+                            prompt: "닫을 실패 질문".to_owned(),
+                            reply_to_preview: "닫을 실패 질문".to_owned(),
+                            status: BotParallelTurnStatus::Failed,
+                            reply_text: None,
+                            error: Some("parallel worker exited before completing".to_owned()),
+                            model: None,
+                            warm_start: false,
+                            synced_to_home: false,
+                            started_at_ms: 1_700_000_000_000,
+                            updated_at_ms: 1_700_000_002_000,
+                            finished_at_ms: Some(1_700_000_002_000),
+                        },
+                        BotParallelTurn {
+                            turn_id: "pt-fail-2".to_owned(),
+                            bot_id,
+                            home_session_id: sid,
+                            worker_session_id: Some(SessionId(911)),
+                            prompt: "다시 시도할 질문".to_owned(),
+                            reply_to_preview: "다시 시도할 질문".to_owned(),
+                            status: BotParallelTurnStatus::Failed,
+                            reply_text: None,
+                            error: Some("parallel worker exited before completing".to_owned()),
+                            model: None,
+                            warm_start: false,
+                            synced_to_home: false,
+                            started_at_ms: 1_700_000_003_000,
+                            updated_at_ms: 1_700_000_005_000,
+                            finished_at_ms: Some(1_700_000_005_000),
+                        },
+                    ],
+                );
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+
+        // Failed turns render compact inline error banner inside centered column, WITHOUT Follow up or Terminal buttons.
+        let card_bounds = cx
+            .debug_bounds("chat-parallel-turn-card")
+            .expect("failed parallel turn renders centered card");
+        let max_px = ui::CHAT_CONTENT_MAX_WIDTH.to_pixels(px(16.));
+        assert!(
+            card_bounds.size.width <= max_px + px(2.),
+            "parallel turn card must stay within CHAT_CONTENT_MAX_WIDTH ({max_px:?}), got {:?}",
+            card_bounds.size.width
+        );
+        assert!(cx.debug_bounds("chat-parallel-error-banner").is_some());
+        assert!(
+            cx.debug_bounds("chat-parallel-followup").is_none(),
+            "Failed parallel turn must NOT show Follow up button"
+        );
+        assert!(
+            cx.debug_bounds("chat-parallel-terminal").is_none(),
+            "Failed parallel turn must NOT show Terminal button"
+        );
+
+        // 1) Dismiss first failed turn -> hidden from visible rows.
+        cx.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                s.dismiss_parallel_turn(&key, "pt-fail-1", cx);
+            });
+        });
+        cx.run_until_parked();
+        shell.read_with(cx, |s, _| {
+            assert!(s.chat.dismissed_parallel_turns.contains("pt-fail-1"));
+        });
+        assert!(
+            cx.debug_bounds("chat-parallel-turn-card").is_some(),
+            "second failed turn should still be visible before retry"
+        );
+
+        // 2) Retry second failed turn -> dismisses it AND flushes prompt directly to idle Home!
+        let retry_btn = cx
+            .debug_bounds("chat-parallel-retry")
+            .expect("failed parallel turn renders Retry button");
+        cx.simulate_click(retry_btn.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        shell.read_with(cx, |s, _| {
+            assert!(s.chat.dismissed_parallel_turns.contains("pt-fail-2"));
+            assert!(
+                seen_reqs.lock().unwrap().iter().any(|r| matches!(
+                    r,
+                    BotRpcRequest::SendBotChatPrompt { prompt, .. }
+                        if prompt == "다시 시도할 질문"
+                )),
+                "Retry must deliver the failed prompt directly into idle Home"
+            );
+        });
+        assert!(
+            cx.debug_bounds("chat-parallel-turn-card").is_none(),
+            "all dismissed failed parallel turns must be hidden from visible rows"
+        );
     }
 
     #[gpui::test]
@@ -965,17 +1597,29 @@ mod tests {
         let seen_cap = Arc::clone(&seen_reqs);
 
         let (shell, cx) = open(cx, state_path("bot-parallel-turns-live"));
+        cx.simulate_resize(size(px(1400.), px(800.)));
+        let bot_id_slot = Arc::new(Mutex::new(None));
+        let bot_id_cap = Arc::clone(&bot_id_slot);
         cx.update(|window, cx| {
             shell.update(cx, |s, cx| {
                 s.sidebar_collapsed = true;
                 s.panel_collapsed = true;
-                let bot_id = seed_home_bot(s, sid, true);
+                let bot_id = seed_home_bot(s, sid, true, AgentState::Working, cx);
+                *bot_id_cap.lock().unwrap() = Some(bot_id);
                 let pane = s.layout.focused().unwrap();
                 s.layout.set_session(pane, sid);
                 s.layout.set_chat_view(pane, true);
-                // Simulate busy Home chat (in-flight primary delivery).
-                s.chat.prompt_tasks.insert(key.clone(), Task::ready(()));
-                let rpc_bot = bot_id.clone();
+                let _ = s.ensure_chat_input(key.clone(), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                assert_eq!(
+                    s.session_agent_state(&key.0, key.1, cx),
+                    AgentState::Working
+                );
+                let rpc_bot = bot_id_slot.lock().unwrap().clone().unwrap();
                 s.bot_rpc_override = Some(Arc::new(move |req| {
                     let inner = match req {
                         BotRpcRequest::WithCapabilities { request, .. } => request.as_ref(),
@@ -995,7 +1639,7 @@ mod tests {
                             prompt: prompt.clone(),
                             reply_to_preview: prompt.clone(),
                             status: BotParallelTurnStatus::Running,
-                            reply_text: Some("재생 중입니다.".to_owned()),
+                            reply_text: Some("**재생 중**입니다.\n\n- 트랙 1".to_owned()),
                             error: None,
                             model: Some("claude-opus-4-6".to_owned()),
                             warm_start: true,
@@ -1054,7 +1698,7 @@ mod tests {
         });
         cx.run_until_parked();
 
-        // 1) Busy Home submit bypassed queued_prompts and rendered the inline parallel card.
+        // 1) Busy Home submit bypassed queued_prompts and rendered the centered native bubble + markdown body.
         shell.read_with(cx, |s, _| {
             let queued = s.chat.logs.get(&key).map_or(0, |l| l.queued_prompts.len());
             assert_eq!(queued, 0, "busy Home submit must NOT enter queued_prompts");
@@ -1065,15 +1709,35 @@ mod tests {
                 .expect("parallel turn stored");
             assert_eq!(turns.len(), 1);
             assert_eq!(turns[0].turn_id, "pt-42");
-            assert!(turns[0].warm_start);
             assert!(seen_reqs.lock().unwrap().iter().any(|r| matches!(
                 r,
                 BotRpcRequest::SendBotParallelTurn { prompt, .. } if prompt == "음악 틀어줘"
             )));
         });
+        let card_bounds = cx
+            .debug_bounds("chat-parallel-turn-card")
+            .expect("inline parallel turn card must render inside ChatList");
+        let max_px = ui::CHAT_CONTENT_MAX_WIDTH.to_pixels(px(16.));
         assert!(
-            cx.debug_bounds("chat-parallel-turn-card").is_some(),
-            "inline parallel turn card must render inside ChatList"
+            card_bounds.size.width <= max_px + px(2.),
+            "parallel turn column must be centered within CHAT_CONTENT_MAX_WIDTH ({max_px:?}), got {:?}",
+            card_bounds.size.width
+        );
+        assert!(
+            card_bounds.origin.x > px(100.),
+            "parallel turn column must be centered on a 1400px viewport, got x={:?}",
+            card_bounds.origin.x
+        );
+        let bubble_bounds = cx
+            .debug_bounds("chat-parallel-user-bubble")
+            .expect("native user bubble must render");
+        assert!(
+            bubble_bounds.right() <= card_bounds.right() + px(2.),
+            "user bubble must stay aligned inside centered CHAT_CONTENT_MAX_WIDTH column"
+        );
+        assert!(
+            cx.debug_bounds("chat-parallel-body").is_some(),
+            "markdown body must render via append_chat_segments"
         );
 
         // 2) Clicking [중단] dispatches CancelBotParallelTurn and transitions card to Canceled.
@@ -1086,11 +1750,30 @@ mod tests {
             r,
             BotRpcRequest::CancelBotParallelTurn { turn_id, .. } if turn_id == "pt-42"
         )));
+        assert!(
+            cx.debug_bounds("chat-parallel-followup").is_none(),
+            "Canceled turn must NOT show Follow up button"
+        );
 
-        // 3) Clicking [이어서 지시] reveals follow-up pill above composer and submits follow-up RPC.
+        // 3) Transition turn to Done -> renders Copy, Follow up, and icon-only Terminal buttons.
+        cx.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                if let Some(list) = s.chat.parallel_turns.get_mut(&key)
+                    && let Some(turn) = list.first_mut()
+                {
+                    turn.status = BotParallelTurnStatus::Done;
+                    turn.reply_text = Some("재생을 완료했습니다.".to_owned());
+                    turn.finished_at_ms = Some(1_700_000_004_000);
+                }
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("chat-parallel-copy").is_some());
+        assert!(cx.debug_bounds("chat-parallel-terminal").is_some());
         let fu_btn = cx
             .debug_bounds("chat-parallel-followup")
-            .expect("canceled/finished parallel turn renders Follow up button");
+            .expect("Done parallel turn renders Follow up button");
         cx.simulate_click(fu_btn.center(), gpui::Modifiers::default());
         cx.run_until_parked();
         assert!(
@@ -1124,11 +1807,20 @@ mod tests {
             shell.update(cx, |s, cx| {
                 s.sidebar_collapsed = true;
                 s.panel_collapsed = true;
-                let _ = seed_home_bot(s, sid, true);
+                let _ = seed_home_bot(s, sid, true, AgentState::Working, cx);
                 let pane = s.layout.focused().unwrap();
                 s.layout.set_session(pane, sid);
                 s.layout.set_chat_view(pane, true);
-                s.chat.prompt_tasks.insert(key.clone(), Task::ready(()));
+                let _ = s.ensure_chat_input(key.clone(), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                assert_eq!(
+                    s.session_agent_state(&key.0, key.1, cx),
+                    AgentState::Working
+                );
                 s.bot_rpc_override = Some(Arc::new(|_| {
                     Err("unknown variant `SendBotParallelTurn`".to_owned())
                 }));

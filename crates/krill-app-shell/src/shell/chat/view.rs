@@ -72,18 +72,18 @@ fn render_diff_block(palette: &ui::Palette, text: &str) -> AnyElement {
         .into_any_element()
 }
 
-struct SegmentStyle<'a> {
-    pane: super::super::PaneId,
-    session: SessionId,
-    key: &'a ChatKey,
-    abs_idx: usize,
-    markdown: bool,
-    stream_fade: bool,
-    full_width: bool,
-    text_size: gpui::Rems,
-    text_color: gpui::Hsla,
-    epoch: u64,
-    palette: &'a ui::Palette,
+pub(super) struct SegmentStyle<'a> {
+    pub(super) pane: super::super::PaneId,
+    pub(super) session: SessionId,
+    pub(super) key: &'a ChatKey,
+    pub(super) abs_idx: usize,
+    pub(super) markdown: bool,
+    pub(super) stream_fade: bool,
+    pub(super) full_width: bool,
+    pub(super) text_size: gpui::Rems,
+    pub(super) text_color: gpui::Hsla,
+    pub(super) epoch: u64,
+    pub(super) palette: &'a ui::Palette,
 }
 
 impl Shell {
@@ -188,7 +188,7 @@ impl Shell {
     }
 
     #[inline(never)]
-    fn append_chat_segments<T: gpui::ParentElement>(
+    pub(super) fn append_chat_segments<T: gpui::ParentElement>(
         &mut self,
         mut container: T,
         text: &str,
@@ -5623,8 +5623,11 @@ impl Shell {
             self.chat
                 .parallel_turns
                 .get(&key)
+                .into_iter()
+                .flatten()
+                .filter(|t| !self.chat.dismissed_parallel_turns.contains(&t.turn_id))
                 .cloned()
-                .unwrap_or_default(),
+                .collect::<Vec<_>>(),
         );
         let pending_len = pre_activity_cards.len() + post_activity_cards.len();
         let feed_is_empty =
@@ -5696,6 +5699,13 @@ impl Shell {
                     .parallel_actions_in_flight
                     .contains(&pt.turn_id)
                     .hash(&mut hasher);
+                let pt_abs_idx = super::parallel_turns::parallel_turn_abs_idx(&pt.turn_id);
+                let pt_copied = self
+                    .chat
+                    .copied_item
+                    .as_ref()
+                    .is_some_and(|(ck, idx, _)| *ck == key && *idx == pt_abs_idx);
+                pt_copied.hash(&mut hasher);
                 if pt.status.is_active() {
                     now_secs_for_parallel.hash(&mut hasher);
                 }
