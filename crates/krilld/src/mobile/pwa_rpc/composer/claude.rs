@@ -593,34 +593,75 @@ fn verified(screen: &Screen) -> bool {
 
 fn claude_row_matches(
     screen: &Screen,
-    y: usize,
+    top: usize,
+    bottom: usize,
     command: Option<&str>,
     check_cursor_col: bool,
 ) -> bool {
-    let Some(cells) = screen.rows.get(y) else {
+    let interior_rows = bottom.saturating_sub(top).saturating_sub(1);
+    if interior_rows == 0 || interior_rows > 4 || !border(screen, top) || !border(screen, bottom) {
+        return false;
+    }
+    let start_y = top + 1;
+    let Some(cells) = screen.rows.get(start_y) else {
         return false;
     };
-    if y == 0
-        || !border(screen, y - 1)
-        || !border(screen, y + 1)
-        || cells.first().is_none_or(|c| c.ch != '❯')
-        || cells.get(1).is_none_or(|c| c.ch != '\u{a0}')
-        || cells.iter().any(|c| !c.zerowidth.is_empty())
+    if cells.first().is_none_or(|c| c.ch != '❯') || cells.get(1).is_none_or(|c| c.ch != '\u{a0}')
     {
         return false;
     }
-    match command {
-        Some(command) => {
-            native::row(screen, y) == format!("❯\u{a0}{command}")
-                && (!check_cursor_col || usize::from(screen.cursor.column) == command.len() + 2)
+    for y in start_y..bottom {
+        let Some(row_cells) = screen.rows.get(y) else {
+            return false;
+        };
+        if row_cells.iter().any(|c| !c.zerowidth.is_empty()) {
+            return false;
         }
-        None => {
-            (!check_cursor_col || screen.cursor.column == 2)
-                && cells
-                    .iter()
-                    .skip(2)
-                    .all(|c| c.ch.is_whitespace() || c.flags.contains(Flags::DIM))
+    }
+    let cursor_y = usize::from(screen.cursor.line);
+    if let Some(command) = command {
+        if interior_rows == 1 {
+            return native::row(screen, start_y) == format!("❯\u{a0}{command}")
+                && (!check_cursor_col
+                    || (cursor_y == start_y
+                        && usize::from(screen.cursor.column) == command.len() + 2));
         }
+        if check_cursor_col && !(start_y..bottom).contains(&cursor_y) {
+            return false;
+        }
+        let mut lines = Vec::with_capacity(interior_rows);
+        let first_row = native::row(screen, start_y);
+        let Some(first) = first_row.strip_prefix("❯\u{a0}") else {
+            return false;
+        };
+        lines.push(first.to_owned());
+        for y in (start_y + 1)..bottom {
+            lines.push(native::row(screen, y));
+        }
+        native::wrapped_command_matches(&lines, command)
+    } else {
+        if check_cursor_col && (cursor_y != start_y || screen.cursor.column != 2) {
+            return false;
+        }
+        if !cells
+            .iter()
+            .skip(2)
+            .all(|c| c.ch.is_whitespace() || c.flags.contains(Flags::DIM))
+        {
+            return false;
+        }
+        for y in (start_y + 1)..bottom {
+            let Some(row_cells) = screen.rows.get(y) else {
+                return false;
+            };
+            if !row_cells
+                .iter()
+                .all(|c| c.ch.is_whitespace() || c.flags.contains(Flags::DIM))
+            {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -628,20 +669,24 @@ fn composer_line(screen: &Screen, command: Option<&str>) -> Option<usize> {
     if krill_proto::screen::prompt::detect(&screen.rows).is_some() || needs_manual_confirm(screen) {
         return None;
     }
-    let cursor_y = usize::from(screen.cursor.line);
-    if cursor_y > 0
-        && border(screen, cursor_y - 1)
-        && border(screen, cursor_y + 1)
-        && screen
-            .rows
-            .get(cursor_y)
-            .is_some_and(|cells| cells.first().is_some_and(|c| c.ch == '❯'))
-    {
-        return claude_row_matches(screen, cursor_y, command, true).then_some(cursor_y);
-    }
     let rows = screen.rows.len();
     if rows < 3 {
         return None;
+    }
+    let cursor_y = usize::from(screen.cursor.line);
+    if cursor_y > 0 && cursor_y < rows.saturating_sub(1) {
+        let min_top = cursor_y.saturating_sub(4);
+        if let Some(top) = (min_top..cursor_y).rev().find(|&y| border(screen, y)) {
+            let max_bottom = (top + 5).min(rows.saturating_sub(1));
+            if let Some(bottom) = ((cursor_y + 1)..=max_bottom).find(|&y| border(screen, y))
+                && screen
+                    .rows
+                    .get(top + 1)
+                    .is_some_and(|cells| cells.first().is_some_and(|c| c.ch == '❯'))
+            {
+                return claude_row_matches(screen, top, bottom, command, true).then_some(top + 1);
+            }
+        }
     }
     let mut bottom = rows;
     while bottom > 2 {
@@ -649,12 +694,16 @@ fn composer_line(screen: &Screen, command: Option<&str>) -> Option<usize> {
         if !border(screen, bottom) {
             continue;
         }
-        let top = bottom.saturating_sub(2);
-        if border(screen, top) {
+        let min_top = bottom.saturating_sub(5);
+        for top in (min_top..bottom.saturating_sub(1)).rev() {
+            if !border(screen, top) {
+                continue;
+            }
             let y = top + 1;
-            if claude_row_matches(screen, y, command, false) {
+            if claude_row_matches(screen, top, bottom, command, false) {
                 return Some(y);
             }
+            break;
         }
     }
     None
@@ -829,6 +878,7 @@ fn set_model(context: &Context, tap: &Tap, working: bool, id: &str) -> io::Resul
             "Model is not a verified Claude native alias",
         ));
     };
+    let _composer_turn = tap.lock_composer_turn();
     let (before, revision, seq) = tap.capture();
     if !verified(&before) || !composer(&before, None) {
         return Err(io::Error::other(WAIT));
@@ -897,6 +947,7 @@ fn set_effort(tap: &Tap, working: bool, effort: &str) -> io::Result<Value> {
             "Effort is not a verified Claude effort level",
         ));
     }
+    let _composer_turn = tap.lock_composer_turn();
     let (before, revision, seq) = tap.capture();
     if !effort_available(&before) {
         return Err(io::Error::other(

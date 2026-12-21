@@ -552,6 +552,75 @@ pub(super) fn launch_models(context: &Context) -> BotAgentModels {
 
 pub(super) struct Pi;
 
+impl Pi {
+    fn set_effort_locked(
+        live: &Live<'_>,
+        tap: &crate::session::Tap,
+        effort: &str,
+    ) -> io::Result<Value> {
+        let deadline = Instant::now() + FOOTER_SYNC_WAIT;
+        let (before, revision, seq) = loop {
+            let snap = tap.capture();
+            if composer_empty(&snap.0) {
+                break snap;
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::other(WAIT));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        if footer(&before).is_some_and(|info| info.effort.as_deref() == Some(effort)) {
+            return Ok(json!({
+                "applied": true,
+                "supported": true,
+                "effort": effort,
+                "already_selected": true,
+            }));
+        }
+        let cmd = format!("/thinking {effort}");
+        let working = live.working();
+        let (rev_after, seq_after) = super::command_waiting(
+            tap,
+            working,
+            revision.0,
+            seq.0,
+            cmd.as_bytes(),
+            composer_empty,
+            |screen, pasted| {
+                if pasted {
+                    composer_has_command(screen, &cmd)
+                } else {
+                    composer_empty(screen)
+                }
+            },
+        )?;
+        let started = Instant::now();
+        while started.elapsed() < CONFIRM {
+            std::thread::sleep(Duration::from_millis(25));
+            let (screen, after, _) = tap.capture();
+            if after.0 > rev_after {
+                let footer_ok =
+                    footer(&screen).is_some_and(|info| info.effort.as_deref() == Some(effort));
+                let fresh = native::fresh_text(tap, seq_after);
+                let status_ok =
+                    native::contains_phrase(&fresh, &format!("Thinking level: {effort}"))
+                        || native::contains_phrase(
+                            &fresh,
+                            &format!("Default thinking level: {effort}"),
+                        );
+                if footer_ok || (status_ok && composer_empty(&screen)) {
+                    return Ok(json!({
+                        "applied": true,
+                        "supported": true,
+                        "effort": effort,
+                    }));
+                }
+            }
+        }
+        Ok(json!({"applied":false,"supported":true,"reason":NOT_CONFIRMED}))
+    }
+}
+
 impl Adapter for Pi {
     fn catalog(&self, context: &Context) -> Value {
         let (models, failure) = cached(context);
@@ -702,6 +771,7 @@ impl Adapter for Pi {
             ));
         }
         let tap = live.tap()?;
+        let _composer_turn = tap.lock_composer_turn();
         let (before, revision, seq) = tap.capture();
         if !composer_empty(&before) {
             return Err(io::Error::other(WAIT));
@@ -757,7 +827,7 @@ impl Adapter for Pi {
             }
         }
         if let Some(eff) = effort {
-            let eff_res = self.set_effort(context, live, eff)?;
+            let eff_res = Self::set_effort_locked(live, &tap, eff)?;
             if eff_res.get("applied").and_then(Value::as_bool) != Some(true) {
                 return Ok(eff_res);
             }
@@ -787,66 +857,8 @@ impl Adapter for Pi {
             ));
         }
         let tap = live.tap()?;
-        let deadline = Instant::now() + FOOTER_SYNC_WAIT;
-        let (before, revision, seq) = loop {
-            let snap = tap.capture();
-            if composer_empty(&snap.0) {
-                break snap;
-            }
-            if Instant::now() >= deadline {
-                return Err(io::Error::other(WAIT));
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
-        if footer(&before).is_some_and(|info| info.effort.as_deref() == Some(effort)) {
-            return Ok(json!({
-                "applied": true,
-                "supported": true,
-                "effort": effort,
-                "already_selected": true,
-            }));
-        }
-        let cmd = format!("/thinking {effort}");
-        let working = live.working();
-        let (rev_after, seq_after) = super::command_waiting(
-            &tap,
-            working,
-            revision.0,
-            seq.0,
-            cmd.as_bytes(),
-            composer_empty,
-            |screen, pasted| {
-                if pasted {
-                    composer_has_command(screen, &cmd)
-                } else {
-                    composer_empty(screen)
-                }
-            },
-        )?;
-        let started = Instant::now();
-        while started.elapsed() < CONFIRM {
-            std::thread::sleep(Duration::from_millis(25));
-            let (screen, after, _) = tap.capture();
-            if after.0 > rev_after {
-                let footer_ok =
-                    footer(&screen).is_some_and(|info| info.effort.as_deref() == Some(effort));
-                let fresh = native::fresh_text(&tap, seq_after);
-                let status_ok =
-                    native::contains_phrase(&fresh, &format!("Thinking level: {effort}"))
-                        || native::contains_phrase(
-                            &fresh,
-                            &format!("Default thinking level: {effort}"),
-                        );
-                if footer_ok || (status_ok && composer_empty(&screen)) {
-                    return Ok(json!({
-                        "applied": true,
-                        "supported": true,
-                        "effort": effort,
-                    }));
-                }
-            }
-        }
-        Ok(json!({"applied":false,"supported":true,"reason":NOT_CONFIRMED}))
+        let _composer_turn = tap.lock_composer_turn();
+        Self::set_effort_locked(live, &tap, effort)
     }
 
     fn observe(

@@ -19,6 +19,7 @@ fn fixture() -> (OwnedFd, Tap) {
         history_access: Mutex::new(()),
         id: SessionId(701),
         clients: Mutex::default(),
+        composer_turn: Mutex::default(),
         input: Mutex::default(),
         live: Mutex::new(Live {
             engine: Engine::new(size),

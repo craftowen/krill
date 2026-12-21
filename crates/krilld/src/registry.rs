@@ -6178,6 +6178,18 @@ impl Registry {
         submit: bool,
         expected_last_input_ns: Option<u64>,
     ) -> io::Result<bool> {
+        let _composer_turn = submit.then(|| tap.lock_composer_turn());
+        Self::deliver_input_to_tap_under_turn(tap, bytes, submit, expected_last_input_ns)
+    }
+
+    /// Inner delivery helper for callers (such as [`prompt_delivery::deliver_and_confirm_submit`])
+    /// that already hold [`Tap::lock_composer_turn`] across pre-paste checks and post-submit confirm.
+    pub(crate) fn deliver_input_to_tap_under_turn(
+        tap: &Tap,
+        bytes: &[u8],
+        submit: bool,
+        expected_last_input_ns: Option<u64>,
+    ) -> io::Result<bool> {
         let (screen, _, _, modes) = tap.capture_shared_with_modes();
         if krill_proto::screen::agy::auth_login_screen(&screen) {
             tracing::warn!(

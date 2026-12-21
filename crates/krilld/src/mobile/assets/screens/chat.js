@@ -2864,9 +2864,13 @@ sizeInput();
 dispatchPrompt({ text: "/clear", photos: [], steer: false, fromDraft: true });
 return;
 }
+const before = input.value.slice(0, token.start),
+after = input.value.slice(token.end),
+lead = token.start > 0 && !/\s$/.test(before) ? " " : "",
+trail = /^\s/.test(after) ? "" : " ";
 input.selectionStart = token.start;
 input.selectionEnd = token.end;
-insertText(choice.text + " ");
+insertText(lead + choice.text + trail);
 }
 input.setAttribute("aria-controls", choiceList.id);
 input.setAttribute("aria-haspopup", "listbox");
@@ -3340,6 +3344,9 @@ void applyModel(activeModelChoice, followEffort, { effortOnly: true });
 } else {
 void applyModel(null, followEffort, { modelHint: followModelId, botFallback });
 }
+} else if (!entry.modelPending) {
+if (!disposed) flushQueued();
+ctx.flushOutbox?.();
 }
 }
 }
@@ -3863,8 +3870,7 @@ else sendBtn.textContent = label;
 }
 sendBtn.disabled = stopMode
 ? stopDisabled()
-: !!entry.modelPending ||
-!!liveQuestion ||
+: !!liveQuestion ||
 entry.sending ||
 hasBusyOrErr;
 const showWorkingDraft = working && hasDraft;
@@ -4089,7 +4095,6 @@ Array.isArray(photos) && photos.length ? photos : photo ? [photo] : [];
 if (
 !active() ||
 liveQuestion ||
-entry.modelPending ||
 entry.sending ||
 attList.some((a) => a.status === "pending" || a.status === "error")
 )
@@ -4101,10 +4106,36 @@ text.trim() === "/model" &&
 !attList.length &&
 capability("composer_models")
 ) {
+if (entry.modelPending) return;
 openModelCommand(0, text.length);
 return;
 }
 if (!String(text || "").trim() && !attList.length) return;
+if (entry.modelPending) {
+if (!fromDraft) return;
+if (!(entry.queuedPrompts?.length > 0)) entry.queuePaused = false;
+entry.queuedPrompts ||= [];
+entry.queuedPrompts.push({
+id: ++queueSeq,
+text,
+attachments: attList.slice(),
+photo: attList[0] || null,
+});
+entry.draftVersion = (entry.draftVersion || 0) + 1;
+input.value = "";
+drafts.delete(sessionId);
+saveDrafts();
+if (attList.length) {
+entry.photoVersion++;
+entry.attachments = [];
+syncEntryPhoto();
+}
+closeSuggestions();
+sizeInput();
+updateComposer();
+ctx.toast?.(t("Queued — will send once model change finishes."));
+return;
+}
 const trimmedText = String(text || "").trim();
 if (
 !attList.length &&

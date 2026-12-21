@@ -462,85 +462,141 @@ pub(super) fn composer_ready(screen: &Screen) -> bool {
 
 fn agy_row_matches(
     screen: &Screen,
-    y: usize,
+    top: usize,
+    bottom: usize,
     draft: Option<&str>,
     allow_inverse_cursor: bool,
+    check_cursor_col: bool,
 ) -> bool {
-    let Some(cells) = screen.rows.get(y) else {
-        return false;
-    };
-    if y == 0
-        || !native::border(screen, y - 1)
-        || !native::border(screen, y + 1)
-        || !cells.iter().all(|c| c.zerowidth.is_empty())
+    let interior_rows = bottom.saturating_sub(top).saturating_sub(1);
+    if interior_rows == 0
+        || interior_rows > 4
+        || !native::border(screen, top)
+        || !native::border(screen, bottom)
     {
         return false;
     }
-    if let Some(draft) = draft {
-        let expected = format!("> {draft}");
-        return native::row(screen, y) == expected.trim_end();
+    let start_y = top + 1;
+    let Some(cells) = screen.rows.get(start_y) else {
+        return false;
+    };
+    for y in start_y..bottom {
+        let Some(row_cells) = screen.rows.get(y) else {
+            return false;
+        };
+        if !row_cells.iter().all(|c| c.zerowidth.is_empty()) {
+            return false;
+        }
     }
     if cells.first().is_none_or(|c| c.ch != '>') || cells.get(1).is_some_and(|c| c.ch != ' ') {
         return false;
     }
-    let tail = cells.get(2..).unwrap_or_default();
-    if tail.iter().all(|c| c.ch.is_whitespace()) {
-        return true;
+    let cursor_y = usize::from(screen.cursor.line);
+    if let Some(draft) = draft {
+        if interior_rows == 1 {
+            let expected = format!("> {draft}");
+            return native::row(screen, start_y) == expected.trim_end()
+                && (!check_cursor_col
+                    || (cursor_y == start_y
+                        && usize::from(screen.cursor.column) == 2 + draft.len()));
+        }
+        if check_cursor_col && !(start_y..bottom).contains(&cursor_y) {
+            return false;
+        }
+        let mut lines = Vec::with_capacity(interior_rows);
+        let first_row = native::row(screen, start_y);
+        let Some(first) = first_row
+            .strip_prefix("> ")
+            .or_else(|| first_row.strip_prefix('>'))
+        else {
+            return false;
+        };
+        lines.push(first.to_owned());
+        for y in (start_y + 1)..bottom {
+            lines.push(native::row(screen, y));
+        }
+        return native::wrapped_command_matches(&lines, draft);
+    }
+    if check_cursor_col && (cursor_y != start_y || screen.cursor.column != 2) {
+        return false;
     }
     let prompt_fg = cells.first().map_or(Color::Default, |c| c.fg);
-    let first_non_ws = tail.iter().find(|c| !c.ch.is_whitespace()).map(|c| c.ch);
-    let has_muted_tail = tail
-        .get(1..)
-        .is_some_and(|rest| rest.iter().any(|c| !c.ch.is_whitespace()));
-    !matches!(first_non_ws, Some('/' | '!' | '@'))
-        && tail.iter().enumerate().all(|(idx, c)| {
-            c.ch.is_whitespace()
-                || c.flags.contains(Flags::DIM)
-                || (c.fg != Color::Default && c.fg != prompt_fg)
-                || (allow_inverse_cursor
-                    && idx == 0
-                    && has_muted_tail
-                    && c.flags.contains(Flags::INVERSE))
-        })
+    let is_empty_or_placeholder = |slice: &[krill_proto::screen::Cell], allow_inv: bool| -> bool {
+        if slice.iter().all(|c| c.ch.is_whitespace()) {
+            return true;
+        }
+        let first_non_ws = slice.iter().find(|c| !c.ch.is_whitespace()).map(|c| c.ch);
+        let has_muted_tail = slice
+            .get(1..)
+            .is_some_and(|rest| rest.iter().any(|c| !c.ch.is_whitespace()));
+        !matches!(first_non_ws, Some('/' | '!' | '@'))
+            && slice.iter().enumerate().all(|(idx, c)| {
+                c.ch.is_whitespace()
+                    || c.flags.contains(Flags::DIM)
+                    || (c.fg != Color::Default && c.fg != prompt_fg)
+                    || (allow_inv && idx == 0 && has_muted_tail && c.flags.contains(Flags::INVERSE))
+            })
+    };
+    let tail = cells.get(2..).unwrap_or_default();
+    if !is_empty_or_placeholder(tail, allow_inverse_cursor) {
+        return false;
+    }
+    for y in (start_y + 1)..bottom {
+        let Some(row_cells) = screen.rows.get(y) else {
+            return false;
+        };
+        if !is_empty_or_placeholder(row_cells, false) {
+            return false;
+        }
+    }
+    true
 }
 
-fn composer_line(screen: &Screen, draft: Option<&str>) -> Option<usize> {
+/// Returns `(first_interior_y, bottom_border_y)` for the bordered `> ` composer (1..=4 wrapped rows).
+fn composer_bounds(screen: &Screen, draft: Option<&str>) -> Option<(usize, usize)> {
     if krill_proto::screen::agy::auth_login_screen(screen)
         || krill_proto::screen::prompt::detect(&screen.rows).is_some()
     {
         return None;
     }
-    let cursor_y = usize::from(screen.cursor.line);
-    if screen.cursor.visible
-        && cursor_y > 0
-        && native::border(screen, cursor_y - 1)
-        && native::border(screen, cursor_y + 1)
-        && screen
-            .rows
-            .get(cursor_y)
-            .and_then(|cells| cells.first())
-            .is_some_and(|c| c.ch == '>')
-    {
-        if usize::from(screen.cursor.column) != 2 + draft.map_or(0, str::len) {
-            return None;
-        }
-        return agy_row_matches(screen, cursor_y, draft, true).then_some(cursor_y);
-    }
-    // Ink/React TUIs (agy >= 1.5.13) and mid-turn spinner repaints often hide the hardware
-    // cursor (`DECTCEM` off) or draw a fake `Flags::INVERSE` cursor while the bordered `> `
-    // composer remains ready at the bottom of the screen.
     let rows = screen.rows.len();
     if rows < 3 {
         return None;
     }
+    let cursor_y = usize::from(screen.cursor.line);
+    if screen.cursor.visible && cursor_y > 0 && cursor_y < rows.saturating_sub(1) {
+        let min_top = cursor_y.saturating_sub(4);
+        if let Some(top) = (min_top..cursor_y)
+            .rev()
+            .find(|&y| native::border(screen, y))
+        {
+            let max_bottom = (top + 5).min(rows.saturating_sub(1));
+            if let Some(bottom) = ((cursor_y + 1)..=max_bottom).find(|&y| native::border(screen, y))
+                && screen
+                    .rows
+                    .get(top + 1)
+                    .and_then(|cells| cells.first())
+                    .is_some_and(|c| c.ch == '>')
+            {
+                return agy_row_matches(screen, top, bottom, draft, true, true)
+                    .then_some((top + 1, bottom));
+            }
+        }
+    }
+    // Ink/React TUIs (agy >= 1.5.13) and mid-turn spinner repaints often hide the hardware
+    // cursor (`DECTCEM` off) or draw a fake `Flags::INVERSE` cursor while the bordered `> `
+    // composer remains ready at the bottom of the screen.
     let mut bottom = rows;
     while bottom > 2 {
         bottom = bottom.saturating_sub(1);
         if !native::border(screen, bottom) {
             continue;
         }
-        let top = bottom.saturating_sub(2);
-        if native::border(screen, top) {
+        let min_top = bottom.saturating_sub(5);
+        for top in (min_top..bottom.saturating_sub(1)).rev() {
+            if !native::border(screen, top) {
+                continue;
+            }
             let y = top + 1;
             if screen
                 .rows
@@ -548,45 +604,66 @@ fn composer_line(screen: &Screen, draft: Option<&str>) -> Option<usize> {
                 .and_then(|cells| cells.first())
                 .is_some_and(|c| c.ch == '>')
             {
-                return agy_row_matches(screen, y, draft, true).then_some(y);
+                return agy_row_matches(screen, top, bottom, draft, true, false)
+                    .then_some((y, bottom));
             }
+            break;
         }
     }
     None
+}
+
+fn composer_line(screen: &Screen, draft: Option<&str>) -> Option<usize> {
+    composer_bounds(screen, draft).map(|(y, _)| y)
 }
 
 fn composer(screen: &Screen, draft: Option<&str>) -> bool {
     composer_line(screen, draft).is_some()
 }
 
+fn id_matches_or_truncated(id: &str, expected: &str) -> bool {
+    id == expected
+        || id
+            .strip_suffix("...")
+            .or_else(|| id.strip_suffix('…'))
+            .is_some_and(|cut| !cut.is_empty() && expected.starts_with(cut))
+}
+
 /// The echoed command and the completion row Enter would select. Narrow or multi-row menus
-/// may place the highlighted row below `y + 2` or omit the id column.
+/// may place the highlighted row below `bottom_border + 1`, wrap the command across 1..=4 lines,
+/// omit the id column, or truncate the label with `...`.
 fn echoed(screen: &Screen, command: &str, level: &Level) -> bool {
-    let Some(composer_y) = composer_line(screen, Some(command)) else {
+    let Some((_, bottom_border)) = composer_bounds(screen, Some(command)) else {
         return false;
     };
-    let start = composer_y + 2;
+    let start = bottom_border + 1;
     let end = start.saturating_add(12).min(screen.rows.len());
     for y in start..end {
         let line = native::row(screen, y);
         if line.trim().is_empty() || line.contains("Navigate") || line.contains('│') {
             break;
         }
-        if line.starts_with("> ") {
-            let Some(after_label) = line.strip_prefix(&format!("> {}", level.label)) else {
-                return false;
-            };
-            if after_label.is_empty() {
-                return true;
+        if let Some(body) = line.strip_prefix("> ") {
+            if let Some(after_label) = body.strip_prefix(&level.label) {
+                if after_label.is_empty() {
+                    return true;
+                }
+                let Some(padded) = after_label.strip_prefix("  ") else {
+                    return false;
+                };
+                return id_matches_or_truncated(padded.trim_start(), &level.id);
             }
-            let Some(padded) = after_label.strip_prefix("  ") else {
-                return false;
-            };
-            let id = padded.trim_start();
-            return id == level.id
-                || id
+            if let Some((lbl_part, id_part)) = body.split_once("  ") {
+                let lbl_ok = lbl_part
                     .strip_suffix("...")
-                    .is_some_and(|cut| !cut.is_empty() && level.id.starts_with(cut));
+                    .or_else(|| lbl_part.strip_suffix('…'))
+                    .is_some_and(|cut| cut.chars().count() >= 4 && level.label.starts_with(cut));
+                return lbl_ok && id_matches_or_truncated(id_part.trim_start(), &level.id);
+            }
+            return body
+                .strip_suffix("...")
+                .or_else(|| body.strip_suffix('…'))
+                .is_some_and(|cut| cut.chars().count() >= 4 && level.label.starts_with(cut));
         }
     }
     false
@@ -821,6 +898,109 @@ pub(super) fn launch_models(context: &Context) -> BotAgentModels {
 }
 
 pub(super) struct Agy;
+
+impl Agy {
+    fn set_model_locked(
+        families: &[Family],
+        live: &Live<'_>,
+        tap: &crate::session::Tap,
+        model: &str,
+        effort: Option<&str>,
+    ) -> io::Result<Value> {
+        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+        let folded = krill_proto::agent::antigravity_listed_family_selection(
+            model,
+            effort,
+            &to_listed_models(families),
+        );
+        let (target_model, target_effort) = match &folded {
+            Some((fam, eff)) => (fam.as_str(), Some(eff.as_str())),
+            None => (model, effort),
+        };
+        let family = families
+            .iter()
+            .find(|family| family.id == target_model)
+            .ok_or_else(|| invalid("Model is not in this session's discovered catalog"))?;
+        let (before, revision, seq) = tap.capture();
+        if !verified(&before) || !composer(&before, None) {
+            return Err(io::Error::other(WAIT));
+        }
+        let current = footer_with(&before, Some(families));
+        let level = match target_effort {
+            Some(effort) => family.level(Some(effort)),
+            None => current
+                .as_ref()
+                .and_then(|(_, effort)| effort.as_deref())
+                .and_then(|effort| family.level(Some(effort)))
+                .or_else(|| family.levels.first()),
+        }
+        .ok_or_else(|| invalid("Effort is not in this session model's discovered catalog"))?;
+        let done = |already_selected: bool| {
+            let mut reply = json!({"applied":true,"supported":true,"model":family.id,"label":family.label,"effort":level.effort});
+            if already_selected {
+                set(&mut reply, "already_selected", true.into());
+            }
+            reply
+        };
+        if current.is_some_and(|(label, eff)| label == family.label && eff == level.effort) {
+            return Ok(done(true));
+        }
+        let command = format!("/model {}", level.id);
+        let working = live.working();
+        let (revision, seq) = super::command_waiting(
+            tap,
+            working,
+            revision.0,
+            seq.0,
+            command.as_bytes(),
+            |screen| verified(screen) && composer(screen, None),
+            |screen, pasted| {
+                verified(screen)
+                    && if pasted {
+                        echoed(screen, &command, level)
+                    } else {
+                        composer(screen, None)
+                    }
+            },
+        )?;
+        let started = Instant::now();
+        while started.elapsed() < CONFIRM {
+            std::thread::sleep(Duration::from_millis(25));
+            let (screen, after, _) = tap.capture();
+            if after.0 > revision && composer(&screen, None) {
+                let footer_matched = footer_with(&screen, Some(families))
+                    .is_some_and(|(label, eff)| label == family.label && eff == level.effort);
+                if working && footer_matched {
+                    return Ok(done(false));
+                }
+                if confirmed(&screen, &level.label)
+                    && native::contains_phrase(
+                        &native::fresh_text(tap, seq),
+                        &format!("set to {}", level.label),
+                    )
+                {
+                    if !footer_matched {
+                        // Antigravity prints `⎿ Model set to ...` slightly before repainting its
+                        // bottom footer; wait briefly so an immediate follow-up `chat_composer` or
+                        // `set_effort` observes the fresh model.
+                        let sync_deadline = Instant::now() + FOOTER_SYNC_WAIT;
+                        while Instant::now() < sync_deadline {
+                            std::thread::sleep(Duration::from_millis(25));
+                            let (next_screen, _, _) = tap.capture();
+                            if footer_with(&next_screen, Some(families)).is_some_and(
+                                |(label, eff)| label == family.label && eff == level.effort,
+                            ) {
+                                break;
+                            }
+                        }
+                    }
+                    return Ok(done(false));
+                }
+            }
+        }
+        Ok(json!({"applied":false,"supported":true,"reason":NOT_CONFIRMED}))
+    }
+}
 
 fn agy_effort_supported(supported: bool, family: Option<&Family>, effort: Option<&str>) -> bool {
     supported
@@ -1063,104 +1243,15 @@ impl Adapter for Agy {
     ) -> io::Result<Value> {
         let (families, failure) = cached(context);
         let families = families.ok_or_else(|| io::Error::other(failure.unwrap_or(LOADING)))?;
-        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
-        let folded = krill_proto::agent::antigravity_listed_family_selection(
-            model,
-            effort,
-            &to_listed_models(&families),
-        );
-        let (target_model, target_effort) = match &folded {
-            Some((fam, eff)) => (fam.as_str(), Some(eff.as_str())),
-            None => (model, effort),
-        };
-        let family = families
-            .iter()
-            .find(|family| family.id == target_model)
-            .ok_or_else(|| invalid("Model is not in this session's discovered catalog"))?;
         let tap = live.tap()?;
-        let (before, revision, seq) = tap.capture();
-        if !verified(&before) || !composer(&before, None) {
-            return Err(io::Error::other(WAIT));
-        }
-        let current = footer_with(&before, Some(&families));
-        let level = match target_effort {
-            Some(effort) => family.level(Some(effort)),
-            None => current
-                .as_ref()
-                .and_then(|(_, effort)| effort.as_deref())
-                .and_then(|effort| family.level(Some(effort)))
-                .or_else(|| family.levels.first()),
-        }
-        .ok_or_else(|| invalid("Effort is not in this session model's discovered catalog"))?;
-        let done = |already_selected: bool| {
-            let mut reply = json!({"applied":true,"supported":true,"model":family.id,"label":family.label,"effort":level.effort});
-            if already_selected {
-                set(&mut reply, "already_selected", true.into());
-            }
-            reply
-        };
-        if current.is_some_and(|(label, eff)| label == family.label && eff == level.effort) {
-            return Ok(done(true));
-        }
-        let command = format!("/model {}", level.id);
-        let working = live.working();
-        let (revision, seq) = super::command_waiting(
-            &tap,
-            working,
-            revision.0,
-            seq.0,
-            command.as_bytes(),
-            |screen| verified(screen) && composer(screen, None),
-            |screen, pasted| {
-                verified(screen)
-                    && if pasted {
-                        echoed(screen, &command, level)
-                    } else {
-                        composer(screen, None)
-                    }
-            },
-        )?;
-        let started = Instant::now();
-        while started.elapsed() < CONFIRM {
-            std::thread::sleep(Duration::from_millis(25));
-            let (screen, after, _) = tap.capture();
-            if after.0 > revision && composer(&screen, None) {
-                let footer_matched = footer_with(&screen, Some(&families))
-                    .is_some_and(|(label, eff)| label == family.label && eff == level.effort);
-                if working && footer_matched {
-                    return Ok(done(false));
-                }
-                if confirmed(&screen, &level.label)
-                    && native::contains_phrase(
-                        &native::fresh_text(&tap, seq),
-                        &format!("set to {}", level.label),
-                    )
-                {
-                    if !footer_matched {
-                        // Antigravity prints `⎿ Model set to ...` slightly before repainting its
-                        // bottom footer; wait briefly so an immediate follow-up `chat_composer` or
-                        // `set_effort` observes the fresh model.
-                        let sync_deadline = Instant::now() + FOOTER_SYNC_WAIT;
-                        while Instant::now() < sync_deadline {
-                            std::thread::sleep(Duration::from_millis(25));
-                            let (next_screen, _, _) = tap.capture();
-                            if footer_with(&next_screen, Some(&families)).is_some_and(
-                                |(label, eff)| label == family.label && eff == level.effort,
-                            ) {
-                                break;
-                            }
-                        }
-                    }
-                    return Ok(done(false));
-                }
-            }
-        }
-        Ok(json!({"applied":false,"supported":true,"reason":NOT_CONFIRMED}))
+        let _composer_turn = tap.lock_composer_turn();
+        Self::set_model_locked(&families, live, &tap, model, effort)
     }
 
     fn set_effort(&self, context: &Context, live: &Live<'_>, effort: &str) -> io::Result<Value> {
         let (families, _) = cached(context);
         let tap = live.tap()?;
+        let _composer_turn = tap.lock_composer_turn();
         let deadline = Instant::now() + FOOTER_SYNC_WAIT;
         let label = loop {
             let (screen, _, _) = tap.capture();
@@ -1172,12 +1263,14 @@ impl Adapter for Agy {
             }
             std::thread::sleep(Duration::from_millis(50));
         };
+        let Some(families) = families else {
+            return Err(no_current_model());
+        };
         let family = families
             .iter()
-            .flat_map(|families| families.iter())
             .find(|family| family.label == label)
             .ok_or_else(no_current_model)?;
-        self.set_model(context, live, &family.id, Some(effort))
+        Self::set_model_locked(&families, live, &tap, &family.id, Some(effort))
     }
 
     fn observe(

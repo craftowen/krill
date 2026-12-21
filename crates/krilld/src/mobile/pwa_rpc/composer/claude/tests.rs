@@ -717,4 +717,50 @@ mod pty_tests {
             "plain mock shell with READY alone must not authorize Claude model control"
         );
     }
+
+    #[test]
+    fn narrow_mobile_wrapped_composer_command_matches_up_to_four_lines() {
+        let mut wrapped = screen(&[
+            "Claude Code v2.1.330",
+            RULE,
+            "❯\u{a0}/model",
+            "  sonnet",
+            RULE,
+            "  Opus 5.5 · high",
+        ]);
+        wrapped.cursor.line = 3;
+        wrapped.cursor.column = 8;
+        assert!(composer(&wrapped, Some("/model sonnet")));
+        assert!(!composer(&wrapped, Some("/model opus")));
+        assert!(!composer(&wrapped, None));
+
+        // Hidden/moved cursor outside composer still finds 3-line mid-word wrapped command.
+        let mut wrapped_3 = screen(&[
+            "Claude Code v2.1.330",
+            RULE,
+            "❯\u{a0}/eff",
+            "  ort",
+            "  xhigh",
+            RULE,
+            "  Opus 5.5 · high",
+        ]);
+        wrapped_3.cursor.line = 0;
+        wrapped_3.cursor.column = 0;
+        assert!(composer(&wrapped_3, Some("/effort xhigh")));
+        assert!(!composer(&wrapped_3, Some("/effort low")));
+
+        // More than 4 interior rows is rejected.
+        let mut too_tall = screen(&[
+            "Claude Code v2.1.330",
+            RULE,
+            "❯\u{a0}/model",
+            "  sonnet",
+            "",
+            "",
+            "",
+            RULE,
+        ]);
+        too_tall.cursor.line = 0;
+        assert!(!composer(&too_tall, Some("/model sonnet")));
+    }
 }
