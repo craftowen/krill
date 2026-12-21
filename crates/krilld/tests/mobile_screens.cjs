@@ -6915,7 +6915,7 @@ async function wave2bRegressions(){
   const chatSrc=fs.readFileSync(path.join(assets,'screens/chat.js'),'utf8');
   const appCss=fs.readFileSync(path.join(assets,'app.css'),'utf8');
   assert(appCss.includes('.chat-md a{color:var(--accent-text);text-decoration:underline;text-underline-offset:.2em;overflow-wrap:anywhere;cursor:pointer;touch-action:manipulation}'),'tappable .chat-md a styling missing');
-  assert(chatSrc.includes('renderRichText(el, replyText, richOptsFor(`parallel:${turn.id}`))'),'parallel turn reply must use renderRichText');
+  assert(chatSrc.includes('renderRichText(el, replyText, richOptsFor(`parallel:${turn.turn_id || ""}`))'),'parallel turn reply must use renderRichText');
   const fakeDoc=()=>({
    createElement(tag){
     const kids=[],attrs=new Map();

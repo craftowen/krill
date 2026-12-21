@@ -429,6 +429,16 @@ impl BotParallelTurnsStore {
         Some(updated)
     }
 
+    /// Completes an active parallel turn bound to `worker_session_id` with a recovered reply.
+    pub fn complete_worker_session(
+        &self,
+        worker_session_id: SessionId,
+        reply: &str,
+        now_ms: u64,
+    ) -> Option<BotParallelTurn> {
+        self.complete_worker_turn(worker_session_id, Some(reply.to_owned()), now_ms)
+    }
+
     /// Fails an active parallel turn bound to `worker_session_id` (e.g. startup failure or exit).
     /// Also removes `worker_session_id` from warm standby if it was an idle standby slot.
     pub fn fail_worker_session(

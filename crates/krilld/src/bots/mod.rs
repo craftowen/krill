@@ -375,6 +375,19 @@ impl BotsManager {
             && !self.parallel_turns.is_internal_session(session_id)
     }
 
+    /// Authoritative check for whether a bot's `Home` session is live and actively working
+    /// before dispatching a new inline parallel turn.
+    #[must_use]
+    pub(crate) fn is_home_busy_for_parallel(
+        &self,
+        registry: &Registry,
+        home_session_id: SessionId,
+    ) -> bool {
+        !self.parallel_turns.is_internal_session(home_session_id)
+            && registry.is_bot_session_live(home_session_id)
+            && registry.agent_working(home_session_id)
+    }
+
     /// Launches an immediate non-blocking parallel turn for a busy personal `Home` chat.
     /// Reuses a matching live warm standby worker if available, otherwise spawns an isolated
     /// parallel worker session using `worker_model`/`worker_effort` (falling back to `model`/`effort`).
@@ -385,7 +398,14 @@ impl BotsManager {
         home_session_id: SessionId,
         prompt: &str,
     ) -> Result<BotParallelTurn, runtime::BotStartError> {
-        self.send_bot_parallel_turn_with_context(registry, bot_id, home_session_id, prompt, None)
+        self.send_bot_parallel_turn_with_context(
+            registry,
+            bot_id,
+            home_session_id,
+            prompt,
+            None,
+            true,
+        )
     }
 
     fn send_bot_parallel_turn_with_context(
@@ -395,6 +415,7 @@ impl BotsManager {
         home_session_id: SessionId,
         prompt: &str,
         prior_parallel_exchange: Option<(&str, Option<&str>)>,
+        require_home_busy: bool,
     ) -> Result<BotParallelTurn, runtime::BotStartError> {
         self.ensure_runtime_rehydrated(registry);
         let trimmed = prompt.trim();
@@ -418,6 +439,11 @@ impl BotsManager {
         if !bot.parallel_turns_enabled {
             return Err(runtime::BotStartError::Other(
                 "parallel turns are disabled for this bot".to_owned(),
+            ));
+        }
+        if require_home_busy && !self.is_home_busy_for_parallel(registry, home_session_id) {
+            return Err(runtime::BotStartError::Other(
+                "home_session_idle".to_owned(),
             ));
         }
         let eff_model = bot
@@ -467,7 +493,10 @@ impl BotsManager {
             &bot.agent_id,
             eff_model,
             eff_effort,
-            |sid| registry.is_bot_session_live(sid) && !registry.agent_working(sid),
+            |sid| {
+                self.runtime
+                    .is_standby_session_ready_and_healthy(registry, sid)
+            },
         );
         for sid in stale_sids {
             registry.kill_bot_session(sid).ok();
@@ -476,11 +505,12 @@ impl BotsManager {
 
         let mut warm_start = false;
         let worker_sid = if let Some(standby_sid) = claimed_standby {
-            if self
+            let delivered_live = self
                 .runtime
                 .deliver_owner_prompt(registry, &self.store, bot_id, standby_sid, &worker_prompt)
                 .is_ok()
-            {
+                && registry.is_bot_session_live(standby_sid);
+            if delivered_live {
                 warm_start = true;
                 standby_sid
             } else {
@@ -564,7 +594,32 @@ impl BotsManager {
                 continue;
             };
             if !registry.is_bot_session_live(worker_sid) {
-                if let Some(failed) = self.parallel_turns.fail_worker_session(
+                let recovered = self
+                    .runtime
+                    .extract_missed_reply_for_session(registry, &self.store, bot_id, worker_sid)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        self.runtime
+                            .live_parallel_reply_preview(registry, worker_sid)
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .or_else(|| {
+                        turn.reply_text
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                    });
+                if let Some(reply) = recovered {
+                    if let Some(done) = self
+                        .parallel_turns
+                        .complete_worker_session(worker_sid, &reply, ts)
+                    {
+                        *turn = done;
+                    }
+                } else if let Some(failed) = self.parallel_turns.fail_worker_session(
                     worker_sid,
                     "parallel worker exited before completing",
                     ts,
@@ -697,6 +752,7 @@ impl BotsManager {
                 home_session_id,
                 trimmed,
                 Some((prior_prompt.as_str(), prior_reply.as_deref())),
+                false,
             ),
         }
     }
@@ -13938,6 +13994,216 @@ mod tests {
         assert!(
             denied.is_err(),
             "bot peer must be denied owner-only parallel RPC"
+        );
+
+        mgr.shutdown();
+        drop(reg);
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn parallel_turn_home_busy_gate_standby_health_and_exited_reply_recovery() {
+        let state = temp_state("parallel-gate-recovery");
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        let mgr = BotsManager::new(state.clone(), Arc::downgrade(&reg));
+        let bot = match mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(krill_proto::bots::CreateBotParams {
+                name: "GateBot".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: String::new(),
+                emoji: None,
+                avatar: None,
+                model: None,
+                effort: None,
+                permission_mode: None,
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) {
+            BotRpcResponse::Bot(b) => *b,
+            other => panic!("expected Bot, got {other:?}"),
+        };
+
+        let home_sid = SessionId(910);
+        // 1. Non-live Home session fails with "home_session_idle" and reserves nothing.
+        assert!(!mgr.is_home_busy_for_parallel(&reg, home_sid));
+        let err = mgr
+            .send_bot_parallel_turn(&reg, &bot.id, home_sid, "idle check 1")
+            .unwrap_err();
+        assert_eq!(err.message(), "home_session_idle");
+        assert!(
+            mgr.parallel_turns
+                .list_turns(&bot.id, Some(home_sid), true)
+                .is_empty()
+        );
+
+        // 2. Live but idle (Done / Waiting) Home session also fails with "home_session_idle".
+        let _home_peer = reg
+            .insert_mock_live_session_for_test(home_sid, state.clone())
+            .unwrap();
+        mgr.runtime.register_live_session_for_test(
+            home_sid,
+            bot.id.clone(),
+            BotSessionKind::Home,
+            None,
+        );
+        reg.set_agent_state_for_test(home_sid, krill_proto::control::AgentState::Done);
+        assert!(!mgr.is_home_busy_for_parallel(&reg, home_sid));
+        let err = mgr
+            .send_bot_parallel_turn(&reg, &bot.id, home_sid, "idle check 2")
+            .unwrap_err();
+        assert_eq!(err.message(), "home_session_idle");
+        reg.set_agent_state_for_test(home_sid, krill_proto::control::AgentState::Waiting);
+        assert!(!mgr.is_home_busy_for_parallel(&reg, home_sid));
+        let err = mgr
+            .send_bot_parallel_turn(&reg, &bot.id, home_sid, "idle check 3")
+            .unwrap_err();
+        assert_eq!(err.message(), "home_session_idle");
+
+        // 3. Working Home session passes gate and claims a healthy warm standby worker.
+        reg.set_agent_state_for_test(home_sid, krill_proto::control::AgentState::Working);
+        assert!(mgr.is_home_busy_for_parallel(&reg, home_sid));
+
+        let standby_sid = SessionId(911);
+        let _standby_peer = reg
+            .insert_mock_live_session_for_test(standby_sid, state.clone())
+            .unwrap();
+        reg.set_agent_state_for_test(standby_sid, krill_proto::control::AgentState::Done);
+        mgr.runtime.register_live_session_for_test(
+            standby_sid,
+            bot.id.clone(),
+            BotSessionKind::Chat,
+            None,
+        );
+        mgr.parallel_turns.finish_prewarm(
+            &bot.id,
+            Some(WarmStandbySlot {
+                session_id: standby_sid,
+                agent_id: "claude".to_owned(),
+                model: None,
+                effort: None,
+                created_at_ms: now_ms(),
+                last_used_at_ms: now_ms(),
+            }),
+        );
+
+        let turn = mgr
+            .send_bot_parallel_turn(&reg, &bot.id, home_sid, "play music")
+            .expect("busy Home with healthy standby must succeed");
+        assert!(turn.warm_start);
+        assert_eq!(turn.worker_session_id, Some(standby_sid));
+
+        // 4. Explicit follow-up on a completed parallel turn STILL works even after Home becomes idle.
+        mgr.parallel_turns
+            .complete_worker_session(standby_sid, "Playing jazz", now_ms())
+            .expect("completed turn");
+        if let Some(b) = lock(mgr.runtime.sessions_for_test()).get_mut(&standby_sid) {
+            b.owner_turn_pending = false;
+        }
+        reg.set_agent_state_for_test(standby_sid, krill_proto::control::AgentState::Done);
+        reg.set_agent_state_for_test(home_sid, krill_proto::control::AgentState::Done);
+        assert!(!mgr.is_home_busy_for_parallel(&reg, home_sid));
+        let followup = mgr
+            .send_bot_parallel_turn_followup(&reg, &bot.id, &turn.turn_id, "lower volume")
+            .expect("follow-up must continue working after Home becomes idle");
+        assert_eq!(followup.turn_id, turn.turn_id);
+        assert_eq!(
+            followup.status,
+            krill_proto::bots::BotParallelTurnStatus::Running
+        );
+
+        // 5. Unhealthy standby (failed_turn set) is rejected and cleaned up instead of claimed.
+        reg.set_agent_state_for_test(home_sid, krill_proto::control::AgentState::Working);
+        let bad_standby_sid = SessionId(912);
+        let _bad_standby_peer = reg
+            .insert_mock_live_session_for_test(bad_standby_sid, state.clone())
+            .unwrap();
+        reg.set_agent_state_for_test(bad_standby_sid, krill_proto::control::AgentState::Done);
+        mgr.runtime.register_live_session_for_test(
+            bad_standby_sid,
+            bot.id.clone(),
+            BotSessionKind::Chat,
+            None,
+        );
+        mgr.runtime.set_turn_meta_for_test(
+            bad_standby_sid,
+            0,
+            None,
+            Some(runtime::FailedTurnState {
+                turn_seq: 0,
+                kind: connectors::router::TurnFailureKind::Error,
+                link_id: None,
+                error_text: Some("auth_required: login needed".to_owned()),
+            }),
+        );
+        mgr.parallel_turns.finish_prewarm(
+            &bot.id,
+            Some(WarmStandbySlot {
+                session_id: bad_standby_sid,
+                agent_id: "claude".to_owned(),
+                model: None,
+                effort: None,
+                created_at_ms: now_ms(),
+                last_used_at_ms: now_ms(),
+            }),
+        );
+        // Without holder connected, cold fallback fails cleanly and rolls back reservation,
+        // proving bad_standby_sid was NOT claimed and WAS removed from runtime bindings.
+        let bad_res =
+            mgr.send_bot_parallel_turn(&reg, &bot.id, home_sid, "should skip bad standby");
+        assert!(bad_res.is_err());
+        assert_eq!(mgr.runtime.bot_for_session(bad_standby_sid), None);
+
+        // 6. Exited worker with existing reply_text recovers to Done instead of failing.
+        let rec_turn = mgr
+            .parallel_turns
+            .reserve_turn(&bot.id, home_sid, "recover me", None, now_ms())
+            .unwrap();
+        mgr.parallel_turns
+            .bind_worker(&rec_turn.turn_id, SessionId(997), None, false, now_ms());
+        mgr.parallel_turns.update_live_preview(
+            &rec_turn.turn_id,
+            "이미 작성된 답변입니다.",
+            now_ms(),
+        );
+
+        // Exited worker with NO reply anywhere fails with "parallel worker exited before completing".
+        let empty_turn = mgr
+            .parallel_turns
+            .reserve_turn(&bot.id, home_sid, "empty exit", None, now_ms())
+            .unwrap();
+        mgr.parallel_turns
+            .bind_worker(&empty_turn.turn_id, SessionId(998), None, false, now_ms());
+
+        let listed = mgr.list_bot_parallel_turns(&reg, &bot.id, Some(home_sid), true);
+        let recovered_after = listed
+            .iter()
+            .find(|t| t.turn_id == rec_turn.turn_id)
+            .expect("recovered turn present");
+        assert_eq!(
+            recovered_after.status,
+            krill_proto::bots::BotParallelTurnStatus::Done
+        );
+        assert_eq!(
+            recovered_after.reply_text.as_deref(),
+            Some("이미 작성된 답변입니다.")
+        );
+        assert_eq!(recovered_after.error, None);
+
+        let failed_after = listed
+            .iter()
+            .find(|t| t.turn_id == empty_turn.turn_id)
+            .expect("failed turn present");
+        assert_eq!(
+            failed_after.status,
+            krill_proto::bots::BotParallelTurnStatus::Failed
+        );
+        assert_eq!(
+            failed_after.error.as_deref(),
+            Some("parallel worker exited before completing")
         );
 
         mgr.shutdown();
