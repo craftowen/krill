@@ -10324,10 +10324,11 @@ async function unboundEmptyAndVisibilityTransitions() {
       console.log("PASS mobile inline action cards (decision + completion confirm), Active Jobs Strip, and next-action chips");
     }
 
-    // Inline Parallel Turns on busy personal bot Home chat: non-blocking send, reply_to card, Cancel, Follow-up pill, and N-1 fallback.
+    // Inline Parallel Turns on busy personal bot Home chat: native bubbles, localized errors, Retry/Dismiss, idle fallthrough, Cancel, Follow-up pill, and N-1 fallback.
     {
       let parallelTurns = [];
       let unsupported = false;
+      let daemonHomeIdle = false;
       const fp = fixture({
         lang: "ko",
         session: { id: 7, agent: "claude", cwd: "/repo", state: "Working" },
@@ -10343,7 +10344,7 @@ async function unboundEmptyAndVisibilityTransitions() {
               bound: true,
               page_start: 0,
               next_offset: 1,
-              session_state: "Working",
+              session_state: daemonHomeIdle ? "Done" : "Working",
               bot_id: "krill",
               is_bot_home: true,
               parallel_turns_enabled: true,
@@ -10353,6 +10354,7 @@ async function unboundEmptyAndVisibilityTransitions() {
           }
           if (req.action === "prompt" && req.mode === "parallel") {
             if (unsupported) throw Error("unknown variant `parallel`");
+            if (daemonHomeIdle) return { sent: true };
             const turn = {
               turn_id: "pt-1",
               bot_id: "krill",
@@ -10370,6 +10372,9 @@ async function unboundEmptyAndVisibilityTransitions() {
             parallelTurns = [turn];
             return { sent: true, parallel_turn: turn };
           }
+          if (req.action === "prompt") {
+            return { sent: true };
+          }
           if (req.action === "bots.chat.parallel_cancel") {
             parallelTurns = parallelTurns.map((t) =>
               t.turn_id === req.turn_id ? { ...t, status: "canceled" } : t,
@@ -10381,8 +10386,8 @@ async function unboundEmptyAndVisibilityTransitions() {
               ...parallelTurns[0],
               prompt: req.prompt,
               reply_to_preview: req.prompt,
-              status: "running",
-              reply_text: "볼륨을 낮췄습니다.",
+              status: "done",
+              reply_text: "**볼륨**을 낮췄습니다.",
             };
             parallelTurns = [next];
             return { ok: true, parallel_turn: next };
@@ -10392,7 +10397,7 @@ async function unboundEmptyAndVisibilityTransitions() {
       });
       await flush();
 
-      // 1) Sending while Home is Working dispatches mode:"parallel" instead of queueing.
+      // 1) Sending while Home is Working dispatches mode:"parallel" and renders clean native bubbles (NO Parallel/Warm badges, NO ↳ quote echo).
       fp.input("음악 틀어줘");
       fp.submit();
       await flush();
@@ -10403,11 +10408,14 @@ async function unboundEmptyAndVisibilityTransitions() {
       );
       const ptBox = fp.find("chat-parallel-turns");
       assert(ptBox && !ptBox.hidden, "renders .chat-parallel-turns inline");
-      assert(ptBox.textContent.includes("음악 틀어줘"), "shows prompt & reply_to preview");
-      assert(ptBox.textContent.includes("즉시 시작"), "shows warm-start badge");
+      assert(ptBox.textContent.includes("음악 틀어줘"), "shows user prompt in clean bubble");
+      assert(!ptBox.textContent.includes("병렬 처리"), "must not show internal Parallel badge");
+      assert(!ptBox.textContent.includes("즉시 시작"), "must not show internal Warm badge");
+      assert(!ptBox.textContent.includes("\u21AA"), "must not echo redundant reply_to arrow quote");
       assert(ptBox.textContent.includes("음악을 재생 중입니다."), "shows live reply preview");
+      assert(ptBox.textContent.includes("답변을 생성하는 중입니다…"), "shows quiet generating copy");
 
-      // 2) Cancel active parallel turn -> status becomes canceled and Follow up button appears.
+      // 2) Cancel active parallel turn -> status becomes canceled and Follow up ("이어서 지시") button appears.
       const cancelBtn = ptBox.descendants().find((n) => n.tag === "button" && n.textContent === "취소");
       assert(cancelBtn, "active parallel turn exposes Cancel button");
       await cancelBtn.action();
@@ -10416,7 +10424,7 @@ async function unboundEmptyAndVisibilityTransitions() {
         fp.calls.some((c) => c.action === "bots.chat.parallel_cancel" && c.turn_id === "pt-1"),
         "Cancel dispatches bots.chat.parallel_cancel",
       );
-      const fuBtn = ptBox.descendants().find((n) => n.tag === "button" && n.textContent === "이어서");
+      const fuBtn = ptBox.descendants().find((n) => n.tag === "button" && n.textContent === "이어서 지시");
       assert(fuBtn, "finished/canceled parallel turn exposes Follow up button");
       await fuBtn.action();
       await flush();
@@ -10430,8 +10438,100 @@ async function unboundEmptyAndVisibilityTransitions() {
         "submitting with follow-up pill sends bots.chat.parallel_followup",
       );
       assert.equal(fuPill.hidden, true, "follow-up pill clears after send");
+      assert(ptBox.textContent.includes("동시 답변 완료"), "done turn shows subtle Korean completion label");
+      assert(ptBox.textContent.includes("볼륨을 낮췄습니다."), "done turn renders markdown reply");
 
-      // 3) N-1 unsupported daemon falls back gracefully to queuedPrompts without dropping user text.
+      // 3) Failed parallel turn localizes raw daemon errors and provides Retry + Dismiss.
+      parallelTurns = [
+        {
+          turn_id: "pt-fail-1",
+          bot_id: "krill",
+          home_session_id: 7,
+          worker_session_id: 101,
+          prompt: "날씨 알려줘",
+          reply_to_preview: "날씨 알려줘",
+          status: "failed",
+          reply_text: null,
+          error: "parallel worker exited before completing",
+          warm_start: false,
+          started_at_ms: 2000,
+          updated_at_ms: 2500,
+        },
+        {
+          turn_id: "pt-fail-2",
+          bot_id: "krill",
+          home_session_id: 7,
+          worker_session_id: 102,
+          prompt: "메모 정리해줘",
+          reply_to_preview: "메모 정리해줘",
+          status: "failed",
+          reply_text: null,
+          error: "parallel turn limit reached (3 active turns for this bot)",
+          warm_start: false,
+          started_at_ms: 2600,
+          updated_at_ms: 2700,
+        },
+      ];
+      fp.update();
+      await flush();
+      assert(
+        !ptBox.textContent.includes("parallel worker exited before completing"),
+        "must never expose raw English worker-exited error in Korean UI",
+      );
+      assert(
+        ptBox.textContent.includes("답변을 완료하기 전에 중단되었습니다. 다시 시도해 주세요."),
+        "shows clean localized error for worker exit",
+      );
+      assert(
+        ptBox.textContent.includes("동시에 실행 중인 요청이 너무 많습니다. 잠시 후 다시 시도해 주세요."),
+        "shows clean localized error for parallel turn limit",
+      );
+
+      // Dismiss hides pt-fail-2 cleanly.
+      const dismissBtns = ptBox.descendants().filter((n) => n.tag === "button" && n.textContent === "닫기");
+      assert.equal(dismissBtns.length, 2, "each failed turn exposes Dismiss button");
+      dismissBtns[1].action();
+      await flush();
+      assert(fp.entry.dismissedParallelTurns?.has("pt-fail-2"), "Dismiss records turn_id in dismissedParallelTurns");
+      assert(!ptBox.textContent.includes("메모 정리해줘"), "dismissed failed turn is hidden immediately");
+
+      // Retry when Home is idle marks pt-fail-1 dismissed and routes directly to Home (no mode:"parallel").
+      fp.state.sessions.get(7).state = "Done";
+      const callsBeforeRetry = fp.calls.length;
+      const retryBtn = ptBox.descendants().find((n) => n.tag === "button" && n.textContent === "다시 시도");
+      assert(retryBtn, "failed turn exposes Retry button");
+      retryBtn.action();
+      await flush();
+      assert(fp.entry.dismissedParallelTurns?.has("pt-fail-1"), "Retry dismisses failed turn_id");
+      const retryCalls = fp.calls.slice(callsBeforeRetry);
+      assert(
+        retryCalls.some((c) => c.action === "prompt" && !c.mode && c.text === "날씨 알려줘"),
+        "Retry routes directly to Home when Home is idle",
+      );
+
+      // 4) When client thinks Home is Working but daemon sees Home is idle -> { sent: true } without parallel_turn removes pending turn and polls Home.
+      fp.state.sessions.get(7).state = "Working";
+      daemonHomeIdle = true;
+      parallelTurns = [];
+      const pollsBeforeIdle = fp.calls.filter((c) => c.action === "chat_poll").length;
+      fp.input("홈으로 바로 가야 함");
+      fp.submit();
+      await flush();
+      assert.equal(
+        (fp.entry.parallelTurns || []).filter((t) => String(t.turn_id).startsWith("pending-pt-")).length,
+        0,
+        "optimistic pending-pt entry is removed when daemon routes directly to Home",
+      );
+      assert(
+        fp.calls.filter((c) => c.action === "chat_poll").length > pollsBeforeIdle,
+        "triggers immediate chat_poll so Home turn appears right away",
+      );
+
+      // 5) N-1 unsupported daemon falls back gracefully to queuedPrompts without dropping user text.
+      daemonHomeIdle = false;
+      fp.state.sessions.get(7).state = "Working";
+      fp.update();
+      await flush();
       unsupported = true;
       fp.input("레거시 폴백 메시지");
       fp.submit();
@@ -10439,7 +10539,7 @@ async function unboundEmptyAndVisibilityTransitions() {
       assert.equal(fp.entry.queuedPrompts?.length || 0, 1, "unsupported daemon falls back to queuedPrompts");
       assert.equal(fp.entry.queuedPrompts[0].text, "레거시 폴백 메시지");
       fp.dispose();
-      console.log("PASS mobile inline parallel turns: busy Home non-blocking send, reply_to card, Cancel, Follow-up pill, and N-1 queue fallback");
+      console.log("PASS mobile inline parallel turns: native bubbles, localized errors, Retry/Dismiss, idle fallthrough, Cancel, Follow-up pill, and N-1 queue fallback");
     }
 
     // Bug 6 + Bug 7 regressions:

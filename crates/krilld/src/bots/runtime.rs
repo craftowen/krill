@@ -175,7 +175,7 @@ impl SessionTurnControl {
         cvar.notify_all();
     }
 
-    fn is_ready(&self) -> bool {
+    pub(crate) fn is_ready(&self) -> bool {
         *lock(&self.preamble_gate.0)
     }
 
@@ -565,6 +565,77 @@ impl BotRuntime {
             .and_then(|b| b.last_prompt.clone());
         let last_reply = meta_map.get(&session_id).and_then(|m| m.last_reply.clone());
         (last_prompt, last_reply)
+    }
+
+    /// Returns `true` ONLY when a warm standby worker session is live, idle, preamble-ready,
+    /// has no pending turn, no recorded `failed_turn`, and no startup/auth/blocker screen failure.
+    #[must_use]
+    pub(crate) fn is_standby_session_ready_and_healthy(
+        &self,
+        registry: &Registry,
+        session_id: SessionId,
+    ) -> bool {
+        if !registry.is_bot_session_live(session_id) || registry.agent_working(session_id) {
+            return false;
+        }
+        // Canonical lock order: sessions -> turn_controls -> turn_meta (MB-01).
+        let bot_id = {
+            let sessions = lock(&self.inner.sessions);
+            let Some(binding) = sessions.get(&session_id) else {
+                return false;
+            };
+            if binding.owner_turn_pending {
+                return false;
+            }
+            let controls = lock(&self.inner.turn_controls);
+            let Some(ctrl) = controls.get(&session_id) else {
+                return false;
+            };
+            if !ctrl.is_ready() {
+                return false;
+            }
+            let meta_map = lock(&self.inner.turn_meta);
+            if meta_map
+                .get(&session_id)
+                .is_some_and(|m| m.failed_turn.is_some())
+            {
+                return false;
+            }
+            binding.bot_id.clone()
+        };
+        let canonical_agent = lock(&self.inner.callbacks)
+            .as_ref()
+            .and_then(|cb| cb.store.upgrade())
+            .and_then(|store| store.get_bot(&bot_id).ok().flatten())
+            .map(|b| krill_proto::agent::canonical_id(&b.agent_id).to_owned())
+            .or_else(|| {
+                registry
+                    .session_agent_profile(session_id)
+                    .map(|a| krill_proto::agent::canonical_id(&a).to_owned())
+            })
+            .unwrap_or_default();
+        if self
+            .inner
+            .check_startup_failure(registry, session_id, &canonical_agent)
+            .is_some()
+        {
+            return false;
+        }
+        if let Some(screen) = registry.session_capture(session_id) {
+            if krill_proto::screen::agy::auth_login_screen(&screen)
+                || (canonical_agent == "codex" && crate::registry::codex_auth_login_screen(&screen))
+            {
+                return false;
+            }
+            let plain = crate::registry::prompt_delivery::screen_plain_text(&screen);
+            if crate::registry::prompt_delivery::blocking_or_loading_screen(
+                &canonical_agent,
+                &plain,
+            ) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Reads the latest assistant reply text from a running parallel worker session (non-blocking).
@@ -14829,6 +14900,111 @@ mod tests {
         )
         .unwrap();
 
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn standby_health_check_enforces_live_idle_ready_no_pending_no_failed_turn() {
+        let root = std::env::temp_dir().join(format!(
+            "krill-standby-health-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::remove_dir_all(&root).ok();
+        fs::create_dir_all(&root).unwrap();
+        let store = Arc::new(BotStore::new(root.join("bots")));
+        let bot = store
+            .create_bot(
+                CreateBotParams {
+                    name: "StandbyHealthBot".to_owned(),
+                    agent_id: "agy".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let reg = Arc::new(Registry::new(None, Some(&root)));
+        let groups = Arc::new(GroupCoordinator::new(root.join("bots")));
+        let rt = BotRuntime::new();
+        rt.attach_callbacks(
+            Arc::downgrade(&reg),
+            Arc::downgrade(&store),
+            Arc::downgrade(&groups),
+        );
+
+        let sid = SessionId(701);
+        // 1. Not live -> false.
+        assert!(!rt.is_standby_session_ready_and_healthy(&reg, sid));
+
+        let peer = reg
+            .insert_mock_live_session_for_test(sid, root.clone())
+            .unwrap();
+        reg.set_agent_state_for_test(sid, krill_proto::control::AgentState::Done);
+
+        // 2. Live in registry, but missing runtime binding -> false.
+        assert!(!rt.is_standby_session_ready_and_healthy(&reg, sid));
+
+        // 3. Registered healthy binding -> true.
+        rt.register_live_session_for_test(sid, bot.id.clone(), BotSessionKind::Chat, None);
+        assert!(rt.is_standby_session_ready_and_healthy(&reg, sid));
+
+        // 4. Preamble not ready -> false.
+        lock(&rt.inner.turn_controls).insert(sid, SessionTurnControl::new(false));
+        assert!(!rt.is_standby_session_ready_and_healthy(&reg, sid));
+        lock(&rt.inner.turn_controls).insert(sid, SessionTurnControl::new(true));
+        assert!(rt.is_standby_session_ready_and_healthy(&reg, sid));
+
+        // 5. Missing turn_controls -> false.
+        lock(&rt.inner.turn_controls).remove(&sid);
+        assert!(!rt.is_standby_session_ready_and_healthy(&reg, sid));
+        lock(&rt.inner.turn_controls).insert(sid, SessionTurnControl::new(true));
+
+        // 6. owner_turn_pending = true -> false.
+        lock(&rt.inner.sessions)
+            .get_mut(&sid)
+            .unwrap()
+            .owner_turn_pending = true;
+        assert!(!rt.is_standby_session_ready_and_healthy(&reg, sid));
+        lock(&rt.inner.sessions)
+            .get_mut(&sid)
+            .unwrap()
+            .owner_turn_pending = false;
+
+        // 7. Agent working -> false.
+        reg.set_agent_state_for_test(sid, krill_proto::control::AgentState::Working);
+        assert!(!rt.is_standby_session_ready_and_healthy(&reg, sid));
+        reg.set_agent_state_for_test(sid, krill_proto::control::AgentState::Done);
+
+        // 8. failed_turn present (including auth_required) -> false.
+        rt.set_turn_meta_for_test(
+            sid,
+            0,
+            None,
+            Some(FailedTurnState {
+                turn_seq: 0,
+                kind: TurnFailureKind::Error,
+                link_id: None,
+                error_text: Some("auth_required: Antigravity requires sign-in".to_owned()),
+            }),
+        );
+        assert!(!rt.is_standby_session_ready_and_healthy(&reg, sid));
+        rt.set_turn_meta_for_test(sid, 0, None, None);
+        assert!(rt.is_standby_session_ready_and_healthy(&reg, sid));
+
+        // 9. Exited agent -> false.
+        reg.set_agent_state_for_test(sid, krill_proto::control::AgentState::Exited);
+        assert!(!rt.is_standby_session_ready_and_healthy(&reg, sid));
+
+        drop(peer);
         fs::remove_dir_all(&root).ok();
     }
 }

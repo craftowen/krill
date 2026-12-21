@@ -2856,13 +2856,6 @@ impl Backend {
                     None
                 };
                 let send_text = clear_cmd.as_deref().unwrap_or(&combined);
-                if clear_cmd.is_none()
-                    && mode != PromptMode::Parallel
-                    && mode != PromptMode::Steer
-                    && !send_text.trim().is_empty()
-                {
-                    self.flush_pending_model_before_prompt(session);
-                }
                 // MOB-1 / BOT-2 / MODEL-2: Route both normal prompts and `/clear` for bot-bound
                 // sessions through serialized bot delivery (preamble gate + delivery lock +
                 // startup error check + transparent resume for dormant/exited normal prompts).
@@ -2875,6 +2868,17 @@ impl Backend {
                         Some((reg, bots, bot_id))
                     })
                 };
+                let parallel_home_busy = mode == PromptMode::Parallel
+                    && bot_binding.as_ref().is_some_and(|(reg, bots, _)| {
+                        bots.is_home_busy_for_parallel(reg, SessionId(session))
+                    });
+                if clear_cmd.is_none()
+                    && !parallel_home_busy
+                    && mode != PromptMode::Steer
+                    && !send_text.trim().is_empty()
+                {
+                    self.flush_pending_model_before_prompt(session);
+                }
                 let delivered_via_bot = bot_binding.is_some();
                 let map_bot_err = |err: crate::bots::runtime::BotStartError| match err {
                     crate::bots::runtime::BotStartError::Refused(refusal) => {
@@ -2905,9 +2909,7 @@ impl Backend {
                     } else {
                         self.send_prompt(session, send_text).map(|()| None)
                     }
-                } else if mode == PromptMode::Parallel
-                    && let Some((reg, bots, bot_id)) = bot_binding
-                {
+                } else if parallel_home_busy && let Some((reg, bots, bot_id)) = bot_binding {
                     let parallel_res = bots
                         .send_bot_parallel_turn(&reg, &bot_id, SessionId(session), send_text)
                         .map_err(map_bot_err);
@@ -16037,6 +16039,94 @@ value = "{}"
             assert_eq!(undo_res["ok"], true, "{undo_res}");
         }
 
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn mobile_prompt_parallel_mode_falls_through_to_home_when_idle() {
+        use krill_proto::bots::{BotRpcRequest, BotRpcResponse, BotSessionKind, CreateBotParams};
+
+        let dir = std::env::temp_dir().join(format!(
+            "mk-pwa-parallel-idle-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let registry = Arc::new(Registry::new(None, Some(&dir)));
+        let mgr = registry.bots().unwrap();
+        let bot = match mgr.handle_rpc(
+            &registry,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "IdleHomeBot".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: "Tests idle Home fallthrough".to_owned(),
+                emoji: None,
+                avatar: None,
+                model: None,
+                effort: None,
+                permission_mode: None,
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) {
+            BotRpcResponse::Bot(b) => *b,
+            other => panic!("unexpected create bot reply: {other:?}"),
+        };
+
+        let sid = SessionId(778);
+        let _home_peer = registry
+            .insert_mock_live_session_for_test(sid, dir.clone())
+            .unwrap();
+        registry.set_agent_state_for_test(sid, krill_proto::control::AgentState::Done);
+        mgr.runtime().register_live_session_for_test(
+            sid,
+            bot.id.clone(),
+            BotSessionKind::Home,
+            None,
+        );
+
+        let backend = Backend::new(
+            Arc::downgrade(&registry),
+            Some(&dir),
+            ServerHello {
+                proto_min: 1,
+                proto_max: 1,
+                features: ipc::FEATURES,
+                build: "parallel-idle-test".into(),
+                instance_id: 1,
+            },
+        );
+
+        let res: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "prompt",
+                    "session": sid.0,
+                    "text": "안녕하세요",
+                    "mode": "parallel",
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(res["data"]["sent"], true, "{res}");
+        assert!(
+            res["data"].get("parallel_turn").is_none(),
+            "idle Home must fall through to normal Home delivery with no parallel_turn key: {res}"
+        );
+        assert!(
+            mgr.parallel_turns()
+                .list_turns(&bot.id, Some(sid), true)
+                .is_empty(),
+            "no parallel turn should be reserved when Home is idle"
+        );
+
+        mgr.shutdown();
+        drop(registry);
         fs::remove_dir_all(&dir).ok();
     }
 }

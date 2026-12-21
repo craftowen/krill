@@ -927,6 +927,7 @@ pub(crate) struct ChatState {
     pub(super) inline_action_index: BTreeMap<ChatKey, usize>,
     pub(super) bot_item_actions_in_flight: BTreeSet<String>,
     pub(super) parallel_turns: BTreeMap<ChatKey, Vec<krill_proto::bots::BotParallelTurn>>,
+    pub(super) dismissed_parallel_turns: BTreeSet<String>,
     pub(super) parallel_poll_tasks: BTreeMap<ChatKey, Task<()>>,
     pub(super) parallel_poll_timers: BTreeMap<ChatKey, Task<()>>,
     pub(super) parallel_last_poll: BTreeMap<ChatKey, std::time::Instant>,
@@ -7233,9 +7234,12 @@ impl Shell {
                 return;
             }
             let side_prefix = self.chat.side_chat_mode.remove(key);
-            let parallel_bot_id = (queue_for_working_or_delivery && side_prefix.is_none())
-                .then(|| self.should_dispatch_bot_parallel_turn(key, mode, &base_display))
-                .flatten();
+            let parallel_bot_id = (working
+                && mode == ChatSubmitMode::Auto
+                && side_prefix.is_none()
+                && attachments.is_empty())
+            .then(|| self.should_dispatch_bot_parallel_turn(key, mode, &base_display))
+            .flatten();
             let (display_text, submitted_payload) = match side_prefix {
                 Some(prefix) => (prefix.compose(&base_display), prefix.compose(&base_payload)),
                 None => (base_display, base_payload),

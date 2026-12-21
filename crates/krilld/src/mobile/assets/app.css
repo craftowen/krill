@@ -1649,26 +1649,15 @@ html.ios-home-indicator body[data-screen=session]:has(.chat-composer) #notice{bo
 .chat-action-btns{display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-width:0}
 .chat-next-chips{display:flex;flex-wrap:wrap;gap:6px;padding:2px 0 4px;min-width:0;max-width:100%}
 .chat-next-chip{border-radius:var(--radius-pill);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.chat-parallel-turns{display:flex;flex-direction:column;gap:10px;width:100%;max-width:100%;min-width:0;box-sizing:border-box;padding:2px 0 6px}
+.chat-parallel-turns{display:flex;flex-direction:column;gap:20px;width:100%;max-width:100%;min-width:0;box-sizing:border-box}
 .chat-parallel-turns[hidden]{display:none}
-.chat-parallel-entry{display:flex;flex-direction:column;gap:6px;width:100%;max-width:100%;min-width:0}
-.chat-parallel-user{align-self:flex-end;max-width:min(88%,520px);min-width:0;padding:8px 12px;border-radius:var(--radius-row);background:var(--surface-raised);border:1px solid var(--border);display:flex;flex-direction:column;gap:4px;box-sizing:border-box}
-.chat-parallel-user-meta{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
-.chat-parallel-badge{font-size:calc(11px * var(--ui-scale,1));font-weight:600;padding:1px 6px;border-radius:var(--radius-pill);background:rgba(59,130,246,.16);color:var(--accent)}
-.chat-parallel-badge.is-warm{background:rgba(34,197,94,.16);color:var(--status-green,#22c55e)}
-.chat-parallel-user-text{margin:0;font-size:var(--font-body);line-height:1.45;color:var(--foreground);overflow-wrap:anywhere;white-space:pre-wrap}
-.chat-parallel-card{padding:10px 12px;border-radius:var(--radius-row);background:var(--surface-panel);border:1px solid var(--border);display:flex;flex-direction:column;gap:8px;width:100%;max-width:100%;min-width:0;box-sizing:border-box}
-.chat-parallel-card.is-active{border-color:var(--accent)}
-.chat-parallel-card.is-failed{border-color:var(--danger,#ef4444)}
-.chat-parallel-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
-.chat-parallel-quote{flex:1;min-width:0;font-size:calc(12px * var(--ui-scale,1));color:var(--muted-foreground);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.chat-parallel-status{flex:none;font-size:calc(11px * var(--ui-scale,1));font-weight:600;padding:2px 7px;border-radius:var(--radius-pill);background:var(--surface-raised);color:var(--muted-foreground);white-space:nowrap}
-.chat-parallel-card.is-active .chat-parallel-status{background:rgba(59,130,246,.16);color:var(--accent)}
-.chat-parallel-card.is-done .chat-parallel-status{background:rgba(34,197,94,.16);color:var(--status-green,#22c55e)}
-.chat-parallel-card.is-failed .chat-parallel-status{background:rgba(239,68,68,.16);color:var(--danger,#ef4444)}
-.chat-parallel-body{margin:0;font-size:var(--font-body);line-height:1.5;color:var(--foreground);overflow-wrap:anywhere;white-space:pre-wrap}
-.chat-parallel-body.muted{color:var(--muted-foreground);font-size:var(--font-meta)}
-.chat-parallel-body.is-error{color:var(--danger,#ef4444)}
+.chat-parallel-entry{display:flex;flex-direction:column;gap:12px;width:100%;max-width:100%;min-width:0}
+#mobile-app .chat-card.chat-parallel-reply{gap:6px;width:100%;max-width:100%;min-width:0;box-sizing:border-box}
+.chat-parallel-status-copy{margin:0;font-size:var(--font-meta);line-height:1.5;color:var(--muted-foreground)}
+.chat-parallel-meta{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:2px;min-width:0}
+.chat-parallel-note{font-size:calc(12px * var(--ui-scale,1));color:var(--muted-foreground)}
+.chat-parallel-error{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-radius:var(--radius-row);background:rgba(239,68,68,.08);border:1px solid rgba(239,68,68,.24);max-width:100%;box-sizing:border-box}
+.chat-parallel-error-text{margin:0;font-size:var(--font-meta);line-height:1.5;color:var(--foreground);overflow-wrap:anywhere}
 .chat-parallel-actions{display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-width:0}
 .chat-parallel-followup-pill{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 10px;border-radius:var(--radius-sm);background:rgba(59,130,246,.12);border:1px solid rgba(59,130,246,.3);min-width:0;max-width:100%;box-sizing:border-box}
 .chat-parallel-followup-pill[hidden]{display:none}

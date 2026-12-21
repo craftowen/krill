@@ -1804,7 +1804,11 @@ impl Shell {
         self.chat.bot_notes_tasks.remove(&key);
         for sid in &sessions {
             let ck = (host.clone(), *sid);
-            self.chat.parallel_turns.remove(&ck);
+            if let Some(removed) = self.chat.parallel_turns.remove(&ck) {
+                for turn in removed {
+                    self.chat.dismissed_parallel_turns.remove(&turn.turn_id);
+                }
+            }
             self.chat.parallel_poll_tasks.remove(&ck);
             self.chat.parallel_poll_timers.remove(&ck);
             self.chat.parallel_last_poll.remove(&ck);

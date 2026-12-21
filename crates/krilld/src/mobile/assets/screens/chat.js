@@ -4089,7 +4089,7 @@ fromDraft: false,
 queuedItem: next,
 });
 }
-function dispatchPrompt({ text, photo, photos, steer, fromDraft, queuedItem }) {
+function dispatchPrompt({ text, photo, photos, steer, fromDraft, queuedItem, allowParallel }) {
 const attList =
 Array.isArray(photos) && photos.length ? photos : photo ? [photo] : [];
 if (
@@ -4183,13 +4183,13 @@ const homeBusy =
 state.sessions?.get(sessionId)?.state === "Working" || isWorkingSession();
 if (
 !steer &&
-fromDraft &&
+(fromDraft || allowParallel) &&
 homeBusy &&
 canUseParallelTurns() &&
 trimmedText &&
 !trimmedText.startsWith("/")
 ) {
-sendParallelTurn(text, attList);
+sendParallelTurn(text, attList, { clearDraft: Boolean(fromDraft) });
 return;
 }
 const hadLive = !!entry.live;
@@ -5122,9 +5122,45 @@ parallelActionBusy.delete(turnId);
 if (!disposed) syncParallelTurns();
 });
 }
-function sendParallelTurn(rawText, attList) {
+function formatParallelError(raw, tr) {
+const fn = typeof tr === "function" ? tr : t;
+const text = String(raw || "").trim();
+if (!text) return fn("Could not generate a response. Try again.");
+const low = text.toLowerCase();
+if (low.includes("parallel worker exited before completing")) {
+return fn("The response stopped before finishing. Try again.");
+}
+if (
+low.includes("bot agent exited") ||
+low.includes("pty closed") ||
+low.includes("not running")
+) {
+return fn("The bot session closed unexpectedly. Try again.");
+}
+if (low.includes("parallel turn limit reached")) {
+return fn("Too many requests are running at once. Please wait a moment and try again.");
+}
+if (low.includes("auth_required") || low.includes("requires sign-in")) {
+return fn("Sign-in is required before this bot can respond.");
+}
+if (low.includes("parallel turns are disabled")) {
+return fn("Parallel replies are turned off for this bot.");
+}
+if (low.includes("bot_paused") || low.includes("is paused")) {
+return fn("This bot is paused.");
+}
+if (low.includes("home_session_idle")) {
+return fn("Home chat is ready. Sending directly.");
+}
+if (low.includes("timed out") || low.includes("blocking/loading screen")) {
+return fn("The bot could not start in time. Try again.");
+}
+return fn(text);
+}
+function sendParallelTurn(rawText, attList, sendOpts = {}) {
 const trimmed = String(rawText || "").trim();
 if (!trimmed && !attList.length) return;
+const clearDraft = sendOpts.clearDraft !== false;
 const photoAtts = attList.filter((a) => !isFileAttachment(a));
 const fileAtts = attList.filter((a) => isFileAttachment(a));
 const tempId = `pending-pt-${++parallelSeq}`;
@@ -5145,6 +5181,7 @@ warm_start: false,
 started_at_ms: nowMs,
 updated_at_ms: nowMs,
 });
+if (clearDraft) {
 entry.draftVersion = (entry.draftVersion || 0) + 1;
 input.value = "";
 drafts.delete(sessionId);
@@ -5156,6 +5193,7 @@ syncEntryPhoto();
 }
 closeSuggestions();
 sizeInput();
+}
 followLatest({ preserveHistory: true });
 syncParallelTurns();
 updateComposer();
@@ -5191,6 +5229,15 @@ pinLatestSoon();
 } else {
 entry.parallelTurns = (entry.parallelTurns || []).filter((t) => t.turn_id !== tempId);
 syncParallelTurns();
+if (res?.sent) {
+const switchedSid = Number(res?.session_id);
+if (Number.isSafeInteger(switchedSid) && switchedSid > 0 && switchedSid !== sessionId) {
+opts.onSessionSwitch?.(switchedSid);
+}
+if (inFlight) refreshPollQueued = true;
+pollNow();
+pinLatestSoon();
+}
 }
 })
 .catch((err) => {
@@ -5208,7 +5255,7 @@ photo: attList[0] || null,
 });
 updateComposer();
 } else {
-ctx.toast?.(err?.message || t("Request failed"));
+ctx.toast?.(formatParallelError(err?.message, t));
 }
 });
 }
@@ -5277,7 +5324,10 @@ if (!disposed) syncParallelTurns();
 });
 }
 function syncParallelTurns() {
-const turns = Array.isArray(entry.parallelTurns) ? entry.parallelTurns : [];
+const dismissed = entry.dismissedParallelTurns;
+const turns = (Array.isArray(entry.parallelTurns) ? entry.parallelTurns : []).filter(
+(pt) => pt && !(dismissed && dismissed.has(pt.turn_id)),
+);
 parallelTurnsBox.replaceChildren();
 if (!turns.length) {
 parallelTurnsBox.hidden = true;
@@ -5289,72 +5339,108 @@ parallelTurnsBox.hidden = false;
 for (const turn of turns) {
 const row = el("div", undefined, "chat-parallel-entry");
 row.dataset.turnId = String(turn.turn_id || "");
-const userWrap = el("div", undefined, "chat-parallel-user");
-const userMeta = el("div", undefined, "chat-parallel-user-meta");
-userMeta.append(el("span", t("Parallel"), "chat-parallel-badge"));
-if (turn.warm_start) {
-userMeta.append(el("span", t("Warm"), "chat-parallel-badge is-warm"));
-}
-userWrap.append(userMeta, el("p", String(turn.prompt || ""), "chat-parallel-user-text"));
+const userCard = el("article", undefined, "chat-card chat-user chat-parallel-user");
+const userBubble = el("div", undefined, "chat-user-bubble");
+userBubble.append(
+renderRichText(el, String(turn.prompt || ""), {
+...richOptsFor(`parallel-u:${turn.turn_id || ""}`),
+preserveLineBreaks: true,
+}),
+);
+userCard.append(userBubble);
 const activeTurn = isParallelActiveStatus(turn.status);
-const cardCls = activeTurn
-? "chat-parallel-card is-active"
+const replyCls = activeTurn
+? "chat-card chat-assistant chat-parallel-reply is-active"
 : turn.status === "done"
-? "chat-parallel-card is-done"
+? "chat-card chat-assistant chat-parallel-reply is-done"
 : turn.status === "failed"
-? "chat-parallel-card is-failed"
-: "chat-parallel-card is-canceled";
-const card = el("section", undefined, cardCls);
-const head = el("div", undefined, "chat-parallel-head");
-const quote = el(
-"span",
-`\u21AA ${String(turn.reply_to_preview || turn.prompt || "").trim()}`,
-"chat-parallel-quote",
-);
-const statusText =
-turn.status === "starting"
-? t("Starting worker…")
-: turn.status === "running"
-? t("Working in parallel")
-: turn.status === "done"
-? t("Done")
-: turn.status === "failed"
-? t("Failed")
-: t("Canceled");
-head.append(quote, el("span", statusText, "chat-parallel-status"));
+? "chat-card chat-assistant chat-parallel-reply is-failed"
+: "chat-card chat-assistant chat-parallel-reply is-canceled";
+const replyCard = el("article", undefined, replyCls);
 const replyText = String(turn.reply_text || "").trim();
-let bodyNode;
-if (replyText) {
-bodyNode = renderRichText(el, replyText, richOptsFor(`parallel:${turn.id}`));
-bodyNode.classList?.add?.("chat-parallel-body");
-} else if (turn.status === "failed") {
-bodyNode = el(
-"p",
-String(turn.error || t("Failed")),
-"chat-parallel-body is-error",
+const busy = parallelActionBusy.has(turn.turn_id);
+if (turn.status === "failed") {
+const banner = el("div", undefined, "chat-parallel-error");
+banner.append(
+el("p", formatParallelError(turn.error, t), "chat-parallel-error-text"),
 );
+const errActions = el("div", undefined, "chat-parallel-actions");
+const retryBtn = button(
+t("Retry"),
+() => {
+entry.dismissedParallelTurns ||= new Set();
+entry.dismissedParallelTurns.add(turn.turn_id);
+if (entry.parallelFollowUp?.turnId === turn.turn_id) {
+entry.parallelFollowUp = null;
+syncParallelFollowUpPill();
+}
+syncParallelTurns();
+dispatchPrompt({
+text: String(turn.prompt || ""),
+steer: false,
+fromDraft: false,
+allowParallel: true,
+});
+},
+"ghost small",
+);
+retryBtn.disabled = busy;
+const dismissLabel =
+t("Dismiss parallel") === "Dismiss parallel" ? t("Dismiss") : t("Dismiss parallel");
+const dismissBtn = button(
+dismissLabel,
+() => {
+entry.dismissedParallelTurns ||= new Set();
+entry.dismissedParallelTurns.add(turn.turn_id);
+if (entry.parallelFollowUp?.turnId === turn.turn_id) {
+entry.parallelFollowUp = null;
+syncParallelFollowUpPill();
+}
+syncParallelTurns();
+},
+"ghost small",
+);
+dismissBtn.disabled = busy;
+errActions.append(retryBtn, dismissBtn);
+banner.append(errActions);
+replyCard.append(banner);
+} else {
+if (replyText) {
+const bodyNode = renderRichText(el, replyText, richOptsFor(`parallel:${turn.turn_id || ""}`));
+bodyNode.classList?.add?.("chat-parallel-body");
+replyCard.append(bodyNode);
 } else if (activeTurn) {
-bodyNode = el(
-"p",
-t("Running in parallel alongside Home"),
-"chat-parallel-body muted",
+replyCard.append(
+el("p", t("Generating response…"), "chat-parallel-status-copy"),
 );
 } else if (turn.status === "canceled") {
-bodyNode = el("p", t("Canceled"), "chat-parallel-body muted");
+replyCard.append(el("p", t("Canceled"), "chat-parallel-status-copy"));
 } else {
-bodyNode = el("p", t("Parallel turn completed."), "chat-parallel-body muted");
+replyCard.append(
+el("p", t("Parallel turn completed."), "chat-parallel-status-copy"),
+);
 }
-const actions = el("div", undefined, "chat-parallel-actions");
-const busy = parallelActionBusy.has(turn.turn_id);
+const metaRow = el("div", undefined, "chat-parallel-meta");
 if (activeTurn) {
+if (replyText) {
+metaRow.append(el("span", t("Generating response…"), "chat-parallel-note"));
+}
 const cancelBtn = button(
 t("Cancel"),
 () => cancelParallelTurn(turn.turn_id),
 "ghost small danger",
 );
 cancelBtn.disabled = busy;
-actions.append(cancelBtn);
-} else if (!String(turn.turn_id || "").startsWith("pending-pt-")) {
+metaRow.append(cancelBtn);
+} else {
+if (turn.status === "done") {
+const doneLabel =
+t("Parallel done") === "Parallel done" ? t("Done") : t("Parallel done");
+metaRow.append(el("span", doneLabel, "chat-parallel-note"));
+} else if (turn.status === "canceled" && replyText) {
+metaRow.append(el("span", t("Canceled"), "chat-parallel-note"));
+}
+if (!String(turn.turn_id || "").startsWith("pending-pt-")) {
 const fuBtn = button(
 t("Follow up"),
 () => {
@@ -5370,10 +5456,12 @@ input.focus();
 "ghost small",
 );
 fuBtn.disabled = busy;
-actions.append(fuBtn);
+metaRow.append(fuBtn);
 }
-card.append(head, bodyNode, actions);
-row.append(userWrap, card);
+}
+if (metaRow.children.length) replyCard.append(metaRow);
+}
+row.append(userCard, replyCard);
 parallelTurnsBox.append(row);
 }
 if (parallelTurnsBox.parentElement !== feed) {
