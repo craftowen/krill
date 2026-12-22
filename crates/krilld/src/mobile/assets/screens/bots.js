@@ -5659,6 +5659,43 @@ effort: currentEff,
 items,
 };
 }
+async function restartBotSession({ sessionId = null, model = null, toastMessage = null } = {}) {
+if (!bot || bot.paused) return null;
+const sid = Number(sessionId);
+const hasSid = Number.isSafeInteger(sid) && sid > 0;
+if (model) {
+const canon = canonicalBotAgent(bot.agent_id || "");
+const up = await ctx.rpc({
+action: "bots.update",
+bot_id: botId,
+agent_id: canon || bot.agent_id,
+model,
+});
+if (up?.bot) bot = up.bot;
+invalidateBotsCache(ctx, activeHostId(), botId);
+}
+const res = await ctx.rpc({
+action: "bots.chat.restart",
+bot_id: botId,
+...(hasSid ? { session_id: sid } : {}),
+});
+const nextSid = Number(res?.session_id);
+if (Number.isSafeInteger(nextSid) && nextSid > 0) {
+if (!hasSid || Number(activeSessionId) === sid) {
+activeSessionId = nextSid;
+const bucket = botsCacheBucket(ctx, activeHostId());
+bucket.activeSessions.set(botId, nextSid);
+saveBotsSeed(bucket);
+}
+chatRefusal = null;
+}
+ctx.toast?.(toastMessage || t("Session restarted"));
+await refreshHost(ctx, null).catch(() => {});
+ctx.syncTabBar?.();
+await load(true);
+if (!ctx.signal.aborted) draw();
+return res;
+}
 async function onPickBotModel({ model, effort, silentSync = false }) {
 if (!bot) return { applied: false, reason: t("Bot not found") };
 const canon = canonicalBotAgent(bot.agent_id || "");
@@ -5854,6 +5891,7 @@ isSessionExited: () => isBotSessionExited(wantSid),
 getBotModel: () => getBotModelMeta(),
 loadBotModels: () => loadBotModels(),
 onPickBotModel: (picked) => onPickBotModel(picked),
+onRestartBotSession: (info) => restartBotSession({ sessionId: wantSid, model: info?.requestedModel || null }),
 onSessionState: (sid, nextState) => {
 const target = botSessions.find((s) => Number(s.session_id) === Number(sid));
 const nextWorking = nextState === "Working";
@@ -6636,6 +6674,9 @@ const nextAgent = agentSelect.value || "claude";
 const nextModel = modelSelect.value || "";
 const nextEffort = allowedEffortsForAgent(nextAgent) ? effortSelect.value || "" : "";
 const agentChanged = nextAgent !== curAgent;
+const modelChanged = nextModel !== (bot.model || "");
+const effortChanged = nextEffort !== (bot.effort || "");
+const liveHome = liveBotSessions().find((s) => isHomeBotSession(s));
 const res = await ctx.rpc({
 action: "bots.update",
 bot_id: botId,
@@ -6648,6 +6689,15 @@ if (!sheetSignal?.aborted) ctx.closeSheet?.();
 if (agentChanged && !bot?.paused) {
 const refusal = await ensureBotHomeChat(ctx, t, botId);
 ctx.toast?.(refusal || t("Saved"), refusal ? 3000 : undefined);
+} else if ((modelChanged || effortChanged) && !bot?.paused && liveHome) {
+if (!liveHome.working) {
+await restartBotSession({
+sessionId: Number(liveHome.session_id),
+toastMessage: t("Session restarted with updated model/effort"),
+});
+return;
+}
+ctx.toast?.(t("Saved. Restart session after it finishes to apply."), 3500);
 } else {
 ctx.toast?.(t("Saved"));
 }
@@ -6659,6 +6709,20 @@ await load(true);
 );
 const saveBtn = button(t("Save"), save, "primary");
 saveBtn.disabled = !ready();
+const hasLive = liveBotSessions().length > 0;
+const restartAction = guardedAction(
+async () => {
+const liveHome = liveBotSessions().find((s) => isHomeBotSession(s));
+if (!sheetSignal?.aborted) ctx.closeSheet?.();
+await restartBotSession({ sessionId: liveHome ? Number(liveHome.session_id) : null });
+},
+() => (restartBtn ? [restartBtn] : []),
+() => !ready() || Boolean(bot?.paused),
+);
+const restartBtn =
+hasLive && !bot?.paused
+? button(t("Restart session"), restartAction, "secondary")
+: null;
 const form = el("form", undefined, "bot-item-form");
 form.addEventListener("submit", (e) => {
 e.preventDefault();
@@ -6672,6 +6736,7 @@ modelSelect,
 effortLabel,
 effortSelect,
 saveBtn,
+...(restartBtn ? [restartBtn] : []),
 );
 body.append(form);
 });
@@ -7139,6 +7204,14 @@ label: t("Switch chat"),
 action: () => openSessionsListSheet(),
 });
 }
+if (isLive && !bot?.paused) {
+actions.push({
+label: t("Restart session"),
+action: guardedAction(async () => {
+await restartBotSession({ sessionId: sid });
+}),
+});
+}
 if (isLive) {
 const stopSessionAction = guardedAction(async () => {
 await ctx.rpc({ action: "bots.sessions.stop", bot_id: botId, session_id: sid });
@@ -7333,6 +7406,14 @@ if (hasActiveSid) {
 actions.push({
 label: t("Open in terminal"),
 action: () => openBotTerminalSession(ctx, t, curSid, null),
+});
+}
+if (!bot?.paused && hasActiveSid && !activeExited) {
+actions.push({
+label: t("Restart session"),
+action: guardedAction(async () => {
+await restartBotSession({ sessionId: curSid });
+}),
 });
 }
 if (workingTarget) {

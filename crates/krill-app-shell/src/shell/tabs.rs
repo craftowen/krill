@@ -1698,6 +1698,30 @@ impl Shell {
         let pane = tab.focused;
         let is_session_tab =
             self.layout.file(pane).is_none() && self.layout.session(pane).is_some();
+        let bot_session_restart = if is_session_tab {
+            self.layout.session(pane).and_then(|sid| {
+                let host = self.layout.host(pane).clone();
+                self.sidebar_bots
+                    .iter()
+                    .find_map(|b| {
+                        (b.host == host
+                            && !b.paused
+                            && b.sessions.iter().any(|s| s.session_id == sid))
+                        .then(|| (host.clone(), b.id.clone(), sid))
+                    })
+                    .or_else(|| {
+                        let bid = self.bound_bot_id_for_chat(&(host.clone(), sid), cx)?;
+                        let paused = self
+                            .sidebar_bots
+                            .iter()
+                            .find(|b| b.host == host && b.id == bid)
+                            .is_some_and(|b| b.paused);
+                        (!paused).then_some((host, bid, sid))
+                    })
+            })
+        } else {
+            None
+        };
         let peer_supports_fork = self.peer_supports_fork(pane);
         let can_fork = self.can_fork_pane(pane, cx);
         let can_continue = self.can_continue_pane(pane);
@@ -2161,27 +2185,46 @@ impl Shell {
                 }),
             )
             .when(is_session_tab, |d| {
-                d.child(div().my_1().h(px(1.)).w_full().bg(p.border)).child(
-                    menu_item(
-                        "tab-menu-toggle-chat",
-                        text::TOGGLE_CHAT_VIEW.get(),
-                        true,
-                        krill_app_core::keys::shortcut_label(window, &super::ToggleChatView),
+                d.child(div().my_1().h(px(1.)).w_full().bg(p.border))
+                    .child(
+                        menu_item(
+                            "tab-menu-toggle-chat",
+                            text::TOGGLE_CHAT_VIEW.get(),
+                            true,
+                            krill_app_core::keys::shortcut_label(window, &super::ToggleChatView),
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.tab_context_menu = None;
+                                let Some(tab) = this.layout.tab_of_pane(pane) else {
+                                    return;
+                                };
+                                if this.layout.focused() != Some(pane) {
+                                    this.change(false, cx, |l| {
+                                        l.activate(tab);
+                                        l.focus(pane);
+                                    });
+                                }
+                                this.toggle_chat_view_with_focus(window, cx);
+                            },
+                        )),
                     )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.tab_context_menu = None;
-                        let Some(tab) = this.layout.tab_of_pane(pane) else {
-                            return;
-                        };
-                        if this.layout.focused() != Some(pane) {
-                            this.change(false, cx, |l| {
-                                l.activate(tab);
-                                l.focus(pane);
-                            });
-                        }
-                        this.toggle_chat_view_with_focus(window, cx);
-                    })),
-                )
+                    .when_some(bot_session_restart, |d, (r_host, r_bot, r_sid)| {
+                        d.child(
+                            menu_item(
+                                "tab-menu-restart-bot-session",
+                                krill_app_core::i18n::catalog::bots::SB_RESTART_SESSION.get(),
+                                true,
+                                None,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.tab_context_menu = None;
+                                    this.restart_bot_session_on(&r_host, &r_bot, Some(r_sid), cx);
+                                },
+                            )),
+                        )
+                    })
             })
             .when(peer_supports_fork, |d| {
                 d.child(div().my_1().h(px(1.)).w_full().bg(p.border))

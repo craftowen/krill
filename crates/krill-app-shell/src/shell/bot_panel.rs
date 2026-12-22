@@ -1334,6 +1334,7 @@ impl Shell {
             let menu_host = bot.host.clone();
             let menu_bot = bot.id.clone();
             let menu_title = title.clone();
+            let bot_paused = bot.paused;
             move |menu: gpui_component::menu::PopupMenu| {
                 let action = |req: fn(BotId, krill_proto::SessionId) -> BotRpcRequest| {
                     let this = this.clone();
@@ -1360,6 +1361,20 @@ impl Shell {
                                 .ok();
                         }),
                 );
+                let menu = if bot_paused {
+                    menu
+                } else {
+                    menu.item(
+                        PopupMenuItem::new(text::SB_RESTART_SESSION.get())
+                            .icon(Icon::default().data(ui::icons::ROTATE_CCW_SVG))
+                            .on_click(action(|bot_id, session_id| {
+                                BotRpcRequest::RestartBotSession {
+                                    bot_id,
+                                    session_id: Some(session_id),
+                                }
+                            })),
+                    )
+                };
                 let menu = if live {
                     menu.item(
                         PopupMenuItem::new(text::CHAT_STOP_BTN.get())
@@ -2438,22 +2453,49 @@ impl Shell {
             BotRpcRequest::StopBotSession { session_id, .. } => Some(*session_id),
             _ => None,
         };
+        let restart_info = match &request {
+            BotRpcRequest::RestartBotSession { bot_id, session_id } => {
+                Some((bot_id.clone(), *session_id))
+            }
+            _ => None,
+        };
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move { krill_bots_ui::bots::rpc::call_checked(&rpc, &request) })
                 .await;
             this.update(cx, |this, cx| {
-                if let Err(err) = res {
-                    if let Some(sid) = rollback_deleted {
-                        this.bot_ui
-                            .panel
-                            .deleted_chats
-                            .remove(&(host_owned.clone(), sid));
+                match res {
+                    Ok(krill_proto::bots::BotRpcResponse::SessionStarted {
+                        bot_id,
+                        session_id: new_sid,
+                        ..
+                    }) if restart_info.is_some() => {
+                        if let Some((_, Some(old_sid))) = restart_info {
+                            this.rebind_bot_session_in_place_on(
+                                &host_owned,
+                                &bot_id,
+                                old_sid,
+                                new_sid,
+                                cx,
+                            );
+                        } else {
+                            this.open_bot_session_on(&host_owned, &bot_id, new_sid, cx);
+                        }
+                        this.notice = Some(text::CHAT_SESSION_RESTARTED.get().to_owned());
                     }
-                    this.notice = Some(err);
-                    cx.notify();
+                    Ok(_) => {}
+                    Err(err) => {
+                        if let Some(sid) = rollback_deleted {
+                            this.bot_ui
+                                .panel
+                                .deleted_chats
+                                .remove(&(host_owned.clone(), sid));
+                        }
+                        this.notice = Some(err);
+                    }
                 }
+                cx.notify();
                 this.refresh_bots_for_host(&host_owned, true, cx);
             })
             .ok();

@@ -526,6 +526,26 @@ impl Shell {
                     || has_exact_model_match(active_model.as_deref(), &filtered_models);
             let active_effort = effective_effort.map(str::to_owned);
             let has_apply_error = meta.is_some_and(|m| m.apply_error.is_some());
+            let restart_action = meta.filter(|m| m.restart_required).and_then(|m| {
+                let (host, sid) = key;
+                let unpaused_bot = self
+                    .sidebar_bots
+                    .iter()
+                    .find(|b| b.host == *host && b.sessions.iter().any(|s| s.session_id == *sid))
+                    .map(|b| !b.paused)
+                    .or_else(|| {
+                        let bid = self.bound_bot_id_for_chat(key, cx)?;
+                        Some(
+                            !self
+                                .sidebar_bots
+                                .iter()
+                                .find(|b| b.host == *host && b.id == bid)
+                                .is_some_and(|b| b.paused),
+                        )
+                    })
+                    .unwrap_or(false);
+                unpaused_bot.then(|| (key.clone(), m.requested_model.clone()))
+            });
             // Plan A Pillar 1: render `chat-model-picker-reason` ONLY on apply error or unsupported.
             let notice = if let Some(err) = meta.and_then(|m| m.apply_error.as_deref()) {
                 localize_composer_notice(Some(err), true)
@@ -730,13 +750,44 @@ impl Shell {
                         .debug_selector(|| "chat-model-picker-reason".into())
                         .px_2()
                         .pt_1()
-                        .text_size(ui::TEXT_XS)
-                        .text_color(if has_apply_error {
-                            palette.destructive
-                        } else {
-                            muted_fg
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_size(ui::TEXT_XS)
+                                .text_color(if has_apply_error {
+                                    palette.destructive
+                                } else {
+                                    muted_fg
+                                })
+                                .child(notice),
+                        )
+                        .when_some(restart_action, |d, (restart_key, requested_model)| {
+                            d.child(
+                                div().flex().child(
+                                    ui::secondary(
+                                        SharedString::from(format!(
+                                            "chat-model-picker-apply-restart-{}",
+                                            pane.get()
+                                        )),
+                                        krill_app_core::i18n::catalog::bots::CHAT_APPLY_RESTART_BTN
+                                            .get(),
+                                    )
+                                    .debug_selector(|| "chat-model-picker-apply-restart".into())
+                                    .xsmall()
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.apply_model_and_restart_bot_session(
+                                                &restart_key,
+                                                requested_model.clone(),
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                ),
+                            )
                         })
-                        .child(notice)
                 }))
                 .into_any_element()
         });

@@ -2559,6 +2559,7 @@ impl View {
                                     cx.emit(OpenSession {
                                         bot_id: bid_dispatch.clone(),
                                         session_id,
+                                        replaced_session_id: None,
                                     });
                                 })),
                         );

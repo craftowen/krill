@@ -2475,6 +2475,62 @@ impl BotsManager {
                     Err(err) => BotRpcResponse::Error(err.to_string()),
                 }
             }
+            BotRpcRequest::RestartBotSession { bot_id, session_id } => {
+                let bot = match self.store.get_bot(&bot_id) {
+                    Ok(Some(b)) => b,
+                    Ok(None) => return BotRpcResponse::Error(format!("bot not found: {bot_id}")),
+                    Err(err) => return BotRpcResponse::Error(err.to_string()),
+                };
+                if bot.paused {
+                    return runtime::BotStartError::Refused(
+                        krill_proto::bots::BotSessionRefusal::bot_paused(&bot.name),
+                    )
+                    .into_rpc_response();
+                }
+                let is_home_lock = match session_id {
+                    None => true,
+                    Some(sid) => self.runtime.session_kind(sid) == Some(BotSessionKind::Home),
+                };
+                let home_lock = is_home_lock.then(|| self.runtime.home_launch_lock(&bot_id));
+                let _home_guard = home_lock.as_ref().map(|m| lock(m));
+                let (old_sid, _kind) = match self
+                    .runtime
+                    .resolve_restart_target(registry, &bot, session_id)
+                {
+                    Ok(target) => target,
+                    Err(err) => return BotRpcResponse::Error(err),
+                };
+                if let Some(old_sid) = old_sid {
+                    match registry.restart_live_bot_session(old_sid) {
+                        Ok((new_sid, pid)) => BotRpcResponse::SessionStarted {
+                            bot_id,
+                            session_id: new_sid,
+                            pid,
+                        },
+                        Err(err) => BotRpcResponse::Error(err),
+                    }
+                } else {
+                    match self.runtime.start_bot_session_with_kind(
+                        registry,
+                        &self.store,
+                        &self.secrets,
+                        &self.tool_relay,
+                        &self.composio_base_url,
+                        &bot_id,
+                        None,
+                        None,
+                        None,
+                        BotSessionKind::Home,
+                    ) {
+                        Ok((new_sid, pid)) => BotRpcResponse::SessionStarted {
+                            bot_id,
+                            session_id: new_sid,
+                            pid,
+                        },
+                        Err(err) => err.into_rpc_response(),
+                    }
+                }
+            }
             BotRpcRequest::StopBotSession { bot_id, session_id } => {
                 let owned = self.runtime.session_belongs_to_bot(session_id, &bot_id);
                 match self
@@ -5086,6 +5142,7 @@ fn authorize_bot_session_rpc(
         | BotRpcRequest::RegenerateBotChatTitle { .. }
         | BotRpcRequest::StartSuggestion { .. }
         | BotRpcRequest::ResetBotChat { .. }
+        | BotRpcRequest::RestartBotSession { .. }
         | BotRpcRequest::StopBotSession { .. }
         | BotRpcRequest::RetryBotKickoff { .. }
         | BotRpcRequest::TakeOverWorkspace { .. }
@@ -5250,6 +5307,7 @@ const fn bot_rpc_variant_name(req: &BotRpcRequest) -> &'static str {
         BotRpcRequest::ReorderBotFolders { .. } => "ReorderBotFolders",
         BotRpcRequest::StopBotSession { .. } => "StopBotSession",
         BotRpcRequest::ResetBotChat { .. } => "ResetBotChat",
+        BotRpcRequest::RestartBotSession { .. } => "RestartBotSession",
         BotRpcRequest::RetryBotKickoff { .. } => "RetryBotKickoff",
         BotRpcRequest::SendBotRunAgain { .. } => "SendBotRunAgain",
         BotRpcRequest::SendBotMail { .. } => "SendBotMail",
@@ -13158,6 +13216,319 @@ mod tests {
 
         mgr.shutdown();
         drop(reg);
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn restart_bot_session_terminates_live_preserves_binding_and_applies_latest_model() {
+        use crate::holder::Holder;
+        use crate::holder::link::Link;
+        use crate::os::{AsFd as _, OwnedFd};
+        use krill_proto::holder::{FromHolder, ToHolder, VERSION};
+        use krill_proto::os::net::UnixStream;
+
+        let state = temp_state("restart-bot-session");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(
+            state.join("agents.toml"),
+            "[agent.claude]\nname = \"Claude Code\"\nlaunch = [\"/bin/sh\"]\n",
+        )
+        .unwrap();
+        let (daemon_end, holder_end) = UnixStream::pair().unwrap();
+        let mut holder_link = Link::new(OwnedFd::from(holder_end));
+        for msg in [
+            FromHolder::Hello {
+                version: VERSION,
+                holder_pid: 1,
+                inbox: false,
+            },
+            FromHolder::Ready,
+        ] {
+            holder_link.send(&msg.encode().unwrap(), &[]).unwrap();
+        }
+        let (holder, link_for_reader, kept, _) =
+            Holder::connect(OwnedFd::from(daemon_end)).unwrap();
+        let reg = Arc::new(Registry::new(Some((holder, kept)), Some(&state)));
+        let reg_reader = Arc::clone(&reg);
+        let reader_worker = std::thread::spawn(move || reg_reader.run_holder(link_for_reader));
+
+        let mgr = reg.bots().unwrap().clone();
+        let bot = match mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "Restart Test".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: "Restart flow".to_owned(),
+                emoji: None,
+                avatar: None,
+                model: Some("sonnet".to_owned()),
+                effort: Some("medium".to_owned()),
+                permission_mode: Some(krill_proto::agent::Permission::Manual),
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) {
+            BotRpcResponse::Bot(b) => b,
+            other => panic!("expected Bot, got {other:?}"),
+        };
+
+        // Paused bot refuses RestartBotSession with BotRefused.
+        assert!(matches!(
+            mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::UpdateBot(Box::new(UpdateBotParams {
+                    bot_id: bot.id.clone(),
+                    name: None,
+                    description: None,
+                    emoji: FieldPatch::Unchanged,
+                    avatar: FieldPatch::Unchanged,
+                    agent_id: None,
+                    model: FieldPatch::Unchanged,
+                    effort: FieldPatch::Unchanged,
+                    permission_mode: None,
+                    workspace: FieldPatch::Unchanged,
+                    paused: Some(true),
+                    first_run_completed: None,
+                    notifications: None,
+                    schedules: None,
+                    look_around: None,
+                    memory_tidy: None,
+                    mcp_tools: None,
+                })),
+            ),
+            BotRpcResponse::Bot(_)
+        ));
+        match mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::RestartBotSession {
+                bot_id: bot.id.clone(),
+                session_id: None,
+            },
+        ) {
+            BotRpcResponse::SessionRefused(r) => {
+                assert_eq!(r.code, krill_proto::bots::BotRefusalCode::BotPaused);
+            }
+            other => panic!("expected bot_paused refusal, got {other:?}"),
+        }
+        assert!(matches!(
+            mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::UpdateBot(Box::new(UpdateBotParams {
+                    bot_id: bot.id.clone(),
+                    name: None,
+                    description: None,
+                    emoji: FieldPatch::Unchanged,
+                    avatar: FieldPatch::Unchanged,
+                    agent_id: None,
+                    model: FieldPatch::Unchanged,
+                    effort: FieldPatch::Unchanged,
+                    permission_mode: None,
+                    workspace: FieldPatch::Unchanged,
+                    paused: Some(false),
+                    first_run_completed: None,
+                    notifications: None,
+                    schedules: None,
+                    look_around: None,
+                    memory_tidy: None,
+                    mcp_tools: None,
+                })),
+            ),
+            BotRpcResponse::Bot(_)
+        ));
+
+        let old_sid = SessionId(410);
+        let _old_peer = reg
+            .insert_mock_live_session_for_test(old_sid, state.clone())
+            .unwrap();
+        reg.remember_agent_for_test(
+            old_sid,
+            &krill_proto::control::AgentLaunch {
+                profile: "claude".to_owned(),
+                permission: krill_proto::agent::Permission::Manual,
+            },
+            Some("conv-restart-1".to_owned()),
+            &state,
+        )
+        .unwrap();
+        lock(mgr.runtime.sessions_for_test()).insert(
+            old_sid,
+            runtime::BotSessionBinding {
+                bot_id: bot.id.clone(),
+                link_id: None,
+                kind: BotSessionKind::Home,
+                memory_snapshot: krill_proto::bots::MemorySnapshot::capture(""),
+                chat_offset: 0,
+                explicit_reply_posted: false,
+                launch_token: None,
+                pid: 4100,
+                label: "Home".to_owned(),
+                label_source: runtime::BotChatLabelSource::Default,
+                first_prompt: None,
+                created_at_ms: now_ms(),
+                owner_turn_pending: false,
+                last_prompt: None,
+                status_message_id: None,
+                rate_limit_pause: None,
+            },
+        );
+        // Seed a daemon chat log line to verify `inherit_log` carries history across restart.
+        chat_log::record_turn_if_non_vault(
+            Some(mgr.store().root()),
+            "grok",
+            old_sid,
+            "user",
+            "hello before restart",
+            now_ms(),
+        );
+
+        // Foreign session_id is rejected without touching old_sid.
+        match mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::RestartBotSession {
+                bot_id: bot.id.clone(),
+                session_id: Some(SessionId(999_999)),
+            },
+        ) {
+            BotRpcResponse::Error(msg) => assert!(msg.contains("not bound")),
+            other => panic!("expected foreign session error, got {other:?}"),
+        }
+
+        // Update model & effort BEFORE restarting.
+        assert!(matches!(
+            mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::UpdateBot(Box::new(UpdateBotParams {
+                    bot_id: bot.id.clone(),
+                    name: None,
+                    description: None,
+                    emoji: FieldPatch::Unchanged,
+                    avatar: FieldPatch::Unchanged,
+                    agent_id: None,
+                    model: FieldPatch::Set("opus".to_owned()),
+                    effort: FieldPatch::Set("xhigh".to_owned()),
+                    permission_mode: None,
+                    workspace: FieldPatch::Unchanged,
+                    paused: None,
+                    first_run_completed: None,
+                    notifications: None,
+                    schedules: None,
+                    look_around: None,
+                    memory_tidy: None,
+                    mcp_tools: None,
+                })),
+            ),
+            BotRpcResponse::Bot(_)
+        ));
+
+        let spawned_argv = Arc::new(Mutex::new(Vec::<String>::new()));
+        let spawned_argv_srv = Arc::clone(&spawned_argv);
+        let holder_srv = std::thread::spawn(move || {
+            let mut seen_terminate = false;
+            let mut seen_spawn = false;
+            let mut released_old = false;
+            while let Some(pkt) = holder_link.recv().unwrap() {
+                let msg = ToHolder::decode(pkt.frame()).unwrap();
+                match msg {
+                    ToHolder::Terminate { req, id } => {
+                        assert_eq!(id, old_sid);
+                        seen_terminate = true;
+                        holder_link
+                            .send(&FromHolder::Done { req }.encode().unwrap(), &[])
+                            .unwrap();
+                        holder_link
+                            .send(&FromHolder::Exited { id, status: 0 }.encode().unwrap(), &[])
+                            .unwrap();
+                    }
+                    ToHolder::Spawn { req, id, argv, .. } => {
+                        assert!(
+                            seen_terminate,
+                            "old live session must be terminated BEFORE new session spawns"
+                        );
+                        seen_spawn = true;
+                        *spawned_argv_srv.lock().unwrap() = argv
+                            .into_iter()
+                            .map(|a| String::from_utf8_lossy(&a).into_owned())
+                            .collect();
+                        let (master, _peer) = UnixStream::pair().unwrap();
+                        let master_fd = OwnedFd::from(master);
+                        holder_link
+                            .send(
+                                &FromHolder::Spawned { req, id, pid: 4200 }.encode().unwrap(),
+                                &[master_fd.as_fd()],
+                            )
+                            .unwrap();
+                    }
+                    ToHolder::Release { req, id } => {
+                        if id == old_sid {
+                            released_old = true;
+                        }
+                        holder_link
+                            .send(&FromHolder::Done { req }.encode().unwrap(), &[])
+                            .unwrap();
+                        if seen_spawn && released_old {
+                            break;
+                        }
+                    }
+                    ToHolder::Kill { req, .. } => {
+                        holder_link
+                            .send(&FromHolder::Done { req }.encode().unwrap(), &[])
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let new_sid = match mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::RestartBotSession {
+                bot_id: bot.id.clone(),
+                session_id: Some(old_sid),
+            },
+        ) {
+            BotRpcResponse::SessionStarted {
+                bot_id,
+                session_id,
+                pid,
+            } => {
+                assert_eq!(bot_id, bot.id);
+                assert_ne!(session_id, old_sid);
+                assert_eq!(pid, 4200);
+                session_id
+            }
+            other => panic!("expected SessionStarted, got {other:?}"),
+        };
+        holder_srv.join().unwrap();
+
+        let argv_joined = spawned_argv.lock().unwrap().join(" ");
+        assert!(
+            argv_joined.contains("opus"),
+            "restarted session must carry updated model: {argv_joined}"
+        );
+        assert!(
+            argv_joined.contains("xhigh"),
+            "restarted session must carry updated effort: {argv_joined}"
+        );
+        assert!(
+            mgr.runtime().session_belongs_to_bot(new_sid, &bot.id),
+            "new session must be bound to bot"
+        );
+        assert!(
+            !mgr.runtime().session_belongs_to_bot(old_sid, &bot.id),
+            "old session binding must be moved to new_sid"
+        );
+        let new_log_path = chat_log::log_path(&state, new_sid);
+        let new_log = fs::read_to_string(&new_log_path).expect("inherited chat log must exist");
+        assert!(
+            new_log.contains("hello before restart"),
+            "chat log must be inherited across restart: {new_log}"
+        );
+
+        mgr.shutdown();
+        drop(reg);
+        reader_worker.join().ok();
         fs::remove_dir_all(&state).ok();
     }
 }

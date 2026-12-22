@@ -3805,6 +3805,10 @@ fn l05_cli_read_timeout_and_would_block_normalization() {
             bot_id: bot_id.clone(),
             session_id: None,
         },
+        BotRpcRequest::RestartBotSession {
+            bot_id: bot_id.clone(),
+            session_id: Some(SessionId(42)),
+        },
         BotRpcRequest::AnswerBotItemWithOptions {
             item_id: "bot-1#1".into(),
             answer_text: Some("ok".into()),

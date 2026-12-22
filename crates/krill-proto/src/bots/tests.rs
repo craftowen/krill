@@ -4384,7 +4384,28 @@ fn v0514_oneshot_schedule_events_and_folder_rpc_roundtrip() {
             },
             false,
         ),
+        (
+            BotRpcRequest::RestartBotSession {
+                bot_id: BotId::new("bot-restart").unwrap(),
+                session_id: Some(crate::SessionId(42)),
+            },
+            false,
+        ),
+        (
+            BotRpcRequest::RestartBotSession {
+                bot_id: BotId::new("bot-restart").unwrap(),
+                session_id: None,
+            },
+            false,
+        ),
     ];
+    let restart_bytes = BotRpcRequest::RestartBotSession {
+        bot_id: BotId::new("bot-restart").unwrap(),
+        session_id: None,
+    }
+    .encode_wire_body()
+    .unwrap();
+    assert_eq!(restart_bytes.first().copied(), Some(114));
     for (req, expect_ro) in reqs {
         assert_eq!(req.is_read_only(), expect_ro);
         let frame = req.encode().unwrap();

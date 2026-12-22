@@ -1365,6 +1365,11 @@ impl Shell {
             let pause = act(Box::new(move |s, _, cx| {
                 s.set_bot_paused_on(&pause_host, id.clone(), !paused, cx);
             }));
+            let restart_host = host.clone();
+            let restart_bot_id = bot.id.clone();
+            let restart = act(Box::new(move |s, _, cx| {
+                s.restart_bot_session_on(&restart_host, &restart_bot_id, None, cx);
+            }));
             let read_host = host.clone();
             let ids = sessions.clone();
             let read = act(Box::new(move |s, _, cx| {
@@ -1408,6 +1413,12 @@ impl Shell {
                         IconName::Pause
                     })
                     .on_click(pause),
+                )
+                .item(
+                    PopupMenuItem::new(text::SB_RESTART_SESSION.get())
+                        .icon(gpui_component::Icon::default().data(ui::icons::ROTATE_CCW_SVG))
+                        .disabled(paused)
+                        .on_click(restart),
                 );
             if let Some(path) = folder.clone() {
                 menu = menu.separator().item(

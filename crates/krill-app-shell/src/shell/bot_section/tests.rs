@@ -5048,14 +5048,17 @@ fn bot_chat_titles_menu_inline_rename_and_regenerate_flow(cx: &mut TestAppContex
     });
 
     // 2. Non-home bot chat menu contains Rename + Regenerate (and Home Chat menu does NOT;
-    //    external/non-Chat sessions expose Rename without Regenerate).
+    //    external/non-Chat sessions expose Rename without Regenerate). All three expose Restart.
     let home_actions = super::chats::bot_chat_menu_actions(true, false);
+    assert!(home_actions.contains(&super::chats::BotChatMenuAction::Restart));
     assert!(!home_actions.contains(&super::chats::BotChatMenuAction::Rename));
     assert!(!home_actions.contains(&super::chats::BotChatMenuAction::RegenerateTitle));
     let side_actions = super::chats::bot_chat_menu_actions(false, true);
+    assert!(side_actions.contains(&super::chats::BotChatMenuAction::Restart));
     assert!(side_actions.contains(&super::chats::BotChatMenuAction::Rename));
     assert!(side_actions.contains(&super::chats::BotChatMenuAction::RegenerateTitle));
     let external_actions = super::chats::bot_chat_menu_actions(false, false);
+    assert!(external_actions.contains(&super::chats::BotChatMenuAction::Restart));
     assert!(external_actions.contains(&super::chats::BotChatMenuAction::Rename));
     assert!(!external_actions.contains(&super::chats::BotChatMenuAction::RegenerateTitle));
 

@@ -705,6 +705,7 @@ impl View {
                                 cx.emit(OpenSession {
                                     bot_id: open_bot.clone(),
                                     session_id,
+                                    replaced_session_id: None,
                                 });
                             }
                         }))

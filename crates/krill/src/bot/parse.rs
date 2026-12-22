@@ -35,6 +35,11 @@ pub(crate) enum BotCommand {
         cwd: Option<String>,
         json: bool,
     },
+    Restart {
+        bot: String,
+        session_id: Option<u64>,
+        json: bool,
+    },
     // Offline Catalog
     Templates {
         category: Option<BotTemplateCategory>,
@@ -775,6 +780,7 @@ pub(crate) fn parse_command(
         "update" | "edit" => parse_update(rest, default_bot),
         "rm" | "remove" | "delete" => parse_remove(rest, default_bot),
         "start" | "chat" => parse_start(rest, default_bot),
+        "restart" => parse_restart(rest, default_bot),
         "templates" | "template" => parse_templates(rest),
         "skills" | "skill" => parse_skills(rest),
         "apps" | "app" => parse_apps(rest),
@@ -1334,6 +1340,34 @@ fn parse_start(args: &[String], default_bot: Option<&str>) -> Result<BotCommand,
         bot: require_bot(bot, default_bot, "start")?,
         prompt,
         cwd,
+        json,
+    })
+}
+
+fn parse_restart(args: &[String], default_bot: Option<&str>) -> Result<BotCommand, CliError> {
+    let mut bot: Option<String> = None;
+    let mut session_id: Option<u64> = None;
+    let mut json = false;
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx) {
+        if arg == "--json" {
+            json = true;
+        } else if let Some(val) = take_opt(args, &mut idx, "--bot")? {
+            bot = Some(val.to_owned());
+        } else if let Some(val) = take_opt(args, &mut idx, "--session")? {
+            session_id = Some(parse_session_id(val, "restart")?);
+        } else if !arg.starts_with('-') && bot.is_none() {
+            bot = Some(arg.clone());
+        } else {
+            return Err(CliError::usage(format!(
+                "unexpected argument '{arg}' for restart"
+            )));
+        }
+        idx = idx.saturating_add(1);
+    }
+    Ok(BotCommand::Restart {
+        bot: require_bot(bot, default_bot, "restart")?,
+        session_id,
         json,
     })
 }

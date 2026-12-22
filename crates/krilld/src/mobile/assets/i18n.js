@@ -1365,6 +1365,10 @@
     "Tidying…": "정리 중…",
     "Memory tidied": "메모리를 정리했습니다",
     "Undo tidy": "정리 되돌리기",
+    "Restart session": "세션 재시작",
+    "Session restarted": "세션을 재시작했습니다",
+    "Session restarted with updated model/effort": "변경한 모델·추론 설정으로 세션을 재시작했습니다",
+    "Saved. Restart session after it finishes to apply.": "저장했습니다. 응답이 끝난 뒤 세션을 재시작하면 적용됩니다.",
     "Create": "만들기",
   };
   function detectLanguage() {

@@ -104,6 +104,7 @@ impl Shell {
         let session = chat.session;
         let home = chat.home;
         let can_regenerate = chat.can_regenerate_title;
+        let bot_paused = bot.paused;
         let this = cx.weak_entity();
         let menu_host = host.clone();
         let menu_bot = bot.id.clone();
@@ -270,6 +271,7 @@ impl Shell {
                                                         session,
                                                         home,
                                                         can_regenerate,
+                                                        bot_paused,
                                                         &more_title,
                                                     )
                                                 }),
@@ -336,6 +338,7 @@ impl Shell {
                     session,
                     home,
                     can_regenerate,
+                    bot_paused,
                     &menu_title,
                 )
             });
@@ -862,6 +865,7 @@ impl Shell {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BotChatMenuAction {
     Open,
+    Restart,
     Rename,
     RegenerateTitle,
     Delete,
@@ -872,10 +876,11 @@ pub(super) const fn bot_chat_menu_actions(
     can_regenerate_title: bool,
 ) -> &'static [BotChatMenuAction] {
     if home {
-        &[BotChatMenuAction::Open]
+        &[BotChatMenuAction::Open, BotChatMenuAction::Restart]
     } else if can_regenerate_title {
         &[
             BotChatMenuAction::Open,
+            BotChatMenuAction::Restart,
             BotChatMenuAction::Rename,
             BotChatMenuAction::RegenerateTitle,
             BotChatMenuAction::Delete,
@@ -883,6 +888,7 @@ pub(super) const fn bot_chat_menu_actions(
     } else {
         &[
             BotChatMenuAction::Open,
+            BotChatMenuAction::Restart,
             BotChatMenuAction::Rename,
             BotChatMenuAction::Delete,
         ]
@@ -899,6 +905,7 @@ fn bot_chat_menu(
     session: SessionId,
     home: bool,
     can_regenerate_title: bool,
+    bot_paused: bool,
     current_title: &SharedString,
 ) -> PopupMenu {
     for &action in bot_chat_menu_actions(home, can_regenerate_title) {
@@ -914,6 +921,28 @@ fn bot_chat_menu(
                             open_this
                                 .update(cx, |s, cx| {
                                     s.open_bot_session_on(&open_host, &open_bot, session, cx);
+                                })
+                                .ok();
+                        }),
+                );
+            }
+            BotChatMenuAction::Restart => {
+                let restart_this = this.clone();
+                let restart_host = host.clone();
+                let restart_bot = bot_id.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(text::SB_RESTART_SESSION.get())
+                        .icon(gpui_component::Icon::default().data(ui::icons::ROTATE_CCW_SVG))
+                        .disabled(bot_paused)
+                        .on_click(move |_, _, cx| {
+                            restart_this
+                                .update(cx, |s, cx| {
+                                    s.restart_bot_session_on(
+                                        &restart_host,
+                                        &restart_bot,
+                                        Some(session),
+                                        cx,
+                                    );
                                 })
                                 .ok();
                         }),

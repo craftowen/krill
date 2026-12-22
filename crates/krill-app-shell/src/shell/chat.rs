@@ -102,6 +102,10 @@ pub(crate) struct ComposerMeta {
     pub unavailable_reason: Option<String>,
     /// Populated ONLY when a `set_model` or `set_effort` call fails or returns `applied == false`.
     pub apply_error: Option<String>,
+    /// True when the agent rejected an in-place model change and requires a session restart.
+    pub restart_required: bool,
+    /// The model ID requested when `restart_required` is true.
+    pub requested_model: Option<String>,
     pub pending: bool,
     pub model_queued: bool,
     pub rate_limited: bool,
@@ -1967,6 +1971,8 @@ pub(crate) fn apply_composer_set_json(raw: &str, meta: &mut ComposerMeta) -> boo
             .and_then(serde_json::Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        meta.restart_required = false;
+        meta.requested_model = None;
         return false;
     }
     let Some(data) = root.get("data") else {
@@ -2020,10 +2026,21 @@ pub(crate) fn apply_composer_set_json(raw: &str, meta: &mut ComposerMeta) -> boo
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
         meta.apply_error = None;
+        meta.restart_required = false;
+        meta.requested_model = None;
         true
     } else {
         meta.apply_error = data
             .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        meta.restart_required = data
+            .get("restart_required")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        meta.requested_model = data
+            .get("requested_model")
             .and_then(serde_json::Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
@@ -6257,6 +6274,8 @@ impl Shell {
             let log = self.chat.logs.entry(key.clone()).or_default();
             log.meta.pending = true;
             log.meta.apply_error = None;
+            log.meta.restart_required = false;
+            log.meta.requested_model = None;
             ComposerRollbackSnapshot {
                 model: log.meta.model.clone(),
                 model_label: log.meta.model_label.clone(),
@@ -6313,6 +6332,8 @@ impl Shell {
             let log = self.chat.logs.entry(key.clone()).or_default();
             log.meta.pending = true;
             log.meta.apply_error = None;
+            log.meta.restart_required = false;
+            log.meta.requested_model = None;
             ComposerRollbackSnapshot {
                 model: log.meta.model.clone(),
                 model_label: log.meta.model_label.clone(),
@@ -6389,6 +6410,8 @@ impl Shell {
                 Ok(raw) => apply_composer_set_json(&raw, &mut log.meta),
                 Err(err) => {
                     log.meta.apply_error = Some(err.to_string());
+                    log.meta.restart_required = false;
+                    log.meta.requested_model = None;
                     false
                 }
             }

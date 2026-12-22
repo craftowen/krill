@@ -1041,6 +1041,14 @@ pub enum BotRpcRequest {
     ReorderBotFolders {
         folder_ids: Vec<String>,
     },
+    /// Gracefully restarts a bot session (or Home session when `session_id` is `None`),
+    /// preserving conversation history via `--resume` and applying the bot's latest config
+    /// (tag 114, owner-only).
+    RestartBotSession {
+        bot_id: BotId,
+        #[serde(default)]
+        session_id: Option<SessionId>,
+    },
 }
 
 impl BotRpcRequest {
@@ -1800,6 +1808,11 @@ impl fmt::Debug for BotRpcRequest {
             Self::ReorderBotFolders { folder_ids } => f
                 .debug_struct("ReorderBotFolders")
                 .field("folder_ids", folder_ids)
+                .finish(),
+            Self::RestartBotSession { bot_id, session_id } => f
+                .debug_struct("RestartBotSession")
+                .field("bot_id", bot_id)
+                .field("session_id", session_id)
                 .finish(),
         }
     }

@@ -4077,6 +4077,49 @@ impl BotRuntime {
             .is_some_and(|b| &b.bot_id == bot_id)
     }
 
+    /// Resolves the session to restart for `bot_id`: validates an explicit `session_id`, or
+    /// picks the bot's live/latest dormant Home session. Returns `(Some(old_sid), kind)` when a
+    /// session exists to restart, or `(None, BotSessionKind::Home)` when a fresh Home session
+    /// should be launched.
+    pub(crate) fn resolve_restart_target(
+        &self,
+        registry: &Registry,
+        bot: &BotConfig,
+        requested: Option<SessionId>,
+    ) -> Result<(Option<SessionId>, BotSessionKind), String> {
+        if let Some(sid) = requested {
+            let found = lock(&self.inner.sessions)
+                .get(&sid)
+                .map(|b| (b.bot_id.clone(), b.kind, b.created_at_ms));
+            let Some((owner, kind, created_at_ms)) = found else {
+                return Err(format!(
+                    "session {} is not bound to bot {}",
+                    sid.0,
+                    bot.id.as_str()
+                ));
+            };
+            if owner != bot.id || !session_belongs_to_bot(bot.created_at_ms, created_at_ms) {
+                return Err(format!(
+                    "session {} is not bound to bot {}",
+                    sid.0,
+                    bot.id.as_str()
+                ));
+            }
+            return Ok((Some(sid), kind));
+        }
+        if let Some(live_sid) =
+            self.live_session_for_bot_since(registry, &bot.id, bot.created_at_ms)
+        {
+            return Ok((Some(live_sid), BotSessionKind::Home));
+        }
+        if let Some(dormant_sid) =
+            self.dormant_home_session_for_bot_since(registry, &bot.id, bot.created_at_ms)
+        {
+            return Ok((Some(dormant_sid), BotSessionKind::Home));
+        }
+        Ok((None, BotSessionKind::Home))
+    }
+
     /// Stops a single bot PTY session.
     pub fn stop_session(
         &self,
