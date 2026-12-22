@@ -1032,17 +1032,11 @@ fn allowlist_keeps_choice(
     family: Option<&str>,
     resolved_main_id: Option<&str>,
 ) -> bool {
-    let claude_prefix = family.map(|fam| format!("claude-{}-", fam.to_ascii_lowercase()));
     allowed.iter().any(|entry| {
         let trimmed = entry.trim();
         trimmed.eq_ignore_ascii_case(id)
             || resolved_main_id.is_some_and(|mid| trimmed.eq_ignore_ascii_case(mid))
             || family.is_some_and(|fam| trimmed.eq_ignore_ascii_case(fam))
-            || claude_prefix.as_deref().is_some_and(|prefix| {
-                trimmed
-                    .get(..prefix.len())
-                    .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-            })
     })
 }
 
@@ -1456,6 +1450,7 @@ fn footer_confirms_target(
     before_footer: Option<&(String, String)>,
     screen: &Screen,
     target: &ClaudeTarget,
+    require_exact_label: bool,
 ) -> bool {
     if target.id == "default" {
         return false;
@@ -1468,7 +1463,9 @@ fn footer_confirms_target(
     {
         return false;
     }
-    if target.is_native_alias {
+    if require_exact_label {
+        after_label.eq_ignore_ascii_case(&target.friendly_label)
+    } else if target.is_native_alias {
         after_model == target.id
     } else {
         after_model == target.id
@@ -1487,6 +1484,19 @@ fn set_model(context: &Context, tap: &Tap, working: bool, id: &str) -> io::Resul
         return Err(io::Error::other(WAIT));
     }
     let before_footer = observe_footer(&before).map(|(m, l, _)| (m, l));
+    let same_family_version_upgrade = target.is_native_alias
+        && target.id != "default"
+        && before_footer.as_ref().is_some_and(|(bm, bl)| {
+            bm == &target.id
+                && extract_label_version(bl).is_some()
+                && extract_label_version(&target.friendly_label).is_some()
+                && !bl.eq_ignore_ascii_case(&target.friendly_label)
+        });
+    let effective_confirm_label = if same_family_version_upgrade {
+        target.friendly_label.as_str()
+    } else {
+        confirm_label
+    };
     let before_manual = needs_manual_confirm(&before);
     let command = format!("/model {}", target.id);
     let (revision, seq) = super::command_waiting(
@@ -1500,7 +1510,7 @@ fn set_model(context: &Context, tap: &Tap, working: bool, id: &str) -> io::Resul
     )?;
     let dialog_target = CacheDialog::Model {
         id: &target.id,
-        label: confirm_label,
+        label: effective_confirm_label,
     };
     let mut dialog_confirmed = false;
     let mut deadline = Instant::now() + CONFIRM;
@@ -1519,16 +1529,42 @@ fn set_model(context: &Context, tap: &Tap, working: bool, id: &str) -> io::Resul
             continue;
         }
         let fresh = native::fresh_text(tap, seq);
-        if composer(&screen, None)
-            && (confirmed(&fresh, &target.id, confirm_label)
-                || footer_confirms_target(before_footer.as_ref(), &screen, &target))
-        {
-            return Ok(json!({
-                "applied": true,
-                "supported": true,
-                "model": target.id,
-                "label": target.friendly_label,
-            }));
+        if composer(&screen, None) {
+            if confirmed(&fresh, &target.id, effective_confirm_label)
+                || footer_confirms_target(
+                    before_footer.as_ref(),
+                    &screen,
+                    &target,
+                    same_family_version_upgrade,
+                )
+            {
+                let applied_label = observe_footer(&screen)
+                    .filter(|(m, _, _)| {
+                        target.id == "default"
+                            || m == &target.id
+                            || infer_family_from_id(&target.id).as_deref() == Some(m.as_str())
+                    })
+                    .map_or_else(|| target.friendly_label.clone(), |(_, l, _)| l);
+                return Ok(json!({
+                    "applied": true,
+                    "supported": true,
+                    "model": target.id,
+                    "label": applied_label,
+                }));
+            }
+            if same_family_version_upgrade
+                && let Some((_, before_label)) = before_footer.as_ref()
+                && confirmed(&fresh, &target.id, before_label)
+            {
+                return Ok(json!({
+                    "applied": false,
+                    "supported": true,
+                    "reason": format!(
+                        "This running Claude session is still on {before_label}. Restart the session to switch to {}.",
+                        target.friendly_label
+                    ),
+                }));
+            }
         }
         if (!before_manual && needs_manual_confirm(&screen))
             || native::contains_phrase(&fresh, "uses usage credits and needs a one-time consent")

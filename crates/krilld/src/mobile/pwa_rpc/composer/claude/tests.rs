@@ -1136,4 +1136,129 @@ mod pty_tests {
         session.wait().unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn allowlist_pinned_older_version_does_not_leak_newer_main_alias() {
+        let root = std::env::temp_dir().join(format!(
+            "krill-claude-allowlist-pin-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let catalog_dir = root.join("cache/model-catalog");
+        std::fs::create_dir_all(&catalog_dir).unwrap();
+        std::fs::write(
+            catalog_dir.join("acct-cc.json"),
+            r#"{
+                "version": 2,
+                "fetchedAt": 1797896428680,
+                "catalog": {
+                    "surface": "cc",
+                    "config": {
+                        "id": "cc",
+                        "models": [
+                            {"id": "claude-opus-5-6", "name": "Opus 5.6", "section": "main", "runtime": {"family": "opus"}},
+                            {"id": "claude-opus-5-5", "name": "Opus 5.5", "section": "overflow", "runtime": {"family": "opus"}}
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("settings.json"),
+            r#"{"availableModels":["claude-opus-5-5"]}"#,
+        )
+        .unwrap();
+        let ctx = Context {
+            home: root.clone(),
+            cwd: root.clone(),
+            agent: "claude".into(),
+            config: Some(root.clone()),
+            env: BTreeMap::new(),
+        };
+        let choices = resolved_choices(&ctx);
+        assert!(
+            choices
+                .iter()
+                .any(|c| c.id == "claude-opus-5-5" && c.label == "Opus 5.5"),
+            "pinned older model must stay selectable: {choices:?}"
+        );
+        assert!(
+            !choices.iter().any(|c| c.id == "opus"),
+            "pinning claude-opus-5-5 must not leak the newer opus (Opus 5.6) alias: {choices:?}"
+        );
+        assert_eq!(
+            resolve_target_model(&ctx, None, "claude-opus-5-6")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn set_model_same_family_upgrade_does_not_false_confirm_old_version() {
+        let root = std::env::temp_dir().join(format!(
+            "krill-claude-old-proc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let catalog_dir = root.join("cache/model-catalog");
+        std::fs::create_dir_all(&catalog_dir).unwrap();
+        std::fs::write(
+            catalog_dir.join("acct-cc.json"),
+            r#"{
+                "version": 2,
+                "fetchedAt": 1797896428680,
+                "catalog": {
+                    "surface": "cc",
+                    "config": {
+                        "id": "cc",
+                        "models": [
+                            {"id": "claude-opus-5-6", "name": "Opus 5.6", "section": "main", "runtime": {"family": "opus"}},
+                            {"id": "claude-opus-5-5", "name": "Opus 5.5", "section": "overflow", "runtime": {"family": "opus"}}
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let ctx = Context {
+            home: root.clone(),
+            cwd: root.clone(),
+            agent: "claude".into(),
+            config: Some(root.clone()),
+            env: BTreeMap::new(),
+        };
+        let (session, mut user) = pty_fixture(947);
+        let responder = std::thread::spawn(move || {
+            read_bytes(&mut user, b"/model opus");
+            user.write_all(b"\x1b[3;1H\x1b[2K\xe2\x9d\xaf\xc2\xa0/model opus")
+                .unwrap();
+            read_bytes(&mut user, b"\r");
+            let kept_old = format!(
+                "\x1b[2J\x1b[HClaude Code v2.1.353\r\n  Kept model as Opus 5.5\r\n{RULE}\r\n❯\u{a0}\r\n{RULE}\r\n  Opus 5.5 · medium\x1b[4;3H"
+            );
+            user.write_all(kept_old.as_bytes()).unwrap();
+            user
+        });
+        let result = set_model(&ctx, &session.tap(), false, "opus").unwrap();
+        assert_eq!(result["applied"], false);
+        assert!(
+            result["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("Opus 5.5") && r.contains("Opus 5.6")),
+            "pre-update process keeping Opus 5.5 must explain restart needed: {result}"
+        );
+        let user = responder.join().unwrap();
+        drop(user);
+        session.wait().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
