@@ -8818,7 +8818,11 @@ fn chat8_paused_and_exited_sessions_block_submit_preserve_draft_and_show_exited_
     let started: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let started_ref = Arc::clone(&started);
     let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| {
-        if let BotRpcRequest::StartBotSession { bot_id, .. } = req {
+        let inner = match req {
+            BotRpcRequest::WithCapabilities { request, .. } => request.as_ref(),
+            other => other,
+        };
+        if let BotRpcRequest::StartBotSession { bot_id, .. } = inner {
             started_ref.lock().unwrap().push(bot_id.as_str().to_owned());
             return Ok(BotRpcResponse::SessionStarted {
                 bot_id: bot_id.clone(),

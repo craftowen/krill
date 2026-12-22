@@ -937,7 +937,6 @@ enum PromptMode {
     #[default]
     Normal,
     Steer,
-    Parallel,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1336,6 +1335,8 @@ enum Action {
         session_id: Option<u64>,
         #[serde(default)]
         force_new: bool,
+        #[serde(default)]
+        new_chat: Option<bool>,
     },
     #[serde(rename = "bots.chat.rename")]
     BotsChatRename {
@@ -1350,35 +1351,56 @@ enum Action {
     },
     #[serde(rename = "bots.chat.parallel_turns")]
     BotsChatParallelTurns {
+        #[serde(default)]
+        #[expect(dead_code, reason = "deprecated compat field ignored on server")]
         bot_id: String,
         #[serde(default)]
+        #[expect(dead_code, reason = "deprecated compat field ignored on server")]
         home_session_id: Option<u64>,
         #[serde(default)]
+        #[expect(dead_code, reason = "deprecated compat field ignored on server")]
         include_finished: bool,
     },
     #[serde(rename = "bots.chat.parallel_cancel")]
     BotsChatParallelCancel {
+        #[serde(default)]
+        #[expect(dead_code, reason = "deprecated compat field ignored on server")]
         bot_id: String,
+        #[serde(default)]
+        #[expect(dead_code, reason = "deprecated compat field ignored on server")]
         turn_id: String,
     },
     #[serde(rename = "bots.chat.parallel_followup")]
     BotsChatParallelFollowUp {
+        #[serde(default)]
+        #[expect(dead_code, reason = "deprecated compat field ignored on server")]
         bot_id: String,
+        #[serde(default)]
+        #[expect(dead_code, reason = "deprecated compat field ignored on server")]
         turn_id: String,
+        #[serde(default)]
+        #[expect(dead_code, reason = "deprecated compat field ignored on server")]
         prompt: String,
     },
     #[serde(rename = "bots.worker_config.update")]
     BotsWorkerConfigUpdate {
+        #[serde(default)]
+        #[expect(dead_code, reason = "deprecated compat field ignored on server")]
         bot_id: String,
         #[serde(default)]
+        #[expect(dead_code, reason = "deprecated compat field ignored on server")]
         worker_model: Option<String>,
         #[serde(default)]
+        #[expect(dead_code, reason = "deprecated compat field ignored on server")]
         clear_worker_model: bool,
         #[serde(default)]
+        #[expect(dead_code, reason = "deprecated compat field ignored on server")]
         worker_effort: Option<String>,
         #[serde(default)]
+        #[expect(dead_code, reason = "deprecated compat field ignored on server")]
         clear_worker_effort: bool,
         #[serde(default)]
+        #[expect(dead_code, reason = "deprecated compat field ignored on server")]
         parallel_turns_enabled: Option<bool>,
     },
     #[serde(rename = "bots.items")]
@@ -2250,20 +2272,9 @@ fn decorate_chat_page(
     let state_str = agent_state_label(registry.session_agent_state(session_id));
     let bot_info = registry.bots_if_configured().and_then(|mgr| {
         let bid = mgr.bot_id_for_session_in(registry, session_id)?;
-        let is_home = mgr.is_bot_home_session(session_id);
-        let parallel_enabled = is_home
-            && mgr
-                .store()
-                .get_bot(&bid)
-                .ok()
-                .flatten()
-                .is_some_and(|b| b.parallel_turns_enabled);
-        let parallel_turns = if is_home {
-            mgr.list_bot_parallel_turns(registry, &bid, Some(session_id), true)
-        } else {
-            Vec::new()
-        };
-        Some((bid, is_home, parallel_enabled, parallel_turns))
+        let is_home =
+            mgr.runtime().session_kind(session_id) == Some(krill_proto::bots::BotSessionKind::Home);
+        Some((bid, is_home))
     });
     let bot_notes =
         include_bot_notes.then(|| collect_bot_chat_notes(registry, session_id, cleared_at_ms));
@@ -2272,19 +2283,10 @@ fn decorate_chat_page(
         if let Some(ms) = cleared_at_ms {
             object.insert("cleared_at_ms".into(), ms.into());
         }
-        if let Some((ref bid, is_home, parallel_enabled, ref parallel_turns)) = bot_info {
+        if let Some((ref bid, is_home)) = bot_info {
             object.insert("bot_id".into(), bid.as_str().into());
             if is_home {
                 object.insert("is_bot_home".into(), Value::Bool(true));
-                object.insert(
-                    "parallel_turns_enabled".into(),
-                    Value::Bool(parallel_enabled),
-                );
-                if !parallel_turns.is_empty()
-                    && let Ok(val) = serde_json::to_value(parallel_turns)
-                {
-                    object.insert("parallel_turns".into(), val);
-                }
             }
         }
         if let Some(Some(notes)) = bot_notes {
@@ -2868,14 +2870,7 @@ impl Backend {
                         Some((reg, bots, bot_id))
                     })
                 };
-                let parallel_home_busy = mode == PromptMode::Parallel
-                    && bot_binding.as_ref().is_some_and(|(reg, bots, _)| {
-                        bots.is_home_busy_for_parallel(reg, SessionId(session))
-                    });
-                if clear_cmd.is_none()
-                    && !parallel_home_busy
-                    && mode != PromptMode::Steer
-                    && !send_text.trim().is_empty()
+                if clear_cmd.is_none() && mode != PromptMode::Steer && !send_text.trim().is_empty()
                 {
                     self.flush_pending_model_before_prompt(session);
                 }
@@ -2909,18 +2904,6 @@ impl Backend {
                     } else {
                         self.send_prompt(session, send_text).map(|()| None)
                     }
-                } else if parallel_home_busy && let Some((reg, bots, bot_id)) = bot_binding {
-                    let parallel_res = bots
-                        .send_bot_parallel_turn(&reg, &bot_id, SessionId(session), send_text)
-                        .map_err(map_bot_err);
-                    if parallel_res.is_err() {
-                        for path in saved_paths {
-                            fs::remove_file(path).ok();
-                        }
-                    }
-                    let turn = parallel_res?;
-                    let turn_val = serde_json::to_value(&turn).map_err(|_| invalid())?;
-                    return Ok(json!({"sent": true, "parallel_turn": turn_val}));
                 } else if let Some((reg, bots, bot_id)) = bot_binding {
                     self.ensure_not_agy_auth_screen(session).and_then(|()| {
                         bots.deliver_or_resume_owner_prompt_in(
@@ -3723,6 +3706,7 @@ impl Backend {
                 prompt,
                 session_id,
                 force_new,
+                new_chat,
             } => {
                 self.ensure_bots_active()?;
                 let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
@@ -3736,9 +3720,10 @@ impl Backend {
                 let prompt_is_non_empty = prompt
                     .as_deref()
                     .is_some_and(|text| !text.trim().is_empty());
+                let open_side_chat = new_chat == Some(true);
                 let mut fallback_force_new = force_new;
                 let mut clear_fallback_cwd = false;
-                if let Some(target_sid) = session_id {
+                if !open_side_chat && let Some(target_sid) = session_id {
                     let registry = self.registry.upgrade().ok_or_else(invalid)?;
                     let mgr = registry.bots().map_err(io::Error::other)?;
                     match mgr.open_specific_bot_session_in(
@@ -3789,7 +3774,7 @@ impl Backend {
                 } else {
                     cwd
                 };
-                let reuse_home = !fallback_force_new && effective_cwd.is_none();
+                let reuse_home = !open_side_chat && !fallback_force_new && effective_cwd.is_none();
                 let mut request = krill_proto::bots::BotRpcRequest::StartBotSession {
                     bot_id,
                     cwd: effective_cwd,
@@ -3859,87 +3844,17 @@ impl Backend {
                     _ => Err(invalid()),
                 }
             }
-            Action::BotsChatParallelTurns {
-                bot_id,
-                home_session_id,
-                include_finished,
-            } => {
+            Action::BotsChatParallelTurns { .. } => {
                 self.ensure_bots_active()?;
-                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
-                match self.bot_rpc(krill_proto::bots::BotRpcRequest::ListBotParallelTurns {
-                    bot_id,
-                    home_session_id: home_session_id.filter(|&id| id > 0).map(SessionId),
-                    include_finished,
-                })? {
-                    krill_proto::bots::BotRpcResponse::ParallelTurns(turns) => {
-                        let val = serde_json::to_value(&turns).map_err(|_| invalid())?;
-                        Ok(json!({"parallel_turns": val}))
-                    }
-                    _ => Err(invalid()),
-                }
+                Ok(json!({"turns": []}))
             }
-            Action::BotsChatParallelCancel { bot_id, turn_id } => {
+            Action::BotsChatParallelCancel { .. }
+            | Action::BotsChatParallelFollowUp { .. }
+            | Action::BotsWorkerConfigUpdate { .. } => {
                 self.ensure_bots_active()?;
-                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
-                let turn_id = validate_bot_text(turn_id.trim(), 128, false, false)?;
-                match self.bot_rpc(krill_proto::bots::BotRpcRequest::CancelBotParallelTurn {
-                    bot_id,
-                    turn_id,
-                })? {
-                    krill_proto::bots::BotRpcResponse::ParallelTurn(turn) => {
-                        let val = serde_json::to_value(&*turn).map_err(|_| invalid())?;
-                        Ok(json!({"ok": true, "parallel_turn": val}))
-                    }
-                    _ => Err(invalid()),
-                }
-            }
-            Action::BotsChatParallelFollowUp {
-                bot_id,
-                turn_id,
-                prompt,
-            } => {
-                self.ensure_bots_active()?;
-                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
-                let turn_id = validate_bot_text(turn_id.trim(), 128, false, false)?;
-                let prompt = validate_bot_text(prompt.trim(), 16_384, false, true)?;
-                match self.bot_rpc(
-                    krill_proto::bots::BotRpcRequest::SendBotParallelTurnFollowUp {
-                        bot_id,
-                        turn_id,
-                        prompt,
-                    },
-                )? {
-                    krill_proto::bots::BotRpcResponse::ParallelTurn(turn) => {
-                        let val = serde_json::to_value(&*turn).map_err(|_| invalid())?;
-                        Ok(json!({"ok": true, "parallel_turn": val}))
-                    }
-                    _ => Err(invalid()),
-                }
-            }
-            Action::BotsWorkerConfigUpdate {
-                bot_id,
-                worker_model,
-                clear_worker_model,
-                worker_effort,
-                clear_worker_effort,
-                parallel_turns_enabled,
-            } => {
-                self.ensure_bots_active()?;
-                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
-                match self.bot_rpc(krill_proto::bots::BotRpcRequest::UpdateBotWorkerConfig {
-                    bot_id,
-                    worker_model,
-                    clear_worker_model,
-                    worker_effort,
-                    clear_worker_effort,
-                    parallel_turns_enabled,
-                })? {
-                    krill_proto::bots::BotRpcResponse::Bot(bot) => {
-                        let val = serde_json::to_value(&*bot).map_err(|_| invalid())?;
-                        Ok(json!({"ok": true, "bot": val}))
-                    }
-                    _ => Err(invalid()),
-                }
+                Err(io::Error::other(
+                    "parallel turns removed; use standard chat steer/queue or side chats",
+                ))
             }
             Action::BotsItems {
                 bot_id,
@@ -16044,11 +15959,11 @@ value = "{}"
 
     #[test]
     #[cfg(unix)]
-    fn mobile_prompt_parallel_mode_falls_through_to_home_when_idle() {
+    fn mobile_legacy_parallel_actions_and_new_chat_open_contract() {
         use krill_proto::bots::{BotRpcRequest, BotRpcResponse, BotSessionKind, CreateBotParams};
 
         let dir = std::env::temp_dir().join(format!(
-            "mk-pwa-parallel-idle-{}-{}",
+            "mk-pwa-orca-parity-{}-{}",
             std::process::id(),
             unix_ms()
         ));
@@ -16059,9 +15974,9 @@ value = "{}"
         let bot = match mgr.handle_rpc(
             &registry,
             BotRpcRequest::CreateBot(Box::new(CreateBotParams {
-                name: "IdleHomeBot".to_owned(),
+                name: "SideChatBot".to_owned(),
                 agent_id: "claude".to_owned(),
-                description: "Tests idle Home fallthrough".to_owned(),
+                description: "Tests legacy parallel and new_chat contract".to_owned(),
                 emoji: None,
                 avatar: None,
                 model: None,
@@ -16095,34 +16010,62 @@ value = "{}"
                 proto_min: 1,
                 proto_max: 1,
                 features: ipc::FEATURES,
-                build: "parallel-idle-test".into(),
+                build: "orca-parity-test".into(),
                 instance_id: 1,
             },
         );
 
-        let res: Value = serde_json::from_str(
+        let listed: Value = serde_json::from_str(
             &backend.request(
                 &json!({
-                    "action": "prompt",
-                    "session": sid.0,
-                    "text": "안녕하세요",
-                    "mode": "parallel",
+                    "action": "bots.chat.parallel_turns",
+                    "bot_id": bot.id.as_str(),
                 })
                 .to_string(),
             ),
         )
         .unwrap();
-        assert_eq!(res["ok"], true, "{res}");
-        assert_eq!(res["data"]["sent"], true, "{res}");
-        assert!(
-            res["data"].get("parallel_turn").is_none(),
-            "idle Home must fall through to normal Home delivery with no parallel_turn key: {res}"
-        );
-        assert!(
-            mgr.parallel_turns()
-                .list_turns(&bot.id, Some(sid), true)
-                .is_empty(),
-            "no parallel turn should be reserved when Home is idle"
+        assert_eq!(listed["ok"], true, "{listed}");
+        assert_eq!(listed["data"]["turns"], json!([]));
+
+        for payload in [
+            json!({
+                "action": "bots.chat.parallel_cancel",
+                "bot_id": bot.id.as_str(),
+                "turn_id": "pt-1",
+            }),
+            json!({
+                "action": "bots.chat.parallel_followup",
+                "bot_id": bot.id.as_str(),
+                "turn_id": "pt-1",
+                "prompt": "follow up",
+            }),
+            json!({
+                "action": "bots.worker_config.update",
+                "bot_id": bot.id.as_str(),
+                "parallel_turns_enabled": false,
+            }),
+        ] {
+            let res: Value = serde_json::from_str(&backend.request(&payload.to_string())).unwrap();
+            assert_eq!(res["ok"], false, "{res}");
+        }
+
+        // Passing `new_chat: true` bypasses `BOTS_REUSE_HOME_CAPABILITY` instead of returning Home.
+        let side: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.chat.open",
+                    "bot_id": bot.id.as_str(),
+                    "session_id": sid.0,
+                    "new_chat": true,
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            side["ok"], false,
+            "without holder, new_chat must attempt spawn instead of reusing Home: {side}"
         );
 
         mgr.shutdown();

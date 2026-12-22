@@ -4871,7 +4871,7 @@ root.append(screen);
 const pendingTab = ctx.state?.ui?.botPendingTab || null;
 if (ctx.state?.ui) ctx.state.ui.botPendingTab = null;
 let panelOpen = false;
-let panelTab = ["work", "automations", "settings"].includes(pendingTab) ? pendingTab : "work";
+let panelTab = pendingTab === "settings" ? "settings" : "items";
 let bot = null;
 let allBots = [];
 let allItems = [];
@@ -4923,13 +4923,17 @@ const busyConnectors = new Set();
 let connectorsReloadBusy = false;
 // Persistent Bot Panel Bottom Sheet containers so background load()/draw() preserves focus, drafts, and scroll.
 const panelWrap = el("div", undefined, "bot-panel-sheet");
+const panelHeaderRow = el("div", undefined, "bot-panel-head");
+panelHeaderRow.style.display = "flex";
+panelHeaderRow.style.alignItems = "center";
+panelHeaderRow.style.gap = "8px";
 const panelTabsEl = el("div", undefined, "bot-seg-tabs bot-panel-tabs");
+panelTabsEl.style.flex = "1";
 panelTabsEl.setAttribute("role", "tablist");
 const panelTabButtons = new Map();
 for (const [id, lbl, isErr] of [
-["work", t("Work"), false],
-["automations", t("Automations"), true],
-["settings", t("Settings"), false],
+["items", t("Items"), false],
+["chats", t("Chats"), false],
 ]) {
 const b = button(
 "",
@@ -4940,8 +4944,7 @@ savedPanelScrollTop = 0;
 panelBody.scrollTop = 0;
 panelBody.scrollLeft = 0;
 }
-if (id === "work") markItemsOpenedIfNeeded();
-if (id === "settings" && !soulLoaded && !soulLoading) loadDocs();
+if (id === "items") markItemsOpenedIfNeeded();
 renderBotPanel();
 },
 "bot-seg-tab",
@@ -4956,6 +4959,25 @@ b.append(labelSpan, badgeSpan);
 panelTabButtons.set(id, { btn: b, badge: badgeSpan });
 panelTabsEl.append(b);
 }
+const panelSettingsBtn = button(
+t("Settings"),
+() => {
+if (panelTab === "settings") {
+panelTab = "items";
+} else {
+panelTab = "settings";
+if (!soulLoaded && !soulLoading) loadDocs();
+}
+savedPanelScrollTop = 0;
+panelBody.scrollTop = 0;
+panelBody.scrollLeft = 0;
+renderBotPanel();
+},
+"icon-button bot-panel-settings-btn",
+"settings",
+);
+panelSettingsBtn.dataset.botTab = "settings";
+panelHeaderRow.append(panelTabsEl, panelSettingsBtn);
 const panelBody = el("div", undefined, "bot-panel-body");
 panelBody.addEventListener(
 "scroll",
@@ -4964,7 +4986,7 @@ if (panelOpen) savedPanelScrollTop = panelBody.scrollTop || 0;
 },
 { passive: true, signal: ctx.signal },
 );
-panelWrap.append(panelTabsEl, panelBody);
+panelWrap.append(panelHeaderRow, panelBody);
 // Persistent sections/inputs in Bot Panel so background draw() preserves focus, cursor, scroll, and drafts.
 const accessCtrl = createAccessSection(ctx, t);
 const itemSec = el("section", undefined, "bots-section");
@@ -5810,7 +5832,6 @@ const target = botSessions.find((s) => Number(s.session_id) === Number(wantSid))
 if (!target) return true;
 return !target.link_id && (!target.kind || target.kind === "home");
 },
-parallelTurnsEnabled: () => bot?.parallel_turns_enabled !== false,
 getBotItems: () => items,
 onBotItemUpdated: (updated) => {
 if (!updated?.uid) return;
@@ -5902,6 +5923,7 @@ const hasResumeSid =
 Number.isSafeInteger(resumeSid) &&
 resumeSid > 0;
 const forceNew = Boolean(startOpts?.forceNew);
+const newChat = Boolean(startOpts?.newChat);
 const resumeSess = hasResumeSid
 ? botSessions.find((s) => Number(s.session_id) === resumeSid) ||
 allBotSessions.find((s) => Number(s.session_id) === resumeSid) ||
@@ -5918,8 +5940,9 @@ try {
 res = await ctx.rpc({
 action: "bots.chat.open",
 bot_id: botId,
-...(hasResumeSid ? { session_id: resumeSid } : {}),
+...(!newChat && hasResumeSid ? { session_id: resumeSid } : {}),
 ...(forceNew ? { force_new: true } : {}),
+...(newChat ? { new_chat: true } : {}),
 ...(promptText ? { prompt: promptText } : {}),
 });
 } catch (openErr) {
@@ -6470,61 +6493,7 @@ modelSelect.setAttribute("aria-label", t("Model"));
 const effortLabel = el("label", t("Effort"), "sheet-field-label");
 const effortSelect = el("select");
 effortSelect.setAttribute("aria-label", t("Effort"));
-const parallelCheck = el("input");
-parallelCheck.type = "checkbox";
-parallelCheck.checked = bot.parallel_turns_enabled !== false;
-parallelCheck.setAttribute("aria-label", t("Home chat parallel turns"));
-const parallelRow = el("label", undefined, "sheet-toggle-row");
-parallelRow.append(el("span", t("Home chat parallel turns")), parallelCheck);
-const workerModelLabel = el("label", t("Worker model (Tier 2)"), "sheet-field-label");
-const workerModelSelect = el("select");
-workerModelSelect.setAttribute("aria-label", t("Worker model (Tier 2)"));
-const workerEffortLabel = el("label", t("Worker effort"), "sheet-field-label");
-const workerEffortSelect = el("select");
-workerEffortSelect.setAttribute("aria-label", t("Worker effort"));
-let userTouchedWorkerModel = false;
 const EFFORT_LABEL = BOT_EFFORT_LABEL;
-const fillWorkerEfforts = (agentId, selected, modelVal = "", listItems = []) => {
-const canon = canonicalBotAgent(agentId);
-const allowed = allowedEffortsForAgent(canon);
-workerEffortSelect.replaceChildren();
-if (!allowed) {
-workerEffortLabel.hidden = workerEffortSelect.hidden = workerEffortSelect.disabled = true;
-workerEffortSelect.value = "";
-return;
-}
-workerEffortLabel.hidden = workerEffortSelect.hidden = workerEffortSelect.disabled = false;
-const agyConstrained = canon === "agy" && modelVal ? agyFamilyEfforts(modelVal, listItems) : null;
-const levels = agyConstrained || allowed;
-for (const lvl of levels) {
-const opt = el("option", t(EFFORT_LABEL[lvl] || lvl));
-opt.value = lvl;
-workerEffortSelect.append(opt);
-}
-workerEffortSelect.value = levels.includes(selected) ? selected : "";
-};
-const fillWorkerModels = (canon, listItems, wantModel, wantEffort) => {
-workerModelSelect.replaceChildren();
-const d = el("option", t("Use bot default model"));
-d.value = "";
-workerModelSelect.append(d);
-const ids = new Set([""]);
-for (const m of listItems) {
-if (!m?.id || ids.has(m.id)) continue;
-ids.add(m.id);
-const opt = el("option", m.label || m.id);
-opt.value = m.id;
-workerModelSelect.append(opt);
-}
-const resolved = wantModel ? resolveBotModelChoiceId(canon, wantModel, wantEffort, listItems) : "";
-if (resolved && !ids.has(resolved)) {
-const curOpt = el("option", formatBotModelSlug(resolved));
-curOpt.value = resolved;
-workerModelSelect.append(curOpt);
-}
-workerModelSelect.value = resolved || "";
-fillWorkerEfforts(canon, wantEffort || "", workerModelSelect.value, listItems);
-};
 const fillEfforts = (agentId, selected, modelVal = "", listItems = []) => {
 const canon = canonicalBotAgent(agentId);
 const allowed = allowedEffortsForAgent(canon);
@@ -6585,12 +6554,6 @@ const parsed = stripAgyEffortSuffix(modelSelect.value || "");
 const effTarget = wantEffort || parsed.effort || "";
 fillEfforts(canon, effTarget, modelSelect.value, listItems);
 }
-fillWorkerModels(
-canon,
-listItems,
-userTouchedWorkerModel ? workerModelSelect.value : (agentId === curAgent ? bot.worker_model || "" : ""),
-userTouchedWorkerModel ? workerEffortSelect.value : (agentId === curAgent ? bot.worker_effort || "" : ""),
-);
 };
 const cachedList = getBotModelCatalogEntry(canon)?.items;
 if (cachedList?.length) {
@@ -6630,22 +6593,11 @@ userTouchedModel ? effortSelect.value : selectedEffort,
 };
 fillModels(curAgent, bot.model || "", bot.effort || "");
 fillEfforts(curAgent, bot.effort || "", modelSelect.value, currentModelItems);
-fillWorkerModels(curAgent, currentModelItems, bot.worker_model || "", bot.worker_effort || "");
 agentSelect.addEventListener("change", () => {
 userTouchedModel = false;
-userTouchedWorkerModel = false;
 const next = agentSelect.value || "claude";
 fillModels(next, "", "");
 fillEfforts(next, "");
-fillWorkerModels(next, [], "", "");
-});
-workerModelSelect.addEventListener("change", () => {
-userTouchedWorkerModel = true;
-const activeAgent = agentSelect.value || "claude";
-fillWorkerEfforts(activeAgent, workerEffortSelect.value || "", workerModelSelect.value || "", currentModelItems);
-});
-workerEffortSelect.addEventListener("change", () => {
-userTouchedWorkerModel = true;
 });
 modelSelect.addEventListener("change", () => {
 userTouchedModel = true;
@@ -6683,9 +6635,6 @@ async () => {
 const nextAgent = agentSelect.value || "claude";
 const nextModel = modelSelect.value || "";
 const nextEffort = allowedEffortsForAgent(nextAgent) ? effortSelect.value || "" : "";
-const nextWorkerModel = workerModelSelect.value || "";
-const nextWorkerEffort = allowedEffortsForAgent(nextAgent) ? workerEffortSelect.value || "" : "";
-const nextParallel = Boolean(parallelCheck.checked);
 const agentChanged = nextAgent !== curAgent;
 const res = await ctx.rpc({
 action: "bots.update",
@@ -6695,16 +6644,6 @@ agent_id: nextAgent,
 ...(nextEffort ? { effort: nextEffort } : { clear_effort: true }),
 });
 if (res?.bot) bot = res.bot;
-try {
-const wRes = await ctx.rpc({
-action: "bots.worker_config.update",
-bot_id: botId,
-...(nextWorkerModel ? { worker_model: nextWorkerModel } : { clear_worker_model: true }),
-...(nextWorkerEffort ? { worker_effort: nextWorkerEffort } : { clear_worker_effort: true }),
-parallel_turns_enabled: nextParallel,
-});
-if (wRes?.bot) bot = wRes.bot;
-} catch {}
 if (!sheetSignal?.aborted) ctx.closeSheet?.();
 if (agentChanged && !bot?.paused) {
 const refusal = await ensureBotHomeChat(ctx, t, botId);
@@ -6732,11 +6671,6 @@ el("label", t("Model"), "sheet-field-label"),
 modelSelect,
 effortLabel,
 effortSelect,
-parallelRow,
-workerModelLabel,
-workerModelSelect,
-workerEffortLabel,
-workerEffortSelect,
 saveBtn,
 );
 body.append(form);
@@ -7318,6 +7252,19 @@ dormGrp.append(row);
 body.append(dormGrp);
 }
 const actionsGrp = el("div", undefined, "sheet-group");
+if (!bot?.paused) {
+actionsGrp.append(
+button(
+t("New chat"),
+() => {
+ctx.closeSheet?.();
+return startOrOpenBotChat(undefined, { newChat: true });
+},
+"sheet-action provider",
+"plus",
+),
+);
+}
 if (!bot?.paused && !live.some(isHomeBotSession)) {
 actionsGrp.append(
 button(
@@ -7362,6 +7309,12 @@ if (activeExited && !bot?.paused) {
 actions.push({
 label: t("Resume chat"),
 action: () => startOrOpenBotChat(undefined, { sessionId: curSid }),
+});
+}
+if (!bot?.paused) {
+actions.push({
+label: t("New chat"),
+action: () => startOrOpenBotChat(undefined, { newChat: true }),
 });
 }
 if (onSecondary && !bot?.paused) {
@@ -7428,11 +7381,67 @@ action: () => openBotPanelSheet("settings"),
 });
 ctx.sheet(bot?.name || botId, actions, headerSub.textContent || "");
 }
+function renderChatsNodes() {
+const nodes = [];
+if (!ready()) nodes.push(el("p", t("Reconnect to manage bots."), "muted bots-offline-hint"));
+const live = liveBotSessions();
+const dormant = dormantUserChats();
+const sec = el("section", undefined, "bots-section");
+const head = el("div", undefined, "home-section-heading");
+const newChatBtn = button(`+ ${t("New chat")}`, () => {
+ctx.closeSheet?.();
+return startOrOpenBotChat(undefined, { newChat: true });
+}, "filter-chip");
+newChatBtn.disabled = !ready() || !!bot?.paused;
+head.append(el("h2", t("Chats"), "section-title"), el("small", String(live.length + dormant.length), "muted"), newChatBtn);
+sec.append(head);
+const grp = el("div", undefined, "inset-group");
+const allRows = [...live.map((s, idx) => ({ s, live: true, idx })), ...dormant.map((s, idx) => ({ s, live: false, idx }))];
+if (!allRows.length) {
+grp.append(el("p", t("No active chats"), "empty"));
+} else {
+const orch = ctx.state.snapshot?.orchestration;
+const runs = Array.isArray(orch?.runs) ? orch.runs : [];
+const dispatches = Array.isArray(orch?.dispatches) ? orch.dispatches : [];
+for (const { s, live: isLive, idx } of allRows) {
+const sid = Number(s.session_id);
+const lbl = sessionTabLabel(s, idx, isLive ? live : botSessions);
+const row = button(
+"",
+() => {
+setActiveSession(sid);
+ctx.closeSheet?.();
+draw();
+},
+`bots-row bot-chat-tree-row${Number(activeSessionId) === sid ? " active" : ""}`,
+);
+row.dataset.sessionTabId = String(sid);
+const main = el("div", undefined, "bots-row-main");
+main.append(el("strong", lbl), el("small", t(!isLive ? "Exited" : s.working ? "Working" : "Active"), "muted"));
+row.append(ctx.dot(!isLive ? "unknown" : s.working ? "working" : "connected"), main);
+grp.append(row);
+const runIds = new Set(runs.filter((r) => Number(r.coordinator_session_id) === sid).map((r) => r.id));
+if (runIds.size) {
+for (const d of dispatches.filter((d) => runIds.has(d.run_id))) {
+const wRow = el("div", undefined, "bots-row bot-worker-tree-row");
+wRow.style.paddingLeft = "28px";
+const wMain = el("div", undefined, "bots-row-main");
+wMain.append(el("span", d.worker_name || d.id), el("small", `${d.agent || "worker"} · ${d.status || ""}`, "muted"));
+wRow.append(ctx.dot(d.status === "active" ? "working" : "unknown"), wMain);
+grp.append(wRow);
+}
+}
+}
+}
+sec.append(grp);
+nodes.push(sec);
+return nodes;
+}
 function renderBotPanel() {
 if (!panelOpen) return;
 const needsCount = currentNeedsCount();
 const autoErrCount = currentAutoErrCount();
-const badgeMap = { work: needsCount, automations: autoErrCount, settings: 0 };
+const badgeMap = { items: needsCount + autoErrCount, chats: 0 };
 for (const [id, refs] of panelTabButtons) {
 const isActive = panelTab === id;
 refs.btn.className = `bot-seg-tab${isActive ? " active" : ""}`;
@@ -7441,22 +7450,24 @@ const count = badgeMap[id] || 0;
 refs.badge.hidden = !(count > 0);
 if (count > 0) refs.badge.textContent = count > 99 ? "99+" : String(count);
 }
+panelSettingsBtn.classList.toggle("active", panelTab === "settings");
+panelSettingsBtn.setAttribute("aria-pressed", String(panelTab === "settings"));
 const titleEl = panelWrap.parentElement?.querySelector?.("#sheet-title");
 if (titleEl && bot?.name && titleEl.textContent !== bot.name) {
 titleEl.textContent = bot.name;
 }
 const paneNodes =
-panelTab === "work"
-? renderWorkNodes()
-: panelTab === "automations"
-? renderAutomationsNodes()
+panelTab === "items"
+? [...renderWorkNodes(), ...renderAutomationsNodes()]
+: panelTab === "chats"
+? renderChatsNodes()
 : renderSettingsNodes();
 sync(panelBody, paneNodes);
 }
-function openBotPanelSheet(initialTab = "work", opts = {}) {
-panelTab = ["work", "automations", "settings"].includes(initialTab) ? initialTab : "work";
+function openBotPanelSheet(initialTab = "items", opts = {}) {
+panelTab = initialTab === "settings" ? "settings" : initialTab === "chats" ? "chats" : "items";
 panelOpen = true;
-if (panelTab === "work") markItemsOpenedIfNeeded();
+if (panelTab === "items") markItemsOpenedIfNeeded();
 if (panelTab === "settings" && !soulLoaded && !soulLoading) loadDocs();
 const savedTop = opts.preserveScroll
 ? (typeof opts.scrollTop === "number" ? opts.scrollTop : savedPanelScrollTop || panelBody.scrollTop || 0)
@@ -7999,6 +8010,13 @@ return nodes;
 }
 function renderSettingsNodes() {
 const nodes = [];
+const backBtn = button(`← ${t("Items")}`, () => {
+panelTab = "items";
+savedPanelScrollTop = 0;
+panelBody.scrollTop = 0;
+renderBotPanel();
+}, "ghost small bot-settings-back");
+nodes.push(backBtn);
 if (!ready()) nodes.push(el("p", t("Reconnect to manage bots."), "muted bots-offline-hint"));
 if (failure) nodes.push(el("p", failure, "account-error"));
 if (bot) {

@@ -964,14 +964,13 @@ pub enum BotRpcRequest {
         #[serde(default)]
         link: Option<String>,
     },
-    /// Launches an immediate non-blocking parallel turn for a busy personal `Home` chat.
-    /// Appended at end for N-1 postcard safety (tag 103).
+    /// Deprecated/removed in Orca parity: kept solely to preserve N-1 postcard enum tags (tag 103).
     SendBotParallelTurn {
         bot_id: BotId,
         home_session_id: SessionId,
         prompt: String,
     },
-    /// Lists active and recent parallel turns for a bot's personal `Home` chat (tag 104).
+    /// Deprecated/removed in Orca parity: kept solely to preserve N-1 postcard enum tags (tag 104).
     ListBotParallelTurns {
         bot_id: BotId,
         #[serde(default)]
@@ -979,19 +978,18 @@ pub enum BotRpcRequest {
         #[serde(default)]
         include_finished: bool,
     },
-    /// Cancels an active parallel turn and stops its worker session (tag 105).
+    /// Deprecated/removed in Orca parity: kept solely to preserve N-1 postcard enum tags (tag 105).
     CancelBotParallelTurn {
         bot_id: BotId,
         turn_id: String,
     },
-    /// Sends a follow-up prompt directly to an existing parallel turn (reusing its live worker if
-    /// still warm, or continuing with prior turn context) (tag 106).
+    /// Deprecated/removed in Orca parity: kept solely to preserve N-1 postcard enum tags (tag 106).
     SendBotParallelTurnFollowUp {
         bot_id: BotId,
         turn_id: String,
         prompt: String,
     },
-    /// Updates 2-tier worker model/effort overrides and parallel-turns toggle on a bot (tag 107).
+    /// Deprecated/removed in Orca parity: kept solely to preserve N-1 postcard enum tags (tag 107).
     UpdateBotWorkerConfig {
         bot_id: BotId,
         #[serde(default)]
@@ -1964,8 +1962,9 @@ pub enum BotRpcResponse {
     /// Reply to [`BotRpcRequest::ListBotRecentChats`]. Appended at end for N-1 postcard safety.
     BotRecentChats(Vec<BotRecentChat>),
     /// Single parallel turn returned by send/cancel/follow-up RPCs (tag 48).
+    /// Deprecated/removed in Orca parity: kept solely to preserve N-1 postcard enum tags (tag 48).
     ParallelTurn(Box<BotParallelTurn>),
-    /// Active and recent parallel turns returned by [`BotRpcRequest::ListBotParallelTurns`] (tag 49).
+    /// Deprecated/removed in Orca parity: kept solely to preserve N-1 postcard enum tags (tag 49).
     ParallelTurns(Vec<BotParallelTurn>),
     /// Event trigger rules returned by [`BotRpcRequest::GetBotEvents`] (tag 50).
     BotEvents(Vec<BotEventRuleConfig>),
@@ -2371,10 +2370,6 @@ fn decode_tool_server_v045_meta<'a>(
     Ok(next)
 }
 
-fn bot_has_v0510_worker_meta(bot: &BotConfig) -> bool {
-    bot.worker_model.is_some() || bot.worker_effort.is_some() || !bot.parallel_turns_enabled
-}
-
 fn schedule_has_v0514_meta(sched: &BotScheduleConfig) -> bool {
     sched.once || sched.run_at_ms.is_some() || sched.last_fired_ms.is_some()
 }
@@ -2419,31 +2414,20 @@ fn decode_bot_v0514_schedule_meta<'a>(
     Ok(next)
 }
 
-fn append_bot_v0510_worker_meta(
-    body: &mut Vec<u8>,
-    bot: &BotConfig,
-) -> Result<(), crate::ipc::Error> {
+/// Preserves the N-1 v0.5.10 3-tuple trailer slot immediately before v0.5.14 schedule metadata.
+fn append_bot_v0510_compat_slot(body: &mut Vec<u8>) -> Result<(), crate::ipc::Error> {
     body.extend(
-        postcard::to_stdvec(&(
-            &bot.worker_model,
-            &bot.worker_effort,
-            bot.parallel_turns_enabled,
-        ))
-        .map_err(crate::ipc::Error::Codec)?,
+        postcard::to_stdvec(&(None::<String>, None::<String>, false))
+            .map_err(crate::ipc::Error::Codec)?,
     );
     Ok(())
 }
 
-fn decode_bot_v0510_worker_meta<'a>(
-    tail: &'a [u8],
-    bot: &mut BotConfig,
-) -> Result<&'a [u8], crate::ipc::Error> {
-    let ((worker_model, worker_effort, parallel_turns_enabled), next) =
+/// Skips the deprecated v0.5.10 3-tuple trailer slot so v0.5.14 schedule metadata stays aligned.
+fn skip_bot_v0510_compat_slot(tail: &[u8]) -> Result<&[u8], crate::ipc::Error> {
+    let (_ignored, next) =
         postcard::take_from_bytes::<(Option<String>, Option<String>, bool)>(tail)
             .map_err(crate::ipc::Error::Codec)?;
-    bot.worker_model = worker_model;
-    bot.worker_effort = worker_effort;
-    bot.parallel_turns_enabled = parallel_turns_enabled;
     Ok(next)
 }
 
@@ -2455,40 +2439,26 @@ impl BotRpcResponse {
     pub(crate) fn encode_wire_body(&self) -> Result<Vec<u8>, crate::ipc::Error> {
         let mut body = postcard::to_stdvec(self).map_err(crate::ipc::Error::Codec)?;
         match self {
-            Self::Bot(bot)
-                if bot_has_v0510_worker_meta(bot) || bot_has_v0514_schedule_meta(bot) =>
-            {
-                append_bot_v0510_worker_meta(&mut body, bot)?;
-                if bot_has_v0514_schedule_meta(bot) {
+            Self::Bot(bot) if bot_has_v0514_schedule_meta(bot) => {
+                append_bot_v0510_compat_slot(&mut body)?;
+                append_bot_v0514_schedule_meta(&mut body, bot)?;
+            }
+            Self::Bots(bots) if bots.iter().any(bot_has_v0514_schedule_meta) => {
+                for _ in bots {
+                    append_bot_v0510_compat_slot(&mut body)?;
+                }
+                for bot in bots {
                     append_bot_v0514_schedule_meta(&mut body, bot)?;
                 }
             }
-            Self::Bots(bots)
-                if bots
-                    .iter()
-                    .any(|b| bot_has_v0510_worker_meta(b) || bot_has_v0514_schedule_meta(b)) =>
-            {
-                for bot in bots {
-                    append_bot_v0510_worker_meta(&mut body, bot)?;
-                }
-                if bots.iter().any(bot_has_v0514_schedule_meta) {
-                    for bot in bots {
-                        append_bot_v0514_schedule_meta(&mut body, bot)?;
-                    }
-                }
-            }
             Self::ImportedExternalBots { imported, .. }
-                if imported
-                    .iter()
-                    .any(|b| bot_has_v0510_worker_meta(b) || bot_has_v0514_schedule_meta(b)) =>
+                if imported.iter().any(bot_has_v0514_schedule_meta) =>
             {
-                for bot in imported {
-                    append_bot_v0510_worker_meta(&mut body, bot)?;
+                for _ in imported {
+                    append_bot_v0510_compat_slot(&mut body)?;
                 }
-                if imported.iter().any(bot_has_v0514_schedule_meta) {
-                    for bot in imported {
-                        append_bot_v0514_schedule_meta(&mut body, bot)?;
-                    }
+                for bot in imported {
+                    append_bot_v0514_schedule_meta(&mut body, bot)?;
                 }
             }
             Self::Item(item) if item_has_waiting_meta(item) || item_has_multi_meta(item) => {
@@ -2572,14 +2542,14 @@ impl BotRpcResponse {
             if !tail.is_empty() {
                 match &mut resp {
                     Self::Bot(bot) => {
-                        let rest = decode_bot_v0510_worker_meta(tail, bot)?;
+                        let rest = skip_bot_v0510_compat_slot(tail)?;
                         if !rest.is_empty() {
                             let _ = decode_bot_v0514_schedule_meta(rest, bot)?;
                         }
                     }
                     Self::Bots(bots) => {
-                        for bot in bots.iter_mut() {
-                            tail = decode_bot_v0510_worker_meta(tail, bot)?;
+                        for _ in bots.iter() {
+                            tail = skip_bot_v0510_compat_slot(tail)?;
                         }
                         if !tail.is_empty() {
                             for bot in bots.iter_mut() {
@@ -2588,8 +2558,8 @@ impl BotRpcResponse {
                         }
                     }
                     Self::ImportedExternalBots { imported, .. } => {
-                        for bot in imported.iter_mut() {
-                            tail = decode_bot_v0510_worker_meta(tail, bot)?;
+                        for _ in imported.iter() {
+                            tail = skip_bot_v0510_compat_slot(tail)?;
                         }
                         if !tail.is_empty() {
                             for bot in imported.iter_mut() {

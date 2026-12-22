@@ -1195,11 +1195,11 @@ async function botsScreens(){
  const panelAbort=new AbortController();
  panelSheet[3](panelHost,panelAbort.signal);
  const panelTabs=panelHost.descendants().filter(n=>n.dataset?.botTab);
- assert.deepEqual(panelTabs.map(n=>n.dataset.botTab),['work','automations','settings'],'Bot Panel sheet has 3 segment tabs');
+ assert.deepEqual(panelTabs.map(n=>n.dataset.botTab),['items','chats','settings'],'Bot Panel sheet has Items, Chats, and Settings gear button (Orca MobileBotPanel)');
  const findInPanel=(lbl)=>panelHost.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')===lbl);
- // Work tab inside Bot Panel: collapsible item cards + Look Around + External reply + background refresh preserves focus/draft
+ // Items tab inside Bot Panel: collapsible item cards + inline Automations + Look Around + External reply
  const itemDetails=panelHost.querySelector('.bot-item-details');
- assert(itemDetails&&itemDetails.hidden,'item details start collapsed in Work tab');
+ assert(itemDetails&&itemDetails.hidden,'item details start collapsed in Items tab');
  await findInPanel('Details').action();
  assert(!panelHost.querySelector('.bot-item-details').hidden,'tapping Details expands item details inside open panel');
  await findInPanel('Look Around').action();
@@ -1213,9 +1213,8 @@ async function botsScreens(){
  await findInPanel('Send reply').action();
  assert(df.calls.some(c=>c.action==='bots.reply'&&c.bot_id==='b1'&&c.text==='Ack'));
 
- // Automations tab inside Bot Panel: lists all schedules (active + paused) and supports Run now + Pause/Enable toggle
- await panelTabs.find(n=>n.dataset.botTab==='automations').action();
- assert(panelHost.textContent.includes('Nightly triage')&&panelHost.textContent.includes('Weekly digest'),'Automations tab shows all schedules');
+ // Inline Automations live right below Items (matching Orca MobileBotItemsTab)
+ assert(panelHost.textContent.includes('Nightly triage')&&panelHost.textContent.includes('Weekly digest'),'Items tab shows inline automations');
  const autoRunBtns=panelHost.descendants().filter(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Run now');
  assert(autoRunBtns.length>=2,'Look Around + schedules have Run now buttons');
  await autoRunBtns[1].action();
@@ -1223,7 +1222,11 @@ async function botsScreens(){
  await findInPanel('Pause').action();
  assert(df.calls.some(c=>c.action==='bots.schedule.toggle'&&c.bot_id==='b1'&&c.schedule_id==='nightly'&&c.enabled===false));
 
- // Settings tab inside Bot Panel: Pause/Resume, agy provider switch, SOUL & MEMORY auto-loaded
+ // Chats tab inside Bot Panel: Home + Side chats + New chat action
+ await panelTabs.find(n=>n.dataset.botTab==='chats').action();
+ assert(panelHost.textContent.includes('New chat'),'Chats tab exposes + New chat');
+
+ // Settings gear button in Bot Panel header opens Settings view (SOUL & MEMORY auto-loaded)
  await panelTabs.find(n=>n.dataset.botTab==='settings').action();
  await df.flush();
  assert(panelHost.textContent.includes('SOUL.md'),'Settings tab loads SOUL.md');
@@ -1235,7 +1238,7 @@ async function botsScreens(){
  df.sheets.at(-1)[3](agentBody);
  await df.flush();
  const selects=agentBody.querySelectorAll('select');
- assert.equal(selects.length,5,'Agent sheet renders provider, model, effort, worker model, and worker effort selects');
+ assert.equal(selects.length,3,'Agent sheet renders only provider, model, and effort selects (no parallel/worker tier 2)');
  selects[0].value='agy';
  emit(selects[0],'change');
  await df.flush();
@@ -1245,7 +1248,7 @@ async function botsScreens(){
  await saveBtn.action();
  await df.flush();
  assert(df.calls.some(c=>c.action==='bots.update'&&c.bot_id==='b1'&&c.agent_id==='agy'&&c.model==='gemini-3.8-flash-low'));
- assert(df.calls.some(c=>c.action==='bots.worker_config.update'&&c.bot_id==='b1'&&c.parallel_turns_enabled===true),'Agent save persists 2-tier worker config & parallel turns toggle');
+ assert(!df.calls.some(c=>c.action==='bots.worker_config.update'),'Agent save does not call removed bots.worker_config.update');
  assert(df.find('.bot-session-header').textContent.includes('Antigravity'),'header displays Antigravity for agy bot');
  panelAbort.abort();
  panelHost.remove();
@@ -1333,7 +1336,7 @@ async function botsScreens(){
   const dlBody=dl.ctx.el('div');
   dl.sheets.at(-1)[3](dlBody);
   const settingsBtn=dlBody.descendants().find(n=>n.dataset?.botTab==='settings');
-  assert.equal(settingsBtn.getAttribute('aria-selected'),'true','deep-link opens Bot Panel on Settings tab');
+  assert.equal(settingsBtn.getAttribute('aria-pressed'),'true','deep-link opens Bot Panel on Settings view');
   dl.abort.abort();
  }
 
@@ -1370,9 +1373,9 @@ async function botsScreens(){
  await rf.find('.bot-panel-btn').action();
  const rfPanel=rf.ctx.el('div');
  rf.sheets.at(-1)[3](rfPanel);
- await rfPanel.descendants().find(n=>n.dataset?.botTab==='automations').action();
+ await rfPanel.descendants().find(n=>n.dataset?.botTab==='items').action();
  const runRow=rfPanel.querySelector('.bot-automation-run-row');
- assert(runRow,'failed automation run card must render in Bot Panel Automations tab');
+ assert(runRow,'failed automation run card must render inline in Bot Panel Items tab');
  assert(runRow.textContent.includes('Hermes')&&runRow.textContent.includes('0.20.5')&&runRow.textContent.includes('0.23.0'),runRow.textContent);
  assert(!runRow.textContent.includes('this computer'),runRow.textContent);
  // Switching agent in Bot Panel Settings -> Agent sheet ensures Home Chat and toasts why it was refused (#46862).
@@ -1840,7 +1843,7 @@ async function mobileAuditWave2Regressions(){
   df.doc.body.append(panelHost);
   const panelAbort=new AbortController();
   df.sheets.at(-1)[3](panelHost,panelAbort.signal);
-  await panelHost.descendants().find(n=>n.dataset?.botTab==='work').action();
+  await panelHost.descendants().find(n=>n.dataset?.botTab==='items').action();
   const replyArea=panelHost.querySelector('.bot-reply-card').querySelector('textarea');
   replyArea.focus();replyArea.value='draft reply';emit(replyArea,'input');
   df.view.update();
@@ -2463,8 +2466,8 @@ async function sweepW2MobileRegressions(){
   assert.equal(df.sheets.at(-1)[4]?.side,'right','MB-52: Bot Panel opens as right slide-over drawer');
   const pBody=df.ctx.el('div');
   df.sheets.at(-1)[3](pBody);
-  const workTab=pBody.descendants().find(n=>n.dataset?.botTab==='work');
-  assert(workTab.textContent.includes('1')&&!workTab.textContent.includes('2'),'MB-52: Work tab badge excludes actively snoozed needs_you items');
+  const itemsTab=pBody.descendants().find(n=>n.dataset?.botTab==='items');
+  assert(itemsTab.textContent.includes('1')&&!itemsTab.textContent.includes('2'),'MB-52: Items tab badge excludes actively snoozed needs_you items');
   df.abort.abort();
  }
 
@@ -2597,7 +2600,7 @@ async function sweepW2MobileRegressions(){
   await df.find('.bot-panel-btn').action();
   const autoRoot=df.ctx.el('div');
   df.sheets.at(-1)[3](autoRoot);
-  await autoRoot.descendants().find(n=>n.dataset?.botTab==='automations').action();
+  await autoRoot.descendants().find(n=>n.dataset?.botTab==='items').action();
   const runBtn=autoRoot.querySelector('.bot-automation-row').querySelectorAll('button').find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Run now');
   await assert.doesNotReject(()=>runBtn.action(),'MB-51: Run now catches refusal error');
   assert(toasts.some(m=>m.includes("Bot 'B1' is paused")),'MB-51: localized mobileBotRefusalText shown in toast');
@@ -3194,9 +3197,9 @@ async function mobileI18nAuditRegressions(){
   const settingsTab=koPanel.descendants().find(n=>n.dataset?.botTab==='settings');
   await settingsTab.action();
   assert(koPanel.textContent.includes('매우 높음')&&!koPanel.textContent.includes('xhigh'),'bot.effort localized in Settings');
-  // Switch to Automations tab and verify last_error passes through safeMsg/t
-  const autoTab=koPanel.descendants().find(n=>n.dataset?.botTab==='automations');
-  await autoTab.action();
+  // Verify inline Automations last_error passes through safeMsg/t inside Items tab
+  const itemsTab=koPanel.descendants().find(n=>n.dataset?.botTab==='items');
+  await itemsTab.action();
   assert(koPanel.textContent.includes('커넥터 워커에서 오류가 발생했습니다'),'run.last_error localized via safeMsg');
   bf.abort.abort();
 
@@ -4489,7 +4492,7 @@ async function uiMobileAuditRegressions(){
   pBody.scrollTop=280;
   f.view.update();
   assert.equal(pBody.scrollTop,280,'Bug 2b: same-tab background update preserves panelBody.scrollTop');
-  await sheetBody.descendants().find(n=>n.dataset?.botTab==='automations').action();
+  await sheetBody.descendants().find(n=>n.dataset?.botTab==='chats').action();
   assert.equal(pBody.scrollTop,0,'Bug 2b: switching Bot Panel tab resets panelBody.scrollTop to 0');
   pBody.scrollTop=190;
   await f.find('.bot-panel-btn').action();
@@ -5146,10 +5149,10 @@ async function botsSheetUxAuditRegressions(){
  f.sheets.at(-1)[3](pBody,panelAc.signal);
  const scrollBody=pBody.descendants().find(n=>n.className==='bot-panel-body');
  scrollBody.scrollLeft=18;
- const autoTab=pBody.descendants().find(n=>n.dataset?.botTab==='automations');
- await autoTab.action();
+ const chatsTab=pBody.descendants().find(n=>n.dataset?.botTab==='chats');
+ await chatsTab.action();
  assert.equal(scrollBody.scrollLeft,0,'BC-02: tab switch resets panelBody.scrollLeft to 0');
- await pBody.descendants().find(n=>n.dataset?.botTab==='work').action();
+ await pBody.descendants().find(n=>n.dataset?.botTab==='items').action();
  const closedChip=pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Include closed');
  assert.equal(closedChip.getAttribute('aria-pressed'),'false','BC-06: Include closed sets aria-pressed');
  const linkEl=pBody.descendants().find(n=>n.tagName==='A'&&n.className==='bot-link-chip');
@@ -6888,9 +6891,9 @@ async function wave2bRegressions(){
   if(typeof lastSheet?.[3]==='function')lastSheet[3](panelHost);
   else if(lastSheet?.body)panelHost.append(lastSheet.body);
   await f.flush();
-  const autoTab=panelHost.descendants().find(n=>n.dataset?.botTab==='automations');
-  assert(autoTab,'Automations tab present');
-  await autoTab.action();await f.flush();
+  const itemsTab=panelHost.descendants().find(n=>n.dataset?.botTab==='items');
+  assert(itemsTab,'Items tab present (with inline automations)');
+  await itemsTab.action();await f.flush();
   assert(panelHost.textContent.includes('One-shot'),'one-shot badge missing');
   assert(panelHost.textContent.includes('Event Rules'),'Event Rules section missing');
   assert(panelHost.descendants().some(b=>b.tagName==='BUTTON'&&b.textContent==='+ New schedule'),'Add schedule button missing');
@@ -6915,7 +6918,7 @@ async function wave2bRegressions(){
   const chatSrc=fs.readFileSync(path.join(assets,'screens/chat.js'),'utf8');
   const appCss=fs.readFileSync(path.join(assets,'app.css'),'utf8');
   assert(appCss.includes('.chat-md a{color:var(--accent-text);text-decoration:underline;text-underline-offset:.2em;overflow-wrap:anywhere;cursor:pointer;touch-action:manipulation}'),'tappable .chat-md a styling missing');
-  assert(chatSrc.includes('renderRichText(el, replyText, richOptsFor(`parallel:${turn.turn_id || ""}`))'),'parallel turn reply must use renderRichText');
+  assert(!chatSrc.includes('chat-parallel-turns'),'parallel turns chrome must stay removed');
   const fakeDoc=()=>({
    createElement(tag){
     const kids=[],attrs=new Map();
@@ -6986,7 +6989,7 @@ async function wave2bRegressions(){
   const selects=eaBody.descendants().filter(n=>n.tagName==='SELECT');
   assert(selects[1].children.some(o=>o.value==='opus'&&o.textContent.includes('Opus 5.6')),'Mobile Agent sheet lists Opus 5.6');
   assert(selects[2].children.some(o=>o.value==='xhigh'),'Mobile Agent sheet effort select includes xhigh for claude');
-  assert(selects[4].children.some(o=>o.value==='xhigh'),'Mobile Agent sheet worker effort select includes xhigh for claude');
+  assert.equal(selects.length,3,'Mobile Agent sheet has no Tier 2 worker selects');
   f.abort.abort();
  }
 }

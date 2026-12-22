@@ -1179,7 +1179,7 @@ impl Shell {
         let back_label = if subpage.is_some() {
             text::SV_BACK_SETTINGS.get()
         } else {
-            text::BP_BACK_HOME.get()
+            text::BACK.get()
         };
         let sep = || div().flex_none().text_color(p.muted_foreground).child("/");
         div()
@@ -1954,27 +1954,27 @@ impl Shell {
                 .bot_ui
                 .opening
                 .contains(&(bot.host.clone(), bot.id.clone()));
-        let home_btn = if compact {
-            Button::new("bot-chats-home")
-                .debug_selector(|| "bot-chats-home".into())
+        let new_chat_btn = if compact {
+            Button::new("bot-chats-new")
+                .debug_selector(|| "bot-chats-new".into())
                 .outline()
                 .small()
                 .h(px(28.))
-                .icon(Icon::new(gpui_kit_assets::IconName::House))
-                .tooltip(text::BP_BACK_HOME.get())
-                .accessibility_label(text::BP_BACK_HOME.get())
+                .icon(Icon::new(gpui_kit_assets::IconName::Plus))
+                .tooltip(text::BP_NEW_CHAT.get())
+                .accessibility_label(text::BP_NEW_CHAT.get())
                 .disabled(home_disabled)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_bot_home_on(&home_host, home_id.clone(), None, cx);
+                    this.start_bot_side_chat_on(&home_host, home_id.clone(), None, cx);
                 }))
         } else {
-            ui::secondary("bot-chats-home", text::BP_BACK_HOME.get())
-                .debug_selector(|| "bot-chats-home".into())
+            ui::secondary("bot-chats-new", text::BP_NEW_CHAT.get())
+                .debug_selector(|| "bot-chats-new".into())
                 .h(px(28.))
-                .icon(Icon::new(gpui_kit_assets::IconName::House))
+                .icon(Icon::new(gpui_kit_assets::IconName::Plus))
                 .disabled(home_disabled)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_bot_home_on(&home_host, home_id.clone(), None, cx);
+                    this.start_bot_side_chat_on(&home_host, home_id.clone(), None, cx);
                 }))
         };
         let toolbar = div()
@@ -1985,7 +1985,7 @@ impl Shell {
             .px_0p5()
             .pb_2()
             .children(search)
-            .child(home_btn);
+            .child(new_chat_btn);
         let now = super::bot_section::now_secs();
         let host = bot.host.clone();
         let orch = self.orch_snapshot_for(&host);

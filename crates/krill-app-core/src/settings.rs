@@ -402,6 +402,9 @@ pub struct Settings {
     pub bot_sidebar_collapsed_folders: std::collections::BTreeSet<String>,
     /// 봇 워커가 만든 워크스페이스를 프로젝트에서 숨기고 봇 아래에만 둔다(Orca `hideBotCreatedWorkspaces`, 기본 켬).
     pub hide_bot_workspaces: bool,
+    /// 봇 작업 중 추가 메시지를 대기열에 넣을지(Orca `botFollowUps === 'queue'`, 기본 거짓 = 즉시 반영/steer).
+    #[serde(default, alias = "botQueueFollowUps")]
+    pub bot_queue_follow_ups: bool,
     /// 새 봇 만들기 상단의 외부 봇 가져오기 안내 배너를 다시 보지 않음(기본 거짓).
     #[serde(default)]
     pub bot_import_nudge_dismissed: bool,
@@ -673,6 +676,7 @@ impl Default for Settings {
             bot_sidebar_selected_bots: std::collections::BTreeSet::new(),
             bot_sidebar_collapsed_folders: std::collections::BTreeSet::new(),
             hide_bot_workspaces: true,
+            bot_queue_follow_ups: false,
             bot_import_nudge_dismissed: false,
             avatar_generation_agent: None,
             nested_worker_max_depth: default_nested_worker_max_depth(),
@@ -2302,6 +2306,18 @@ pub fn hide_bot_workspaces(cx: &App) -> bool {
 pub fn set_hide_bot_workspaces(hide: bool, cx: &mut App) {
     if cx.has_global::<Config>() && current(cx).hide_bot_workspaces != hide {
         edit(cx, move |s| s.hide_bot_workspaces = hide);
+    }
+}
+
+/// 봇이 작업 중일 때 추가 메시지를 대기열에 넣을지(Orca `botQueueFollowUps`, 기본 false = Steer).
+pub fn bot_queue_follow_ups(cx: &App) -> bool {
+    cx.try_global::<Config>()
+        .is_some_and(|c| c.settings.bot_queue_follow_ups)
+}
+
+pub fn set_bot_queue_follow_ups(queue: bool, cx: &mut App) {
+    if cx.has_global::<Config>() && current(cx).bot_queue_follow_ups != queue {
+        edit(cx, move |s| s.bot_queue_follow_ups = queue);
     }
 }
 
@@ -10353,6 +10369,27 @@ impl SettingsView {
                 ),
             );
 
+        let bot_queue_follow_ups_row = crate::ui::group_row()
+            .child(self.search_focus.label(
+                p,
+                text::BOT_QUEUE_FOLLOW_UPS_TITLE.get(),
+                Some(text::BOT_QUEUE_FOLLOW_UPS_DESC.get()),
+            ))
+            .child(
+                layout::controls().child(
+                    layout::switch(
+                        p,
+                        "admin-bot-queue-follow-ups",
+                        s.bot_queue_follow_ups,
+                        false,
+                        |next, _, cx| {
+                            edit(cx, move |s| s.bot_queue_follow_ups = next);
+                        },
+                    )
+                    .aria_label(text::BOT_QUEUE_FOLLOW_UPS_TITLE.get()),
+                ),
+            );
+
         // YOLO 토글은 `settings.toml` 저장과 함께 셸이 데몬에 적용할 권한 요청을 남긴다(Orca AgentPermissionsSetting 세그먼트).
         let yolo_seg = layout::segment(
             p,
@@ -10561,6 +10598,7 @@ impl SettingsView {
                     chat_auto_continue_row,
                     resume_work_on_restart_row,
                     prompt_cache_timer_row,
+                    bot_queue_follow_ups_row,
                     hooks_row,
                     auto_setup_row,
                     quick_commands_row,

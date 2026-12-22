@@ -473,20 +473,14 @@ pub const DESKTOP_BOT_CAPABILITIES: &[&str] = krill_proto::bots::DESKTOP_BOT_CAP
 fn needs_desktop_capabilities(req: &BotRpcRequest) -> bool {
     matches!(
         req,
-        BotRpcRequest::StartBotSession { cwd: None, .. }
-            | BotRpcRequest::ListItems { .. }
+        BotRpcRequest::ListItems { .. }
             | BotRpcRequest::ListItemsPage { .. }
             | BotRpcRequest::GetBotItem { .. }
     )
 }
 
 fn wrap_with_desktop_capabilities(req: &BotRpcRequest) -> BotRpcRequest {
-    if matches!(req, BotRpcRequest::StartBotSession { cwd: None, .. }) {
-        BotRpcRequest::WithCapabilities {
-            capabilities: vec![krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY.into()],
-            request: Box::new(req.clone()),
-        }
-    } else if needs_desktop_capabilities(req) {
+    if needs_desktop_capabilities(req) {
         BotRpcRequest::WithCapabilities {
             capabilities: DESKTOP_BOT_CAPABILITIES
                 .iter()
@@ -839,8 +833,6 @@ pub struct SidebarBot {
     pub updated_at_ms: u64,
     /// Its schedules' names and prompts: a turn one started reads as Orca's "Scheduled · name".
     pub schedules: Vec<(String, String)>,
-    /// Whether personal `Home` chats immediately dispatch new prompts to parallel workers when busy.
-    pub parallel_turns_enabled: bool,
 }
 
 impl SidebarBot {
@@ -978,7 +970,6 @@ pub fn sidebar_snapshot_on(
                         .iter()
                         .map(|s| (s.name.clone(), s.prompt.clone()))
                         .collect(),
-                    parallel_turns_enabled: bot.parallel_turns_enabled,
                 }
             })
             .collect(),
@@ -1876,13 +1867,10 @@ mod tests {
             prompt: None,
         };
         assert_eq!(read_timeout_for(&start), BOT_RPC_PROMPT_TIMEOUT);
-        let home = wrap_with_desktop_capabilities(&start);
-        assert!(
-            matches!(&home, BotRpcRequest::WithCapabilities { capabilities, .. }
-            if capabilities == &[krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY])
-        );
-        assert!(!is_idempotent_read(&home));
-        assert_eq!(read_timeout_for(&home), BOT_RPC_PROMPT_TIMEOUT);
+        let unwrapped = wrap_with_desktop_capabilities(&start);
+        assert_eq!(unwrapped, start);
+        assert!(!is_idempotent_read(&unwrapped));
+        assert_eq!(read_timeout_for(&unwrapped), BOT_RPC_PROMPT_TIMEOUT);
         let wrapped = BotRpcRequest::WithCapabilities {
             capabilities: vec!["items.waiting".into()],
             request: Box::new(answer),
@@ -2333,8 +2321,8 @@ mod tests {
         );
         assert_eq!(
             legacy_start_calls.load(Ordering::Acquire),
-            2,
-            "wrapped StartBotSession rejected with BadRequest must retry raw once"
+            1,
+            "Orca parity: bare StartBotSession is NOT auto-wrapped with BOTS_REUSE_HOME_CAPABILITY"
         );
 
         legacy_start_calls.store(0, Ordering::Release);

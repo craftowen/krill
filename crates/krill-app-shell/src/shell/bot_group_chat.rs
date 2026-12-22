@@ -5247,7 +5247,6 @@ mod tests {
             sessions: Vec::new(),
             schedules: Vec::new(),
             updated_at_ms: 0,
-            parallel_turns_enabled: true,
         }
     }
 
