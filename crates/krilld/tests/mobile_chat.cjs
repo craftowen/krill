@@ -222,6 +222,11 @@ function fixture(options = {}) {
     onRestartBotSession: options.onRestartBotSession,
     onSessionSwitch: options.onSessionSwitch,
     onSendExited: options.onSendExited,
+    handlesTakeover: options.handlesTakeover,
+    getBotSession: options.getBotSession,
+    getBotAgents: options.getBotAgents,
+    onBotAgentSwitched: options.onBotAgentSwitched,
+    onBotChatState: options.onBotChatState,
     getQuestion: options.getQuestion,
     onAnswerQuestion: options.onAnswerQuestion,
     onSwitchTerm: () => term++,
@@ -236,6 +241,9 @@ function fixture(options = {}) {
     setBotItems: (...args) => view.setBotItems?.(...args),
     openQuestion: () => view.openQuestion(),
     insertText: (text) => view.insertText(text),
+    clearContext: () => view.clearContext?.(),
+    switchToTerm: () => view.switchToTerm?.(),
+    refreshBotChatState: (force) => view.refreshBotChatState?.(force),
     root,
     state,
     ctx,
@@ -10661,6 +10669,379 @@ async function unboundEmptyAndVisibilityTransitions() {
       restartView.dispose();
 
       console.log("PASS Bug 6+7 regressions: modelPending Send queueing/auto-flush, selectChoice spacing, and outbox modelPending deferral");
+    }
+
+    // v0.5.20 Structured Bot PWA regressions: dividers, at-rest ready UX, zero-restart model + staged badge,
+    // in-place switch_agent, /clear, streaming preview, structured pending_prompt, interrupt, takeover, N-1 fallback.
+    {
+      // 1. Hairline dividers (context_clear & harness_switch) + turn boundary isolation (not folded into work runs)
+      {
+        const divView = fixture({
+          botSession: true,
+          botId: "b-div",
+          capabilities: { bots_structured: true, chat_composer: true },
+          handler: async (req) => {
+            if (req.action === "bots.chat.state")
+              return { bot_id: "b-div", session_id: 7, engine_mode: "structured", lifecycle: "live", active_agent_id: "codex", working: false, streaming_text: "", streaming_reasoning: "" };
+            if (req.action === "chat_poll")
+              return {
+                generation: "g-div",
+                agent: "codex",
+                bound: true,
+                page_start: 0,
+                next_offset: 5,
+                items: [
+                  { id: "u1", kind: "user", text: "Check files" },
+                  { id: "tc1", kind: "tool_call", tool_name: "Read", file_path: "a.rs" },
+                  { id: "d1", kind: "assistant", tool_name: "krill:divider:context_clear", text: "Context cleared" },
+                  { id: "d2", kind: "assistant", tool_name: "krill:divider:harness_switch", title: "Switched from Claude Code to Codex", text: "" },
+                  { id: "a1", kind: "assistant", text: "Ready with Codex" },
+                ],
+              };
+            return {};
+          },
+        });
+        await flush();
+        const feed = divView.find("chat-feed");
+        const dividers = feed.descendants().filter((n) => String(n.className || "").includes("chat-divider") && !String(n.className || "").includes("chat-divider-label"));
+        assert.equal(dividers.length, 2, "renders both context_clear and harness_switch as hairline dividers");
+        assert.equal(dividers[0].attrs.role, "separator");
+        assert.equal(dividers[0].dataset.divider, "context_clear");
+        assert.equal(dividers[0].textContent, "Context cleared");
+        assert(!String(dividers[0].className).includes("chat-assistant"), "divider is not an assistant bubble");
+        assert(!dividers[0].descendants().some((n) => n.className === "chat-meta"), "divider has no messageMeta footer");
+        assert.equal(dividers[1].dataset.divider, "harness_switch");
+        assert.equal(dividers[1].textContent, "Switched from Claude Code to Codex");
+        assert.equal(feed.descendants().filter((n) => n.className === "chat-card chat-assistant").length, 1, "only real assistant reply renders as assistant card");
+        divView.dispose();
+      }
+
+      // 2. At-rest (pid === 0 / lifecycle === 'at_rest') ready UX: composer stays enabled, sends directly via prompt (not onSendExited)
+      {
+        let sendExitedCalled = 0;
+        const atRestView = fixture({
+          botSession: true,
+          botId: "b-rest",
+          session: { id: 7, state: "Done", pid: 0, exited: false, engine_mode: "structured", lifecycle: "at_rest" },
+          capabilities: { bots_structured: true, chat_composer: true, composer_models: true },
+          getBotSession: () => ({
+            session_id: 7,
+            bot_id: "b-rest",
+            pid: 0,
+            live: false,
+            working: false,
+            engine_mode: "structured",
+            lifecycle: "at_rest",
+            active_agent_id: "claude",
+            staged_agent_id: null,
+          }),
+          onSendExited: async () => {
+            sendExitedCalled++;
+            return 99;
+          },
+          handler: async (req) => {
+            if (req.action === "bots.chat.state")
+              return { bot_id: "b-rest", session_id: 7, engine_mode: "structured", lifecycle: "at_rest", active_agent_id: "claude", model: "opus", effort: "high", working: false, streaming_text: "", streaming_reasoning: "" };
+            if (req.action === "chat_poll")
+              return { generation: "g-rest", agent: "claude", bound: true, page_start: 0, next_offset: 0, items: [] };
+            if (req.action === "prompt") return { sent: true };
+            return {};
+          },
+        });
+        await flush();
+        const input = atRestView.find("chat-input");
+        const statusLine = atRestView.find("chat-status");
+        assert.equal(input.disabled, false, "at-rest composer input is immediately enabled");
+        assert.equal(statusLine.hidden, true, "at-rest ready bot chat hides offline/exited status banner");
+        assert(!statusLine.textContent.includes("Session ended"), "at-rest bot chat does not say Session ended");
+        input.value = "Wake lazily";
+        input.dispatchEvent(new Event("input"));
+        atRestView.find("chat-composer").dispatchEvent(new Event("submit", { cancelable: true }));
+        await flush();
+        assert.equal(sendExitedCalled, 0, "at-rest send does not trigger onSendExited");
+        assert(atRestView.calls.some((c) => c.action === "prompt" && c.session === 7 && c.text === "Wake lazily"), "at-rest send invokes prompt directly");
+        atRestView.dispose();
+      }
+
+      // 3. Zero-restart model/effort + staged switch badge + in-place bots.chat.switch_agent + /clear -> bots.chat.clear
+      {
+        let chatState = {
+          bot_id: "b-str",
+          session_id: 7,
+          engine_mode: "structured",
+          lifecycle: "live",
+          active_agent_id: "claude",
+          model: "sonnet",
+          effort: "medium",
+          working: false,
+          staged_switch: null,
+          pending_prompt: null,
+          streaming_text: "",
+          streaming_reasoning: "",
+          runtime_fence: 1,
+        };
+        let pollItems = [{ id: "u1", kind: "user", text: "Keep this history" }, { id: "a1", kind: "assistant", text: "Existing answer" }];
+        const switchedEvents = [];
+        const strView = fixture({
+          botSession: true,
+          botId: "b-str",
+          capabilities: { bots_structured: true, chat_composer: true, composer_models: true, model_set: true },
+          getBotSession: () => ({
+            session_id: 7,
+            bot_id: "b-str",
+            live: true,
+            working: chatState.working,
+            engine_mode: "structured",
+            lifecycle: chatState.lifecycle,
+            active_agent_id: chatState.active_agent_id,
+            staged_agent_id: chatState.staged_switch?.agent_id || null,
+          }),
+          getBotAgents: () => [{ id: "claude", name: "Claude Code" }, { id: "codex", name: "Codex" }],
+          onRestartBotSession: () => {
+            throw new Error("structured bot must never prompt for restart");
+          },
+          onBotAgentSwitched: (ev) => switchedEvents.push(ev),
+          handler: async (req) => {
+            if (req.action === "bots.chat.state") return structuredClone(chatState);
+            if (req.action === "chat_composer")
+              return { agent: chatState.active_agent_id, engine_mode: "structured", model: chatState.model, model_label: chatState.model, effort: chatState.effort, effort_supported: true, efforts: ["low", "medium", "high"], models: [] };
+            if (req.action === "composer_models")
+              return { supported: true, current: chatState.model, items: [{ id: "sonnet", label: "Sonnet", efforts: ["low", "medium", "high"] }, { id: "opus", label: "Opus", efforts: ["low", "medium", "high"] }] };
+            if (req.action === "set_model") {
+              chatState.staged_switch = { agent_id: "claude", model: req.model, model_label: "Opus", effort: "high" };
+              return { applied: true, staged: true, model: req.model, label: "Opus", effort: "high", staged_switch: chatState.staged_switch };
+            }
+            if (req.action === "bots.chat.switch_agent") {
+              chatState.active_agent_id = req.target_agent_id;
+              chatState.staged_switch = null;
+              pollItems = [...pollItems, { id: "div-sw", kind: "assistant", tool_name: "krill:divider:harness_switch", text: "Switched from Claude Code to Codex" }];
+              return { ok: true, active_agent_id: req.target_agent_id, engine_mode: "structured", lifecycle: "at_rest" };
+            }
+            if (req.action === "bots.chat.clear") {
+              chatState.lifecycle = "at_rest";
+              chatState.staged_switch = null;
+              pollItems = [...pollItems, { id: "div-clr", kind: "assistant", tool_name: "krill:divider:context_clear", text: "Context cleared" }];
+              return { ok: true };
+            }
+            if (req.action === "chat_poll")
+              return { generation: "g-str", agent: chatState.active_agent_id, bound: true, page_start: 0, next_offset: pollItems.length, items: pollItems };
+            return {};
+          },
+        });
+        await flush();
+
+        // Zero-restart live model pick with staged response shows compact staged badge, no restart prompt
+        strView.find("composer-pill").action();
+        await flush();
+        const opusOpt = strView.find("chat-composer-suggestions").descendants().find((n) => n.attrs?.role === "option" && n.descendants().some((c) => c.textContent === "Opus"));
+        assert(opusOpt, "Opus option listed");
+        opusOpt.click();
+        await flush();
+        assert(!strView.find("chat-composer-suggestions").descendants().some((n) => n.dataset?.restartBotSession === "true"), "structured model switch never renders Restart session button");
+        const stagedBadge = strView.find("chat-staged-badge");
+        assert.equal(stagedBadge.hidden, false, "staged switch badge shown when staged_switch active");
+        assert(stagedBadge.textContent.includes("Next turn:"), "staged badge shows Next turn copy");
+
+        // In-place agent switch preserves history and calls bots.chat.switch_agent
+        const agentBtn = strView.find("composer-agent-pill");
+        assert.equal(agentBtn.hidden, false, "agent switcher pill visible on structured bot session");
+        agentBtn.action();
+        await flush();
+        assert.equal(strView.find("chat-composer-suggestions").dataset.kind, "agents", "agent picker sheet opens");
+        const codexOpt = strView.find("chat-composer-suggestions").descendants().find((n) => n.attrs?.role === "option" && n.descendants().some((c) => c.textContent === "Codex"));
+        assert(codexOpt, "Codex option present in agent picker");
+        codexOpt.click();
+        await flush();
+        assert(strView.calls.some((c) => c.action === "bots.chat.switch_agent" && c.bot_id === "b-str" && c.session_id === 7 && c.target_agent_id === "codex"), "agent picker invokes bots.chat.switch_agent");
+        assert(strView.entry.items.some((it) => it.text === "Keep this history"), "in-place agent switch preserves chat history");
+        assert(strView.entry.items.some((it) => it.tool_name === "krill:divider:harness_switch"), "harness_switch divider appended after switch");
+        assert.equal(stagedBadge.hidden, true, "staged badge hides once switch committed");
+        assert.equal(switchedEvents.length, 1);
+
+        // Typed /clear calls bots.chat.clear and preserves history above context_clear divider
+        const input = strView.find("chat-input");
+        input.value = "/clear";
+        input.dispatchEvent(new Event("input"));
+        strView.find("chat-composer").dispatchEvent(new Event("submit", { cancelable: true }));
+        await flush();
+        assert(strView.calls.some((c) => c.action === "bots.chat.clear" && c.bot_id === "b-str" && c.session_id === 7), "typed /clear calls bots.chat.clear");
+        assert(!strView.calls.some((c) => c.action === "prompt" && c.text === "/clear"), "typed /clear does not fall through to legacy prompt when structured clear succeeds");
+        assert(strView.entry.items.some((it) => it.text === "Keep this history"), "/clear keeps old history visible above divider");
+        assert(strView.entry.items.some((it) => it.tool_name === "krill:divider:context_clear"), "/clear renders context_clear divider");
+        assert.equal(input.value, "", "/clear clears composer input");
+        strView.dispose();
+      }
+
+      // 4. Live streaming preview + structured pending_prompt (Approve/Deny & options) + Interrupt + Takeover
+      {
+        let stateSnap = {
+          bot_id: "b-live",
+          session_id: 7,
+          engine_mode: "structured",
+          lifecycle: "live",
+          active_agent_id: "claude",
+          working: true,
+          streaming_reasoning: "Checking plan",
+          streaming_text: "Partial answer...",
+          pending_prompt: {
+            request_id: "perm-1",
+            kind: "permission",
+            title: "Bash",
+            text: "Allow running git status?",
+            tool_name: "Bash",
+            options: [],
+            multi_select: false,
+          },
+          staged_switch: null,
+        };
+        let takeoverCalls = 0;
+        const liveView = fixture({
+          botSession: true,
+          botId: "b-live",
+          capabilities: { bots_structured: true, chat_composer: true },
+          handler: async (req) => {
+            if (req.action === "bots.chat.state") return structuredClone(stateSnap);
+            if (req.action === "bots.chat.respond_prompt") {
+              stateSnap.pending_prompt = null;
+              return { ok: true };
+            }
+            if (req.action === "bots.chat.interrupt") {
+              stateSnap.working = false;
+              stateSnap.streaming_text = "";
+              stateSnap.streaming_reasoning = "";
+              return { ok: true };
+            }
+            if (req.action === "bots.chat.takeover_terminal") {
+              takeoverCalls++;
+              if (!req.force) return { busy: true };
+              stateSnap.lifecycle = "pty_takeover";
+              stateSnap.engine_mode = "pty";
+              return { ok: true, session_id: 7, pid: 777 };
+            }
+            if (req.action === "chat_poll")
+              return { generation: "g-live", agent: "claude", bound: true, page_start: 0, next_offset: 1, items: [{ id: "u1", kind: "user", text: "Run check" }] };
+            return {};
+          },
+        });
+        await flush();
+
+        // Streaming preview rendered cleanly at bottom
+        const preview = liveView.find("chat-card chat-assistant chat-streaming-preview");
+        assert(preview, "streaming preview card renders when streaming_text/streaming_reasoning present");
+        assert(preview.textContent.includes("Checking plan"), "streaming reasoning shown");
+        assert(preview.textContent.includes("Partial answer..."), "streaming text shown");
+        assert.equal(liveView.find("chat-streaming-dots").hidden, true, "streaming dots hidden while live streaming preview is visible");
+
+        // Structured pending permission prompt renders Approve/Deny and invokes bots.chat.respond_prompt
+        const promptCard = liveView.find("chat-card chat-permission chat-structured-prompt");
+        assert(promptCard, "structured pending_prompt card renders");
+        const approveBtn = promptCard.descendants().find((n) => n.dataset?.promptDecision === "approve");
+        assert(approveBtn, "Approve button rendered on structured permission prompt");
+        approveBtn.action();
+        await flush();
+        assert(
+          liveView.calls.some((c) => c.action === "bots.chat.respond_prompt" && c.bot_id === "b-live" && c.session_id === 7 && c.request_id === "perm-1" && c.approved === true),
+          "Approve calls bots.chat.respond_prompt with approved: true",
+        );
+        assert(!liveView.find("chat-card chat-permission chat-structured-prompt"), "structured prompt card clears after approval");
+
+        // Question prompt with options calls bots.chat.respond_prompt with selected_options
+        stateSnap.pending_prompt = {
+          request_id: "q-2",
+          kind: "question",
+          title: "Target",
+          text: "Pick environment",
+          tool_name: "",
+          options: [{ label: "Staging" }, { label: "Prod" }],
+          multi_select: false,
+        };
+        await liveView.refreshBotChatState(true);
+        await flush();
+        const qCard = liveView.find("chat-card chat-permission chat-structured-prompt");
+        assert(qCard, "structured question prompt renders");
+        const stagingBtn = qCard.descendants().find((n) => n.tag === "button" && n.textContent === "Staging");
+        assert(stagingBtn, "question option button renders");
+        stagingBtn.action();
+        await flush();
+        assert(
+          liveView.calls.some((c) => c.action === "bots.chat.respond_prompt" && c.request_id === "q-2" && c.approved === true && c.selected_options?.[0] === "Staging"),
+          "question option sends selected_options to bots.chat.respond_prompt",
+        );
+
+        // Interrupt button while working calls bots.chat.interrupt
+        const sendBtn = liveView.find("primary composer-send");
+        assert.equal(sendBtn.dataset.mode, "stop", "working structured bot switches send button to stop mode");
+        sendBtn.dispatchEvent(Object.assign(new Event("click", { cancelable: true }), { detail: 1 }));
+        await flush();
+        assert(liveView.calls.some((c) => c.action === "bots.chat.interrupt" && c.bot_id === "b-live" && c.session_id === 7), "Stop calls bots.chat.interrupt");
+        assert(!liveView.find("chat-card chat-assistant chat-streaming-preview"), "streaming preview clears once stream ends");
+
+        // Hybrid PTY takeover: force: false busy -> confirmation sheet -> force: true -> opens Term on same sessionId
+        liveView.switchToTerm();
+        await flush();
+        assert.equal(takeoverCalls, 1, "takeover first attempts force: false");
+        assert.equal(liveView.term, 0, "busy takeover does not switch to Term before confirmation");
+        const forceBtn = liveView.sheets.at(-1)?.body?.descendants?.().find((n) => n.dataset?.forceTakeover === "true");
+        assert(forceBtn, "busy takeover opens confirmation sheet with Interrupt and open terminal button");
+        forceBtn.action();
+        await flush();
+        assert.equal(takeoverCalls, 2, "confirmed takeover invokes bots.chat.takeover_terminal with force: true");
+        assert(liveView.calls.some((c) => c.action === "bots.chat.takeover_terminal" && c.force === true && c.session_id === 7), "force: true takeover sent for same session_id");
+        assert.equal(liveView.term, 1, "Term opens after confirmed takeover");
+        liveView.dispose();
+      }
+
+      // 5. N-1 backward compatibility: older daemon rejecting bots.chat.* gracefully degrades
+      {
+        const n1View = fixture({
+          botSession: true,
+          botId: "b-old",
+          capabilities: { bots_structured: true, chat_interrupt: true },
+          getBotSession: () => ({ session_id: 7, bot_id: "b-old", live: true, working: true, engine_mode: "structured", lifecycle: "live" }),
+          handler: async (req) => {
+            if (["bots.chat.state", "bots.chat.clear", "bots.chat.interrupt", "bots.chat.switch_agent", "bots.chat.takeover_terminal"].includes(req.action)) {
+              throw new Error("invalid mobile authentication or frame");
+            }
+            if (req.action === "prompt") return { sent: true, cleared: req.text === "/clear" };
+            if (req.action === "interrupt") return { interrupted: true };
+            if (req.action === "chat_poll") return { generation: "g-old", agent: "claude", bound: true, page_start: 0, next_offset: 0, items: [] };
+            return {};
+          },
+        });
+        await flush();
+        assert.equal(n1View.errors.length, 0, "N-1 bots.chat.state unsupported degrades silently with zero errors");
+
+        // /clear falls back to legacy prompt
+        const input = n1View.find("chat-input");
+        input.value = "/clear";
+        input.dispatchEvent(new Event("input"));
+        n1View.find("chat-composer").dispatchEvent(new Event("submit", { cancelable: true }));
+        await flush();
+        assert(n1View.calls.some((c) => c.action === "prompt" && c.text === "/clear"), "N-1 /clear falls back to legacy prompt");
+
+        // Interrupt falls back to legacy action: interrupt
+        n1View.state.sessions.get(7).state = "Working";
+        n1View.update();
+        n1View.find("primary composer-send").dispatchEvent(Object.assign(new Event("click", { cancelable: true }), { detail: 1 }));
+        await flush();
+        assert(n1View.calls.some((c) => c.action === "interrupt" && c.session === 7), "N-1 interrupt falls back to legacy interrupt");
+
+        // Switch agent degrades cleanly and hides agent pill
+        n1View.find("composer-agent-pill").action();
+        await flush();
+        const codexOpt = n1View.find("chat-composer-suggestions").descendants().find((n) => n.attrs?.role === "option" && n.descendants().some((c) => c.textContent === "Codex"));
+        codexOpt.click();
+        await flush();
+        assert.equal(n1View.find("composer-agent-pill").hidden, true, "N-1 unsupported switch_agent hides agent pill cleanly");
+
+        // Takeover degrades cleanly and still opens Term
+        n1View.switchToTerm();
+        await flush();
+        assert.equal(n1View.term, 1, "N-1 unsupported takeover_terminal gracefully opens Term");
+        n1View.dispose();
+      }
+
+      console.log("PASS v0.5.20 structured mobile chat regressions: dividers, at-rest ready UX, zero-restart model/staged badge, switch_agent, /clear, streaming preview, respond_prompt, interrupt, takeover, N-1 fallback");
     }
   }
 }
