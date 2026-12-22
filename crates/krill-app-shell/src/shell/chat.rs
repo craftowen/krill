@@ -44,7 +44,6 @@ pub(super) fn local_key(session: SessionId) -> ChatKey {
 
 mod actions;
 mod body;
-mod bot_action_cards;
 mod bot_rows;
 mod catalog;
 mod code_view;
@@ -52,7 +51,6 @@ mod composer;
 mod images;
 mod inline_visual;
 mod keywords;
-mod parallel_turns;
 mod presentation;
 mod prompt;
 #[cfg(test)]
@@ -921,20 +919,6 @@ type InlineVisualCacheEntry = (
 pub(crate) struct ChatState {
     /// Each bot's item changes, as chat lines, and when they were read (Orca's item note rows).
     pub(super) bot_notes: BTreeMap<BotKey, (std::time::Instant, Vec<BotNote>)>,
-    /// Full `BotItem` snapshot per bot for inline decision/completion cards and active-jobs strip.
-    pub(super) bot_items: BTreeMap<BotKey, Vec<krill_proto::bots::BotItem>>,
-    pub(super) active_jobs_expanded: BTreeSet<ChatKey>,
-    pub(super) inline_action_index: BTreeMap<ChatKey, usize>,
-    pub(super) bot_item_actions_in_flight: BTreeSet<String>,
-    pub(super) parallel_turns: BTreeMap<ChatKey, Vec<krill_proto::bots::BotParallelTurn>>,
-    pub(super) dismissed_parallel_turns: BTreeSet<String>,
-    pub(super) parallel_poll_tasks: BTreeMap<ChatKey, Task<()>>,
-    pub(super) parallel_poll_timers: BTreeMap<ChatKey, Task<()>>,
-    pub(super) parallel_last_poll: BTreeMap<ChatKey, std::time::Instant>,
-    pub(super) parallel_actions_in_flight: BTreeSet<String>,
-    pub(super) parallel_followup_target: BTreeMap<ChatKey, (String, String)>,
-    pub(super) parallel_rpc_unsupported: BTreeSet<krill_app_core::hosts::HostId>,
-    pub(super) home_work: BTreeMap<BotKey, worker_dock::HomeWork>,
     pub(super) bot_notes_tasks: BTreeMap<BotKey, Task<()>>,
     /// Each bot's SOUL.md first paragraph, the persona line its empty chat says (Orca).
     pub(super) bot_souls: BTreeMap<BotKey, String>,
@@ -2280,9 +2264,6 @@ impl Shell {
         let bot_id = bot.id.clone();
         let bot_key: BotKey = (key.0.clone(), bot_id.clone());
         let home = super::bot_section::is_bot_home_session_record(&bot, key.1);
-        if home {
-            self.refresh_bot_parallel_turns(key, false, cx);
-        }
         let created_at_ms = bot
             .sessions
             .iter()
@@ -2378,24 +2359,6 @@ impl Shell {
                     let previous = this.chat.bot_notes.remove(&task_bot_key).map(|(_, n)| n);
                     let notes = match (items, memory) {
                         (Ok(BotRpcResponse::Items(items)), memory) => {
-                            let now = this.chat_now_epoch_ms();
-                            changed |= this.chat.bot_items.get(&task_bot_key) != Some(&items);
-                            this.chat
-                                .bot_items
-                                .insert(task_bot_key.clone(), items.clone());
-                            let work = worker_dock::HomeWork::from_statuses(
-                                items
-                                    .iter()
-                                    .filter(|item| {
-                                        item.owner_bot_id == task_bot_key.1
-                                            && item
-                                                .snoozed_until_ms
-                                                .is_none_or(|until| until <= now)
-                                    })
-                                    .map(|item| item.status),
-                            );
-                            changed |= this.chat.home_work.insert(task_bot_key.clone(), work)
-                                != Some(work);
                             let mut notes = bot_notes(&items);
                             if let Ok(BotRpcResponse::MemoryHistory(entries)) = memory {
                                 notes.extend(memory_notes(&entries));
@@ -6917,6 +6880,7 @@ impl Shell {
         }
     }
 
+    #[cfg(all(test, unix))]
     pub(super) fn steer_chat_prompt(
         &mut self,
         key: &ChatKey,
@@ -6978,6 +6942,22 @@ impl Shell {
         }
     }
 
+    pub(super) fn submit_alternate_chat_prompt(
+        &mut self,
+        key: &ChatKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mode = if self.chat_bot(key).is_some()
+            && !krill_app_core::settings::bot_queue_follow_ups(cx)
+        {
+            ChatSubmitMode::Queue
+        } else {
+            ChatSubmitMode::Steer
+        };
+        self.submit_chat_prompt_with_mode(key, mode, false, window, cx);
+    }
+
     fn submit_chat_prompt_with_mode(
         &mut self,
         key: &ChatKey,
@@ -6986,6 +6966,35 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Orca parity: busy bot chats default to Steer ("Pick up at the next step") unless
+        // `bot_queue_follow_ups` is enabled (Queue = "Wait until done").
+        let is_bot_chat = self.chat_bot(key).is_some();
+        let mode = if mode == ChatSubmitMode::Auto
+            && is_bot_chat
+            && !krill_app_core::settings::bot_queue_follow_ups(cx)
+            && self.session_agent_state(&key.0, key.1, cx)
+                == krill_proto::control::AgentState::Working
+            && self
+                .chat
+                .draft_attachments
+                .get(key)
+                .is_none_or(Vec::is_empty)
+            && !self.chat.prompt_review.contains(key)
+            && !self.chat_composer_apply_in_flight(key)
+            && self
+                .chat_pane(key)
+                .is_none_or(|pane| !self.paste_queue.has_pending_for(pane))
+            && self.chat.inputs.get(key).is_some_and(|(input, _)| {
+                let text = input.read(cx).value();
+                let trimmed = text.trim();
+                !trimmed.is_empty()
+                    && !trimmed.eq_ignore_ascii_case("/clear")
+                    && !trimmed.eq_ignore_ascii_case("/new")
+            }) {
+            ChatSubmitMode::Steer
+        } else {
+            mode
+        };
         let steer = mode == ChatSubmitMode::Steer;
         // CHAT-16: Clicking Send / Queue / Steer commits active Korean IME text before submitting.
         if unmark_ime && let Some((input, _)) = self.chat.inputs.get(key) {
@@ -7112,57 +7121,6 @@ impl Shell {
             );
             return;
         }
-        // Route pinned parallel-turn follow-up (`[이어서 지시]`) directly to the targeted turn
-        // regardless of whether the primary `Home` session is currently working or idle.
-        if mode == ChatSubmitMode::Auto
-            && self.chat.parallel_followup_target.contains_key(key)
-            && let Some(input) = self.chat.inputs.get(key).map(|(input, _)| input.clone())
-            && !Self::chat_input_is_composing(&input, window, cx)
-        {
-            let (raw_text, tokens) = {
-                let state = input.read(cx);
-                (state.value().to_string(), state.tokens().to_vec())
-            };
-            let attachments = self
-                .chat
-                .draft_attachments
-                .get(key)
-                .cloned()
-                .unwrap_or_default();
-            let drop_policy = self.chat_drop_policy(key, cx);
-            if let Some(base_payload) = build_chat_payload_with_tokens_for_policy(
-                &raw_text,
-                &tokens,
-                &attachments,
-                drop_policy,
-            ) {
-                let base_display = strip_image_token_spans(&raw_text, &tokens);
-                if let Some((bot_id, turn_id)) =
-                    self.pending_parallel_followup_target(key, mode, &base_display)
-                {
-                    self.record_chat_prompt_history(key, &base_display);
-                    self.chat.draft_attachments.remove(key);
-                    self.chat.image_tokens.remove(key);
-                    input.update(cx, |state, cx| {
-                        state.set_placeholder(ctext::PROMPT_PLACEHOLDER.get(), window, cx);
-                        state.set_value(String::new(), window, cx);
-                    });
-                    if let Some(ac) = self.chat.autocomplete.get_mut(key) {
-                        ac.close();
-                        ac.dismissed = None;
-                    }
-                    self.dispatch_bot_parallel_followup(
-                        key,
-                        bot_id,
-                        turn_id,
-                        base_display,
-                        base_payload,
-                        cx,
-                    );
-                    return;
-                }
-            }
-        }
         let working = agent_state == krill_proto::control::AgentState::Working;
         let has_pending_paste = self
             .chat_pane(key)
@@ -7239,12 +7197,6 @@ impl Shell {
                 return;
             }
             let side_prefix = self.chat.side_chat_mode.remove(key);
-            let parallel_bot_id = (working
-                && mode == ChatSubmitMode::Auto
-                && side_prefix.is_none()
-                && attachments.is_empty())
-            .then(|| self.should_dispatch_bot_parallel_turn(key, mode, &base_display))
-            .flatten();
             let (display_text, submitted_payload) = match side_prefix {
                 Some(prefix) => (prefix.compose(&base_display), prefix.compose(&base_payload)),
                 None => (base_display, base_payload),
@@ -7282,18 +7234,6 @@ impl Shell {
             if let Some(ac) = self.chat.autocomplete.get_mut(key) {
                 ac.close();
                 ac.dismissed = None;
-            }
-            if let Some(bot_id) = parallel_bot_id {
-                self.dispatch_bot_parallel_turn(
-                    key,
-                    bot_id,
-                    display_text,
-                    submitted_payload,
-                    attachments,
-                    insert_pos,
-                    cx,
-                );
-                return;
             }
             self.chat.next_pending_id = self.chat.next_pending_id.wrapping_add(1);
             let queued_id = self.chat.next_pending_id;
@@ -10068,8 +10008,6 @@ impl Shell {
                 }
                 // Read the cards again now rather than on the next refresh.
                 this.chat.bot_notes.retain(|(h, _), _| h != &host);
-                this.chat.bot_items.retain(|(h, _), _| h != &host);
-                this.chat.home_work.retain(|(h, _), _| h != &host);
                 cx.notify();
             })
             .ok();
@@ -10141,8 +10079,6 @@ impl Shell {
                     this.notice = Some(err);
                 }
                 this.chat.bot_notes.retain(|(h, _), _| h != &host);
-                this.chat.bot_items.retain(|(h, _), _| h != &host);
-                this.chat.home_work.retain(|(h, _), _| h != &host);
                 this.refresh_bots_for_host(&host, true, cx);
                 cx.notify();
             })
@@ -11850,7 +11786,6 @@ mod turn_index_guard_tests {
                     }],
                     updated_at_ms: 1_000,
                     schedules: Vec::new(),
-                    parallel_turns_enabled: true,
                 });
                 let pending_id = 77;
                 s.chat

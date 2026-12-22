@@ -4082,13 +4082,10 @@ fn bot_session_summary_v058_last_message_roundtrip_and_n_minus_1_compat() {
 }
 
 #[test]
-fn bot_config_v0510_worker_meta_roundtrip_and_n_minus_1_compat() {
-    let mut bot_default = sample_bot_config();
-    assert_eq!(bot_default.worker_model, None);
-    assert_eq!(bot_default.worker_effort, None);
-    assert!(bot_default.parallel_turns_enabled);
+fn bot_config_v0510_trailer_slot_and_legacy_json_compat() {
+    let bot_default = sample_bot_config();
 
-    // Default v0.5.10 fields emit zero extra wire bytes so N-1 golden bytes stay identical.
+    // Default bot config emits zero extra wire bytes so N-1 golden bytes stay identical.
     let raw_default =
         postcard::to_stdvec(&BotRpcResponse::Bot(Box::new(bot_default.clone()))).unwrap();
     let frame_default = BotRpcResponse::Bot(Box::new(bot_default.clone()))
@@ -4099,17 +4096,26 @@ fn bot_config_v0510_worker_meta_roundtrip_and_n_minus_1_compat() {
         .unwrap();
     assert_eq!(body_default, raw_default);
 
-    // Non-default worker config roundtrips via trailing wire meta on Bot and Bots.
-    let mut bot_custom = sample_bot_config();
-    bot_custom.worker_model = Some("claude-opus-4-6".to_owned());
-    bot_custom.worker_effort = Some("high".to_owned());
-    bot_custom.parallel_turns_enabled = false;
+    // Bots with v0.5.14 schedule metadata must emit the v0.5.10 3-tuple compat slot immediately
+    // before v0.5.14 schedule metadata so N-1 peers never misalign schedule fields.
+    let mut bot_sched = sample_bot_config();
+    bot_sched.schedules.push(BotScheduleConfig {
+        id: "once-compat".to_owned(),
+        name: "Once compat".to_owned(),
+        cron: String::new(),
+        prompt: "Ping".to_owned(),
+        enabled: true,
+        timezone: Some("UTC".to_owned()),
+        once: true,
+        run_at_ms: Some(1_800_000_000_000),
+        last_fired_ms: None,
+    });
 
     for resp in [
-        BotRpcResponse::Bot(Box::new(bot_custom.clone())),
-        BotRpcResponse::Bots(vec![bot_default.clone(), bot_custom.clone()]),
+        BotRpcResponse::Bot(Box::new(bot_sched.clone())),
+        BotRpcResponse::Bots(vec![bot_default.clone(), bot_sched.clone()]),
         BotRpcResponse::ImportedExternalBots {
-            imported: vec![bot_custom.clone()],
+            imported: vec![bot_sched.clone()],
             candidates: Vec::new(),
         },
     ] {
@@ -4121,42 +4127,54 @@ fn bot_config_v0510_worker_meta_roundtrip_and_n_minus_1_compat() {
         let decoded = BotRpcResponse::decode(kind, &body).unwrap();
         assert_eq!(decoded, resp);
 
-        // N-1 decoder reads only the frozen WireV044 prefix and gets default worker config.
-        let (legacy, _tail) = postcard::take_from_bytes::<BotRpcResponse>(&body).unwrap();
-        match legacy {
-            BotRpcResponse::Bot(b) => {
-                assert_eq!(b.id, bot_custom.id);
-                assert_eq!(b.worker_model, None);
-                assert!(b.parallel_turns_enabled);
-            }
-            BotRpcResponse::Bots(list) => {
-                assert_eq!(list.len(), 2);
-                assert_eq!(list[1].worker_model, None);
-                assert!(list[1].parallel_turns_enabled);
-            }
-            BotRpcResponse::ImportedExternalBots { imported, .. } => {
-                assert_eq!(imported.len(), 1);
-                assert_eq!(imported[0].worker_model, None);
-            }
+        // Verify the v0.5.10 3-tuple slot sits directly after the base postcard body.
+        let (legacy, tail) = postcard::take_from_bytes::<BotRpcResponse>(&body).unwrap();
+        let count = match legacy {
+            BotRpcResponse::Bot(_) | BotRpcResponse::ImportedExternalBots { .. } => 1,
+            BotRpcResponse::Bots(list) => list.len(),
             other => panic!("unexpected legacy variant: {other:?}"),
+        };
+        let mut cursor = tail;
+        for _ in 0..count {
+            let (slot, next) =
+                postcard::take_from_bytes::<(Option<String>, Option<String>, bool)>(cursor)
+                    .unwrap();
+            assert_eq!(slot, (None, None, false));
+            cursor = next;
         }
+        assert!(!cursor.is_empty(), "v0.5.14 schedule meta must follow slot");
     }
 
-    // Legacy JSON without v0.5.10 keys deserializes with parallel_turns_enabled = true.
-    let legacy_json = serde_json::to_string(&bot_default).unwrap();
-    assert!(!legacy_json.contains("worker_model"));
-    assert!(!legacy_json.contains("parallel_turns_enabled"));
-    let from_legacy: BotConfig = serde_json::from_str(&legacy_json).unwrap();
-    assert!(from_legacy.parallel_turns_enabled);
-    assert_eq!(from_legacy.worker_model, None);
+    // Serialized JSON omits removed legacy fields, and legacy persisted JSON containing them
+    // continues deserializing cleanly without error.
+    let serialized_json = serde_json::to_string(&bot_default).unwrap();
+    assert!(!serialized_json.contains("worker_model"));
+    assert!(!serialized_json.contains("worker_effort"));
+    assert!(!serialized_json.contains("parallel_turns_enabled"));
 
-    // Custom JSON roundtrip preserves all three fields.
-    bot_default.worker_model = Some("o3".to_owned());
-    bot_default.worker_effort = Some("max".to_owned());
-    bot_default.parallel_turns_enabled = false;
-    let custom_json = serde_json::to_string(&bot_default).unwrap();
-    let decoded_json: BotConfig = serde_json::from_str(&custom_json).unwrap();
-    assert_eq!(decoded_json, bot_default);
+    let mut legacy_val: serde_json::Value = serde_json::from_str(&serialized_json).unwrap();
+    legacy_val["worker_model"] = serde_json::json!("o3");
+    legacy_val["worker_effort"] = serde_json::json!("high");
+    legacy_val["parallel_turns_enabled"] = serde_json::json!(false);
+    let from_legacy: BotConfig = serde_json::from_value(legacy_val).unwrap();
+    assert_eq!(from_legacy, bot_default);
+}
+
+#[test]
+fn bot_preamble_conditional_wake_connector_rules_and_no_suggestion_chips() {
+    let mut bot = sample_bot_config();
+    bot.connectors = BotConnectorConfig::default();
+    let without_connectors = build_session_preamble(&bot, None, None, None, None, true);
+    assert!(!without_connectors.contains("krill bot reply"));
+    assert!(!without_connectors.contains("<!-- suggestion:"));
+    assert!(!without_connectors.contains("active-jobs strip"));
+    assert_eq!(strip_launch_preamble(&without_connectors), Some(""));
+
+    bot.connectors.slack.enabled = true;
+    let with_slack = build_session_preamble(&bot, None, None, None, None, true);
+    assert!(with_slack.contains("krill bot reply"));
+    assert!(!with_slack.contains("<!-- suggestion:"));
+    assert_eq!(strip_launch_preamble(&with_slack), Some(""));
 }
 
 #[test]

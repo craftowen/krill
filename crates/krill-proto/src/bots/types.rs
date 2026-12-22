@@ -969,20 +969,10 @@ impl BotConnectorConfig {
     }
 }
 
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde skip_serializing_if requires a reference argument"
-)]
-const fn is_true_bool(v: &bool) -> bool {
-    *v
-}
-
 /// Persistent bot configuration stored in `<bots_root>/<slug>/bot.json` and daemon registry.
 ///
-/// On binary postcard wire formats, `worker_model`, `worker_effort`, and `parallel_turns_enabled`
-/// are omitted from the frozen v0.4.4 26-field layout and carried as optional trailing wire
-/// metadata by [`super::BotRpcResponse::encode_wire_body`] /
-/// [`super::BotRpcResponse::decode_wire_body`] to preserve N-1 compatibility.
+/// Binary postcard frames keep the frozen v0.4.4 26-field layout (and `BotRpcResponse` keeps the
+/// optional v0.5.10 3-tuple slot immediately before v0.5.14 schedule metadata) for N-1 compat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotConfig {
     pub id: BotId,
@@ -1012,13 +1002,6 @@ pub struct BotConfig {
     pub members: Vec<BotMember>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
-    /// Optional 2-tier deep worker model override for parallel turns & sub-workers (falls back to `model`).
-    pub worker_model: Option<String>,
-    /// Optional 2-tier deep worker effort override for parallel turns & sub-workers (falls back to `effort`).
-    pub worker_effort: Option<String>,
-    /// When true (default), sending a new message while personal `Home` is busy immediately launches
-    /// an inline parallel turn instead of blocking in the wait queue.
-    pub parallel_turns_enabled: bool,
 }
 
 impl Serialize for BotConfig {
@@ -1080,12 +1063,6 @@ impl Serialize for BotConfig {
             members: &'a [BotMember],
             created_at_ms: u64,
             updated_at_ms: u64,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            worker_model: &'a Option<String>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            worker_effort: &'a Option<String>,
-            #[serde(skip_serializing_if = "is_true_bool")]
-            parallel_turns_enabled: bool,
         }
         if serializer.is_human_readable() {
             Human {
@@ -1115,9 +1092,6 @@ impl Serialize for BotConfig {
                 members: &self.members,
                 created_at_ms: self.created_at_ms,
                 updated_at_ms: self.updated_at_ms,
-                worker_model: &self.worker_model,
-                worker_effort: &self.worker_effort,
-                parallel_turns_enabled: self.parallel_turns_enabled,
             }
             .serialize(serializer)
         } else {
@@ -1255,12 +1229,6 @@ impl<'de> Deserialize<'de> for BotConfig {
             created_at_ms: u64,
             #[serde(default)]
             updated_at_ms: u64,
-            #[serde(default)]
-            worker_model: Option<String>,
-            #[serde(default)]
-            worker_effort: Option<String>,
-            #[serde(default = "default_true")]
-            parallel_turns_enabled: bool,
         }
         if deserializer.is_human_readable() {
             let h = Human::deserialize(deserializer)?;
@@ -1291,9 +1259,6 @@ impl<'de> Deserialize<'de> for BotConfig {
                 members: h.members,
                 created_at_ms: h.created_at_ms,
                 updated_at_ms: h.updated_at_ms,
-                worker_model: h.worker_model,
-                worker_effort: h.worker_effort,
-                parallel_turns_enabled: h.parallel_turns_enabled,
             })
         } else {
             let w = WireV044::deserialize(deserializer)?;
@@ -1324,9 +1289,6 @@ impl<'de> Deserialize<'de> for BotConfig {
                 members: w.members,
                 created_at_ms: w.created_at_ms,
                 updated_at_ms: w.updated_at_ms,
-                worker_model: None,
-                worker_effort: None,
-                parallel_turns_enabled: true,
             })
         }
     }
@@ -1370,9 +1332,6 @@ impl BotConfig {
             members: Vec::new(),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
-            worker_model: None,
-            worker_effort: None,
-            parallel_turns_enabled: true,
         };
         cfg.validate()?;
         Ok(cfg)

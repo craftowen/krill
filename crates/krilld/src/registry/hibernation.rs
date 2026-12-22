@@ -459,12 +459,9 @@ impl Registry {
                 .collect()
         };
 
-        // Only user-visible bot chat sessions are ever eligible: ordinary terminal-pane agents and
-        // internal parallel/warm-standby workers (managed by `BotParallelTurnsStore`) are excluded.
+        // Only user-visible bot chat sessions are ever eligible; ordinary terminal-pane agents are excluded.
         match self.bots_if_configured() {
-            Some(bots) => candidates.retain(|(id, _)| {
-                bots.is_bot_session(*id) && !bots.is_internal_parallel_session(*id)
-            }),
+            Some(bots) => candidates.retain(|(id, _)| bots.is_bot_session(*id)),
             None => candidates.clear(),
         }
         {

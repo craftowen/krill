@@ -141,8 +141,8 @@ pub(super) struct BotUi {
     /// Locale active when the search input was built, so language switches refresh its placeholder.
     pub search_lang: Option<krill_app_core::i18n::Language>,
     pub query: String,
-    /// Session details are opt-in. Each bot starts as one conversation row.
-    pub expanded_bots: HashSet<(HostId, BotId)>,
+    /// Session details are expanded by default (Orca parity); users can fold individual bots.
+    pub folded_bots: HashSet<(HostId, BotId)>,
     /// Unseen Up Next suggestion counts per `(host, bot_id)` (`BotUpNextCount`).
     pub up_next_unseen: HashMap<(HostId, BotId), usize>,
     /// Snapshot key `(host, bot_id, paused)` for which unseen suggestion counts were requested.
@@ -538,7 +538,7 @@ impl Shell {
         }
         self.bot_ui.collapsed = false;
         self.bot_ui
-            .expanded_bots
+            .folded_bots
             .remove(&(host.clone(), bot_id.clone()));
         let mut view = self.bot_view(cx);
         if view.has_bot_filter() && !view.is_bot_selected(host.as_key(), bot_id.as_str()) {
@@ -767,10 +767,15 @@ impl Shell {
                 .spawn(async move {
                     krill_bots_ui::bots::rpc::call_checked_on(
                         &rpc,
-                        &BotRpcRequest::StartBotSession {
-                            bot_id,
-                            cwd: None,
-                            prompt: kickoff,
+                        &BotRpcRequest::WithCapabilities {
+                            capabilities: vec![
+                                krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY.into(),
+                            ],
+                            request: Box::new(BotRpcRequest::StartBotSession {
+                                bot_id,
+                                cwd: None,
+                                prompt: kickoff,
+                            }),
                         },
                         host_name.as_deref(),
                     )
@@ -908,6 +913,140 @@ impl Shell {
                             "start bot session failed"
                         );
                         this.clear_pending_draft_for(&opening_key.0, &opening_key.1);
+                        this.notice = Some(err);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Launches a genuine secondary side chat (`BotSessionKind::Chat`) for `bot_id` by sending
+    /// `StartBotSession` WITHOUT `BOTS_REUSE_HOME_CAPABILITY` (Orca `BotNewChatMenuItems`).
+    pub(super) fn start_bot_side_chat_on(
+        &mut self,
+        host: &HostId,
+        bot_id: BotId,
+        target_pane: Option<super::PaneId>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .sidebar_bots
+            .iter()
+            .any(|b| &b.host == host && b.id == bot_id && b.paused)
+        {
+            return;
+        }
+        let Some(rpc) = self.bot_rpc_on(host) else {
+            return;
+        };
+        let opening_key = (host.clone(), bot_id.clone());
+        if !self.bot_ui.opening.insert(opening_key.clone()) {
+            return;
+        }
+        let bot = self
+            .sidebar_bots
+            .iter()
+            .find(|b| &b.host == host && b.id == bot_id)
+            .cloned();
+        let name = bot.as_ref().map(|b| b.name.clone()).unwrap_or_default();
+        let host = host.clone();
+        let bot_meta = bot.as_ref().map(SidebarBot::session_meta);
+        let bot_folder = bot.as_ref().and_then(|b| Self::bot_folder_on(&host, b));
+        let host_name: Option<String> = match &host {
+            HostId::Local => Some(krill_bots_ui::bots::rpc::local_host_label().to_owned()),
+            HostId::Remote(id) => {
+                let label = self.remote_host_name(id, cx);
+                (!label.trim().is_empty() && label != *id).then_some(label)
+            }
+        };
+        cx.spawn(async move |this, cx| {
+            let started = cx
+                .background_executor()
+                .spawn(async move {
+                    krill_bots_ui::bots::rpc::call_checked_on(
+                        &rpc,
+                        &BotRpcRequest::StartBotSession {
+                            bot_id,
+                            cwd: None,
+                            prompt: None,
+                        },
+                        host_name.as_deref(),
+                    )
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.bot_ui.opening.remove(&opening_key);
+                if let Some(pane) = target_pane {
+                    this.clear_split_launcher_launching(pane);
+                }
+                match started {
+                    Ok(BotRpcResponse::SessionStarted {
+                        bot_id,
+                        session_id,
+                        pid,
+                    }) => {
+                        let new_summary = krill_proto::bots::BotSessionSummary {
+                            session_id,
+                            bot_id: bot_id.clone(),
+                            link_id: None,
+                            pid,
+                            live: true,
+                            working: false,
+                            label: String::new(),
+                            created_at_ms: now_secs().saturating_mul(1000),
+                            kind: krill_proto::bots::BotSessionKind::Chat,
+                            last_error: None,
+                            last_message: None,
+                            last_activity_at_ms: 0,
+                        };
+                        if let Some(row) = this
+                            .sidebar_bots
+                            .iter_mut()
+                            .find(|b| b.host == host && b.id == bot_id)
+                            && !row.sessions.iter().any(|s| s.session_id == session_id)
+                        {
+                            let at = usize::from(live_bot_home_session(row).is_some());
+                            row.sessions.insert(at, new_summary.clone());
+                        }
+                        if let Some(entry) = this.bot_ui.hosts.get_mut(&host) {
+                            if let Some(row) =
+                                entry.snapshot.bots.iter_mut().find(|b| b.id == bot_id)
+                                && !row.sessions.iter().any(|s| s.session_id == session_id)
+                            {
+                                let at = usize::from(live_bot_home_session(row).is_some());
+                                row.sessions.insert(at, new_summary);
+                            }
+                            entry.generation = entry.generation.wrapping_add(1);
+                            entry.in_flight = false;
+                            entry.dirty = false;
+                        }
+                        this.bot_ui.host_tasks.remove(&host);
+                        if let Some(meta) = bot_meta.or_else(|| {
+                            this.sidebar_bots
+                                .iter()
+                                .find(|b| b.host == host && b.id == bot_id)
+                                .map(SidebarBot::session_meta)
+                        }) {
+                            this.sidebar.update(cx, |sb, cx| {
+                                sb.register_bot_session(host.clone(), session_id, meta, cx);
+                            });
+                        }
+                        if let Some(pane) = target_pane.filter(|p| this.layout.pane_exists(*p)) {
+                            this.open_bot_session_in_pane_on(
+                                &host, &bot_id, session_id, pane, bot_folder, cx,
+                            );
+                        } else {
+                            this.open_bot_session_on_inner(&host, &bot_id, session_id, false, cx);
+                        }
+                        this.refresh_bots_for_host(&host, true, cx);
+                    }
+                    Ok(_) => {
+                        this.notice = Some(text::NB_CREATED_NOT_OPENED.format(&[("name", &name)]));
+                    }
+                    Err(err) => {
                         this.notice = Some(err);
                     }
                 }
@@ -1793,27 +1932,13 @@ impl Shell {
             .retain(|(h, sid), b| !(h == host && (&b.id == bot_id || sessions.contains(sid))));
         let key = (host.clone(), bot_id.clone());
         self.bot_ui.avatars.remove(&key);
-        self.bot_ui.expanded_bots.remove(&key);
+        self.bot_ui.folded_bots.remove(&key);
         self.bot_ui.up_next_unseen.remove(&key);
         // S-13: Purge per-bot chat notes/souls/tasks and prune deleted bot from group caches,
         // closing any group tabs whose last member was deleted.
         self.chat.bot_notes.remove(&key);
-        self.chat.bot_items.remove(&key);
-        self.chat.home_work.remove(&key);
         self.chat.bot_souls.remove(&key);
         self.chat.bot_notes_tasks.remove(&key);
-        for sid in &sessions {
-            let ck = (host.clone(), *sid);
-            if let Some(removed) = self.chat.parallel_turns.remove(&ck) {
-                for turn in removed {
-                    self.chat.dismissed_parallel_turns.remove(&turn.turn_id);
-                }
-            }
-            self.chat.parallel_poll_tasks.remove(&ck);
-            self.chat.parallel_poll_timers.remove(&ck);
-            self.chat.parallel_last_poll.remove(&ck);
-            self.chat.parallel_followup_target.remove(&ck);
-        }
         let mut emptied_groups: Vec<String> = Vec::new();
         for g in &mut self.sidebar_groups {
             if &g.host == host {
@@ -2513,14 +2638,26 @@ mod split_rebind_tests {
 
         let rpc_step = Arc::new(std::sync::atomic::AtomicU64::new(resumed_home.0));
         let rpc_step_bg = Arc::clone(&rpc_step);
-        let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| match req {
-            BotRpcRequest::StartBotSession { bot_id, .. } => Ok(BotRpcResponse::SessionStarted {
-                bot_id: bot_id.clone(),
-                session_id: SessionId(rpc_step_bg.load(std::sync::atomic::Ordering::Acquire)),
-                pid: 5150,
-            }),
-            BotRpcRequest::ListBotSessions { .. } => Ok(BotRpcResponse::BotSessions(Vec::new())),
-            _ => Ok(BotRpcResponse::Ok),
+        let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| {
+            let inner = match req {
+                BotRpcRequest::WithCapabilities { request, .. } => request.as_ref(),
+                other => other,
+            };
+            match inner {
+                BotRpcRequest::StartBotSession { bot_id, .. } => {
+                    Ok(BotRpcResponse::SessionStarted {
+                        bot_id: bot_id.clone(),
+                        session_id: SessionId(
+                            rpc_step_bg.load(std::sync::atomic::Ordering::Acquire),
+                        ),
+                        pid: 5150,
+                    })
+                }
+                BotRpcRequest::ListBotSessions { .. } => {
+                    Ok(BotRpcResponse::BotSessions(Vec::new()))
+                }
+                _ => Ok(BotRpcResponse::Ok),
+            }
         });
 
         let (pane_1, pane_2, pane_secondary) = cx.update(|window, cx| {
