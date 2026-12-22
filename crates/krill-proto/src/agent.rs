@@ -936,9 +936,9 @@ pub fn validate_launch_overrides(
                     }
                 }
                 "claude" | "openclaude" => {
-                    if !matches!(valid.as_str(), "low" | "medium" | "high" | "max") {
+                    if !matches!(valid.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
                         return Err(format!(
-                            "agent '{agent_id}' supports effort: low, medium, high, max (got '{valid}')"
+                            "agent '{agent_id}' supports effort: low, medium, high, xhigh, max (got '{valid}')"
                         ));
                     }
                 }

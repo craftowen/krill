@@ -85,8 +85,8 @@ String(label || "")
 .trim();
 const BOT_EFFORT_OPTIONS = {
 agy: ["", "low", "medium", "high", "xhigh", "max"],
-claude: ["", "low", "medium", "high", "max"],
-openclaude: ["", "low", "medium", "high", "max"],
+claude: ["", "low", "medium", "high", "xhigh", "max"],
+openclaude: ["", "low", "medium", "high", "xhigh", "max"],
 codex: ["", "minimal", "low", "medium", "high", "xhigh"],
 pi: ["", "minimal", "low", "medium", "high", "xhigh", "max"],
 omp: ["", "minimal", "low", "medium", "high", "xhigh"],
@@ -5586,7 +5586,7 @@ const rawList = Array.isArray(res?.models) ? res.models : [];
 if (rawList.length) setBotModelCatalog(canon, rawList);
 const defaultEfforts =
 canon === "claude"
-? ["low", "medium", "high", "max"]
+? ["low", "medium", "high", "xhigh", "max"]
 : ["codex", "grok", "pi", "omp"].includes(canon)
 ? ["low", "medium", "high", "xhigh"]
 : [];

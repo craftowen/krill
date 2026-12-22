@@ -10829,6 +10829,73 @@ async function unboundEmptyAndVisibilityTransitions() {
         { sessionId: 7, text: "held for session 7" },
       ]);
       assert.equal(outbox.list(scopeKey, "session:7").length, 0, "session 7 outbox drained once modelPending cleared");
+
+      // Claude Opus 5.6 regression: live session on claude-opus-5-5 preserves "Opus 5.6" label and allows switching to Opus 5.6.
+      let opus56Current = "claude-opus-5-5";
+      const opus56View = fixture({
+        capabilities: { chat_composer: true, composer_models: true, model_set: true },
+        handler: async (req) => {
+          if (req.action === "chat_composer")
+            return {
+              agent: "claude",
+              model: "claude-opus-5-5",
+              model_label: "Opus 5.5",
+              effort: "xhigh",
+              effort_supported: true,
+              efforts: ["low", "medium", "high", "xhigh", "max"],
+              models: [],
+            };
+          if (req.action === "composer_models")
+            return {
+              supported: true,
+              current: opus56Current,
+              items: [
+                { id: "default", label: "Default (recommended)" },
+                { id: "opus", label: "Opus 5.6", efforts: ["low", "medium", "high", "xhigh", "max"], default_effort: "medium" },
+                { id: "sonnet", label: "Sonnet 5.6", efforts: ["low", "medium", "high", "xhigh", "max"], default_effort: "medium" },
+                { id: "claude-opus-5-5", label: "Opus 5.5", efforts: ["low", "medium", "high", "max"] },
+              ],
+            };
+          if (req.action === "set_model") {
+            opus56Current = req.model;
+            return { applied: true, supported: true, model: req.model, label: "Opus 5.6" };
+          }
+          return { generation: "g-opus56", agent: "claude", bound: true, items: [], next_offset: 0 };
+        },
+      });
+      await flush();
+      opus56View.find("composer-pill").action();
+      await flush();
+      const opus56Options = opus56View
+        .find("chat-composer-suggestions")
+        .descendants()
+        .filter((n) => n.attrs?.role === "option");
+      const opus56Chip = opus56Options.find((n) => n.descendants().some((c) => c.textContent === "Opus 5.6"));
+      const opus55Chip = opus56Options.find((n) => n.descendants().some((c) => c.textContent === "Opus 5.5"));
+      assert(opus56Chip, "Opus 5.6 option preserved and not overwritten by live claude-opus-5-5");
+      assert(opus55Chip, "Running Opus 5.5 option listed alongside Opus 5.6");
+      assert.notEqual(opus56Chip.attrs["aria-current"], "true", "Opus 5.6 starts unchecked while Opus 5.5 is active");
+      assert.equal(opus55Chip.attrs["aria-current"], "true", "Running Opus 5.5 is marked current");
+      opus56Chip.click();
+      await flush();
+      assert.equal(
+        opus56View.calls.findLast((c) => c.action === "set_model")?.model,
+        "opus",
+        "tapping Opus 5.6 sends set_model with opus",
+      );
+      // Even when current==="opus" while lagging status.model is still "claude-opus-5-5", versioned "Opus 5.6" label is preserved.
+      opus56View.find("composer-pill").action();
+      await flush();
+      opus56View.find("composer-pill").action();
+      await flush();
+      const reopenedOpus56 = opus56View
+        .find("chat-composer-suggestions")
+        .descendants()
+        .filter((n) => n.attrs?.role === "option")
+        .find((n) => n.descendants().some((c) => c.textContent === "Opus 5.6"));
+      assert(reopenedOpus56, "versioned Opus 5.6 label is never overwritten by lagging status.model claude-opus-5-5");
+      opus56View.dispose();
+
       console.log("PASS Bug 6+7 regressions: modelPending Send queueing/auto-flush, selectChoice spacing, and outbox modelPending deferral");
     }
   }

@@ -978,6 +978,9 @@ pub(crate) fn launch_models(home: &Path, agents: &Agents, agent: &str) -> BotAge
     let context = resolve(home, home, agent, None, agents, |key| {
         std::env::var(key).ok()
     });
+    if context.agent == "claude" {
+        return claude::launch_models(&context);
+    }
     if context.agent == "agy" {
         agy::Agy.settle(&context);
         return agy::launch_models(&context);
