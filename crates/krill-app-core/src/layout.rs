@@ -46,9 +46,9 @@ pub struct GroupPaneTarget {
     #[serde(default)]
     pub thread_id: Option<String>,
 }
-/// 손상·악성 파일의 깊은 중첩이 역직렬화 재귀로 스택을 넘지 않게 하는 상한.
-/// 탭 10개 × 분할 4개는 수백 바이트다.
-const MAX_FILE_BYTES: u64 = 16 * 1024;
+/// 레이아웃 파일 크기 상한(256 KiB). 분할 트리 재귀 깊이는 [`PaneTree`] 역직렬화에서
+/// [`MAX_SPLIT_DEPTH`]로 따로 제한한다.
+const MAX_FILE_BYTES: u64 = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PaneId(u32);
@@ -89,7 +89,7 @@ fn center(rect: [f32; 4]) -> (f32, f32) {
 
 pub use krill_ui::tab_color::TabColor;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub enum PaneTree {
     Leaf(PaneId),
     Split {
@@ -99,6 +99,176 @@ pub enum PaneTree {
         first: Box<PaneTree>,
         second: Box<PaneTree>,
     },
+}
+
+#[derive(Clone, Copy)]
+struct PaneTreeSeed {
+    depth: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(variant_identifier)]
+enum PaneTreeVariant {
+    Leaf,
+    Split,
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "lowercase")]
+enum PaneTreeSplitField {
+    Axis,
+    Ratio,
+    First,
+    Second,
+}
+
+struct PaneTreeSplitVisitor {
+    depth: usize,
+}
+
+impl<'de> serde::de::Visitor<'de> for PaneTreeSplitVisitor {
+    type Value = PaneTree;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("struct variant PaneTree::Split")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let axis: Axis = seq
+            .next_element()?
+            .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+        let ratio: f32 = seq
+            .next_element()?
+            .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+        let next = PaneTreeSeed {
+            depth: self.depth + 1,
+        };
+        let first: PaneTree = seq
+            .next_element_seed(next)?
+            .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+        let second: PaneTree = seq
+            .next_element_seed(next)?
+            .ok_or_else(|| serde::de::Error::invalid_length(3, &self))?;
+        Ok(PaneTree::Split {
+            axis,
+            ratio,
+            first: Box::new(first),
+            second: Box::new(second),
+        })
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut axis: Option<Axis> = None;
+        let mut ratio: Option<f32> = None;
+        let mut first: Option<PaneTree> = None;
+        let mut second: Option<PaneTree> = None;
+        let next = PaneTreeSeed {
+            depth: self.depth + 1,
+        };
+        while let Some(key) = map.next_key::<PaneTreeSplitField>()? {
+            match key {
+                PaneTreeSplitField::Axis => {
+                    if axis.is_some() {
+                        return Err(serde::de::Error::duplicate_field("axis"));
+                    }
+                    axis = Some(map.next_value()?);
+                }
+                PaneTreeSplitField::Ratio => {
+                    if ratio.is_some() {
+                        return Err(serde::de::Error::duplicate_field("ratio"));
+                    }
+                    ratio = Some(map.next_value()?);
+                }
+                PaneTreeSplitField::First => {
+                    if first.is_some() {
+                        return Err(serde::de::Error::duplicate_field("first"));
+                    }
+                    first = Some(map.next_value_seed(next)?);
+                }
+                PaneTreeSplitField::Second => {
+                    if second.is_some() {
+                        return Err(serde::de::Error::duplicate_field("second"));
+                    }
+                    second = Some(map.next_value_seed(next)?);
+                }
+            }
+        }
+        let axis = axis.ok_or_else(|| serde::de::Error::missing_field("axis"))?;
+        let ratio = ratio.ok_or_else(|| serde::de::Error::missing_field("ratio"))?;
+        let first = first.ok_or_else(|| serde::de::Error::missing_field("first"))?;
+        let second = second.ok_or_else(|| serde::de::Error::missing_field("second"))?;
+        Ok(PaneTree::Split {
+            axis,
+            ratio,
+            first: Box::new(first),
+            second: Box::new(second),
+        })
+    }
+}
+
+struct PaneTreeVisitor {
+    depth: usize,
+}
+
+impl<'de> serde::de::Visitor<'de> for PaneTreeVisitor {
+    type Value = PaneTree;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("enum PaneTree")
+    }
+
+    fn visit_enum<A>(self, data: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::EnumAccess<'de>,
+    {
+        use serde::de::VariantAccess as _;
+        let (variant, access) = data.variant::<PaneTreeVariant>()?;
+        match variant {
+            PaneTreeVariant::Leaf => access.newtype_variant::<PaneId>().map(PaneTree::Leaf),
+            PaneTreeVariant::Split => {
+                if self.depth >= MAX_SPLIT_DEPTH {
+                    return Err(serde::de::Error::custom("pane split depth exceeds maximum"));
+                }
+                access.struct_variant(
+                    &["axis", "ratio", "first", "second"],
+                    PaneTreeSplitVisitor { depth: self.depth },
+                )
+            }
+        }
+    }
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for PaneTreeSeed {
+    type Value = PaneTree;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        if self.depth > MAX_SPLIT_DEPTH {
+            return Err(serde::de::Error::custom("pane split depth exceeds maximum"));
+        }
+        deserializer.deserialize_enum(
+            "PaneTree",
+            &["Leaf", "Split"],
+            PaneTreeVisitor { depth: self.depth },
+        )
+    }
+}
+
+impl<'de> Deserialize<'de> for PaneTree {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        serde::de::DeserializeSeed::deserialize(PaneTreeSeed { depth: 0 }, deserializer)
+    }
 }
 
 impl PaneTree {

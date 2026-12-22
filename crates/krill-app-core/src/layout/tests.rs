@@ -249,12 +249,141 @@ fn deepest_nesting_within_cap_does_not_overflow() {
     fs::write(&path, &bytes).unwrap();
     let result = std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
-        .spawn(move || Layout::load(&path).map(|_| ()).map_err(|e| e.to_string()))
+        .spawn(move || {
+            Layout::load(&path)
+                .map(|_| ())
+                .map_err(|e| (e.kind(), e.to_string()))
+        })
         .unwrap()
         .join()
         .unwrap();
-    // 역직렬화는 끝까지 성공하고 불변식 검사에서 거절돼야 한다(깊이가 실제로 쌓였다는 뜻).
-    assert_eq!(result, Err("layout violates invariants".to_owned()));
+    let (kind, msg) = result.expect_err("deeply nested payload must be rejected");
+    assert_eq!(kind, io::ErrorKind::InvalidData);
+    assert!(
+        !msg.contains("too large"),
+        "payload within MAX_FILE_BYTES must fail on split depth, got: {msg}"
+    );
+}
+
+#[test]
+fn large_layout_over_16_kib_saves_and_reloads_cleanly() {
+    let path = temp_path("over-16k");
+    let mut l = Layout::default();
+    for i in 0..80 {
+        if i > 0 {
+            l.new_tab();
+        }
+        l.split(Axis::Horizontal);
+        l.set_tab_title(i, Some(&format!("workspace-tab-{i:03}-feature-branch")));
+        for (slot, pane) in l.tab_panes(i).into_iter().enumerate() {
+            let cwd = format!(
+                "/Users/developer/Projects/organization/repository/worktrees/feature-{i:03}-pane-{slot}/crates/service"
+            );
+            l.set_session(pane, SessionId(u64::try_from(i * 2 + slot + 1).unwrap()));
+            l.set_launch(
+                pane,
+                Create {
+                    account: Some(format!("account-{slot}")),
+                    program: Program::Agent {
+                        id: "claude".into(),
+                    },
+                    cwd: cwd.as_bytes().to_vec(),
+                    cols: 160,
+                    rows: 48,
+                },
+            );
+            assert!(l.set_respawn_cwd(pane, format!("{cwd}/src/handlers").into_bytes()));
+            l.set_pane_title(pane, Some(&format!("pane-{i:03}-{slot}-worker")));
+        }
+    }
+    assert!(l.is_valid());
+    l.save(&path).unwrap();
+    let saved_len = fs::metadata(&path).unwrap().len();
+    assert!(
+        saved_len > 20 * 1024,
+        "expected serialized layout > 20 KiB, got {saved_len} bytes"
+    );
+    assert!(saved_len <= MAX_FILE_BYTES);
+    let reloaded = Layout::load(&path).unwrap();
+    assert_eq!(reloaded, l);
+    fs::remove_dir_all(path.parent().unwrap()).ok();
+}
+
+#[test]
+fn split_depth_boundary_accepts_max_and_rejects_one_deeper_without_overflow() {
+    fn nested_tree(splits: usize) -> PaneTree {
+        let mut tree = PaneTree::Leaf(PaneId(0));
+        for next_id in 1..=splits {
+            let axis = if next_id % 2 == 0 {
+                Axis::Horizontal
+            } else {
+                Axis::Vertical
+            };
+            tree = PaneTree::Split {
+                axis,
+                ratio: 0.5,
+                first: Box::new(tree),
+                second: Box::new(PaneTree::Leaf(PaneId(u32::try_from(next_id).unwrap()))),
+            };
+        }
+        tree
+    }
+
+    // (1) Exact MAX_SPLIT_DEPTH saves, deserializes, and reloads cleanly.
+    let path_ok = temp_path("depth-max-ok");
+    let mut valid = Layout::default();
+    valid.tabs[0].root = nested_tree(MAX_SPLIT_DEPTH);
+    valid.tabs[0].focused = PaneId(0);
+    valid.next_pane = u32::try_from(MAX_SPLIT_DEPTH + 1).unwrap();
+    assert!(valid.is_valid());
+    valid.save(&path_ok).unwrap();
+    assert_eq!(Layout::load(&path_ok).unwrap(), valid);
+
+    // Legacy v2..v6 wire formats with nested splits also decode identically.
+    let v5_tabs = legacy_tabs(&valid);
+    let mut v5_bytes = vec![5];
+    v5_bytes.extend(
+        postcard::to_stdvec(&(
+            &v5_tabs,
+            valid.active,
+            valid.sidebar_width,
+            valid.panel_width,
+            valid.next_pane,
+            &valid.sessions,
+            &valid.launches,
+            &valid.files,
+        ))
+        .unwrap(),
+    );
+    fs::write(&path_ok, &v5_bytes).unwrap();
+    assert_eq!(Layout::load(&path_ok).unwrap(), valid);
+
+    // (2) MAX_SPLIT_DEPTH + 1 is rejected during PaneTree deserialization with InvalidData.
+    let too_deep_tree = nested_tree(MAX_SPLIT_DEPTH + 1);
+    let tree_bytes = postcard::to_stdvec(&too_deep_tree).unwrap();
+    assert!(
+        postcard::from_bytes::<PaneTree>(&tree_bytes).is_err(),
+        "PaneTree::deserialize itself must reject MAX_SPLIT_DEPTH + 1"
+    );
+
+    let mut too_deep_layout = Layout::default();
+    too_deep_layout.tabs[0].root = too_deep_tree;
+    too_deep_layout.tabs[0].focused = PaneId(0);
+    too_deep_layout.next_pane = u32::try_from(MAX_SPLIT_DEPTH + 2).unwrap();
+    let mut raw = vec![FORMAT_VERSION];
+    raw.extend(postcard::to_stdvec(&too_deep_layout).unwrap());
+
+    let path_bad = temp_path("depth-max-plus-one");
+    fs::create_dir_all(path_bad.parent().unwrap()).unwrap();
+    fs::write(&path_bad, &raw).unwrap();
+    let err_kind = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || Layout::load(&path_bad).map(|_| ()).map_err(|e| e.kind()))
+        .unwrap()
+        .join()
+        .unwrap()
+        .expect_err("MAX_SPLIT_DEPTH + 1 must fail to load");
+    assert_eq!(err_kind, io::ErrorKind::InvalidData);
 }
 
 /// OWE-490: 칸 ↔ 세션은 저장·복원되고, 닫힌 칸의 항목은 지워진다. v1 파일은 기본 레이아웃으로 시작한다.
