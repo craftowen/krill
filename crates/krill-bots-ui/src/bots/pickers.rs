@@ -388,10 +388,7 @@ impl BotAgentSetup {
     #[must_use]
     pub fn model_choices(&self) -> Vec<BotAgentModel> {
         match &self.discovered {
-            Some(found)
-                if !found.models.is_empty()
-                    && crate::agent_models::prefers_discovered(self.runtime) =>
-            {
+            Some(found) if crate::agent_models::uses_discovered(self.runtime, &found.models) => {
                 found.models.clone()
             }
             _ => runtime_models(self.runtime),

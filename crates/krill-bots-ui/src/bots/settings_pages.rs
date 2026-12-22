@@ -336,8 +336,7 @@ impl View {
         let choices = match &self.settings.agent_models {
             Some((agent, found))
                 if krill_proto::agent::canonical_id(agent) == runtime_canon
-                    && !found.models.is_empty()
-                    && crate::agent_models::prefers_discovered(runtime_canon) =>
+                    && crate::agent_models::uses_discovered(runtime_canon, &found.models) =>
             {
                 found.models.clone()
             }

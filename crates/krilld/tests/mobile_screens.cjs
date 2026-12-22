@@ -6948,6 +6948,47 @@ async function wave2bRegressions(){
   assert.equal(linksOf(r6).length,0,'non-http schemes must not be linkified');
   console.log('PASS autolinkRegressions: bare URLs, Korean parens comma, balanced parens, angle autolink, inline code exclusion, scheme safety, parallel turn');
  }
+ // 8. Claude Opus 5.6 & xhigh effort support in mobile Bot Agent sheet + loadBotModels.
+ {
+  let mountedChatOpts=null;
+  const claudeBot={id:'b-c56',name:'Claude 5.6 Bot',emoji:'🤖',agent_id:'claude',model:'opus',effort:'xhigh',paused:false,schedules:[],look_around:{enabled:false},memory_tidy:{enabled:false}};
+  const f=fixture('bots',{
+   route:{botId:'b-c56'},
+   state:{
+    connection:{phase:'ready'},
+    snapshot:{capabilities:{bots:true,bots_bundle:true,bots_item_waiting:true},truncated:false,agents:[{id:'claude',name:'Claude Code'}],sessions:[{id:601,agent:'claude',state:'Done',exited:true}]},
+    sessions:new Map([[601,{id:601,agent:'claude',state:'Done',exited:true}]]),
+    chatCache:new Map(),
+   },
+   rpc:async req=>{
+    if(req.action==='bots.workspace')return {bot:claudeBot,bots:[claudeBot],items:[],statuses:[],suggestions:[],requests:[],sessions:[{session_id:601,bot_id:'b-c56',live:false,working:false,kind:'chat',label:'Home'}],etag:'e-c56'};
+    if(req.action==='bots.models')return {models:[{id:'opus',label:'Opus 5.6'},{id:'sonnet',label:'Sonnet 5.6'},{id:'haiku',label:'Haiku 5.5'}]};
+    return {};
+   },
+  });
+  f.M.chat={mount:(node,opts)=>{mountedChatOpts=opts;node.append(f.ctx.el('div','chat','chat-view'));return {setVisible(){},update(){},setQuestion(){},unmount(){}};}};
+  await f.flush();
+  assert(mountedChatOpts,'Claude bot detail mounts embedded chat');
+  const loaded=await mountedChatOpts.loadBotModels();
+  assert.equal(loaded.supported,true);
+  const opusItem=loaded.items.find(m=>m.id==='opus');
+  assert.equal(opusItem?.label,'Opus 5.6');
+  assert(opusItem?.efforts?.includes('xhigh'),'loadBotModels defaultEfforts for claude includes xhigh');
+  await f.find('.bot-panel-btn').action();
+  const pBody=f.ctx.el('div');
+  f.sheets.at(-1)[3](pBody,new AbortController().signal);
+  await pBody.descendants().find(n=>n.dataset?.botTab==='settings').action();
+  await f.flush();
+  await pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Agent').action();
+  const eaBody=f.ctx.el('div');
+  f.sheets.at(-1)[3](eaBody,new AbortController().signal);
+  await f.flush();
+  const selects=eaBody.descendants().filter(n=>n.tagName==='SELECT');
+  assert(selects[1].children.some(o=>o.value==='opus'&&o.textContent.includes('Opus 5.6')),'Mobile Agent sheet lists Opus 5.6');
+  assert(selects[2].children.some(o=>o.value==='xhigh'),'Mobile Agent sheet effort select includes xhigh for claude');
+  assert(selects[4].children.some(o=>o.value==='xhigh'),'Mobile Agent sheet worker effort select includes xhigh for claude');
+  f.abort.abort();
+ }
 }
 async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();await imageViewerRegressions();await wave2bRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};

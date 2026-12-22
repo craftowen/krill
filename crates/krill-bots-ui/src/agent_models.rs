@@ -11,7 +11,6 @@ pub struct BuiltinModel {
 }
 
 const LMH: &[&str] = &["low", "medium", "high"];
-const LMHM: &[&str] = &["low", "medium", "high", "max"];
 const LMHX: &[&str] = &["low", "medium", "high", "xhigh"];
 const LMHXM: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
@@ -29,10 +28,10 @@ const fn model(
 }
 
 const CLAUDE: &[BuiltinModel] = &[
-    model("default", "Default", LMHM),
-    model("opus", "Opus 5.5", LMHM),
-    model("fable", "Fable 5.2", LMHM),
-    model("sonnet", "Sonnet 5.5", LMHM),
+    model("default", "Default", LMHXM),
+    model("opus", "Opus 5.6", LMHXM),
+    model("fable", "Fable 5.2", LMHXM),
+    model("sonnet", "Sonnet 5.6", LMHXM),
     model("haiku", "Haiku 5.5", LMH),
 ];
 
@@ -56,7 +55,7 @@ const CODEX: &[BuiltinModel] = &[
 #[must_use]
 pub fn builtin(agent: &str) -> (&'static [BuiltinModel], &'static [&'static str]) {
     match agent.to_ascii_lowercase().as_str() {
-        "claude" | "claude-code" | "claudecode" => (CLAUDE, LMHM),
+        "claude" | "claude-code" | "claudecode" => (CLAUDE, LMHXM),
         "codex" => (CODEX, LMHX),
         "agy" | "antigravity" => (&[], LMHXM),
         // "gemini" and unknown agents have no built-in model/effort overrides.
@@ -64,11 +63,31 @@ pub fn builtin(agent: &str) -> (&'static [BuiltinModel], &'static [&'static str]
     }
 }
 
-/// Whether krilld's discovered list replaces the built-in one. Claude Code reports only the
-/// models a user configured, so its native aliases stay listed (the composer's rule too).
+/// Whether krilld's discovered list replaces the built-in one unconditionally.
+/// Older daemons only report configured Claude models, so see [`uses_discovered`].
 #[must_use]
 pub fn prefers_discovered(agent: &str) -> bool {
     krill_proto::agent::canonical_id(agent) != "claude"
+}
+
+/// Whether `discovered` from `ListAgentModels` should replace the built-in model list.
+/// Updated `krilld` daemons include native Claude aliases (`opus`, `sonnet`, `fable`, `haiku`)
+/// with dynamic served labels (e.g. `Opus 5.6`, future `Opus 5.7`), whereas older remote
+/// daemons that only report custom entries like `opus[1m]` safely retain builtin aliases.
+#[must_use]
+pub fn uses_discovered(agent: &str, discovered: &[krill_proto::bots::BotAgentModel]) -> bool {
+    if discovered.is_empty() {
+        return false;
+    }
+    if krill_proto::agent::canonical_id(agent) == "claude" {
+        return discovered.iter().any(|m| {
+            matches!(
+                m.id.trim().to_ascii_lowercase().as_str(),
+                "opus" | "sonnet" | "fable" | "haiku"
+            )
+        });
+    }
+    prefers_discovered(agent)
 }
 
 #[cfg(test)]
@@ -80,11 +99,26 @@ mod tests {
         for claude in ["claude", "Claude", "claude-code", "claudecode"] {
             let (models, efforts) = builtin(claude);
             assert_eq!(models, CLAUDE, "{claude}");
-            assert_eq!(efforts, LMHM, "{claude}");
+            assert_eq!(efforts, LMHXM, "{claude}");
             assert!(
                 !prefers_discovered(claude),
                 "claude alias {claude:?} must not prefer discovered over native aliases"
             );
+            assert!(!uses_discovered(claude, &[]));
+            assert!(!uses_discovered(
+                claude,
+                &[krill_proto::bots::BotAgentModel {
+                    id: "opus[1m]".into(),
+                    label: "opus[1m]".into(),
+                }]
+            ));
+            assert!(uses_discovered(
+                claude,
+                &[krill_proto::bots::BotAgentModel {
+                    id: "opus".into(),
+                    label: "Opus 5.7".into(),
+                }]
+            ));
         }
         assert_eq!(builtin("codex"), (CODEX, LMHX));
         assert_eq!(builtin("Codex"), (CODEX, LMHX));

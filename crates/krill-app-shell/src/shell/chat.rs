@@ -1841,15 +1841,16 @@ pub(crate) fn apply_composer_status_json(raw: &str, meta: &mut ComposerMeta) -> 
     {
         meta.model = Some(model.to_owned());
         // CHAT-13: keep `current_model_id` synchronized when the terminal switches models directly.
+        let exact = composer::has_exact_model_match(Some(model), &meta.models);
         if meta
             .current_model_id
             .as_deref()
-            .is_some_and(|cur| !composer::model_is_selected(Some(model), cur))
+            .is_some_and(|cur| !composer::model_choice_is_selected(Some(model), cur, exact))
         {
             meta.current_model_id = meta
                 .models
                 .iter()
-                .find(|item| composer::model_is_selected(Some(model), &item.id))
+                .find(|item| composer::model_choice_is_selected(Some(model), &item.id, exact))
                 .map(|item| item.id.clone());
         }
     }
@@ -2013,9 +2014,10 @@ pub(crate) fn apply_composer_set_json(raw: &str, meta: &mut ComposerMeta) -> boo
         } else if model_changed {
             // CHAT-14: replace or clear stale `model_label` when `set_model` omits `"label"`.
             meta.model_label = new_model.as_deref().and_then(|m| {
+                let exact = composer::has_exact_model_match(Some(m), &meta.models);
                 meta.models
                     .iter()
-                    .find(|item| composer::model_is_selected(Some(m), &item.id))
+                    .find(|item| composer::model_choice_is_selected(Some(m), &item.id, exact))
                     .map(|item| item.label.clone())
             });
         }
@@ -5200,9 +5202,12 @@ impl Shell {
             .get(key)
             .and_then(|a| a.optimistic_model.as_deref())
             .or_else(|| meta.and_then(|m| m.current_model_id.as_deref().or(m.model.as_deref())));
+        let has_exact_match = composer::has_exact_model_match(active_model, &models);
         let initial_idx = models
             .iter()
-            .position(|item| composer::model_is_selected(active_model, &item.id))
+            .position(|item| {
+                composer::model_choice_is_selected(active_model, &item.id, has_exact_match)
+            })
             .unwrap_or(0);
         let list_scroll = gpui::ScrollHandle::new();
         list_scroll.scroll_to_item(initial_idx);

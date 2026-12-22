@@ -3048,7 +3048,7 @@ id: item.id,
 group: "models",
 current: isCurrent,
 label:
-isCurrent && matchesStatus && agent === "claude" && status?.model
+isCurrent && matchesStatus && agent === "claude" && status?.model && (!item.label || !/\d/.test(item.label))
 ? fullModel(status.model)
 : label,
 efforts: effortSupported

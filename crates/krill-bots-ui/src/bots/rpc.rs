@@ -77,9 +77,19 @@ pub fn runtime_display_label(agent_id: &str) -> String {
 /// Supported reasoning effort choices (empty string = runtime default).
 pub const BOT_EFFORT_OPTIONS: [&str; 6] = ["", "low", "medium", "high", "xhigh", "max"];
 
-const CLAUDE_EFFORT_OPTIONS: [&str; 5] = ["", "low", "medium", "high", "max"];
+const CLAUDE_EFFORT_OPTIONS: [&str; 6] = ["", "low", "medium", "high", "xhigh", "max"];
 const CODEX_EFFORT_OPTIONS: [&str; 5] = ["", "low", "medium", "high", "xhigh"];
 const NO_EFFORT_OPTIONS: [&str; 1] = [""];
+
+fn normalize_claude_model_family(model_id: &str) -> Option<&str> {
+    let prefix = model_id.get(..7)?;
+    if !prefix.eq_ignore_ascii_case("claude-") {
+        return None;
+    }
+    let rest = model_id.get(7..)?;
+    let (family, after) = rest.split_once('-')?;
+    (!family.is_empty() && !after.is_empty()).then_some(family)
+}
 
 /// Reasoning effort choices accepted by `runtime_id` (empty string = runtime default).
 #[must_use]
@@ -105,17 +115,23 @@ pub fn effort_options_for_model(runtime_id: &str, model: Option<&str>) -> Vec<&'
         return vec![""];
     }
     let runtime_opts = effort_options_for_runtime(canon);
-    if let Some(model_id) = model.map(str::trim).filter(|m| !m.is_empty())
-        && let Some(bm) = crate::agent_models::builtin(canon)
+    if let Some(model_id) = model.map(str::trim).filter(|m| !m.is_empty()) {
+        let lookup_id = if canon == "claude" {
+            normalize_claude_model_family(model_id).unwrap_or(model_id)
+        } else {
+            model_id
+        };
+        if let Some(bm) = crate::agent_models::builtin(canon)
             .0
             .iter()
-            .find(|m| m.id.eq_ignore_ascii_case(model_id))
-    {
-        return runtime_opts
-            .iter()
-            .copied()
-            .filter(|e| e.is_empty() || bm.efforts.contains(e))
-            .collect();
+            .find(|m| m.id.eq_ignore_ascii_case(lookup_id))
+        {
+            return runtime_opts
+                .iter()
+                .copied()
+                .filter(|e| e.is_empty() || bm.efforts.contains(e))
+                .collect();
+        }
     }
     runtime_opts.to_vec()
 }

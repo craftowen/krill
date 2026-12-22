@@ -203,6 +203,22 @@ pub(super) fn model_is_selected(active: Option<&str>, id: &str) -> bool {
     active.is_some_and(|active| active == id || active.starts_with(&format!("claude-{id}-")))
 }
 
+pub(super) fn has_exact_model_match(active: Option<&str>, models: &[ComposerModelItem]) -> bool {
+    active.is_some_and(|active| models.iter().any(|item| item.id == active))
+}
+
+pub(super) fn model_choice_is_selected(
+    active: Option<&str>,
+    id: &str,
+    has_exact_match: bool,
+) -> bool {
+    if has_exact_match {
+        active == Some(id)
+    } else {
+        model_is_selected(active, id)
+    }
+}
+
 /// Maps backend English composer status reasons and apply errors to concise localized 1-line
 /// Korean/English copy (`CHAT-10`, `CHAT-11`). Never leaks raw English strings into the popover.
 pub(super) fn localize_composer_notice(raw: Option<&str>, supported: bool) -> Option<SharedString> {
@@ -503,6 +519,11 @@ impl Shell {
                     },
                 );
             let active_model = effective_model.map(str::to_owned);
+            let picker_agent = self.chat_agent_id(key, cx);
+            let (all_picker_models, _) = resolved_composer_choices(&picker_agent, meta);
+            let has_exact_match =
+                has_exact_model_match(active_model.as_deref(), &all_picker_models)
+                    || has_exact_model_match(active_model.as_deref(), &filtered_models);
             let active_effort = effective_effort.map(str::to_owned);
             let has_apply_error = meta.is_some_and(|m| m.apply_error.is_some());
             // Plan A Pillar 1: render `chat-model-picker-reason` ONLY on apply error or unsupported.
@@ -630,7 +651,8 @@ impl Shell {
             } else {
                 list_el.children(filtered_models.into_iter().enumerate().map(|(idx, item)| {
                     let id = item.id;
-                    let is_selected = model_is_selected(active_model.as_deref(), &id);
+                    let is_selected =
+                        model_choice_is_selected(active_model.as_deref(), &id, has_exact_match);
                     let is_kbd = kbd_selected_idx == idx;
                     let key = key.clone();
                     let option_id = id.clone();
@@ -2633,16 +2655,18 @@ impl Shell {
         } else if let Some(label) = optimistic_label {
             short_model_name(label)
         } else if let Some(m) = optimistic_model {
+            let exact = has_exact_model_match(Some(m), &model_choices);
             model_choices
                 .iter()
-                .find(|item| model_is_selected(Some(m), &item.id))
+                .find(|item| model_choice_is_selected(Some(m), &item.id, exact))
                 .map_or_else(|| short_model_name(m), |item| item.label.clone())
         } else if let Some(label) = meta.and_then(|m| m.model_label.as_deref()) {
             short_model_name(label)
         } else if let Some(m) = effective_model.as_deref() {
+            let exact = has_exact_model_match(Some(m), &model_choices);
             model_choices
                 .iter()
-                .find(|item| model_is_selected(Some(m), &item.id))
+                .find(|item| model_choice_is_selected(Some(m), &item.id, exact))
                 .map_or_else(|| short_model_name(m), |item| item.label.clone())
         } else if !agent_id.is_empty() {
             agent_display_name(&agent_id)
@@ -4089,6 +4113,8 @@ mod name_tests {
     fn model_ids_read_like_the_phone() {
         for (raw, short) in [
             ("claude-opus-5-5", "opus 5.5"),
+            ("claude-opus-5-6", "opus 5.6"),
+            ("claude-sonnet-5-6", "sonnet 5.6"),
             ("claude-fable-5-1", "fable 5.1"),
             ("claude-sonnet-4-5-20251101", "sonnet 4.5"),
             ("claude-opus-5-5[1m]", "opus 5.5"),
@@ -4105,6 +4131,42 @@ mod name_tests {
         assert!(model_is_selected(Some("claude-opus-5-5"), "opus"));
         assert!(model_is_selected(Some("opus"), "opus"));
         assert!(!model_is_selected(Some("claude-opus-5-5"), "sonnet"));
+
+        let both_versions = vec![
+            ComposerModelItem {
+                id: "opus".into(),
+                label: "Opus 5.6".into(),
+                efforts: vec![],
+                default_effort: None,
+            },
+            ComposerModelItem {
+                id: "claude-opus-5-5".into(),
+                label: "Opus 5.5".into(),
+                efforts: vec![],
+                default_effort: None,
+            },
+        ];
+        let exact = has_exact_model_match(Some("claude-opus-5-5"), &both_versions);
+        assert!(exact);
+        assert!(!model_choice_is_selected(
+            Some("claude-opus-5-5"),
+            "opus",
+            exact
+        ));
+        assert!(model_choice_is_selected(
+            Some("claude-opus-5-5"),
+            "claude-opus-5-5",
+            exact
+        ));
+
+        let alias_only = vec![both_versions[0].clone()];
+        let no_exact = has_exact_model_match(Some("claude-opus-5-6"), &alias_only);
+        assert!(!no_exact);
+        assert!(model_choice_is_selected(
+            Some("claude-opus-5-6"),
+            "opus",
+            no_exact
+        ));
         assert_eq!(effort_bars("high"), Some(3));
         assert_eq!(effort_bars("very_high"), Some(4));
         assert_eq!(effort_rank("very_high"), effort_rank("xhigh"));
