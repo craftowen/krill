@@ -1597,6 +1597,7 @@ impl View {
                         cx.emit(OpenSession {
                             bot_id: started_bot,
                             session_id,
+                            replaced_session_id: None,
                         });
                     }
                     Ok(BotRpcResponse::Item(item)) => {

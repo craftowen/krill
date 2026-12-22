@@ -6992,6 +6992,84 @@ async function wave2bRegressions(){
   assert.equal(selects.length,3,'Mobile Agent sheet has no Tier 2 worker selects');
   f.abort.abort();
  }
+ // 9. Live Bot Session Restart (`bots.chat.restart`) in Agent sheet, More menu, and Session actions.
+ {
+  const rpcCalls=[];
+  let botState={id:'b-rst',name:'Restart Bot',emoji:'🤖',agent_id:'claude',model:'sonnet',effort:'medium',paused:false,schedules:[],look_around:{enabled:false},memory_tidy:{enabled:false}};
+  let sessions=[{session_id:701,bot_id:'b-rst',live:true,working:false,kind:'home',label:'Home'}];
+  const f=fixture('bots',{
+   route:{botId:'b-rst'},
+   state:{
+    connection:{phase:'ready'},
+    snapshot:{capabilities:{bots:true,bots_bundle:true,bots_item_waiting:true,bots_session_restart:true},truncated:false,agents:[{id:'claude',name:'Claude Code'}],sessions:[{id:701,agent:'claude',state:'Idle',exited:false}]},
+    sessions:new Map([[701,{id:701,agent:'claude',state:'Idle',exited:false}]]),
+    chatCache:new Map(),
+   },
+   rpc:async req=>{
+    rpcCalls.push(req);
+    if(req.action==='bots.workspace')return {bot:botState,bots:[botState],items:[],statuses:[],suggestions:[],requests:[],sessions,etag:'e-rst-'+sessions[0].session_id};
+    if(req.action==='bots.models')return {models:[{id:'opus',label:'Opus 5.6'},{id:'sonnet',label:'Sonnet 5.6'}]};
+    if(req.action==='bots.update'){botState={...botState,model:req.model||botState.model,effort:req.effort||botState.effort};return {bot:botState};}
+    if(req.action==='bots.chat.restart'){sessions=[{session_id:702,bot_id:'b-rst',live:true,working:false,kind:'home',label:'Home'}];return {bot_id:'b-rst',session_id:702,pid:4242};}
+    return {};
+   },
+  });
+  await f.flush();
+  await f.find('.bot-more-btn').action();
+  const moreActions=f.sheets.at(-1)[1];
+  assert(moreActions.some(a=>a.label==='Restart session'),'Bot More menu includes Restart session');
+  await f.find('.bot-panel-btn').action();
+  const pBody=f.ctx.el('div');
+  f.sheets.at(-1)[3](pBody,new AbortController().signal);
+  await pBody.descendants().find(n=>n.dataset?.botTab==='settings').action();
+  await f.flush();
+  await pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Agent').action();
+  const eaBody=f.ctx.el('div');
+  f.sheets.at(-1)[3](eaBody,new AbortController().signal);
+  await f.flush();
+  const buttons=eaBody.descendants().filter(n=>n.tagName==='BUTTON');
+  assert(buttons.some(b=>b.textContent==='Restart session'),'Agent sheet shows Restart session button for live session');
+  const selects=eaBody.descendants().filter(n=>n.tagName==='SELECT');
+  selects[1].value='opus';
+  await buttons.find(b=>b.textContent==='Save').action();
+  await f.flush();
+  assert(rpcCalls.some(c=>c.action==='bots.chat.restart'&&c.bot_id==='b-rst'&&c.session_id===701),'Saving model change on idle live Home session calls bots.chat.restart');
+  // Working Home session does NOT auto-restart on model save.
+  f.abort.abort();
+  const workingCalls=[];
+  const fWork=fixture('bots',{
+   route:{botId:'b-rst-w'},
+   state:{
+    connection:{phase:'ready'},
+    snapshot:{capabilities:{bots:true,bots_bundle:true,bots_item_waiting:true,bots_session_restart:true},truncated:false,agents:[{id:'claude',name:'Claude Code'}],sessions:[{id:703,agent:'claude',state:'Working',exited:false}]},
+    sessions:new Map([[703,{id:703,agent:'claude',state:'Working',exited:false}]]),
+    chatCache:new Map(),
+   },
+   rpc:async req=>{
+    workingCalls.push(req);
+    if(req.action==='bots.workspace')return {bot:{...botState,id:'b-rst-w',model:'opus'},bots:[{...botState,id:'b-rst-w',model:'opus'}],items:[],statuses:[],suggestions:[],requests:[],sessions:[{session_id:703,bot_id:'b-rst-w',live:true,working:true,kind:'home',label:'Home'}],etag:'e-rst-w'};
+    if(req.action==='bots.models')return {models:[{id:'opus',label:'Opus 5.6'},{id:'sonnet',label:'Sonnet 5.6'}]};
+    if(req.action==='bots.update')return {bot:{...botState,id:'b-rst-w',model:req.model||'sonnet'}};
+    return {};
+   },
+  });
+  await fWork.flush();
+  await fWork.find('.bot-panel-btn').action();
+  const pBody2=fWork.ctx.el('div');
+  fWork.sheets.at(-1)[3](pBody2,new AbortController().signal);
+  await pBody2.descendants().find(n=>n.dataset?.botTab==='settings').action();
+  await fWork.flush();
+  await pBody2.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Agent').action();
+  const eaBody2=fWork.ctx.el('div');
+  fWork.sheets.at(-1)[3](eaBody2,new AbortController().signal);
+  await fWork.flush();
+  const selects2=eaBody2.descendants().filter(n=>n.tagName==='SELECT');
+  selects2[1].value='sonnet';
+  await eaBody2.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Save').action();
+  await fWork.flush();
+  assert(!workingCalls.some(c=>c.action==='bots.chat.restart'),'Saving model change while working does NOT interrupt with bots.chat.restart');
+  fWork.abort.abort();
+ }
 }
 async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();await imageViewerRegressions();await wave2bRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};

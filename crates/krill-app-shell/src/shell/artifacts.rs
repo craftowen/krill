@@ -393,7 +393,17 @@ impl Shell {
                         sb.register_bot_session(host.clone(), ev.session_id, meta, cx);
                     });
                 }
-                this.open_bot_session_on(&host, &ev.bot_id, ev.session_id, cx);
+                if let Some(old_sid) = ev.replaced_session_id {
+                    this.rebind_bot_session_in_place_on(
+                        &host,
+                        &ev.bot_id,
+                        old_sid,
+                        ev.session_id,
+                        cx,
+                    );
+                } else {
+                    this.open_bot_session_on(&host, &ev.bot_id, ev.session_id, cx);
+                }
             },
         )
         .detach();

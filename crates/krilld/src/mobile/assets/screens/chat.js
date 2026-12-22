@@ -3115,7 +3115,7 @@ label: t(EFFORT_LABELS.get(eff) || eff),
 }
 return items;
 }
-function paintModelSheetError(message) {
+function paintModelSheetError(message, restartInfo = null) {
 if (picker?.kind !== "models" || suggestions.hidden) return;
 const items = modelSheetState ? buildModelSheetItems(modelSheetState) : choices;
 paintChoices(items.length ? items : [], message);
@@ -3123,6 +3123,14 @@ for (const child of Array.from(modelDialog.children || [])) {
 if (String(child.className || "").includes("chat-picker-note")) {
 child.className = "danger chat-picker-note";
 }
+}
+if (restartInfo && typeof opts.onRestartBotSession === "function") {
+const btn = button(t("Restart session"), () => {
+closeSuggestions();
+Promise.resolve(opts.onRestartBotSession(restartInfo)).catch(() => {});
+}, "secondary small");
+btn.dataset.restartBotSession = "true";
+modelDialog.append(btn);
 }
 }
 async function applyModel(choice, effort, applyOpts = {}) {
@@ -3294,7 +3302,11 @@ silentSync: true,
 } else if (active() && version === suggestVersion) {
 if (prevSheetState) modelSheetState = prevSheetState;
 queuedEffort = null;
-paintModelSheetError(t(result?.reason || "Model change was not confirmed."));
+const restartInfo =
+result?.restart_required === true && botSession && typeof opts.onRestartBotSession === "function"
+? { requestedModel: result.requested_model || null }
+: null;
+paintModelSheetError(t(result?.reason || "Model change was not confirmed."), restartInfo);
 }
 } catch (error) {
 if (

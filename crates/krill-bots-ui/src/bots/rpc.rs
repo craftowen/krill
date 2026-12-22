@@ -338,6 +338,7 @@ fn wakes_session(req: &BotRpcRequest) -> bool {
             | BotRpcRequest::SendBotRunAgain { .. }
             | BotRpcRequest::SendBotMail { .. }
             | BotRpcRequest::ResetBotChat { .. }
+            | BotRpcRequest::RestartBotSession { .. }
             | BotRpcRequest::SendBotParallelTurn { .. }
             | BotRpcRequest::SendBotParallelTurnFollowUp { .. }
     )

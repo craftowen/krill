@@ -1338,6 +1338,12 @@ enum Action {
         #[serde(default)]
         new_chat: Option<bool>,
     },
+    #[serde(rename = "bots.chat.restart")]
+    BotsChatRestart {
+        bot_id: String,
+        #[serde(default)]
+        session_id: Option<u64>,
+    },
     #[serde(rename = "bots.chat.rename")]
     BotsChatRename {
         bot_id: String,
@@ -3787,6 +3793,28 @@ impl Backend {
                     };
                 }
                 match self.bot_rpc(request)? {
+                    krill_proto::bots::BotRpcResponse::SessionStarted {
+                        bot_id,
+                        session_id,
+                        pid,
+                    } => Ok(json!({
+                        "bot_id": bot_id.as_str(),
+                        "session_id": session_id.0,
+                        "pid": pid,
+                    })),
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsChatRestart { bot_id, session_id } => {
+                self.ensure_bots_active()?;
+                if session_id == Some(0) {
+                    return Err(invalid());
+                }
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::RestartBotSession {
+                    bot_id,
+                    session_id: session_id.map(SessionId),
+                })? {
                     krill_proto::bots::BotRpcResponse::SessionStarted {
                         bot_id,
                         session_id,
@@ -7389,7 +7417,7 @@ impl Backend {
             "bots":self.snapshot_bots_summary()?,
             "plugins":self.snapshot_plugins_summary(),
             "repositories":catalog.repositories_json_with_icons(&repo_icons),"workspaces":catalog.workspaces_json_with_icons(&workspace_titles, &ranks, &awake, &repo_icons),"truncated":truncated,
-            "capabilities":{"snapshot_groups":true,"session_create":true,"session_close":true,"workspace_create":true,"worktree_create":true,"hybrid_chat":true,"chat_tail":true,"chat_push":true,"chat_interrupt":true,"live_prompt_reply":true,"prompt_steer":true,"quick_commands":true,"command_catalog":true,"mention_files":true,"composer_models":true,"chat_composer":true,"model_set":cfg!(unix),"change_feed":true,"drop":true,"file_attachments":true,"image_viewer":true,"bots":true,"bots_item_waiting":true,"bots_bundle":true,"bot_folders":true,"bot_settings_full":true,"bot_events":true,"bot_oneshot_schedules":true,"repo_icons":true,"plugins":true},
+            "capabilities":{"snapshot_groups":true,"session_create":true,"session_close":true,"workspace_create":true,"worktree_create":true,"hybrid_chat":true,"chat_tail":true,"chat_push":true,"chat_interrupt":true,"live_prompt_reply":true,"prompt_steer":true,"quick_commands":true,"command_catalog":true,"mention_files":true,"composer_models":true,"chat_composer":true,"model_set":cfg!(unix),"change_feed":true,"drop":true,"file_attachments":true,"image_viewer":true,"bots":true,"bots_item_waiting":true,"bots_bundle":true,"bots_session_restart":true,"bot_folders":true,"bot_settings_full":true,"bot_events":true,"bot_oneshot_schedules":true,"repo_icons":true,"plugins":true},
             "quick_commands":self.merged_quick_commands_json(),
             "host":self.host,"agents":agents_value});
         bound_snapshot_payload(&mut data);
@@ -15594,10 +15622,15 @@ value = "{}"
                 .unwrap();
         assert_eq!(snap["ok"], true, "{snap}");
         let caps = &snap["data"]["capabilities"];
+        assert_eq!(caps["bots_session_restart"], true);
         assert_eq!(caps["bot_folders"], true);
         assert_eq!(caps["bot_settings_full"], true);
         assert_eq!(caps["bot_events"], true);
         assert_eq!(caps["bot_oneshot_schedules"], true);
+        assert!(matches!(
+            serde_json::from_str::<Action>(r#"{"action":"bots.chat.restart","bot_id":"b1","session_id":9}"#).unwrap(),
+            Action::BotsChatRestart { bot_id, session_id } if bot_id == "b1" && session_id == Some(9)
+        ));
 
         // Create a bot to exercise all RPCs against.
         let created: Value = serde_json::from_str(

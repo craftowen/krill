@@ -10948,4 +10948,31 @@ fn composer_meta_parses_model_queued_and_set_queued_flags() {
     ));
     assert!(!meta.model_queued);
     assert_eq!(meta.model.as_deref(), Some("opus"));
+
+    let restart_req = serde_json::json!({
+        "ok": true,
+        "data": {
+            "applied": false,
+            "supported": true,
+            "restart_required": true,
+            "requested_model": "opus",
+            "reason": "This running Claude session is still on Opus 5.5. Restart the session to switch to Opus 5.6."
+        }
+    });
+    assert!(!apply_composer_set_json(
+        &restart_req.to_string(),
+        &mut meta
+    ));
+    assert!(meta.restart_required);
+    assert_eq!(meta.requested_model.as_deref(), Some("opus"));
+    assert!(meta.apply_error.is_some());
+
+    // Subsequent successful apply clears restart_required & requested_model.
+    assert!(apply_composer_set_json(
+        &set_immediate.to_string(),
+        &mut meta
+    ));
+    assert!(!meta.restart_required);
+    assert_eq!(meta.requested_model, None);
+    assert_eq!(meta.apply_error, None);
 }

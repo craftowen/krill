@@ -34,13 +34,23 @@ pub(super) const SCHEDULE_EDIT_HEADING: BotCopy = BotCopy {
 };
 
 pub(super) const RUNTIME_APPLY_RESTART_BTN: BotCopy = BotCopy {
-    ko: "홈 채팅에 지금 적용(재시작)",
-    en: "Apply to Home chat (Restart)",
+    ko: "세션 재시작 (대화 유지)",
+    en: "Restart session (keep chat)",
+};
+
+pub(super) const RUNTIME_RESTART_SESSION_BTN: BotCopy = BotCopy {
+    ko: "세션 재시작",
+    en: "Restart session",
 };
 
 pub(super) const RUNTIME_MODEL_RESTART_NOTICE: BotCopy = BotCopy {
-    ko: "변경한 모델·추론 설정은 새 대화부터 적용됩니다. 실행 중인 홈 채팅에 바로 반영하려면 재시작하세요.",
-    en: "Model and effort changes apply to new chats. Restart Home chat to apply now.",
+    ko: "현재 홈 채팅이 응답을 생성 중입니다. 턴을 끊지 않고 반영하려면 끝난 뒤 세션을 재시작하세요(대화는 유지됩니다).",
+    en: "Home chat is currently working. Restart the session after it finishes to apply the updated model/effort while keeping chat history.",
+};
+
+pub(super) const RUNTIME_SESSION_RESTARTED_NOTICE: BotCopy = BotCopy {
+    ko: "변경한 모델·추론 설정으로 세션을 재시작했습니다(대화 유지).",
+    en: "Session restarted with updated model/effort (chat history preserved).",
 };
 
 pub(super) const RUNTIME_SESSION_RESET_NOTICE: BotCopy = BotCopy {

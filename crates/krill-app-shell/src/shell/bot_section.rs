@@ -1607,6 +1607,262 @@ impl Shell {
         self.open_bot_session_on_inner(host, bot_id, session, true, cx);
     }
 
+    /// Rebinds any open pane(s) displaying `(host, old_sid)` onto `new_sid` in-place for both
+    /// Home and Side chats, preserving Chat/Terminal view mode and avoiding duplicate tabs.
+    /// Falls back to `open_bot_session_on` when no pane currently displays `old_sid`.
+    pub(super) fn rebind_bot_session_in_place_on(
+        &mut self,
+        host: &HostId,
+        bot_id: &BotId,
+        old_sid: krill_proto::SessionId,
+        new_sid: krill_proto::SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        if old_sid == new_sid {
+            self.open_bot_session_on(host, bot_id, new_sid, cx);
+            return;
+        }
+        let bot = self
+            .sidebar_bots
+            .iter()
+            .find(|b| &b.host == host && &b.id == bot_id)
+            .cloned();
+        if let Some(meta) = bot.as_ref().map(SidebarBot::session_meta) {
+            self.sidebar.update(cx, |sb, cx| {
+                sb.register_bot_session(host.clone(), new_sid, meta, cx);
+            });
+        }
+        let has_old_pane = self
+            .tab_pane_for_machine_session(host, old_sid, cx)
+            .is_some();
+        if !has_old_pane {
+            self.sidebar.update(cx, |sb, cx| {
+                sb.rebind_bot_session(host, old_sid, new_sid, cx);
+            });
+            self.rebind_bot_session_ui(host, old_sid, new_sid);
+            self.gone_sessions.remove(&(host.clone(), old_sid));
+            self.gone_sessions.remove(&(host.clone(), new_sid));
+            self.workspace_closing.remove(&(host.clone(), old_sid));
+            self.workspace_closing.remove(&(host.clone(), new_sid));
+            self.open_bot_session_on(host, bot_id, new_sid, cx);
+            return;
+        }
+        self.sidebar.update(cx, |sb, cx| {
+            sb.rebind_bot_session(host, old_sid, new_sid, cx);
+        });
+        self.rebind_bot_session_ui(host, old_sid, new_sid);
+        self.gone_sessions.remove(&(host.clone(), old_sid));
+        self.gone_sessions.remove(&(host.clone(), new_sid));
+        self.workspace_closing.remove(&(host.clone(), old_sid));
+        self.workspace_closing.remove(&(host.clone(), new_sid));
+        self.change_with_policy_and_hook(
+            true,
+            super::close::Policy::Preserve,
+            cx,
+            |l| l.rebind_session(host, old_sid, new_sid),
+            |this, rebound| {
+                for &p in &rebound {
+                    this.live.remove(&p);
+                    this.creations.remove(&p);
+                    this.split_launchers.remove(&p);
+                }
+                this.rebind_chat_session(host, old_sid, new_sid, &rebound);
+            },
+        );
+        self.on_chat_session_rebound(host, old_sid, new_sid, cx);
+        self.files.refocus = true;
+    }
+
+    /// Gracefully restarts a bot session (`RestartBotSession`, preserving chat via `--resume`)
+    /// and rebinds any open panes in-place onto the replacement session.
+    pub(super) fn restart_bot_session_on(
+        &mut self,
+        host: &HostId,
+        bot_id: &BotId,
+        session_id: Option<krill_proto::SessionId>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(rpc) = self.bot_rpc_on(host) else {
+            self.notice = Some(text::DAEMON_UNAVAILABLE.get().to_owned());
+            cx.notify();
+            return;
+        };
+        let old_sid = session_id.or_else(|| {
+            self.sidebar_bots
+                .iter()
+                .find(|b| &b.host == host && b.id == *bot_id)
+                .and_then(|b| {
+                    b.sessions
+                        .iter()
+                        .find(|s| s.live && krill_bots_ui::bots::rpc::is_home_chat_session(s))
+                        .map(|s| s.session_id)
+                })
+        });
+        let host_owned = host.clone();
+        let req = krill_proto::bots::BotRpcRequest::RestartBotSession {
+            bot_id: bot_id.clone(),
+            session_id,
+        };
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { krill_bots_ui::bots::rpc::call_checked(&rpc, &req) })
+                .await;
+            this.update(cx, |this, cx| {
+                match res {
+                    Ok(krill_proto::bots::BotRpcResponse::SessionStarted {
+                        bot_id: started_bot,
+                        session_id: new_sid,
+                        ..
+                    }) => {
+                        if let Some(prev_sid) = old_sid {
+                            this.rebind_bot_session_in_place_on(
+                                &host_owned,
+                                &started_bot,
+                                prev_sid,
+                                new_sid,
+                                cx,
+                            );
+                        } else {
+                            this.open_bot_session_on(&host_owned, &started_bot, new_sid, cx);
+                        }
+                        this.notice = Some(text::CHAT_SESSION_RESTARTED.get().to_owned());
+                    }
+                    Ok(_) => {
+                        this.notice = Some(krill_bots_ui::bots::rpc::unexpected_response_error());
+                    }
+                    Err(err) => {
+                        this.notice = Some(err);
+                    }
+                }
+                cx.notify();
+                this.refresh_bots_for_host(&host_owned, true, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Saves `requested_model` onto the bot via `UpdateBot` (Orca `keepSessionPicksOnBot`: both
+    /// Home and Side chats share the bot's model override so the restarted PTY launches with it)
+    /// and gracefully restarts the bot session (`RestartBotSession`, preserving chat via
+    /// `--resume`), rebinding the pane in-place. Used by the Chat Composer Model Picker when
+    /// `restart_required == true`.
+    pub(super) fn apply_model_and_restart_bot_session(
+        &mut self,
+        key: &super::chat::ChatKey,
+        requested_model: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let (host, old_sid) = key.clone();
+        let Some(bot_id) = self
+            .sidebar_bots
+            .iter()
+            .find_map(|b| {
+                if b.host != host || b.paused {
+                    return None;
+                }
+                b.sessions
+                    .iter()
+                    .any(|s| s.session_id == old_sid)
+                    .then(|| b.id.clone())
+            })
+            .or_else(|| {
+                let bid = self.bound_bot_id_for_chat(&(host.clone(), old_sid), cx)?;
+                let paused = self
+                    .sidebar_bots
+                    .iter()
+                    .find(|b| b.host == host && b.id == bid)
+                    .is_some_and(|b| b.paused);
+                (!paused).then_some(bid)
+            })
+        else {
+            return;
+        };
+        let Some(rpc) = self.bot_rpc_on(&host) else {
+            self.notice = Some(text::DAEMON_UNAVAILABLE.get().to_owned());
+            cx.notify();
+            return;
+        };
+        self.chat.composer_popover.remove(key);
+        if let Some(log) = self.chat.logs.get_mut(key) {
+            log.meta.apply_error = None;
+            log.meta.restart_required = false;
+            log.meta.requested_model = None;
+        }
+        let host_owned = host.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(model_id) = requested_model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let update = krill_proto::bots::BotRpcRequest::UpdateBot(Box::new(
+                            krill_proto::bots::UpdateBotParams {
+                                bot_id: bot_id.clone(),
+                                name: None,
+                                description: None,
+                                emoji: krill_proto::bots::FieldPatch::Unchanged,
+                                avatar: krill_proto::bots::FieldPatch::Unchanged,
+                                agent_id: None,
+                                model: krill_proto::bots::FieldPatch::Set(model_id.to_owned()),
+                                effort: krill_proto::bots::FieldPatch::Unchanged,
+                                permission_mode: None,
+                                workspace: krill_proto::bots::FieldPatch::Unchanged,
+                                paused: None,
+                                first_run_completed: None,
+                                notifications: None,
+                                schedules: None,
+                                look_around: None,
+                                memory_tidy: None,
+                                mcp_tools: None,
+                            },
+                        ));
+                        krill_bots_ui::bots::rpc::call_checked(&rpc, &update)?;
+                    }
+                    krill_bots_ui::bots::rpc::call_checked(
+                        &rpc,
+                        &krill_proto::bots::BotRpcRequest::RestartBotSession {
+                            bot_id,
+                            session_id: Some(old_sid),
+                        },
+                    )
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                match res {
+                    Ok(krill_proto::bots::BotRpcResponse::SessionStarted {
+                        bot_id: started_bot,
+                        session_id: new_sid,
+                        ..
+                    }) => {
+                        this.rebind_bot_session_in_place_on(
+                            &host_owned,
+                            &started_bot,
+                            old_sid,
+                            new_sid,
+                            cx,
+                        );
+                        this.notice = Some(text::CHAT_SESSION_RESTARTED.get().to_owned());
+                    }
+                    Ok(_) => {
+                        this.notice = Some(krill_bots_ui::bots::rpc::unexpected_response_error());
+                    }
+                    Err(err) => {
+                        this.notice = Some(err);
+                    }
+                }
+                cx.notify();
+                this.refresh_bots_for_host(&host_owned, true, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn open_bot_session_on_inner(
         &mut self,
         host: &HostId,

@@ -33,8 +33,10 @@ pub(super) fn schedule_edit_heading() -> &'static str {
 /// Non-blocking notice shown in Bot Settings after runtime/model/workspace changes (`D-05`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RuntimeChangeNotice {
-    /// Model or effort changed while a Home session is live (applies to new chats unless restarted).
+    /// Model or effort changed while a Home session is actively working; user can restart when ready.
     ModelOrEffortPendingRestart,
+    /// Model or effort changed and the idle Home session was restarted with `--resume`.
+    SessionRestarted,
     /// Agent runtime or linked project changed, resetting the active bot session.
     SessionReset,
 }

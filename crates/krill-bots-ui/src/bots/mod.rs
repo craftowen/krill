@@ -101,9 +101,16 @@ pub struct OpenBotConnectors(pub BotId);
 
 /// Request the host `Shell` to open/focus a bot's live session in a workspace `[Chat | Term]` tab.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "explicit *_id fields match existing OpenSession public API"
+)]
 pub struct OpenSession {
     pub bot_id: BotId,
     pub session_id: SessionId,
+    /// When set (e.g. live conversation-preserving restart), rebinds panes displaying this old
+    /// session in-place onto `session_id` without opening a duplicate tab or dropping view mode.
+    pub replaced_session_id: Option<SessionId>,
 }
 
 /// Open the bot's Home Chat with `text` in its composer, to finish and send (Orca's "New
@@ -1820,6 +1827,7 @@ impl View {
             cx.emit(OpenSession {
                 bot_id,
                 session_id: live.session_id,
+                replaced_session_id: None,
             });
             return;
         }
@@ -1888,7 +1896,11 @@ impl View {
                         }
                         this.emit_sessions_changed(cx);
                         if still_selected {
-                            cx.emit(OpenSession { bot_id, session_id });
+                            cx.emit(OpenSession {
+                                bot_id,
+                                session_id,
+                                replaced_session_id: None,
+                            });
                         }
                     }
                     Ok(_) => {
@@ -1978,6 +1990,38 @@ impl View {
         );
     }
 
+    pub fn restart_bot_session(
+        &mut self,
+        bot_id: BotId,
+        session_id: Option<SessionId>,
+        cx: &mut Context<Self>,
+    ) {
+        let paused = self
+            .bots
+            .iter()
+            .find(|b| b.id == bot_id)
+            .is_some_and(|b| b.paused);
+        if paused {
+            let refusal = krill_proto::bots::BotSessionRefusal::bot_paused(
+                self.bots
+                    .iter()
+                    .find(|b| b.id == bot_id)
+                    .map_or(bot_id.as_str(), |b| b.name.as_str()),
+            );
+            self.error = Some(SharedString::from(
+                refusal.message_en(self.refusal_host_name().as_deref()),
+            ));
+            cx.notify();
+            return;
+        }
+        self.run_session_action(
+            bot_id.clone(),
+            BotRpcRequest::RestartBotSession { bot_id, session_id },
+            true,
+            cx,
+        );
+    }
+
     pub fn stop_bot_session(
         &mut self,
         bot_id: BotId,
@@ -2048,6 +2092,22 @@ impl View {
         self.notice = None;
         let restart_home_after_reset =
             focus_on_start && matches!(&req, BotRpcRequest::ResetBotChat { .. });
+        let is_restart_session = matches!(&req, BotRpcRequest::RestartBotSession { .. });
+        let replaced_session_id = match &req {
+            BotRpcRequest::RestartBotSession { session_id, .. } => session_id.or_else(|| {
+                self.bot_sessions
+                    .iter()
+                    .find(|s| s.bot_id == bot_id && s.live && rpc::is_home_chat_session(s))
+                    .map(|s| s.session_id)
+            }),
+            _ => None,
+        };
+        let replaced_meta = replaced_session_id.and_then(|old_sid| {
+            self.bot_sessions
+                .iter()
+                .find(|s| s.session_id == old_sid)
+                .map(|s| (s.kind, s.label.clone(), s.link_id.clone()))
+        });
         let bot_id_bg = bot_id.clone();
         self.sessions_task = Some(cx.spawn(async move |this, cx| {
             let res = cx
@@ -2086,8 +2146,15 @@ impl View {
                         if let Some(list) = sessions {
                             this.bot_sessions = list;
                         } else if let BotRpcResponse::SessionStarted { ref bot_id, .. } = reply {
-                            this.bot_sessions
-                                .retain(|s| !(s.bot_id == *bot_id && rpc::is_home_chat_session(s)));
+                            if is_restart_session {
+                                if let Some(old_sid) = replaced_session_id {
+                                    this.bot_sessions.retain(|s| s.session_id != old_sid);
+                                }
+                            } else {
+                                this.bot_sessions.retain(|s| {
+                                    !(s.bot_id == *bot_id && rpc::is_home_chat_session(s))
+                                });
+                            }
                         }
                         if let BotRpcResponse::SessionStarted {
                             ref bot_id,
@@ -2096,25 +2163,39 @@ impl View {
                         } = reply
                             && !this.bot_sessions.iter().any(|s| s.session_id == session_id)
                         {
+                            let (kind, label, link_id) = replaced_meta.unwrap_or_else(|| {
+                                (
+                                    krill_proto::bots::BotSessionKind::Home,
+                                    this.session_meta_for(bot_id)
+                                        .map(|m| m.bot_name)
+                                        .unwrap_or_default(),
+                                    None,
+                                )
+                            });
                             this.bot_sessions.push(BotSessionSummary {
                                 session_id,
                                 bot_id: bot_id.clone(),
-                                link_id: None,
+                                link_id,
                                 pid,
                                 live: true,
                                 working: false,
-                                label: this
-                                    .session_meta_for(bot_id)
-                                    .map(|m| m.bot_name)
-                                    .unwrap_or_default(),
+                                label,
                                 created_at_ms: now_unix_ms(),
-                                kind: krill_proto::bots::BotSessionKind::Home,
+                                kind,
                                 last_error: None,
                                 last_message: None,
                                 last_activity_at_ms: 0,
                             });
                         }
                         this.emit_sessions_changed(cx);
+                        if is_restart_session
+                            && let BotRpcResponse::SessionStarted { ref bot_id, .. } = reply
+                        {
+                            this.settings.runtime_change_notice = Some((
+                                bot_id.clone(),
+                                settings::RuntimeChangeNotice::SessionRestarted,
+                            ));
+                        }
                         if still_selected {
                             if focus_on_start
                                 && let BotRpcResponse::SessionStarted {
@@ -2126,9 +2207,14 @@ impl View {
                                 cx.emit(OpenSession {
                                     bot_id: bid,
                                     session_id,
+                                    replaced_session_id,
                                 });
                             } else {
-                                this.notice = Some(SharedString::from(text::SAVED.get()));
+                                this.notice = Some(SharedString::from(if is_restart_session {
+                                    i18n::RUNTIME_SESSION_RESTARTED_NOTICE.get()
+                                } else {
+                                    text::SAVED.get()
+                                }));
                             }
                         }
                     }
@@ -3050,6 +3136,7 @@ impl View {
                                             cx.emit(OpenSession {
                                                 bot_id: bid_focus.clone(),
                                                 session_id: sid,
+                                                replaced_session_id: None,
                                             });
                                         },
                                     )),
@@ -4027,5 +4114,118 @@ mod host_switch_tests {
             ],
             "reset_bot_chat must emit OpenSession for the newly started Home session"
         );
+    }
+
+    #[gpui::test]
+    fn restart_bot_session_emits_replaced_session_id_and_preserves_kind(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::Mutex;
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let bot_id = BotId::new("bot-restart-ui").unwrap();
+        let side_sid = SessionId(77);
+        let new_sid = SessionId(78);
+        let mut bot = BotConfig::new(bot_id.clone(), "Restart Bot", "claude", 1).unwrap();
+        bot.model = Some("opus".to_owned());
+        bot.effort = Some("high".to_owned());
+        bot.first_run_completed = true;
+        let recorded = Arc::new(Mutex::new(Vec::<BotRpcRequest>::new()));
+        let rec = Arc::clone(&recorded);
+        let bot_resp = bot.clone();
+        let rpc: BotRpcCall = Arc::new(move |req| {
+            rec.lock().unwrap().push(req.clone());
+            match req {
+                BotRpcRequest::RestartBotSession { bot_id, .. } => {
+                    Ok(BotRpcResponse::SessionStarted {
+                        bot_id: bot_id.clone(),
+                        session_id: new_sid,
+                        pid: 9001,
+                    })
+                }
+                BotRpcRequest::ListBotSessions { .. } => {
+                    Ok(BotRpcResponse::BotSessions(vec![BotSessionSummary {
+                        session_id: new_sid,
+                        bot_id: bot_resp.id.clone(),
+                        link_id: None,
+                        pid: 9001,
+                        live: true,
+                        working: false,
+                        label: "Side topic".to_owned(),
+                        created_at_ms: 2,
+                        kind: krill_proto::bots::BotSessionKind::Chat,
+                        last_error: None,
+                        last_message: None,
+                        last_activity_at_ms: 0,
+                    }]))
+                }
+                _ => Ok(BotRpcResponse::Ok),
+            }
+        });
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let opened_sub = Arc::clone(&opened);
+        let (view, vcx) =
+            cx.add_window_view(|_, cx| View::with_rpc_on_host(HostId::Local, rpc, None, cx));
+        vcx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                v.bots = vec![bot];
+                v.selected_bot_id = Some(bot_id.clone());
+                v.bot_sessions = vec![BotSessionSummary {
+                    session_id: side_sid,
+                    bot_id: bot_id.clone(),
+                    link_id: None,
+                    pid: 9000,
+                    live: true,
+                    working: false,
+                    label: "Side topic".to_owned(),
+                    created_at_ms: 2,
+                    kind: krill_proto::bots::BotSessionKind::Chat,
+                    last_error: None,
+                    last_message: None,
+                    last_activity_at_ms: 0,
+                }];
+            });
+        });
+        let _sub = vcx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev: &OpenSession, _| {
+                opened_sub.lock().unwrap().push((
+                    ev.bot_id.clone(),
+                    ev.session_id,
+                    ev.replaced_session_id,
+                ));
+            })
+        });
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.restart_bot_session(bot_id.clone(), Some(side_sid), cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert!(
+            recorded
+                .lock()
+                .unwrap()
+                .contains(&BotRpcRequest::RestartBotSession {
+                    bot_id: bot_id.clone(),
+                    session_id: Some(side_sid),
+                }),
+            "expected RestartBotSession RPC, got {:?}",
+            recorded.lock().unwrap()
+        );
+        assert_eq!(
+            *opened.lock().unwrap(),
+            vec![(bot_id, new_sid, Some(side_sid))],
+            "restart_bot_session must emit replaced_session_id for in-place rebind"
+        );
+        vcx.update(|_, cx| {
+            let v = view.read(cx);
+            assert_eq!(
+                v.settings.runtime_change_notice.as_ref().map(|(_, k)| *k),
+                Some(settings::RuntimeChangeNotice::SessionRestarted)
+            );
+        });
     }
 }

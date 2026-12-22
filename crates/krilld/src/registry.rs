@@ -79,6 +79,16 @@ const SIGHUP: i32 = libc::SIGHUP;
 /// holder 프로토콜 값(POSIX 번호). Windows holder는 아직 없다(Phase 3).
 #[cfg(windows)]
 const SIGHUP: i32 = 1;
+/// Graceful bot-restart fallback kill signal when `Terminate` does not exit within budget.
+#[cfg(unix)]
+const SIGKILL: i32 = libc::SIGKILL;
+/// holder 프로토콜 값(POSIX 번호). Windows holder는 아직 없다(Phase 3).
+#[cfg(windows)]
+const SIGKILL: i32 = 9;
+/// Time to wait for a live bot session to flush its transcript and exit on restart.
+const BOT_RESTART_TERMINATE_WAIT: Duration = Duration::from_secs(3);
+/// Additional time to wait after escalating to `SIGKILL` on a stuck bot session.
+const BOT_RESTART_FORCE_KILL_WAIT: Duration = Duration::from_millis(500);
 /// Operation-not-supported errno translated identically across macOS/Linux/Windows by `control::wire_errno`.
 #[cfg(unix)]
 const UNSUPPORTED_ERRNO: i32 = libc::EOPNOTSUPP;
@@ -199,6 +209,8 @@ struct State {
     exited: HashMap<SessionId, i32>,
     /// 닫기를 요청받은 세션. `Exited`가 오면 바로 지운다.
     closing: HashSet<SessionId>,
+    /// 대화 보존 재시작 중인 봇 세션. `Exited`가 와도 메타데이터와 봇 바인딩을 보존한다.
+    restarting: HashSet<SessionId>,
     /// 명시적 `Close`로 닫힌 세션. 재부팅 소실 세션과 구분해 `Cold`·`Resume` 부활을 막는다.
     closed: HashSet<SessionId>,
     /// 이미 `Resume`으로 새 세션에 인계된 옛 세션. 중복 `Resume`이 빈 로그인 셸을 또 띄우지 않게 한다.
@@ -3461,9 +3473,21 @@ impl Registry {
         &self,
         peer: &Peer,
         old: SessionId,
+        c: Create,
+        allow_exited_agent_pty: bool,
+        initial_prompt: Option<&str>,
+    ) -> Result<Reply, Failure> {
+        self.resume_inner_with_claim(peer, old, c, allow_exited_agent_pty, initial_prompt, None)
+    }
+
+    fn resume_inner_with_claim(
+        &self,
+        peer: &Peer,
+        old: SessionId,
         mut c: Create,
         allow_exited_agent_pty: bool,
         initial_prompt: Option<&str>,
+        existing_claim: Option<ResumeClaim<'_>>,
     ) -> Result<Reply, Failure> {
         if !peer.authorize("resume", old, &self.audit) {
             return Err(Failure::Denied);
@@ -3496,7 +3520,10 @@ impl Registry {
         }
         // 같은 세션의 동시 재개는 먼저 잡은 쪽만 진행한다. 두 창이 동시에 눌러도
         // `claude --resume`이 두 번 뜨지 않는다(K-25).
-        let _claim = self.claim_resume(old).ok_or(Failure::BadRequest)?;
+        let _claim = match existing_claim {
+            Some(claim) => claim,
+            None => self.claim_resume(old).ok_or(Failure::BadRequest)?,
+        };
         if lock(&self.state).unregistered_kept.contains(&old) {
             return Err(Failure::BadRequest);
         }
@@ -5082,14 +5109,19 @@ impl Registry {
     /// holder를 잃은 뒤에는 [`crate::rejoin`]의 종료 감시가 부른다.
     pub(crate) fn on_exited(&self, id: SessionId, status: i32) {
         let commit = lock(&self.hook_commit);
-        let closing = {
+        let (closing, restarting) = {
             let mut st = lock(&self.state);
             st.exited.insert(id, status);
-            st.closing.contains(&id)
+            (st.closing.contains(&id), st.restarting.contains(&id))
         };
         self.status.exited(id);
         drop(commit);
         self.codex_servers.unregister_session(id);
+        if restarting {
+            // Keep `old`'s stored agent metadata, bot runtime binding, scrollback, and chat log
+            // intact until `restart_live_bot_session` runs `resume_inner_with_claim` and rebinds.
+            return;
+        }
         self.cascade_parent_end(id);
         if !closing {
             self.prune_ended_pending_account_handoff(id);
@@ -6924,6 +6956,166 @@ impl Registry {
         }
     }
 
+    /// Gracefully terminates a live bot session (waiting for it to flush its JSONL transcript and
+    /// release writer locks while preserving stored agent metadata and bot bindings), then
+    /// relaunches via `resume_inner_with_claim` so the bot picks up its latest config (`model`,
+    /// `effort`, `permission_mode`, `SOUL.md`, `MEMORY.md`, MCP config, fresh grant token) while
+    /// preserving conversation history (`--resume`), scrollback, chat log, and external bindings.
+    pub(crate) fn restart_live_bot_session(
+        &self,
+        old: SessionId,
+    ) -> Result<(SessionId, u32), String> {
+        struct RestartGuard<'a> {
+            state: &'a Mutex<State>,
+            id: SessionId,
+            inserted_closing: bool,
+        }
+        impl Drop for RestartGuard<'_> {
+            fn drop(&mut self) {
+                let mut st = lock(self.state);
+                st.restarting.remove(&self.id);
+                if self.inserted_closing && st.sessions.contains_key(&self.id) {
+                    st.closing.remove(&self.id);
+                }
+            }
+        }
+
+        let peer = Peer {
+            pid: None,
+            scope: Scope::Full,
+        };
+        let size = self
+            .session_tap(old)
+            .and_then(|tap| tap.size().ok())
+            .unwrap_or(WinSize {
+                cols: 120,
+                rows: 40,
+            });
+        let create = Create {
+            program: Program::Login,
+            cwd: Vec::new(),
+            cols: size.cols,
+            rows: size.rows,
+            account: None,
+        };
+        if self.is_closed(old) {
+            return Err(format!("bot session {} is already closed", old.0));
+        }
+        {
+            let st = lock(&self.state);
+            if st.resumed.contains(&old) {
+                return Err(format!("bot session {} was already restarted", old.0));
+            }
+            if st.unregistered_kept.contains(&old) {
+                return Err(format!("bot session {} is unavailable for restart", old.0));
+            }
+        }
+        let claim = self
+            .claim_resume(old)
+            .ok_or_else(|| format!("bot session {} is already restarting", old.0))?;
+        if self.is_closed(old) || lock(&self.state).resumed.contains(&old) {
+            return Err(format!("bot session {} is no longer restartable", old.0));
+        }
+
+        let is_live = {
+            let st = lock(&self.state);
+            st.sessions.contains_key(&old) && !st.exited.contains_key(&old)
+        };
+        let _restart_guard = if is_live {
+            let holder = self
+                .holder
+                .as_ref()
+                .ok_or_else(|| "no holder available".to_owned())?;
+            let inserted_closing = {
+                let mut st = lock(&self.state);
+                st.restarting.insert(old);
+                st.closing.insert(old)
+            };
+            let guard = RestartGuard {
+                state: &self.state,
+                id: old,
+                inserted_closing,
+            };
+            self.cancel_queued_account_switch(old);
+            let end = |req| {
+                if holder.version() >= TERMINATE_SINCE {
+                    ToHolder::Terminate { req, id: old }
+                } else {
+                    ToHolder::Kill {
+                        req,
+                        id: old,
+                        signal: SIGHUP,
+                    }
+                }
+            };
+            let mut already_exited = false;
+            match holder.request(end) {
+                Ok((FromHolder::Done { .. }, _)) => {}
+                Ok((FromHolder::Failed { errno, .. }, _)) if errno == libc::ESRCH => {
+                    already_exited = true;
+                }
+                Ok((FromHolder::Failed { errno, .. }, _)) => {
+                    return Err(format!(
+                        "failed to terminate bot session {} (errno {errno})",
+                        old.0
+                    ));
+                }
+                Ok(_) => {
+                    return Err(format!(
+                        "unexpected holder reply terminating bot session {}",
+                        old.0
+                    ));
+                }
+                Err(_) => return Err("no holder available".to_owned()),
+            }
+            if !already_exited {
+                let wait_until = |budget: Duration| {
+                    let deadline = Instant::now() + budget;
+                    while Instant::now() < deadline {
+                        let exited = {
+                            let st = lock(&self.state);
+                            !st.sessions.contains_key(&old) || st.exited.contains_key(&old)
+                        };
+                        if exited {
+                            return true;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    let st = lock(&self.state);
+                    !st.sessions.contains_key(&old) || st.exited.contains_key(&old)
+                };
+                if !wait_until(BOT_RESTART_TERMINATE_WAIT) {
+                    tracing::warn!(
+                        session = old.0,
+                        "bot session did not exit after graceful terminate; escalating to SIGKILL"
+                    );
+                    holder
+                        .request(|req| ToHolder::Kill {
+                            req,
+                            id: old,
+                            signal: SIGKILL,
+                        })
+                        .ok();
+                    if !wait_until(BOT_RESTART_FORCE_KILL_WAIT) {
+                        return Err(format!(
+                            "timed out waiting for bot session {} to exit before restart",
+                            old.0
+                        ));
+                    }
+                }
+            }
+            Some(guard)
+        } else {
+            None
+        };
+
+        match self.resume_inner_with_claim(&peer, old, create, true, None, Some(claim)) {
+            Ok(Reply::Resumed { session, pid }) => Ok((session, pid)),
+            Ok(other) => Err(format!("unexpected restart reply: {other:?}")),
+            Err(fail) => Err(format!("failed to restart bot session {}: {fail:?}", old.0)),
+        }
+    }
+
     /// Closes/terminates a bot-managed PTY session cleanly, or permanently marks a dormant
     /// post-reboot bot session closed so it cannot be resurrected on a later restart.
     pub(crate) fn kill_bot_session(&self, id: SessionId) -> io::Result<()> {
@@ -7048,6 +7240,24 @@ impl Registry {
     /// fallback shell (`AgentState::Exited`).
     pub(crate) fn is_bot_session_live(&self, id: SessionId) -> bool {
         self.is_session_live(id) && !self.is_agent_exited(id)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn remember_agent_for_test(
+        &self,
+        id: SessionId,
+        launch: &control::AgentLaunch,
+        agent_session_id: Option<String>,
+        cwd: &Path,
+    ) -> io::Result<()> {
+        use krill_proto::os::ffi::OsStrExt as _;
+        self.agents.remember_session(
+            id,
+            launch,
+            agent_session_id,
+            cwd.as_os_str().as_bytes().to_vec(),
+            None,
+        )
     }
 
     #[cfg(all(test, unix))]

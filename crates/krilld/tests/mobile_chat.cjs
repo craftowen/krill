@@ -219,6 +219,7 @@ function fixture(options = {}) {
     getBotModel: options.getBotModel,
     loadBotModels: options.loadBotModels,
     onPickBotModel: options.onPickBotModel,
+    onRestartBotSession: options.onRestartBotSession,
     onSessionSwitch: options.onSessionSwitch,
     onSendExited: options.onSendExited,
     getQuestion: options.getQuestion,
@@ -10607,6 +10608,57 @@ async function unboundEmptyAndVisibilityTransitions() {
         .find((n) => n.descendants().some((c) => c.textContent === "Opus 5.6"));
       assert(reopenedOpus56, "versioned Opus 5.6 label is never overwritten by lagging status.model claude-opus-5-5");
       opus56View.dispose();
+
+      // Restart-required model switch on bot chat renders one-click Restart session button.
+      let restartPayload = null;
+      const restartView = fixture({
+        capabilities: { hybrid_chat: true, chat_composer: true, composer_models: true, model_set: true, bots_session_restart: true },
+        botSession: true,
+        onRestartBotSession: (info) => {
+          restartPayload = info;
+        },
+        handler: async (req) => {
+          if (req.action === "chat_composer")
+            return { agent: "claude", model: "claude-opus-5-5", model_label: "Opus 5.5", effort: "high", effort_supported: true, efforts: ["low", "medium", "high", "xhigh", "max"], models: [] };
+          if (req.action === "composer_models")
+            return {
+              supported: true,
+              current: "claude-opus-5-5",
+              items: [
+                { id: "opus", label: "Opus 5.6", efforts: ["low", "medium", "high", "xhigh", "max"] },
+                { id: "claude-opus-5-5", label: "Opus 5.5", efforts: ["low", "medium", "high", "max"] },
+              ],
+            };
+          if (req.action === "set_model")
+            return {
+              applied: false,
+              supported: true,
+              restart_required: true,
+              requested_model: req.model,
+              reason: "This running Claude session is still on Opus 5.5. Restart the session to switch to Opus 5.6.",
+            };
+          return { generation: "g-restart", agent: "claude", bound: true, items: [], next_offset: 0 };
+        },
+      });
+      await flush();
+      restartView.find("composer-pill").action();
+      await flush();
+      const restartOpt = restartView
+        .find("chat-composer-suggestions")
+        .descendants()
+        .find((n) => n.attrs?.role === "option" && n.descendants().some((c) => c.textContent === "Opus 5.6"));
+      assert(restartOpt, "Opus 5.6 option present for restart-required test");
+      restartOpt.click();
+      await flush();
+      const restartBtn = restartView
+        .find("chat-composer-suggestions")
+        .descendants()
+        .find((n) => n.dataset?.restartBotSession === "true");
+      assert(restartBtn, "restart-required bot model error renders one-click Restart session button");
+      restartBtn.click();
+      await flush();
+      assert.deepEqual({ ...restartPayload }, { requestedModel: "opus" }, "Restart session button forwards requested_model");
+      restartView.dispose();
 
       console.log("PASS Bug 6+7 regressions: modelPending Send queueing/auto-flush, selectChoice spacing, and outbox modelPending deferral");
     }

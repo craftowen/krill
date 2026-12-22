@@ -1559,6 +1559,8 @@ fn set_model(context: &Context, tap: &Tap, working: bool, id: &str) -> io::Resul
                 return Ok(json!({
                     "applied": false,
                     "supported": true,
+                    "restart_required": true,
+                    "requested_model": target.id,
                     "reason": format!(
                         "This running Claude session is still on {before_label}. Restart the session to switch to {}.",
                         target.friendly_label
