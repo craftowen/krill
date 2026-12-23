@@ -217,6 +217,7 @@ pub fn build_claude_launch_args(
         "--verbose".to_owned(),
         "--replay-user-messages".to_owned(),
         "--include-partial-messages".to_owned(),
+        "--allow-dangerously-skip-permissions".to_owned(),
         "--permission-mode".to_owned(),
         perm_mode,
     ];
@@ -273,6 +274,7 @@ struct SharedState {
     idle: AtomicBool,
     turn_active: AtomicBool,
     turn_finished_emitted: AtomicBool,
+    turn_finished_was_error: AtomicBool,
     active_turn_id: Mutex<String>,
     auto_approve: AtomicBool,
     closed: AtomicBool,
@@ -533,6 +535,7 @@ impl ClaudeStreamDriver {
             idle: AtomicBool::new(true),
             turn_active: AtomicBool::new(false),
             turn_finished_emitted: AtomicBool::new(false),
+            turn_finished_was_error: AtomicBool::new(false),
             active_turn_id: Mutex::new(String::new()),
             auto_approve: AtomicBool::new(auto_approve),
             closed: AtomicBool::new(false),
@@ -590,6 +593,7 @@ impl ClaudeStreamDriver {
                     session_id: cfg.session_id,
                     provider: "claude".to_owned(),
                     native_id,
+                    account_home: cfg.account_home.clone(),
                     models,
                     capabilities,
                 });
@@ -681,6 +685,9 @@ impl StructuredDriver for ClaudeStreamDriver {
         self.shared
             .turn_finished_emitted
             .store(false, Ordering::Release);
+        self.shared
+            .turn_finished_was_error
+            .store(false, Ordering::Release);
         submission_id.clone_into(&mut lock(&self.shared.active_turn_id));
 
         if let Err(err) = self.shared.write_ndjson(&frame) {
@@ -753,14 +760,16 @@ impl StructuredDriver for ClaudeStreamDriver {
 
     fn set_permission_mode(&self, mode: Permission) -> io::Result<()> {
         let mode_str = claude_permission_mode_str(mode, None);
-        self.shared
-            .auto_approve
-            .store(is_auto_approve_mode(mode, &mode_str), Ordering::Release);
         match self.shared.send_control_request(
             &json!({ "subtype": "set_permission_mode", "mode": mode_str }),
             self.control_timeout,
         ) {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                self.shared
+                    .auto_approve
+                    .store(is_auto_approve_mode(mode, &mode_str), Ordering::Release);
+                Ok(())
+            }
             Err(ControlError::Rejected(reason)) => Err(io::Error::other(reason)),
             Err(ControlError::Io(err)) => Err(err),
         }
@@ -1153,22 +1162,20 @@ fn handle_stream_event(shared: &SharedState, tracker: &mut StreamTracker, v: &Va
 
 fn handle_assistant_frame(shared: &SharedState, tracker: &mut StreamTracker, v: &Value) {
     let msg = v.get("message").unwrap_or(v);
+    let frame_uuid = v
+        .get("uuid")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
     let msg_id = msg
         .get("id")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            v.get("uuid")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-        })
-        .map_or_else(
-            || {
-                let seq = shared.next_msg_seq.fetch_add(1, Ordering::Relaxed);
-                format!("msg-{seq}")
-            },
-            str::to_owned,
-        );
+        .filter(|s| !s.is_empty());
+    let fallback_id = if frame_uuid.is_none() && msg_id.is_none() {
+        let seq = shared.next_msg_seq.fetch_add(1, Ordering::Relaxed);
+        Some(format!("msg-{seq}"))
+    } else {
+        None
+    };
     if let Some(model) = msg.get("model").and_then(Value::as_str)
         && !model.is_empty()
     {
@@ -1187,9 +1194,16 @@ fn handle_assistant_frame(shared: &SharedState, tracker: &mut StreamTracker, v: 
         if let Some(text) = msg.get("content").and_then(Value::as_str)
             && !text.trim().is_empty()
         {
+            let item_key = if let Some(fu) = frame_uuid {
+                format!("block:{fu}:0")
+            } else if let Some(mid) = msg_id {
+                format!("block:{mid}:text:0")
+            } else {
+                format!("block:{}:0", fallback_id.as_deref().unwrap_or("msg"))
+            };
             (shared.sink)(StructuredEvent::ItemCommitted {
                 session_id: shared.session_id,
-                item_key: format!("block:{msg_id}:0"),
+                item_key,
                 turn_id,
                 item: ChatItem {
                     kind: ChatItemKind::Assistant,
@@ -1202,8 +1216,17 @@ fn handle_assistant_frame(shared: &SharedState, tracker: &mut StreamTracker, v: 
     };
 
     for (idx, block) in blocks.iter().enumerate() {
-        let item_key = format!("block:{msg_id}:{idx}");
         let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
+        let default_block_key = || {
+            if let Some(fu) = frame_uuid {
+                format!("block:{fu}:{idx}")
+            } else if let Some(mid) = msg_id {
+                let kind_tag = if btype.is_empty() { "block" } else { btype };
+                format!("block:{mid}:{kind_tag}:{idx}")
+            } else {
+                format!("block:{}:{idx}", fallback_id.as_deref().unwrap_or("msg"))
+            }
+        };
         match btype {
             "text" => {
                 if let Some(text) = block.get("text").and_then(Value::as_str)
@@ -1211,7 +1234,7 @@ fn handle_assistant_frame(shared: &SharedState, tracker: &mut StreamTracker, v: 
                 {
                     (shared.sink)(StructuredEvent::ItemCommitted {
                         session_id: shared.session_id,
-                        item_key,
+                        item_key: default_block_key(),
                         turn_id: turn_id.clone(),
                         item: ChatItem {
                             kind: ChatItemKind::Assistant,
@@ -1230,7 +1253,7 @@ fn handle_assistant_frame(shared: &SharedState, tracker: &mut StreamTracker, v: 
                 {
                     (shared.sink)(StructuredEvent::ItemCommitted {
                         session_id: shared.session_id,
-                        item_key,
+                        item_key: default_block_key(),
                         turn_id: turn_id.clone(),
                         item: ChatItem {
                             kind: ChatItemKind::Reasoning,
@@ -1243,6 +1266,11 @@ fn handle_assistant_frame(shared: &SharedState, tracker: &mut StreamTracker, v: 
             "tool_use" => {
                 let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
                 let id = block.get("id").and_then(Value::as_str).unwrap_or("");
+                let item_key = if id.is_empty() {
+                    default_block_key()
+                } else {
+                    format!("tool_use:{id}")
+                };
                 let input = block.get("input").unwrap_or(&Value::Null);
                 let file_path = extract_tool_file_path(input);
                 let summary = summarize_tool_input(name, input);
@@ -1382,7 +1410,22 @@ fn handle_result_frame(shared: &SharedState, tracker: &StreamTracker, v: &Value)
 
     shared.idle.store(true, Ordering::Release);
     shared.turn_active.store(false, Ordering::Release);
-    if !shared.turn_finished_emitted.swap(true, Ordering::AcqRel) {
+    let already_emitted = shared.turn_finished_emitted.swap(true, Ordering::AcqRel);
+    let should_emit = if !already_emitted {
+        if is_error {
+            shared
+                .turn_finished_was_error
+                .store(true, Ordering::Release);
+        }
+        true
+    } else if is_error && !shared.turn_finished_was_error.swap(true, Ordering::AcqRel) {
+        // `session_state_changed: idle` arrived before `result { is_error: true }`; propagate
+        // the error details so callers never drop real turn failures.
+        true
+    } else {
+        false
+    };
+    if should_emit {
         (shared.sink)(StructuredEvent::TurnFinished {
             session_id: shared.session_id,
             turn_id,
@@ -1395,6 +1438,28 @@ fn handle_result_frame(shared: &SharedState, tracker: &StreamTracker, v: &Value)
 
 fn handle_rate_limit_frame(shared: &SharedState, v: &Value) {
     let info = v.get("rate_limit_info").unwrap_or(v);
+    let status = info
+        .get("status")
+        .or_else(|| v.get("status"))
+        .and_then(Value::as_str)
+        .map(str::trim);
+    // Real Claude Code emits `rate_limit_event` with `status: "allowed"` / `"allowed_warning"` on
+    // normal turns. Emit `RateLimited` ONLY when status is `"rejected"` (or an explicit rate-limit
+    // status/message when status is absent in legacy fixtures).
+    if let Some(st) = status {
+        if !st.eq_ignore_ascii_case("rejected")
+            && !st.eq_ignore_ascii_case("rate_limited")
+            && !st.eq_ignore_ascii_case("limited")
+        {
+            return;
+        }
+    } else if info.get("message").is_none()
+        && v.get("message").is_none()
+        && info.get("error").is_none()
+        && v.get("error").is_none()
+    {
+        return;
+    }
     let reset_at_secs = json_u64_opt(info, "resetsAt")
         .or_else(|| json_u64_opt(info, "resets_at"))
         .or_else(|| json_u64_opt(v, "reset_at"))
@@ -1410,6 +1475,8 @@ fn handle_rate_limit_frame(shared: &SharedState, v: &Value) {
     let message = info
         .get("message")
         .or_else(|| v.get("message"))
+        .or_else(|| info.get("error"))
+        .or_else(|| v.get("error"))
         .or_else(|| info.get("status"))
         .and_then(Value::as_str)
         .unwrap_or("rate limited")

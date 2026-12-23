@@ -596,12 +596,13 @@ impl WebPushService {
         validate_device_id(device_id)?;
         let mut st = lock(&self.inner.state);
         self.inner.ensure_loaded(&mut st)?;
+        let filter_ep = endpoint.map(str::trim).filter(|s| !s.is_empty());
         let before = st.subscriptions.len();
         st.subscriptions.retain(|s| {
             if s.device_id != device_id {
                 return true;
             }
-            if let Some(ep) = endpoint {
+            if let Some(ep) = filter_ep {
                 s.endpoint != ep
             } else {
                 false
@@ -2213,6 +2214,44 @@ mod tests {
         let write_err = write_private_no_symlink(&vapid_key_path(&dir), b"x").unwrap_err();
         assert_eq!(write_err.kind(), io::ErrorKind::PermissionDenied);
 
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn unsubscribe_with_none_or_empty_endpoint_removes_only_calling_device() {
+        let dir = temp_state_dir("unsub-none");
+        let svc = WebPushService::new_for_test(Some(&dir), true);
+        let (_priv1, _pub1, _auth1, keys1) = generate_test_subscriber_keys();
+        let (_priv2, _pub2, _auth2, keys2) = generate_test_subscriber_keys();
+
+        svc.subscribe("dev-a", "https://push.example.test/a-old", &keys1, None)
+            .unwrap();
+        svc.subscribe("dev-b", "https://push.example.test/b", &keys2, None)
+            .unwrap();
+        assert!(svc.config(Some("dev-a")).unwrap().subscribed);
+        assert!(svc.config(Some("dev-b")).unwrap().subscribed);
+
+        // Mismatched explicit endpoint leaves subscription intact.
+        let mismatch = svc
+            .unsubscribe("dev-a", Some("https://push.example.test/a-rotated"))
+            .unwrap();
+        assert!(mismatch.subscribed);
+
+        // Passing `None` removes the calling device's subscription regardless of stored endpoint,
+        // without touching other devices.
+        let cleared = svc.unsubscribe("dev-a", None).unwrap();
+        assert!(cleared.ok);
+        assert!(!cleared.subscribed);
+        assert!(!svc.config(Some("dev-a")).unwrap().subscribed);
+        assert!(svc.config(Some("dev-b")).unwrap().subscribed);
+
+        // Passing empty/whitespace endpoint behaves identically to `None`.
+        let cleared_b = svc.unsubscribe("dev-b", Some("   ")).unwrap();
+        assert!(cleared_b.ok);
+        assert!(!cleared_b.subscribed);
+        assert!(!svc.has_subscriptions());
+
+        svc.shutdown();
         fs::remove_dir_all(&dir).ok();
     }
 }

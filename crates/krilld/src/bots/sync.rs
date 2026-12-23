@@ -361,38 +361,88 @@ pub fn apply_staged_switch_if_idle(
 
     if same_provider && mgr.structured().has_live_session(session_id) {
         // Same-provider live option update staged mid-turn: push live control RPCs with 0 restart.
+        let mut applied_perm = staged.permission_mode;
+        let mut needs_recycle = false;
+        let model_cleared = staged.model.is_none() && fresh.model.is_some();
+        let effort_cleared = staged.effort.is_none() && fresh.effort.is_some();
         if let Some(driver) = mgr.structured().driver(session_id) {
             if let Some(ref model) = staged.model
                 && !model.trim().is_empty()
             {
-                driver.set_model(model).ok();
+                if let Err(err) = driver.set_model(model) {
+                    tracing::warn!(
+                        bot = %bot_id,
+                        session = session_id.0,
+                        kind = ?err.kind(),
+                        "failed to apply staged model update on live structured driver"
+                    );
+                }
+            } else if model_cleared
+                && !matches!(driver.clear_model(), Ok(LiveOptionApply::Applied { .. }))
+            {
+                needs_recycle = true;
             }
             if let Some(ref effort) = staged.effort
                 && !effort.trim().is_empty()
             {
-                driver.set_effort(effort).ok();
+                if let Err(err) = driver.set_effort(effort) {
+                    tracing::warn!(
+                        bot = %bot_id,
+                        session = session_id.0,
+                        kind = ?err.kind(),
+                        "failed to apply staged effort update on live structured driver"
+                    );
+                }
+            } else if effort_cleared
+                && !matches!(driver.clear_effort(), Ok(LiveOptionApply::Applied { .. }))
+            {
+                needs_recycle = true;
             }
-            if let Some(perm) = staged.permission_mode {
-                driver.set_permission_mode(perm).ok();
+            if let Some(perm) = staged.permission_mode
+                && let Err(err) = driver.set_permission_mode(perm)
+            {
+                tracing::warn!(
+                    bot = %bot_id,
+                    session = session_id.0,
+                    kind = ?err.kind(),
+                    "failed to apply staged permission_mode on live structured driver"
+                );
+                applied_perm = None;
             }
         }
-        let model_patch = staged
-            .model
-            .clone()
-            .map_or(FieldPatch::Unchanged, FieldPatch::Set);
-        let effort_patch = staged
-            .effort
-            .clone()
-            .map_or(FieldPatch::Unchanged, FieldPatch::Set);
+        let model_patch = match staged.model.clone() {
+            Some(m) if !m.trim().is_empty() => FieldPatch::Set(m),
+            _ if model_cleared => FieldPatch::Clear,
+            _ => FieldPatch::Unchanged,
+        };
+        let effort_patch = match staged.effort.clone() {
+            Some(e) if !e.trim().is_empty() => FieldPatch::Set(e),
+            _ if effort_cleared => FieldPatch::Clear,
+            _ => FieldPatch::Unchanged,
+        };
         mgr.journal().update_session_options(
             session_id,
             model_patch,
             effort_patch,
-            staged.permission_mode,
+            applied_perm,
             FieldPatch::Unchanged,
             now_ms,
         )?;
         mgr.journal().set_staged_switch(session_id, None, now_ms)?;
+        if needs_recycle {
+            mgr.structured()
+                .stop_session(session_id, DEFAULT_SHUTDOWN_TIMEOUT);
+            mgr.journal()
+                .update_session_lifecycle(
+                    session_id,
+                    None,
+                    BotSessionLifecycle::AtRest,
+                    FieldPatch::Unchanged,
+                    now_ms,
+                )
+                .ok();
+            mgr.runtime().set_binding_at_rest(session_id);
+        }
         let updated = mgr
             .journal()
             .get_session(session_id)?
@@ -652,33 +702,69 @@ pub fn sync_bot_launch_options(
 
         let mut applied_model = model_patch.clone();
         let mut applied_effort = effort_patch.clone();
+        let mut applied_perm = perm_opt;
         let mut deferred = false;
-        if model_changed && let Some(ref model) = next_bot.model {
-            match driver.set_model(model) {
-                Ok(LiveOptionApply::Applied { .. }) => {}
-                Ok(LiveOptionApply::DeferredToNextTurn { .. }) => {
-                    deferred = true;
+        let mut needs_recycle = false;
+        if model_changed {
+            if let Some(ref model) = next_bot.model {
+                match driver.set_model(model) {
+                    Ok(LiveOptionApply::Applied { .. }) => {}
+                    Ok(LiveOptionApply::DeferredToNextTurn { .. }) => {
+                        deferred = true;
+                    }
+                    Ok(LiveOptionApply::Unsupported { .. }) | Err(_) => {
+                        applied_model = FieldPatch::Unchanged;
+                    }
                 }
-                Ok(LiveOptionApply::Unsupported { .. }) | Err(_) => {
-                    applied_model = FieldPatch::Unchanged;
+            } else {
+                // `FieldPatch::Clear`: reset driver model to provider default or recycle idle
+                // driver to `AtRest` (preserving handles) so stale model never lingers.
+                match driver.clear_model() {
+                    Ok(LiveOptionApply::Applied { .. }) => {}
+                    Ok(LiveOptionApply::DeferredToNextTurn { .. }) => {
+                        deferred = true;
+                    }
+                    Ok(LiveOptionApply::Unsupported { .. }) | Err(_) => {
+                        needs_recycle = true;
+                    }
                 }
             }
         }
-        if effort_changed && let Some(ref effort) = next_bot.effort {
-            match driver.set_effort(effort) {
-                Ok(LiveOptionApply::Applied { .. }) => {}
-                Ok(LiveOptionApply::DeferredToNextTurn { .. }) => {
-                    deferred = true;
+        if effort_changed {
+            if let Some(ref effort) = next_bot.effort {
+                match driver.set_effort(effort) {
+                    Ok(LiveOptionApply::Applied { .. }) => {}
+                    Ok(LiveOptionApply::DeferredToNextTurn { .. }) => {
+                        deferred = true;
+                    }
+                    Ok(LiveOptionApply::Unsupported { .. }) | Err(_) => {
+                        applied_effort = FieldPatch::Unchanged;
+                    }
                 }
-                Ok(LiveOptionApply::Unsupported { .. }) | Err(_) => {
-                    applied_effort = FieldPatch::Unchanged;
+            } else {
+                match driver.clear_effort() {
+                    Ok(LiveOptionApply::Applied { .. }) => {}
+                    Ok(LiveOptionApply::DeferredToNextTurn { .. }) => {
+                        deferred = true;
+                    }
+                    Ok(LiveOptionApply::Unsupported { .. }) | Err(_) => {
+                        needs_recycle = true;
+                    }
                 }
             }
         }
-        if permission_changed {
-            driver.set_permission_mode(next_bot.permission_mode).ok();
+        if permission_changed && let Err(err) = driver.set_permission_mode(next_bot.permission_mode)
+        {
+            tracing::warn!(
+                bot = %next_bot.id,
+                session = sid.0,
+                kind = ?err.kind(),
+                "failed to apply live permission_mode update on structured driver; keeping previous permission in journal"
+            );
+            applied_perm = None;
+            deferred = true;
         }
-        if deferred {
+        if deferred && !needs_recycle {
             let staged = StagedBotSwitch {
                 agent_id: rec.provider.clone(),
                 model: next_bot.model.clone(),
@@ -695,11 +781,24 @@ pub fn sync_bot_launch_options(
                 sid,
                 applied_model,
                 applied_effort,
-                perm_opt,
+                applied_perm,
                 FieldPatch::Unchanged,
                 now_ms,
             )
             .ok();
+        if needs_recycle {
+            mgr.structured().stop_session(sid, DEFAULT_SHUTDOWN_TIMEOUT);
+            mgr.journal()
+                .update_session_lifecycle(
+                    sid,
+                    None,
+                    BotSessionLifecycle::AtRest,
+                    FieldPatch::Unchanged,
+                    now_ms,
+                )
+                .ok();
+            mgr.runtime().set_binding_at_rest(sid);
+        }
         crate::mobile::pwa_rpc::notify_chat_session(sid.0);
     }
 }

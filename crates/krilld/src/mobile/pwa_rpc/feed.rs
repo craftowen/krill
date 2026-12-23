@@ -28,6 +28,7 @@ pub(crate) struct ChatFeedPoll {
     pub(crate) delta: Option<Value>,
     pub(crate) next_offset: u64,
     pub(crate) watch_path: Option<PathBuf>,
+    pub(crate) live_state_fp: Option<u64>,
 }
 
 struct ChatSub {
@@ -38,6 +39,7 @@ struct ChatSub {
     next_tick: Instant,
     watcher: Option<RecommendedWatcher>,
     stale_notified_offset: Option<u64>,
+    live_state_fp: Option<u64>,
 }
 
 /// 연결 하나의 피드. 스레드는 첫 구독 때만 만들고 연결이 끝나면 `stop`이 멈추고 회수한다.
@@ -202,6 +204,7 @@ impl Feed {
                     next_tick: now + CHAT_FALLBACK_TICK,
                     watcher,
                     stale_notified_offset: None,
+                    live_state_fp: None,
                 });
                 self.changed.notify_all();
                 if self.spawn() {
@@ -372,13 +375,20 @@ impl Feed {
                 let session = sub.session;
                 let offset = sub.offset;
                 let prev_path = sub.watch_path.clone();
+                let prev_live_state_fp = sub.live_state_fp;
                 drop(state);
 
                 let poll = self
                     .registry
                     .upgrade()
                     .and_then(|registry| registry.mobile_gateway().map(Arc::clone))
-                    .map(|gateway| gateway.backend().poll_chat_for_feed(session, offset));
+                    .map(|gateway| {
+                        gateway.backend().poll_chat_for_feed_with_state(
+                            session,
+                            offset,
+                            prev_live_state_fp,
+                        )
+                    });
                 let mut new_watcher = None;
                 let mut path_changed = false;
                 if let Some(Ok(ref res)) = poll
@@ -420,6 +430,7 @@ impl Feed {
                         match (self.sink)(&frame) {
                             Ok(()) => {
                                 if let Some(s) = state.chat_sub.as_mut() {
+                                    s.live_state_fp = res.live_state_fp;
                                     if stale {
                                         s.stale_notified_offset = Some(offset);
                                     } else {

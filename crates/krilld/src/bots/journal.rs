@@ -2034,6 +2034,31 @@ impl BotChatJournal {
         })
     }
 
+    /// Transitions an active or transiently-completed submission to `failed` when a trailing error
+    /// `result` frame arrives after `session_state_changed: idle`.
+    pub fn mark_late_turn_error(
+        &self,
+        submission_id: &str,
+        error_text: &str,
+        now_ms: u64,
+    ) -> io::Result<bool> {
+        if submission_id.trim().is_empty() || (!self.db_path.exists() && !self.is_open()) {
+            return Ok(false);
+        }
+        self.with_conn(|conn| {
+            let updated = conn
+                .execute(
+                    "UPDATE bot_chat_submissions \
+                     SET dispatch_state = 'failed', error_text = ?1, updated_at_ms = ?2 \
+                     WHERE submission_id = ?3 \
+                       AND dispatch_state IN ('queued', 'dispatching', 'echo_observed', 'completed')",
+                    params![error_text, u64_to_i64(now_ms), submission_id],
+                )
+                .map_err(sql_err)?;
+            Ok(updated > 0)
+        })
+    }
+
     /// Transitions an active submission to terminal `cancelled` with an optional `reason`.
     pub fn mark_cancelled(
         &self,
@@ -2103,6 +2128,54 @@ impl BotChatJournal {
         })
     }
 
+    /// Boot-recovery reconciliation for orphaned `'queued'` rows left behind by a crash between
+    /// `create_submission` and `mark_dispatching`, so `has_active_submissions` never wedges idle
+    /// eviction permanently.
+    pub fn fail_orphaned_queued_on_boot(
+        &self,
+        reason: &str,
+        now_ms: u64,
+    ) -> io::Result<Vec<BotChatSubmission>> {
+        if !self.db_path.exists() && !self.is_open() {
+            return Ok(Vec::new());
+        }
+        let ts_i64 = u64_to_i64(now_ms);
+        self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let mut stmt = tx
+                .prepare(&format!(
+                    "SELECT {SUBMISSION_SELECT_COLS} FROM bot_chat_submissions \
+                     WHERE dispatch_state = 'queued' \
+                     ORDER BY created_at_ms ASC, submission_id ASC"
+                ))
+                .map_err(sql_err)?;
+            let rows = stmt.query_map([], row_to_submission).map_err(sql_err)?;
+            let mut affected = Vec::new();
+            for row in rows {
+                let mut sub = row.map_err(sql_err)?;
+                sub.dispatch_state = SubmissionState::Failed;
+                sub.error_text = Some(reason.to_owned());
+                sub.updated_at_ms = now_ms;
+                affected.push(sub);
+            }
+            drop(stmt);
+
+            if !affected.is_empty() {
+                tx.execute(
+                    "UPDATE bot_chat_submissions \
+                     SET dispatch_state = 'failed', error_text = ?1, updated_at_ms = ?2 \
+                     WHERE dispatch_state = 'queued'",
+                    params![reason, ts_i64],
+                )
+                .map_err(sql_err)?;
+            }
+            tx.commit().map_err(sql_err)?;
+            Ok(affected)
+        })
+    }
+
     /// Marks in-flight (`dispatching` or `echo_observed`) submissions for `session_id` (optionally
     /// matching `fence`) as `failed` after an unexpected child exit, leaving `queued` intact.
     pub fn fail_in_flight_for_session(
@@ -2136,6 +2209,47 @@ impl BotChatJournal {
                      SET dispatch_state = 'failed', error_text = ?1, updated_at_ms = ?2 \
                      WHERE session_id = ?3 \
                        AND dispatch_state IN ('dispatching', 'echo_observed')",
+                    params![reason, u64_to_i64(now_ms), u64_to_i64(session_id.0)],
+                )
+                .map_err(sql_err)?
+            };
+            Ok(updated)
+        })
+    }
+
+    /// Marks ALL active (`queued`, `dispatching`, `echo_observed`) submissions for `session_id`
+    /// (optionally matching `fence`) as `failed` on session exit, restart, or `/clear`.
+    pub fn fail_all_active_for_session(
+        &self,
+        session_id: SessionId,
+        fence: Option<u64>,
+        reason: &str,
+        now_ms: u64,
+    ) -> io::Result<usize> {
+        if !self.db_path.exists() && !self.is_open() {
+            return Ok(0);
+        }
+        self.with_conn(|conn| {
+            let updated = if let Some(f) = fence {
+                conn.execute(
+                    "UPDATE bot_chat_submissions \
+                     SET dispatch_state = 'failed', error_text = ?1, updated_at_ms = ?2 \
+                     WHERE session_id = ?3 AND fence = ?4 \
+                       AND dispatch_state IN ('queued', 'dispatching', 'echo_observed')",
+                    params![
+                        reason,
+                        u64_to_i64(now_ms),
+                        u64_to_i64(session_id.0),
+                        u64_to_i64(f),
+                    ],
+                )
+                .map_err(sql_err)?
+            } else {
+                conn.execute(
+                    "UPDATE bot_chat_submissions \
+                     SET dispatch_state = 'failed', error_text = ?1, updated_at_ms = ?2 \
+                     WHERE session_id = ?3 \
+                       AND dispatch_state IN ('queued', 'dispatching', 'echo_observed')",
                     params![reason, u64_to_i64(now_ms), u64_to_i64(session_id.0)],
                 )
                 .map_err(sql_err)?

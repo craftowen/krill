@@ -106,6 +106,8 @@ enum ApprovalWaitState {
 struct PendingApprovalEntry {
     raw_id: Value,
     method: String,
+    params: Value,
+    question_ids: Vec<String>,
     gate: Arc<(Mutex<ApprovalWaitState>, Condvar)>,
 }
 
@@ -366,6 +368,7 @@ impl CodexAppServerDriver {
             session_id: cfg.session_id,
             provider: "codex".to_owned(),
             native_id: init_result.thread_id,
+            account_home: cfg.account_home.clone(),
             models: init_result.models,
             capabilities: init_result.capabilities,
         });
@@ -396,7 +399,7 @@ impl CodexAppServerDriver {
             .map_err(|e| e.into_io("initialize"))?;
         self.shared.send_notification("initialized", None)?;
 
-        let models = parse_codex_models(&init_resp);
+        let mut models = parse_codex_models(&init_resp);
         let capabilities = parse_codex_capabilities(&init_resp);
 
         let thread_resp = if let Some(resume_id) = cfg
@@ -413,6 +416,15 @@ impl CodexAppServerDriver {
         let thread_id = extract_thread_id(&thread_resp)
             .ok_or_else(|| io::Error::other("codex thread open response missing thread id"))?;
         lock(&self.shared.thread_id).clone_from(&thread_id);
+
+        // Codex `initialize` response omits models; query `model/list` best-effort so live model
+        // catalogs populate on `SessionInitialized`.
+        if models.is_empty() {
+            let list_timeout = timeout.min(Duration::from_secs(3));
+            if let Ok(list_resp) = self.shared.call("model/list", &json!({}), list_timeout) {
+                models = parse_codex_models(&list_resp);
+            }
+        }
 
         // Preserve any model / effort returned by the thread when caller did not override them.
         {
@@ -672,7 +684,10 @@ impl StructuredDriver for CodexAppServerDriver {
             "approvalPolicy".to_owned(),
             Value::String(opts.approval_policy),
         );
-        params.insert("sandbox".to_owned(), Value::String(opts.sandbox));
+        params.insert(
+            "sandboxPolicy".to_owned(),
+            codex_turn_sandbox_policy(&opts.sandbox),
+        );
         if let Some(model) = opts.model.as_deref().filter(|s| !s.is_empty()) {
             params.insert("model".to_owned(), Value::String(model.to_owned()));
         }
@@ -776,7 +791,14 @@ impl StructuredDriver for CodexAppServerDriver {
                     format!("no pending codex prompt for request_id {request_id}"),
                 )
             })?;
-        let result = build_codex_approval_result(&entry.method, approved, answer, options);
+        let result = build_codex_approval_result(
+            &entry.method,
+            &entry.params,
+            &entry.question_ids,
+            approved,
+            answer,
+            options,
+        );
         let frame = json!({
             "id": entry.raw_id,
             "result": result,
@@ -969,7 +991,7 @@ fn handle_inbound_server_request(shared: &SharedState, msg: &Value, method: &str
     let is_user_input = method.contains("requestUserInput") || method.contains("elicitation");
 
     if is_approval && shared.should_auto_approve() {
-        let result = build_codex_approval_result(method, true, None, &[]);
+        let result = build_codex_approval_result(method, params, &[], true, None, &[]);
         let reply = json!({
             "id": raw_id,
             "result": result,
@@ -979,13 +1001,16 @@ fn handle_inbound_server_request(shared: &SharedState, msg: &Value, method: &str
     }
 
     if is_approval || is_user_input {
-        let prompt = build_pending_prompt_from_codex(&req_id_str, method, params, is_user_input);
+        let (prompt, question_ids) =
+            build_pending_prompt_from_codex(&req_id_str, method, params, is_user_input);
         let gate = Arc::new((Mutex::new(ApprovalWaitState::Pending), Condvar::new()));
         lock(&shared.pending_approvals).insert(
             req_id_str,
             PendingApprovalEntry {
                 raw_id,
                 method: method.to_owned(),
+                params: params.clone(),
+                question_ids,
                 gate,
             },
         );
@@ -1078,16 +1103,61 @@ fn handle_notification(
             }
         }
         "account/rateLimits/updated" => {
-            let reset_at_secs = params
-                .pointer("/rateLimits/primary/resetsAt")
-                .or_else(|| params.pointer("/rateLimits/resetsAt"))
-                .or_else(|| params.get("resetsAt"))
-                .and_then(Value::as_u64)
-                .map(|ts| if ts > 10_000_000_000 { ts / 1000 } else { ts });
+            // Codex emits routine rolling usage snapshots on every normal turn via
+            // `account/rateLimits/updated`; emit `RateLimited` ONLY when a window is actually
+            // exhausted (`usedPercent >= 100`), `rateLimitReachedType` is set, or spend control
+            // was reached.
+            let primary_exhausted = params
+                .pointer("/rateLimits/primary/usedPercent")
+                .and_then(Value::as_i64)
+                .is_some_and(|pct| pct >= 100);
+            let secondary_exhausted = params
+                .pointer("/rateLimits/secondary/usedPercent")
+                .and_then(Value::as_i64)
+                .is_some_and(|pct| pct >= 100);
+            let reached_type = params
+                .pointer("/rateLimits/rateLimitReachedType")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let spend_reached = params
+                .pointer("/rateLimits/spendControlReached")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !primary_exhausted
+                && !secondary_exhausted
+                && reached_type.is_none()
+                && !spend_reached
+            {
+                return;
+            }
+            let reset_at_secs = if primary_exhausted {
+                params
+                    .pointer("/rateLimits/primary/resetsAt")
+                    .and_then(Value::as_u64)
+            } else if secondary_exhausted {
+                params
+                    .pointer("/rateLimits/secondary/resetsAt")
+                    .and_then(Value::as_u64)
+            } else {
+                None
+            }
+            .or_else(|| {
+                params
+                    .pointer("/rateLimits/primary/resetsAt")
+                    .or_else(|| params.pointer("/rateLimits/secondary/resetsAt"))
+                    .or_else(|| params.pointer("/rateLimits/resetsAt"))
+                    .or_else(|| params.get("resetsAt"))
+                    .and_then(Value::as_u64)
+            })
+            .map(|ts| if ts > 10_000_000_000 { ts / 1000 } else { ts });
             let message = params
                 .get("message")
                 .and_then(Value::as_str)
-                .unwrap_or("Codex rate limits updated")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(reached_type)
+                .unwrap_or("Codex rate limit reached")
                 .to_owned();
             (shared.sink)(StructuredEvent::RateLimited {
                 session_id: shared.session_id,
@@ -1122,6 +1192,20 @@ fn handle_notification(
             } else {
                 None
             };
+            if is_error && is_codex_rate_limit_turn_error(turn, params, error_text.as_deref()) {
+                let reset_at_secs = turn
+                    .pointer("/error/resetsAt")
+                    .or_else(|| params.pointer("/error/resetsAt"))
+                    .and_then(Value::as_u64)
+                    .map(|ts| if ts > 10_000_000_000 { ts / 1000 } else { ts });
+                (shared.sink)(StructuredEvent::RateLimited {
+                    session_id: shared.session_id,
+                    reset_at_secs,
+                    message: error_text
+                        .clone()
+                        .unwrap_or_else(|| "Codex rate limit reached".to_owned()),
+                });
+            }
 
             *lock(&shared.active_turn_id) = None;
             shared.idle.store(true, Ordering::Release);
@@ -1512,23 +1596,183 @@ fn parse_codex_capabilities(resp: &Value) -> Vec<String> {
     Vec::new()
 }
 
+fn codex_turn_sandbox_policy(sandbox: &str) -> Value {
+    match sandbox {
+        "danger-full-access" | "dangerFullAccess" => json!({ "type": "dangerFullAccess" }),
+        "read-only" | "readOnly" => json!({ "type": "readOnly" }),
+        _ => json!({ "type": "workspaceWrite" }),
+    }
+}
+
+fn is_codex_rate_limit_turn_error(turn: &Value, params: &Value, error_text: Option<&str>) -> bool {
+    let codex_err = turn
+        .pointer("/error/codexErrorInfo")
+        .or_else(|| params.pointer("/error/codexErrorInfo"));
+    if let Some(info) = codex_err {
+        if info.as_str().is_some_and(|s| {
+            s.eq_ignore_ascii_case("usageLimitExceeded")
+                || s.eq_ignore_ascii_case("rateLimitExceeded")
+        }) {
+            return true;
+        }
+        if info.is_object()
+            && (info.get("usageLimitExceeded").is_some()
+                || info
+                    .get("httpConnectionFailed")
+                    .is_some_and(|h| h.get("httpStatusCode").and_then(Value::as_u64) == Some(429)))
+        {
+            return true;
+        }
+    }
+    error_text.is_some_and(|msg| {
+        let lower = msg.to_ascii_lowercase();
+        lower.contains("rate limit")
+            || lower.contains("usage limit")
+            || lower.contains("too many requests")
+    })
+}
+
 fn build_pending_prompt_from_codex(
     request_id: &str,
     method: &str,
     params: &Value,
     is_user_input: bool,
-) -> StructuredPendingPrompt {
-    if is_user_input {
-        let title = params
-            .get("title")
+) -> (StructuredPendingPrompt, Vec<String>) {
+    if method == "item/tool/requestUserInput" || method.contains("requestUserInput") {
+        let mut question_ids = Vec::new();
+        let mut title = String::new();
+        let mut texts = Vec::new();
+        let mut options = Vec::new();
+        if let Some(questions) = params.get("questions").and_then(Value::as_array) {
+            for (idx, q) in questions.iter().enumerate() {
+                if let Some(qid) = q
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    question_ids.push(qid.to_owned());
+                }
+                if title.is_empty()
+                    && let Some(header) = q
+                        .get("header")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    header.clone_into(&mut title);
+                }
+                if let Some(qtext) = q
+                    .get("question")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    texts.push(qtext.to_owned());
+                }
+                if idx == 0
+                    && let Some(arr) = q.get("options").and_then(Value::as_array)
+                {
+                    for opt in arr.iter().take(MAX_QUESTION_OPTIONS) {
+                        if let Some(label) = opt
+                            .as_str()
+                            .or_else(|| opt.get("label").and_then(Value::as_str))
+                        {
+                            let description =
+                                opt.get("description").and_then(Value::as_str).unwrap_or("");
+                            options.push(ChatQuestionOption {
+                                label: clamp_meta_text(label),
+                                description: clamp_meta_text(description),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if title.is_empty() {
+            params
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("Input requested")
+                .clone_into(&mut title);
+        }
+        let text = if texts.is_empty() {
+            params
+                .get("prompt")
+                .or_else(|| params.get("question"))
+                .or_else(|| params.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        } else {
+            texts.join("\n\n")
+        };
+        if options.is_empty()
+            && let Some(arr) = params.get("options").and_then(Value::as_array)
+        {
+            for opt in arr.iter().take(MAX_QUESTION_OPTIONS) {
+                if let Some(label) = opt
+                    .as_str()
+                    .or_else(|| opt.get("label").and_then(Value::as_str))
+                {
+                    let description = opt.get("description").and_then(Value::as_str).unwrap_or("");
+                    options.push(ChatQuestionOption {
+                        label: clamp_meta_text(label),
+                        description: clamp_meta_text(description),
+                    });
+                }
+            }
+        }
+        return (
+            StructuredPendingPrompt {
+                request_id: request_id.to_owned(),
+                kind: "question".to_owned(),
+                title: clamp_meta_text(&title),
+                text: clamp_chat_text(&text),
+                tool_name: clamp_meta_text(method),
+                options,
+                multi_select: false,
+            },
+            question_ids,
+        );
+    }
+
+    if is_user_input || method.contains("elicitation") {
+        let server_name = params
+            .get("serverName")
             .and_then(Value::as_str)
-            .unwrap_or("Input requested");
-        let text = params
-            .get("prompt")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let title = server_name.map_or_else(
+            || {
+                params
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Input requested")
+                    .to_owned()
+            },
+            |name| format!("Input from {name}"),
+        );
+        let base_msg = params
+            .get("message")
+            .or_else(|| params.get("prompt"))
             .or_else(|| params.get("question"))
-            .or_else(|| params.get("message"))
             .and_then(Value::as_str)
             .unwrap_or("");
+        let text = if let Some(url) = params
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if base_msg.is_empty() {
+                url.to_owned()
+            } else {
+                format!("{base_msg}\n{url}")
+            }
+        } else {
+            base_msg.to_owned()
+        };
         let mut options = Vec::new();
         if let Some(arr) = params.get("options").and_then(Value::as_array) {
             for opt in arr.iter().take(MAX_QUESTION_OPTIONS) {
@@ -1544,15 +1788,49 @@ fn build_pending_prompt_from_codex(
                 }
             }
         }
-        return StructuredPendingPrompt {
-            request_id: request_id.to_owned(),
-            kind: "question".to_owned(),
-            title: clamp_meta_text(title),
-            text: clamp_chat_text(text),
-            tool_name: clamp_meta_text(method),
-            options,
-            multi_select: false,
-        };
+        return (
+            StructuredPendingPrompt {
+                request_id: request_id.to_owned(),
+                kind: "question".to_owned(),
+                title: clamp_meta_text(&title),
+                text: clamp_chat_text(&text),
+                tool_name: clamp_meta_text(server_name.unwrap_or(method)),
+                options,
+                multi_select: false,
+            },
+            Vec::new(),
+        );
+    }
+
+    if method == "item/permissions/requestApproval"
+        || method.contains("permissions/requestApproval")
+    {
+        let detail = params
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || {
+                    params
+                        .get("permissions")
+                        .and_then(|v| serde_json::to_string(v).ok())
+                        .unwrap_or_default()
+                },
+                str::to_owned,
+            );
+        return (
+            StructuredPendingPrompt {
+                request_id: request_id.to_owned(),
+                kind: "permission".to_owned(),
+                title: clamp_meta_text("Approve Permissions"),
+                text: clamp_chat_text(&detail),
+                tool_name: clamp_meta_text("Permissions"),
+                options: Vec::new(),
+                multi_select: false,
+            },
+            Vec::new(),
+        );
     }
 
     let tool_name = if method.contains("command") || method.contains("Command") {
@@ -1562,47 +1840,161 @@ fn build_pending_prompt_from_codex(
     } else {
         method
     };
-    let detail = params
-        .get("command")
-        .or_else(|| params.get("reason"))
-        .or_else(|| params.get("message"))
-        .and_then(Value::as_str)
-        .map_or_else(
-            || serde_json::to_string(params).unwrap_or_default(),
-            str::to_owned,
-        );
-    StructuredPendingPrompt {
-        request_id: request_id.to_owned(),
-        kind: "permission".to_owned(),
-        title: clamp_meta_text(&format!("Approve {tool_name}")),
-        text: clamp_chat_text(&detail),
-        tool_name: clamp_meta_text(tool_name),
-        options: Vec::new(),
-        multi_select: false,
-    }
+    let command_text = params.get("command").and_then(|v| {
+        v.as_str().map(str::to_owned).or_else(|| {
+            v.as_array().map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+        })
+    });
+    let detail = command_text
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            params
+                .get("reason")
+                .or_else(|| params.get("message"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| serde_json::to_string(params).unwrap_or_default());
+    (
+        StructuredPendingPrompt {
+            request_id: request_id.to_owned(),
+            kind: "permission".to_owned(),
+            title: clamp_meta_text(&format!("Approve {tool_name}")),
+            text: clamp_chat_text(&detail),
+            tool_name: clamp_meta_text(tool_name),
+            options: Vec::new(),
+            multi_select: false,
+        },
+        Vec::new(),
+    )
 }
 
 fn build_codex_approval_result(
     method: &str,
+    params: &Value,
+    question_ids: &[String],
     approved: bool,
     answer: Option<&str>,
     options: &[String],
 ) -> Value {
-    if method.contains("requestUserInput") || method.contains("elicitation") {
-        json!({
-            "approved": approved,
-            "text": answer.unwrap_or(""),
-            "selectedOptions": options,
-        })
-    } else {
-        let decision = if approved { "accept" } else { "decline" };
-        let mut obj = Map::new();
-        obj.insert("decision".to_owned(), Value::String(decision.to_owned()));
-        if let Some(msg) = answer.filter(|s| !s.is_empty()) {
-            obj.insert("message".to_owned(), Value::String(msg.to_owned()));
+    if method == "item/tool/requestUserInput" || method.contains("requestUserInput") {
+        let mut ans_list: Vec<String> = options
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if let Some(text) = answer.map(str::trim).filter(|s| !s.is_empty())
+            && !ans_list.iter().any(|existing| existing == text)
+        {
+            ans_list.push(text.to_owned());
         }
-        Value::Object(obj)
+        let effective_answers = if approved { ans_list } else { Vec::new() };
+        let mut answers_map = Map::new();
+        if question_ids.is_empty() {
+            if !effective_answers.is_empty() {
+                answers_map.insert(
+                    "default".to_owned(),
+                    json!({ "answers": effective_answers }),
+                );
+            }
+        } else {
+            for qid in question_ids {
+                answers_map.insert(qid.clone(), json!({ "answers": effective_answers }));
+            }
+        }
+        return json!({ "answers": Value::Object(answers_map) });
     }
+
+    if method == "mcpServer/elicitation/request" || method.contains("elicitation") {
+        if !approved {
+            return json!({ "action": "decline" });
+        }
+        let mut obj = Map::new();
+        obj.insert("action".to_owned(), Value::String("accept".to_owned()));
+        let is_url_mode = params.get("mode").and_then(Value::as_str) == Some("url");
+        if !is_url_mode {
+            let content = if let Some(raw) = answer.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(raw) {
+                    Value::Object(parsed)
+                } else if let Some(props) = params
+                    .pointer("/requestedSchema/properties")
+                    .and_then(Value::as_object)
+                    && props.len() == 1
+                    && let Some((key, _)) = props.iter().next()
+                {
+                    let mut m = Map::new();
+                    m.insert(key.clone(), Value::String(raw.to_owned()));
+                    Value::Object(m)
+                } else {
+                    json!({ "text": raw })
+                }
+            } else if !options.is_empty() {
+                if let Some(props) = params
+                    .pointer("/requestedSchema/properties")
+                    .and_then(Value::as_object)
+                    && props.len() == 1
+                    && let Some((key, prop_schema)) = props.iter().next()
+                {
+                    let mut m = Map::new();
+                    let is_array = prop_schema.get("type").and_then(Value::as_str) == Some("array");
+                    if is_array {
+                        m.insert(key.clone(), json!(options));
+                    } else if let Some(first) = options.first() {
+                        m.insert(key.clone(), Value::String(first.clone()));
+                    }
+                    Value::Object(m)
+                } else {
+                    json!({ "selected": options })
+                }
+            } else {
+                json!({})
+            };
+            obj.insert("content".to_owned(), content);
+        }
+        return Value::Object(obj);
+    }
+
+    if method == "item/permissions/requestApproval"
+        || method.contains("permissions/requestApproval")
+    {
+        let granted = if approved {
+            params
+                .get("permissions")
+                .cloned()
+                .unwrap_or_else(|| json!({}))
+        } else {
+            json!({})
+        };
+        return json!({
+            "permissions": granted,
+            "scope": "turn",
+        });
+    }
+
+    if method == "execCommandApproval" || method == "applyPatchApproval" {
+        let decision = if approved {
+            Value::String("approved".to_owned())
+        } else if let Some(msg) = answer.map(str::trim).filter(|s| !s.is_empty()) {
+            json!({ "denied": { "rejection": msg } })
+        } else {
+            Value::String("abort".to_owned())
+        };
+        return json!({ "decision": decision });
+    }
+
+    let decision = if approved { "accept" } else { "decline" };
+    let mut obj = Map::new();
+    obj.insert("decision".to_owned(), Value::String(decision.to_owned()));
+    if let Some(msg) = answer.filter(|s| !s.is_empty()) {
+        obj.insert("message".to_owned(), Value::String(msg.to_owned()));
+    }
+    Value::Object(obj)
 }
 
 fn json_id_to_string(id: &Value) -> String {

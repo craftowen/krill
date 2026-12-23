@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufRead as _, BufReader, Cursor, Write as _};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -541,17 +542,17 @@ fn claude_stdio_handshake_stream_commit_live_options_and_interrupt() {
     assert!(events.iter().any(|e| matches!(
         e,
         StructuredEvent::ItemCommitted { item_key, item, .. }
-            if item_key == "block:msg_abc:0" && item.kind == ChatItemKind::Reasoning
+            if item_key == "block:leaf-1:0" && item.kind == ChatItemKind::Reasoning
     )));
     assert!(events.iter().any(|e| matches!(
         e,
         StructuredEvent::ItemCommitted { item_key, item, .. }
-            if item_key == "block:msg_abc:1" && item.kind == ChatItemKind::Assistant && item.text == "안녕하세요!"
+            if item_key == "block:leaf-1:1" && item.kind == ChatItemKind::Assistant && item.text == "안녕하세요!"
     )));
     assert!(events.iter().any(|e| matches!(
         e,
         StructuredEvent::ItemCommitted { item_key, item, .. }
-            if item_key == "block:msg_abc:2" && item.kind == ChatItemKind::ToolCall && item.file_path == "src/main.rs"
+            if item_key == "tool_use:toolu_1" && item.kind == ChatItemKind::ToolCall && item.file_path == "src/main.rs"
     )));
     assert!(events.iter().any(|e| matches!(
         e,
@@ -1111,6 +1112,12 @@ fn codex_thread_resume_archived_recovery_and_missing_rollout_fallback() {
                         unarchived = true;
                         write_json_line(&mut from_mock_write, &json!({ "id": id, "result": {} }));
                     }
+                    "model/list" => {
+                        write_json_line(
+                            &mut from_mock_write,
+                            &json!({ "id": id, "result": { "data": [] } }),
+                        );
+                    }
                     _ => {}
                 }
             }
@@ -1135,7 +1142,8 @@ fn codex_thread_resume_archived_recovery_and_missing_rollout_fallback() {
                 "initialized",
                 "thread/resume",
                 "thread/unarchive",
-                "thread/resume"
+                "thread/resume",
+                "model/list"
             ]
         );
         driver.shutdown(Duration::from_secs(1));
@@ -1172,6 +1180,12 @@ fn codex_thread_resume_archived_recovery_and_missing_rollout_fallback() {
                                 "id": id,
                                 "result": { "thread": { "id": "thr_fresh_replacement" } }
                             }),
+                        );
+                    }
+                    "model/list" => {
+                        write_json_line(
+                            &mut from_mock_write,
+                            &json!({ "id": id, "result": { "data": [] } }),
                         );
                     }
                     _ => {}
@@ -1217,6 +1231,12 @@ fn codex_inbound_approval_manual_waiter_and_auto_approve() {
                         write_json_line(
                             &mut from_mock_write,
                             &json!({ "id": id, "result": { "thread": { "id": "thr_perm" } } }),
+                        );
+                    }
+                    "model/list" => {
+                        write_json_line(
+                            &mut from_mock_write,
+                            &json!({ "id": id, "result": { "data": [] } }),
                         );
                         // Emit manual approval request from server
                         write_json_line(
@@ -1827,6 +1847,10 @@ fn structured_engine_spawns_real_mock_claude_and_codex_processes_and_tracks_pids
             "      req_id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n",
             "      printf '{\"id\":%s,\"result\":{\"thread\":{\"id\":\"thr_real_spawn\"}}}\\n' \"$req_id\"\n",
             "      ;;\n",
+            "    *'\"method\":\"model/list\"'*)\n",
+            "      req_id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n",
+            "      printf '{\"id\":%s,\"result\":{\"data\":[]}}\\n' \"$req_id\"\n",
+            "      ;;\n",
             "  esac\n",
             "done\n",
         ),
@@ -1877,4 +1901,687 @@ fn structured_engine_spawns_real_mock_claude_and_codex_processes_and_tracks_pids
     engine.shutdown_all(Duration::from_secs(2));
     assert!(engine.pid_book().snapshot().is_empty());
     assert!(!engine.pid_book().pids_path().unwrap().exists());
+}
+
+#[test]
+fn claude_multiblock_keys_rate_limit_filter_yolo_flag_and_error_after_idle() {
+    // 1. `build_claude_launch_args` must always include `--allow-dangerously-skip-permissions`.
+    let launch_cfg = StructuredLaunchConfig {
+        session_id: SessionId(601),
+        provider: "claude".to_owned(),
+        permission: Permission::Manual,
+        account_home: Some(PathBuf::from("/tmp/claude-acct-isolated")),
+        ..StructuredLaunchConfig::default()
+    };
+    let args = build_claude_launch_args(&launch_cfg, "11111111-2222-4333-8444-555555555555", false);
+    assert!(
+        args.iter()
+            .any(|a| a == "--allow-dangerously-skip-permissions"),
+        "missing --allow-dangerously-skip-permissions in {args:?}"
+    );
+
+    let (to_mock_read, to_mock_write) = io::pipe().unwrap();
+    let (from_mock_read, mut from_mock_write) = io::pipe().unwrap();
+    let (perm_reply_tx, perm_reply_rx) = mpsc::channel();
+
+    let peer = thread::spawn(move || {
+        let mut reader = BufReader::new(to_mock_read);
+        let mut reject_first_perm = true;
+        while let Some(msg) = read_json_line(&mut reader) {
+            let mtype = msg.get("type").and_then(Value::as_str).unwrap_or("");
+            if mtype == "control_request" {
+                let req_id = msg["request_id"].as_str().unwrap_or("");
+                let subtype = msg["request"]["subtype"].as_str().unwrap_or("");
+                match subtype {
+                    "initialize" => {
+                        write_json_line(
+                            &mut from_mock_write,
+                            &json!({
+                                "type": "control_response",
+                                "response": {
+                                    "subtype": "success",
+                                    "request_id": req_id,
+                                    "response": { "session_id": "11111111-2222-4333-8444-555555555555" }
+                                }
+                            }),
+                        );
+                    }
+                    "set_permission_mode" => {
+                        if reject_first_perm {
+                            reject_first_perm = false;
+                            write_json_line(
+                                &mut from_mock_write,
+                                &json!({
+                                    "type": "control_response",
+                                    "response": {
+                                        "subtype": "error",
+                                        "request_id": req_id,
+                                        "error": "bypass_not_launched"
+                                    }
+                                }),
+                            );
+                        } else {
+                            write_json_line(
+                                &mut from_mock_write,
+                                &json!({
+                                    "type": "control_response",
+                                    "response": {
+                                        "subtype": "success",
+                                        "request_id": req_id,
+                                        "response": {}
+                                    }
+                                }),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            } else if mtype == "user" {
+                let uuid = msg["uuid"].as_str().unwrap_or("sub");
+                // Send an inbound `can_use_tool` after rejected `set_permission_mode(Yolo)` to
+                // verify `auto_approve` stayed false!
+                write_json_line(
+                    &mut from_mock_write,
+                    &json!({
+                        "type": "control_request",
+                        "request_id": "perm-after-reject",
+                        "request": {
+                            "subtype": "can_use_tool",
+                            "tool_name": "Bash",
+                            "input": { "command": "ls" }
+                        }
+                    }),
+                );
+                // 3 separate assistant frames sharing the SAME `message.id` with distinct outer
+                // `uuid`s (exact real `claude 2.1.357` stream-json shape).
+                write_json_line(
+                    &mut from_mock_write,
+                    &json!({
+                        "type": "assistant",
+                        "uuid": "frame-uuid-think",
+                        "message": {
+                            "id": "msg_shared_01",
+                            "content": [{ "type": "thinking", "thinking": "step 1" }]
+                        }
+                    }),
+                );
+                write_json_line(
+                    &mut from_mock_write,
+                    &json!({
+                        "type": "assistant",
+                        "uuid": "frame-uuid-tool",
+                        "message": {
+                            "id": "msg_shared_01",
+                            "content": [{ "type": "tool_use", "id": "toolu_xyz", "name": "Read", "input": { "file_path": "a.rs" } }]
+                        }
+                    }),
+                );
+                write_json_line(
+                    &mut from_mock_write,
+                    &json!({
+                        "type": "assistant",
+                        "uuid": "frame-uuid-text",
+                        "message": {
+                            "id": "msg_shared_01",
+                            "content": [{ "type": "text", "text": "final answer" }]
+                        }
+                    }),
+                );
+                // Normal turn `rate_limit_event` with status `"allowed"` & `"allowed_warning"`
+                // must NOT emit `RateLimited`, whereas `"rejected"` MUST emit `RateLimited`.
+                write_json_line(
+                    &mut from_mock_write,
+                    &json!({
+                        "type": "rate_limit_event",
+                        "rate_limit_info": { "status": "allowed", "resetsAt": 1_800_000_000_u64 }
+                    }),
+                );
+                write_json_line(
+                    &mut from_mock_write,
+                    &json!({
+                        "type": "rate_limit_event",
+                        "rate_limit_info": { "status": "allowed_warning", "resetsAt": 1_800_000_000_u64 }
+                    }),
+                );
+                write_json_line(
+                    &mut from_mock_write,
+                    &json!({
+                        "type": "rate_limit_event",
+                        "rate_limit_info": { "status": "rejected", "resetsAt": 1_800_000_999_u64, "message": "quota exceeded" }
+                    }),
+                );
+                // `session_state_changed: idle` arrives BEFORE `result { is_error: true }`!
+                write_json_line(
+                    &mut from_mock_write,
+                    &json!({
+                        "type": "system",
+                        "subtype": "session_state_changed",
+                        "state": "idle"
+                    }),
+                );
+                write_json_line(
+                    &mut from_mock_write,
+                    &json!({
+                        "type": "result",
+                        "subtype": "error_during_execution",
+                        "is_error": true,
+                        "user_message_uuid": uuid,
+                        "errors": ["tool execution exploded"]
+                    }),
+                );
+            } else if mtype == "control_response" {
+                perm_reply_tx.send(msg).ok();
+            }
+        }
+    });
+
+    let (sink, rx) = collect_events_sink();
+    let driver =
+        ClaudeStreamDriver::from_pipes(&launch_cfg, from_mock_read, to_mock_write, 6001, sink)
+            .unwrap();
+
+    // `SessionInitialized` must carry `account_home`.
+    let init = recv_matching(&rx, Duration::from_secs(2), |ev| {
+        matches!(ev, StructuredEvent::SessionInitialized { .. })
+    });
+    assert!(matches!(
+        init,
+        StructuredEvent::SessionInitialized { account_home: Some(ref p), .. }
+            if p == Path::new("/tmp/claude-acct-isolated")
+    ));
+
+    // Rejected `set_permission_mode(Yolo)` must return Err and NOT flip `auto_approve`.
+    assert!(driver.set_permission_mode(Permission::Yolo).is_err());
+
+    driver.send_prompt("sub-601", "hello", false).unwrap();
+
+    // Must receive `PermissionRequested` (proving rejected Yolo did NOT flip `auto_approve`!).
+    let perm = recv_matching(&rx, Duration::from_secs(2), |ev| {
+        matches!(ev, StructuredEvent::PermissionRequested { .. })
+    });
+    assert!(matches!(
+        perm,
+        StructuredEvent::PermissionRequested { req, .. } if req.request_id == "perm-after-reject"
+    ));
+    driver
+        .respond_prompt("perm-after-reject", true, None, &[])
+        .unwrap();
+    let _ = perm_reply_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let mut events = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Ok(ev) = rx.recv_timeout(Duration::from_millis(80)) {
+            let got_err_finish = matches!(ev, StructuredEvent::TurnFinished { is_error: true, .. });
+            events.push(ev);
+            if got_err_finish {
+                break;
+            }
+        }
+    }
+
+    // All 3 assistant frames must have distinct non-colliding item keys!
+    let item_keys: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            StructuredEvent::ItemCommitted { item_key, .. } => Some(item_key.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        item_keys.contains(&"block:frame-uuid-think:0".to_owned()),
+        "missing thinking key in {item_keys:?}"
+    );
+    assert!(
+        item_keys.contains(&"tool_use:toolu_xyz".to_owned()),
+        "missing tool_use key in {item_keys:?}"
+    );
+    assert!(
+        item_keys.contains(&"block:frame-uuid-text:0".to_owned()),
+        "missing text key in {item_keys:?}"
+    );
+
+    // Exactly ONE `RateLimited` event (from `"rejected"` only; `"allowed"` & `"allowed_warning"` ignored).
+    let rate_limits: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            StructuredEvent::RateLimited {
+                reset_at_secs,
+                message,
+                ..
+            } => Some((*reset_at_secs, message.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        rate_limits,
+        vec![(Some(1_800_000_999), "quota exceeded".to_owned())]
+    );
+
+    // Trailing `result { is_error: true }` MUST still emit `TurnFinished { is_error: true }` even
+    // though `session_state_changed: idle` arrived first!
+    assert!(events.iter().any(|e| matches!(
+        e,
+        StructuredEvent::TurnFinished {
+            is_error: true,
+            error_text: Some(msg),
+            ..
+        } if msg.contains("tool execution exploded")
+    )));
+
+    // Second `set_permission_mode(Yolo)` succeeds.
+    assert!(driver.set_permission_mode(Permission::Yolo).is_ok());
+
+    driver.shutdown(Duration::from_secs(1));
+    peer.join().unwrap();
+}
+
+#[test]
+fn codex_v0177_sandbox_policy_model_list_prompt_schemas_and_rate_limit_filter() {
+    let (to_mock_read, to_mock_write) = io::pipe().unwrap();
+    let (from_mock_read, mut from_mock_write) = io::pipe().unwrap();
+
+    let captured_turn_start = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let captured_turn_start_clone = Arc::clone(&captured_turn_start);
+    let captured_replies = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
+    let captured_replies_clone = Arc::clone(&captured_replies);
+
+    let peer = thread::spawn(move || {
+        let mut reader = BufReader::new(to_mock_read);
+        while let Some(msg) = read_json_line(&mut reader) {
+            if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                let id = msg.get("id").cloned();
+                match method {
+                    "initialize" => {
+                        // Real Codex 0.177.3 returns no models in `initialize`.
+                        write_json_line(
+                            &mut from_mock_write,
+                            &json!({
+                                "id": id,
+                                "result": { "codexHome": "/tmp/codex", "userAgent": "codex/0.177.3" }
+                            }),
+                        );
+                    }
+                    "thread/start" => {
+                        write_json_line(
+                            &mut from_mock_write,
+                            &json!({ "id": id, "result": { "thread": { "id": "thr_v0177" } } }),
+                        );
+                    }
+                    "model/list" => {
+                        write_json_line(
+                            &mut from_mock_write,
+                            &json!({
+                                "id": id,
+                                "result": {
+                                    "data": [{
+                                        "id": "gpt-5.4",
+                                        "displayName": "GPT-5.4",
+                                        "supportedReasoningEfforts": [
+                                            { "reasoningEffort": "medium", "description": "Balanced" },
+                                            { "reasoningEffort": "high", "description": "Deep" }
+                                        ]
+                                    }]
+                                }
+                            }),
+                        );
+                    }
+                    "turn/start" => {
+                        captured_turn_start_clone
+                            .lock()
+                            .unwrap()
+                            .push(msg["params"].clone());
+                        write_json_line(
+                            &mut from_mock_write,
+                            &json!({ "id": id, "result": { "turn": { "id": "t-1" } } }),
+                        );
+                        // Routine rolling rateLimits snapshot (`usedPercent: 35`) must NOT emit RateLimited.
+                        write_json_line(
+                            &mut from_mock_write,
+                            &json!({
+                                "method": "account/rateLimits/updated",
+                                "params": {
+                                    "rateLimits": {
+                                        "primary": { "usedPercent": 35, "resetsAt": 1_900_000_000_u64 }
+                                    }
+                                }
+                            }),
+                        );
+                        // Exhausted rateLimits snapshot (`usedPercent: 100`) MUST emit RateLimited.
+                        write_json_line(
+                            &mut from_mock_write,
+                            &json!({
+                                "method": "account/rateLimits/updated",
+                                "params": {
+                                    "rateLimits": {
+                                        "primary": { "usedPercent": 100, "resetsAt": 1_900_000_555_u64 }
+                                    }
+                                }
+                            }),
+                        );
+                        // 1. `item/tool/requestUserInput`
+                        write_json_line(
+                            &mut from_mock_write,
+                            &json!({
+                                "id": "q-1",
+                                "method": "item/tool/requestUserInput",
+                                "params": {
+                                    "threadId": "thr_v0177",
+                                    "turnId": "t-1",
+                                    "itemId": "item-q1",
+                                    "isBlocking": true,
+                                    "questions": [{
+                                        "id": "env_choice",
+                                        "header": "Target Env",
+                                        "question": "Which environment?",
+                                        "options": [
+                                            { "label": "staging", "description": "Safe" },
+                                            { "label": "prod", "description": "Live" }
+                                        ]
+                                    }]
+                                }
+                            }),
+                        );
+                        // 2. `mcpServer/elicitation/request`
+                        write_json_line(
+                            &mut from_mock_write,
+                            &json!({
+                                "id": "el-1",
+                                "method": "mcpServer/elicitation/request",
+                                "params": {
+                                    "serverName": "linear",
+                                    "threadId": "thr_v0177",
+                                    "mode": "form",
+                                    "message": "Enter project key",
+                                    "requestedSchema": {
+                                        "type": "object",
+                                        "properties": { "project": { "type": "string" } }
+                                    }
+                                }
+                            }),
+                        );
+                        // 3. `item/permissions/requestApproval`
+                        write_json_line(
+                            &mut from_mock_write,
+                            &json!({
+                                "id": "perm-1",
+                                "method": "item/permissions/requestApproval",
+                                "params": {
+                                    "cwd": "/tmp",
+                                    "itemId": "item-p1",
+                                    "threadId": "thr_v0177",
+                                    "turnId": "t-1",
+                                    "startedAtMs": 1_000,
+                                    "reason": "Need network access",
+                                    "permissions": { "network": { "enabled": true } }
+                                }
+                            }),
+                        );
+                        // 4. Legacy `execCommandApproval`
+                        write_json_line(
+                            &mut from_mock_write,
+                            &json!({
+                                "id": "exec-1",
+                                "method": "execCommandApproval",
+                                "params": {
+                                    "callId": "call-1",
+                                    "conversationId": "thr_v0177",
+                                    "cwd": "/tmp",
+                                    "command": ["rm", "-rf", "/tmp/x"],
+                                    "parsedCmd": []
+                                }
+                            }),
+                        );
+                    }
+                    _ => {}
+                }
+            } else if let Some(id_val) = msg.get("id") {
+                let key = id_val
+                    .as_str()
+                    .map_or_else(|| id_val.to_string(), str::to_owned);
+                captured_replies_clone
+                    .lock()
+                    .unwrap()
+                    .insert(key, msg["result"].clone());
+            }
+        }
+    });
+
+    let (sink, rx) = collect_events_sink();
+    let cfg = StructuredLaunchConfig {
+        session_id: SessionId(602),
+        provider: "codex".to_owned(),
+        permission: Permission::Manual,
+        account_home: Some(PathBuf::from("/tmp/codex-acct-1")),
+        control_timeout: Some(Duration::from_secs(5)),
+        initialize_timeout: Some(Duration::from_secs(5)),
+        ..StructuredLaunchConfig::default()
+    };
+    let driver =
+        CodexAppServerDriver::from_pipes(&cfg, from_mock_read, to_mock_write, 6002, sink).unwrap();
+
+    // `SessionInitialized` must have populated live models via best-effort `model/list` AND `account_home`!
+    let init = recv_matching(&rx, Duration::from_secs(2), |ev| {
+        matches!(ev, StructuredEvent::SessionInitialized { .. })
+    });
+    match init {
+        StructuredEvent::SessionInitialized {
+            models,
+            account_home,
+            ..
+        } => {
+            assert_eq!(models.len(), 1);
+            assert_eq!(models[0].id, "gpt-5.4");
+            assert_eq!(models[0].supported_effort_levels, vec!["medium", "high"]);
+            assert_eq!(account_home, Some(PathBuf::from("/tmp/codex-acct-1")));
+        }
+        other => panic!("expected SessionInitialized, got {other:?}"),
+    }
+
+    // Switch permission to Yolo -> `turn/start` must emit tagged `"sandboxPolicy"` object, NOT `"sandbox"` string!
+    driver.set_permission_mode(Permission::Yolo).unwrap();
+    // Switch back to Manual so interactive approval cards are emitted for the 4 prompts.
+    driver.set_permission_mode(Permission::Manual).unwrap();
+    driver.send_prompt("sub-602", "go", false).unwrap();
+
+    let params = captured_turn_start.lock().unwrap()[0].clone();
+    assert!(
+        params.get("sandbox").is_none(),
+        "turn/start must NOT emit legacy string `sandbox`: {params}"
+    );
+    assert_eq!(params["sandboxPolicy"], json!({ "type": "workspaceWrite" }));
+
+    // Collect the 1 exhausted rate limit + 4 prompt requests.
+    let mut prompts = HashMap::new();
+    let mut rate_limits = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while prompts.len() < 4 && Instant::now() < deadline {
+        if let Ok(ev) = rx.recv_timeout(Duration::from_millis(100)) {
+            match ev {
+                StructuredEvent::PermissionRequested { req, .. } => {
+                    prompts.insert(req.request_id.clone(), req);
+                }
+                StructuredEvent::RateLimited { reset_at_secs, .. } => {
+                    rate_limits.push(reset_at_secs);
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(
+        rate_limits,
+        vec![Some(1_900_000_555)],
+        "only exhausted usedPercent>=100 snapshot must emit RateLimited"
+    );
+
+    // Verify parsed prompt cards!
+    let q1 = prompts.get("q-1").expect("requestUserInput card");
+    assert_eq!(q1.title, "Target Env");
+    assert_eq!(q1.text, "Which environment?");
+    assert_eq!(q1.options.len(), 2);
+    assert_eq!(q1.options[0].label, "staging");
+
+    let el1 = prompts.get("el-1").expect("elicitation card");
+    assert_eq!(el1.title, "Input from linear");
+    assert_eq!(el1.text, "Enter project key");
+
+    let perm1 = prompts.get("perm-1").expect("permissions card");
+    assert_eq!(perm1.tool_name, "Permissions");
+    assert_eq!(perm1.text, "Need network access");
+
+    let exec1 = prompts.get("exec-1").expect("execCommandApproval card");
+    assert_eq!(exec1.text, "rm -rf /tmp/x");
+
+    // Respond to all 4 prompts and verify exact Codex 0.177.3 response schemas!
+    driver
+        .respond_prompt("q-1", true, None, &["staging".to_owned()])
+        .unwrap();
+    driver
+        .respond_prompt("el-1", true, Some("OWE"), &[])
+        .unwrap();
+    driver.respond_prompt("perm-1", true, None, &[]).unwrap();
+    driver
+        .respond_prompt("exec-1", false, Some("too risky"), &[])
+        .unwrap();
+
+    let reply_deadline = Instant::now() + Duration::from_secs(2);
+    while captured_replies.lock().unwrap().len() < 4 && Instant::now() < reply_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let replies = captured_replies.lock().unwrap().clone();
+    assert_eq!(
+        replies["q-1"],
+        json!({ "answers": { "env_choice": { "answers": ["staging"] } } })
+    );
+    assert_eq!(
+        replies["el-1"],
+        json!({ "action": "accept", "content": { "project": "OWE" } })
+    );
+    assert_eq!(
+        replies["perm-1"],
+        json!({ "permissions": { "network": { "enabled": true } }, "scope": "turn" })
+    );
+    assert_eq!(
+        replies["exec-1"],
+        json!({ "decision": { "denied": { "rejection": "too risky" } } })
+    );
+
+    driver.shutdown(Duration::from_secs(1));
+    peer.join().unwrap();
+}
+
+#[test]
+fn displaced_structured_driver_exited_does_not_remove_new_live_driver() {
+    struct DummyDriver {
+        pid: u32,
+        shutdown_called: AtomicBool,
+    }
+    impl StructuredDriver for DummyDriver {
+        fn provider(&self) -> &'static str {
+            "claude"
+        }
+        fn pid(&self) -> u32 {
+            self.pid
+        }
+        fn is_idle(&self) -> bool {
+            true
+        }
+        fn send_prompt(&self, _: &str, _: &str, _: bool) -> io::Result<StructuredSendOutcome> {
+            Ok(StructuredSendOutcome::Accepted {
+                turn_id: None,
+                steered: false,
+            })
+        }
+        fn set_model(&self, m: &str) -> io::Result<LiveOptionApply> {
+            Ok(LiveOptionApply::Applied {
+                model: Some(m.to_owned()),
+                effort: None,
+            })
+        }
+        fn set_effort(&self, e: &str) -> io::Result<LiveOptionApply> {
+            Ok(LiveOptionApply::Applied {
+                model: None,
+                effort: Some(e.to_owned()),
+            })
+        }
+        fn set_permission_mode(&self, _: Permission) -> io::Result<()> {
+            Ok(())
+        }
+        fn respond_prompt(
+            &self,
+            _: &str,
+            _: bool,
+            _: Option<&str>,
+            _: &[String],
+        ) -> io::Result<()> {
+            Ok(())
+        }
+        fn interrupt(&self) -> io::Result<()> {
+            Ok(())
+        }
+        fn shutdown(&self, _: Duration) {
+            self.shutdown_called.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let root = unique_temp_dir("displaced-driver");
+    let _guard = TempDirGuard(root.clone());
+    let engine = StructuredEngine::new(Some(root));
+    let forwarded = Arc::new(Mutex::new(Vec::<StructuredEvent>::new()));
+    let forwarded_clone = Arc::clone(&forwarded);
+    engine.set_event_sink(Arc::new(move |ev| {
+        forwarded_clone.lock().unwrap().push(ev);
+    }));
+
+    let sid = SessionId(707);
+    let old_id = engine.allocate_driver_id();
+    let old_sink = engine.session_event_sink_for_driver(sid, old_id, "claude".to_owned(), None);
+    let old_drv = Arc::new(DummyDriver {
+        pid: 1111,
+        shutdown_called: AtomicBool::new(false),
+    });
+    engine.attach_driver_with_id(sid, old_id, "claude", None, Arc::clone(&old_drv) as _);
+
+    let new_id = engine.allocate_driver_id();
+    let new_sink = engine.session_event_sink_for_driver(sid, new_id, "claude".to_owned(), None);
+    let new_drv = Arc::new(DummyDriver {
+        pid: 2222,
+        shutdown_called: AtomicBool::new(false),
+    });
+    engine.attach_driver_with_id(sid, new_id, "claude", None, Arc::clone(&new_drv) as _);
+    assert!(old_drv.shutdown_called.load(Ordering::Relaxed));
+
+    // Displaced old driver's stdout thread now emits `Exited`: MUST be completely ignored!
+    old_sink(StructuredEvent::Exited {
+        session_id: sid,
+        exit_code: Some(0),
+        unexpected: false,
+    });
+    assert!(
+        engine.has_live_session(sid),
+        "displaced driver Exited must NOT remove the replacement live driver"
+    );
+    assert_eq!(engine.driver(sid).map(|d| d.pid()), Some(2222));
+    assert_eq!(
+        engine
+            .pid_book()
+            .snapshot()
+            .into_iter()
+            .find(|p| p.session_id == sid.0)
+            .map(|p| p.pid),
+        Some(2222)
+    );
+    assert!(
+        forwarded.lock().unwrap().is_empty(),
+        "stale driver Exited must NOT forward to downstream event_sink"
+    );
+
+    // Current driver's own `Exited` IS honored normally.
+    new_sink(StructuredEvent::Exited {
+        session_id: sid,
+        exit_code: Some(0),
+        unexpected: false,
+    });
+    assert!(!engine.has_live_session(sid));
+    assert_eq!(forwarded.lock().unwrap().len(), 1);
 }

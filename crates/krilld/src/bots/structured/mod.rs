@@ -22,6 +22,7 @@ use std::fs;
 use std::io::{self, BufRead, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -261,6 +262,7 @@ pub enum StructuredEvent {
         session_id: SessionId,
         provider: String,
         native_id: String,
+        account_home: Option<PathBuf>,
         models: Vec<StructuredModelOption>,
         capabilities: Vec<String>,
     },
@@ -327,6 +329,16 @@ pub trait StructuredDriver: Send + Sync {
     ) -> io::Result<StructuredSendOutcome>;
     fn set_model(&self, model: &str) -> io::Result<LiveOptionApply>;
     fn set_effort(&self, effort: &str) -> io::Result<LiveOptionApply>;
+    fn clear_model(&self) -> io::Result<LiveOptionApply> {
+        Ok(LiveOptionApply::Unsupported {
+            reason: "clearing model requires session recycle".to_owned(),
+        })
+    }
+    fn clear_effort(&self) -> io::Result<LiveOptionApply> {
+        Ok(LiveOptionApply::Unsupported {
+            reason: "clearing effort requires session recycle".to_owned(),
+        })
+    }
     fn set_permission_mode(&self, mode: Permission) -> io::Result<()>;
     fn respond_prompt(
         &self,
@@ -1000,6 +1012,7 @@ pub(crate) fn spawn_stderr_drain(
 }
 
 struct ManagedSession {
+    driver_id: u64,
     driver: Arc<dyn StructuredDriver>,
     provider: String,
     account_home: Option<PathBuf>,
@@ -1009,12 +1022,19 @@ struct ManagedSession {
     last_activity: Instant,
 }
 
+#[derive(Default)]
+struct EngineState {
+    sessions: HashMap<SessionId, ManagedSession>,
+    latest_driver_ids: HashMap<SessionId, u64>,
+}
+
 /// Session-scoped coordinator managing live [`StructuredDriver`] instances, bounded streaming
 /// previews, live model catalogs, and persisted child PIDs.
 ///
 /// Strictly lazy: [`StructuredEngine::new`] spawns zero threads and performs zero disk I/O.
 pub struct StructuredEngine {
-    sessions: Mutex<HashMap<SessionId, ManagedSession>>,
+    state: Mutex<EngineState>,
+    next_driver_id: AtomicU64,
     model_cache: Mutex<LiveModelCatalogCache>,
     pid_book: Arc<StructuredPidBook>,
     event_sink: Mutex<Option<EventSink>>,
@@ -1022,7 +1042,7 @@ pub struct StructuredEngine {
 
 impl fmt::Debug for StructuredEngine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let count = lock(&self.sessions).len();
+        let count = lock(&self.state).sessions.len();
         f.debug_struct("StructuredEngine")
             .field("live_sessions", &count)
             .field("pid_book", &self.pid_book)
@@ -1035,11 +1055,18 @@ impl StructuredEngine {
     #[must_use]
     pub fn new(state_dir: Option<PathBuf>) -> Arc<Self> {
         Arc::new(Self {
-            sessions: Mutex::new(HashMap::new()),
+            state: Mutex::new(EngineState::default()),
+            next_driver_id: AtomicU64::new(1),
             model_cache: Mutex::new(LiveModelCatalogCache::default()),
             pid_book: Arc::new(StructuredPidBook::new(state_dir)),
             event_sink: Mutex::new(None),
         })
+    }
+
+    /// Allocates a monotonically increasing generation ID for a driver instance.
+    #[must_use]
+    pub fn allocate_driver_id(&self) -> u64 {
+        self.next_driver_id.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Registers a downstream callback receiving every [`StructuredEvent`] after the engine
@@ -1073,10 +1100,41 @@ impl StructuredEngine {
         provider: String,
         account_home: Option<PathBuf>,
     ) -> EventSink {
+        self.session_event_sink_inner(session_id, None, provider, account_home)
+    }
+
+    /// Creates a driver-generation-tagged [`EventSink`] so events emitted by a displaced older
+    /// driver are ignored instead of removing or mutating a newer live driver for `session_id`.
+    #[must_use]
+    pub fn session_event_sink_for_driver(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        driver_id: u64,
+        provider: String,
+        account_home: Option<PathBuf>,
+    ) -> EventSink {
+        self.session_event_sink_inner(session_id, Some(driver_id), provider, account_home)
+    }
+
+    fn session_event_sink_inner(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        driver_id: Option<u64>,
+        provider: String,
+        account_home: Option<PathBuf>,
+    ) -> EventSink {
         let weak = Arc::downgrade(self);
         Arc::new(move |event: StructuredEvent| {
             if let Some(engine) = weak.upgrade() {
-                engine.handle_driver_event(session_id, &provider, account_home.as_deref(), &event);
+                if !engine.handle_driver_event(
+                    session_id,
+                    driver_id,
+                    &provider,
+                    account_home.as_deref(),
+                    &event,
+                ) {
+                    return;
+                }
                 let downstream = lock(&engine.event_sink).clone();
                 if let Some(sink) = downstream {
                     sink(event);
@@ -1100,7 +1158,9 @@ impl StructuredEngine {
         }
         let sid = cfg.session_id;
         let account_home = cfg.account_home.clone();
-        let sink = self.session_event_sink(sid, canon.clone(), account_home.clone());
+        let driver_id = self.allocate_driver_id();
+        let sink =
+            self.session_event_sink_for_driver(sid, driver_id, canon.clone(), account_home.clone());
 
         let driver: Arc<dyn StructuredDriver> = match canon.as_str() {
             "claude" => Arc::new(claude::ClaudeStreamDriver::spawn(cfg, sink)?),
@@ -1113,7 +1173,7 @@ impl StructuredEngine {
             }
         };
 
-        self.attach_driver(sid, &canon, account_home, Arc::clone(&driver));
+        self.attach_driver_with_id(sid, driver_id, &canon, account_home, Arc::clone(&driver));
         Ok(driver)
     }
 
@@ -1126,12 +1186,29 @@ impl StructuredEngine {
         account_home: Option<PathBuf>,
         driver: Arc<dyn StructuredDriver>,
     ) {
+        let driver_id = self.allocate_driver_id();
+        self.attach_driver_with_id(session_id, driver_id, provider, account_home, driver);
+    }
+
+    /// Attaches an already-constructed [`StructuredDriver`] under `session_id` with an explicit
+    /// `driver_id` matching [`Self::session_event_sink_for_driver`], shutting down any displaced
+    /// driver cleanly outside locks.
+    pub fn attach_driver_with_id(
+        &self,
+        session_id: SessionId,
+        driver_id: u64,
+        provider: &str,
+        account_home: Option<PathBuf>,
+        driver: Arc<dyn StructuredDriver>,
+    ) {
         let pid = driver.pid();
         let displaced = {
-            let mut map = lock(&self.sessions);
-            map.insert(
+            let mut st = lock(&self.state);
+            st.latest_driver_ids.insert(session_id, driver_id);
+            st.sessions.insert(
                 session_id,
                 ManagedSession {
+                    driver_id,
                     driver,
                     provider: provider.to_owned(),
                     account_home,
@@ -1153,7 +1230,8 @@ impl StructuredEngine {
     /// Returns the live driver for `session_id`, if any.
     #[must_use]
     pub fn driver(&self, session_id: SessionId) -> Option<Arc<dyn StructuredDriver>> {
-        lock(&self.sessions)
+        lock(&self.state)
+            .sessions
             .get(&session_id)
             .map(|entry| Arc::clone(&entry.driver))
     }
@@ -1161,7 +1239,8 @@ impl StructuredEngine {
     /// Returns the provider id of the currently attached live driver for `session_id`, if any.
     #[must_use]
     pub fn session_provider(&self, session_id: SessionId) -> Option<String> {
-        lock(&self.sessions)
+        lock(&self.state)
+            .sessions
             .get(&session_id)
             .map(|entry| entry.provider.clone())
     }
@@ -1169,7 +1248,8 @@ impl StructuredEngine {
     /// Returns the isolated account home configured for the live driver on `session_id`, if any.
     #[must_use]
     pub fn session_account_home(&self, session_id: SessionId) -> Option<PathBuf> {
-        lock(&self.sessions)
+        lock(&self.state)
+            .sessions
             .get(&session_id)
             .and_then(|entry| entry.account_home.clone())
     }
@@ -1177,20 +1257,21 @@ impl StructuredEngine {
     /// Returns `true` when `session_id` currently has a live structured driver attached.
     #[must_use]
     pub fn has_live_session(&self, session_id: SessionId) -> bool {
-        lock(&self.sessions).contains_key(&session_id)
+        lock(&self.state).sessions.contains_key(&session_id)
     }
 
     /// Returns all currently live structured [`SessionId`]s.
     #[must_use]
     pub fn live_session_ids(&self) -> Vec<SessionId> {
-        lock(&self.sessions).keys().copied().collect()
+        lock(&self.state).sessions.keys().copied().collect()
     }
 
     /// Returns `true` when `session_id` has no live driver OR its driver is idle with no pending
     /// interactive prompt.
     #[must_use]
     pub fn is_idle(&self, session_id: SessionId) -> bool {
-        let Some((driver, has_prompt)) = lock(&self.sessions)
+        let Some((driver, has_prompt)) = lock(&self.state)
+            .sessions
             .get(&session_id)
             .map(|entry| (Arc::clone(&entry.driver), entry.pending_prompt.is_some()))
         else {
@@ -1202,7 +1283,8 @@ impl StructuredEngine {
     /// Returns the current bounded streaming preview snapshot for `session_id`.
     #[must_use]
     pub fn active_stream(&self, session_id: SessionId) -> Option<ActiveTurnStreamSnapshot> {
-        lock(&self.sessions)
+        lock(&self.state)
+            .sessions
             .get(&session_id)
             .map(|entry| entry.active_stream.snapshot())
     }
@@ -1210,15 +1292,16 @@ impl StructuredEngine {
     /// Returns the currently pending interactive approval/question prompt for `session_id`.
     #[must_use]
     pub fn pending_prompt(&self, session_id: SessionId) -> Option<StructuredPendingPrompt> {
-        lock(&self.sessions)
+        lock(&self.state)
+            .sessions
             .get(&session_id)
             .and_then(|entry| entry.pending_prompt.clone())
     }
 
     /// Clears a resolved pending prompt for `session_id` (matching `request_id`).
     pub fn clear_pending_prompt(&self, session_id: SessionId, request_id: &str) {
-        let mut map = lock(&self.sessions);
-        if let Some(entry) = map.get_mut(&session_id)
+        let mut st = lock(&self.state);
+        if let Some(entry) = st.sessions.get_mut(&session_id)
             && entry
                 .pending_prompt
                 .as_ref()
@@ -1232,7 +1315,8 @@ impl StructuredEngine {
     /// Returns the most recently observed context usage snapshot for `session_id`.
     #[must_use]
     pub fn last_context_usage(&self, session_id: SessionId) -> Option<StructuredContextUsage> {
-        lock(&self.sessions)
+        lock(&self.state)
+            .sessions
             .get(&session_id)
             .and_then(|entry| entry.last_usage.clone())
     }
@@ -1262,8 +1346,8 @@ impl StructuredEngine {
             )
         })?;
         {
-            let mut map = lock(&self.sessions);
-            if let Some(entry) = map.get_mut(&session_id) {
+            let mut st = lock(&self.state);
+            if let Some(entry) = st.sessions.get_mut(&session_id) {
                 if !steer {
                     entry.active_stream.clear();
                 }
@@ -1309,8 +1393,9 @@ impl StructuredEngine {
         mut allow: impl FnMut(SessionId) -> bool,
     ) -> Vec<SessionId> {
         let candidates: Vec<(SessionId, Arc<dyn StructuredDriver>)> = {
-            let map = lock(&self.sessions);
-            map.iter()
+            let st = lock(&self.state);
+            st.sessions
+                .iter()
                 .filter(|(_, entry)| {
                     entry.pending_prompt.is_none() && entry.last_activity.elapsed() >= idle_after
                 })
@@ -1325,14 +1410,14 @@ impl StructuredEngine {
             }
             // Re-check under lock after confirming idleness outside the lock.
             let removed = {
-                let mut map = lock(&self.sessions);
-                let still_eligible = map.get(&sid).is_some_and(|entry| {
+                let mut st = lock(&self.state);
+                let still_eligible = st.sessions.get(&sid).is_some_and(|entry| {
                     Arc::ptr_eq(&entry.driver, &driver)
                         && entry.pending_prompt.is_none()
                         && entry.last_activity.elapsed() >= idle_after
                 });
                 if still_eligible {
-                    map.remove(&sid)
+                    st.sessions.remove(&sid)
                 } else {
                     None
                 }
@@ -1348,7 +1433,7 @@ impl StructuredEngine {
 
     /// Stops and removes the live driver for `session_id`, if present.
     pub fn stop_session(&self, session_id: SessionId, timeout: Duration) -> bool {
-        let removed = lock(&self.sessions).remove(&session_id);
+        let removed = lock(&self.state).sessions.remove(&session_id);
         if let Some(entry) = removed {
             self.pid_book.remove(session_id);
             entry.driver.shutdown(timeout);
@@ -1360,29 +1445,61 @@ impl StructuredEngine {
 
     /// Gracefully shuts down every live structured driver managed by this engine.
     pub fn shutdown_all(&self, timeout: Duration) {
-        let drained: Vec<(SessionId, ManagedSession)> = std::mem::take(&mut *lock(&self.sessions))
-            .into_iter()
-            .collect();
+        let drained: Vec<(SessionId, ManagedSession)> =
+            std::mem::take(&mut lock(&self.state).sessions)
+                .into_iter()
+                .collect();
         for (sid, entry) in drained {
             self.pid_book.remove(sid);
             entry.driver.shutdown(timeout);
         }
     }
 
+    /// Processes an incoming driver event. Returns `false` when the event belongs to a displaced
+    /// stale driver generation and must be dropped without mutating engine state or forwarding.
     fn handle_driver_event(
         &self,
         session_id: SessionId,
+        driver_id: Option<u64>,
         provider: &str,
         account_home: Option<&Path>,
         event: &StructuredEvent,
-    ) {
+    ) -> bool {
+        let mut st = lock(&self.state);
+        if let Some(did) = driver_id {
+            if let Some(current) = st.sessions.get(&session_id) {
+                if did < current.driver_id {
+                    return false;
+                }
+                if did > current.driver_id {
+                    // Pre-attach `SessionInitialized` emitted by a newer driver during `spawn()`
+                    // before `attach_driver_with_id` replaces `current`: update model cache and
+                    // forward without touching the currently attached entry.
+                    if let StructuredEvent::SessionInitialized { models, .. } = event {
+                        drop(st);
+                        if !models.is_empty() {
+                            lock(&self.model_cache).update(provider, account_home, models.clone());
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+            } else if st
+                .latest_driver_ids
+                .get(&session_id)
+                .is_some_and(|&latest| did < latest)
+            {
+                return false;
+            }
+        }
         match event {
             StructuredEvent::SessionInitialized { models, .. } => {
+                if let Some(entry) = st.sessions.get_mut(&session_id) {
+                    entry.last_activity = Instant::now();
+                }
+                drop(st);
                 if !models.is_empty() {
                     lock(&self.model_cache).update(provider, account_home, models.clone());
-                }
-                if let Some(entry) = lock(&self.sessions).get_mut(&session_id) {
-                    entry.last_activity = Instant::now();
                 }
             }
             StructuredEvent::StreamDelta {
@@ -1391,7 +1508,7 @@ impl StructuredEngine {
                 text_delta,
                 ..
             } => {
-                if let Some(entry) = lock(&self.sessions).get_mut(&session_id) {
+                if let Some(entry) = st.sessions.get_mut(&session_id) {
                     entry
                         .active_stream
                         .push_delta(turn_id, *is_reasoning, text_delta);
@@ -1401,36 +1518,42 @@ impl StructuredEngine {
             StructuredEvent::ItemCommitted { .. }
             | StructuredEvent::PromptEchoObserved { .. }
             | StructuredEvent::RateLimited { .. } => {
-                if let Some(entry) = lock(&self.sessions).get_mut(&session_id) {
+                if let Some(entry) = st.sessions.get_mut(&session_id) {
                     entry.last_activity = Instant::now();
                 }
             }
             StructuredEvent::PermissionRequested { req, .. } => {
-                if let Some(entry) = lock(&self.sessions).get_mut(&session_id) {
+                if let Some(entry) = st.sessions.get_mut(&session_id) {
                     entry.pending_prompt = Some(req.clone());
                     entry.last_activity = Instant::now();
                 }
             }
             StructuredEvent::ContextUsage { usage, .. } => {
-                if let Some(entry) = lock(&self.sessions).get_mut(&session_id) {
+                if let Some(entry) = st.sessions.get_mut(&session_id) {
                     entry.last_usage = Some(usage.clone());
                     entry.last_activity = Instant::now();
                 }
             }
             StructuredEvent::TurnFinished { .. } => {
-                if let Some(entry) = lock(&self.sessions).get_mut(&session_id) {
+                if let Some(entry) = st.sessions.get_mut(&session_id) {
                     entry.active_stream.clear();
                     entry.pending_prompt = None;
                     entry.last_activity = Instant::now();
                 }
             }
             StructuredEvent::Exited { .. } => {
-                let removed = lock(&self.sessions).remove(&session_id);
-                if removed.is_some() {
+                let should_remove = st
+                    .sessions
+                    .get(&session_id)
+                    .is_some_and(|entry| driver_id.is_none_or(|did| entry.driver_id == did));
+                if should_remove {
+                    st.sessions.remove(&session_id);
+                    drop(st);
                     self.pid_book.remove(session_id);
                 }
             }
         }
+        true
     }
 }
 
