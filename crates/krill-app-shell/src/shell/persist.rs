@@ -9,6 +9,13 @@ use std::time::{Duration, Instant};
 use krill_app_core::layout::Layout;
 
 pub(super) const DELAY: Duration = Duration::from_millis(150);
+const MAX_TRANSIENT_RETRIES: u32 = 5;
+const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+
+fn retry_backoff(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(5);
+    DELAY.saturating_mul(1u32 << shift).min(MAX_RETRY_BACKOFF)
+}
 
 /// UI requests retain no Layout. The capacity-one wake only starts an idle
 /// actor; another wake resets the quiet timer without spawning another task.
@@ -89,7 +96,9 @@ struct Pending {
     layout: Option<Box<Layout>>,
     generation: u64,
     durable: u64,
+    failed_generation: Option<u64>,
     retry_started: Option<Instant>,
+    retry_attempts: u32,
     barriers: Vec<(u64, mpsc::Sender<bool>)>,
     closed: bool,
 }
@@ -117,6 +126,9 @@ impl Mailbox {
         }
         if pending.durable == pending.generation {
             done.send(true).ok();
+        } else if pending.layout.is_none() && pending.failed_generation == Some(pending.generation)
+        {
+            done.send(false).ok();
         } else {
             let generation = pending.generation;
             pending.barriers.push((generation, done));
@@ -201,7 +213,9 @@ impl Saver {
         {
             pending.generation = pending.generation.wrapping_add(1);
             pending.layout = Some(Box::new(layout));
+            pending.failed_generation = None;
             pending.retry_started = None;
+            pending.retry_attempts = 0;
             worker.mailbox.wake.notify_one();
             return true;
         }
@@ -237,7 +251,7 @@ fn run(path: &Path, mailbox: &Mailbox) {
             }
             let delay = pending
                 .retry_started
-                .map(|at| DELAY.saturating_sub(at.elapsed()));
+                .map(|at| retry_backoff(pending.retry_attempts).saturating_sub(at.elapsed()));
             match delay {
                 Some(delay) if delay.is_zero() => break,
                 Some(delay) => {
@@ -260,24 +274,64 @@ fn run(path: &Path, mailbox: &Mailbox) {
             }
         }
         let generation = pending.generation;
+        let attempt = pending.retry_attempts;
         let layout = pending.layout.take();
         pending.retry_started = None;
         drop(pending);
         // Disk IO never holds the producer lock.
-        let saved = layout.as_ref().is_none_or(|layout| {
-            layout
-                .save(path)
-                .inspect_err(|err| tracing::error!(kind = ?err.kind(), "layout save failed"))
-                .is_ok()
-        });
+        let save_result = match layout.as_ref() {
+            Some(layout) => layout.save(path),
+            None => Ok(()),
+        };
+        let saved = save_result.is_ok();
+        let permanent_error = save_result
+            .as_ref()
+            .err()
+            .is_some_and(|err| err.kind() == std::io::ErrorKind::InvalidData);
         let Ok(mut pending) = mailbox.pending.lock() else {
             return;
         };
         if saved {
             pending.durable = generation;
-        } else if pending.layout.is_none() {
-            pending.layout = layout;
-            pending.retry_started = Some(Instant::now());
+            pending.failed_generation = None;
+            pending.retry_attempts = 0;
+        } else {
+            let err_kind = save_result
+                .as_ref()
+                .err()
+                .map_or(std::io::ErrorKind::Other, std::io::Error::kind);
+            if permanent_error {
+                tracing::error!(
+                    kind = ?err_kind,
+                    "layout save failed permanently; halting retries until layout changes"
+                );
+                pending.failed_generation = Some(generation);
+                pending.retry_attempts = 0;
+            } else {
+                let next_attempts = attempt.saturating_add(1);
+                if pending.layout.is_none() && next_attempts < MAX_TRANSIENT_RETRIES {
+                    if next_attempts == 1 {
+                        tracing::error!(
+                            kind = ?err_kind,
+                            attempt = next_attempts,
+                            "layout save failed; retrying with backoff"
+                        );
+                    }
+                    pending.layout = layout;
+                    pending.retry_started = Some(Instant::now());
+                    pending.retry_attempts = next_attempts;
+                } else {
+                    tracing::error!(
+                        kind = ?err_kind,
+                        attempts = next_attempts,
+                        "layout save failed after max retries; halting until layout changes"
+                    );
+                    if pending.layout.is_none() {
+                        pending.failed_generation = Some(generation);
+                        pending.retry_attempts = 0;
+                    }
+                }
+            }
         }
         pending.barriers.retain(|(target, done)| {
             if *target <= generation {
@@ -409,5 +463,91 @@ fn closed_failed_save_drains_remaining_barriers() {
     run(&dir, &mailbox);
     assert_eq!(wait1.recv_timeout(Duration::from_secs(1)), Ok(false));
     assert_eq!(wait2.recv_timeout(Duration::from_secs(1)), Ok(false));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn permanent_invalid_data_halts_retries_until_layout_mutates() {
+    let dir = std::env::temp_dir().join(format!("mk-layout-invalid-data-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let path = dir.join("layout.bin");
+    let saver = Saver::default();
+
+    // Oversized launch cwd triggers `io::ErrorKind::InvalidData` ("layout file too large").
+    let mut oversized = Layout::default();
+    let pane = oversized.focused().unwrap();
+    oversized.set_launch(
+        pane,
+        krill_proto::control::Create {
+            account: None,
+            program: krill_proto::control::Program::Login,
+            cwd: vec![b'x'; 300 * 1024],
+            cols: 80,
+            rows: 24,
+        },
+    );
+    assert!(saver.save_snapshot(&path, oversized));
+
+    let (done1, wait1) = mpsc::channel();
+    {
+        let worker = saver.worker.borrow();
+        assert!(worker.as_ref().unwrap().mailbox.barrier(done1));
+    }
+    assert_eq!(wait1.recv_timeout(Duration::from_secs(2)), Ok(false));
+
+    // After permanent InvalidData, retry state must be completely cleared (no 150ms retry storm),
+    // and a follow-up barrier resolves immediately with `false`.
+    {
+        let worker = saver.worker.borrow();
+        let mailbox = &worker.as_ref().unwrap().mailbox;
+        let pending = mailbox.pending.lock().unwrap();
+        assert!(pending.layout.is_none());
+        assert!(pending.retry_started.is_none());
+        assert_eq!(pending.retry_attempts, 0);
+        assert_eq!(pending.failed_generation, Some(1));
+    }
+    let (done2, wait2) = mpsc::channel();
+    {
+        let worker = saver.worker.borrow();
+        assert!(worker.as_ref().unwrap().mailbox.barrier(done2));
+    }
+    assert_eq!(wait2.recv_timeout(Duration::from_secs(1)), Ok(false));
+
+    // A subsequent valid mutation resumes saving and persists cleanly.
+    let mut valid = Layout::default();
+    valid.new_tab();
+    assert!(saver.save_snapshot(&path, valid.clone()));
+    saver.flush();
+    assert_eq!(Layout::load(&path).unwrap(), valid);
+
+    drop(saver);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn transient_retry_backoff_is_bounded_and_caps_attempts() {
+    assert_eq!(retry_backoff(1), DELAY);
+    assert_eq!(retry_backoff(2), DELAY * 2);
+    assert_eq!(retry_backoff(3), DELAY * 4);
+    assert!(retry_backoff(20) <= MAX_RETRY_BACKOFF);
+
+    let dir = std::env::temp_dir().join(format!("mk-layout-transient-cap-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let mailbox = Arc::new(Mailbox::default());
+    {
+        let mut pending = mailbox.pending.lock().unwrap();
+        pending.generation = 1;
+        pending.retry_attempts = MAX_TRANSIENT_RETRIES - 1;
+        pending.layout = Some(Box::new(Layout::default()));
+        pending.closed = true;
+    }
+    run(&dir, &mailbox);
+    {
+        let pending = mailbox.pending.lock().unwrap();
+        assert!(pending.layout.is_none());
+        assert!(pending.retry_started.is_none());
+        assert_eq!(pending.failed_generation, Some(1));
+    }
     std::fs::remove_dir_all(&dir).ok();
 }

@@ -890,6 +890,26 @@ pub fn call_checked_on(
     }
 }
 
+/// Sends `req` wrapped with `capabilities`, transparently falling back once to raw `req` when an
+/// older N-1 daemon rejects `WithCapabilities` unexecuted with `Failure::BadRequest`.
+pub fn call_checked_with_capabilities_on(
+    call: &BotRpcCall,
+    capabilities: &[&str],
+    req: &BotRpcRequest,
+    host_name: Option<&str>,
+) -> Result<BotRpcResponse, String> {
+    let wrapped = BotRpcRequest::WithCapabilities {
+        capabilities: capabilities.iter().map(|cap| (*cap).to_owned()).collect(),
+        request: Box::new(req.clone()),
+    };
+    match call_checked_on(call, &wrapped, host_name) {
+        Err(err) if err == krill_proto::control::Failure::BadRequest.to_string() => {
+            call_checked_on(call, req, host_name)
+        }
+        other => other,
+    }
+}
+
 /// Invokes a bot RPC call and promotes [`BotRpcResponse::Error`] and
 /// [`BotRpcResponse::SessionRefused`] into `Err(msg)`.
 pub fn call_checked(call: &BotRpcCall, req: &BotRpcRequest) -> Result<BotRpcResponse, String> {
@@ -2970,5 +2990,51 @@ mod tests {
             .bots
             .remove(0);
         assert_eq!(row_closed.home_session(), None);
+    }
+
+    #[test]
+    fn call_checked_with_capabilities_falls_back_once_on_bad_request() {
+        let seen = Arc::new(Mutex::new(Vec::<BotRpcRequest>::new()));
+        let seen_bg = Arc::clone(&seen);
+        let bot_id = BotId::new("bot-cap-fallback").unwrap();
+        let rpc: BotRpcCall = Arc::new(move |req| {
+            seen_bg.lock().unwrap().push(req.clone());
+            match req {
+                BotRpcRequest::WithCapabilities { .. } => {
+                    Err(krill_proto::control::Failure::BadRequest.to_string())
+                }
+                BotRpcRequest::StartBotSession { bot_id, .. } => {
+                    Ok(BotRpcResponse::SessionStarted {
+                        bot_id: bot_id.clone(),
+                        session_id: SessionId(321),
+                        pid: 42,
+                    })
+                }
+                _ => Ok(BotRpcResponse::Ok),
+            }
+        });
+        let req = BotRpcRequest::StartBotSession {
+            bot_id: bot_id.clone(),
+            cwd: None,
+            prompt: None,
+        };
+        let resp = call_checked_with_capabilities_on(
+            &rpc,
+            &[BOTS_STRUCTURED_CAPABILITY],
+            &req,
+            Some("Local"),
+        )
+        .expect("N-1 BadRequest must fall back once to raw StartBotSession");
+        assert!(matches!(
+            resp,
+            BotRpcResponse::SessionStarted {
+                session_id: SessionId(321),
+                ..
+            }
+        ));
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(matches!(calls[0], BotRpcRequest::WithCapabilities { .. }));
+        assert!(matches!(calls[1], BotRpcRequest::StartBotSession { .. }));
     }
 }

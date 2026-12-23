@@ -2875,12 +2875,12 @@ impl View {
                         {
                             return;
                         }
-                        match saved {
-                            Ok(path) => this.attach_item_paths(&uid_owned, vec![path], cx),
-                            Err(err) => {
-                                this.error = Some(SharedString::from(err.to_string()));
-                                cx.notify();
-                            }
+                        if let Ok(path) = saved {
+                            this.attach_item_paths(&uid_owned, vec![path], cx);
+                        } else {
+                            this.error =
+                                Some(SharedString::from(hm::CLIPBOARD_IMAGE_SAVE_FAILED.get()));
+                            cx.notify();
                         }
                     })
                     .ok();
