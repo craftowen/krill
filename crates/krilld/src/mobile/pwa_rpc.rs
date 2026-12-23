@@ -895,6 +895,7 @@ pub(super) struct Backend {
     // ponytail: global drop lock, per-upload locks if concurrent uploads matter
     drop_lock: Mutex<()>,
     voice_fallback: std::sync::OnceLock<Arc<crate::voice::VoiceService>>,
+    push_fallback: std::sync::OnceLock<Arc<super::push::WebPushService>>,
     pending_models: Arc<Mutex<HashMap<SessionId, composer::PendingModelChange>>>,
     pending_model_workers: Arc<Mutex<std::collections::HashSet<SessionId>>>,
     pending_model_seq: Arc<AtomicU64>,
@@ -1949,6 +1950,26 @@ enum Action {
     },
     #[serde(rename = "plugins.reload")]
     PluginsReload {},
+    #[serde(rename = "push.config")]
+    PushConfig {},
+    #[serde(rename = "push.subscribe")]
+    PushSubscribe {
+        endpoint: String,
+        keys: super::push::WebPushKeys,
+        #[serde(default)]
+        prefs: Option<super::push::WebPushPrefs>,
+    },
+    #[serde(rename = "push.unsubscribe")]
+    PushUnsubscribe {
+        #[serde(default)]
+        endpoint: Option<String>,
+    },
+    #[serde(rename = "push.update_prefs")]
+    PushUpdatePrefs {
+        prefs: super::push::WebPushPrefs,
+    },
+    #[serde(rename = "push.test")]
+    PushTest {},
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2555,6 +2576,7 @@ impl Backend {
             drop_inbox: krill_proto::os::home_dir().map(|home| krill_proto::drop::inbox_dir(&home)),
             drop_lock: Mutex::default(),
             voice_fallback: std::sync::OnceLock::new(),
+            push_fallback: std::sync::OnceLock::new(),
             pending_models: Arc::default(),
             pending_model_workers: Arc::default(),
             pending_model_seq: Arc::default(),
@@ -2568,6 +2590,26 @@ impl Backend {
                 self.voice_fallback
                     .get_or_init(|| Arc::new(crate::voice::VoiceService::new(self.dir.as_deref()))),
             )
+        }
+    }
+    pub(super) fn push_service(&self) -> Arc<super::push::WebPushService> {
+        if let Some(reg) = self.registry.upgrade() {
+            reg.web_push()
+        } else {
+            Arc::clone(
+                self.push_fallback.get_or_init(|| {
+                    Arc::new(super::push::WebPushService::new(self.dir.as_deref()))
+                }),
+            )
+        }
+    }
+    pub(super) fn revoke_push_device(&self, device_id: Option<&str>, all: bool) {
+        if let Some(reg) = self.registry.upgrade() {
+            if reg.has_web_push_subscriptions() {
+                reg.web_push().revoke_device(device_id, all);
+            }
+        } else if let Some(svc) = self.push_fallback.get() {
+            svc.revoke_device(device_id, all);
         }
     }
     pub(super) fn request(&self, request: &str) -> String {
@@ -5517,6 +5559,59 @@ impl Backend {
                 }
                 Ok(val)
             }
+            Action::PushConfig {} => {
+                let device_id = super::push::current_device_id();
+                let reply = self.push_service().config(device_id.as_deref())?;
+                to_value(reply)
+            }
+            Action::PushSubscribe {
+                endpoint,
+                keys,
+                prefs,
+            } => {
+                let device_id = super::push::current_device_id().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "authenticated mobile device required",
+                    )
+                })?;
+                let reply = self
+                    .push_service()
+                    .subscribe(&device_id, &endpoint, &keys, prefs)?;
+                to_value(reply)
+            }
+            Action::PushUnsubscribe { endpoint } => {
+                let device_id = super::push::current_device_id().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "authenticated mobile device required",
+                    )
+                })?;
+                let reply = self
+                    .push_service()
+                    .unsubscribe(&device_id, endpoint.as_deref())?;
+                to_value(reply)
+            }
+            Action::PushUpdatePrefs { prefs } => {
+                let device_id = super::push::current_device_id().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "authenticated mobile device required",
+                    )
+                })?;
+                let reply = self.push_service().update_prefs(&device_id, prefs)?;
+                to_value(reply)
+            }
+            Action::PushTest {} => {
+                let device_id = super::push::current_device_id().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "authenticated mobile device required",
+                    )
+                })?;
+                let reply = self.push_service().send_test(&device_id)?;
+                to_value(reply)
+            }
         }
     }
     fn ensure_bots_active(&self) -> io::Result<()> {
@@ -7688,7 +7783,7 @@ impl Backend {
             "bots":self.snapshot_bots_summary()?,
             "plugins":self.snapshot_plugins_summary(),
             "repositories":catalog.repositories_json_with_icons(&repo_icons),"workspaces":catalog.workspaces_json_with_icons(&workspace_titles, &ranks, &awake, &repo_icons),"truncated":truncated,
-            "capabilities":{"snapshot_groups":true,"session_create":true,"session_close":true,"workspace_create":true,"worktree_create":true,"hybrid_chat":true,"chat_tail":true,"chat_push":true,"chat_interrupt":true,"live_prompt_reply":true,"prompt_steer":true,"quick_commands":true,"command_catalog":true,"mention_files":true,"composer_models":true,"chat_composer":true,"model_set":true,"change_feed":true,"drop":true,"file_attachments":true,"image_viewer":true,"bots":true,"bots_item_waiting":true,"bots_bundle":true,"bots_session_restart":true,"bots_structured":true,"bot_folders":true,"bot_settings_full":true,"bot_events":true,"bot_oneshot_schedules":true,"repo_icons":true,"plugins":true},
+            "capabilities":{"snapshot_groups":true,"session_create":true,"session_close":true,"workspace_create":true,"worktree_create":true,"hybrid_chat":true,"chat_tail":true,"chat_push":true,"chat_interrupt":true,"live_prompt_reply":true,"prompt_steer":true,"quick_commands":true,"command_catalog":true,"mention_files":true,"composer_models":true,"chat_composer":true,"model_set":true,"change_feed":true,"drop":true,"file_attachments":true,"image_viewer":true,"bots":true,"bots_item_waiting":true,"bots_bundle":true,"bots_session_restart":true,"bots_structured":true,"bot_folders":true,"bot_settings_full":true,"bot_events":true,"bot_oneshot_schedules":true,"repo_icons":true,"plugins":true,"web_push":true},
             "quick_commands":self.merged_quick_commands_json(),
             "host":self.host,"agents":agents_value});
         bound_snapshot_payload(&mut data);
@@ -16783,6 +16878,190 @@ value = "{}"
         );
 
         mgr.shutdown();
+        drop(registry);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn web_push_capability_and_all_five_rpc_roundtrips_plus_device_revocation() {
+        use super::super::push::test_support::{
+            decrypt_aes128gcm_for_test, generate_test_subscriber_keys, spawn_mock_push_server,
+        };
+        use super::super::push::{
+            PushCategory, PushNotification, WebPushService, with_current_device,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "krill-pwa-push-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+
+        let registry = Arc::new(Registry::new(None, Some(&dir)));
+        registry.bind_self_arc();
+        let push_svc = Arc::new(WebPushService::new_for_test(Some(&dir), true));
+        registry.init_web_push_for_test(Arc::clone(&push_svc));
+        let hello = ServerHello {
+            proto_min: 1,
+            proto_max: 1,
+            features: ipc::FEATURES,
+            build: "test".into(),
+            instance_id: 1,
+        };
+        registry.start_mobile(hello.clone()).unwrap();
+        let backend = Backend::new(Arc::downgrade(&registry), Some(&dir), hello);
+
+        // 1. Snapshot advertises `capabilities.web_push: true`.
+        let mut catalog_used = None;
+        let snap = backend.snapshot(&mut catalog_used).unwrap();
+        assert_eq!(snap["capabilities"]["web_push"], true);
+
+        // 2. Mutating push.* actions fail closed when no authenticated mobile device_id is bound.
+        let (ua_priv, ua_pub, auth_secret, sub_keys) = generate_test_subscriber_keys();
+        let (base_url, captured, server) = spawn_mock_push_server(vec![201]);
+        let endpoint = format!("{base_url}/push/rpc-dev");
+        let unauth_sub: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "push.subscribe",
+                    "endpoint": endpoint,
+                    "keys": { "p256dh": sub_keys.p256dh, "auth": sub_keys.auth }
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(unauth_sub["ok"], false, "{unauth_sub}");
+
+        // 3. Authenticated device_id executes all 5 push.* RPCs cleanly.
+        with_current_device("dev-mobile-1", || {
+            let cfg0: Value = serde_json::from_str(
+                &backend.request(&json!({"action": "push.config"}).to_string()),
+            )
+            .unwrap();
+            assert_eq!(cfg0["ok"], true, "{cfg0}");
+            assert_eq!(cfg0["data"]["ok"], true);
+            assert_eq!(cfg0["data"]["supported"], true);
+            assert_eq!(cfg0["data"]["subscribed"], false);
+            assert_eq!(cfg0["data"]["endpoint_host"], Value::Null);
+            assert_eq!(cfg0["data"]["subscription_count"], 0);
+            assert_eq!(cfg0["data"]["prefs"]["bot_reply"], true);
+            assert_eq!(cfg0["data"]["prefs"]["bot_needs"], true);
+            assert_eq!(cfg0["data"]["prefs"]["bot_permission"], true);
+            assert_eq!(cfg0["data"]["prefs"]["bot_access"], true);
+            assert_eq!(cfg0["data"]["prefs"]["session_waiting"], true);
+            assert_eq!(cfg0["data"]["prefs"]["session_done"], true);
+            assert!(
+                cfg0["data"]["vapid_public_key"]
+                    .as_str()
+                    .is_some_and(|k| k.len() == 87)
+            );
+
+            let sub_res: Value = serde_json::from_str(
+                &backend.request(
+                    &json!({
+                        "action": "push.subscribe",
+                        "endpoint": endpoint,
+                        "keys": { "p256dh": sub_keys.p256dh, "auth": sub_keys.auth }
+                    })
+                    .to_string(),
+                ),
+            )
+            .unwrap();
+            assert_eq!(sub_res["ok"], true, "{sub_res}");
+            assert_eq!(sub_res["data"]["ok"], true);
+            assert_eq!(sub_res["data"]["subscribed"], true);
+            assert!(
+                sub_res["data"]["endpoint_host"]
+                    .as_str()
+                    .is_some_and(|h| h.starts_with("127.0.0.1:"))
+            );
+
+            let prefs_res: Value = serde_json::from_str(
+                &backend.request(
+                    &json!({
+                        "action": "push.update_prefs",
+                        "prefs": {
+                            "bot_reply": false,
+                            "bot_needs": true,
+                            "bot_permission": true,
+                            "bot_access": true,
+                            "session_waiting": true,
+                            "session_done": false
+                        }
+                    })
+                    .to_string(),
+                ),
+            )
+            .unwrap();
+            assert_eq!(prefs_res["ok"], true, "{prefs_res}");
+            assert_eq!(prefs_res["data"]["ok"], true);
+            assert_eq!(prefs_res["data"]["prefs"]["bot_reply"], false);
+            assert_eq!(prefs_res["data"]["prefs"]["session_done"], false);
+
+            let test_res: Value =
+                serde_json::from_str(&backend.request(&json!({"action": "push.test"}).to_string()))
+                    .unwrap();
+            assert_eq!(test_res["ok"], true, "{test_res}");
+            assert_eq!(test_res["data"]["ok"], true);
+            assert_eq!(test_res["data"]["delivered"], 1);
+            assert_eq!(test_res["data"]["failed"], 0);
+            assert_eq!(test_res["data"]["status_code"], 201);
+
+            let unsub_res: Value =
+                serde_json::from_str(&backend.request(
+                    &json!({"action": "push.unsubscribe", "endpoint": endpoint}).to_string(),
+                ))
+                .unwrap();
+            assert_eq!(unsub_res["ok"], true, "{unsub_res}");
+            assert_eq!(unsub_res["data"]["ok"], true);
+            assert_eq!(unsub_res["data"]["subscribed"], false);
+
+            let cfg1: Value = serde_json::from_str(
+                &backend.request(&json!({"action": "push.config"}).to_string()),
+            )
+            .unwrap();
+            assert_eq!(cfg1["data"]["subscribed"], false);
+            assert_eq!(cfg1["data"]["subscription_count"], 0);
+
+            // Re-subscribe so we can verify Gateway::RevokeDevice prunes it automatically!
+            let (_p2, _pu2, _a2, keys2) = generate_test_subscriber_keys();
+            let sub2: Value = serde_json::from_str(
+                &backend.request(
+                    &json!({
+                        "action": "push.subscribe",
+                        "endpoint": "https://web.push.apple.com/revoke-me",
+                        "keys": { "p256dh": keys2.p256dh, "auth": keys2.auth }
+                    })
+                    .to_string(),
+                ),
+            )
+            .unwrap();
+            assert_eq!(sub2["ok"], true, "{sub2}");
+        });
+
+        server.join().unwrap();
+        let reqs = captured.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 1);
+        let plain = decrypt_aes128gcm_for_test(&reqs[0].body, ua_priv, &ua_pub, &auth_secret);
+        let parsed: PushNotification = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(parsed.category, PushCategory::Test);
+        assert_eq!(parsed.title, "Krill");
+
+        // 4. Gateway device revocation removes the paired device's Web Push subscription.
+        let gw = Arc::clone(registry.mobile_gateway().unwrap());
+        let _ = gw.request(krill_proto::mobile::MobileRequest::RevokeDevice {
+            device_id: Some("dev-mobile-1".to_owned()),
+            all: false,
+        });
+        assert!(
+            !push_svc.config(Some("dev-mobile-1")).unwrap().subscribed,
+            "Gateway::RevokeDevice must prune revoked device's Web Push subscription"
+        );
+
+        push_svc.shutdown();
         drop(registry);
         fs::remove_dir_all(&dir).ok();
     }

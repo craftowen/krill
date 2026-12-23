@@ -2701,6 +2701,9 @@ impl BotRuntime {
             }
         }
 
+        if let Some(ref reply_text) = cleaned_reply {
+            notify_bot_reply_push(registry, store, &binding.bot_id, session_id, reply_text, ts);
+        }
         let final_reply = if explicit_posted { None } else { cleaned_reply };
         if let Some(g) = groups {
             let group_reply = if let Some(ref text) = final_reply {
@@ -5998,6 +6001,9 @@ impl BotRuntime {
                 ts,
             );
         }
+        if let Some(ref reply_text) = cleaned_reply {
+            notify_bot_reply_push(registry, store, &binding.bot_id, session_id, reply_text, ts);
+        }
         let final_reply = if explicit_posted { None } else { cleaned_reply };
 
         if let Some(g) = groups {
@@ -8746,6 +8752,45 @@ fn strip_echoed_prompt(raw: &str, last_prompt: Option<&str>) -> String {
 #[must_use]
 pub fn is_quiet_reply(text: &str) -> bool {
     krill_proto::bots::is_quiet_reply(text)
+}
+
+fn notify_bot_reply_push(
+    registry: &Registry,
+    store: &BotStore,
+    bot_id: &BotId,
+    session_id: SessionId,
+    reply_text: &str,
+    ts: u64,
+) {
+    if !registry.has_web_push_subscriptions() {
+        return;
+    }
+    let trimmed = reply_text.trim();
+    if trimmed.is_empty() || is_quiet_reply(trimmed) || trimmed.starts_with(DIVIDER_TOOL_PREFIX) {
+        return;
+    }
+    let preview = crate::mobile::push::preview_text(trimmed, 120);
+    if preview.is_empty() {
+        return;
+    }
+    let bot_name = store
+        .get_bot(bot_id)
+        .ok()
+        .flatten()
+        .map(|b| b.name)
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| bot_id.as_str().to_owned());
+    registry.notify_web_push(crate::mobile::push::PushNotification {
+        title: bot_name,
+        body: preview,
+        tag: format!("bot-reply:{}:{}", bot_id.as_str(), session_id.0),
+        hash: format!("#/bots/{}/chat/{}", bot_id.as_str(), session_id.0),
+        category: crate::mobile::push::PushCategory::BotReply,
+        bot_id: Some(bot_id.as_str().to_owned()),
+        session_id: Some(session_id.0),
+        item_uid: None,
+        ts,
+    });
 }
 
 pub(crate) fn build_bot_mcp_launch_config(

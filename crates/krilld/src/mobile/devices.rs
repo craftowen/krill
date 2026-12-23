@@ -285,6 +285,9 @@ impl Devices {
         if all || self.active_count() == 0 {
             self.clear_all_tickets();
         }
+        if let Some(dir) = self.path.as_deref().and_then(Path::parent) {
+            super::push::prune_persisted_subscriptions(dir, id, all);
+        }
         Ok(count)
     }
     fn save(&self, devices: &[PairedMobileDevice]) -> io::Result<()> {
