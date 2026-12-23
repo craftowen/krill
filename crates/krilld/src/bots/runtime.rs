@@ -418,6 +418,7 @@ struct RuntimeInner {
     bindings_io_lock: Mutex<()>,
     home_launch_locks: Mutex<HashMap<BotId, Arc<Mutex<()>>>>,
     group_launch_locks: GroupLaunchLocks,
+    external_link_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     sessions: Mutex<HashMap<SessionId, BotSessionBinding>>,
     turn_controls: Mutex<HashMap<SessionId, Arc<SessionTurnControl>>>,
     turn_meta: Mutex<HashMap<SessionId, SessionTurnMeta>>,
@@ -439,6 +440,7 @@ impl Default for RuntimeInner {
             bindings_io_lock: Mutex::new(()),
             home_launch_locks: Mutex::new(HashMap::new()),
             group_launch_locks: Mutex::new(HashMap::new()),
+            external_link_locks: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             turn_controls: Mutex::new(HashMap::new()),
             turn_meta: Mutex::new(HashMap::new()),
@@ -2249,6 +2251,7 @@ impl BotRuntime {
             let mut meta_map = lock(&self.inner.turn_meta);
             let prev = sessions.get_mut(&session_id).and_then(|binding| {
                 binding.pid = pid;
+                binding.chat_offset = 0;
                 binding.owner_turn_pending = false;
                 binding.explicit_reply_posted = false;
                 if let Some(tok) = launch_token {
@@ -2353,7 +2356,32 @@ impl BotRuntime {
         seq
     }
 
-    /// Atomically transitions `session_id` into an active structured turn, returning rollback state.
+    /// Returns the per-link mutex serializing external link session lookup and lazy creation.
+    pub(crate) fn external_link_lock(&self, link_id: &str) -> Arc<Mutex<()>> {
+        let mut map = lock(&self.inner.external_link_locks);
+        if let Some(existing) = map.get(link_id) {
+            return Arc::clone(existing);
+        }
+        if map.len() >= 1024 {
+            map.retain(|_, lock_arc| Arc::strong_count(lock_arc) > 1);
+        }
+        Arc::clone(
+            map.entry(link_id.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    /// Sets `active_mail_hop` on a session binding so PTY-woken mail targets retain hop counts.
+    pub(crate) fn set_active_mail_hop(&self, session_id: SessionId, mail_hop: u32) {
+        {
+            let mut meta_map = lock(&self.inner.turn_meta);
+            meta_map.entry(session_id).or_default().active_mail_hop = mail_hop;
+        }
+        self.inner.persist_bindings();
+    }
+
+    /// Atomically transitions `session_id` into an active structured turn, returning rollback state
+    /// and the exact allocated `turn_seq`.
     #[expect(clippy::too_many_arguments, reason = "structured turn start state")]
     pub(crate) fn mark_structured_turn_started(
         &self,
@@ -2365,8 +2393,8 @@ impl BotRuntime {
         link_id: Option<String>,
         mail_hop: u32,
         now_ms: u64,
-    ) -> Result<StructuredTurnRollback, BotStartError> {
-        let rollback = {
+    ) -> Result<(StructuredTurnRollback, u64), BotStartError> {
+        let (rollback, turn_seq) = {
             let mut sessions = lock(&self.inner.sessions);
             let Some(binding) = sessions.get_mut(&session_id) else {
                 return Err(BotStartError::Other(format!(
@@ -2416,10 +2444,11 @@ impl BotRuntime {
                 meta.turn_seq = meta.turn_seq.saturating_add(1);
                 meta.active_turn_seq = Some(meta.turn_seq);
             }
-            prev
+            let seq = meta.active_turn_seq.unwrap_or(meta.turn_seq).max(1);
+            (prev, seq)
         };
         self.inner.persist_bindings();
-        Ok(rollback)
+        Ok((rollback, turn_seq))
     }
 
     /// Reverts a failed structured turn dispatch cleanly without leaving `owner_turn_pending` wedged.
@@ -2595,7 +2624,7 @@ impl BotRuntime {
                 if let Some(entry) = sessions.get_mut(&session_id) {
                     entry.owner_turn_pending = false;
                     entry.explicit_reply_posted = false;
-                    entry.chat_offset = entry.chat_offset.max(next_offset);
+                    entry.chat_offset = advance_cursor(entry.chat_offset, next_offset, false);
                 }
                 if let Some(meta) = meta_map.get_mut(&session_id) {
                     meta.active_turn_seq = None;
@@ -2654,7 +2683,7 @@ impl BotRuntime {
                 let posted = entry.explicit_reply_posted;
                 entry.explicit_reply_posted = false;
                 entry.owner_turn_pending = false;
-                entry.chat_offset = entry.chat_offset.max(next_offset);
+                entry.chat_offset = advance_cursor(entry.chat_offset, next_offset, false);
                 entry.status_message_id = None;
                 entry.rate_limit_pause = None;
                 posted
@@ -3720,7 +3749,7 @@ impl BotRuntime {
     }
 
     #[expect(clippy::too_many_arguments, reason = "bot wake context")]
-    fn deliver_or_wake_bot_with_mail_hop(
+    pub(crate) fn deliver_or_wake_bot_with_mail_hop(
         &self,
         registry: &Registry,
         store: &BotStore,
@@ -5173,6 +5202,11 @@ impl BotRuntime {
             self.live_session_for_bot_since(registry, &bot.id, bot.created_at_ms)
         {
             return Ok((Some(live_sid), BotSessionKind::Home));
+        }
+        if let Some(structured_or_at_rest) =
+            self.active_or_at_rest_home_session_for_bot_since(registry, &bot.id, bot.created_at_ms)
+        {
+            return Ok((Some(structured_or_at_rest), BotSessionKind::Home));
         }
         if let Some(dormant_sid) =
             self.dormant_home_session_for_bot_since(registry, &bot.id, bot.created_at_ms)
@@ -6882,6 +6916,40 @@ impl BotRuntime {
         accounts: &AccountsSnapshot,
         now_secs: u64,
     ) -> Vec<SessionId> {
+        self.poll_rate_limit_auto_continues_with_structured(
+            registry,
+            store,
+            connectors,
+            auto_continue_enabled,
+            accounts,
+            now_secs,
+            |_sid, _bot_id| None,
+            |_bot, _sid, _prompt, _link_id| Err("structured dispatch unavailable".to_owned()),
+        )
+    }
+
+    /// Evaluates durable usage-limit pauses across BOTH live PTY bot sessions and active
+    /// `Structured`/`AtRest` bot sessions.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "rate-limit auto-continue across PTY and structured sessions"
+    )]
+    pub(crate) fn poll_rate_limit_auto_continues_with_structured(
+        &self,
+        registry: &Registry,
+        store: &BotStore,
+        connectors: Option<&ConnectorManager>,
+        auto_continue_enabled: bool,
+        accounts: &AccountsSnapshot,
+        now_secs: u64,
+        mut structured_account: impl FnMut(SessionId, &BotId) -> Option<Option<String>>,
+        mut dispatch_structured: impl FnMut(
+            &BotConfig,
+            SessionId,
+            &str,
+            Option<String>,
+        ) -> Result<u64, String>,
+    ) -> Vec<SessionId> {
         if !auto_continue_enabled {
             return Vec::new();
         }
@@ -6900,19 +6968,47 @@ impl BotRuntime {
 
         let mut continued = Vec::new();
         for (sid, bot_id, pause) in candidates {
-            if !registry.is_bot_session_live(sid) {
+            let live_pty = registry.is_bot_session_live(sid);
+            let structured_acct = if live_pty {
+                None
+            } else {
+                structured_account(sid, &bot_id)
+            };
+            if !live_pty && structured_acct.is_none() {
+                // Cancel stale pauses on permanently closed sessions so
+                // `has_pending_rate_limit_pauses()` does not spin every scheduler tick.
+                if registry.is_session_closed(sid) {
+                    let mut cancelled = false;
+                    {
+                        let mut sessions = lock(&self.inner.sessions);
+                        if let Some(b) = sessions.get_mut(&sid)
+                            && let Some(ref mut p) = b.rate_limit_pause
+                            && p.cut_id == pause.cut_id
+                            && !p.continued
+                            && !p.cancelled
+                        {
+                            p.cancelled = true;
+                            cancelled = true;
+                        }
+                    }
+                    if cancelled {
+                        self.inner.persist_bindings();
+                    }
+                }
                 continue;
             }
             // DAEMON-10: Never autonomously wake or prompt a paused bot after rate-limit cooldown.
-            if store
-                .get_bot(&bot_id)
-                .ok()
-                .flatten()
-                .is_none_or(|b| b.paused)
-            {
+            let Some(bot) = store.get_bot(&bot_id).ok().flatten() else {
+                continue;
+            };
+            if bot.paused {
                 continue;
             }
-            let current_account = registry.session_account_id(sid);
+            let current_account = if live_pty {
+                registry.session_account_id(sid)
+            } else {
+                structured_acct.flatten()
+            };
             if !bot_rate_limit_ready_to_continue(
                 &pause,
                 current_account.as_deref(),
@@ -6921,6 +7017,61 @@ impl BotRuntime {
             ) {
                 continue;
             }
+
+            if !live_pty {
+                // Structured session path: claim `continued = true` BEFORE dispatch without setting
+                // `owner_turn_pending = true` so `deliver_prompt_structured` dispatches immediately
+                // instead of enqueueing behind itself.
+                let claimed_link = {
+                    let mut sessions = lock(&self.inner.sessions);
+                    if let Some(b) = sessions.get_mut(&sid)
+                        && let Some(ref mut p) = b.rate_limit_pause
+                        && p.cut_id == pause.cut_id
+                        && !p.continued
+                        && !p.cancelled
+                        && !b.owner_turn_pending
+                    {
+                        p.continued = true;
+                        Some(b.link_id.clone())
+                    } else {
+                        None
+                    }
+                };
+                let Some(link_id) = claimed_link else {
+                    continue;
+                };
+                self.inner.persist_bindings();
+                match dispatch_structured(
+                    &bot,
+                    sid,
+                    RATE_LIMIT_AUTO_CONTINUE_PROMPT,
+                    link_id.clone(),
+                ) {
+                    Ok(turn_seq) => {
+                        if let (Some(mgr), Some(lid)) = (connectors, link_id.as_deref())
+                            && let Ok(Some(link)) = store.get_link(lid)
+                        {
+                            mgr.router().ensure_active_turn_seq(
+                                bot_id.clone(),
+                                sid,
+                                Some(turn_seq),
+                                &link,
+                            );
+                        }
+                        continued.push(sid);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            bot_id = %bot_id,
+                            session = sid.0,
+                            error = %err,
+                            "structured rate-limit auto-continue dispatch failed"
+                        );
+                    }
+                }
+                continue;
+            }
+
             // Pre-read MEMORY.md outside all runtime mutexes (MB-01).
             let fresh_memory = store.get_memory(&bot_id).ok();
             // Mark `continued = true` and persist BEFORE sending so a crash mid-send never loops.
@@ -7132,6 +7283,47 @@ impl BotRuntime {
         body: &str,
         thread_id: Option<&str>,
     ) -> Result<String, String> {
+        self.send_bot_mail_from_session_with_wake(
+            registry,
+            store,
+            caller_session,
+            from,
+            to_bot,
+            subject,
+            body,
+            thread_id,
+            |target, notice, next_hop, ts| {
+                self.deliver_or_wake_bot_with_mail_hop(
+                    registry,
+                    store,
+                    secrets,
+                    relay,
+                    composio_base_url,
+                    &target.id,
+                    notice,
+                    next_hop,
+                    ts,
+                )
+                .ok();
+            },
+        )
+    }
+
+    /// Sends inter-bot mail using a custom target-wake callback so `BotsManager` can route wakes
+    /// through structured/`AtRest` Home sessions without spawning duplicate PTYs.
+    #[expect(clippy::too_many_arguments, reason = "inter-bot mail routing context")]
+    pub(crate) fn send_bot_mail_from_session_with_wake(
+        &self,
+        registry: &Registry,
+        store: &BotStore,
+        caller_session: Option<SessionId>,
+        from: &str,
+        to_bot: &str,
+        subject: &str,
+        body: &str,
+        thread_id: Option<&str>,
+        mut wake_target: impl FnMut(&BotConfig, &str, u32, u64),
+    ) -> Result<String, String> {
         const MAIL_HOP_WINDOW_MS: u64 = 10 * 60 * 1_000;
         const MAX_MAIL_HOP_KEYS: usize = 1024;
         let max_hops = crate::bots::groups::MAX_BOT_TO_BOT_HOPS;
@@ -7263,18 +7455,7 @@ impl BotRuntime {
                 format!("[Krill bot mail from {from}] Subject: {subject}\n{body}")
             };
             if !target.paused {
-                self.deliver_or_wake_bot_with_mail_hop(
-                    registry,
-                    store,
-                    secrets,
-                    relay,
-                    composio_base_url,
-                    &target.id,
-                    &notice,
-                    next_hop,
-                    ts,
-                )
-                .ok();
+                wake_target(target, &notice, next_hop, ts);
             }
         }
 
@@ -8269,7 +8450,7 @@ fn supports_mid_turn_steering(canonical_agent: &str) -> bool {
 }
 
 fn is_opaque_cursor(offset: u64) -> bool {
-    offset >= OPENCODE_OPAQUE_CURSOR_MIN
+    offset >= OPENCODE_OPAQUE_CURSOR_MIN || crate::bots::journal::is_journal_cursor(offset)
 }
 
 fn advance_cursor(prev: u64, next: u64, reset: bool) -> u64 {

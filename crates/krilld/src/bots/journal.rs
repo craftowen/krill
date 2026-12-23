@@ -480,6 +480,38 @@ pub struct SwitchCommitOutcome {
     pub switched_provider: bool,
 }
 
+/// High-bit tag identifying a `bot-chats.db` journal `seq` cursor (`1 << 50`),
+/// strictly below `DB_PARTIAL` (`1 << 51`), `OPENCODE_END` (`1 << 52`), and JS
+/// `Number.MAX_SAFE_INTEGER` (`2^53 - 1`), and disjoint from native file byte offsets.
+pub(crate) const JOURNAL_CURSOR_TAG: u64 = 1_u64 << 50;
+const JOURNAL_CURSOR_MASK: u64 = JOURNAL_CURSOR_TAG - 1;
+
+/// Returns `true` if `cursor` carries [`JOURNAL_CURSOR_TAG`] (and not `OpenCode`'s higher tags).
+#[must_use]
+pub(crate) const fn is_journal_cursor(cursor: u64) -> bool {
+    (cursor & JOURNAL_CURSOR_TAG) != 0 && cursor < (1_u64 << 51)
+}
+
+/// Encodes a journal `seq` into the tagged journal cursor namespace (`0` stays `0`).
+#[must_use]
+pub(crate) const fn encode_journal_cursor(seq: u64) -> u64 {
+    if seq == 0 {
+        0
+    } else {
+        JOURNAL_CURSOR_TAG | (seq & JOURNAL_CURSOR_MASK)
+    }
+}
+
+/// Decodes a tagged (or legacy untagged) journal cursor back to its raw SQLite `seq`.
+#[must_use]
+pub(crate) const fn decode_journal_cursor(cursor: u64) -> u64 {
+    if is_journal_cursor(cursor) {
+        cursor & JOURNAL_CURSOR_MASK
+    } else {
+        cursor
+    }
+}
+
 /// Formats the synthetic `ChatPollSnapshot.session_id` for a journal-backed bot session.
 #[must_use]
 pub fn synthetic_journal_session_id(session_id: SessionId) -> String {
@@ -1201,6 +1233,8 @@ impl BotChatJournal {
         after_seq: u64,
         end_seq: Option<u64>,
     ) -> io::Result<Option<ChatPollSnapshot>> {
+        let after_seq = decode_journal_cursor(after_seq);
+        let end_seq = end_seq.map(decode_journal_cursor);
         if !self.db_path.exists() && !self.is_open() {
             return Ok(None);
         }
@@ -1281,7 +1315,7 @@ impl BotChatJournal {
                 agent,
                 session_id: synth_sid,
                 transcript_path: db_path_str,
-                next_offset,
+                next_offset: encode_journal_cursor(next_offset),
                 reset: false,
                 bound: true,
                 items,
@@ -1299,6 +1333,7 @@ impl BotChatJournal {
         session_id: SessionId,
         before_seq: Option<u64>,
     ) -> io::Result<Option<(ChatPollSnapshot, u64)>> {
+        let before_seq = before_seq.map(decode_journal_cursor);
         if !self.db_path.exists() && !self.is_open() {
             return Ok(None);
         }
@@ -1389,13 +1424,13 @@ impl BotChatJournal {
                     agent,
                     session_id: synth_sid,
                     transcript_path: db_path_str,
-                    next_offset,
+                    next_offset: encode_journal_cursor(next_offset),
                     reset: false,
                     bound: true,
                     items,
                     context_usage: session.context_usage,
                 },
-                start_cursor,
+                encode_journal_cursor(start_cursor),
             )))
         })
     }
@@ -2034,6 +2069,31 @@ impl BotChatJournal {
         })
     }
 
+    /// Transitions an active or transiently-completed submission to `failed` when a trailing error
+    /// `result` frame arrives after `session_state_changed: idle`.
+    pub fn mark_late_turn_error(
+        &self,
+        submission_id: &str,
+        error_text: &str,
+        now_ms: u64,
+    ) -> io::Result<bool> {
+        if submission_id.trim().is_empty() || (!self.db_path.exists() && !self.is_open()) {
+            return Ok(false);
+        }
+        self.with_conn(|conn| {
+            let updated = conn
+                .execute(
+                    "UPDATE bot_chat_submissions \
+                     SET dispatch_state = 'failed', error_text = ?1, updated_at_ms = ?2 \
+                     WHERE submission_id = ?3 \
+                       AND dispatch_state IN ('queued', 'dispatching', 'echo_observed', 'completed')",
+                    params![error_text, u64_to_i64(now_ms), submission_id],
+                )
+                .map_err(sql_err)?;
+            Ok(updated > 0)
+        })
+    }
+
     /// Transitions an active submission to terminal `cancelled` with an optional `reason`.
     pub fn mark_cancelled(
         &self,
@@ -2103,6 +2163,54 @@ impl BotChatJournal {
         })
     }
 
+    /// Boot-recovery reconciliation for orphaned `'queued'` rows left behind by a crash between
+    /// `create_submission` and `mark_dispatching`, so `has_active_submissions` never wedges idle
+    /// eviction permanently.
+    pub fn fail_orphaned_queued_on_boot(
+        &self,
+        reason: &str,
+        now_ms: u64,
+    ) -> io::Result<Vec<BotChatSubmission>> {
+        if !self.db_path.exists() && !self.is_open() {
+            return Ok(Vec::new());
+        }
+        let ts_i64 = u64_to_i64(now_ms);
+        self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let mut stmt = tx
+                .prepare(&format!(
+                    "SELECT {SUBMISSION_SELECT_COLS} FROM bot_chat_submissions \
+                     WHERE dispatch_state = 'queued' \
+                     ORDER BY created_at_ms ASC, submission_id ASC"
+                ))
+                .map_err(sql_err)?;
+            let rows = stmt.query_map([], row_to_submission).map_err(sql_err)?;
+            let mut affected = Vec::new();
+            for row in rows {
+                let mut sub = row.map_err(sql_err)?;
+                sub.dispatch_state = SubmissionState::Failed;
+                sub.error_text = Some(reason.to_owned());
+                sub.updated_at_ms = now_ms;
+                affected.push(sub);
+            }
+            drop(stmt);
+
+            if !affected.is_empty() {
+                tx.execute(
+                    "UPDATE bot_chat_submissions \
+                     SET dispatch_state = 'failed', error_text = ?1, updated_at_ms = ?2 \
+                     WHERE dispatch_state = 'queued'",
+                    params![reason, ts_i64],
+                )
+                .map_err(sql_err)?;
+            }
+            tx.commit().map_err(sql_err)?;
+            Ok(affected)
+        })
+    }
+
     /// Marks in-flight (`dispatching` or `echo_observed`) submissions for `session_id` (optionally
     /// matching `fence`) as `failed` after an unexpected child exit, leaving `queued` intact.
     pub fn fail_in_flight_for_session(
@@ -2136,6 +2244,47 @@ impl BotChatJournal {
                      SET dispatch_state = 'failed', error_text = ?1, updated_at_ms = ?2 \
                      WHERE session_id = ?3 \
                        AND dispatch_state IN ('dispatching', 'echo_observed')",
+                    params![reason, u64_to_i64(now_ms), u64_to_i64(session_id.0)],
+                )
+                .map_err(sql_err)?
+            };
+            Ok(updated)
+        })
+    }
+
+    /// Marks ALL active (`queued`, `dispatching`, `echo_observed`) submissions for `session_id`
+    /// (optionally matching `fence`) as `failed` on session exit, restart, or `/clear`.
+    pub fn fail_all_active_for_session(
+        &self,
+        session_id: SessionId,
+        fence: Option<u64>,
+        reason: &str,
+        now_ms: u64,
+    ) -> io::Result<usize> {
+        if !self.db_path.exists() && !self.is_open() {
+            return Ok(0);
+        }
+        self.with_conn(|conn| {
+            let updated = if let Some(f) = fence {
+                conn.execute(
+                    "UPDATE bot_chat_submissions \
+                     SET dispatch_state = 'failed', error_text = ?1, updated_at_ms = ?2 \
+                     WHERE session_id = ?3 AND fence = ?4 \
+                       AND dispatch_state IN ('queued', 'dispatching', 'echo_observed')",
+                    params![
+                        reason,
+                        u64_to_i64(now_ms),
+                        u64_to_i64(session_id.0),
+                        u64_to_i64(f),
+                    ],
+                )
+                .map_err(sql_err)?
+            } else {
+                conn.execute(
+                    "UPDATE bot_chat_submissions \
+                     SET dispatch_state = 'failed', error_text = ?1, updated_at_ms = ?2 \
+                     WHERE session_id = ?3 \
+                       AND dispatch_state IN ('queued', 'dispatching', 'echo_observed')",
                     params![reason, u64_to_i64(now_ms), u64_to_i64(session_id.0)],
                 )
                 .map_err(sql_err)?

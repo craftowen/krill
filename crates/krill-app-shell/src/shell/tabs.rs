@@ -1220,19 +1220,32 @@ impl Shell {
     /// 셸이 아닌 전경 프로세스가 있으면 true.
     pub(super) fn pane_is_running(&self, pane: PaneId, cx: &App) -> bool {
         let host = self.layout.host(pane);
-        self.layout
-            .session(pane)
-            .and_then(|id| self.sidebar.read(cx).session_on(host, id))
-            .is_some_and(|s| {
-                matches!(
-                    s.status.state,
-                    AgentState::Working | AgentState::Waiting | AgentState::Blocked
-                ) || s
-                    .status
-                    .foreground
-                    .as_deref()
-                    .is_some_and(|name| !name.trim().is_empty())
-            })
+        let Some(id) = self.layout.session(pane) else {
+            return false;
+        };
+        let key = (host.clone(), id);
+        if self
+            .bot_chat_state(&key)
+            .is_some_and(|st| st.working || st.pending_prompt.is_some())
+        {
+            return true;
+        }
+        if self
+            .chat_bot_session_summary(&key)
+            .is_some_and(|s| s.working)
+        {
+            return true;
+        }
+        self.sidebar.read(cx).session_on(host, id).is_some_and(|s| {
+            matches!(
+                s.status.state,
+                AgentState::Working | AgentState::Waiting | AgentState::Blocked
+            ) || s
+                .status
+                .foreground
+                .as_deref()
+                .is_some_and(|name| !name.trim().is_empty())
+        })
     }
 
     /// OWE-872: 탭 안의 칸 중 실행 중인 세션이 하나라도 있으면 true.

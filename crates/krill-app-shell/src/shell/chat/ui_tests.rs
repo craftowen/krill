@@ -11675,3 +11675,648 @@ fn structured_bot_composer_zero_restart_agent_switch_clear_streaming_interrupt_a
         );
     });
 }
+
+#[gpui::test]
+fn bot_clear_and_frame_closed_keep_tab_open_clean_pending_and_rollback_on_error(
+    cx: &mut TestAppContext,
+) {
+    use krill_proto::bots::{
+        BotEngineMode, BotPendingPromptRequest, BotRpcRequest, BotRpcResponse, BotSessionLifecycle,
+    };
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let sid = SessionId(891);
+    let mut bot = structured_bot_for(sid, BotEngineMode::Pty, BotSessionLifecycle::Live, 43075);
+    bot.agent_id = "agy".to_owned();
+    let bot_id = bot.id.clone();
+
+    let fail_clear = std::sync::Arc::new(AtomicBool::new(false));
+    let fail_clear_bg = fail_clear.clone();
+    let rpc: krill_bots_ui::bots::BotRpcCall = std::sync::Arc::new(move |req| match req {
+        BotRpcRequest::ClearBotChat { bot_id, session_id } => {
+            if fail_clear_bg.load(Ordering::SeqCst) {
+                return Err("clear rpc failed".to_owned());
+            }
+            let mut snap =
+                structured_state_snap(bot_id.clone(), *session_id, BotSessionLifecycle::AtRest);
+            snap.engine_mode = BotEngineMode::Pty;
+            snap.active_agent_id = "agy".to_owned();
+            snap.runtime_fence = 2;
+            Ok(BotRpcResponse::BotChatState(Box::new(snap)))
+        }
+        BotRpcRequest::GetBotChatState { bot_id, session_id } => {
+            if fail_clear_bg.load(Ordering::SeqCst) {
+                return Err("daemon busy".to_owned());
+            }
+            let mut snap =
+                structured_state_snap(bot_id.clone(), *session_id, BotSessionLifecycle::Live);
+            snap.engine_mode = BotEngineMode::Pty;
+            snap.active_agent_id = "agy".to_owned();
+            Ok(BotRpcResponse::BotChatState(Box::new(snap)))
+        }
+        _ => Ok(BotRpcResponse::Ok),
+    });
+
+    let (shell, cx) = open(cx, state_path("bot-clear-frame-closed"));
+    let key = local_key(sid);
+    let (ours, _peer) = UnixStream::pair().unwrap();
+    let pane = shell.update(cx, |s, cx| {
+        s.sidebar_collapsed = true;
+        s.panel_collapsed = true;
+        s.bot_rpc_override = Some(rpc);
+        s.apply_sidebar_state(0, vec![bot], Vec::new(), cx);
+        let pane = s.layout.focused().unwrap();
+        s.layout.set_session(pane, sid);
+        s.layout.set_bot_pane(pane, true);
+        s.layout.set_chat_view(pane, false); // Start in Term View with live PTY attached
+        s.attach_test(pane, sid, ours, cx);
+        let mut live_snap =
+            structured_state_snap(bot_id.clone(), sid, BotSessionLifecycle::PtyTakeover);
+        live_snap.engine_mode = BotEngineMode::Pty;
+        live_snap.active_agent_id = "agy".to_owned();
+        live_snap.working = true;
+        live_snap.pending_prompt = Some(BotPendingPromptRequest {
+            request_id: "perm-before-clear".to_owned(),
+            kind: "permission".to_owned(),
+            title: "Confirm".to_owned(),
+            text: "Allow?".to_owned(),
+            tool_name: "Bash".to_owned(),
+            options: Vec::new(),
+            multi_select: false,
+        });
+        s.chat.bot_chat_states.insert(key.clone(), live_snap);
+        pane
+    });
+    cx.run_until_parked();
+
+    // 1. Incoming `Frame::Closed` on a live attached bot tab MUST keep tab open and detach live.
+    shell.update(cx, |s, cx| {
+        assert!(!s.on_frame(pane, krill_proto::screen::kind::CLOSED, &[0], cx));
+        assert!(
+            s.layout.pane_exists(pane),
+            "Frame::Closed must NEVER close a bot tab"
+        );
+        assert_eq!(s.layout.session(pane), Some(sid));
+        assert!(
+            !s.live.contains_key(&pane),
+            "Frame::Closed on bot tab must detach stale Live handle"
+        );
+        assert!(
+            !s.workspace_closing.contains(&key),
+            "Frame::Closed on bot tab must NEVER insert into workspace_closing"
+        );
+    });
+
+    // 2. `/clear` RPC error rolls back optimistic AtRest state instead of hiding active prompt.
+    let (ours2, _peer2) = UnixStream::pair().unwrap();
+    fail_clear.store(true, Ordering::SeqCst);
+    shell.update(cx, |s, cx| {
+        s.layout.set_chat_view(pane, false);
+        s.attach_test(pane, sid, ours2, cx);
+        let mut snap = structured_state_snap(bot_id.clone(), sid, BotSessionLifecycle::Live);
+        snap.working = true;
+        snap.pending_prompt = Some(BotPendingPromptRequest {
+            request_id: "perm-rollback".to_owned(),
+            kind: "permission".to_owned(),
+            title: "Confirm".to_owned(),
+            text: "Keep me on error".to_owned(),
+            tool_name: "Bash".to_owned(),
+            options: Vec::new(),
+            multi_select: false,
+        });
+        s.chat.bot_chat_states.insert(key.clone(), snap);
+        s.execute_chat_clear(&key, pane, None, cx);
+        // Proactively detached live and returned to Chat View before RPC completes.
+        assert!(!s.live.contains_key(&pane));
+        assert_eq!(s.layout.chat_view(pane), Some(true));
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(s.layout.pane_exists(pane));
+        assert!(s.notice.is_some());
+        let st = s.bot_chat_state(&key).expect("bot state rolled back");
+        assert!(
+            st.pending_prompt
+                .as_ref()
+                .is_some_and(|p| p.request_id == "perm-rollback"),
+            "ClearBotChat Err must roll back optimistic AtRest state"
+        );
+    });
+
+    // 3. `/clear` success clears pending/queued/rebased state cleanly and keeps the tab open.
+    fail_clear.store(false, Ordering::SeqCst);
+    shell.update(cx, |s, cx| {
+        s.chat.pending_prompts.insert(
+            key.clone(),
+            vec![PendingChatPrompt {
+                id: 1,
+                display_text: "old".into(),
+                submitted_payload: "old".into(),
+                attachments: Vec::new(),
+                status: PendingStatus::Sending,
+                origin_item: 0,
+                submitted_at_ms: 0,
+            }],
+        );
+        s.chat.pending_epochs.insert((key.clone(), 1), 0);
+        s.chat.rebased_pending_prompts.insert((key.clone(), 1));
+        s.chat
+            .logs
+            .entry(key.clone())
+            .or_default()
+            .queued_prompts
+            .push_back(QueuedChatPrompt {
+                id: 2,
+                display_text: "stale queued".into(),
+                submitted_payload: "stale queued".into(),
+                attachments: Vec::new(),
+            });
+        s.execute_chat_clear(&key, pane, None, cx);
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(s.layout.pane_exists(pane));
+        assert_eq!(s.layout.session(pane), Some(sid));
+        assert!(!s.chat.pending_prompts.contains_key(&key));
+        assert!(s.chat.pending_epochs.is_empty());
+        assert!(s.chat.rebased_pending_prompts.is_empty());
+        assert!(
+            s.chat
+                .logs
+                .get(&key)
+                .is_none_or(|l| l.queued_prompts.is_empty()),
+            "successful /clear must drop pre-clear queued prompts"
+        );
+    });
+}
+
+#[gpui::test]
+fn cold_startup_defers_restored_bot_and_chat_panes_until_list_bots_settles(
+    cx: &mut TestAppContext,
+) {
+    use krill_proto::bots::{BotEngineMode, BotSessionLifecycle};
+
+    let sid_marked = SessionId(892);
+    let sid_legacy = SessionId(893);
+    let (shell, cx) = open(cx, state_path("cold-startup-bot-defer"));
+    let (p_marked, p_legacy) = shell.update(cx, |s, cx| {
+        let p_marked = s.layout.focused().unwrap();
+        s.layout.set_session(p_marked, sid_marked);
+        s.layout.set_chat_view(p_marked, true);
+        s.layout.set_bot_pane(p_marked, true);
+
+        s.layout.new_tab();
+        let p_legacy = s.layout.focused().unwrap();
+        s.layout.set_session(p_legacy, sid_legacy);
+        s.layout.set_chat_view(p_legacy, true);
+
+        s.bot_ui.loaded = false;
+        s.bot_ui.hosts.clear();
+        s.mark_restored_chat_panes_for_bot_probe();
+
+        assert!(s.should_defer_cold_bot_attach_for_pane(p_marked, cx));
+        assert!(s.should_defer_cold_bot_attach_for_pane(p_legacy, cx));
+        (p_marked, p_legacy)
+    });
+
+    // Once ListBots settles and identifies `sid_legacy` as an AtRest bot, the marker is stamped,
+    // deferral clears, and `should_skip_pty_attach_for_pane` keeps the AtRest bot out of `live`.
+    shell.update(cx, |s, cx| {
+        let bot = structured_bot_for(
+            sid_legacy,
+            BotEngineMode::Structured,
+            BotSessionLifecycle::AtRest,
+            0,
+        );
+        s.sidebar_bots = vec![bot];
+        s.bot_ui.loaded = true;
+        s.reconcile_restored_bot_panes_after_probe(cx);
+        assert!(
+            s.layout.is_bot_pane(p_legacy),
+            "ListBots reconcile must stamp persisted bot_pane marker on legacy bot tab"
+        );
+        assert!(!s.should_defer_cold_bot_attach_for_pane(p_marked, cx));
+        assert!(!s.should_defer_cold_bot_attach_for_pane(p_legacy, cx));
+        assert!(s.should_skip_pty_attach_for_pane(p_legacy, cx));
+        assert!(!s.live.contains_key(&p_legacy));
+    });
+}
+
+#[gpui::test]
+fn opening_at_rest_bot_under_terminal_default_and_takeover_detaches_stale_live(
+    cx: &mut TestAppContext,
+) {
+    use krill_proto::bots::{BotEngineMode, BotRpcRequest, BotRpcResponse, BotSessionLifecycle};
+
+    let sid = SessionId(894);
+    let bot = structured_bot_for(
+        sid,
+        BotEngineMode::Structured,
+        BotSessionLifecycle::AtRest,
+        0,
+    );
+    let bot_id = bot.id.clone();
+    let rpc: krill_bots_ui::bots::BotRpcCall = std::sync::Arc::new(move |req| match req {
+        BotRpcRequest::TakeoverBotTerminal {
+            bot_id, session_id, ..
+        } => Ok(BotRpcResponse::SessionStarted {
+            bot_id: bot_id.clone(),
+            session_id: *session_id,
+            pid: 5511,
+        }),
+        _ => Ok(BotRpcResponse::Ok),
+    });
+
+    let (shell, cx) = open(cx, state_path("at-rest-terminal-default-takeover"));
+    cx.update(|_, cx| {
+        assert_eq!(
+            krill_app_core::settings::default_view_mode(cx),
+            krill_app_core::settings::DefaultViewMode::Terminal,
+            "default view mode must start as Terminal for this regression test"
+        );
+    });
+    let key = local_key(sid);
+    let pane = shell.update(cx, |s, cx| {
+        s.bot_rpc_override = Some(rpc);
+        s.apply_sidebar_state(0, vec![bot], Vec::new(), cx);
+        s.open_bot_session_on(&krill_app_core::hosts::HostId::Local, &bot_id, sid, cx);
+        let pane = s.layout.focused().unwrap();
+        assert_eq!(
+            s.layout.chat_view(pane),
+            Some(true),
+            "opening AtRest bot under DefaultViewMode::Terminal must set chat_view inside change()"
+        );
+        assert!(s.layout.is_bot_pane(pane));
+        assert!(
+            !s.live.contains_key(&pane),
+            "opening AtRest bot must not insert bogus Live entry"
+        );
+        assert!(
+            matches!(s.chat.focus_pending, Some(ChatFocus::Composer(ref k)) if k == &key),
+            "opening AtRest bot must queue Composer focus instead of stealing focus to terminal"
+        );
+        // Simulate a stale occupied Live handle before clicking [Term] takeover.
+        s.live
+            .insert(pane, crate::shell::Live::new(Task::ready(())));
+        // Returning to Chat View when should_skip_pty_attach_for_pane is true drops stale Live.
+        s.set_pane_chat_view(pane, true, cx);
+        assert!(
+            !s.live.contains_key(&pane),
+            "set_pane_chat_view(true) must drop stale Live handle for AtRest/Structured bot"
+        );
+        // Re-insert stale Live handle and invoke takeover -> must remove stale Live before sync!
+        s.live
+            .insert(pane, crate::shell::Live::new(Task::ready(())));
+        s.takeover_bot_terminal_for_pane(pane, key.clone(), bot_id.clone(), false, None, cx);
+        pane
+    });
+    cx.run_until_parked();
+
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.layout.chat_view(pane), Some(false));
+        assert!(
+            !s.live.contains_key(&pane),
+            "takeover_bot_terminal_for_pane must remove stale Live before set_pane_chat_view(false)"
+        );
+    });
+}
+
+#[gpui::test]
+fn structured_working_state_close_guard_queue_flush_esc_and_freeform_question(
+    cx: &mut TestAppContext,
+) {
+    use krill_proto::agent_history::ChatQuestionOption;
+    use krill_proto::bots::{
+        BotEngineMode, BotPendingPromptRequest, BotRpcRequest, BotRpcResponse, BotSessionLifecycle,
+    };
+
+    let sid = SessionId(895);
+    let bot = structured_bot_for(sid, BotEngineMode::Structured, BotSessionLifecycle::Live, 0);
+    let bot_id = bot.id.clone();
+    let rpc_log: std::sync::Arc<std::sync::Mutex<Vec<BotRpcRequest>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rpc_log_bg = rpc_log.clone();
+    let turn_working = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let turn_working_bg = turn_working.clone();
+    let rpc: krill_bots_ui::bots::BotRpcCall = std::sync::Arc::new(move |req| {
+        rpc_log_bg.lock().unwrap().push(req.clone());
+        match req {
+            BotRpcRequest::GetBotChatState { bot_id, session_id } => {
+                let mut snap =
+                    structured_state_snap(bot_id.clone(), *session_id, BotSessionLifecycle::Live);
+                snap.working = turn_working_bg.load(std::sync::atomic::Ordering::SeqCst);
+                Ok(BotRpcResponse::BotChatState(Box::new(snap)))
+            }
+            _ => Ok(BotRpcResponse::Ok),
+        }
+    });
+
+    let (shell, cx) = open(cx, state_path("structured-working-freeform-question"));
+    cx.simulate_resize(size(px(960.), px(780.)));
+    let key = local_key(sid);
+    let pane = shell.update(cx, |s, cx| {
+        s.sidebar_collapsed = true;
+        s.panel_collapsed = true;
+        s.bot_rpc_override = Some(rpc);
+        s.apply_sidebar_state(0, vec![bot], Vec::new(), cx);
+        let pane = s.layout.focused().unwrap();
+        s.layout.set_session(pane, sid);
+        s.layout.set_chat_view(pane, true);
+        s.apply_chat_poll(sid, snapshot(Vec::new()));
+        let mut working_snap =
+            structured_state_snap(bot_id.clone(), sid, BotSessionLifecycle::Live);
+        working_snap.working = true;
+        s.apply_bot_chat_state(&key, working_snap, cx);
+        // Confirm sidebar PTY session is absent (pure Structured), yet shell recognizes Working.
+        assert!(s.sidebar.read(cx).session_on(&key.0, key.1).is_none());
+        assert!(
+            s.pane_is_running(pane, cx),
+            "Cmd+W close guard must treat working structured bot as running"
+        );
+        assert!(
+            !s.prompt_cache_timer_active(&key, cx),
+            "cache timer must not tick while structured bot is working"
+        );
+        // Queue a follow-up prompt and verify flush does NOT fire while Working.
+        s.chat
+            .logs
+            .entry(key.clone())
+            .or_default()
+            .queued_prompts
+            .push_back(QueuedChatPrompt {
+                id: 1,
+                display_text: "follow up".into(),
+                submitted_payload: "follow up".into(),
+                attachments: Vec::new(),
+            });
+        s.flush_queued_chat_prompt_if_ready(&key, cx);
+        assert_eq!(
+            s.chat.logs.get(&key).map(|l| l.queued_prompts.len()),
+            Some(1),
+            "flush must not send queued follow-up while structured bot is Working"
+        );
+        pane
+    });
+    cx.run_until_parked();
+
+    // Esc outside composer interrupts the working structured turn via InterruptBotTurn.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        rpc_log.lock().unwrap().iter().any(|r| matches!(
+            r,
+            BotRpcRequest::InterruptBotTurn { bot_id: bid, session_id }
+            if *bid == bot_id && *session_id == sid
+        )),
+        "Esc outside composer must interrupt working structured bot"
+    );
+
+    // Free-form structured `question` (`options.is_empty()`) renders text input + Submit, NOT Approve.
+    shell.update(cx, |s, cx| {
+        let mut q_snap = structured_state_snap(bot_id.clone(), sid, BotSessionLifecycle::Live);
+        q_snap.working = true;
+        q_snap.pending_prompt = Some(BotPendingPromptRequest {
+            request_id: "q-freeform-1".to_owned(),
+            kind: "question".to_owned(),
+            title: "Target branch".to_owned(),
+            text: "Which branch should I deploy?".to_owned(),
+            tool_name: String::new(),
+            options: Vec::new(),
+            multi_select: false,
+        });
+        s.apply_bot_chat_state(&key, q_snap, cx);
+        // Queued prompt must also stay held while Waiting on a pending_prompt.
+        s.flush_queued_chat_prompt_if_ready(&key, cx);
+        assert_eq!(
+            s.chat.logs.get(&key).map(|l| l.queued_prompts.len()),
+            Some(1),
+            "flush must not fire while structured prompt is Waiting"
+        );
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-structured-prompt-input").is_some(),
+        "free-form structured question must render text input"
+    );
+    assert!(
+        cx.debug_bounds("chat-structured-prompt-approve").is_none(),
+        "free-form structured question must NOT render Approve button"
+    );
+    let q_input = shell.read_with(cx, |s, _| {
+        s.chat
+            .bot_structured_prompt_inputs
+            .get(&(key.clone(), "q-freeform-1".to_owned()))
+            .cloned()
+            .expect("free-form prompt input state must be created")
+    });
+    cx.update(|window, cx| {
+        q_input.update(cx, |state, cx| {
+            state.set_value("release/v0.5.22", window, cx);
+        });
+    });
+    cx.run_until_parked();
+    let submit_btn = cx
+        .debug_bounds("chat-structured-prompt-submit")
+        .expect("free-form question must render Submit button");
+    cx.simulate_click(submit_btn.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        rpc_log.lock().unwrap().iter().any(|r| matches!(
+            r,
+            BotRpcRequest::RespondBotStructuredPrompt {
+                request_id,
+                approved: true,
+                answer_text,
+                ..
+            } if request_id == "q-freeform-1" && answer_text.as_deref() == Some("release/v0.5.22")
+        )),
+        "free-form question Submit must send answer_text via RespondBotStructuredPrompt"
+    );
+
+    // Optioned question also exposes custom-answer input + submit.
+    shell.update(cx, |s, cx| {
+        let mut opt_snap = structured_state_snap(bot_id.clone(), sid, BotSessionLifecycle::Live);
+        opt_snap.working = true;
+        opt_snap.pending_prompt = Some(BotPendingPromptRequest {
+            request_id: "q-opt-custom-2".to_owned(),
+            kind: "question".to_owned(),
+            title: "Pick region".to_owned(),
+            text: "Choose a region or type custom".to_owned(),
+            tool_name: String::new(),
+            options: vec![ChatQuestionOption {
+                label: "us-east-1".to_owned(),
+                description: String::new(),
+            }],
+            multi_select: false,
+        });
+        s.apply_bot_chat_state(&key, opt_snap, cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-structured-prompt-custom-input")
+            .is_some()
+    );
+    let custom_input = shell.read_with(cx, |s, _| {
+        s.chat
+            .bot_structured_prompt_inputs
+            .get(&(key.clone(), "q-opt-custom-2".to_owned()))
+            .cloned()
+            .expect("custom answer input must exist")
+    });
+    cx.update(|window, cx| {
+        custom_input.update(cx, |state, cx| {
+            state.set_value("ap-northeast-2", window, cx);
+        });
+    });
+    cx.run_until_parked();
+    let custom_submit = cx
+        .debug_bounds("chat-structured-prompt-custom-submit")
+        .expect("optioned question custom submit must render");
+    cx.simulate_click(custom_submit.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        rpc_log.lock().unwrap().iter().any(|r| matches!(
+            r,
+            BotRpcRequest::RespondBotStructuredPrompt {
+                request_id,
+                approved: true,
+                answer_text,
+                ..
+            } if request_id == "q-opt-custom-2" && answer_text.as_deref() == Some("ap-northeast-2")
+        )),
+        "optioned question custom submit must send custom answer_text"
+    );
+
+    // Transitioning `working: true -> false` in `apply_bot_chat_state` flushes the queued follow-up.
+    turn_working.store(false, std::sync::atomic::Ordering::SeqCst);
+    shell.update(cx, |s, cx| {
+        let mut done_snap = structured_state_snap(bot_id.clone(), sid, BotSessionLifecycle::Live);
+        done_snap.working = false;
+        done_snap.pending_prompt = None;
+        s.apply_bot_chat_state(&key, done_snap, cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        rpc_log.lock().unwrap().iter().any(|r| matches!(
+            r,
+            BotRpcRequest::SendBotChatPrompt { prompt, .. } if prompt == "follow up"
+        )),
+        "apply_bot_chat_state(finished_turn) must flush queued follow-up prompt"
+    );
+    let _ = pane;
+}
+
+#[gpui::test]
+fn sync_bot_composers_preserves_switched_agent_cmd_enter_commits_ime_and_narrow_toolbar_fits(
+    cx: &mut TestAppContext,
+) {
+    use gpui::EntityInputHandler as _;
+    use krill_proto::bots::{
+        BotEngineMode, BotRpcRequest, BotRpcResponse, BotSessionLifecycle, StagedBotSwitch,
+    };
+
+    let sid = SessionId(896);
+    let bot = structured_bot_for(sid, BotEngineMode::Structured, BotSessionLifecycle::Live, 0);
+    let bot_id = bot.id.clone();
+    let rpc_log: std::sync::Arc<std::sync::Mutex<Vec<BotRpcRequest>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rpc_log_bg = rpc_log.clone();
+    let rpc: krill_bots_ui::bots::BotRpcCall = std::sync::Arc::new(move |req| {
+        rpc_log_bg.lock().unwrap().push(req.clone());
+        Ok(BotRpcResponse::Ok)
+    });
+
+    let (shell, cx) = open(cx, state_path("switched-agent-ime-narrow-toolbar"));
+    cx.simulate_resize(size(px(380.), px(780.)));
+    let key = local_key(sid);
+    let pane = shell.update(cx, |s, cx| {
+        s.sidebar_collapsed = true;
+        s.panel_collapsed = true;
+        s.bot_rpc_override = Some(rpc);
+        s.apply_sidebar_state(0, vec![bot], Vec::new(), cx);
+        let pane = s.layout.focused().unwrap();
+        s.layout.set_session(pane, sid);
+        s.layout.set_chat_view(pane, true);
+        s.apply_chat_poll(sid, snapshot(Vec::new()));
+        // Session switched in-place to `codex`, while bot config default stays `claude`.
+        let mut codex_snap = structured_state_snap(bot_id.clone(), sid, BotSessionLifecycle::Live);
+        codex_snap.active_agent_id = "codex".to_owned();
+        codex_snap.working = true;
+        codex_snap.staged_switch = Some(StagedBotSwitch {
+            agent_id: "claude".to_owned(),
+            model: Some("opus".to_owned()),
+            effort: Some("high".to_owned()),
+            permission_mode: None,
+            model_label: Some("Opus 5.5 Extended".to_owned()),
+        });
+        s.apply_bot_chat_state(&key, codex_snap.clone(), cx);
+        // Prime bot_config_fingerprints, then edit an unrelated bot setting (updated_at_ms bump).
+        s.sync_open_bot_chat_composers(cx);
+        s.sidebar_bots[0].updated_at_ms = s.sidebar_bots[0].updated_at_ms.saturating_add(1000);
+        s.sidebar_bots[0].name = "Renamed Bot".to_owned();
+        s.sync_open_bot_chat_composers(cx);
+        assert_eq!(
+            s.chat.logs.get(&key).map(|l| l.agent.as_str()),
+            Some("codex"),
+            "editing unrelated bot setting must preserve in-place-switched log.agent"
+        );
+        // Even if log.agent diverged, apply_bot_chat_state with identical snap must reconcile it.
+        if let Some(log) = s.chat.logs.get_mut(&key) {
+            log.agent = "claude".to_owned();
+        }
+        s.apply_bot_chat_state(&key, codex_snap, cx);
+        assert_eq!(
+            s.chat.logs.get(&key).map(|l| l.agent.as_str()),
+            Some("codex"),
+            "apply_bot_chat_state must reconcile diverged log.agent even on unchanged snapshot"
+        );
+        cx.notify();
+        pane
+    });
+    cx.run_until_parked();
+
+    // Narrow 380px split pane with staged switch + agent chip + model + effort + Queue/Steer/Stop
+    // must keep Stop button within composer bounds (no horizontal clip).
+    let composer = cx
+        .debug_bounds("desktop-chat-composer")
+        .expect("composer must render on 380px pane");
+    let stop_btn = cx
+        .debug_bounds("desktop-chat-stop")
+        .expect("stop button must render while working");
+    assert!(
+        stop_btn.right() <= composer.right() + px(1.),
+        "Stop button must not overflow composer right edge on narrow 380px split pane: stop={stop_btn:?} composer={composer:?}"
+    );
+
+    // Cmd+Enter (`submit_alternate_chat_prompt`) commits active Korean IME marked text and queues/submits.
+    let input = shell.read_with(cx, |s, _| s.chat.inputs[&key].0.clone());
+    cx.update(|window, cx| {
+        input.update(cx, |state, cx| {
+            state.replace_and_mark_text_in_range(None, "한", None, window, cx);
+        });
+        shell.update(cx, |s, cx| {
+            s.submit_alternate_chat_prompt(&key, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        let queued = s
+            .chat
+            .logs
+            .get(&key)
+            .map_or(0, |l| l.queued_prompts.len());
+        let sent = rpc_log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| matches!(r, BotRpcRequest::SendBotChatPrompt { prompt, .. } if prompt == "한"));
+        assert!(
+            queued > 0 || sent,
+            "Cmd+Enter during active Korean IME composition must commit marked text and queue/submit"
+        );
+    });
+    let _ = pane;
+}

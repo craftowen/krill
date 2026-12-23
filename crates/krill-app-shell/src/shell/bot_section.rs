@@ -774,18 +774,16 @@ impl Shell {
             let started = cx
                 .background_executor()
                 .spawn(async move {
-                    krill_bots_ui::bots::rpc::call_checked_on(
+                    krill_bots_ui::bots::rpc::call_checked_with_capabilities_on(
                         &rpc,
-                        &BotRpcRequest::WithCapabilities {
-                            capabilities: vec![
-                                krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY.into(),
-                                krill_proto::bots::BOTS_STRUCTURED_CAPABILITY.into(),
-                            ],
-                            request: Box::new(BotRpcRequest::StartBotSession {
-                                bot_id,
-                                cwd: None,
-                                prompt: kickoff,
-                            }),
+                        &[
+                            krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY,
+                            krill_proto::bots::BOTS_STRUCTURED_CAPABILITY,
+                        ],
+                        &BotRpcRequest::StartBotSession {
+                            bot_id,
+                            cwd: None,
+                            prompt: kickoff,
                         },
                         host_name.as_deref(),
                     )
@@ -988,8 +986,9 @@ impl Shell {
             let started = cx
                 .background_executor()
                 .spawn(async move {
-                    krill_bots_ui::bots::rpc::call_checked_on(
+                    krill_bots_ui::bots::rpc::call_checked_with_capabilities_on(
                         &rpc,
+                        &[krill_proto::bots::BOTS_STRUCTURED_CAPABILITY],
                         &BotRpcRequest::StartBotSession {
                             bot_id,
                             cwd: None,
@@ -1213,7 +1212,11 @@ impl Shell {
                             error = %err,
                             "secondary bot chat resume failed"
                         );
-                        this.notice = Some(err.to_string());
+                        this.notice = Some(
+                            krill_app_core::i18n::catalog::bots::CHAT_RESUME_FAILED
+                                .get()
+                                .to_owned(),
+                        );
                     }
                 }
                 cx.notify();
@@ -1349,8 +1352,14 @@ impl Shell {
                 l.focus(pane);
                 l.set_host(pane, host.clone());
                 l.set_session(pane, session);
+                l.set_chat_view(pane, true);
+                l.set_bot_pane(pane, true);
                 if replacing_old_sid.is_some() && !rebound.contains(&pane) {
                     rebound.push(pane);
+                }
+                for &p in &rebound {
+                    l.set_chat_view(p, true);
+                    l.set_bot_pane(p, true);
                 }
                 if let Some(folder) = folder {
                     let launch = krill_proto::control::Create {
@@ -1905,7 +1914,6 @@ impl Shell {
         allow_resume: bool,
         cx: &mut Context<Self>,
     ) {
-        use krill_proto::os::ffi::OsStrExt as _;
         let bot = self
             .sidebar_bots
             .iter()
@@ -1984,32 +1992,9 @@ impl Shell {
                     .map(std::path::PathBuf::from)
             });
         let deferred = self.layout_loading;
-        self.open_session_on(host.clone(), session, cx);
-        if deferred {
-            self.restore_session_chat = true;
-        } else if let Some(pane) = self.layout.focused() {
-            if known_folder.is_none()
-                && let Some(folder) = bot_folder
-                && self.layout.session(pane) == Some(session)
-                && self.layout.host(pane) == host
-            {
-                self.change(true, cx, |l| {
-                    let mut launch =
-                        l.launch(pane)
-                            .cloned()
-                            .unwrap_or(krill_proto::control::Create {
-                                account: None,
-                                program: krill_proto::control::Program::Login,
-                                cwd: Vec::new(),
-                                cols: krill_app_core::pane::SIZE.0,
-                                rows: krill_app_core::pane::SIZE.1,
-                            });
-                    launch.cwd = folder.as_os_str().as_bytes().to_vec();
-                    l.set_launch(pane, launch);
-                });
-                self.sync_diff_workspace(cx);
-            }
-            self.set_pane_chat_view(pane, true, cx);
+        let fallback_folder = known_folder.is_none().then_some(bot_folder).flatten();
+        self.open_session_on_inner(host.clone(), session, true, true, fallback_folder, cx);
+        if !deferred {
             self.deduplicate_bot_home_panes(cx);
         }
     }

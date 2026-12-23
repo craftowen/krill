@@ -2337,6 +2337,113 @@ fn chat_page_value_for(
     Ok(value)
 }
 
+struct JournalChatLiveDecor {
+    engine_mode: krill_proto::bots::BotEngineMode,
+    lifecycle: krill_proto::bots::BotSessionLifecycle,
+    provider: String,
+    working: bool,
+    runtime_fence: u64,
+    streaming_text: String,
+    streaming_reasoning: String,
+    pending_prompt: Option<krill_proto::bots::BotPendingPromptRequest>,
+}
+
+impl JournalChatLiveDecor {
+    fn fingerprint(&self) -> u64 {
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        ctx.update(self.engine_mode.as_str().as_bytes());
+        ctx.update(&[0]);
+        ctx.update(self.lifecycle.as_str().as_bytes());
+        ctx.update(&[0]);
+        ctx.update(self.provider.as_bytes());
+        ctx.update(&[0, u8::from(self.working)]);
+        ctx.update(&self.runtime_fence.to_le_bytes());
+        ctx.update(&(self.streaming_text.len() as u64).to_le_bytes());
+        ctx.update(self.streaming_text.as_bytes());
+        ctx.update(&(self.streaming_reasoning.len() as u64).to_le_bytes());
+        ctx.update(self.streaming_reasoning.as_bytes());
+        if let Some(ref prompt) = self.pending_prompt {
+            ctx.update(&[1]);
+            if let Ok(encoded) = serde_json::to_vec(prompt) {
+                ctx.update(&encoded);
+            }
+        } else {
+            ctx.update(&[0]);
+        }
+        let digest = ctx.finish();
+        let bytes = digest.as_ref();
+        let mut head = [0u8; 8];
+        if let Some(slice) = bytes.get(..8) {
+            head.copy_from_slice(slice);
+        }
+        u64::from_le_bytes(head)
+    }
+}
+
+fn collect_bot_chat_decor(
+    registry: &Registry,
+    session_id: SessionId,
+) -> Option<(krill_proto::bots::BotId, bool, Option<JournalChatLiveDecor>)> {
+    let mgr = registry.bots_if_configured()?;
+    let bid = mgr.bot_id_for_session_in(registry, session_id)?;
+    let is_home =
+        mgr.runtime().session_kind(session_id) == Some(krill_proto::bots::BotSessionKind::Home);
+    let journal_meta = mgr
+        .journal()
+        .get_session(session_id)
+        .ok()
+        .flatten()
+        .filter(|rec| rec.lifecycle != krill_proto::bots::BotSessionLifecycle::Closed)
+        .map(|rec| {
+            let live_driver = mgr.structured().driver(session_id);
+            let live_pty = registry.is_bot_session_live(session_id);
+            let lifecycle = if live_driver.is_some() {
+                krill_proto::bots::BotSessionLifecycle::Live
+            } else if live_pty {
+                if rec.lifecycle == krill_proto::bots::BotSessionLifecycle::PtyTakeover {
+                    krill_proto::bots::BotSessionLifecycle::PtyTakeover
+                } else {
+                    krill_proto::bots::BotSessionLifecycle::Live
+                }
+            } else {
+                rec.lifecycle
+            };
+            let working = if live_driver.is_some() {
+                mgr.is_structured_session_working(session_id)
+            } else if lifecycle == krill_proto::bots::BotSessionLifecycle::AtRest {
+                false
+            } else {
+                mgr.runtime().turn_running(session_id)
+                    || (live_pty && registry.agent_working(session_id))
+            };
+            let stream = mgr.structured().active_stream(session_id);
+            let pending_prompt = mgr.structured().pending_prompt(session_id).map(|p| {
+                krill_proto::bots::BotPendingPromptRequest {
+                    request_id: p.request_id,
+                    kind: p.kind,
+                    title: p.title,
+                    text: p.text,
+                    tool_name: p.tool_name,
+                    options: p.options,
+                    multi_select: p.multi_select,
+                }
+            });
+            JournalChatLiveDecor {
+                engine_mode: rec.engine_mode,
+                lifecycle,
+                provider: rec.provider,
+                working,
+                runtime_fence: rec.runtime_fence,
+                streaming_text: stream.as_ref().map_or_else(String::new, |s| s.text.clone()),
+                streaming_reasoning: stream
+                    .as_ref()
+                    .map_or_else(String::new, |s| s.reasoning.clone()),
+                pending_prompt,
+            }
+        });
+    Some((bid, is_home, journal_meta))
+}
+
 fn decorate_chat_page(
     registry: &Registry,
     session_id: SessionId,
@@ -2345,24 +2452,17 @@ fn decorate_chat_page(
 ) {
     let cleared_at_ms = registry.chat_cleared_at_ms(session_id);
     let state_str = agent_state_label(registry.session_agent_state(session_id));
-    let bot_info = registry.bots_if_configured().and_then(|mgr| {
-        let bid = mgr.bot_id_for_session_in(registry, session_id)?;
-        let is_home =
-            mgr.runtime().session_kind(session_id) == Some(krill_proto::bots::BotSessionKind::Home);
-        let journal_meta = mgr
-            .journal()
-            .get_session(session_id)
-            .ok()
-            .flatten()
-            .filter(|rec| rec.lifecycle != krill_proto::bots::BotSessionLifecycle::Closed)
-            .map(|rec| (rec.engine_mode, rec.lifecycle, rec.provider));
-        Some((bid, is_home, journal_meta))
-    });
+    let bot_info = collect_bot_chat_decor(registry, session_id);
+    let has_journal = bot_info.as_ref().is_some_and(|(_, _, jm)| jm.is_some());
     let bot_notes =
         include_bot_notes.then(|| collect_bot_chat_notes(registry, session_id, cleared_at_ms));
     if let Some(object) = value.as_object_mut() {
         object.insert("session_state".into(), state_str.into());
-        if let Some(ms) = cleared_at_ms {
+        // Inject `cleared_at_ms` ONLY for legacy PTY sessions (`journal_meta.is_none()`):
+        // journal-backed structured sessions preserve full history above the
+        // `krill:divider:context_clear` divider and must not trigger mobile's
+        // `applyCrossClientClear()` full-history wipe.
+        if !has_journal && let Some(ms) = cleared_at_ms {
             object.insert("cleared_at_ms".into(), ms.into());
         }
         if let Some((ref bid, is_home, ref journal_meta)) = bot_info {
@@ -2370,12 +2470,25 @@ fn decorate_chat_page(
             if is_home {
                 object.insert("is_bot_home".into(), Value::Bool(true));
             }
-            if let Some((engine_mode, lifecycle, provider)) = journal_meta {
-                object.insert("engine_mode".into(), engine_mode.as_str().into());
-                object.insert("lifecycle".into(), lifecycle.as_str().into());
-                if !provider.is_empty() {
-                    object.insert("active_agent_id".into(), provider.as_str().into());
+            if let Some(jm) = journal_meta {
+                object.insert("engine_mode".into(), jm.engine_mode.as_str().into());
+                object.insert("lifecycle".into(), jm.lifecycle.as_str().into());
+                if !jm.provider.is_empty() {
+                    object.insert("active_agent_id".into(), jm.provider.as_str().into());
                 }
+                object.insert("working".into(), Value::Bool(jm.working));
+                object.insert("runtime_fence".into(), jm.runtime_fence.into());
+                object.insert("streaming_text".into(), jm.streaming_text.as_str().into());
+                object.insert(
+                    "streaming_reasoning".into(),
+                    jm.streaming_reasoning.as_str().into(),
+                );
+                let prompt_val = jm
+                    .pending_prompt
+                    .as_ref()
+                    .and_then(|p| serde_json::to_value(p).ok())
+                    .unwrap_or(Value::Null);
+                object.insert("pending_prompt".into(), prompt_val);
             }
         }
         if let Some(Some(notes)) = bot_notes {
@@ -3245,7 +3358,18 @@ impl Backend {
                         journal_page
                     } else {
                         let resolved = registry.resolve_chat_transcript(sid);
-                        crate::agent_history::chat::latest_page(resolved, end_offset)?
+                        if crate::bots::journal::is_bot_chat_journal_session_id(
+                            &resolved.session_id,
+                        ) && let Some(page) = registry.bots_if_configured().and_then(|bots| {
+                            bots.journal()
+                                .latest_items_page(sid, end_offset)
+                                .ok()
+                                .flatten()
+                        }) {
+                            page
+                        } else {
+                            crate::agent_history::chat::latest_page(resolved, end_offset)?
+                        }
                     };
                     let next_offset = snapshot.next_offset;
                     let mut value = chat_page_value_for(snapshot, start, is_bot_session)?;
@@ -7324,10 +7448,20 @@ impl Backend {
         std::mem::swap(&mut wire.socket, &mut socket);
         Ok(wire)
     }
+    #[cfg(all(test, unix))]
     pub(super) fn poll_chat_for_feed(
         &self,
         session: u64,
         offset: u64,
+    ) -> io::Result<feed::ChatFeedPoll> {
+        self.poll_chat_for_feed_with_state(session, offset, None)
+    }
+
+    pub(super) fn poll_chat_for_feed_with_state(
+        &self,
+        session: u64,
+        offset: u64,
+        prev_live_state_fp: Option<u64>,
     ) -> io::Result<feed::ChatFeedPoll> {
         let registry = self.registry.upgrade().ok_or_else(invalid)?;
         let sid = SessionId(session);
@@ -7335,23 +7469,32 @@ impl Backend {
         let next_offset = snapshot.next_offset;
         let watch_path = (!snapshot.transcript_path.is_empty())
             .then(|| PathBuf::from(&snapshot.transcript_path));
-        if !snapshot.reset && snapshot.items.is_empty() && next_offset == offset {
+        let bot_decor = collect_bot_chat_decor(&registry, sid);
+        let live_state_fp = bot_decor
+            .as_ref()
+            .and_then(|(_, _, jm)| jm.as_ref().map(JournalChatLiveDecor::fingerprint));
+        let live_state_changed = live_state_fp != prev_live_state_fp
+            && (live_state_fp.is_some() || prev_live_state_fp.is_some());
+        if !snapshot.reset
+            && snapshot.items.is_empty()
+            && next_offset == offset
+            && !live_state_changed
+        {
             return Ok(feed::ChatFeedPoll {
                 delta: None,
                 next_offset,
                 watch_path,
+                live_state_fp,
             });
         }
-        let is_bot_session = registry
-            .bots_if_configured()
-            .and_then(|mgr| mgr.bot_id_for_session_in(&registry, sid))
-            .is_some();
+        let is_bot_session = bot_decor.is_some();
         let mut delta = chat_page_value_for(snapshot, offset, is_bot_session)?;
         decorate_chat_page(&registry, sid, &mut delta, true);
         Ok(feed::ChatFeedPoll {
             delta: Some(delta),
             next_offset,
             watch_path,
+            live_state_fp,
         })
     }
     fn control(&self, request: &Request) -> io::Result<Reply> {
@@ -16663,6 +16806,7 @@ value = "{}"
             session_id: SessionId(sid),
             provider: "claude".to_owned(),
             native_id: "mobile-claude-uuid".to_owned(),
+            account_home: None,
             models: Vec::new(),
             capabilities: Vec::new(),
         });
@@ -17062,6 +17206,391 @@ value = "{}"
         );
 
         push_svc.shutdown();
+        drop(registry);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn v0522_mobile_structured_feed_clear_composer_and_at_rest_regressions() {
+        use crate::bots::structured::{
+            LiveOptionApply, StructuredDriver, StructuredEvent, StructuredPendingPrompt,
+            StructuredSendOutcome,
+        };
+        use krill_proto::agent::Permission;
+        use krill_proto::bots::{
+            BOTS_REUSE_HOME_CAPABILITY, BOTS_STRUCTURED_CAPABILITY, BotEngineMode, BotRpcRequest,
+            BotRpcResponse, BotSessionLifecycle, CreateBotParams, StagedBotSwitch,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FeedMockDriver {
+            idle: AtomicBool,
+        }
+        impl StructuredDriver for FeedMockDriver {
+            fn provider(&self) -> &'static str {
+                "claude"
+            }
+            fn pid(&self) -> u32 {
+                7777
+            }
+            fn is_idle(&self) -> bool {
+                self.idle.load(Ordering::Relaxed)
+            }
+            fn send_prompt(&self, _: &str, _: &str, _: bool) -> io::Result<StructuredSendOutcome> {
+                Ok(StructuredSendOutcome::Accepted {
+                    turn_id: None,
+                    steered: false,
+                })
+            }
+            fn set_model(&self, m: &str) -> io::Result<LiveOptionApply> {
+                Ok(LiveOptionApply::Applied {
+                    model: Some(m.to_owned()),
+                    effort: None,
+                })
+            }
+            fn set_effort(&self, e: &str) -> io::Result<LiveOptionApply> {
+                Ok(LiveOptionApply::Applied {
+                    model: None,
+                    effort: Some(e.to_owned()),
+                })
+            }
+            fn set_permission_mode(&self, _: Permission) -> io::Result<()> {
+                Ok(())
+            }
+            fn respond_prompt(
+                &self,
+                _: &str,
+                _: bool,
+                _: Option<&str>,
+                _: &[String],
+            ) -> io::Result<()> {
+                Ok(())
+            }
+            fn interrupt(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn shutdown(&self, _: std::time::Duration) {}
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "krill-pwa-v0522-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+
+        let registry = Arc::new(Registry::new(None, Some(&dir)));
+        registry.bind_self_arc();
+        let hello = ServerHello {
+            proto_min: 1,
+            proto_max: 1,
+            features: ipc::FEATURES,
+            build: "test".into(),
+            instance_id: 1,
+        };
+        registry.start_mobile(hello.clone()).unwrap();
+        let backend = Backend::new(Arc::downgrade(&registry), Some(&dir), hello);
+        let mgr = registry.bots().unwrap();
+
+        // 1. Create Claude structured bot + session.
+        let BotRpcResponse::Bot(claude_bot) = mgr.handle_rpc(
+            &registry,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "Claude Feed".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: "Structured".to_owned(),
+                emoji: None,
+                avatar: None,
+                model: Some("claude-sonnet-4-6".to_owned()),
+                effort: Some("high".to_owned()),
+                permission_mode: Some(Permission::Yolo),
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) else {
+            panic!("expected Bot");
+        };
+        let BotRpcResponse::SessionStarted { session_id, .. } = mgr.handle_rpc(
+            &registry,
+            BotRpcRequest::WithCapabilities {
+                capabilities: vec![
+                    BOTS_STRUCTURED_CAPABILITY.into(),
+                    BOTS_REUSE_HOME_CAPABILITY.into(),
+                ],
+                request: Box::new(BotRpcRequest::StartBotSession {
+                    bot_id: claude_bot.id.clone(),
+                    cwd: None,
+                    prompt: None,
+                }),
+            },
+        ) else {
+            panic!("expected SessionStarted");
+        };
+        let sid = session_id.0;
+
+        // 2. `#104-#2`: Structured `/clear` MUST NOT inject `cleared_at_ms` into `chat_poll` or
+        //    `poll_chat_for_feed` so full history above `krill:divider:context_clear` is preserved!
+        let clear_res: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.chat.clear",
+                    "bot_id": claude_bot.id.as_str(),
+                    "session_id": sid,
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(clear_res["ok"], true, "{clear_res}");
+        let poll_after_clear: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "chat_poll",
+                    "session": sid,
+                    "latest": true,
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(poll_after_clear["ok"], true);
+        assert!(
+            poll_after_clear["data"].get("cleared_at_ms").is_none(),
+            "journal-backed structured session must NOT emit cleared_at_ms: {poll_after_clear}"
+        );
+        let offset_after_clear = poll_after_clear["data"]["next_offset"].as_u64().unwrap();
+
+        // 3. `#103-#6`: `poll_chat_for_feed_with_state` emits deltas on `StreamDelta`,
+        //    `PermissionRequested`, and `TurnFinished` even with 0 new SQLite items!
+        let drv = Arc::new(FeedMockDriver {
+            idle: AtomicBool::new(false),
+        });
+        mgr.structured()
+            .attach_driver(session_id, "claude", None, Arc::clone(&drv) as _);
+        let sink = mgr
+            .structured()
+            .session_event_sink(session_id, "claude".to_owned(), None);
+        sink(StructuredEvent::StreamDelta {
+            session_id,
+            turn_id: "t1".to_owned(),
+            is_reasoning: false,
+            text_delta: "Streaming token...".to_owned(),
+        });
+        let fp1 = backend
+            .poll_chat_for_feed_with_state(sid, offset_after_clear, None)
+            .unwrap();
+        let d1 = fp1
+            .delta
+            .expect("must emit delta when streaming_text changes even with 0 new items");
+        assert_eq!(d1["streaming_text"], "Streaming token...");
+        assert_eq!(d1["working"], true);
+        assert_eq!(d1["lifecycle"], "live");
+        assert_eq!(d1["engine_mode"], "structured");
+        assert!(d1.get("cleared_at_ms").is_none());
+
+        // Same fingerprint with no new items returns `delta: None`.
+        let fp_same = backend
+            .poll_chat_for_feed_with_state(sid, fp1.next_offset, fp1.live_state_fp)
+            .unwrap();
+        assert!(fp_same.delta.is_none());
+
+        // Emitting a pending prompt changes fingerprint -> emits delta carrying `pending_prompt`!
+        sink(StructuredEvent::PermissionRequested {
+            session_id,
+            req: StructuredPendingPrompt {
+                request_id: "req-feed-1".to_owned(),
+                kind: "permission".to_owned(),
+                title: "Run Bash".to_owned(),
+                text: "echo hi".to_owned(),
+                tool_name: "Bash".to_owned(),
+                options: Vec::new(),
+                multi_select: false,
+            },
+        });
+        let fp2 = backend
+            .poll_chat_for_feed_with_state(sid, fp1.next_offset, fp1.live_state_fp)
+            .unwrap();
+        let d2 = fp2.delta.expect("pending_prompt change must emit delta");
+        assert_eq!(d2["pending_prompt"]["request_id"], "req-feed-1");
+
+        // 4. `#103-#19`: Mid-turn `set_model` resets cross-provider `staged_switch.agent_id` to
+        //    active provider (`"claude"`), and idle `set_model` without effort clears stale effort!
+        mgr.journal()
+            .set_staged_switch(
+                session_id,
+                Some(&StagedBotSwitch {
+                    agent_id: "codex".to_owned(),
+                    model: Some("gpt-5.4".to_owned()),
+                    effort: Some("low".to_owned()),
+                    permission_mode: None,
+                    model_label: None,
+                }),
+                unix_ms(),
+            )
+            .unwrap();
+        let mid_turn_model: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "set_model",
+                    "session": sid,
+                    "model": "claude-opus-4-6",
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(mid_turn_model["ok"], true, "{mid_turn_model}");
+        assert_eq!(mid_turn_model["data"]["staged"], true);
+        assert_eq!(
+            mid_turn_model["data"]["staged_switch"]["agent_id"], "claude",
+            "mid-turn set_model must reset staged_switch.agent_id to active provider"
+        );
+        assert!(
+            mid_turn_model["data"]["staged_switch"]["effort"].is_null(),
+            "mid-turn model change without explicit effort must clear stale cross-provider effort"
+        );
+
+        // Idle model switch without effort clears effort on the active session as well as BotStore.
+        drv.idle.store(true, Ordering::Relaxed);
+        mgr.journal()
+            .update_session_options(
+                session_id,
+                krill_proto::bots::FieldPatch::Set("claude-sonnet-4-6".to_owned()),
+                krill_proto::bots::FieldPatch::Set("high".to_owned()),
+                None,
+                krill_proto::bots::FieldPatch::Unchanged,
+                unix_ms(),
+            )
+            .unwrap();
+        let idle_switch: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "set_model",
+                    "session": sid,
+                    "model": "claude-haiku-4-5",
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(idle_switch["ok"], true, "{idle_switch}");
+        assert!(idle_switch["data"]["effort"].is_null());
+        assert_eq!(
+            mgr.journal()
+                .get_session(session_id)
+                .unwrap()
+                .unwrap()
+                .effort,
+            None,
+            "idle model change without explicit effort must clear stale effort on active session"
+        );
+
+        // 5. `#103-#13`: `composer_status::read` skips scanning binary SQLite `bot-chats.db`!
+        let fake_snap = krill_proto::agent_history::ChatPollSnapshot {
+            bound: true,
+            agent: "claude".to_owned(),
+            session_id: format!("bot-chat-journal:{sid}"),
+            transcript_path: dir
+                .join("bots")
+                .join("bot-chats.db")
+                .to_string_lossy()
+                .into_owned(),
+            ..Default::default()
+        };
+        let ctx = backend.composer_context(sid).unwrap();
+        let raw_status = super::composer_status::read(&fake_snap, &ctx).unwrap();
+        assert!(
+            raw_status["model"].is_null(),
+            "composer_status::read must skip binary SQLite journal files: {raw_status}"
+        );
+
+        // 6. `#106-#6`: `AtRest` PTY-fallback (`agy`) bot session succeeds on `set_model` &
+        //    `set_effort` via journal + BotStore instead of failing on `pid == 0`!
+        let BotRpcResponse::Bot(agy_bot) = mgr.handle_rpc(
+            &registry,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "Speedwagon".to_owned(),
+                agent_id: "agy".to_owned(),
+                description: "PTY fallback".to_owned(),
+                emoji: None,
+                avatar: None,
+                model: None,
+                effort: None,
+                permission_mode: Some(Permission::Yolo),
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) else {
+            panic!("expected agy Bot");
+        };
+        let agy_sid = mgr
+            .create_at_rest_bot_session(
+                &registry,
+                &agy_bot,
+                None,
+                krill_proto::bots::BotSessionKind::Home,
+                None,
+                None,
+                unix_ms(),
+            )
+            .unwrap();
+        let agy_rec = mgr.journal().get_session(agy_sid).unwrap().unwrap();
+        assert_eq!(agy_rec.engine_mode, BotEngineMode::Pty);
+        assert_eq!(agy_rec.lifecycle, BotSessionLifecycle::AtRest);
+
+        let agy_model_res: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "set_model",
+                    "session": agy_sid.0,
+                    "model": "gemini-4-carbon",
+                    "effort": "high",
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(agy_model_res["ok"], true, "{agy_model_res}");
+        assert_eq!(agy_model_res["data"]["applied"], true);
+        let agy_effort_res: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "set_effort",
+                    "session": agy_sid.0,
+                    "effort": "medium",
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(agy_effort_res["ok"], true, "{agy_effort_res}");
+        assert_eq!(agy_effort_res["data"]["applied"], true);
+        let agy_rec_after = mgr.journal().get_session(agy_sid).unwrap().unwrap();
+        assert_eq!(agy_rec_after.model.as_deref(), Some("gemini-4-carbon"));
+        assert_eq!(agy_rec_after.effort.as_deref(), Some("medium"));
+        let agy_bot_after = mgr.store().get_bot(&agy_bot.id).unwrap().unwrap();
+        assert_eq!(agy_bot_after.model.as_deref(), Some("gemini-4-carbon"));
+        assert_eq!(agy_bot_after.effort.as_deref(), Some("medium"));
+
+        // 7. `#103-#5` via mobile RPC `bots.chat.open` on AtRest session keeps exact SessionId.
+        let open_res: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.chat.open",
+                    "bot_id": agy_bot.id.as_str(),
+                    "session_id": agy_sid.0,
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(open_res["ok"], true, "{open_res}");
+        assert_eq!(open_res["data"]["session_id"], agy_sid.0);
+
+        mgr.shutdown();
         drop(registry);
         fs::remove_dir_all(&dir).ok();
     }

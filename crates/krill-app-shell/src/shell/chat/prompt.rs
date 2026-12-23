@@ -530,7 +530,7 @@ impl Shell {
                     let stayed_working = this
                         .update(cx, |this, cx| {
                             if this.chat_prompt_transport_current(&origin)
-                                && this.session_agent_state(&task_key.0, task_key.1, cx)
+                                && this.effective_chat_agent_state(&task_key, cx)
                                     == krill_proto::control::AgentState::Working
                             {
                                 this.mark_pending_prompt_queued(&task_key, pending_id, cx);

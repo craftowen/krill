@@ -594,7 +594,7 @@ impl Shell {
                             if !log.expanded_replies.remove(&abs_idx) {
                                 log.expanded_replies.insert(abs_idx);
                             }
-                            log.revision = log.revision.wrapping_add(1);
+                            log.bump_layout_revision();
                             cx.notify();
                         }
                     })),
@@ -4929,7 +4929,7 @@ impl Shell {
                     this.chat.open_memory_notes.insert((key.clone(), at_ms));
                 }
                 if let Some(log) = this.chat.logs.get_mut(&key) {
-                    log.revision = log.revision.wrapping_add(1);
+                    log.bump_layout_revision();
                 }
                 cx.notify();
             }));
@@ -5571,19 +5571,20 @@ impl Shell {
             self.recompute_chat_find(&key);
         }
 
-        let (bound, revision, epoch, display_feed, live_reasoning_expanded) =
+        let (bound, layout_revision, epoch, binding_epoch, display_feed, live_reasoning_expanded) =
             match self.chat.logs.get_mut(&key) {
                 Some(log) => {
                     let feed = log.display_feed();
                     (
                         log.bound,
-                        log.revision,
+                        log.layout_revision,
                         log.epoch,
+                        log.binding_epoch,
                         feed,
                         log.live_reasoning_expanded,
                     )
                 }
-                None => (false, 0, 0, work_run::DisplayFeed::empty(), false),
+                None => (false, 0, 0, 0, work_run::DisplayFeed::empty(), false),
             };
         let live_activity = show_live_tail.then(|| {
             let mut activity = work_run::describe_live_activity(&display_feed, stop_cooling_down);
@@ -5611,6 +5612,19 @@ impl Shell {
 
         for answer_key in display_feed.question_other_keys() {
             self.ensure_question_other_input(&key, answer_key, window, cx);
+        }
+        if let Some(prompt) = self
+            .bot_chat_state(&key)
+            .and_then(|st| st.pending_prompt.clone())
+            && Self::structured_prompt_is_question(&prompt)
+        {
+            self.ensure_structured_prompt_input(
+                &key,
+                &prompt.request_id,
+                !prompt.options.is_empty(),
+                window,
+                cx,
+            );
         }
 
         let pending_slice = self
@@ -6044,12 +6058,20 @@ impl Shell {
                     &display_feed,
                     tail_len,
                     tail_rev,
-                    revision,
+                    layout_revision,
                     epoch,
+                    binding_epoch,
                     owner,
                 )
             });
-            let list_state = list.sync(&display_feed, tail_len, tail_rev, revision, epoch);
+            let list_state = list.sync(
+                &display_feed,
+                tail_len,
+                tail_rev,
+                layout_revision,
+                epoch,
+                binding_epoch,
+            );
             following_tail = list_state.is_following_tail();
             self.trigger_load_earlier_if_near_top(pane, &key, cx);
             let owner = cx.weak_entity();
@@ -6470,7 +6492,7 @@ impl Shell {
                 let log = this.chat.logs.entry(mode_key.clone()).or_default();
                 log.detailed_view = !log.detailed_view;
                 log.more_actions = None;
-                log.revision = log.revision.wrapping_add(1);
+                log.bump_layout_revision();
                 cx.notify();
             }));
         let can_close_pane = is_split && !self.is_bot_home_pane(pane);
@@ -6708,8 +6730,10 @@ impl Shell {
                     let w = bounds.size.width;
                     weak.update(cx, |this, cx| {
                         let prev = this.chat.pane_widths.get(&pane).copied();
-                        let crossed =
-                            prev.is_none_or(|p| (p <= gpui::px(360.)) != (w <= gpui::px(360.)));
+                        let crossed = prev.is_none_or(|p| {
+                            (p <= gpui::px(360.)) != (w <= gpui::px(360.))
+                                || (p <= gpui::px(460.)) != (w <= gpui::px(460.))
+                        });
                         if prev != Some(w) {
                             this.chat.pane_widths.insert(pane, w);
                             if crossed {
@@ -6958,8 +6982,17 @@ impl Shell {
             .into_any_element()
     }
 
+    pub(super) fn structured_prompt_is_question(
+        prompt: &krill_proto::bots::BotPendingPromptRequest,
+    ) -> bool {
+        prompt.kind.eq_ignore_ascii_case("question")
+            || prompt.kind.eq_ignore_ascii_case("ask")
+            || (!prompt.options.is_empty() && !prompt.kind.eq_ignore_ascii_case("permission"))
+    }
+
     /// Inline structured permission/question prompt card rendered from
     /// `BotChatStateSnapshot.pending_prompt` (`RespondBotStructuredPrompt`, `v0.5.20`).
+    #[inline(never)]
     pub(super) fn render_structured_pending_prompt_card(
         &self,
         pane: super::super::PaneId,
@@ -6969,9 +7002,7 @@ impl Shell {
     ) -> AnyElement {
         let palette = ui::palette(cx);
         let pid = pane.get();
-        let is_question = prompt.kind.eq_ignore_ascii_case("question")
-            || prompt.kind.eq_ignore_ascii_case("ask")
-            || (!prompt.options.is_empty() && !prompt.kind.eq_ignore_ascii_case("permission"));
+        let is_question = Self::structured_prompt_is_question(prompt);
         let border_color = if is_question {
             palette.agent_question.opacity(0.65)
         } else {
@@ -7059,176 +7090,347 @@ impl Shell {
             );
         }
 
-        if prompt.options.is_empty() {
-            let approve_key = key.clone();
-            let approve_req_id = prompt.request_id.clone();
-            let deny_key = key.clone();
-            let deny_req_id = prompt.request_id.clone();
-            card = card.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new(SharedString::from(format!(
-                            "chat-structured-prompt-approve-{pid}"
-                        )))
-                        .debug_selector(|| "chat-structured-prompt-approve".into())
-                        .label(ctext::STRUCTURED_PROMPT_APPROVE.get())
-                        .primary()
-                        .small()
-                        .disabled(pending)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.respond_bot_structured_prompt(
-                                &approve_key,
-                                approve_req_id.clone(),
-                                true,
-                                None,
-                                Vec::new(),
-                                cx,
-                            );
-                        })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!(
-                            "chat-structured-prompt-deny-{pid}"
-                        )))
-                        .debug_selector(|| "chat-structured-prompt-deny".into())
-                        .label(ctext::STRUCTURED_PROMPT_DENY.get())
-                        .ghost()
-                        .small()
-                        .disabled(pending)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.respond_bot_structured_prompt(
-                                &deny_key,
-                                deny_req_id.clone(),
-                                false,
-                                None,
-                                Vec::new(),
-                                cx,
-                            );
-                        })),
-                    ),
-            );
+        let answer_input = is_question
+            .then(|| {
+                self.chat
+                    .bot_structured_prompt_inputs
+                    .get(&(key.clone(), prompt.request_id.clone()))
+                    .cloned()
+            })
+            .flatten();
+        let answer_empty = answer_input
+            .as_ref()
+            .is_none_or(|input| input.read(cx).value().trim().is_empty());
+
+        let actions = if prompt.options.is_empty() && is_question {
+            self.render_structured_prompt_freeform_actions(
+                pane,
+                key,
+                &prompt.request_id,
+                answer_input.as_ref(),
+                answer_empty,
+                pending,
+                cx,
+            )
+        } else if prompt.options.is_empty() {
+            Self::render_structured_prompt_approval_actions(
+                pane,
+                key,
+                &prompt.request_id,
+                pending,
+                cx,
+            )
         } else if prompt.multi_select {
-            let selected_set = self
-                .chat
-                .bot_structured_prompt_selected
-                .get(&(key.clone(), prompt.request_id.clone()))
-                .cloned()
-                .unwrap_or_default();
-            let mut opts_row = div().w_full().min_w_0().flex().flex_wrap().gap_1p5();
-            for (idx, opt) in prompt.options.iter().enumerate() {
-                let is_checked = selected_set.contains(&idx);
-                let toggle_key = key.clone();
-                let req_id = prompt.request_id.clone();
-                let label = opt.label.clone();
-                let mut btn = Button::new(SharedString::from(format!(
-                    "chat-structured-prompt-opt-{pid}-{idx}"
-                )))
-                .debug_selector(move || format!("chat-structured-prompt-option-{idx}"))
-                .disabled(pending)
-                .small()
-                .label(label);
-                btn = if is_checked {
-                    btn.primary()
-                } else {
-                    btn.outline()
-                };
-                opts_row = opts_row.child(btn.on_click(cx.listener(move |this, _, _, cx| {
-                    this.toggle_bot_structured_prompt_option(&toggle_key, &req_id, idx, cx);
-                })));
-            }
-            let selected_labels: Vec<String> = prompt
-                .options
-                .iter()
-                .enumerate()
-                .filter(|(idx, _)| selected_set.contains(idx))
-                .map(|(_, opt)| opt.label.clone())
-                .collect();
-            let submit_key = key.clone();
-            let submit_req_id = prompt.request_id.clone();
-            let deny_key = key.clone();
-            let deny_req_id = prompt.request_id.clone();
-            card = card.child(opts_row).child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new(SharedString::from(format!(
-                            "chat-structured-prompt-submit-{pid}"
-                        )))
-                        .debug_selector(|| "chat-structured-prompt-submit".into())
-                        .label(ctext::STRUCTURED_PROMPT_SUBMIT.get())
-                        .primary()
-                        .small()
-                        .disabled(pending || selected_labels.is_empty())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let joined = selected_labels.join(", ");
-                            this.respond_bot_structured_prompt(
-                                &submit_key,
-                                submit_req_id.clone(),
-                                true,
-                                Some(joined),
-                                selected_labels.clone(),
-                                cx,
-                            );
-                        })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!(
-                            "chat-structured-prompt-deny-{pid}"
-                        )))
-                        .debug_selector(|| "chat-structured-prompt-deny".into())
-                        .label(ctext::STRUCTURED_PROMPT_DENY.get())
-                        .ghost()
-                        .small()
-                        .disabled(pending)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.respond_bot_structured_prompt(
-                                &deny_key,
-                                deny_req_id.clone(),
-                                false,
-                                None,
-                                Vec::new(),
-                                cx,
-                            );
-                        })),
-                    ),
-            );
+            self.render_structured_prompt_multi_select_actions(
+                pane,
+                key,
+                prompt,
+                answer_input.as_ref(),
+                answer_empty,
+                pending,
+                cx,
+            )
         } else {
-            let mut opts_row = div().w_full().min_w_0().flex().flex_wrap().gap_1p5();
-            for (idx, opt) in prompt.options.iter().enumerate() {
-                let answer_key = key.clone();
-                let req_id = prompt.request_id.clone();
-                let label = opt.label.clone();
-                let mut btn = Button::new(SharedString::from(format!(
-                    "chat-structured-prompt-opt-{pid}-{idx}"
-                )))
-                .debug_selector(move || format!("chat-structured-prompt-option-{idx}"))
-                .disabled(pending)
+            self.render_structured_prompt_single_select_actions(
+                pane,
+                key,
+                prompt,
+                answer_input.as_ref(),
+                answer_empty,
+                pending,
+                cx,
+            )
+        };
+        card = card.child(actions);
+
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .justify_center()
+            .px_3()
+            .pb_1()
+            .child(card)
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared input widget helper extracted with #[inline(never)] to keep GPUI render stack frames small"
+    )]
+    fn render_structured_prompt_answer_input(
+        &self,
+        pane: super::super::PaneId,
+        key: &ChatKey,
+        request_id: &str,
+        input: &gpui::Entity<gpui_component::input::InputState>,
+        selector: &'static str,
+        submit_selected: Vec<String>,
+        pending: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = ui::palette(cx);
+        let pid = pane.get();
+        let click_input = input.clone();
+        let esc_input = input.clone();
+        let enter_input = input.clone();
+        let enter_key = key.clone();
+        let enter_req_id = request_id.to_owned();
+        let is_primary_pane = self.is_primary_chat_pane_for_key(pane, key, cx);
+        let input_inner = if is_primary_pane {
+            gpui_component::input::Input::new(input)
                 .small()
-                .label(label.clone());
-                btn = if idx == 0 {
-                    btn.primary()
+                .into_any_element()
+        } else {
+            let (val, placeholder) = {
+                let state = input.read(cx);
+                (
+                    state.value().to_string(),
+                    state.presentation().placeholder().clone(),
+                )
+            };
+            let val_empty = val.is_empty();
+            let slot_down = input.clone();
+            let slot_click = input.clone();
+            div()
+                .id(SharedString::from(format!(
+                    "chat-structured-prompt-slot-{pid}"
+                )))
+                .debug_selector(|| "chat-structured-prompt-slot".into())
+                .role(gpui::Role::Button)
+                .w_full()
+                .min_w_0()
+                .h_7()
+                .px_2()
+                .rounded(ui::RADIUS_SM)
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.background)
+                .flex()
+                .items_center()
+                .cursor_text()
+                .text_size(ui::TEXT_SM)
+                .text_color(if val_empty {
+                    palette.muted_foreground
                 } else {
-                    btn.outline()
-                };
-                opts_row = opts_row.child(btn.on_click(cx.listener(move |this, _, _, cx| {
+                    palette.foreground
+                })
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.focus_chat_pane_for_input(pane, cx);
+                        slot_down.update(cx, |state, cx| state.focus(window, cx));
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.focus_chat_pane_for_input(pane, cx);
+                    slot_click.update(cx, |state, cx| state.focus(window, cx));
+                    cx.notify();
+                    cx.stop_propagation();
+                }))
+                .child(div().min_w_0().truncate().child(if val_empty {
+                    placeholder
+                } else {
+                    SharedString::from(val)
+                }))
+                .into_any_element()
+        };
+        div()
+            .id(SharedString::from(format!(
+                "chat-structured-prompt-input-wrap-{pid}"
+            )))
+            .debug_selector(move || selector.into())
+            .flex_1()
+            .min_w_0()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    if this.layout.focused() != Some(pane) {
+                        this.change(false, cx, |l| l.focus(pane));
+                        this.files.refocus = false;
+                    }
+                    if !gpui::Focusable::focus_handle(click_input.read(cx), cx).is_focused(window) {
+                        click_input.update(cx, |state, cx| state.focus(window, cx));
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+            .on_key_down(cx.listener(move |_, e: &gpui::KeyDownEvent, window, cx| {
+                if e.keystroke.key == "escape"
+                    && !e.keystroke.modifiers.modified()
+                    && krill_app_core::jump::entity_input_is_composing(&esc_input, window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_action(cx.listener(
+                move |this, action: &gpui_component::input::Enter, window, cx| {
+                    if pending
+                        || action.secondary
+                        || action.shift
+                        || krill_app_core::jump::entity_input_is_composing(&enter_input, window, cx)
+                    {
+                        return;
+                    }
+                    let raw = enter_input.read(cx).value().to_string();
+                    let trimmed = raw.trim().to_owned();
+                    if trimmed.is_empty() && submit_selected.is_empty() {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    let (answer, options) = if submit_selected.is_empty() {
+                        (Some(trimmed), Vec::new())
+                    } else if trimmed.is_empty() {
+                        (Some(submit_selected.join(", ")), submit_selected.clone())
+                    } else {
+                        let mut combined = submit_selected.clone();
+                        combined.push(trimmed);
+                        (Some(combined.join(", ")), submit_selected.clone())
+                    };
                     this.respond_bot_structured_prompt(
-                        &answer_key,
-                        req_id.clone(),
+                        &enter_key,
+                        enter_req_id.clone(),
                         true,
-                        Some(label.clone()),
-                        vec![label.clone()],
+                        answer,
+                        options,
                         cx,
                     );
-                })));
-            }
-            let deny_key = key.clone();
-            let deny_req_id = prompt.request_id.clone();
-            opts_row = opts_row.child(
+                },
+            ))
+            .child(input_inner)
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "free-form action row extracted with #[inline(never)] to keep GPUI render stack frames small"
+    )]
+    fn render_structured_prompt_freeform_actions(
+        &self,
+        pane: super::super::PaneId,
+        key: &ChatKey,
+        request_id: &str,
+        answer_input: Option<&gpui::Entity<gpui_component::input::InputState>>,
+        answer_empty: bool,
+        pending: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pid = pane.get();
+        let submit_key = key.clone();
+        let submit_req_id = request_id.to_owned();
+        let submit_input = answer_input.cloned();
+        let deny_key = key.clone();
+        let deny_req_id = request_id.to_owned();
+        let mut row = div().w_full().min_w_0().flex().items_center().gap_1p5();
+        if let Some(input) = answer_input {
+            row = row.child(self.render_structured_prompt_answer_input(
+                pane,
+                key,
+                request_id,
+                input,
+                "chat-structured-prompt-input",
+                Vec::new(),
+                pending,
+                cx,
+            ));
+        }
+        row.child(
+            Button::new(SharedString::from(format!(
+                "chat-structured-prompt-submit-{pid}"
+            )))
+            .debug_selector(|| "chat-structured-prompt-submit".into())
+            .label(ctext::STRUCTURED_PROMPT_SUBMIT.get())
+            .primary()
+            .small()
+            .disabled(pending || answer_empty)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let text = submit_input
+                    .as_ref()
+                    .map(|inp| {
+                        inp.update(cx, |state, cx| {
+                            gpui::EntityInputHandler::unmark_text(state, window, cx);
+                        });
+                        inp.read(cx).value().trim().to_owned()
+                    })
+                    .unwrap_or_default();
+                if text.is_empty() {
+                    return;
+                }
+                this.respond_bot_structured_prompt(
+                    &submit_key,
+                    submit_req_id.clone(),
+                    true,
+                    Some(text),
+                    Vec::new(),
+                    cx,
+                );
+            })),
+        )
+        .child(
+            Button::new(SharedString::from(format!(
+                "chat-structured-prompt-deny-{pid}"
+            )))
+            .debug_selector(|| "chat-structured-prompt-deny".into())
+            .label(ctext::STRUCTURED_PROMPT_DENY.get())
+            .ghost()
+            .small()
+            .disabled(pending)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.respond_bot_structured_prompt(
+                    &deny_key,
+                    deny_req_id.clone(),
+                    false,
+                    None,
+                    Vec::new(),
+                    cx,
+                );
+            })),
+        )
+        .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_structured_prompt_approval_actions(
+        pane: super::super::PaneId,
+        key: &ChatKey,
+        request_id: &str,
+        pending: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pid = pane.get();
+        let approve_key = key.clone();
+        let approve_req_id = request_id.to_owned();
+        let deny_key = key.clone();
+        let deny_req_id = request_id.to_owned();
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                Button::new(SharedString::from(format!(
+                    "chat-structured-prompt-approve-{pid}"
+                )))
+                .debug_selector(|| "chat-structured-prompt-approve".into())
+                .label(ctext::STRUCTURED_PROMPT_APPROVE.get())
+                .primary()
+                .small()
+                .disabled(pending)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.respond_bot_structured_prompt(
+                        &approve_key,
+                        approve_req_id.clone(),
+                        true,
+                        None,
+                        Vec::new(),
+                        cx,
+                    );
+                })),
+            )
+            .child(
                 Button::new(SharedString::from(format!(
                     "chat-structured-prompt-deny-{pid}"
                 )))
@@ -7247,19 +7449,283 @@ impl Shell {
                         cx,
                     );
                 })),
-            );
-            card = card.child(opts_row);
-        }
+            )
+            .into_any_element()
+    }
 
-        div()
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "multi-select action row extracted with #[inline(never)] to keep GPUI render stack frames small"
+    )]
+    fn render_structured_prompt_multi_select_actions(
+        &self,
+        pane: super::super::PaneId,
+        key: &ChatKey,
+        prompt: &krill_proto::bots::BotPendingPromptRequest,
+        answer_input: Option<&gpui::Entity<gpui_component::input::InputState>>,
+        answer_empty: bool,
+        pending: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pid = pane.get();
+        let selected_set = self
+            .chat
+            .bot_structured_prompt_selected
+            .get(&(key.clone(), prompt.request_id.clone()))
+            .cloned()
+            .unwrap_or_default();
+        let mut opts_row = div().w_full().min_w_0().flex().flex_wrap().gap_1p5();
+        for (idx, opt) in prompt.options.iter().enumerate() {
+            let is_checked = selected_set.contains(&idx);
+            let toggle_key = key.clone();
+            let req_id = prompt.request_id.clone();
+            let label = opt.label.clone();
+            let mut btn = Button::new(SharedString::from(format!(
+                "chat-structured-prompt-opt-{pid}-{idx}"
+            )))
+            .debug_selector(move || format!("chat-structured-prompt-option-{idx}"))
+            .disabled(pending)
+            .small()
+            .label(label);
+            btn = if is_checked {
+                btn.primary()
+            } else {
+                btn.outline()
+            };
+            opts_row = opts_row.child(btn.on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_bot_structured_prompt_option(&toggle_key, &req_id, idx, cx);
+            })));
+        }
+        let selected_labels: Vec<String> = prompt
+            .options
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| selected_set.contains(idx))
+            .map(|(_, opt)| opt.label.clone())
+            .collect();
+        let submit_key = key.clone();
+        let submit_req_id = prompt.request_id.clone();
+        let submit_input = answer_input.cloned();
+        let deny_key = key.clone();
+        let deny_req_id = prompt.request_id.clone();
+        let mut col = div()
             .w_full()
             .min_w_0()
             .flex()
-            .justify_center()
-            .px_3()
-            .pb_1()
-            .child(card)
-            .into_any_element()
+            .flex_col()
+            .gap_2()
+            .child(opts_row);
+        if let Some(input) = answer_input {
+            col = col.child(div().w_full().min_w_0().flex().items_center().child(
+                self.render_structured_prompt_answer_input(
+                    pane,
+                    key,
+                    &prompt.request_id,
+                    input,
+                    "chat-structured-prompt-custom-input",
+                    selected_labels.clone(),
+                    pending,
+                    cx,
+                ),
+            ));
+        }
+        col.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new(SharedString::from(format!(
+                        "chat-structured-prompt-submit-{pid}"
+                    )))
+                    .debug_selector(|| "chat-structured-prompt-submit".into())
+                    .label(ctext::STRUCTURED_PROMPT_SUBMIT.get())
+                    .primary()
+                    .small()
+                    .disabled(pending || (selected_labels.is_empty() && answer_empty))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let custom = submit_input
+                            .as_ref()
+                            .map(|inp| {
+                                inp.update(cx, |state, cx| {
+                                    gpui::EntityInputHandler::unmark_text(state, window, cx);
+                                });
+                                inp.read(cx).value().trim().to_owned()
+                            })
+                            .unwrap_or_default();
+                        if selected_labels.is_empty() && custom.is_empty() {
+                            return;
+                        }
+                        let joined = if custom.is_empty() {
+                            selected_labels.join(", ")
+                        } else if selected_labels.is_empty() {
+                            custom
+                        } else {
+                            let mut all = selected_labels.clone();
+                            all.push(custom);
+                            all.join(", ")
+                        };
+                        this.respond_bot_structured_prompt(
+                            &submit_key,
+                            submit_req_id.clone(),
+                            true,
+                            Some(joined),
+                            selected_labels.clone(),
+                            cx,
+                        );
+                    })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!(
+                        "chat-structured-prompt-deny-{pid}"
+                    )))
+                    .debug_selector(|| "chat-structured-prompt-deny".into())
+                    .label(ctext::STRUCTURED_PROMPT_DENY.get())
+                    .ghost()
+                    .small()
+                    .disabled(pending)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.respond_bot_structured_prompt(
+                            &deny_key,
+                            deny_req_id.clone(),
+                            false,
+                            None,
+                            Vec::new(),
+                            cx,
+                        );
+                    })),
+                ),
+        )
+        .into_any_element()
+    }
+
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "single-select action row extracted with #[inline(never)] to keep GPUI render stack frames small"
+    )]
+    fn render_structured_prompt_single_select_actions(
+        &self,
+        pane: super::super::PaneId,
+        key: &ChatKey,
+        prompt: &krill_proto::bots::BotPendingPromptRequest,
+        answer_input: Option<&gpui::Entity<gpui_component::input::InputState>>,
+        answer_empty: bool,
+        pending: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pid = pane.get();
+        let mut opts_row = div().w_full().min_w_0().flex().flex_wrap().gap_1p5();
+        for (idx, opt) in prompt.options.iter().enumerate() {
+            let answer_key = key.clone();
+            let req_id = prompt.request_id.clone();
+            let label = opt.label.clone();
+            let mut btn = Button::new(SharedString::from(format!(
+                "chat-structured-prompt-opt-{pid}-{idx}"
+            )))
+            .debug_selector(move || format!("chat-structured-prompt-option-{idx}"))
+            .disabled(pending)
+            .small()
+            .label(label.clone());
+            btn = if idx == 0 {
+                btn.primary()
+            } else {
+                btn.outline()
+            };
+            opts_row = opts_row.child(btn.on_click(cx.listener(move |this, _, _, cx| {
+                this.respond_bot_structured_prompt(
+                    &answer_key,
+                    req_id.clone(),
+                    true,
+                    Some(label.clone()),
+                    vec![label.clone()],
+                    cx,
+                );
+            })));
+        }
+        let deny_key = key.clone();
+        let deny_req_id = prompt.request_id.clone();
+        opts_row = opts_row.child(
+            Button::new(SharedString::from(format!(
+                "chat-structured-prompt-deny-{pid}"
+            )))
+            .debug_selector(|| "chat-structured-prompt-deny".into())
+            .label(ctext::STRUCTURED_PROMPT_DENY.get())
+            .ghost()
+            .small()
+            .disabled(pending)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.respond_bot_structured_prompt(
+                    &deny_key,
+                    deny_req_id.clone(),
+                    false,
+                    None,
+                    Vec::new(),
+                    cx,
+                );
+            })),
+        );
+        let mut col = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(opts_row);
+        if let Some(input) = answer_input {
+            let custom_key = key.clone();
+            let custom_req_id = prompt.request_id.clone();
+            let custom_input = input.clone();
+            col = col.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(self.render_structured_prompt_answer_input(
+                        pane,
+                        key,
+                        &prompt.request_id,
+                        input,
+                        "chat-structured-prompt-custom-input",
+                        Vec::new(),
+                        pending,
+                        cx,
+                    ))
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "chat-structured-prompt-custom-submit-{pid}"
+                        )))
+                        .debug_selector(|| "chat-structured-prompt-custom-submit".into())
+                        .label(ctext::STRUCTURED_PROMPT_SUBMIT.get())
+                        .outline()
+                        .small()
+                        .disabled(pending || answer_empty)
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                custom_input.update(cx, |state, cx| {
+                                    gpui::EntityInputHandler::unmark_text(state, window, cx);
+                                });
+                                let text = custom_input.read(cx).value().trim().to_owned();
+                                if text.is_empty() {
+                                    return;
+                                }
+                                this.respond_bot_structured_prompt(
+                                    &custom_key,
+                                    custom_req_id.clone(),
+                                    true,
+                                    Some(text),
+                                    Vec::new(),
+                                    cx,
+                                );
+                            },
+                        )),
+                    ),
+            );
+        }
+        col.into_any_element()
     }
 
     /// Orca `NativeChatDividerRow.tsx`: thin 1px `border` rules on both sides + quiet `12px`
@@ -7768,7 +8234,7 @@ impl Shell {
                         .question_batch_step
                         .insert(prev_key.clone(), step_idx.saturating_sub(1));
                     if let Some(log) = this.chat.logs.get_mut(&prev_key.0) {
-                        log.revision = log.revision.wrapping_add(1);
+                        log.bump_layout_revision();
                     }
                     cx.notify();
                 })),
@@ -7789,7 +8255,7 @@ impl Shell {
                         .question_batch_step
                         .insert(next_key.clone(), (step_idx + 1).min(total - 1));
                     if let Some(log) = this.chat.logs.get_mut(&next_key.0) {
-                        log.revision = log.revision.wrapping_add(1);
+                        log.bump_layout_revision();
                     }
                     cx.notify();
                 })),
@@ -7857,7 +8323,7 @@ impl Shell {
                                             .question_batch_step
                                             .insert(pick_key.clone(), step_idx + 1);
                                         if let Some(log) = this.chat.logs.get_mut(&pick_key.0) {
-                                            log.revision = log.revision.wrapping_add(1);
+                                            log.bump_layout_revision();
                                         }
                                     }
                                 }
@@ -7950,7 +8416,7 @@ impl Shell {
                             .question_batch_step
                             .insert(skip_key.clone(), step_idx + 1);
                         if let Some(log) = this.chat.logs.get_mut(&skip_key.0) {
-                            log.revision = log.revision.wrapping_add(1);
+                            log.bump_layout_revision();
                         }
                         cx.notify();
                     } else if let Some(answers) =
@@ -7993,7 +8459,7 @@ impl Shell {
                             .question_batch_step
                             .insert(submit_key.clone(), step_idx + 1);
                         if let Some(log) = this.chat.logs.get_mut(&submit_key.0) {
-                            log.revision = log.revision.wrapping_add(1);
+                            log.bump_layout_revision();
                         }
                         cx.notify();
                     } else if let Some(answers) =
@@ -8326,7 +8792,7 @@ impl Shell {
                                         super::BotCardResolution::Dismissed,
                                     );
                                     if let Some(log) = this.chat.logs.get_mut(&dismiss_key.0) {
-                                        log.revision = log.revision.wrapping_add(1);
+                                        log.bump_layout_revision();
                                     }
                                     cx.notify();
                                 },
@@ -8412,7 +8878,7 @@ impl Shell {
                                         super::BotCardResolution::Dismissed,
                                     );
                                     if let Some(log) = this.chat.logs.get_mut(&dismiss_key.0) {
-                                        log.revision = log.revision.wrapping_add(1);
+                                        log.bump_layout_revision();
                                     }
                                     cx.notify();
                                 },
@@ -8582,7 +9048,7 @@ impl Shell {
                                         super::BotCardResolution::Dismissed,
                                     );
                                     if let Some(log) = this.chat.logs.get_mut(&dismiss_key.0) {
-                                        log.revision = log.revision.wrapping_add(1);
+                                        log.bump_layout_revision();
                                     }
                                     cx.notify();
                                 },

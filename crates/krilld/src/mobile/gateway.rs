@@ -23,12 +23,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub(super) const MAX_PENDING: usize = 12;
 pub(super) const MAX_CONNECTIONS: usize = 24;
 const STACK: usize = 128 * 1024;
-/// Worker stack for snapshot, account, and bot RPC threads (`mobile-ipc` and `mobile-rpc`).
-/// Debug builds of nested `serde_json` deserialization exceed 512 KiB on bot RPCs.
-#[cfg(debug_assertions)]
+/// Worker stack for snapshot, account, and bot RPC threads (`mobile-ipc`, `mobile-rpc`,
+/// and `mobile-feed`). Nested `serde_json` deserialization inside `BotsManager::dispatch_rpc`
+/// can exceed 512 KiB in both debug and release builds on bot RPCs.
 pub(super) const RPC_STACK: usize = 1024 * 1024;
-#[cfg(not(debug_assertions))]
-pub(super) const RPC_STACK: usize = 512 * 1024;
 pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
 /// 수락부터 인증 응답까지의 전체 예산(직접·릴레이 공통). 휴대폰은 앱 복귀 직후 셀룰러가 깨어나는 동안
 /// 소켓 열기에만 4.6초가 걸린 적이 있어(실측 진단 이벤트) 5초로는 챌린지에 답할 시간이 남지 않았다.

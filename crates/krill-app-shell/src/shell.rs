@@ -765,7 +765,11 @@ pub struct Shell {
     layout_loading: bool,
     restore_session: Option<(krill_app_core::hosts::HostId, krill_proto::SessionId)>,
     pub(super) restore_session_chat: bool,
+    pub(super) restore_session_bot: bool,
     restore_workspace: Option<(krill_app_core::hosts::HostId, PathBuf)>,
+    /// Restored Chat View / bot panes whose PTY attach is deferred until initial `ListBots` settles
+    /// so cold app startup never overwrites `AtRest`/`Structured` bot tabs with `Program::Login`.
+    pub(super) restored_chat_panes_awaiting_bot_probe: std::collections::BTreeSet<PaneId>,
     local_generation: u64,
     ssh_generation: u64,
     orch_snapshot: Arc<krill_proto::orchestration::OrchestrationStore>,
@@ -1602,7 +1606,9 @@ impl Shell {
             layout_loading: path.is_some(),
             restore_session: None,
             restore_session_chat: false,
+            restore_session_bot: false,
             restore_workspace: None,
+            restored_chat_panes_awaiting_bot_probe: std::collections::BTreeSet::new(),
             path,
             saver: persist::Saver::new(cx),
             layout_save_requests,
@@ -1934,17 +1940,17 @@ impl Shell {
                     }
                     _ => {}
                 }
+                this.mark_restored_chat_panes_for_bot_probe();
                 this.sync(cx);
                 this.reconcile_workspace_sessions(cx);
                 this.deduplicate_bot_home_panes(cx);
                 this.sync_diff_workspace(cx);
                 let restore_chat = this.restore_session_chat;
+                let restore_bot = this.restore_session_bot;
                 this.restore_session_chat = false;
+                this.restore_session_bot = false;
                 if let Some((host, session)) = this.restore_session.take() {
-                    this.open_session_on(host, session, cx);
-                    if restore_chat && let Some(pane) = this.layout.focused() {
-                        this.set_pane_chat_view(pane, true, cx);
-                    }
+                    this.open_session_on_inner(host, session, restore_chat, restore_bot, None, cx);
                 }
                 if let Some((host, folder)) = this.restore_workspace.take() {
                     this.open_saved_workspace(host, &folder, cx);
@@ -5703,8 +5709,10 @@ impl Shell {
             if self.is_group_pane(p) {
                 continue; // 멀티 봇 그룹 페이지 칸은 PTY를 만들지 않는다
             }
-            if self.should_skip_pty_attach_for_pane(p, cx) {
-                continue; // AtRest / Structured 봇 채팅은 Chat View에서 PTY에 붙지 않는다
+            if self.should_skip_pty_attach_for_pane(p, cx)
+                || self.should_defer_cold_bot_attach_for_pane(p, cx)
+            {
+                continue; // AtRest / Structured 봇 채팅 또는 초기 ListBots 대기 중 봇·채팅 탭은 PTY에 붙지 않는다
             }
             // 업데이트 health는 로컬 칸 연결로 판정한다. 원격 칸만 보이면 호스트가 꺼졌거나 SSH가 느릴 때
             // 30초 안에 붙지 못해 업데이트가 매번 롤백됐다(설 실기, v0.1.10→0.1.11).
@@ -5827,7 +5835,9 @@ impl Shell {
                     // CHAT-1: Never cold-resume a bot session with `Program::Login` (which would
                     // replace a dead bot agent CLI with a bare login shell). Exited bot Home Chats
                     // resume through `StartBotSession` (`DAEMON-10`) instead.
-                    let is_bot_pane = t.bot_for_pane(pane).is_some()
+                    let is_bot_pane = t.layout.is_bot_pane(pane)
+                        || t.restored_chat_panes_awaiting_bot_probe.contains(&pane)
+                        || t.bot_for_pane(pane).is_some()
                         || want.is_some_and(|w| t.is_bot_bound_session(host, w, cx));
                     let allow_cold_resume = !is_bot_pane
                         && want.is_some_and(|w| {
@@ -6228,6 +6238,7 @@ impl Shell {
                     let bot_ui_rebound = self.rebind_bot_session_ui(&host, old, session);
                     if bot_sidebar_rebound || bot_ui_rebound {
                         self.rebind_chat_session(&host, old, session, &[pane]);
+                        self.on_chat_session_rebound(&host, old, session, cx);
                         self.refresh_bots_for_host(&host, true, cx);
                     }
                 }
@@ -6657,11 +6668,41 @@ impl Shell {
                 .or_else(|| self.live.get(&pane).and_then(|live| live.pane.session()))
             {
                 let host = self.layout.host(pane).clone();
-                self.sidebar.update(cx, |sidebar, cx| {
-                    sidebar.mark_session_exited_on(&host, session, cx);
-                });
-                self.workspace_closing.insert((host.clone(), session));
-                self.close_session_panes(&host, session, close::Policy::Preserve, cx);
+                let is_bot = self.is_bot_bound_session(&host, session, cx)
+                    || self.is_bot_home_pane(pane)
+                    || self.layout.is_bot_pane(pane);
+                let protected = is_bot || self.blocks_session_prune(pane, &host, session, cx);
+                if protected {
+                    let key = (host.clone(), session);
+                    self.live.remove(&pane);
+                    let keep_non_exited = self.is_bot_session_at_rest(&key)
+                        || self.is_bot_session_structured(&key)
+                        || self.expecting_account_replacement(pane, &host, session, cx);
+                    if !keep_non_exited {
+                        self.sidebar.update(cx, |sidebar, cx| {
+                            sidebar.mark_session_exited_on(&host, session, cx);
+                        });
+                    }
+                    if is_bot {
+                        if !self.is_pane_chat_view(pane, cx)
+                            && (self.is_bot_session_at_rest(&key)
+                                || self.is_bot_session_structured(&key))
+                        {
+                            self.set_pane_chat_view(pane, true, cx);
+                        } else {
+                            self.refresh_bot_chat_state(&key, cx);
+                            self.poll_visible_chats(cx);
+                        }
+                        self.refresh_bots_for_host(&host, true, cx);
+                    }
+                    cx.notify();
+                } else {
+                    self.sidebar.update(cx, |sidebar, cx| {
+                        sidebar.mark_session_exited_on(&host, session, cx);
+                    });
+                    self.workspace_closing.insert((host.clone(), session));
+                    self.close_session_panes(&host, session, close::Policy::Preserve, cx);
+                }
             }
             return false;
         }
@@ -7005,7 +7046,7 @@ impl Shell {
             } else if self.chat.finds.contains_key(&key) {
                 self.close_chat_find(&key, window, cx);
                 cx.stop_propagation();
-            } else if self.session_agent_state(&key.0, key.1, cx)
+            } else if self.effective_chat_agent_state(&key, cx)
                 == krill_proto::control::AgentState::Working
                 && self.interrupt_chat_turn(&key, cx)
             {
@@ -7757,9 +7798,22 @@ impl Shell {
         session: krill_proto::SessionId,
         cx: &mut Context<Self>,
     ) {
+        self.open_session_on_inner(host, session, false, false, None, cx);
+    }
+
+    pub(super) fn open_session_on_inner(
+        &mut self,
+        host: krill_app_core::hosts::HostId,
+        session: krill_proto::SessionId,
+        prefer_chat_view: bool,
+        mark_bot_pane: bool,
+        fallback_folder: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         if self.layout_loading {
             self.restore_session = Some((host, session));
-            self.restore_session_chat = false;
+            self.restore_session_chat = prefer_chat_view;
+            self.restore_session_bot = mark_bot_pane;
             return;
         }
         self.dashboard = None;
@@ -7771,7 +7825,9 @@ impl Shell {
             .sidebar
             .read(cx)
             .folder_on(&host, session)
-            .map(std::path::Path::to_path_buf);
+            .map(std::path::Path::to_path_buf)
+            .or(fallback_folder);
+        let used_fallback_folder = folder.is_some();
         if let Some(old) = self.layout.focused() {
             self.commit_ime(old, None, cx);
         }
@@ -7786,25 +7842,50 @@ impl Shell {
                     if l.host(pane) != &host {
                         l.clear_launch(pane);
                     }
-                    l.set_host(pane, host);
+                    l.set_host(pane, host.clone());
                     l.set_session(pane, session);
                 }
             }
-            if let Some(folder) = folder
-                && let Some(pane) = l.focused()
-                && (target.is_none() || l.launch(pane).is_none_or(|launch| launch.cwd.is_empty()))
-            {
-                let mut launch = l.launch(pane).cloned().unwrap_or(Create {
-                    account: None,
-                    program: Program::Login,
-                    cwd: Vec::new(),
-                    cols: pane::SIZE.0,
-                    rows: pane::SIZE.1,
-                });
-                launch.cwd = folder.as_os_str().as_bytes().to_vec();
-                l.set_launch(pane, launch);
+            if let Some(pane) = l.focused() {
+                if prefer_chat_view {
+                    l.set_chat_view(pane, true);
+                }
+                if mark_bot_pane {
+                    l.set_bot_pane(pane, true);
+                }
+                if let Some(folder) = folder
+                    && (target.is_none()
+                        || l.launch(pane).is_none_or(|launch| launch.cwd.is_empty()))
+                {
+                    let mut launch = l.launch(pane).cloned().unwrap_or(Create {
+                        account: None,
+                        program: Program::Login,
+                        cwd: Vec::new(),
+                        cols: pane::SIZE.0,
+                        rows: pane::SIZE.1,
+                    });
+                    launch.cwd = folder.as_os_str().as_bytes().to_vec();
+                    l.set_launch(pane, launch);
+                }
             }
         });
+        if prefer_chat_view && let Some(pane) = self.layout.focused() {
+            self.pane_views.remove(&pane);
+            if self.pane_rename.as_ref().is_some_and(|r| r.pane == pane) {
+                self.pane_rename = None;
+                self.files.refocus = true;
+            }
+            if self.should_skip_pty_attach_for_pane(pane, cx) {
+                self.live.remove(&pane);
+            }
+            let key = (self.layout.host(pane).clone(), session);
+            if self.bound_bot_id_for_chat(&key, cx).is_some() {
+                self.refresh_bot_chat_state(&key, cx);
+            }
+        }
+        if used_fallback_folder {
+            self.sync_diff_workspace(cx);
+        }
         self.sidebar.update(cx, sidebar::Sidebar::reveal_focused);
         // CHAT-7: Do not steal keyboard focus to the hidden terminal (`self.focus`) when opening
         // or re-entering a session whose pane is in Chat view; queue Composer focus instead.
@@ -7822,6 +7903,104 @@ impl Shell {
                 cx.update_window(handle, |_, window, cx| window.focus(&focus, cx))
                     .ok();
             });
+        }
+    }
+
+    pub(super) fn host_bots_probed(&self, host: &krill_app_core::hosts::HostId) -> bool {
+        self.bot_ui.hosts.get(host).is_some_and(|h| h.probed)
+    }
+
+    pub(super) fn should_defer_cold_bot_attach_for_pane(&self, pane: PaneId, cx: &App) -> bool {
+        if self.layout.session(pane).is_none() {
+            return false;
+        }
+        let host = self.layout.host(pane);
+        if self.bot_ui.loaded || self.host_bots_probed(host) {
+            return false;
+        }
+        if self.layout.is_bot_pane(pane) && self.is_pane_chat_view(pane, cx) {
+            return true;
+        }
+        self.restored_chat_panes_awaiting_bot_probe.contains(&pane)
+    }
+
+    pub(super) fn mark_restored_chat_panes_for_bot_probe(&mut self) {
+        self.restored_chat_panes_awaiting_bot_probe.clear();
+        if self.bot_ui.loaded {
+            return;
+        }
+        for tab_idx in 0..self.layout.tabs().len() {
+            for pane in self.layout.tab_panes(tab_idx) {
+                if self.layout.session(pane).is_none()
+                    || self.layout.file(pane).is_some()
+                    || self.is_group_pane(pane)
+                {
+                    continue;
+                }
+                let host = self.layout.host(pane);
+                if self.host_bots_probed(host) {
+                    continue;
+                }
+                if self.layout.is_bot_pane(pane) || self.layout.chat_view(pane) == Some(true) {
+                    self.restored_chat_panes_awaiting_bot_probe.insert(pane);
+                }
+            }
+        }
+    }
+
+    pub(super) fn reconcile_restored_bot_panes_after_probe(&mut self, cx: &mut Context<Self>) {
+        // Persist bot-pane markers for any open layout panes now identified as belonging to a bot
+        // so future cold startups protect them immediately even before ListBots returns.
+        let mut marked_any = false;
+        let all_panes: Vec<PaneId> = (0..self.layout.tabs().len())
+            .flat_map(|idx| self.layout.tab_panes(idx))
+            .collect();
+        for pane in &all_panes {
+            let Some(session) = self.layout.session(*pane) else {
+                continue;
+            };
+            let host = self.layout.host(*pane);
+            if !self.layout.is_bot_pane(*pane) && self.is_bot_bound_session(host, session, cx) {
+                self.layout.set_bot_pane(*pane, true);
+                marked_any = true;
+            }
+        }
+        let mut released_any = false;
+        if !self.restored_chat_panes_awaiting_bot_probe.is_empty() {
+            let before = self.restored_chat_panes_awaiting_bot_probe.len();
+            let loaded = self.bot_ui.loaded;
+            let layout = &self.layout;
+            let hosts = &self.bot_ui.hosts;
+            self.restored_chat_panes_awaiting_bot_probe.retain(|pane| {
+                if !layout.pane_exists(*pane) {
+                    return false;
+                }
+                let host = layout.host(*pane);
+                let probed = hosts.get(host).is_some_and(|h| h.probed);
+                !loaded && !probed
+            });
+            released_any = self.restored_chat_panes_awaiting_bot_probe.len() != before;
+        }
+        let mut detached_any = false;
+        for pane in &all_panes {
+            if self.should_skip_pty_attach_for_pane(*pane, cx) && self.live.remove(pane).is_some() {
+                detached_any = true;
+            }
+        }
+        if marked_any {
+            self.save();
+        }
+        if released_any || detached_any {
+            self.sync(cx);
+            self.poll_visible_chats(cx);
+            let visible = self.layout.visible();
+            for pane in visible {
+                if let Some(key) = self.chat_key(pane)
+                    && self.bound_bot_id_for_chat(&key, cx).is_some()
+                {
+                    self.refresh_bot_chat_state(&key, cx);
+                }
+            }
         }
     }
 

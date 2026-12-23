@@ -1560,7 +1560,11 @@ mod tests {
         let next_sid = Arc::new(std::sync::atomic::AtomicU64::new(500));
         let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req: &BotRpcRequest| {
             rpc_calls.lock().unwrap().push(req.clone());
-            match req {
+            let inner = match req {
+                BotRpcRequest::WithCapabilities { request, .. } => request.as_ref(),
+                other => other,
+            };
+            match inner {
                 BotRpcRequest::StartBotSession { bot_id, .. } => {
                     let sid = SessionId(next_sid.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
                     Ok(BotRpcResponse::SessionStarted {
@@ -2109,13 +2113,21 @@ mod tests {
         assert!(
             calls.lock().unwrap().iter().any(|r| matches!(
                 r,
-                BotRpcRequest::StartBotSession {
-                    cwd: None,
-                    prompt: None,
-                    ..
-                }
+                BotRpcRequest::WithCapabilities {
+                    capabilities,
+                    request,
+                } if capabilities.iter().any(|c| c == krill_proto::bots::BOTS_STRUCTURED_CAPABILITY)
+                    && !capabilities.iter().any(|c| c == krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY)
+                    && matches!(
+                        request.as_ref(),
+                        BotRpcRequest::StartBotSession {
+                            cwd: None,
+                            prompt: None,
+                            ..
+                        }
+                    )
             )),
-            "launching default agent from bot launcher starts a bare Side chat (no BOTS_REUSE_HOME_CAPABILITY)"
+            "launching default agent from bot launcher starts a structured Side chat (with BOTS_STRUCTURED_CAPABILITY, without BOTS_REUSE_HOME_CAPABILITY)"
         );
         // 2. Existing SplitLauncher tab + Cmd+T converts that launcher pane into Terminal in place.
         let launcher_tab_pane = shell.update(vcx, open_test_bot_launcher_tab);
@@ -2377,13 +2389,21 @@ mod tests {
         assert!(
             calls.lock().unwrap().iter().any(|r| matches!(
                 r,
-                BotRpcRequest::StartBotSession {
-                    cwd: None,
-                    prompt: None,
-                    ..
-                }
+                BotRpcRequest::WithCapabilities {
+                    capabilities,
+                    request,
+                } if capabilities.iter().any(|c| c == krill_proto::bots::BOTS_STRUCTURED_CAPABILITY)
+                    && !capabilities.iter().any(|c| c == krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY)
+                    && matches!(
+                        request.as_ref(),
+                        BotRpcRequest::StartBotSession {
+                            cwd: None,
+                            prompt: None,
+                            ..
+                        }
+                    )
             )),
-            "Cmd+Alt+T in bot launcher starts a bare Side chat (no BOTS_REUSE_HOME_CAPABILITY)"
+            "Cmd+Alt+T in bot launcher starts a structured Side chat (without BOTS_REUSE_HOME_CAPABILITY)"
         );
         let _ = original_pane;
     }
@@ -2448,13 +2468,21 @@ mod tests {
         assert!(
             calls.lock().unwrap().iter().any(|r| matches!(
                 r,
-                BotRpcRequest::StartBotSession {
-                    cwd: None,
-                    prompt: None,
-                    ..
-                }
+                BotRpcRequest::WithCapabilities {
+                    capabilities,
+                    request,
+                } if capabilities.iter().any(|c| c == krill_proto::bots::BOTS_STRUCTURED_CAPABILITY)
+                    && !capabilities.iter().any(|c| c == krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY)
+                    && matches!(
+                        request.as_ref(),
+                        BotRpcRequest::StartBotSession {
+                            cwd: None,
+                            prompt: None,
+                            ..
+                        }
+                    )
             )),
-            "picking bot agent in launcher must start a bare side chat"
+            "picking bot agent in launcher must start a structured side chat"
         );
         let _ = original_pane;
     }

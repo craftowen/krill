@@ -251,7 +251,7 @@ impl Shell {
             && log.epoch == request.epoch
         {
             log.submissions.insert(request.key.clone(), state);
-            log.revision = log.revision.wrapping_add(1);
+            log.bump_layout_revision();
         }
     }
 
@@ -1062,6 +1062,12 @@ impl Shell {
                     Ok(maybe_snap) => {
                         this.chat
                             .bot_structured_prompt_selected
+                            .remove(&(task_key.clone(), request_id.clone()));
+                        this.chat
+                            .bot_structured_prompt_inputs
+                            .remove(&(task_key.clone(), request_id.clone()));
+                        this.chat
+                            .bot_structured_prompt_input_subs
                             .remove(&(task_key.clone(), request_id.clone()));
                         if let Some(snap) = maybe_snap {
                             this.apply_bot_chat_state(&task_key, snap, cx);

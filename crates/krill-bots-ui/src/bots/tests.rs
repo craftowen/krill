@@ -143,7 +143,11 @@ fn make_mock_rpc(state: Arc<Mutex<MockState>>) -> BotRpcCall {
     Arc::new(move |req: &BotRpcRequest| {
         let mut st = state.lock().unwrap();
         st.requests.push(req.clone());
-        match req {
+        let inner = match req {
+            BotRpcRequest::WithCapabilities { request, .. } => request.as_ref(),
+            other => other,
+        };
+        match inner {
             BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(st.bots.clone())),
             BotRpcRequest::CreateBot(params) => {
                 let id = format!("bot-{}", st.bots.len() + 1);
@@ -1447,14 +1451,13 @@ fn v2_groups_settings_memory_undo_decisions_and_connectors(cx: &mut TestAppConte
         BotItemStatus::Working
     );
     assert_eq!(*opened.lock().unwrap(), vec![SessionId(55)]);
-    assert!(
-        !state
-            .lock()
-            .unwrap()
-            .requests
-            .iter()
-            .any(|r| matches!(r, BotRpcRequest::StartBotSession { bot_id, .. } if *bot_id == bot2))
-    );
+    assert!(!state.lock().unwrap().requests.iter().any(|r| {
+        let inner = match r {
+            BotRpcRequest::WithCapabilities { request, .. } => request.as_ref(),
+            other => other,
+        };
+        matches!(inner, BotRpcRequest::StartBotSession { bot_id, .. } if *bot_id == bot2)
+    }));
     vcx.update(|_, cx| {
         view.update(cx, |v, cx| v.start_bot_chat(bot1.clone(), cx));
     });

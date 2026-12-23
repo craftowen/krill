@@ -1986,4 +1986,84 @@ mod tests {
         drop(db);
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn busy_session_polls_over_512_do_not_evict_idle_session_live_proof() {
+        // The time budget has its own tests in prefix_budget. Here 560 sequential SQLite polls
+        // would only measure host scheduling / CI CPU contention.
+        test_clock::run(usize::MAX, || {
+            let (root, path, db) = fixture("per-session-proof-lru");
+            db.execute(
+                "INSERT INTO session VALUES('ses_sqlite_002','/tmp/opencode-two','Idle session',1000,1000)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO message VALUES('b_msg1','ses_sqlite_002','{\"role\":\"user\",\"content\":\"idle hello\"}',1000)",
+                [],
+            )
+            .unwrap();
+
+            let idle_initial =
+                chat::poll_transcript_file(VaultAgent::OpenCode, "ses_sqlite_002", &path, 0);
+            assert!(idle_initial.bound && !idle_initial.reset);
+            assert_eq!(idle_initial.items.len(), 1);
+            let idle_cursor = idle_initial.next_offset;
+
+            // Drive >512 distinct proof allocations on busy session A (`ses_sqlite_001`).
+            let mut busy_cursor =
+                chat::poll_transcript_file(VaultAgent::OpenCode, "ses_sqlite_001", &path, 0)
+                    .next_offset;
+            for step in 0..560_u64 {
+                let msg_id = format!("busy_{step:04}");
+                let body = format!(r#"{{"role":"assistant","content":"chunk {step}"}}"#);
+                db.execute(
+                    "INSERT INTO message VALUES(?1,'ses_sqlite_001',?2,?3)",
+                    rusqlite::params![msg_id, body, i64::try_from(3000 + step).unwrap()],
+                )
+                .unwrap();
+                let snap = chat::poll_transcript_file(
+                    VaultAgent::OpenCode,
+                    "ses_sqlite_001",
+                    &path,
+                    busy_cursor,
+                );
+                assert!(snap.bound && !snap.reset);
+                busy_cursor = snap.next_offset;
+            }
+
+            // Session B's idle cursor MUST remain intact (no spurious reset from session A's churn).
+            let idle_recheck = chat::poll_transcript_file(
+                VaultAgent::OpenCode,
+                "ses_sqlite_002",
+                &path,
+                idle_cursor,
+            );
+            assert!(
+                idle_recheck.bound && !idle_recheck.reset,
+                "busy session A must not evict idle session B's proof cursor: {idle_recheck:?}"
+            );
+            assert!(idle_recheck.items.is_empty());
+            assert_eq!(idle_recheck.next_offset, idle_cursor);
+
+            // Appending a new turn on session B resumes incrementally from `idle_cursor`.
+            db.execute(
+                "INSERT INTO message VALUES('b_msg2','ses_sqlite_002','{\"role\":\"assistant\",\"content\":\"idle reply\"}',5000)",
+                [],
+            )
+            .unwrap();
+            let idle_append = chat::poll_transcript_file(
+                VaultAgent::OpenCode,
+                "ses_sqlite_002",
+                &path,
+                idle_cursor,
+            );
+            assert!(idle_append.bound && !idle_append.reset);
+            assert_eq!(idle_append.items.len(), 1);
+            assert_eq!(idle_append.items[0].text, "idle reply");
+
+            drop(db);
+            std::fs::remove_dir_all(root).unwrap();
+        });
+    }
 }

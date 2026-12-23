@@ -280,6 +280,28 @@ impl Backend {
         Some((registry, mgr, bot_id, rec))
     }
 
+    /// Returns journal-backed bot sessions whose model/effort picks should be updated directly
+    /// through the journal + bot config (and live structured driver when awake): all `Structured`
+    /// sessions AND all `AtRest` PTY-fallback sessions (`agy`, `pi`, `opencode`, `cursor`) that
+    /// have no live PTY (`pid == 0`).
+    fn journal_model_control_session(
+        &self,
+        session: u64,
+    ) -> Option<(
+        Arc<Registry>,
+        Arc<crate::bots::BotsManager>,
+        krill_proto::bots::BotId,
+        crate::bots::journal::JournalSessionRecord,
+    )> {
+        let (registry, mgr, bot_id, rec) = self.journal_bot_session(session)?;
+        if rec.engine_mode != krill_proto::bots::BotEngineMode::Structured
+            && rec.lifecycle != krill_proto::bots::BotSessionLifecycle::AtRest
+        {
+            return None;
+        }
+        Some((registry, mgr, bot_id, rec))
+    }
+
     pub(super) fn composer_models(&self, session: u64) -> io::Result<Value> {
         let context = self.composer_context(session)?;
         if let Some(adapter) = adapter(&context.agent) {
@@ -620,7 +642,7 @@ impl Backend {
         model: &str,
         effort: Option<&str>,
     ) -> io::Result<Value> {
-        if let Some((registry, mgr, bot_id, rec)) = self.structured_bot_session(session) {
+        if let Some((registry, mgr, bot_id, rec)) = self.journal_model_control_session(session) {
             return self
                 .set_structured_bot_model(&registry, &mgr, &bot_id, &rec, session, model, effort);
         }
@@ -711,17 +733,26 @@ impl Backend {
         let live_driver = mgr.structured().driver(sid);
         let busy =
             mgr.runtime().turn_running(sid) || live_driver.as_ref().is_some_and(|d| !d.is_idle());
+        let model_changed = rec.model.as_deref() != Some(model_trimmed);
         if busy {
             let base = rec.staged_switch.clone();
+            let same_provider_base = base.as_ref().filter(|s| {
+                krill_proto::agent::canonical_id(&s.agent_id)
+                    == krill_proto::agent::canonical_id(&rec.provider)
+            });
+            let staged_effort = effort_clean.clone().or_else(|| {
+                if model_changed {
+                    None
+                } else {
+                    same_provider_base
+                        .and_then(|s| s.effort.clone())
+                        .or_else(|| rec.effort.clone())
+                }
+            });
             let staged = krill_proto::bots::StagedBotSwitch {
-                agent_id: base
-                    .as_ref()
-                    .map_or_else(|| rec.provider.clone(), |s| s.agent_id.clone()),
+                agent_id: rec.provider.clone(),
                 model: Some(model_trimmed.to_owned()),
-                effort: effort_clean
-                    .clone()
-                    .or_else(|| base.as_ref().and_then(|s| s.effort.clone()))
-                    .or_else(|| rec.effort.clone()),
+                effort: staged_effort,
                 permission_mode: base
                     .as_ref()
                     .and_then(|s| s.permission_mode)
@@ -731,16 +762,18 @@ impl Backend {
             mgr.journal()
                 .set_staged_switch(sid, Some(&staged), ts)
                 .map_err(io::Error::other)?;
+            let effort_patch = match effort_clean.as_ref() {
+                Some(eff) => krill_proto::bots::FieldPatch::Set(eff.clone()),
+                None if model_changed => krill_proto::bots::FieldPatch::Clear,
+                None => krill_proto::bots::FieldPatch::Unchanged,
+            };
             crate::bots::sync::keep_session_picks_on_bot(
                 mgr,
                 bot_id,
                 sid,
                 &rec.provider,
                 &krill_proto::bots::FieldPatch::Set(model_trimmed.to_owned()),
-                &match effort_clean.as_ref() {
-                    Some(eff) => krill_proto::bots::FieldPatch::Set(eff.clone()),
-                    None => krill_proto::bots::FieldPatch::Unchanged,
-                },
+                &effort_patch,
                 None,
                 ts,
             );
@@ -780,11 +813,19 @@ impl Backend {
                         return Err(io::Error::other(reason));
                     }
                 }
+            } else if model_changed && rec.effort.is_some() {
+                driver.clear_effort().ok();
             }
         }
         let effort_patch = match effort_clean.as_ref() {
             Some(eff) => krill_proto::bots::FieldPatch::Set(eff.clone()),
+            None if model_changed => krill_proto::bots::FieldPatch::Clear,
             None => krill_proto::bots::FieldPatch::Unchanged,
+        };
+        let effective_effort = match effort_patch {
+            krill_proto::bots::FieldPatch::Set(ref eff) => Some(eff.clone()),
+            krill_proto::bots::FieldPatch::Clear => None,
+            krill_proto::bots::FieldPatch::Unchanged => rec.effort.clone(),
         };
         mgr.journal()
             .update_session_options(
@@ -823,7 +864,7 @@ impl Backend {
             "supported": true,
             "model": model_trimmed,
             "label": label,
-            "effort": effort_clean.or_else(|| rec.effort.clone()),
+            "effort": effective_effort,
         }))
     }
 
@@ -887,9 +928,26 @@ impl Backend {
             if let Some(effort_id) = active_effort {
                 set(&mut value, "effort", effort_id.into());
             }
-            if rec.engine_mode == krill_proto::bots::BotEngineMode::Structured {
+            if rec.engine_mode == krill_proto::bots::BotEngineMode::Structured
+                || rec.lifecycle == krill_proto::bots::BotSessionLifecycle::AtRest
+            {
                 set(&mut value, "supported", true.into());
-                set(&mut value, "effort_supported", true.into());
+                let effort_ok = rec.engine_mode == krill_proto::bots::BotEngineMode::Structured
+                    || catalog
+                        .get("items")
+                        .and_then(Value::as_array)
+                        .is_some_and(|items| {
+                            items.iter().any(|item| {
+                                item.get("efforts")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|arr| !arr.is_empty())
+                            })
+                        })
+                    || matches!(
+                        krill_proto::agent::canonical_id(&rec.provider),
+                        "agy" | "pi" | "codex" | "claude"
+                    );
+                set(&mut value, "effort_supported", effort_ok.into());
                 remove(&mut value, "reason");
             }
             set(&mut value, "engine_mode", rec.engine_mode.as_str().into());
@@ -956,7 +1014,7 @@ impl Backend {
         effort: &str,
         model_hint: Option<&str>,
     ) -> io::Result<Value> {
-        if let Some((registry, mgr, bot_id, rec)) = self.structured_bot_session(session) {
+        if let Some((registry, mgr, bot_id, rec)) = self.journal_model_control_session(session) {
             return self.set_structured_bot_effort(
                 &registry, &mgr, &bot_id, &rec, session, effort, model_hint,
             );
@@ -1078,12 +1136,13 @@ impl Backend {
             mgr.runtime().turn_running(sid) || live_driver.as_ref().is_some_and(|d| !d.is_idle());
         if busy {
             let base = rec.staged_switch.clone();
+            let same_provider_base = base.as_ref().filter(|s| {
+                krill_proto::agent::canonical_id(&s.agent_id)
+                    == krill_proto::agent::canonical_id(&rec.provider)
+            });
             let staged = krill_proto::bots::StagedBotSwitch {
-                agent_id: base
-                    .as_ref()
-                    .map_or_else(|| rec.provider.clone(), |s| s.agent_id.clone()),
-                model: base
-                    .as_ref()
+                agent_id: rec.provider.clone(),
+                model: same_provider_base
                     .and_then(|s| s.model.clone())
                     .or_else(|| effective_model.map(str::to_owned)),
                 effort: Some(effort_clean.clone()),
@@ -1091,7 +1150,7 @@ impl Backend {
                     .as_ref()
                     .and_then(|s| s.permission_mode)
                     .or(rec.permission_mode),
-                model_label: base.as_ref().and_then(|s| s.model_label.clone()),
+                model_label: same_provider_base.and_then(|s| s.model_label.clone()),
             };
             mgr.journal()
                 .set_staged_switch(sid, Some(&staged), ts)

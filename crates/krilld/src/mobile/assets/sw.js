@@ -25,7 +25,7 @@ self.addEventListener('notificationclick',event=>{
  event.waitUntil((async()=>{
   const wins=await self.clients.matchAll({type:'window',includeUncontrolled:true}),same=w=>{try{return !w.url||new URL(w.url,origin).origin===origin;}catch{return false;}};
   const target=wins.find(w=>w.focused&&'focus' in w&&same(w))||wins.find(w=>'focus' in w&&same(w))||wins.find(w=>'focus' in w);
-  if(target){await target.focus();target.postMessage({type:'krill-navigate',hash});return;}
+  if(target){await target.focus().catch(()=>{});target.postMessage({type:'krill-navigate',hash});return;}
   if(self.clients.openWindow)await self.clients.openWindow(new URL(hash,origin).href);
  })());
 });
