@@ -20,6 +20,7 @@ pub mod recent_chats;
 pub mod runtime;
 pub mod secrets;
 pub mod store;
+pub mod structured;
 pub mod title_gen;
 pub mod tool_relay;
 pub mod trackers;
