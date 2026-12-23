@@ -51,6 +51,8 @@ pub const BOT_ITEM_COMMENT_MAX_BYTES: usize = 8_000;
 pub const BOT_ITEM_WAITING_REASON_MAX_CHARS: usize = 200;
 /// Client capability advertising support for [`BotItemStatus::Waiting`] and `waiting_reason`.
 pub const BOTS_ITEM_WAITING_CAPABILITY: &str = "bots.item-waiting.v1";
+/// Client capability advertising support for structured-first bot sessions (`v0.5.20`).
+pub const BOTS_STRUCTURED_CAPABILITY: &str = "bots.structured.v1";
 /// Default bot capabilities advertised by Krill Desktop and CLI clients.
 pub const DESKTOP_BOT_CAPABILITIES: &[&str] = &[BOTS_ITEM_WAITING_CAPABILITY];
 
@@ -76,6 +78,14 @@ pub fn client_supports_item_waiting(capabilities: &[String]) -> bool {
     capabilities
         .iter()
         .any(|cap| cap == BOTS_ITEM_WAITING_CAPABILITY)
+}
+
+/// Returns `true` when `capabilities` advertises [`BOTS_STRUCTURED_CAPABILITY`].
+#[must_use]
+pub fn client_supports_structured_bots(capabilities: &[String]) -> bool {
+    capabilities
+        .iter()
+        .any(|cap| cap == BOTS_STRUCTURED_CAPABILITY)
 }
 
 /// Downgrades a `Waiting` item to `Working` and strips waiting metadata so older clients
@@ -2292,12 +2302,182 @@ pub enum BotSessionKind {
     External,
 }
 
-/// Live or recently tracked PTY session associated with a bot.
+impl BotSessionKind {
+    /// Canonical lowercase wire/storage string for this session kind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Home => "home",
+            Self::Chat => "chat",
+            Self::Group => "group",
+            Self::Schedule => "schedule",
+            Self::Suggestion => "suggestion",
+            Self::External => "external",
+        }
+    }
+
+    /// Parses a stored session kind string.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "home" => Some(Self::Home),
+            "chat" => Some(Self::Chat),
+            "group" => Some(Self::Group),
+            "schedule" => Some(Self::Schedule),
+            "suggestion" => Some(Self::Suggestion),
+            "external" => Some(Self::External),
+            _ => None,
+        }
+    }
+}
+
+/// Execution engine backing a bot session (`Pty` via `krill-holder` or `Structured` stdio/JSON-RPC).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotEngineMode {
+    #[default]
+    Pty,
+    Structured,
+}
+
+impl BotEngineMode {
+    /// Canonical lowercase wire/storage string for this engine mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pty => "pty",
+            Self::Structured => "structured",
+        }
+    }
+
+    /// Parses a stored engine mode string (`"pty"` or `"structured"`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pty" => Some(Self::Pty),
+            "structured" => Some(Self::Structured),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for BotEngineMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Runtime lifecycle state of a durable bot chat session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotSessionLifecycle {
+    AtRest,
+    #[default]
+    Live,
+    PtyTakeover,
+    Closed,
+}
+
+impl BotSessionLifecycle {
+    /// Canonical lowercase wire/storage string for this lifecycle state.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AtRest => "at_rest",
+            Self::Live => "live",
+            Self::PtyTakeover => "pty_takeover",
+            Self::Closed => "closed",
+        }
+    }
+
+    /// Parses a stored lifecycle state string.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "at_rest" | "at-rest" => Some(Self::AtRest),
+            "live" => Some(Self::Live),
+            "pty_takeover" | "pty-takeover" => Some(Self::PtyTakeover),
+            "closed" => Some(Self::Closed),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for BotSessionLifecycle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Deferred provider/model/effort switch queued while a bot turn is actively running.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedBotSwitch {
+    pub agent_id: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub permission_mode: Option<crate::agent::Permission>,
+    #[serde(default)]
+    pub model_label: Option<String>,
+}
+
+/// Active structured permission or question prompt awaiting owner response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotPendingPromptRequest {
+    pub request_id: String,
+    pub kind: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub tool_name: String,
+    #[serde(default)]
+    pub options: Vec<crate::agent_history::ChatQuestionOption>,
+    #[serde(default)]
+    pub multi_select: bool,
+}
+
+/// Live runtime, staged-switch, and streaming state snapshot for a bot chat session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotChatStateSnapshot {
+    pub bot_id: BotId,
+    pub session_id: crate::SessionId,
+    #[serde(default)]
+    pub engine_mode: BotEngineMode,
+    #[serde(default)]
+    pub lifecycle: BotSessionLifecycle,
+    #[serde(default)]
+    pub active_agent_id: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub permission_mode: crate::agent::Permission,
+    #[serde(default)]
+    pub working: bool,
+    #[serde(default)]
+    pub staged_switch: Option<StagedBotSwitch>,
+    #[serde(default)]
+    pub pending_prompt: Option<BotPendingPromptRequest>,
+    #[serde(default)]
+    pub streaming_text: String,
+    #[serde(default)]
+    pub streaming_reasoning: String,
+    #[serde(default)]
+    pub runtime_fence: u64,
+}
+
+/// Live or recently tracked session associated with a bot.
 ///
-/// On binary postcard wire formats, `kind` and `last_error` are omitted from the frozen
-/// v0.4.4 8-field layout and carried as optional trailing wire metadata by
-/// [`super::BotRpcResponse::encode_wire_body`] / [`super::BotRpcResponse::decode_wire_body`]
-/// to preserve N-1 compatibility.
+/// On binary postcard wire formats, fields added after v0.4.4 (`kind`/`last_error`,
+/// `last_message`/`last_activity_at_ms`, and `engine_mode`/`lifecycle`/`active_agent_id`/
+/// `staged_agent_id`) are omitted from the frozen v0.4.4 8-field layout and carried as
+/// sequential optional trailing wire metadata by [`super::BotRpcResponse::encode_wire_body`]
+/// / [`super::BotRpcResponse::decode_wire_body`] to preserve N-1 compatibility.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotSessionSummary {
     pub session_id: crate::SessionId,
@@ -2316,6 +2496,14 @@ pub struct BotSessionSummary {
     pub last_message: Option<String>,
     /// Epoch milliseconds of the most recent message or turn activity in this session (0 if unknown).
     pub last_activity_at_ms: u64,
+    /// Execution engine backing this session (`Pty` or `Structured`).
+    pub engine_mode: BotEngineMode,
+    /// Runtime lifecycle state (`AtRest`, `Live`, `PtyTakeover`, or `Closed`).
+    pub lifecycle: BotSessionLifecycle,
+    /// Active provider/agent ID running or configured on this session, when known.
+    pub active_agent_id: Option<String>,
+    /// Queued target agent ID when an in-place provider switch is staged mid-turn.
+    pub staged_agent_id: Option<String>,
 }
 
 #[expect(
@@ -2362,6 +2550,14 @@ impl Serialize for BotSessionSummary {
             last_message: &'a Option<String>,
             #[serde(default, skip_serializing_if = "is_zero_u64")]
             last_activity_at_ms: u64,
+            #[serde(default)]
+            engine_mode: BotEngineMode,
+            #[serde(default)]
+            lifecycle: BotSessionLifecycle,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            active_agent_id: &'a Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            staged_agent_id: &'a Option<String>,
         }
         if serializer.is_human_readable() {
             Human {
@@ -2377,6 +2573,10 @@ impl Serialize for BotSessionSummary {
                 last_error: &self.last_error,
                 last_message: &self.last_message,
                 last_activity_at_ms: self.last_activity_at_ms,
+                engine_mode: self.engine_mode,
+                lifecycle: self.lifecycle,
+                active_agent_id: &self.active_agent_id,
+                staged_agent_id: &self.staged_agent_id,
             }
             .serialize(serializer)
         } else {
@@ -2436,6 +2636,14 @@ impl<'de> Deserialize<'de> for BotSessionSummary {
             last_message: Option<String>,
             #[serde(default)]
             last_activity_at_ms: u64,
+            #[serde(default)]
+            engine_mode: BotEngineMode,
+            #[serde(default)]
+            lifecycle: BotSessionLifecycle,
+            #[serde(default)]
+            active_agent_id: Option<String>,
+            #[serde(default)]
+            staged_agent_id: Option<String>,
         }
         if deserializer.is_human_readable() {
             let h = Human::deserialize(deserializer)?;
@@ -2459,6 +2667,10 @@ impl<'de> Deserialize<'de> for BotSessionSummary {
                 last_error: h.last_error,
                 last_message: h.last_message,
                 last_activity_at_ms: h.last_activity_at_ms,
+                engine_mode: h.engine_mode,
+                lifecycle: h.lifecycle,
+                active_agent_id: h.active_agent_id,
+                staged_agent_id: h.staged_agent_id,
             })
         } else {
             let w = WireV044::deserialize(deserializer)?;
@@ -2480,6 +2692,10 @@ impl<'de> Deserialize<'de> for BotSessionSummary {
                 last_error: None,
                 last_message: None,
                 last_activity_at_ms: 0,
+                engine_mode: BotEngineMode::Pty,
+                lifecycle: BotSessionLifecycle::Live,
+                active_agent_id: None,
+                staged_agent_id: None,
             })
         }
     }

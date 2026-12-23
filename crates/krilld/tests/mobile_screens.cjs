@@ -7071,5 +7071,132 @@ async function wave2bRegressions(){
   fWork.abort.abort();
  }
 }
-async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();await imageViewerRegressions();await wave2bRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
+async function structuredBotsV0520Regressions(){
+ // 1. At-rest (pid===0 / lifecycle==='at_rest') bot session stays ready (NOT exited/dormant), shows Ready, exposes Clear context & zero-restart settings.
+ {
+  const rpcCalls=[];
+  const mountedOpts=[];
+  let botState={id:'b-atrest',name:'AtRest Bot',emoji:'🤖',agent_id:'claude',model:'sonnet',effort:'medium',paused:false,schedules:[],look_around:{enabled:false},memory_tidy:{enabled:false}};
+  const atRestSess={session_id:801,bot_id:'b-atrest',pid:0,live:false,working:false,kind:'home',label:'Home',engine_mode:'structured',lifecycle:'at_rest',active_agent_id:'claude',staged_agent_id:'codex'};
+  const f=fixture('bots',{
+   route:{botId:'b-atrest'},
+   state:{
+    connection:{phase:'ready'},
+    snapshot:{capabilities:{bots:true,bots_bundle:true,bots_structured:true},truncated:false,agents:[{id:'claude',name:'Claude Code'},{id:'codex',name:'Codex'}],sessions:[]},
+    sessions:new Map(),
+    chatCache:new Map(),
+   },
+   rpc:async req=>{
+    rpcCalls.push(req);
+    if(req.action==='bots.workspace')return {bot:botState,bots:[botState],items:[],statuses:[],suggestions:[],requests:[],sessions:[atRestSess],etag:'e-atrest'};
+    if(req.action==='bots.models')return {models:[{id:'opus',label:'Opus'},{id:'sonnet',label:'Sonnet'}]};
+    if(req.action==='bots.update'){botState={...botState,model:req.model||botState.model};return {bot:botState};}
+    if(req.action==='bots.chat.clear')return {ok:true};
+    if(req.action==='bots.chat.takeover_terminal'){
+     if(!req.force)return {busy:true};
+     f.state.sessions.set(801,{id:801,agent:'claude',state:'Done',exited:false,groupKey:'bot:b-atrest'});
+     f.state.groups.set('bot:b-atrest',{key:'bot:b-atrest',sessions:[f.state.sessions.get(801)]});
+     return {ok:true,session_id:801,pid:9001};
+    }
+    return {};
+   },
+  });
+  f.M.chat={mount:(node,opts)=>{mountedOpts.push(opts);node.append(f.ctx.el('div','chat','chat-view'));return {setVisible(){},update(){},setQuestion(){},pollNow:async()=>{},refreshBotChatState:async()=>{},unmount(){}};}};
+  await f.flush();
+  assert.equal(mountedOpts.length,1,'at-rest session mounts embedded chat');
+  assert.equal(mountedOpts[0].sessionId,801);
+  assert.equal(mountedOpts[0].isSessionExited(),false,'at-rest pid=0 session is NOT marked exited');
+  assert.equal(f.state.sessions.get(801)?.exited,false,'synthetic session entry for at-rest session has exited=false');
+  assert(f.find('.header-sub').textContent.includes('Ready'),'header shows Ready for at-rest bot session');
+
+  // More sheet includes Clear context quick action calling bots.chat.clear
+  await f.find('.bot-more-btn').action();
+  const moreActions=f.sheets.at(-1)[1];
+  const clearAction=moreActions.find(a=>a.label==='Clear context');
+  assert(clearAction,'More sheet includes Clear context action for structured/at-rest bot');
+  await clearAction.action();
+  await f.flush();
+  assert(rpcCalls.some(c=>c.action==='bots.chat.clear'&&c.bot_id==='b-atrest'&&c.session_id===801),'Clear context calls bots.chat.clear');
+
+  // Saving model change in Bot Settings -> Agent sheet on structured/at-rest session does NOT call bots.chat.restart
+  await f.find('.bot-panel-btn').action();
+  const pBody=f.ctx.el('div');
+  f.sheets.at(-1)[3](pBody,new AbortController().signal);
+  await pBody.descendants().find(n=>n.dataset?.botTab==='settings').action();
+  await f.flush();
+  await pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Agent').action();
+  const eaBody=f.ctx.el('div');
+  f.sheets.at(-1)[3](eaBody,new AbortController().signal);
+  await f.flush();
+  const selects=eaBody.descendants().filter(n=>n.tagName==='SELECT');
+  selects[1].value='opus';
+  await eaBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Save').action();
+  await f.flush();
+  assert(!rpcCalls.some(c=>c.action==='bots.chat.restart'),'structured/at-rest model save NEVER calls bots.chat.restart');
+
+  // Hybrid PTY takeover on Chat -> Term: busy prompts confirm -> force:true opens Term on SAME session_id 801
+  await mountedOpts[0].onSwitchTerm();
+  await f.flush();
+  assert(rpcCalls.some(c=>c.action==='bots.chat.takeover_terminal'&&c.bot_id==='b-atrest'&&c.session_id===801&&c.force===false),'Chat->Term first calls bots.chat.takeover_terminal(force:false)');
+  assert.equal(f.routes.length,0,'busy takeover does not navigate before confirmation');
+  const confirmSheet=f.sheets.at(-1);
+  const forceAction=confirmSheet[1].find(a=>a.label==='Interrupt and open terminal');
+  assert(forceAction,'busy takeover sheet offers Interrupt and open terminal');
+  await forceAction.action();
+  await f.flush();
+  assert(rpcCalls.some(c=>c.action==='bots.chat.takeover_terminal'&&c.bot_id==='b-atrest'&&c.session_id===801&&c.force===true),'confirmed takeover calls bots.chat.takeover_terminal(force:true)');
+  assert(f.routes.some(r=>String(r).includes('/s/801')),'takeover opens terminal view on exact same session_id 801');
+  f.abort.abort();
+ }
+
+ // 2. N-1 fallback when takeover_terminal & bots.chat.clear return unknown action
+ {
+  const calls=[];
+  const botObj={id:'b-n1',name:'Legacy Bot',emoji:'🤖',agent_id:'claude',paused:false,schedules:[],look_around:{enabled:false},memory_tidy:{enabled:false}};
+  const sessObj={session_id:802,bot_id:'b-n1',pid:0,live:true,working:false,kind:'home',label:'Home',engine_mode:'structured',lifecycle:'at_rest'};
+  const f=fixture('bots',{
+   route:{botId:'b-n1'},
+   state:{
+    connection:{phase:'ready'},
+    snapshot:{capabilities:{bots:true,bots_bundle:true,bots_structured:true},truncated:false,sessions:[{id:802,agent:'claude',state:'Done',exited:false}]},
+    sessions:new Map([[802,{id:802,agent:'claude',state:'Done',exited:false,groupKey:'bot:b-n1'}]]),
+    groups:new Map([['bot:b-n1',{key:'bot:b-n1',sessions:[{id:802}]}]]),
+    chatCache:new Map(),
+   },
+   rpc:async req=>{
+    calls.push(req);
+    if(req.action==='bots.workspace')return {bot:botObj,bots:[botObj],items:[],statuses:[],suggestions:[],requests:[],sessions:[sessObj],etag:'e-n1'};
+    if(req.action==='bots.chat.takeover_terminal'||req.action==='bots.chat.clear')throw new Error('invalid mobile authentication or frame');
+    if(req.action==='prompt')return {sent:true,cleared:true};
+    return {};
+   },
+  });
+  let mounted=null;
+  f.M.chat={mount:(node,opts)=>{mounted=opts;node.append(f.ctx.el('div','chat','chat-view'));return {setVisible(){},update(){},setQuestion(){},pollNow:async()=>{},refreshBotChatState:async()=>{},unmount(){}};}};
+  await f.flush();
+  await f.find('.bot-more-btn').action();
+  await f.sheets.at(-1)[1].find(a=>a.label==='Clear context').action();
+  await f.flush();
+  assert(calls.some(c=>c.action==='prompt'&&c.session===802&&c.text==='/clear'),'N-1 Clear context falls back to legacy /clear prompt');
+  await mounted.onSwitchTerm();
+  await f.flush();
+  assert(f.routes.some(r=>String(r).includes('/s/802')),'N-1 unsupported takeover_terminal still opens terminal cleanly');
+  f.abort.abort();
+ }
+
+ // 3. New v0.5.20 i18n keys contain zero middle dots, long dashes, or emoji bullets.
+ {
+  const i18nSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/i18n.js'),'utf8');
+  const box=vm.createContext({navigator:{language:'ko-KR'},document:{documentElement:{lang:''}}});
+  vm.runInContext(i18nSrc,box);
+  const K=box.KrillMobile.i18n;
+  for(const key of ['Ready','Context cleared','Clear context','Agent switched','Switch agent','Switched to {0}','Switch staged for next turn','Applied on next turn','Next turn','Next turn: {0}','Agent is still working','Interrupt the active turn and switch to terminal?','Interrupt and open terminal']){
+   const val=K.t(key,'Codex');
+   assert.notEqual(val,key.replace('{0}','Codex'),`ko translation present for ${key}`);
+   assert(!/[·—–•]/.test(val),`ko translation for ${key} must not contain middle dot or long dash: ${val}`);
+  }
+ }
+ console.log('PASS structuredBotsV0520Regressions: at-rest Ready UX, zero-restart settings, Clear context, hybrid PTY takeover busy->force, N-1 fallback, ko i18n hygiene');
+}
+async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();await imageViewerRegressions();await wave2bRegressions();await structuredBotsV0520Regressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};

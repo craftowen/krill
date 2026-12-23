@@ -611,15 +611,25 @@ impl View {
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty());
                             let effort_changed = prev_effort.as_deref() != next_effort;
-                            let live_home_session = this
+                            let home_session_info = this
                                 .bot_sessions
                                 .iter()
                                 .find(|s| {
                                     s.bot_id == confirmed.id
-                                        && s.live
-                                        && s.kind == krill_proto::bots::BotSessionKind::Home
+                                        && super::rpc::is_active_or_at_rest(s)
+                                        && super::rpc::is_home_chat_session(s)
                                 })
-                                .map(|s| (s.session_id, s.working));
+                                .map(|s| {
+                                    let zero_restart =
+                                        super::rpc::is_structured_bot_session(Some(s), None)
+                                            || super::rpc::is_at_rest_bot_session(s, None);
+                                    (s.session_id, s.working, zero_restart, s.live)
+                                });
+                            let any_bot_working = this.bot_sessions.iter().any(|s| {
+                                s.bot_id == confirmed.id
+                                    && super::rpc::is_active_or_at_rest(s)
+                                    && s.working
+                            });
                             if let Some(next_for_bot) =
                                 this.settings.patch_queue.iter_mut().find(|p| {
                                     p.req_host() == &req_host && p.bot_id() == &confirmed.id
@@ -637,33 +647,65 @@ impl View {
                             if same_bot {
                                 this.settings.sync_from_bot(&merged);
                                 this.soul_memory.sync_config_from_bot(&merged);
-                                if provider_changed || workspace_changed {
+                                if workspace_changed {
                                     this.settings.runtime_change_notice = Some((
                                         merged.id.clone(),
                                         super::settings::RuntimeChangeNotice::SessionReset,
                                     ));
+                                } else if provider_changed {
+                                    this.settings.runtime_change_notice = Some((
+                                        merged.id.clone(),
+                                        if any_bot_working {
+                                            super::settings::RuntimeChangeNotice::SwitchStaged
+                                        } else {
+                                            super::settings::RuntimeChangeNotice::AgentSwitchedInPlace
+                                        },
+                                    ));
                                 } else if (model_changed || effort_changed)
                                     && !merged.paused
-                                    && let Some((live_sid, is_working)) = live_home_session
+                                    && let Some((live_sid, is_working, zero_restart, is_live)) =
+                                        home_session_info
                                 {
-                                    if is_working {
+                                    if zero_restart {
                                         this.settings.runtime_change_notice = Some((
                                             merged.id.clone(),
-                                            super::settings::RuntimeChangeNotice::ModelOrEffortPendingRestart,
+                                            if is_working {
+                                                super::settings::RuntimeChangeNotice::SwitchStaged
+                                            } else {
+                                                super::settings::RuntimeChangeNotice::LiveUpdated
+                                            },
                                         ));
-                                    } else {
-                                        auto_restart_home = Some((merged.id.clone(), live_sid));
+                                    } else if is_live {
+                                        if is_working {
+                                            this.settings.runtime_change_notice = Some((
+                                                merged.id.clone(),
+                                                super::settings::RuntimeChangeNotice::ModelOrEffortPendingRestart,
+                                            ));
+                                        } else {
+                                            auto_restart_home = Some((merged.id.clone(), live_sid));
+                                        }
                                     }
                                 }
                             }
-                            if provider_changed || workspace_changed {
-                                if provider_changed && same_bot {
-                                    this.settings.agent_models = None;
-                                    this.settings.models_error = None;
-                                    this.settings.models_loading_for = None;
-                                    this.settings.models_task = None;
-                                }
+                            if provider_changed && same_bot {
+                                this.settings.agent_models = None;
+                                this.settings.models_error = None;
+                                this.settings.models_loading_for = None;
+                                this.settings.models_task = None;
+                            }
+                            if workspace_changed {
                                 this.bot_sessions.retain(|s| s.bot_id != merged.id);
+                            } else if provider_changed {
+                                for sess in &mut this.bot_sessions {
+                                    if sess.bot_id == merged.id {
+                                        if sess.working {
+                                            sess.staged_agent_id = Some(next_agent.clone());
+                                        } else {
+                                            sess.active_agent_id = Some(next_agent.clone());
+                                            sess.staged_agent_id = None;
+                                        }
+                                    }
+                                }
                             }
                             if this.update_existing_bot_config(merged) {
                                 if let Some(up) = upcoming {
@@ -674,7 +716,11 @@ impl View {
                                         this.items.upcoming = Some(up);
                                     }
                                 }
-                                if provider_changed || workspace_changed {
+                                if provider_changed
+                                    || workspace_changed
+                                    || model_changed
+                                    || effort_changed
+                                {
                                     if provider_changed && same_bot {
                                         this.ensure_agent_models(&next_agent, cx);
                                     }
@@ -1517,6 +1563,21 @@ impl View {
             return None;
         }
         let (selector, message, restart_btn) = match kind {
+            RuntimeChangeNotice::LiveUpdated => (
+                "bot-settings-live-updated-notice",
+                super::i18n::RUNTIME_LIVE_UPDATED_NOTICE.get(),
+                None,
+            ),
+            RuntimeChangeNotice::AgentSwitchedInPlace => (
+                "bot-settings-agent-switched-notice",
+                super::i18n::RUNTIME_AGENT_SWITCHED_NOTICE.get(),
+                None,
+            ),
+            RuntimeChangeNotice::SwitchStaged => (
+                "bot-settings-switch-staged-notice",
+                super::i18n::RUNTIME_SWITCH_STAGED_NOTICE.get(),
+                None,
+            ),
             RuntimeChangeNotice::ModelOrEffortPendingRestart => {
                 let bot_id = bot.id.clone();
                 let live_home_sid = self

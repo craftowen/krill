@@ -82,11 +82,19 @@ impl Shell {
                 .collect::<Vec<_>>()
                 .join(" · "),
             )
+        } else if let Some(staged) = chat.staged_agent.as_deref() {
+            Some(text::CHAT_STAGED_BADGE.format(&[("target", staged)]))
         } else if chat.working && (!foldable || open) {
             None
+        } else if chat.at_ms > 0 {
+            Some(ui::format_short_time_ago_secs_localized(
+                chat.at_ms / 1000,
+                now_secs(),
+            ))
+        } else if chat.at_rest {
+            Some(text::CHAT_SESSION_READY.get().to_owned())
         } else {
-            (chat.at_ms > 0)
-                .then(|| ui::format_short_time_ago_secs_localized(chat.at_ms / 1000, now_secs()))
+            None
         };
         let display_title: SharedString = if chat.home {
             text::SB_HOME_CHAT_EXACT.get().into()
@@ -237,7 +245,11 @@ impl Shell {
                                         .text_right()
                                         .text_size(ui::TEXT_3XS)
                                         .line_height(gpui::relative(1.))
-                                        .text_color(p.muted_foreground)
+                                        .text_color(if chat.staged_agent.is_some() {
+                                            p.preserve
+                                        } else {
+                                            p.muted_foreground
+                                        })
                                         .group_hover(group.clone(), gpui::Styled::invisible)
                                         .children(trailing),
                                 )

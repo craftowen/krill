@@ -180,6 +180,7 @@ pub(super) fn read(snapshot: &ChatPollSnapshot, context: &Context) -> io::Result
     let mut state =
         json!({"agent":agent,"model":null,"effort":null,"context":null,"models":[],"efforts":[]});
     if snapshot.bound
+        && !crate::bots::journal::is_bot_chat_journal_session_id(&snapshot.session_id)
         && same_provider(&snapshot.agent, agent)
         && std::path::Path::new(&snapshot.transcript_path)
             .extension()

@@ -71,9 +71,13 @@ pub use home_item_parts::LinkedDispatchRef;
 
 pub use rpc::{
     BOT_RUNTIMES, BotRpcCall, BotRuntimeOption, BotSessionMeta, SidebarBot, SidebarFetchError,
-    SidebarSnapshot, SidebarState, call_checked_batch_on, daemon_bot_rpc, daemon_bot_rpc_for_host,
-    fetch_sidebar_state, fetch_sidebar_state_detailed_with_rpc, fetch_sidebar_state_for_target,
-    invalidate_host_connections,
+    SidebarSnapshot, SidebarState, TakeoverTerminalOutcome, call_checked_batch_on, clear_bot_chat,
+    daemon_bot_rpc, daemon_bot_rpc_for_host, fetch_sidebar_state,
+    fetch_sidebar_state_detailed_with_rpc, fetch_sidebar_state_for_target, get_bot_chat_state,
+    inferred_started_session_mode, interrupt_bot_turn, invalidate_host_connections,
+    is_active_or_at_rest, is_at_rest_bot_session, is_ready_bot_session, is_structured_bot_session,
+    is_takeover_busy_error, is_unsupported_structured_error, respond_bot_structured_prompt,
+    supports_structured_engine_for_agent, switch_bot_session_agent, takeover_bot_terminal,
 };
 use rpc::{call_checked, decode_png_avatar, join_errors, unsupported_version};
 pub use settings_root::{OpenSettingsPage, RequestDeleteBot};
@@ -1818,7 +1822,7 @@ impl View {
             .iter()
             .filter(|s| {
                 s.bot_id == bot_id
-                    && s.live
+                    && rpc::is_active_or_at_rest(s)
                     && rpc::is_home_chat_session(s)
                     && krill_proto::bots::session_belongs_to_bot(bot_created, s.created_at_ms)
             })
@@ -1867,6 +1871,14 @@ impl View {
                         session_id,
                         pid,
                     }) => {
+                        let agent_id = this
+                            .bots
+                            .iter()
+                            .find(|b| b.id == bot_id)
+                            .map(|b| b.agent_id.clone())
+                            .unwrap_or_default();
+                        let (engine_mode, lifecycle) =
+                            rpc::inferred_started_session_mode(&agent_id, pid);
                         if let Some(existing) = this
                             .bot_sessions
                             .iter_mut()
@@ -1874,6 +1886,8 @@ impl View {
                         {
                             existing.live = true;
                             existing.pid = pid;
+                            existing.engine_mode = engine_mode;
+                            existing.lifecycle = lifecycle;
                             existing.last_error = None;
                         } else {
                             this.bot_sessions.push(BotSessionSummary {
@@ -1892,6 +1906,10 @@ impl View {
                                 last_error: None,
                                 last_message: None,
                                 last_activity_at_ms: 0,
+                                engine_mode,
+                                lifecycle,
+                                active_agent_id: (!agent_id.is_empty()).then_some(agent_id),
+                                staged_agent_id: None,
                             });
                         }
                         this.emit_sessions_changed(cx);
@@ -2172,6 +2190,14 @@ impl View {
                                     None,
                                 )
                             });
+                            let agent_id = this
+                                .bots
+                                .iter()
+                                .find(|b| b.id == *bot_id)
+                                .map(|b| b.agent_id.clone())
+                                .unwrap_or_default();
+                            let (engine_mode, lifecycle) =
+                                rpc::inferred_started_session_mode(&agent_id, pid);
                             this.bot_sessions.push(BotSessionSummary {
                                 session_id,
                                 bot_id: bot_id.clone(),
@@ -2185,6 +2211,10 @@ impl View {
                                 last_error: None,
                                 last_message: None,
                                 last_activity_at_ms: 0,
+                                engine_mode,
+                                lifecycle,
+                                active_agent_id: (!agent_id.is_empty()).then_some(agent_id),
+                                staged_agent_id: None,
                             });
                         }
                         this.emit_sessions_changed(cx);
@@ -3095,19 +3125,18 @@ impl View {
                                 .flex()
                                 .items_center()
                                 .gap_1p5()
-                                .child(ui::badge(
-                                    p,
-                                    if sess.live {
-                                        ui::BadgeTone::Success
+                                .child({
+                                    let is_at_rest = rpc::is_at_rest_bot_session(sess, None);
+                                    let is_ready = rpc::is_ready_bot_session(sess, None);
+                                    let (tone, badge_label) = if is_at_rest {
+                                        (ui::BadgeTone::Accent, text::CHAT_SESSION_READY.get())
+                                    } else if is_ready {
+                                        (ui::BadgeTone::Success, text::CHAT_SESSION_LIVE.get())
                                     } else {
-                                        ui::BadgeTone::Muted
-                                    },
-                                    if sess.live {
-                                        text::CHAT_SESSION_LIVE.get()
-                                    } else {
-                                        text::CHAT_SESSION_STOPPED.get()
-                                    },
-                                ))
+                                        (ui::BadgeTone::Muted, text::CHAT_SESSION_STOPPED.get())
+                                    };
+                                    ui::badge(p, tone, badge_label)
+                                })
                                 .when(sess.working, |d| {
                                     d.child(ui::badge(
                                         p,
@@ -3115,6 +3144,20 @@ impl View {
                                         text::CHAT_SESSION_WORKING.get(),
                                     ))
                                 })
+                                .when_some(
+                                    sess.staged_agent_id
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|id| !id.is_empty()),
+                                    |d, staged| {
+                                        let target = rpc::runtime_display_label(staged);
+                                        d.child(ui::badge(
+                                            p,
+                                            ui::BadgeTone::Accent,
+                                            text::CHAT_STAGED_BADGE.format(&[("target", &target)]),
+                                        ))
+                                    },
+                                )
                                 .child(
                                     div()
                                         .text_size(ui::TEXT_XS)
@@ -3130,7 +3173,10 @@ impl View {
                                         SharedString::from(format!("bots-chat-focus-{idx}")),
                                         text::CHAT_FOCUS_BTN.get(),
                                     )
-                                    .disabled(!sess.live && !rpc::is_home_chat_session(sess))
+                                    .disabled(
+                                        !rpc::is_ready_bot_session(sess, None)
+                                            && !rpc::is_home_chat_session(sess),
+                                    )
                                     .on_click(cx.listener(
                                         move |_, _, _, cx| {
                                             cx.emit(OpenSession {
@@ -3141,7 +3187,7 @@ impl View {
                                         },
                                     )),
                                 )
-                                .when(sess.live, |d| {
+                                .when(rpc::is_ready_bot_session(sess, None), |d| {
                                     d.child(
                                         ui::ghost(
                                             SharedString::from(format!("bots-chat-stop-{idx}")),
@@ -3160,7 +3206,11 @@ impl View {
                                         SharedString::from(format!("bots-chat-again-{idx}")),
                                         text::CHAT_RUN_AGAIN_BTN.get(),
                                     )
-                                    .disabled(self.chats.loading || bot.paused || !sess.live)
+                                    .disabled(
+                                        self.chats.loading
+                                            || bot.paused
+                                            || !rpc::is_ready_bot_session(sess, None),
+                                    )
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
                                             this.send_bot_run_again(bid_again.clone(), sid, cx);
@@ -3172,7 +3222,11 @@ impl View {
                                         SharedString::from(format!("bots-chat-takeover-{idx}")),
                                         text::CHAT_TAKEOVER_BTN.get(),
                                     )
-                                    .disabled(self.chats.loading || bot.paused || !sess.live)
+                                    .disabled(
+                                        self.chats.loading
+                                            || bot.paused
+                                            || !rpc::is_ready_bot_session(sess, None),
+                                    )
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
                                             this.take_over_workspace(bid_take.clone(), sid, cx);
@@ -4027,6 +4081,10 @@ mod host_switch_tests {
                         last_error: None,
                         last_message: None,
                         last_activity_at_ms: 0,
+                        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+                        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+                        active_agent_id: None,
+                        staged_agent_id: None,
                     });
                     Ok(BotRpcResponse::SessionStarted {
                         bot_id: bot_id.clone(),
@@ -4160,6 +4218,10 @@ mod host_switch_tests {
                         last_error: None,
                         last_message: None,
                         last_activity_at_ms: 0,
+                        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+                        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+                        active_agent_id: None,
+                        staged_agent_id: None,
                     }]))
                 }
                 _ => Ok(BotRpcResponse::Ok),
@@ -4186,6 +4248,10 @@ mod host_switch_tests {
                     last_error: None,
                     last_message: None,
                     last_activity_at_ms: 0,
+                    engine_mode: krill_proto::bots::BotEngineMode::Pty,
+                    lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+                    active_agent_id: None,
+                    staged_agent_id: None,
                 }];
             });
         });

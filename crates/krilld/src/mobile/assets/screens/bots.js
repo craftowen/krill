@@ -410,6 +410,46 @@ const alreadyRunning = /^(.+) is already running$/i.exec(cleaned);
 if (alreadyRunning) return t("{0} is already running", alreadyRunning[1]);
 return t(cleaned);
 };
+const normEngineMode = (v) => {
+const s = String(v || "").trim().toLowerCase();
+return s === "structured" ? "structured" : s === "pty" ? "pty" : "";
+};
+const normLifecycle = (v) => {
+const s = String(v || "").trim().toLowerCase().replace(/[^a-z]/g, "");
+if (s === "atrest") return "at_rest";
+if (s === "ptytakeover") return "pty_takeover";
+if (s === "live") return "live";
+if (s === "closed") return "closed";
+return "";
+};
+const isAtRestBotSession = (s, chatState) => {
+const lc = normLifecycle(chatState?.lifecycle || s?.lifecycle);
+if (lc === "at_rest") return true;
+if (lc === "closed") return false;
+const em = normEngineMode(chatState?.engine_mode || s?.engine_mode);
+return Boolean(s && s.pid === 0 && (em === "structured" || (lc === "" && s.live === true && !s.last_error)));
+};
+const isStructuredBotSession = (s, chatState) =>
+normEngineMode(chatState?.engine_mode || s?.engine_mode) === "structured";
+const isReadyBotSession = (s, chatState) => {
+if (!s) return false;
+const lc = normLifecycle(chatState?.lifecycle || s.lifecycle);
+if (lc === "closed") return false;
+if (lc === "at_rest" || lc === "live" || lc === "pty_takeover") return true;
+if (isAtRestBotSession(s, chatState)) return true;
+return Boolean(s.live);
+};
+const isUnsupportedStructuredAction = (err) => {
+const msg = String(err?.message || err || "");
+return /invalid mobile authentication or frame|unknown (?:variant|action)|unsupported|not (?:yet )?(?:implemented|supported)|invalid request/i.test(msg);
+};
+const isTakeoverBusyError = (err) => {
+if (err?.data?.busy === true || err?.code === "busy") return true;
+const msg = String(err?.message || err || "");
+return /active[- ]?turn|turn\s+(?:is\s+)?(?:in progress|running|active|busy)|mid-?flight|busy|use force|force.*true/i.test(msg);
+};
+const botSessionStatusLabel = (s, isReady) =>
+!isReady ? "Exited" : s?.working ? "Working" : isAtRestBotSession(s) ? "Ready" : "Active";
 const isUserBotChat = (s) =>
 !!s && !s.link_id && !/\(group:/i.test(String(s.label || "")) &&
 (!s.kind || s.kind === "home" || s.kind === "chat");
@@ -427,8 +467,8 @@ const byId = (sid) => chats.find((s) => Number(s.session_id) === Number(sid));
 const preferred = byId(preferredSid);
 const home = chats.filter(isHomeBotSession);
 const picked = byId(selectedSid) ||
-(preferred?.live && isHomeBotSession(preferred) && preferred) ||
-home.find((s) => s.live) || home[0] || preferred || chats.find((s) => s.live) || chats[0];
+(isReadyBotSession(preferred) && isHomeBotSession(preferred) && preferred) ||
+home.find((s) => isReadyBotSession(s)) || home[0] || preferred || chats.find((s) => isReadyBotSession(s)) || chats[0];
 return picked ? Number(picked.session_id) : null;
 }
 function guardedAction(fn, getNodes, isDisabled) {
@@ -492,6 +532,11 @@ return Boolean(conn?.snapshot?.capabilities?.bots_item_waiting || (!hostId && ct
 const hostSupportsBotsBundle = (ctx, hostId) => {
 const conn = resolveHostConn(ctx, hostId);
 return Boolean(conn?.snapshot?.capabilities?.bots_bundle || (!hostId && ctx.state?.snapshot?.capabilities?.bots_bundle));
+};
+const hostSupportsBotsStructured = (ctx, hostId) => {
+const conn = resolveHostConn(ctx, hostId);
+const caps = conn?.snapshot?.capabilities || (!hostId ? ctx.state?.snapshot?.capabilities : null);
+return Boolean(caps?.bots_structured || caps?.["bots.structured.v1"]);
 };
 const withWaitingCap = (ctx, hostId, req) =>
 hostSupportsItemWaiting(ctx, hostId)
@@ -1331,10 +1376,23 @@ const refusal = readBotRefusal(error);
 return refusal ? mobileBotRefusalText(refusal, t) : null;
 }
 }
-async function openBotTerminalSession(ctx, t, sessionId, hostId) {
+async function openBotTerminalSession(ctx, t, sessionId, hostId, takeoverOpts = null) {
 const sid = Number(sessionId);
 if (!Number.isSafeInteger(sid) || sid <= 0) throw Error(t("Could not open bot chat"));
 if (hostId && ctx.activateHost) ctx.activateHost(hostId);
+const targetBotId = takeoverOpts?.botId || takeoverOpts?.botSess?.bot_id || null;
+const botSess = takeoverOpts?.botSess || null;
+const cachedState = ctx.state?.chatCache?.get?.(sid)?.botChatState || null;
+const snapSess = ctx.state?.sessions?.get?.(sid) || null;
+const lc = normLifecycle(cachedState?.lifecycle || botSess?.lifecycle || snapSess?.lifecycle);
+const em = normEngineMode(cachedState?.engine_mode || botSess?.engine_mode || snapSess?.engine_mode);
+const needsTakeover = Boolean(
+targetBotId &&
+lc !== "pty_takeover" &&
+lc !== "closed" &&
+(lc === "at_rest" || em === "structured" || isAtRestBotSession(botSess, cachedState)),
+);
+const navigateToTerm = async () => {
 if (!ctx.state.sessions?.get?.(sid)) {
 try {
 await refreshHost(ctx, hostId);
@@ -1356,6 +1414,88 @@ ctx.go(ctx.groupRoute(group, sid));
 } else {
 ctx.go("/projects");
 }
+};
+const finalizeTakeover = async (res) => {
+if (botSess) {
+botSess.lifecycle = "pty_takeover";
+botSess.engine_mode = "pty";
+botSess.live = true;
+if (Number(res?.pid) > 0) botSess.pid = Number(res.pid);
+}
+if (cachedState) {
+cachedState.lifecycle = "pty_takeover";
+cachedState.engine_mode = "pty";
+}
+try {
+await refreshHost(ctx, hostId);
+} catch {}
+takeoverOpts?.onTakeover?.();
+await navigateToTerm();
+};
+if (needsTakeover) {
+let res;
+try {
+res = await rpcHost(ctx, hostId, {
+action: "bots.chat.takeover_terminal",
+bot_id: targetBotId,
+session_id: sid,
+force: false,
+});
+} catch (err) {
+if (isUnsupportedStructuredAction(err)) {
+await navigateToTerm();
+return;
+}
+if (isTakeoverBusyError(err)) {
+ctx.sheet?.(
+t("Agent is still working"),
+[
+{
+label: t("Interrupt and open terminal"),
+danger: true,
+action: async () => {
+const forced = await rpcHost(ctx, hostId, {
+action: "bots.chat.takeover_terminal",
+bot_id: targetBotId,
+session_id: sid,
+force: true,
+});
+await finalizeTakeover(forced);
+},
+},
+],
+t("Interrupt the active turn and switch to terminal?"),
+);
+return;
+}
+throw err;
+}
+if (res?.busy === true) {
+ctx.sheet?.(
+t("Agent is still working"),
+[
+{
+label: t("Interrupt and open terminal"),
+danger: true,
+action: async () => {
+const forced = await rpcHost(ctx, hostId, {
+action: "bots.chat.takeover_terminal",
+bot_id: targetBotId,
+session_id: sid,
+force: true,
+});
+await finalizeTakeover(forced);
+},
+},
+],
+t("Interrupt the active turn and switch to terminal?"),
+);
+return;
+}
+await finalizeTakeover(res);
+return;
+}
+await navigateToTerm();
 }
 function sortBotsForDisplay(bots, items, botSessions) {
 const now = Date.now();
@@ -4430,7 +4570,7 @@ const needsCount = openItems + pendingAccess.length;
 const botErrors = statuses.filter((s) => s.bot_id === bot.id && (s._hostId ?? null) === botHost && s.enabled && s.state === "error").length;
 const botAllSessions = botSessions.filter((s) => s.bot_id === bot.id && (s._hostId ?? null) === botHost);
 const sessionErrors = botAllSessions.filter((s) => Boolean(s.last_error));
-const liveSessions = botAllSessions.filter((s) => s.live);
+const liveSessions = botAllSessions.filter((s) => isReadyBotSession(s));
 const workingSessions = liveSessions.filter((s) => s.working).length;
 const workingItems = items.filter((i) => i.owner_bot_id === bot.id && (i._hostId ?? null) === botHost && i.status === "working" && !isActivelySnoozed(i, now)).length;
 const workingCount = Math.max(workingSessions, workingItems);
@@ -5312,11 +5452,11 @@ memActionsRow,
 );
 docSec.append(docHead);
 function liveBotSessions() {
-return sortBotSessions(botSessions).filter((s) => s.live && isUserBotChat(s));
+return sortBotSessions(botSessions).filter((s) => isReadyBotSession(s) && isUserBotChat(s));
 }
 function dormantUserChats() {
 return sortBotSessions(botSessions)
-.filter((s) => !s.live && Number(s.session_id) > 0 && isUserBotChat(s))
+.filter((s) => !isReadyBotSession(s) && Number(s.session_id) > 0 && isUserBotChat(s))
 .slice(0, 12);
 }
 function currentLiveSessionIndex(live = liveBotSessions()) {
@@ -5460,8 +5600,14 @@ detailSnapRefreshTimer?.unref?.();
 function isBotSessionExited(wantSid) {
 if (!Number.isSafeInteger(wantSid) || wantSid <= 0) return false;
 const s = botSessions.find((x) => Number(x.session_id) === wantSid);
-if (s && !s.live) return true;
+const cachedState = ctx.state.chatCache?.get?.(wantSid)?.botChatState || null;
+if (isAtRestBotSession(s, cachedState)) return false;
 const existing = ctx.state.sessions?.get?.(wantSid);
+if (s && isReadyBotSession(s, cachedState)) {
+if (existing && (existing.exited || existing.agent_exited) && !isStructuredBotSession(s, cachedState)) return true;
+return false;
+}
+if (s && !isReadyBotSession(s, cachedState)) return true;
 if (existing) {
 if (existing.exited || existing.agent_exited) return true;
 if (!existing._synthetic) return false;
@@ -5469,7 +5615,7 @@ if (!existing._synthetic) return false;
 const nonTruncSnap = Boolean(
 ctx.state.snapshot && ctx.state.snapshot.truncated !== true,
 );
-if (nonTruncSnap && (!s || !s.live) && (!existing || existing._synthetic)) {
+if (nonTruncSnap && (!s || !isReadyBotSession(s, cachedState)) && (!existing || existing._synthetic)) {
 return true;
 }
 return false;
@@ -5477,18 +5623,32 @@ return false;
 function ensureBotSessionEntry(wantSid) {
 if (!Number.isSafeInteger(wantSid) || wantSid <= 0) return;
 const s = botSessions.find((x) => Number(x.session_id) === wantSid);
+const cachedState = ctx.state.chatCache?.get?.(wantSid)?.botChatState || null;
+const readySess = Boolean(s && isReadyBotSession(s, cachedState));
+const atRest = isAtRestBotSession(s, cachedState);
+const effEngine = normEngineMode(cachedState?.engine_mode || s?.engine_mode);
+const effLifecycle = normLifecycle(cachedState?.lifecycle || s?.lifecycle);
+const effAgent = M.agentKey?.(s?.active_agent_id || bot?.agent_id) || s?.active_agent_id || bot?.agent_id || "";
+const syncStructuredFields = (target) => {
+if (!target || !s) return;
+if (effEngine) target.engine_mode = effEngine;
+if (effLifecycle) target.lifecycle = effLifecycle;
+if (s.pid !== undefined) target.pid = s.pid;
+if (s.active_agent_id && effAgent) target.agent = effAgent;
+};
 const existing = ctx.state.sessions?.get?.(wantSid);
 if (existing && !existing._synthetic) {
 if (s) existing.last_error = s.last_error || null;
-const botDead = Boolean((s && !s.live) || existing.agent_exited);
+syncStructuredFields(existing);
+const botDead = !atRest && Boolean((s && !readySess) || existing.agent_exited);
 if (botDead) {
-if (!existing.exited && s && !s.live && !existing.agent_exited) {
+if (!existing.exited && s && !readySess && !existing.agent_exited) {
 existing._botDead = true;
 }
 existing.exited = true;
 existing.state = "Exited";
-} else if (s && s.live) {
-if (existing._botDead) {
+} else if (s && readySess) {
+if (existing._botDead || (atRest && existing.exited)) {
 delete existing._botDead;
 existing.exited = false;
 existing.state = s.working ? "Working" : "Done";
@@ -5507,6 +5667,8 @@ return;
 }
 const lastKnown = lastKnownBotSessions.get(wantSid) || null;
 const droppedFromSnapshot = Boolean(
+!atRest &&
+!isStructuredBotSession(s, cachedState) &&
 ctx.state.snapshot &&
 ctx.state.snapshot.truncated !== true &&
 lastKnown &&
@@ -5514,13 +5676,18 @@ Number(lastKnown.id) === wantSid &&
 !existing,
 );
 if (lastKnown && Number(lastKnown.id) === wantSid) {
-const wasAlreadyExited = Boolean(lastKnown.exited) || Boolean(s && !s.live);
-const exited =
+const wasAlreadyExited = Boolean(lastKnown.exited) || Boolean(s && !readySess);
+const exited = !atRest && (
 droppedFromSnapshot ||
 Boolean(lastKnown.agent_exited) ||
-(s ? !s.live : !!lastKnown.exited);
+(s ? !readySess : !!lastKnown.exited)
+);
 const nextSnap = {
 ...lastKnown,
+...(effAgent ? { agent: effAgent } : {}),
+...(effEngine ? { engine_mode: effEngine } : {}),
+...(effLifecycle ? { lifecycle: effLifecycle } : {}),
+...(s?.pid !== undefined ? { pid: s.pid } : {}),
 state: exited ? "Exited" : s ? (s.working ? "Working" : "Done") : lastKnown.state,
 exited,
 last_error: s ? (s.last_error || null) : (lastKnown.last_error || null),
@@ -5530,21 +5697,24 @@ if (exited && !lastKnown.exited) lastKnownBotSessions.set(wantSid, nextSnap);
 if (droppedFromSnapshot && !wasAlreadyExited && ready()) scheduleDetailSnapRefresh();
 return;
 }
-const normAgent = M.agentKey?.(bot?.agent_id) || bot?.agent_id || "";
 const nonTruncSnapMissing = Boolean(
+!atRest &&
 ctx.state.snapshot &&
 ctx.state.snapshot.truncated !== true &&
 (!existing || existing._synthetic),
 );
-const isExited = s ? !s.live : nonTruncSnapMissing;
+const isExited = atRest ? false : s ? !readySess : nonTruncSnapMissing;
 if (!existing) {
 const key = `bot:${botId}`;
 const synth = {
 id: wantSid,
-agent: normAgent,
+agent: effAgent,
 title: s?.label || bot?.name || botId,
 state: isExited ? "Exited" : s?.working ? "Working" : "Done",
 exited: isExited,
+...(effEngine ? { engine_mode: effEngine } : {}),
+...(effLifecycle ? { lifecycle: effLifecycle } : {}),
+...(s?.pid !== undefined ? { pid: s.pid } : {}),
 last_error: s?.last_error || null,
 groupKey: key,
 _synthetic: true,
@@ -5553,13 +5723,22 @@ ctx.state.sessions?.set?.(wantSid, synth);
 } else if (existing._synthetic) {
 existing.state = isExited ? "Exited" : s?.working ? "Working" : "Done";
 existing.exited = isExited;
+syncStructuredFields(existing);
 if (s) existing.last_error = s.last_error || null;
-if (normAgent && !existing.agent) existing.agent = normAgent;
+if (effAgent && (!existing.agent || s?.active_agent_id)) existing.agent = effAgent;
 }
+}
+function activeBotAgentId() {
+const curSid = Number(activeSessionId);
+const curSess = Number.isSafeInteger(curSid) && curSid > 0
+? botSessions.find((s) => Number(s.session_id) === curSid)
+: null;
+const raw = curSess?.active_agent_id || bot?.agent_id || "";
+return raw === "antigravity" ? "agy" : raw;
 }
 function getBotModelMeta() {
 if (!bot) return null;
-const canon = bot.agent_id === "antigravity" ? "agy" : bot.agent_id || "";
+const canon = activeBotAgentId();
 const rawModel = String(bot.model || "").trim();
 let eff = String(bot.effort || "").trim().toLowerCase();
 const cachedEntry = getBotModelCatalogEntry(canon);
@@ -5601,7 +5780,7 @@ return { agent: canon, model: rawModel, label, effort: eff || null };
 }
 async function loadBotModels() {
 if (!bot) return { supported: false, items: [] };
-const canon = bot.agent_id === "antigravity" ? "agy" : bot.agent_id || "";
+const canon = activeBotAgentId();
 if (!canon) return { supported: false, items: [] };
 const res = await rpcHost(ctx, null, { action: "bots.models", agent_id: canon });
 const rawList = Array.isArray(res?.models) ? res.models : [];
@@ -5829,6 +6008,29 @@ choices: lp.options.map((o) => ({ label: String(o?.label || ""), checked: false 
 _fromLivePrompt: true,
 };
 }
+async function clearBotChatSession(sid) {
+const targetSid = Number(sid);
+if (!Number.isSafeInteger(targetSid) || targetSid <= 0) return;
+try {
+await ctx.rpc({
+action: "bots.chat.clear",
+bot_id: botId,
+session_id: targetSid,
+});
+} catch (err) {
+if (isUnsupportedStructuredAction(err)) {
+await ctx.rpc({ action: "prompt", session: targetSid, text: "/clear" });
+} else {
+throw err;
+}
+}
+ctx.toast?.(t("Context cleared"));
+if (chatMountedSid === targetSid) {
+await chatHandle?.pollNow?.();
+chatHandle?.refreshBotChatState?.(true)?.catch?.(() => {});
+}
+await load(true).catch(() => {});
+}
 function ensureChatMounted() {
 const wantSid = Number(activeSessionId);
 const canMount = Number.isSafeInteger(wantSid) && wantSid > 0 && typeof M.chat?.mount === "function";
@@ -5939,7 +6141,64 @@ chatHandle?.refreshStatus?.(true)?.catch?.(() => {});
 }
 },
 onSendExited: async (text) => startOrOpenBotChat(text, { sessionId: wantSid }),
-onSwitchTerm: () => openBotTerminalSession(ctx, t, wantSid, null),
+handlesTakeover: true,
+getBotSession: () => botSessions.find((s) => Number(s.session_id) === Number(wantSid)) || null,
+getBotAgents: () => ctx.state.snapshot?.agents || [],
+onBotAgentSwitched: ({ agentId, staged, res }) => {
+const target = botSessions.find((s) => Number(s.session_id) === Number(wantSid));
+if (target) {
+if (staged) {
+target.staged_agent_id = agentId;
+} else {
+target.active_agent_id = agentId;
+target.staged_agent_id = null;
+if (res?.engine_mode) target.engine_mode = res.engine_mode;
+if (res?.lifecycle) target.lifecycle = res.lifecycle;
+}
+}
+if (!staged && bot && (!target || isHomeBotSession(target))) {
+bot = { ...bot, agent_id: agentId };
+}
+invalidateBotsCache(ctx, activeHostId(), botId);
+if (!ctx.signal.aborted) {
+draw();
+load(true).catch(() => {});
+}
+},
+onBotChatState: (snap) => {
+const target = botSessions.find((s) => Number(s.session_id) === Number(wantSid));
+if (!target || !snap) return;
+let changed = false;
+const nextWorking = Boolean(snap.working);
+if (Boolean(target.working) !== nextWorking) {
+target.working = nextWorking;
+changed = true;
+}
+if (snap.engine_mode && target.engine_mode !== snap.engine_mode) {
+target.engine_mode = snap.engine_mode;
+changed = true;
+}
+if (snap.lifecycle && target.lifecycle !== snap.lifecycle) {
+target.lifecycle = snap.lifecycle;
+changed = true;
+}
+if (snap.active_agent_id && target.active_agent_id !== snap.active_agent_id) {
+target.active_agent_id = snap.active_agent_id;
+changed = true;
+}
+const nextStaged = snap.staged_switch?.agent_id || null;
+if ((target.staged_agent_id || null) !== nextStaged) {
+target.staged_agent_id = nextStaged;
+changed = true;
+}
+if (changed && !ctx.signal.aborted) draw();
+},
+onSwitchTerm: () =>
+openBotTerminalSession(ctx, t, wantSid, null, {
+botId,
+botSess: botSessions.find((s) => Number(s.session_id) === Number(wantSid)) || null,
+onTakeover: () => load(true).catch(() => {}),
+}),
 onOpenBotPanel: () => openBotPanelSheet("work"),
 });
 chatHandle?.setQuestion?.(botLiveQuestion(wantSid));
@@ -6040,6 +6299,26 @@ ids: new Set((ce.items || []).map((i) => i.id)),
 }
 activeSessionId = sid;
 chatRefusal = null;
+if (
+(res?.pid === 0 || normLifecycle(res?.lifecycle) === "at_rest" || normEngineMode(res?.engine_mode) === "structured") &&
+!botSessions.some((s) => Number(s.session_id) === sid)
+) {
+botSessions = [
+...botSessions,
+{
+session_id: sid,
+bot_id: botId,
+live: normLifecycle(res?.lifecycle) !== "closed",
+working: Boolean(promptText),
+kind: newChat ? "chat" : "home",
+label: newChat ? `#${sid}` : "Home",
+pid: res?.pid ?? 0,
+engine_mode: res?.engine_mode || "structured",
+lifecycle: res?.lifecycle || (res?.pid === 0 ? "at_rest" : "live"),
+active_agent_id: res?.active_agent_id || bot?.agent_id || null,
+},
+];
+}
 const bucket = botsCacheBucket(ctx, activeHostId());
 bucket.activeSessions.set(botId, sid);
 saveBotsSeed(bucket);
@@ -6686,18 +6965,28 @@ agent_id: nextAgent,
 });
 if (res?.bot) bot = res.bot;
 if (!sheetSignal?.aborted) ctx.closeSheet?.();
+const liveHomeStructured = Boolean(
+liveHome && (isStructuredBotSession(liveHome) || isAtRestBotSession(liveHome)),
+);
 if (agentChanged && !bot?.paused) {
+if (liveHomeStructured) {
+ctx.toast?.(t(liveHome.working ? "Applied on next turn" : "Saved"));
+} else {
 const refusal = await ensureBotHomeChat(ctx, t, botId);
 ctx.toast?.(refusal || t("Saved"), refusal ? 3000 : undefined);
+}
 } else if ((modelChanged || effortChanged) && !bot?.paused && liveHome) {
-if (!liveHome.working) {
+if (liveHomeStructured) {
+ctx.toast?.(t(liveHome.working ? "Applied on next turn" : "Saved"));
+} else if (!liveHome.working) {
 await restartBotSession({
 sessionId: Number(liveHome.session_id),
 toastMessage: t("Session restarted with updated model/effort"),
 });
 return;
-}
+} else {
 ctx.toast?.(t("Saved. Restart session after it finishes to apply."), 3500);
+}
 } else {
 ctx.toast?.(t("Saved"));
 }
@@ -7060,7 +7349,7 @@ const bWorkingItems = (isCurrent ? items : allItems).filter(
 (i) => i.owner_bot_id === b.id && i.status === "working" && !isActivelySnoozed(i, now),
 ).length;
 const bSessions = allBotSessions.filter((s) => s.bot_id === b.id);
-const bLive = bSessions.filter((s) => s.live);
+const bLive = bSessions.filter((s) => isReadyBotSession(s));
 const bWorkingCount = Math.max(bLive.filter((s) => s.working).length, bWorkingItems);
 const working = bWorkingCount > 0;
 const bConnErr = isCurrent
@@ -7090,7 +7379,7 @@ const subStatusText = b.paused
 : working
 ? (bWorkingCount > 1 ? t("{0} working", bWorkingCount) : t("Working"))
 : bLive.length > 0
-? t("Active")
+? t(bLive.every((s) => isAtRestBotSession(s)) ? "Ready" : "Active")
 : t("Inactive");
 const sub = [
 refusalAgentLabel(b.agent_id, t),
@@ -7160,7 +7449,7 @@ body.append(actionsGrp);
 function openSessionActionSheet(sess) {
 const live = liveBotSessions();
 const dormant = dormantUserChats();
-const isLive = Boolean(sess?.live);
+const isLive = isReadyBotSession(sess);
 const idx = live.findIndex((s) => Number(s.session_id) === Number(sess.session_id));
 const sid = Number(sess.session_id);
 const lbl = sessionTabLabel(sess, idx >= 0 ? idx : 0, isLive ? live : botSessions);
@@ -7174,8 +7463,23 @@ action: () => startOrOpenBotChat(undefined, { sessionId: sid }),
 }
 actions.push({
 label: t("Open in terminal"),
-action: () => openBotTerminalSession(ctx, t, sid, null),
+action: () =>
+openBotTerminalSession(ctx, t, sid, null, {
+botId,
+botSess: sess,
+onTakeover: () => load(true).catch(() => {}),
+}),
 });
+if (
+isLive &&
+!bot?.paused &&
+(isStructuredBotSession(sess) || isAtRestBotSession(sess) || hostSupportsBotsStructured(ctx, activeHostId()))
+) {
+actions.push({
+label: t("Clear context"),
+action: guardedAction(() => clearBotChatSession(sid)),
+});
+}
 if (!isHomeBotSession(sess)) {
 if (!bot?.paused) {
 actions.push({
@@ -7226,7 +7530,7 @@ danger: true,
 action: stopSessionAction,
 });
 }
-ctx.sheet(lbl, actions, t(!isLive ? "Exited" : sess.working ? "Working" : "Active"));
+ctx.sheet(lbl, actions, t(botSessionStatusLabel(sess, isLive)));
 }
 function openSessionsListSheet() {
 const live = liveBotSessions();
@@ -7256,7 +7560,7 @@ mainBtn.setAttribute("aria-label", lbl);
 const copy = el("span", undefined, "tab-sheet-copy");
 copy.append(
 el("strong", lbl),
-el("small", t(s.working ? "Working" : "Active"), "muted"),
+el("small", t(botSessionStatusLabel(s, true)), "muted"),
 );
 mainBtn.append(ctx.dot(s.working ? "working" : "connected"), copy);
 if (isActive) {
@@ -7352,12 +7656,17 @@ return goHomeChat();
 );
 }
 if (Number.isSafeInteger(Number(activeSessionId)) && Number(activeSessionId) > 0) {
+const curSessObj = botSessions.find((s) => Number(s.session_id) === Number(activeSessionId)) || null;
 actionsGrp.append(
 button(
 t("Open in terminal"),
 () => {
 ctx.closeSheet?.();
-return openBotTerminalSession(ctx, t, activeSessionId, null);
+return openBotTerminalSession(ctx, t, activeSessionId, null, {
+botId,
+botSess: curSessObj,
+onTakeover: () => load(true).catch(() => {}),
+});
 },
 "sheet-action provider",
 "terminal",
@@ -7405,7 +7714,23 @@ action: () => openSessionsListSheet(),
 if (hasActiveSid) {
 actions.push({
 label: t("Open in terminal"),
-action: () => openBotTerminalSession(ctx, t, curSid, null),
+action: () =>
+openBotTerminalSession(ctx, t, curSid, null, {
+botId,
+botSess: curDisp || null,
+onTakeover: () => load(true).catch(() => {}),
+}),
+});
+}
+if (
+!bot?.paused &&
+hasActiveSid &&
+!activeExited &&
+(isStructuredBotSession(curDisp) || isAtRestBotSession(curDisp) || hostSupportsBotsStructured(ctx, activeHostId()))
+) {
+actions.push({
+label: t("Clear context"),
+action: guardedAction(() => clearBotChatSession(curSid)),
 });
 }
 if (!bot?.paused && hasActiveSid && !activeExited) {
@@ -7498,7 +7823,7 @@ draw();
 );
 row.dataset.sessionTabId = String(sid);
 const main = el("div", undefined, "bots-row-main");
-main.append(el("strong", lbl), el("small", t(!isLive ? "Exited" : s.working ? "Working" : "Active"), "muted"));
+main.append(el("strong", lbl), el("small", t(botSessionStatusLabel(s, isLive)), "muted"));
 row.append(ctx.dot(!isLive ? "unknown" : s.working ? "working" : "connected"), main);
 grp.append(row);
 const runIds = new Set(runs.filter((r) => Number(r.coordinator_session_id) === sid).map((r) => r.id));
@@ -8659,7 +8984,7 @@ null;
 const curSnapSess = hasCurSid ? ctx.state.sessions?.get?.(curSid) || null : null;
 const workingItems = items.filter((item) =>
 item.owner_bot_id === botId && item.status === "working" && !isActivelySnoozed(item)).length;
-const workingSessions = botSessions.filter((s) => s.live && s.working).length;
+const workingSessions = botSessions.filter((s) => isReadyBotSession(s) && s.working).length;
 const workingCount = Math.max(workingSessions, workingItems);
 const working = workingCount > 0;
 // Header: avatar (20px) + bot name + 1-line sub meta + 2 icon buttons
@@ -8690,14 +9015,14 @@ const statusWord = bot?.paused
 : working
 ? "Working"
 : live.length > 0
-? "Active"
+? (live.every((s) => isAtRestBotSession(s)) ? "Ready" : "Active")
 : "Inactive";
 headerMetaDot.className = `status-dot ${metaTone} bot-header-meta-dot`;
 headerSub.textContent = !ready()
 ? t("Not connected")
 : bot
 ? [
-refusalAgentLabel(bot.agent_id, t),
+refusalAgentLabel(curBotSess?.active_agent_id || bot.agent_id, t),
 statusWord === "Working"
 ? (workingCount > 1 ? t("{0} working", workingCount) : t("Working"))
 : t(statusWord),
@@ -8742,7 +9067,7 @@ live[0] ||
 { session_id: curSid, bot_id: botId, live: false, working: false, kind: "chat" };
 const activeIsLive = Boolean(displayed?.live);
 const activeLbl = sessionTabLabel(activeSess, activeIsLive ? displayed.idx : 0, activeIsLive ? live : botSessions);
-const statusText = !activeIsLive ? "Exited" : activeSess.working ? "Working" : "Active";
+const statusText = botSessionStatusLabel(activeSess, activeIsLive);
 tabStatusDot.className = `status-dot ${!activeIsLive ? "unknown" : activeSess.working ? "working" : "connected"}`;
 tabTitleEl.textContent = activeLbl;
 tabPressBtn.setAttribute(

@@ -257,6 +257,10 @@ fn make_mock_rpc(state: Arc<Mutex<MockState>>) -> BotRpcCall {
                     last_error: None,
                     last_message: None,
                     last_activity_at_ms: 0,
+                    engine_mode: krill_proto::bots::BotEngineMode::Pty,
+                    lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+                    active_agent_id: None,
+                    staged_agent_id: None,
                 });
                 Ok(BotRpcResponse::SessionStarted {
                     bot_id: bot_id.clone(),
@@ -1412,6 +1416,10 @@ fn v2_groups_settings_memory_undo_decisions_and_connectors(cx: &mut TestAppConte
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     });
 
     let state = Arc::new(Mutex::new(mock));
@@ -2321,6 +2329,10 @@ fn home_panel_selects_rows_steps_items_and_lists_asks(cx: &mut TestAppContext) {
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     });
     mock.upcoming = Some(krill_proto::bots::BotUpcoming {
         look_around_next_ms: Some(now + 3_600_000),
@@ -3078,6 +3090,10 @@ fn switching_bot_provider_in_settings_refreshes_models_and_clears_old_sessions(
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     });
     mock.agent_models.insert(
         "agy".to_owned(),
@@ -4833,6 +4849,10 @@ fn start_bot_chat_prefers_live_home_chat_over_earlier_linked_session(cx: &mut Te
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     };
     let older_home_session = BotSessionSummary {
         session_id: SessionId(202),
@@ -4847,6 +4867,10 @@ fn start_bot_chat_prefers_live_home_chat_over_earlier_linked_session(cx: &mut Te
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     };
     let newest_home_session = BotSessionSummary {
         session_id: SessionId(303),
@@ -4861,6 +4885,10 @@ fn start_bot_chat_prefers_live_home_chat_over_earlier_linked_session(cx: &mut Te
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     };
     let state = Arc::new(Mutex::new(MockState {
         bots: vec![bot.clone()],
@@ -5365,6 +5393,10 @@ fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppCo
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     });
     // 2. Worker / linked session -> must skip
     mock.sessions.push(BotSessionSummary {
@@ -5380,6 +5412,10 @@ fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppCo
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     });
     // 3. Group session (typed Group kind and/or legacy "(group:" label) -> must skip
     mock.sessions.push(BotSessionSummary {
@@ -5395,6 +5431,10 @@ fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppCo
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     });
     // 3b. Secondary chat session (typed Chat kind) -> must skip
     mock.sessions.push(BotSessionSummary {
@@ -5410,6 +5450,10 @@ fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppCo
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     });
     // 4. Stale pre-creation session (created_at_ms < bot.created_at_ms) -> must skip
     mock.sessions.push(BotSessionSummary {
@@ -5425,6 +5469,10 @@ fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppCo
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     });
     // 5. Real live Home Chat session -> MUST select!
     mock.sessions.push(BotSessionSummary {
@@ -5440,6 +5488,10 @@ fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppCo
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     });
 
     let state = Arc::new(Mutex::new(mock));
@@ -6146,6 +6198,10 @@ fn u09_u16_group_panel_walk_order_uses_sessions_and_multi_picks_preserved_on_fai
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     });
 
     // Custom RPC that fails AnswerBotItem to verify U-16 preserves multi_picks on Err.
@@ -6543,4 +6599,225 @@ fn u20_new_bot_try_submit_commits_korean_ime_preedit(cx: &mut TestAppContext) {
         })
         .expect("NewBot try_submit with Korean IME preedit must submit CreateBotV2 (U-20)");
     assert_eq!(created_name, "한글봇");
+}
+
+#[gpui::test]
+fn structured_bot_settings_updates_preserve_sessions_in_place_while_legacy_pty_restarts(
+    cx: &mut TestAppContext,
+) {
+    use krill_proto::bots::{
+        BotAgentModel, BotAgentModels, BotEngineMode, BotSessionKind, BotSessionLifecycle,
+        FieldPatch, UpdateBotParams,
+    };
+
+    let mut mock = MockState::default();
+    let mut s_bot = sample_bot("struct-bot", "Struct Bot");
+    s_bot.agent_id = "claude".to_owned();
+    s_bot.model = Some("sonnet".to_owned());
+    s_bot.effort = Some("medium".to_owned());
+    let s_id = s_bot.id.clone();
+    let s_created = s_bot.created_at_ms;
+    mock.bots.push(s_bot);
+    mock.sessions.push(BotSessionSummary {
+        session_id: SessionId(71),
+        bot_id: s_id.clone(),
+        link_id: None,
+        pid: 0,
+        live: false,
+        working: false,
+        label: "Home".to_owned(),
+        created_at_ms: s_created + 100,
+        kind: BotSessionKind::Home,
+        last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
+        engine_mode: BotEngineMode::Structured,
+        lifecycle: BotSessionLifecycle::AtRest,
+        active_agent_id: Some("claude".to_owned()),
+        staged_agent_id: None,
+    });
+
+    let mut p_bot = sample_bot("pty-bot", "PTY Bot");
+    p_bot.agent_id = "claude".to_owned();
+    p_bot.model = Some("sonnet".to_owned());
+    let p_id = p_bot.id.clone();
+    let p_created = p_bot.created_at_ms;
+    mock.bots.push(p_bot);
+    mock.sessions.push(BotSessionSummary {
+        session_id: SessionId(72),
+        bot_id: p_id.clone(),
+        link_id: None,
+        pid: 2222,
+        live: true,
+        working: false,
+        label: "Home".to_owned(),
+        created_at_ms: p_created + 100,
+        kind: BotSessionKind::Home,
+        last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
+        engine_mode: BotEngineMode::Pty,
+        lifecycle: BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
+    });
+
+    mock.agent_models.insert(
+        "codex".to_owned(),
+        BotAgentModels {
+            models: vec![BotAgentModel {
+                id: "gpt-5.4".to_owned(),
+                label: "GPT-5.4".to_owned(),
+            }],
+            reason: None,
+        },
+    );
+
+    let state = Arc::new(Mutex::new(mock));
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+    });
+    let rpc = make_mock_rpc(state.clone());
+    let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.show_in_panel(&s_id, DetailTab::Settings, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    // 1. Model/effort change on Structured/AtRest bot applies live with ZERO RestartBotSession.
+    let model_params = UpdateBotParams {
+        model: FieldPatch::Set("opus".to_owned()),
+        effort: FieldPatch::Set("high".to_owned()),
+        ..super::settings_root::patch(&state.lock().unwrap().bots[0])
+    };
+    vcx.update(|_, cx| view.update(cx, |v, cx| v.patch_bot(model_params, cx)));
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(
+            v.sessions_for_bot(&s_id).len(),
+            1,
+            "structured model update must preserve session in place"
+        );
+        assert_eq!(
+            v.settings.runtime_change_notice,
+            Some((
+                s_id.clone(),
+                super::settings::RuntimeChangeNotice::LiveUpdated
+            ))
+        );
+    });
+    assert!(
+        !state.lock().unwrap().requests.iter().any(
+            |r| matches!(r, BotRpcRequest::RestartBotSession { bot_id, .. } if bot_id == &s_id)
+        ),
+        "structured/at-rest model update must not restart session"
+    );
+
+    // 2. Switching provider (claude -> codex) preserves session in place and updates active_agent_id.
+    let switch_params = UpdateBotParams {
+        agent_id: Some("codex".to_owned()),
+        model: FieldPatch::Clear,
+        effort: FieldPatch::Clear,
+        ..super::settings_root::patch(&state.lock().unwrap().bots[0])
+    };
+    vcx.update(|_, cx| view.update(cx, |v, cx| v.patch_bot(switch_params, cx)));
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        let v = view.read(cx);
+        let sessions = v.sessions_for_bot(&s_id);
+        assert_eq!(
+            sessions.len(),
+            1,
+            "in-place provider switch must preserve existing chat sessions"
+        );
+        assert_eq!(sessions[0].active_agent_id.as_deref(), Some("codex"));
+        assert_eq!(
+            v.settings.runtime_change_notice,
+            Some((
+                s_id.clone(),
+                super::settings::RuntimeChangeNotice::AgentSwitchedInPlace
+            ))
+        );
+    });
+
+    // 3. Switching provider while working stages the switch without dropping history.
+    vcx.update(|_, cx| {
+        view.update(cx, |v, _| {
+            if let Some(sess) = v.bot_sessions.iter_mut().find(|s| s.bot_id == s_id) {
+                sess.working = true;
+            }
+        });
+    });
+    let staged_params = UpdateBotParams {
+        agent_id: Some("claude".to_owned()),
+        ..super::settings_root::patch(&state.lock().unwrap().bots[0])
+    };
+    vcx.update(|_, cx| view.update(cx, |v, cx| v.patch_bot(staged_params, cx)));
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        let v = view.read(cx);
+        let sessions = v.sessions_for_bot(&s_id);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].staged_agent_id.as_deref(), Some("claude"));
+        assert_eq!(
+            v.settings.runtime_change_notice,
+            Some((
+                s_id.clone(),
+                super::settings::RuntimeChangeNotice::SwitchStaged
+            ))
+        );
+    });
+
+    // 4. Changing workspace still resets sessions with SessionReset.
+    let ws_params = UpdateBotParams {
+        workspace: FieldPatch::Set("/tmp/new-workspace".to_owned()),
+        ..super::settings_root::patch(&state.lock().unwrap().bots[0])
+    };
+    vcx.update(|_, cx| view.update(cx, |v, cx| v.patch_bot(ws_params, cx)));
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(
+            v.sessions_for_bot(&s_id).is_empty(),
+            "workspace change must still reset existing sessions"
+        );
+        assert_eq!(
+            v.settings.runtime_change_notice,
+            Some((
+                s_id.clone(),
+                super::settings::RuntimeChangeNotice::SessionReset
+            ))
+        );
+    });
+
+    // 5. Legacy live PTY bot changing model still triggers RestartBotSession fallback.
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.show_in_panel(&p_id, DetailTab::Settings, cx);
+        });
+    });
+    vcx.run_until_parked();
+    let pty_model_params = UpdateBotParams {
+        model: FieldPatch::Set("opus".to_owned()),
+        ..super::settings_root::patch(&state.lock().unwrap().bots[1])
+    };
+    vcx.update(|_, cx| view.update(cx, |v, cx| v.patch_bot(pty_model_params, cx)));
+    vcx.run_until_parked();
+
+    assert!(
+        state.lock().unwrap().requests.iter().any(
+            |r| matches!(r, BotRpcRequest::RestartBotSession { bot_id, .. } if bot_id == &p_id)
+        ),
+        "legacy live PTY bot model change must retain RestartBotSession fallback"
+    );
 }

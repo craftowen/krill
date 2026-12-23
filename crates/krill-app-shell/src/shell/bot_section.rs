@@ -604,8 +604,16 @@ impl Shell {
             .iter()
             .find(|b| &b.host == host && b.id == bot_id);
         if let Some(live) = bot.and_then(live_bot_home_session).filter(|s| {
-            self.session_agent_state(host, s.session_id, cx)
-                != krill_proto::control::AgentState::Exited
+            let key = (host.clone(), s.session_id);
+            let ready_structured =
+                krill_bots_ui::bots::is_at_rest_bot_session(s, self.bot_chat_state(&key))
+                    || krill_bots_ui::bots::is_structured_bot_session(
+                        Some(s),
+                        self.bot_chat_state(&key),
+                    );
+            ready_structured
+                || self.session_agent_state(host, s.session_id, cx)
+                    != krill_proto::control::AgentState::Exited
         }) {
             let session = live.session_id;
             if let Some(draft) = kickoff {
@@ -751,6 +759,7 @@ impl Shell {
             return;
         }
         let name = bot.map(|b| b.name.clone()).unwrap_or_default();
+        let bot_agent_id = bot.map(|b| b.agent_id.clone()).unwrap_or_default();
         let host = host.clone();
         let bot_meta = bot.map(SidebarBot::session_meta);
         let bot_folder = bot.and_then(|b| Self::bot_folder_on(&host, b));
@@ -770,6 +779,7 @@ impl Shell {
                         &BotRpcRequest::WithCapabilities {
                             capabilities: vec![
                                 krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY.into(),
+                                krill_proto::bots::BOTS_STRUCTURED_CAPABILITY.into(),
                             ],
                             request: Box::new(BotRpcRequest::StartBotSession {
                                 bot_id,
@@ -802,6 +812,8 @@ impl Shell {
                                 this.session_agent_state(&host, s.session_id, cx)
                                     != krill_proto::control::AgentState::Exited
                             });
+                        let (engine_mode, lifecycle) =
+                            krill_bots_ui::bots::inferred_started_session_mode(&bot_agent_id, pid);
                         let new_summary = krill_proto::bots::BotSessionSummary {
                             session_id,
                             bot_id: bot_id.clone(),
@@ -819,6 +831,11 @@ impl Shell {
                             last_error: None,
                             last_message: None,
                             last_activity_at_ms: 0,
+                            engine_mode,
+                            lifecycle,
+                            active_agent_id: (!bot_agent_id.is_empty())
+                                .then(|| bot_agent_id.clone()),
+                            staged_agent_id: None,
                         };
                         if let Some(row) = this
                             .sidebar_bots
@@ -830,6 +847,8 @@ impl Shell {
                             {
                                 existing.live = true;
                                 existing.pid = pid;
+                                existing.engine_mode = engine_mode;
+                                existing.lifecycle = lifecycle;
                                 existing.last_error = None;
                             } else {
                                 // krilld lists the Home Chat first, then newest.
@@ -846,6 +865,8 @@ impl Shell {
                                 {
                                     existing.live = true;
                                     existing.pid = pid;
+                                    existing.engine_mode = engine_mode;
+                                    existing.lifecycle = lifecycle;
                                     existing.last_error = None;
                                 } else {
                                     let at = usize::from(has_live_home);
@@ -952,6 +973,7 @@ impl Shell {
             .find(|b| &b.host == host && b.id == bot_id)
             .cloned();
         let name = bot.as_ref().map(|b| b.name.clone()).unwrap_or_default();
+        let side_agent_id = bot.as_ref().map(|b| b.agent_id.clone()).unwrap_or_default();
         let host = host.clone();
         let bot_meta = bot.as_ref().map(SidebarBot::session_meta);
         let bot_folder = bot.as_ref().and_then(|b| Self::bot_folder_on(&host, b));
@@ -988,6 +1010,8 @@ impl Shell {
                         session_id,
                         pid,
                     }) => {
+                        let (engine_mode, lifecycle) =
+                            krill_bots_ui::bots::inferred_started_session_mode(&side_agent_id, pid);
                         let new_summary = krill_proto::bots::BotSessionSummary {
                             session_id,
                             bot_id: bot_id.clone(),
@@ -1001,6 +1025,11 @@ impl Shell {
                             last_error: None,
                             last_message: None,
                             last_activity_at_ms: 0,
+                            engine_mode,
+                            lifecycle,
+                            active_agent_id: (!side_agent_id.is_empty())
+                                .then(|| side_agent_id.clone()),
+                            staged_agent_id: None,
                         };
                         if let Some(row) = this
                             .sidebar_bots
@@ -1213,11 +1242,15 @@ impl Shell {
         // CHAT-1: Opening an exited/dormant Home Chat resumes it cleanly through
         // `StartBotSession` (`DAEMON-10`) instead of attaching a cold dead pane or spawning a
         // bare `Program::Login` shell.
+        let session_key = (host.clone(), session);
         if let Some(ref b) = bot
             && !b.paused
             && b.sessions.iter().any(|s| {
                 s.session_id == session
-                    && !s.live
+                    && !krill_bots_ui::bots::is_ready_bot_session(
+                        s,
+                        self.bot_chat_state(&session_key),
+                    )
                     && s.link_id.is_none()
                     && s.kind == krill_proto::bots::BotSessionKind::Home
             })
@@ -1405,6 +1438,7 @@ impl Shell {
     /// auto-healing any duplicate Home tabs or splits persisted from earlier sessions without
     /// terminating the live daemon PTY.
     pub(super) fn deduplicate_bot_home_panes(&mut self, cx: &mut Context<Self>) {
+        self.sync_open_bot_chat_composers(cx);
         if self.layout_loading || self.sidebar_bots.is_empty() {
             return;
         }
@@ -1881,15 +1915,21 @@ impl Shell {
         // `StartBotSession` (`DAEMON-10`) instead of attaching a cold dead pane or spawning a
         // bare `Program::Login` shell. Also catch live bare-shell PTYs whose agent has already
         // exited (`AgentState::Exited`) before the next bot snapshot poll clears `s.live`.
+        let open_key = (host.clone(), session);
         if allow_resume
             && let Some(ref b) = bot
             && !b.paused
             && is_bot_home_session_record(b, session)
             && b.sessions.iter().any(|s| {
+                let state_opt = self.bot_chat_state(&open_key);
+                let is_structured_or_at_rest =
+                    krill_bots_ui::bots::is_at_rest_bot_session(s, state_opt)
+                        || krill_bots_ui::bots::is_structured_bot_session(Some(s), state_opt);
                 s.session_id == session
-                    && (!s.live
-                        || self.session_agent_state(host, session, cx)
-                            == krill_proto::control::AgentState::Exited)
+                    && (!krill_bots_ui::bots::is_ready_bot_session(s, state_opt)
+                        || (!is_structured_or_at_rest
+                            && self.session_agent_state(host, session, cx)
+                                == krill_proto::control::AgentState::Exited))
             })
         {
             let existing_pane = self
@@ -2875,6 +2915,10 @@ mod split_rebind_tests {
             last_error: None,
             last_message: None,
             last_activity_at_ms: 0,
+            engine_mode: krill_proto::bots::BotEngineMode::Pty,
+            lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+            active_agent_id: None,
+            staged_agent_id: None,
         }
     }
 
