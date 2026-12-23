@@ -204,6 +204,9 @@ function fixture(options = {}) {
   };
   if (options.voice) sandbox.KrillMobile.voice = options.voice;
   if (options.botsUi) sandbox.KrillMobile.botsUi = options.botsUi;
+  if (options.localDb) sandbox.KrillMobile.localDb = options.localDb;
+  if (options.outbox) sandbox.KrillMobile.outbox = options.outbox;
+  if (options.extraCtx) Object.assign(ctx, options.extraCtx);
   if (options.orchestration) state.snapshot.orchestration = options.orchestration;
   let view = sandbox.KrillMobile.chat.mount(root, {
     ctx,
@@ -11042,6 +11045,161 @@ async function unboundEmptyAndVisibilityTransitions() {
       }
 
       console.log("PASS v0.5.20 structured mobile chat regressions: dividers, at-rest ready UX, zero-restart model/staged badge, switch_agent, /clear, streaming preview, respond_prompt, interrupt, takeover, N-1 fallback");
+
+      // v0.5.22 stabilization regressions (#104 #2, #6, #7, #8, #9 + #102 /new)
+      // A) clearBotContext clears queuedPrompts/queuePaused, applies returned BotChatStateSnapshot, and /new routes to bots.chat.clear
+      {
+        let clearCount = 0;
+        const observedStates = [];
+        let daemonState = { bot_id: "b-new", session_id: 7, engine_mode: "structured", lifecycle: "live", active_agent_id: "claude", working: false };
+        const view = fixture({
+          botSession: true,
+          botId: "b-new",
+          capabilities: { bots_structured: true },
+          getBotSession: () => ({ session_id: 7, bot_id: "b-new", live: true, working: false, engine_mode: "structured", lifecycle: daemonState.lifecycle }),
+          onBotChatState: (s) => observedStates.push(structuredClone(s)),
+          handler: async (req) => {
+            if (req.action === "bots.chat.state") return structuredClone(daemonState);
+            if (req.action === "bots.chat.clear") {
+              clearCount++;
+              daemonState = { ok: true, cleared: true, bot_id: "b-new", session_id: 7, engine_mode: "structured", lifecycle: "at_rest", active_agent_id: "codex", working: false, runtime_fence: clearCount };
+              return structuredClone(daemonState);
+            }
+            if (req.action === "chat_poll") return { generation: "g-new", agent: "claude", bound: true, page_start: 0, next_offset: 1, items: [{ id: "m1", kind: "assistant", text: "Old turn" }] };
+            return {};
+          },
+        });
+        await flush();
+        view.entry.queuedPrompts = [{ id: "q1", text: "stale queued prompt" }];
+        view.entry.queuePaused = true;
+        const input = view.find("chat-input");
+        input.value = "/new";
+        input.dispatchEvent(new Event("input"));
+        view.find("chat-composer").dispatchEvent(new Event("submit", { cancelable: true }));
+        await flush();
+        assert.equal(clearCount, 1, "/new on structured bot invokes bots.chat.clear");
+        assert(!view.calls.some((c) => c.action === "prompt"), "/new does not fall through to legacy prompt");
+        assert.equal(view.entry.queuedPrompts.length, 0, "clearBotContext clears queuedPrompts");
+        assert.equal(view.entry.queuePaused, false, "clearBotContext resets queuePaused");
+        assert(observedStates.some((s) => s.cleared === true && s.runtime_fence === 1 && s.active_agent_id === "codex"), "clearBotContext directly applies returned BotChatStateSnapshot");
+        assert.equal(view.entry.botChatState?.runtime_fence, 1, "entry.botChatState retains runtime_fence");
+        assert.equal(view.entry.botChatState?.active_agent_id, "codex", "entry.botChatState retains active_agent_id");
+        view.dispose();
+      }
+
+      // B) bots.chat.state poll resilience: force=true while in-flight queues immediate follow-up, transient catch reschedules with backoff, pending_prompt keeps polling
+      {
+        let resolveFirst;
+        let stateCall = 0;
+        const view = fixture({
+          botSession: true,
+          botId: "b-poll",
+          capabilities: { bots_structured: true },
+          getBotSession: () => ({ session_id: 7, bot_id: "b-poll", live: true, working: false, engine_mode: "structured", lifecycle: "at_rest" }),
+          handler: async (req) => {
+            if (req.action === "bots.chat.state") {
+              stateCall++;
+              if (stateCall === 1) return new Promise((r) => { resolveFirst = r; });
+              if (stateCall === 2) return { bot_id: "b-poll", session_id: 7, engine_mode: "structured", lifecycle: "live", active_agent_id: "claude", working: false, pending_prompt: { request_id: "p1", kind: "permission", title: "Run", text: "Allow?", options: [] } };
+              if (stateCall === 3) throw Error("transient network glitch");
+              return { bot_id: "b-poll", session_id: 7, engine_mode: "structured", lifecycle: "live", active_agent_id: "claude", working: true };
+            }
+            if (req.action === "chat_poll") return { generation: "g-p", agent: "claude", bound: true, page_start: 0, next_offset: 0, items: [] };
+            return { sent: true };
+          },
+        });
+        await flush();
+        assert.equal(stateCall, 1, "initial bots.chat.state in flight");
+        // Send a prompt while initial bots.chat.state is still in flight -> force=true must set botStateQueued!
+        const input = view.find("chat-input");
+        input.value = "wake up";
+        input.dispatchEvent(new Event("input"));
+        view.find("chat-composer").dispatchEvent(new Event("submit", { cancelable: true }));
+        await flush();
+        resolveFirst({ bot_id: "b-poll", session_id: 7, engine_mode: "structured", lifecycle: "at_rest", active_agent_id: "claude", working: false });
+        await flush();
+        assert.equal(stateCall, 2, "botStateQueued triggers immediate follow-up poll once in-flight completes");
+        // Call 2 returned working:false WITH pending_prompt -> 300ms poll MUST be scheduled!
+        const pollTimer1 = [...view.timers.values()].find((fn) => fn.ms === 300);
+        assert(pollTimer1, "pending_prompt keeps 300ms poll loop alive even when working=false");
+        pollTimer1();
+        await flush();
+        assert.equal(stateCall, 3, "timer fired 3rd bots.chat.state which failed transiently");
+        // Transient error on call 3 MUST reschedule with backoff (>300ms), NOT permanently halt!
+        const backoffTimer = [...view.timers.values()].find((fn) => fn.ms >= 600);
+        assert(backoffTimer, "transient bots.chat.state error reschedules with backoff");
+        backoffTimer();
+        await flush();
+        assert.equal(stateCall, 4, "backoff retry recovered poll loop cleanly");
+        view.dispose();
+      }
+
+      // C) Offline /clear and /new are blocked from M.outbox queueing
+      {
+        const enqueued = [];
+        const fakeOutbox = {
+          list: () => [],
+          onChange: () => () => {},
+          enqueue: (item) => { enqueued.push(item); return item; },
+        };
+        const view = fixture({
+          phase: "disconnected",
+          botSession: true,
+          botId: "b-off",
+          outbox: fakeOutbox,
+          extraCtx: { outboxScope: () => "scope-1", activeHostId: () => "h1", activeDeviceId: () => "d1" },
+          handler: async () => ({}),
+        });
+        await flush();
+        const input = view.find("chat-input");
+        for (const cmd of ["/clear", "/new"]) {
+          input.value = cmd;
+          input.dispatchEvent(new Event("input"));
+          view.find("chat-composer").dispatchEvent(new Event("submit", { cancelable: true }));
+          await flush();
+        }
+        assert.equal(enqueued.length, 0, "offline /clear and /new must never enqueue into M.outbox");
+        assert(view.errors.some((e) => /Reconnect/.test(String(e))), "offline /clear surfaces reconnect error");
+        view.dispose();
+      }
+
+      // D) hydrateEntryFromLocalDb filters malformed legacy [[start, next]] tuples AND PTY /clear deletes M.localDb entry
+      {
+        const deleted = [];
+        const stored = {
+          items: [{ id: "0:0", kind: "assistant", text: "old pty message", _pageStart: 0 }],
+          offset: 64,
+          generation: "g-pty",
+          agent: "claude",
+          bound: true,
+          pages: [[0, 64], { start: 64, next: 128 }],
+        };
+        const fakeLocalDb = {
+          get: () => stored,
+          set: () => Promise.resolve(true),
+          del: (hostId, scope, kind, id) => { deleted.push([hostId, scope, kind, id]); return Promise.resolve(true); },
+        };
+        const view = fixture({
+          localDb: fakeLocalDb,
+          extraCtx: { getConnections: () => [{ id: "h1", active: true, cacheScope: "sc-1" }] },
+          handler: async (req) => {
+            if (req.action === "chat_poll") return { generation: "g-pty", agent: "claude", bound: true, page_start: 0, next_offset: 64, items: [] };
+            if (req.action === "prompt" && req.text === "/clear") return { sent: true, cleared: true, cleared_at_ms: 999999 };
+            return {};
+          },
+        });
+        await flush();
+        assert.deepEqual(JSON.parse(JSON.stringify(view.entry.pages)), [{ start: 64, next: 128 }], "malformed tuple pages stripped on localDb hydration");
+        const input = view.find("chat-input");
+        input.value = "/clear";
+        input.dispatchEvent(new Event("input"));
+        view.find("chat-composer").dispatchEvent(new Event("submit", { cancelable: true }));
+        await flush();
+        assert.deepEqual(deleted, [["h1", "sc-1", "chat", "7"]], "PTY /clear deletes M.localDb chat cache so cleared messages never resurrect");
+        view.dispose();
+      }
+
+      console.log("PASS v0.5.22 mobile_chat stabilization regressions: clearBotContext+/new, botState poll resilience, offline /clear block, localDb tuple guard & PTY clear purge");
     }
   }
 }

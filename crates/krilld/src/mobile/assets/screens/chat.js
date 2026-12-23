@@ -1209,7 +1209,11 @@ if (Array.isArray(snap.botNotes)) {
 entry.botNotes = snap.botNotes;
 entry.botNotesSig = JSON.stringify(snap.botNotes);
 }
-if (Array.isArray(snap.pages)) entry.pages = snap.pages.slice(-2);
+if (Array.isArray(snap.pages)) {
+entry.pages = snap.pages
+.filter((p) => p && typeof p === "object" && !Array.isArray(p) && Number.isSafeInteger(p.start) && Number.isSafeInteger(p.next) && p.start >= 0 && p.next >= 0 && p.start !== p.next)
+.slice(-2);
+}
 return true;
 };
 const persistEntryToLocalDb = () => {
@@ -3304,8 +3308,9 @@ async function clearBotContext() {
 if (!active() || !resolvedBotId || state.connection?.phase !== "ready")
 return { unsupported: true };
 if (connUnsupported(entry.botClearUnsupported)) return { unsupported: true };
+let res;
 try {
-await ctx.rpc({
+res = await ctx.rpc({
 action: "bots.chat.clear",
 bot_id: resolvedBotId,
 session_id: sessionId,
@@ -3320,6 +3325,8 @@ throw err;
 if (!ownsEntry()) return { ok: true };
 entry.progress = null;
 entry.stagedSwitch = null;
+entry.queuedPrompts = [];
+entry.queuePaused = false;
 if (entry.botChatState) {
 entry.botChatState.staged_switch = null;
 entry.botChatState.pending_prompt = null;
@@ -3328,21 +3335,25 @@ entry.botChatState.streaming_reasoning = "";
 entry.botChatState.working = false;
 entry.botChatState.lifecycle = "at_rest";
 }
+const appliedState = applyBotChatState(res);
 syncStreamingPreview();
 syncStructuredPrompt();
 syncAgent();
+renderQueuedStrip();
 updateStatus();
 ctx.toast?.(t("Context cleared"));
 if (!disposed) {
 await pollNow();
-refreshBotChatState(true).catch(() => {});
+if (!appliedState) refreshBotChatState(true).catch(() => {});
 refreshStatus(true).catch(() => {});
 await ctx.refresh?.();
 }
 return { ok: true };
 }
 let botStateFlight = null,
-botStateTimer = null;
+botStateTimer = null,
+botStateQueued = false,
+botStateFailures = 0;
 function clearBotStateTimer() {
 clearTimeout(botStateTimer);
 botStateTimer = null;
@@ -3355,7 +3366,7 @@ resolvedBotId &&
 hasStructuredBotCap(),
 );
 }
-function scheduleBotStatePoll() {
+function scheduleBotStatePoll(delay = 300, allowRetry = false) {
 clearBotStateTimer();
 if (
 disposed ||
@@ -3366,18 +3377,18 @@ state.connection?.phase !== "ready" ||
 !shouldPollBotChatState()
 )
 return;
-if (!isBotWorkingNow()) return;
+if (!isBotWorkingNow() && !entry.botChatState?.pending_prompt && !allowRetry) return;
 botStateTimer = setTimeout(() => {
 botStateTimer = null;
 if (!disposed && isVisible() && shouldPollBotChatState()) {
 refreshBotChatState(true).catch(() => {});
 }
-}, 300);
+}, delay);
 botStateTimer?.unref?.();
 }
 function applyBotChatState(raw) {
 const snap = raw?.state && typeof raw.state === "object" ? raw.state : raw;
-if (!snap || typeof snap !== "object") return;
+if (!snap || typeof snap !== "object") return false;
 const hasData =
 Boolean(
 snap.engine_mode ||
@@ -3390,7 +3401,7 @@ snap.streaming_reasoning ||
 typeof snap.working === "boolean" ||
 typeof snap.runtime_fence === "number",
 );
-if (!hasData) return;
+if (!hasData) return false;
 const prevWorking = Boolean(entry.botChatState?.working);
 entry.botChatState = snap;
 if (snap.active_agent_id) {
@@ -3420,6 +3431,7 @@ scheduleBotStatePoll();
 if (prevWorking && snap.working === false && !disposed) {
 pollNow().catch(() => {});
 }
+return true;
 }
 async function refreshBotChatState(force = false) {
 if (
@@ -3429,7 +3441,10 @@ state.cached ||
 state.connection?.phase !== "ready"
 )
 return;
-if (botStateFlight) return force ? botStateFlight : botStateFlight.catch(() => {});
+if (botStateFlight) {
+if (force) botStateQueued = true;
+return force ? botStateFlight : botStateFlight.catch(() => {});
+}
 const owner = ctx.transport,
 linkEpoch = state.connection?.generation;
 const p = Promise.resolve().then(async () => {
@@ -3445,14 +3460,29 @@ owner !== ctx.transport ||
 linkEpoch !== state.connection?.generation
 )
 return;
+botStateFailures = 0;
 applyBotChatState(res);
 } catch (err) {
 if (isUnsupportedStructuredAction(err)) {
 entry.botStateUnsupported = state.connection?.generation ?? true;
+botStateQueued = false;
 clearBotStateTimer();
+} else if (
+!disposed &&
+active() &&
+owner === ctx.transport &&
+linkEpoch === state.connection?.generation
+) {
+botStateFailures = Math.min(botStateFailures + 1, 5);
+const wantRetry = Boolean(force && entry.progress && entry.progress.phase !== "error");
+scheduleBotStatePoll(Math.min(5000, 300 * (1 << Math.min(botStateFailures, 4))), wantRetry);
 }
 } finally {
 if (botStateFlight === p) botStateFlight = null;
+if (botStateQueued && !disposed && active() && shouldPollBotChatState()) {
+botStateQueued = false;
+refreshBotChatState(true).catch(() => {});
+}
 }
 });
 botStateFlight = p;
@@ -4728,6 +4758,10 @@ trimmedText &&
 M.outbox &&
 outboxScopeKey()
 ) {
+if (/^\/(clear|new)$/i.test(trimmedText)) {
+ctx.error?.(Error(t("Reconnect to desktop first")));
+return;
+}
 try {
 M.outbox.enqueue({
 scopeKey: outboxScopeKey(),
@@ -4823,7 +4857,7 @@ t(
 voiceCtl?.onSend?.(text);
 const maybeClear = /^\/(clear|new)$/i.test(text.trim());
 if (
-text.trim().toLowerCase() === "/clear" &&
+maybeClear &&
 !attList.length &&
 supportsStructuredBotActions() &&
 !connUnsupported(entry.botClearUnsupported)
@@ -4966,6 +5000,10 @@ failures = 0;
 pollStatus.hidden = true;
 following = true;
 clearTranscript(true);
+{
+const sc = resolveChatDbScope();
+if (sc && M.localDb) M.localDb.del(sc.hostId, sc.scope, "chat", String(sessionId));
+}
 entry.agent = rpcRes.agent || prevAgent || "";
 entry.model = null;
 if (liveQuestion?._fromLivePrompt) setQuestion(null);

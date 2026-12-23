@@ -7308,7 +7308,7 @@ async function webPushV0521Regressions(){
   chkOf('enabled').checked=false;emit(chkOf('enabled'),'change');await f.flush();
   const unsubReq=rpcCalls.find(c=>c.action==='push.unsubscribe');
   assert(unsubReq,'push.unsubscribe RPC sent');
-  assert.equal(unsubReq.endpoint,'https://web.push.apple.com/sub-1');
+  assert.equal(unsubReq.endpoint,undefined,'push.unsubscribe omits endpoint so rotated/stale endpoints are purged for this device');
   assert.equal(prevSub.unsubbed,1,'browser PushSubscription.unsubscribe() called');
   assert.equal(f.state.preferences.notifications.enabled,false);
   assert.equal(push.isSubscribed('pc1'),false);
@@ -7454,5 +7454,320 @@ async function webPushV0521Regressions(){
  }
  console.log('PASS webPushV0521Regressions: push.config/subscribe/update_prefs/test/unsubscribe, VAPID key rotation, iOS guide, N-1 fallback, auto-sync, hidden dedup, deep-link routing, ko i18n hygiene');
 }
-async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();await imageViewerRegressions();await wave2bRegressions();await structuredBotsV0520Regressions();await webPushV0521Regressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
+async function v0522MobileSweepRegressions(){
+ const assetsDir=path.join(__dirname,'../src/mobile/assets');
+ const appSrc=fs.readFileSync(path.join(assetsDir,'app.js'),'utf8');
+ const clientSrc=fs.readFileSync(path.join(assetsDir,'client.js'),'utf8');
+ const botsSrc=fs.readFileSync(path.join(assetsDir,'screens/bots.js'),'utf8');
+
+ // 1. Bug #3: Deep-links #/bots/<id>/chat/<sid>, #/bots/<id>/item/<uid>, cold-launch Items drawer, and multi-host lookup (bots + session).
+ {
+  // 1a. Cold-launch deferred script load preserves routeChanged -> sets botPendingTab='work' on 2nd render().
+  const renderIdx=appSrc.indexOf(' function render(){');
+  const imeIdx=appSrc.indexOf(' // IME(',renderIdx);
+  assert(renderIdx>0&&imeIdx>renderIdx,'located render() in app.js');
+  const renderSrc=appSrc.slice(renderIdx,imeIdx);
+  let loadedChat=false,resolveLoad;
+  const navState={snapshot:{capabilities:{bots:true}},cached:false,connection:{phase:'ready',message:'Connected'},preferences:{},ui:{},sessions:new Map(),groups:new Map()};
+  const dummyEl=()=>{const n={className:'',hidden:false,children:[],dataset:{},style:{},attrs:{},classList:{add(){},toggle(){},remove(){},contains:()=>false},setAttribute(k,v){this.attrs[k]=v;},getAttribute(k){return this.attrs[k];},append(...xs){this.children.push(...xs);},prepend(...xs){this.children.unshift(...xs);},replaceChildren(...xs){this.children=[...xs];},querySelector:()=>null,querySelectorAll:()=>[],addEventListener(){}};return n;};
+  let botsMounted=0;
+  const rBox={
+   M:{screens:{bots:()=>{botsMounted++;return {};},home:()=>({})}},
+   state:navState,endpoint:{profiles:()=>[{id:'h1',active:true}]},transport:{ready:true},hostGeneration:1,activeRouteScreen:'home',routeKey:undefined,screen:null,abort:null,tabletShell:null,tabletList:null,tabletAbort:null,tabletContext:null,
+   location:{hash:'#/bots/b1/item/it-9',pathname:'/',search:''},document:{activeElement:null,body:{dataset:{}},title:'',hidden:false},
+   root:dummyEl(),banner:dummyEl(),el:dummyEl,button:dummyEl,icon:dummyEl,header:dummyEl,dot:dummyEl,rollup:()=>{},groupRoute:()=>'/',linkRow:dummyEl,sheet:()=>{},closeSheet:()=>{},longPress:()=>{},savePreferences:()=>{},rememberSession:()=>{},resumeLastSession:()=>{},scanQr:()=>{},pasteLink:()=>{},newWorkspace:()=>{},sessionKey:()=>'',selectHost:()=>{},forgetHost:()=>{},renameHost:()=>{},hostRoute:()=>'/host/h1',getConnections:()=>[],openRecent:()=>{},reconnectHost:()=>{},toast:()=>{},error:()=>{},act:fn=>fn(),go:()=>{},setRoute:()=>{},back:()=>{},backTo:()=>{},t:s=>s,install:{},creating:()=>null,AbortController,Map,Set,Array,Promise,
+   parseRoute:()=>({screen:'bots',botId:'b1',itemUid:'it-9',subpage:'b1/item/it-9'}),
+   neededScripts:()=>loadedChat?[]:['screens/chat.js'],
+   loadScreen:()=>new Promise(r=>{resolveLoad=()=>{loadedChat=true;r();};}),
+  };
+  vm.createContext(rBox);
+  vm.runInContext(renderSrc+'\nglobalThis.render=render;',rBox);
+  rBox.render();
+  assert.equal(botsMounted,0,'first cold render defers while chat.js loads');
+  assert.equal(navState.ui.botPendingTab,undefined,'botPendingTab not prematurely consumed on fallback');
+  resolveLoad();
+  await Promise.resolve();await Promise.resolve();
+  assert.equal(botsMounted,1,'second render mounts bots after lazy script resolves');
+  assert.equal(navState.ui.botPendingTab,'work','cold-launch deferred render still triggers botPendingTab=work');
+
+  // 1b. bots.js #/bots/b1/chat/42 selects secondary session 42 (not Home 10) even when cache initially only has Home!
+  const mountedSids=[];
+  const botObj={id:'b1',name:'Alpha',emoji:'🤖',agent_id:'claude',paused:false,schedules:[],look_around:{enabled:false},memory_tidy:{enabled:false}};
+  const fChat=fixture('bots',{
+   route:{botId:'b1',sessionId:42},
+   state:{connection:{phase:'ready'},snapshot:{capabilities:{bots:true,bots_bundle:true},sessions:[]},sessions:new Map(),chatCache:new Map()},
+   rpc:async req=>{
+    if(req.action==='bots.workspace')return {bot:botObj,bots:[botObj],items:[],statuses:[],suggestions:[],requests:[],sessions:[{session_id:10,bot_id:'b1',pid:10,live:true,kind:'home',label:'Home'},{session_id:42,bot_id:'b1',pid:42,live:true,kind:'chat',label:'Deploy'}],etag:'e-dl'};
+    return {};
+   }
+  });
+  fChat.M.chat={mount:(node,opts)=>{mountedSids.push(opts.sessionId);node.append(fChat.ctx.el('div','c','chat-view'));return {setVisible(){},update(){},setQuestion(){},unmount(){}};}};
+  await fChat.flush();
+  assert.equal(mountedSids.at(-1),42,'#/bots/b1/chat/42 selects secondary session 42 instead of Home 10');
+  fChat.abort.abort();
+
+  // 1c. bots.js #/bots/b1/item/it-9 opens Items drawer directly, expands it-9, and scrolls to it!
+  let scrolledItem=0;
+  const fItem=fixture('bots',{
+   route:{botId:'b1',itemUid:'it-9'},
+   state:{connection:{phase:'ready'},snapshot:{capabilities:{bots:true,bots_bundle:true},sessions:[]},sessions:new Map(),chatCache:new Map(),ui:{}},
+   rpc:async req=>{
+    if(req.action==='bots.workspace')return {bot:botObj,bots:[botObj],items:[{uid:'it-1',owner_bot_id:'b1',status:'working',title:'First'},{uid:'it-9',owner_bot_id:'b1',status:'working',title:'Target Item'}],statuses:[],suggestions:[],requests:[],sessions:[],etag:'e-it'};
+    return {};
+   }
+  });
+  const origEl=fItem.ctx.el;
+  fItem.ctx.el=(...a)=>{const n=origEl(...a);n.scrollIntoView=()=>{if(n.dataset?.item==='it-9')scrolledItem++;};return n;};
+  fItem.view.update();
+  await fItem.flush();
+  assert(fItem.sheets.length>0,'#/bots/b1/item/it-9 opens Items drawer automatically');
+  const panelBody=fItem.ctx.el('div');
+  fItem.sheets.at(-1)[3](panelBody,new AbortController().signal);
+  await fItem.flush();
+  const targetCard=panelBody.descendants().find(n=>n.dataset?.item==='it-9');
+  assert(targetCard,'target item card rendered in drawer');
+  assert(targetCard.className.includes('is-expanded'),'deep-linked item is expanded');
+  assert(scrolledItem>=1,'deep-linked item scrolled into view');
+  fItem.abort.abort();
+
+  // 1d. Multi-host #/bots/b2/chat/77 switches from active Host A to owning Host B!
+  const activatedHosts=[];
+  const fMulti=fixture('bots',{
+   route:{botId:'b2',sessionId:77},
+   state:{connection:{phase:'ready'},snapshot:{capabilities:{bots:true,bots_bundle:true},sessions:[]},sessions:new Map(),chatCache:new Map()},
+   rpc:async req=>{
+    if(req.action==='bots.workspace')return {bot:null,bots:[],items:[],statuses:[],suggestions:[],requests:[],sessions:[]};
+    if(req.action==='bots.list')return {bots:[]};
+    return {};
+   },
+  });
+  fMulti.ctx.activateHost=id=>activatedHosts.push(id);
+  fMulti.ctx.rpcForHost=async(hid,req)=>{
+   if(hid==='host-b'&&req.action==='bots.list')return {bots:[{id:'b2',name:'Beta',agent_id:'claude'}]};
+   return {};
+  };
+  fMulti.ctx.connections=[
+   {id:'host-a',name:'Host A',active:true,connection:{phase:'ready'},snapshot:{capabilities:{bots:true,bots_bundle:true},sessions:[]},cached:false},
+   {id:'host-b',name:'Host B',active:false,connection:{phase:'ready'},snapshot:{capabilities:{bots:true,bots_bundle:true},sessions:[]},cached:false},
+  ];
+  fMulti.view.update();
+  await fMulti.flush();
+  assert.deepEqual(activatedHosts,['host-b'],'switches to owning host when bot is missing on active host');
+  assert.equal(fMulti.routes.at(-1),'/host/host-b/bots/b2/chat/77','redirects to owning host while preserving /chat/<sid>');
+  fMulti.abort.abort();
+
+  // 1e. Multi-host cold-boot #/session/99 waits for connecting Host B instead of failing Session not found.
+  const snapLine=appSrc.split('\n').slice(169,173).join('\n');
+  const rxLine=appSrc.split('\n').find(l=>l.includes('function receiveEntry()'));
+  const went=[],errs=[],actLog=[];
+  const entryA={id:'hA',transport:{},snapshot:{sessions:[]},cached:false,connection:{phase:'ready'}};
+  const entryB={id:'hB',transport:{},snapshot:null,cached:true,connection:{phase:'connecting'}};
+  const sBox={
+   deepLink:'99',parameters:{size:0,delete(){}},location:{pathname:'/',hash:'#/session/99'},history:{replaceState(){}},
+   activeView:{id:'hA'},transport:entryA.transport,entryDrawPending:false,document:{hidden:false},
+   requestAnimationFrame:fn=>fn(),
+   pool:{entries:()=>[entryA,entryB]},
+   state:{snapshot:null,cached:false,sessions:new Map(),groups:new Map(),connection:{phase:'ready'}},
+   endpoint:{describeHost(){},profiles:()=>[{id:'hA',name:'A'},{id:'hB',name:'B'}]},
+   group(d){sBox.state.snapshot=d;sBox.state.sessions=new Map((d.sessions||[]).map(s=>[s.id,{...s,groupKey:s.worktree_key}]));sBox.state.groups=new Map((d.sessions||[]).map(s=>[s.worktree_key,{key:s.worktree_key,sessions:[s]}]));},
+   activateEntrySilent(e){actLog.push(e.id);sBox.activeView={id:e.id};sBox.transport=e.transport;sBox.group(e.snapshot);},
+   groupRoute:(g,id)=>`/host/${sBox.activeView.id}/group/${g.key}/s/${id}`,
+   go:p=>went.push(p),error:e=>errs.push(e.message),showConnection(){},update(){},render(){},
+   root:{querySelector:()=>null},pendingRecent:null,Number,Error,
+  };
+  vm.createContext(sBox);
+  vm.runInContext(snapLine+'\n'+rxLine+'\nglobalThis.snapshot=snapshot;globalThis.receiveEntry=receiveEntry;',sBox);
+  sBox.snapshot({sessions:[]},false);
+  assert.equal(errs.length,0,'does not error Session not found while Host B is still connecting');
+  assert.equal(sBox.deepLink,'99','preserves deepLink while Host B is connecting');
+  entryB.cached=false;entryB.connection={phase:'ready'};entryB.snapshot={sessions:[{id:99,state:'Waiting',worktree_key:'wt-b'}]};
+  sBox.receiveEntry();
+  assert.deepEqual(actLog,['hB'],'switches to Host B when session 99 arrives');
+  assert.equal(went.at(-1),'/host/hB/group/wt-b/s/99','navigates directly to Host B session 99');
+ }
+
+ // 2. Bug #4 & #10: Multi-host VAPID ping-pong prevention, swReady timeout, disableHost endpoint omission & extras cleanup, settings loadPushCfg & 410 sync.
+ {
+  const pushStart=appSrc.indexOf(' const notifyBaselines=new Map()');
+  const pushEnd=appSrc.indexOf('\n const extractNotifyState=',pushStart);
+  const pushBlock=appSrc.slice(pushStart,pushEnd);
+  const mkKey=(f,fill,len)=>{const b=new Uint8Array(len).fill(fill);b[0]=f;return b;};
+  const b64u=bytes=>Buffer.from(bytes).toString('base64url');
+  const v1=mkKey(4,0x11,65),v1k=b64u(v1),v2=mkKey(4,0x22,65),v2k=b64u(v2),p256=mkKey(4,0x33,65),authB=new Uint8Array(16).fill(0x44);
+  const mkSub=(ep,k)=>{let unsub=0;return {endpoint:ep,options:{applicationServerKey:k.buffer.slice(0)},getKey:n=>n==='p256dh'?p256.buffer.slice(0):n==='auth'?authB.buffer.slice(0):null,toJSON:()=>({endpoint:ep,keys:{p256dh:b64u(p256),auth:b64u(authB)}}),async unsubscribe(){unsub++;return true;},get unsubbed(){return unsub;}};};
+  let curSub=null;
+  const pm={async getSubscription(){return curSub;},async subscribe(o){curSub=mkSub('https://push.test/'+o.applicationServerKey[1],o.applicationServerKey);return curSub;}};
+  const lsMap=new Map();
+  const box={M:{},state:{preferences:{notifications:{enabled:true}},ui:{}},Notification:{permission:'granted'},navigator:{serviceWorker:{ready:Promise.resolve({pushManager:pm})}},document:{hidden:false},localStorage:{getItem:k=>lsMap.get(k)??null,setItem:(k,v)=>lsMap.set(k,String(v)),removeItem:k=>lsMap.delete(k)},location:{hash:'#/'},go(){},render(){},atob,btoa,Uint8Array,Map,Object,JSON,Error,Promise,Boolean,String,URL,setTimeout,clearTimeout};
+  vm.createContext(box);vm.runInContext(pushBlock,box);
+  const P=box.M.push;
+  const rpcFor=(vk,calls)=>async req=>{calls.push(req);if(req.action==='push.config')return {ok:true,supported:true,vapid_public_key:vk,subscribed:false,prefs:{}};if(req.action==='push.subscribe')return {ok:true,subscribed:true,prefs:req.prefs};return {ok:true};};
+  const c1=[],c2=[];
+  // Concurrent syncHost on h1 and h2 with distinct VAPID keys must NOT ping-pong unsubscribe h1's subscription!
+  const [r1,r2]=await Promise.all([P.syncHost('h1',rpcFor(v1k,c1),{web_push:true}),P.syncHost('h2',rpcFor(v2k,c2),{web_push:true})]);
+  assert.equal(r1,true,'owner host h1 subscribes');
+  assert.equal(r2,false,'secondary host h2 does not hijack browser push slot');
+  assert.equal(curSub.unsubbed,0,'h2 syncHost NEVER calls unsubscribe() on h1 active subscription');
+  assert.equal(P.owner(),'h1','h1 stays designated push owner');
+  // disableHost omits endpoint and clears extras host state too.
+  P.setSubscribed('h2',true,'https://push.test/old',false);
+  const exCalls=[];
+  await P.disableHost('h1',async r=>c1.push(r),[{id:'h2',rpc:async r=>exCalls.push(r)}]);
+  assert.equal(c1.at(-1).action,'push.unsubscribe');
+  assert.equal(c1.at(-1).endpoint,undefined,'disableHost omits endpoint on primary host');
+  assert.equal(exCalls[0].action,'push.unsubscribe');
+  assert.equal(exCalls[0].endpoint,undefined,'disableHost omits endpoint on extras host');
+  assert.equal(P.isSubscribed('h2'),false,'disableHost marks extras host unsubscribed');
+
+  // swReady never hangs forever when serviceWorker.ready is pending!
+  const hangBox={M:{},state:{preferences:{}},navigator:{serviceWorker:{ready:new Promise(()=>{})}},document:{hidden:false},localStorage:{getItem:()=>null,setItem(){},removeItem(){}},location:{hash:'#/'},go(){},render(){},atob,btoa,Uint8Array,Map,Object,JSON,Error,Promise,Boolean,String,URL,setTimeout,clearTimeout};
+  vm.createContext(hangBox);vm.runInContext(pushBlock,hangBox);
+  assert.equal(await hangBox.M.push.swReady(30),null,'swReady times out cleanly instead of hanging forever');
+  const unregBox={M:{},state:{preferences:{}},navigator:{serviceWorker:{ready:new Promise(()=>{}),getRegistration:async()=>undefined,controller:null}},document:{hidden:false},localStorage:{getItem:()=>null,setItem(){},removeItem(){}},location:{hash:'#/'},go(){},render(){},atob,btoa,Uint8Array,Map,Object,JSON,Error,Promise,Boolean,String,URL,setTimeout,clearTimeout};
+  vm.createContext(unregBox);vm.runInContext(pushBlock,unregBox);
+  assert.equal(await unregBox.M.push.swReady(5000),null,'swReady returns null immediately when no SW is registered');
+
+  // Settings loadPushCfg does not force st.synced=true, and push.test HTTP 410 flips subscribed=false!
+  curSub=mkSub('https://push.test/rotated',v1);
+  const sBox={M:{},state:{preferences:{notifications:{enabled:true}},ui:{}},Notification:{permission:'granted'},navigator:{serviceWorker:{ready:Promise.resolve({pushManager:pm})}},document:{hidden:false},localStorage:{getItem:()=>null,setItem(){},removeItem(){}},location:{hash:'#/'},go(){},render(){},atob,btoa,Uint8Array,Map,Object,JSON,Error,Promise,Boolean,String,URL,setTimeout,clearTimeout};
+  vm.createContext(sBox);vm.runInContext(pushBlock,sBox);
+  const sCalls=[];
+  const fSet=fixture('settings',{
+   route:{subpage:null},
+   globals:{Notification:{permission:'granted'},navigator:{userAgent:'Mozilla/5.0',serviceWorker:{ready:Promise.resolve({pushManager:pm})}},KrillMobile:{push:sBox.M.push,terminal:{fontScales:[1],keys:[]},install:{offer:null}}},
+   rpc:async req=>{
+    sCalls.push(req);
+    if(req.action==='push.config')return {ok:true,supported:true,vapid_public_key:v1k,subscribed:true,endpoint_host:'push.test',prefs:{}};
+    if(req.action==='push.subscribe')return {ok:true,subscribed:true,endpoint_host:'push.test',prefs:req.prefs};
+    if(req.action==='push.test')return {ok:false,delivered:0,failed:1,status_code:410,error:'Subscription expired'};
+    return {ok:true};
+   }
+  });
+  fSet.ctx.connections=[{id:'pc1',name:'Mac',active:true,connection:{phase:'ready'},snapshot:{capabilities:{web_push:true},sessions:[]}}];
+  fSet.ctx.rpcForHost=(_h,r)=>fSet.ctx.rpc(r);
+  fSet.view.update();await fSet.flush();
+  // Because loadPushCfg passed synced=false, syncHost MUST still run and re-register rotated endpoint!
+  assert.equal(await sBox.M.push.syncHost('pc1',r=>fSet.ctx.rpc(r),{web_push:true}),true,'syncHost still runs after loadPushCfg');
+  assert(sCalls.some(c=>c.action==='push.subscribe'),'loadPushCfg does not block syncHost recovery');
+  // Trigger push.test returning 410 -> flips subscribed=false and reveals Subscribe button while keeping error message!
+  await fSet.find('.notify-test-btn').action();await fSet.flush();
+  assert.equal(sBox.M.push.isSubscribed('pc1'),false,'push.test 410 marks host unsubscribed in M.push');
+  assert.equal(fSet.find('.notify-test-status').hidden,false,'410 error status stays visible');
+  assert(fSet.root.textContent.includes('Not subscribed'),'410 updates status copy to Not subscribed');
+  fSet.abort.abort();
+ }
+
+ // 3. Bug #5: client.js isRead includes bots.chat.state, push.config, plugins.list; LONG_RPC_ACTIONS includes bots.chat.{restart,takeover_terminal,switch_agent,clear}.
+ {
+  const isReadStart=clientSrc.indexOf('isRead = (request) =>');
+  const longStart=clientSrc.indexOf('LONG_RPC_ACTIONS = new Set([');
+  const extraStart=clientSrc.indexOf('EXTRA_LONG_RPC_ACTIONS = new Set([');
+  const isReadBlock=clientSrc.slice(isReadStart,longStart);
+  const longBlock=clientSrc.slice(longStart,extraStart);
+  for(const act of ['bots.chat.state','push.config','plugins.list'])assert(isReadBlock.includes(`"${act}"`),`client.js isRead missing ${act}`);
+  for(const act of ['bots.chat.restart','bots.chat.takeover_terminal','bots.chat.switch_agent','bots.chat.clear'])assert(longBlock.includes(`"${act}"`),`client.js LONG_RPC_ACTIONS missing ${act}`);
+ }
+
+ // 4. Bug #7: Offline outbox flush preserves session_id for secondary AtRest/Structured bot chats instead of routing to Home!
+ {
+  const flushLine=appSrc.split('\n').find(l=>l.includes('async function flushOutboxEntry('));
+  assert(flushLine,'located flushOutboxEntry in app.js');
+  const sent=[],items=[{id:'ob1',kind:'chat_prompt',botId:'b1',sessionId:42,text:'secondary follow-up',status:'queued'}];
+  const obBox={
+   outboxFlushing:new Set(),
+   viewKey:(h,d)=>JSON.stringify([h,d]),
+   isOutboxSessionModelPending:()=>false,
+   M:{outbox:{nextReady:()=>items[0]||null,update(){},remove:id=>{const i=items.findIndex(x=>x.id===id);if(i>=0)items.splice(i,1);}}},
+   Number,String,
+  };
+  vm.createContext(obBox);
+  vm.runInContext(flushLine+'\nglobalThis.flushOutboxEntry=flushOutboxEntry;',obBox);
+  await obBox.flushOutboxEntry({id:'h1',cached:false,connection:{phase:'ready'},endpoint:{credentials:{device_id:'d1'}},snapshot:{sessions:[]},transport:{rpc:async r=>{sent.push(r);return {ok:true};}}});
+  assert.equal(sent.length,1);
+  assert.deepEqual(JSON.parse(JSON.stringify(sent[0])),{action:'bots.chat.open',bot_id:'b1',session_id:42,prompt:'secondary follow-up'},'offline outbox preserves secondary session_id');
+ }
+
+ // 5. Bug #8: savePrefetchedChatToDb stores {start, next} objects (never array tuples), uses prevOff, and never merges pre-clear items!
+ {
+  const fnStart=botsSrc.indexOf('function savePrefetchedChatToDb(');
+  const fnEnd=botsSrc.indexOf('function scheduleBotsPrefetch(',fnStart);
+  assert(fnStart>0&&fnEnd>fnStart,'located savePrefetchedChatToDb in bots.js');
+  const store=new Map();
+  const dbBox={
+   M:{localDb:{get:(_h,_s,_k,id)=>store.get(id)||null,set:(_h,_s,_k,id,v)=>store.set(id,v)}},
+   Array,Set,Map,Date,Number,JSON,
+  };
+  vm.createContext(dbBox);
+  vm.runInContext(botsSrc.slice(fnStart,fnEnd)+'\nglobalThis.save=savePrefetchedChatToDb;',dbBox);
+  const bucket={hostId:'h1',scope:'sc1',persistable:true};
+  const ctx={getConnections:()=>[{id:'h1',active:true}],state:{chatCache:new Map()}};
+  dbBox.save(ctx,bucket,55,{bound:true,generation:'g1',cleared_at_ms:100,page_start:0,next_offset:50,items:[{id:'0:0',kind:'assistant',text:'before clear'}]},0);
+  const first=store.get('55');
+  assert.deepEqual(JSON.parse(JSON.stringify(first.pages)),[{start:0,next:50}],'prefetch stores {start,next} objects, not tuples');
+  // Incremental prefetch without page_start uses reqOffset=50!
+  dbBox.save(ctx,bucket,55,{bound:true,generation:'g1',cleared_at_ms:100,next_offset:90,items:[{id:'50:0',kind:'assistant',text:'more'}]},50);
+  assert.deepEqual(JSON.parse(JSON.stringify(store.get('55').pages)),[{start:0,next:50},{start:50,next:90}],'incremental prefetch uses reqOffset');
+  // Cross-client clear (cleared_at_ms increased) must NOT merge pre-clear prev.items or prev.pages!
+  dbBox.save(ctx,bucket,55,{bound:true,generation:'g1',cleared_at_ms:200,next_offset:10,items:[{id:'0:0',kind:'assistant',text:'after clear'}]},90);
+  const after=store.get('55');
+  assert.deepEqual(after.items.map(i=>i.text),['after clear'],'prefetch after clear never resurrects pre-clear messages');
+  assert.deepEqual(JSON.parse(JSON.stringify(after.pages)),[{start:0,next:10}],'prefetch after clear resets pages chain');
+ }
+
+ // 6. Bug #11: openImageViewer double-click/double-tap zooms to 200% and STAYS zoomed (no duplicate dblclick toggle!).
+ {
+  const startIdx=appSrc.indexOf(' const stripFileUri=');
+  const endIdx=appSrc.indexOf(' async function readQr(');
+  const viewerBlock=appSrc.slice(startIdx,endIdx);
+  const mkEl=(tag,text='',cls='')=>{
+   const ev=new EventTarget();
+   return Object.assign(ev,{tagName:String(tag).toUpperCase(),children:[],parentElement:null,attrs:{},style:{},className:cls,_text:text===undefined?'':String(text),hidden:false,disabled:false,open:false,value:0,max:1,naturalWidth:640,naturalHeight:480,offsetWidth:320,offsetHeight:240,clientWidth:320,clientHeight:240,isConnected:true,
+    classList:{toggle(){}},append(...xs){for(const x of xs){x.parentElement=this;this.children.push(x);}},remove(){},setAttribute(k,v){this.attrs[k]=String(v);},getAttribute(k){return this.attrs[k]??null;},removeAttribute(k){delete this.attrs[k];},closest(){return null;},showModal(){this.open=true;},close(){this.open=false;},focus(){},descendants(){return this.children.flatMap(c=>[c,...c.descendants()]);},
+   });
+  };
+  const body=mkEl('body'),appRoot=mkEl('div');appRoot.id='mobile-app';body.append(appRoot);
+  const sb={M:{},document:{body,activeElement:null,getElementById:id=>id==='mobile-app'?appRoot:null},state:{cached:false},transport:null,pool:null,imageViewer:null,el:mkEl,button:(l,fn,c='')=>Object.assign(mkEl('button',l,c),{action:fn}),t:s=>s,toast(){},URL:{createObjectURL:()=>'blob:1',revokeObjectURL(){}},Blob:class{constructor(){this.size=3;this.type='image/png';}},File:class{},Uint8Array,atob:s=>s,navigator:{},setTimeout,clearTimeout,Event};
+  vm.createContext(sb);vm.runInContext(viewerBlock,sb);
+  const close=sb.M.openImageViewer({blob:new sb.Blob(),name:'pic.png'});
+  const dlg=appRoot.descendants().find(n=>n.tagName==='DIALOG'),img=dlg.descendants().find(n=>n.tagName==='IMG'),st=dlg.descendants().find(n=>n.className==='iv-stage'),zl=dlg.descendants().find(n=>n.className==='iv-zl');
+  img.onload();
+  assert.equal(zl.textContent,'Fit');
+  const fire=(type,ts)=>{const e=new Event(type,{bubbles:true});Object.defineProperty(e,'target',{value:img});Object.defineProperty(e,'timeStamp',{value:ts});Object.assign(e,{pointerId:1,clientX:100,clientY:100});st.dispatchEvent(e);};
+  fire('pointerdown',100);fire('pointerup',120);
+  fire('pointerdown',180);fire('pointerup',200);
+  fire('dblclick',205);
+  assert.equal(zl.textContent,'200%','double-click/tap stays zoomed at 200% instead of bouncing back to Fit');
+  close();
+ }
+
+ // 7. Bug #13: finalizeTakeover removes _synthetic session before refreshHost, and navigateToTerm refuses stale _synthetic groupKey!
+ {
+  const botObj={id:'b-syn',name:'Synth Bot',emoji:'🤖',agent_id:'claude',paused:false,schedules:[],look_around:{enabled:false},memory_tidy:{enabled:false}};
+  const sessObj={session_id:888,bot_id:'b-syn',pid:0,live:false,working:false,kind:'home',label:'Home',engine_mode:'structured',lifecycle:'at_rest'};
+  let refreshCount=0;
+  const fSyn=fixture('bots',{
+   route:{botId:'b-syn'},
+   state:{connection:{phase:'ready'},snapshot:{capabilities:{bots:true,bots_bundle:true,bots_structured:true},truncated:false,sessions:[]},sessions:new Map(),chatCache:new Map()},
+   refresh:async()=>{refreshCount++;throw Error('transient snapshot error');},
+   rpc:async req=>{
+    if(req.action==='bots.workspace')return {bot:botObj,bots:[botObj],items:[],statuses:[],suggestions:[],requests:[],sessions:[sessObj],etag:'e-syn'};
+    if(req.action==='bots.chat.takeover_terminal')return {ok:true,session_id:888,pid:9002};
+    return {};
+   }
+  });
+  let mounted=null;
+  fSyn.M.chat={mount:(node,opts)=>{mounted=opts;node.append(fSyn.ctx.el('div','c','chat-view'));return {setVisible(){},update(){},setQuestion(){},unmount(){}};}};
+  await fSyn.flush();
+  assert.equal(fSyn.state.sessions.get(888)?._synthetic,true,'at-rest session starts with synthetic entry');
+  await mounted.onSwitchTerm();
+  await fSyn.flush();
+  assert(refreshCount>=2,'finalizeTakeover + navigateToTerm retry refreshHost after clearing synthetic session');
+  assert(!fSyn.routes.some(r=>String(r).includes('bot%3Ab-syn')||String(r).includes('bot:b-syn')),'never navigates to synthetic bot:<id> groupKey when refreshHost fails');
+  assert.equal(fSyn.routes.at(-1),'/projects','falls back cleanly to /projects instead of broken synthetic groupKey');
+  fSyn.abort.abort();
+ }
+
+ console.log('PASS v0522MobileSweepRegressions: deep-links (#/bots/chat, #/bots/item, cold drawer, multi-host), VAPID owner lock, swReady timeout, disableHost/410 sync, client.js isRead/LONG, outbox secondary sid, prefetch pages/clear, image viewer dblclick, takeover synthetic guard');
+}
+async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();await imageViewerRegressions();await wave2bRegressions();await structuredBotsV0520Regressions();await webPushV0521Regressions();await v0522MobileSweepRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};

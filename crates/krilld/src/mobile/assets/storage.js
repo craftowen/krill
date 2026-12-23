@@ -76,10 +76,9 @@
    if(!host)return Promise.resolve(false);
    for(const [k,r] of mem)if(r.host===host&&r.scope!==keepScope)mem.delete(k);
    for(const s of [...warmed.keys()])if(s!==keepScope){try{if(JSON.parse(s)[0]===host)warmed.delete(s);}catch{}}
-   if(!conn&&!warmed.size&&!mem.size)return Promise.resolve(false);
    return tx('readwrite',store=>{const cur=store.openCursor();cur.onsuccess=()=>{const c=cur.result;if(!c)return;const r=c.value;if(!isFresh(r)||(r.host===host&&r.scope!==keepScope))c.delete();c.continue();};}).then(Boolean);
   }
-  function clear(){const active=Boolean(conn||warmed.size||mem.size);mem.clear();warmed.clear();if(!active)return Promise.resolve(false);return tx('readwrite',store=>store.clear()).then(Boolean);}
+  function clear(){mem.clear();warmed.clear();return tx('readwrite',store=>store.clear()).then(Boolean);}
   return {warm,ready:(host,scope)=>warm(host,scope),get,set,del,purgeHost,clear,onWarm(fn){warmListeners.add(fn);return ()=>warmListeners.delete(fn);},close(){closed=true;conn?.close();warmListeners.clear();}};
  }
  const sharedLocalDb=createLocalDb();
