@@ -1059,6 +1059,11 @@ impl StructuredEngine {
         self.pid_book.reap_stale_orphans()
     }
 
+    /// Boot-time alias for [`Self::reap_stale_orphans`].
+    pub fn reap_orphans_on_boot(&self) -> Vec<PersistedStructuredPid> {
+        self.reap_stale_orphans()
+    }
+
     /// Creates an [`EventSink`] wired to update this engine's internal state for `session_id`
     /// and forward every event to the configured downstream sink.
     #[must_use]
@@ -1293,6 +1298,16 @@ impl StructuredEngine {
     /// Evicts and gracefully shuts down all idle structured drivers that have been inactive for
     /// at least `idle_after` and have no pending prompt.
     pub fn evict_idle(&self, idle_after: Duration) -> Vec<SessionId> {
+        self.evict_idle_if(idle_after, |_| true)
+    }
+
+    /// Evicts and gracefully shuts down idle structured drivers inactive for at least `idle_after`,
+    /// with no pending prompt, and approved by `allow(session_id)` (checked outside `sessions`).
+    pub fn evict_idle_if(
+        &self,
+        idle_after: Duration,
+        mut allow: impl FnMut(SessionId) -> bool,
+    ) -> Vec<SessionId> {
         let candidates: Vec<(SessionId, Arc<dyn StructuredDriver>)> = {
             let map = lock(&self.sessions);
             map.iter()
@@ -1305,7 +1320,7 @@ impl StructuredEngine {
 
         let mut evicted = Vec::new();
         for (sid, driver) in candidates {
-            if !driver.is_idle() {
+            if !driver.is_idle() || !allow(sid) {
                 continue;
             }
             // Re-check under lock after confirming idleness outside the lock.
