@@ -2251,6 +2251,7 @@ impl BotRuntime {
             let mut meta_map = lock(&self.inner.turn_meta);
             let prev = sessions.get_mut(&session_id).and_then(|binding| {
                 binding.pid = pid;
+                binding.chat_offset = 0;
                 binding.owner_turn_pending = false;
                 binding.explicit_reply_posted = false;
                 if let Some(tok) = launch_token {
@@ -2623,7 +2624,7 @@ impl BotRuntime {
                 if let Some(entry) = sessions.get_mut(&session_id) {
                     entry.owner_turn_pending = false;
                     entry.explicit_reply_posted = false;
-                    entry.chat_offset = entry.chat_offset.max(next_offset);
+                    entry.chat_offset = advance_cursor(entry.chat_offset, next_offset, false);
                 }
                 if let Some(meta) = meta_map.get_mut(&session_id) {
                     meta.active_turn_seq = None;
@@ -2682,7 +2683,7 @@ impl BotRuntime {
                 let posted = entry.explicit_reply_posted;
                 entry.explicit_reply_posted = false;
                 entry.owner_turn_pending = false;
-                entry.chat_offset = entry.chat_offset.max(next_offset);
+                entry.chat_offset = advance_cursor(entry.chat_offset, next_offset, false);
                 entry.status_message_id = None;
                 entry.rate_limit_pause = None;
                 posted
@@ -8449,7 +8450,7 @@ fn supports_mid_turn_steering(canonical_agent: &str) -> bool {
 }
 
 fn is_opaque_cursor(offset: u64) -> bool {
-    offset >= OPENCODE_OPAQUE_CURSOR_MIN
+    offset >= OPENCODE_OPAQUE_CURSOR_MIN || crate::bots::journal::is_journal_cursor(offset)
 }
 
 fn advance_cursor(prev: u64, next: u64, reset: bool) -> u64 {

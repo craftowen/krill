@@ -6234,8 +6234,11 @@ impl Registry {
     ) -> Option<krill_proto::agent_history::ChatPollSnapshot> {
         let bots = self.bots_if_configured()?;
         let rec = bots.journal().get_session(id).ok().flatten()?;
+        let has_journal_cursor = crate::bots::journal::is_journal_cursor(offset)
+            || end_offset.is_some_and(crate::bots::journal::is_journal_cursor);
         if rec.engine_mode != krill_proto::bots::BotEngineMode::Structured
             && rec.lifecycle != krill_proto::bots::BotSessionLifecycle::AtRest
+            && !has_journal_cursor
         {
             return None;
         }
@@ -6254,8 +6257,10 @@ impl Registry {
     ) -> Option<(krill_proto::agent_history::ChatPollSnapshot, u64)> {
         let bots = self.bots_if_configured()?;
         let rec = bots.journal().get_session(id).ok().flatten()?;
+        let has_journal_cursor = before_seq.is_some_and(crate::bots::journal::is_journal_cursor);
         if rec.engine_mode != krill_proto::bots::BotEngineMode::Structured
             && rec.lifecycle != krill_proto::bots::BotSessionLifecycle::AtRest
+            && !has_journal_cursor
         {
             return None;
         }
@@ -6345,7 +6350,8 @@ impl Registry {
         let stored_is_fallback = stored
             .as_ref()
             .is_some_and(|s| self.agents.is_fallback_binding(id, s.session_id.as_deref()));
-        let mut effective_offset = offset;
+        let from_journal_cursor = crate::bots::journal::is_journal_cursor(offset);
+        let mut effective_offset = if from_journal_cursor { 0 } else { offset };
         let mut repaired_agy_hijack = false;
         if provider == Some(krill_proto::usage::ProviderKind::Antigravity)
             && !exited
@@ -6450,12 +6456,18 @@ impl Registry {
                     .is_some_and(|s| s.session_id.is_none() && s.transcript_path.is_none())
                 && !crate::sys::open_vnode_paths(root_pid).is_empty()
             {
+                let explicit_clear =
+                    !resolve_only && offset > 0 && cleared.effective_cleared_at_ms().is_some();
                 return krill_proto::agent_history::ChatPollSnapshot {
                     agent: "agy".to_owned(),
                     session_id: String::new(),
                     transcript_path: String::new(),
-                    next_offset: 0,
-                    reset: !resolve_only && offset > 0,
+                    next_offset: if resolve_only || explicit_clear {
+                        0
+                    } else {
+                        offset
+                    },
+                    reset: explicit_clear,
                     bound: false,
                     items: Vec::new(),
                     context_usage: None,
@@ -6499,8 +6511,23 @@ impl Registry {
                 &claimed,
             )
         };
-        if repaired_agy_hijack && !resolve_only && offset > 0 {
+        if (repaired_agy_hijack || (from_journal_cursor && snapshot.bound))
+            && !resolve_only
+            && offset > 0
+        {
             snapshot.reset = true;
+        }
+        if !snapshot.bound
+            && !resolve_only
+            && offset > 0
+            && !from_journal_cursor
+            && cleared.effective_cleared_at_ms().is_some()
+            && stored
+                .as_ref()
+                .is_none_or(|s| s.session_id.is_none() && s.transcript_path.is_none())
+        {
+            snapshot.reset = true;
+            snapshot.next_offset = 0;
         }
         if let Some((path, sid)) = resolved {
             let stored_is_fallback = self
@@ -6575,7 +6602,13 @@ impl Registry {
                     context_usage: rec.context_usage.clone(),
                 };
             }
-            if !resolve_only && let Ok(Some(journal_snap)) = bots.journal().poll_items(id, offset) {
+            // Only fall back to the SQLite journal when the caller has not already switched to
+            // a native file byte offset; otherwise a transient native file miss would feed a byte
+            // offset into `bot-chats.db` and spuriously trigger a journal reset.
+            if !resolve_only
+                && (offset == 0 || from_journal_cursor)
+                && let Ok(Some(journal_snap)) = bots.journal().poll_items(id, offset)
+            {
                 return journal_snap;
             }
         }
@@ -14229,6 +14262,146 @@ mod spawn_observability_tests {
         assert_eq!(res, Err(Failure::BadRequest));
         assert!(!lock(&reg.state).resumed.contains(&sid));
 
+        drop(reg);
+        std::fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn journal_to_pty_takeover_separates_journal_seq_from_native_jsonl_byte_offsets()
+    -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "krill-a3-takeover-cursor-{}-{}",
+            std::process::id(),
+            crate::mobile::gateway::now_ms()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir)?;
+
+        let reg = Arc::new(Registry::new(None, Some(&dir)));
+        let mgr = reg.bots().unwrap();
+        let bot_id = krill_proto::bots::BotId::new("bot-a3-takeover").unwrap();
+        let sid = SessionId(43099);
+        mgr.journal().upsert_at_rest_session(
+            &crate::bots::journal::UpsertAtRestSessionParams {
+                session_id: sid,
+                bot_id: bot_id.clone(),
+                kind: krill_proto::bots::BotSessionKind::Home,
+                link_id: None,
+                cwd: dir.to_string_lossy().into_owned(),
+                engine_mode: krill_proto::bots::BotEngineMode::Structured,
+                provider: "claude".to_owned(),
+                model: None,
+                effort: None,
+                permission_mode: Some(krill_proto::agent::Permission::Yolo),
+                account_home: None,
+                label: String::new(),
+                label_source: String::new(),
+            },
+            1_000,
+        )?;
+        for idx in 1..=14_u64 {
+            mgr.journal().append_item(
+                sid,
+                &crate::bots::journal::JournalItemInput {
+                    item_key: format!("k-{idx}"),
+                    turn_id: format!("t-{idx}"),
+                    fence: 1,
+                    kind: crate::bots::journal::JournalItemKind::Assistant,
+                    text: format!("journal msg {idx}"),
+                    title: String::new(),
+                    tool_name: String::new(),
+                    tool_id: String::new(),
+                    file_path: String::new(),
+                    is_error: false,
+                    multi_select: false,
+                    options: Vec::new(),
+                    meta_json: String::new(),
+                },
+                1_000 + idx,
+            )?;
+        }
+
+        // 1. Poll in Structured mode -> returns tagged journal cursor (seq 14).
+        let j_snap = reg.chat_poll(sid, 0);
+        assert!(j_snap.bound && !j_snap.reset);
+        assert_eq!(j_snap.items.len(), 14);
+        assert!(
+            crate::bots::journal::is_journal_cursor(j_snap.next_offset),
+            "journal poll must emit tagged cursor: {}",
+            j_snap.next_offset
+        );
+        let prior_journal_cursor = j_snap.next_offset;
+
+        // 2. Simulate TakeoverBotTerminal transition to `Pty` / `PtyTakeover`.
+        mgr.journal().update_session_lifecycle(
+            sid,
+            Some(krill_proto::bots::BotEngineMode::Pty),
+            krill_proto::bots::BotSessionLifecycle::PtyTakeover,
+            krill_proto::bots::FieldPatch::Clear,
+            2_000,
+        )?;
+
+        // Before the PTY creates its native JSONL file, polling with `prior_journal_cursor` stays
+        // cleanly on journal without resetting or jumping.
+        let pre_file = reg.chat_poll(sid, prior_journal_cursor);
+        assert!(pre_file.bound && !pre_file.reset);
+        assert!(pre_file.items.is_empty());
+        assert_eq!(pre_file.next_offset, prior_journal_cursor);
+
+        // 3. PTY writes a native Claude JSONL transcript whose line 1 is > 80 bytes (so treating
+        // seq 14 as byte offset 14 would seek mid-line and corrupt line 1).
+        let native_path = dir.join("native-claude-takeover.jsonl");
+        let line1 = r#"{"type":"user","message":{"role":"user","content":"hello from taken-over pty line one"}}"#;
+        std::fs::write(&native_path, format!("{line1}\n"))?;
+        reg.agents.remember_session(
+            sid,
+            &krill_proto::control::AgentLaunch {
+                profile: "claude".to_owned(),
+                permission: krill_proto::agent::Permission::Yolo,
+            },
+            Some("claude-native-takeover-1".to_owned()),
+            dir.to_string_lossy().as_bytes().to_vec(),
+            None,
+        )?;
+        reg.agents
+            .bind_discovered_session(sid, "claude-native-takeover-1", Some(&native_path));
+
+        let after_takeover = reg.chat_poll(sid, prior_journal_cursor);
+        assert!(
+            after_takeover.bound && after_takeover.reset,
+            "switching from journal cursor to native file must perform a clean one-time reset from byte 0: {after_takeover:?}"
+        );
+        assert_eq!(after_takeover.session_id, "claude-native-takeover-1");
+        assert_eq!(after_takeover.items.len(), 1);
+        assert_eq!(
+            after_takeover.items[0].text,
+            "hello from taken-over pty line one"
+        );
+        assert!(
+            !crate::bots::journal::is_journal_cursor(after_takeover.next_offset),
+            "native file poll must return raw byte offset"
+        );
+        let native_offset = after_takeover.next_offset;
+
+        // 4. Subsequent native append resumes incrementally with zero reset.
+        let line2 = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"native reply two"}]}}"#;
+        std::fs::write(&native_path, format!("{line1}\n{line2}\n"))?;
+        let native_delta = reg.chat_poll(sid, native_offset);
+        assert!(native_delta.bound && !native_delta.reset);
+        assert_eq!(native_delta.items.len(), 1);
+        assert_eq!(native_delta.items[0].text, "native reply two");
+        let native_offset_2 = native_delta.next_offset;
+
+        // 5. Transient missing native file after takeover MUST NOT reset OR fall back to journal.
+        std::fs::remove_file(&native_path)?;
+        let transient_miss = reg.chat_poll(sid, native_offset_2);
+        assert!(!transient_miss.bound);
+        assert!(!transient_miss.reset);
+        assert_eq!(transient_miss.next_offset, native_offset_2);
+        assert!(transient_miss.items.is_empty());
+
+        mgr.shutdown();
         drop(reg);
         std::fs::remove_dir_all(&dir).ok();
         Ok(())

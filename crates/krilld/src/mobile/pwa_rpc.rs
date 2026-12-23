@@ -3358,7 +3358,18 @@ impl Backend {
                         journal_page
                     } else {
                         let resolved = registry.resolve_chat_transcript(sid);
-                        crate::agent_history::chat::latest_page(resolved, end_offset)?
+                        if crate::bots::journal::is_bot_chat_journal_session_id(
+                            &resolved.session_id,
+                        ) && let Some(page) = registry.bots_if_configured().and_then(|bots| {
+                            bots.journal()
+                                .latest_items_page(sid, end_offset)
+                                .ok()
+                                .flatten()
+                        }) {
+                            page
+                        } else {
+                            crate::agent_history::chat::latest_page(resolved, end_offset)?
+                        }
                     };
                     let next_offset = snapshot.next_offset;
                     let mut value = chat_page_value_for(snapshot, start, is_bot_session)?;

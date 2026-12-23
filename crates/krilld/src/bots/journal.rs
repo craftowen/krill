@@ -480,6 +480,38 @@ pub struct SwitchCommitOutcome {
     pub switched_provider: bool,
 }
 
+/// High-bit tag identifying a `bot-chats.db` journal `seq` cursor (`1 << 50`),
+/// strictly below `DB_PARTIAL` (`1 << 51`), `OPENCODE_END` (`1 << 52`), and JS
+/// `Number.MAX_SAFE_INTEGER` (`2^53 - 1`), and disjoint from native file byte offsets.
+pub(crate) const JOURNAL_CURSOR_TAG: u64 = 1_u64 << 50;
+const JOURNAL_CURSOR_MASK: u64 = JOURNAL_CURSOR_TAG - 1;
+
+/// Returns `true` if `cursor` carries [`JOURNAL_CURSOR_TAG`] (and not `OpenCode`'s higher tags).
+#[must_use]
+pub(crate) const fn is_journal_cursor(cursor: u64) -> bool {
+    (cursor & JOURNAL_CURSOR_TAG) != 0 && cursor < (1_u64 << 51)
+}
+
+/// Encodes a journal `seq` into the tagged journal cursor namespace (`0` stays `0`).
+#[must_use]
+pub(crate) const fn encode_journal_cursor(seq: u64) -> u64 {
+    if seq == 0 {
+        0
+    } else {
+        JOURNAL_CURSOR_TAG | (seq & JOURNAL_CURSOR_MASK)
+    }
+}
+
+/// Decodes a tagged (or legacy untagged) journal cursor back to its raw SQLite `seq`.
+#[must_use]
+pub(crate) const fn decode_journal_cursor(cursor: u64) -> u64 {
+    if is_journal_cursor(cursor) {
+        cursor & JOURNAL_CURSOR_MASK
+    } else {
+        cursor
+    }
+}
+
 /// Formats the synthetic `ChatPollSnapshot.session_id` for a journal-backed bot session.
 #[must_use]
 pub fn synthetic_journal_session_id(session_id: SessionId) -> String {
@@ -1201,6 +1233,8 @@ impl BotChatJournal {
         after_seq: u64,
         end_seq: Option<u64>,
     ) -> io::Result<Option<ChatPollSnapshot>> {
+        let after_seq = decode_journal_cursor(after_seq);
+        let end_seq = end_seq.map(decode_journal_cursor);
         if !self.db_path.exists() && !self.is_open() {
             return Ok(None);
         }
@@ -1281,7 +1315,7 @@ impl BotChatJournal {
                 agent,
                 session_id: synth_sid,
                 transcript_path: db_path_str,
-                next_offset,
+                next_offset: encode_journal_cursor(next_offset),
                 reset: false,
                 bound: true,
                 items,
@@ -1299,6 +1333,7 @@ impl BotChatJournal {
         session_id: SessionId,
         before_seq: Option<u64>,
     ) -> io::Result<Option<(ChatPollSnapshot, u64)>> {
+        let before_seq = before_seq.map(decode_journal_cursor);
         if !self.db_path.exists() && !self.is_open() {
             return Ok(None);
         }
@@ -1389,13 +1424,13 @@ impl BotChatJournal {
                     agent,
                     session_id: synth_sid,
                     transcript_path: db_path_str,
-                    next_offset,
+                    next_offset: encode_journal_cursor(next_offset),
                     reset: false,
                     bound: true,
                     items,
                     context_usage: session.context_usage,
                 },
-                start_cursor,
+                encode_journal_cursor(start_cursor),
             )))
         })
     }
