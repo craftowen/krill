@@ -345,6 +345,9 @@ pub struct Registry {
     bots_boot_started: OnceLock<()>,
     worker_boot_started: OnceLock<()>,
     voice: OnceLock<Arc<crate::voice::VoiceService>>,
+    web_push: OnceLock<Arc<crate::mobile::push::WebPushService>>,
+    web_push_maybe_persisted: std::sync::atomic::AtomicBool,
+    last_push_state: Mutex<HashMap<SessionId, control::AgentState>>,
     orch_signal: (Mutex<u64>, std::sync::Condvar),
     orch_cache: Mutex<orch_cache::Cache>,
     orch_mail_notified_done: Mutex<BTreeMap<IdleMailScope, MailEpochState>>,
@@ -457,6 +460,11 @@ impl Registry {
             bots_boot_started: OnceLock::new(),
             worker_boot_started: OnceLock::new(),
             voice: OnceLock::new(),
+            web_push: OnceLock::new(),
+            web_push_maybe_persisted: std::sync::atomic::AtomicBool::new(
+                dir.is_some_and(crate::mobile::push::WebPushService::has_persisted_subscriptions),
+            ),
+            last_push_state: Mutex::default(),
             orch_signal: (Mutex::new(0), std::sync::Condvar::new()),
             orch_cache: Mutex::default(),
             orch_mail_notified_done: Mutex::default(),
@@ -630,19 +638,24 @@ impl Registry {
                     .collect()
             };
             for (id, cwd, tap, e) in found {
+                let prev = self.status.get(id).state;
                 if self.apply_agent_hook(id, e, Some(&cwd), Some(&tap))? {
-                    hooked.push((id, e.clone()));
+                    let next = self.status.get(id).state;
+                    hooked.push((id, e.clone(), prev, next));
                 }
             }
             Ok(())
         })
         .ok();
         drop(commit);
-        for (id, e) in &hooked {
+        for (id, e, prev, next) in &hooked {
             self.discover_hook_identity(*id, e);
             self.maybe_rename_from_hook(*id, &e.payload, e.id);
             if let Some(bots) = self.bots_if_configured() {
                 bots.on_hook_event(self, *id, e);
+            }
+            if prev != next {
+                self.maybe_notify_session_state_push(*id, *prev, *next, true);
             }
             if status::is_turn_stop(&e.payload)
                 && let Some(dir) = self.state_dir()
@@ -703,12 +716,186 @@ impl Registry {
         id: SessionId,
         f: impl FnOnce(&Statuses) -> T,
     ) -> Option<T> {
-        let _commit = lock(&self.hook_commit);
-        let allowed = {
-            let st = lock(&self.state);
-            st.sessions.contains_key(&id) && !st.exited.contains_key(&id)
+        let (prev, res, next) = {
+            let _commit = lock(&self.hook_commit);
+            let allowed = {
+                let st = lock(&self.state);
+                st.sessions.contains_key(&id) && !st.exited.contains_key(&id)
+            };
+            if !allowed {
+                return None;
+            }
+            let prev = self.status.get(id).state;
+            let res = f(&self.status);
+            let next = self.status.get(id).state;
+            (prev, res, next)
         };
-        allowed.then(|| f(&self.status))
+        if prev != next {
+            self.maybe_notify_session_state_push(id, prev, next, false);
+        }
+        Some(res)
+    }
+
+    /// Returns the lazily-initialized daemon [`crate::mobile::push::WebPushService`].
+    pub fn web_push(&self) -> Arc<crate::mobile::push::WebPushService> {
+        Arc::clone(self.web_push.get_or_init(|| {
+            Arc::new(crate::mobile::push::WebPushService::new(
+                self.dir.as_deref(),
+            ))
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn init_web_push_for_test(&self, svc: Arc<crate::mobile::push::WebPushService>) {
+        self.web_push.set(svc).ok();
+    }
+
+    /// Ultra-fast lock-free check for whether any Web Push subscription exists or may exist on disk.
+    pub(crate) fn has_web_push_subscriptions(&self) -> bool {
+        if let Some(svc) = self.web_push.get() {
+            svc.has_subscriptions()
+        } else {
+            self.web_push_maybe_persisted
+                .load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
+
+    /// Enqueues a background Web Push notification without blocking caller locks.
+    pub(crate) fn notify_web_push(&self, notification: crate::mobile::push::PushNotification) {
+        if !self.has_web_push_subscriptions() {
+            return;
+        }
+        let svc = self.web_push();
+        if !svc.has_subscriptions() {
+            self.web_push_maybe_persisted
+                .store(false, std::sync::atomic::Ordering::Release);
+            return;
+        }
+        svc.notify(notification);
+    }
+
+    fn maybe_notify_session_state_push(
+        &self,
+        id: SessionId,
+        prev: control::AgentState,
+        next: control::AgentState,
+        from_hook: bool,
+    ) {
+        if !self.has_web_push_subscriptions() {
+            return;
+        }
+        {
+            let mut seen = lock(&self.last_push_state);
+            if seen.get(&id).copied() == Some(next) {
+                return;
+            }
+            seen.insert(id, next);
+        }
+
+        let bot_id = self
+            .bots_if_configured()
+            .and_then(|bots| bots.bot_id_for_session_in(self, id));
+
+        let ts = crate::mobile::gateway::now_ms();
+        if let Some(bot_id) = bot_id {
+            // Bot turns emit dedicated `bot_reply` pushes on completion; only forward hybrid PTY
+            // `Waiting`/`Blocked` prompts here as `bot_permission`.
+            if matches!(
+                next,
+                control::AgentState::Waiting | control::AgentState::Blocked
+            ) {
+                let bot_name = self
+                    .bots_if_configured()
+                    .and_then(|bots| bots.store().get_bot(&bot_id).ok().flatten())
+                    .map_or_else(|| bot_id.as_str().to_owned(), |b| b.name);
+                let detail = self
+                    .status
+                    .get(id)
+                    .title
+                    .as_deref()
+                    .map(|t| crate::mobile::push::preview_text(t, 120))
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| "Waiting for approval or input".to_owned());
+                self.notify_web_push(crate::mobile::push::PushNotification {
+                    title: bot_name,
+                    body: detail,
+                    tag: format!("bot-permission:{}", id.0),
+                    hash: format!("#/bots/{}/chat/{}", bot_id.as_str(), id.0),
+                    category: crate::mobile::push::PushCategory::BotPermission,
+                    bot_id: Some(bot_id.as_str().to_owned()),
+                    session_id: Some(id.0),
+                    item_uid: None,
+                    ts,
+                });
+            }
+            return;
+        }
+
+        let status = self.status.get(id);
+        let session_label = status
+            .title
+            .as_deref()
+            .map(|t| crate::mobile::push::preview_text(t, 80))
+            .filter(|t| !t.is_empty())
+            .or_else(|| {
+                let agent = status.agent.trim();
+                (!agent.is_empty()).then(|| agent.to_owned())
+            })
+            .or_else(|| {
+                self.session_cwd(id)
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| format!("Session {}", id.0));
+
+        match next {
+            control::AgentState::Waiting | control::AgentState::Blocked => {
+                self.notify_web_push(crate::mobile::push::PushNotification {
+                    title: session_label,
+                    body: "Waiting for your input".to_owned(),
+                    tag: format!("session-waiting:{}", id.0),
+                    hash: format!("#/session/{}", id.0),
+                    category: crate::mobile::push::PushCategory::SessionWaiting,
+                    bot_id: None,
+                    session_id: Some(id.0),
+                    item_uid: None,
+                    ts,
+                });
+            }
+            control::AgentState::Done
+                if from_hook
+                    || matches!(
+                        prev,
+                        control::AgentState::Working | control::AgentState::Waiting
+                    ) =>
+            {
+                self.notify_web_push(crate::mobile::push::PushNotification {
+                    title: session_label,
+                    body: "Turn finished".to_owned(),
+                    tag: format!("session-done:{}", id.0),
+                    hash: format!("#/session/{}", id.0),
+                    category: crate::mobile::push::PushCategory::SessionDone,
+                    bot_id: None,
+                    session_id: Some(id.0),
+                    item_uid: None,
+                    ts,
+                });
+            }
+            control::AgentState::Exited if prev != control::AgentState::Exited => {
+                self.notify_web_push(crate::mobile::push::PushNotification {
+                    title: session_label,
+                    body: "Session exited".to_owned(),
+                    tag: format!("session-done:{}", id.0),
+                    hash: format!("#/session/{}", id.0),
+                    category: crate::mobile::push::PushCategory::SessionDone,
+                    bot_id: None,
+                    session_id: Some(id.0),
+                    item_uid: None,
+                    ts,
+                });
+            }
+            _ => {}
+        }
     }
 
     pub fn monitor_status(&self) {
@@ -1478,11 +1665,14 @@ impl Registry {
             // OWE-737: hook 클라이언트의 30ms 소켓 예산을 막지 않도록 ACK를 먼저 보낸 뒤 브랜치·제목 개명을 수행한다.
             let ack = s.write_all(&hook::ack());
             drop(s);
-            if let Some(id) = session {
+            if let Some((id, prev, next)) = session {
                 self.discover_hook_identity(id, &e);
                 self.maybe_rename_from_hook(id, &e.payload, e.id);
                 if let Some(bots) = self.bots_if_configured() {
                     bots.on_hook_event(self, id, &e);
+                }
+                if prev != next {
+                    self.maybe_notify_session_state_push(id, prev, next, true);
                 }
                 if status::is_turn_stop(&e.payload)
                     && let Some(dir) = self.state_dir()
@@ -4687,7 +4877,11 @@ impl Registry {
     }
 
     /// 소켓으로 온 hook 이벤트. 세션 후손이 보냈으면 그 세션만, 외부에서 왔으면 `ppid` 계보의 세션.
-    fn on_hook(&self, peer: &Peer, e: &HookEvent) -> io::Result<Option<SessionId>> {
+    fn on_hook(
+        &self,
+        peer: &Peer,
+        e: &HookEvent,
+    ) -> io::Result<Option<(SessionId, control::AgentState, control::AgentState)>> {
         let _commit = lock(&self.hook_commit);
         let target = {
             let st = lock(&self.state);
@@ -4703,8 +4897,10 @@ impl Registry {
             })
         };
         if let Some((id, cwd, tap)) = target {
+            let prev = self.status.get(id).state;
             if self.apply_agent_hook(id, e, Some(&cwd), Some(&tap))? {
-                Ok(Some(id))
+                let next = self.status.get(id).state;
+                Ok(Some((id, prev, next)))
             } else {
                 Ok(None)
             }
@@ -5127,6 +5323,7 @@ impl Registry {
             st.exited.insert(id, status);
             (st.closing.contains(&id), st.restarting.contains(&id))
         };
+        let prev_state = self.status.get(id).state;
         self.status.exited(id);
         drop(commit);
         self.codex_servers.unregister_session(id);
@@ -5143,6 +5340,14 @@ impl Registry {
             // finalize/fail any in-flight bot turn so group/connector/cron state never hangs.
             if let Some(bots) = self.bots_if_configured() {
                 bots.on_session_exited(self, id, Some(status));
+            }
+            if prev_state != control::AgentState::Exited {
+                self.maybe_notify_session_state_push(
+                    id,
+                    prev_state,
+                    control::AgentState::Exited,
+                    false,
+                );
             }
             return;
         }
@@ -5194,6 +5399,7 @@ impl Registry {
         lock(&self.lineage).forget_session(id);
         lock(&self.orch_mail_notified_done).retain(|(sid, _, _), _| *sid != id.0);
         lock(&self.orch_mail_held_sessions).remove(&id);
+        lock(&self.last_push_state).remove(&id);
         self.clear_sleeping(id);
         self.forget_failed_account_handoff(id, ids_durable);
         // D-15: Release global `hook_commit` before bot cleanup runs disk writes and bot mutexes,
@@ -5862,6 +6068,12 @@ impl Registry {
                             if reg.status.inferred(id, evidence, now_ns) {
                                 tap_watch.agent_done(now_ns);
                                 reg.on_inferred_turn_done(id);
+                                reg.maybe_notify_session_state_push(
+                                    id,
+                                    control::AgentState::Working,
+                                    control::AgentState::Done,
+                                    false,
+                                );
                             }
                             return;
                         }
@@ -13535,5 +13747,92 @@ mod spawn_observability_tests {
 
         std::fs::remove_dir_all(&dir).ok();
         Ok(())
+    }
+
+    #[test]
+    fn web_push_triggers_for_session_waiting_done_and_deduplicates() {
+        use crate::mobile::push::test_support::{
+            decrypt_aes128gcm_for_test, generate_test_subscriber_keys, spawn_mock_push_server,
+        };
+        use crate::mobile::push::{PushCategory, PushNotification, WebPushService};
+
+        let dir = std::env::temp_dir().join(format!(
+            "krill-reg-push-{}-{}",
+            std::process::id(),
+            crate::mobile::gateway::now_ms()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let reg = Arc::new(Registry::new(None, Some(&dir)));
+        reg.bind_self_arc();
+        let push_svc = Arc::new(WebPushService::new_for_test(Some(&dir), true));
+        reg.init_web_push_for_test(Arc::clone(&push_svc));
+
+        let sid = SessionId(77);
+        // 1. Working -> Waiting triggers `session_waiting` (Urgency: high, `#/session/77`).
+        let (w_priv, w_pub, w_auth, w_keys) = generate_test_subscriber_keys();
+        let (w_base, w_cap, w_srv) = spawn_mock_push_server(vec![201]);
+        push_svc
+            .subscribe("dev-w", &format!("{w_base}/push/w"), &w_keys, None)
+            .unwrap();
+        reg.maybe_notify_session_state_push(
+            sid,
+            control::AgentState::Working,
+            control::AgentState::Waiting,
+            true,
+        );
+        // Duplicate Waiting transition must be deduplicated cleanly.
+        reg.maybe_notify_session_state_push(
+            sid,
+            control::AgentState::Working,
+            control::AgentState::Waiting,
+            true,
+        );
+        w_srv.join().unwrap();
+        push_svc.unsubscribe("dev-w", None).unwrap();
+
+        let w_reqs = w_cap.lock().unwrap().clone();
+        assert_eq!(w_reqs.len(), 1);
+        assert_eq!(
+            w_reqs[0].headers.get("urgency").map(String::as_str),
+            Some("high")
+        );
+        let w_plain = decrypt_aes128gcm_for_test(&w_reqs[0].body, w_priv, &w_pub, &w_auth);
+        let w_notif: PushNotification = serde_json::from_slice(&w_plain).unwrap();
+        assert_eq!(w_notif.category, PushCategory::SessionWaiting);
+        assert_eq!(w_notif.hash, "#/session/77");
+        assert_eq!(w_notif.session_id, Some(77));
+
+        // 2. Waiting -> Done triggers `session_done` (Urgency: normal, `#/session/77`).
+        let (d_priv, d_pub, d_auth, d_keys) = generate_test_subscriber_keys();
+        let (d_base, d_cap, d_srv) = spawn_mock_push_server(vec![201]);
+        push_svc
+            .subscribe("dev-d", &format!("{d_base}/push/d"), &d_keys, None)
+            .unwrap();
+        reg.maybe_notify_session_state_push(
+            sid,
+            control::AgentState::Waiting,
+            control::AgentState::Done,
+            true,
+        );
+        d_srv.join().unwrap();
+        push_svc.unsubscribe("dev-d", None).unwrap();
+
+        let d_reqs = d_cap.lock().unwrap().clone();
+        assert_eq!(d_reqs.len(), 1);
+        assert_eq!(
+            d_reqs[0].headers.get("urgency").map(String::as_str),
+            Some("normal")
+        );
+        let d_plain = decrypt_aes128gcm_for_test(&d_reqs[0].body, d_priv, &d_pub, &d_auth);
+        let d_notif: PushNotification = serde_json::from_slice(&d_plain).unwrap();
+        assert_eq!(d_notif.category, PushCategory::SessionDone);
+        assert_eq!(d_notif.hash, "#/session/77");
+        assert_eq!(d_notif.session_id, Some(77));
+
+        push_svc.shutdown();
+        drop(reg);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

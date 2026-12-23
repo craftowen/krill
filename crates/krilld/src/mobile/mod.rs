@@ -3,6 +3,7 @@ pub mod devices;
 pub mod e2ee;
 pub mod gateway;
 pub mod net;
+pub mod push;
 pub mod pwa;
 pub(crate) mod pwa_rpc;
 pub mod relay;

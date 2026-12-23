@@ -766,6 +766,7 @@ impl Gateway {
             MobileRequest::ListDevices => MobileReply::Devices(state.devices.list()),
             MobileRequest::RevokeDevice { device_id, all } => {
                 let count = state.devices.revoke(device_id.as_deref(), all, now)?;
+                self.backend.revoke_push_device(device_id.as_deref(), all);
                 for c in state.connections.values() {
                     if all || c.device.as_deref() == device_id.as_deref() {
                         c.socket.shutdown();
@@ -1488,8 +1489,8 @@ fn serve(
     if !ws::upgrade_with_origins(&mut socket, &origin_refs)? {
         return Ok(());
     }
-    let channel = match authenticate(&mut socket, &shared, id) {
-        Ok(channel) => channel,
+    let (channel, device_id) = match authenticate(&mut socket, &shared, id) {
+        Ok(pair) => pair,
         Err(error) => {
             // RFC 6455 policy violation은 인증/프로토콜 거부만 나타낸다.
             // EOF·timeout·쓰기 오류는 이 신호를 보내지 않아 클라이언트가 전송 실패와 구별한다.
@@ -1515,7 +1516,7 @@ fn serve(
     let registry = registry.upgrade().ok_or_else(invalid)?;
     let ping = lock(&shared.state).ping;
     socket.set_read_timeout(Some(ping))?;
-    bridge(socket, channel, registry, hello.clone(), guard)
+    bridge(socket, channel, device_id, registry, hello.clone(), guard)
 }
 
 pub(super) fn auth_close_code(error: &io::Error) -> Option<u16> {
@@ -1532,7 +1533,11 @@ pub(super) fn auth_close_code(error: &io::Error) -> Option<u16> {
     (error.kind() == io::ErrorKind::InvalidData).then_some(1008)
 }
 
-fn authenticate(socket: &mut TcpStream, shared: &Arc<Shared>, id: u64) -> io::Result<Channel> {
+fn authenticate(
+    socket: &mut TcpStream,
+    shared: &Arc<Shared>,
+    id: u64,
+) -> io::Result<(Channel, String)> {
     // 실패 예산은 주소가 아니라 주장한 인증 주체별이다(`Devices::attempt`). 미인증 연결은 최대 `MAX_PENDING`개·`AUTH_TIMEOUT`으로 제한한다.
     let mut principal = None;
     let result = (|| {
@@ -1604,10 +1609,11 @@ fn authenticate(socket: &mut TcpStream, shared: &Arc<Shared>, id: u64) -> io::Re
             conn.device = Some(device_id.clone());
             authenticated_reply(&s, device_id, credential)
         };
+        let device_id = authenticated.device_id.clone();
         let payload =
             channel.seal(&serde_json::to_vec(&authenticated).map_err(io::Error::other)?)?;
         ws::write(socket, ws::BINARY, &payload)?;
-        Ok(channel)
+        Ok((channel, device_id))
     })();
     if result
         .as_ref()
@@ -1643,6 +1649,7 @@ impl Drop for UnixShutdownGuard {
 fn bridge(
     mut socket: TcpStream,
     channel: Channel,
+    device_id: String,
     registry: Arc<Registry>,
     hello: ServerHello,
     guard: &mut Connected,
@@ -1707,6 +1714,7 @@ fn bridge(
             // server_stop 복제가 fd를 붙잡고 있어 serve가 끝나도 local 쪽에 EOF가 오지 않는다.
             // 레지스트리가 먼저 끝내면(첫 요청 기한 초과·세션 종료·패닉) 여기서 닫아 WS도 닫히게 한다.
             let _done = UnixShutdownGuard(server.try_clone().ok());
+            let _device_guard = super::push::install_current_device(device_id);
             installed.install();
             if let Ok(result) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 registry.serve_mobile(server, &hello)

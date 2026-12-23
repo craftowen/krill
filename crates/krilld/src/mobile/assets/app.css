@@ -1644,6 +1644,12 @@ html.ios-home-indicator body[data-screen=session]:has(.chat-composer) #notice{bo
 .iv-zl{min-width:56px;min-height:40px;padding:0 10px}
 .notify-perm-row{gap:12px}
 .notify-perm-copy{display:flex;flex-direction:column;gap:2px;min-width:0}
+.notify-ios-guide{padding:10px 14px;display:flex;flex-direction:column;align-items:flex-start;gap:8px;border-bottom:1px solid var(--border);font-size:var(--font-meta)}
+.notify-ios-guide p{margin:0}
+.notify-test-row{gap:12px;flex-wrap:wrap}
+.notify-test-status{font-size:var(--font-meta);min-width:0}
+.notify-test-status.is-error{color:var(--status-blocked)}
+.notify-perm-row[hidden],.notify-ios-guide[hidden],.notify-test-row[hidden],.notify-test-status[hidden]{display:none}
 .outbox-item{border-left:2px solid var(--border)}
 .outbox-item.is-failed{border-left-color:var(--danger,#ef4444)}
 .outbox-item.is-sending{border-left-color:var(--accent,#6366f1)}

@@ -1515,12 +1515,21 @@ impl BotsManager {
                 self.journal.mark_echo_observed(&submission_id, ts).ok();
             }
             structured::StructuredEvent::PermissionRequested { session_id, req } => {
-                let fence = self
-                    .journal
-                    .get_session(session_id)
-                    .ok()
-                    .flatten()
-                    .map_or(1, |s| s.runtime_fence);
+                let session_rec = self.journal.get_session(session_id).ok().flatten();
+                let fence = session_rec.as_ref().map_or(1, |s| s.runtime_fence);
+                let pending_push = self.registry_weak().upgrade().and_then(|reg| {
+                    if !reg.has_web_push_subscriptions() {
+                        return None;
+                    }
+                    let bid = session_rec
+                        .as_ref()
+                        .map(|s| s.bot_id.clone())
+                        .or_else(|| self.runtime.bot_for_session(session_id))?;
+                    Some((
+                        reg,
+                        self.build_bot_permission_push(&bid, session_id, &req, ts),
+                    ))
+                });
                 let kind = if req.kind.eq_ignore_ascii_case("question") {
                     journal::JournalItemKind::Question
                 } else {
@@ -1543,6 +1552,9 @@ impl BotsManager {
                 };
                 self.journal.append_item(session_id, &input, ts).ok();
                 crate::mobile::pwa_rpc::notify_chat_session(session_id.0);
+                if let Some((reg, notif)) = pending_push {
+                    reg.notify_web_push(notif);
+                }
             }
             structured::StructuredEvent::ContextUsage { session_id, usage } => {
                 let proto_usage = usage.to_proto();
@@ -5254,6 +5266,9 @@ impl BotsManager {
                             item
                         };
                         self.maybe_post_slack_question_card(&item);
+                        if item.status == krill_proto::bots::BotItemStatus::NeedsYou {
+                            self.notify_bot_item_needs_you_push(registry, &item, ts);
+                        }
                         registry.notify_orch();
                         BotRpcResponse::Item(Box::new(item))
                     }
@@ -5264,6 +5279,14 @@ impl BotsManager {
                 if let Some((ref bot_id, _)) = caller_bot {
                     params.item_id = qualify_bot_item_id(bot_id, &params.item_id);
                 }
+                let had_decisions = !params.decisions.is_empty();
+                let was_needs_you = registry.has_web_push_subscriptions()
+                    && self
+                        .items
+                        .get_item(&params.item_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|i| i.status == krill_proto::bots::BotItemStatus::NeedsYou);
                 let allow_wake = !self.item_bot_paused(&params.item_id);
                 match self
                     .items
@@ -5294,6 +5317,11 @@ impl BotsManager {
                             && outcome.item.status == krill_proto::bots::BotItemStatus::NeedsYou
                         {
                             self.maybe_post_slack_question_card(&outcome.item);
+                        }
+                        if outcome.item.status == krill_proto::bots::BotItemStatus::NeedsYou
+                            && (!was_needs_you || had_decisions)
+                        {
+                            self.notify_bot_item_needs_you_push(registry, &outcome.item, ts);
                         }
                         self.finish_owner_reply_on_item(registry, outcome, ts)
                     }
@@ -7115,6 +7143,165 @@ impl BotsManager {
             .ok();
     }
 
+    fn bot_display_name(&self, bot_id: &BotId) -> String {
+        self.store
+            .get_bot(bot_id)
+            .ok()
+            .flatten()
+            .map(|b| b.name)
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| bot_id.as_str().to_owned())
+    }
+
+    fn notify_bot_item_needs_you_push(
+        &self,
+        registry: &Registry,
+        item: &krill_proto::bots::BotItem,
+        ts: u64,
+    ) {
+        if !registry.has_web_push_subscriptions() {
+            return;
+        }
+        let bot_name = self.bot_display_name(&item.owner_bot_id);
+        let question_preview = item
+            .events
+            .iter()
+            .rev()
+            .find_map(|ev| {
+                ev.decisions
+                    .iter()
+                    .find(|d| !d.question.trim().is_empty())
+                    .map(|d| d.question.as_str())
+                    .or_else(|| {
+                        let t = ev.text.trim();
+                        (!t.is_empty()).then_some(t)
+                    })
+            })
+            .or_else(|| {
+                item.waiting_reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                item.description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        let title_clean = crate::mobile::push::preview_text(&item.title, 80);
+        let body = match question_preview
+            .map(|q| crate::mobile::push::preview_text(q, 120))
+            .filter(|q| !q.is_empty() && q != &title_clean)
+        {
+            Some(q) if !title_clean.is_empty() => {
+                crate::mobile::push::preview_text(&format!("{title_clean}: {q}"), 160)
+            }
+            Some(q) => q,
+            None if !title_clean.is_empty() => title_clean,
+            None => "Needs your input".to_owned(),
+        };
+        registry.notify_web_push(crate::mobile::push::PushNotification {
+            title: bot_name,
+            body,
+            tag: format!("bot-needs:{}", item.uid),
+            hash: format!("#/bots/{}/item/{}", item.owner_bot_id.as_str(), item.uid),
+            category: crate::mobile::push::PushCategory::BotNeeds,
+            bot_id: Some(item.owner_bot_id.as_str().to_owned()),
+            session_id: None,
+            item_uid: Some(item.uid.clone()),
+            ts,
+        });
+    }
+
+    fn build_bot_permission_push(
+        &self,
+        bot_id: &BotId,
+        session_id: SessionId,
+        req: &structured::StructuredPendingPrompt,
+        ts: u64,
+    ) -> crate::mobile::push::PushNotification {
+        let bot_name = self.bot_display_name(bot_id);
+        let title_part = crate::mobile::push::preview_text(&req.title, 80);
+        let tool_part = crate::mobile::push::preview_text(&req.tool_name, 60);
+        let text_part = crate::mobile::push::preview_text(&req.text, 120);
+        let lead = if title_part.is_empty() {
+            tool_part
+        } else {
+            title_part
+        };
+        let body = if !lead.is_empty() && !text_part.is_empty() && lead != text_part {
+            crate::mobile::push::preview_text(&format!("{lead}: {text_part}"), 140)
+        } else if !lead.is_empty() {
+            lead
+        } else if !text_part.is_empty() {
+            text_part
+        } else if req.kind.eq_ignore_ascii_case("question") {
+            "Question awaiting your answer".to_owned()
+        } else {
+            "Permission approval requested".to_owned()
+        };
+        crate::mobile::push::PushNotification {
+            title: bot_name,
+            body,
+            tag: format!("bot-permission:{}:{}", session_id.0, req.request_id),
+            hash: format!("#/bots/{}/chat/{}", bot_id.as_str(), session_id.0),
+            category: crate::mobile::push::PushCategory::BotPermission,
+            bot_id: Some(bot_id.as_str().to_owned()),
+            session_id: Some(session_id.0),
+            item_uid: None,
+            ts,
+        }
+    }
+
+    fn notify_bot_access_request_push(
+        &self,
+        registry: &Registry,
+        req: &krill_proto::bots::BotAccessRequest,
+        ts: u64,
+    ) {
+        if !registry.has_web_push_subscriptions() {
+            return;
+        }
+        let bot_name = self.bot_display_name(&req.bot_id);
+        let sender = {
+            let trimmed = req.sender_name.trim();
+            if trimmed.is_empty() {
+                req.sender_id.trim()
+            } else {
+                trimmed
+            }
+        };
+        let source_label = match req.source {
+            ExternalSource::Telegram => "Telegram",
+            ExternalSource::Slack => "Slack",
+            ExternalSource::Discord => "Discord",
+            ExternalSource::Google => "Google",
+            ExternalSource::GitHub => "GitHub",
+            ExternalSource::Linear => "Linear",
+            ExternalSource::Composio => "Composio",
+        };
+        let body = if sender.is_empty() {
+            format!("New {source_label} access request")
+        } else {
+            crate::mobile::push::preview_text(
+                &format!("{sender} requested {source_label} access"),
+                120,
+            )
+        };
+        registry.notify_web_push(crate::mobile::push::PushNotification {
+            title: bot_name,
+            body,
+            tag: format!("bot-access:{}:{}", req.bot_id.as_str(), req.token),
+            hash: format!("#/bots/{}", req.bot_id.as_str()),
+            category: crate::mobile::push::PushCategory::BotAccess,
+            bot_id: Some(req.bot_id.as_str().to_owned()),
+            session_id: None,
+            item_uid: None,
+            ts,
+        });
+    }
+
     /// Asynchronously updates an existing Slack Block Kit question card (e.g. clearing buttons
     /// after the owner answers from desktop or mobile).
     fn maybe_update_slack_question_card(&self, item: &krill_proto::bots::BotItem) {
@@ -8110,15 +8297,23 @@ impl ConnectorBridge for DaemonConnectorBridge {
             .manager
             .upgrade()
             .ok_or_else(|| io::Error::other("bots manager shut down"))?;
-        mgr.store.check_or_request_access_with_workspace(
+        let ts = now_ms();
+        let decision = mgr.store.check_or_request_access_with_workspace(
             bot_id,
             source,
             workspace_id,
             sender_id,
             sender_name,
             channel_id,
-            now_ms(),
-        )
+            ts,
+        )?;
+        if let AccessDecision::Pending(ref req) = decision
+            && req.created_at == ts
+            && let Some(reg) = mgr.registry_weak().upgrade()
+        {
+            mgr.notify_bot_access_request_push(&reg, req, ts);
+        }
+        Ok(decision)
     }
 
     fn bot_home_dir(&self, bot_id: &BotId) -> Option<PathBuf> {
@@ -8471,6 +8666,9 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                     item
                 };
                 mgr.maybe_post_slack_question_card(&item);
+                if item.status == krill_proto::bots::BotItemStatus::NeedsYou {
+                    mgr.notify_bot_item_needs_you_push(&reg, &item, ts);
+                }
                 reg.notify_orch();
                 let raw = serde_json::to_string(&item).map_err(|e| e.to_string())?;
                 Ok(tool_relay::attach_ask_advice_to_mcp_result(
@@ -8498,6 +8696,14 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                     .or_else(|| arguments.get("note"))
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned);
+                let had_decision = ask_decision.is_some();
+                let was_needs_you = reg.has_web_push_subscriptions()
+                    && mgr
+                        .items
+                        .get_item(&item_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|i| i.status == krill_proto::bots::BotItemStatus::NeedsYou);
                 let decisions = ask_decision.into_iter().collect();
                 let item = mgr
                     .items
@@ -8552,6 +8758,9 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                 };
                 if item.status == krill_proto::bots::BotItemStatus::NeedsYou {
                     mgr.maybe_post_slack_question_card(&item);
+                    if !was_needs_you || had_decision {
+                        mgr.notify_bot_item_needs_you_push(&reg, &item, ts);
+                    }
                 }
                 reg.notify_orch();
                 let raw = serde_json::to_string(&item).map_err(|e| e.to_string())?;
@@ -8925,6 +9134,9 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                     asked
                 };
                 mgr.maybe_post_slack_question_card(&asked);
+                if asked.status == krill_proto::bots::BotItemStatus::NeedsYou {
+                    mgr.notify_bot_item_needs_you_push(&reg, &asked, ts);
+                }
                 reg.notify_orch();
                 let raw = serde_json::to_string(&asked).map_err(|e| e.to_string())?;
                 Ok(tool_relay::attach_ask_advice_to_mcp_result(
@@ -17381,6 +17593,241 @@ for raw in sys.stdin:
         mgr.shutdown();
         drop(reg);
         reader_worker.join().ok();
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn web_push_triggers_for_bot_needs_reply_permission_and_access() {
+        use crate::mobile::push::test_support::{
+            decrypt_aes128gcm_for_test, generate_test_subscriber_keys, spawn_mock_push_server,
+        };
+        use crate::mobile::push::{PushCategory, PushNotification, WebPushService};
+
+        let state = std::env::temp_dir().join(format!(
+            "krilld-bot-web-push-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::remove_dir_all(&state).ok();
+        fs::create_dir_all(&state).unwrap();
+
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        reg.bind_self_arc();
+        let push_svc = Arc::new(WebPushService::new_for_test(Some(&state), true));
+        reg.init_web_push_for_test(Arc::clone(&push_svc));
+        let mgr = reg.bots().unwrap();
+
+        let BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "Deploy Bot".to_owned(),
+                description: "push test bot".to_owned(),
+                emoji: None,
+                avatar: None,
+                agent_id: "claude".to_owned(),
+                model: Some("claude-sonnet-4-6".to_owned()),
+                effort: None,
+                permission_mode: Some(krill_proto::agent::Permission::Manual),
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) else {
+            panic!("CreateBot failed");
+        };
+
+        // Helper to subscribe a fresh single-shot subscriber keypair to a 1-request mock server
+        // and verify full RFC 8291 decryption + Urgency header.
+        let run_one_trigger = |dev: &str, trigger: &dyn Fn()| -> (PushNotification, String) {
+            let (ua_priv, ua_pub, auth_secret, sub_keys) = generate_test_subscriber_keys();
+            let (base_url, captured, server) = spawn_mock_push_server(vec![201]);
+            push_svc
+                .subscribe(dev, &format!("{base_url}/push/{dev}"), &sub_keys, None)
+                .unwrap();
+            trigger();
+            server.join().unwrap();
+            push_svc.unsubscribe(dev, None).unwrap();
+            let reqs = captured.lock().unwrap().clone();
+            assert_eq!(reqs.len(), 1, "expected 1 push for {dev}");
+            let urgency = reqs[0].headers.get("urgency").cloned().unwrap_or_default();
+            let plain = decrypt_aes128gcm_for_test(&reqs[0].body, ua_priv, &ua_pub, &auth_secret);
+            let parsed: PushNotification = serde_json::from_slice(&plain).unwrap();
+            (parsed, urgency)
+        };
+
+        // 1. Bot Item entering `NeedsYou` -> `bot_needs` (Urgency: high) with `#/bots/<bot>/item/<uid>`.
+        let created_uid = Mutex::new(String::new());
+        let (needs_push, needs_urgency) = run_one_trigger("dev-needs", &|| {
+            let BotRpcResponse::Item(item) = mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::CreateItem(Box::new(CreateBotItemParams {
+                    bot_id: bot.id.clone(),
+                    title: "Production rollout".to_owned(),
+                    description: Some("Approve v0.5.21 tag?".to_owned()),
+                    done_means: None,
+                    status: Some(BotItemStatus::NeedsYou),
+                    links: Vec::new(),
+                    waiting_reason: Some("Need sign-off before deploy".to_owned()),
+                })),
+            ) else {
+                panic!("CreateItem failed");
+            };
+            *created_uid.lock().unwrap() = item.uid;
+        });
+        let item_uid = created_uid.lock().unwrap().clone();
+        assert_eq!(needs_urgency, "high");
+        assert_eq!(needs_push.category, PushCategory::BotNeeds);
+        assert_eq!(needs_push.title, "Deploy Bot");
+        assert!(needs_push.body.contains("Production rollout"));
+        assert_eq!(
+            needs_push.hash,
+            format!("#/bots/{}/item/{item_uid}", bot.id.as_str())
+        );
+        assert_eq!(needs_push.bot_id.as_deref(), Some(bot.id.as_str()));
+        assert_eq!(needs_push.item_uid.as_deref(), Some(item_uid.as_str()));
+
+        // Start an AtRest structured bot chat session so we can drive PermissionRequested & TurnFinished.
+        let BotRpcResponse::SessionStarted {
+            session_id: sid, ..
+        } = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::WithCapabilities {
+                capabilities: vec![
+                    krill_proto::bots::BOTS_STRUCTURED_CAPABILITY.into(),
+                    krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY.into(),
+                ],
+                request: Box::new(BotRpcRequest::StartBotSession {
+                    bot_id: bot.id.clone(),
+                    cwd: None,
+                    prompt: None,
+                }),
+            },
+        )
+        else {
+            panic!("StartBotSession failed");
+        };
+        let sink = mgr
+            .structured()
+            .session_event_sink(sid, "claude".to_owned(), None);
+
+        // 2. Bot Structured PermissionRequested -> `bot_permission` (Urgency: high).
+        let (perm_push, perm_urgency) = run_one_trigger("dev-perm", &|| {
+            sink(structured::StructuredEvent::PermissionRequested {
+                session_id: sid,
+                req: structured::StructuredPendingPrompt {
+                    request_id: "perm-push-1".to_owned(),
+                    kind: "permission".to_owned(),
+                    title: "Run deploy script".to_owned(),
+                    text: "cargo release --execute".to_owned(),
+                    tool_name: "Bash".to_owned(),
+                    options: Vec::new(),
+                    multi_select: false,
+                },
+            });
+        });
+        assert_eq!(perm_urgency, "high");
+        assert_eq!(perm_push.category, PushCategory::BotPermission);
+        assert_eq!(perm_push.title, "Deploy Bot");
+        assert!(perm_push.body.contains("Run deploy script"));
+        assert_eq!(
+            perm_push.hash,
+            format!("#/bots/{}/chat/{}", bot.id.as_str(), sid.0)
+        );
+        assert_eq!(perm_push.session_id, Some(sid.0));
+
+        // 3. Quiet turn (`[[KRILL_QUIET]]`) and synthetic divider (`krill:divider:*`) must NOT push;
+        //    real long UTF-8 assistant reply pushes `bot_reply` with 120-char UTF-8-safe preview!
+        let (reply_push, reply_urgency) = run_one_trigger("dev-reply", &|| {
+            // Divider + quiet reply turn -> must be skipped.
+            sink(structured::StructuredEvent::ItemCommitted {
+                session_id: sid,
+                item_key: "div-1".to_owned(),
+                turn_id: "t0".to_owned(),
+                item: krill_proto::agent_history::ChatItem {
+                    kind: krill_proto::agent_history::ChatItemKind::Assistant,
+                    text: "krill:divider:context_clear".to_owned(),
+                    tool_name: "krill:divider:context_clear".to_owned(),
+                    ..Default::default()
+                },
+            });
+            sink(structured::StructuredEvent::ItemCommitted {
+                session_id: sid,
+                item_key: "quiet-1".to_owned(),
+                turn_id: "t0".to_owned(),
+                item: krill_proto::agent_history::ChatItem {
+                    kind: krill_proto::agent_history::ChatItemKind::Assistant,
+                    text: "All quiet.\n[[KRILL_QUIET]]".to_owned(),
+                    ..Default::default()
+                },
+            });
+            sink(structured::StructuredEvent::TurnFinished {
+                session_id: sid,
+                turn_id: "t0".to_owned(),
+                is_error: false,
+                error_text: None,
+                leaf_uuid: None,
+            });
+
+            // Real multi-byte UTF-8 reply (> 120 chars) -> triggers `bot_reply`.
+            let long_korean = format!("배포 점검 완료: {}", "안전하게 통과했습니다 ".repeat(15));
+            sink(structured::StructuredEvent::ItemCommitted {
+                session_id: sid,
+                item_key: "reply-1".to_owned(),
+                turn_id: "t1".to_owned(),
+                item: krill_proto::agent_history::ChatItem {
+                    kind: krill_proto::agent_history::ChatItemKind::Assistant,
+                    text: long_korean,
+                    ..Default::default()
+                },
+            });
+            sink(structured::StructuredEvent::TurnFinished {
+                session_id: sid,
+                turn_id: "t1".to_owned(),
+                is_error: false,
+                error_text: None,
+                leaf_uuid: None,
+            });
+        });
+        assert_eq!(reply_urgency, "normal");
+        assert_eq!(reply_push.category, PushCategory::BotReply);
+        assert_eq!(reply_push.title, "Deploy Bot");
+        assert!(reply_push.body.starts_with("배포 점검 완료:"));
+        assert!(reply_push.body.ends_with('…'));
+        assert!(reply_push.body.chars().count() <= 121);
+        assert_eq!(
+            reply_push.hash,
+            format!("#/bots/{}/chat/{}", bot.id.as_str(), sid.0)
+        );
+        assert_eq!(reply_push.session_id, Some(sid.0));
+
+        // 4. New pending Bot Access Request triggers `bot_access` with `#/bots/<bot_id>`.
+        let bridge = DaemonConnectorBridge {
+            registry: Arc::downgrade(&reg),
+            manager: Arc::downgrade(mgr),
+        };
+        let (access_push, access_urgency) = run_one_trigger("dev-access", &|| {
+            let decision = bridge
+                .check_or_request_access_with_workspace(
+                    &bot.id,
+                    ExternalSource::Telegram,
+                    None,
+                    "tg-999",
+                    "Alice",
+                    "chat-42",
+                )
+                .unwrap();
+            assert!(matches!(decision, AccessDecision::Pending(_)));
+        });
+        assert_eq!(access_urgency, "normal");
+        assert_eq!(access_push.category, PushCategory::BotAccess);
+        assert_eq!(access_push.title, "Deploy Bot");
+        assert!(access_push.body.contains("Alice"));
+        assert!(access_push.body.contains("Telegram"));
+        assert_eq!(access_push.hash, format!("#/bots/{}", bot.id.as_str()));
+
+        push_svc.shutdown();
+        mgr.shutdown();
+        drop(reg);
         fs::remove_dir_all(&state).ok();
     }
 }
