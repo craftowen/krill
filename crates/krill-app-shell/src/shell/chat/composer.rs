@@ -487,6 +487,7 @@ struct ComposerToolbarParams {
     cache_timer_pill: Option<AnyElement>,
     primary_action: super::ComposerPrimaryAction,
     blocked_reason: Option<super::ChatSubmitBlock>,
+    narrow_toolbar: bool,
     ultra_narrow_toolbar: bool,
 }
 
@@ -2150,6 +2151,7 @@ impl Shell {
             cache_timer_pill,
             primary_action,
             blocked_reason,
+            narrow_toolbar,
             ultra_narrow_toolbar,
         } = params;
         let palette = ui::palette(cx);
@@ -2235,12 +2237,15 @@ impl Shell {
             .w_full()
             .min_w_0()
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
-            .gap_2()
+            .gap_x_2()
+            .gap_y_1()
             .child(
                 div()
                     .min_w_0()
+                    .flex_shrink(1.)
                     .flex()
                     .items_center()
                     .gap_1()
@@ -2306,13 +2311,15 @@ impl Shell {
                     ))
                     .children(permission_chip)
                     .children(staged_switch_label.map(|staged_text| {
+                        let tip = staged_text.clone();
                         div()
                             .id(SharedString::from(format!(
                                 "chat-staged-switch-badge-{}",
                                 pane.get()
                             )))
                             .debug_selector(|| "chat-staged-switch-badge".into())
-                            .flex_none()
+                            .min_w_0()
+                            .max_w(px(120.))
                             .h(px(20.))
                             .px_1p5()
                             .rounded_full()
@@ -2324,7 +2331,8 @@ impl Shell {
                             .text_size(ui::TEXT_2XS)
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(palette.preserve)
-                            .child(staged_text)
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .child(div().min_w_0().truncate().child(staged_text))
                     })),
             )
             .child(
@@ -2332,7 +2340,9 @@ impl Shell {
                     .min_w_0()
                     .flex_shrink(1.)
                     .flex()
+                    .flex_wrap()
                     .items_center()
+                    .justify_end()
                     .gap_1p5()
                     .children(bot_agent_chip.map(|(agent_id, switch_pending)| {
                         let agent_label = agent_display_name(&agent_id);
@@ -2385,7 +2395,7 @@ impl Shell {
                                 ui::ICON_XS,
                                 palette.foreground,
                             ))
-                            .when(!ultra_narrow_toolbar, |d| {
+                            .when(!narrow_toolbar, |d| {
                                 d.child(
                                     div()
                                         .max_w(px(88.))
@@ -2545,7 +2555,12 @@ impl Shell {
                             )
                     }))
                     .children(context_ring.map(|ring| div().flex_none().child(ring)))
-                    .children(cache_timer_pill.map(|pill| div().flex_none().child(pill)))
+                    .children(
+                        (!narrow_toolbar)
+                            .then_some(cache_timer_pill)
+                            .flatten()
+                            .map(|pill| div().flex_none().child(pill)),
+                    )
                     .children(
                         matches!(
                             primary_action,
@@ -3372,6 +3387,12 @@ impl Shell {
             .cloned()
             .map(|prefix| super::side_chat::render_side_chat_pill(pane, &key, &prefix, cx));
         let worker_dock = self.render_chat_worker_dock(pane, &key, cx);
+        let narrow_toolbar = window.viewport_size().width <= px(460.)
+            || self
+                .chat
+                .pane_widths
+                .get(&pane)
+                .is_some_and(|w| *w <= px(460.));
         let ultra_narrow_toolbar = window.viewport_size().width <= px(360.)
             || self
                 .chat
@@ -3402,6 +3423,7 @@ impl Shell {
                 cache_timer_pill,
                 primary_action,
                 blocked_reason,
+                narrow_toolbar,
                 ultra_narrow_toolbar,
             },
             cx,

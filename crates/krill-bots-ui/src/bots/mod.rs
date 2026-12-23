@@ -1848,8 +1848,12 @@ impl View {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    rpc::call_checked_on(
+                    rpc::call_checked_with_capabilities_on(
                         &rpc,
+                        &[
+                            krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY,
+                            krill_proto::bots::BOTS_STRUCTURED_CAPABILITY,
+                        ],
                         &BotRpcRequest::StartBotSession {
                             bot_id: bot_id_bg,
                             cwd: None,
@@ -2026,9 +2030,10 @@ impl View {
                     .find(|b| b.id == bot_id)
                     .map_or(bot_id.as_str(), |b| b.name.as_str()),
             );
-            self.error = Some(SharedString::from(
-                refusal.message_en(self.refusal_host_name().as_deref()),
-            ));
+            self.error = Some(SharedString::from(rpc::bot_refusal_text(
+                &refusal,
+                self.refusal_host_name().as_deref(),
+            )));
             cx.notify();
             return;
         }
@@ -2133,8 +2138,12 @@ impl View {
                 .spawn(async move {
                     let mut reply = rpc::call_checked_on(&rpc, &req, host_name.as_deref())?;
                     if restart_home_after_reset && matches!(reply, BotRpcResponse::Ok) {
-                        reply = rpc::call_checked_on(
+                        reply = rpc::call_checked_with_capabilities_on(
                             &rpc,
+                            &[
+                                krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY,
+                                krill_proto::bots::BOTS_STRUCTURED_CAPABILITY,
+                            ],
                             &BotRpcRequest::StartBotSession {
                                 bot_id: bot_id_bg,
                                 cwd: None,
@@ -4057,7 +4066,11 @@ mod host_switch_tests {
         let bot_bg = linked_bot.clone();
         let rpc: BotRpcCall = Arc::new(move |req| {
             rec_bg.lock().unwrap().push(req.clone());
-            match req {
+            let inner = match req {
+                BotRpcRequest::WithCapabilities { request, .. } => request.as_ref(),
+                other => other,
+            };
+            match inner {
                 BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(vec![bot_bg.clone()])),
                 BotRpcRequest::ListBotSessions { .. } => {
                     Ok(BotRpcResponse::BotSessions(sess_bg.lock().unwrap().clone()))
@@ -4156,13 +4169,21 @@ mod host_switch_tests {
         assert!(
             calls.iter().any(|r| matches!(
                 r,
-                BotRpcRequest::StartBotSession {
-                    cwd: None,
-                    prompt: None,
-                    ..
-                }
+                BotRpcRequest::WithCapabilities {
+                    capabilities,
+                    request,
+                } if capabilities.iter().any(|c| c == krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY)
+                    && capabilities.iter().any(|c| c == krill_proto::bots::BOTS_STRUCTURED_CAPABILITY)
+                    && matches!(
+                        request.as_ref(),
+                        BotRpcRequest::StartBotSession {
+                            cwd: None,
+                            prompt: None,
+                            ..
+                        }
+                    )
             )),
-            "expected immediate StartBotSession(cwd: None) after ResetBotChat: {calls:?}"
+            "expected capability-wrapped StartBotSession(cwd: None) after ResetBotChat: {calls:?}"
         );
         assert_eq!(
             *opened.lock().unwrap(),

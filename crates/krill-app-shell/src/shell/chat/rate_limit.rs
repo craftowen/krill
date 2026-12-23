@@ -789,6 +789,7 @@ impl Shell {
         self.chat.auto_continue_declined.remove(&to_key);
         self.chat.bot_chat_states.remove(&from_key);
         self.chat.bot_state_tasks.remove(&from_key);
+        self.chat.bot_state_generations.remove(&from_key);
         self.chat.bot_agent_switch_tasks.remove(&from_key);
         self.chat.bot_agent_switch_pending.remove(&from_key);
         self.chat.bot_takeover_tasks.remove(&from_key);
@@ -797,6 +798,12 @@ impl Shell {
         self.chat.bot_structured_prompt_pending.remove(&from_key);
         self.chat
             .bot_structured_prompt_selected
+            .retain(|(k, _), _| k != &from_key);
+        self.chat
+            .bot_structured_prompt_inputs
+            .retain(|(k, _), _| k != &from_key);
+        self.chat
+            .bot_structured_prompt_input_subs
             .retain(|(k, _), _| k != &from_key);
         let hk = host_key(host);
         if self
@@ -955,7 +962,7 @@ impl Shell {
         if !log.meta.rate_limited {
             return false;
         }
-        if self.session_agent_state(&key.0, key.1, cx) == AgentState::Exited {
+        if self.effective_chat_agent_state(key, cx) == AgentState::Exited {
             return false;
         }
         if let Some(pane) = self.chat_pane(key)
@@ -977,7 +984,7 @@ impl Shell {
     /// Sends the manual continue prompt after an account switch or reset (`#47079`).
     pub(super) fn continue_after_rate_limit(&mut self, key: &ChatKey, cx: &mut Context<Self>) {
         if self.chat_submit_blocked_reason(key, cx).is_some()
-            || self.session_agent_state(&key.0, key.1, cx) == AgentState::Exited
+            || self.effective_chat_agent_state(key, cx) == AgentState::Exited
             || self.is_chat_without_agent(key, cx)
         {
             return;
@@ -1047,7 +1054,7 @@ impl Shell {
             || self.chat_submit_blocked_reason(key, cx).is_some()
             || self.is_chat_without_agent(key, cx)
             || matches!(
-                self.session_agent_state(&key.0, key.1, cx),
+                self.effective_chat_agent_state(key, cx),
                 AgentState::Working
                     | AgentState::Waiting
                     | AgentState::Blocked

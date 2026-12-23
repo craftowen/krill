@@ -670,22 +670,42 @@ impl Shell {
                             this.refresh_detached(cx);
                         }
                         Ok(krill_proto::control::Reply::Failed(err)) => {
+                            tracing::warn!(
+                                host = %host_owned,
+                                session = session.0,
+                                error = ?err,
+                                "failed to retain worker session"
+                            );
                             this.chat
                                 .worker_keep_open
                                 .remove(&(host_owned.clone(), session));
                             this.chat
                                 .worker_banner_kept
                                 .remove(&(host_owned, rollback_id));
-                            this.notice = Some(format!("{err:?}"));
+                            this.notice = Some(
+                                krill_app_core::i18n::catalog::shell::WORKER_RETAIN_FAILED
+                                    .get()
+                                    .to_owned(),
+                            );
                         }
                         Err(err) => {
+                            tracing::warn!(
+                                host = %host_owned,
+                                session = session.0,
+                                error = %err,
+                                "worker retain RPC failed"
+                            );
                             this.chat
                                 .worker_keep_open
                                 .remove(&(host_owned.clone(), session));
                             this.chat
                                 .worker_banner_kept
                                 .remove(&(host_owned, rollback_id));
-                            this.notice = Some(err.to_string());
+                            this.notice = Some(
+                                krill_app_core::i18n::catalog::shell::WORKER_RETAIN_FAILED
+                                    .get()
+                                    .to_owned(),
+                            );
                         }
                         Ok(_) => {
                             this.chat

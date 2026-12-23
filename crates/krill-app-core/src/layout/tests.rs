@@ -249,12 +249,83 @@ fn deepest_nesting_within_cap_does_not_overflow() {
     fs::write(&path, &bytes).unwrap();
     let result = std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
-        .spawn(move || Layout::load(&path).map(|_| ()).map_err(|e| e.to_string()))
+        .spawn(move || Layout::load(&path).map(|_| ()).map_err(|e| e.kind()))
         .unwrap()
         .join()
         .unwrap();
-    // 역직렬화는 끝까지 성공하고 불변식 검사에서 거절돼야 한다(깊이가 실제로 쌓였다는 뜻).
-    assert_eq!(result, Err("layout violates invariants".to_owned()));
+    // 깊은 중첩 파일은 2MiB 스택을 넘기지 않고 InvalidData로 안전하게 거절돼야 한다.
+    assert_eq!(result, Err(io::ErrorKind::InvalidData));
+}
+
+#[test]
+fn large_workspace_layout_above_16kib_roundtrips() {
+    let path = temp_path("large-workspace");
+    let mut layout = Layout::default();
+    let long_cwd = format!("/Users/example/{}", "workspace-segment/".repeat(20)).into_bytes();
+    for idx in 0..80u64 {
+        if idx > 0 {
+            layout.new_tab();
+        }
+        let pane = layout.focused().unwrap();
+        layout.set_session(pane, SessionId(1000 + idx));
+        layout.set_chat_view(pane, true);
+        layout.set_bot_pane(pane, idx % 2 == 0);
+        layout.set_launch(
+            pane,
+            krill_proto::control::Create {
+                account: None,
+                program: krill_proto::control::Program::Login,
+                cwd: long_cwd.clone(),
+                cols: 120,
+                rows: 40,
+            },
+        );
+    }
+    layout.save(&path).unwrap();
+    let file_len = fs::metadata(&path).unwrap().len();
+    assert!(
+        file_len > 16 * 1024,
+        "expected serialized layout > 16 KiB, got {file_len} bytes"
+    );
+    let reloaded = Layout::load(&path).unwrap();
+    assert_eq!(reloaded, layout);
+    assert!(reloaded.is_bot_pane(PaneId(0)));
+    assert!(!reloaded.is_bot_pane(PaneId(1)));
+}
+
+#[test]
+fn bot_pane_marker_roundtrips_prunes_and_survives_startup_merge() {
+    let path = temp_path("bot-pane-marker");
+    let mut saved = Layout::default();
+    saved.set_session(PaneId(0), SessionId(42));
+    saved.set_chat_view(PaneId(0), true);
+    saved.set_bot_pane(PaneId(0), true);
+    saved.save(&path).unwrap();
+
+    let reloaded = Layout::load(&path).unwrap();
+    assert!(reloaded.is_bot_pane(PaneId(0)));
+    assert!(reloaded.is_valid());
+
+    let baseline = Layout::default();
+    let mut edited = baseline.clone();
+    edited.set_session(PaneId(0), SessionId(99));
+    edited.set_bot_pane(PaneId(0), true);
+
+    let mut merged = reloaded;
+    merged.absorb_startup_edits(&baseline, &edited, &BTreeSet::new());
+    assert!(merged.is_valid());
+    let remapped_saved = merged.tab_panes(0)[0];
+    assert!(merged.is_bot_pane(remapped_saved));
+    assert!(merged.is_bot_pane(PaneId(0)));
+
+    // Converting to file or group pane clears the bot pane marker.
+    assert!(
+        merged
+            .open_file_in_pane(PaneId(0), HostId::Local, PathBuf::from("a.rs"))
+            .is_some()
+    );
+    assert!(!merged.is_bot_pane(PaneId(0)));
+    assert!(merged.is_valid());
 }
 
 /// OWE-490: 칸 ↔ 세션은 저장·복원되고, 닫힌 칸의 항목은 지워진다. v1 파일은 기본 레이아웃으로 시작한다.

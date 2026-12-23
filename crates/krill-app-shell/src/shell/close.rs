@@ -169,7 +169,10 @@ impl Shell {
                             session.filter(|session| !remaining.contains(session))
                         {
                             let call = call.ok_or_else(|| {
-                                std::io::Error::other("daemon unavailable for pending close")
+                                std::io::Error::new(
+                                    std::io::ErrorKind::NotConnected,
+                                    "daemon unavailable for pending close",
+                                )
                             })?;
                             send(&call, session)?;
                         }
@@ -178,7 +181,8 @@ impl Shell {
                     .await;
                 this.update(cx, |this, cx| {
                     if let Err(error) = result {
-                        this.notice = Some(error.to_string());
+                        tracing::warn!(error = %error, "pending session close failed");
+                        this.notice = Some(text::SESSION_CLOSE_FAILED.get().to_owned());
                     }
                     this.refresh_detached(cx);
                     cx.notify();
@@ -248,8 +252,14 @@ impl Shell {
                 .await;
             this.update(cx, |this, cx| {
                 if let Err(error) = result {
+                    tracing::warn!(
+                        host = %host,
+                        session = session.0,
+                        error = %error,
+                        "daemon session close failed"
+                    );
                     this.workspace_closing.remove(&(host.clone(), session));
-                    this.notice = Some(error.to_string());
+                    this.notice = Some(text::SESSION_CLOSE_FAILED.get().to_owned());
                 }
                 this.refresh_detached(cx);
                 this.sidebar.update(cx, |s, cx| s.refresh_host(&host, cx));

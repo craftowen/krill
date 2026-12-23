@@ -855,6 +855,7 @@ impl Shell {
             self.sync_diff_workspace(cx);
             cx.notify();
         }
+        self.reconcile_restored_bot_panes_after_probe(cx);
         // S-13: Close orphaned open group chat panes once a healthy daemon refresh confirms the
         // group no longer exists, stopping endless `"group not found"` room polling.
         let mut orphaned_groups: Vec<(krill_app_core::hosts::HostId, String)> = Vec::new();
@@ -957,6 +958,7 @@ impl Shell {
                     this.bot_ui.loaded_fallback_task = None;
                     if !this.bot_ui.loaded {
                         this.bot_ui.loaded = true;
+                        this.reconcile_restored_bot_panes_after_probe(cx);
                         cx.notify();
                     }
                 })

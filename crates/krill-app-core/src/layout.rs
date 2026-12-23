@@ -34,6 +34,8 @@ const CHAT_VIEWS_TAG: &[u8] = b"KCV1";
 const GROUP_PANES_TAG: &[u8] = b"KGP1";
 /// Optional per-pane custom titles after `group_panes`; old readers ignore this suffix.
 const PANE_TITLES_TAG: &[u8] = b"KPT1";
+/// Optional persisted bot-pane markers after `pane_titles`; old readers ignore this suffix.
+const BOT_PANES_TAG: &[u8] = b"KBP1";
 /// Proportional split ratio step when pixel dimensions are unavailable.
 pub const DEFAULT_RESIZE_RATIO_STEP: f32 = 0.05;
 /// Default keyboard pane resize step in logical pixels (scaled by UI zoom in shell).
@@ -46,9 +48,11 @@ pub struct GroupPaneTarget {
     #[serde(default)]
     pub thread_id: Option<String>,
 }
-/// 손상·악성 파일의 깊은 중첩이 역직렬화 재귀로 스택을 넘지 않게 하는 상한.
-/// 탭 10개 × 분할 4개는 수백 바이트다.
-const MAX_FILE_BYTES: u64 = 16 * 1024;
+/// 손상·악성 파일이 무제한 메모리를 쓰지 않도록 하는 상한(대형 다중 탭·봇 워크스페이스 수용).
+/// 깊은 분할 중첩에 의한 스택 오버플로는 [`PaneTree`] 역직렬화 깊이 상한이 별도로 막는다.
+const MAX_FILE_BYTES: u64 = 256 * 1024;
+/// Maximum `PaneTree` recursion depth accepted while deserializing untrusted layout files.
+const MAX_DECODE_SPLIT_DEPTH: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PaneId(u32);
@@ -89,7 +93,7 @@ fn center(rect: [f32; 4]) -> (f32, f32) {
 
 pub use krill_ui::tab_color::TabColor;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub enum PaneTree {
     Leaf(PaneId),
     Split {
@@ -99,6 +103,63 @@ pub enum PaneTree {
         first: Box<PaneTree>,
         second: Box<PaneTree>,
     },
+}
+
+#[derive(Deserialize)]
+enum PaneTreeWire {
+    Leaf(PaneId),
+    Split {
+        axis: Axis,
+        ratio: f32,
+        first: Box<PaneTree>,
+        second: Box<PaneTree>,
+    },
+}
+
+impl<'de> Deserialize<'de> for PaneTree {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use std::cell::Cell;
+
+        thread_local! {
+            static DECODE_DEPTH: Cell<usize> = const { Cell::new(0) };
+        }
+
+        struct DepthGuard;
+        impl Drop for DepthGuard {
+            fn drop(&mut self) {
+                DECODE_DEPTH.with(|depth| {
+                    depth.set(depth.get().saturating_sub(1));
+                });
+            }
+        }
+
+        let current = DECODE_DEPTH.with(|depth| {
+            let next = depth.get().saturating_add(1);
+            depth.set(next);
+            next
+        });
+        let _guard = DepthGuard;
+        if current > MAX_DECODE_SPLIT_DEPTH {
+            return Err(serde::de::Error::custom("split tree too deep"));
+        }
+        match PaneTreeWire::deserialize(deserializer)? {
+            PaneTreeWire::Leaf(id) => Ok(Self::Leaf(id)),
+            PaneTreeWire::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => Ok(Self::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            }),
+        }
+    }
 }
 
 impl PaneTree {
@@ -468,6 +529,9 @@ pub struct Layout {
     /// Per-pane custom names (distinct from `Tab.custom_title`), persisted via `PANE_TITLES_TAG`.
     #[serde(skip)]
     pane_titles: BTreeMap<PaneId, String>,
+    /// Panes known to host bot sessions so cold startup never cold-resumes them as `Program::Login`.
+    #[serde(skip)]
+    bot_panes: BTreeSet<PaneId>,
 }
 
 /// v5까지의 디스크 `Tab`(OWE-734 `pinned`·`color` 이전).
@@ -569,6 +633,7 @@ impl From<LegacyLayoutV6> for Layout {
             chat_views: BTreeMap::new(),
             group_panes: BTreeMap::new(),
             pane_titles: BTreeMap::new(),
+            bot_panes: BTreeSet::new(),
         };
         layout.record_mru(layout.active);
         layout
@@ -616,6 +681,7 @@ impl<C: Into<Create>> From<LegacyLayout<C>> for Layout {
             chat_views: BTreeMap::new(),
             group_panes: BTreeMap::new(),
             pane_titles: BTreeMap::new(),
+            bot_panes: BTreeSet::new(),
         };
         layout.record_mru(layout.active);
         layout
@@ -651,6 +717,7 @@ impl Default for Layout {
             chat_views: BTreeMap::new(),
             group_panes: BTreeMap::new(),
             pane_titles: BTreeMap::new(),
+            bot_panes: BTreeSet::new(),
         }
     }
 }
@@ -668,6 +735,24 @@ impl Layout {
     pub fn set_chat_view(&mut self, pane: PaneId, chat: bool) {
         if self.pane_exists(pane) && !self.files.contains_key(&pane) {
             self.chat_views.insert(pane, chat);
+        }
+    }
+
+    /// Returns whether `pane` is marked as hosting a bot chat session.
+    #[must_use]
+    pub fn is_bot_pane(&self, pane: PaneId) -> bool {
+        self.bot_panes.contains(&pane)
+    }
+
+    /// Marks or clears `pane` as hosting a bot chat session (persisted via `BOT_PANES_TAG`).
+    pub fn set_bot_pane(&mut self, pane: PaneId, is_bot: bool) {
+        if !is_bot {
+            self.bot_panes.remove(&pane);
+        } else if self.pane_exists(pane)
+            && !self.files.contains_key(&pane)
+            && !self.group_panes.contains_key(&pane)
+        {
+            self.bot_panes.insert(pane);
         }
     }
 
@@ -689,6 +774,7 @@ impl Layout {
                 self.file_states.remove(&pane);
                 self.clear_stale_preview();
                 self.chat_views.remove(&pane);
+                self.bot_panes.remove(&pane);
                 self.group_panes.insert(pane, target);
             }
             None => {
@@ -905,6 +991,7 @@ impl Layout {
         {
             // A different terminal gets its own default. Explicit account handoff uses rebind_session.
             self.chat_views.remove(&pane);
+            self.bot_panes.remove(&pane);
         }
     }
 
@@ -1078,6 +1165,7 @@ impl Layout {
         self.record_mru(tab);
         self.sessions.remove(&pane);
         self.chat_views.remove(&pane);
+        self.bot_panes.remove(&pane);
         self.group_panes.remove(&pane);
         if self.files.get(&pane) != Some(&path) || self.host(pane) != &host {
             self.file_states.remove(&pane);
@@ -1222,6 +1310,9 @@ impl Layout {
         });
         self.pane_titles
             .retain(|p, t| live.contains(p) && !t.trim().is_empty());
+        self.bot_panes.retain(|p| {
+            live.contains(p) && !self.files.contains_key(p) && !self.group_panes.contains_key(p)
+        });
     }
 
     fn alloc_pane(&mut self) -> PaneId {
@@ -1251,6 +1342,7 @@ impl Layout {
                 && self.respawn_cwds.get(&pane) == baseline.respawn_cwds.get(&pane)
                 && self.pane_titles.get(&pane) == baseline.pane_titles.get(&pane)
                 && self.chat_views.get(&pane) == baseline.chat_views.get(&pane)
+                && self.bot_panes.contains(&pane) == baseline.bot_panes.contains(&pane)
                 && self.group_panes.get(&pane) == baseline.group_panes.get(&pane)
                 && !self.zoomed.contains(&pane)
                 && self.preview.as_ref().is_none_or(|(p, _)| *p != pane)
@@ -1296,6 +1388,10 @@ impl Layout {
             self.respawn_cwds = remap_pane_map(std::mem::take(&mut self.respawn_cwds), &saved_map);
             self.pane_titles = remap_pane_map(std::mem::take(&mut self.pane_titles), &saved_map);
             self.chat_views = remap_pane_map(std::mem::take(&mut self.chat_views), &saved_map);
+            self.bot_panes = std::mem::take(&mut self.bot_panes)
+                .into_iter()
+                .filter_map(|p| saved_map.get(&p).copied())
+                .collect();
             self.group_panes = remap_pane_map(std::mem::take(&mut self.group_panes), &saved_map);
             self.preview = self
                 .preview
@@ -1344,6 +1440,9 @@ impl Layout {
                 }
                 if let Some(&v) = edited.chat_views.get(&pane) {
                     self.chat_views.insert(pane, v);
+                }
+                if edited.bot_panes.contains(&pane) {
+                    self.bot_panes.insert(pane);
                 }
                 if let Some(v) = edited.group_panes.get(&pane) {
                     self.group_panes.insert(pane, v.clone());
@@ -2141,6 +2240,9 @@ impl Layout {
                 seen.contains(p) && !self.files.contains_key(p) && !self.sessions.contains_key(p)
             })
             && self.pane_titles.keys().all(|p| seen.contains(p))
+            && self.bot_panes.iter().all(|p| {
+                seen.contains(p) && !self.files.contains_key(p) && !self.group_panes.contains_key(p)
+            })
     }
 
     /// 손상 백업(`.corrupt`)을 만들지 않고 저장 파일에서 창 위치·크기만 미리 읽는다.
@@ -2239,7 +2341,7 @@ impl Layout {
                                 rest_prefs = next;
                             }
                             if let Some(bytes) = rest_prefs.strip_prefix(PANE_TITLES_TAG)
-                                && let Ok((titles, _)) =
+                                && let Ok((titles, next)) =
                                     postcard::take_from_bytes::<BTreeMap<PaneId, String>>(bytes)
                             {
                                 l.pane_titles = titles
@@ -2255,6 +2357,20 @@ impl Layout {
                                             .take(128)
                                             .collect();
                                         (!cleaned.is_empty()).then_some((pane, cleaned))
+                                    })
+                                    .collect();
+                                rest_prefs = next;
+                            }
+                            if let Some(bytes) = rest_prefs.strip_prefix(BOT_PANES_TAG)
+                                && let Ok((bot_panes, _)) =
+                                    postcard::take_from_bytes::<BTreeSet<PaneId>>(bytes)
+                            {
+                                l.bot_panes = bot_panes
+                                    .into_iter()
+                                    .filter(|pane| {
+                                        l.pane_exists(*pane)
+                                            && !l.files.contains_key(pane)
+                                            && !l.group_panes.contains_key(pane)
                                     })
                                     .collect();
                             }
@@ -2305,7 +2421,8 @@ impl Layout {
             || !self.zoomed.is_empty()
             || !self.chat_views.is_empty()
             || !self.group_panes.is_empty()
-            || !self.pane_titles.is_empty())
+            || !self.pane_titles.is_empty()
+            || !self.bot_panes.is_empty())
         .then(|| FocusTail {
             order: self.mru_order(),
             zoomed: self.zoomed.clone(),
@@ -2332,6 +2449,12 @@ impl Layout {
                         body.extend(PANE_TITLES_TAG);
                         body.extend(
                             postcard::to_stdvec(&self.pane_titles).map_err(io::Error::other)?,
+                        );
+                    }
+                    if !self.bot_panes.is_empty() {
+                        body.extend(BOT_PANES_TAG);
+                        body.extend(
+                            postcard::to_stdvec(&self.bot_panes).map_err(io::Error::other)?,
                         );
                     }
                 }

@@ -7900,7 +7900,11 @@ fn bot_page_right_sidebar_has_home_connectors_chats_and_files(cx: &mut TestAppCo
     let daemon_bots = known.clone();
     let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| {
         seen.lock().unwrap().push(req.clone());
-        Ok(match req {
+        let inner = match req {
+            BotRpcRequest::WithCapabilities { request, .. } => request.as_ref(),
+            other => other,
+        };
+        Ok(match inner {
             BotRpcRequest::ListBots => BotRpcResponse::Bots(daemon_bots.lock().unwrap().clone()),
             BotRpcRequest::ListItems { bot_id, .. } => {
                 BotRpcResponse::Items(bot_id.iter().map(needs_you_item).collect())
@@ -7967,7 +7971,7 @@ fn bot_page_right_sidebar_has_home_connectors_chats_and_files(cx: &mut TestAppCo
     click(cx, "bot-panel-tab-connectors");
     assert!(cx.debug_bounds("bots-tab-connectors-body").is_some());
 
-    // Chats lists the Home Chat and the thread, and + New chat starts a bare side chat (no BOTS_REUSE_HOME_CAPABILITY).
+    // Chats lists the Home Chat and the thread, and + New chat starts a structured side chat (no BOTS_REUSE_HOME_CAPABILITY).
     click(cx, "bot-panel-tab-chats");
     let home = cx.debug_bounds("bot-panel-chat-77").unwrap();
     let thread = cx.debug_bounds("bot-panel-chat-78").unwrap();
@@ -7975,11 +7979,19 @@ fn bot_page_right_sidebar_has_home_connectors_chats_and_files(cx: &mut TestAppCo
     click(cx, "bot-chats-new");
     assert!(requests.lock().unwrap().iter().any(|r| matches!(
         r,
-        BotRpcRequest::StartBotSession {
-            cwd: None,
-            prompt: None,
-            ..
-        }
+        BotRpcRequest::WithCapabilities {
+            capabilities,
+            request,
+        } if capabilities.iter().any(|c| c == krill_proto::bots::BOTS_STRUCTURED_CAPABILITY)
+            && !capabilities.iter().any(|c| c == krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY)
+            && matches!(
+                request.as_ref(),
+                BotRpcRequest::StartBotSession {
+                    cwd: None,
+                    prompt: None,
+                    ..
+                }
+            )
     )));
     assert!(cx.debug_bounds("bot-panel").is_some());
     assert!(cx.debug_bounds("bot-panel-chat-811").is_some());
@@ -10757,7 +10769,7 @@ fn explicit_close_reports_daemon_failure(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(
         view.read_with(cx, |s, _| s.notice.clone()),
-        Some(krill_proto::control::Failure::NoHolder.to_string())
+        Some(text::SESSION_CLOSE_FAILED.get().to_owned())
     );
 }
 
