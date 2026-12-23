@@ -258,6 +258,22 @@ pub(super) fn normalize_code_language(tag: &str) -> Option<String> {
     Some(normalized.to_owned())
 }
 
+/// Formats a structured divider's `title` / `text` into a clean single-line centered label,
+/// falling back to `fallback` when both are blank.
+pub(super) fn divider_display_text(title: &str, text: &str, fallback: &str) -> SharedString {
+    let pick = [title, text]
+        .into_iter()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or(fallback);
+    let single_line: String = pick.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.is_empty() {
+        SharedString::from(fallback.to_owned())
+    } else {
+        SharedString::from(single_line)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

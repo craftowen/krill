@@ -5622,9 +5622,16 @@ impl Shell {
         let split_launchers = &self.split_launchers;
         let chat_prompt_tasks = &self.chat.prompt_tasks;
         let chat_launch_prompt_tasks = &self.chat.launch_prompt_tasks;
+        let skip_pty_panes: std::collections::BTreeSet<PaneId> = visible
+            .iter()
+            .copied()
+            .chain(self.live.keys().copied())
+            .filter(|&p| self.should_skip_pty_attach_for_pane(p, cx))
+            .collect();
         self.live.retain(|p, live| {
             layout.file(*p).is_none()
                 && !split_launchers.contains_key(p)
+                && !skip_pty_panes.contains(p)
                 && (visible.contains(p)
                     || layout.pane_exists(*p)
                         && (live.pane.keep_account_input()
@@ -5695,6 +5702,9 @@ impl Shell {
             }
             if self.is_group_pane(p) {
                 continue; // 멀티 봇 그룹 페이지 칸은 PTY를 만들지 않는다
+            }
+            if self.should_skip_pty_attach_for_pane(p, cx) {
+                continue; // AtRest / Structured 봇 채팅은 Chat View에서 PTY에 붙지 않는다
             }
             // 업데이트 health는 로컬 칸 연결로 판정한다. 원격 칸만 보이면 호스트가 꺼졌거나 SSH가 느릴 때
             // 30초 안에 붙지 못해 업데이트가 매번 롤백됐다(설 실기, v0.1.10→0.1.11).

@@ -117,6 +117,7 @@ pub(crate) enum ComposerPopoverMode {
     ModelAndEffort,
     EffortOnly,
     Provider,
+    BotAgent,
 }
 
 pub(crate) struct ModelPickerState {
@@ -1076,6 +1077,25 @@ pub(crate) struct ChatState {
     pub(super) launch_prompt_tasks: BTreeMap<PaneId, Task<()>>,
     /// Unsent composer draft carried across an in-place empty-shell -> provider replacement.
     pub(super) carried_drafts: BTreeMap<PaneId, (String, Vec<DraftAttachment>)>,
+    /// Live `GetBotChatState` snapshots for structured / at-rest bot chat sessions (`v0.5.20`).
+    pub(super) bot_chat_states: BTreeMap<ChatKey, krill_proto::bots::BotChatStateSnapshot>,
+    bot_state_tasks: BTreeMap<ChatKey, Task<()>>,
+    bot_state_generations: BTreeMap<ChatKey, u64>,
+    next_bot_state_gen: u64,
+    /// Hosts whose daemon rejected v0.5.20 structured RPCs (N-1 graceful fallback).
+    pub(super) bot_state_unsupported: BTreeSet<krill_app_core::hosts::HostId>,
+    bot_agent_switch_tasks: BTreeMap<ChatKey, Task<()>>,
+    pub(super) bot_agent_switch_pending: BTreeSet<ChatKey>,
+    bot_takeover_tasks: BTreeMap<ChatKey, Task<()>>,
+    /// Active busy-turn confirmation for `TakeoverBotTerminal { force: false }`.
+    pub(super) bot_takeover_busy: BTreeMap<ChatKey, (PaneId, krill_proto::bots::BotId)>,
+    pub(super) bot_structured_prompt_tasks: BTreeMap<ChatKey, Task<()>>,
+    /// In-flight `request_id` being answered via `RespondBotStructuredPrompt`.
+    pub(super) bot_structured_prompt_pending: BTreeMap<ChatKey, String>,
+    /// Multi-select option indices toggled on an inline `BotPendingPromptRequest`.
+    pub(super) bot_structured_prompt_selected: BTreeMap<(ChatKey, String), BTreeSet<usize>>,
+    /// Per-bot `(updated_at_ms, agent_id, permission)` fingerprint to detect Bot Settings updates.
+    bot_config_fingerprints: BTreeMap<BotKey, (u64, String, krill_proto::agent::Permission)>,
     #[cfg(test)]
     pub(super) launch_ready_hook: Option<LaunchReadyHook>,
     #[cfg(test)]
@@ -2483,9 +2503,204 @@ impl Shell {
             .and_then(|b| b.sessions.iter().find(|s| s.session_id == key.1))
     }
 
+    /// Latest structured `BotChatStateSnapshot` for `(host, session)` if synchronized (`v0.5.20`).
+    pub(super) fn bot_chat_state(
+        &self,
+        key: &ChatKey,
+    ) -> Option<&krill_proto::bots::BotChatStateSnapshot> {
+        self.chat.bot_chat_states.get(key)
+    }
+
+    pub(super) fn effective_bot_lifecycle(
+        &self,
+        key: &ChatKey,
+    ) -> Option<krill_proto::bots::BotSessionLifecycle> {
+        self.bot_chat_state(key)
+            .map(|s| s.lifecycle)
+            .or_else(|| self.chat_bot_session_summary(key).map(|s| s.lifecycle))
+    }
+
+    pub(super) fn is_bot_session_at_rest(&self, key: &ChatKey) -> bool {
+        if self.effective_bot_lifecycle(key) == Some(krill_proto::bots::BotSessionLifecycle::AtRest)
+        {
+            return true;
+        }
+        self.chat_bot_session_summary(key).is_some_and(|s| {
+            krill_bots_ui::bots::is_at_rest_bot_session(s, self.bot_chat_state(key))
+        })
+    }
+
+    pub(super) fn is_bot_session_structured(&self, key: &ChatKey) -> bool {
+        krill_bots_ui::bots::is_structured_bot_session(
+            self.chat_bot_session_summary(key),
+            self.bot_chat_state(key),
+        )
+    }
+
+    pub(super) fn is_bot_session_ready(&self, key: &ChatKey) -> bool {
+        if let Some(st) = self.bot_chat_state(key) {
+            return st.lifecycle != krill_proto::bots::BotSessionLifecycle::Closed;
+        }
+        self.chat_bot_session_summary(key)
+            .is_some_and(|s| krill_bots_ui::bots::is_ready_bot_session(s, None))
+    }
+
+    /// Returns `true` when `pane` is a bot pane in Chat View whose lifecycle is `AtRest` or whose
+    /// engine is `Structured`, so `Shell::sync()` skips attaching a PTY until Terminal takeover.
+    pub(super) fn should_skip_pty_attach_for_pane(&self, pane: PaneId, cx: &gpui::App) -> bool {
+        if !self.is_pane_chat_view(pane, cx) {
+            return false;
+        }
+        let Some(session) = self.layout.session(pane) else {
+            return false;
+        };
+        let key = (self.layout.host(pane).clone(), session);
+        if self.chat_bot(&key).is_none() && !self.is_bot_bound_session(&key.0, key.1, cx) {
+            return false;
+        }
+        if self.effective_bot_lifecycle(&key)
+            == Some(krill_proto::bots::BotSessionLifecycle::PtyTakeover)
+        {
+            return false;
+        }
+        self.is_bot_session_at_rest(&key) || self.is_bot_session_structured(&key)
+    }
+
+    /// Returns `true` when `(host, session)` is a bot chat on a structured-capable daemon.
+    pub(super) fn bot_supports_structured_controls(&self, key: &ChatKey, cx: &gpui::App) -> bool {
+        self.bound_bot_id_for_chat(key, cx).is_some()
+            && !self.chat.bot_state_unsupported.contains(&key.0)
+            && (self.is_bot_session_structured(key)
+                || self.is_bot_session_at_rest(key)
+                || self.bot_chat_state(key).is_some())
+    }
+
+    /// Returns the staged switch target for `(host, session)` from either `BotChatState` or
+    /// `BotSessionSummary.staged_agent_id`.
+    pub(super) fn active_bot_staged_switch(
+        &self,
+        key: &ChatKey,
+    ) -> Option<krill_proto::bots::StagedBotSwitch> {
+        if let Some(staged) = self
+            .bot_chat_state(key)
+            .and_then(|st| st.staged_switch.as_ref())
+        {
+            return Some(staged.clone());
+        }
+        let agent_id = self
+            .chat_bot_session_summary(key)
+            .and_then(|s| s.staged_agent_id.as_deref())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())?;
+        Some(krill_proto::bots::StagedBotSwitch {
+            agent_id: agent_id.to_owned(),
+            model: None,
+            effort: None,
+            permission_mode: None,
+            model_label: None,
+        })
+    }
+
+    /// Effective agent state for Chat UI rendering, polling, and Stop/Interrupt controls.
+    /// Combines live structured `BotChatState` with sidebar PTY state and never reports `Exited`
+    /// while a bot session is `AtRest` or `Structured`.
+    pub(super) fn effective_chat_agent_state(
+        &self,
+        key: &ChatKey,
+        cx: &gpui::App,
+    ) -> krill_proto::control::AgentState {
+        if let Some(st) = self.bot_chat_state(key) {
+            if st.pending_prompt.is_some() {
+                return krill_proto::control::AgentState::Waiting;
+            }
+            if st.working {
+                return krill_proto::control::AgentState::Working;
+            }
+            if st.lifecycle == krill_proto::bots::BotSessionLifecycle::Closed {
+                return krill_proto::control::AgentState::Exited;
+            }
+            if st.lifecycle == krill_proto::bots::BotSessionLifecycle::AtRest
+                || st.engine_mode == krill_proto::bots::BotEngineMode::Structured
+            {
+                return krill_proto::control::AgentState::Done;
+            }
+        }
+        let raw = self.session_agent_state(&key.0, key.1, cx);
+        if raw == krill_proto::control::AgentState::Exited
+            && (self.is_bot_session_at_rest(key) || self.is_bot_session_structured(key))
+        {
+            return krill_proto::control::AgentState::Done;
+        }
+        if raw == krill_proto::control::AgentState::Unknown
+            && self
+                .chat_bot_session_summary(key)
+                .is_some_and(|s| s.working)
+        {
+            return krill_proto::control::AgentState::Working;
+        }
+        raw
+    }
+
+    /// Refreshes open bot chat composers & structured state immediately after `UpdateBot` in Bot Settings.
+    pub(super) fn sync_open_bot_chat_composers(&mut self, cx: &mut Context<Self>) {
+        let mut changed_bots: BTreeSet<BotKey> = BTreeSet::new();
+        for bot in &self.sidebar_bots {
+            let bot_key = (bot.host.clone(), bot.id.clone());
+            let fp = (bot.updated_at_ms, bot.agent_id.clone(), bot.permission);
+            let prev = self
+                .chat
+                .bot_config_fingerprints
+                .insert(bot_key.clone(), fp.clone());
+            if prev.is_some_and(|old| old != fp) {
+                changed_bots.insert(bot_key);
+            }
+        }
+        if changed_bots.is_empty() {
+            return;
+        }
+        let visible_keys: Vec<ChatKey> = self
+            .visible_chat_panes(cx)
+            .into_iter()
+            .map(|(pane, sid)| (self.layout.host(pane).clone(), sid))
+            .collect();
+        for key in visible_keys {
+            let Some(bot_id) = self.bound_bot_id_for_chat(&key, cx) else {
+                continue;
+            };
+            if !changed_bots.contains(&(key.0.clone(), bot_id.clone())) {
+                continue;
+            }
+            if let Some(bot) = self
+                .sidebar_bots
+                .iter()
+                .find(|b| b.host == key.0 && b.id == bot_id)
+            {
+                let next_agent = krill_proto::agent::canonical_id(&bot.agent_id).to_owned();
+                if let Some(log) = self.chat.logs.get_mut(&key)
+                    && !next_agent.is_empty()
+                    && krill_proto::agent::canonical_id(&log.agent) != next_agent
+                {
+                    log.agent = next_agent;
+                    log.meta.models.clear();
+                }
+            }
+            self.refresh_bot_chat_state(&key, cx);
+            self.refresh_chat_composer(&key, true, cx);
+        }
+    }
+
     fn is_chat_session_exited(&self, key: &ChatKey, cx: &gpui::App) -> bool {
+        if self.effective_bot_lifecycle(key) == Some(krill_proto::bots::BotSessionLifecycle::Closed)
+        {
+            return true;
+        }
+        if self.is_bot_session_at_rest(key) || self.is_bot_session_structured(key) {
+            return false;
+        }
         self.session_agent_state(&key.0, key.1, cx) == krill_proto::control::AgentState::Exited
-            || self.chat_bot_session_summary(key).is_some_and(|s| !s.live)
+            || self.chat_bot_session_summary(key).is_some_and(|s| {
+                !krill_bots_ui::bots::is_ready_bot_session(s, self.bot_chat_state(key))
+            })
     }
 
     /// Returns why prompt submission is currently blocked without dropping the user's draft
@@ -2515,12 +2730,15 @@ impl Shell {
                     .sessions
                     .iter()
                     .find(|s| s.session_id == key.1)
-                    .is_some_and(|s| !s.live)
+                    .is_some_and(|s| {
+                        !krill_bots_ui::bots::is_ready_bot_session(s, self.bot_chat_state(key))
+                    })
             {
                 return Some(ChatSubmitBlock::ExitedSession);
             }
         }
         if !has_bot_rpc
+            && !self.is_bot_session_ready(key)
             && self.session_agent_state(&key.0, key.1, cx)
                 == krill_proto::control::AgentState::Exited
         {
@@ -2649,6 +2867,11 @@ impl Shell {
         for (k, cached) in &mut self.chat.cached_bots {
             if k.0 == host && cached.id == bot_id {
                 cached.permission = permission;
+            }
+        }
+        for (k, st) in &mut self.chat.bot_chat_states {
+            if k.0 == host && st.bot_id == bot_id {
+                st.permission_mode = permission;
             }
         }
         cx.notify();
@@ -3633,6 +3856,18 @@ impl Shell {
             .retain(|pane, _| live_panes.contains(pane));
         chat.carried_drafts
             .retain(|pane, _| live_panes.contains(pane));
+        chat.bot_chat_states.retain(|key, _| keep(key));
+        chat.bot_state_tasks.retain(|key, _| keep(key));
+        chat.bot_state_generations.retain(|key, _| keep(key));
+        chat.bot_agent_switch_tasks.retain(|key, _| keep(key));
+        chat.bot_agent_switch_pending.retain(keep);
+        chat.bot_takeover_tasks.retain(|key, _| keep(key));
+        chat.bot_takeover_busy.retain(|key, _| keep(key));
+        chat.bot_structured_prompt_tasks.retain(|key, _| keep(key));
+        chat.bot_structured_prompt_pending
+            .retain(|key, _| keep(key));
+        chat.bot_structured_prompt_selected
+            .retain(|(key, _), _| keep(key));
         chat.selected_providers.retain(|key, _| keep(key));
         chat.poll_failed.retain(keep);
         chat.poll_failure_reasons.retain(|key, _| keep(key));
@@ -3877,14 +4112,179 @@ impl Shell {
         self.layout.set_chat_view(pane, chat);
         // CHAT-7: Entering or re-entering Chat view on the focused pane focuses the composer
         // (instead of leaving focus on hidden terminal `self.focus`) and triggers an immediate poll.
+        let key = (self.layout.host(pane).clone(), session);
         if chat {
             if self.layout.focused() == Some(pane) {
-                let key = (self.layout.host(pane).clone(), session);
-                self.chat.focus_pending = Some(ChatFocus::Composer(key));
+                self.chat.focus_pending = Some(ChatFocus::Composer(key.clone()));
             }
             self.poll_session_chat(pane, session, cx);
+            if self.bound_bot_id_for_chat(&key, cx).is_some() {
+                self.refresh_bot_chat_state(&key, cx);
+            }
+        } else {
+            self.chat.bot_takeover_busy.remove(&key);
+            // Switching from Chat View to Terminal View attaches the GPUI PTY pane when it was
+            // skipped at rest / under structured mode.
+            self.sync(cx);
         }
         self.save();
+        cx.notify();
+    }
+
+    /// Returns `Some((key, bot_id))` when toggling `pane` from Chat View to Terminal View must
+    /// invoke `TakeoverBotTerminal` before attaching a GPUI terminal pane (`v0.5.20`).
+    pub(super) fn needs_bot_terminal_takeover(
+        &self,
+        pane: PaneId,
+        cx: &gpui::App,
+    ) -> Option<(ChatKey, krill_proto::bots::BotId)> {
+        if !self.is_pane_chat_view(pane, cx) {
+            return None;
+        }
+        let session = self.layout.session(pane)?;
+        let key = (self.layout.host(pane).clone(), session);
+        if self.chat.bot_state_unsupported.contains(&key.0) {
+            return None;
+        }
+        let bot_id = self.bound_bot_id_for_chat(&key, cx)?;
+        self.bot_rpc_on(&key.0)?;
+        let lifecycle = self.effective_bot_lifecycle(&key);
+        if matches!(
+            lifecycle,
+            Some(
+                krill_proto::bots::BotSessionLifecycle::PtyTakeover
+                    | krill_proto::bots::BotSessionLifecycle::Closed
+            )
+        ) {
+            return None;
+        }
+        (self.is_bot_session_at_rest(&key) || self.is_bot_session_structured(&key))
+            .then_some((key, bot_id))
+    }
+
+    pub(super) fn dismiss_bot_takeover_busy(&mut self, key: &ChatKey, cx: &mut Context<Self>) {
+        if self.chat.bot_takeover_busy.remove(key).is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Invokes `TakeoverBotTerminal { bot_id, session_id, force }` and, upon success, switches
+    /// `pane` to Terminal View and attaches GPUI directly to the exact same `SessionId`.
+    pub(super) fn takeover_bot_terminal_for_pane(
+        &mut self,
+        pane: PaneId,
+        key: ChatKey,
+        bot_id: krill_proto::bots::BotId,
+        force: bool,
+        window: Option<gpui::AnyWindowHandle>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(rpc) = self.bot_rpc_on(&key.0) else {
+            self.notice = Some(
+                krill_app_core::i18n::catalog::bots::DAEMON_UNAVAILABLE
+                    .get()
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        };
+        if force {
+            self.chat.bot_takeover_busy.remove(&key);
+        }
+        let session = key.1;
+        let host = key.0.clone();
+        let req_bot = bot_id.clone();
+        let task_key = key.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    krill_bots_ui::bots::takeover_bot_terminal(&rpc, req_bot, session, force)
+                })
+                .await;
+            prompt::update_with_optional_window(&this, window, cx, |this, window, cx| {
+                this.chat.bot_takeover_tasks.remove(&task_key);
+                match res {
+                    Ok(outcome) => {
+                        this.chat.bot_takeover_busy.remove(&task_key);
+                        let new_pid = match &outcome {
+                            krill_bots_ui::bots::TakeoverTerminalOutcome::Started {
+                                pid, ..
+                            } => Some(*pid),
+                            _ => None,
+                        };
+                        if let krill_bots_ui::bots::TakeoverTerminalOutcome::State(snap) = outcome {
+                            this.apply_bot_chat_state(&task_key, *snap, cx);
+                        } else if let Some(st) = this.chat.bot_chat_states.get_mut(&task_key) {
+                            st.engine_mode = krill_proto::bots::BotEngineMode::Pty;
+                            st.lifecycle = krill_proto::bots::BotSessionLifecycle::PtyTakeover;
+                            st.working = false;
+                            st.streaming_text.clear();
+                            st.streaming_reasoning.clear();
+                        }
+                        for bot in &mut this.sidebar_bots {
+                            if bot.host == host && bot.id == bot_id {
+                                for sess in &mut bot.sessions {
+                                    if sess.session_id == session {
+                                        sess.engine_mode = krill_proto::bots::BotEngineMode::Pty;
+                                        sess.lifecycle =
+                                            krill_proto::bots::BotSessionLifecycle::PtyTakeover;
+                                        sess.live = true;
+                                        if let Some(pid) = new_pid.filter(|&p| p > 0) {
+                                            sess.pid = pid;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if this.layout.pane_exists(pane)
+                            && this.layout.session(pane) == Some(session)
+                            && this.layout.host(pane) == &host
+                        {
+                            this.set_pane_chat_view(pane, false, cx);
+                            if let Some(window) = window {
+                                this.chat.focus_pending = None;
+                                window.focus(&this.focus, cx);
+                            } else {
+                                this.chat.focus_pending =
+                                    Some(ChatFocus::Terminal(task_key.clone()));
+                            }
+                        }
+                        this.refresh_bots_for_host(&host, true, cx);
+                        cx.notify();
+                    }
+                    Err(err) if krill_bots_ui::bots::is_unsupported_structured_error(&err) => {
+                        this.chat.bot_state_unsupported.insert(host.clone());
+                        this.chat.bot_takeover_busy.remove(&task_key);
+                        if this.layout.pane_exists(pane)
+                            && this.layout.session(pane) == Some(session)
+                            && this.layout.host(pane) == &host
+                        {
+                            this.set_pane_chat_view(pane, false, cx);
+                            if let Some(window) = window {
+                                this.chat.focus_pending = None;
+                                window.focus(&this.focus, cx);
+                            } else {
+                                this.chat.focus_pending =
+                                    Some(ChatFocus::Terminal(task_key.clone()));
+                            }
+                        }
+                        cx.notify();
+                    }
+                    Err(err) if !force && krill_bots_ui::bots::is_takeover_busy_error(&err) => {
+                        this.chat
+                            .bot_takeover_busy
+                            .insert(task_key.clone(), (pane, bot_id));
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.notice = Some(err);
+                        cx.notify();
+                    }
+                }
+            });
+        });
+        self.chat.bot_takeover_tasks.insert(key, task);
         cx.notify();
     }
 
@@ -3894,6 +4294,17 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some((key, bot_id)) = self.needs_bot_terminal_takeover(pane, cx) {
+            self.takeover_bot_terminal_for_pane(
+                pane,
+                key,
+                bot_id,
+                false,
+                Some(window.window_handle()),
+                cx,
+            );
+            return;
+        }
         self.set_pane_chat_view(pane, false, cx);
         self.chat.focus_pending = None;
         window.focus(&self.focus, cx);
@@ -3907,6 +4318,17 @@ impl Shell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        if let Some((takeover_key, bot_id)) = self.needs_bot_terminal_takeover(pane, cx) {
+            self.takeover_bot_terminal_for_pane(
+                pane,
+                takeover_key,
+                bot_id,
+                false,
+                window.as_deref().map(Window::window_handle).or(self.window),
+                cx,
+            );
+            return;
+        }
         if let Some(window) = window {
             self.switch_pane_to_terminal(pane, window, cx);
         } else {
@@ -3925,6 +4347,10 @@ impl Shell {
         let Some(pane) = self.layout.focused() else {
             return;
         };
+        if !chat && let Some((key, bot_id)) = self.needs_bot_terminal_takeover(pane, cx) {
+            self.takeover_bot_terminal_for_pane(pane, key, bot_id, false, self.window, cx);
+            return;
+        }
         self.set_pane_chat_view(pane, chat, cx);
         let key = (self.layout.host(pane).clone(), session);
         self.chat.focus_pending = Some(if chat {
@@ -3997,6 +4423,10 @@ impl Shell {
     ) -> Duration {
         use krill_proto::control::AgentState;
         let key = (self.layout.host(pane).clone(), session);
+        let eff_state = self.effective_chat_agent_state(&key, cx);
+        if eff_state == AgentState::Working {
+            return Duration::from_millis(250);
+        }
         match self.session_status(&key, cx).map(|(state, _)| state) {
             Some(AgentState::Working) => Duration::from_millis(250),
             Some(
@@ -4128,6 +4558,9 @@ impl Shell {
             return;
         }
         self.ensure_chat_poll_timer(cx);
+        if self.bound_bot_id_for_chat(&key, cx).is_some() {
+            self.refresh_bot_chat_state(&key, cx);
+        }
         let Some(target) = self.target_for_host(&host) else {
             let reason = "missing_host_target";
             let reason_changed =
@@ -4286,7 +4719,7 @@ impl Shell {
                     && this.is_pane_chat_view(pane, cx)
                     && this.chat.logs.get(&task_key).map_or(0, |log| log.offset) == offset
                 {
-                    let agent_state = this.session_agent_state(&host, session, cx);
+                    let agent_state = this.effective_chat_agent_state(&task_key, cx);
                     let now = std::time::Instant::now();
                     let mut should_notify = false;
                     if let Some(page) = page {
@@ -5075,6 +5508,336 @@ impl Shell {
             .is_some_and(|p| p.mode == ComposerPopoverMode::EffortOnly)
     }
 
+    /// Polls `GetBotChatState` for a bound bot chat session (`v0.5.20`), degrading cleanly on
+    /// older daemons that do not advertise `BOTS_STRUCTURED_CAPABILITY`.
+    pub(super) fn refresh_bot_chat_state(&mut self, key: &ChatKey, cx: &mut Context<Self>) {
+        if self.is_remote_host_offline(&key.0, cx)
+            || self.chat.bot_state_unsupported.contains(&key.0)
+            || self.chat.bot_state_tasks.contains_key(key)
+        {
+            return;
+        }
+        let Some(bot_id) = self.bound_bot_id_for_chat(key, cx) else {
+            return;
+        };
+        let Some(rpc) = self.bot_rpc_on(&key.0) else {
+            return;
+        };
+        self.chat.next_bot_state_gen = self.chat.next_bot_state_gen.wrapping_add(1);
+        let generation = self.chat.next_bot_state_gen;
+        self.chat
+            .bot_state_generations
+            .insert(key.clone(), generation);
+        let task_key = key.clone();
+        let session = key.1;
+        let task = cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(
+                    async move { krill_bots_ui::bots::get_bot_chat_state(&rpc, bot_id, session) },
+                )
+                .await;
+            this.update(cx, |this, cx| {
+                if this.chat.bot_state_generations.get(&task_key).copied() != Some(generation) {
+                    return;
+                }
+                this.chat.bot_state_tasks.remove(&task_key);
+                match res {
+                    Ok(snap) => {
+                        this.apply_bot_chat_state(&task_key, snap, cx);
+                    }
+                    Err(err) if krill_bots_ui::bots::is_unsupported_structured_error(&err) => {
+                        this.chat.bot_state_unsupported.insert(task_key.0.clone());
+                    }
+                    Err(_) => {}
+                }
+            })
+            .ok();
+        });
+        self.chat.bot_state_tasks.insert(key.clone(), task);
+    }
+
+    /// Applies a `BotChatStateSnapshot` into `ChatState`, `SessionChatLog`, and cached sidebar rows.
+    pub(super) fn apply_bot_chat_state(
+        &mut self,
+        key: &ChatKey,
+        snap: krill_proto::bots::BotChatStateSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        let prev = self.chat.bot_chat_states.get(key).cloned();
+        let prev_working = prev.as_ref().is_some_and(|s| s.working);
+        if prev.as_ref() == Some(&snap) {
+            return;
+        }
+        let next_agent = snap.active_agent_id.trim().to_owned();
+        let apply_in_flight = self
+            .chat
+            .composer_applies
+            .get(key)
+            .is_some_and(|a| a.in_flight.is_some());
+        {
+            let log = self.chat.logs.entry(key.clone()).or_default();
+            if !next_agent.is_empty() && log.agent != next_agent {
+                log.agent.clone_from(&next_agent);
+                log.meta.models.clear();
+            }
+            if !apply_in_flight {
+                if let Some(model) = snap
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    log.meta.model = Some(model.to_owned());
+                    log.meta.current_model_id = Some(model.to_owned());
+                } else if snap.engine_mode == krill_proto::bots::BotEngineMode::Structured
+                    && snap.model.is_none()
+                {
+                    log.meta.model = None;
+                    log.meta.current_model_id = None;
+                    log.meta.model_label = None;
+                }
+                if let Some(effort) = snap
+                    .effort
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    log.meta.effort = Some(effort.to_owned());
+                } else if snap.engine_mode == krill_proto::bots::BotEngineMode::Structured {
+                    log.meta.effort = None;
+                }
+            }
+            if snap.engine_mode == krill_proto::bots::BotEngineMode::Structured
+                && snap.lifecycle != krill_proto::bots::BotSessionLifecycle::PtyTakeover
+            {
+                log.meta.supported = true;
+                log.meta.unavailable_reason = None;
+                log.meta.restart_required = false;
+                log.meta.requested_model = None;
+                let agent_for_effort = if next_agent.is_empty() {
+                    log.agent.as_str()
+                } else {
+                    next_agent.as_str()
+                };
+                log.meta.effort_supported = krill_bots_ui::bots::rpc::effort_options_for_model(
+                    agent_for_effort,
+                    snap.model.as_deref(),
+                )
+                .len()
+                    > 1;
+            }
+        }
+        let staged_agent_id = snap
+            .staged_switch
+            .as_ref()
+            .map(|sw| sw.agent_id.clone())
+            .filter(|id| !id.trim().is_empty());
+        for bot in &mut self.sidebar_bots {
+            if bot.host == key.0 && bot.id == snap.bot_id {
+                bot.permission = snap.permission_mode;
+                for sess in &mut bot.sessions {
+                    if sess.session_id == key.1 {
+                        sess.engine_mode = snap.engine_mode;
+                        sess.lifecycle = snap.lifecycle;
+                        sess.working = snap.working;
+                        sess.live =
+                            snap.lifecycle != krill_proto::bots::BotSessionLifecycle::Closed;
+                        if !next_agent.is_empty() {
+                            sess.active_agent_id = Some(next_agent.clone());
+                        }
+                        sess.staged_agent_id.clone_from(&staged_agent_id);
+                    }
+                }
+            }
+        }
+        if let Some(cached) = self.chat.cached_bots.get_mut(key)
+            && cached.id == snap.bot_id
+        {
+            cached.permission = snap.permission_mode;
+        }
+        let finished_turn = prev_working && !snap.working;
+        let fence_bumped = prev
+            .as_ref()
+            .is_some_and(|p| p.runtime_fence != snap.runtime_fence);
+        self.chat.bot_chat_states.insert(key.clone(), snap);
+        if finished_turn || fence_bumped {
+            self.poll_visible_chats(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn is_bot_agent_picker_open(&self, key: &ChatKey) -> bool {
+        self.chat
+            .composer_popover
+            .get(key)
+            .is_some_and(|p| p.mode == ComposerPopoverMode::BotAgent)
+    }
+
+    pub(super) fn available_bot_switch_agents(
+        &self,
+        key: &ChatKey,
+        cx: &gpui::App,
+    ) -> Vec<(String, String)> {
+        let active = krill_proto::agent::canonical_id(&self.chat_agent_id(key, cx)).to_owned();
+        let installed: BTreeSet<String> = self
+            .available_chat_providers(&key.0, cx)
+            .into_iter()
+            .map(|(id, _)| krill_proto::agent::canonical_id(&id).to_owned())
+            .collect();
+        let mut out = Vec::new();
+        for rt in krill_bots_ui::bots::BOT_RUNTIMES {
+            if rt.id == active || installed.is_empty() || installed.contains(rt.id) {
+                out.push((rt.id.to_owned(), rt.label().to_owned()));
+            }
+        }
+        if !active.is_empty() && !out.iter().any(|(id, _)| id == &active) {
+            out.insert(
+                0,
+                (
+                    active.clone(),
+                    krill_bots_ui::bots::rpc::runtime_display_label(&active),
+                ),
+            );
+        }
+        out
+    }
+
+    pub(super) fn toggle_bot_agent_picker(&mut self, key: &ChatKey, cx: &mut Context<Self>) {
+        if self.is_bot_agent_picker_open(key) {
+            self.chat.composer_popover.remove(key);
+            cx.notify();
+            return;
+        }
+        self.close_all_composer_popovers(key);
+        if let Some(ac) = self.chat.autocomplete.get_mut(key) {
+            ac.dismiss_current();
+        }
+        let choices = self.available_bot_switch_agents(key, cx);
+        let active = krill_proto::agent::canonical_id(&self.chat_agent_id(key, cx)).to_owned();
+        let initial_idx = choices
+            .iter()
+            .position(|(id, _)| id.eq_ignore_ascii_case(&active))
+            .unwrap_or(0);
+        let list_scroll = gpui::ScrollHandle::new();
+        list_scroll.scroll_to_item(initial_idx);
+        self.chat.composer_popover.insert(
+            key.clone(),
+            ModelPickerState {
+                mode: ComposerPopoverMode::BotAgent,
+                query: String::new(),
+                search_input: None,
+                _search_sub: None,
+                selected_idx: initial_idx,
+                list_scroll,
+            },
+        );
+        cx.notify();
+    }
+
+    /// Switches a structured/at-rest bot chat session's active agent in place (preserving
+    /// conversation history), staging the switch if a turn is running (`v0.5.20`).
+    pub(super) fn switch_bot_session_agent(
+        &mut self,
+        key: &ChatKey,
+        target_agent_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let target = krill_proto::agent::canonical_id(target_agent_id)
+            .trim()
+            .to_owned();
+        if target.is_empty() {
+            return;
+        }
+        self.chat.quick_menu.remove(key);
+        self.chat.composer_popover.remove(key);
+        let Some(bot_id) = self.bound_bot_id_for_chat(key, cx) else {
+            return;
+        };
+        let Some(rpc) = self.bot_rpc_on(&key.0) else {
+            self.notice = Some(
+                krill_app_core::i18n::catalog::bots::DAEMON_UNAVAILABLE
+                    .get()
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        };
+        if !self.chat.bot_agent_switch_pending.insert(key.clone()) {
+            return;
+        }
+        let host = key.0.clone();
+        let session = key.1;
+        let task_key = key.clone();
+        let target_bg = target.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    krill_bots_ui::bots::switch_bot_session_agent(
+                        &rpc, bot_id, session, target_bg, None, None, None,
+                    )
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.chat.bot_agent_switch_tasks.remove(&task_key);
+                this.chat.bot_agent_switch_pending.remove(&task_key);
+                match res {
+                    Ok(maybe_snap) => {
+                        let staged_target = maybe_snap
+                            .as_ref()
+                            .and_then(|s| s.staged_switch.as_ref())
+                            .map(|sw| {
+                                krill_bots_ui::bots::rpc::runtime_display_label(&sw.agent_id)
+                            });
+                        let got_snapshot = maybe_snap.is_some();
+                        if let Some(snap) = maybe_snap {
+                            this.apply_bot_chat_state(&task_key, snap, cx);
+                        } else if let Some(log) = this.chat.logs.get_mut(&task_key) {
+                            log.agent.clone_from(&target);
+                            log.meta.models.clear();
+                            log.meta.model = None;
+                            log.meta.current_model_id = None;
+                            log.meta.model_label = None;
+                            log.meta.effort = None;
+                        }
+                        if let Some(staged_label) = staged_target {
+                            this.notice = Some(
+                                ctext::AGENT_SWITCH_STAGED_NOTICE
+                                    .format(&[("target", &staged_label)]),
+                            );
+                        } else {
+                            let agent_label =
+                                krill_bots_ui::bots::rpc::runtime_display_label(&target);
+                            this.notice = Some(
+                                ctext::AGENT_SWITCH_DONE_NOTICE.format(&[("agent", &agent_label)]),
+                            );
+                            this.chat.composer_applies.remove(&task_key);
+                            this.poll_visible_chats(cx);
+                            this.refresh_chat_composer(&task_key, true, cx);
+                        }
+                        if !got_snapshot {
+                            this.refresh_bot_chat_state(&task_key, cx);
+                        }
+                        this.bot_ui.panel.stale = true;
+                        this.refresh_bots_for_host(&host, true, cx);
+                    }
+                    Err(err) if krill_bots_ui::bots::is_unsupported_structured_error(&err) => {
+                        this.chat.bot_state_unsupported.insert(host);
+                        this.notice = Some(ctext::AGENT_SWITCH_UNSUPPORTED.get().to_owned());
+                    }
+                    Err(err) => {
+                        this.notice = Some(err);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.chat.bot_agent_switch_tasks.insert(key.clone(), task);
+        cx.notify();
+    }
+
     pub(super) fn is_provider_picker_open(&self, key: &ChatKey) -> bool {
         self.chat
             .composer_popover
@@ -5289,6 +6052,18 @@ impl Shell {
             }
             trimmed.to_owned()
         };
+        if let Some(agent) = self
+            .bot_chat_state(key)
+            .map(|st| st.active_agent_id.as_str())
+            .filter(|a| !a.trim().is_empty())
+            .or_else(|| {
+                self.chat_bot_session_summary(key)
+                    .and_then(|s| s.active_agent_id.as_deref())
+                    .filter(|a| !a.trim().is_empty())
+            })
+        {
+            return resolve_name(agent);
+        }
         if let Some(agent) = self
             .chat
             .logs
@@ -6462,6 +7237,11 @@ impl Shell {
             }
             if let Some(log) = self.chat.logs.get_mut(key) {
                 log.meta.pending = false;
+            }
+            if self.bound_bot_id_for_chat(key, cx).is_some() {
+                self.refresh_bot_chat_state(key, cx);
+                self.bot_ui.panel.stale = true;
+                self.refresh_bots_for_host(&key.0, true, cx);
             }
             self.flush_queued_chat_prompt_if_ready(key, cx);
             cx.notify();
@@ -7827,9 +8607,47 @@ impl Shell {
         if std::time::Instant::now() >= entry.until {
             return false;
         }
-        self.session_status(key, cx).is_some_and(|(state, since)| {
+        if self.session_status(key, cx).is_some_and(|(state, since)| {
             state == krill_proto::control::AgentState::Working && since == entry.turn_since
-        })
+        }) {
+            return true;
+        }
+        entry.turn_since == 0 && self.bot_chat_state(key).is_some_and(|st| st.working)
+    }
+
+    fn arm_chat_stop_cooldown(
+        &mut self,
+        key: &ChatKey,
+        since_unix_ns: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let until = std::time::Instant::now() + STOP_COOLDOWN;
+        self.chat.stop_cooldown.insert(
+            key.clone(),
+            StopCooldown {
+                turn_since: since_unix_ns,
+                until,
+            },
+        );
+        let cd_key = key.clone();
+        let cd_task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(STOP_COOLDOWN).await;
+            this.update(cx, |this, cx| {
+                // Remove only if this timer's cooldown has expired (do not clobber a newer retry).
+                let expired = this
+                    .chat
+                    .stop_cooldown
+                    .get(&cd_key)
+                    .is_some_and(|entry| entry.until <= until);
+                if expired {
+                    this.chat.stop_cooldown.remove(&cd_key);
+                    this.chat.stop_cooldown_timers.remove(&cd_key);
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.chat.stop_cooldown_timers.insert(key.clone(), cd_task);
     }
 
     /// Synchronizes Stop cooldowns (clearing immediately on leaving `Working`) and freezes
@@ -7839,12 +8657,14 @@ impl Shell {
         let sidebar = self.sidebar.read(cx);
         let now = std::time::Instant::now();
         if !self.chat.stop_cooldown.is_empty() || !self.chat.stop_cooldown_timers.is_empty() {
+            let bot_states = &self.chat.bot_chat_states;
             self.chat.stop_cooldown.retain(|key, entry| {
                 now < entry.until
-                    && sidebar.session_on(&key.0, key.1).is_some_and(|s| {
+                    && (sidebar.session_on(&key.0, key.1).is_some_and(|s| {
                         s.status.state == krill_proto::control::AgentState::Working
                             && s.status.since_unix_ns == entry.turn_since
-                    })
+                    }) || (entry.turn_since == 0
+                        && bot_states.get(key).is_some_and(|st| st.working)))
             });
             let active_cooldowns = &self.chat.stop_cooldown;
             self.chat
@@ -7862,9 +8682,10 @@ impl Shell {
     pub(super) fn interrupt_chat_turn(&mut self, key: &ChatKey, cx: &mut Context<Self>) -> bool {
         self.sync_chat_interrupt_latches(cx);
         let is_bot_chat = self.bound_bot_id_for_chat(key, cx).is_some();
+        let structured_working = self.bot_chat_state(key).is_some_and(|st| st.working);
         let (is_working, since_unix_ns) = match self.session_status(key, cx) {
             Some((krill_proto::control::AgentState::Working, since)) => (true, since),
-            _ => (false, 0),
+            _ => (structured_working, 0),
         };
         // S-09: Bound bot chats send via daemon `SendBotChatPrompt` (which can wait up to 50s);
         // allow Stop/Esc while the bot is working or its RPC prompt task is in flight, while
@@ -7877,6 +8698,50 @@ impl Shell {
             || (!is_bot_chat && self.chat.prompt_tasks.contains_key(key))
         {
             return false;
+        }
+        if self.bot_supports_structured_controls(key, cx)
+            && let (Some(bot_id), Some(rpc)) =
+                (self.bound_bot_id_for_chat(key, cx), self.bot_rpc_on(&key.0))
+        {
+            self.arm_chat_stop_cooldown(key, since_unix_ns, cx);
+            let session = key.1;
+            let host = key.0.clone();
+            let err_key = key.clone();
+            cx.spawn(async move |this, cx| {
+                let res =
+                    cx.background_executor()
+                        .spawn(async move {
+                            krill_bots_ui::bots::interrupt_bot_turn(&rpc, bot_id, session)
+                        })
+                        .await;
+                this.update(cx, |this, cx| {
+                    match res {
+                        Ok(maybe_snap) => {
+                            if let Some(snap) = maybe_snap {
+                                this.apply_bot_chat_state(&err_key, snap, cx);
+                            }
+                            this.refresh_bot_chat_state(&err_key, cx);
+                            this.poll_visible_chats(cx);
+                        }
+                        Err(err) if krill_bots_ui::bots::is_unsupported_structured_error(&err) => {
+                            this.chat.stop_cooldown.remove(&err_key);
+                            this.chat.stop_cooldown_timers.remove(&err_key);
+                            this.chat.bot_state_unsupported.insert(host);
+                        }
+                        Err(err) => {
+                            this.chat.stop_cooldown.remove(&err_key);
+                            this.chat.stop_cooldown_timers.remove(&err_key);
+                            this.chat.prompt_failed.insert(err_key.clone());
+                            this.chat.prompt_error_messages.insert(err_key, err);
+                        }
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+            cx.notify();
+            return true;
         }
         let Some(pane) = self.chat_pane(key) else {
             return false;
@@ -7960,33 +8825,7 @@ impl Shell {
             })
             .detach();
         }
-        let until = std::time::Instant::now() + STOP_COOLDOWN;
-        self.chat.stop_cooldown.insert(
-            key.clone(),
-            StopCooldown {
-                turn_since: since_unix_ns,
-                until,
-            },
-        );
-        let cd_key = key.clone();
-        let cd_task = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(STOP_COOLDOWN).await;
-            this.update(cx, |this, cx| {
-                // Remove only if this timer's cooldown has expired (do not clobber a newer retry).
-                let expired = this
-                    .chat
-                    .stop_cooldown
-                    .get(&cd_key)
-                    .is_some_and(|entry| entry.until <= until);
-                if expired {
-                    this.chat.stop_cooldown.remove(&cd_key);
-                    this.chat.stop_cooldown_timers.remove(&cd_key);
-                }
-                cx.notify();
-            })
-            .ok();
-        });
-        self.chat.stop_cooldown_timers.insert(key.clone(), cd_task);
+        self.arm_chat_stop_cooldown(key, since_unix_ns, cx);
         cx.notify();
         true
     }
@@ -10631,6 +11470,83 @@ impl Shell {
             (Some(bot_id), Some(rpc)) => Some((bot_id, rpc)),
             _ => None,
         };
+        if let Some((bot_id, rpc)) = bot_rpc_clear.clone()
+            && self.bot_supports_structured_controls(key, cx)
+        {
+            let session = key.1;
+            let host = key.0.clone();
+            self.chat.multiline_blocked.remove(key);
+            self.chat.side_chat_mode.remove(key);
+            self.chat.side_chat_had_text.remove(key);
+            self.chat.editing_queued.remove(key);
+            self.chat.editing_queued_pos.remove(key);
+            self.chat.editing_queued_saved_draft.remove(key);
+            self.cancel_auto_continue(key, cx);
+            self.mark_auto_continue_resolved_by_user(key, cx);
+            self.record_chat_prompt_history(key, "/clear");
+            if let Some((input, _)) = self.chat.inputs.get(key) {
+                let input = input.clone();
+                if let Some(window) = window.as_deref_mut() {
+                    input.update(cx, |state, cx| {
+                        state.set_placeholder(ctext::PROMPT_PLACEHOLDER.get(), window, cx);
+                        state.set_value(String::new(), window, cx);
+                    });
+                }
+            }
+            self.chat.draft_attachments.remove(key);
+            self.chat.image_tokens.remove(key);
+            if let Some(ac) = self.chat.autocomplete.get_mut(key) {
+                ac.close();
+                ac.dismissed = None;
+            }
+            self.chat.prompt_review.remove(key);
+            self.chat.prompt_failed.remove(key);
+            self.chat.prompt_error_messages.remove(key);
+            self.chat.bot_takeover_busy.remove(key);
+            if let Some(st) = self.chat.bot_chat_states.get_mut(key) {
+                st.staged_switch = None;
+                st.pending_prompt = None;
+                st.streaming_text.clear();
+                st.streaming_reasoning.clear();
+                st.working = false;
+                st.lifecycle = krill_proto::bots::BotSessionLifecycle::AtRest;
+            }
+            let task_key = key.clone();
+            let win = window.as_deref().map(Window::window_handle).or(self.window);
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(
+                        async move { krill_bots_ui::bots::clear_bot_chat(&rpc, bot_id, session) },
+                    )
+                    .await;
+                prompt::update_with_optional_window(&this, win, cx, |this, window, cx| {
+                    match res {
+                        Ok(maybe_snap) => {
+                            if let Some(snap) = maybe_snap {
+                                this.apply_bot_chat_state(&task_key, snap, cx);
+                            }
+                            this.poll_visible_chats(cx);
+                            this.refresh_bot_chat_state(&task_key, cx);
+                            this.refresh_bots_for_host(&host, true, cx);
+                        }
+                        Err(err) if krill_bots_ui::bots::is_unsupported_structured_error(&err) => {
+                            this.chat.bot_state_unsupported.insert(host);
+                            if this.layout.pane_exists(pane) {
+                                this.execute_chat_clear(&task_key, pane, window, cx);
+                            }
+                        }
+                        Err(err) => {
+                            this.notice = Some(err);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
         if bot_rpc_clear.is_none() && self.is_pty_chat_pane_unlinked(key) {
             return;
         }
@@ -11298,6 +12214,7 @@ fn display_row_matches_query(row: &work_run::DisplayRow, query_lower: &str) -> b
         }),
         work_run::DisplayRow::UnreadDivider { .. }
         | work_run::DisplayRow::ContextCleared { .. }
+        | work_run::DisplayRow::HarnessSwitch { .. }
         | work_run::DisplayRow::TurnBar { .. } => false,
         work_run::DisplayRow::BotCard { card, .. } => {
             card.search_text().to_lowercase().contains(query_lower)

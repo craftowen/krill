@@ -666,17 +666,20 @@ impl View {
                     .into_any_element()
             });
         let runtime_notice = self.render_runtime_change_banner(bot, p, cx);
-        let restart_button = (!bot.paused).then(|| {
-            let bid = bot.id.clone();
-            let live_home_sid = self
-                .bot_sessions
+        let legacy_pty_home_sid = (!bot.paused).then(|| {
+            self.bot_sessions
                 .iter()
                 .find(|s| {
                     s.bot_id == bot.id
                         && s.live
-                        && s.kind == krill_proto::bots::BotSessionKind::Home
+                        && super::rpc::is_home_chat_session(s)
+                        && !super::rpc::is_structured_bot_session(Some(s), None)
+                        && !super::rpc::is_at_rest_bot_session(s, None)
                 })
-                .map(|s| s.session_id);
+                .map(|s| s.session_id)
+        });
+        let restart_button = legacy_pty_home_sid.flatten().map(|live_home_sid| {
+            let bid = bot.id.clone();
             div().flex().pt_2().child(
                 ui::secondary(
                     "bot-settings-agent-restart",
@@ -685,7 +688,7 @@ impl View {
                 .debug_selector(|| "bot-settings-agent-restart".into())
                 .disabled(self.chats.loading)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.restart_bot_session(bid.clone(), live_home_sid, cx);
+                    this.restart_bot_session(bid.clone(), Some(live_home_sid), cx);
                 })),
             )
         });

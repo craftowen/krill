@@ -6266,3 +6266,31 @@ fn bot_row_line_shows_latest_message_instead_of_stale_terminal_title(cx: &mut Te
         });
     });
 }
+
+#[gpui::test]
+fn bot_sidebar_facts_surface_at_rest_ready_and_staged_switch_agent(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, state_path("bot-sidebar-at-rest-staged"));
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            let mut at_rest = chat("atrest", 951, "Home");
+            at_rest.pid = 0;
+            at_rest.live = false;
+            at_rest.engine_mode = krill_proto::bots::BotEngineMode::Structured;
+            at_rest.lifecycle = krill_proto::bots::BotSessionLifecycle::AtRest;
+            at_rest.staged_agent_id = Some("codex".to_owned());
+
+            let b = bot("atrest", "StructBot", "Structured", vec![at_rest]);
+            let facts = s.bot_facts(&b, Some(SessionId(951)), cx);
+            assert_eq!(facts.chats.len(), 1);
+            assert!(
+                facts.chats[0].at_rest,
+                "AtRest structured bot row must surface at_rest ready state"
+            );
+            assert_eq!(
+                facts.chats[0].staged_agent.as_deref(),
+                Some("Codex"),
+                "staged_agent_id must surface formatted target agent label"
+            );
+        });
+    });
+}
