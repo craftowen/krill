@@ -594,7 +594,7 @@ impl Shell {
                             if !log.expanded_replies.remove(&abs_idx) {
                                 log.expanded_replies.insert(abs_idx);
                             }
-                            log.revision = log.revision.wrapping_add(1);
+                            log.bump_layout_revision();
                             cx.notify();
                         }
                     })),
@@ -4929,7 +4929,7 @@ impl Shell {
                     this.chat.open_memory_notes.insert((key.clone(), at_ms));
                 }
                 if let Some(log) = this.chat.logs.get_mut(&key) {
-                    log.revision = log.revision.wrapping_add(1);
+                    log.bump_layout_revision();
                 }
                 cx.notify();
             }));
@@ -5571,19 +5571,20 @@ impl Shell {
             self.recompute_chat_find(&key);
         }
 
-        let (bound, revision, epoch, display_feed, live_reasoning_expanded) =
+        let (bound, layout_revision, epoch, binding_epoch, display_feed, live_reasoning_expanded) =
             match self.chat.logs.get_mut(&key) {
                 Some(log) => {
                     let feed = log.display_feed();
                     (
                         log.bound,
-                        log.revision,
+                        log.layout_revision,
                         log.epoch,
+                        log.binding_epoch,
                         feed,
                         log.live_reasoning_expanded,
                     )
                 }
-                None => (false, 0, 0, work_run::DisplayFeed::empty(), false),
+                None => (false, 0, 0, 0, work_run::DisplayFeed::empty(), false),
             };
         let live_activity = show_live_tail.then(|| {
             let mut activity = work_run::describe_live_activity(&display_feed, stop_cooling_down);
@@ -6057,12 +6058,20 @@ impl Shell {
                     &display_feed,
                     tail_len,
                     tail_rev,
-                    revision,
+                    layout_revision,
                     epoch,
+                    binding_epoch,
                     owner,
                 )
             });
-            let list_state = list.sync(&display_feed, tail_len, tail_rev, revision, epoch);
+            let list_state = list.sync(
+                &display_feed,
+                tail_len,
+                tail_rev,
+                layout_revision,
+                epoch,
+                binding_epoch,
+            );
             following_tail = list_state.is_following_tail();
             self.trigger_load_earlier_if_near_top(pane, &key, cx);
             let owner = cx.weak_entity();
@@ -6483,7 +6492,7 @@ impl Shell {
                 let log = this.chat.logs.entry(mode_key.clone()).or_default();
                 log.detailed_view = !log.detailed_view;
                 log.more_actions = None;
-                log.revision = log.revision.wrapping_add(1);
+                log.bump_layout_revision();
                 cx.notify();
             }));
         let can_close_pane = is_split && !self.is_bot_home_pane(pane);
@@ -8225,7 +8234,7 @@ impl Shell {
                         .question_batch_step
                         .insert(prev_key.clone(), step_idx.saturating_sub(1));
                     if let Some(log) = this.chat.logs.get_mut(&prev_key.0) {
-                        log.revision = log.revision.wrapping_add(1);
+                        log.bump_layout_revision();
                     }
                     cx.notify();
                 })),
@@ -8246,7 +8255,7 @@ impl Shell {
                         .question_batch_step
                         .insert(next_key.clone(), (step_idx + 1).min(total - 1));
                     if let Some(log) = this.chat.logs.get_mut(&next_key.0) {
-                        log.revision = log.revision.wrapping_add(1);
+                        log.bump_layout_revision();
                     }
                     cx.notify();
                 })),
@@ -8314,7 +8323,7 @@ impl Shell {
                                             .question_batch_step
                                             .insert(pick_key.clone(), step_idx + 1);
                                         if let Some(log) = this.chat.logs.get_mut(&pick_key.0) {
-                                            log.revision = log.revision.wrapping_add(1);
+                                            log.bump_layout_revision();
                                         }
                                     }
                                 }
@@ -8407,7 +8416,7 @@ impl Shell {
                             .question_batch_step
                             .insert(skip_key.clone(), step_idx + 1);
                         if let Some(log) = this.chat.logs.get_mut(&skip_key.0) {
-                            log.revision = log.revision.wrapping_add(1);
+                            log.bump_layout_revision();
                         }
                         cx.notify();
                     } else if let Some(answers) =
@@ -8450,7 +8459,7 @@ impl Shell {
                             .question_batch_step
                             .insert(submit_key.clone(), step_idx + 1);
                         if let Some(log) = this.chat.logs.get_mut(&submit_key.0) {
-                            log.revision = log.revision.wrapping_add(1);
+                            log.bump_layout_revision();
                         }
                         cx.notify();
                     } else if let Some(answers) =
@@ -8783,7 +8792,7 @@ impl Shell {
                                         super::BotCardResolution::Dismissed,
                                     );
                                     if let Some(log) = this.chat.logs.get_mut(&dismiss_key.0) {
-                                        log.revision = log.revision.wrapping_add(1);
+                                        log.bump_layout_revision();
                                     }
                                     cx.notify();
                                 },
@@ -8869,7 +8878,7 @@ impl Shell {
                                         super::BotCardResolution::Dismissed,
                                     );
                                     if let Some(log) = this.chat.logs.get_mut(&dismiss_key.0) {
-                                        log.revision = log.revision.wrapping_add(1);
+                                        log.bump_layout_revision();
                                     }
                                     cx.notify();
                                 },
@@ -9039,7 +9048,7 @@ impl Shell {
                                         super::BotCardResolution::Dismissed,
                                     );
                                     if let Some(log) = this.chat.logs.get_mut(&dismiss_key.0) {
-                                        log.revision = log.revision.wrapping_add(1);
+                                        log.bump_layout_revision();
                                     }
                                     cx.notify();
                                 },

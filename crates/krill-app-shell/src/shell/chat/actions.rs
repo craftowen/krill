@@ -251,7 +251,7 @@ impl Shell {
             && log.epoch == request.epoch
         {
             log.submissions.insert(request.key.clone(), state);
-            log.revision = log.revision.wrapping_add(1);
+            log.bump_layout_revision();
         }
     }
 

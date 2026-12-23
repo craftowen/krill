@@ -302,6 +302,10 @@ pub(crate) struct SessionChatLog {
     pub base_index: usize,
     pub items: Vec<Arc<ChatItem>>,
     pub revision: u64,
+    /// Bumped only when an in-place visual toggle changes existing rows' rendered height
+    /// without changing row identity/count. Pure tail appends, prepends, and live ticks never
+    /// bump this, preventing full-list `ListState::remeasure()` invalidations.
+    pub(super) layout_revision: u64,
     pub meta: ComposerMeta,
     expanded_runs: BTreeSet<usize>,
     expanded_steps: BTreeSet<usize>,
@@ -319,6 +323,9 @@ pub(crate) struct SessionChatLog {
     binding: (String, String),
     host: Option<krill_app_core::hosts::HostId>,
     epoch: u64,
+    /// Incremented only on cross-binding resets (`/clear`, session switch, `replace_on_next_poll`).
+    /// Preserved across same-binding resets so `ChatList::sync` keeps scrolled-up reader anchors.
+    binding_epoch: u64,
     /// The first read for this log came from the end of the transcript.
     seeded: bool,
     /// Byte boundary of the oldest loaded row, while older rows remain on disk.
@@ -467,6 +474,11 @@ impl SessionChatLog {
         self.expanded_runs.range(span.range()).next().is_some()
     }
 
+    pub(super) fn bump_layout_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.layout_revision = self.layout_revision.wrapping_add(1);
+    }
+
     fn toggle_run(&mut self, span: work_run::RawSpan) {
         let range = span.range();
         let before = self.expanded_runs.len();
@@ -474,7 +486,7 @@ impl SessionChatLog {
         if self.expanded_runs.len() == before {
             self.expanded_runs.insert(span.start());
         }
-        self.revision = self.revision.wrapping_add(1);
+        self.bump_layout_revision();
     }
 
     fn is_step_expanded(&self, abs_idx: usize) -> bool {
@@ -485,7 +497,7 @@ impl SessionChatLog {
         if !self.expanded_steps.remove(&abs_idx) {
             self.expanded_steps.insert(abs_idx);
         }
-        self.revision = self.revision.wrapping_add(1);
+        self.bump_layout_revision();
     }
 
     pub(super) fn is_user_message_expanded(&self, abs_idx: usize) -> bool {
@@ -496,7 +508,7 @@ impl SessionChatLog {
         if !self.expanded_user_messages.remove(&abs_idx) {
             self.expanded_user_messages.insert(abs_idx);
         }
-        self.revision = self.revision.wrapping_add(1);
+        self.bump_layout_revision();
     }
 
     pub(super) fn is_notice_expanded(&self, abs_idx: usize) -> bool {
@@ -507,7 +519,7 @@ impl SessionChatLog {
         if !self.expanded_notices.remove(&abs_idx) {
             self.expanded_notices.insert(abs_idx);
         }
-        self.revision = self.revision.wrapping_add(1);
+        self.bump_layout_revision();
     }
 
     pub(super) fn is_code_wrapped(&self, abs_idx: usize, code_idx: usize) -> bool {
@@ -519,7 +531,7 @@ impl SessionChatLog {
         if !self.wrapped_code.remove(&key) {
             self.wrapped_code.insert(key);
         }
-        self.revision = self.revision.wrapping_add(1);
+        self.bump_layout_revision();
     }
 
     pub(super) fn is_turn_diff_expanded(&self, abs_idx: usize) -> bool {
@@ -530,7 +542,7 @@ impl SessionChatLog {
         if !self.expanded_turn_diffs.remove(&abs_idx) {
             self.expanded_turn_diffs.insert(abs_idx);
         }
-        self.revision = self.revision.wrapping_add(1);
+        self.bump_layout_revision();
     }
 
     pub(super) fn is_visual_source_mode(&self, abs_idx: usize, code_idx: usize) -> bool {
@@ -542,11 +554,12 @@ impl SessionChatLog {
         if !self.visual_source_mode.remove(&key) {
             self.visual_source_mode.insert(key);
         }
-        self.revision = self.revision.wrapping_add(1);
+        self.bump_layout_revision();
     }
 
     pub(super) fn reset_transcript(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
+        self.binding_epoch = self.binding_epoch.wrapping_add(1);
         self.replace_on_next_poll = false;
         self.items.clear();
         self.base_index = 0;
@@ -754,30 +767,329 @@ pub(super) fn is_user_prompt_foldable(text: &str) -> bool {
     text.chars().count() > 600 || text.lines().count() > 8
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowAnchorKind {
+    Item,
+    QuestionBatch,
+    WorkRun,
+    UnreadDivider,
+    ContextCleared,
+    HarnessSwitch,
+    BotCard,
+    Notice,
+    ItemNote,
+    TurnBar,
+}
+
+fn row_anchor_kind(row: &work_run::DisplayRow) -> RowAnchorKind {
+    match row {
+        work_run::DisplayRow::Item { .. } => RowAnchorKind::Item,
+        work_run::DisplayRow::QuestionBatch { .. } => RowAnchorKind::QuestionBatch,
+        work_run::DisplayRow::WorkRun(_) => RowAnchorKind::WorkRun,
+        work_run::DisplayRow::UnreadDivider { .. } => RowAnchorKind::UnreadDivider,
+        work_run::DisplayRow::ContextCleared { .. } => RowAnchorKind::ContextCleared,
+        work_run::DisplayRow::HarnessSwitch { .. } => RowAnchorKind::HarnessSwitch,
+        work_run::DisplayRow::BotCard { .. } => RowAnchorKind::BotCard,
+        work_run::DisplayRow::Notice { .. } => RowAnchorKind::Notice,
+        work_run::DisplayRow::ItemNote { .. } => RowAnchorKind::ItemNote,
+        work_run::DisplayRow::TurnBar { .. } => RowAnchorKind::TurnBar,
+    }
+}
+
+fn row_content_fingerprint(row: &work_run::DisplayRow) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::mem::discriminant(row).hash(&mut hasher);
+    match row {
+        work_run::DisplayRow::Item { item, .. } => {
+            std::mem::discriminant(&item.kind).hash(&mut hasher);
+            item.tool_id.hash(&mut hasher);
+            item.tool_name.hash(&mut hasher);
+            item.text.hash(&mut hasher);
+            item.at.hash(&mut hasher);
+        }
+        work_run::DisplayRow::QuestionBatch { items } => {
+            items.len().hash(&mut hasher);
+            for (_, item) in items {
+                item.tool_id.hash(&mut hasher);
+                item.text.hash(&mut hasher);
+            }
+        }
+        work_run::DisplayRow::WorkRun(run) => {
+            run.steps.len().hash(&mut hasher);
+            run.latest_detail.hash(&mut hasher);
+            run.changed_files.hash(&mut hasher);
+            run.diff_added.hash(&mut hasher);
+            run.diff_deleted.hash(&mut hasher);
+        }
+        work_run::DisplayRow::UnreadDivider { .. }
+        | work_run::DisplayRow::ContextCleared { .. } => {}
+        work_run::DisplayRow::HarnessSwitch { label, .. } => {
+            label.hash(&mut hasher);
+        }
+        work_run::DisplayRow::BotCard { card, .. } => {
+            card.search_text().hash(&mut hasher);
+        }
+        work_run::DisplayRow::Notice { notice, .. } => {
+            std::mem::discriminant(&notice.kind).hash(&mut hasher);
+            notice.from.hash(&mut hasher);
+            notice.detail.hash(&mut hasher);
+        }
+        work_run::DisplayRow::ItemNote { note, .. } => {
+            note.at_ms.hash(&mut hasher);
+            note.item_uid.hash(&mut hasher);
+            note.title.hash(&mut hasher);
+            note.detail.hash(&mut hasher);
+        }
+        work_run::DisplayRow::TurnBar {
+            worked_secs,
+            folds,
+            expanded,
+            ..
+        } => {
+            worked_secs.hash(&mut hasher);
+            folds.hash(&mut hasher);
+            expanded.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+fn rows_same_layout(a: &work_run::DisplayRow, b: &work_run::DisplayRow) -> bool {
+    match (a, b) {
+        (
+            work_run::DisplayRow::Item {
+                abs_idx: a_idx,
+                item: a_item,
+            },
+            work_run::DisplayRow::Item {
+                abs_idx: b_idx,
+                item: b_item,
+            },
+        ) => {
+            a_idx == b_idx
+                && (Arc::ptr_eq(a_item, b_item)
+                    || (a_item.kind == b_item.kind
+                        && a_item.tool_id == b_item.tool_id
+                        && a_item.text.len() == b_item.text.len()
+                        && a_item.text == b_item.text))
+        }
+        (
+            work_run::DisplayRow::QuestionBatch { items: a_items },
+            work_run::DisplayRow::QuestionBatch { items: b_items },
+        ) => {
+            a_items.len() == b_items.len()
+                && a_items
+                    .iter()
+                    .zip(b_items.iter())
+                    .all(|((ai, ait), (bi, bit))| {
+                        ai == bi && (Arc::ptr_eq(ait, bit) || ait.text == bit.text)
+                    })
+        }
+        (work_run::DisplayRow::WorkRun(a_run), work_run::DisplayRow::WorkRun(b_run)) => {
+            a_run.span == b_run.span
+                && a_run.steps.len() == b_run.steps.len()
+                && a_run.latest_detail == b_run.latest_detail
+                && a_run.changed_files == b_run.changed_files
+                && a_run.diff_added == b_run.diff_added
+                && a_run.diff_deleted == b_run.diff_deleted
+        }
+        (
+            work_run::DisplayRow::UnreadDivider {
+                first_abs_idx: a_idx,
+            },
+            work_run::DisplayRow::UnreadDivider {
+                first_abs_idx: b_idx,
+            },
+        )
+        | (
+            work_run::DisplayRow::ContextCleared { abs_idx: a_idx },
+            work_run::DisplayRow::ContextCleared { abs_idx: b_idx },
+        ) => a_idx == b_idx,
+        (
+            work_run::DisplayRow::HarnessSwitch {
+                abs_idx: a_idx,
+                label: a_label,
+            },
+            work_run::DisplayRow::HarnessSwitch {
+                abs_idx: b_idx,
+                label: b_label,
+            },
+        ) => a_idx == b_idx && a_label == b_label,
+        (
+            work_run::DisplayRow::BotCard {
+                abs_idx: a_idx,
+                card: a_card,
+            },
+            work_run::DisplayRow::BotCard {
+                abs_idx: b_idx,
+                card: b_card,
+            },
+        ) => a_idx == b_idx && (Arc::ptr_eq(a_card, b_card) || a_card == b_card),
+        (
+            work_run::DisplayRow::Notice {
+                abs_idx: a_idx,
+                notice: a_notice,
+            },
+            work_run::DisplayRow::Notice {
+                abs_idx: b_idx,
+                notice: b_notice,
+            },
+        ) => a_idx == b_idx && (Arc::ptr_eq(a_notice, b_notice) || a_notice == b_notice),
+        (
+            work_run::DisplayRow::ItemNote {
+                anchor_abs_idx: a_idx,
+                note: a_note,
+            },
+            work_run::DisplayRow::ItemNote {
+                anchor_abs_idx: b_idx,
+                note: b_note,
+            },
+        ) => a_idx == b_idx && (Arc::ptr_eq(a_note, b_note) || a_note == b_note),
+        (
+            work_run::DisplayRow::TurnBar {
+                user_abs_idx: a_idx,
+                worked_secs: a_secs,
+                folds: a_folds,
+                expanded: a_exp,
+                ..
+            },
+            work_run::DisplayRow::TurnBar {
+                user_abs_idx: b_idx,
+                worked_secs: b_secs,
+                folds: b_folds,
+                expanded: b_exp,
+                ..
+            },
+        ) => a_idx == b_idx && a_secs == b_secs && a_folds == b_folds && a_exp == b_exp,
+        _ => false,
+    }
+}
+
+struct ReaderAnchor {
+    span: work_run::RawSpan,
+    kind: RowAnchorKind,
+    same_kind_ordinal: usize,
+    old_ix: usize,
+    offset_in_item: gpui::Pixels,
+    fingerprint: u64,
+}
+
+fn snapshot_reader_anchor(
+    prev: &[work_run::DisplayRow],
+    top: gpui::ListOffset,
+) -> Option<ReaderAnchor> {
+    let row = prev.get(top.item_ix)?;
+    let span = row.span();
+    let kind = row_anchor_kind(row);
+    let same_kind_ordinal = prev
+        .get(..top.item_ix)
+        .unwrap_or(&[])
+        .iter()
+        .filter(|r| r.span() == span && row_anchor_kind(r) == kind)
+        .count();
+    Some(ReaderAnchor {
+        span,
+        kind,
+        same_kind_ordinal,
+        old_ix: top.item_ix,
+        offset_in_item: top.offset_in_item,
+        fingerprint: row_content_fingerprint(row),
+    })
+}
+
+/// Resolves a previously captured reader anchor against `next`.
+/// Returns `(new_ix, preserve_pixel_offset)`.
+fn resolve_reader_anchor(
+    next: &[work_run::DisplayRow],
+    anchor: &ReaderAnchor,
+    allow_content_fallback: bool,
+) -> Option<(usize, bool)> {
+    if next.is_empty() {
+        return None;
+    }
+    let mut exact_seen = 0usize;
+    let mut last_exact: Option<usize> = None;
+    for (ix, row) in next.iter().enumerate() {
+        if row.span() == anchor.span && row_anchor_kind(row) == anchor.kind {
+            if exact_seen == anchor.same_kind_ordinal {
+                return Some((ix, true));
+            }
+            exact_seen += 1;
+            last_exact = Some(ix);
+        }
+    }
+    if let Some(ix) = last_exact {
+        return Some((ix, true));
+    }
+
+    if let Some(ix) = next.iter().position(|row| {
+        row_anchor_kind(row) == anchor.kind
+            && row.span().start() < anchor.span.end()
+            && anchor.span.start() < row.span().end()
+    }) {
+        return Some((ix, true));
+    }
+
+    if allow_content_fallback {
+        let mut best: Option<(usize, usize)> = None;
+        for (ix, row) in next.iter().enumerate() {
+            if row_anchor_kind(row) == anchor.kind
+                && row_content_fingerprint(row) == anchor.fingerprint
+            {
+                let dist = ix.abs_diff(anchor.old_ix);
+                if best.is_none_or(|(_, best_dist)| dist < best_dist) {
+                    best = Some((ix, dist));
+                }
+            }
+        }
+        if let Some((ix, _)) = best {
+            return Some((ix, true));
+        }
+    }
+
+    if let Some(ix) = next
+        .iter()
+        .position(|row| row.span().end() > anchor.span.start())
+    {
+        return Some((ix, false));
+    }
+
+    Some((next.len() - 1, false))
+}
+
+const CHAT_LIST_OVERDRAW: gpui::Pixels = gpui::px(320.);
+
 struct ChatList {
     host: krill_app_core::hosts::HostId,
     feed: Arc<work_run::DisplayFeed>,
     pending_len: usize,
     pending_rev: u64,
-    revision: u64,
+    layout_revision: u64,
     epoch: u64,
+    binding_epoch: u64,
     state: gpui::ListState,
 }
 
 impl ChatList {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "ChatList::new mirrors every tracked sync stamp directly from the log"
+    )]
     fn new(
         host: krill_app_core::hosts::HostId,
         feed: &Arc<work_run::DisplayFeed>,
         pending_len: usize,
         pending_rev: u64,
-        revision: u64,
+        layout_revision: u64,
         epoch: u64,
+        binding_epoch: u64,
         owner: gpui::WeakEntity<Shell>,
     ) -> Self {
         let state = gpui::ListState::new(
             feed.len() + pending_len,
             gpui::ListAlignment::Bottom,
-            ui::SPACE_4,
+            CHAT_LIST_OVERDRAW,
         );
         state.set_follow_mode(gpui::FollowMode::Tail);
         state.set_scroll_handler(move |_, _, cx| {
@@ -788,8 +1100,9 @@ impl ChatList {
             feed: Arc::clone(feed),
             pending_len,
             pending_rev,
-            revision,
+            layout_revision,
             epoch,
+            binding_epoch,
             state,
         }
     }
@@ -808,8 +1121,9 @@ impl ChatList {
         feed: &Arc<work_run::DisplayFeed>,
         pending_len: usize,
         pending_rev: u64,
-        revision: u64,
+        layout_revision: u64,
         epoch: u64,
+        binding_epoch: u64,
     ) -> gpui::ListState {
         if epoch == self.epoch && Arc::ptr_eq(&self.feed, feed) {
             let old_total = self.feed.len() + self.pending_len;
@@ -820,67 +1134,168 @@ impl ChatList {
             } else if new_total < old_total {
                 self.state.splice(new_total..old_total, 0);
             }
-            if revision != self.revision || pending_rev != self.pending_rev {
+            if layout_revision != self.layout_revision {
                 self.state.remeasure();
-                self.revision = revision;
+                self.layout_revision = layout_revision;
+                self.pending_rev = pending_rev;
+            } else if pending_rev != self.pending_rev {
+                // Only tail pending/live/streaming rows changed; never invalidate rows `0..feed.len()`.
+                if new_total > feed.len() {
+                    self.state.remeasure_items(feed.len()..new_total);
+                }
                 self.pending_rev = pending_rev;
             }
             self.pending_len = pending_len;
+            self.binding_epoch = binding_epoch;
             return self.state.clone();
         }
         let prev = self.feed.rows();
         let next = feed.rows();
+        let was_following = self.state.is_following_tail();
+        let old_top = self.state.logical_scroll_top();
+        let reader_anchor = (!was_following)
+            .then(|| snapshot_reader_anchor(prev, old_top))
+            .flatten();
+
         match (prev.first().zip(prev.last()), next.first().zip(next.last())) {
             (Some((prev_first, prev_last)), Some((next_first, next_last)))
                 if epoch == self.epoch
                     && next_first.span().start() < prev_last.span().end()
                     && prev_first.span().start() < next_last.span().end() =>
             {
-                if self.pending_len != 0 {
-                    self.state
-                        .splice(prev.len()..(prev.len() + self.pending_len), 0);
-                }
                 let old_base = prev_first.span().start();
                 let new_base = next_first.span().start();
-                let removed = if new_base > old_base {
-                    prev.partition_point(|r| r.span().end() <= new_base)
+                if old_base == new_base {
+                    // Diff only the changed middle/tail slice inside `0..prev.len()`, preserving
+                    // cached heights of unaffected rows and tail pending rows.
+                    let prefix = prev
+                        .iter()
+                        .zip(next.iter())
+                        .take_while(|(a, b)| rows_same_layout(a, b))
+                        .count();
+                    let max_suffix = (prev.len() - prefix).min(next.len() - prefix);
+                    let suffix = prev
+                        .iter()
+                        .rev()
+                        .zip(next.iter().rev())
+                        .take(max_suffix)
+                        .take_while(|(a, b)| rows_same_layout(a, b))
+                        .count();
+                    let old_mid_end = prev.len() - suffix;
+                    let new_mid_len = next.len() - prefix - suffix;
+                    if prefix != old_mid_end || new_mid_len != 0 {
+                        self.state.splice(prefix..old_mid_end, new_mid_len);
+                    }
                 } else {
-                    0
-                };
-                let added = if new_base < old_base {
-                    next.partition_point(|r| r.span().end() <= old_base)
-                } else {
-                    0
-                };
-                if removed != 0 {
-                    self.state.splice(0..removed, 0);
+                    let max_suffix = prev.len().min(next.len());
+                    let suffix = prev
+                        .iter()
+                        .rev()
+                        .zip(next.iter().rev())
+                        .take(max_suffix)
+                        .take_while(|(a, b)| rows_same_layout(a, b))
+                        .count();
+                    if suffix > 0 {
+                        // Pure head prepend/drain (including straddling turn fold): splice only
+                        // the changed head so all trailing rows keep their cached heights.
+                        let old_head_end = prev.len() - suffix;
+                        let new_head_len = next.len() - suffix;
+                        if old_head_end != 0 || new_head_len != 0 {
+                            self.state.splice(0..old_head_end, new_head_len);
+                        }
+                    } else {
+                        let removed = if new_base > old_base {
+                            prev.partition_point(|r| r.span().end() <= new_base)
+                        } else {
+                            0
+                        };
+                        let added = if new_base < old_base {
+                            next.partition_point(|r| r.span().end() <= old_base)
+                        } else {
+                            0
+                        };
+                        if removed != 0 {
+                            self.state.splice(0..removed, 0);
+                        }
+                        if added != 0 {
+                            self.state.splice(0..0, added);
+                        }
+                        let kept = prev.len() - removed + added;
+                        if next.len() > kept {
+                            self.state.splice(kept..kept, next.len() - kept);
+                        } else if next.len() < kept {
+                            self.state.splice(next.len()..kept, 0);
+                        }
+                    }
                 }
-                if added != 0 {
-                    self.state.splice(0..0, added);
+
+                let old_tail_end = next.len() + self.pending_len;
+                let new_tail_end = next.len() + pending_len;
+                if new_tail_end > old_tail_end {
+                    self.state
+                        .splice(old_tail_end..old_tail_end, new_tail_end - old_tail_end);
+                } else if new_tail_end < old_tail_end {
+                    self.state.splice(new_tail_end..old_tail_end, 0);
                 }
-                let kept = prev.len() - removed + added;
-                if next.len() > kept {
-                    self.state.splice(kept..kept, next.len() - kept);
-                } else if next.len() < kept {
-                    self.state.splice(next.len()..kept, 0);
+
+                if let Some(anchor) = reader_anchor
+                    && let Some((new_ix, keep_offset)) = resolve_reader_anchor(next, &anchor, false)
+                {
+                    let desired_offset = if keep_offset {
+                        anchor.offset_in_item
+                    } else {
+                        gpui::px(0.)
+                    };
+                    let current = self.state.logical_scroll_top();
+                    if current.item_ix != new_ix || current.offset_in_item != desired_offset {
+                        self.state.scroll_to(gpui::ListOffset {
+                            item_ix: new_ix,
+                            offset_in_item: desired_offset,
+                        });
+                    }
                 }
-                if pending_len != 0 {
-                    self.state.splice(next.len()..next.len(), pending_len);
-                }
-                if revision != self.revision || pending_rev != self.pending_rev {
+
+                if layout_revision != self.layout_revision {
                     self.state.remeasure();
+                } else if pending_rev != self.pending_rev && pending_len != 0 {
+                    self.state.remeasure_items(next.len()..new_tail_end);
                 }
             }
             _ => {
                 self.state.reset(next.len() + pending_len);
-                self.state.set_follow_mode(gpui::FollowMode::Tail);
+                if !was_following && binding_epoch == self.binding_epoch {
+                    if let Some(anchor) = reader_anchor
+                        && let Some((new_ix, keep_offset)) =
+                            resolve_reader_anchor(next, &anchor, true)
+                    {
+                        let desired_offset = if keep_offset {
+                            anchor.offset_in_item
+                        } else {
+                            gpui::px(0.)
+                        };
+                        self.state.scroll_to(gpui::ListOffset {
+                            item_ix: new_ix,
+                            offset_in_item: desired_offset,
+                        });
+                    } else if !next.is_empty() {
+                        self.state.scroll_to(gpui::ListOffset {
+                            item_ix: old_top.item_ix.min(next.len() - 1),
+                            offset_in_item: gpui::px(0.),
+                        });
+                    } else {
+                        self.state.pause_following_tail();
+                    }
+                } else {
+                    self.state.set_follow_mode(gpui::FollowMode::Tail);
+                }
             }
         }
         self.feed = Arc::clone(feed);
         self.pending_len = pending_len;
         self.pending_rev = pending_rev;
-        self.revision = revision;
+        self.layout_revision = layout_revision;
         self.epoch = epoch;
+        self.binding_epoch = binding_epoch;
         self.state.clone()
     }
 }
@@ -4920,14 +5335,19 @@ impl Shell {
         );
         // CHAT-9: Only force a binding reset when not already bound to the exact same transcript
         // (or when explicitly resetting/replacing). When `log.items` is already populated on the
-        // same binding, preserve `queued_prompts` across the tail refresh without duplicating rows.
-        let (need_binding_clear, preserve_queued) = {
+        // same binding, preserve `queued_prompts` and `binding_epoch` across the tail refresh
+        // without duplicating rows or snapping scrolled-up readers to the bottom.
+        let (need_binding_clear, preserve_queued, saved_binding_epoch) = {
             let log = self.chat.logs.entry(key.clone()).or_default();
             let same_bound = log.bound
                 && log.binding == incoming_binding
                 && !page.snapshot.reset
                 && !log.replace_on_next_poll;
-            (!same_bound || !log.items.is_empty(), same_bound)
+            (
+                !same_bound || !log.items.is_empty(),
+                same_bound,
+                same_bound.then_some(log.binding_epoch),
+            )
         };
         let saved_queued = if preserve_queued && incoming_bound {
             self.chat
@@ -4966,6 +5386,11 @@ impl Shell {
             now,
         );
         let log = self.chat.logs.entry(key.clone()).or_default();
+        if let Some(binding_epoch) = saved_binding_epoch
+            && incoming_bound
+        {
+            log.binding_epoch = binding_epoch;
+        }
         if !saved_queued.is_empty() && log.queued_prompts.is_empty() {
             log.queued_prompts = saved_queued;
         }
@@ -5182,11 +5607,25 @@ impl Shell {
         if initial_bind || reset || !snap.items.is_empty() {
             log.revision = log.revision.wrapping_add(1);
         }
+        let prev_binding_epoch = log.binding_epoch;
         if reset {
             log.reset_transcript();
             self.chat.open_memory_notes.retain(|(k, _)| k != &key);
             let new_epoch = log.epoch;
-            let same_binding = prev_binding == binding;
+            let same_binding = prev_bound
+                && snap.bound
+                && same_host
+                && prev_binding == binding
+                && !replace_carried;
+            if same_binding {
+                log.binding_epoch = prev_binding_epoch;
+                if !snap.items.is_empty() {
+                    // Bound same-binding reset already populated the replacement transcript;
+                    // keep `seeded = true` so the next poll does not fire `apply_chat_tail`
+                    // and wipe/reset the log a second time.
+                    log.seeded = true;
+                }
+            }
             // P0-1: Always migrate active pending epochs across resets (including intermediate
             // `!snap.bound` polls) so pending prompts are never orphaned when `log.epoch` bumps.
             if let Some(entries) = self.chat.pending_prompts.get_mut(&key) {
@@ -8715,9 +9154,6 @@ impl Shell {
             .insert((key.clone(), pending_id), origin_epoch);
         self.record_pending_origin_meta(key, pending_id, false);
         self.chat.pending_revision = self.chat.pending_revision.wrapping_add(1);
-        if let Some(list) = self.chat.lists.get_mut(&(pane, session)) {
-            list.state.set_follow_mode(gpui::FollowMode::Tail);
-        }
         self.dispatch_pending_chat_prompt(
             PendingDispatch {
                 key: key.clone(),

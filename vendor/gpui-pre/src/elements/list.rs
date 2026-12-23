@@ -895,6 +895,28 @@ impl StateInner {
         scroll_top.item_ix..cursor.start().count + 1
     }
 
+    /// Returns `(item_ix, cumulative_height_before_item)` for the first item at or
+    /// after `from_ix` whose height is unknown (`ListItem::Unmeasured { size_hint: None, .. }`).
+    fn first_unknown_height_from(&self, from_ix: usize) -> Option<(usize, Pixels)> {
+        let mut cursor = self.items.cursor::<ListItemSummary>(());
+        cursor.seek(&Count(from_ix), Bias::Right);
+        let prefix_count = cursor.start().count;
+        let prefix_height = cursor.start().height;
+        let suffix = cursor.suffix();
+        if !suffix.summary().has_unknown_height {
+            return None;
+        }
+        let mut filter_cursor =
+            suffix.filter::<_, ListItemSummary>((), |summary| summary.has_unknown_height);
+        filter_cursor.next();
+        filter_cursor.item()?;
+        let rel_start = filter_cursor.start();
+        Some((
+            prefix_count + rel_start.count,
+            prefix_height + rel_start.height,
+        ))
+    }
+
     fn scroll(
         &mut self,
         scroll_top: &ListOffset,
@@ -913,11 +935,38 @@ impl StateInner {
         let padding = self.last_padding.unwrap_or_default();
         let scroll_max =
             (self.items.summary().height + padding.top + padding.bottom - height).max(px(0.));
-        let new_scroll_top = (self.scroll_top(scroll_top) - delta.y)
-            .max(px(0.))
-            .min(scroll_max);
+        let current_y = self.scroll_top(scroll_top);
+        let trailing_unknown = self.first_unknown_height_from(scroll_top.item_ix);
+        let new_scroll_top = if let Some((_, unknown_y)) = trailing_unknown {
+            // Trailing items below the viewport still have unknown (0px) height, so
+            // `scroll_max` is artificially small. Cap movement at `unknown_y` instead of
+            // clamping to `scroll_max` or jumping to the end of the list.
+            (current_y - delta.y).max(px(0.)).min(unknown_y)
+        } else {
+            (current_y - delta.y).max(px(0.)).min(scroll_max)
+        };
 
-        if self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max {
+        if let Some((first_unknown_ix, unknown_y)) = trailing_unknown {
+            let next_scroll_top = if new_scroll_top >= unknown_y {
+                // Stop at the first unmeasured trailing item so the next layout
+                // measures it incrementally instead of `Bias::Right` skipping past
+                // all 0px trailing items to `count`.
+                ListOffset {
+                    item_ix: first_unknown_ix,
+                    offset_in_item: px(0.),
+                }
+            } else {
+                let (start, ..) =
+                    self.items
+                        .find::<ListItemSummary, _>((), &Height(new_scroll_top), Bias::Right);
+                ListOffset {
+                    item_ix: start.count,
+                    offset_in_item: new_scroll_top - start.height,
+                }
+            };
+            self.rebase_pending_scroll(next_scroll_top);
+            self.logical_scroll_top = Some(next_scroll_top);
+        } else if self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max {
             self.pending_scroll = None;
             self.logical_scroll_top = None;
         } else {
@@ -937,7 +986,10 @@ impl StateInner {
 
         if delta.y > px(0.) {
             self.follow_state.stop_following();
-        } else if delta.y < px(0.) && new_scroll_top >= scroll_max - px(1.0) {
+        } else if trailing_unknown.is_none()
+            && delta.y < px(0.)
+            && new_scroll_top >= scroll_max - px(1.0)
+        {
             self.follow_state.start_following();
         }
 
@@ -1209,13 +1261,19 @@ impl StateInner {
 
         // If follow_tail mode is on but the user scrolled away
         // (is_following is false), check whether the current scroll
-        // position has returned to the bottom.
+        // position has returned to the bottom. Never re-engage while
+        // unmeasured items remain below the laid-out range.
         if self.follow_state.has_stopped_following() {
-            let padding = self.last_padding.unwrap_or_default();
-            let total_height = self.items.summary().height + padding.top + padding.bottom;
-            let scroll_offset = self.scroll_top(&scroll_top);
-            if scroll_offset + available_height >= total_height - px(1.0) {
-                self.follow_state.start_following();
+            let total_count = self.items.summary().count;
+            if measured_range.end >= total_count
+                && self.first_unknown_height_from(scroll_top.item_ix).is_none()
+            {
+                let padding = self.last_padding.unwrap_or_default();
+                let total_height = self.items.summary().height + padding.top + padding.bottom;
+                let scroll_offset = self.scroll_top(&scroll_top);
+                if scroll_offset + available_height >= total_height - px(1.0) {
+                    self.follow_state.start_following();
+                }
             }
         }
 
@@ -1542,14 +1600,16 @@ impl Element for List {
 
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
-        // If the width of the list has changed, invalidate all cached item heights
+        // If the width of the list has changed, mark cached items unmeasured
+        // while keeping previous heights as `size_hint` so off-screen items
+        // do not collapse to 0px before they are re-laid out.
         if state
             .last_layout_bounds
             .is_none_or(|last_bounds| last_bounds.size.width != bounds.size.width)
         {
             let new_items = SumTree::from_iter(
                 state.items.iter().map(|item| ListItem::Unmeasured {
-                    size_hint: None,
+                    size_hint: item.size_hint(),
                     focus_handle: item.focus_handle(),
                 }),
                 (),
