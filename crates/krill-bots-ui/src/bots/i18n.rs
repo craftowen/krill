@@ -49,11 +49,26 @@ pub(super) const RUNTIME_MODEL_RESTART_NOTICE: BotCopy = BotCopy {
 };
 
 pub(super) const RUNTIME_SESSION_RESTARTED_NOTICE: BotCopy = BotCopy {
-    ko: "변경한 모델·추론 설정으로 세션을 재시작했습니다(대화 유지).",
-    en: "Session restarted with updated model/effort (chat history preserved).",
+    ko: "변경한 모델과 추론 설정으로 세션을 재시작했습니다(대화 유지).",
+    en: "Session restarted with updated model and effort (chat history preserved).",
+};
+
+pub(super) const RUNTIME_LIVE_UPDATED_NOTICE: BotCopy = BotCopy {
+    ko: "변경한 모델과 추론 설정을 대화에 바로 반영했습니다.",
+    en: "Updated model and effort applied directly to the chat.",
+};
+
+pub(super) const RUNTIME_AGENT_SWITCHED_NOTICE: BotCopy = BotCopy {
+    ko: "에이전트 변경을 반영했습니다. 기존 대화 기록은 그대로 유지됩니다.",
+    en: "Agent updated in place. Existing chat history is preserved.",
+};
+
+pub(super) const RUNTIME_SWITCH_STAGED_NOTICE: BotCopy = BotCopy {
+    ko: "현재 턴이 끝나면 변경한 설정이 자동으로 반영됩니다.",
+    en: "Updated settings will apply automatically after the current turn finishes.",
 };
 
 pub(super) const RUNTIME_SESSION_RESET_NOTICE: BotCopy = BotCopy {
-    ko: "런타임 또는 연결된 프로젝트가 변경되어 활성 봇 세션이 초기화되었습니다. 다음 메시지부터 새 설정으로 시작합니다.",
-    en: "Runtime or linked project changed; the active bot session was reset and will start with the new settings on the next message.",
+    ko: "연결된 프로젝트가 변경되어 활성 봇 세션이 초기화되었습니다. 다음 메시지부터 새 설정으로 시작합니다.",
+    en: "Linked project changed; the active bot session was reset and will start with the new settings on the next message.",
 };

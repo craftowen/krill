@@ -33,11 +33,17 @@ pub(super) fn schedule_edit_heading() -> &'static str {
 /// Non-blocking notice shown in Bot Settings after runtime/model/workspace changes (`D-05`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RuntimeChangeNotice {
-    /// Model or effort changed while a Home session is actively working; user can restart when ready.
+    /// Model or effort changed on a structured or at-rest bot and applied immediately without restart.
+    LiveUpdated,
+    /// Agent runtime changed in place without losing existing chat history.
+    AgentSwitchedInPlace,
+    /// Agent, model, or effort change was staged for the next turn because a turn is currently running.
+    SwitchStaged,
+    /// Model or effort changed while a legacy PTY Home session is actively working; user can restart when ready.
     ModelOrEffortPendingRestart,
-    /// Model or effort changed and the idle Home session was restarted with `--resume`.
+    /// Model or effort changed and the idle legacy PTY Home session was restarted with `--resume`.
     SessionRestarted,
-    /// Agent runtime or linked project changed, resetting the active bot session.
+    /// Linked project changed, resetting the active bot session.
     SessionReset,
 }
 
@@ -768,14 +774,27 @@ impl View {
                         if same_bot {
                             this.settings.sync_from_bot(&updated);
                         }
-                        if provider_changed || workspace_changed {
-                            if provider_changed && same_bot {
-                                this.settings.agent_models = None;
-                                this.settings.models_error = None;
-                                this.settings.models_loading_for = None;
-                                this.settings.models_task = None;
-                            }
+                        if provider_changed && same_bot {
+                            this.settings.agent_models = None;
+                            this.settings.models_error = None;
+                            this.settings.models_loading_for = None;
+                            this.settings.models_task = None;
+                        }
+                        if workspace_changed {
                             this.bot_sessions.retain(|s| s.bot_id != updated.id);
+                        } else if provider_changed {
+                            let next_agent =
+                                krill_proto::agent::canonical_id(&updated.agent_id).to_owned();
+                            for sess in &mut this.bot_sessions {
+                                if sess.bot_id == updated.id {
+                                    if sess.working {
+                                        sess.staged_agent_id = Some(next_agent.clone());
+                                    } else {
+                                        sess.active_agent_id = Some(next_agent.clone());
+                                        sess.staged_agent_id = None;
+                                    }
+                                }
+                            }
                         }
                         this.upsert_bot_config(updated);
                         this.emit_badge(cx);

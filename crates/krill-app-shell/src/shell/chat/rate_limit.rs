@@ -787,6 +787,17 @@ impl Shell {
         self.chat.auto_continue.remove(&from_key);
         self.chat.auto_continue_declined.remove(&from_key);
         self.chat.auto_continue_declined.remove(&to_key);
+        self.chat.bot_chat_states.remove(&from_key);
+        self.chat.bot_state_tasks.remove(&from_key);
+        self.chat.bot_agent_switch_tasks.remove(&from_key);
+        self.chat.bot_agent_switch_pending.remove(&from_key);
+        self.chat.bot_takeover_tasks.remove(&from_key);
+        self.chat.bot_takeover_busy.remove(&from_key);
+        self.chat.bot_structured_prompt_tasks.remove(&from_key);
+        self.chat.bot_structured_prompt_pending.remove(&from_key);
+        self.chat
+            .bot_structured_prompt_selected
+            .retain(|(k, _), _| k != &from_key);
         let hk = host_key(host);
         if self
             .chat
