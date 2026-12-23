@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -24,10 +24,55 @@ use rusqlite::{Connection, OptionalExtension as _, params};
 
 use crate::session::lock;
 
-const CURRENT_DB_VERSION: i64 = 2;
+const CURRENT_DB_VERSION: i64 = 3;
 const DEFAULT_PAGE_LIMIT: usize = 50;
 const MAX_PAGE_LIMIT: usize = 200;
 static ITEM_UID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Error message returned when a bot transitions an item to `NeedsYou` without valid quick-reply choices.
+pub const BOT_NEEDS_YOU_VALIDATION_ERR: &str = "needs_you requires at least one --ask question with at least 2 --option choices (e.g. --ask \"...?\" --option \"Choice A\" --option \"Choice B\")";
+
+/// Validates that bot-authored `NeedsYou` asks include at least one decision question with
+/// at least 2 non-empty selectable options and an in-bounds `recommended` index.
+pub fn validate_bot_needs_you_decisions(decisions: &[BotItemDecision]) -> io::Result<()> {
+    if decisions.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            BOT_NEEDS_YOU_VALIDATION_ERR,
+        ));
+    }
+    for decision in decisions {
+        if decision.question.trim().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                BOT_NEEDS_YOU_VALIDATION_ERR,
+            ));
+        }
+        let valid_options = decision
+            .options
+            .iter()
+            .filter(|opt| !opt.trim().is_empty())
+            .count();
+        if decision.options.len() < 2 || valid_options != decision.options.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                BOT_NEEDS_YOU_VALIDATION_ERR,
+            ));
+        }
+        if let Some(rec) = decision.recommended
+            && rec >= decision.options.len()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "recommended option index {rec} is out of bounds for {} options",
+                    decision.options.len()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Status or virtual bucket filter for paginated bot item queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +128,61 @@ impl fmt::Debug for BotItemsStore {
 }
 
 impl BotItemsStore {
+    /// Records the external conversation `link_id` where an item originated.
+    pub fn set_origin_link(&self, item_uid: &str, link_id: &str) -> io::Result<()> {
+        let trimmed = link_id.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE items SET origin_link_id = ?1 WHERE uid = ?2",
+                params![trimmed, item_uid],
+            )
+            .map_err(sql_err)?;
+            Ok(())
+        })
+    }
+
+    /// Reads `(origin_link_id, origin_card_ts)` for `item_uid`.
+    pub fn get_origin_link_and_card(
+        &self,
+        item_uid: &str,
+    ) -> io::Result<(Option<String>, Option<String>)> {
+        self.with_conn(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT origin_link_id, origin_card_ts FROM items WHERE uid = ?1",
+                    params![item_uid],
+                    |row| {
+                        Ok((
+                            row.get::<_, Option<String>>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(sql_err)?;
+            Ok(row.unwrap_or((None, None)))
+        })
+    }
+
+    /// Records the Slack Block Kit card timestamp (`ts`) posted for `item_uid`.
+    pub fn set_origin_card_ts(&self, item_uid: &str, card_ts: &str) -> io::Result<()> {
+        let trimmed = card_ts.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE items SET origin_card_ts = ?1 WHERE uid = ?2",
+                params![trimmed, item_uid],
+            )
+            .map_err(sql_err)?;
+            Ok(())
+        })
+    }
+
     /// Creates a lazy handle pointing at `db_path`. Opens zero connections until first query.
     #[must_use]
     pub fn new(db_path: PathBuf) -> Self {
@@ -90,6 +190,15 @@ impl BotItemsStore {
             db_path,
             conn: Mutex::new(None),
         }
+    }
+
+    /// Returns `(db_path, total_changes)` for O(1) cache validation without opening SQLite.
+    #[must_use]
+    pub fn cache_stamp(&self) -> (&Path, u64) {
+        let changes = lock(&self.conn)
+            .as_ref()
+            .map_or(0, Connection::total_changes);
+        (&self.db_path, changes)
     }
 
     /// Returns `true` if a SQLite connection is currently open.
@@ -444,6 +553,9 @@ impl BotItemsStore {
         } else {
             BotItemStatus::Planned
         });
+        if matches!(actor, BotItemActor::Bot { .. }) && status == BotItemStatus::NeedsYou {
+            validate_bot_needs_you_decisions(decisions)?;
+        }
         let (waiting_reason, waiting_since_ms) = if status == BotItemStatus::Waiting {
             let raw = params_in.waiting_reason.as_deref().ok_or_else(|| {
                 io::Error::new(
@@ -709,6 +821,11 @@ impl BotItemsStore {
             } else {
                 None
             });
+            if matches!(actor, BotItemActor::Bot { .. })
+                && (requested_status == Some(BotItemStatus::NeedsYou) || has_decisions)
+            {
+                validate_bot_needs_you_decisions(&params_in.decisions)?;
+            }
             let status_changed = requested_status.filter(|&s| s != prev_status);
             let effective_status = status_changed.unwrap_or(prev_status);
             if !effective_status.is_open()
@@ -1760,6 +1877,8 @@ fn open_and_migrate(path: &PathBuf) -> io::Result<Connection> {
              answer_id TEXT,\n\
              waiting_reason TEXT,\n\
              waiting_since_ms INTEGER,\n\
+             origin_link_id TEXT,\n\
+             origin_card_ts TEXT,\n\
              UNIQUE(owner_bot_id, number)\n\
          );\n\
          CREATE INDEX IF NOT EXISTS idx_items_bot_status ON items(owner_bot_id, status);\n\
@@ -1798,10 +1917,11 @@ fn open_and_migrate(path: &PathBuf) -> io::Result<Connection> {
     if user_version < CURRENT_DB_VERSION {
         ensure_items_v1_columns(&conn)?;
         ensure_items_v2_columns(&conn)?;
+        ensure_items_v3_columns(&conn)?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_items_mail_state ON items(owner_bot_id, mail_state);\n\
              CREATE INDEX IF NOT EXISTS idx_items_request_id ON items(request_id);\n\
-             PRAGMA user_version = 2;",
+             PRAGMA user_version = 3;",
         )
         .map_err(sql_err)?;
     }
@@ -1813,6 +1933,26 @@ fn open_and_migrate(path: &PathBuf) -> io::Result<Connection> {
     }
 
     Ok(conn)
+}
+
+fn ensure_items_v3_columns(conn: &Connection) -> io::Result<()> {
+    let mut existing = std::collections::HashSet::new();
+    let mut stmt = conn.prepare("PRAGMA table_info(items)").map_err(sql_err)?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(sql_err)?;
+    for row in rows {
+        existing.insert(row.map_err(sql_err)?);
+    }
+    drop(stmt);
+
+    for (col, ty) in [("origin_link_id", "TEXT"), ("origin_card_ts", "TEXT")] {
+        if !existing.contains(col) {
+            conn.execute(&format!("ALTER TABLE items ADD COLUMN {col} {ty}"), [])
+                .map_err(sql_err)?;
+        }
+    }
+    Ok(())
 }
 
 fn ensure_items_v1_columns(conn: &Connection) -> io::Result<()> {
@@ -2793,7 +2933,7 @@ mod tests {
         let owner = BotItemActor::Owner { device: None };
 
         let item_a = store
-            .create_item(
+            .create_item_with_ask(
                 &CreateBotItemParams {
                     bot_id: bot_a.clone(),
                     title: "Deploy prod?".to_owned(),
@@ -2803,6 +2943,13 @@ mod tests {
                     links: vec![],
                     waiting_reason: None,
                 },
+                None,
+                &[BotItemDecision {
+                    question: "Deploy prod?".to_owned(),
+                    options: vec!["Yes".to_owned(), "No".to_owned()],
+                    recommended: Some(0),
+                    multi: false,
+                }],
                 &bot_actor,
                 1_000,
             )
@@ -3090,7 +3237,7 @@ mod tests {
                     title: "Release rollout".to_owned(),
                     description: None,
                     done_means: Some("Rollout plan confirmed".to_owned()),
-                    status: Some(BotItemStatus::NeedsYou),
+                    status: Some(BotItemStatus::Planned),
                     links: Vec::new(),
                     waiting_reason: None,
                 },
@@ -3251,7 +3398,7 @@ mod tests {
         assert_eq!(legacy_ev.decisions[0].question, "Legacy?");
         assert!(!legacy_ev.decisions[0].multi);
 
-        // Text-only needs_you item (no decisions) answered via answer_item wakes bot and moves to Working.
+        // Text-only needs_you item (no decisions, owner/legacy back-compat) answered via answer_item wakes bot and moves to Working.
         let text_only = store
             .create_item(
                 &CreateBotItemParams {
@@ -3263,7 +3410,7 @@ mod tests {
                     links: Vec::new(),
                     waiting_reason: None,
                 },
-                &bot_actor,
+                &owner,
                 3_000,
             )
             .unwrap();
@@ -3302,7 +3449,7 @@ mod tests {
                     title: "Sequential multi-decision".to_owned(),
                     description: None,
                     done_means: None,
-                    status: Some(BotItemStatus::NeedsYou),
+                    status: Some(BotItemStatus::Planned),
                     links: Vec::new(),
                     waiting_reason: None,
                 },
@@ -3393,7 +3540,7 @@ mod tests {
                     title: "Markdown multi-decision".to_owned(),
                     description: None,
                     done_means: None,
-                    status: Some(BotItemStatus::NeedsYou),
+                    status: Some(BotItemStatus::Planned),
                     links: Vec::new(),
                     waiting_reason: None,
                 },
@@ -3525,7 +3672,7 @@ mod tests {
                     title: "Historical raw markdown".to_owned(),
                     description: None,
                     done_means: None,
-                    status: Some(BotItemStatus::NeedsYou),
+                    status: Some(BotItemStatus::Planned),
                     links: Vec::new(),
                     waiting_reason: None,
                 },
@@ -3813,7 +3960,7 @@ mod tests {
 
         // Guardrail: NeedsYou item refuses moving directly to Waiting.
         let needs_you = store
-            .create_item(
+            .create_item_with_ask(
                 &CreateBotItemParams {
                     bot_id: bot,
                     title: "Approve rollout".to_owned(),
@@ -3823,6 +3970,13 @@ mod tests {
                     links: Vec::new(),
                     waiting_reason: None,
                 },
+                None,
+                &[BotItemDecision {
+                    question: "Approve rollout?".to_owned(),
+                    options: vec!["Approve".to_owned(), "Hold".to_owned()],
+                    recommended: Some(0),
+                    multi: false,
+                }],
                 &bot_actor,
                 4_000,
             )
@@ -4358,7 +4512,7 @@ mod tests {
 
     fn needs_you_item(store: &BotItemsStore, bot: &BotId, actor: &BotItemActor) -> BotItem {
         store
-            .create_item(
+            .create_item_with_ask(
                 &CreateBotItemParams {
                     bot_id: bot.clone(),
                     title: "Pick a deploy window".to_owned(),
@@ -4368,6 +4522,13 @@ mod tests {
                     links: Vec::new(),
                     waiting_reason: None,
                 },
+                None,
+                &[BotItemDecision {
+                    question: "Pick a deploy window?".to_owned(),
+                    options: vec!["Now".to_owned(), "Tonight".to_owned()],
+                    recommended: Some(0),
+                    multi: false,
+                }],
                 actor,
                 1_000,
             )
@@ -4737,9 +4898,9 @@ mod tests {
             .unwrap_err();
         assert_eq!(stale_err.kind(), io::ErrorKind::InvalidInput);
 
-        // 3. Re-enter NeedsYou with a plain-text question (no decisions): option_index must STILL
-        //    fail instead of resolving the earlier settled decision's options.
-        store
+        // 3. Re-enter NeedsYou with a plain-text question (no decisions): bot is now blocked by
+        //    hard P3 validation, whereas owner/system bare NeedsYou still refuses option_index.
+        let bot_bare_err = store
             .update_item(
                 &UpdateBotItemParams {
                     item_id: item.uid.clone(),
@@ -4754,6 +4915,26 @@ mod tests {
                     waiting_reason: None,
                 },
                 &bot_actor,
+                4_000,
+            )
+            .unwrap_err();
+        assert_eq!(bot_bare_err.kind(), io::ErrorKind::InvalidInput);
+
+        store
+            .update_item(
+                &UpdateBotItemParams {
+                    item_id: item.uid.clone(),
+                    title: None,
+                    description: None,
+                    done_means: None,
+                    status: Some(BotItemStatus::NeedsYou),
+                    comment: Some("Plain-text question without buttons?".to_owned()),
+                    decisions: Vec::new(),
+                    close_note: None,
+                    snoozed_until_ms: FieldPatch::Unchanged,
+                    waiting_reason: None,
+                },
+                &owner,
                 4_000,
             )
             .unwrap();
@@ -4783,6 +4964,152 @@ mod tests {
             )
             .unwrap();
         assert_eq!(mail_state(&store, &item.uid).as_deref(), Some("answered"));
+
+        store.shutdown();
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn p3_needs_you_hard_validation_blocks_bare_bot_and_exempts_owner_system() {
+        let (dir, db) = temp_db("p3-needs-you-val");
+        let store = BotItemsStore::new(db);
+        let bot_id = BotId::new("bot-p3").unwrap();
+        let bot_actor = BotItemActor::Bot {
+            bot_id: bot_id.clone(),
+            session_id: Some(krill_proto::SessionId(1)),
+        };
+        let owner = BotItemActor::Owner {
+            device: Some("desktop".to_owned()),
+        };
+        let system = BotItemActor::System {
+            reason: "github-poller".to_owned(),
+        };
+
+        // Bot bare NeedsYou rejected on create.
+        let err = store
+            .create_item(
+                &CreateBotItemParams {
+                    bot_id: bot_id.clone(),
+                    title: "Need decision".to_owned(),
+                    description: None,
+                    done_means: None,
+                    status: Some(BotItemStatus::NeedsYou),
+                    links: Vec::new(),
+                    waiting_reason: None,
+                },
+                &bot_actor,
+                1_000,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(err.to_string(), BOT_NEEDS_YOU_VALIDATION_ERR);
+
+        // Bot 1-option decision rejected.
+        let one_opt = BotItemDecision {
+            question: "Deploy?".to_owned(),
+            options: vec!["Yes".to_owned()],
+            recommended: None,
+            multi: false,
+        };
+        assert!(validate_bot_needs_you_decisions(&[one_opt]).is_err());
+
+        // Out-of-bounds recommended rejected.
+        let oob = BotItemDecision {
+            question: "Deploy?".to_owned(),
+            options: vec!["Yes".to_owned(), "No".to_owned()],
+            recommended: Some(2),
+            multi: false,
+        };
+        assert!(validate_bot_needs_you_decisions(&[oob]).is_err());
+
+        // Owner and System bare NeedsYou remain exempt.
+        let owner_item = store
+            .create_item(
+                &CreateBotItemParams {
+                    bot_id: bot_id.clone(),
+                    title: "Owner bare".to_owned(),
+                    description: None,
+                    done_means: None,
+                    status: Some(BotItemStatus::NeedsYou),
+                    links: Vec::new(),
+                    waiting_reason: None,
+                },
+                &owner,
+                1_100,
+            )
+            .unwrap();
+        assert_eq!(owner_item.status, BotItemStatus::NeedsYou);
+
+        let sys_item = store
+            .create_item(
+                &CreateBotItemParams {
+                    bot_id: bot_id.clone(),
+                    title: "System bare".to_owned(),
+                    description: None,
+                    done_means: None,
+                    status: Some(BotItemStatus::NeedsYou),
+                    links: Vec::new(),
+                    waiting_reason: None,
+                },
+                &system,
+                1_200,
+            )
+            .unwrap();
+        assert_eq!(sys_item.status, BotItemStatus::NeedsYou);
+
+        // Bot valid 2-option NeedsYou succeeds, and metadata/comment edit without status/decisions succeeds.
+        let valid = store
+            .create_item_with_ask(
+                &CreateBotItemParams {
+                    bot_id: bot_id.clone(),
+                    title: "Valid ask".to_owned(),
+                    description: None,
+                    done_means: None,
+                    status: Some(BotItemStatus::NeedsYou),
+                    links: Vec::new(),
+                    waiting_reason: None,
+                },
+                Some("Context"),
+                &[BotItemDecision {
+                    question: "Ship now?".to_owned(),
+                    options: vec!["Ship".to_owned(), "Wait".to_owned()],
+                    recommended: Some(0),
+                    multi: false,
+                }],
+                &bot_actor,
+                1_300,
+            )
+            .unwrap();
+        assert_eq!(valid.status, BotItemStatus::NeedsYou);
+
+        let edited = store
+            .update_item(
+                &UpdateBotItemParams {
+                    item_id: valid.uid.clone(),
+                    title: Some("Valid ask (updated)".to_owned()),
+                    description: None,
+                    done_means: None,
+                    status: None,
+                    comment: Some("Additional context note".to_owned()),
+                    decisions: Vec::new(),
+                    close_note: None,
+                    snoozed_until_ms: FieldPatch::Unchanged,
+                    waiting_reason: None,
+                },
+                &bot_actor,
+                1_400,
+            )
+            .unwrap();
+        assert_eq!(edited.title, "Valid ask (updated)");
+
+        // Origin link and Slack card ts persistence roundtrip.
+        store.set_origin_link(&valid.uid, "link-slack-1").unwrap();
+        store
+            .set_origin_card_ts(&valid.uid, "1700000000.123456")
+            .unwrap();
+        let (lid, cts) = store.get_origin_link_and_card(&valid.uid).unwrap();
+        assert_eq!(lid.as_deref(), Some("link-slack-1"));
+        assert_eq!(cts.as_deref(), Some("1700000000.123456"));
 
         store.shutdown();
         fs::remove_dir_all(&dir).ok();

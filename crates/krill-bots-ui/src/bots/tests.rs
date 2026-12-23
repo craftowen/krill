@@ -255,6 +255,8 @@ fn make_mock_rpc(state: Arc<Mutex<MockState>>) -> BotRpcCall {
                     created_at_ms: 1_700_000_000_000,
                     kind: krill_proto::bots::BotSessionKind::Home,
                     last_error: None,
+                    last_message: None,
+                    last_activity_at_ms: 0,
                 });
                 Ok(BotRpcResponse::SessionStarted {
                     bot_id: bot_id.clone(),
@@ -1408,6 +1410,8 @@ fn v2_groups_settings_memory_undo_decisions_and_connectors(cx: &mut TestAppConte
         created_at_ms: 1_700_000_000_000,
         kind: krill_proto::bots::BotSessionKind::Home,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     });
 
     let state = Arc::new(Mutex::new(mock));
@@ -1779,6 +1783,44 @@ fn new_bot_dialog_lists_the_agents_own_models_and_launches_the_pick(cx: &mut Tes
     vcx.run_until_parked();
     let claude = ids(vcx);
     assert!(claude.contains(&"fable".to_owned()) && !claude.contains(&"opus[1m]".to_owned()));
+    assert!(
+        vcx.update(|_, cx| {
+            dialog
+                .read(cx)
+                .model_choices()
+                .iter()
+                .any(|m| m.id == "opus" && m.label == "Opus 5.6")
+        }),
+        "custom-only discovered list retains builtin Opus 5.6 native alias"
+    );
+
+    // An updated krilld reporting native Claude aliases drives dynamic labels (Opus 5.6 / future Opus 5.7).
+    state.lock().unwrap().agent_models.insert(
+        "claude".to_owned(),
+        BotAgentModels {
+            models: vec![
+                model("opus", "Opus 5.7"),
+                model("fable", "Fable 5.2"),
+                model("sonnet", "Sonnet 5.7"),
+                model("haiku", "Haiku 5.5"),
+            ],
+            reason: None,
+        },
+    );
+    vcx.update(|_, cx| dialog.update(cx, |d, cx| d.set_runtime("codex", cx)));
+    vcx.run_until_parked();
+    vcx.update(|_, cx| dialog.update(cx, |d, cx| d.set_runtime("claude", cx)));
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(|_, cx| {
+            dialog
+                .read(cx)
+                .model_choices()
+                .iter()
+                .any(|m| m.id == "opus" && m.label == "Opus 5.7")
+        }),
+        "dynamic Claude catalog with native aliases overrides static fallback"
+    );
 
     // A daemon that predates the request keeps the built-in list, without a notice.
     vcx.update(|_, cx| dialog.update(cx, |d, cx| d.set_runtime("codex", cx)));
@@ -2237,6 +2279,9 @@ fn home_panel_selects_rows_steps_items_and_lists_asks(cx: &mut TestAppContext) {
         prompt: "triage".to_owned(),
         enabled: true,
         timezone: None,
+        once: false,
+        run_at_ms: None,
+        last_fired_ms: None,
     });
     mock.bots.push(bot);
     for (uid, n, status) in [
@@ -2274,6 +2319,8 @@ fn home_panel_selects_rows_steps_items_and_lists_asks(cx: &mut TestAppContext) {
         created_at_ms: now,
         kind: krill_proto::bots::BotSessionKind::Home,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     });
     mock.upcoming = Some(krill_proto::bots::BotUpcoming {
         look_around_next_ms: Some(now + 3_600_000),
@@ -3029,6 +3076,8 @@ fn switching_bot_provider_in_settings_refreshes_models_and_clears_old_sessions(
         created_at_ms: 1_000,
         kind: krill_proto::bots::BotSessionKind::Home,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     });
     mock.agent_models.insert(
         "agy".to_owned(),
@@ -3151,6 +3200,9 @@ fn bot_refusal_text_and_automation_rows_surface_specific_reasons() {
         prompt: "Triage issues".to_owned(),
         enabled: true,
         timezone: None,
+        once: false,
+        run_at_ms: None,
+        last_fired_ms: None,
     });
     let up = BotUpcoming {
         schedules: vec![BotScheduleUpcoming {
@@ -4779,6 +4831,8 @@ fn start_bot_chat_prefers_live_home_chat_over_earlier_linked_session(cx: &mut Te
         created_at_ms: 1_700_000_001_000,
         kind: krill_proto::bots::BotSessionKind::External,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     };
     let older_home_session = BotSessionSummary {
         session_id: SessionId(202),
@@ -4791,6 +4845,8 @@ fn start_bot_chat_prefers_live_home_chat_over_earlier_linked_session(cx: &mut Te
         created_at_ms: 1_700_000_002_000,
         kind: krill_proto::bots::BotSessionKind::Home,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     };
     let newest_home_session = BotSessionSummary {
         session_id: SessionId(303),
@@ -4803,6 +4859,8 @@ fn start_bot_chat_prefers_live_home_chat_over_earlier_linked_session(cx: &mut Te
         created_at_ms: 1_700_000_005_000,
         kind: krill_proto::bots::BotSessionKind::Home,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     };
     let state = Arc::new(Mutex::new(MockState {
         bots: vec![bot.clone()],
@@ -5139,13 +5197,23 @@ fn bots_4_and_23_korean_template_identity_long_template_edit_and_model_effort_al
     use crate::hosts::HostId;
     use crate::i18n::Language;
 
-    // BOTS-23: effort_options_for_model aligns protocol validation (Claude excludes xhigh),
-    // per-model caps (Haiku & GPT-5.4 Mini cap at high), and agy suffix handling.
+    // BOTS-23: effort_options_for_model aligns protocol validation (Claude Opus/Sonnet/Fable support xhigh),
+    // per-model caps (Haiku & GPT-5.4 Mini cap at high, including versioned `claude-haiku-5-5`), and agy suffix handling.
     let claude_opus = super::rpc::effort_options_for_model("claude", Some("opus"));
-    assert_eq!(claude_opus, vec!["", "low", "medium", "high", "max"]);
-    assert!(!claude_opus.contains(&"xhigh"));
+    assert_eq!(
+        claude_opus,
+        vec!["", "low", "medium", "high", "xhigh", "max"]
+    );
+    assert_eq!(
+        super::rpc::effort_options_for_model("claude", Some("claude-opus-5-6")),
+        vec!["", "low", "medium", "high", "xhigh", "max"]
+    );
     let claude_haiku = super::rpc::effort_options_for_model("claude", Some("haiku"));
     assert_eq!(claude_haiku, vec!["", "low", "medium", "high"]);
+    assert_eq!(
+        super::rpc::effort_options_for_model("claude", Some("claude-haiku-5-5")),
+        vec!["", "low", "medium", "high"]
+    );
     let codex_mini = super::rpc::effort_options_for_model("codex", Some("gpt-5.4-mini"));
     assert_eq!(codex_mini, vec!["", "low", "medium", "high"]);
     assert!(super::rpc::effort_options_for_model("agy", Some("gemini-4-neon")).len() > 1);
@@ -5295,6 +5363,8 @@ fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppCo
         created_at_ms: 9_000,
         kind: krill_proto::bots::BotSessionKind::Home,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     });
     // 2. Worker / linked session -> must skip
     mock.sessions.push(BotSessionSummary {
@@ -5308,6 +5378,8 @@ fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppCo
         created_at_ms: 9_500,
         kind: krill_proto::bots::BotSessionKind::Schedule,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     });
     // 3. Group session (typed Group kind and/or legacy "(group:" label) -> must skip
     mock.sessions.push(BotSessionSummary {
@@ -5321,6 +5393,8 @@ fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppCo
         created_at_ms: 9_800,
         kind: krill_proto::bots::BotSessionKind::Group,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     });
     // 3b. Secondary chat session (typed Chat kind) -> must skip
     mock.sessions.push(BotSessionSummary {
@@ -5334,6 +5408,8 @@ fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppCo
         created_at_ms: 9_900,
         kind: krill_proto::bots::BotSessionKind::Chat,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     });
     // 4. Stale pre-creation session (created_at_ms < bot.created_at_ms) -> must skip
     mock.sessions.push(BotSessionSummary {
@@ -5347,6 +5423,8 @@ fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppCo
         created_at_ms: 1_000,
         kind: krill_proto::bots::BotSessionKind::Home,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     });
     // 5. Real live Home Chat session -> MUST select!
     mock.sessions.push(BotSessionSummary {
@@ -5360,6 +5438,8 @@ fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppCo
         created_at_ms: 6_000,
         kind: krill_proto::bots::BotSessionKind::Home,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     });
 
     let state = Arc::new(Mutex::new(mock));
@@ -6064,6 +6144,8 @@ fn u09_u16_group_panel_walk_order_uses_sessions_and_multi_picks_preserved_on_fai
         created_at_ms: 1_700_000_000_000,
         kind: krill_proto::bots::BotSessionKind::Group,
         last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
     });
 
     // Custom RPC that fails AnswerBotItem to verify U-16 preserves multi_picks on Err.

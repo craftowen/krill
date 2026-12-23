@@ -25,8 +25,11 @@ async function main(){
   await browser('set','viewport','390','844');await browser('open',`http://127.0.0.1:${server.address().port}/`);
   const evaluate=async code=>JSON.parse(await browser('eval',`(async()=>{${code}})()`));
   await browser('wait','--fn','window.feed&&feed.scrollHeight>feed.clientHeight');
-  const before=await evaluate('return metrics();');
+  const before=await evaluate('const hist=document.querySelector(".chat-history"),btns=[...document.querySelectorAll("button")].map(b=>b.textContent.trim());return {...metrics(),hasEarlierBtn:btns.includes("Load earlier messages"),histHidden:!!hist?.hidden,histHeight:hist?hist.getBoundingClientRect().height:0};');
   assert(before.earlier>0,'opening chat prefetches the preceding page before the reader scrolls');
+  assert.equal(before.hasEarlierBtn,false,'mobile chat omits manual Load earlier messages button');
+  assert.equal(before.histHidden,true,'history bar stays hidden when opening chat at latest');
+  assert.equal(before.histHeight,0,'hidden history bar takes zero vertical space');
   await evaluate('window.anchor=feed.children[1];feed.scrollTop=anchor.offsetTop-120;window.anchorTop=anchor.getBoundingClientRect().top;feed.dispatchEvent(new Event("scroll"));return true;');
   await browser('wait','--fn','metrics().first==="m240"');
   const after=await evaluate('return {...metrics(),anchorTop:anchor.getBoundingClientRect().top,expected:anchorTop};');
@@ -174,7 +177,108 @@ async function main(){
   await browser('wait','--fn','document.querySelector(".chat-process-toggle")?.dataset?.expanded==="true"');
   const toggleReopened=await evaluate('return [...document.querySelectorAll(".chat-tool-run")].map(r=>r.open);');
   assert.deepEqual(toggleReopened,[true,true],'second click expands all work runs');
-  console.log('PASS Chromium 390x844 chat prefetch, automatic pagination, stable reader anchor, trusted touch, dictation stability, immediate scroll-to-bottom on submit and bulk work-process toggle');
+  // Mobile 390x844 Bots Hub & Agents list: 16 rows keep >=64px height and scroll instead of squishing inside flex column.
+  await browser('set','viewport','390','844');
+  const listLayout=await evaluate(`
+   view.unmount();
+   const app=document.getElementById("mobile-app");
+   const buildRows=(cls,count)=>Array.from({length:count},(_,i)=>{
+    const b=document.createElement("button");
+    b.type="button";
+    b.className=cls;
+    const av=document.createElement("span");
+    av.className="orca-bot-avatar-wrap";
+    const img=document.createElement("span");
+    img.className="orca-bot-avatar";
+    av.append(img);
+    const main=document.createElement("span");
+    main.className="orca-bot-main";
+    const title=document.createElement("span");
+    title.className="orca-bot-title-row";
+    const name=document.createElement("span");
+    name.className="orca-bot-name";
+    name.textContent="Bot "+(i+1);
+    title.append(name);
+    const sub=document.createElement("span");
+    sub.className="orca-bot-sub-row";
+    const prev=document.createElement("span");
+    prev.className="orca-bot-preview";
+    prev.textContent="Idle";
+    sub.append(prev);
+    main.append(title,sub);
+    b.append(av,main);
+    return b;
+   });
+   app.innerHTML='<div id="route-root"><section class="details bots screen"><header class="page-header title-header"><h1>Bots</h1></header><div class="detail-list bots-list"><div class="inset-group orca-bots-list"></div></div><nav class="tab-bar" style="height:56px;flex:none"></nav></section></div>';
+   const botsList=app.querySelector(".bots-list"),botsCard=app.querySelector(".orca-bots-list");
+   botsCard.append(...buildRows("orca-bot-row",16));
+   await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+   const botRowHeights=[...botsCard.querySelectorAll(".orca-bot-row")].map(n=>Math.round(n.getBoundingClientRect().height));
+   const botCardHeight=Math.round(botsCard.getBoundingClientRect().height);
+   const botsScrollHeight=botsList.scrollHeight,botsClientHeight=botsList.clientHeight;
+   botsList.scrollTop=botsScrollHeight;
+   const botsScrolledTop=botsList.scrollTop;
+   const lastBotRect=botsCard.lastElementChild.getBoundingClientRect(),botsListRect=botsList.getBoundingClientRect();
+   const lastBotVisible=lastBotRect.bottom<=botsListRect.bottom+1&&lastBotRect.top>=botsListRect.top-1;
+
+   app.innerHTML='<div id="route-root"><section class="details screen"><header class="page-header title-header"><h1>Agents</h1></header><div class="detail-list agents-list"><section class="agents-section"><div class="inset-group agents-group"></div></section></div><nav class="tab-bar" style="height:56px;flex:none"></nav></section></div>';
+   const agentsList=app.querySelector(".agents-list"),agentsGroup=app.querySelector(".agents-group");
+   for(let i=0;i<16;i++){
+    const row=document.createElement("div");row.className="agent-list-row";
+    const btn=document.createElement("button");btn.type="button";btn.className="agent-row-main";btn.textContent="Agent "+(i+1);
+    row.append(btn);agentsGroup.append(row);
+   }
+   await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+   const agentRowHeights=[...agentsGroup.querySelectorAll(".agent-list-row")].map(n=>Math.round(n.getBoundingClientRect().height));
+   const agentsScrollHeight=agentsList.scrollHeight,agentsClientHeight=agentsList.clientHeight;
+   return {botMin:Math.min(...botRowHeights),botCardHeight,botsScrollHeight,botsClientHeight,botsScrolledTop,lastBotVisible,agentMin:Math.min(...agentRowHeights),agentsScrollHeight,agentsClientHeight};
+  `);
+  assert(listLayout.botMin>=64,`orca-bot-row must keep >=64px height with 16 bots (got ${listLayout.botMin})`);
+  assert(listLayout.botCardHeight>=16*64,`orca-bots-list must not shrink below row total (got ${listLayout.botCardHeight})`);
+  assert(listLayout.botsScrollHeight>listLayout.botsClientHeight+250,`bots-list must scroll vertically (${listLayout.botsScrollHeight} vs ${listLayout.botsClientHeight})`);
+  assert(listLayout.botsScrolledTop>200&&listLayout.lastBotVisible,'scrolling bots-list brings the 16th bot cleanly into view');
+  assert(listLayout.agentMin>=64,`agent-list-row must keep >=64px height with 16 agents (got ${listLayout.agentMin})`);
+  assert(listLayout.agentsScrollHeight>listLayout.agentsClientHeight+250,`agents-list must scroll vertically (${listLayout.agentsScrollHeight} vs ${listLayout.agentsClientHeight})`);
+
+  // Real Chromium 390x844 & 320x844 verification of Active Jobs Strip + Inline Completion Card + Next Action Chips
+  for (const vw of [390, 320]) {
+   await browser('set','viewport',String(vw),'844');
+   const inlineCheck = await evaluate(`
+    const app=document.getElementById("mobile-app");
+    app.innerHTML='<div class="session screen"><main class="terminal-mount"></main></div>';
+    const root=app.querySelector("main");
+    const calls=[];
+    const el=(tag,text,cls)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;};
+    const button=(label,fn,cls)=>{const b=el("button",label,cls);b.type="button";b.addEventListener("click",fn);return b;};
+    const state={sessions:new Map([[9,{id:9,state:"Done",cwd:"/repo"}]]),connection:{phase:"ready"},drafts:new Map(),chatCache:new Map(),snapshot:{capabilities:{chat_tail:true},orchestration:{runs:[{id:"r1",title:"Parallel",status:"active",coordinator_session_id:9}],tasks:[],dispatches:[{id:"d1",run_id:"r1",worker_name:"fix-login-long-worker",agent:"claude",status:"active",started_at_ms:1000}],gates:[],questions:[]}}};
+    const items=[
+     {uid:"u1",number:15,title:"모바일 채팅 인라인 액션 카드 및 상단 진행 바 구현",status:"needs_you",last_activity_at_ms:2000,events:[{id:1,kind:"commented",text:"Worker 'fix-login' finished: unit and browser tests passed",decisions:[]}]},
+     {uid:"u2",number:16,title:"백그라운드 캐시 최적화 작업 진행 중",status:"working",last_activity_at_ms:1500,events:[]}
+    ];
+    const ctx={el,button,t:s=>s,icon:()=>el("span"),state,signal:new AbortController().signal,toast:()=>{},rpc:async req=>{calls.push(req);if(req.action==="chat_poll")return {generation:"gi",agent:"claude",bound:true,page_start:0,next_offset:2,session_state:"Done",items:[{id:"0:0",kind:"user",text:"확인해줘"},{id:"0:1",kind:"assistant",text:"완료했습니다.\\n<!-- suggestion: v0.5.9 릴리스 시작 -->\\n<!-- suggestion: 추가 테스트 보강 -->"}]};if(req.action==="bots.item.update")return {item:{...items[0],status:"done"}};return {ok:true};}};
+    const handle=window.KrillMobile.chat.mount(root,{ctx,sessionId:9,botId:"krill",botSession:true,visible:true,getBotItems:()=>items});
+    await new Promise(r=>setTimeout(r,80));
+    await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+    const strip=root.querySelector(".chat-jobs-strip");
+    const feedEl=root.querySelector(".chat-feed");
+    const rootTop=root.getBoundingClientRect().top;
+    const feedTop=feedEl.getBoundingClientRect().top;
+    const tab=root.querySelector(".chat-jobs-tab");
+    const card=root.querySelector(".chat-action-card");
+    const chips=[...root.querySelectorAll(".chat-next-chip")];
+    const parallelBox=root.querySelector(".chat-parallel-turns");
+    const fuPill=root.querySelector(".chat-parallel-followup-pill");
+    const overflow=document.documentElement.scrollWidth;
+    const composerRect=root.querySelector(".chat-composer").getBoundingClientRect();
+    handle.unmount();
+    return {vw:window.innerWidth,zeroTopClutter:Math.abs(feedTop-rootTop)<=1,noLegacyChrome:!strip&&!tab&&!card&&chips.length===0&&!parallelBox&&!fuPill,overflow,composerBottom:Math.round(composerRect.bottom)};
+   `);
+   assert(inlineCheck.zeroTopClutter, `chat feed must start right at top with 0px jobs banner overhead at ${vw}px`);
+   assert(inlineCheck.noLegacyChrome, `Orca parity: removed jobs strip/action card/next chips/parallel turns must not render at ${vw}px`);
+   assert.equal(inlineCheck.overflow, vw, `no horizontal overflow at ${vw}px (got ${inlineCheck.overflow})`);
+   assert(inlineCheck.composerBottom <= 845, `composer must stay pinned within 844px viewport at ${vw}px (got ${inlineCheck.composerBottom})`);
+  }
+  console.log('PASS Chromium 390x844 & 320x844 chat prefetch, automatic pagination, no manual earlier button, bots/agents 64px scroll layout, Orca parity (no jobs strip / action cards / next chips / parallel turns), stable reader anchor, trusted touch, dictation stability, immediate scroll-to-bottom on submit and bulk work-process toggle');
  }finally{for(const p of pending.values()){clearTimeout(p.timer);p.reject(Error('CDP closed'));}socket?.close();await browser('close').catch(()=>{});await new Promise(resolve=>server.close(resolve));}
 }
 main().catch(error=>{console.error(error);process.exitCode=1;});

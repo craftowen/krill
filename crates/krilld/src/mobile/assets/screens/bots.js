@@ -85,8 +85,8 @@ String(label || "")
 .trim();
 const BOT_EFFORT_OPTIONS = {
 agy: ["", "low", "medium", "high", "xhigh", "max"],
-claude: ["", "low", "medium", "high", "max"],
-openclaude: ["", "low", "medium", "high", "max"],
+claude: ["", "low", "medium", "high", "xhigh", "max"],
+openclaude: ["", "low", "medium", "high", "xhigh", "max"],
 codex: ["", "minimal", "low", "medium", "high", "xhigh"],
 pi: ["", "minimal", "low", "medium", "high", "xhigh", "max"],
 omp: ["", "minimal", "low", "medium", "high", "xhigh"],
@@ -587,6 +587,7 @@ items: (bucket.hub.items || []).slice(0, 40),
 requests: (bucket.hub.requests || []).slice(0, 30),
 statuses: (bucket.hub.statuses || []).slice(0, 50),
 groups: (bucket.hub.groups || []).slice(0, 50),
+folders: (bucket.hub.folders || []).slice(0, 64),
 sessions: (bucket.hub.sessions || []).slice(0, 100),
 etag: bucket.hub.etag || null,
 at: bucket.hub.at || Date.now(),
@@ -626,14 +627,195 @@ persistable: Boolean(realScope),
 seeded: false,
 hub: null,
 details: new Map(),
+groups: new Map(),
 avatars: new Map(),
 avatarInFlight: new Set(),
 activeSessions: new Map(),
+prefetchedAt: 0,
+prefetching: false,
 };
 botsCacheBuckets.set(key, bucket);
 loadBotsSeed(bucket);
+if (bucket.persistable && M.localDb) {
+const dbHub = !bucket.hub ? M.localDb.get(bucket.hostId, bucket.scope, "hub", "main") : null;
+if (dbHub && Array.isArray(dbHub.bots)) {
+bucket.hub = dbHub;
+rememberActiveSessions(bucket, dbHub.sessions);
+}
+M.localDb.warm(bucket.hostId, bucket.scope);
+}
 }
 return bucket;
+}
+function compactGroupForDb(gv) {
+if (!gv || typeof gv !== "object") return null;
+const msgs = Array.isArray(gv.messages) ? gv.messages.slice(-40) : [];
+return { ...gv, messages: msgs };
+}
+function savePrefetchedChatToDb(ctx, bucket, sid, res) {
+if (!res || !res.bound) return;
+const start = res.page_start ?? (res.reset ? 0 : 0);
+const rawItems = Array.isArray(res.items) ? res.items : [];
+const incoming = rawItems.map((item, idx) => ({
+...item,
+id: item.id || `${start}:${idx}`,
+_pageStart: start,
+}));
+const prev = bucket.persistable ? M.localDb?.get?.(bucket.hostId, bucket.scope, "chat", String(sid)) : null;
+let merged = incoming;
+if (!res.reset && prev && Array.isArray(prev.items) && (!prev.generation || !res.generation || prev.generation === res.generation)) {
+const seen = new Set(prev.items.map((x) => x.id));
+merged = [...prev.items, ...incoming.filter((x) => !seen.has(x.id))];
+}
+const tail = merged.slice(-40).map((it) => {
+if (typeof it.text === "string" && it.text.length > 12000) return { ...it, text: it.text.slice(0, 12000) };
+return it;
+});
+const snap = {
+items: tail,
+offset: typeof res.next_offset === "number" ? res.next_offset : (prev?.offset || 0),
+generation: res.generation || prev?.generation || "",
+agent: res.agent || prev?.agent || "",
+bound: true,
+clearedAtMs: typeof res.cleared_at_ms === "number" ? res.cleared_at_ms : prev?.clearedAtMs,
+botNotes: Array.isArray(res.bot_notes) ? res.bot_notes.slice(-20) : (prev?.botNotes || []),
+pages: typeof res.next_offset === "number" ? [[start, res.next_offset]] : (prev?.pages || []),
+at: Date.now(),
+};
+if (bucket.persistable) M.localDb?.set?.(bucket.hostId, bucket.scope, "chat", String(sid), snap);
+const activeHost = (ctx.getConnections?.() || []).find((h) => h.active)?.id ?? null;
+if ((bucket.hostId === activeHost || bucket.hostId === "local") && ctx.state) {
+const cm = ctx.state.chatCache || (ctx.state.chatCache = new Map());
+const cur = cm.get(sid);
+if (!cur || (!cur.loaded && !cur.items?.length)) {
+cm.set(sid, {
+offset: snap.offset,
+items: snap.items.map((it) => ({ ...it, _retainedBytes: JSON.stringify(it).length * 2 })),
+agent: snap.agent,
+bound: true,
+initialized: true,
+loaded: true,
+generation: snap.generation,
+clearedAtMs: snap.clearedAtMs,
+botNotes: snap.botNotes,
+pages: snap.pages,
+});
+}
+}
+}
+function scheduleBotsPrefetch(ctx, hostOutcomes) {
+if (ctx.signal?.aborted || globalThis.document?.hidden || typeof setTimeout !== "function") return;
+const timer = setTimeout(async () => {
+if (ctx.signal?.aborted || globalThis.document?.hidden) return;
+const now = Date.now();
+for (const outcome of hostOutcomes || []) {
+const hid = outcome?.host?.id ?? null;
+const bucket = botsCacheBucket(ctx, hid);
+if (!bucket?.hub || bucket.prefetching || now - (bucket.prefetchedAt || 0) < 25000) continue;
+bucket.prefetching = true;
+try {
+const tasks = [];
+const hBots = (bucket.hub.bots || []).filter((b) => b && !b.paused);
+const hSessions = bucket.hub.sessions || [];
+const hItems = bucket.hub.items || [];
+const scoreBot = (b) => {
+const needs = hItems.some((i) => i.owner_bot_id === b.id && i.status === "needs_you") ? 2e13 : 0;
+const work = hSessions.some((s) => s.bot_id === b.id && s.live && s.working) ? 1e13 : 0;
+let ts = Number(b.updated_at_ms || b.created_at_ms || 0);
+for (const s of hSessions) {
+if (s.bot_id === b.id) ts = Math.max(ts, Number(s.last_activity_at_ms || s.created_at_ms || 0));
+}
+return needs + work + ts;
+};
+const topBots = [...hBots].sort((a, b) => scoreBot(b) - scoreBot(a)).slice(0, 6);
+const supportsBundle = hostSupportsBotsBundle(ctx, hid);
+for (const b of topBots) {
+const fKey = `${b.id}:0:0`;
+const cachedWs = bucket.details.get(fKey) || (bucket.persistable ? M.localDb?.get?.(bucket.hostId, bucket.scope, "ws", fKey) : null);
+if (supportsBundle && (!cachedWs || now - (cachedWs.at || 0) > 20000)) {
+tasks.push(async () => {
+const etagKey = `${fKey}:0`;
+const req = withWaitingCap(ctx, hid, {
+action: "bots.workspace",
+bot_id: b.id,
+include_closed: false,
+include_snoozed: false,
+include_rail: false,
+...(cachedWs?.etagKey === etagKey && cachedWs?.etag ? { since: cachedWs.etag } : {}),
+});
+const res = await rpcHost(ctx, hid, req);
+if (ctx.signal?.aborted) return;
+if (res?.unchanged && cachedWs) {
+cachedWs.at = Date.now();
+bucket.details.set(fKey, cachedWs);
+return;
+}
+if (!res || !res.bot) return;
+const detailRec = {
+bot: res.bot,
+items: res.items || [],
+itemsCursor: res.items_next_cursor || null,
+statuses: res.statuses || [],
+suggestions: res.suggestions || [],
+offers: Array.isArray(res.offers) ? res.offers : [],
+requests: res.requests || [],
+upcoming: res.upcoming && typeof res.upcoming === "object" ? res.upcoming : null,
+sessions: (res.sessions || []).filter((s) => s.bot_id === b.id),
+etag: typeof res.etag === "string" ? res.etag : null,
+etagKey,
+at: Date.now(),
+};
+bucket.details.set(fKey, detailRec);
+if (bucket.persistable) M.localDb?.set?.(bucket.hostId, bucket.scope, "ws", fKey, detailRec);
+});
+}
+const bSess = hSessions.filter((s) => s.bot_id === b.id);
+const homeSid = pickDefaultBotSession(bSess, bucket.activeSessions.get(b.id));
+if (Number.isSafeInteger(homeSid) && homeSid > 0) {
+const prevChat = bucket.persistable ? M.localDb?.get?.(bucket.hostId, bucket.scope, "chat", String(homeSid)) : null;
+if (!prevChat || now - (prevChat.at || 0) > 20000) {
+tasks.push(async () => {
+const prevOff = prevChat?.bound && typeof prevChat.offset === "number" ? prevChat.offset : 0;
+const res = await rpcHost(ctx, hid, {
+action: "chat_poll",
+session: homeSid,
+offset: prevOff,
+...(prevOff ? {} : { latest: true }),
+});
+if (ctx.signal?.aborted) return;
+savePrefetchedChatToDb(ctx, bucket, homeSid, res);
+});
+}
+}
+}
+const topGroups = [...(bucket.hub.groups || [])]
+.sort((a, b) => Number(b?.updated_at_ms || 0) - Number(a?.updated_at_ms || 0))
+.slice(0, 2);
+for (const g of topGroups) {
+if (!g?.id) continue;
+const prevGrp = bucket.groups.get(g.id) || (bucket.persistable ? M.localDb?.get?.(bucket.hostId, bucket.scope, "group", g.id) : null);
+if (!prevGrp || now - (prevGrp._at || 0) > 20000) {
+tasks.push(async () => {
+const res = await rpcHost(ctx, hid, { action: "bots.groups.read", group_id: g.id, limit: 40 });
+if (ctx.signal?.aborted || !res?.group) return;
+const compact = { ...compactGroupForDb(res.group), _at: Date.now() };
+bucket.groups.set(g.id, compact);
+if (bucket.persistable) M.localDb?.set?.(bucket.hostId, bucket.scope, "group", g.id, compact);
+});
+}
+}
+for (let i = 0; i < tasks.length; i += 3) {
+if (ctx.signal?.aborted || globalThis.document?.hidden) break;
+await Promise.allSettled(tasks.slice(i, i + 3).map((fn) => fn()));
+if (i + 3 < tasks.length) await new Promise((r) => setTimeout(r, 60));
+}
+bucket.prefetchedAt = Date.now();
+} finally {
+bucket.prefetching = false;
+}
+}
+}, 200);
+timer.unref?.();
 }
 function invalidateBotsCache(ctx, hostId, botId) {
 const bucket = botsCacheBucket(ctx, hostId);
@@ -732,12 +914,14 @@ for (const bucket of botsCacheBuckets.values()) {
 safeStorageRemove(`${BOTS_SEED_PREFIX}${bucket.hostId}`);
 }
 botsCacheBuckets.clear();
+M.localDb?.clear?.();
 return;
 }
 for (const [k, bucket] of botsCacheBuckets.entries()) {
 if (bucket.hostId === hostId) botsCacheBuckets.delete(k);
 }
 safeStorageRemove(`${BOTS_SEED_PREFIX}${hostId}`);
+M.localDb?.purgeHost?.(hostId);
 },
 invalidate: invalidateBotsCache,
 };
@@ -931,7 +1115,7 @@ if (!fallback) fallback = { event: ev, text: txt };
 }
 return fallback;
 };
-const formatItemLinkNode = (el, link, t, compact = false) => {
+const formatItemLinkNode = (el, link, t, compact = false, onOpenImage = null) => {
 const [kind, val] = Object.entries(link || {})[0] || [];
 if (!val) return null;
 const raw = String(val);
@@ -964,6 +1148,18 @@ return a;
 }
 const base = kind === "file" ? raw.split(/[\\/]/).filter(Boolean).pop() || raw : raw;
 const kindLabel = LINK_KIND_LABEL[kind] ? t(LINK_KIND_LABEL[kind]) : t(kind);
+const isImg = kind === "file" && (M.isImagePath ? M.isImagePath(raw) : /\.(?:png|jpe?g|gif|webp|bmp|svg|avif|heic|heif|ico)(?:[?#].*)?$/i.test(raw.trim()));
+if (isImg && (onOpenImage || M.openImageViewer)) {
+const btn = el("button", `${kindLabel}: ${base}`, "bot-link-chip bot-link-image");
+btn.type = "button";
+btn.title = raw;
+btn.setAttribute("aria-label", `${t("View image")}: ${base}`);
+btn.addEventListener("click", () => {
+if (onOpenImage) onOpenImage(raw, base);
+else M.openImageViewer?.({ path: raw, name: base });
+});
+return btn;
+}
 return el("span", `${kindLabel}: ${base}`, "bot-link-chip muted");
 };
 const formatEventText = (ev, t) => {
@@ -1139,9 +1335,11 @@ async function openBotTerminalSession(ctx, t, sessionId, hostId) {
 const sid = Number(sessionId);
 if (!Number.isSafeInteger(sid) || sid <= 0) throw Error(t("Could not open bot chat"));
 if (hostId && ctx.activateHost) ctx.activateHost(hostId);
+if (!ctx.state.sessions?.get?.(sid)) {
 try {
 await refreshHost(ctx, hostId);
 } catch {}
+}
 if (ctx.signal.aborted) return;
 const session = ctx.state.sessions?.get?.(sid);
 const group =
@@ -1812,7 +2010,7 @@ function drawSheet() {
 const off = busy || !ready();
 statusPill.textContent = statusLabel(curItem.status, t);
 statusPill.className = `bot-status-pill ${statusTone(curItem.status)}`;
-const linkChips = (curItem.links || []).map((l) => formatItemLinkNode(el, l, t, false)).filter(Boolean);
+const linkChips = (curItem.links || []).map((l) => formatItemLinkNode(el, l, t, false, (rawPath, base) => M.openImageViewer?.({ path: rawPath, name: base, hostId: curItem._hostId, rpc: (req) => rpcHost(ctx, curItem._hostId, req) }))).filter(Boolean);
 linksWrap.replaceChildren(...linkChips);
 linksWrap.hidden = !linkChips.length;
 const decNodes = buildDecisionNodes(ctx, t, {
@@ -1888,6 +2086,30 @@ body.append(...nodes);
 drawSheet();
 }, { closeLabel: t("Close") });
 }
+function cleanLegacyWorkerContext(raw, t) {
+const text = String(raw || "").trim();
+if (!text) return "";
+const m = /^Worker\s+'[^']+'\s+(finished|failed):\s*(.+)$/is.exec(text);
+if (!m) return text;
+const body = m[2].trim();
+if (!body) return text;
+return m[1].toLowerCase() === "failed" ? `${t("Failed")}: ${body}` : body;
+}
+function cleanLegacyWorkerTitle(raw) {
+const text = String(raw || "").trim();
+if (!text) return "";
+if (!/(?:^|\s)(?:worktree|cwd|repo)\s+[~./\\]|(?:^|\s)\/(?:Users|Volumes|private|var)\//i.test(text)) {
+return text;
+}
+let out = text.replace(/^[a-z0-9][a-z0-9_-]{2,}:\s*/i, "");
+out = out
+.replace(/(?:^|\s)(?:worktree|cwd|repo|repository|dir|path)\s+[^\s]+/gi, " ")
+.replace(/(?:^|\s)(?:\/|~\/|\.\.?\/|[A-Za-z]:\\)[^\s]+/g, " ")
+.replace(/\s+/g, " ")
+.replace(/[\s.:,;…-]+$/g, "")
+.trim();
+return out || text;
+}
 function renderItemsList(ctx, t, opts) {
 const { el, button } = ctx;
 const { items, bots, showBot, ready, onReload, cardMap, multiHost, hideEmpty, container, collapsible, expandedIds, collapsedIds, onToggleExpand, onSubSheet, onBeforeSubSheet } = opts;
@@ -1939,6 +2161,8 @@ const contextTime = el("span");
 contextHead.append(contextWho, contextTime);
 const contextText = el("p", undefined, "bot-item-context-text");
 contextBox.append(contextHead, contextText);
+const plainConfirmHint = el("p", t("Review this update, then mark it done or reply with what to change."), "bot-plain-confirm-hint");
+plainConfirmHint.hidden = true;
 const decisionsBox = el("div", undefined, "bot-item-decisions");
 const detailsWrap = el("div", undefined, "bot-item-details");
 const desc = el("p", undefined, "bot-item-desc muted");
@@ -1967,10 +2191,15 @@ const snoozeBtn = button(t("Snooze 4h"), () => entry.onSnooze(), "ghost small");
 const cancelBtn = button(t("Cancel item"), () => entry.onCancel(), "ghost small");
 const linkBtn = button(t("Add link"), () => entry.onLink(), "ghost small");
 const activityBtn = button(t("Activity"), () => entry.onOpenSheet?.(), "ghost small");
-controls.append(submit, doneBtn, waitBtn, snoozeBtn, linkBtn, activityBtn, cancelBtn);
-form.append(input, controls);
-detailsWrap.append(desc, doneMeans, form);
-card.append(header, title, waitLine, contextBox, links, decisionsBox, detailsWrap);
+controls.append(doneBtn, submit, snoozeBtn);
+const moreActions = el("details", undefined, "bot-item-more-actions");
+const moreSummary = el("summary", t("More options"), "bot-item-more-summary");
+const moreControls = el("div", undefined, "bot-item-more-controls");
+moreControls.append(waitBtn, linkBtn, activityBtn, cancelBtn);
+moreActions.append(moreSummary, moreControls);
+form.append(input, controls, moreActions);
+detailsWrap.append(desc, doneMeans, links, form);
+card.append(header, title, waitLine, contextBox, plainConfirmHint, decisionsBox, detailsWrap);
 entry = {
 card,
 badge,
@@ -1983,6 +2212,7 @@ contextBox,
 contextWho,
 contextTime,
 contextText,
+plainConfirmHint,
 detailsWrap,
 desc,
 doneMeans,
@@ -1998,6 +2228,7 @@ snoozeBtn,
 cancelBtn,
 linkBtn,
 activityBtn,
+moreActions,
 cardVoice,
 busy: false,
 current: item,
@@ -2201,7 +2432,7 @@ const isExpanded =
 !collapsible ||
 Boolean(expandedIds?.has(cardKey)) ||
 (autoExpandNeeds && !collapsedIds?.has(cardKey));
-entry.card.className = `bot-item-card${collapsible ? " is-collapsible" : ""}${cur.status === "needs_you" ? " waiting" : cur.status === "waiting" ? " item-waiting" : ""}`;
+entry.card.className = `bot-item-card${collapsible ? " is-collapsible" : ""}${isExpanded ? " is-expanded" : ""}${cur.status === "needs_you" ? " waiting" : cur.status === "waiting" ? " item-waiting" : ""}`;
 entry.badge.textContent = statusLabel(cur.status, t);
 entry.badge.className = `bot-status-pill ${statusTone(cur.status)}`;
 entry.hostBadge.hidden = !multiHost || !cur._hostName;
@@ -2215,7 +2446,7 @@ entry.toggleBtn.textContent = lbl;
 entry.toggleBtn.setAttribute("aria-label", lbl);
 entry.toggleBtn.setAttribute("aria-expanded", String(isExpanded));
 }
-entry.title.textContent = cur.title || "";
+entry.title.textContent = cleanLegacyWorkerTitle(cur.title || "");
 const waitSnoozed = Number(cur.snoozed_until_ms || 0) > Date.now();
 const waitReason = cur.status === "waiting" && !waitSnoozed ? String(cur.waiting_reason || "").trim() : "";
 entry.waitLine.hidden = !waitReason;
@@ -2224,7 +2455,7 @@ const latestCtx = latestBotContext(cur);
 if (latestCtx) {
 entry.contextWho.textContent = `${eventActorName(latestCtx.event, bots, t, cur._hostId)} · ${t("Latest update")}`;
 entry.contextTime.textContent = formatTimestamp(latestCtx.event.created_at_ms, t);
-entry.contextText.textContent = latestCtx.text;
+entry.contextText.textContent = cleanLegacyWorkerContext(latestCtx.text, t);
 entry.contextBox.hidden = false;
 } else {
 entry.contextBox.hidden = true;
@@ -2238,13 +2469,15 @@ onSubmitAnswer: (payload) => entry.submitAnswer(payload, false),
 });
 entry.decisionsBox.replaceChildren(...decisionNodes);
 entry.decisionsBox.hidden = !decisionNodes.length;
+entry.plainConfirmHint.hidden = !(cur.status === "needs_you" && !decisionNodes.length);
 entry.detailsWrap.hidden = !isExpanded;
 entry.desc.hidden = !cur.description;
 entry.desc.textContent = cur.description || "";
 entry.doneMeans.hidden = !cur.done_means;
 entry.doneMeans.textContent = cur.done_means ? `${t("Done means")}: ${cur.done_means}` : "";
 const linkNodes = (cur.links || [])
-.map((link) => formatItemLinkNode(el, link, t, false))
+.filter((link) => !(link && (Object.hasOwn(link, "dispatch") || link.kind === "dispatch")))
+.map((link) => formatItemLinkNode(el, link, t, false, (rawPath, base) => M.openImageViewer?.({ path: rawPath, name: base, hostId: cur._hostId, rpc: (req) => rpcHost(ctx, cur._hostId, req) })))
 .filter(Boolean);
 entry.links.replaceChildren(...linkNodes);
 entry.links.hidden = !linkNodes.length;
@@ -2254,12 +2487,13 @@ const snoozeLabel = t(isSnoozed ? "Unsnooze" : "Snooze 4h");
 const submitLbl = t(cur.status === "needs_you" ? "Send answer" : "Comment");
 entry.submit.textContent = submitLbl;
 entry.submit.setAttribute("aria-label", submitLbl);
-entry.submit.className = cur.status === "needs_you" ? "primary small" : "secondary small";
+entry.submit.className = cur.status === "needs_you" && decisionNodes.length ? "primary small" : "secondary small";
 entry.input.placeholder = t(cur.status === "needs_you" ? "Type your answer…" : "Add a comment or answer…");
 entry.snoozeBtn.textContent = snoozeLabel;
 entry.snoozeBtn.setAttribute("aria-label", snoozeLabel);
 entry.submit.disabled = disabled;
 entry.doneBtn.disabled = disabled || isClosed;
+entry.waitBtn.hidden = cur.status === "needs_you" || isClosed;
 entry.waitBtn.disabled = disabled || isClosed || cur.status === "needs_you";
 entry.snoozeBtn.disabled = disabled || isClosed;
 entry.cancelBtn.disabled = disabled || isClosed;
@@ -2676,6 +2910,9 @@ t("New Group Chat"),
 ),
 );
 }
+if (typeof opts.onNewFolder === "function") {
+body.append(button(t("New folder"), () => opts.onNewFolder(), "secondary"));
+}
 });
 }
 function openCreateGroupSheet(ctx, t, bots, reload, targetHosts = []) {
@@ -2797,7 +3034,7 @@ const screen = el("section", undefined, "details bots screen");
 const header = ctx.header("Bots", "/");
 header.classList.add("title-header");
 const filterPill = ctx.deviceFilterPill ? ctx.deviceFilterPill() : null;
-const newBtn = button(t("New Bot"), () => openCreateBotSheet(ctx, t, () => load(true), botHosts(), { bots }), "icon-button new-bot-btn", "plus");
+const newBtn = button(t("New Bot"), () => openCreateBotSheet(ctx, t, () => load(true), botHosts(), { bots, onNewFolder: () => openFolderSheet(null) }), "icon-button new-bot-btn", "plus");
 const refreshBtn = button(t("Refresh"), () => load(true), "icon-button refresh-button", "activity");
 if (filterPill) header.append(filterPill);
 header.append(newBtn, refreshBtn);
@@ -2811,6 +3048,7 @@ let items = [];
 let requests = [];
 let statuses = [];
 let groups = [];
+let folders = [];
 let botSessions = [];
 let activeGroupId = ctx.route?.groupId || ctx.state?.ui?.activeBotGroup?.id || null;
 let activeGroupHost =
@@ -2965,6 +3203,48 @@ groupPromotedHead.append(groupBackBtn, groupPromotedTitleWrap, groupManageBtn);
 const groupTop = el("div", undefined, "bot-group-toolbar");
 const threadBar = el("div", undefined, "bot-decision-options");
 const groupMsgBox = el("div", undefined, `bot-group-messages promoted${ctx.route?.groupId ? " is-group-route" : ""}`);
+let lastGroupMsgTop = 0;
+let groupMsgTouchX = null, groupMsgTouchY = null, groupMsgTouchHistory = false, groupMsgWheelAt = -Infinity;
+function setGroupMsgScrollTop(next) {
+groupMsgBox.scrollTop = next;
+lastGroupMsgTop = groupMsgBox.scrollTop || 0;
+}
+function triggerGroupEarlier() {
+if (!ready() || !activeGroupId || !groupView?.has_earlier || loadingEarlierGroup) return;
+loadEarlierGroupMessages().catch(() => {});
+}
+groupMsgBox.addEventListener("scroll", () => {
+const top = groupMsgBox.scrollTop || 0;
+const upward = top < lastGroupMsgTop - 1;
+lastGroupMsgTop = top;
+if (upward && top <= 120) triggerGroupEarlier();
+});
+groupMsgBox.addEventListener("touchstart", (e) => {
+if (e.touches && e.touches.length !== 1) { groupMsgTouchX = groupMsgTouchY = null; return; }
+groupMsgTouchX = e.touches?.[0]?.clientX ?? null;
+groupMsgTouchY = e.touches?.[0]?.clientY ?? null;
+groupMsgTouchHistory = false;
+}, { passive: true });
+groupMsgBox.addEventListener("touchmove", (e) => {
+if (e.touches && e.touches.length !== 1) { groupMsgTouchX = groupMsgTouchY = null; return; }
+if (groupMsgTouchY !== null && !groupMsgTouchHistory) {
+const dy = (e.touches?.[0]?.clientY ?? groupMsgTouchY) - groupMsgTouchY;
+const dx = groupMsgTouchX !== null ? Math.abs((e.touches?.[0]?.clientX ?? groupMsgTouchX) - groupMsgTouchX) : 0;
+if (dy > 12 && dy > dx && (groupMsgBox.scrollTop || 0) <= 2) {
+groupMsgTouchHistory = true;
+triggerGroupEarlier();
+}
+}
+}, { passive: true });
+groupMsgBox.addEventListener("touchend", () => { groupMsgTouchX = groupMsgTouchY = null; }, { passive: true });
+groupMsgBox.addEventListener("touchcancel", () => { groupMsgTouchX = groupMsgTouchY = null; }, { passive: true });
+groupMsgBox.addEventListener("wheel", (e) => {
+const now = Date.now(), continuing = now - groupMsgWheelAt < 250;
+groupMsgWheelAt = now;
+if (e.deltaY < 0 && !continuing && (groupMsgBox.scrollTop || 0) <= 2) triggerGroupEarlier();
+}, { passive: true });
+const groupOutboxStrip = el("div", undefined, "bot-group-outbox-strip");
+groupOutboxStrip.hidden = true;
 const groupSendForm = el("form", undefined, "bot-item-form");
 const groupMentions = el("div", undefined, "bot-decision-options");
 const groupTextarea = el("textarea");
@@ -3055,8 +3335,31 @@ groupReplyUserSet = false;
 };
 let groupSending = false;
 let groupSendSeq = 0;
+const groupOutboxTargetKey = () => activeGroupId ? `group:${activeGroupId}:${activeThreadId || ""}` : "";
+const renderGroupOutbox = () => {
+const scope = ctx.outboxScope?.(activeGroupHost);
+const tk = groupOutboxTargetKey();
+const rows = M.outbox && scope && tk ? M.outbox.list(scope, tk) : [];
+groupOutboxStrip.replaceChildren();
+groupOutboxStrip.hidden = !rows.length;
+for (const ob of rows) {
+const r = el("div", undefined, `chat-queued-item outbox-item is-${ob.status}`);
+const copy = el("div", undefined, "outbox-copy");
+const top = el("div", undefined, "outbox-top");
+top.append(el("span", t(ob.status === "sending" ? "Sending…" : ob.status === "failed" ? "Failed" : "Queued offline"), `bot-status-pill ${ob.status === "failed" ? "blocked" : ob.status === "sending" ? "working" : "unknown"}`), el("span", ob.text, "chat-queued-label"));
+copy.append(top);
+if (ob.status === "failed" && ob.error) copy.append(el("small", ob.error, "account-error"));
+const acts = el("div", undefined, "chat-queued-actions");
+if (ob.status === "failed") acts.append(button(t("Retry"), () => M.outbox.retry(ob.id), "ghost small"));
+if (ob.status !== "sending") acts.append(button(t("Cancel"), () => M.outbox.remove(ob.id), "ghost small"));
+r.append(copy, acts);
+groupOutboxStrip.append(r);
+}
+};
+const unsubGroupOutbox = M.outbox?.onChange?.(() => { if (!ctx.signal.aborted) renderGroupOutbox(); });
+ctx.signal.addEventListener?.("abort", () => unsubGroupOutbox?.(), { once: true });
 const submitGroup = async () => {
-if (!ready() || !activeGroupId || groupSending) return;
+if (!activeGroupId || groupSending) return;
 const text = groupTextarea.value.trim();
 if (!text) throw Error(t("Enter a message"));
 const rGen = groupRoomGen;
@@ -3064,6 +3367,29 @@ const gid = activeGroupId;
 const tid = activeThreadId;
 const hid = activeGroupHost;
 const dk = currentGroupDraftKey();
+if (!ready()) {
+if (text.toLowerCase() === "/clear") throw Error(t("Reconnect to manage bots."));
+const scope = ctx.outboxScope?.(hid);
+if (!M.outbox || !scope) throw Error(t("Reconnect to manage bots."));
+const usedMode = groupModeSelect.value || groupReplyMode;
+const isBotAud = usedMode.startsWith("bot:");
+M.outbox.enqueue({
+scopeKey: scope,
+hostId: hid || ctx.activeHostId?.() || "",
+deviceId: ctx.activeDeviceId?.() || "",
+kind: "group_send",
+targetKey: groupOutboxTargetKey(),
+groupId: gid,
+threadId: tid || null,
+text,
+...(isBotAud ? { replyAudience: decodeReplyAudience(usedMode) } : { replyMode: usedMode }),
+});
+if (dk) deleteBotDraft(ctx, dk);
+groupTextarea.value = "";
+renderGroupOutbox();
+ctx.toast?.(t("Queued offline — will send when reconnected."));
+return;
+}
 const sendSeq = ++groupSendSeq;
 groupSending = true;
 syncGroupControls();
@@ -3088,7 +3414,7 @@ const created = (groupView.threads || []).find((th) => !prevIds.has(th.thread_id
 activeThreadId = groupView.active_thread_id || created?.thread_id || groupView.threads?.[0]?.thread_id || null;
 draw();
 syncGroupPolling();
-groupMsgBox.scrollTop = groupMsgBox.scrollHeight;
+setGroupMsgScrollTop(groupMsgBox.scrollHeight);
 } else {
 await loadGroup(gid, null, hid);
 }
@@ -3123,7 +3449,7 @@ if (dk) deleteBotDraft(ctx, dk);
 if (rGen !== groupRoomGen) return;
 groupTextarea.value = "";
 await loadGroup(gid, tid, hid);
-groupMsgBox.scrollTop = groupMsgBox.scrollHeight;
+setGroupMsgScrollTop(groupMsgBox.scrollHeight);
 } finally {
 if (sendSeq === groupSendSeq) {
 groupSending = false;
@@ -3142,9 +3468,11 @@ rpc: (req) => rpcHost(ctx, activeGroupHost, req),
 beforeNode: groupSendBtn,
 });
 const syncGroupControls = () => {
-const busy = !ready() || groupSending;
-groupTextarea.disabled = groupSendBtn.disabled = groupModeSelect.disabled = busy;
-groupVoice?.setDisabled?.(busy);
+const busy = groupSending;
+groupTextarea.disabled = groupSendBtn.disabled = busy;
+groupModeSelect.disabled = !ready() || groupSending;
+groupVoice?.setDisabled?.(!ready() || groupSending);
+renderGroupOutbox();
 };
 const isGroupComposing = bindTextareaImeSubmit(groupTextarea, () => ctx.act(submitGroup), ctx.signal);
 groupSendForm.addEventListener("submit", (e) => {
@@ -3152,7 +3480,7 @@ e.preventDefault();
 if (e.isComposing || isGroupComposing()) return;
 ctx.act(submitGroup);
 });
-groupSendForm.append(groupMentions, groupTextarea, groupControls);
+groupSendForm.append(groupOutboxStrip, groupMentions, groupTextarea, groupControls);
 groupPanel.append(groupPromotedHead, groupTop, groupMsgBox, groupSendForm);
 let loading = false;
 let loaded = false;
@@ -3289,6 +3617,7 @@ const hydratedItems = [];
 const hydratedReqs = [];
 const hydratedStats = [];
 const hydratedGroups = [];
+const hydratedFolders = [];
 const hydratedSessions = [];
 let anyCached = false;
 botsCursors.clear();
@@ -3305,6 +3634,7 @@ hydratedItems.push(...tag(h, bucket.hub.items));
 hydratedReqs.push(...tag(h, bucket.hub.requests));
 hydratedStats.push(...tag(h, bucket.hub.statuses));
 hydratedGroups.push(...tag(h, bucket.hub.groups));
+hydratedFolders.push(...tag(h, bucket.hub.folders));
 hydratedSessions.push(...tag(h, bucket.hub.sessions));
 }
 if (!anyCached) return false;
@@ -3313,6 +3643,7 @@ items = hydratedItems;
 requests = hydratedReqs;
 statuses = hydratedStats;
 groups = hydratedGroups;
+folders = hydratedFolders;
 botSessions = hydratedSessions;
 loaded = true;
 return true;
@@ -3331,6 +3662,19 @@ groupReplyUserSet = false;
 }
 const rGen = groupRoomGen;
 const readSeq = ++groupReadSeq;
+const grpBucket = botsCacheBucket(ctx, hostId);
+if (isSwitch && !threadId && grpBucket) {
+const cachedGrp = grpBucket.groups.get(groupId) || (grpBucket.persistable ? M.localDb?.get?.(grpBucket.hostId, grpBucket.scope, "group", groupId) : null);
+if (cachedGrp) {
+groupView = cachedGrp;
+activeGroupId = cachedGrp.group?.id || groupId;
+activeGroupHost = hostId ?? null;
+syncAudienceFromView(groupView, true);
+activeThreadId = cachedGrp.active_thread_id || cachedGrp.threads?.[0]?.thread_id || cachedGrp.messages?.at?.(-1)?.thread_id || null;
+draw();
+setGroupMsgScrollTop(groupMsgBox.scrollHeight);
+}
+}
 const prevMsgCount = groupView?.messages?.length || 0;
 const prevLastId = groupView?.messages?.at?.(-1)?.message_id || null;
 try {
@@ -3349,6 +3693,11 @@ groupFailure = null;
 groupView = res?.group || null;
 activeGroupId = groupView?.group?.id || groupId;
 activeGroupHost = hostId ?? null;
+if (groupView && grpBucket && !threadId) {
+const compact = { ...compactGroupForDb(groupView), _at: Date.now() };
+grpBucket.groups.set(activeGroupId, compact);
+if (grpBucket.persistable) M.localDb?.set?.(grpBucket.hostId, grpBucket.scope, "group", activeGroupId, compact);
+}
 syncAudienceFromView(groupView, isSwitch);
 activeThreadId =
 threadId ||
@@ -3360,7 +3709,7 @@ const nextMsgCount = groupView?.messages?.length || 0;
 const nextLastId = groupView?.messages?.at?.(-1)?.message_id || null;
 const changed = !opts.silent || nextLastId !== prevLastId || nextMsgCount !== prevMsgCount;
 draw();
-if (nearBottom && changed) groupMsgBox.scrollTop = groupMsgBox.scrollHeight;
+if (nearBottom && changed) setGroupMsgScrollTop(groupMsgBox.scrollHeight);
 } finally {
 if (!ctx.signal.aborted && activeGroupId) syncGroupPolling();
 }
@@ -3400,7 +3749,7 @@ loadingEarlierGroup = false;
 draw();
 drawnAfter = true;
 const delta = (groupMsgBox.scrollHeight || 0) - prevHeight;
-if (delta > 0) groupMsgBox.scrollTop = prevTop + delta;
+if (delta > 0) setGroupMsgScrollTop(prevTop + delta);
 } finally {
 loadingEarlierGroup = false;
 if (!drawnAfter && !ctx.signal.aborted) draw();
@@ -3491,6 +3840,7 @@ items: tag(prevHub.items),
 requests: tag(prevHub.requests),
 statuses: tag(prevHub.statuses),
 groups: tag(prevHub.groups),
+folders: tag(prevHub.folders),
 sessions: tag(prevHub.sessions),
 };
 }
@@ -3501,6 +3851,7 @@ items: res?.items || [],
 requests: res?.requests || [],
 statuses: res?.statuses || [],
 groups: res?.groups || [],
+folders: res?.folders || [],
 sessions: res?.sessions || [],
 etag: typeof res?.etag === "string" ? res.etag : null,
 at: Date.now(),
@@ -3508,6 +3859,7 @@ at: Date.now(),
 bucket.hub = nextHub;
 rememberActiveSessions(bucket, nextHub.sessions);
 saveBotsSeed(bucket);
+if (bucket.persistable) M.localDb?.set?.(bucket.hostId, bucket.scope, "hub", "main", nextHub);
 return {
 host: h,
 bots: tag(nextHub.bots),
@@ -3516,16 +3868,18 @@ items: tag(nextHub.items),
 requests: tag(nextHub.requests),
 statuses: tag(nextHub.statuses),
 groups: tag(nextHub.groups),
+folders: tag(nextHub.folders),
 sessions: tag(nextHub.sessions),
 };
 }
-const [botsRes, itemsRes, accessRes, statusRes, groupRes, sessRes] = await Promise.all([
+const [botsRes, itemsRes, accessRes, statusRes, groupRes, sessRes, foldersRes] = await Promise.all([
 rpcHost(ctx, h.id, { action: "bots.list", limit: 50 }),
 fetchAttentionBotItems(ctx, h.id, noStatusFilterHosts),
 rpcHost(ctx, h.id, { action: "bots.access.list", limit: 50 }),
 rpcHost(ctx, h.id, { action: "bots.connectors.status" }),
 rpcHost(ctx, h.id, { action: "bots.groups.list", limit: 50 }),
 rpcHost(ctx, h.id, { action: "bots.sessions.list" }).catch(() => ({ sessions: [] })),
+rpcHost(ctx, h.id, { action: "bots.folders.list" }).catch(() => ({ folders: [] })),
 ]);
 const nextHub = {
 bots: botsRes?.bots || [],
@@ -3534,6 +3888,7 @@ items: itemsRes?.items || [],
 requests: accessRes?.requests || [],
 statuses: statusRes?.statuses || [],
 groups: groupRes?.groups || [],
+folders: foldersRes?.folders || [],
 sessions: sessRes?.sessions || [],
 etag: null,
 at: Date.now(),
@@ -3541,6 +3896,7 @@ at: Date.now(),
 bucket.hub = nextHub;
 rememberActiveSessions(bucket, nextHub.sessions);
 saveBotsSeed(bucket);
+if (bucket.persistable) M.localDb?.set?.(bucket.hostId, bucket.scope, "hub", "main", nextHub);
 return {
 host: h,
 bots: tag(nextHub.bots),
@@ -3549,6 +3905,7 @@ items: tag(nextHub.items),
 requests: tag(nextHub.requests),
 statuses: tag(nextHub.statuses),
 groups: tag(nextHub.groups),
+folders: tag(nextHub.folders),
 sessions: tag(nextHub.sessions),
 };
 }),
@@ -3579,10 +3936,12 @@ items = perHost.flatMap((r) => r.items);
 requests = perHost.flatMap((r) => r.requests);
 statuses = perHost.flatMap((r) => r.statuses);
 groups = perHost.flatMap((r) => r.groups);
+folders = perHost.flatMap((r) => r.folders || []);
 botSessions = perHost.flatMap((r) => r.sessions);
 lastSnapSig = botSnapSig();
 syncAvatarsFromCache(perHost.map((r) => r.host));
 loaded = true;
+scheduleBotsPrefetch(ctx, perHost);
 const matchedGroup = activeGroupId
 ? groups.find((g) => g.id === activeGroupId && (!activeGroupHost || (g._hostId ?? null) === (activeGroupHost ?? null)))
 : null;
@@ -3620,6 +3979,7 @@ items = [];
 requests = [];
 statuses = [];
 groups = [];
+folders = [];
 botSessions = [];
 botsCursors.clear();
 stopGroupPolling();
@@ -3795,9 +4155,6 @@ const msgs = groupView.messages || [];
 const groupMsgSig = JSON.stringify([
 activeGroupId,
 activeThreadId,
-Boolean(groupView.has_earlier),
-Boolean(loadingEarlierGroup),
-ready(),
 msgs.map((m) => [
 m.message_id,
 m.sender_id,
@@ -3810,15 +4167,6 @@ m.body,
 if (groupMsgBox._msgSig !== groupMsgSig || !groupMsgBox.children.length) {
 groupMsgBox._msgSig = groupMsgSig;
 const msgNodes = [];
-if (groupView.has_earlier) {
-const earlierBtn = button(
-t(loadingEarlierGroup ? "Loading…" : "Load earlier"),
-loadEarlierGroupMessages,
-"secondary small bot-group-load-earlier",
-);
-earlierBtn.disabled = !ready() || loadingEarlierGroup;
-msgNodes.push(earlierBtn);
-}
 if (!msgs.length) {
 msgNodes.push(el("p", t("No messages yet."), "muted"));
 } else {
@@ -3871,6 +4219,134 @@ return groupPanel;
 const hubGroupBox = el("div", undefined, "inset-group orca-bots-list");
 const hubBotRows = new Map();
 const hubGroupRows = new Map();
+const collapsedFolderPrefs = () => ctx.state.preferences?.collapsedBotFolders && typeof ctx.state.preferences.collapsedBotFolders === "object" ? ctx.state.preferences.collapsedBotFolders : {};
+const folderKey = (f) => `${f._hostId ?? ""}:${f.id}`;
+const isFolderCollapsed = (f) => {
+const prefs = collapsedFolderPrefs();
+const k = folderKey(f);
+return Object.hasOwn(prefs, k) ? !!prefs[k] : !!f.collapsed;
+};
+const toggleFolderCollapsed = (f) => {
+const prefs = { ...collapsedFolderPrefs() };
+prefs[folderKey(f)] = !isFolderCollapsed(f);
+ctx.savePreferences?.({ collapsedBotFolders: prefs });
+draw();
+};
+const openFolderSheet = (existing = null) => {
+const hostOptions = botHosts();
+if (!hostOptions.length) {
+ctx.toast?.(t("Reconnect to manage bots."));
+return;
+}
+const hid = existing ? (existing._hostId ?? null) : (hostOptions[0].id ?? null);
+const hostBots = bots.filter((b) => (b._hostId ?? null) === hid);
+const hostGroups = groups.filter((g) => (g._hostId ?? null) === hid);
+const selBots = new Set(existing?.bot_ids || []);
+const selGroups = new Set(existing?.group_ids || []);
+ctx.sheet(t(existing ? "Edit folder" : "New folder"), [], t("Organize bots and groups into collapsible folders."), (body) => {
+const form = el("form", undefined, "bot-create-form");
+const nameIn = el("input");
+nameIn.type = "text";
+nameIn.required = true;
+nameIn.maxLength = 80;
+nameIn.value = existing?.name || "";
+nameIn.placeholder = t("Folder name");
+nameIn.setAttribute("aria-label", t("Folder name"));
+form.append(el("label", t("Folder name"), "sheet-field-label"), nameIn);
+if (hostBots.length) {
+form.append(el("label", t("Bots"), "sheet-field-label"));
+const wrap = el("div", undefined, "bot-decision-options");
+for (const b of hostBots) {
+const chk = el("input");
+chk.type = "checkbox";
+chk.checked = selBots.has(b.id);
+chk.addEventListener("change", () => (chk.checked ? selBots.add(b.id) : selBots.delete(b.id)));
+const lbl = el("label", undefined, "filter-chip");
+lbl.append(chk, el("span", ` ${b.name}`));
+wrap.append(lbl);
+}
+form.append(wrap);
+}
+if (hostGroups.length) {
+form.append(el("label", t("Group chats"), "sheet-field-label"));
+const wrap = el("div", undefined, "bot-decision-options");
+for (const g of hostGroups) {
+const chk = el("input");
+chk.type = "checkbox";
+chk.checked = selGroups.has(g.id);
+chk.addEventListener("change", () => (chk.checked ? selGroups.add(g.id) : selGroups.delete(g.id)));
+const lbl = el("label", undefined, "filter-chip");
+lbl.append(chk, el("span", ` ${g.name}`));
+wrap.append(lbl);
+}
+form.append(wrap);
+}
+const saveBtn = button(t(existing ? "Save" : "Create folder"), () => {}, "primary");
+saveBtn.type = "submit";
+form.append(saveBtn);
+form.addEventListener("submit", (e) => {
+e.preventDefault();
+const nm = nameIn.value.trim();
+if (!nm) return;
+saveBtn.disabled = true;
+ctx.act(async () => {
+try {
+if (existing) {
+await rpcHost(ctx, hid, { action: "bots.folders.update", folder_id: existing.id, name: nm, bot_ids: [...selBots], group_ids: [...selGroups] });
+ctx.toast?.(t("Folder updated"));
+} else {
+await rpcHost(ctx, hid, { action: "bots.folders.create", name: nm, bot_ids: [...selBots], group_ids: [...selGroups] });
+ctx.toast?.(t("Folder created"));
+}
+ctx.closeSheet?.();
+await load(true);
+} finally {
+saveBtn.disabled = false;
+}
+});
+});
+body.append(form);
+});
+};
+const openFolderMenu = (f) => {
+ctx.sheet(f.name, [
+{ label: t("Rename / edit folder"), action: () => openFolderSheet(f) },
+{
+label: t("Delete folder"),
+danger: true,
+action: async () => {
+await rpcHost(ctx, f._hostId ?? null, { action: "bots.folders.delete", folder_id: f.id });
+ctx.toast?.(t("Folder deleted"));
+await load(true);
+},
+},
+], t("Deleting a folder keeps all bots and groups."));
+};
+const openMoveToFolderSheet = (kind, targetId, hid, label) => {
+const hostFolders = folders.filter((f) => (f._hostId ?? null) === (hid ?? null));
+if (!hostFolders.length) {
+ctx.sheet(t("Move to folder"), [{ label: t("New folder"), primary: true, action: () => openFolderSheet(null) }], label);
+return;
+}
+const moveTo = async (destFolderId) => {
+const field = kind === "group" ? "group_ids" : "bot_ids";
+for (const f of hostFolders) {
+const cur = Array.isArray(f[field]) ? f[field] : [];
+const has = cur.includes(targetId);
+if (f.id === destFolderId && !has) {
+await rpcHost(ctx, hid, { action: "bots.folders.update", folder_id: f.id, [field]: [...cur, targetId] });
+} else if (f.id !== destFolderId && has) {
+await rpcHost(ctx, hid, { action: "bots.folders.update", folder_id: f.id, [field]: cur.filter((x) => x !== targetId) });
+}
+}
+ctx.toast?.(t("Moved"));
+await load(true);
+};
+ctx.sheet(t("Move to folder"), [
+...hostFolders.map((f) => ({ label: f.name, action: () => moveTo(f.id) })),
+{ label: t("Remove from folder"), action: () => moveTo(null) },
+], label);
+};
 function draw() {
 if (ctx.signal.aborted) return;
 const anchor = captureAnchor(list, ".orca-bot-row,.bots-section");
@@ -3971,6 +4447,8 @@ String(bot.name || "B").slice(0, 1).toUpperCase(),
 let entry = hubBotRows.get(rowKey);
 if (!entry) {
 const row = button("", () => openBotDetail(ctx, entry.bot.id, entry.bot._hostId, "chat"), "orca-bot-row");
+ctx.longPress?.(row, () => openMoveToFolderSheet("bot", entry.bot.id, entry.bot._hostId ?? null, entry.bot.name));
+row.addEventListener("contextmenu", (e) => { e.preventDefault(); openMoveToFolderSheet("bot", entry.bot.id, entry.bot._hostId ?? null, entry.bot.name); });
 const avWrap = el("span", undefined, "orca-bot-avatar-wrap");
 const dotEl = el("span", undefined, "orca-bot-dot");
 const main = el("span", undefined, "orca-bot-main");
@@ -4051,7 +4529,13 @@ previewTone = " is-waiting";
 } else if (workingCount > 0) {
 previewText = workingCount === 1 ? t("Working") : t("{0} working", workingCount);
 } else {
-previewText = bot.description || t("Idle");
+const latestMsg = botAllSessions.reduce((best, s) => {
+const msg = String(s.last_message || "").trim();
+if (!msg) return best;
+const ts = Number(s.last_activity_at_ms || s.created_at_ms || 0);
+return !best || ts > best.ts ? { msg, ts } : best;
+}, null)?.msg;
+previewText = latestMsg || bot.description || t("Idle");
 }
 text(entry.previewEl, previewText);
 const prevCls = `orca-bot-preview${previewTone}`;
@@ -4073,6 +4557,8 @@ liveGroupKeys.add(gKey);
 let entry = hubGroupRows.get(gKey);
 if (!entry) {
 const row = button("", () => openGroupChat(entry.group.id, entry.group._hostId ?? null), "orca-bot-row orca-group-row");
+ctx.longPress?.(row, () => openMoveToFolderSheet("group", entry.group.id, entry.group._hostId ?? null, entry.group.name));
+row.addEventListener("contextmenu", (e) => { e.preventDefault(); openMoveToFolderSheet("group", entry.group.id, entry.group._hostId ?? null, entry.group.name); });
 const avWrap = el("span", undefined, "orca-bot-avatar-wrap");
 const av = el("span", undefined, "bot-avatar orca-bot-avatar bot-group-avatar");
 av.append(ctx.icon("chat"));
@@ -4113,7 +4599,82 @@ const aria = [g.name, sub, showDev && g._hostName ? g._hostName : null].filter(B
 if (entry.row.getAttribute("aria-label") !== aria) entry.row.setAttribute("aria-label", aria);
 rowNodes.push(entry.row);
 }
-sync(hubGroupBox, rowNodes);
+const botRowByKey = new Map();
+const botNeedsByKey = new Map();
+for (const b of sortedBots) {
+const bh = b._hostId ?? null;
+const rk = `${bh ?? ""}\0${b.id}`;
+const e = hubBotRows.get(rk);
+if (e) botRowByKey.set(rk, e.row);
+const oi = items.filter((i) => i.owner_bot_id === b.id && (i._hostId ?? null) === bh && i.status === "needs_you" && !isActivelySnoozed(i, now)).length;
+const pa = requests.filter((r) => r.bot_id === b.id && (r._hostId ?? null) === bh && r.status === "pending").length;
+botNeedsByKey.set(rk, oi + pa);
+}
+const groupRowByKey = new Map();
+for (const g of groups) {
+const rk = `${g._hostId ?? ""}\0${g.id}`;
+const e = hubGroupRows.get(rk);
+if (e) groupRowByKey.set(rk, e.row);
+}
+const claimedBots = new Set();
+const claimedGroups = new Set();
+if (folders.length > 0) {
+for (const f of folders) {
+const fh = f._hostId ?? null;
+const fRows = [];
+let fNeeds = 0;
+for (const bid of f.bot_ids || []) {
+const rk = `${fh ?? ""}\0${bid}`;
+const r = botRowByKey.get(rk);
+if (r && !claimedBots.has(rk)) {
+claimedBots.add(rk);
+fRows.push(r);
+fNeeds += botNeedsByKey.get(rk) || 0;
+}
+}
+for (const gid of f.group_ids || []) {
+const rk = `${fh ?? ""}\0${gid}`;
+const r = groupRowByKey.get(rk);
+if (r && !claimedGroups.has(rk)) {
+claimedGroups.add(rk);
+fRows.push(r);
+}
+}
+const collapsed = isFolderCollapsed(f);
+const sec = el("section", undefined, `bot-folder-section${collapsed ? " is-collapsed" : ""}`);
+sec.dataset.folderId = f.id;
+const head = el("div", undefined, "bot-folder-header");
+const toggle = button("", () => toggleFolderCollapsed(f), "bot-folder-toggle");
+toggle.setAttribute("aria-expanded", String(!collapsed));
+toggle.setAttribute("aria-label", `${f.name} (${fRows.length})`);
+toggle.append(ctx.icon(collapsed ? "chevronRight" : "chevronDown"), ctx.icon("folder"), el("strong", f.name, "bot-folder-name"), el("small", String(fRows.length), "muted bot-folder-count"));
+if (fNeeds > 0) {
+const nb = el("span", undefined, "orca-bot-needs");
+nb.append(el("span", undefined, "orca-bot-needs-dot"), el("span", fNeeds > 99 ? "99+" : String(fNeeds), "orca-bot-needs-count"));
+toggle.append(nb);
+}
+const fMenu = button(t("Folder actions"), () => openFolderMenu(f), "icon-button bot-folder-menu", "more");
+head.append(toggle, fMenu);
+sec.append(head);
+if (!collapsed) {
+const body = el("div", undefined, "inset-group orca-bots-list bot-folder-body");
+if (fRows.length) body.append(...fRows);
+else body.append(el("p", t("Empty folder"), "muted bot-folder-empty"));
+sec.append(body);
+}
+nodes.push(sec);
+}
+}
+const unfolderedRows = [];
+for (const b of sortedBots) {
+const rk = `${b._hostId ?? ""}\0${b.id}`;
+if (!claimedBots.has(rk) && botRowByKey.get(rk)) unfolderedRows.push(botRowByKey.get(rk));
+}
+for (const g of groups) {
+const rk = `${g._hostId ?? ""}\0${g.id}`;
+if (!claimedGroups.has(rk) && groupRowByKey.get(rk)) unfolderedRows.push(groupRowByKey.get(rk));
+}
+sync(hubGroupBox, unfolderedRows);
 for (const [k, entry] of hubBotRows) {
 if (!liveBotKeys.has(k)) {
 entry.row.remove();
@@ -4126,7 +4687,7 @@ entry.row.remove();
 hubGroupRows.delete(k);
 }
 }
-nodes.push(hubGroupBox);
+if (unfolderedRows.length || !folders.length) nodes.push(hubGroupBox);
 if (botsCursors.size > 0) {
 const more = button(t("Load more"), loadMoreBots, "secondary");
 more.disabled = !ready();
@@ -4189,13 +4750,6 @@ panelBtn.append(panelBtnBadge);
 const moreBtn = button(t("More actions"), () => openBotMoreSheet(), "icon-button bot-more-btn", "more");
 moreBtn.dataset.botMoreTrigger = "true";
 header.append(panelBtn, moreBtn);
-// Conditional 1-line needs strip (Orca Nz — omitted from DOM when needsCount === 0)
-const needsStrip = el("div", undefined, "bot-needs-strip");
-const needsDot = el("span", undefined, "bot-needs-dot");
-needsDot.setAttribute("aria-hidden", "true");
-const needsMsg = el("span", "", "bot-needs-msg");
-const needsViewBtn = button(t("View"), () => openBotPanelSheet("work"), "bot-needs-view");
-needsStrip.append(needsDot, needsMsg, needsViewBtn);
 const offerStrip = el("div", undefined, "bot-offer-strip");
 // Orca 1.4.274 MobileSessionTabBar (single 44px bar, shown only when >=1 live session)
 const sessionTabBar = el("nav", undefined, "bot-session-tabbar");
@@ -4317,7 +4871,7 @@ root.append(screen);
 const pendingTab = ctx.state?.ui?.botPendingTab || null;
 if (ctx.state?.ui) ctx.state.ui.botPendingTab = null;
 let panelOpen = false;
-let panelTab = ["work", "automations", "settings"].includes(pendingTab) ? pendingTab : "work";
+let panelTab = pendingTab === "settings" ? "settings" : "items";
 let bot = null;
 let allBots = [];
 let allItems = [];
@@ -4332,6 +4886,13 @@ let suggestions = [];
 let offers = [];
 let requests = [];
 let upcoming = null;
+let events = [];
+let topics = [];
+let tidyStatus = null;
+let tidyBusy = false;
+let toolsData = null;
+let toolsLoaded = false;
+let toolsLoading = false;
 let botSessions = [];
 let activeSessionId = null;
 let chatHandle = null;
@@ -4362,13 +4923,17 @@ const busyConnectors = new Set();
 let connectorsReloadBusy = false;
 // Persistent Bot Panel Bottom Sheet containers so background load()/draw() preserves focus, drafts, and scroll.
 const panelWrap = el("div", undefined, "bot-panel-sheet");
+const panelHeaderRow = el("div", undefined, "bot-panel-head");
+panelHeaderRow.style.display = "flex";
+panelHeaderRow.style.alignItems = "center";
+panelHeaderRow.style.gap = "8px";
 const panelTabsEl = el("div", undefined, "bot-seg-tabs bot-panel-tabs");
+panelTabsEl.style.flex = "1";
 panelTabsEl.setAttribute("role", "tablist");
 const panelTabButtons = new Map();
 for (const [id, lbl, isErr] of [
-["work", t("Work"), false],
-["automations", t("Automations"), true],
-["settings", t("Settings"), false],
+["items", t("Items"), false],
+["chats", t("Chats"), false],
 ]) {
 const b = button(
 "",
@@ -4379,8 +4944,7 @@ savedPanelScrollTop = 0;
 panelBody.scrollTop = 0;
 panelBody.scrollLeft = 0;
 }
-if (id === "work") markItemsOpenedIfNeeded();
-if (id === "settings" && !soulLoaded && !soulLoading) loadDocs();
+if (id === "items") markItemsOpenedIfNeeded();
 renderBotPanel();
 },
 "bot-seg-tab",
@@ -4395,6 +4959,25 @@ b.append(labelSpan, badgeSpan);
 panelTabButtons.set(id, { btn: b, badge: badgeSpan });
 panelTabsEl.append(b);
 }
+const panelSettingsBtn = button(
+t("Settings"),
+() => {
+if (panelTab === "settings") {
+panelTab = "items";
+} else {
+panelTab = "settings";
+if (!soulLoaded && !soulLoading) loadDocs();
+}
+savedPanelScrollTop = 0;
+panelBody.scrollTop = 0;
+panelBody.scrollLeft = 0;
+renderBotPanel();
+},
+"icon-button bot-panel-settings-btn",
+"settings",
+);
+panelSettingsBtn.dataset.botTab = "settings";
+panelHeaderRow.append(panelTabsEl, panelSettingsBtn);
 const panelBody = el("div", undefined, "bot-panel-body");
 panelBody.addEventListener(
 "scroll",
@@ -4403,7 +4986,7 @@ if (panelOpen) savedPanelScrollTop = panelBody.scrollTop || 0;
 },
 { passive: true, signal: ctx.signal },
 );
-panelWrap.append(panelTabsEl, panelBody);
+panelWrap.append(panelHeaderRow, panelBody);
 // Persistent sections/inputs in Bot Panel so background draw() preserves focus, cursor, scroll, and drafts.
 const accessCtrl = createAccessSection(ctx, t);
 const itemSec = el("section", undefined, "bots-section");
@@ -4435,7 +5018,7 @@ b.setAttribute("aria-pressed", String(key === "all"));
 statusFilterBtns.set(key, b);
 itemStatusTabs.append(b);
 }
-const itemFilters = el("div", undefined, "bot-decision-options");
+const itemFilters = el("div", undefined, "bot-decision-options bot-item-filters");
 const closedBtn = button(t("Include closed"), () => {
 includeClosed = !includeClosed;
 return load(true);
@@ -4825,6 +5408,16 @@ items.filter((i) => i.status === "needs_you" && !isActivelySnoozed(i, now)).leng
 requests.filter((r) => r.status === "pending").length
 );
 }
+function currentActiveWorkCount() {
+const now = Date.now();
+return (
+items.filter(
+(i) =>
+["working", "planned", "waiting", "needs_you"].includes(i.status) &&
+!isActivelySnoozed(i, now),
+).length + requests.filter((r) => r.status === "pending").length
+);
+}
 function currentAutoErrCount() {
 return (upcoming?.schedules || []).filter((s) => s?.last_refusal || s?.last_error).length;
 }
@@ -5015,7 +5608,7 @@ const rawList = Array.isArray(res?.models) ? res.models : [];
 if (rawList.length) setBotModelCatalog(canon, rawList);
 const defaultEfforts =
 canon === "claude"
-? ["low", "medium", "high", "max"]
+? ["low", "medium", "high", "xhigh", "max"]
 : ["codex", "grok", "pi", "omp"].includes(canon)
 ? ["low", "medium", "high", "xhigh"]
 : [];
@@ -5065,6 +5658,43 @@ current: currentId,
 effort: currentEff,
 items,
 };
+}
+async function restartBotSession({ sessionId = null, model = null, toastMessage = null } = {}) {
+if (!bot || bot.paused) return null;
+const sid = Number(sessionId);
+const hasSid = Number.isSafeInteger(sid) && sid > 0;
+if (model) {
+const canon = canonicalBotAgent(bot.agent_id || "");
+const up = await ctx.rpc({
+action: "bots.update",
+bot_id: botId,
+agent_id: canon || bot.agent_id,
+model,
+});
+if (up?.bot) bot = up.bot;
+invalidateBotsCache(ctx, activeHostId(), botId);
+}
+const res = await ctx.rpc({
+action: "bots.chat.restart",
+bot_id: botId,
+...(hasSid ? { session_id: sid } : {}),
+});
+const nextSid = Number(res?.session_id);
+if (Number.isSafeInteger(nextSid) && nextSid > 0) {
+if (!hasSid || Number(activeSessionId) === sid) {
+activeSessionId = nextSid;
+const bucket = botsCacheBucket(ctx, activeHostId());
+bucket.activeSessions.set(botId, nextSid);
+saveBotsSeed(bucket);
+}
+chatRefusal = null;
+}
+ctx.toast?.(toastMessage || t("Session restarted"));
+await refreshHost(ctx, null).catch(() => {});
+ctx.syncTabBar?.();
+await load(true);
+if (!ctx.signal.aborted) draw();
+return res;
 }
 async function onPickBotModel({ model, effort, silentSync = false }) {
 if (!bot) return { applied: false, reason: t("Bot not found") };
@@ -5153,7 +5783,15 @@ allBotSessions = bucket.hub.sessions || [];
 allRequests = bucket.hub.requests || [];
 allStatuses = bucket.hub.statuses || [];
 }
-const exact = bucket.details.get(detailFilterKey());
+const fKey = detailFilterKey();
+let exact = bucket.details.get(fKey);
+if (!exact && bucket.persistable && M.localDb) {
+const dbExact = M.localDb.get(bucket.hostId, bucket.scope, "ws", fKey);
+if (dbExact) {
+exact = dbExact;
+bucket.details.set(fKey, dbExact);
+}
+}
 if (exact) {
 bot = exact.bot || allBots.find((b) => b.id === botId) || null;
 items = exact.items || [];
@@ -5211,6 +5849,7 @@ ensureBotSessionEntry(wantSid);
 if (chatMountedSid === wantSid && chatHandle) {
 chatHandle.setVisible?.(true);
 chatHandle.setQuestion?.(botLiveQuestion(wantSid));
+chatHandle.setBotItems?.(items);
 chatHandle.update?.();
 return;
 }
@@ -5221,13 +5860,38 @@ chatMountedSid = wantSid;
 chatHandle = M.chat.mount(chatStage, {
 ctx,
 sessionId: wantSid,
+botId,
 agentIcon: M.agentIcon,
 visible: true,
 botSession: true,
+isHomeSession: () => {
+const target = botSessions.find((s) => Number(s.session_id) === Number(wantSid));
+if (!target) return true;
+return !target.link_id && (!target.kind || target.kind === "home");
+},
+getBotItems: () => items,
+onBotItemUpdated: (updated) => {
+if (!updated?.uid) return;
+const idx = items.findIndex((it) => it.uid === updated.uid);
+if (idx >= 0) items[idx] = updated;
+else items.unshift(updated);
+const bucket = botsCacheBucket(ctx, activeHostId());
+const fKey = detailFilterKey();
+const cached = bucket.details.get(fKey);
+if (cached) {
+cached.items = items;
+saveWorkspaceToLocalDb(bucket, fKey, cached);
+}
+if (!ctx.signal.aborted) {
+draw();
+load(true).catch(() => {});
+}
+},
 isSessionExited: () => isBotSessionExited(wantSid),
 getBotModel: () => getBotModelMeta(),
 loadBotModels: () => loadBotModels(),
 onPickBotModel: (picked) => onPickBotModel(picked),
+onRestartBotSession: (info) => restartBotSession({ sessionId: wantSid, model: info?.requestedModel || null }),
 onSessionState: (sid, nextState) => {
 const target = botSessions.find((s) => Number(s.session_id) === Number(sid));
 const nextWorking = nextState === "Working";
@@ -5276,8 +5940,10 @@ chatHandle?.refreshStatus?.(true)?.catch?.(() => {});
 },
 onSendExited: async (text) => startOrOpenBotChat(text, { sessionId: wantSid }),
 onSwitchTerm: () => openBotTerminalSession(ctx, t, wantSid, null),
+onOpenBotPanel: () => openBotPanelSheet("work"),
 });
 chatHandle?.setQuestion?.(botLiveQuestion(wantSid));
+chatHandle?.setBotItems?.(items);
 }
 async function startOrOpenBotChat(promptText, startOpts = {}) {
 if (!ready()) {
@@ -5295,6 +5961,7 @@ const hasResumeSid =
 Number.isSafeInteger(resumeSid) &&
 resumeSid > 0;
 const forceNew = Boolean(startOpts?.forceNew);
+const newChat = Boolean(startOpts?.newChat);
 const resumeSess = hasResumeSid
 ? botSessions.find((s) => Number(s.session_id) === resumeSid) ||
 allBotSessions.find((s) => Number(s.session_id) === resumeSid) ||
@@ -5311,8 +5978,9 @@ try {
 res = await ctx.rpc({
 action: "bots.chat.open",
 bot_id: botId,
-...(hasResumeSid ? { session_id: resumeSid } : {}),
+...(!newChat && hasResumeSid ? { session_id: resumeSid } : {}),
 ...(forceNew ? { force_new: true } : {}),
+...(newChat ? { new_chat: true } : {}),
 ...(promptText ? { prompt: promptText } : {}),
 });
 } catch (openErr) {
@@ -5496,6 +6164,10 @@ memoryTruncated = Boolean(mRes?.truncated || mRes?.readonly_too_large);
 soulArea.value = soulText;
 soulArea.readOnly = soulTruncated;
 memArea.value = memoryText;
+Promise.all([
+ctx.rpc({ action: "bots.memory.topics.list", bot_id: botId }).then((r) => { if (Array.isArray(r?.topics)) topics = r.topics; }).catch(() => {}),
+ctx.rpc({ action: "bots.memory.tidy.status", bot_id: botId }).then((r) => { if (r?.status) tidyStatus = r.status; }).catch(() => {}),
+]).then(() => { if (!ctx.signal.aborted && panelOpen) renderBotPanel(); });
 memArea.readOnly = memoryTruncated;
 soulLoaded = true;
 docsError = null;
@@ -5524,7 +6196,7 @@ try {
 const fKey = detailFilterKey();
 if (hostSupportsBotsBundle(ctx, hid)) {
 const cachedDetail = bucket.details.get(fKey);
-const needRail = !bucket.hub || force || Date.now() - (bucket.hub.at || 0) > 15000;
+const needRail = !bucket.hub || force || Date.now() - (bucket.hub.at || 0) > 60000;
 const etagKey = `${fKey}:${needRail ? 1 : 0}`;
 const wsReq = withWaitingCap(ctx, null, {
 action: "bots.workspace",
@@ -5546,6 +6218,7 @@ suggestions = res?.suggestions || [];
 offers = Array.isArray(res?.offers) ? res.offers : [];
 requests = res?.requests || [];
 upcoming = res?.upcoming && typeof res.upcoming === "object" ? res.upcoming : null;
+if (Array.isArray(res?.events)) events = res.events;
 const respSessions = res?.sessions || [];
 const mergedRequests = Array.isArray(res?.all_requests)
 ? res.all_requests
@@ -5615,7 +6288,7 @@ bucket.activeSessions.set(botId, Number(activeSessionId));
 } else {
 bucket.activeSessions.delete(botId);
 }
-bucket.details.set(fKey, {
+const detailRec = {
 bot,
 items,
 itemsCursor,
@@ -5628,7 +6301,9 @@ sessions: botSessions,
 etag: typeof res?.etag === "string" ? res.etag : null,
 etagKey,
 at: Date.now(),
-});
+};
+bucket.details.set(fKey, detailRec);
+if (bucket.persistable) M.localDb?.set?.(bucket.hostId, bucket.scope, "ws", fKey, detailRec);
 saveBotsSeed(bucket);
 }
 lastDetailSnapSig = detailSnapSig();
@@ -5999,6 +6674,9 @@ const nextAgent = agentSelect.value || "claude";
 const nextModel = modelSelect.value || "";
 const nextEffort = allowedEffortsForAgent(nextAgent) ? effortSelect.value || "" : "";
 const agentChanged = nextAgent !== curAgent;
+const modelChanged = nextModel !== (bot.model || "");
+const effortChanged = nextEffort !== (bot.effort || "");
+const liveHome = liveBotSessions().find((s) => isHomeBotSession(s));
 const res = await ctx.rpc({
 action: "bots.update",
 bot_id: botId,
@@ -6011,6 +6689,15 @@ if (!sheetSignal?.aborted) ctx.closeSheet?.();
 if (agentChanged && !bot?.paused) {
 const refusal = await ensureBotHomeChat(ctx, t, botId);
 ctx.toast?.(refusal || t("Saved"), refusal ? 3000 : undefined);
+} else if ((modelChanged || effortChanged) && !bot?.paused && liveHome) {
+if (!liveHome.working) {
+await restartBotSession({
+sessionId: Number(liveHome.session_id),
+toastMessage: t("Session restarted with updated model/effort"),
+});
+return;
+}
+ctx.toast?.(t("Saved. Restart session after it finishes to apply."), 3500);
 } else {
 ctx.toast?.(t("Saved"));
 }
@@ -6022,6 +6709,20 @@ await load(true);
 );
 const saveBtn = button(t("Save"), save, "primary");
 saveBtn.disabled = !ready();
+const hasLive = liveBotSessions().length > 0;
+const restartAction = guardedAction(
+async () => {
+const liveHome = liveBotSessions().find((s) => isHomeBotSession(s));
+if (!sheetSignal?.aborted) ctx.closeSheet?.();
+await restartBotSession({ sessionId: liveHome ? Number(liveHome.session_id) : null });
+},
+() => (restartBtn ? [restartBtn] : []),
+() => !ready() || Boolean(bot?.paused),
+);
+const restartBtn =
+hasLive && !bot?.paused
+? button(t("Restart session"), restartAction, "secondary")
+: null;
 const form = el("form", undefined, "bot-item-form");
 form.addEventListener("submit", (e) => {
 e.preventDefault();
@@ -6035,6 +6736,7 @@ modelSelect,
 effortLabel,
 effortSelect,
 saveBtn,
+...(restartBtn ? [restartBtn] : []),
 );
 body.append(form);
 });
@@ -6502,6 +7204,14 @@ label: t("Switch chat"),
 action: () => openSessionsListSheet(),
 });
 }
+if (isLive && !bot?.paused) {
+actions.push({
+label: t("Restart session"),
+action: guardedAction(async () => {
+await restartBotSession({ sessionId: sid });
+}),
+});
+}
 if (isLive) {
 const stopSessionAction = guardedAction(async () => {
 await ctx.rpc({ action: "bots.sessions.stop", bot_id: botId, session_id: sid });
@@ -6615,6 +7325,19 @@ dormGrp.append(row);
 body.append(dormGrp);
 }
 const actionsGrp = el("div", undefined, "sheet-group");
+if (!bot?.paused) {
+actionsGrp.append(
+button(
+t("New chat"),
+() => {
+ctx.closeSheet?.();
+return startOrOpenBotChat(undefined, { newChat: true });
+},
+"sheet-action provider",
+"plus",
+),
+);
+}
 if (!bot?.paused && !live.some(isHomeBotSession)) {
 actionsGrp.append(
 button(
@@ -6661,6 +7384,12 @@ label: t("Resume chat"),
 action: () => startOrOpenBotChat(undefined, { sessionId: curSid }),
 });
 }
+if (!bot?.paused) {
+actions.push({
+label: t("New chat"),
+action: () => startOrOpenBotChat(undefined, { newChat: true }),
+});
+}
 if (onSecondary && !bot?.paused) {
 actions.push({
 label: t("Home Chat"),
@@ -6677,6 +7406,14 @@ if (hasActiveSid) {
 actions.push({
 label: t("Open in terminal"),
 action: () => openBotTerminalSession(ctx, t, curSid, null),
+});
+}
+if (!bot?.paused && hasActiveSid && !activeExited) {
+actions.push({
+label: t("Restart session"),
+action: guardedAction(async () => {
+await restartBotSession({ sessionId: curSid });
+}),
 });
 }
 if (workingTarget) {
@@ -6725,11 +7462,67 @@ action: () => openBotPanelSheet("settings"),
 });
 ctx.sheet(bot?.name || botId, actions, headerSub.textContent || "");
 }
+function renderChatsNodes() {
+const nodes = [];
+if (!ready()) nodes.push(el("p", t("Reconnect to manage bots."), "muted bots-offline-hint"));
+const live = liveBotSessions();
+const dormant = dormantUserChats();
+const sec = el("section", undefined, "bots-section");
+const head = el("div", undefined, "home-section-heading");
+const newChatBtn = button(`+ ${t("New chat")}`, () => {
+ctx.closeSheet?.();
+return startOrOpenBotChat(undefined, { newChat: true });
+}, "filter-chip");
+newChatBtn.disabled = !ready() || !!bot?.paused;
+head.append(el("h2", t("Chats"), "section-title"), el("small", String(live.length + dormant.length), "muted"), newChatBtn);
+sec.append(head);
+const grp = el("div", undefined, "inset-group");
+const allRows = [...live.map((s, idx) => ({ s, live: true, idx })), ...dormant.map((s, idx) => ({ s, live: false, idx }))];
+if (!allRows.length) {
+grp.append(el("p", t("No active chats"), "empty"));
+} else {
+const orch = ctx.state.snapshot?.orchestration;
+const runs = Array.isArray(orch?.runs) ? orch.runs : [];
+const dispatches = Array.isArray(orch?.dispatches) ? orch.dispatches : [];
+for (const { s, live: isLive, idx } of allRows) {
+const sid = Number(s.session_id);
+const lbl = sessionTabLabel(s, idx, isLive ? live : botSessions);
+const row = button(
+"",
+() => {
+setActiveSession(sid);
+ctx.closeSheet?.();
+draw();
+},
+`bots-row bot-chat-tree-row${Number(activeSessionId) === sid ? " active" : ""}`,
+);
+row.dataset.sessionTabId = String(sid);
+const main = el("div", undefined, "bots-row-main");
+main.append(el("strong", lbl), el("small", t(!isLive ? "Exited" : s.working ? "Working" : "Active"), "muted"));
+row.append(ctx.dot(!isLive ? "unknown" : s.working ? "working" : "connected"), main);
+grp.append(row);
+const runIds = new Set(runs.filter((r) => Number(r.coordinator_session_id) === sid).map((r) => r.id));
+if (runIds.size) {
+for (const d of dispatches.filter((d) => runIds.has(d.run_id))) {
+const wRow = el("div", undefined, "bots-row bot-worker-tree-row");
+wRow.style.paddingLeft = "28px";
+const wMain = el("div", undefined, "bots-row-main");
+wMain.append(el("span", d.worker_name || d.id), el("small", `${d.agent || "worker"} · ${d.status || ""}`, "muted"));
+wRow.append(ctx.dot(d.status === "active" ? "working" : "unknown"), wMain);
+grp.append(wRow);
+}
+}
+}
+}
+sec.append(grp);
+nodes.push(sec);
+return nodes;
+}
 function renderBotPanel() {
 if (!panelOpen) return;
 const needsCount = currentNeedsCount();
 const autoErrCount = currentAutoErrCount();
-const badgeMap = { work: needsCount, automations: autoErrCount, settings: 0 };
+const badgeMap = { items: needsCount + autoErrCount, chats: 0 };
 for (const [id, refs] of panelTabButtons) {
 const isActive = panelTab === id;
 refs.btn.className = `bot-seg-tab${isActive ? " active" : ""}`;
@@ -6738,22 +7531,24 @@ const count = badgeMap[id] || 0;
 refs.badge.hidden = !(count > 0);
 if (count > 0) refs.badge.textContent = count > 99 ? "99+" : String(count);
 }
+panelSettingsBtn.classList.toggle("active", panelTab === "settings");
+panelSettingsBtn.setAttribute("aria-pressed", String(panelTab === "settings"));
 const titleEl = panelWrap.parentElement?.querySelector?.("#sheet-title");
 if (titleEl && bot?.name && titleEl.textContent !== bot.name) {
 titleEl.textContent = bot.name;
 }
 const paneNodes =
-panelTab === "work"
-? renderWorkNodes()
-: panelTab === "automations"
-? renderAutomationsNodes()
+panelTab === "items"
+? [...renderWorkNodes(), ...renderAutomationsNodes()]
+: panelTab === "chats"
+? renderChatsNodes()
 : renderSettingsNodes();
 sync(panelBody, paneNodes);
 }
-function openBotPanelSheet(initialTab = "work", opts = {}) {
-panelTab = ["work", "automations", "settings"].includes(initialTab) ? initialTab : "work";
+function openBotPanelSheet(initialTab = "items", opts = {}) {
+panelTab = initialTab === "settings" ? "settings" : initialTab === "chats" ? "chats" : "items";
 panelOpen = true;
-if (panelTab === "work") markItemsOpenedIfNeeded();
+if (panelTab === "items") markItemsOpenedIfNeeded();
 if (panelTab === "settings" && !soulLoaded && !soulLoading) loadDocs();
 const savedTop = opts.preserveScroll
 ? (typeof opts.scrollTop === "number" ? opts.scrollTop : savedPanelScrollTop || panelBody.scrollTop || 0)
@@ -6764,6 +7559,14 @@ body.append(panelWrap);
 renderBotPanel();
 panelBody.scrollTop = savedTop;
 panelBody.scrollLeft = 0;
+if (typeof requestAnimationFrame === "function") {
+requestAnimationFrame(() => {
+if (!sheetSignal?.aborted) {
+panelBody.scrollTop = savedTop;
+panelBody.scrollLeft = 0;
+}
+});
+}
 sheetSignal?.addEventListener?.(
 "abort",
 () => {
@@ -6772,7 +7575,7 @@ panelBtn.classList.toggle("active", false);
 },
 { once: true },
 );
-}, { closeLabel: t("Close") });
+}, { side: "right", closeLabel: t("Close") });
 panelBtn.classList.toggle("active", true);
 }
 let lookAroundBusy = false;
@@ -6962,8 +7765,166 @@ if (aRun !== bRun) return aRun - bRun;
 return Number(a.cfg?.enabled === false) - Number(b.cfg?.enabled === false);
 });
 const autoHead = el("div", undefined, "home-section-heading");
-autoHead.append(el("h2", t("Automations"), "section-title"), el("small", String(merged.length), "muted"));
+const addSchedBtn = button(`+ ${t("New schedule")}`, () => openScheduleSheet(null), "filter-chip");
+addSchedBtn.disabled = !ready();
+autoHead.append(el("h2", t("Automations"), "section-title"), el("small", String(merged.length), "muted"), addSchedBtn);
 autoSec.append(autoHead);
+const toLocalDatetimeInput = (ms) => {
+const d = new Date(Number(ms) || Date.now() + 3600000);
+const pad = (n) => String(n).padStart(2, "0");
+return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+const openScheduleSheet = (existingCfg) => {
+const returnTab = panelOpen ? panelTab : null;
+snapshotPanelScroll();
+const restoreScroll = savedPanelScrollTop;
+ctx.sheet(t(existingCfg ? "Edit schedule" : "New schedule"), [], t("Create a recurring cron or one-shot reminder schedule."), (body) => {
+const form = el("form", undefined, "bot-create-form");
+const nameIn = el("input");
+nameIn.type = "text";
+nameIn.required = true;
+nameIn.maxLength = 120;
+nameIn.value = existingCfg?.name || "";
+nameIn.setAttribute("aria-label", t("Schedule name"));
+const onceChk = el("input", undefined, "ios-switch");
+onceChk.type = "checkbox";
+onceChk.checked = Boolean(existingCfg?.once);
+onceChk.setAttribute("aria-label", t("One-shot schedule"));
+const onceRow = el("label", undefined, "setting-row");
+onceRow.append(el("span", t("One-shot (run once)")), onceChk);
+const cronLabel = el("label", t("Cron expression"), "sheet-field-label");
+const cronIn = el("input");
+cronIn.type = "text";
+cronIn.placeholder = "0 9 * * *";
+cronIn.value = existingCfg?.cron || "";
+cronIn.setAttribute("aria-label", t("Cron expression"));
+const runAtLabel = el("label", t("Run at"), "sheet-field-label");
+const runAtIn = el("input");
+runAtIn.type = "datetime-local";
+runAtIn.value = toLocalDatetimeInput(existingCfg?.run_at_ms);
+runAtIn.setAttribute("aria-label", t("Run at"));
+const tzIn = el("input");
+tzIn.type = "text";
+tzIn.placeholder = "UTC";
+tzIn.value = existingCfg?.timezone || "";
+tzIn.setAttribute("aria-label", t("Timezone"));
+const promptIn = el("textarea");
+promptIn.rows = 3;
+promptIn.required = true;
+promptIn.value = existingCfg?.prompt || "";
+promptIn.setAttribute("aria-label", t("Prompt"));
+const syncMode = () => {
+const one = onceChk.checked;
+cronLabel.hidden = cronIn.hidden = one;
+runAtLabel.hidden = runAtIn.hidden = !one;
+};
+onceChk.addEventListener("change", syncMode);
+syncMode();
+const saveBtn = button(t(existingCfg ? "Save" : "Create"), () => {}, "primary");
+saveBtn.type = "submit";
+form.append(el("label", t("Schedule name"), "sheet-field-label"), nameIn, onceRow, cronLabel, cronIn, runAtLabel, runAtIn, el("label", t("Timezone"), "sheet-field-label"), tzIn, el("label", t("Prompt"), "sheet-field-label"), promptIn, saveBtn);
+form.addEventListener("submit", (e) => {
+e.preventDefault();
+const one = onceChk.checked;
+const ms = one ? Date.parse(runAtIn.value) : null;
+if (one && (!Number.isFinite(ms) || ms <= 0)) { ctx.toast?.(t("Pick a valid run time")); return; }
+saveBtn.disabled = true;
+ctx.act(async () => {
+try {
+if (existingCfg) {
+const res = await ctx.rpc({
+action: "bots.schedules.update",
+bot_id: botId,
+schedule_id: existingCfg.id,
+name: nameIn.value.trim(),
+cron: one ? "" : cronIn.value.trim(),
+prompt: promptIn.value,
+...(tzIn.value.trim() ? { timezone: tzIn.value.trim() } : { clear_timezone: true }),
+once: one,
+...(one ? { run_at_ms: Math.floor(ms) } : { clear_run_at: true }),
+});
+if (res?.bot) bot = res.bot;
+ctx.toast?.(t("Schedule updated"));
+} else {
+const res = await ctx.rpc({
+action: "bots.schedules.add",
+bot_id: botId,
+name: nameIn.value.trim(),
+cron: one ? "" : cronIn.value.trim(),
+prompt: promptIn.value,
+enabled: true,
+...(tzIn.value.trim() ? { timezone: tzIn.value.trim() } : {}),
+once: one,
+...(one ? { run_at_ms: Math.floor(ms) } : {}),
+});
+if (res?.bot) bot = res.bot;
+ctx.toast?.(t("Schedule created"));
+}
+ctx.closeSheet?.();
+await load(true);
+} finally {
+saveBtn.disabled = false;
+}
+});
+});
+body.append(form);
+});
+void returnTab;
+void restoreScroll;
+};
+const openEventRuleSheet = (existingRule, idx) => {
+ctx.sheet(t(existingRule ? "Edit event rule" : "Add event rule"), [], t("Run this bot automatically when a connector event fires."), (body) => {
+const form = el("form", undefined, "bot-create-form");
+const srcSel = el("select");
+srcSel.setAttribute("aria-label", t("Source"));
+for (const s of ["github", "linear", "slack", "discord", "telegram", "google", "composio"]) {
+const o = el("option", formatSource(s, t));
+o.value = s;
+srcSel.append(o);
+}
+srcSel.value = existingRule?.source || "github";
+const evIn = el("input");
+evIn.type = "text";
+evIn.required = true;
+evIn.placeholder = "pull_request.opened";
+evIn.value = existingRule?.event || "";
+evIn.setAttribute("aria-label", t("Event"));
+const promptIn = el("textarea");
+promptIn.rows = 3;
+promptIn.required = true;
+promptIn.value = existingRule?.prompt || "";
+promptIn.setAttribute("aria-label", t("Prompt"));
+const enChk = el("input", undefined, "ios-switch");
+enChk.type = "checkbox";
+enChk.checked = existingRule ? existingRule.enabled !== false : true;
+const enRow = el("label", undefined, "setting-row");
+enRow.append(el("span", t("Enabled")), enChk);
+const saveBtn = button(t("Save"), () => {}, "primary");
+saveBtn.type = "submit";
+form.append(el("label", t("Source"), "sheet-field-label"), srcSel, el("label", t("Event"), "sheet-field-label"), evIn, el("label", t("Prompt"), "sheet-field-label"), promptIn, enRow, saveBtn);
+form.addEventListener("submit", (e) => {
+e.preventDefault();
+const ruleId = existingRule?.id || `ev-${Date.now().toString(36)}`;
+const nextRule = { id: ruleId, source: srcSel.value, event: evIn.value.trim(), prompt: promptIn.value, enabled: enChk.checked };
+const nextList = [...events];
+if (existingRule && idx >= 0) nextList[idx] = nextRule;
+else nextList.push(nextRule);
+saveBtn.disabled = true;
+ctx.act(async () => {
+try {
+const res = await ctx.rpc({ action: "bots.events.set", bot_id: botId, events: nextList });
+if (Array.isArray(res?.events)) events = res.events;
+ctx.toast?.(t("Event rules saved"));
+ctx.closeSheet?.();
+if (panelOpen) renderBotPanel();
+} finally {
+saveBtn.disabled = false;
+}
+});
+});
+body.append(form);
+});
+};
 const group = el("div", undefined, "inset-group");
 if (!merged.length) {
 group.append(el("p", t("No scheduled automations configured."), "empty"));
@@ -6986,7 +7947,9 @@ t(failed ? "Error" : running ? "Running" : enabled ? "Active" : "Paused"),
 ),
 );
 main.append(titleLine);
-const cronMeta = cfg?.cron
+const cronMeta = cfg?.once && cfg?.run_at_ms
+? `${t("One-shot")} · ${formatTimestamp(cfg.run_at_ms, t)}`
+: cfg?.cron
 ? (cfg.timezone ? `${cfg.cron} (${cfg.timezone})` : cfg.cron)
 : (cfg?.timezone || null);
 const metaParts = [
@@ -7062,6 +8025,17 @@ if (panelOpen) renderBotPanel();
 );
 toggleBtn.disabled = !ready() || busyAutomations.has(toggleKey);
 actions.append(toggleBtn);
+const editBtn = button(t("Edit"), () => openScheduleSheet(cfg), "ghost small");
+editBtn.disabled = !ready();
+const delBtn = button(t("Delete"), async () => {
+if (!ready()) return;
+const res = await ctx.rpc({ action: "bots.schedules.delete", bot_id: botId, schedule_id: sid });
+if (res?.bot) bot = res.bot;
+ctx.toast?.(t("Schedule deleted"));
+await load(true);
+}, "ghost small danger");
+delBtn.disabled = !ready();
+actions.append(editBtn, delBtn);
 }
 row.append(main, actions);
 group.append(row);
@@ -7069,10 +8043,61 @@ group.append(row);
 }
 autoSec.append(group);
 nodes.push(autoSec);
+// Event Rules section
+const evSec = el("section", undefined, "bots-section");
+const evHead = el("div", undefined, "home-section-heading");
+const addEvBtn = button(`+ ${t("Add rule")}`, () => openEventRuleSheet(null, -1), "filter-chip");
+addEvBtn.disabled = !ready();
+evHead.append(el("h2", t("Event Rules"), "section-title"), el("small", String(events.length), "muted"), addEvBtn);
+evSec.append(evHead);
+const evGroup = el("div", undefined, "inset-group");
+if (!events.length) {
+evGroup.append(el("p", t("No event rules configured."), "empty"));
+} else {
+events.forEach((rule, idx) => {
+const row = el("div", undefined, "bots-row bot-event-row");
+const main = el("div", undefined, "bots-row-main");
+const title = el("div", undefined, "bot-title-line");
+title.append(el("strong", `${formatSource(rule.source, t)}: ${rule.event}`), el("span", t(rule.enabled !== false ? "Active" : "Paused"), `bot-status-pill ${rule.enabled !== false ? "connected" : "unknown"}`));
+main.append(title, el("small", rule.prompt || "", "muted"));
+const acts = el("div", undefined, "bots-row-actions");
+const togBtn = button(t(rule.enabled !== false ? "Pause" : "Enable"), async () => {
+if (!ready()) return;
+const nextList = events.map((ev, i) => i === idx ? { ...ev, enabled: !(ev.enabled !== false) } : ev);
+const res = await ctx.rpc({ action: "bots.events.set", bot_id: botId, events: nextList });
+if (Array.isArray(res?.events)) events = res.events;
+if (panelOpen) renderBotPanel();
+}, "secondary small");
+togBtn.disabled = !ready();
+const editEvBtn = button(t("Edit"), () => openEventRuleSheet(rule, idx), "ghost small");
+editEvBtn.disabled = !ready();
+const delEvBtn = button(t("Delete"), async () => {
+if (!ready()) return;
+const nextList = events.filter((_, i) => i !== idx);
+const res = await ctx.rpc({ action: "bots.events.set", bot_id: botId, events: nextList });
+if (Array.isArray(res?.events)) events = res.events;
+ctx.toast?.(t("Event rule deleted"));
+if (panelOpen) renderBotPanel();
+}, "ghost small danger");
+delEvBtn.disabled = !ready();
+acts.append(togBtn, editEvBtn, delEvBtn);
+row.append(main, acts);
+evGroup.append(row);
+});
+}
+evSec.append(evGroup);
+nodes.push(evSec);
 return nodes;
 }
 function renderSettingsNodes() {
 const nodes = [];
+const backBtn = button(`← ${t("Items")}`, () => {
+panelTab = "items";
+savedPanelScrollTop = 0;
+panelBody.scrollTop = 0;
+renderBotPanel();
+}, "ghost small bot-settings-back");
+nodes.push(backBtn);
 if (!ready()) nodes.push(el("p", t("Reconnect to manage bots."), "muted bots-offline-hint"));
 if (failure) nodes.push(el("p", failure, "account-error"));
 if (bot) {
@@ -7213,6 +8238,92 @@ el(
 ),
 );
 const connActions = el("div", undefined, "bots-row-actions");
+const openConnectorConfigSheet = (source) => {
+if (!bot) return;
+const curConns = JSON.parse(JSON.stringify(bot.connectors || {}));
+const cfg = curConns[source] || (curConns[source] = { enabled: false });
+const secretFieldBySource = {
+telegram: ["secret_ref", `${botId}:telegram_token`, "Bot token"],
+slack: ["bot_token_secret_ref", `${botId}:slack_bot_token`, "Bot token (xoxb-…)"],
+discord: ["bot_token_secret_ref", `${botId}:discord_bot_token`, "Bot token"],
+google: ["token_secret_ref", `${botId}:google_token`, "Token"],
+github: ["token_secret_ref", `${botId}:github_token`, "GitHub token"],
+linear: ["api_key_secret_ref", `${botId}:linear_api_key`, "API key"],
+composio: ["api_key_secret_ref", `${botId}:composio_api_key`, "API key"],
+};
+const listFieldBySource = {
+github: ["repos", "Repositories (comma-separated)"],
+linear: ["team_keys", "Team keys (comma-separated)"],
+slack: ["allowed_channel_ids", "Allowed channel IDs (comma-separated)"],
+discord: ["allowed_channel_ids", "Allowed channel IDs (comma-separated)"],
+telegram: ["allowed_user_ids", "Allowed user IDs (comma-separated)"],
+composio: ["enabled_apps", "Enabled apps (comma-separated)"],
+};
+const sf = secretFieldBySource[source];
+const lf = listFieldBySource[source];
+ctx.sheet(t("Configure {0}", formatSource(source, t)), [], t("Secrets are stored encrypted in Krill desktop and never echoed back."), (body) => {
+const form = el("form", undefined, "bot-create-form");
+const enChk = el("input", undefined, "ios-switch");
+enChk.type = "checkbox";
+enChk.checked = Boolean(cfg.enabled);
+const enRow = el("label", undefined, "setting-row");
+enRow.append(el("span", t("Enabled")), enChk);
+form.append(enRow);
+let listIn = null;
+if (lf) {
+listIn = el("input");
+listIn.type = "text";
+listIn.value = (cfg[lf[0]] || []).join(", ");
+listIn.setAttribute("aria-label", t(lf[1]));
+form.append(el("label", t(lf[1]), "sheet-field-label"), listIn);
+}
+let secretIn = null;
+let secRef = sf ? (cfg[sf[0]] || sf[1]) : null;
+if (sf) {
+secretIn = el("input");
+secretIn.type = "password";
+secretIn.autocomplete = "off";
+secretIn.placeholder = t("Leave blank to keep existing secret");
+secretIn.setAttribute("aria-label", t(sf[2]));
+form.append(el("label", t(sf[2]), "sheet-field-label"), secretIn);
+if (cfg[sf[0]]) {
+form.append(button(t("Delete saved secret"), async () => {
+await ctx.rpc({ action: "bots.secrets.delete", bot_id: botId, secret_ref: cfg[sf[0]] });
+ctx.toast?.(t("Secret deleted"));
+}, "ghost small danger"));
+}
+}
+const saveBtn = button(t("Save"), () => {}, "primary");
+saveBtn.type = "submit";
+form.append(saveBtn);
+form.addEventListener("submit", (e) => {
+e.preventDefault();
+cfg.enabled = enChk.checked;
+if (lf && listIn) {
+const rawParts = listIn.value.split(",").map((s) => s.trim()).filter(Boolean);
+cfg[lf[0]] = source === "telegram" ? rawParts.map((n) => Number(n)).filter((n) => Number.isFinite(n)) : rawParts;
+}
+const secretVal = secretIn?.value || "";
+if (sf && secretVal.trim()) cfg[sf[0]] = secRef;
+saveBtn.disabled = true;
+ctx.act(async () => {
+try {
+if (sf && secretVal.trim()) {
+await ctx.rpc({ action: "bots.secrets.set", bot_id: botId, secret_ref: secRef, value: secretVal });
+}
+const res = await ctx.rpc({ action: "bots.connectors.configure", bot_id: botId, connectors: curConns });
+if (res?.bot) bot = res.bot;
+ctx.toast?.(t("Connector saved"));
+ctx.closeSheet?.();
+await load(true);
+} finally {
+saveBtn.disabled = false;
+}
+});
+});
+body.append(form);
+});
+};
 const testKey = `${botId}:${st.source}`;
 const testBtn = button(
 t("Test"),
@@ -7234,14 +8345,147 @@ if (!ctx.signal.aborted && panelOpen) renderBotPanel();
 },
 "secondary small",
 );
+const cfgConnBtn = button(t("Configure"), () => openConnectorConfigSheet(st.source), "ghost small");
+cfgConnBtn.disabled = !ready() || !bot;
 testBtn.disabled = !ready() || busyConnectors.has(testKey);
-connActions.append(ctx.dot(statusTone(st.state)), testBtn);
+connActions.append(ctx.dot(statusTone(st.state)), cfgConnBtn, testBtn);
 row.append(main, connActions);
 connGroup.append(row);
 }
 }
 connSec.append(connGroup);
 nodes.push(connSec);
+// MCP Tools & Composio section
+const loadToolsList = async () => {
+if (!ready() || toolsLoading) return;
+toolsLoading = true;
+try {
+const res = await ctx.rpc({ action: "bots.tools.list", bot_id: botId });
+if (ctx.signal.aborted) return;
+toolsData = res || { mcp_tools: [], composio_connections: [] };
+toolsLoaded = true;
+if (panelOpen) renderBotPanel();
+} catch {} finally {
+toolsLoading = false;
+}
+};
+if (!toolsLoaded && !toolsLoading && ready() && bot) loadToolsList();
+const openMcpToolSheet = (existingTool, idx) => {
+const toolsList = Array.isArray(toolsData?.mcp_tools) ? toolsData.mcp_tools : (Array.isArray(bot?.mcp_tools) ? bot.mcp_tools : []);
+ctx.sheet(t(existingTool ? "Edit MCP tool" : "Add MCP tool"), [], t("Configure an MCP server attached to this bot."), (body) => {
+const form = el("form", undefined, "bot-create-form");
+const nameIn = el("input");
+nameIn.type = "text";
+nameIn.required = true;
+nameIn.value = existingTool?.name || "";
+nameIn.setAttribute("aria-label", t("Tool name"));
+const urlIn = el("input");
+urlIn.type = "url";
+urlIn.placeholder = "https://example.com/mcp";
+urlIn.value = existingTool?.endpoint_url || "";
+urlIn.setAttribute("aria-label", t("Endpoint URL"));
+const cmdIn = el("input");
+cmdIn.type = "text";
+cmdIn.placeholder = "npx -y @org/mcp-server";
+cmdIn.value = (existingTool?.command || []).join(" ");
+cmdIn.setAttribute("aria-label", t("Command (optional)"));
+const enChk = el("input", undefined, "ios-switch");
+enChk.type = "checkbox";
+enChk.checked = existingTool ? existingTool.enabled !== false : true;
+const enRow = el("label", undefined, "setting-row");
+enRow.append(el("span", t("Enabled")), enChk);
+const saveBtn = button(t("Save"), () => {}, "primary");
+saveBtn.type = "submit";
+form.append(el("label", t("Tool name"), "sheet-field-label"), nameIn, el("label", t("Endpoint URL"), "sheet-field-label"), urlIn, el("label", t("Command (optional)"), "sheet-field-label"), cmdIn, enRow, saveBtn);
+form.addEventListener("submit", (e) => {
+e.preventDefault();
+const idSlug = existingTool?.id || nameIn.value.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || `tool-${Date.now().toString(36)}`;
+const nextTool = {
+id: idSlug,
+name: nameIn.value.trim(),
+endpoint_url: urlIn.value.trim() || null,
+command: cmdIn.value.trim() ? cmdIn.value.trim().split(/\s+/) : [],
+auth_kind: existingTool?.auth_kind || "none",
+header_names: existingTool?.header_names || [],
+secret_ref: existingTool?.secret_ref || null,
+enabled: enChk.checked,
+};
+const nextList = [...toolsList];
+if (existingTool && idx >= 0) nextList[idx] = nextTool;
+else nextList.push(nextTool);
+saveBtn.disabled = true;
+ctx.act(async () => {
+try {
+const res = await ctx.rpc({ action: "bots.tools.set", bot_id: botId, mcp_tools: nextList });
+if (res?.bot) bot = res.bot;
+toolsData = { ...(toolsData || {}), mcp_tools: res?.mcp_tools || nextList };
+ctx.toast?.(t("MCP tools updated"));
+ctx.closeSheet?.();
+if (panelOpen) renderBotPanel();
+} finally {
+saveBtn.disabled = false;
+}
+});
+});
+body.append(form);
+});
+};
+const mcpSec = el("section", undefined, "bots-section");
+const mcpHead = el("div", undefined, "home-section-heading");
+const addToolBtn = button(`+ ${t("Add tool")}`, () => openMcpToolSheet(null, -1), "filter-chip");
+addToolBtn.disabled = !ready();
+mcpHead.append(el("h2", t("MCP Tools & Composio"), "section-title"), addToolBtn);
+mcpSec.append(mcpHead);
+const mcpGroup = el("div", undefined, "inset-group");
+const mcpTools = Array.isArray(toolsData?.mcp_tools) ? toolsData.mcp_tools : (Array.isArray(bot?.mcp_tools) ? bot.mcp_tools : []);
+if (!mcpTools.length) {
+mcpGroup.append(el("p", t("No MCP tools configured."), "empty"));
+} else {
+mcpTools.forEach((tool, idx) => {
+const row = el("div", undefined, "bots-row");
+const main = el("div", undefined, "bots-row-main");
+main.append(el("strong", tool.name || tool.id), el("small", tool.endpoint_url || (tool.command || []).join(" ") || t("Enabled"), "muted"));
+const acts = el("div", undefined, "bots-row-actions");
+const tTog = button(t(tool.enabled !== false ? "Pause" : "Enable"), async () => {
+const nextList = mcpTools.map((x, i) => i === idx ? { ...x, enabled: !(x.enabled !== false) } : x);
+const res = await ctx.rpc({ action: "bots.tools.set", bot_id: botId, mcp_tools: nextList });
+if (res?.bot) bot = res.bot;
+toolsData = { ...(toolsData || {}), mcp_tools: res?.mcp_tools || nextList };
+if (panelOpen) renderBotPanel();
+}, "secondary small");
+tTog.disabled = !ready();
+const tEdit = button(t("Edit"), () => openMcpToolSheet(tool, idx), "ghost small");
+tEdit.disabled = !ready();
+const tDel = button(t("Delete"), async () => {
+const nextList = mcpTools.filter((_, i) => i !== idx);
+const res = await ctx.rpc({ action: "bots.tools.set", bot_id: botId, mcp_tools: nextList });
+if (res?.bot) bot = res.bot;
+toolsData = { ...(toolsData || {}), mcp_tools: res?.mcp_tools || nextList };
+if (panelOpen) renderBotPanel();
+}, "ghost small danger");
+tDel.disabled = !ready();
+acts.append(tTog, tEdit, tDel);
+row.append(main, acts);
+mcpGroup.append(row);
+});
+}
+const composioConns = Array.isArray(toolsData?.composio_connections) ? toolsData.composio_connections : [];
+for (const c of composioConns) {
+const cRow = el("div", undefined, "bots-row");
+const cMain = el("div", undefined, "bots-row-main");
+cMain.append(el("strong", c.app_name || c.toolkit || c.id || "Composio"), el("small", c.status || "", "muted"));
+const discBtn = button(t("Disconnect"), async () => {
+await ctx.rpc({ action: "bots.composio.disconnect", bot_id: botId, connection_id: c.id || c.connection_id });
+ctx.toast?.(t("Disconnected"));
+await loadToolsList();
+}, "ghost small danger");
+discBtn.disabled = !ready();
+cRow.append(cMain, discBtn);
+mcpGroup.append(cRow);
+}
+mcpGroup.append(el("p", t("New OAuth sign-ins are completed on Krill desktop."), "muted bot-oauth-note"));
+mcpSec.append(mcpGroup);
+nodes.push(mcpSec);
 nodes.push(accessCtrl.update({ requests, bots: bot ? [bot] : [], ready, reload: () => load(true), multiHost: false }));
 // Persistent Soul & Memory (keeps textarea identity, focus, cursor, and draft across draw, M-12)
 const docsBtnLabel = t(soulLoaded ? "Reload" : "Load");
@@ -7271,6 +8515,114 @@ saveMem.disabled = !ready() || memoryTruncated || saveMemAction.isBusy();
 memHistoryBtn.disabled = !ready();
 memForgetBtn.disabled = !ready() || memoryTruncated;
 docNodes.push(docCard);
+// Topic Memory & Memory Tidy card
+const openTopicSheet = async (topicName) => {
+let initial = "";
+if (topicName) {
+try {
+const r = await ctx.rpc({ action: "bots.memory.topics.get", bot_id: botId, topic: topicName });
+initial = r?.content || "";
+} catch (err) {
+ctx.toast?.(safeMsg(err, t));
+return;
+}
+}
+ctx.sheet(t(topicName ? "Edit topic" : "New topic"), [], topicName ? `memory/${topicName}.md` : "memory/<topic>.md", (body) => {
+const form = el("form", undefined, "bot-create-form");
+const slugIn = el("input");
+slugIn.type = "text";
+slugIn.required = true;
+slugIn.readOnly = Boolean(topicName);
+slugIn.placeholder = "deploy-notes";
+slugIn.value = topicName || "";
+slugIn.setAttribute("aria-label", t("Topic name"));
+const contentIn = el("textarea");
+contentIn.rows = 6;
+contentIn.value = initial;
+contentIn.setAttribute("aria-label", t("Topic content"));
+const saveBtn = button(t("Save"), () => {}, "primary");
+saveBtn.type = "submit";
+form.append(el("label", t("Topic name"), "sheet-field-label"), slugIn, el("label", t("Topic content"), "sheet-field-label"), contentIn, saveBtn);
+form.addEventListener("submit", (e) => {
+e.preventDefault();
+const nm = slugIn.value.trim();
+if (!nm) return;
+saveBtn.disabled = true;
+ctx.act(async () => {
+try {
+await ctx.rpc({ action: "bots.memory.topics.set", bot_id: botId, topic: nm, content: contentIn.value });
+const listRes = await ctx.rpc({ action: "bots.memory.topics.list", bot_id: botId }).catch(() => null);
+if (Array.isArray(listRes?.topics)) topics = listRes.topics;
+ctx.toast?.(t("Topic saved"));
+ctx.closeSheet?.();
+if (panelOpen) renderBotPanel();
+} finally {
+saveBtn.disabled = false;
+}
+});
+});
+body.append(form);
+});
+};
+const extrasCard = el("div", undefined, "inset-group bot-memory-extras");
+const topicHead = el("div", undefined, "home-section-heading");
+const addTopicBtn = button(`+ ${t("New topic")}`, () => openTopicSheet(null), "filter-chip");
+addTopicBtn.disabled = !ready();
+topicHead.append(el("strong", t("Topics")), addTopicBtn);
+extrasCard.append(topicHead);
+if (!topics.length) {
+extrasCard.append(el("small", t("No topic memory files yet."), "muted"));
+} else {
+for (const tp of topics) {
+const tRow = el("div", undefined, "bots-row");
+const tMain = el("div", undefined, "bots-row-main");
+tMain.append(el("strong", `memory/${tp.topic}.md`), el("small", `${tp.bytes || 0} B`, "muted"));
+const tEdit = button(t("Edit"), () => openTopicSheet(tp.topic), "secondary small");
+tEdit.disabled = !ready();
+tRow.append(tMain, tEdit);
+extrasCard.append(tRow);
+}
+}
+const tidyRow = el("div", undefined, "bots-row bot-tidy-row");
+const tidyMain = el("div", undefined, "bots-row-main");
+const tidyMeta = tidyStatus?.last_run_ms
+? `${t("Last tidy")}: ${formatTimestamp(tidyStatus.last_run_ms, t)}${tidyStatus.auto_disabled ? ` · ${t("Auto-disabled")}` : ""}`
+: t("Deduplicate and organize MEMORY.md");
+tidyMain.append(el("strong", t("Memory Tidy")), el("small", tidyMeta, "muted"));
+const tidyActs = el("div", undefined, "bots-row-actions");
+const runTidyBtn = button(t(tidyBusy ? "Tidying…" : "Run tidy"), async () => {
+if (tidyBusy || !ready()) return;
+tidyBusy = true;
+runTidyBtn.disabled = true;
+try {
+const res = await ctx.rpc({ action: "bots.memory.tidy", bot_id: botId });
+const stRes = await ctx.rpc({ action: "bots.memory.tidy.status", bot_id: botId }).catch(() => null);
+if (stRes?.status) tidyStatus = stRes.status;
+const mRes = await ctx.rpc({ action: "bots.memory.get", bot_id: botId }).catch(() => null);
+if (typeof mRes?.content === "string") { memoryText = mRes.content; memArea.value = memoryText; }
+ctx.toast?.(res?.summary || t("Memory tidied"));
+} finally {
+tidyBusy = false;
+if (!ctx.signal.aborted && panelOpen) renderBotPanel();
+}
+}, "secondary small");
+runTidyBtn.disabled = !ready() || tidyBusy;
+tidyActs.append(runTidyBtn);
+if (tidyStatus?.undoable) {
+const undoTidyBtn = button(t("Undo tidy"), async () => {
+const res = await ctx.rpc({ action: "bots.memory.tidy.undo", bot_id: botId, ...(tidyStatus.last_tidy_id ? { tidy_id: tidyStatus.last_tidy_id } : {}) });
+if (typeof res?.content === "string") { memoryText = res.content; memArea.value = memoryText; }
+const stRes = await ctx.rpc({ action: "bots.memory.tidy.status", bot_id: botId }).catch(() => null);
+if (stRes?.status) tidyStatus = stRes.status;
+ctx.toast?.(t("Memory restored"));
+if (panelOpen) renderBotPanel();
+}, "ghost small");
+undoTidyBtn.disabled = !ready() || tidyBusy;
+tidyActs.append(undoTidyBtn);
+}
+tidyRow.append(tidyMain, tidyActs);
+extrasCard.append(tidyRow);
+docNodes.push(extrasCard);
 }
 sync(docSec, docNodes);
 nodes.push(docSec);
@@ -7357,20 +8709,22 @@ statusWord === "Working"
 : "";
 panelBtn.disabled = loaded && !bot;
 moreBtn.disabled = loaded && !bot;
-panelBtnBadge.hidden = !(needsCount > 0);
-if (needsCount > 0) panelBtnBadge.textContent = needsCount > 99 ? "99+" : String(needsCount);
+const activeWorkCount = currentActiveWorkCount();
+const badgeCount = needsCount > 0 ? needsCount : activeWorkCount;
+panelBtnBadge.hidden = !(badgeCount > 0);
+panelBtnBadge.classList.toggle("is-active", needsCount === 0 && activeWorkCount > 0);
+if (badgeCount > 0) panelBtnBadge.textContent = badgeCount > 99 ? "99+" : String(badgeCount);
 panelBtn.setAttribute(
 "aria-label",
-needsCount > 0 ? t("Items, {0} need you", needsCount) : t("Items"),
+needsCount > 0
+? t("Items, {0} need you", needsCount)
+: activeWorkCount > 0
+? t("Items, {0} active", activeWorkCount)
+: t("Items"),
 );
 panelBtn.classList.toggle("active", panelOpen);
-// Build top chrome stack: Header -> conditional 1-line needs strip (0px if 0) -> history switcher for multiple private chats -> chatStage
+// Keep top chrome minimal so the chat feed stays maximal; tasks live in the right slide-over drawer.
 const screenNodes = [header];
-if (needsCount > 0) {
-needsMsg.textContent =
-needsCount === 1 ? t("1 item needs you") : t("{0} items need you", needsCount);
-screenNodes.push(needsStrip);
-}
 const activeOfferCards = renderOffersCards();
 if (activeOfferCards.length) {
 sync(offerStrip, activeOfferCards);
@@ -7471,4 +8825,5 @@ unmountChat();
 },
 };
 }
+M.botsUi = { waitingQuestion, buildDecisionNodes };
 })();

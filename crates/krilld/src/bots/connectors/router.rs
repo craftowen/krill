@@ -134,6 +134,92 @@ pub trait PlatformSender: Send + Sync {
         let _ = resume_action_value;
         self.edit_message(target, message_id, text)
     }
+
+    /// Posts a structured Block Kit / rich card message and returns its platform message ID.
+    fn send_blocks(
+        &self,
+        _target: &DeliveryTarget,
+        _text: &str,
+        _blocks: &serde_json::Value,
+    ) -> io::Result<String> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("{} rich blocks are not supported", self.source().as_str()),
+        ))
+    }
+
+    /// Updates an existing structured Block Kit / rich card message in place.
+    fn edit_blocks(
+        &self,
+        _target: &DeliveryTarget,
+        _message_id: &str,
+        _text: &str,
+        _blocks: &serde_json::Value,
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("{} rich blocks are not supported", self.source().as_str()),
+        ))
+    }
+}
+
+/// Outcome of handling an external quick-reply button callback for a `NeedsYou` bot item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItemAnswerCallbackOutcome {
+    Answered {
+        item: Box<krill_proto::bots::BotItem>,
+    },
+    PendingAccess(BotAccessRequest),
+    Denied,
+    Paused,
+    InvalidPayload,
+    Failed(String),
+}
+
+impl ItemAnswerCallbackOutcome {
+    /// Returns a concise, user-safe acknowledgment notice suitable for Slack replies.
+    #[must_use]
+    pub fn user_notice(&self) -> String {
+        match self {
+            Self::Answered { item } => format!("Recorded answer for item #{}.", item.number),
+            Self::PendingAccess(req) => format!(
+                "Access approval required before answering. Ask the owner to approve token: {}",
+                req.token
+            ),
+            Self::Denied => "You do not have permission to answer this question.".to_owned(),
+            Self::Paused => "This bot is currently paused.".to_owned(),
+            Self::InvalidPayload => "Unsupported or expired question action.".to_owned(),
+            Self::Failed(_) => {
+                "Could not record that answer (the question may already be settled).".to_owned()
+            }
+        }
+    }
+}
+
+/// Encodes a Slack button callback value for answering a `NeedsYou` item decision.
+#[must_use]
+pub fn encode_item_answer_callback(
+    item_uid: &str,
+    decision_idx: usize,
+    option_idx: usize,
+) -> String {
+    format!("item_answer:{item_uid}:{decision_idx}:{option_idx}")
+}
+
+/// Parses `item_answer:<item_uid>:<decision_idx>:<option_idx>`.
+#[must_use]
+pub fn parse_item_answer_callback(payload: &str) -> Option<(&str, usize, usize)> {
+    let rest = payload.strip_prefix("item_answer:")?;
+    let mut parts = rest.splitn(3, ':');
+    let item_uid = parts.next()?.trim();
+    let d_raw = parts.next()?.trim();
+    let o_raw = parts.next()?.trim();
+    if item_uid.is_empty() || d_raw.is_empty() || o_raw.is_empty() {
+        return None;
+    }
+    let d_idx = d_raw.parse::<usize>().ok()?;
+    let o_idx = o_raw.parse::<usize>().ok()?;
+    Some((item_uid, d_idx, o_idx))
 }
 
 /// Outcome of routing an inbound external message through access control and bot dispatch.
@@ -884,6 +970,157 @@ impl ConversationRouter {
 
     /// Context-aware gate callback handler enforcing the same `paused`, channel/guild/thread,
     /// workspace isolation, and independent user gates as [`Self::handle_inbound_message_at`].
+    /// Validates and records an external quick-reply button answer for a Slack-origin `NeedsYou` item.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "external interactive callback context"
+    )]
+    pub fn handle_item_answer_callback_with_context(
+        &self,
+        bot_id: &BotId,
+        source: ExternalSource,
+        workspace_id: Option<&str>,
+        sender_id: &str,
+        sender_name: &str,
+        channel_id: &str,
+        thread_id: Option<&str>,
+        message_ts: Option<&str>,
+        payload: &str,
+    ) -> ItemAnswerCallbackOutcome {
+        let Some((item_uid, decision_idx, option_idx)) = parse_item_answer_callback(payload) else {
+            return ItemAnswerCallbackOutcome::InvalidPayload;
+        };
+        let Some(bot) = self.bridge.get_bot_config(bot_id) else {
+            return ItemAnswerCallbackOutcome::Failed("bot is not set up".to_owned());
+        };
+        if bot.paused {
+            return ItemAnswerCallbackOutcome::Paused;
+        }
+        if !passes_independent_channel_gate(&bot, source, workspace_id, channel_id, thread_id) {
+            return ItemAnswerCallbackOutcome::Denied;
+        }
+        let user_gate_denied = !passes_independent_user_gate(&bot, source, workspace_id, sender_id);
+        let bypass_possible = has_channel_or_bypass_overlap(&bot, source);
+        match self.bridge.check_or_request_access_with_workspace(
+            bot_id,
+            source,
+            workspace_id,
+            sender_id,
+            sender_name,
+            channel_id,
+        ) {
+            Ok(AccessDecision::Allowed) => {
+                if user_gate_denied && bypass_possible {
+                    return ItemAnswerCallbackOutcome::Denied;
+                }
+            }
+            Ok(AccessDecision::Pending(req)) => {
+                return ItemAnswerCallbackOutcome::PendingAccess(req);
+            }
+            Ok(AccessDecision::Denied(_)) => return ItemAnswerCallbackOutcome::Denied,
+            Err(err) => {
+                return ItemAnswerCallbackOutcome::Failed(sanitize_error_for_status(
+                    &err.to_string(),
+                ));
+            }
+        }
+        // Verify item origin_link_id matches this bot and conversation thread.
+        let origin_link_id = match self.bridge.get_item_origin_link(item_uid) {
+            Ok(Some(lid)) => lid,
+            Ok(None) => return ItemAnswerCallbackOutcome::Denied,
+            Err(err) => {
+                return ItemAnswerCallbackOutcome::Failed(sanitize_error_for_status(
+                    &err.to_string(),
+                ));
+            }
+        };
+        let Ok(Some(origin_link)) = self.bridge.get_link(&origin_link_id) else {
+            return ItemAnswerCallbackOutcome::Denied;
+        };
+        if origin_link.bot_id != *bot_id
+            || origin_link.source != source
+            || origin_link.channel_id != channel_id
+        {
+            return ItemAnswerCallbackOutcome::Denied;
+        }
+        if let Some(ref expected_thread) = origin_link.thread_id
+            && !expected_thread.trim().is_empty()
+            && thread_id != Some(expected_thread.as_str())
+        {
+            return ItemAnswerCallbackOutcome::Denied;
+        }
+        if let Some(ref expected_ws) = origin_link.workspace_id
+            && !expected_ws.trim().is_empty()
+            && workspace_id != Some(expected_ws.as_str())
+        {
+            return ItemAnswerCallbackOutcome::Denied;
+        }
+
+        let Ok(option_u32) = u32::try_from(option_idx) else {
+            return ItemAnswerCallbackOutcome::InvalidPayload;
+        };
+        let decision_id_str = format!("d{decision_idx}");
+        let msg_tag = message_ts.unwrap_or("card");
+        let request_id = format!(
+            "{}:{channel_id}:{msg_tag}:{sender_id}:{item_uid}:{decision_idx}:{option_idx}",
+            source.as_str()
+        );
+        match self.bridge.answer_bot_item(
+            item_uid,
+            option_u32,
+            Some(decision_id_str.as_str()),
+            &request_id,
+        ) {
+            Ok(item) => ItemAnswerCallbackOutcome::Answered {
+                item: Box::new(item),
+            },
+            Err(err) => {
+                ItemAnswerCallbackOutcome::Failed(sanitize_error_for_status(&err.to_string()))
+            }
+        }
+    }
+
+    /// Posts rich Block Kit blocks to `link` using the registered connector sender.
+    pub fn send_blocks_to_link(
+        &self,
+        link: &ExternalConversationLink,
+        text: &str,
+        blocks: &serde_json::Value,
+    ) -> io::Result<String> {
+        let Some(sender) = self.sender_for(&link.bot_id, link.source) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                format!(
+                    "connector '{}' is not active for this bot",
+                    link.source.as_str()
+                ),
+            ));
+        };
+        let target = DeliveryTarget::from_link(link);
+        sender.send_blocks(&target, text, blocks)
+    }
+
+    /// Updates rich Block Kit blocks on an existing message on `link`.
+    pub fn edit_blocks_on_link(
+        &self,
+        link: &ExternalConversationLink,
+        message_ts: &str,
+        text: &str,
+        blocks: &serde_json::Value,
+    ) -> io::Result<()> {
+        let Some(sender) = self.sender_for(&link.bot_id, link.source) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                format!(
+                    "connector '{}' is not active for this bot",
+                    link.source.as_str()
+                ),
+            ));
+        };
+        let target = DeliveryTarget::from_link(link);
+        sender.edit_blocks(&target, message_ts, text, blocks)
+    }
+
     #[expect(clippy::too_many_arguments, reason = "external gate callback context")]
     pub fn handle_gate_callback_with_context(
         &self,
@@ -1871,6 +2108,12 @@ fn passes_independent_user_gate(
     workspace_id: Option<&str>,
     sender_id: &str,
 ) -> bool {
+    if let Some(krill_proto::bots::ActsFor::Member(target)) =
+        crate::bots::store::connector_acts_for(bot, source)
+    {
+        let expected = target.trim();
+        return !expected.is_empty() && sender_id == expected;
+    }
     if is_bot_member(bot, source, workspace_id, sender_id) {
         return true;
     }

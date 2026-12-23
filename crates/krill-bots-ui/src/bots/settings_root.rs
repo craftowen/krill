@@ -611,11 +611,15 @@ impl View {
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty());
                             let effort_changed = prev_effort.as_deref() != next_effort;
-                            let had_live_home_session = this.bot_sessions.iter().any(|s| {
-                                s.bot_id == confirmed.id
-                                    && s.live
-                                    && s.kind == krill_proto::bots::BotSessionKind::Home
-                            });
+                            let live_home_session = this
+                                .bot_sessions
+                                .iter()
+                                .find(|s| {
+                                    s.bot_id == confirmed.id
+                                        && s.live
+                                        && s.kind == krill_proto::bots::BotSessionKind::Home
+                                })
+                                .map(|s| (s.session_id, s.working));
                             if let Some(next_for_bot) =
                                 this.settings.patch_queue.iter_mut().find(|p| {
                                     p.req_host() == &req_host && p.bot_id() == &confirmed.id
@@ -629,6 +633,7 @@ impl View {
                                     queued.apply_to(&mut merged);
                                 }
                             }
+                            let mut auto_restart_home = None;
                             if same_bot {
                                 this.settings.sync_from_bot(&merged);
                                 this.soul_memory.sync_config_from_bot(&merged);
@@ -637,12 +642,18 @@ impl View {
                                         merged.id.clone(),
                                         super::settings::RuntimeChangeNotice::SessionReset,
                                     ));
-                                } else if (model_changed || effort_changed) && had_live_home_session
+                                } else if (model_changed || effort_changed)
+                                    && !merged.paused
+                                    && let Some((live_sid, is_working)) = live_home_session
                                 {
-                                    this.settings.runtime_change_notice = Some((
-                                        merged.id.clone(),
-                                        super::settings::RuntimeChangeNotice::ModelOrEffortPendingRestart,
-                                    ));
+                                    if is_working {
+                                        this.settings.runtime_change_notice = Some((
+                                            merged.id.clone(),
+                                            super::settings::RuntimeChangeNotice::ModelOrEffortPendingRestart,
+                                        ));
+                                    } else {
+                                        auto_restart_home = Some((merged.id.clone(), live_sid));
+                                    }
                                 }
                             }
                             if provider_changed || workspace_changed {
@@ -670,6 +681,9 @@ impl View {
                                     this.emit_sessions_changed(cx);
                                 }
                                 this.emit_badge(cx);
+                            }
+                            if let Some((bid, sid)) = auto_restart_home {
+                                this.restart_bot_session(bid, Some(sid), cx);
                             }
                         } else {
                             this.settings
@@ -1522,7 +1536,7 @@ impl View {
                 .xsmall()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.settings.runtime_change_notice = None;
-                    this.reset_bot_chat(bot_id.clone(), live_home_sid, cx);
+                    this.restart_bot_session(bot_id.clone(), live_home_sid, cx);
                 }));
                 (
                     "bot-settings-model-restart-notice",
@@ -1530,6 +1544,11 @@ impl View {
                     Some(btn),
                 )
             }
+            RuntimeChangeNotice::SessionRestarted => (
+                "bot-settings-session-restarted-notice",
+                super::i18n::RUNTIME_SESSION_RESTARTED_NOTICE.get(),
+                None,
+            ),
             RuntimeChangeNotice::SessionReset => (
                 "bot-settings-session-reset-notice",
                 super::i18n::RUNTIME_SESSION_RESET_NOTICE.get(),

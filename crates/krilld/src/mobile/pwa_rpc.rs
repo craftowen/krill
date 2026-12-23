@@ -34,6 +34,7 @@ pub(super) mod composer;
 pub(crate) mod composer_status;
 mod drops;
 pub(super) mod feed;
+mod media;
 mod mention_files;
 pub(crate) use mention_files::compose_hangul_nfc;
 mod requests;
@@ -235,6 +236,8 @@ const BOT_STATE_FILES: &[&str] = &[
     "bot-items.db",
     "bot-items.db-wal",
     "access_requests.json",
+    "folders.json",
+    "events.json",
     "groups.json",
     "group-threads.json",
     "group-messages.json",
@@ -246,8 +249,54 @@ const BOT_STATE_FILES: &[&str] = &[
     "bot-settings.json",
     "runtime-bindings.json",
 ];
-const BOT_STATE_SMALL_CONTENT_FILES: &[&str] = &["groups.json", "suggestions.json", "offers.json"];
+const BOT_STATE_SMALL_CONTENT_FILES: &[&str] = &[
+    "folders.json",
+    "events.json",
+    "groups.json",
+    "suggestions.json",
+    "offers.json",
+];
 const BOT_STATE_CONTENT_HASH_MAX_BYTES: u64 = 64 * 1024;
+
+fn validate_bot_secret_ref(raw: &str) -> io::Result<String> {
+    if raw.is_empty()
+        || raw.len() > 256
+        || raw != raw.trim()
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(invalid());
+    }
+    Ok(raw.to_owned())
+}
+
+fn bot_secret_ref_allowed(bot: &krill_proto::bots::BotConfig, secret_ref: &str) -> bool {
+    let id = bot.id.as_str();
+    if secret_ref.starts_with(&format!("{id}:"))
+        || secret_ref.starts_with(&format!("bot.{id}."))
+        || secret_ref.starts_with(&format!("bot.{}.", bot.slug.as_str()))
+    {
+        return true;
+    }
+    let c = &bot.connectors;
+    let refs = [
+        c.telegram.secret_ref.as_deref(),
+        c.slack.app_token_secret_ref.as_deref(),
+        c.slack.bot_token_secret_ref.as_deref(),
+        c.discord.bot_token_secret_ref.as_deref(),
+        c.google.oauth_client_secret_ref.as_deref(),
+        c.google.token_secret_ref.as_deref(),
+        c.github.token_secret_ref.as_deref(),
+        c.linear.api_key_secret_ref.as_deref(),
+        c.composio.api_key_secret_ref.as_deref(),
+    ];
+    if refs.into_iter().flatten().any(|r| r == secret_ref) {
+        return true;
+    }
+    bot.mcp_tools
+        .iter()
+        .filter_map(|t| t.secret_ref.as_deref())
+        .any(|r| r == secret_ref)
+}
 
 fn parse_external_source(raw: &str) -> io::Result<krill_proto::bots::ExternalSource> {
     let trimmed = validate_bot_token(raw, 32)?;
@@ -778,6 +827,11 @@ fn agent_profile_installed(profile: &krill_proto::agent::Profile) -> bool {
 /// `create_terminal`이 받는 에이전트 프로필(`registry` create와 같은 출처) id·이름·설치 여부, 표준 순서. 설정을 못 읽으면 빈 목록.
 /// 미설치 CLI도 싣는다 — 띄우면 로그인 셸 preflight가 설치 안내를 보여 준다.
 fn format_agents_json(agents: Option<&krill_proto::agent::Agents>) -> Value {
+    const AGENTS_CACHE_TTL: Duration = Duration::from_secs(60);
+    type AgentsKey = Vec<(String, String, Vec<String>, Vec<(String, String)>)>;
+    type AgentsCache = Mutex<Option<(AgentsKey, Instant, Value)>>;
+    static CACHE: std::sync::OnceLock<AgentsCache> = std::sync::OnceLock::new();
+
     let Some(agents) = agents else {
         return json!([]);
     };
@@ -785,7 +839,25 @@ fn format_agents_json(agents: Option<&krill_proto::agent::Agents>) -> Value {
     entries.sort_by(|(a, _), (b, _)| {
         (krill_proto::agent::profile_rank(a), *a).cmp(&(krill_proto::agent::profile_rank(b), *b))
     });
-    entries
+    let key: AgentsKey = entries
+        .iter()
+        .map(|(id, p)| {
+            let mut env: Vec<_> = p.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            env.sort();
+            ((*id).clone(), p.name.clone(), p.launch.clone(), env)
+        })
+        .collect();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = crate::session::lock(cache);
+        if let Some((cached_key, at, value)) = guard.as_ref()
+            && at.elapsed() < AGENTS_CACHE_TTL
+            && *cached_key == key
+        {
+            return value.clone();
+        }
+    }
+    let value: Value = entries
         .into_iter()
         .map(|(id, p)| {
             json!({
@@ -794,7 +866,9 @@ fn format_agents_json(agents: Option<&krill_proto::agent::Agents>) -> Value {
                 "installed": agent_profile_installed(p),
             })
         })
-        .collect()
+        .collect();
+    *crate::session::lock(cache) = Some((key, Instant::now(), value.clone()));
+    value
 }
 
 pub(super) struct Backend {
@@ -1009,6 +1083,14 @@ enum Action {
         session: u64,
         path: Option<String>,
     },
+    #[serde(rename = "media.image_read")]
+    MediaImageRead {
+        path: String,
+        #[serde(default)]
+        session: Option<u32>,
+        #[serde(default)]
+        offset: Option<u64>,
+    },
     /// Selected session CLI skills and custom command metadata.
     CommandCatalog {
         session: u64,
@@ -1088,6 +1170,95 @@ enum Action {
         schedule_id: String,
         enabled: bool,
     },
+    #[serde(rename = "bots.schedules.add")]
+    BotsSchedulesAdd {
+        bot_id: String,
+        name: String,
+        #[serde(default)]
+        cron: Option<String>,
+        prompt: String,
+        #[serde(default)]
+        enabled: Option<bool>,
+        #[serde(default)]
+        timezone: Option<String>,
+        #[serde(default)]
+        once: Option<bool>,
+        #[serde(default)]
+        run_at_ms: Option<u64>,
+    },
+    #[serde(rename = "bots.schedules.update")]
+    BotsSchedulesUpdate {
+        bot_id: String,
+        schedule_id: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        cron: Option<String>,
+        #[serde(default)]
+        prompt: Option<String>,
+        #[serde(default)]
+        enabled: Option<bool>,
+        #[serde(default)]
+        timezone: Option<String>,
+        #[serde(default)]
+        clear_timezone: bool,
+        #[serde(default)]
+        once: Option<bool>,
+        #[serde(default)]
+        run_at_ms: Option<u64>,
+        #[serde(default)]
+        clear_run_at: bool,
+    },
+    #[serde(rename = "bots.schedules.delete")]
+    BotsSchedulesDelete {
+        bot_id: String,
+        schedule_id: String,
+    },
+    #[serde(rename = "bots.events.list")]
+    BotsEventsList {
+        bot_id: String,
+    },
+    #[serde(rename = "bots.events.set")]
+    BotsEventsSet {
+        bot_id: String,
+        events: Vec<krill_proto::bots::BotEventRuleConfig>,
+    },
+    #[serde(rename = "bots.folders.list")]
+    BotsFoldersList {},
+    #[serde(rename = "bots.folders.create")]
+    BotsFoldersCreate {
+        name: String,
+        #[serde(default)]
+        color: Option<String>,
+        #[serde(default)]
+        bot_ids: Option<Vec<String>>,
+        #[serde(default)]
+        group_ids: Option<Vec<String>>,
+    },
+    #[serde(rename = "bots.folders.update")]
+    BotsFoldersUpdate {
+        folder_id: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        color: Option<String>,
+        #[serde(default)]
+        clear_color: bool,
+        #[serde(default)]
+        collapsed: Option<bool>,
+        #[serde(default)]
+        bot_ids: Option<Vec<String>>,
+        #[serde(default)]
+        group_ids: Option<Vec<String>>,
+    },
+    #[serde(rename = "bots.folders.delete")]
+    BotsFoldersDelete {
+        folder_id: String,
+    },
+    #[serde(rename = "bots.folders.reorder")]
+    BotsFoldersReorder {
+        folder_ids: Vec<String>,
+    },
     #[serde(rename = "bots.update")]
     BotsUpdate {
         bot_id: String,
@@ -1164,6 +1335,14 @@ enum Action {
         session_id: Option<u64>,
         #[serde(default)]
         force_new: bool,
+        #[serde(default)]
+        new_chat: Option<bool>,
+    },
+    #[serde(rename = "bots.chat.restart")]
+    BotsChatRestart {
+        bot_id: String,
+        #[serde(default)]
+        session_id: Option<u64>,
     },
     #[serde(rename = "bots.chat.rename")]
     BotsChatRename {
@@ -1175,6 +1354,60 @@ enum Action {
     BotsChatRegenerateTitle {
         bot_id: String,
         session_id: u64,
+    },
+    #[serde(rename = "bots.chat.parallel_turns")]
+    BotsChatParallelTurns {
+        #[serde(default)]
+        #[expect(dead_code, reason = "deprecated compat field ignored on server")]
+        bot_id: String,
+        #[serde(default)]
+        #[expect(dead_code, reason = "deprecated compat field ignored on server")]
+        home_session_id: Option<u64>,
+        #[serde(default)]
+        #[expect(dead_code, reason = "deprecated compat field ignored on server")]
+        include_finished: bool,
+    },
+    #[serde(rename = "bots.chat.parallel_cancel")]
+    BotsChatParallelCancel {
+        #[serde(default)]
+        #[expect(dead_code, reason = "deprecated compat field ignored on server")]
+        bot_id: String,
+        #[serde(default)]
+        #[expect(dead_code, reason = "deprecated compat field ignored on server")]
+        turn_id: String,
+    },
+    #[serde(rename = "bots.chat.parallel_followup")]
+    BotsChatParallelFollowUp {
+        #[serde(default)]
+        #[expect(dead_code, reason = "deprecated compat field ignored on server")]
+        bot_id: String,
+        #[serde(default)]
+        #[expect(dead_code, reason = "deprecated compat field ignored on server")]
+        turn_id: String,
+        #[serde(default)]
+        #[expect(dead_code, reason = "deprecated compat field ignored on server")]
+        prompt: String,
+    },
+    #[serde(rename = "bots.worker_config.update")]
+    BotsWorkerConfigUpdate {
+        #[serde(default)]
+        #[expect(dead_code, reason = "deprecated compat field ignored on server")]
+        bot_id: String,
+        #[serde(default)]
+        #[expect(dead_code, reason = "deprecated compat field ignored on server")]
+        worker_model: Option<String>,
+        #[serde(default)]
+        #[expect(dead_code, reason = "deprecated compat field ignored on server")]
+        clear_worker_model: bool,
+        #[serde(default)]
+        #[expect(dead_code, reason = "deprecated compat field ignored on server")]
+        worker_effort: Option<String>,
+        #[serde(default)]
+        #[expect(dead_code, reason = "deprecated compat field ignored on server")]
+        clear_worker_effort: bool,
+        #[serde(default)]
+        #[expect(dead_code, reason = "deprecated compat field ignored on server")]
+        parallel_turns_enabled: Option<bool>,
     },
     #[serde(rename = "bots.items")]
     BotsItems {
@@ -1308,6 +1541,36 @@ enum Action {
     BotsConnectorsReload {
         #[serde(default)]
         bot_id: Option<String>,
+    },
+    #[serde(rename = "bots.connectors.configure")]
+    BotsConnectorsConfigure {
+        bot_id: String,
+        connectors: Box<krill_proto::bots::BotConnectorConfig>,
+    },
+    #[serde(rename = "bots.secrets.set")]
+    BotsSecretsSet {
+        bot_id: String,
+        secret_ref: String,
+        value: String,
+    },
+    #[serde(rename = "bots.secrets.delete")]
+    BotsSecretsDelete {
+        bot_id: String,
+        secret_ref: String,
+    },
+    #[serde(rename = "bots.tools.list")]
+    BotsToolsList {
+        bot_id: String,
+    },
+    #[serde(rename = "bots.tools.set")]
+    BotsToolsSet {
+        bot_id: String,
+        mcp_tools: Vec<krill_proto::bots::BotMcpToolConfig>,
+    },
+    #[serde(rename = "bots.composio.disconnect")]
+    BotsComposioDisconnect {
+        bot_id: String,
+        connection_id: String,
     },
     ChatSubscribe {
         session: u64,
@@ -1512,6 +1775,35 @@ enum Action {
         bot_id: String,
         entry_id: String,
     },
+    #[serde(rename = "bots.memory.topics.list")]
+    BotsMemoryTopicsList {
+        bot_id: String,
+    },
+    #[serde(rename = "bots.memory.topics.get")]
+    BotsMemoryTopicsGet {
+        bot_id: String,
+        topic: String,
+    },
+    #[serde(rename = "bots.memory.topics.set")]
+    BotsMemoryTopicsSet {
+        bot_id: String,
+        topic: String,
+        content: String,
+    },
+    #[serde(rename = "bots.memory.tidy.status")]
+    BotsMemoryTidyStatus {
+        bot_id: String,
+    },
+    #[serde(rename = "bots.memory.tidy")]
+    BotsMemoryTidy {
+        bot_id: String,
+    },
+    #[serde(rename = "bots.memory.tidy.undo")]
+    BotsMemoryTidyUndo {
+        bot_id: String,
+        #[serde(default)]
+        tidy_id: Option<String>,
+    },
     #[serde(rename = "voice.status")]
     VoiceStatus {},
     #[serde(rename = "voice.warm")]
@@ -1598,6 +1890,17 @@ enum Action {
     VoiceStreamCancel {
         stream_id: String,
     },
+    #[serde(rename = "plugins.list")]
+    PluginsList {},
+    #[serde(rename = "plugins.set_enabled")]
+    PluginsSetEnabled {
+        plugin_key: String,
+        enabled: bool,
+        #[serde(default)]
+        approve_fingerprint: Option<String>,
+    },
+    #[serde(rename = "plugins.reload")]
+    PluginsReload {},
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1718,6 +2021,13 @@ fn collect_bot_chat_notes(
     session_id: SessionId,
     cleared_at_ms: Option<u64>,
 ) -> Option<Vec<Value>> {
+    const BOT_NOTES_TTL: Duration = Duration::from_secs(15);
+    const BOT_NOTES_CAP: usize = 64;
+    type BotNotesKey = (String, u64, bool, u64);
+    type BotNotesStamp = (u64, Vec<FileStamp>);
+    type BotNotesCache = Mutex<HashMap<BotNotesKey, (BotNotesStamp, Instant, Vec<Value>)>>;
+    static CACHE: std::sync::OnceLock<BotNotesCache> = std::sync::OnceLock::new();
+
     let mgr = registry.bots_if_configured()?;
     let bot_id = mgr.bot_id_for_session_in(registry, session_id)?;
     let sessions = mgr
@@ -1727,6 +2037,32 @@ fn collect_bot_chat_notes(
     let is_home = sess_rec.is_none_or(|s| s.kind == krill_proto::bots::BotSessionKind::Home);
     let created_at_ms = sess_rec.map_or(0, |s| s.created_at_ms);
     let since = created_at_ms.max(cleared_at_ms.map_or(0, |ms| ms.saturating_add(1)));
+
+    let (db_path, total_changes) = mgr.items().cache_stamp();
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_path = PathBuf::from(wal_os);
+    let mut stamp_paths = vec![db_path.to_path_buf(), wal_path];
+    if let Ok(Some(bot_cfg)) = mgr.store().get_bot(&bot_id) {
+        stamp_paths.push(
+            mgr.store()
+                .bot_home(&bot_cfg)
+                .join("memory")
+                .join(".history.jsonl"),
+        );
+    }
+    let stamp = (total_changes, file_stamps(&stamp_paths));
+    let cache_key = (bot_id.as_str().to_owned(), session_id.0, is_home, since);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let guard = crate::session::lock(cache);
+        if let Some((cached_stamp, at, cached_notes)) = guard.get(&cache_key)
+            && at.elapsed() < BOT_NOTES_TTL
+            && *cached_stamp == stamp
+        {
+            return Some(cached_notes.clone());
+        }
+    }
 
     let mut notes: Vec<(u64, Value)> = Vec::new();
     let items = mgr
@@ -1832,7 +2168,21 @@ fn collect_bot_chat_notes(
     if notes.len() > 40 {
         notes.drain(..notes.len() - 40);
     }
-    Some(notes.into_iter().map(|(_, v)| v).collect())
+    let out: Vec<Value> = notes.into_iter().map(|(_, v)| v).collect();
+    let mut guard = crate::session::lock(cache);
+    if guard.len() >= BOT_NOTES_CAP {
+        guard.retain(|_, (_, at, _)| at.elapsed() < BOT_NOTES_TTL);
+        if guard.len() >= BOT_NOTES_CAP
+            && let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, (_, at, _))| *at)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest);
+        }
+    }
+    guard.insert(cache_key, (stamp, Instant::now(), out.clone()));
+    Some(out)
 }
 
 #[cfg(test)]
@@ -1840,7 +2190,9 @@ fn chat_page_value(
     snapshot: krill_proto::agent_history::ChatPollSnapshot,
     offset: u64,
 ) -> io::Result<Value> {
-    chat_page_value_for(snapshot, offset, false)
+    let mut value = chat_page_value_for(snapshot, offset, false)?;
+    bound_chat_page_value(&mut value);
+    Ok(value)
 }
 
 fn chat_page_value_for(
@@ -1913,20 +2265,37 @@ fn chat_page_value_for(
             }
         }
     }
-    bound_chat_page_value(&mut value);
     Ok(value)
 }
 
-fn decorate_chat_page(registry: &Registry, session_id: SessionId, value: &mut Value) {
+fn decorate_chat_page(
+    registry: &Registry,
+    session_id: SessionId,
+    value: &mut Value,
+    include_bot_notes: bool,
+) {
     let cleared_at_ms = registry.chat_cleared_at_ms(session_id);
     let state_str = agent_state_label(registry.session_agent_state(session_id));
-    let bot_notes = collect_bot_chat_notes(registry, session_id, cleared_at_ms);
+    let bot_info = registry.bots_if_configured().and_then(|mgr| {
+        let bid = mgr.bot_id_for_session_in(registry, session_id)?;
+        let is_home =
+            mgr.runtime().session_kind(session_id) == Some(krill_proto::bots::BotSessionKind::Home);
+        Some((bid, is_home))
+    });
+    let bot_notes =
+        include_bot_notes.then(|| collect_bot_chat_notes(registry, session_id, cleared_at_ms));
     if let Some(object) = value.as_object_mut() {
         object.insert("session_state".into(), state_str.into());
         if let Some(ms) = cleared_at_ms {
             object.insert("cleared_at_ms".into(), ms.into());
         }
-        if let Some(notes) = bot_notes {
+        if let Some((ref bid, is_home)) = bot_info {
+            object.insert("bot_id".into(), bid.as_str().into());
+            if is_home {
+                object.insert("is_bot_home".into(), Value::Bool(true));
+            }
+        }
+        if let Some(Some(notes)) = bot_notes {
             object.insert("bot_notes".into(), Value::Array(notes));
         }
     }
@@ -2507,6 +2876,10 @@ impl Backend {
                         Some((reg, bots, bot_id))
                     })
                 };
+                if clear_cmd.is_none() && mode != PromptMode::Steer && !send_text.trim().is_empty()
+                {
+                    self.flush_pending_model_before_prompt(session);
+                }
                 let delivered_via_bot = bot_binding.is_some();
                 let map_bot_err = |err: crate::bots::runtime::BotStartError| match err {
                     crate::bots::runtime::BotStartError::Refused(refusal) => {
@@ -2634,6 +3007,7 @@ impl Backend {
                 let mut resumed_session_id = None;
                 if trimmed_prompt.is_some() {
                     self.ensure_not_agy_auth_screen(session)?;
+                    self.flush_pending_model_before_prompt(session);
                     // MOB-14 / BOT-2: Route bot session photo+prompt submissions through serialized
                     // bot delivery (with transparent auto-resume for dormant/exited sessions).
                     let bot_binding = self.registry.upgrade().and_then(|reg| {
@@ -2770,7 +3144,7 @@ impl Backend {
                             (start > 0 || already_has_earlier).into(),
                         );
                     }
-                    decorate_chat_page(&registry, sid, &mut value);
+                    decorate_chat_page(&registry, sid, &mut value, end_offset.is_none());
                     if end_offset.is_none() {
                         feed::note_chat_poll(session, next_offset);
                     }
@@ -2784,7 +3158,7 @@ impl Backend {
                 };
                 let next_offset = snapshot.next_offset;
                 let mut value = chat_page_value_for(snapshot, offset, is_bot_session)?;
-                decorate_chat_page(&registry, sid, &mut value);
+                decorate_chat_page(&registry, sid, &mut value, end_offset.is_none());
                 if end_offset.is_none() {
                     feed::note_chat_poll(session, next_offset);
                 }
@@ -2891,6 +3265,20 @@ impl Backend {
                 serde_json::from_slice(&output).map_err(io::Error::other)
             }
             Action::Git { session, path } => self.git(session, path.as_deref()),
+            Action::MediaImageRead {
+                path,
+                session,
+                offset,
+            } => {
+                let cwd = match session {
+                    Some(sid) if media::is_relative_input(&path) => Some(self.cwd(u64::from(sid))?),
+                    Some(sid) => self.cwd(u64::from(sid)).ok(),
+                    None => None,
+                };
+                media::image_read(&path, cwd.as_deref(), offset.unwrap_or(0), |base| {
+                    git_root(base).ok()
+                })
+            }
             Action::CommandCatalog { session } => {
                 let context = self.composer_context(session)?;
                 Ok(command_catalog::load(
@@ -3116,6 +3504,16 @@ impl Backend {
                     _ => Err(invalid()),
                 }
             }
+            act @ (Action::BotsSchedulesAdd { .. }
+            | Action::BotsSchedulesUpdate { .. }
+            | Action::BotsSchedulesDelete { .. }
+            | Action::BotsEventsList { .. }
+            | Action::BotsEventsSet { .. }
+            | Action::BotsFoldersList {}
+            | Action::BotsFoldersCreate { .. }
+            | Action::BotsFoldersUpdate { .. }
+            | Action::BotsFoldersDelete { .. }
+            | Action::BotsFoldersReorder { .. }) => self.handle_wave2b_sched_events_folders(act),
             Action::BotsUpdate {
                 bot_id,
                 name,
@@ -3314,6 +3712,7 @@ impl Backend {
                 prompt,
                 session_id,
                 force_new,
+                new_chat,
             } => {
                 self.ensure_bots_active()?;
                 let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
@@ -3327,9 +3726,10 @@ impl Backend {
                 let prompt_is_non_empty = prompt
                     .as_deref()
                     .is_some_and(|text| !text.trim().is_empty());
+                let open_side_chat = new_chat == Some(true);
                 let mut fallback_force_new = force_new;
                 let mut clear_fallback_cwd = false;
-                if let Some(target_sid) = session_id {
+                if !open_side_chat && let Some(target_sid) = session_id {
                     let registry = self.registry.upgrade().ok_or_else(invalid)?;
                     let mgr = registry.bots().map_err(io::Error::other)?;
                     match mgr.open_specific_bot_session_in(
@@ -3380,7 +3780,7 @@ impl Backend {
                 } else {
                     cwd
                 };
-                let reuse_home = !fallback_force_new && effective_cwd.is_none();
+                let reuse_home = !open_side_chat && !fallback_force_new && effective_cwd.is_none();
                 let mut request = krill_proto::bots::BotRpcRequest::StartBotSession {
                     bot_id,
                     cwd: effective_cwd,
@@ -3393,6 +3793,28 @@ impl Backend {
                     };
                 }
                 match self.bot_rpc(request)? {
+                    krill_proto::bots::BotRpcResponse::SessionStarted {
+                        bot_id,
+                        session_id,
+                        pid,
+                    } => Ok(json!({
+                        "bot_id": bot_id.as_str(),
+                        "session_id": session_id.0,
+                        "pid": pid,
+                    })),
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsChatRestart { bot_id, session_id } => {
+                self.ensure_bots_active()?;
+                if session_id == Some(0) {
+                    return Err(invalid());
+                }
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::RestartBotSession {
+                    bot_id,
+                    session_id: session_id.map(SessionId),
+                })? {
                     krill_proto::bots::BotRpcResponse::SessionStarted {
                         bot_id,
                         session_id,
@@ -3449,6 +3871,18 @@ impl Backend {
                     krill_proto::bots::BotRpcResponse::Ok => Ok(json!({"ok": true})),
                     _ => Err(invalid()),
                 }
+            }
+            Action::BotsChatParallelTurns { .. } => {
+                self.ensure_bots_active()?;
+                Ok(json!({"turns": []}))
+            }
+            Action::BotsChatParallelCancel { .. }
+            | Action::BotsChatParallelFollowUp { .. }
+            | Action::BotsWorkerConfigUpdate { .. } => {
+                self.ensure_bots_active()?;
+                Err(io::Error::other(
+                    "parallel turns removed; use standard chat steer/queue or side chats",
+                ))
             }
             Action::BotsItems {
                 bot_id,
@@ -3896,6 +4330,12 @@ impl Backend {
                     _ => Err(invalid()),
                 }
             }
+            act @ (Action::BotsConnectorsConfigure { .. }
+            | Action::BotsSecretsSet { .. }
+            | Action::BotsSecretsDelete { .. }
+            | Action::BotsToolsList { .. }
+            | Action::BotsToolsSet { .. }
+            | Action::BotsComposioDisconnect { .. }) => self.handle_wave2b_connectors_tools(act),
             Action::ChatSubscribe { session, offset } => {
                 let registry = self.registry.upgrade().ok_or_else(invalid)?;
                 let snapshot = registry.resolve_chat_transcript(SessionId(session));
@@ -4545,6 +4985,12 @@ impl Backend {
                     _ => Err(invalid()),
                 }
             }
+            act @ (Action::BotsMemoryTopicsList { .. }
+            | Action::BotsMemoryTopicsGet { .. }
+            | Action::BotsMemoryTopicsSet { .. }
+            | Action::BotsMemoryTidyStatus { .. }
+            | Action::BotsMemoryTidy { .. }
+            | Action::BotsMemoryTidyUndo { .. }) => self.handle_wave2b_memory(act),
             Action::VoiceStatus {} => {
                 let info = self.voice_service().status();
                 Ok(json!({
@@ -4718,6 +5164,42 @@ impl Backend {
                 self.voice_service().stream_cancel(&stream_id)?;
                 Ok(json!({"ok": true}))
             }
+            Action::PluginsList {} => Ok(self.snapshot_plugins_summary()),
+            Action::PluginsSetEnabled {
+                plugin_key,
+                enabled,
+                approve_fingerprint,
+            } => {
+                if plugin_key.trim().is_empty() || plugin_key.len() > 130 {
+                    return Err(invalid());
+                }
+                let reg = self.registry.upgrade().ok_or_else(invalid)?;
+                match reg.on_plugin_rpc(krill_proto::plugins::rpc::PluginRpcRequest::SetEnabled {
+                    plugin_key,
+                    enabled,
+                    approve_fingerprint,
+                }) {
+                    krill_proto::plugins::rpc::PluginRpcReply::Snapshot(_) => {
+                        Ok(self.snapshot_plugins_summary())
+                    }
+                    krill_proto::plugins::rpc::PluginRpcReply::Error { message, .. } => {
+                        Err(io::Error::new(io::ErrorKind::InvalidInput, message))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::PluginsReload {} => {
+                let reg = self.registry.upgrade().ok_or_else(invalid)?;
+                match reg.on_plugin_rpc(krill_proto::plugins::rpc::PluginRpcRequest::Reload) {
+                    krill_proto::plugins::rpc::PluginRpcReply::Snapshot(_) => {
+                        Ok(self.snapshot_plugins_summary())
+                    }
+                    krill_proto::plugins::rpc::PluginRpcReply::Error { message, .. } => {
+                        Err(io::Error::new(io::ErrorKind::InvalidInput, message))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
             Action::VoiceFeedback {
                 before,
                 after,
@@ -4836,6 +5318,11 @@ impl Backend {
             ctx.update(&bot.updated_at_ms.to_le_bytes());
             ctx.update(&[u8::from(bot.paused)]);
             ctx.update(&(bot.schedules.len() as u64).to_le_bytes());
+            hash_path_metadata(
+                &mut ctx,
+                &mgr.store().bot_home(bot).join("events.json"),
+                true,
+            );
         }
         for req in &access_requests {
             ctx.update(req.token.as_bytes());
@@ -4895,23 +5382,19 @@ impl Backend {
         }))
     }
 
-    fn bundle_etag(data: &Value) -> io::Result<String> {
-        let bytes = serde_json::to_vec(data).map_err(io::Error::other)?;
-        Ok(
-            hex(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref())
-                .chars()
-                .take(16)
-                .collect(),
-        )
-    }
-
     fn finish_bundle_with_etag(mut data: Value, since: Option<&str>) -> io::Result<Value> {
         // Reserve space for `,"etag":"<16hex>"` (+26 bytes) inserted after the shrink loop.
+        // `{"data":<data>,"ok":true}` adds exactly 19 wrapper bytes around serialized `data`.
         const BUNDLE_ETAG_OVERHEAD: usize = 26;
+        const OK_WRAPPER_OVERHEAD: usize = 19;
         let max_wrapped =
             ipc::MAX_FRAME.saturating_sub(MOBILE_FRAME_HEADROOM + BUNDLE_ETAG_OVERHEAD);
-        // Shrink optional/large arrays first so composite bundles never overflow the 1 MiB frame limit.
-        while wrapped_ok_len(&data) >= max_wrapped {
+        // Serialize once per shrink iteration and reuse the final bytes directly for SHA-256 ETag.
+        let final_bytes = loop {
+            let bytes = serde_json::to_vec(&data).map_err(io::Error::other)?;
+            if bytes.len().saturating_add(OK_WRAPPER_OVERHEAD) < max_wrapped {
+                break bytes;
+            }
             let mut shrank = false;
             if let Some(obj) = data.as_object_mut() {
                 for key in [
@@ -4973,8 +5456,11 @@ impl Backend {
             if !shrank {
                 return Err(io::Error::other("response exceeds mobile frame limit"));
             }
-        }
-        let etag = Self::bundle_etag(&data)?;
+        };
+        let etag: String = hex(ring::digest::digest(&ring::digest::SHA256, &final_bytes).as_ref())
+            .chars()
+            .take(16)
+            .collect();
         if since == Some(etag.as_str()) {
             return Ok(json!({"unchanged": true, "etag": etag}));
         }
@@ -5019,6 +5505,702 @@ impl Backend {
                     Err(err)
                 }
             }
+        }
+    }
+
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "isolated Wave 2B handlers keep Backend::handle stack small"
+    )]
+    fn handle_wave2b_sched_events_folders(&self, action: Action) -> io::Result<Value> {
+        match action {
+            Action::BotsSchedulesAdd {
+                bot_id,
+                name,
+                cron,
+                prompt,
+                enabled,
+                timezone,
+                once,
+                run_at_ms,
+            } => {
+                self.ensure_bots_active()?;
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                let name = validate_bot_text(name.trim(), 120, false, false)?;
+                let prompt = validate_bot_text(&prompt, 8192, false, true)?;
+                let cron_str = cron.unwrap_or_default().trim().to_owned();
+                let is_once = once.unwrap_or(false);
+                if is_once && run_at_ms.is_none() && cron_str.is_empty() {
+                    return Err(io::Error::other(
+                        "one-shot schedule requires run_at_ms or cron",
+                    ));
+                }
+                if !is_once && cron_str.is_empty() {
+                    return Err(io::Error::other("recurring schedule requires cron"));
+                }
+                if run_at_ms == Some(0) {
+                    return Err(io::Error::other("run_at_ms must be greater than 0"));
+                }
+                let tz = match timezone.as_deref().map(str::trim) {
+                    Some(s) if !s.is_empty() => Some(validate_bot_token(s, 64)?),
+                    _ => None,
+                };
+                let mut bot = match self.bot_rpc(krill_proto::bots::BotRpcRequest::GetBot {
+                    bot_id: bot_id.clone(),
+                })? {
+                    krill_proto::bots::BotRpcResponse::Bot(bot) => *bot,
+                    _ => return Err(invalid()),
+                };
+                let base_slug: String = name
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() {
+                            c.to_ascii_lowercase()
+                        } else {
+                            '-'
+                        }
+                    })
+                    .collect::<String>()
+                    .split('-')
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("-");
+                let prefix = if base_slug.is_empty() {
+                    "sched".to_owned()
+                } else {
+                    base_slug.chars().take(32).collect()
+                };
+                let mut candidate = prefix.clone();
+                let mut n = 2u32;
+                while bot.schedules.iter().any(|s| s.id == candidate) {
+                    candidate = format!("{prefix}-{n}");
+                    n = n.saturating_add(1);
+                }
+                let sched = krill_proto::bots::BotScheduleConfig {
+                    id: candidate.clone(),
+                    name,
+                    cron: cron_str,
+                    prompt,
+                    enabled: enabled.unwrap_or(true),
+                    timezone: tz,
+                    once: is_once,
+                    run_at_ms,
+                    last_fired_ms: None,
+                };
+                bot.schedules.push(sched);
+                let params = krill_proto::bots::UpdateBotParams {
+                    bot_id,
+                    name: None,
+                    description: None,
+                    emoji: krill_proto::bots::FieldPatch::Unchanged,
+                    avatar: krill_proto::bots::FieldPatch::Unchanged,
+                    agent_id: None,
+                    model: krill_proto::bots::FieldPatch::Unchanged,
+                    effort: krill_proto::bots::FieldPatch::Unchanged,
+                    permission_mode: None,
+                    workspace: krill_proto::bots::FieldPatch::Unchanged,
+                    paused: None,
+                    first_run_completed: None,
+                    notifications: None,
+                    schedules: Some(bot.schedules),
+                    look_around: None,
+                    memory_tidy: None,
+                    mcp_tools: None,
+                };
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::UpdateBot(Box::new(
+                    params,
+                )))? {
+                    krill_proto::bots::BotRpcResponse::Bot(updated) => {
+                        Ok(json!({"bot": to_value(*updated)?, "schedule_id": candidate}))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsSchedulesUpdate {
+                bot_id,
+                schedule_id,
+                name,
+                cron,
+                prompt,
+                enabled,
+                timezone,
+                clear_timezone,
+                once,
+                run_at_ms,
+                clear_run_at,
+            } => {
+                self.ensure_bots_active()?;
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                let schedule_id = validate_bot_token(&schedule_id, 128)?;
+                let mut bot = match self.bot_rpc(krill_proto::bots::BotRpcRequest::GetBot {
+                    bot_id: bot_id.clone(),
+                })? {
+                    krill_proto::bots::BotRpcResponse::Bot(bot) => *bot,
+                    _ => return Err(invalid()),
+                };
+                let Some(sched) = bot.schedules.iter_mut().find(|s| s.id == schedule_id) else {
+                    return Err(io::Error::other(format!(
+                        "schedule not found: {schedule_id}"
+                    )));
+                };
+                if let Some(new_name) = name {
+                    sched.name = validate_bot_text(new_name.trim(), 120, false, false)?;
+                }
+                if let Some(new_cron) = cron {
+                    new_cron.trim().clone_into(&mut sched.cron);
+                }
+                if let Some(new_prompt) = prompt {
+                    sched.prompt = validate_bot_text(&new_prompt, 8192, false, true)?;
+                }
+                if let Some(en) = enabled {
+                    sched.enabled = en;
+                }
+                if clear_timezone {
+                    sched.timezone = None;
+                } else if let Some(tz_raw) = timezone {
+                    let trimmed = tz_raw.trim();
+                    sched.timezone = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(validate_bot_token(trimmed, 64)?)
+                    };
+                }
+                if let Some(is_once) = once {
+                    sched.once = is_once;
+                }
+                if clear_run_at {
+                    sched.run_at_ms = None;
+                } else if let Some(ms) = run_at_ms {
+                    if ms == 0 {
+                        return Err(io::Error::other("run_at_ms must be greater than 0"));
+                    }
+                    sched.run_at_ms = Some(ms);
+                }
+                if sched.once && sched.run_at_ms.is_none() && sched.cron.is_empty() {
+                    return Err(io::Error::other(
+                        "one-shot schedule requires run_at_ms or cron",
+                    ));
+                }
+                if !sched.once && sched.cron.is_empty() {
+                    return Err(io::Error::other("recurring schedule requires cron"));
+                }
+                let params = krill_proto::bots::UpdateBotParams {
+                    bot_id,
+                    name: None,
+                    description: None,
+                    emoji: krill_proto::bots::FieldPatch::Unchanged,
+                    avatar: krill_proto::bots::FieldPatch::Unchanged,
+                    agent_id: None,
+                    model: krill_proto::bots::FieldPatch::Unchanged,
+                    effort: krill_proto::bots::FieldPatch::Unchanged,
+                    permission_mode: None,
+                    workspace: krill_proto::bots::FieldPatch::Unchanged,
+                    paused: None,
+                    first_run_completed: None,
+                    notifications: None,
+                    schedules: Some(bot.schedules),
+                    look_around: None,
+                    memory_tidy: None,
+                    mcp_tools: None,
+                };
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::UpdateBot(Box::new(
+                    params,
+                )))? {
+                    krill_proto::bots::BotRpcResponse::Bot(updated) => {
+                        Ok(json!({"bot": to_value(*updated)?}))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsSchedulesDelete {
+                bot_id,
+                schedule_id,
+            } => {
+                self.ensure_bots_active()?;
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                let schedule_id = validate_bot_token(&schedule_id, 128)?;
+                let mut bot = match self.bot_rpc(krill_proto::bots::BotRpcRequest::GetBot {
+                    bot_id: bot_id.clone(),
+                })? {
+                    krill_proto::bots::BotRpcResponse::Bot(bot) => *bot,
+                    _ => return Err(invalid()),
+                };
+                let before = bot.schedules.len();
+                bot.schedules.retain(|s| s.id != schedule_id);
+                if bot.schedules.len() == before {
+                    return Err(io::Error::other(format!(
+                        "schedule not found: {schedule_id}"
+                    )));
+                }
+                let params = krill_proto::bots::UpdateBotParams {
+                    bot_id,
+                    name: None,
+                    description: None,
+                    emoji: krill_proto::bots::FieldPatch::Unchanged,
+                    avatar: krill_proto::bots::FieldPatch::Unchanged,
+                    agent_id: None,
+                    model: krill_proto::bots::FieldPatch::Unchanged,
+                    effort: krill_proto::bots::FieldPatch::Unchanged,
+                    permission_mode: None,
+                    workspace: krill_proto::bots::FieldPatch::Unchanged,
+                    paused: None,
+                    first_run_completed: None,
+                    notifications: None,
+                    schedules: Some(bot.schedules),
+                    look_around: None,
+                    memory_tidy: None,
+                    mcp_tools: None,
+                };
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::UpdateBot(Box::new(
+                    params,
+                )))? {
+                    krill_proto::bots::BotRpcResponse::Bot(updated) => {
+                        Ok(json!({"bot": to_value(*updated)?}))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsEventsList { bot_id } => {
+                self.ensure_bots_active()?;
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::GetBotEvents { bot_id })? {
+                    krill_proto::bots::BotRpcResponse::BotEvents(events) => {
+                        Ok(json!({"events": to_value(events)?}))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsEventsSet { bot_id, events } => {
+                self.ensure_bots_active()?;
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                if events.len() > 64 {
+                    return Err(io::Error::other("too many event rules (max 64)"));
+                }
+                let params = krill_proto::bots::UpdateBotExtrasParams {
+                    bot_id,
+                    avatar_color: krill_proto::bots::FieldPatch::Unchanged,
+                    skills: None,
+                    events: Some(events),
+                };
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::UpdateBotExtras(Box::new(
+                    params,
+                )))? {
+                    krill_proto::bots::BotRpcResponse::Bot(updated) => {
+                        let stored_events =
+                            match self.bot_rpc(krill_proto::bots::BotRpcRequest::GetBotEvents {
+                                bot_id: updated.id,
+                            }) {
+                                Ok(krill_proto::bots::BotRpcResponse::BotEvents(ev)) => ev,
+                                _ => Vec::new(),
+                            };
+                        Ok(json!({"events": to_value(stored_events)?}))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsFoldersList {} => {
+                if self.bots_inactive()? {
+                    return Ok(json!({"folders": []}));
+                }
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::ListBotFolders)? {
+                    krill_proto::bots::BotRpcResponse::BotFolders(folders) => {
+                        Ok(json!({"folders": to_value(folders)?}))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsFoldersCreate {
+                name,
+                color,
+                bot_ids,
+                group_ids,
+            } => {
+                self.ensure_bots_active()?;
+                let name = validate_bot_text(name.trim(), 80, false, false)?;
+                let color = match color.as_deref().map(str::trim) {
+                    Some(c) if !c.is_empty() => Some(validate_bot_token(c, 32)?),
+                    _ => None,
+                };
+                let parsed_bots = bot_ids
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|id| krill_proto::bots::BotId::new(&id).map_err(|_| invalid()))
+                    .collect::<io::Result<Vec<_>>>()?;
+                let parsed_groups = group_ids
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|id| validate_bot_token(&id, 128))
+                    .collect::<io::Result<Vec<_>>>()?;
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::CreateBotFolder {
+                    name,
+                    color,
+                    bot_ids: parsed_bots,
+                    group_ids: parsed_groups,
+                })? {
+                    krill_proto::bots::BotRpcResponse::BotFolder(folder) => {
+                        Ok(json!({"folder": to_value(folder)?}))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsFoldersUpdate {
+                folder_id,
+                name,
+                color,
+                clear_color,
+                collapsed,
+                bot_ids,
+                group_ids,
+            } => {
+                self.ensure_bots_active()?;
+                let folder_id = validate_bot_token(&folder_id, 128)?;
+                let name = match name {
+                    Some(n) => Some(validate_bot_text(n.trim(), 80, false, false)?),
+                    None => None,
+                };
+                let color_patch = if clear_color {
+                    krill_proto::bots::FieldPatch::Clear
+                } else if let Some(c) = color {
+                    let trimmed = c.trim();
+                    if trimmed.is_empty() {
+                        krill_proto::bots::FieldPatch::Clear
+                    } else {
+                        krill_proto::bots::FieldPatch::Set(validate_bot_token(trimmed, 32)?)
+                    }
+                } else {
+                    krill_proto::bots::FieldPatch::Unchanged
+                };
+                let parsed_bots = bot_ids
+                    .map(|ids| {
+                        ids.into_iter()
+                            .map(|id| krill_proto::bots::BotId::new(&id).map_err(|_| invalid()))
+                            .collect::<io::Result<Vec<_>>>()
+                    })
+                    .transpose()?;
+                let parsed_groups = group_ids
+                    .map(|ids| {
+                        ids.into_iter()
+                            .map(|id| validate_bot_token(&id, 128))
+                            .collect::<io::Result<Vec<_>>>()
+                    })
+                    .transpose()?;
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::UpdateBotFolder {
+                    folder_id,
+                    name,
+                    color: color_patch,
+                    collapsed,
+                    bot_ids: parsed_bots,
+                    group_ids: parsed_groups,
+                })? {
+                    krill_proto::bots::BotRpcResponse::BotFolder(folder) => {
+                        Ok(json!({"folder": to_value(folder)?}))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsFoldersDelete { folder_id } => {
+                self.ensure_bots_active()?;
+                let folder_id = validate_bot_token(&folder_id, 128)?;
+                match self
+                    .bot_rpc(krill_proto::bots::BotRpcRequest::DeleteBotFolder { folder_id })?
+                {
+                    krill_proto::bots::BotRpcResponse::BotFolders(folders) => {
+                        Ok(json!({"folders": to_value(folders)?}))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsFoldersReorder { folder_ids } => {
+                self.ensure_bots_active()?;
+                if folder_ids.len() > krill_proto::bots::MAX_BOT_FOLDERS {
+                    return Err(invalid());
+                }
+                let parsed = folder_ids
+                    .into_iter()
+                    .map(|id| validate_bot_token(&id, 128))
+                    .collect::<io::Result<Vec<_>>>()?;
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::ReorderBotFolders {
+                    folder_ids: parsed,
+                })? {
+                    krill_proto::bots::BotRpcResponse::BotFolders(folders) => {
+                        Ok(json!({"folders": to_value(folders)?}))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            _ => Err(invalid()),
+        }
+    }
+
+    #[inline(never)]
+    fn handle_wave2b_connectors_tools(&self, action: Action) -> io::Result<Value> {
+        match action {
+            Action::BotsConnectorsConfigure { bot_id, connectors } => {
+                self.ensure_bots_active()?;
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::SetConnectorConfig {
+                    bot_id,
+                    connectors,
+                })? {
+                    krill_proto::bots::BotRpcResponse::Bot(updated) => {
+                        Ok(json!({"bot": to_value(*updated)?}))
+                    }
+                    krill_proto::bots::BotRpcResponse::Ok => Ok(json!({"ok": true})),
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsSecretsSet {
+                bot_id,
+                secret_ref,
+                value,
+            } => {
+                self.ensure_bots_active()?;
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                let secret_ref = validate_bot_secret_ref(&secret_ref)?;
+                let value = validate_bot_text(&value, 16 * 1024, false, false)?;
+                let bot = match self.bot_rpc(krill_proto::bots::BotRpcRequest::GetBot {
+                    bot_id: bot_id.clone(),
+                })? {
+                    krill_proto::bots::BotRpcResponse::Bot(bot) => *bot,
+                    _ => return Err(invalid()),
+                };
+                if !bot_secret_ref_allowed(&bot, &secret_ref) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "secret_ref is not scoped to this bot",
+                    ));
+                }
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::SetSecret {
+                    secret_ref: secret_ref.clone(),
+                    value,
+                })? {
+                    krill_proto::bots::BotRpcResponse::Ok => {
+                        Ok(json!({"ok": true, "secret_ref": secret_ref}))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsSecretsDelete { bot_id, secret_ref } => {
+                self.ensure_bots_active()?;
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                let secret_ref = validate_bot_secret_ref(&secret_ref)?;
+                let bot = match self.bot_rpc(krill_proto::bots::BotRpcRequest::GetBot {
+                    bot_id: bot_id.clone(),
+                })? {
+                    krill_proto::bots::BotRpcResponse::Bot(bot) => *bot,
+                    _ => return Err(invalid()),
+                };
+                if !bot_secret_ref_allowed(&bot, &secret_ref) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "secret_ref is not scoped to this bot",
+                    ));
+                }
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::DeleteSecret {
+                    secret_ref: secret_ref.clone(),
+                })? {
+                    krill_proto::bots::BotRpcResponse::Ok => {
+                        Ok(json!({"ok": true, "secret_ref": secret_ref}))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsToolsList { bot_id } => {
+                self.ensure_bots_active()?;
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                let bot = match self.bot_rpc(krill_proto::bots::BotRpcRequest::GetBot {
+                    bot_id: bot_id.clone(),
+                })? {
+                    krill_proto::bots::BotRpcResponse::Bot(bot) => *bot,
+                    _ => return Err(invalid()),
+                };
+                let relay_status =
+                    match self.bot_rpc(krill_proto::bots::BotRpcRequest::ToolRelayStatus)? {
+                        krill_proto::bots::BotRpcResponse::ToolRelayStatus(mut status) => {
+                            status
+                                .connected_tools
+                                .retain(|t| t.bot_id.as_ref() == Some(&bot_id));
+                            Some(to_value(status)?)
+                        }
+                        _ => None,
+                    };
+                let composio_connections = match self
+                    .bot_rpc(krill_proto::bots::BotRpcRequest::ListComposioConnections { bot_id })
+                {
+                    Ok(krill_proto::bots::BotRpcResponse::ComposioConnections(conns)) => {
+                        to_value(conns)?
+                    }
+                    _ => json!([]),
+                };
+                Ok(json!({
+                    "mcp_tools": to_value(bot.mcp_tools)?,
+                    "relay_status": relay_status,
+                    "composio_connections": composio_connections,
+                }))
+            }
+            Action::BotsToolsSet { bot_id, mcp_tools } => {
+                self.ensure_bots_active()?;
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                if mcp_tools.len() > 64 {
+                    return Err(io::Error::other("too many MCP tools (max 64)"));
+                }
+                let params = krill_proto::bots::UpdateBotParams {
+                    bot_id,
+                    name: None,
+                    description: None,
+                    emoji: krill_proto::bots::FieldPatch::Unchanged,
+                    avatar: krill_proto::bots::FieldPatch::Unchanged,
+                    agent_id: None,
+                    model: krill_proto::bots::FieldPatch::Unchanged,
+                    effort: krill_proto::bots::FieldPatch::Unchanged,
+                    permission_mode: None,
+                    workspace: krill_proto::bots::FieldPatch::Unchanged,
+                    paused: None,
+                    first_run_completed: None,
+                    notifications: None,
+                    schedules: None,
+                    look_around: None,
+                    memory_tidy: None,
+                    mcp_tools: Some(mcp_tools),
+                };
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::UpdateBot(Box::new(
+                    params,
+                )))? {
+                    krill_proto::bots::BotRpcResponse::Bot(updated) => {
+                        let tools_val = to_value(&updated.mcp_tools)?;
+                        Ok(json!({"bot": to_value(*updated)?, "mcp_tools": tools_val}))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsComposioDisconnect {
+                bot_id,
+                connection_id,
+            } => {
+                self.ensure_bots_active()?;
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                let connection_id = validate_bot_token(&connection_id, 128)?;
+                match self.bot_rpc(
+                    krill_proto::bots::BotRpcRequest::DisconnectComposioAccount {
+                        bot_id,
+                        connection_id: connection_id.clone(),
+                    },
+                )? {
+                    krill_proto::bots::BotRpcResponse::Ok => {
+                        Ok(json!({"ok": true, "connection_id": connection_id}))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            _ => Err(invalid()),
+        }
+    }
+
+    #[inline(never)]
+    fn handle_wave2b_memory(&self, action: Action) -> io::Result<Value> {
+        match action {
+            Action::BotsMemoryTopicsList { bot_id } => {
+                self.ensure_bots_active()?;
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::ListMemoryTopics { bot_id })? {
+                    krill_proto::bots::BotRpcResponse::MemoryTopics(topics) => {
+                        Ok(json!({"topics": to_value(topics)?}))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsMemoryTopicsGet { bot_id, topic } => {
+                self.ensure_bots_active()?;
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                let topic = validate_bot_token(&topic, 128)?;
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::GetMemoryTopic {
+                    bot_id: bot_id.clone(),
+                    topic: topic.clone(),
+                })? {
+                    krill_proto::bots::BotRpcResponse::Text(content) => {
+                        let mut payload = bound_bot_doc_payload(bot_id.as_str(), content)?;
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert("topic".into(), Value::String(topic));
+                        }
+                        Ok(payload)
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsMemoryTopicsSet {
+                bot_id,
+                topic,
+                content,
+            } => {
+                self.ensure_bots_active()?;
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                let topic = validate_bot_token(&topic, 128)?;
+                if content.len() > BOT_TEXT_DOC_MAX_BYTES {
+                    return Err(io::Error::other(
+                        "Topic memory exceeds the 256 KiB mobile editing limit.",
+                    ));
+                }
+                let content = validate_bot_text(&content, BOT_TEXT_DOC_MAX_BYTES, true, true)?;
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::SetMemoryTopic {
+                    bot_id,
+                    topic: topic.clone(),
+                    content,
+                })? {
+                    krill_proto::bots::BotRpcResponse::Ok => {
+                        Ok(json!({"saved": true, "topic": topic}))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsMemoryTidyStatus { bot_id } => {
+                self.ensure_bots_active()?;
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                match self
+                    .bot_rpc(krill_proto::bots::BotRpcRequest::GetMemoryTidyStatus { bot_id })?
+                {
+                    krill_proto::bots::BotRpcResponse::MemoryTidyStatus(status) => {
+                        Ok(json!({"status": to_value(status)?}))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsMemoryTidy { bot_id } => {
+                self.ensure_bots_active()?;
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::RunMemoryTidy { bot_id })? {
+                    krill_proto::bots::BotRpcResponse::MemoryTidyResult {
+                        bot_id,
+                        summary,
+                        changes,
+                    } => Ok(json!({
+                        "bot_id": bot_id.as_str(),
+                        "summary": summary,
+                        "changes": changes,
+                    })),
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsMemoryTidyUndo { bot_id, tidy_id } => {
+                self.ensure_bots_active()?;
+                let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
+                let tidy_id = validate_opt_bot_token(tidy_id.as_deref(), 128)?;
+                match self
+                    .bot_rpc(krill_proto::bots::BotRpcRequest::UndoMemoryTidy { bot_id, tidy_id })?
+                {
+                    krill_proto::bots::BotRpcResponse::MemoryUpdated {
+                        content,
+                        restored_facts,
+                        removed_count,
+                    } => Ok(json!({
+                        "content": content,
+                        "restored_facts": restored_facts,
+                        "removed_count": removed_count,
+                    })),
+                    _ => Err(invalid()),
+                }
+            }
+            _ => Err(invalid()),
         }
     }
 
@@ -5211,6 +6393,7 @@ impl Backend {
                     "requests": [],
                     "statuses": [],
                     "groups": [],
+                    "folders": [],
                     "groups_rev": "0",
                     "sessions": [],
                 }),
@@ -5236,6 +6419,7 @@ impl Backend {
             .collect();
         let statuses = mgr.connector_statuses(None);
         let groups: Vec<_> = mgr.store().list_groups()?.into_iter().take(50).collect();
+        let folders: Vec<_> = mgr.store().list_folders().unwrap_or_default();
         let groups_rev = self.compute_groups_rev(mgr.store().root());
         let sessions = mgr
             .runtime()
@@ -5249,6 +6433,7 @@ impl Backend {
                 "requests": to_value(requests)?,
                 "statuses": to_value(statuses)?,
                 "groups": to_value(groups)?,
+                "folders": to_value(folders)?,
                 "groups_rev": groups_rev,
                 "sessions": to_value(sessions)?,
             }),
@@ -5280,6 +6465,7 @@ impl Backend {
                     "suggestions": [],
                     "offers": [],
                     "requests": [],
+                    "events": [],
                     "upcoming": null,
                     "sessions": [],
                 }),
@@ -5341,6 +6527,11 @@ impl Backend {
             (!include_rail).then_some(&bot_id),
         );
 
+        let events = if bot.is_some() {
+            mgr.store().get_events(&bot_id).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let mut data = json!({
             "bot": bot.as_ref().map(serde_json::to_value).transpose().map_err(|_| invalid())?,
             "items": to_value(items_page.items)?,
@@ -5349,6 +6540,7 @@ impl Backend {
             "suggestions": to_value(suggestions)?,
             "offers": to_value(offers)?,
             "requests": to_value(requests)?,
+            "events": to_value(events)?,
             "upcoming": upcoming.as_ref().map(serde_json::to_value).transpose().map_err(|_| invalid())?,
             "sessions": to_value(sessions)?,
         });
@@ -5362,12 +6554,14 @@ impl Backend {
                 .collect();
             let all_statuses = mgr.connector_statuses(None);
             let groups: Vec<_> = mgr.store().list_groups()?.into_iter().take(50).collect();
+            let folders: Vec<_> = mgr.store().list_folders().unwrap_or_default();
             let rail_bots: Vec<_> = all_bots.into_iter().take(100).collect();
             obj.insert("bots".into(), to_value(rail_bots)?);
             obj.insert("all_items".into(), to_value(rail_items)?);
             obj.insert("all_requests".into(), to_value(all_requests)?);
             obj.insert("all_statuses".into(), to_value(all_statuses)?);
             obj.insert("groups".into(), to_value(groups)?);
+            obj.insert("folders".into(), to_value(folders)?);
         }
         Self::finish_bundle_with_etag(data, since.as_deref())
     }
@@ -5546,12 +6740,54 @@ impl Backend {
         if let Some(reg) = self.registry.upgrade()
             && let Some(tap) = reg.session_tap(SessionId(session))
         {
+            let sid = SessionId(session);
+            let _composer_turn = tap.lock_composer_turn();
+            if krill_proto::screen::agy::auth_login_screen(&tap.capture().0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Antigravity session requires sign-in (auth_required).",
+                ));
+            }
+            let agent = reg
+                .mobile_session_status_nonblocking(sid)
+                .map(|s| s.agent)
+                .filter(|a| !a.is_empty())
+                .or_else(|| reg.session_agent_profile(sid))
+                .unwrap_or_default();
+            let canonical = krill_proto::agent::canonical_id(&agent);
+            let canonical_opt = (!canonical.is_empty()).then_some(canonical);
+            crate::registry::prompt_delivery::clear_orphaned_control_command_if_present(
+                &tap,
+                canonical_opt,
+            )?;
+            let should_confirm = !text.trim().is_empty()
+                && !text.trim_start().starts_with('/')
+                && crate::registry::prompt_delivery::has_structured_composer(canonical);
+            let was_already_working = should_confirm && reg.agent_working(sid);
+            let agy_baseline = if should_confirm && canonical == "agy" {
+                krill_proto::screen::agy::count_queued_matches(&tap.capture().0, text).count
+            } else {
+                0
+            };
             let before_end = tap.pulse().end;
             if !payload.is_empty() {
                 tap.write_input(&payload, None)?;
                 crate::registry::Registry::wait_for_paste_submit_settle(&tap, before_end);
             }
-            return tap.write_input(b"\r", None);
+            tap.write_input(b"\r", None)?;
+            if should_confirm {
+                let after_ns = tap.last_input_ns();
+                let _ = crate::registry::prompt_delivery::confirm_submit_or_nudge_with_working(
+                    &tap,
+                    Some(canonical),
+                    text,
+                    after_ns,
+                    agy_baseline,
+                    was_already_working,
+                    &|| reg.agent_working(sid),
+                );
+            }
+            return Ok(());
         }
         let delay = if bracketed {
             krill_proto::input::PASTE_SUBMIT_DELAY
@@ -5745,7 +6981,7 @@ impl Backend {
             .and_then(|mgr| mgr.bot_id_for_session_in(&registry, sid))
             .is_some();
         let mut delta = chat_page_value_for(snapshot, offset, is_bot_session)?;
-        decorate_chat_page(&registry, sid, &mut delta);
+        decorate_chat_page(&registry, sid, &mut delta, true);
         Ok(feed::ChatFeedPoll {
             delta: Some(delta),
             next_offset,
@@ -6179,12 +7415,91 @@ impl Backend {
             .resolve_swr(&catalog.icon_targets(), self.dir.as_deref());
         let mut data = json!({"sessions":cards,"orchestration":self.orchestration()?,
             "bots":self.snapshot_bots_summary()?,
+            "plugins":self.snapshot_plugins_summary(),
             "repositories":catalog.repositories_json_with_icons(&repo_icons),"workspaces":catalog.workspaces_json_with_icons(&workspace_titles, &ranks, &awake, &repo_icons),"truncated":truncated,
-            "capabilities":{"snapshot_groups":true,"session_create":true,"session_close":true,"workspace_create":true,"worktree_create":true,"hybrid_chat":true,"chat_tail":true,"chat_push":true,"chat_interrupt":true,"live_prompt_reply":true,"prompt_steer":true,"quick_commands":true,"command_catalog":true,"mention_files":true,"composer_models":true,"chat_composer":true,"model_set":cfg!(unix),"change_feed":true,"drop":true,"file_attachments":true,"bots":true,"bots_item_waiting":true,"bots_bundle":true,"repo_icons":true},
-            "quick_commands":quick_commands_json(self.dir.as_deref()),
+            "capabilities":{"snapshot_groups":true,"session_create":true,"session_close":true,"workspace_create":true,"worktree_create":true,"hybrid_chat":true,"chat_tail":true,"chat_push":true,"chat_interrupt":true,"live_prompt_reply":true,"prompt_steer":true,"quick_commands":true,"command_catalog":true,"mention_files":true,"composer_models":true,"chat_composer":true,"model_set":cfg!(unix),"change_feed":true,"drop":true,"file_attachments":true,"image_viewer":true,"bots":true,"bots_item_waiting":true,"bots_bundle":true,"bots_session_restart":true,"bot_folders":true,"bot_settings_full":true,"bot_events":true,"bot_oneshot_schedules":true,"repo_icons":true,"plugins":true},
+            "quick_commands":self.merged_quick_commands_json(),
             "host":self.host,"agents":agents_value});
         bound_snapshot_payload(&mut data);
         Ok(data)
+    }
+    fn snapshot_plugins_summary(&self) -> Value {
+        let Some(dir) = self.dir.as_deref() else {
+            return json!({"system_enabled":true,"installed_count":0,"active_count":0,"error_count":0,"plugins":[]});
+        };
+        // Strictly lazy: skip initializing PluginsManager if no lockfile exists yet.
+        if !krill_proto::plugins::plugins_lockfile_path(dir).exists() {
+            return json!({"system_enabled":true,"installed_count":0,"active_count":0,"error_count":0,"plugins":[]});
+        }
+        let Some(mgr) = self.registry.upgrade().and_then(|r| r.plugins_manager()) else {
+            return json!({"system_enabled":true,"installed_count":0,"active_count":0,"error_count":0,"plugins":[]});
+        };
+        let snap = mgr.snapshot();
+        let active_count = snap
+            .plugins
+            .iter()
+            .filter(|p| {
+                snap.system_enabled
+                    && p.enabled
+                    && p.consent_state
+                        == krill_proto::plugins::consent::PluginConsentState::Approved
+                    && p.load_error.is_none()
+            })
+            .count();
+        let error_count = snap
+            .plugins
+            .iter()
+            .filter(|p| p.load_error.is_some())
+            .count();
+        let items: Vec<Value> = snap
+            .plugins
+            .iter()
+            .take(64)
+            .map(|p| {
+                json!({
+                    "key": p.key,
+                    "name": p.name,
+                    "version": p.version,
+                    "execution": p.execution.as_str(),
+                    "enabled": p.enabled,
+                    "consent_state": p.consent_state,
+                    "consent_fingerprint": p.consent_fingerprint,
+                    "load_error": p.load_error,
+                    "summary": p.summary,
+                })
+            })
+            .collect();
+        json!({
+            "system_enabled": snap.system_enabled,
+            "revision": snap.revision,
+            "installed_count": snap.plugins.len(),
+            "active_count": active_count,
+            "error_count": error_count,
+            "plugins": items,
+            "keybinding_conflicts": snap.keybinding_conflicts.len(),
+        })
+    }
+    fn merged_quick_commands_json(&self) -> Value {
+        let mut arr = match quick_commands_json(self.dir.as_deref()) {
+            Value::Array(items) => items,
+            _ => Vec::new(),
+        };
+        if let Some(dir) = self.dir.as_deref()
+            && krill_proto::plugins::plugins_lockfile_path(dir).exists()
+            && let Some(mgr) = self.registry.upgrade().and_then(|r| r.plugins_manager())
+        {
+            let snap = mgr.snapshot();
+            for qc in snap.active_quick_commands.into_iter().take(32) {
+                arr.push(json!({
+                    "name": qc.name,
+                    "text": qc.text,
+                    "plugin_key": qc.plugin_key,
+                    "plugin_name": qc.plugin_name,
+                    "read_only": true,
+                }));
+            }
+        }
+        Value::Array(arr)
     }
     fn orchestration(&self) -> io::Result<Value> {
         let store = self
@@ -10048,6 +11363,9 @@ mod revision_tests {
             prompt: "Check status".into(),
             enabled: true,
             timezone: None,
+            once: false,
+            run_at_ms: None,
+            last_fired_ms: None,
         };
         let add_sched = mgr.handle_rpc(
             &registry,
@@ -10729,6 +12047,7 @@ value = "{}"
         let first: Value = serde_json::from_str(&first_raw).unwrap();
         assert_eq!(first["ok"], true);
         assert_eq!(first["data"]["capabilities"]["repo_icons"], true);
+        assert_eq!(first["data"]["capabilities"]["image_viewer"], true);
         let first_repo = &first["data"]["repositories"][0];
         assert!(
             first_repo["icon"].is_null(),
@@ -14272,6 +15591,518 @@ value = "{}"
             assert_eq!(home_last_prompt, None);
         }
 
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn wave2b_folders_schedules_events_secrets_tools_topics_and_tidy() {
+        let dir = std::env::temp_dir().join(format!(
+            "krill-mobile-wave2b-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let registry = Arc::new(Registry::new(None, Some(&dir)));
+        registry.bind_self_arc();
+        let backend = Backend::new(
+            Arc::downgrade(&registry),
+            Some(&dir),
+            ServerHello {
+                proto_min: 1,
+                proto_max: 1,
+                features: ipc::FEATURES,
+                build: "wave2b-test".into(),
+                instance_id: 1,
+            },
+        );
+
+        // Snapshot advertises new Wave 2B capabilities.
+        let snap: Value =
+            serde_json::from_str(&backend.request(&json!({"action":"snapshot"}).to_string()))
+                .unwrap();
+        assert_eq!(snap["ok"], true, "{snap}");
+        let caps = &snap["data"]["capabilities"];
+        assert_eq!(caps["bots_session_restart"], true);
+        assert_eq!(caps["bot_folders"], true);
+        assert_eq!(caps["bot_settings_full"], true);
+        assert_eq!(caps["bot_events"], true);
+        assert_eq!(caps["bot_oneshot_schedules"], true);
+        assert!(matches!(
+            serde_json::from_str::<Action>(r#"{"action":"bots.chat.restart","bot_id":"b1","session_id":9}"#).unwrap(),
+            Action::BotsChatRestart { bot_id, session_id } if bot_id == "b1" && session_id == Some(9)
+        ));
+
+        // Create a bot to exercise all RPCs against.
+        let created: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.create",
+                    "name": "Wave2B Bot",
+                    "description": "Test bot",
+                    "agent_id": "claude",
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(created["ok"], true, "{created}");
+        let bot_id = created["data"]["bot"]["id"].as_str().unwrap().to_owned();
+
+        // deny_unknown_fields rejects unknown parameters on new actions.
+        let bad: Value = serde_json::from_str(&backend.request(
+            &json!({"action": "bots.folders.create", "name": "Ops", "bogus": 1}).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(bad["ok"], false, "{bad}");
+
+        // Folders CRUD + reorder + hub inclusion.
+        let f_create: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.folders.create",
+                    "name": "Ops",
+                    "color": "#5e6ad2",
+                    "bot_ids": [bot_id],
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(f_create["ok"], true, "{f_create}");
+        let folder_id = f_create["data"]["folder"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let f_create2: Value = serde_json::from_str(
+            &backend.request(&json!({"action": "bots.folders.create", "name": "Dev"}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(f_create2["ok"], true, "{f_create2}");
+        let folder2_id = f_create2["data"]["folder"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let f_upd: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.folders.update",
+                    "folder_id": folder_id,
+                    "name": "Operations",
+                    "collapsed": true,
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(f_upd["ok"], true, "{f_upd}");
+        assert_eq!(f_upd["data"]["folder"]["name"], "Operations");
+        assert_eq!(f_upd["data"]["folder"]["collapsed"], true);
+
+        let f_reord: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.folders.reorder",
+                    "folder_ids": [folder2_id, folder_id],
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(f_reord["ok"], true, "{f_reord}");
+        assert_eq!(f_reord["data"]["folders"][0]["id"], folder2_id);
+
+        let hub: Value =
+            serde_json::from_str(&backend.request(&json!({"action": "bots.hub"}).to_string()))
+                .unwrap();
+        assert_eq!(hub["ok"], true, "{hub}");
+        assert_eq!(hub["data"]["folders"].as_array().unwrap().len(), 2);
+
+        let f_list: Value = serde_json::from_str(
+            &backend.request(&json!({"action": "bots.folders.list"}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(f_list["ok"], true, "{f_list}");
+        assert_eq!(f_list["data"]["folders"].as_array().unwrap().len(), 2);
+
+        let f_del: Value = serde_json::from_str(&backend.request(
+            &json!({"action": "bots.folders.delete", "folder_id": folder2_id}).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(f_del["ok"], true, "{f_del}");
+        assert_eq!(f_del["data"]["folders"].as_array().unwrap().len(), 1);
+
+        // One-shot & recurring schedules CRUD.
+        let future_ms = unix_ms() + 3_600_000;
+        let s_add: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.schedules.add",
+                    "bot_id": bot_id,
+                    "name": "One Shot Reminder",
+                    "prompt": "Ping me once",
+                    "once": true,
+                    "run_at_ms": future_ms,
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(s_add["ok"], true, "{s_add}");
+        let sched_id = s_add["data"]["schedule_id"].as_str().unwrap().to_owned();
+        assert_eq!(s_add["data"]["bot"]["schedules"][0]["once"], true);
+        assert_eq!(s_add["data"]["bot"]["schedules"][0]["run_at_ms"], future_ms);
+
+        let s_upd: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.schedules.update",
+                    "bot_id": bot_id,
+                    "schedule_id": sched_id,
+                    "name": "Updated Reminder",
+                    "enabled": false,
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(s_upd["ok"], true, "{s_upd}");
+        assert_eq!(
+            s_upd["data"]["bot"]["schedules"][0]["name"],
+            "Updated Reminder"
+        );
+        assert_eq!(s_upd["data"]["bot"]["schedules"][0]["enabled"], false);
+
+        let s_del: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.schedules.delete",
+                    "bot_id": bot_id,
+                    "schedule_id": sched_id,
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(s_del["ok"], true, "{s_del}");
+        assert_eq!(
+            s_del["data"]["bot"]["schedules"].as_array().unwrap().len(),
+            0
+        );
+
+        // Event rules list/set + workspace inclusion.
+        let ev_set: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.events.set",
+                    "bot_id": bot_id,
+                    "events": [{
+                        "id": "gh-pr",
+                        "source": "github",
+                        "event": "pull_request.opened",
+                        "prompt": "Review PR",
+                        "enabled": true,
+                    }],
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(ev_set["ok"], true, "{ev_set}");
+        assert_eq!(ev_set["data"]["events"][0]["id"], "gh-pr");
+
+        let ev_list: Value = serde_json::from_str(
+            &backend.request(&json!({"action": "bots.events.list", "bot_id": bot_id}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(ev_list["ok"], true, "{ev_list}");
+        assert_eq!(ev_list["data"]["events"].as_array().unwrap().len(), 1);
+
+        let ws: Value = serde_json::from_str(
+            &backend.request(
+                &json!({"action": "bots.workspace", "bot_id": bot_id, "include_rail": true})
+                    .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(ws["ok"], true, "{ws}");
+        assert_eq!(ws["data"]["events"].as_array().unwrap().len(), 1);
+        assert_eq!(ws["data"]["folders"].as_array().unwrap().len(), 1);
+
+        // Secrets scoping + never echo secret value.
+        let bad_secret: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.secrets.set",
+                    "bot_id": bot_id,
+                    "secret_ref": "other-bot:token",
+                    "value": "example-test-placeholder",
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(bad_secret["ok"], false, "{bad_secret}");
+
+        let ok_ref = format!("{bot_id}:telegram_token");
+        let probe_value = "example-test-placeholder";
+        let set_raw = backend.request(
+            &json!({
+                "action": "bots.secrets.set",
+                "bot_id": bot_id,
+                "secret_ref": ok_ref,
+                "value": probe_value,
+            })
+            .to_string(),
+        );
+        assert!(
+            !set_raw.contains(probe_value),
+            "secret value must never be echoed: {set_raw}"
+        );
+        let set_resp: Value = serde_json::from_str(&set_raw).unwrap();
+        // Either succeeds (keychain/vault available) or fails cleanly without echoing.
+        if set_resp["ok"] == true {
+            let del_resp: Value = serde_json::from_str(
+                &backend.request(
+                    &json!({
+                        "action": "bots.secrets.delete",
+                        "bot_id": bot_id,
+                        "secret_ref": ok_ref,
+                    })
+                    .to_string(),
+                ),
+            )
+            .unwrap();
+            assert_eq!(del_resp["ok"], true, "{del_resp}");
+        }
+
+        // MCP tools list & set.
+        let tools_set: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.tools.set",
+                    "bot_id": bot_id,
+                    "mcp_tools": [{
+                        "id": "docs",
+                        "name": "Docs Server",
+                        "endpoint_url": "https://example.com/mcp",
+                        "enabled": true,
+                    }],
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(tools_set["ok"], true, "{tools_set}");
+        let tools_list: Value = serde_json::from_str(
+            &backend.request(&json!({"action": "bots.tools.list", "bot_id": bot_id}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(tools_list["ok"], true, "{tools_list}");
+        assert_eq!(tools_list["data"]["mcp_tools"][0]["id"], "docs");
+        assert!(tools_list["data"]["composio_connections"].is_array());
+
+        // Topic memory CRUD.
+        let t_set: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.memory.topics.set",
+                    "bot_id": bot_id,
+                    "topic": "deploy-notes",
+                    "content": "- Always verify staging first\n",
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(t_set["ok"], true, "{t_set}");
+
+        let t_list: Value =
+            serde_json::from_str(&backend.request(
+                &json!({"action": "bots.memory.topics.list", "bot_id": bot_id}).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(t_list["ok"], true, "{t_list}");
+        assert_eq!(t_list["data"]["topics"][0]["topic"], "deploy-notes");
+
+        let t_get: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.memory.topics.get",
+                    "bot_id": bot_id,
+                    "topic": "deploy-notes",
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(t_get["ok"], true, "{t_get}");
+        assert!(
+            t_get["data"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Always verify staging first")
+        );
+
+        // Memory tidy status / run / undo.
+        let mem_upd: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.memory.update",
+                    "bot_id": bot_id,
+                    "content": "- dup fact\n- dup fact\n- unique fact\n",
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(mem_upd["ok"], true, "{mem_upd}");
+
+        let tidy_status: Value =
+            serde_json::from_str(&backend.request(
+                &json!({"action": "bots.memory.tidy.status", "bot_id": bot_id}).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(tidy_status["ok"], true, "{tidy_status}");
+        assert!(tidy_status["data"]["status"].is_object());
+
+        let tidy_run: Value = serde_json::from_str(
+            &backend.request(&json!({"action": "bots.memory.tidy", "bot_id": bot_id}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(tidy_run["ok"], true, "{tidy_run}");
+
+        let tidy_status2: Value =
+            serde_json::from_str(&backend.request(
+                &json!({"action": "bots.memory.tidy.status", "bot_id": bot_id}).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(tidy_status2["ok"], true, "{tidy_status2}");
+        if tidy_status2["data"]["status"]["undoable"] == true {
+            let undo_res: Value = serde_json::from_str(&backend.request(
+                &json!({"action": "bots.memory.tidy.undo", "bot_id": bot_id}).to_string(),
+            ))
+            .unwrap();
+            assert_eq!(undo_res["ok"], true, "{undo_res}");
+        }
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn mobile_legacy_parallel_actions_and_new_chat_open_contract() {
+        use krill_proto::bots::{BotRpcRequest, BotRpcResponse, BotSessionKind, CreateBotParams};
+
+        let dir = std::env::temp_dir().join(format!(
+            "mk-pwa-orca-parity-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let registry = Arc::new(Registry::new(None, Some(&dir)));
+        let mgr = registry.bots().unwrap();
+        let bot = match mgr.handle_rpc(
+            &registry,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "SideChatBot".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: "Tests legacy parallel and new_chat contract".to_owned(),
+                emoji: None,
+                avatar: None,
+                model: None,
+                effort: None,
+                permission_mode: None,
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) {
+            BotRpcResponse::Bot(b) => *b,
+            other => panic!("unexpected create bot reply: {other:?}"),
+        };
+
+        let sid = SessionId(778);
+        let _home_peer = registry
+            .insert_mock_live_session_for_test(sid, dir.clone())
+            .unwrap();
+        registry.set_agent_state_for_test(sid, krill_proto::control::AgentState::Done);
+        mgr.runtime().register_live_session_for_test(
+            sid,
+            bot.id.clone(),
+            BotSessionKind::Home,
+            None,
+        );
+
+        let backend = Backend::new(
+            Arc::downgrade(&registry),
+            Some(&dir),
+            ServerHello {
+                proto_min: 1,
+                proto_max: 1,
+                features: ipc::FEATURES,
+                build: "orca-parity-test".into(),
+                instance_id: 1,
+            },
+        );
+
+        let listed: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.chat.parallel_turns",
+                    "bot_id": bot.id.as_str(),
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(listed["ok"], true, "{listed}");
+        assert_eq!(listed["data"]["turns"], json!([]));
+
+        for payload in [
+            json!({
+                "action": "bots.chat.parallel_cancel",
+                "bot_id": bot.id.as_str(),
+                "turn_id": "pt-1",
+            }),
+            json!({
+                "action": "bots.chat.parallel_followup",
+                "bot_id": bot.id.as_str(),
+                "turn_id": "pt-1",
+                "prompt": "follow up",
+            }),
+            json!({
+                "action": "bots.worker_config.update",
+                "bot_id": bot.id.as_str(),
+                "parallel_turns_enabled": false,
+            }),
+        ] {
+            let res: Value = serde_json::from_str(&backend.request(&payload.to_string())).unwrap();
+            assert_eq!(res["ok"], false, "{res}");
+        }
+
+        // Passing `new_chat: true` bypasses `BOTS_REUSE_HOME_CAPABILITY` instead of returning Home.
+        let side: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.chat.open",
+                    "bot_id": bot.id.as_str(),
+                    "session_id": sid.0,
+                    "new_chat": true,
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            side["ok"], false,
+            "without holder, new_chat must attempt spawn instead of reusing Home: {side}"
+        );
+
+        mgr.shutdown();
+        drop(registry);
         fs::remove_dir_all(&dir).ok();
     }
 }

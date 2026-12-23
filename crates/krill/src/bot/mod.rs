@@ -45,6 +45,7 @@ pub(crate) fn read_timeout_for(req: &BotRpcRequest) -> Duration {
         | BotRpcRequest::AnswerBotItem { .. }
         | BotRpcRequest::AnswerBotItemWithOptions { .. }
         | BotRpcRequest::StartBotSession { .. }
+        | BotRpcRequest::RestartBotSession { .. }
         | BotRpcRequest::StartSuggestion { .. }
         | BotRpcRequest::RunScheduleNow { .. }
         | BotRpcRequest::DecideAccessRequest { .. }
@@ -89,6 +90,7 @@ Lifecycle:
                [--notify-complete <on|off>] [--notify-error <on|off>] [--json]
   rm <bot> [--delete-home|--keep-home] [--json]
   start|chat <bot> [--prompt <text>] [--cwd <path>] [--json]
+  restart <bot> [--session <id>] [--json]
 
 Catalog (offline):
   templates [--category coding|releases|support|planning|ops|personal] [--show <id>] [--json]
@@ -235,6 +237,7 @@ impl DaemonBotClient {
                 negotiated: krill_proto::ipc::Negotiated {
                     proto: 1,
                     features: FEAT_CONTROL | FEAT_BOTS,
+                    ext_features: 0,
                 },
                 launched: false,
                 holder_status: None,

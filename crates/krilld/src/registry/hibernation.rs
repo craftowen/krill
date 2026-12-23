@@ -459,8 +459,7 @@ impl Registry {
                 .collect()
         };
 
-        // Only bot chat sessions are ever eligible: ordinary terminal-pane agents are never
-        // auto-stopped, so drop them before any orchestration I/O.
+        // Only user-visible bot chat sessions are ever eligible; ordinary terminal-pane agents are excluded.
         match self.bots_if_configured() {
             Some(bots) => candidates.retain(|(id, _)| bots.is_bot_session(*id)),
             None => candidates.clear(),

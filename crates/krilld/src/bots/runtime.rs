@@ -174,7 +174,7 @@ impl SessionTurnControl {
         cvar.notify_all();
     }
 
-    fn is_ready(&self) -> bool {
+    pub(crate) fn is_ready(&self) -> bool {
         *lock(&self.preamble_gate.0)
     }
 
@@ -266,6 +266,7 @@ struct QueuedBotTurn {
     prompt: String,
     turn_seq: u64,
     link_id: Option<String>,
+    mail_hop: u32,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -273,6 +274,7 @@ struct SessionTurnMeta {
     group_key: Option<(String, String)>,
     turn_seq: u64,
     active_turn_seq: Option<u64>,
+    active_mail_hop: u32,
     pending_turns: VecDeque<QueuedBotTurn>,
     failed_turn: Option<FailedTurnState>,
     label_epoch: u64,
@@ -383,6 +385,25 @@ struct RuntimeCallbacks {
 /// `bindings_io_lock -> sessions -> turn_controls -> turn_meta`.
 type GroupLaunchLocks = Mutex<HashMap<(BotId, String, String), Arc<Mutex<()>>>>;
 
+const MESSAGE_PREVIEW_CACHE_CAP: usize = 256;
+const MESSAGE_PREVIEW_RECHECK_INTERVAL: Duration = Duration::from_secs(15);
+const MESSAGE_PREVIEW_UNBOUND_RETRY: Duration = Duration::from_secs(5);
+
+type PreviewFileStamp = Option<(Option<SystemTime>, u64)>;
+
+#[derive(Debug, Clone)]
+struct MessagePreviewCacheEntry {
+    checked_at: Instant,
+    cleared_at_ms: Option<u64>,
+    transcript_path: Option<String>,
+    transcript_agent: String,
+    transcript_session_id: String,
+    file_stamp: PreviewFileStamp,
+    wal_stamp: PreviewFileStamp,
+    preview: Option<String>,
+    file_mtime_ms: u64,
+}
+
 struct RuntimeInner {
     bots_root: Option<PathBuf>,
     bindings_io_lock: Mutex<()>,
@@ -393,6 +414,8 @@ struct RuntimeInner {
     turn_meta: Mutex<HashMap<SessionId, SessionTurnMeta>>,
     taken_over_sessions: Mutex<HashSet<SessionId>>,
     recently_reset_home: Mutex<VecDeque<(SessionId, BotId)>>,
+    message_preview_cache: Mutex<HashMap<SessionId, MessagePreviewCacheEntry>>,
+    mail_hops: Mutex<HashMap<String, (u32, u64)>>,
     callbacks: Mutex<Option<RuntimeCallbacks>>,
     #[cfg(all(test, unix))]
     title_cli_override: Mutex<Option<PathBuf>>,
@@ -410,6 +433,8 @@ impl Default for RuntimeInner {
             turn_meta: Mutex::new(HashMap::new()),
             taken_over_sessions: Mutex::new(HashSet::new()),
             recently_reset_home: Mutex::new(VecDeque::new()),
+            message_preview_cache: Mutex::new(HashMap::new()),
+            mail_hops: Mutex::new(HashMap::new()),
             callbacks: Mutex::new(None),
             #[cfg(all(test, unix))]
             title_cli_override: Mutex::new(None),
@@ -846,6 +871,7 @@ impl BotRuntime {
                         prompt,
                         turn_seq,
                         link_id: rec.link_id.clone(),
+                        mail_hop: 0,
                     });
                 }
                 let inferred_kind = rec.kind.unwrap_or_else(|| {
@@ -1523,7 +1549,7 @@ impl BotRuntime {
         agent_by_bot: Option<&HashMap<BotId, String>>,
     ) -> Vec<BotSessionSummary> {
         // Canonical lock order: sessions -> turn_meta (MB-01).
-        let snapshot: Vec<(SessionId, BotSessionBinding, Option<FailedTurnState>, u64)> = {
+        let snapshot: Vec<_> = {
             let sessions = lock(&self.inner.sessions);
             let meta_map = lock(&self.inner.turn_meta);
             sessions
@@ -1533,84 +1559,98 @@ impl BotRuntime {
                     let meta = meta_map.get(&sid);
                     let failed_turn = meta.and_then(|m| m.failed_turn.clone());
                     let last_activity_at_ms = meta.map_or(0, |m| m.last_activity_at_ms);
-                    (sid, b.clone(), failed_turn, last_activity_at_ms)
+                    let last_reply = meta.and_then(|m| m.last_reply.clone());
+                    (sid, b.clone(), failed_turn, last_activity_at_ms, last_reply)
                 })
                 .collect()
         };
         let mut any_cleared = false;
         let mut out: Vec<BotSessionSummary> = snapshot
             .into_iter()
-            .map(|(session_id, b, failed_turn, last_activity_at_ms)| {
-                let live = registry.is_bot_session_live(session_id);
-                let last_error = if let Some(ft) = failed_turn {
-                    if live && Self::is_startup_failure(&ft) {
-                        let canonical_agent = agent_by_bot
-                            .and_then(|map| map.get(&b.bot_id).cloned())
-                            .or_else(|| {
-                                registry
-                                    .session_agent_profile(session_id)
-                                    .map(|a| krill_proto::agent::canonical_id(&a).to_owned())
-                            })
-                            .or_else(|| {
-                                registry
-                                    .mobile_session_status_nonblocking(session_id)
-                                    .map(|s| s.agent)
-                                    .filter(|a| !a.is_empty())
-                                    .map(|a| krill_proto::agent::canonical_id(&a).to_owned())
-                            })
-                            .unwrap_or_default();
-                        let err_text = ft.error_text.as_deref().unwrap_or("");
-                        if Self::session_recovered_from_startup_failure_or_state(
-                            registry,
-                            session_id,
-                            &canonical_agent,
-                            err_text,
-                        ) {
-                            let mut meta_map = lock(&self.inner.turn_meta);
-                            if let Some(meta) = meta_map.get_mut(&session_id)
-                                && meta.failed_turn.as_ref() == Some(&ft)
-                            {
-                                meta.failed_turn = None;
-                                any_cleared = true;
+            .map(
+                |(session_id, b, failed_turn, last_activity_at_ms, stored_reply)| {
+                    let live = registry.is_bot_session_live(session_id);
+                    let last_error = if let Some(ft) = failed_turn {
+                        if live && Self::is_startup_failure(&ft) {
+                            let canonical_agent = agent_by_bot
+                                .and_then(|map| map.get(&b.bot_id).cloned())
+                                .or_else(|| {
+                                    registry
+                                        .session_agent_profile(session_id)
+                                        .map(|a| krill_proto::agent::canonical_id(&a).to_owned())
+                                })
+                                .or_else(|| {
+                                    registry
+                                        .mobile_session_status_nonblocking(session_id)
+                                        .map(|s| s.agent)
+                                        .filter(|a| !a.is_empty())
+                                        .map(|a| krill_proto::agent::canonical_id(&a).to_owned())
+                                })
+                                .unwrap_or_default();
+                            let err_text = ft.error_text.as_deref().unwrap_or("");
+                            if Self::session_recovered_from_startup_failure_or_state(
+                                registry,
+                                session_id,
+                                &canonical_agent,
+                                err_text,
+                            ) {
+                                let mut meta_map = lock(&self.inner.turn_meta);
+                                if let Some(meta) = meta_map.get_mut(&session_id)
+                                    && meta.failed_turn.as_ref() == Some(&ft)
+                                {
+                                    meta.failed_turn = None;
+                                    any_cleared = true;
+                                }
+                                None
+                            } else {
+                                ft.error_text
                             }
-                            None
                         } else {
                             ft.error_text
                         }
                     } else {
-                        ft.error_text
+                        None
+                    };
+                    let pid = registry.session_pid(session_id).unwrap_or(b.pid);
+                    // A-08: Synchronize `working` with live agent status so a finished turn whose
+                    // `AgentState::Done` already settled after `last_activity_at_ms` never leaves a
+                    // stale working spinner in the desktop sidebar or mobile header.
+                    let settled_done = b.owner_turn_pending
+                        && !registry.agent_working(session_id)
+                        && registry
+                            .mobile_session_status_nonblocking(session_id)
+                            .is_some_and(|st| {
+                                st.state == krill_proto::control::AgentState::Done
+                                    && st.source.is_some()
+                                    && last_activity_at_ms > 0
+                                    && (st.since_unix_ns / 1_000_000) > last_activity_at_ms
+                            });
+                    let working = live && b.owner_turn_pending && !settled_done;
+                    let (last_message, preview_mtime_ms) =
+                        self.inner.resolve_latest_message_preview(
+                            registry,
+                            session_id,
+                            stored_reply.as_deref(),
+                            b.last_prompt.as_deref(),
+                            last_activity_at_ms,
+                        );
+                    let effective_activity_at_ms = last_activity_at_ms.max(preview_mtime_ms);
+                    BotSessionSummary {
+                        session_id,
+                        bot_id: b.bot_id,
+                        link_id: b.link_id,
+                        pid,
+                        live,
+                        working,
+                        label: b.label,
+                        created_at_ms: b.created_at_ms,
+                        kind: b.kind,
+                        last_error,
+                        last_message,
+                        last_activity_at_ms: effective_activity_at_ms,
                     }
-                } else {
-                    None
-                };
-                let pid = registry.session_pid(session_id).unwrap_or(b.pid);
-                // A-08: Synchronize `working` with live agent status so a finished turn whose
-                // `AgentState::Done` already settled after `last_activity_at_ms` never leaves a
-                // stale working spinner in the desktop sidebar or mobile header.
-                let settled_done = b.owner_turn_pending
-                    && !registry.agent_working(session_id)
-                    && registry
-                        .mobile_session_status_nonblocking(session_id)
-                        .is_some_and(|st| {
-                            st.state == krill_proto::control::AgentState::Done
-                                && st.source.is_some()
-                                && last_activity_at_ms > 0
-                                && (st.since_unix_ns / 1_000_000) > last_activity_at_ms
-                        });
-                let working = live && b.owner_turn_pending && !settled_done;
-                BotSessionSummary {
-                    session_id,
-                    bot_id: b.bot_id,
-                    link_id: b.link_id,
-                    pid,
-                    live,
-                    working,
-                    label: b.label,
-                    created_at_ms: b.created_at_ms,
-                    kind: b.kind,
-                    last_error,
-                }
-            })
+                },
+            )
             .collect();
         if any_cleared {
             self.inner.persist_bindings();
@@ -2243,6 +2283,7 @@ impl BotRuntime {
                     group_key,
                     turn_seq: initial_seq,
                     active_turn_seq: initial_pending.then_some(initial_seq),
+                    active_mail_hop: 0,
                     pending_turns: VecDeque::new(),
                     failed_turn: None,
                     label_epoch: initial_label_epoch,
@@ -2488,6 +2529,8 @@ impl BotRuntime {
         )?;
 
         let formatted = format_external_prompt(msg);
+        // Any new owner/external message resets bot-to-bot mail hop counters for this bot.
+        self.reset_mail_hops_for_bot(&msg.bot_id);
         // Any new message in this external conversation supersedes older restart-cut Resume buttons.
         self.clear_restart_cuts_for_link(&msg.bot_id, &link.id);
 
@@ -2601,6 +2644,32 @@ impl BotRuntime {
         prompt: &str,
         now_ms: u64,
     ) -> Result<(SessionId, bool), String> {
+        self.deliver_or_wake_bot_with_mail_hop(
+            registry,
+            store,
+            secrets,
+            relay,
+            composio_base_url,
+            bot_id,
+            prompt,
+            0,
+            now_ms,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "bot wake context")]
+    fn deliver_or_wake_bot_with_mail_hop(
+        &self,
+        registry: &Registry,
+        store: &BotStore,
+        secrets: &SecretVault,
+        relay: &BotToolRelay,
+        composio_base_url: &str,
+        bot_id: &BotId,
+        prompt: &str,
+        mail_hop: u32,
+        now_ms: u64,
+    ) -> Result<(SessionId, bool), String> {
         let bot = store.get_bot(bot_id).ok().flatten();
         // FLOW-12: Always honor `bot.paused` before waking or injecting into a live session.
         if let Some(ref b) = bot
@@ -2615,7 +2684,9 @@ impl BotRuntime {
         let home_guard = lock(&home_lock);
         if let Some(sid) = self.live_session_for_bot_since(registry, bot_id, bot_created_at_ms) {
             drop(home_guard);
-            self.deliver_turn(registry, store, sid, bot_id, prompt)?;
+            self.deliver_or_queue_turn_with_link_hooks_and_hop(
+                registry, store, sid, bot_id, prompt, None, mail_hop, None, None,
+            )?;
             let _ = now_ms;
             return Ok((sid, false));
         }
@@ -2629,6 +2700,12 @@ impl BotRuntime {
         {
             match registry.resume_bot_session_with_prompt(dormant_sid, Some(prompt)) {
                 Ok((resumed_sid, _pid)) => {
+                    if mail_hop > 0 {
+                        lock(&self.inner.turn_meta)
+                            .entry(resumed_sid)
+                            .or_default()
+                            .active_mail_hop = mail_hop;
+                    }
                     drop(home_guard);
                     let _ = now_ms;
                     return Ok((resumed_sid, true));
@@ -2658,6 +2735,12 @@ impl BotRuntime {
                 BotSessionKind::Home,
             )
             .map_err(|err| err.message())?;
+        if mail_hop > 0 {
+            lock(&self.inner.turn_meta)
+                .entry(sid)
+                .or_default()
+                .active_mail_hop = mail_hop;
+        }
         if let Some(old_home_sid) = failed_dormant_home {
             self.demote_home_binding(old_home_sid);
         }
@@ -2955,6 +3038,7 @@ impl BotRuntime {
                     prompt: trimmed.to_owned(),
                     turn_seq: seq,
                     link_id: None,
+                    mail_hop: 0,
                 });
                 true
             } else {
@@ -3002,6 +3086,9 @@ impl BotRuntime {
                 failed_turn: meta.failed_turn.take(),
             };
             meta.last_activity_at_ms = turn_now_ms;
+            if !is_slash {
+                meta.active_mail_hop = 0;
+            }
             // D-06: TUI-local slash commands (`/clear`, `/new`, `/status`, `/help`, `/model`, ...)
             // never emit a `Stop` hook, so they must NOT wedge `owner_turn_pending = true` or
             // allocate an uncompletable `active_turn_seq`.
@@ -3348,6 +3435,35 @@ impl BotRuntime {
         on_bound: Option<&mut dyn FnMut(SessionId, u64)>,
         on_rollback: Option<&mut dyn FnMut(SessionId, u64)>,
     ) -> Result<u64, String> {
+        self.deliver_or_queue_turn_with_link_hooks_and_hop(
+            registry,
+            store,
+            sid,
+            bot_id,
+            prompt,
+            link_id,
+            0,
+            on_bound,
+            on_rollback,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "turn delivery with lifecycle hooks and mail hop"
+    )]
+    fn deliver_or_queue_turn_with_link_hooks_and_hop(
+        &self,
+        registry: &Registry,
+        store: &BotStore,
+        sid: SessionId,
+        bot_id: &BotId,
+        prompt: &str,
+        link_id: Option<String>,
+        mail_hop: u32,
+        on_bound: Option<&mut dyn FnMut(SessionId, u64)>,
+        on_rollback: Option<&mut dyn FnMut(SessionId, u64)>,
+    ) -> Result<u64, String> {
         struct PrevTurnState {
             explicit_reply_posted: bool,
             owner_turn_pending: bool,
@@ -3356,6 +3472,7 @@ impl BotRuntime {
             status_message_id: Option<String>,
             rate_limit_pause: Option<PersistedRateLimitPause>,
             active_turn_seq: Option<u64>,
+            active_mail_hop: u32,
             failed_turn: Option<FailedTurnState>,
         }
         enum Action {
@@ -3409,6 +3526,7 @@ impl BotRuntime {
                     prompt: prompt.to_owned(),
                     turn_seq: seq,
                     link_id,
+                    mail_hop,
                 });
                 Action::Queued(seq)
             } else {
@@ -3420,6 +3538,7 @@ impl BotRuntime {
                     status_message_id: binding.status_message_id.take(),
                     rate_limit_pause: binding.rate_limit_pause.take(),
                     active_turn_seq: meta.active_turn_seq,
+                    active_mail_hop: meta.active_mail_hop,
                     failed_turn: meta.failed_turn.take(),
                 });
                 binding.explicit_reply_posted = false;
@@ -3432,6 +3551,7 @@ impl BotRuntime {
                     binding.memory_snapshot = MemorySnapshot::capture(mem);
                 }
                 meta.active_turn_seq = Some(seq);
+                meta.active_mail_hop = mail_hop;
                 meta.last_activity_at_ms = turn_now_ms;
                 if !is_owner_private_chat_session(binding.kind, binding.link_id.as_deref())
                     || meta.group_key.is_some()
@@ -3483,6 +3603,7 @@ impl BotRuntime {
                         if let Some(meta) = meta_map.get_mut(&sid) {
                             if meta.active_turn_seq == Some(seq) {
                                 meta.active_turn_seq = prev.active_turn_seq;
+                                meta.active_mail_hop = prev.active_mail_hop;
                             }
                             meta.failed_turn = prev.failed_turn;
                             !meta.pending_turns.is_empty()
@@ -3956,6 +4077,49 @@ impl BotRuntime {
             .is_some_and(|b| &b.bot_id == bot_id)
     }
 
+    /// Resolves the session to restart for `bot_id`: validates an explicit `session_id`, or
+    /// picks the bot's live/latest dormant Home session. Returns `(Some(old_sid), kind)` when a
+    /// session exists to restart, or `(None, BotSessionKind::Home)` when a fresh Home session
+    /// should be launched.
+    pub(crate) fn resolve_restart_target(
+        &self,
+        registry: &Registry,
+        bot: &BotConfig,
+        requested: Option<SessionId>,
+    ) -> Result<(Option<SessionId>, BotSessionKind), String> {
+        if let Some(sid) = requested {
+            let found = lock(&self.inner.sessions)
+                .get(&sid)
+                .map(|b| (b.bot_id.clone(), b.kind, b.created_at_ms));
+            let Some((owner, kind, created_at_ms)) = found else {
+                return Err(format!(
+                    "session {} is not bound to bot {}",
+                    sid.0,
+                    bot.id.as_str()
+                ));
+            };
+            if owner != bot.id || !session_belongs_to_bot(bot.created_at_ms, created_at_ms) {
+                return Err(format!(
+                    "session {} is not bound to bot {}",
+                    sid.0,
+                    bot.id.as_str()
+                ));
+            }
+            return Ok((Some(sid), kind));
+        }
+        if let Some(live_sid) =
+            self.live_session_for_bot_since(registry, &bot.id, bot.created_at_ms)
+        {
+            return Ok((Some(live_sid), BotSessionKind::Home));
+        }
+        if let Some(dormant_sid) =
+            self.dormant_home_session_for_bot_since(registry, &bot.id, bot.created_at_ms)
+        {
+            return Ok((Some(dormant_sid), BotSessionKind::Home));
+        }
+        Ok((None, BotSessionKind::Home))
+    }
+
     /// Stops a single bot PTY session.
     pub fn stop_session(
         &self,
@@ -4087,6 +4251,7 @@ impl BotRuntime {
         };
         lock(&self.inner.turn_controls).remove(&session_id);
         lock(&self.inner.turn_meta).remove(&session_id);
+        lock(&self.inner.message_preview_cache).remove(&session_id);
         if let Some(b) = binding
             && let Some(token) = b.launch_token
         {
@@ -4500,6 +4665,9 @@ impl BotRuntime {
                     drop(meta_map);
                     drop(sessions);
                     self.inner.persist_bindings();
+                } else {
+                    drop(meta_map);
+                    drop(sessions);
                 }
                 return None;
             }
@@ -4589,12 +4757,27 @@ impl BotRuntime {
         completed_seq: Option<u64>,
         ts: u64,
     ) {
-        // Heal any silent fact deletions against pre-turn snapshot.
+        // Heal any silent fact deletions against pre-turn snapshot, then apply the 14-day Re-add Guard.
         if let Ok(current_mem) = store.get_memory(&binding.bot_id) {
             let (restored_content, restored_facts) =
                 binding.memory_snapshot.restore_missing(&current_mem);
             // What this turn changed itself, said in its chat. Read before the heal is recorded.
             let before = binding.memory_snapshot.content();
+            // Ignore schedule, mail, event-trigger, and system prompts as owner authorization.
+            let owner_prompt = binding.last_prompt.as_deref().filter(|p| {
+                binding.kind != BotSessionKind::Schedule
+                    && !p.trim_start().starts_with("[Krill bot mail")
+                    && !p.trim_start().starts_with("[Krill event trigger")
+                    && !p.trim_start().starts_with("[Krill:")
+                    && !p.trim_start().starts_with("[Owner answered item")
+            });
+            let (guarded_content, blocked_readds) = store.filter_readd_guarded(
+                &binding.bot_id,
+                before,
+                &restored_content,
+                owner_prompt,
+                ts,
+            );
             if before != restored_content {
                 store
                     .record_turn_memory(
@@ -4623,8 +4806,25 @@ impl BotRuntime {
                     "restored silently deleted MEMORY.md facts after bot turn"
                 );
             }
+            if !blocked_readds.is_empty() {
+                store
+                    .apply_memory_with_history(
+                        &binding.bot_id,
+                        &guarded_content,
+                        true,
+                        "system:readd_guard",
+                        "readd_guard",
+                        ts,
+                    )
+                    .ok();
+                tracing::info!(
+                    session = session_id.0,
+                    blocked = blocked_readds.len(),
+                    "blocked re-addition of recently removed MEMORY.md facts"
+                );
+            }
             if let Some(entry) = lock(&self.inner.sessions).get_mut(&session_id) {
-                entry.memory_snapshot = MemorySnapshot::capture(&restored_content);
+                entry.memory_snapshot = MemorySnapshot::capture(&guarded_content);
             }
         }
 
@@ -5557,6 +5757,7 @@ impl BotRuntime {
                         prompt: queued_prompt,
                         turn_seq: qseq,
                         link_id: Some(link.id.clone()),
+                        mail_hop: 0,
                     });
                 }
                 active
@@ -5781,11 +5982,33 @@ impl BotRuntime {
             lock(&self.inner.taken_over_sessions).remove(&session_id);
             sessions.remove(&session_id)
         };
+        lock(&self.inner.message_preview_cache).remove(&session_id);
         if let Some(binding) = removed {
             if let Some(token) = binding.launch_token {
                 relay.revoke_token(&token);
             }
             self.inner.persist_bindings();
+        }
+    }
+
+    /// Resets bot-to-bot mail hop counters associated with `bot_id` on owner/external/schedule input.
+    pub fn reset_mail_hops_for_bot(&self, bot_id: &BotId) {
+        let id = bot_id.as_str();
+        let mut hops = lock(&self.inner.mail_hops);
+        hops.retain(|key, _| {
+            let Some(rest) = key.strip_prefix("pair:") else {
+                return true;
+            };
+            let mut parts = rest.split(':');
+            parts.next() != Some(id) && parts.next() != Some(id)
+        });
+    }
+
+    fn mail_hop_pair_key(sender_id: &str, target_id: &str) -> String {
+        if sender_id <= target_id {
+            format!("pair:{sender_id}:{target_id}")
+        } else {
+            format!("pair:{target_id}:{sender_id}")
         }
     }
 
@@ -5805,6 +6028,42 @@ impl BotRuntime {
         body: &str,
         thread_id: Option<&str>,
     ) -> Result<String, String> {
+        self.send_bot_mail_from_session(
+            registry,
+            store,
+            secrets,
+            relay,
+            composio_base_url,
+            None,
+            from,
+            to_bot,
+            subject,
+            body,
+            thread_id,
+        )
+    }
+
+    /// Sends inter-bot mail with caller session tracking so bot-to-bot mail chains are capped at
+    /// [`crate::bots::groups::MAX_BOT_TO_BOT_HOPS`] hops and self-mail is blocked.
+    #[expect(clippy::too_many_arguments, reason = "inter-bot mail routing context")]
+    pub fn send_bot_mail_from_session(
+        &self,
+        registry: &Registry,
+        store: &BotStore,
+        secrets: &SecretVault,
+        relay: &BotToolRelay,
+        composio_base_url: &str,
+        caller_session: Option<SessionId>,
+        from: &str,
+        to_bot: &str,
+        subject: &str,
+        body: &str,
+        thread_id: Option<&str>,
+    ) -> Result<String, String> {
+        const MAIL_HOP_WINDOW_MS: u64 = 10 * 60 * 1_000;
+        const MAX_MAIL_HOP_KEYS: usize = 1024;
+        let max_hops = crate::bots::groups::MAX_BOT_TO_BOT_HOPS;
+
         let dir = registry
             .state_dir()
             .ok_or_else(|| "daemon state directory unavailable".to_owned())?;
@@ -5827,9 +6086,84 @@ impl BotRuntime {
                 return Err(format!("recipient bot or group not found: {to_bot}"));
             };
 
-        let mut first_msg_id = None;
+        let sender_bot_id: Option<BotId> = caller_session
+            .and_then(|sid| self.bot_for_session(sid))
+            .or_else(|| {
+                let trimmed = from.trim();
+                let candidate = trimmed.strip_prefix("bot:").unwrap_or(trimmed);
+                store.resolve_bot(candidate).ok().flatten().map(|b| b.id)
+            });
+
+        let session_hop = caller_session
+            .and_then(|sid| {
+                lock(&self.inner.turn_meta)
+                    .get(&sid)
+                    .map(|m| m.active_mail_hop)
+            })
+            .unwrap_or(0);
+
         let ts = now_ms();
-        for target in &targets {
+        let mut target_hops: Vec<u32> = Vec::with_capacity(targets.len());
+        if let Some(ref sender_id) = sender_bot_id {
+            for target in &targets {
+                if sender_id == &target.id {
+                    return Err(format!(
+                        "bot '{}' cannot send mail to itself",
+                        target.slug.as_str()
+                    ));
+                }
+            }
+            let mut hops = lock(&self.inner.mail_hops);
+            hops.retain(|_, (_, last_ts)| ts.saturating_sub(*last_ts) <= MAIL_HOP_WINDOW_MS);
+            for target in &targets {
+                let pair_key = Self::mail_hop_pair_key(sender_id.as_str(), target.id.as_str());
+                let pair_hop = hops.get(&pair_key).map_or(0, |(c, _)| *c);
+                let thread_hop = thread_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|tid| hops.get(&format!("thread:{tid}")).map(|(c, _)| *c))
+                    .unwrap_or(0);
+                let current_hop = session_hop.max(pair_hop).max(thread_hop);
+                if current_hop >= max_hops {
+                    return Err(format!(
+                        "bot-to-bot mail hop limit reached ({max_hops}/{max_hops}); waiting for owner input to reset"
+                    ));
+                }
+                let next_hop = current_hop.saturating_add(1);
+                target_hops.push(next_hop);
+            }
+            for (target, &next_hop) in targets.iter().zip(target_hops.iter()) {
+                let pair_key = Self::mail_hop_pair_key(sender_id.as_str(), target.id.as_str());
+                if !hops.contains_key(&pair_key)
+                    && hops.len() >= MAX_MAIL_HOP_KEYS
+                    && let Some(oldest_key) = hops
+                        .iter()
+                        .min_by_key(|(_, (_, last_ts))| *last_ts)
+                        .map(|(k, _)| k.clone())
+                {
+                    hops.remove(&oldest_key);
+                }
+                hops.insert(pair_key, (next_hop, ts));
+                if let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+                    let tkey = format!("thread:{tid}");
+                    if !hops.contains_key(&tkey)
+                        && hops.len() >= MAX_MAIL_HOP_KEYS
+                        && let Some(oldest_key) = hops
+                            .iter()
+                            .min_by_key(|(_, (_, last_ts))| *last_ts)
+                            .map(|(k, _)| k.clone())
+                    {
+                        hops.remove(&oldest_key);
+                    }
+                    hops.insert(tkey, (next_hop, ts));
+                }
+            }
+        } else {
+            target_hops.resize(targets.len(), 0);
+        }
+
+        let mut first_msg_id = None;
+        for (target, next_hop) in targets.iter().zip(target_hops) {
             let recipient = format!("bot:{}", target.slug.as_str());
             let params = SendParams {
                 from: from.to_owned(),
@@ -5849,9 +6183,15 @@ impl BotRuntime {
                 first_msg_id = sent.first().map(|m| m.id.clone());
             }
 
-            let notice = format!("[Krill bot mail from {from}] Subject: {subject}\n{body}");
+            let notice = if next_hop > 0 {
+                format!(
+                    "[Krill bot mail from {from}] [hop {next_hop}/{max_hops}] Subject: {subject}\n{body}"
+                )
+            } else {
+                format!("[Krill bot mail from {from}] Subject: {subject}\n{body}")
+            };
             if !target.paused {
-                self.deliver_or_wake_bot(
+                self.deliver_or_wake_bot_with_mail_hop(
                     registry,
                     store,
                     secrets,
@@ -5859,6 +6199,7 @@ impl BotRuntime {
                     composio_base_url,
                     &target.id,
                     &notice,
+                    next_hop,
                     ts,
                 )
                 .ok();
@@ -6289,6 +6630,7 @@ impl RuntimeInner {
                 }
                 if let Some(meta) = meta_map.get_mut(&session_id) {
                     meta.active_turn_seq = Some(queued.turn_seq);
+                    meta.active_mail_hop = queued.mail_hop;
                     meta.last_activity_at_ms = ts;
                 }
                 let effective_link_id = queued
@@ -6634,6 +6976,130 @@ impl RuntimeInner {
         recent_chats::select_recent_chats(candidates, exclude_session_id, now_ms)
     }
 
+    fn resolve_latest_message_preview(
+        &self,
+        registry: &Registry,
+        session_id: SessionId,
+        stored_reply: Option<&str>,
+        stored_prompt: Option<&str>,
+        last_activity_at_ms: u64,
+    ) -> (Option<String>, u64) {
+        let cleared_at_ms = registry.chat_cleared_at_ms(session_id);
+        let fallback = || {
+            fallback_message_preview(
+                stored_reply,
+                stored_prompt,
+                last_activity_at_ms,
+                cleared_at_ms,
+            )
+        };
+        let cached = lock(&self.message_preview_cache).get(&session_id).cloned();
+        if let Some(entry) = cached
+            && entry.cleared_at_ms == cleared_at_ms
+        {
+            if let Some(ref path_str) = entry.transcript_path {
+                let (file_stamp, wal_stamp, file_mtime_ms) =
+                    transcript_file_stamps(std::path::Path::new(path_str));
+                if file_stamp == entry.file_stamp && wal_stamp == entry.wal_stamp {
+                    if entry.checked_at.elapsed() < MESSAGE_PREVIEW_RECHECK_INTERVAL {
+                        return (entry.preview.or_else(fallback), entry.file_mtime_ms);
+                    }
+                } else if file_stamp.is_some() {
+                    let preview =
+                        if cleared_at_ms.is_some_and(|c| file_mtime_ms > 0 && file_mtime_ms <= c) {
+                            None
+                        } else {
+                            let resolved = krill_proto::agent_history::ChatPollSnapshot {
+                                agent: entry.transcript_agent.clone(),
+                                session_id: entry.transcript_session_id.clone(),
+                                transcript_path: path_str.clone(),
+                                bound: true,
+                                ..krill_proto::agent_history::ChatPollSnapshot::default()
+                            };
+                            poll_latest_message_from_resolved(resolved)
+                        };
+                    self.store_message_preview_cache(
+                        session_id,
+                        MessagePreviewCacheEntry {
+                            checked_at: Instant::now(),
+                            cleared_at_ms,
+                            transcript_path: Some(path_str.clone()),
+                            transcript_agent: entry.transcript_agent,
+                            transcript_session_id: entry.transcript_session_id,
+                            file_stamp,
+                            wal_stamp,
+                            preview: preview.clone(),
+                            file_mtime_ms,
+                        },
+                    );
+                    return (preview.or_else(fallback), file_mtime_ms);
+                }
+            } else if entry.checked_at.elapsed() < MESSAGE_PREVIEW_UNBOUND_RETRY {
+                return (fallback(), 0);
+            }
+        }
+
+        let resolved = registry.resolve_chat_transcript(session_id);
+        if resolved.bound && !resolved.transcript_path.is_empty() {
+            let path = std::path::Path::new(&resolved.transcript_path);
+            let (file_stamp, wal_stamp, file_mtime_ms) = transcript_file_stamps(path);
+            let transcript_path = resolved.transcript_path.clone();
+            let transcript_agent = resolved.agent.clone();
+            let transcript_session_id = resolved.session_id.clone();
+            let preview = if cleared_at_ms.is_some_and(|c| file_mtime_ms > 0 && file_mtime_ms <= c)
+            {
+                None
+            } else {
+                poll_latest_message_from_resolved(resolved)
+            };
+            self.store_message_preview_cache(
+                session_id,
+                MessagePreviewCacheEntry {
+                    checked_at: Instant::now(),
+                    cleared_at_ms,
+                    transcript_path: Some(transcript_path),
+                    transcript_agent,
+                    transcript_session_id,
+                    file_stamp,
+                    wal_stamp,
+                    preview: preview.clone(),
+                    file_mtime_ms,
+                },
+            );
+            (preview.or_else(fallback), file_mtime_ms)
+        } else {
+            self.store_message_preview_cache(
+                session_id,
+                MessagePreviewCacheEntry {
+                    checked_at: Instant::now(),
+                    cleared_at_ms,
+                    transcript_path: None,
+                    transcript_agent: String::new(),
+                    transcript_session_id: String::new(),
+                    file_stamp: None,
+                    wal_stamp: None,
+                    preview: None,
+                    file_mtime_ms: 0,
+                },
+            );
+            (fallback(), 0)
+        }
+    }
+
+    fn store_message_preview_cache(&self, session_id: SessionId, entry: MessagePreviewCacheEntry) {
+        let mut cache = lock(&self.message_preview_cache);
+        if cache.len() >= MESSAGE_PREVIEW_CACHE_CAP
+            && !cache.contains_key(&session_id)
+            && let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, v)| v.checked_at)
+                .map(|(&k, _)| k)
+        {
+            cache.remove(&oldest);
+        }
+        cache.insert(session_id, entry);
+    }
+
     /// Writes extracted fallback replies into `turn_meta` under canonical `sessions -> turn_meta`
     /// lock order, skipping any session removed concurrently while polling disk so dead sessions
     /// are never resurrected in `turn_meta`.
@@ -6949,6 +7415,190 @@ fn last_non_quiet_assistant_text(items: &[krill_proto::agent_history::ChatItem])
             .trim();
         (!cleaned.is_empty()).then(|| cleaned.to_owned())
     })
+}
+
+fn transcript_file_stamps(path: &std::path::Path) -> (PreviewFileStamp, PreviewFileStamp, u64) {
+    let stat = |p: &std::path::Path| -> (PreviewFileStamp, u64) {
+        let Ok(meta) = fs::metadata(p) else {
+            return (None, 0);
+        };
+        let modified = meta.modified().ok();
+        let mtime_ms = modified
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+            .unwrap_or(0);
+        (Some((modified, meta.len())), mtime_ms)
+    };
+    let (file_stamp, file_mtime_ms) = stat(path);
+    let is_db = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("db"));
+    if is_db {
+        let mut wal_os = path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let (wal_stamp, wal_mtime_ms) = stat(std::path::Path::new(&wal_os));
+        (file_stamp, wal_stamp, file_mtime_ms.max(wal_mtime_ms))
+    } else {
+        (file_stamp, None, file_mtime_ms)
+    }
+}
+
+fn format_message_preview(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    for (line_idx, raw_line) in raw.lines().enumerate() {
+        let mut line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('#') {
+            line = rest.trim_start_matches('#').trim_start();
+        } else if let Some(rest) = line.strip_prefix("> ") {
+            line = rest.trim_start();
+        } else if let Some(rest) = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| line.strip_prefix("+ "))
+        {
+            line = rest.trim_start();
+        }
+        if line.is_empty() {
+            continue;
+        }
+        if line_idx > 0 && !out.is_empty() && !out.ends_with(' ') {
+            out.push(' ');
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let Some(&ch) = chars.get(i) else {
+                break;
+            };
+            if ch == '['
+                && let Some(rel_close) = chars
+                    .get(i + 1..)
+                    .and_then(|s| s.iter().position(|&c| c == ']'))
+            {
+                let cb = i + 1 + rel_close;
+                if chars.get(cb + 1) == Some(&'(')
+                    && let Some(rel_paren) = chars
+                        .get(cb + 2..)
+                        .and_then(|s| s.iter().position(|&c| c == ')'))
+                {
+                    if let Some(label) = chars.get(i + 1..cb) {
+                        for &lc in label {
+                            if !matches!(lc, '`' | '*' | '~') {
+                                out.push(lc);
+                            }
+                        }
+                    }
+                    i = cb + 2 + rel_paren + 1;
+                    continue;
+                }
+            }
+            if !matches!(ch, '`' | '*' | '~') {
+                out.push(ch);
+            }
+            i += 1;
+        }
+    }
+    let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(max_chars).collect()
+}
+
+fn last_visible_chat_message(items: &[krill_proto::agent_history::ChatItem]) -> Option<String> {
+    items.iter().rev().find_map(|item| match item.kind {
+        ChatItemKind::Assistant => {
+            let cleaned = krill_proto::bots::strip_quiet_marker(&item.text)
+                .unwrap_or(&item.text)
+                .trim();
+            let preview = format_message_preview(cleaned, recent_chats::RECENT_CHATS_REPLY_CHARS);
+            (!preview.is_empty()).then_some(preview)
+        }
+        ChatItemKind::User => {
+            let cleaned = title_gen::strip_launch_preamble_from_prompt(&item.text)?;
+            let preview = format_message_preview(&cleaned, recent_chats::RECENT_CHATS_REPLY_CHARS);
+            (!preview.is_empty()).then_some(preview)
+        }
+        _ => None,
+    })
+}
+
+fn fallback_message_preview(
+    stored_reply: Option<&str>,
+    stored_prompt: Option<&str>,
+    last_activity_at_ms: u64,
+    cleared_at_ms: Option<u64>,
+) -> Option<String> {
+    if let Some(cleared) = cleared_at_ms
+        && last_activity_at_ms <= cleared
+    {
+        return None;
+    }
+    if let Some(reply) = stored_reply {
+        let preview = format_message_preview(reply, recent_chats::RECENT_CHATS_REPLY_CHARS);
+        if !preview.is_empty() {
+            return Some(preview);
+        }
+    }
+    if let Some(prompt) = stored_prompt
+        && let Some(cleaned) = title_gen::strip_launch_preamble_from_prompt(prompt)
+    {
+        let preview = format_message_preview(&cleaned, recent_chats::RECENT_CHATS_REPLY_CHARS);
+        if !preview.is_empty() {
+            return Some(preview);
+        }
+    }
+    None
+}
+
+fn poll_latest_message_from_resolved(
+    resolved: krill_proto::agent_history::ChatPollSnapshot,
+) -> Option<String> {
+    const BOT_CHAT_LOG_TAIL_WINDOW: u64 = 512 * 1024;
+    const BOT_CHAT_LOG_MAX_PAGES: usize = 16;
+
+    if !resolved.bound || resolved.transcript_path.is_empty() {
+        return None;
+    }
+    if chat_log::is_bot_chat_log_session_id(&resolved.session_id) {
+        let path = std::path::Path::new(&resolved.transcript_path);
+        let file_len = fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| !m.file_type().is_symlink() && m.file_type().is_file())?
+            .len();
+        let mut offset = file_len.saturating_sub(BOT_CHAT_LOG_TAIL_WINDOW);
+        if offset > 0 {
+            use std::io::{BufRead as _, Seek as _, SeekFrom};
+            let mut file = fs::File::open(path).ok()?;
+            file.seek(SeekFrom::Start(offset)).ok()?;
+            let mut reader = io::BufReader::new(file);
+            let mut discard = Vec::new();
+            let skipped = reader.read_until(b'\n', &mut discard).ok()?;
+            offset = offset.saturating_add(u64::try_from(skipped).unwrap_or(0));
+        }
+        let mut latest: Option<String> = None;
+        for _ in 0..BOT_CHAT_LOG_MAX_PAGES {
+            let Some(snap) = chat_log::poll_bot_chat_log(
+                &resolved.agent,
+                &resolved.session_id,
+                path,
+                offset,
+                None,
+            ) else {
+                break;
+            };
+            if let Some(text) = last_visible_chat_message(&snap.items) {
+                latest = Some(text);
+            }
+            if snap.next_offset <= offset || snap.next_offset >= file_len {
+                break;
+            }
+            offset = snap.next_offset;
+        }
+        return latest;
+    }
+    let (page, _) = crate::agent_history::chat::latest_page(resolved, None).ok()?;
+    last_visible_chat_message(&page.items)
 }
 
 fn extract_first_user_prompt(registry: &Registry, session_id: SessionId) -> Option<String> {
@@ -8190,6 +8840,7 @@ mod tests {
                     prompt: "Turn 2".to_owned(),
                     turn_seq: 2,
                     link_id: None,
+                    mail_hop: 0,
                 }]),
                 failed_turn: None,
                 ..SessionTurnMeta::default()
@@ -9667,6 +10318,7 @@ mod tests {
                 prompt: "Follow up after CI".to_owned(),
                 turn_seq: 5,
                 link_id: Some(slack_link.id.clone()),
+                mail_hop: 0,
             });
             meta.insert(SessionId(1001), m);
         }
@@ -10578,6 +11230,7 @@ mod tests {
                 prompt: "queued follow-up".to_owned(),
                 turn_seq: 3,
                 link_id: None,
+                mail_hop: 0,
             });
         }
         let exit_err =
@@ -12250,6 +12903,7 @@ mod tests {
                 prompt: "queued after restart".to_owned(),
                 turn_seq: 2,
                 link_id: None,
+                mail_hop: 0,
             });
             lock(&rt.inner.turn_meta).insert(sid, meta);
         }
@@ -12899,6 +13553,7 @@ mod tests {
                     prompt: "queued follow-up".to_owned(),
                     turn_seq: 2,
                     link_id: None,
+                    mail_hop: 0,
                 });
         }
         assert_eq!(rt.try_session_quiescent(sid), Some(false));
@@ -13847,5 +14502,217 @@ mod tests {
         );
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn latest_message_preview_prefers_newest_message_over_initial_prompt_and_strips_markdown() {
+        use krill_proto::agent_history::ChatItem;
+        let mk = |kind: ChatItemKind, text: &str| ChatItem {
+            kind,
+            text: text.to_owned(),
+            ..ChatItem::default()
+        };
+
+        // 1. Assistant reply after earlier user "ㅎㅇ" wins and strips markdown + quiet markers.
+        let items = vec![
+            mk(ChatItemKind::User, "ㅎㅇ"),
+            mk(
+                ChatItemKind::Assistant,
+                "## 완료\n**Krill v0.5.7** [릴리스](https://example.com) 배포 `완료`했습니다.",
+            ),
+            mk(ChatItemKind::ToolCall, "run_command"),
+            mk(ChatItemKind::Assistant, "[[KRILL_QUIET]]"),
+        ];
+        assert_eq!(
+            last_visible_chat_message(&items).as_deref(),
+            Some("완료 Krill v0.5.7 릴리스 배포 완료했습니다.")
+        );
+
+        // 2. When a newer user message arrives after the assistant reply, that newest message shows.
+        let mut with_followup = items;
+        with_followup.push(mk(
+            ChatItemKind::User,
+            "<USER_REQUEST>\n/tmp/img.png 다음 작업 진행해줘\n</USER_REQUEST>",
+        ));
+        assert_eq!(
+            last_visible_chat_message(&with_followup).as_deref(),
+            Some("다음 작업 진행해줘")
+        );
+
+        // 3. Fallback respects cleared_at_ms and prefers stored reply over prompt.
+        assert_eq!(
+            fallback_message_preview(Some("최신 답변입니다"), Some("ㅎㅇ"), 5_000, None).as_deref(),
+            Some("최신 답변입니다")
+        );
+        assert_eq!(
+            fallback_message_preview(Some("이전 답변"), Some("ㅎㅇ"), 5_000, Some(6_000)),
+            None
+        );
+    }
+
+    #[test]
+    fn p3_send_bot_mail_hop_cap_self_mail_and_owner_reset() {
+        use krill_proto::bots::{FieldPatch, UpdateBotParams};
+        let root = std::env::temp_dir().join(format!(
+            "krilld-mail-hop-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::remove_dir_all(&root).ok();
+        fs::create_dir_all(&root).unwrap();
+        let store = BotStore::new(root.join("bots"));
+        let mk = |name: &str| {
+            store
+                .create_bot(
+                    CreateBotParams {
+                        name: name.to_owned(),
+                        agent_id: "claude".to_owned(),
+                        description: String::new(),
+                        emoji: None,
+                        avatar: None,
+                        model: None,
+                        effort: None,
+                        permission_mode: None,
+                        workspace: None,
+                        template_id: None,
+                        initial_soul: None,
+                    },
+                    1_000,
+                )
+                .unwrap()
+        };
+        let mut a = mk("Alpha");
+        let mut b = mk("Beta");
+        a.paused = true;
+        b.paused = true;
+        store
+            .update_bot(
+                UpdateBotParams {
+                    bot_id: a.id.clone(),
+                    name: None,
+                    description: None,
+                    emoji: FieldPatch::Unchanged,
+                    avatar: FieldPatch::Unchanged,
+                    agent_id: None,
+                    model: FieldPatch::Unchanged,
+                    effort: FieldPatch::Unchanged,
+                    permission_mode: None,
+                    workspace: FieldPatch::Unchanged,
+                    paused: Some(true),
+                    first_run_completed: None,
+                    notifications: None,
+                    schedules: None,
+                    look_around: None,
+                    memory_tidy: None,
+                    mcp_tools: None,
+                },
+                1_100,
+            )
+            .unwrap();
+        store
+            .update_bot(
+                UpdateBotParams {
+                    bot_id: b.id.clone(),
+                    name: None,
+                    description: None,
+                    emoji: FieldPatch::Unchanged,
+                    avatar: FieldPatch::Unchanged,
+                    agent_id: None,
+                    model: FieldPatch::Unchanged,
+                    effort: FieldPatch::Unchanged,
+                    permission_mode: None,
+                    workspace: FieldPatch::Unchanged,
+                    paused: Some(true),
+                    first_run_completed: None,
+                    notifications: None,
+                    schedules: None,
+                    look_around: None,
+                    memory_tidy: None,
+                    mcp_tools: None,
+                },
+                1_100,
+            )
+            .unwrap();
+
+        let reg = Registry::new(None, Some(&root));
+        let secrets = Arc::new(SecretVault::with_static_key(root.join("bots"), [7u8; 32]));
+        let relay = BotToolRelay::new(Arc::clone(&secrets));
+        let rt = BotRuntime::new();
+
+        // Self-mail blocked.
+        let self_err = rt
+            .send_bot_mail_from_session(
+                &reg,
+                &store,
+                &secrets,
+                &relay,
+                "http://127.0.0.1:9",
+                None,
+                a.id.as_str(),
+                a.id.as_str(),
+                "loop",
+                "hi",
+                Some("t1"),
+            )
+            .unwrap_err();
+        assert!(self_err.contains("cannot send mail to itself"));
+
+        // 4 hops succeed; 5th hop is blocked.
+        for hop in 1..=crate::bots::groups::MAX_BOT_TO_BOT_HOPS {
+            let (from, to) = if hop % 2 == 1 {
+                (a.id.as_str(), b.id.as_str())
+            } else {
+                (b.id.as_str(), a.id.as_str())
+            };
+            rt.send_bot_mail_from_session(
+                &reg,
+                &store,
+                &secrets,
+                &relay,
+                "http://127.0.0.1:9",
+                None,
+                from,
+                to,
+                "ping",
+                "body",
+                Some("thr-cap"),
+            )
+            .unwrap();
+        }
+        let fifth_err = rt
+            .send_bot_mail_from_session(
+                &reg,
+                &store,
+                &secrets,
+                &relay,
+                "http://127.0.0.1:9",
+                None,
+                a.id.as_str(),
+                b.id.as_str(),
+                "ping",
+                "body",
+                Some("thr-cap"),
+            )
+            .unwrap_err();
+        assert!(fifth_err.contains("hop limit reached"));
+
+        // Owner input resets hop counter so a fresh thread succeeds.
+        rt.reset_mail_hops_for_bot(&a.id);
+        rt.send_bot_mail_from_session(
+            &reg,
+            &store,
+            &secrets,
+            &relay,
+            "http://127.0.0.1:9",
+            None,
+            a.id.as_str(),
+            b.id.as_str(),
+            "fresh",
+            "body",
+            None,
+        )
+        .unwrap();
+
+        fs::remove_dir_all(&root).ok();
     }
 }

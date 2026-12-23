@@ -1079,6 +1079,7 @@ fn model_6_resolve_model_selection_preserves_live_footer_effort_before_default()
         registry: &weak,
         dir: Some(&root),
         session: sid,
+        screen_cache: std::sync::OnceLock::new(),
     };
     let resolved = Agy
         .resolve_model_selection(&context, &live, "gemini-3.8-flash", None)
@@ -1092,4 +1093,94 @@ fn model_6_resolve_model_selection_preserves_live_footer_effort_before_default()
 
     drop(peer);
     fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn narrow_mobile_wrapped_model_command_and_truncated_menu_label_match() {
+    let families = parse(MODELS);
+    let orch_neon = families[1].level(None).unwrap();
+    let cmd = "/model gemini-pro-orchestrator-neon";
+
+    // 1) Word-wrapped 2-line `/model` command inside bordered 36-col mobile composer,
+    //    menu row right below `bottom_border + 1`, with `...`-truncated narrow label.
+    let wrapped_word = screen(
+        &[
+            RULE,
+            "> /model",
+            "  gemini-pro-orchestrator-neon",
+            RULE,
+            "> Orchestrator (Ne...",
+            "",
+            STATUS,
+        ],
+        (2, 30),
+    );
+    assert!(composer(&wrapped_word, Some(cmd)));
+    assert_eq!(composer_bounds(&wrapped_word, Some(cmd)), Some((1, 3)));
+    assert!(
+        echoed(&wrapped_word, cmd, orch_neon),
+        "wrapped 2-line command with narrow truncated label below bottom border must match"
+    );
+
+    // 2) Mid-word wrapped 2-line `/model` command (hidden Ink cursor) + `...` label with id column.
+    let mut wrapped_mid = screen(
+        &[
+            RULE,
+            "> /model gemini-pro-orchestra",
+            "  tor-neon",
+            RULE,
+            "> Orchestrator (Ne...  gemini-pro-...",
+            STATUS,
+        ],
+        (0, 0),
+    );
+    wrapped_mid.cursor.visible = false;
+    assert!(composer(&wrapped_mid, Some(cmd)));
+    assert!(echoed(&wrapped_mid, cmd, orch_neon));
+
+    // 3) Narrow truncated label matching `> Gemini Pro Orch...` against a long label.
+    let long_level = Level {
+        effort: None,
+        id: "gemini-pro-orchestrator-neon".to_owned(),
+        label: "Gemini Pro Orchestrator (Neon)".to_owned(),
+    };
+    let narrow_trunc = screen(
+        &[
+            RULE,
+            "> /model gemini-pro-",
+            "  orchestrator-neon",
+            RULE,
+            "> Gemini Pro Orch...",
+            STATUS,
+        ],
+        (2, 19),
+    );
+    assert!(echoed(&narrow_trunc, cmd, &long_level));
+
+    // 4) Wrong label or forged command must still fail closed.
+    let wrong_label = screen(
+        &[
+            RULE,
+            "> /model",
+            "  gemini-pro-orchestrator-neon",
+            RULE,
+            "> Gemini 4 Argon...",
+            STATUS,
+        ],
+        (2, 30),
+    );
+    assert!(!echoed(&wrong_label, cmd, orch_neon));
+
+    let wrong_cmd = screen(
+        &[
+            RULE,
+            "> /model",
+            "  gemini-pro-orchestrator-argon",
+            RULE,
+            "> Orchestrator (Ne...",
+            STATUS,
+        ],
+        (2, 31),
+    );
+    assert!(!echoed(&wrong_cmd, cmd, orch_neon));
 }

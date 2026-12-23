@@ -396,17 +396,141 @@ impl Default for BotNotifications {
     }
 }
 
-/// A recurring cron schedule attached to a bot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A recurring cron or native one-shot schedule attached to a bot.
+///
+/// On binary postcard wire formats, `once`, `run_at_ms`, and `last_fired_ms` are omitted from
+/// the frozen 6-field layout and carried as optional trailing wire metadata by
+/// [`super::BotRpcRequest::encode_wire_body`] / [`super::BotRpcResponse::encode_wire_body`]
+/// to preserve N-1 compatibility.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotScheduleConfig {
     pub id: String,
     pub name: String,
     pub cron: String,
     pub prompt: String,
-    #[serde(default)]
     pub enabled: bool,
-    #[serde(default)]
     pub timezone: Option<String>,
+    /// When true, this schedule runs once and auto-disables after successful delivery/spawn.
+    pub once: bool,
+    /// Optional exact Unix timestamp (ms) when a one-shot schedule should fire.
+    pub run_at_ms: Option<u64>,
+    /// Unix timestamp (ms) of the last successful run.
+    pub last_fired_ms: Option<u64>,
+}
+
+impl Serialize for BotScheduleConfig {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct WireV044<'a> {
+            id: &'a str,
+            name: &'a str,
+            cron: &'a str,
+            prompt: &'a str,
+            enabled: bool,
+            timezone: &'a Option<String>,
+        }
+        #[derive(Serialize)]
+        struct Human<'a> {
+            id: &'a str,
+            name: &'a str,
+            cron: &'a str,
+            prompt: &'a str,
+            #[serde(default)]
+            enabled: bool,
+            #[serde(default)]
+            timezone: &'a Option<String>,
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            once: bool,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            run_at_ms: Option<u64>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            last_fired_ms: Option<u64>,
+        }
+        if serializer.is_human_readable() {
+            Human {
+                id: &self.id,
+                name: &self.name,
+                cron: &self.cron,
+                prompt: &self.prompt,
+                enabled: self.enabled,
+                timezone: &self.timezone,
+                once: self.once,
+                run_at_ms: self.run_at_ms,
+                last_fired_ms: self.last_fired_ms,
+            }
+            .serialize(serializer)
+        } else {
+            WireV044 {
+                id: &self.id,
+                name: &self.name,
+                cron: &self.cron,
+                prompt: &self.prompt,
+                enabled: self.enabled,
+                timezone: &self.timezone,
+            }
+            .serialize(serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BotScheduleConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct WireV044 {
+            id: String,
+            name: String,
+            cron: String,
+            prompt: String,
+            #[serde(default)]
+            enabled: bool,
+            #[serde(default)]
+            timezone: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Human {
+            id: String,
+            name: String,
+            cron: String,
+            prompt: String,
+            #[serde(default)]
+            enabled: bool,
+            #[serde(default)]
+            timezone: Option<String>,
+            #[serde(default)]
+            once: bool,
+            #[serde(default)]
+            run_at_ms: Option<u64>,
+            #[serde(default)]
+            last_fired_ms: Option<u64>,
+        }
+        if deserializer.is_human_readable() {
+            let h = Human::deserialize(deserializer)?;
+            Ok(Self {
+                id: h.id,
+                name: h.name,
+                cron: h.cron,
+                prompt: h.prompt,
+                enabled: h.enabled,
+                timezone: h.timezone,
+                once: h.once,
+                run_at_ms: h.run_at_ms,
+                last_fired_ms: h.last_fired_ms,
+            })
+        } else {
+            let w = WireV044::deserialize(deserializer)?;
+            Ok(Self {
+                id: w.id,
+                name: w.name,
+                cron: w.cron,
+                prompt: w.prompt,
+                enabled: w.enabled,
+                timezone: w.timezone,
+                once: false,
+                run_at_ms: None,
+                last_fired_ms: None,
+            })
+        }
+    }
 }
 
 /// Periodic proactive "Look around" configuration.
@@ -846,56 +970,328 @@ impl BotConnectorConfig {
 }
 
 /// Persistent bot configuration stored in `<bots_root>/<slug>/bot.json` and daemon registry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Binary postcard frames keep the frozen v0.4.4 26-field layout (and `BotRpcResponse` keeps the
+/// optional v0.5.10 3-tuple slot immediately before v0.5.14 schedule metadata) for N-1 compat.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotConfig {
     pub id: BotId,
     pub slug: BotSlug,
     pub name: String,
-    #[serde(default)]
     pub description: String,
-    #[serde(default)]
     pub emoji: Option<String>,
-    #[serde(default)]
     pub avatar: Option<String>,
-    #[serde(default)]
     pub avatar_color: Option<String>,
     pub agent_id: String,
-    #[serde(default)]
     pub model: Option<String>,
-    #[serde(default)]
     pub effort: Option<String>,
-    #[serde(default)]
     pub permission_mode: crate::agent::Permission,
     /// Home folder name under `<bots_root>` (typically matches `slug`) or custom workspace path.
     pub folder: String,
-    #[serde(default)]
     pub workspace: Option<String>,
-    #[serde(default)]
     pub template_id: Option<String>,
-    #[serde(default)]
     pub paused: bool,
-    #[serde(default)]
     pub first_run_completed: bool,
-    #[serde(default)]
     pub notifications: BotNotifications,
-    #[serde(default)]
     pub schedules: Vec<BotScheduleConfig>,
-    #[serde(default)]
     pub look_around: BotLookAroundConfig,
-    #[serde(default)]
     pub memory_tidy: BotMemoryTidyConfig,
-    #[serde(default)]
     pub mcp_tools: Vec<BotMcpToolConfig>,
-    #[serde(default)]
     pub connectors: BotConnectorConfig,
-    #[serde(default)]
     pub skills: Vec<String>,
-    #[serde(default)]
     pub members: Vec<BotMember>,
-    #[serde(default)]
     pub created_at_ms: u64,
-    #[serde(default)]
     pub updated_at_ms: u64,
+}
+
+impl Serialize for BotConfig {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct WireV044<'a> {
+            id: &'a BotId,
+            slug: &'a BotSlug,
+            name: &'a str,
+            description: &'a str,
+            emoji: &'a Option<String>,
+            avatar: &'a Option<String>,
+            avatar_color: &'a Option<String>,
+            agent_id: &'a str,
+            model: &'a Option<String>,
+            effort: &'a Option<String>,
+            permission_mode: crate::agent::Permission,
+            folder: &'a str,
+            workspace: &'a Option<String>,
+            template_id: &'a Option<String>,
+            paused: bool,
+            first_run_completed: bool,
+            notifications: &'a BotNotifications,
+            schedules: &'a [BotScheduleConfig],
+            look_around: &'a BotLookAroundConfig,
+            memory_tidy: &'a BotMemoryTidyConfig,
+            mcp_tools: &'a [BotMcpToolConfig],
+            connectors: &'a BotConnectorConfig,
+            skills: &'a [String],
+            members: &'a [BotMember],
+            created_at_ms: u64,
+            updated_at_ms: u64,
+        }
+        #[derive(Serialize)]
+        struct Human<'a> {
+            id: &'a BotId,
+            slug: &'a BotSlug,
+            name: &'a str,
+            description: &'a str,
+            emoji: &'a Option<String>,
+            avatar: &'a Option<String>,
+            avatar_color: &'a Option<String>,
+            agent_id: &'a str,
+            model: &'a Option<String>,
+            effort: &'a Option<String>,
+            permission_mode: crate::agent::Permission,
+            folder: &'a str,
+            workspace: &'a Option<String>,
+            template_id: &'a Option<String>,
+            paused: bool,
+            first_run_completed: bool,
+            notifications: &'a BotNotifications,
+            schedules: &'a [BotScheduleConfig],
+            look_around: &'a BotLookAroundConfig,
+            memory_tidy: &'a BotMemoryTidyConfig,
+            mcp_tools: &'a [BotMcpToolConfig],
+            connectors: &'a BotConnectorConfig,
+            skills: &'a [String],
+            members: &'a [BotMember],
+            created_at_ms: u64,
+            updated_at_ms: u64,
+        }
+        if serializer.is_human_readable() {
+            Human {
+                id: &self.id,
+                slug: &self.slug,
+                name: &self.name,
+                description: &self.description,
+                emoji: &self.emoji,
+                avatar: &self.avatar,
+                avatar_color: &self.avatar_color,
+                agent_id: &self.agent_id,
+                model: &self.model,
+                effort: &self.effort,
+                permission_mode: self.permission_mode,
+                folder: &self.folder,
+                workspace: &self.workspace,
+                template_id: &self.template_id,
+                paused: self.paused,
+                first_run_completed: self.first_run_completed,
+                notifications: &self.notifications,
+                schedules: &self.schedules,
+                look_around: &self.look_around,
+                memory_tidy: &self.memory_tidy,
+                mcp_tools: &self.mcp_tools,
+                connectors: &self.connectors,
+                skills: &self.skills,
+                members: &self.members,
+                created_at_ms: self.created_at_ms,
+                updated_at_ms: self.updated_at_ms,
+            }
+            .serialize(serializer)
+        } else {
+            WireV044 {
+                id: &self.id,
+                slug: &self.slug,
+                name: &self.name,
+                description: &self.description,
+                emoji: &self.emoji,
+                avatar: &self.avatar,
+                avatar_color: &self.avatar_color,
+                agent_id: &self.agent_id,
+                model: &self.model,
+                effort: &self.effort,
+                permission_mode: self.permission_mode,
+                folder: &self.folder,
+                workspace: &self.workspace,
+                template_id: &self.template_id,
+                paused: self.paused,
+                first_run_completed: self.first_run_completed,
+                notifications: &self.notifications,
+                schedules: &self.schedules,
+                look_around: &self.look_around,
+                memory_tidy: &self.memory_tidy,
+                mcp_tools: &self.mcp_tools,
+                connectors: &self.connectors,
+                skills: &self.skills,
+                members: &self.members,
+                created_at_ms: self.created_at_ms,
+                updated_at_ms: self.updated_at_ms,
+            }
+            .serialize(serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BotConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct WireV044 {
+            id: BotId,
+            slug: BotSlug,
+            name: String,
+            #[serde(default)]
+            description: String,
+            #[serde(default)]
+            emoji: Option<String>,
+            #[serde(default)]
+            avatar: Option<String>,
+            #[serde(default)]
+            avatar_color: Option<String>,
+            agent_id: String,
+            #[serde(default)]
+            model: Option<String>,
+            #[serde(default)]
+            effort: Option<String>,
+            #[serde(default)]
+            permission_mode: crate::agent::Permission,
+            folder: String,
+            #[serde(default)]
+            workspace: Option<String>,
+            #[serde(default)]
+            template_id: Option<String>,
+            #[serde(default)]
+            paused: bool,
+            #[serde(default)]
+            first_run_completed: bool,
+            #[serde(default)]
+            notifications: BotNotifications,
+            #[serde(default)]
+            schedules: Vec<BotScheduleConfig>,
+            #[serde(default)]
+            look_around: BotLookAroundConfig,
+            #[serde(default)]
+            memory_tidy: BotMemoryTidyConfig,
+            #[serde(default)]
+            mcp_tools: Vec<BotMcpToolConfig>,
+            #[serde(default)]
+            connectors: BotConnectorConfig,
+            #[serde(default)]
+            skills: Vec<String>,
+            #[serde(default)]
+            members: Vec<BotMember>,
+            #[serde(default)]
+            created_at_ms: u64,
+            #[serde(default)]
+            updated_at_ms: u64,
+        }
+        #[derive(Deserialize)]
+        struct Human {
+            id: BotId,
+            slug: BotSlug,
+            name: String,
+            #[serde(default)]
+            description: String,
+            #[serde(default)]
+            emoji: Option<String>,
+            #[serde(default)]
+            avatar: Option<String>,
+            #[serde(default)]
+            avatar_color: Option<String>,
+            agent_id: String,
+            #[serde(default)]
+            model: Option<String>,
+            #[serde(default)]
+            effort: Option<String>,
+            #[serde(default)]
+            permission_mode: crate::agent::Permission,
+            folder: String,
+            #[serde(default)]
+            workspace: Option<String>,
+            #[serde(default)]
+            template_id: Option<String>,
+            #[serde(default)]
+            paused: bool,
+            #[serde(default)]
+            first_run_completed: bool,
+            #[serde(default)]
+            notifications: BotNotifications,
+            #[serde(default)]
+            schedules: Vec<BotScheduleConfig>,
+            #[serde(default)]
+            look_around: BotLookAroundConfig,
+            #[serde(default)]
+            memory_tidy: BotMemoryTidyConfig,
+            #[serde(default)]
+            mcp_tools: Vec<BotMcpToolConfig>,
+            #[serde(default)]
+            connectors: BotConnectorConfig,
+            #[serde(default)]
+            skills: Vec<String>,
+            #[serde(default)]
+            members: Vec<BotMember>,
+            #[serde(default)]
+            created_at_ms: u64,
+            #[serde(default)]
+            updated_at_ms: u64,
+        }
+        if deserializer.is_human_readable() {
+            let h = Human::deserialize(deserializer)?;
+            Ok(Self {
+                id: h.id,
+                slug: h.slug,
+                name: h.name,
+                description: h.description,
+                emoji: h.emoji,
+                avatar: h.avatar,
+                avatar_color: h.avatar_color,
+                agent_id: h.agent_id,
+                model: h.model,
+                effort: h.effort,
+                permission_mode: h.permission_mode,
+                folder: h.folder,
+                workspace: h.workspace,
+                template_id: h.template_id,
+                paused: h.paused,
+                first_run_completed: h.first_run_completed,
+                notifications: h.notifications,
+                schedules: h.schedules,
+                look_around: h.look_around,
+                memory_tidy: h.memory_tidy,
+                mcp_tools: h.mcp_tools,
+                connectors: h.connectors,
+                skills: h.skills,
+                members: h.members,
+                created_at_ms: h.created_at_ms,
+                updated_at_ms: h.updated_at_ms,
+            })
+        } else {
+            let w = WireV044::deserialize(deserializer)?;
+            Ok(Self {
+                id: w.id,
+                slug: w.slug,
+                name: w.name,
+                description: w.description,
+                emoji: w.emoji,
+                avatar: w.avatar,
+                avatar_color: w.avatar_color,
+                agent_id: w.agent_id,
+                model: w.model,
+                effort: w.effort,
+                permission_mode: w.permission_mode,
+                folder: w.folder,
+                workspace: w.workspace,
+                template_id: w.template_id,
+                paused: w.paused,
+                first_run_completed: w.first_run_completed,
+                notifications: w.notifications,
+                schedules: w.schedules,
+                look_around: w.look_around,
+                memory_tidy: w.memory_tidy,
+                mcp_tools: w.mcp_tools,
+                connectors: w.connectors,
+                skills: w.skills,
+                members: w.members,
+                created_at_ms: w.created_at_ms,
+                updated_at_ms: w.updated_at_ms,
+            })
+        }
+    }
 }
 
 impl BotConfig {
@@ -968,6 +1364,15 @@ impl BotConfig {
             });
         }
         for sched in &self.schedules {
+            if sched.run_at_ms == Some(0) {
+                return Err(BotValidationError::InvalidField {
+                    field: "schedules.run_at_ms",
+                    reason: format!("{}: must be greater than 0", sched.id),
+                });
+            }
+            if sched.once && sched.run_at_ms.is_some() && sched.cron.trim().is_empty() {
+                continue;
+            }
             crate::schedule::Cron::parse(&sched.cron).map_err(|err| {
                 BotValidationError::InvalidField {
                     field: "schedules.cron",
@@ -1508,6 +1913,29 @@ impl<'de> Deserialize<'de> for BotItem {
     }
 }
 
+/// Maximum number of persistent sidebar folders organizing bots and groups.
+pub const MAX_BOT_FOLDERS: usize = 64;
+
+/// A persistent sidebar folder organizing bots and group chats.
+/// Each bot or group belongs to at most one folder at a time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotFolder {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default)]
+    pub bot_ids: Vec<BotId>,
+    #[serde(default)]
+    pub group_ids: Vec<String>,
+    #[serde(default)]
+    pub created_at_ms: u64,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
 /// A named multi-bot group chat room.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotGroupChat {
@@ -1884,6 +2312,18 @@ pub struct BotSessionSummary {
     pub kind: BotSessionKind,
     /// Most recent startup or turn failure reason for this session (`DAEMON-2`), if any.
     pub last_error: Option<String>,
+    /// Single-line preview of the most recent visible chat message (assistant reply or user message).
+    pub last_message: Option<String>,
+    /// Epoch milliseconds of the most recent message or turn activity in this session (0 if unknown).
+    pub last_activity_at_ms: u64,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires a reference argument"
+)]
+const fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 impl Serialize for BotSessionSummary {
@@ -1918,6 +2358,10 @@ impl Serialize for BotSessionSummary {
             kind: BotSessionKind,
             #[serde(default, skip_serializing_if = "Option::is_none")]
             last_error: &'a Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            last_message: &'a Option<String>,
+            #[serde(default, skip_serializing_if = "is_zero_u64")]
+            last_activity_at_ms: u64,
         }
         if serializer.is_human_readable() {
             Human {
@@ -1931,6 +2375,8 @@ impl Serialize for BotSessionSummary {
                 created_at_ms: self.created_at_ms,
                 kind: self.kind,
                 last_error: &self.last_error,
+                last_message: &self.last_message,
+                last_activity_at_ms: self.last_activity_at_ms,
             }
             .serialize(serializer)
         } else {
@@ -1986,6 +2432,10 @@ impl<'de> Deserialize<'de> for BotSessionSummary {
             kind: Option<BotSessionKind>,
             #[serde(default)]
             last_error: Option<String>,
+            #[serde(default)]
+            last_message: Option<String>,
+            #[serde(default)]
+            last_activity_at_ms: u64,
         }
         if deserializer.is_human_readable() {
             let h = Human::deserialize(deserializer)?;
@@ -2007,6 +2457,8 @@ impl<'de> Deserialize<'de> for BotSessionSummary {
                 created_at_ms: h.created_at_ms,
                 kind,
                 last_error: h.last_error,
+                last_message: h.last_message,
+                last_activity_at_ms: h.last_activity_at_ms,
             })
         } else {
             let w = WireV044::deserialize(deserializer)?;
@@ -2026,6 +2478,8 @@ impl<'de> Deserialize<'de> for BotSessionSummary {
                 created_at_ms: w.created_at_ms,
                 kind,
                 last_error: None,
+                last_message: None,
+                last_activity_at_ms: 0,
             })
         }
     }
@@ -2046,6 +2500,65 @@ pub struct BotRecentChat {
     pub kind: BotSessionKind,
     #[serde(default)]
     pub live: bool,
+}
+
+/// Lifecycle state of an inline parallel turn launched while a bot's `Home` chat is busy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotParallelTurnStatus {
+    #[default]
+    Starting,
+    Running,
+    Done,
+    Failed,
+    Canceled,
+}
+
+impl BotParallelTurnStatus {
+    /// Returns true while the parallel turn is still actively executing.
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Starting | Self::Running)
+    }
+}
+
+/// One inline parallel turn executed on a dedicated worker session while a bot's primary `Home`
+/// session is busy, rendered directly in the unified chat stream with `reply_to` attribution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotParallelTurn {
+    pub turn_id: String,
+    pub bot_id: BotId,
+    pub home_session_id: crate::SessionId,
+    /// Underlying PTY session executing this parallel turn (hidden from sidebar & recent-chats).
+    #[serde(default)]
+    pub worker_session_id: Option<crate::SessionId>,
+    /// Original user request that spawned this parallel turn.
+    pub prompt: String,
+    /// Short one-line summary of the user prompt used as the `reply_to` badge.
+    #[serde(default)]
+    pub reply_to_preview: String,
+    #[serde(default)]
+    pub status: BotParallelTurnStatus,
+    /// Live streaming preview while running, or final assistant reply once finished.
+    #[serde(default)]
+    pub reply_text: Option<String>,
+    /// Error summary when `status == BotParallelTurnStatus::Failed`.
+    #[serde(default)]
+    pub error: Option<String>,
+    /// Effective model used by this parallel worker (e.g. `worker_model` or `model`), if configured.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Whether the worker came from the warm standby pool (sub-second startup).
+    #[serde(default)]
+    pub warm_start: bool,
+    /// Whether this finished turn's summary has been bridged back into the `Home` session's context.
+    #[serde(default)]
+    pub synced_to_home: bool,
+    pub started_at_ms: u64,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+    #[serde(default)]
+    pub finished_at_ms: Option<u64>,
 }
 
 /// Reply target selection mode when sending a message in a bot group chat.

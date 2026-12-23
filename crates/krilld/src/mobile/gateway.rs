@@ -23,9 +23,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub(super) const MAX_PENDING: usize = 12;
 pub(super) const MAX_CONNECTIONS: usize = 24;
 const STACK: usize = 128 * 1024;
-/// 스냅샷·계정 RPC를 수행하는 워커 스택. 수십 KB JSON을 중첩 빌더·직렬화로 조립하는데
-/// 128KiB 스레드에서는 `mobile_pwa` E2E 첫 스냅샷에서 스택 오버플로로 데몬이 중단됐다.
-/// 연결당 2개(`mobile-ipc` + `mobile-rpc`)에만 적용한다(수락·WS 루프·전달 스레드는 128KiB 유지).
+/// Worker stack for snapshot, account, and bot RPC threads (`mobile-ipc` and `mobile-rpc`).
+/// Debug builds of nested `serde_json` deserialization exceed 512 KiB on bot RPCs.
+#[cfg(debug_assertions)]
+pub(super) const RPC_STACK: usize = 1024 * 1024;
+#[cfg(not(debug_assertions))]
 pub(super) const RPC_STACK: usize = 512 * 1024;
 pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
 /// 수락부터 인증 응답까지의 전체 예산(직접·릴레이 공통). 휴대폰은 앱 복귀 직후 셀룰러가 깨어나는 동안

@@ -368,8 +368,14 @@ impl Shell {
                     at_ms: session
                         .map(|x| ms_of_ns(x.status.since_unix_ns))
                         .filter(|&at| at > 0)
-                        .unwrap_or(s.created_at_ms),
-                    status: session.and_then(|x| status_text(x, &bot.name)),
+                        .unwrap_or(s.created_at_ms)
+                        .max(s.last_activity_at_ms),
+                    status: s
+                        .last_message
+                        .as_deref()
+                        .map(view::strip_inline_markdown)
+                        .filter(|t| !t.is_empty())
+                        .or_else(|| session.and_then(|x| status_text(x, &bot.name))),
                     stop: self.chat_usage_stop(&(host.clone(), s.session_id), cx).map(
                         |(auto, time)| UsageStop {
                             place: None,
@@ -503,7 +509,10 @@ impl Shell {
         if self.bot_ui.collapsed {
             return section.into_any_element();
         }
-        if self.sidebar_bots.is_empty() && self.sidebar_groups.is_empty() {
+        if self.sidebar_bots.is_empty()
+            && self.sidebar_groups.is_empty()
+            && self.sidebar_folders.is_empty()
+        {
             // Until the list arrives, show nothing rather than an invitation to make a first bot.
             if self.bot_ui.loaded {
                 section = section.child(Self::render_bots_empty(p, cx));
@@ -557,7 +566,71 @@ impl Shell {
             })
             .collect();
         let order = view::arrange(&arrange_bots, &view_opts);
-        let entries = view::arrange_entries(&arrange_bots, &arrange_groups, &view_opts);
+        let folder_bot_items: Vec<view::FolderArrangeItem<'_>> = self
+            .sidebar_bots
+            .iter()
+            .zip(&facts)
+            .zip(&arrange_bots)
+            .map(|((b, f), &af)| view::FolderArrangeItem {
+                facts: af,
+                attention: b.attention,
+                working: b.working(),
+                unread: f.unread,
+            })
+            .collect();
+        let folder_group_items: Vec<view::FolderArrangeItem<'_>> = self
+            .sidebar_groups
+            .iter()
+            .zip(&group_facts)
+            .zip(&arrange_groups)
+            .map(|((g, f), &af)| view::FolderArrangeItem {
+                facts: af,
+                attention: usize::from(f.status == RowStatus::Permission),
+                working: usize::from(f.status == RowStatus::Working),
+                unread: f.status == RowStatus::Permission
+                    || (!f.active && self.group_is_unread(&g.host, &g.group.id, &g.summary)),
+            })
+            .collect();
+        let folder_keys: Vec<String> = self
+            .sidebar_folders
+            .iter()
+            .map(|sf| view::BotSidebarView::folder_key(sf.host.as_key(), &sf.folder.id))
+            .collect();
+        let arrange_folders: Vec<view::ArrangeFolder<'_>> = self
+            .sidebar_folders
+            .iter()
+            .zip(&folder_keys)
+            .map(|(sf, key)| view::ArrangeFolder {
+                key,
+                bot_indices: sf
+                    .folder
+                    .bot_ids
+                    .iter()
+                    .filter_map(|bid| {
+                        self.sidebar_bots
+                            .iter()
+                            .position(|b| b.host == sf.host && &b.id == bid)
+                    })
+                    .collect(),
+                group_indices: sf
+                    .folder
+                    .group_ids
+                    .iter()
+                    .filter_map(|gid| {
+                        self.sidebar_groups
+                            .iter()
+                            .position(|g| g.host == sf.host && &g.group.id == gid)
+                    })
+                    .collect(),
+            })
+            .collect();
+        let arranged = view::arrange_with_folders_for_query(
+            &folder_bot_items,
+            &folder_group_items,
+            &arrange_folders,
+            &view_opts,
+            &self.bot_ui.query,
+        );
         if let Some(search) = self.render_bot_search(&order, &facts, p, cx) {
             let searching = !self.bot_ui.query.trim().is_empty();
             section = section.child(search);
@@ -580,7 +653,8 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_0p5();
-        if entries.is_empty() {
+        let all_empty = arranged.folders.is_empty() && arranged.unfoldered.is_empty();
+        if all_empty {
             if view_opts.has_bot_filter() {
                 list = list.child(
                     div()
@@ -621,7 +695,52 @@ impl Shell {
                 );
             }
         }
-        for entry in entries {
+        for af in &arranged.folders {
+            let sf = &self.sidebar_folders[af.index];
+            let mut folder_block = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(self.render_folder_row(sf, af, p, cx));
+            if !af.collapsed {
+                let mut members = div().pl_2().flex().flex_col().gap_0p5();
+                if af.entries.is_empty() {
+                    members = members.child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .text_size(ui::TEXT_2XS)
+                            .text_color(p.muted_foreground)
+                            .child(text::SB_FOLDER_EMPTY.get()),
+                    );
+                } else {
+                    for entry in &af.entries {
+                        match *entry {
+                            view::SidebarEntry::Bot(i) => {
+                                members = members.child(self.render_bot_entry(
+                                    &self.sidebar_bots[i],
+                                    &facts[i],
+                                    p,
+                                    cx,
+                                ));
+                            }
+                            view::SidebarEntry::Group(i) => {
+                                members = members.child(self.render_group_row(
+                                    &self.sidebar_groups[i],
+                                    &group_facts[i],
+                                    p,
+                                    cx,
+                                ));
+                            }
+                        }
+                    }
+                }
+                folder_block = folder_block.child(members);
+            }
+            list = list.child(folder_block);
+        }
+        for entry in arranged.unfoldered {
             match entry {
                 view::SidebarEntry::Bot(i) => {
                     list =
@@ -654,9 +773,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let has_children = !facts.chats.is_empty() || !facts.stray.is_empty();
-        let folded = !self
+        let folded = self
             .bot_ui
-            .expanded_bots
+            .folded_bots
             .contains(&(bot.host.clone(), bot.id.clone()));
         div()
             .w_full()
@@ -1160,8 +1279,8 @@ impl Shell {
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                if !this.bot_ui.expanded_bots.remove(&fold_key) {
-                    this.bot_ui.expanded_bots.insert(fold_key.clone());
+                if !this.bot_ui.folded_bots.remove(&fold_key) {
+                    this.bot_ui.folded_bots.insert(fold_key.clone());
                 }
                 cx.notify();
             }))
@@ -1218,7 +1337,9 @@ impl Shell {
         let host = bot.host.clone();
         let unread = facts.unread;
         let sessions: Vec<SessionId> = facts.chats.iter().map(|c| c.session).collect();
-        move |menu, _, _| {
+        let member = super::FolderPendingMember::Bot(bot.id.clone());
+        let (folders, current_folder_id) = self.host_folders_for_menu(&host, &member);
+        move |menu, window, cx| {
             let bot = menu_bot.clone();
             let act = |f: ShellAction| {
                 let this = this.clone();
@@ -1243,6 +1364,11 @@ impl Shell {
             let paused = bot.paused;
             let pause = act(Box::new(move |s, _, cx| {
                 s.set_bot_paused_on(&pause_host, id.clone(), !paused, cx);
+            }));
+            let restart_host = host.clone();
+            let restart_bot_id = bot.id.clone();
+            let restart = act(Box::new(move |s, _, cx| {
+                s.restart_bot_session_on(&restart_host, &restart_bot_id, None, cx);
             }));
             let read_host = host.clone();
             let ids = sessions.clone();
@@ -1287,6 +1413,12 @@ impl Shell {
                         IconName::Pause
                     })
                     .on_click(pause),
+                )
+                .item(
+                    PopupMenuItem::new(text::SB_RESTART_SESSION.get())
+                        .icon(gpui_component::Icon::default().data(ui::icons::ROTATE_CCW_SVG))
+                        .disabled(paused)
+                        .on_click(restart),
                 );
             if let Some(path) = folder.clone() {
                 menu = menu.separator().item(
@@ -1299,20 +1431,31 @@ impl Shell {
                         }),
                 );
             }
-            menu = menu.item(
-                PopupMenuItem::new(if unread {
-                    text::SB_MARK_READ.get()
-                } else {
-                    text::SB_MARK_UNREAD.get()
-                })
-                .icon(gpui_component::Icon::new(if unread {
-                    gpui_kit_assets::IconName::BellOff
-                } else {
-                    gpui_kit_assets::IconName::Bell
-                }))
-                .disabled(sessions.is_empty())
-                .on_click(read),
-            );
+            menu = menu
+                .item(
+                    PopupMenuItem::new(if unread {
+                        text::SB_MARK_READ.get()
+                    } else {
+                        text::SB_MARK_UNREAD.get()
+                    })
+                    .icon(gpui_component::Icon::new(if unread {
+                        gpui_kit_assets::IconName::BellOff
+                    } else {
+                        gpui_kit_assets::IconName::Bell
+                    }))
+                    .disabled(sessions.is_empty())
+                    .on_click(read),
+                )
+                .separator()
+                .item(Self::move_to_folder_submenu(
+                    host.clone(),
+                    member.clone(),
+                    folders.clone(),
+                    current_folder_id.clone(),
+                    this.clone(),
+                    window,
+                    cx,
+                ));
             menu.separator().item(
                 PopupMenuItem::new(text::SB_DELETE.get())
                     .icon(gpui_component::Icon::default().data(ui::icons::TRASH_SVG))
@@ -1370,6 +1513,7 @@ impl Shell {
         });
         self.bot_ui.renaming_chat = None;
         self.bot_ui.renaming_group = None;
+        self.bot_ui.renaming_folder = None;
         self.bot_ui.renaming = Some((host.clone(), bot_id.clone(), input, sub));
         cx.notify();
     }

@@ -104,12 +104,31 @@ fn dispatch_skills(args: &[String]) -> io::Result<()> {
                 }
             }
             let skills = builtin_skills();
+            let plugin_skills = crate::plugins::try_list_active_snapshot()
+                .map(|snap| snap.active_skills)
+                .unwrap_or_default();
             if json {
-                print_json(&skills)?;
+                let mut entries: Vec<serde_json::Value> = skills
+                    .iter()
+                    .filter_map(|s| serde_json::to_value(s).ok())
+                    .collect();
+                for ps in &plugin_skills {
+                    entries.push(serde_json::json!({
+                        "name": format!("{}:{}", ps.plugin_key, ps.skill_id),
+                        "description": format!("[plugin: {}] {}", ps.plugin_key, ps.title),
+                        "source": "plugin",
+                        "pluginKey": ps.plugin_key,
+                        "skillId": ps.skill_id,
+                    }));
+                }
+                print_json(&entries)?;
             } else {
                 println!("NAME\tDESCRIPTION");
                 for s in skills {
                     println!("{}\t{}", s.name, s.description);
+                }
+                for ps in &plugin_skills {
+                    println!("{}:{}\t[plugin] {}", ps.plugin_key, ps.skill_id, ps.title);
                 }
             }
             Ok(())
@@ -146,6 +165,22 @@ fn dispatch_skills(args: &[String]) -> io::Result<()> {
             let name = name.ok_or_else(|| bad_arg("missing skill <name>"))?;
             let canonical = canonical_skill_name(name);
             let Some(skill) = builtin_skills().iter().find(|s| s.name == canonical) else {
+                if let Some((plugin_key, skill_id)) = name.split_once(':')
+                    && let Some(content) =
+                        crate::plugins::try_read_plugin_skill(plugin_key, skill_id)
+                {
+                    if json {
+                        print_json(&serde_json::json!({
+                            "name": name,
+                            "pluginKey": plugin_key,
+                            "skillId": skill_id,
+                            "content": content,
+                        }))?;
+                    } else {
+                        println!("{}", content.trim_end());
+                    }
+                    return Ok(());
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     format!("skill not found: {name}"),

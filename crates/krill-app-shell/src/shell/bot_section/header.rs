@@ -133,22 +133,21 @@ impl Shell {
     /// Orca `useBotCollapseAll`: offered while some listed bot has something to fold.
     fn bots_all_folded(&self) -> bool {
         self.sidebar_bots.iter().all(|b| {
-            !self
-                .bot_ui
-                .expanded_bots
+            self.bot_ui
+                .folded_bots
                 .contains(&(b.host.clone(), b.id.clone()))
         })
     }
 
     pub(super) fn toggle_fold_all_bots(&mut self, cx: &mut Context<Self>) {
         if self.bots_all_folded() {
-            self.bot_ui.expanded_bots = self
+            self.bot_ui.folded_bots.clear();
+        } else {
+            self.bot_ui.folded_bots = self
                 .sidebar_bots
                 .iter()
                 .map(|b| (b.host.clone(), b.id.clone()))
                 .collect();
-        } else {
-            self.bot_ui.expanded_bots.clear();
         }
         cx.notify();
     }
@@ -332,6 +331,14 @@ impl Shell {
                         .disabled(!groups_ok)
                         .on_click(act(|s, window, cx| {
                             s.open_new_group_dialog(window, cx);
+                        })),
+                )
+                .item(
+                    PopupMenuItem::new(text::SB_NEW_FOLDER.get())
+                        .icon(gpui_component::Icon::default().data(ui::icons::FOLDER_PLUS_SVG))
+                        .disabled(!groups_ok)
+                        .on_click(act(|s, window, cx| {
+                            s.open_create_folder_dialog(window, cx);
                         })),
                 )
             })

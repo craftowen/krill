@@ -3942,3 +3942,39 @@ test("idle 1006 reports calm reconnecting copy and sole-route 1012 delays 350ms 
     h.transport.close();
   }
 });
+
+test("fast reads pipeline in FIFO order while mutations act as strict barriers", async () => {
+  const h = harness();
+  const { pending, socket } = await h.start(4);
+  h.response(socket, { sessions: [] });
+  await pending;
+  const base = socket.sent.length;
+  const r1 = h.transport.rpc({ action: "bots.hub" });
+  const r2 = h.transport.rpc({ action: "bots.avatars.read" });
+  const r3 = h.transport.rpc({ action: "chat_poll", session: 1 });
+  const r4 = h.transport.rpc({ action: "chat_composer", session: 1 });
+  const mut = h.transport.rpc({ action: "prompt", session: 1, text: "hi" });
+  const r5 = h.transport.rpc({ action: "command_catalog", session: 1 });
+  await flush();
+  // All 4 concurrent fast reads dispatch immediately in 1 RTT; mutation and post-mutation read wait.
+  assert.equal(socket.sent.length, base + 4, "4 concurrent fast reads pipeline before 1st reply");
+  h.response(socket, { tag: "hub" });
+  h.response(socket, { tag: "avatars" });
+  h.response(socket, { tag: "poll" });
+  await flush();
+  assert.equal(socket.sent.length, base + 4, "mutation waits until all prior pipelined reads finish");
+  h.response(socket, { tag: "composer" });
+  assert.deepEqual(
+    (await Promise.all([r1, r2, r3, r4])).map((r) => r.tag),
+    ["hub", "avatars", "poll", "composer"],
+  );
+  await flush();
+  assert.equal(socket.sent.length, base + 5, "mutation dispatches after read wave drains, blocking r5");
+  h.response(socket, { sent: true });
+  assert.equal((await mut).sent, true);
+  await flush();
+  assert.equal(socket.sent.length, base + 6, "post-mutation read dispatches once mutation settles");
+  h.response(socket, { tag: "commands" });
+  assert.equal((await r5).tag, "commands");
+  h.transport.close();
+});

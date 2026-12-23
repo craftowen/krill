@@ -815,6 +815,12 @@ pub(crate) fn latest_page(
                     max_windows.observe(&u);
                 }
             }
+            if observed_model.is_some()
+                && pending_nameless_usages.is_empty()
+                && latest_context_usage.as_ref().is_none_or(|(_, exp)| *exp)
+            {
+                break;
+            }
         }
     }
     for mut u in pending_nameless_usages {
@@ -2951,6 +2957,12 @@ pub(crate) fn model_context_window_tokens(model: &str) -> u64 {
         || lower.contains("opus 4.7")
         || lower.contains("opus-5")
         || lower.contains("opus 5")
+        || lower.contains("sonnet-5")
+        || lower.contains("sonnet 5")
+        || lower.contains("fable-5")
+        || lower.contains("fable 5")
+        || lower.contains("haiku-5")
+        || lower.contains("haiku 5")
     {
         return 1_000_000;
     }
@@ -7961,10 +7973,16 @@ mod performance_tests {
             1_000_000
         );
         assert_eq!(model_context_window_tokens("claude-opus-5-5"), 1_000_000);
+        assert_eq!(model_context_window_tokens("claude-opus-5-6"), 1_000_000);
+        assert_eq!(model_context_window_tokens("claude-sonnet-5-6"), 1_000_000);
+        assert_eq!(model_context_window_tokens("claude-fable-5-2"), 1_000_000);
+        assert_eq!(model_context_window_tokens("claude-haiku-5-5"), 1_000_000);
+        assert_eq!(model_context_window_tokens("Sonnet 5.6"), 1_000_000);
         assert_eq!(model_context_window_tokens("claude-opus-4-7"), 1_000_000);
         assert_eq!(model_context_window_tokens("opus-5"), 1_000_000);
         assert_eq!(model_context_window_tokens("Opus 5"), 1_000_000);
         assert_eq!(model_context_window_tokens("claude-opus-4-5"), 200_000);
+        assert_eq!(model_context_window_tokens("claude-sonnet-4-5"), 200_000);
         assert_eq!(model_context_window_tokens("claude-haiku-4-5"), 200_000);
         // Opus 5.5 below 200k usage reports a 1M context window immediately (e.g. 52k/1M = 5%).
         let opus55 = extract_context_usage_from_record(
@@ -8332,5 +8350,39 @@ mod performance_tests {
         assert_eq!(agy_usage.context_window_tokens, 1_000_000);
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn model_context_window_claude_5_family_is_one_million() {
+        for one_million in [
+            "claude-opus-5-6",
+            "claude-opus-5-5",
+            "Opus 5.6",
+            "claude-sonnet-5-6",
+            "claude-sonnet-5-5",
+            "Sonnet 5.6",
+            "claude-fable-5-2",
+            "Fable 5.2",
+            "claude-haiku-5-5",
+            "Haiku 5.5",
+        ] {
+            assert_eq!(
+                model_context_window_tokens(one_million),
+                1_000_000,
+                "{one_million} should report 1M context window"
+            );
+        }
+        for two_hundred_k in [
+            "claude-opus-4-5",
+            "claude-sonnet-4-5",
+            "claude-sonnet-4-5-20250929",
+            "claude-haiku-4-5",
+        ] {
+            assert_eq!(
+                model_context_window_tokens(two_hundred_k),
+                200_000,
+                "{two_hundred_k} should stay at 200k context window"
+            );
+        }
     }
 }

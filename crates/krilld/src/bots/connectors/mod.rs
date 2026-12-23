@@ -182,6 +182,26 @@ pub trait ConnectorBridge: Send + Sync {
         resolved_by: &str,
     ) -> io::Result<()>;
 
+    /// Returns the `origin_link_id` persisted for `item_uid`, if any (used to fence external
+    /// quick-reply question card callbacks to the originating thread).
+    fn get_item_origin_link(&self, _item_uid: &str) -> io::Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Answers a bot item from an authorized external interactive button click (idempotent via `request_id`).
+    fn answer_bot_item(
+        &self,
+        _item_id: &str,
+        _option_index: u32,
+        _decision_id: Option<&str>,
+        _request_id: &str,
+    ) -> io::Result<krill_proto::bots::BotItem> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "external item answers are not supported by this bridge",
+        ))
+    }
+
     /// Updates the live connector health snapshot surfaced by `BotRpcRequest::ConnectorStatus`.
     fn update_connector_status(&self, status: BotConnectorStatus);
 
@@ -1170,6 +1190,28 @@ impl ConnectorManager {
         reply: &OutboundBotReply,
     ) -> io::Result<Option<String>> {
         self.router.post_reply(link, reply)
+    }
+
+    /// Posts a Block Kit interactive card (e.g. Slack origin question card) to `link`.
+    pub fn send_item_question_card(
+        &self,
+        link: &ExternalConversationLink,
+        text: &str,
+        blocks: &serde_json::Value,
+    ) -> io::Result<String> {
+        self.router.send_blocks_to_link(link, text, blocks)
+    }
+
+    /// Updates an existing Block Kit card message on `link` in place.
+    pub fn update_item_question_card(
+        &self,
+        link: &ExternalConversationLink,
+        message_ts: &str,
+        text: &str,
+        blocks: &serde_json::Value,
+    ) -> io::Result<()> {
+        self.router
+            .edit_blocks_on_link(link, message_ts, text, blocks)
     }
 
     /// Receives live tool/activity updates from a bot turn (3s-throttled in-place status edit).

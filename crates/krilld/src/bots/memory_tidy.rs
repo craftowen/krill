@@ -9,19 +9,199 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
+use std::path::Path;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use krill_proto::bots::{
     BOT_MEMORY_INDEX_LINE_CAP, BOT_MEMORY_SOURCE_SEPARATOR, BotId, BotMemoryTidyStatus, TidyEvery,
     parse_memory_facts, validate_memory_edit,
 };
 use krill_proto::os::write_atomic_0600;
+use serde::Deserialize;
 
 use crate::bots::look_around::SchedulerStateStore;
 use crate::bots::memory_history;
 use crate::bots::secrets::ensure_no_symlink_path;
-use crate::bots::store::BotStore;
+use crate::bots::store::{BotStore, MAX_TEXT_FILE_BYTES};
+use crate::bots::title_gen;
 use crate::session::lock;
+
+const TIDY_LLM_TIMEOUT: Duration = Duration::from_secs(60);
+const TIDY_MAX_STDOUT_BYTES: usize = 512 * 1024;
+const TIDY_CANDIDATE_CLIS: [&str; 5] = ["claude", "agy", "codex", "opencode", "gemini"];
+
+#[derive(Debug, Deserialize)]
+struct LlmTidyOutput {
+    memory_md: String,
+    #[serde(default)]
+    archived: Vec<String>,
+    #[serde(default)]
+    summary: String,
+}
+
+fn tidy_candidate_clis(preferred_agent_id: &str) -> Vec<&'static str> {
+    let canonical = krill_proto::agent::canonical_id(preferred_agent_id.trim());
+    let mut list = Vec::with_capacity(TIDY_CANDIDATE_CLIS.len());
+    if let Some(&preferred) = TIDY_CANDIDATE_CLIS.iter().find(|&&cli| cli == canonical) {
+        list.push(preferred);
+    }
+    for cli in TIDY_CANDIDATE_CLIS {
+        if !list.contains(&cli) {
+            list.push(cli);
+        }
+    }
+    list
+}
+
+fn build_tidy_cli_args(cli: &str, prompt: &str) -> (Vec<String>, bool) {
+    match cli {
+        "claude" => (
+            vec![
+                "-p".to_owned(),
+                "--output-format".to_owned(),
+                "text".to_owned(),
+                "--no-session-persistence".to_owned(),
+                "--tools".to_owned(),
+                String::new(),
+            ],
+            true,
+        ),
+        "codex" => (
+            vec![
+                "exec".to_owned(),
+                "--skip-git-repo-check".to_owned(),
+                "--sandbox".to_owned(),
+                "read-only".to_owned(),
+                "-".to_owned(),
+            ],
+            true,
+        ),
+        "agy" => (
+            vec![
+                "--output-format".to_owned(),
+                "text".to_owned(),
+                "--disable-slash-commands".to_owned(),
+                "--print-timeout".to_owned(),
+                "55s".to_owned(),
+                "--effort".to_owned(),
+                "low".to_owned(),
+                format!("-p={prompt}"),
+            ],
+            false,
+        ),
+        "opencode" => (vec!["run".to_owned(), prompt.to_owned()], false),
+        "gemini" => (vec!["-p".to_owned(), String::new()], true),
+        _ => (Vec::new(), true),
+    }
+}
+
+fn build_tidy_llm_prompt(existing_memory: &str, today_ymd: &str) -> String {
+    format!(
+        "You are consolidating a bot's long-term MEMORY.md file (today is {today_ymd}).\n\
+Rules:\n\
+- Merge exact or near-duplicate facts keeping the newest date and provenance suffix.\n\
+- Move stale, superseded, or verbose overflow facts into \"archived\" (never silently drop facts).\n\
+- Preserve headings and concise single-line bullet facts (`- YYYY-MM-DD fact`).\n\
+- Do not use any tools, do not invent new facts, and keep output under 200 lines.\n\
+- Output ONLY valid JSON matching this exact schema (no markdown code fence):\n\
+{{\"memory_md\": \"# Memory\\n\\n- ...\", \"archived\": [\"- ...\"], \"summary\": \"short summary\"}}\n\n\
+Current MEMORY.md:\n\
+{existing_memory}"
+    )
+}
+
+fn parse_llm_tidy_json(raw: &str) -> Option<LlmTidyOutput> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(parsed) = serde_json::from_str::<LlmTidyOutput>(trimmed) {
+        return Some(parsed);
+    }
+    // Tolerate accidental ```json ... ``` wrapper around the JSON object.
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    let slice = trimmed.get(start..=end)?;
+    serde_json::from_str::<LlmTidyOutput>(slice).ok()
+}
+
+fn validate_llm_tidy_output(existing_md: &str, out: &LlmTidyOutput) -> bool {
+    let mem = out.memory_md.trim();
+    if mem.is_empty() || out.memory_md.len() > MAX_TEXT_FILE_BYTES {
+        return false;
+    }
+    let existing_facts = parse_memory_facts(existing_md).len();
+    let kept_facts = parse_memory_facts(&out.memory_md).len();
+    // Reject total fact wipeout (existing >= 3 -> 0).
+    if existing_facts >= 3 && kept_facts == 0 {
+        return false;
+    }
+    // Reject unexplained >50% fact loss not accounted for in `archived`.
+    if existing_facts > 0 {
+        let accounted = kept_facts.saturating_add(out.archived.len());
+        if accounted.saturating_mul(2) < existing_facts {
+            return false;
+        }
+    }
+    true
+}
+
+fn try_llm_consolidate_memory(
+    preferred_agent_id: &str,
+    existing_md: &str,
+    now_ms: u64,
+    cli_override: Option<&Path>,
+) -> Option<LlmTidyOutput> {
+    let today = format_utc_ymd(now_ms / 1_000);
+    let prompt = build_tidy_llm_prompt(existing_md, &today);
+    let cwd = title_gen::isolated_temp_dir("krill-bot-tidy").ok()?;
+
+    if let Some(override_bin) = cli_override {
+        let raw = title_gen::run_oneshot_cli(
+            override_bin,
+            &[],
+            Some(&prompt),
+            &cwd,
+            TIDY_LLM_TIMEOUT,
+            TIDY_MAX_STDOUT_BYTES,
+        )
+        .ok()?;
+        let parsed = parse_llm_tidy_json(&raw)?;
+        return validate_llm_tidy_output(existing_md, &parsed).then_some(parsed);
+    }
+
+    if cfg!(test)
+        || krill_log::is_test_process()
+        || std::env::var_os("KRILL_TEST_OFFLINE").is_some_and(|v| !v.is_empty() && v != "0")
+    {
+        return None;
+    }
+
+    for cli in tidy_candidate_clis(preferred_agent_id) {
+        let Some(binary) = title_gen::resolve_cli_binary(cli) else {
+            continue;
+        };
+        let (args, pipe_stdin) = build_tidy_cli_args(cli, &prompt);
+        let stdin_prompt = pipe_stdin.then_some(prompt.as_str());
+        if let Ok(raw) = title_gen::run_oneshot_cli(
+            &binary,
+            &args,
+            stdin_prompt,
+            &cwd,
+            TIDY_LLM_TIMEOUT,
+            TIDY_MAX_STDOUT_BYTES,
+        ) && let Some(parsed) = parse_llm_tidy_json(&raw)
+            && validate_llm_tidy_output(existing_md, &parsed)
+        {
+            return Some(parsed);
+        }
+    }
+    None
+}
 
 /// Consecutive periodic tidy failures before auto-disabling scheduled tidy for that bot.
 pub const AUTO_DISABLE_AFTER_FAILURES: u32 = 10;
@@ -59,7 +239,17 @@ pub fn run_memory_tidy_tracked(
     bot_id: &BotId,
     now_ms: u64,
 ) -> io::Result<(String, u32)> {
-    match run_memory_tidy_inner(store, bot_id, now_ms) {
+    run_memory_tidy_tracked_with_override(store, scheduler_state, bot_id, now_ms, None)
+}
+
+pub(crate) fn run_memory_tidy_tracked_with_override(
+    store: &BotStore,
+    scheduler_state: Option<&SchedulerStateStore>,
+    bot_id: &BotId,
+    now_ms: u64,
+    cli_override: Option<&Path>,
+) -> io::Result<(String, u32)> {
+    match run_memory_tidy_inner(store, bot_id, now_ms, cli_override) {
         Ok((summary, changes, tidy_id)) => {
             if let Some(state) = scheduler_state {
                 state.record_tidy_success(bot_id, tidy_id, now_ms)?;
@@ -164,6 +354,7 @@ fn run_memory_tidy_inner(
     store: &BotStore,
     bot_id: &BotId,
     now_ms: u64,
+    cli_override: Option<&Path>,
 ) -> io::Result<(String, u32, Option<String>)> {
     let bot = store.get_bot(bot_id)?.ok_or_else(|| {
         io::Error::new(
@@ -181,6 +372,7 @@ fn run_memory_tidy_inner(
             format!("bot memory path is not a directory: {}", mem_dir.display()),
         ));
     }
+    let mut llm_attempted = false;
     for attempt in 0..4 {
         let old = store.get_memory(bot_id)?;
         let parsed = parse_memory_facts(&old);
@@ -188,7 +380,33 @@ fn run_memory_tidy_inner(
             return Ok(("MEMORY.md has no facts to tidy.".to_owned(), 0, None));
         }
 
-        let raw_lines: Vec<&str> = old.lines().collect();
+        // Try tool-free LLM consolidation once per run; on any error/rejection fall back cleanly
+        // to the deterministic normalizer below.
+        let mut llm_summary: Option<String> = None;
+        let mut llm_archived: Vec<String> = Vec::new();
+        let source_md = if llm_attempted {
+            old.clone()
+        } else {
+            llm_attempted = true;
+            if let Some(llm_out) =
+                try_llm_consolidate_memory(&bot.agent_id, &old, now_ms, cli_override)
+            {
+                llm_summary =
+                    (!llm_out.summary.trim().is_empty()).then(|| llm_out.summary.trim().to_owned());
+                llm_archived = llm_out
+                    .archived
+                    .into_iter()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                llm_out.memory_md
+            } else {
+                old.clone()
+            }
+        };
+        let used_llm = llm_summary.is_some() || !llm_archived.is_empty() || source_md != old;
+        let parsed = parse_memory_facts(&source_md);
+        let raw_lines: Vec<&str> = source_md.lines().collect();
         let mut fact_by_line: HashMap<usize, usize> = HashMap::with_capacity(parsed.len());
         for (idx, fact) in parsed.iter().enumerate() {
             fact_by_line.insert(fact.line, idx);
@@ -376,8 +594,8 @@ fn run_memory_tidy_inner(
             ));
         }
 
-        if archived_count == 0 {
-            // Without archival, every single unique fact MUST pass `validate_memory_edit`.
+        if !used_llm && archived_count == 0 {
+            // Without LLM consolidation or archival, every single unique fact MUST pass `validate_memory_edit`.
             validate_memory_edit(&old, &rebuilt).map_err(|err| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -388,7 +606,19 @@ fn run_memory_tidy_inner(
 
         // Write archive file before CAS commit (append-only deduplicated by line, so retries are safe).
         // Only initialize a fresh archive on NotFound; never wipe an existing archive on read failure.
-        if let Some((archive_path, overflow_lines, ym)) = pending_archive {
+        let ym = format_utc_ym(now_ms / 1_000);
+        let mut combined_archive_lines: Vec<String> = llm_archived;
+        let archive_target = if let Some((archive_path, overflow_lines, _)) = pending_archive {
+            combined_archive_lines.extend(overflow_lines);
+            Some(archive_path)
+        } else if !combined_archive_lines.is_empty() {
+            let p = mem_dir.join(format!("archive-{ym}.md"));
+            ensure_no_symlink_path(&p)?;
+            Some(p)
+        } else {
+            None
+        };
+        if let Some(archive_path) = archive_target {
             let mut archive_body = match std::fs::read_to_string(&archive_path) {
                 Ok(body) => body,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -399,7 +629,7 @@ fn run_memory_tidy_inner(
             if !archive_body.is_empty() && !archive_body.ends_with('\n') {
                 archive_body.push('\n');
             }
-            for line in overflow_lines {
+            for line in combined_archive_lines {
                 if !archive_body.lines().any(|existing| existing == line) {
                     archive_body.push_str(&line);
                     archive_body.push('\n');
@@ -421,7 +651,9 @@ fn run_memory_tidy_inner(
                 let changes = duplicate_count
                     .saturating_add(archived_count)
                     .max(u32::from(changed));
-                let summary = if archived_count > 0 {
+                let summary = if let Some(custom) = llm_summary {
+                    custom
+                } else if archived_count > 0 {
                     format!(
                         "Tidied MEMORY.md: removed {duplicate_count} duplicate(s) and archived {archived_count} overflow fact(s)."
                     )
@@ -929,6 +1161,94 @@ mod tests {
             overflow_body,
             "MEMORY.md must stay intact when archive append fails"
         );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p4_llm_tidy_json_consolidation_archive_undo_and_fallback() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = temp_dir("llm-tidy");
+        let store = BotStore::new(root.clone());
+        let sched = SchedulerStateStore::new(root.clone());
+        let bot = store
+            .create_bot(
+                CreateBotParams {
+                    name: "TidyLlmBot".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let initial =
+            "# Memory\n\n- 2026-12-01 Fact one\n- 2026-12-02 Fact two\n- 2026-12-03 Fact three\n";
+        store.update_memory(&bot.id, initial, true).unwrap();
+
+        // 1. Valid JSON output consolidates, archives, and supports Undo.
+        let good_cli = root.join("good-tidy.sh");
+        fs::write(
+            &good_cli,
+            "#!/bin/sh\ncat <<'EOF'\n{\"memory_md\":\"# Memory\\n\\n- 2026-12-03 Fact three\\n- 2026-12-02 Fact two\\n\",\"archived\":[\"- 2026-12-01 Fact one\"],\"summary\":\"Archived 1 stale fact\"}\nEOF\n",
+        )
+        .unwrap();
+        fs::set_permissions(&good_cli, fs::Permissions::from_mode(0o755)).unwrap();
+        let (summary, _changes) = run_memory_tidy_tracked_with_override(
+            &store,
+            Some(&sched),
+            &bot.id,
+            1_795_000_000_000,
+            Some(&good_cli),
+        )
+        .unwrap();
+        assert_eq!(summary, "Archived 1 stale fact");
+        assert!(!store.get_memory(&bot.id).unwrap().contains("Fact one"));
+        let ym = format_utc_ym(1_795_000_000);
+        let arch = fs::read_to_string(
+            store
+                .bot_home(&bot)
+                .join("memory")
+                .join(format!("archive-{ym}.md")),
+        )
+        .unwrap();
+        assert!(arch.contains("Fact one"));
+
+        // Undo restores the original memory.
+        let (restored, _, _) =
+            undo_memory_tidy(&store, &sched, &bot.id, None, "owner", 1_795_000_001_000).unwrap();
+        assert!(restored.contains("Fact one"));
+
+        // 2. Wipeout / malformed LLM output falls back seamlessly to deterministic tidy.
+        let bad_cli = root.join("bad-tidy.sh");
+        fs::write(
+            &bad_cli,
+            "#!/bin/sh\necho '{\"memory_md\":\"# Memory\\n\",\"archived\":[],\"summary\":\"wiped\"}'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&bad_cli, fs::Permissions::from_mode(0o755)).unwrap();
+        let (fb_summary, _) = run_memory_tidy_tracked_with_override(
+            &store,
+            Some(&sched),
+            &bot.id,
+            1_795_000_002_000,
+            Some(&bad_cli),
+        )
+        .unwrap();
+        assert!(!fb_summary.contains("wiped"));
+        let after_fb = store.get_memory(&bot.id).unwrap();
+        assert!(after_fb.contains("Fact one"));
+        assert!(after_fb.contains("Fact two"));
+        assert!(after_fb.contains("Fact three"));
 
         fs::remove_dir_all(&root).ok();
     }

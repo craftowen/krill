@@ -625,6 +625,7 @@ pub enum ActionKind {
     OpenMobile,
     EditQuickCommands,
     QuickCommand(usize),
+    PluginCommand(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

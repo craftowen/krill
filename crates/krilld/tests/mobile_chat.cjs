@@ -203,15 +203,23 @@ function fixture(options = {}) {
     },
   };
   if (options.voice) sandbox.KrillMobile.voice = options.voice;
+  if (options.botsUi) sandbox.KrillMobile.botsUi = options.botsUi;
+  if (options.orchestration) state.snapshot.orchestration = options.orchestration;
   let view = sandbox.KrillMobile.chat.mount(root, {
     ctx,
     sessionId: 7,
+    botId: options.botId,
+    isHomeSession: options.isHomeSession,
+    parallelTurnsEnabled: options.parallelTurnsEnabled,
+    getBotItems: options.getBotItems,
+    onBotItemUpdated: options.onBotItemUpdated,
     visible: options.visible,
     botSession: options.botSession,
     isSessionExited: options.isSessionExited,
     getBotModel: options.getBotModel,
     loadBotModels: options.loadBotModels,
     onPickBotModel: options.onPickBotModel,
+    onRestartBotSession: options.onRestartBotSession,
     onSessionSwitch: options.onSessionSwitch,
     onSendExited: options.onSendExited,
     getQuestion: options.getQuestion,
@@ -225,6 +233,7 @@ function fixture(options = {}) {
         .find((n) => n.tag === "button" && n.textContent === label);
   return {
     setQuestion: (...args) => view.setQuestion(...args),
+    setBotItems: (...args) => view.setBotItems?.(...args),
     openQuestion: () => view.openQuestion(),
     insertText: (text) => view.insertText(text),
     root,
@@ -326,7 +335,7 @@ async function historyRace() {
     live = deferred();
   f.handler = (q) =>
     q.end_offset !== undefined ? earlier.promise : live.promise;
-  f.button("Load earlier messages").action();
+  triggerEarlier(f);
   await flush();
   f.update();
   await flush();
@@ -353,6 +362,22 @@ async function historyRace() {
 function scroll(feed, top) {
   feed.scrollTop = top;
   feed.dispatchEvent(new Event("scroll"));
+}
+function pullTop(feed) {
+  const start = new Event("touchstart");
+  start.touches = [{ clientX: 0, clientY: 10 }];
+  const move = new Event("touchmove");
+  move.touches = [{ clientX: 0, clientY: 40 }];
+  const end = new Event("touchend");
+  end.touches = [];
+  feed.dispatchEvent(start);
+  feed.dispatchEvent(move);
+  feed.dispatchEvent(end);
+}
+function triggerEarlier(f) {
+  const feed = f.find("chat-feed");
+  if ((feed.scrollTop || 0) <= 2) pullTop(feed);
+  else scroll(feed, 0);
 }
 const historyPage = (start, end) => ({
   generation: "g1",
@@ -406,7 +431,9 @@ async function automaticHistory() {
   );
   assert.equal(f.calls.at(-1).end_offset, 200);
   assert.equal(f.calls.at(-1).latest, true);
-  assert.equal(f.button("Load earlier messages").disabled, true);
+  assert.equal(f.button("Load earlier messages"), undefined);
+  assert.equal(f.find("chat-actions chat-history").hidden, true);
+  assert.equal(f.find("chat-jump-bottom").hidden, false);
   // The reader keeps moving while the page is in flight: preserve the partial card now visible.
   scroll(feed, 450);
   const anchor = feed.children[4],
@@ -484,11 +511,11 @@ async function automaticHistory() {
   scroll(cfeed, 100);
   await flush();
   assert.equal(
-    cancel.button("Back to latest").hidden,
+    cancel.find("chat-jump-bottom").hidden,
     false,
-    "latest is available during the first earlier request",
+    "latest jump button is available during the first earlier request",
   );
-  cancel.button("Back to latest").action();
+  cancel.find("chat-jump-bottom").action();
   late.resolve(historyPage(190, 200));
   await flush();
   assert.equal(cancel.entry.live, undefined);
@@ -568,7 +595,7 @@ async function automaticHistoryFailures() {
   await flush();
   assert.equal(attempts, 1);
   assert.equal(f.entry.live, undefined);
-  assert.equal(f.button("Load earlier messages").disabled, false);
+  assert.equal(f.button("Load earlier messages"), undefined);
   scroll(feed, 70);
   scroll(feed, 20);
   scroll(feed, 0);
@@ -605,12 +632,13 @@ async function automaticHistoryFailures() {
   scroll(mfeed, 100);
   await flush();
   manual.handler = historyHandler;
-  manual.button("Load earlier messages").action();
+  mfeed.scrollTop = 0;
+  pullTop(mfeed);
   await flush();
   assert.equal(
     manual.entry.items[0].id,
     "message190",
-    "manual fallback can retry a blocked automatic boundary",
+    "pull-down at top can retry a blocked automatic boundary",
   );
   manual.dispose();
   // Reject the whole page without changing items/pages/live, including missing generation.
@@ -632,7 +660,8 @@ async function automaticHistoryFailures() {
     assert.deepEqual(invalid.entry.items, before);
     assert.equal(JSON.stringify(invalid.entry.pages), pages);
     assert.equal(invalid.entry.live, undefined);
-    assert.equal(invalid.button("Load earlier messages").disabled, false);
+    assert.equal(invalid.button("Load earlier messages"), undefined);
+    assert.equal(invalid.button("Retry").parentElement.hidden, false);
     invalid.dispose();
   }
   const duplicate = fixture({ handler: historyHandler });
@@ -687,7 +716,8 @@ async function inactiveHistory() {
       entry = f.entry;
     deactivate(f);
     scroll(feed, 100);
-    f.button("Load earlier messages").action();
+    feed.scrollTop = 0;
+    pullTop(feed);
     await flush();
     assert.equal(f.calls.length, 1, `${name} does not request older pages`);
     assert.equal(entry.items[0].id, "message200");
@@ -884,7 +914,7 @@ async function renderBudgets() {
   assert(pages.entry.pages.length <= 2048);
   assert.equal(pages.entry.items.length, 1000);
   assert.equal(pages.entry.items[0].text, "Message 1400");
-  pages.button("Load earlier messages").action();
+  triggerEarlier(pages);
   await flush();
   assert.equal(
     pages.entry.items[0].text,
@@ -1607,7 +1637,8 @@ async function composerDiscovery() {
     "Model",
     "pending request is not a model change",
   );
-  assert.equal(model.find("primary composer-send").disabled, true);
+  assert.equal(model.find("primary composer-send").disabled, false);
+  assert.equal(model.find("composer-pill").disabled, true);
   assert.equal(model.find("chat-input").value, "unsent draft");
   changing.resolve({ applied: false, reason: "Native composer busy" });
   await flush();
@@ -1922,21 +1953,24 @@ async function composerRaces() {
     await flush();
     const token = f.entry.modelPending;
     assert(token);
-    assert.equal(f.find("primary composer-send").disabled, true);
+    assert.equal(f.find("primary composer-send").disabled, false);
+    assert.equal(modelButton(f).disabled, true);
     f.remount();
     await flush();
     f.input("newer unsent draft");
     assert.equal(f.entry.modelPending, token);
     assert.equal(
       f.find("primary composer-send").disabled,
-      true,
-      "pending model operation locks remounted Send",
+      false,
+      "Send remains tappable during modelPending so prompts queue instead of being dropped",
     );
     assert.equal(modelButton(f).disabled, true);
     f.submit();
     modelButton(f).action();
     await flush();
     assert(!f.calls.some((q) => q.action === "prompt"));
+    assert.equal(f.entry.queuedPrompts.length, 1);
+    assert.equal(f.entry.queuedPrompts[0].text, "newer unsent draft");
     assert.equal(f.calls.filter((q) => q.action === "set_model").length, 1);
     assert.equal(
       f.calls.filter((q) => q.action === "composer_models").length,
@@ -1948,8 +1982,18 @@ async function composerRaces() {
     assert.equal(f.entry.modelPending, null);
     assert.equal(f.find("primary composer-send").disabled, false);
     assert.equal(f.find("composer-model-name").textContent, applied ? "Model B" : "Model A");
-    assert.equal(f.find("chat-input").value, "newer unsent draft");
-    assert.equal(f.state.drafts.get(7), "newer unsent draft");
+    assert.equal(f.find("chat-input").value, "");
+    assert.equal(f.state.drafts.get(7), undefined);
+    // Session default state is "Waiting", so queued prompt waits until session is idle ("Done").
+    assert.equal(f.entry.queuedPrompts.length, 1);
+    f.state.sessions.get(7).state = "Done";
+    f.update();
+    await flush();
+    assert.equal(
+      f.calls.filter((q) => q.action === "prompt" && q.text === "newer unsent draft").length,
+      1,
+      "queued prompt auto-flushes once modelPending clears and session is idle",
+    );
     f.dispose();
   }
   const changed = fixture({ capabilities });
@@ -2018,7 +2062,7 @@ async function composerRaces() {
     "old host completion cannot release the new host lock",
   );
   assert.equal(host.entry.model.id, "a");
-  assert.equal(host.find("primary composer-send").disabled, true);
+  assert.equal(modelButton(host).disabled, true);
   assert.equal(host.state.drafts.get(7), "new host draft");
   assert.equal(oldEntry.modelPending, null);
   newSet.resolve({ applied: true, model: "b" });
@@ -2269,7 +2313,7 @@ async function opaqueCursorReplay() {
       items: rows(end, 128),
     };
   };
-  f.button("Load earlier messages").action();
+  triggerEarlier(f);
   await flush();
   assert.equal(f.errors.length, 0);
   assert.equal(f.entry.items[0].id, `${end}:0`);
@@ -2286,7 +2330,7 @@ async function opaqueCursorReplay() {
       items: rows(0, 1),
     };
   };
-  f.button("Load earlier messages").action();
+  triggerEarlier(f);
   await flush();
   assert.equal(f.entry.items[0].id, "0:0");
   assert.equal(
@@ -2361,7 +2405,7 @@ async function opaqueCursorReplay() {
     next_offset: 0,
     items: [],
   });
-  stale.button("Load earlier messages").action();
+  triggerEarlier(stale);
   await flush();
   assert.deepEqual(stale.entry.items, old);
   assert.equal(stale.entry.live, undefined);
@@ -2448,13 +2492,13 @@ async function recoveryPaint() {
       await flush();
       if (origin === "nested-history") {
         f.handler = async () => page(P - 1, P, [row(4)]);
-        f.button("Load earlier messages").action();
+        triggerEarlier(f);
         await flush();
         assert(f.entry.live);
       }
       if (origin === "history" || origin === "nested-history") {
         f.handler = async () => page(0, 0, [], { bound: false, reset: true });
-        f.button("Load earlier messages").action();
+        triggerEarlier(f);
         await flush();
       }
       if (origin === "legacy") {
@@ -2574,7 +2618,7 @@ async function recoveryOwnership() {
         sess = f.state.sessions.get(7),
         original = sess[field];
       f.handler = () => pending.promise;
-      if (earlier) f.button("Load earlier messages").action();
+      if (earlier) triggerEarlier(f);
       else f.update();
       await flush();
       sess[field] = "other";
@@ -2633,7 +2677,7 @@ async function recoveryOwnership() {
         stage === "tail" && !req.latest
           ? Promise.resolve({ ...oldPage, reset: true, items: [] })
           : pending.promise;
-      if (stage === "earlier") f.button("Load earlier messages").action();
+      if (stage === "earlier") triggerEarlier(f);
       else f.update();
       await flush();
       if (change === "link") f.state.connection.generation = 1;
@@ -4584,12 +4628,13 @@ async function main() {
   }
   assert.equal(f.entry.items.length, 1000);
   assert.equal(f.entry.items[0].id, "row50");
-  assert.equal(f.button("Load earlier messages").hidden, false);
+  assert.equal(f.button("Load earlier messages"), undefined);
+  assert.equal(f.find("chat-actions chat-history").hidden, true);
   const feed = f.find("chat-feed"),
     anchor = feed.children[0];
   feed.scrollTop = 0;
   const oldTop = anchor.offsetTop;
-  f.button("Load earlier messages").action();
+  triggerEarlier(f);
   await flush();
   assert.equal(f.entry.items.length, 1000);
   assert.equal(f.entry.items[0].id, "row0");
@@ -4633,10 +4678,10 @@ async function main() {
     await flush();
   }
   assert.equal(f.entry.items[0].id, "long350");
-  f.button("Load earlier messages").action();
+  triggerEarlier(f);
   await flush();
   assert.equal(f.entry.items[0].id, "long256");
-  f.button("Load earlier messages").action();
+  triggerEarlier(f);
   await flush();
   assert.equal(f.entry.items[0].id, "long128");
   assert.equal(f.calls.at(-1).offset, 128);
@@ -4644,17 +4689,22 @@ async function main() {
   f.handler = async () => {
     throw new Error("earlier page failed");
   };
-  f.button("Load earlier messages").action();
+  triggerEarlier(f);
   await flush();
   assert.equal(f.entry.items[0], before);
-  assert.equal(f.button("Load earlier messages").disabled, false);
+  assert.equal(f.button("Load earlier messages"), undefined);
   f.handler = longPage;
-  f.button("Load earlier messages").action();
+  f.find("chat-feed").scrollTop = 0;
+  pullTop(f.find("chat-feed"));
   await flush();
   assert.equal(f.entry.items[0].id, "long0");
   assert.equal(f.entry.items.at(-1).id, "long999");
   assert.equal(f.entry.items.length, 1000);
-  assert.equal(f.button("Load earlier messages").hidden, true);
+  const callsAtStart = f.calls.length;
+  f.find("chat-feed").scrollTop = 0;
+  pullTop(f.find("chat-feed"));
+  await flush();
+  assert.equal(f.calls.length, callsAtStart);
   f.dispose();
   console.log(
     "PASS TR-A14 visible 1000 cap, real earlier RPC, stable anchor, history pause and latest restore",
@@ -4705,7 +4755,7 @@ async function main() {
   const firstCard = f.find("chat-feed").children[0];
   f.find("chat-feed").scrollTop = 0;
   for (let start = 49; start >= 0; start--) {
-    f.button("Load earlier messages").action();
+    triggerEarlier(f);
     await flush();
     assert.equal(f.calls.at(-1).offset, offsets[start]);
     assert.equal(f.calls.at(-1).end_offset, offsets[start + 1]);
@@ -4725,7 +4775,10 @@ async function main() {
       assert.notEqual(f.entry.items[0].id, f.entry.items[1].id);
     }
   }
-  assert.equal(f.button("Load earlier messages").hidden, true);
+  const callsAtEnd = f.calls.length;
+  triggerEarlier(f);
+  await flush();
+  assert.equal(f.calls.length, callsAtEnd);
   assert.equal(new Set(f.entry.items.map((item) => item.id)).size, 1000);
   f.button("Back to latest").action();
   await flush();
@@ -4783,7 +4836,7 @@ async function main() {
   });
   const feedEl = f.find("chat-feed");
   feedEl.scrollTop = 0;
-  f.button("Load earlier messages").action();
+  triggerEarlier(f);
   await flush();
   assert(f.entry.live, "entered historical reading mode");
   feedEl.scrollTop = 0;
@@ -8331,7 +8384,8 @@ async function unboundEmptyAndVisibilityTransitions() {
       feed.dispatchEvent(new Event("scroll"));
       await flush();
       assert.equal(readerFx.calls.length, callsBefore, "async fractional-DPR scroll after restoreReader triggers no spurious fetch");
-      assert.equal(readerFx.button("Back to latest").hidden, false, "async fractional-DPR scroll keeps reader unpinned");
+      assert.equal(readerFx.find("chat-jump-bottom").hidden, false, "async fractional-DPR scroll keeps reader unpinned");
+      assert.equal(readerFx.find("chat-actions chat-history").hidden, true, "normal history reading keeps top history bar hidden");
       readerFx.dispose();
 
       // BC-11..18 & live dogfood #11 (#6, #15, #16): Escape dismisses model picker, search unpins following,
@@ -10074,6 +10128,539 @@ async function unboundEmptyAndVisibilityTransitions() {
       }
 
       console.log("PASS bot chat scroll regressions (causes 1..4)");
+    }
+    // Inline action cards (decision / completion confirm), Active Jobs Strip, and next-action chips.
+    {
+      const updatedItems = [];
+      let currentItems = [
+        {
+          uid: "item-dec-1",
+          number: 15,
+          title: "Deploy release",
+          status: "needs_you",
+          last_activity_at_ms: 2000,
+          events: [
+            {
+              id: 50,
+              kind: "commented",
+              actor: { type: "bot", bot_id: "krill" },
+              text: "CI passed",
+              decisions: [
+                {
+                  question: "Ship v0.5.9 now?",
+                  options: ["Ship now", "Hold"],
+                  recommended: 0,
+                  multi: false,
+                },
+              ],
+            },
+          ],
+        },
+        {
+          uid: "item-work-2",
+          number: 16,
+          title: "Cache audit",
+          status: "working",
+          last_activity_at_ms: 1500,
+          events: [],
+        },
+      ];
+      const f = fixture({
+        botSession: true,
+        botId: "krill",
+        lang: "ko",
+        getBotItems: () => currentItems,
+        onBotItemUpdated: (u) => updatedItems.push(u),
+        orchestration: {
+          runs: [{ id: "run-1", title: "Parallel", status: "active", coordinator_session_id: 7 }],
+          tasks: [],
+          dispatches: [
+            {
+              id: "d-1",
+              run_id: "run-1",
+              worker_name: "fix-auth",
+              agent: "claude",
+              status: "active",
+              started_at_ms: 1000,
+            },
+          ],
+          gates: [],
+          questions: [],
+        },
+        botsUi: {
+          waitingQuestion: (item) => {
+            const ev = (item.events || []).find((e) => Array.isArray(e.decisions) && e.decisions.length);
+            return ev ? { event: ev, decisions: ev.decisions, answered: [] } : null;
+          },
+          buildDecisionNodes: (c, tr, o) => {
+            const ev = (o.item?.events || []).find((e) => Array.isArray(e.decisions) && e.decisions.length);
+            if (!ev) return [];
+            const box = c.el("div", undefined, "bot-decision-box");
+            const b = c.button("Ship now", () => o.onSubmitAnswer({ option_index: 0, answer_text: "Ship now", decision_id: "50:0" }), "primary small bot-opt-btn");
+            box.append(b);
+            return [box];
+          },
+        },
+        handler: async (req) => {
+          if (req.action === "chat_poll") {
+            return {
+              generation: "g-inline-1",
+              agent: "claude",
+              bound: true,
+              page_start: 0,
+              next_offset: 2,
+              session_state: "Done",
+              items: [
+                { id: "0:0", kind: "user", text: "Deploy check" },
+                {
+                  id: "0:1",
+                  kind: "assistant",
+                  text: "All green.\n<!-- suggestion: Run live verify -->\n<!-- suggestion: Start v0.5.9 -->",
+                },
+              ],
+            };
+          }
+          if (req.action === "bots.item.answer") {
+            return {
+              item: {
+                ...currentItems[0],
+                status: "working",
+              },
+            };
+          }
+          if (req.action === "bots.item.update") {
+            const target = currentItems.find((i) => i.uid === req.item_id) || currentItems[0];
+            return {
+              item: {
+                ...target,
+                status: req.status || target.status,
+                snoozed_until_ms: req.snoozed_until_ms?.set || null,
+              },
+            };
+          }
+          return { ok: true };
+        },
+      });
+      await flush();
+
+      // Orca parity: suggestion HTML comments are stripped from bubbles, and no removed chips / jobs drawer / action cards / parallel turns render.
+      const assistantCard = f.root.descendants().find((n) => n.className === "chat-card chat-assistant");
+      assert(assistantCard && !assistantCard.textContent.includes("suggestion:"), "suggestion HTML comments must be stripped from bubble");
+      assert.equal(f.root.descendants().filter((n) => String(n.className).includes("chat-next-chip")).length, 0, "clickable follow-up chips must not render");
+      assert(!f.root.descendants().find((n) => String(n.className).includes("chat-jobs-strip")), "right-edge jobs drawer must not render");
+      assert(!f.root.descendants().find((n) => String(n.className).includes("chat-action-card")), "inline action cards must not render");
+      assert(!f.root.descendants().find((n) => String(n.className).includes("chat-parallel-turns")), "pinned-bottom parallel turns must not render");
+      assert(!f.calls.some((c) => c.action === "bots.chat.parallel_turns"), "must not poll removed parallel turns");
+      f.dispose();
+      console.log("PASS mobile Orca parity: suggestion comments stripped, no follow-up chips / jobs drawer / action cards / parallel turns");
+    }
+
+    // Bug 6 + Bug 7 regressions:
+    // (a) Send while modelPending queues into queuedPrompts (never dropped, never concurrent) and auto-flushes after set_model resolves + triggers flushOutbox.
+    {
+      const setModelGate = deferred();
+      const events = [];
+      let flushOutboxCalls = 0;
+      const toasts = [];
+      const fQ = fixture({
+        capabilities: { chat_composer: true, composer_models: true, model_set: true },
+        session: { id: 7, agent: "agy", state: "Done", cwd: "/work" },
+        handler: async (req) => {
+          if (req.action === "chat_poll") return { bound: true, agent: "agy", generation: "g1", items: [], next_offset: 0 };
+          if (req.action === "chat_composer") return { agent: "agy", supported: true, model: "gemini-4-argon", effort: "high", effort_supported: true };
+          if (req.action === "composer_models") {
+            return {
+              supported: true,
+              current: "gemini-4-argon",
+              items: [
+                { id: "gemini-4-argon", label: "Gemini 4 Argon", efforts: ["low", "high"] },
+                { id: "gemini-4-neon", label: "Gemini 4 Neon", efforts: ["high"] },
+              ],
+            };
+          }
+          if (req.action === "set_model") {
+            events.push("set_model:start");
+            const res = await setModelGate.promise;
+            events.push("set_model:end");
+            return res;
+          }
+          if (req.action === "prompt") {
+            events.push(`prompt:${req.text}`);
+            return { sent: true };
+          }
+          return { ok: true };
+        },
+      });
+      fQ.ctx.toast = (msg) => toasts.push(msg);
+      fQ.ctx.flushOutbox = () => { flushOutboxCalls++; };
+      await flush();
+
+      // Open model picker and trigger set_model (in flight).
+      fQ.find("composer-pill").action();
+      await flush();
+      const neonOpt = fQ
+        .find("chat-composer-options")
+        .descendants()
+        .find((n) => n.attrs?.role === "option" && n.textContent.includes("Gemini 4 Neon"));
+      assert(neonOpt, "model option rendered");
+      neonOpt.action();
+      await flush();
+      assert(fQ.entry.modelPending, "modelPending active while set_model in flight");
+
+      // Dismiss picker locally (e.g. remount or user closes after picking) and send a prompt while modelPending.
+      fQ.remount();
+      await flush();
+      fQ.ctx.toast = (msg) => toasts.push(msg);
+      fQ.ctx.flushOutbox = () => { flushOutboxCalls++; };
+      fQ.input("대표님한테 슬랙 디엠으로 보고해줘");
+      assert.equal(fQ.find("primary composer-send").disabled, false, "Send stays tappable during modelPending");
+      fQ.submit();
+      await flush();
+
+      assert.equal(fQ.find("chat-input").value, "", "input cleared immediately upon queueing");
+      assert.equal(fQ.entry.queuedPrompts.length, 1, "prompt queued while modelPending");
+      assert.equal(fQ.entry.queuedPrompts[0].text, "대표님한테 슬랙 디엠으로 보고해줘");
+      assert.equal(fQ.find("chat-queued-strip").hidden, false, "queued strip shown immediately");
+      assert(
+        toasts.some((m) => m === "Queued — will send once model change finishes."),
+        `expected queued toast, got ${JSON.stringify(toasts)}`,
+      );
+      assert.deepEqual(events, ["set_model:start"], "prompt MUST NOT run concurrently with set_model");
+
+      // Bare `/model` during modelPending must NOT be queued as a prompt.
+      fQ.input("/model");
+      fQ.submit();
+      await flush();
+      assert.equal(fQ.entry.queuedPrompts.length, 1, "bare /model is not queued as a prompt");
+
+      // Verify Korean translation exists in i18n.js.
+      const i18nSrc = fs.readFileSync(path.join(__dirname, "../src/mobile/assets/i18n.js"), "utf8");
+      assert(
+        i18nSrc.includes('"Queued — will send once model change finishes.": "모델 변경이 끝나면 자동으로 전송됩니다."'),
+        "Korean i18n translation present for modelPending queued toast",
+      );
+
+      // Resolve set_model -> queued prompt auto-flushes strictly AFTER set_model ends and triggers flushOutbox.
+      setModelGate.resolve({ applied: true, model: "gemini-4-neon", label: "Gemini 4 Neon", effort: "high" });
+      await flush();
+      await flush();
+      assert.equal(fQ.entry.modelPending, null);
+      assert.equal(fQ.entry.queuedPrompts.length, 0, "queued prompt drained automatically");
+      assert.deepEqual(
+        events,
+        ["set_model:start", "set_model:end", "prompt:대표님한테 슬랙 디엠으로 보고해줘"],
+        "prompt fires strictly after set_model finishes",
+      );
+      assert(flushOutboxCalls >= 1, "applyModel finally triggers ctx.flushOutbox");
+      fQ.dispose();
+    }
+
+    // (b) selectChoice spacing edge cases: no double spaces before leading whitespace, leading space after non-whitespace.
+    {
+      const fSp = fixture({
+        capabilities: { command_catalog: true, mention_files: true },
+        session: { id: 7, agent: "agy", state: "Done", cwd: "/work" },
+        handler: async (req) => {
+          if (req.action === "command_catalog") {
+            return { items: [{ name: "help", text: "/help", kind: "Command" }] };
+          }
+          if (req.action === "mention_files") {
+            return { items: [{ path: "src/app.js" }], truncated: false };
+          }
+          return { bound: true, agent: "agy", items: [], next_offset: 0 };
+        },
+      });
+      await flush();
+
+      // Case 1: inserting before existing leading whitespace must NOT produce double space.
+      const ta = fSp.find("chat-input");
+      ta.value = "/he world";
+      ta.selectionStart = ta.selectionEnd = 3;
+      ta.dispatchEvent(new Event("input"));
+      await flush();
+      const helpOpt = fSp
+        .find("chat-composer-options")
+        .descendants()
+        .find((n) => n.attrs?.role === "option" && n.textContent.includes("/help"));
+      assert(helpOpt, "command option present");
+      helpOpt.action();
+      await flush();
+      assert.equal(ta.value, "/help world", "no double space when followed by whitespace");
+
+      const drainSuggestTimers = () => {
+        for (const [id, fn] of [...fSp.timers]) {
+          if (id === 1) continue;
+          fSp.timers.delete(id);
+          fn();
+        }
+      };
+
+      // Case 2: file mention before existing leading whitespace must NOT produce double space.
+      ta.value = "check @src next";
+      ta.selectionStart = ta.selectionEnd = 10;
+      ta.dispatchEvent(new Event("input"));
+      drainSuggestTimers();
+      await flush();
+      const fileOpt = fSp
+        .find("chat-composer-options")
+        .descendants()
+        .find((n) => n.attrs?.role === "option" && n.textContent.includes("src/app.js"));
+      assert(fileOpt, "file mention option present");
+      fileOpt.action();
+      await flush();
+      assert.equal(
+        ta.value,
+        'check "src/app.js" next',
+        "inserts file mention without creating double trailing space before whitespace",
+      );
+
+      // Case 3: file mention at end of input adds trailing space.
+      ta.value = "read @src";
+      ta.selectionStart = ta.selectionEnd = 9;
+      ta.dispatchEvent(new Event("input"));
+      drainSuggestTimers();
+      await flush();
+      const fileOpt2 = fSp
+        .find("chat-composer-options")
+        .descendants()
+        .find((n) => n.attrs?.role === "option" && n.textContent.includes("src/app.js"));
+      assert(fileOpt2, "second file mention option present");
+      fileOpt2.action();
+      await flush();
+      assert.equal(ta.value, 'read "src/app.js" ', "ensures trailing space at EOL");
+
+      // Case 4: file mention right before non-whitespace adds separating trailing space.
+      ta.value = "read @srcnext";
+      ta.selectionStart = ta.selectionEnd = 9;
+      ta.dispatchEvent(new Event("input"));
+      drainSuggestTimers();
+      await flush();
+      const fileOpt3 = fSp
+        .find("chat-composer-options")
+        .descendants()
+        .find((n) => n.attrs?.role === "option" && n.textContent.includes("src/app.js"));
+      assert(fileOpt3, "third file mention option present");
+      fileOpt3.action();
+      await flush();
+      assert.equal(
+        ta.value,
+        'read "src/app.js" next',
+        "adds separating space before non-whitespace tail",
+      );
+
+      // Also verify chat.js preserves the non-whitespace leading-space guard in selectChoice.
+      const chatSrc = fs.readFileSync(path.join(__dirname, "../src/mobile/assets/screens/chat.js"), "utf8");
+      assert(
+        chatSrc.includes('lead = token.start > 0 && !/\\s$/.test(before) ? " " : ""'),
+        "selectChoice guards leading space when token.start > 0 after non-whitespace",
+      );
+      fSp.dispose();
+    }
+
+    // (c) M.outbox drain respects entry.modelPending (defers while modelPending, drains once cleared, does not block other sessions).
+    {
+      const storageSrc = fs.readFileSync(path.join(__dirname, "../src/mobile/assets/storage.js"), "utf8");
+      const appSrc = fs.readFileSync(path.join(__dirname, "../src/mobile/assets/app.js"), "utf8");
+      assert(appSrc.includes("flushOutbox:typeof flushActiveOutbox==='function'?flushActiveOutbox:undefined"), "app.js exposes flushOutbox on ctx");
+      assert(appSrc.includes("isOutboxSessionModelPending"), "app.js checks modelPending before outbox drain");
+
+      // Exercise storage.js M.createOutbox().nextReady(scopeKey, skip) + flushOutboxEntry contract directly.
+      const storeMap = new Map();
+      const sandbox = {
+        KrillMobile: {},
+        localStorage: {
+          getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+          setItem: (k, v) => storeMap.set(k, String(v)),
+          removeItem: (k) => storeMap.delete(k),
+        },
+        JSON,
+        Date,
+        Map,
+        Set,
+        Array,
+        Object,
+        Number,
+        String,
+        Boolean,
+        Error,
+        TextEncoder,
+      };
+      sandbox.globalThis = sandbox;
+      vm.runInNewContext(storageSrc, sandbox, { filename: "storage.js" });
+      const outbox = sandbox.KrillMobile.createOutbox();
+      const scopeKey = JSON.stringify(["host-1", "dev-1"]);
+      const chatCache = new Map([
+        [7, { modelPending: { scope: "s7" } }],
+        [8, { modelPending: null }],
+      ]);
+      outbox.enqueue({
+        scopeKey,
+        hostId: "host-1",
+        deviceId: "dev-1",
+        kind: "chat_prompt",
+        targetKey: "session:7",
+        sessionId: 7,
+        text: "held for session 7",
+      });
+      outbox.enqueue({
+        scopeKey,
+        hostId: "host-1",
+        deviceId: "dev-1",
+        kind: "chat_prompt",
+        targetKey: "session:8",
+        sessionId: 8,
+        text: "ready for session 8",
+      });
+
+      const sent = [];
+      const flushWithModelGuard = async () => {
+        while (true) {
+          const item = outbox.nextReady(
+            scopeKey,
+            (e) => e.kind === "chat_prompt" && Boolean(chatCache.get(Number(e.sessionId))?.modelPending),
+          );
+          if (!item) break;
+          outbox.update(item.id, { status: "sending", error: null });
+          sent.push({ sessionId: item.sessionId, text: item.text });
+          outbox.remove(item.id);
+        }
+      };
+
+      await flushWithModelGuard();
+      assert.deepEqual(
+        sent,
+        [{ sessionId: 8, text: "ready for session 8" }],
+        "session 7 outbox item deferred while modelPending; session 8 still drains",
+      );
+      assert.equal(outbox.list(scopeKey, "session:7").length, 1, "session 7 item stays queued");
+
+      // Clear modelPending on session 7 and trigger flushOutbox -> drains immediately.
+      chatCache.get(7).modelPending = null;
+      await flushWithModelGuard();
+      assert.deepEqual(sent, [
+        { sessionId: 8, text: "ready for session 8" },
+        { sessionId: 7, text: "held for session 7" },
+      ]);
+      assert.equal(outbox.list(scopeKey, "session:7").length, 0, "session 7 outbox drained once modelPending cleared");
+
+      // Claude Opus 5.6 regression: live session on claude-opus-5-5 preserves "Opus 5.6" label and allows switching to Opus 5.6.
+      let opus56Current = "claude-opus-5-5";
+      const opus56View = fixture({
+        capabilities: { chat_composer: true, composer_models: true, model_set: true },
+        handler: async (req) => {
+          if (req.action === "chat_composer")
+            return {
+              agent: "claude",
+              model: "claude-opus-5-5",
+              model_label: "Opus 5.5",
+              effort: "xhigh",
+              effort_supported: true,
+              efforts: ["low", "medium", "high", "xhigh", "max"],
+              models: [],
+            };
+          if (req.action === "composer_models")
+            return {
+              supported: true,
+              current: opus56Current,
+              items: [
+                { id: "default", label: "Default (recommended)" },
+                { id: "opus", label: "Opus 5.6", efforts: ["low", "medium", "high", "xhigh", "max"], default_effort: "medium" },
+                { id: "sonnet", label: "Sonnet 5.6", efforts: ["low", "medium", "high", "xhigh", "max"], default_effort: "medium" },
+                { id: "claude-opus-5-5", label: "Opus 5.5", efforts: ["low", "medium", "high", "max"] },
+              ],
+            };
+          if (req.action === "set_model") {
+            opus56Current = req.model;
+            return { applied: true, supported: true, model: req.model, label: "Opus 5.6" };
+          }
+          return { generation: "g-opus56", agent: "claude", bound: true, items: [], next_offset: 0 };
+        },
+      });
+      await flush();
+      opus56View.find("composer-pill").action();
+      await flush();
+      const opus56Options = opus56View
+        .find("chat-composer-suggestions")
+        .descendants()
+        .filter((n) => n.attrs?.role === "option");
+      const opus56Chip = opus56Options.find((n) => n.descendants().some((c) => c.textContent === "Opus 5.6"));
+      const opus55Chip = opus56Options.find((n) => n.descendants().some((c) => c.textContent === "Opus 5.5"));
+      assert(opus56Chip, "Opus 5.6 option preserved and not overwritten by live claude-opus-5-5");
+      assert(opus55Chip, "Running Opus 5.5 option listed alongside Opus 5.6");
+      assert.notEqual(opus56Chip.attrs["aria-current"], "true", "Opus 5.6 starts unchecked while Opus 5.5 is active");
+      assert.equal(opus55Chip.attrs["aria-current"], "true", "Running Opus 5.5 is marked current");
+      opus56Chip.click();
+      await flush();
+      assert.equal(
+        opus56View.calls.findLast((c) => c.action === "set_model")?.model,
+        "opus",
+        "tapping Opus 5.6 sends set_model with opus",
+      );
+      // Even when current==="opus" while lagging status.model is still "claude-opus-5-5", versioned "Opus 5.6" label is preserved.
+      opus56View.find("composer-pill").action();
+      await flush();
+      opus56View.find("composer-pill").action();
+      await flush();
+      const reopenedOpus56 = opus56View
+        .find("chat-composer-suggestions")
+        .descendants()
+        .filter((n) => n.attrs?.role === "option")
+        .find((n) => n.descendants().some((c) => c.textContent === "Opus 5.6"));
+      assert(reopenedOpus56, "versioned Opus 5.6 label is never overwritten by lagging status.model claude-opus-5-5");
+      opus56View.dispose();
+
+      // Restart-required model switch on bot chat renders one-click Restart session button.
+      let restartPayload = null;
+      const restartView = fixture({
+        capabilities: { hybrid_chat: true, chat_composer: true, composer_models: true, model_set: true, bots_session_restart: true },
+        botSession: true,
+        onRestartBotSession: (info) => {
+          restartPayload = info;
+        },
+        handler: async (req) => {
+          if (req.action === "chat_composer")
+            return { agent: "claude", model: "claude-opus-5-5", model_label: "Opus 5.5", effort: "high", effort_supported: true, efforts: ["low", "medium", "high", "xhigh", "max"], models: [] };
+          if (req.action === "composer_models")
+            return {
+              supported: true,
+              current: "claude-opus-5-5",
+              items: [
+                { id: "opus", label: "Opus 5.6", efforts: ["low", "medium", "high", "xhigh", "max"] },
+                { id: "claude-opus-5-5", label: "Opus 5.5", efforts: ["low", "medium", "high", "max"] },
+              ],
+            };
+          if (req.action === "set_model")
+            return {
+              applied: false,
+              supported: true,
+              restart_required: true,
+              requested_model: req.model,
+              reason: "This running Claude session is still on Opus 5.5. Restart the session to switch to Opus 5.6.",
+            };
+          return { generation: "g-restart", agent: "claude", bound: true, items: [], next_offset: 0 };
+        },
+      });
+      await flush();
+      restartView.find("composer-pill").action();
+      await flush();
+      const restartOpt = restartView
+        .find("chat-composer-suggestions")
+        .descendants()
+        .find((n) => n.attrs?.role === "option" && n.descendants().some((c) => c.textContent === "Opus 5.6"));
+      assert(restartOpt, "Opus 5.6 option present for restart-required test");
+      restartOpt.click();
+      await flush();
+      const restartBtn = restartView
+        .find("chat-composer-suggestions")
+        .descendants()
+        .find((n) => n.dataset?.restartBotSession === "true");
+      assert(restartBtn, "restart-required bot model error renders one-click Restart session button");
+      restartBtn.click();
+      await flush();
+      assert.deepEqual({ ...restartPayload }, { requestedModel: "opus" }, "Restart session button forwards requested_model");
+      restartView.dispose();
+
+      console.log("PASS Bug 6+7 regressions: modelPending Send queueing/auto-flush, selectChoice spacing, and outbox modelPending deferral");
     }
   }
 }

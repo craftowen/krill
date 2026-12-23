@@ -1,6 +1,7 @@
 // Metadata cache only. Credentials keep their existing localStorage durability contract.
 (()=>{
  const M=globalThis.KrillMobile||={},DB='krill-mobile-metadata',VERSION=1,STORE='snapshots',LEGACY='krill-mobile-snapshot-v1',TTL=86400000,LIMIT=32;
+ const LOCAL_DB='krill-mobile-localdb-v1',LOCAL_STORE='entries',LOCAL_LIMIT=96,LOCAL_MAX_CHARS=160000;
  const SEED_PREFIX='krill-mobile-seed-v1:';
  const VISIBILITY=['asleep','default_branch','automation','external','external_shown'];
  const pick=(value,keys)=>Object.fromEntries(keys.filter(k=>['string','number','boolean'].includes(typeof value?.[k])||value?.[k]===null).map(k=>[k,value[k]]));
@@ -14,6 +15,75 @@
   repositories:rows(data?.repositories,['key','label','path','removed','remote','badge_color'],(v,out)=>{const icon=cleanIcon(v?.icon);if(icon)out.icon=icon;}),
   workspaces:rows(data?.workspaces,['key','label','path','repo_key','pinned','branch','depth','primary','parent','status','badge_color'],(v,out)=>{const icon=cleanIcon(v?.icon),visibility=cleanVisibility(v?.visibility),orders=cleanOrders(v?.orders);if(icon)out.icon=icon;if(visibility)out.visibility=visibility;if(orders)out.orders=orders;})};}
  const identity=(host,auth)=>auth?.device_id&&auth?.credential?{host,device:auth.device_id,scope:JSON.stringify([host,auth.device_id,MkCrypto.hex(MkCrypto.sha256(MkCrypto.enc.encode(auth.credential)))])}:null;
+ function createLocalDb({indexedDB,timeout=1500,now=()=>Date.now()}={}){
+  try{indexedDB??=globalThis.indexedDB;}catch{}
+  const mem=new Map(),warmed=new Map(),warmListeners=new Set();let conn=null,opening=null,closed=false,disabled=false,backoffUntil=0;
+  const keyOf=(scope,kind,id)=>`${scope}\0${kind}\0${id}`;
+  const isFresh=r=>r&&typeof r.at==='number'&&r.at<=now()&&now()-r.at<TTL;
+  const remember=r=>{mem.delete(r.k);mem.set(r.k,r);while(mem.size>LOCAL_LIMIT)mem.delete(mem.keys().next().value);};
+  function open(){
+   if(closed||disabled||!indexedDB)return Promise.resolve(null);if(conn)return Promise.resolve(conn);if(opening)return opening;
+   opening=new Promise(resolve=>{let done=false,req;const finish=db=>{if(done){db?.close();return;}done=true;clearTimeout(tmr);if(!db)disabled=true;conn=db;resolve(db);},tmr=setTimeout(()=>finish(null),timeout);
+    try{req=indexedDB.open(LOCAL_DB,1);req.onupgradeneeded=()=>{const db=req.result;if(!db.objectStoreNames.contains(LOCAL_STORE)){const st=db.createObjectStore(LOCAL_STORE,{keyPath:'k'});st.createIndex('host','host',{unique:false});}};
+     req.onsuccess=()=>{const db=req.result;db.onversionchange=()=>{db.close();conn=null;disabled=true;};db.onclose=()=>{if(conn===db)conn=null;};if(closed)db.close();finish(closed?null:db);};req.onerror=req.onblocked=()=>finish(null);
+    }catch{finish(null);}
+   }).finally(()=>opening=null);return opening;
+  }
+  async function tx(mode,run){const db=await open();if(!db||closed)return null;return new Promise(resolve=>{let done=false,t,val=null;const finish=r=>{if(done)return;done=true;clearTimeout(tmr);resolve(r);},tmr=setTimeout(()=>{try{t?.abort();}catch{}finish(null);},timeout);
+   try{t=db.transaction(LOCAL_STORE,mode);t.oncomplete=()=>finish({val});t.onerror=t.onabort=()=>finish(null);run(t.objectStore(LOCAL_STORE),v=>val=v);}catch{finish(null);}
+  });}
+  function warm(host,scope){
+   if(!host||!scope)return Promise.resolve(0);
+   if(warmed.has(scope))return warmed.get(scope);
+   const p=(async()=>{
+    let loaded=0;
+    await tx('readonly',store=>{
+     const req=typeof store.index==='function'?store.index('host').openCursor(host):store.openCursor();
+     req.onsuccess=()=>{const c=req.result;if(!c)return;const r=c.value;if(r&&r.host===host&&r.scope===scope&&isFresh(r)&&!mem.has(r.k)){remember(r);loaded++;}c.continue();};
+    });
+    if(loaded>0)for(const fn of warmListeners)try{fn(host,scope);}catch{}
+    return loaded;
+   })();
+   warmed.set(scope,p);
+   return p;
+  }
+  function get(host,scope,kind,id){
+   if(!host||!scope||!kind||id===undefined||id===null)return null;
+   const r=mem.get(keyOf(scope,kind,String(id)));
+   if(!r||r.host!==host||!isFresh(r))return null;
+   return r.data;
+  }
+  function set(host,scope,kind,id,data){
+   if(!host||!scope||!kind||id===undefined||id===null||data===undefined||data===null)return Promise.resolve(false);
+   let serialized='';try{serialized=JSON.stringify(data);}catch{return Promise.resolve(false);}
+   if(!serialized||serialized.length>LOCAL_MAX_CHARS)return Promise.resolve(false);
+   let cloned;try{cloned=JSON.parse(serialized);}catch{return Promise.resolve(false);}
+   const rec={k:keyOf(scope,kind,String(id)),host,scope,kind,id:String(id),at:now(),data:cloned};
+   remember(rec);
+   if(now()<backoffUntil)return Promise.resolve(false);
+   return tx('readwrite',store=>{
+    store.put(rec);
+    const cur=store.openCursor();const rows=[];
+    cur.onsuccess=()=>{const c=cur.result;if(c){const v=c.value;if(!isFresh(v))c.delete();else rows.push([v.k,v.at]);c.continue();return;}if(rows.length>LOCAL_LIMIT){rows.sort((a,b)=>a[1]-b[1]);for(const [oldKey] of rows.slice(0,rows.length-LOCAL_LIMIT))store.delete(oldKey);}};
+   }).then(res=>{if(!res)backoffUntil=now()+60000;return Boolean(res);});
+  }
+  function del(host,scope,kind,id){
+   if(!scope||!kind||id===undefined||id===null)return Promise.resolve(false);
+   const k=keyOf(scope,kind,String(id));mem.delete(k);
+   return tx('readwrite',store=>{store.delete(k);}).then(Boolean);
+  }
+  function purgeHost(host,keepScope=null){
+   if(!host)return Promise.resolve(false);
+   for(const [k,r] of mem)if(r.host===host&&r.scope!==keepScope)mem.delete(k);
+   for(const s of [...warmed.keys()])if(s!==keepScope){try{if(JSON.parse(s)[0]===host)warmed.delete(s);}catch{}}
+   if(!conn&&!warmed.size&&!mem.size)return Promise.resolve(false);
+   return tx('readwrite',store=>{const cur=store.openCursor();cur.onsuccess=()=>{const c=cur.result;if(!c)return;const r=c.value;if(!isFresh(r)||(r.host===host&&r.scope!==keepScope))c.delete();c.continue();};}).then(Boolean);
+  }
+  function clear(){const active=Boolean(conn||warmed.size||mem.size);mem.clear();warmed.clear();if(!active)return Promise.resolve(false);return tx('readwrite',store=>store.clear()).then(Boolean);}
+  return {warm,ready:(host,scope)=>warm(host,scope),get,set,del,purgeHost,clear,onWarm(fn){warmListeners.add(fn);return ()=>warmListeners.delete(fn);},close(){closed=true;conn?.close();warmListeners.clear();}};
+ }
+ const sharedLocalDb=createLocalDb();
+ M.localDb=sharedLocalDb;
  function create({indexedDB,storage,timeout=1500,now=()=>Date.now(),broadcast=true}={}){
   try{indexedDB??=globalThis.indexedDB;}catch{}try{storage??=globalThis.localStorage;}catch{}
   const memory=new Map(),revisions=new Map(),identities=new Map(),lifetimes=new Map(),listeners=new Set();let connection=null,opening=null,closed=false,disabled=false,channel,writeBackoffUntil=0;
@@ -39,7 +109,7 @@
   function legacy(id){try{const raw=JSON.parse(storage?.getItem(LEGACY)||'null'),book=JSON.parse(storage?.getItem('krill-mobile-hosts-v1')||'null'),auth=book?.hosts?.find(h=>h.id===id.host);if(book?.active===id.host&&identity(id.host,auth)?.scope===id.scope&&raw?.device===id.device)return {schema:VERSION,...id,at:now(),data:metadata(raw.data)};}catch{}return null;}
   async function prune(host,keep=null){return transaction('readwrite',store=>{const request=store.openCursor();request.onsuccess=()=>{const cursor=request.result;if(!cursor)return;const row=cursor.value;if(!fresh(row)||row.host===host&&row.scope!==keep)cursor.delete();cursor.continue();};});}
   function purgeLegacy(host){try{const book=JSON.parse(storage?.getItem('krill-mobile-hosts-v1')||'null'),raw=JSON.parse(storage?.getItem(LEGACY)||'null'),auth=book?.hosts?.find(h=>h.id===host);if(book?.active===host&&raw?.device===auth?.device_id||[...identities.values()].some(id=>id.host===host&&id.device===raw?.device))storage?.removeItem(LEGACY);}catch{}}
-  function invalidate(host,keep=null,send=true){let retired=false;for(const [scope,id] of identities)if(id.host===host&&scope!==keep){retired=true;bump(scope);if(lifetimes.has(scope))lifetimes.get(scope).active=false;memory.delete(scope);}purgeSeed(host,keep);if(keep===null||retired)purgeLegacy(host);for(const fn of listeners)fn(host,keep);if(send)announce({type:'invalidate',host,keep});return prune(host,keep);}
+  function invalidate(host,keep=null,send=true){let retired=false;for(const [scope,id] of identities)if(id.host===host&&scope!==keep){retired=true;bump(scope);if(lifetimes.has(scope))lifetimes.get(scope).active=false;memory.delete(scope);}purgeSeed(host,keep);if(keep===null||retired)purgeLegacy(host);sharedLocalDb.purgeHost(host,keep);for(const fn of listeners)fn(host,keep);if(send)announce({type:'invalidate',host,keep});return prune(host,keep);}
   if(channel)channel.onmessage=event=>{const m=event.data;if(m?.type==='invalidate'&&typeof m.host==='string')invalidate(m.host,m.keep,false);else if(m?.type==='changed'&&typeof m.scope==='string'){bump(m.scope);memory.delete(m.scope);}};
   const authChanged=()=>{let hosts;try{hosts=JSON.parse(storage?.getItem('krill-mobile-hosts-v1')||'null')?.hosts;}catch{}if(!Array.isArray(hosts))hosts=[];const allowed=new Set(hosts.map(h=>identity(h.id,h)?.scope));for(const [scope,record] of identities)if(!allowed.has(scope))invalidate(record.host,hosts.find(h=>h.id===record.host)?identity(record.host,hosts.find(h=>h.id===record.host))?.scope:null,false);};
   const storageEvent=e=>{if(e.key===null||e.key==='krill-mobile-hosts-v1')authChanged();};globalThis.addEventListener?.('storage',storageEvent);
@@ -64,8 +134,64 @@
     };
    },removeHost:host=>invalidate(host),
    close(){closed=true;connection?.close();channel?.close();globalThis.removeEventListener?.('storage',storageEvent);listeners.clear();},
-   async clear(){for(const scope of revisions.keys()){bump(scope);if(lifetimes.has(scope))lifetimes.get(scope).active=false;}memory.clear();try{for(let i=storage.length-1;i>=0;i--){const key=storage.key(i);if(key?.startsWith(SEED_PREFIX))storage.removeItem(key);}storage.removeItem(LEGACY);storage.removeItem('krill-mobile-repo-icons-v1');}catch{}const result=await transaction('readwrite',store=>store.clear());return !!result;}
+   async clear(){for(const scope of revisions.keys()){bump(scope);if(lifetimes.has(scope))lifetimes.get(scope).active=false;}memory.clear();try{for(let i=storage.length-1;i>=0;i--){const key=storage.key(i);if(key?.startsWith(SEED_PREFIX))storage.removeItem(key);}storage.removeItem(LEGACY);storage.removeItem('krill-mobile-repo-icons-v1');}catch{}sharedLocalDb.clear();const result=await transaction('readwrite',store=>store.clear());return !!result;}
   };
  }
- M.storage={create,identity,metadata};
+ M.storage={create,createLocalDb,identity,metadata};
+ // Persistent offline send queue with strict zero-duplicate boot recovery.
+ const OUTBOX_KEY='krill-mobile-outbox-v1',OUTBOX_PER_HOST=32,OUTBOX_MAX_HOSTS=8,OUTBOX_MAX_BYTES=32*1024;
+ const outboxByteLen=s=>{const str=String(s||'');if(typeof TextEncoder!=='undefined')return new TextEncoder().encode(str).length;try{return encodeURIComponent(str).replace(/%[0-9A-Fa-f]{2}/g,'x').length;}catch{return str.length*3;}};
+ const outboxId=(seq)=>{const c=globalThis.crypto;if(c?.getRandomValues){const b=new Uint8Array(8);c.getRandomValues(b);return 'ob_'+Array.from(b,x=>x.toString(16).padStart(2,'0')).join('');}return `ob_${Date.now().toString(36)}_${seq}`;};
+ function createOutbox({storage,now=()=>Date.now()}={}){
+  let ls;try{ls=storage??globalThis.localStorage;}catch{ls=null;}
+  let seq=0;const listeners=new Set();let map=new Map();
+  const emit=()=>{for(const fn of listeners)try{fn();}catch{}};
+  const persist=()=>{try{const obj={};for(const [k,list] of map)if(list.length)obj[k]=list;if(Object.keys(obj).length)ls?.setItem(OUTBOX_KEY,JSON.stringify(obj));else ls?.removeItem(OUTBOX_KEY);}catch{}};
+  const load=()=>{
+   map=new Map();let dirty=false;
+   try{
+    const raw=JSON.parse(ls?.getItem(OUTBOX_KEY)||'{}');
+    if(!raw||typeof raw!=='object'||Array.isArray(raw))return;
+    for(const [scopeKey,items] of Object.entries(raw)){
+     if(!Array.isArray(items))continue;
+     const clean=[];
+     for(const it of items.slice(0,OUTBOX_PER_HOST)){
+      if(!it||typeof it.id!=='string'||typeof it.text!=='string'||typeof it.kind!=='string'||typeof it.targetKey!=='string')continue;
+      const st=it.status==='sending'?'failed':(it.status==='failed'?'failed':'queued');
+      const err=it.status==='sending'?'Interrupted while sending. Verify before retrying.':(typeof it.error==='string'?it.error:null);
+      if(it.status==='sending')dirty=true;
+      clean.push({...it,scopeKey,status:st,error:err,createdAt:Number(it.createdAt)||now()});
+     }
+     if(clean.length)map.set(scopeKey,clean);
+    }
+    while(map.size>OUTBOX_MAX_HOSTS){map.delete(map.keys().next().value);dirty=true;}
+   }catch{}
+   if(dirty)persist();
+  };
+  load();
+  const findEntry=id=>{for(const [scopeKey,list] of map){const idx=list.findIndex(e=>e.id===id);if(idx>=0)return {scopeKey,list,idx,item:list[idx]};}return null;};
+  const listAll=scopeKey=>scopeKey?(map.get(scopeKey)||[]).slice():[...map.values()].flat();
+  const list=(scopeKey,targetKey)=>listAll(scopeKey).filter(e=>!targetKey||e.targetKey===targetKey);
+  const enqueue=input=>{
+   const scopeKey=String(input?.scopeKey||''),hostId=String(input?.hostId||''),text=String(input?.text||''),targetKey=String(input?.targetKey||''),kind=input?.kind==='group_send'?'group_send':'chat_prompt';
+   if(!scopeKey||!targetKey||!text.trim())throw Error('Cannot queue empty message');
+   if(outboxByteLen(text)>OUTBOX_MAX_BYTES)throw Error('Offline message exceeds 32 KiB limit.');
+   let arr=map.get(scopeKey);
+   if(!arr){while(map.size>=OUTBOX_MAX_HOSTS)map.delete(map.keys().next().value);arr=[];map.set(scopeKey,arr);}
+   if(arr.length>=OUTBOX_PER_HOST)throw Error('Offline queue is full for this desktop.');
+   const entry={id:outboxId(++seq),scopeKey,hostId,deviceId:input.deviceId||'',kind,targetKey,botId:input.botId||null,sessionId:input.sessionId||null,groupId:input.groupId||null,threadId:input.threadId||null,text,replyMode:input.replyMode||null,replyAudience:input.replyAudience||null,status:'queued',error:null,createdAt:now()};
+   arr.push(entry);persist();emit();return {...entry};
+  };
+  const update=(id,patch)=>{const hit=findEntry(id);if(!hit)return null;Object.assign(hit.item,patch);persist();emit();return {...hit.item};};
+  const remove=id=>{const hit=findEntry(id);if(!hit)return false;hit.list.splice(hit.idx,1);if(!hit.list.length)map.delete(hit.scopeKey);persist();emit();return true;};
+  const retry=id=>{const hit=findEntry(id);if(!hit)return null;hit.item.status='queued';hit.item.error=null;persist();emit();return {...hit.item};};
+  const purgeHost=(hostId,keepScopeKey=null)=>{let changed=false;for(const [k,arr] of [...map]){if(k===keepScopeKey)continue;let h=arr[0]?.hostId;if(!h){try{h=JSON.parse(k)[0];}catch{}}if(h===hostId){map.delete(k);changed=true;}}if(changed){persist();emit();}return changed;};
+  const purgeScope=scopeKey=>{if(map.delete(scopeKey)){persist();emit();return true;}return false;};
+  const hasSending=()=>{for(const arr of map.values())if(arr.some(e=>e.status==='sending'))return true;return false;};
+  const nextReady=(scopeKey,skip)=>{const arr=map.get(scopeKey)||[],blocked=new Set();const ordered=arr.slice().sort((a,b)=>a.createdAt-b.createdAt);for(const e of ordered){if(e.status==='sending'||e.status==='failed'||(skip&&skip(e))){blocked.add(e.targetKey);continue;}if(e.status==='queued'&&!blocked.has(e.targetKey))return {...e};}return null;};
+  const hostScopes=hostId=>{const out=[];for(const [k,arr] of map){let h=arr[0]?.hostId;if(!h){try{h=JSON.parse(k)[0];}catch{}}if(h===hostId)out.push(k);}return out;};
+  return {KEY:OUTBOX_KEY,createOutbox,list,listAll,hostScopes,enqueue,update,remove,retry,purgeHost,purgeScope,hasSending,nextReady,reload:load,onChange(fn){listeners.add(fn);return ()=>listeners.delete(fn);}};
+ }
+ M.outbox=createOutbox();
+ M.createOutbox=createOutbox;
 })();

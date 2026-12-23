@@ -128,27 +128,30 @@ if (["default", "opus", "sonnet", "haiku", "fable"].includes(stripped))
 return titleWord(stripped);
 return stripped;
 }
+const IMG_RE = /\.(?:png|jpe?g|gif|webp|bmp|svg|avif|heic|heif|ico)(?:[?#].*)?$/i;
+const isImgRef = (p) => M.isImagePath ? M.isImagePath(p) : IMG_RE.test(String(p || ""));
+const decUri = (h) => { const [r, f] = String(h || "").replace(/^file:\/\/(?:localhost)?/i, "").split("#"); let d = r; try { d = decodeURIComponent(r); } catch {} return [d, f && /^L\d+(?:-L?\d+)?/i.test(f) ? `#${f}` : "", d.split(/[\\/]/).filter(Boolean).pop() || d]; };
+const imgAria = (o, l) => `${o?.t ? o.t("View image") : "View image"}: ${l}`;
+function makeImageTrigger(el, src, alt, o) {
+const [d, , base] = decUri(src), l = String(alt || "").trim() || base, b = el("button", undefined, "chat-md-image-trigger"), g = svgIcon("image");
+b.type = "button"; b.setAttribute("title", d); b.setAttribute("aria-label", imgAria(o, l));
+if (g) b.append(g); b.append(el("span", l));
+b.addEventListener("click", () => o?.onImageChip ? o.onImageChip(d, base) : M.openImageViewer ? M.openImageViewer({ path: d, name: base }) : o?.onFileChip?.(d, d));
+return b;
+}
 function makeFileChip(el, rawHref, label, richOpts) {
-const [rawPath, hashPart] = rawHref.replace(/^file:\/\/(?:localhost)?/i, "").split("#");
-let decoded = rawPath;
-try { decoded = decodeURIComponent(rawPath); } catch {}
-const base = decoded.split(/[\\/]/).filter(Boolean).pop() || decoded;
-const lineBadge = hashPart && /^L\d+(?:-L?\d+)?/i.test(hashPart) ? `#${hashPart}` : "";
-const cleanLabel = label && !/^file:\/\//i.test(label) ? (lineBadge && !label.includes("#") ? `${label}${lineBadge}` : label) : `${base}${lineBadge}`;
-const chip = el("span", cleanLabel, "chat-file-chip");
-chip.setAttribute("role", "button");
-chip.setAttribute("title", `${decoded}${lineBadge}`);
+const [decoded, lineBadge, base] = decUri(rawHref), isImg = isImgRef(decoded),
+cleanLabel = label && !/^file:\/\//i.test(label) ? (lineBadge && !label.includes("#") ? `${label}${lineBadge}` : label) : `${base}${lineBadge}`,
+chip = el("span", cleanLabel, isImg ? "chat-file-chip chat-file-chip-image" : "chat-file-chip");
+chip.setAttribute("role", "button"); chip.setAttribute("title", `${decoded}${lineBadge}`);
+if (isImg) { chip.setAttribute("aria-label", imgAria(richOpts, cleanLabel)); const g = svgIcon("image"); if (g) chip.insertBefore(g, chip.children?.[0] || null); }
 chip.tabIndex = 0;
-const copyPath = () => {
-if (richOpts?.onFileChip) { richOpts.onFileChip(`${decoded}${lineBadge}`, decoded); return; }
-try { globalThis.navigator?.clipboard?.writeText?.(`${decoded}${lineBadge}`); } catch {}
-};
-chip.addEventListener("click", copyPath);
-chip.addEventListener("keydown", (e) => {
-if (e.key === "Enter" || e.key === " ") { e.preventDefault(); copyPath(); }
-});
+const act = () => isImg && richOpts?.onImageChip ? richOpts.onImageChip(decoded, base) : richOpts?.onFileChip ? richOpts.onFileChip(`${decoded}${lineBadge}`, decoded) : isImg && M.openImageViewer ? M.openImageViewer({ path: decoded, name: base }) : (() => { try { globalThis.navigator?.clipboard?.writeText?.(`${decoded}${lineBadge}`); } catch {} })();
+chip.addEventListener("click", act);
+chip.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); act(); } });
 return chip;
 }
+const isLocalImgSrc = (s) => /^file:\/\//i.test(s = String(s || "").trim()) || Boolean(s) && !(/^[a-z][a-z0-9+.-]*:/i.test(s) && !/^[a-z]:[\\/]/i.test(s));
 // Build inline formatting with text nodes/elements only; transcript HTML never becomes markup.
 function renderInline(el, parent, text, depth = 0, richOpts = null) {
 if (depth >= 8) {
@@ -156,12 +159,12 @@ parent.append(el("span", text));
 return;
 }
 const tokens =
-/\\([\\`*_~[\]])|(`+)(.*?)\2(?!`)|(\*\*|__|~~|\*)(?=\S)(.+?\S|\S)\4|(?<![A-Za-z0-9_])_(?=\S)(.+?\S|\S)_(?![A-Za-z0-9_])|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|(file:\/\/[^\s<>)\]]+)/gi;
+/\\([\\`*_~[\]])|(`+)(.*?)\2(?!`)|(\*\*|__|~~|\*)(?=\S)(.+?\S|\S)\4|(?<![A-Za-z0-9_])_(?=\S)(.+?\S|\S)_(?![A-Za-z0-9_])|!\[([^\]\n]*)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|(file:\/\/[^\s<>)\]]+)|<(https?:\/\/[^\s<>]+)>|(https?:\/\/[^\s<>"'`\u3000-\u303f\uff00-\uffef]+)/gi;
 let end = 0;
 for (const match of text.matchAll(tokens)) {
 if (match.index > end)
 parent.append(el("span", text.slice(end, match.index)));
-const [, escaped, ticks, code, mark, body, ubody, label, href, bareFile] = match;
+const [, escaped, ticks, code, mark, body, ubody, imgAlt, imgSrc, label, href, bareFile, angleUrl, bareUrl] = match;
 let trailing = "";
 if (escaped) parent.append(el("span", escaped));
 else if (ticks) parent.append(el("code", code, "chat-inline-code"));
@@ -171,6 +174,19 @@ mark === "~~" ? "del" : mark === "**" || mark === "__" ? "strong" : "em",
 node = el(tag);
 renderInline(el, node, ubody ?? body, depth + 1, richOpts);
 parent.append(node);
+} else if (imgSrc !== undefined) {
+if (isLocalImgSrc(imgSrc)) {
+parent.append(makeImageTrigger(el, imgSrc, imgAlt, richOpts));
+} else if (/^https?:\/\//i.test(imgSrc)) {
+const node = el("a");
+node.setAttribute("href", imgSrc);
+node.setAttribute("target", "_blank");
+node.setAttribute("rel", "noopener noreferrer");
+node.append(el("span", imgAlt || imgSrc));
+parent.append(node);
+} else {
+parent.append(el("span", match[0]));
+}
 } else if (bareFile) {
 let cleanHref = bareFile;
 while (cleanHref.length > 7 && /[.,;:!?]$/.test(cleanHref)) {
@@ -179,6 +195,43 @@ cleanHref = cleanHref.slice(0, -1);
 }
 parent.append(makeFileChip(el, cleanHref, "", richOpts));
 if (trailing) parent.append(el("span", trailing));
+} else if (angleUrl || bareUrl) {
+let cleanHref = angleUrl || bareUrl;
+if (bareUrl) {
+while (cleanHref.length > 8) {
+const last = cleanHref.slice(-1);
+if (/[.,;:!?]/.test(last)) {
+trailing = last + trailing;
+cleanHref = cleanHref.slice(0, -1);
+continue;
+}
+if (last === ")" || last === "]" || last === "}" || last === ">") {
+const openChar = last === ")" ? "(" : last === "]" ? "[" : last === "}" ? "{" : "<";
+let openCount = 0;
+let closeCount = 0;
+for (const ch of cleanHref) {
+if (ch === openChar) openCount++;
+else if (ch === last) closeCount++;
+}
+if (closeCount > openCount) {
+trailing = last + trailing;
+cleanHref = cleanHref.slice(0, -1);
+continue;
+}
+}
+break;
+}
+}
+if (/^https?:\/\//i.test(cleanHref)) {
+const node = el("a", cleanHref, "chat-link");
+node.setAttribute("href", cleanHref);
+node.setAttribute("target", "_blank");
+node.setAttribute("rel", "noopener noreferrer");
+parent.append(node);
+if (trailing) parent.append(el("span", trailing));
+} else {
+parent.append(el("span", match[0]));
+}
 } else if (/^(https?:\/\/|mailto:)/i.test(href)) {
 const node = el("a");
 node.setAttribute("href", href);
@@ -195,6 +248,11 @@ if (end < text.length) parent.append(el("span", text.slice(end)));
 }
 const SVG_NS = "http://www.w3.org/2000/svg";
 const CHAT_SVG_SHAPES = {
+image: [
+{ tag: "rect", x: "3", y: "3", width: "18", height: "18", rx: "2", ry: "2" },
+{ tag: "circle", cx: "9", cy: "9", r: "1.5" },
+{ tag: "path", d: "m21 15-5-5L5 21" },
+],
 stop: [{ tag: "rect", x: "6", y: "6", width: "12", height: "12", rx: "2" }],
 textWrap: [
 { tag: "path", d: "m16 16-3 3 3 3" },
@@ -863,11 +921,51 @@ rest = rest.slice(0, -BOT_QUIET_MARKER.length).trimEnd();
 }
 return rest.trim() ? rest : "";
 }
+function extractChatSuggestions(raw) {
+const lines = String(raw || "").split(/\r?\n/);
+const kept = [];
+const chips = [];
+const seen = new Set();
+let inBlock = false;
+for (const line of lines) {
+const trimmed = line.trim();
+if (/^```suggestions\s*$/i.test(trimmed)) {
+inBlock = true;
+continue;
+}
+if (inBlock) {
+if (/^```\s*$/.test(trimmed)) {
+inBlock = false;
+continue;
+}
+const item = trimmed.replace(/^[-*•]\s+/, "").trim();
+if (item && !seen.has(item.toLowerCase()) && chips.length < 3) {
+seen.add(item.toLowerCase());
+chips.push(item);
+}
+continue;
+}
+const htmlMatch = trimmed.match(/^<!--\s*suggestion\s*:\s*(.+?)\s*-->$/i);
+const brkMatch = !htmlMatch ? trimmed.match(/^\[suggestion\s*:\s*(.+?)\]$/i) : null;
+const found = htmlMatch?.[1] || brkMatch?.[1];
+if (found) {
+const val = found.trim();
+if (val && !seen.has(val.toLowerCase()) && chips.length < 3) {
+seen.add(val.toLowerCase());
+chips.push(val);
+}
+continue;
+}
+kept.push(line);
+}
+return { cleanText: kept.join("\n").trimEnd(), chips };
+}
 function assistantDisplayText(item) {
 const raw = String(item?.text ?? "");
 if ((item?.kind || "assistant") !== "assistant") return raw;
 const stripped = stripQuietMarker(raw);
-return stripped === null ? raw : stripped;
+const base = stripped === null ? raw : stripped;
+return extractChatSuggestions(base).cleanText;
 }
 function isPureQuietAssistant(item) {
 return (
@@ -1056,6 +1154,59 @@ items: [],
 agent: "",
 bound: false,
 };
+const resolveChatDbScope = () => {
+const conns = typeof ctx.getConnections === "function" ? ctx.getConnections() : [];
+const activeConn = conns.find((h) => h?.active) || conns[0];
+const scope = typeof activeConn?.cacheScope === "string" && activeConn.cacheScope ? activeConn.cacheScope : null;
+return scope && activeConn?.id ? { hostId: activeConn.id, scope } : null;
+};
+const hydrateEntryFromLocalDb = (snap) => {
+if (!snap || entry.loaded || entry.items.length || !Array.isArray(snap.items) || !snap.items.length) return false;
+entry.items = snap.items.slice(-40).map((it) => ({
+...it,
+_retainedBytes: it._retainedBytes || JSON.stringify(it).length * 2,
+}));
+entry.retainedBytes = entry.items.reduce((sum, it) => sum + (it._retainedBytes || 0), 0);
+entry.offset = typeof snap.offset === "number" ? snap.offset : 0;
+entry.generation = snap.generation || "";
+entry.agent = snap.agent || "";
+entry.bound = Boolean(snap.bound);
+entry.initialized = Boolean(snap.bound);
+entry.loaded = true;
+if (typeof snap.clearedAtMs === "number") entry.clearedAtMs = snap.clearedAtMs;
+if (Array.isArray(snap.botNotes)) {
+entry.botNotes = snap.botNotes;
+entry.botNotesSig = JSON.stringify(snap.botNotes);
+}
+if (Array.isArray(snap.pages)) entry.pages = snap.pages.slice(-2);
+return true;
+};
+const persistEntryToLocalDb = () => {
+const sc = resolveChatDbScope();
+if (!sc || !M.localDb || !entry.bound || !entry.loaded) return;
+const tail = entry.items.slice(-40).map((it) => {
+const copy = { ...it };
+delete copy._retainedBytes;
+if (typeof copy.text === "string" && copy.text.length > 12000) copy.text = copy.text.slice(0, 12000);
+return copy;
+});
+M.localDb.set(sc.hostId, sc.scope, "chat", String(sessionId), {
+items: tail,
+offset: entry.offset || 0,
+generation: entry.generation || "",
+agent: entry.agent || "",
+bound: true,
+clearedAtMs: entry.clearedAtMs,
+botNotes: Array.isArray(entry.botNotes) ? entry.botNotes.slice(-20) : [],
+pages: Array.isArray(entry.pages) ? entry.pages.slice(-2) : [],
+at: Date.now(),
+});
+};
+const dbScope = resolveChatDbScope();
+if (dbScope && M.localDb && !entry.loaded && !entry.items.length) {
+const dbHit = M.localDb.get(dbScope.hostId, dbScope.scope, "chat", String(sessionId));
+hydrateEntryFromLocalDb(dbHit);
+}
 entry.pages ||= [];
 entry.photoVersion ||= 0;
 entry.attachments ||= entry.photo ? [entry.photo] : [];
@@ -1074,11 +1225,6 @@ statusLine.setAttribute("role", "status");
 statusLine.setAttribute("aria-live", "polite");
 statusLine.append(statusBadge, statusText);
 const history = el("div", undefined, "chat-actions chat-history");
-const earlierBtn = button(
-t("Load earlier messages"),
-() => run(loadEarlier),
-"ghost small",
-);
 function returnToLatest(opts = {}) {
 if (!active()) return;
 followLatest(opts);
@@ -1086,7 +1232,7 @@ renderItems();
 pollNow();
 }
 const latestBtn = button(t("Back to latest"), () => returnToLatest(), "ghost small");
-history.append(earlierBtn, latestBtn);
+history.append(latestBtn);
 const jumpBtn = button(
 t("Jump to latest"),
 () => {
@@ -1456,15 +1602,19 @@ const threshold = historyThreshold();
 if (top > threshold) {
 autoBlocked = null;
 earlierQueued = false;
-} else if (upward && !following && !earlierPending) {
+} else if (upward && !following) {
 earlierQueued = true;
-drainEarlier();
+if (!earlierPending) drainEarlier();
 }
 });
 let touchStartX = null, touchStartY = null, touchHistory = false, wheelAt = -Infinity;
 function earlierGesture() {
-if (!capability("chat_tail") || !canReadEarlier() || feed.scrollHeight > feed.clientHeight + 1) return;
-following = false; syncLiveCardVisibility(); fillPages = 0; autoBlocked = null; earlierQueued = true; drainEarlier();
+if (!canReadEarlier()) return;
+const unscrollable = feed.scrollHeight <= feed.clientHeight + 1;
+if (!unscrollable && (feed.scrollTop || 0) > 2) return;
+if (!earlierPage()) return;
+following = false; syncLiveCardVisibility(); fillPages = 0; autoBlocked = null; earlierQueued = true;
+if (!earlierPending) drainEarlier();
 }
 feed.addEventListener("touchstart", e => {markUserScroll(); if (e.touches && e.touches.length !== 1) {touchStartX = touchStartY = null; return;} touchStartX = e.touches?.[0]?.clientX ?? null; touchStartY = e.touches?.[0]?.clientY ?? null; touchHistory = false;}, {passive:true});
 feed.addEventListener("touchmove", e => {markUserScroll(); if (e.touches && e.touches.length !== 1) {touchStartX = touchStartY = null; return;} if (touchStartY !== null && !touchHistory) {const dy = (e.touches?.[0]?.clientY ?? touchStartY) - touchStartY, dx = touchStartX !== null ? Math.abs((e.touches?.[0]?.clientX ?? touchStartX) - touchStartX) : 0; if (dy > 12 && dy > dx) {touchHistory = true; earlierGesture();}}}, {passive:true});
@@ -2704,9 +2854,13 @@ sizeInput();
 dispatchPrompt({ text: "/clear", photos: [], steer: false, fromDraft: true });
 return;
 }
+const before = input.value.slice(0, token.start),
+after = input.value.slice(token.end),
+lead = token.start > 0 && !/\s$/.test(before) ? " " : "",
+trail = /^\s/.test(after) ? "" : " ";
 input.selectionStart = token.start;
 input.selectionEnd = token.end;
-insertText(choice.text + " ");
+insertText(lead + choice.text + trail);
 }
 input.setAttribute("aria-controls", choiceList.id);
 input.setAttribute("aria-haspopup", "listbox");
@@ -2884,7 +3038,7 @@ id: item.id,
 group: "models",
 current: isCurrent,
 label:
-isCurrent && matchesStatus && agent === "claude" && status?.model
+isCurrent && matchesStatus && agent === "claude" && status?.model && (!item.label || !/\d/.test(item.label))
 ? fullModel(status.model)
 : label,
 efforts: effortSupported
@@ -2961,7 +3115,7 @@ label: t(EFFORT_LABELS.get(eff) || eff),
 }
 return items;
 }
-function paintModelSheetError(message) {
+function paintModelSheetError(message, restartInfo = null) {
 if (picker?.kind !== "models" || suggestions.hidden) return;
 const items = modelSheetState ? buildModelSheetItems(modelSheetState) : choices;
 paintChoices(items.length ? items : [], message);
@@ -2969,6 +3123,14 @@ for (const child of Array.from(modelDialog.children || [])) {
 if (String(child.className || "").includes("chat-picker-note")) {
 child.className = "danger chat-picker-note";
 }
+}
+if (restartInfo && typeof opts.onRestartBotSession === "function") {
+const btn = button(t("Restart session"), () => {
+closeSuggestions();
+Promise.resolve(opts.onRestartBotSession(restartInfo)).catch(() => {});
+}, "secondary small");
+btn.dataset.restartBotSession = "true";
+modelDialog.append(btn);
 }
 }
 async function applyModel(choice, effort, applyOpts = {}) {
@@ -3140,7 +3302,11 @@ silentSync: true,
 } else if (active() && version === suggestVersion) {
 if (prevSheetState) modelSheetState = prevSheetState;
 queuedEffort = null;
-paintModelSheetError(t(result?.reason || "Model change was not confirmed."));
+const restartInfo =
+result?.restart_required === true && botSession && typeof opts.onRestartBotSession === "function"
+? { requestedModel: result.requested_model || null }
+: null;
+paintModelSheetError(t(result?.reason || "Model change was not confirmed."), restartInfo);
 }
 } catch (error) {
 if (
@@ -3180,6 +3346,9 @@ void applyModel(activeModelChoice, followEffort, { effortOnly: true });
 } else {
 void applyModel(null, followEffort, { modelHint: followModelId, botFallback });
 }
+} else if (!entry.modelPending) {
+if (!disposed) flushQueued();
+ctx.flushOutbox?.();
 }
 }
 }
@@ -3427,14 +3596,28 @@ if (wrapped) pre.dataset.wrapped = "true";
 else delete pre.dataset.wrapped;
 }
 }
+function copyChatPath(target) {
+run(async () => {
+await writeClipboardText(el, t, target);
+if (!disposed) ctx.toast?.(t("Path copied"));
+});
+}
+function openChatImage(path, name) {
+if (!M.openImageViewer) return false;
+const sid = +sessionId;
+const hostId = resolveChatDbScope()?.hostId || (ctx.getConnections?.() || []).find((h) => h?.active)?.id || null;
+M.openImageViewer({ path, name: name || String(path || "").split(/[\\/]/).filter(Boolean).pop() || undefined, sessionId: Number.isSafeInteger(sid) && sid > 0 ? sid : undefined, hostId, rpc: (req) => ctx.rpc(req) });
+return true;
+}
 function richOptsFor(key) {
 return {
 t,
+onImageChip: (path, name) => {
+if (!openChatImage(path, name)) copyChatPath(path || name);
+},
 onFileChip: (label, path) => {
-run(async () => {
-await writeClipboardText(el, t, path || label);
-if (!disposed) ctx.toast?.(t("Path copied"));
-});
+const target = path || label;
+if (!isImgRef(target) || !openChatImage(target)) copyChatPath(target);
 },
 renderCodeWrap: (block, pre) => {
 const wrapKey = `code-wrap:${key}:${block.blockIndex}`,
@@ -3689,8 +3872,7 @@ else sendBtn.textContent = label;
 }
 sendBtn.disabled = stopMode
 ? stopDisabled()
-: !!entry.modelPending ||
-!!liveQuestion ||
+: !!liveQuestion ||
 entry.sending ||
 hasBusyOrErr;
 const showWorkingDraft = working && hasDraft;
@@ -3710,17 +3892,52 @@ queueBtn.disabled = queueDisabled;
 steerBtn.disabled = steerDisabled;
 if (prevWorkingHidden !== workingActions.hidden) syncComposerHeight();
 }
+const outboxScopeKey = () => ctx.outboxScope?.() || null;
+let resolvedBotId = opts.botId || null;
+const outboxTargetKey = () => (resolvedBotId || opts.botId ? `bot:${resolvedBotId || opts.botId}:${sessionId}` : `session:${sessionId}`);
+const unsubOutbox = M.outbox?.onChange?.(() => { if (!disposed) renderQueuedStrip(); });
 function renderQueuedStrip() {
 const items = entry.queuedPrompts || [];
+const outboxItems = M.outbox && outboxScopeKey() ? M.outbox.list(outboxScopeKey(), outboxTargetKey()) : [];
 queuedStrip.replaceChildren();
-queuedStrip.hidden = !items.length;
-if (!items.length) return;
+queuedStrip.hidden = !items.length && !outboxItems.length;
+if (!items.length && !outboxItems.length) return;
 const workingNow = isWorkingSession();
 const sendDisabled =
 entry.sending ||
 !!liveQuestion ||
 !!entry.modelPending ||
 state.connection?.phase !== "ready";
+for (const ob of outboxItems) {
+const row = el("div", undefined, `chat-queued-item outbox-item is-${ob.status}`);
+const copy = el("div", undefined, "outbox-copy");
+const pill = el("span", t(ob.status === "sending" ? "Sending…" : ob.status === "failed" ? "Failed" : "Queued offline"), `bot-status-pill ${ob.status === "failed" ? "blocked" : ob.status === "sending" ? "working" : "unknown"}`);
+const label = el("span", String(ob.text || "").trim(), "chat-queued-label");
+const top = el("div", undefined, "outbox-top");
+top.append(pill, label);
+copy.append(top);
+if (ob.status === "failed" && ob.error) copy.append(el("small", ob.error, "account-error"));
+const rowActions = el("div", undefined, "chat-queued-actions");
+if (ob.status === "failed") {
+rowActions.append(button(t("Retry"), () => M.outbox.retry(ob.id), "ghost small"));
+}
+if (ob.status !== "sending") {
+rowActions.append(button(t("Edit"), () => {
+M.outbox.remove(ob.id);
+entry.draftVersion = (entry.draftVersion || 0) + 1;
+input.value = ob.text || "";
+if (input.value) drafts.set(sessionId, input.value);
+else drafts.delete(sessionId);
+saveDrafts();
+sizeInput();
+updateComposer();
+input.focus?.();
+}, "ghost small"));
+rowActions.append(button(t("Cancel"), () => M.outbox.remove(ob.id), "ghost small"));
+}
+row.append(copy, rowActions);
+queuedStrip.append(row);
+}
 for (const [idx, item] of items.entries()) {
 const firstAtt = item.attachments?.[0] || item.photo,
 row = el("div", undefined, "chat-queued-item"),
@@ -3881,7 +4098,6 @@ Array.isArray(photos) && photos.length ? photos : photo ? [photo] : [];
 if (
 !active() ||
 liveQuestion ||
-entry.modelPending ||
 entry.sending ||
 attList.some((a) => a.status === "pending" || a.status === "error")
 )
@@ -3893,10 +4109,68 @@ text.trim() === "/model" &&
 !attList.length &&
 capability("composer_models")
 ) {
+if (entry.modelPending) return;
 openModelCommand(0, text.length);
 return;
 }
 if (!String(text || "").trim() && !attList.length) return;
+if (entry.modelPending) {
+if (!fromDraft) return;
+if (!(entry.queuedPrompts?.length > 0)) entry.queuePaused = false;
+entry.queuedPrompts ||= [];
+entry.queuedPrompts.push({
+id: ++queueSeq,
+text,
+attachments: attList.slice(),
+photo: attList[0] || null,
+});
+entry.draftVersion = (entry.draftVersion || 0) + 1;
+input.value = "";
+drafts.delete(sessionId);
+saveDrafts();
+if (attList.length) {
+entry.photoVersion++;
+entry.attachments = [];
+syncEntryPhoto();
+}
+closeSuggestions();
+sizeInput();
+updateComposer();
+ctx.toast?.(t("Queued — will send once model change finishes."));
+return;
+}
+const trimmedText = String(text || "").trim();
+if (
+!attList.length &&
+trimmedText &&
+(state.connection?.phase !== "ready" || state.cached) &&
+M.outbox &&
+outboxScopeKey()
+) {
+try {
+M.outbox.enqueue({
+scopeKey: outboxScopeKey(),
+hostId: ctx.activeHostId?.() || "",
+deviceId: ctx.activeDeviceId?.() || "",
+kind: "chat_prompt",
+targetKey: outboxTargetKey(),
+botId: resolvedBotId || opts.botId || null,
+sessionId,
+text,
+});
+entry.draftVersion = (entry.draftVersion || 0) + 1;
+input.value = "";
+drafts.delete(sessionId);
+saveDrafts();
+closeSuggestions();
+sizeInput();
+updateComposer();
+ctx.toast?.(t("Queued offline — will send when reconnected."));
+} catch (err) {
+ctx.error?.(err);
+}
+return;
+}
 const hadLive = !!entry.live;
 followLatest({ preserveHistory: true });
 const photoAtts = attList.filter((a) => !isFileAttachment(a));
@@ -5720,19 +5994,8 @@ tailBefore = node;
 }
 }
 function syncHistoryControls() {
-const first = entry.items[0];
-const start = first?._pageStart || 0;
-earlierBtn.hidden =
-!(entry.pages.findIndex((page) => page.start === start) > 0) &&
-!first?._clipped &&
-!(first && start > 0);
-earlierBtn.disabled = earlierPending;
-latestBtn.hidden =
-!entry.live &&
-!earlierPending &&
-!failedEarlier &&
-!entry.latestRecovery;
-history.hidden = earlierBtn.hidden && latestBtn.hidden;
+latestBtn.hidden = !failedEarlier && !entry.latestRecovery;
+history.hidden = latestBtn.hidden;
 }
 function renderItems(appendFrom, renderOpts) {
 const anchor =
@@ -6124,6 +6387,7 @@ renderedItems = entry.items;
 if (
 !entry.items.some((item) => !isPureQuietAssistant(item)) &&
 !botNoteCards.size &&
+!(entry.parallelTurns && entry.parallelTurns.length) &&
 entry.loaded &&
 !optimisticText()
 ) {
@@ -6212,12 +6476,21 @@ const attRow = el("div", undefined, "chat-user-attachments");
 let imgNum = 0;
 for (const rawPath of attPaths) {
 const base = rawPath.split(/[\\/]/).filter(Boolean).pop() || rawPath,
-isImg = /\.(?:png|jpe?g|gif|webp|bmp|heic|heif|svg)$/i.test(base),
+isImg = isImgRef(base),
 isMobileHashImg = isImg && /^mobile-[0-9a-f]{24,}\.[a-z0-9]+$/i.test(base),
 label = isImg ? (isMobileHashImg ? t("Photo #{0}", ++imgNum) : `#${++imgNum} ${base}`) : base,
-chip = el("span", label, "chat-file-chip chat-user-attachment-chip");
+chip = el(isImg ? "button" : "span", label, isImg ? "chat-file-chip chat-user-attachment-chip chat-file-chip-image" : "chat-file-chip chat-user-attachment-chip");
 chip.setAttribute("title", rawPath);
 chip.dataset.attachmentPath = rawPath;
+if (isImg) {
+chip.type = "button";
+chip.setAttribute("aria-label", imgAria(richOpts, label));
+const glyph = svgIcon("image");
+if (glyph) chip.insertBefore(glyph, chip.children?.[0] || null);
+chip.addEventListener("click", () => {
+if (!openChatImage(rawPath, base)) copyChatPath(rawPath);
+});
+}
 attRow.append(chip);
 }
 bubble.append(attRow);
@@ -7155,6 +7428,21 @@ res,
 if (typeof res.session_state === "string" && res.session_state) {
 applyAuthoritativeSessionState(res.session_state);
 }
+if (typeof res.is_bot_home === "boolean") {
+entry.isBotHome = res.is_bot_home;
+}
+if (typeof res.parallel_turns_enabled === "boolean") {
+entry.parallelTurnsEnabled = res.parallel_turns_enabled;
+}
+let parallelTurnsChanged = false;
+if (Array.isArray(res.parallel_turns)) {
+const pSig = JSON.stringify(res.parallel_turns);
+if (pSig !== (entry.parallelTurnsSig || "")) {
+entry.parallelTurnsSig = pSig;
+mergeServerParallelTurns(res.parallel_turns);
+parallelTurnsChanged = true;
+}
+}
 let botNotesChanged = false;
 if (Array.isArray(res.bot_notes)) {
 const sig = JSON.stringify(res.bot_notes);
@@ -7240,6 +7528,9 @@ const firstUnread = entry.items.find(
 );
 if (firstUnread) entry.unreadFromId ||= firstUnread.id;
 }
+if (typeof res.bot_id === "string" && res.bot_id) {
+resolvedBotId = res.bot_id;
+}
 if (typeof res.next_offset === "number") entry.offset = res.next_offset;
 if (fromPush && subscribed) {
 subscribedOffset = entry.offset;
@@ -7254,6 +7545,7 @@ entry.items.length !== before ||
 trimmed ||
 metaChanged ||
 botNotesChanged ||
+parallelTurnsChanged ||
 !wasLoaded ||
 (reset && (hadItems || !renderedItems))
 )
@@ -7261,6 +7553,7 @@ renderItems(!reset && !trimmed && !reconciled ? before : undefined);
 updateStatus();
 restoreReader(anchor);
 pruneCache(state);
+persistEntryToLocalDb();
 refreshStatus(
 incoming.some(
 (item) => item.kind === "permission" || item.kind === "question",
@@ -7312,6 +7605,10 @@ entry.initialized = false;
 entry.loaded = true;
 entry.latestRecovery = false;
 if (!keepProgress) entry.progress = null;
+{
+const sc = resolveChatDbScope();
+if (sc && M.localDb) M.localDb.del(sc.hostId, sc.scope, "chat", String(sessionId));
+}
 subscribed = false;
 subscribedOffset = null;
 subscribedConn = null;
@@ -7726,7 +8023,11 @@ if (!rendered) {
 syncHistoryControls();
 syncJumpButton();
 }
-if (epoch === earlierEpoch && loaded) {prefetchEarlier(); fillHistory();}
+if (epoch === earlierEpoch && loaded) {
+prefetchEarlier();
+fillHistory();
+if (earlierQueued && !earlierPending) drainEarlier();
+}
 if (epoch !== earlierEpoch && canReadEarlier() && !entry.live)
 pollNow();
 }
@@ -7777,6 +8078,16 @@ active();
 renderItems();
 updateStatus();
 updateComposer();
+if (dbScope && M.localDb && !entry.loaded && !entry.items.length) {
+M.localDb.ready(dbScope.hostId, dbScope.scope).then(() => {
+if (disposed || entry.loaded || entry.items.length) return;
+const lateHit = M.localDb.get(dbScope.hostId, dbScope.scope, "chat", String(sessionId));
+if (hydrateEntryFromLocalDb(lateHit)) {
+renderItems();
+updateStatus();
+}
+}).catch(() => {});
+}
 pollNow(true);
 refreshStatus();
 schedule();
@@ -7786,6 +8097,7 @@ pollNow,
 refreshStatus,
 setQuestion,
 openQuestion,
+setBotItems(_nextItems) {},
 setVisible(next) {
 const changed = visible !== !!next;
 visible = !!next;
@@ -7819,6 +8131,7 @@ closeSuggestions();
 discovery.clear();
 discovering.clear();
 disposed = true;
+unsubOutbox?.();
 pushHandlers.delete(handlePush);
 if (subscribed) {
 subscribed = false;

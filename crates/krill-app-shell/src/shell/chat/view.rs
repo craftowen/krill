@@ -72,18 +72,18 @@ fn render_diff_block(palette: &ui::Palette, text: &str) -> AnyElement {
         .into_any_element()
 }
 
-struct SegmentStyle<'a> {
-    pane: super::super::PaneId,
-    session: SessionId,
-    key: &'a ChatKey,
-    abs_idx: usize,
-    markdown: bool,
-    stream_fade: bool,
-    full_width: bool,
-    text_size: gpui::Rems,
-    text_color: gpui::Hsla,
-    epoch: u64,
-    palette: &'a ui::Palette,
+pub(super) struct SegmentStyle<'a> {
+    pub(super) pane: super::super::PaneId,
+    pub(super) session: SessionId,
+    pub(super) key: &'a ChatKey,
+    pub(super) abs_idx: usize,
+    pub(super) markdown: bool,
+    pub(super) stream_fade: bool,
+    pub(super) full_width: bool,
+    pub(super) text_size: gpui::Rems,
+    pub(super) text_color: gpui::Hsla,
+    pub(super) epoch: u64,
+    pub(super) palette: &'a ui::Palette,
 }
 
 impl Shell {
@@ -188,7 +188,7 @@ impl Shell {
     }
 
     #[inline(never)]
-    fn append_chat_segments<T: gpui::ParentElement>(
+    pub(super) fn append_chat_segments<T: gpui::ParentElement>(
         &mut self,
         mut container: T,
         text: &str,
@@ -211,6 +211,7 @@ impl Shell {
         let log = self.chat.logs.get(style.key);
         let compact = style.markdown
             && !style.stream_fade
+            && self.chat_bot(style.key).is_none()
             && !self.chat.finds.contains_key(style.key)
             && log.is_some_and(|l| {
                 !l.detailed_view
@@ -1597,6 +1598,7 @@ impl Shell {
             && empty_draft
             && turn_settled
             && !has_pending_prompts
+            && self.chat_bot(&key).is_none()
             && krill_app_core::settings::native_chat_prompt_suggestions(cx))
         .then(|| self.render_suggestion_chips(pane, &key, abs_idx, palette, cx))
         .flatten();
@@ -8378,6 +8380,8 @@ mod view_regression_tests {
             created_at_ms: 1_700_000_000_000,
             kind,
             last_error: None,
+            last_message: None,
+            last_activity_at_ms: 0,
         }
     }
 

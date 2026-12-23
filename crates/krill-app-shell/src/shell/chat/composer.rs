@@ -203,6 +203,22 @@ pub(super) fn model_is_selected(active: Option<&str>, id: &str) -> bool {
     active.is_some_and(|active| active == id || active.starts_with(&format!("claude-{id}-")))
 }
 
+pub(super) fn has_exact_model_match(active: Option<&str>, models: &[ComposerModelItem]) -> bool {
+    active.is_some_and(|active| models.iter().any(|item| item.id == active))
+}
+
+pub(super) fn model_choice_is_selected(
+    active: Option<&str>,
+    id: &str,
+    has_exact_match: bool,
+) -> bool {
+    if has_exact_match {
+        active == Some(id)
+    } else {
+        model_is_selected(active, id)
+    }
+}
+
 /// Maps backend English composer status reasons and apply errors to concise localized 1-line
 /// Korean/English copy (`CHAT-10`, `CHAT-11`). Never leaks raw English strings into the popover.
 pub(super) fn localize_composer_notice(raw: Option<&str>, supported: bool) -> Option<SharedString> {
@@ -503,8 +519,33 @@ impl Shell {
                     },
                 );
             let active_model = effective_model.map(str::to_owned);
+            let picker_agent = self.chat_agent_id(key, cx);
+            let (all_picker_models, _) = resolved_composer_choices(&picker_agent, meta);
+            let has_exact_match =
+                has_exact_model_match(active_model.as_deref(), &all_picker_models)
+                    || has_exact_model_match(active_model.as_deref(), &filtered_models);
             let active_effort = effective_effort.map(str::to_owned);
             let has_apply_error = meta.is_some_and(|m| m.apply_error.is_some());
+            let restart_action = meta.filter(|m| m.restart_required).and_then(|m| {
+                let (host, sid) = key;
+                let unpaused_bot = self
+                    .sidebar_bots
+                    .iter()
+                    .find(|b| b.host == *host && b.sessions.iter().any(|s| s.session_id == *sid))
+                    .map(|b| !b.paused)
+                    .or_else(|| {
+                        let bid = self.bound_bot_id_for_chat(key, cx)?;
+                        Some(
+                            !self
+                                .sidebar_bots
+                                .iter()
+                                .find(|b| b.host == *host && b.id == bid)
+                                .is_some_and(|b| b.paused),
+                        )
+                    })
+                    .unwrap_or(false);
+                unpaused_bot.then(|| (key.clone(), m.requested_model.clone()))
+            });
             // Plan A Pillar 1: render `chat-model-picker-reason` ONLY on apply error or unsupported.
             let notice = if let Some(err) = meta.and_then(|m| m.apply_error.as_deref()) {
                 localize_composer_notice(Some(err), true)
@@ -630,7 +671,8 @@ impl Shell {
             } else {
                 list_el.children(filtered_models.into_iter().enumerate().map(|(idx, item)| {
                     let id = item.id;
-                    let is_selected = model_is_selected(active_model.as_deref(), &id);
+                    let is_selected =
+                        model_choice_is_selected(active_model.as_deref(), &id, has_exact_match);
                     let is_kbd = kbd_selected_idx == idx;
                     let key = key.clone();
                     let option_id = id.clone();
@@ -708,13 +750,44 @@ impl Shell {
                         .debug_selector(|| "chat-model-picker-reason".into())
                         .px_2()
                         .pt_1()
-                        .text_size(ui::TEXT_XS)
-                        .text_color(if has_apply_error {
-                            palette.destructive
-                        } else {
-                            muted_fg
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_size(ui::TEXT_XS)
+                                .text_color(if has_apply_error {
+                                    palette.destructive
+                                } else {
+                                    muted_fg
+                                })
+                                .child(notice),
+                        )
+                        .when_some(restart_action, |d, (restart_key, requested_model)| {
+                            d.child(
+                                div().flex().child(
+                                    ui::secondary(
+                                        SharedString::from(format!(
+                                            "chat-model-picker-apply-restart-{}",
+                                            pane.get()
+                                        )),
+                                        krill_app_core::i18n::catalog::bots::CHAT_APPLY_RESTART_BTN
+                                            .get(),
+                                    )
+                                    .debug_selector(|| "chat-model-picker-apply-restart".into())
+                                    .xsmall()
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.apply_model_and_restart_bot_session(
+                                                &restart_key,
+                                                requested_model.clone(),
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                ),
+                            )
                         })
-                        .child(notice)
                 }))
                 .into_any_element()
         });
@@ -898,12 +971,29 @@ impl Shell {
                                         if state.value().trim().is_empty()
                                             && state.tokens().is_empty()
                                         {
-                                            state.set_value(cmd_str.clone(), window, cx);
+                                            let len_u16 = state.value().encode_utf16().count();
+                                            gpui::EntityInputHandler::replace_text_in_range(
+                                                state,
+                                                Some(0..len_u16),
+                                                &format!("{cmd_str} "),
+                                                window,
+                                                cx,
+                                            );
                                         } else {
+                                            let prefix = if state
+                                                .value()
+                                                .chars()
+                                                .next()
+                                                .is_some_and(|ch| ch == ' ' || ch == '\t')
+                                            {
+                                                cmd_str.clone()
+                                            } else {
+                                                format!("{cmd_str} ")
+                                            };
                                             gpui::EntityInputHandler::replace_text_in_range(
                                                 state,
                                                 Some(0..0),
-                                                &format!("{cmd_str} "),
+                                                &prefix,
                                                 window,
                                                 cx,
                                             );
@@ -1916,7 +2006,10 @@ impl Shell {
                                     })
                                     .xsmall()
                                     .ghost()
-                                    .disabled(submission != super::ComposerSubmissionState::Ready)
+                                    .disabled(
+                                        submission != super::ComposerSubmissionState::Ready
+                                            || self.chat_composer_apply_in_flight(key),
+                                    )
                                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
@@ -2598,8 +2691,8 @@ impl Shell {
             .map(str::to_owned);
         let effort_choices =
             resolved_efforts_for_model(&agent_id, meta, effective_model.as_deref());
-        let is_pending =
-            meta.is_some_and(|m| m.pending) || apply.is_some_and(|a| a.in_flight.is_some());
+        let is_pending = meta.is_some_and(|m| m.pending || m.model_queued)
+            || apply.is_some_and(|a| a.in_flight.is_some());
 
         let supported = meta.is_some_and(|m| m.supported);
         let effort_supported = meta.is_some_and(|m| m.supported && m.effort_supported);
@@ -2613,16 +2706,18 @@ impl Shell {
         } else if let Some(label) = optimistic_label {
             short_model_name(label)
         } else if let Some(m) = optimistic_model {
+            let exact = has_exact_model_match(Some(m), &model_choices);
             model_choices
                 .iter()
-                .find(|item| model_is_selected(Some(m), &item.id))
+                .find(|item| model_choice_is_selected(Some(m), &item.id, exact))
                 .map_or_else(|| short_model_name(m), |item| item.label.clone())
         } else if let Some(label) = meta.and_then(|m| m.model_label.as_deref()) {
             short_model_name(label)
         } else if let Some(m) = effective_model.as_deref() {
+            let exact = has_exact_model_match(Some(m), &model_choices);
             model_choices
                 .iter()
-                .find(|item| model_is_selected(Some(m), &item.id))
+                .find(|item| model_choice_is_selected(Some(m), &item.id, exact))
                 .map_or_else(|| short_model_name(m), |item| item.label.clone())
         } else if !agent_id.is_empty() {
             agent_display_name(&agent_id)
@@ -3050,8 +3145,6 @@ impl Shell {
             .get(&key)
             .cloned()
             .map(|prefix| super::side_chat::render_side_chat_pill(pane, &key, &prefix, cx));
-
-        let home_work = self.render_home_work(pane, &key, cx);
         let worker_dock = self.render_chat_worker_dock(pane, &key, cx);
         let ultra_narrow_toolbar = window.viewport_size().width <= px(360.)
             || self
@@ -3296,7 +3389,7 @@ impl Shell {
                         return;
                     }
                     if action.secondary && !action.shift {
-                        this.steer_chat_prompt(&submit_key, window, cx);
+                        this.submit_alternate_chat_prompt(&submit_key, window, cx);
                     } else if action.shift {
                         cx.propagate();
                     } else {
@@ -3605,7 +3698,6 @@ impl Shell {
             .flex()
             .flex_col()
             .items_center()
-            .children(home_work)
             .children(worker_dock)
             .children(queued_strip)
             .children(account_switch_block_strip)
@@ -4057,6 +4149,8 @@ mod name_tests {
     fn model_ids_read_like_the_phone() {
         for (raw, short) in [
             ("claude-opus-5-5", "opus 5.5"),
+            ("claude-opus-5-6", "opus 5.6"),
+            ("claude-sonnet-5-6", "sonnet 5.6"),
             ("claude-fable-5-1", "fable 5.1"),
             ("claude-sonnet-4-5-20251101", "sonnet 4.5"),
             ("claude-opus-5-5[1m]", "opus 5.5"),
@@ -4073,6 +4167,42 @@ mod name_tests {
         assert!(model_is_selected(Some("claude-opus-5-5"), "opus"));
         assert!(model_is_selected(Some("opus"), "opus"));
         assert!(!model_is_selected(Some("claude-opus-5-5"), "sonnet"));
+
+        let both_versions = vec![
+            ComposerModelItem {
+                id: "opus".into(),
+                label: "Opus 5.6".into(),
+                efforts: vec![],
+                default_effort: None,
+            },
+            ComposerModelItem {
+                id: "claude-opus-5-5".into(),
+                label: "Opus 5.5".into(),
+                efforts: vec![],
+                default_effort: None,
+            },
+        ];
+        let exact = has_exact_model_match(Some("claude-opus-5-5"), &both_versions);
+        assert!(exact);
+        assert!(!model_choice_is_selected(
+            Some("claude-opus-5-5"),
+            "opus",
+            exact
+        ));
+        assert!(model_choice_is_selected(
+            Some("claude-opus-5-5"),
+            "claude-opus-5-5",
+            exact
+        ));
+
+        let alias_only = vec![both_versions[0].clone()];
+        let no_exact = has_exact_model_match(Some("claude-opus-5-6"), &alias_only);
+        assert!(!no_exact);
+        assert!(model_choice_is_selected(
+            Some("claude-opus-5-6"),
+            "opus",
+            no_exact
+        ));
         assert_eq!(effort_bars("high"), Some(3));
         assert_eq!(effort_bars("very_high"), Some(4));
         assert_eq!(effort_rank("very_high"), effort_rank("xhigh"));

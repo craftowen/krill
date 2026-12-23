@@ -10,6 +10,7 @@ mod app_themes;
 pub use app_themes::{GRAPHITE, MIDNIGHT, MOCHA, ROSE_PINE, TOKYO_NIGHT, TRENCH};
 
 pub mod icons;
+pub mod plugin_themes;
 pub mod primitives;
 pub mod status;
 pub mod terminal_themes;
@@ -21,6 +22,10 @@ pub const MENU_BAR_ICON: gpui_kit_assets::IconName = gpui_kit_assets::IconName::
 pub const MENU_BAR_ICON_SIZE: i32 = 18;
 
 pub use icons::{ICON_LG, ICON_MD, ICON_SM, ICON_XL, ICON_XS};
+pub use plugin_themes::{
+    PLUGIN_APP_THEME_PREFIX, PluginAppThemeEntry, build_palette_from_tokens, plugin_app_themes,
+    resolve_plugin_palette, set_plugin_app_themes,
+};
 pub use primitives::{
     BadgeTone, LabelDesc, SessionHoverCardSpec, badge, button_with_reserved_label,
     button_with_tooltip, button_with_tooltip_when, card, controls, danger_confirm, error_banner,
@@ -32,9 +37,10 @@ pub use primitives::{
 };
 pub use terminal_themes::{
     BUILTIN_TERMINAL_THEMES, BuiltinTerminalTheme, CustomTerminalTheme,
-    DEFAULT_TERMINAL_THEME_DARK, DEFAULT_TERMINAL_THEME_LIGHT, builtin_terminal_theme,
-    canonical_terminal_theme_name, discover_and_import_ghostty, discover_and_import_warp_themes,
-    merge_custom_themes, parse_warp_theme_yaml, resolve_terminal_theme,
+    DEFAULT_TERMINAL_THEME_DARK, DEFAULT_TERMINAL_THEME_LIGHT, PLUGIN_TERMINAL_THEME_PREFIX,
+    builtin_terminal_theme, canonical_terminal_theme_name, discover_and_import_ghostty,
+    discover_and_import_warp_themes, merge_custom_themes, parse_warp_theme_yaml,
+    plugin_terminal_themes, resolve_terminal_theme, set_plugin_terminal_themes,
     terminal_theme_display_label,
 };
 pub use theme::{

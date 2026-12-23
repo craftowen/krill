@@ -249,9 +249,8 @@ impl Shell {
         }
     }
 
-    /// Splits `pane` along `axis`. In a bot workspace, immediately opens an empty terminal
-    /// (`Program::Login`, bot folder cwd, bot host, terminal view) without showing `SplitLauncher`
-    /// and without duplicating the bot's single Home conversation.
+    /// Splits `pane` along `axis`. In a bot workspace, opens `SplitLauncher` so the owner can
+    /// choose a new Side chat, Terminal, or bot file (matching Orca).
     pub(super) fn split_pane(&mut self, pane: PaneId, axis: Axis, cx: &mut Context<Self>) {
         if !self.layout.pane_exists(pane) {
             return;
@@ -259,10 +258,8 @@ impl Shell {
         self.layout.set_zoomed_pane(None);
         if let Some(bot) = self.bot_for_pane(pane).cloned() {
             let host = self.layout.host(pane).clone();
-            let cwd_bytes = self
-                .bot_folder(&bot)
-                .map(|p| p.as_os_str().as_bytes().to_vec())
-                .unwrap_or_default();
+            let root_folder = self.bot_folder(&bot);
+            let mut created_pane = None;
             self.change(true, cx, |l| {
                 l.focus(pane);
                 let before_split = l.focused();
@@ -270,18 +267,20 @@ impl Shell {
                 if let Some(new_pane) = l.focused().filter(|&p| Some(p) != before_split) {
                     l.set_host(new_pane, host);
                     l.set_chat_view(new_pane, false);
-                    l.set_launch(
-                        new_pane,
-                        Create {
-                            account: None,
-                            program: Program::Login,
-                            cwd: cwd_bytes,
-                            cols: pane::SIZE.0,
-                            rows: pane::SIZE.1,
-                        },
-                    );
+                    created_pane = Some(new_pane);
                 }
             });
+            if let Some(new_pane) = created_pane {
+                self.split_launchers.insert(
+                    new_pane,
+                    SplitLauncher {
+                        bot_id: Some(bot.id),
+                        root_folder,
+                        ..SplitLauncher::default()
+                    },
+                );
+                cx.notify();
+            }
             return;
         }
         self.change(true, cx, |l| {
@@ -290,42 +289,42 @@ impl Shell {
         });
     }
 
-    /// Opens a new empty terminal tab in the active bot workspace (`Program::Login`, bot folder
-    /// cwd, bot host, explicit terminal view) without showing `SplitLauncher`.
-    pub(super) fn new_bot_terminal_tab(&mut self, cx: &mut Context<Self>) {
+    /// Opens a `SplitLauncher` tab in the active bot workspace so the owner can choose a new Side
+    /// chat, Terminal, or bot file (matching Orca).
+    pub(super) fn new_bot_launcher_tab(&mut self, cx: &mut Context<Self>) {
         let Some(bot) = self.focused_bot().cloned() else {
             self.new_tab_on_launch_host(cx);
             return;
         };
         let host = bot.host.clone();
-        let cwd_bytes = self
-            .bot_folder(&bot)
-            .map(|p| p.as_os_str().as_bytes().to_vec())
-            .unwrap_or_default();
+        let root_folder = self.bot_folder(&bot);
+        let mut created_pane = None;
         self.change(true, cx, |l| {
             l.new_tab();
             if let Some(new_pane) = l.focused() {
                 l.set_host(new_pane, host);
                 l.set_chat_view(new_pane, false);
-                l.set_launch(
-                    new_pane,
-                    Create {
-                        account: None,
-                        program: Program::Login,
-                        cwd: cwd_bytes,
-                        cols: pane::SIZE.0,
-                        rows: pane::SIZE.1,
-                    },
-                );
+                created_pane = Some(new_pane);
             }
         });
+        if let Some(new_pane) = created_pane {
+            self.split_launchers.insert(
+                new_pane,
+                SplitLauncher {
+                    bot_id: Some(bot.id),
+                    root_folder,
+                    ..SplitLauncher::default()
+                },
+            );
+            cx.notify();
+        }
     }
 
-    /// Tab bar `+` button handler: opens a new empty terminal tab in bot workspaces, or a
-    /// regular terminal tab on the launch host elsewhere.
+    /// Tab bar `+` button handler: opens `SplitLauncher` in bot workspaces, or a regular
+    /// terminal tab on the launch host elsewhere.
     pub(super) fn on_new_tab_button(&mut self, cx: &mut Context<Self>) {
         if self.focused_bot().is_some() {
-            self.new_bot_terminal_tab(cx);
+            self.new_bot_launcher_tab(cx);
         } else {
             self.new_tab_on_launch_host(cx);
         }
@@ -333,13 +332,13 @@ impl Shell {
 
     /// `Cmd+T` (`NewTab`) handler:
     /// - If already inside a launcher pane, selects `Terminal` (`⌘T`) right in that pane.
-    /// - If in a bot workspace, opens a new empty terminal tab.
+    /// - If in a bot workspace, opens `SplitLauncher` (Side chat, Terminal, or File).
     /// - Otherwise, opens a regular terminal tab.
     pub(super) fn on_new_tab_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(pane) = self.focused_split_launcher_pane() {
             self.open_terminal_in_launcher_pane(pane, Some(window), cx);
         } else if self.focused_bot().is_some() {
-            self.new_bot_terminal_tab(cx);
+            self.new_bot_launcher_tab(cx);
         } else {
             self.new_tab_on_launch_host(cx);
         }
@@ -561,10 +560,24 @@ impl Shell {
         let is_bot_launcher = self.is_bot_launcher_pane(pane);
         let query = launcher.query.trim();
         if is_bot_launcher {
-            // Option B: Bot workspaces keep a single Home conversation and expose only Terminals
-            // and bot files in split/new-tab launchers so duplicate Home chats can never spawn.
+            // Orca parity (`BotNewChatMenuItems`): bot workspaces launch Side chats, Terminals,
+            // and bot files from split/new-tab launchers.
             let mut rows = Vec::new();
+            let bot = self.bot_for_pane(pane);
+            let default_agent_id = bot
+                .map(|b| b.agent_id.clone())
+                .or_else(|| self.launcher_default_agent_id(pane, cx))
+                .unwrap_or_default();
+            let new_chat_label = krill_app_core::i18n::catalog::bots::BP_NEW_CHAT.get();
+            let side_chat_label = match bot {
+                Some(b) => format!("{} · {new_chat_label}", b.name),
+                None => new_chat_label.to_owned(),
+            };
             if query.is_empty() {
+                rows.push(LauncherRow::DefaultAgent {
+                    agent_id: default_agent_id,
+                    label: side_chat_label,
+                });
                 rows.push(LauncherRow::Terminal);
                 for rel_path in launcher.files.iter().take(MAX_FILE_RESULTS) {
                     let (directory, filename) = split_trailing_segment(rel_path);
@@ -575,6 +588,14 @@ impl Shell {
                     });
                 }
                 return rows;
+            }
+            if landing_query_matches(&side_chat_label, query)
+                || landing_query_matches(new_chat_label, query)
+            {
+                rows.push(LauncherRow::DefaultAgent {
+                    agent_id: default_agent_id,
+                    label: side_chat_label,
+                });
             }
             if landing_query_matches(text::LAUNCHER_TERMINAL.get(), query)
                 || alias_message_matches(text::LAUNCHER_ALIAS_TERMINAL, query)
@@ -742,7 +763,7 @@ impl Shell {
         }
     }
 
-    fn focus_or_open_single_bot_home_from_launcher(
+    fn launch_bot_side_chat_from_launcher(
         &mut self,
         pane: PaneId,
         bot: krill_bots_ui::bots::SidebarBot,
@@ -755,18 +776,10 @@ impl Shell {
         {
             return;
         }
-        if let Some((_, home_pane)) =
-            self.find_open_bot_home_pane(&bot.host, &bot.id, Some(&bot), None, cx)
-            && home_pane != pane
-        {
-            self.detach_pane_preserving_session(pane, Some(home_pane), cx);
-            self.open_bot_home_on(&bot.host, bot.id, None, cx);
-            return;
-        }
         if let Some(launcher) = self.split_launchers.get_mut(&pane) {
             launcher.launching = true;
         }
-        self.start_bot_session_in_on(&bot.host, bot.id, None, Some(pane), cx);
+        self.start_bot_side_chat_on(&bot.host, bot.id, Some(pane), cx);
     }
 
     pub(super) fn launch_default_agent_in_launcher_pane(
@@ -785,7 +798,7 @@ impl Shell {
             return;
         }
         if let Some(bot) = self.bot_for_pane(pane).cloned() {
-            self.focus_or_open_single_bot_home_from_launcher(pane, bot, cx);
+            self.launch_bot_side_chat_from_launcher(pane, bot, cx);
             return;
         }
         if let Some(agent_id) = self.launcher_default_agent_id(pane, cx) {
@@ -814,7 +827,7 @@ impl Shell {
                 || krill_proto::agent::canonical_id(&bot.agent_id)
                     .eq_ignore_ascii_case(krill_proto::agent::canonical_id(&agent_id)))
         {
-            self.focus_or_open_single_bot_home_from_launcher(pane, bot, cx);
+            self.launch_bot_side_chat_from_launcher(pane, bot, cx);
             return;
         }
         let cwd = self.launcher_cwd(pane);
@@ -1516,6 +1529,8 @@ mod tests {
                 created_at_ms: 0,
                 kind: krill_proto::bots::BotSessionKind::Home,
                 last_error: None,
+                last_message: None,
+                last_activity_at_ms: 0,
             }],
             updated_at_ms: 0,
             schedules: Vec::new(),
@@ -1714,19 +1729,15 @@ mod tests {
         assert_eq!(visible.len(), 2);
         assert_ne!(focused, original_pane);
         assert!(
-            !is_launcher,
-            "split pane in bot workspace must open empty terminal directly without SplitLauncher"
+            is_launcher,
+            "Orca parity: split pane in bot workspace opens SplitLauncher (Side chat, Terminal, Files)"
         );
-        assert!(is_terminal, "new split pane must be a terminal pane");
+        assert!(!is_terminal);
         assert_eq!(host, HostId::Local);
         assert_eq!(chat_view, Some(false));
         assert!(!is_chat_view);
         assert_eq!(focused_bot_id, Some(BotId::new("bot-1").unwrap()));
-        let launch = launch.expect("direct terminal launch configured");
-        assert_eq!(launch.account, None);
-        assert_eq!(launch.program, Program::Login);
-        assert_eq!(launch_cwd(&launch), home);
-        assert_eq!((launch.cols, launch.rows), pane::SIZE);
+        let _ = launch;
         assert!(tab0_is_home, "split Home tab stays the canonical Home tab");
         assert!(
             tab0_unclosable,
@@ -1743,8 +1754,8 @@ mod tests {
         let card_sel: &'static str =
             Box::leak(format!("split-launcher-card-{}", focused.get()).into_boxed_str());
         assert!(
-            vcx.debug_bounds(card_sel).is_none(),
-            "launcher card must never render on bot split"
+            vcx.debug_bounds(card_sel).is_some(),
+            "launcher card renders on bot split"
         );
         assert!(
             !calls
@@ -1752,10 +1763,10 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|r| matches!(r, BotRpcRequest::StartBotSession { .. })),
-            "splitting bot pane must not start a duplicate bot session"
+            "opening SplitLauncher must not start a session until chosen"
         );
 
-        // Closing the auxiliary terminal split collapses cleanly back to the single Home pane.
+        // Closing the unused launcher split collapses cleanly back to the single Home pane.
         vcx.dispatch_action(super::super::ClosePane);
         vcx.run_until_parked();
 
@@ -1770,7 +1781,7 @@ mod tests {
         assert_eq!(focused_after, Some(original_pane));
         assert_eq!(launchers_left, 0);
 
-        // Remote bot split preserves the bot pane's remote host and opens empty terminal directly.
+        // Remote bot split preserves the bot pane's remote host and opens SplitLauncher.
         let remote_host = HostId::Remote("studio".into());
         let remote_home = shell.update(vcx, |s, cx| {
             let mut remote_bot = test_bot("bot-remote", "remote-bot", SessionId(88));
@@ -1788,14 +1799,12 @@ mod tests {
         shell.read_with(vcx, |s, _| {
             let split_pane = s.layout.focused().unwrap();
             assert_ne!(split_pane, remote_home);
-            assert!(!s.is_split_launcher(split_pane));
+            assert!(s.is_split_launcher(split_pane));
             assert_eq!(s.layout.host(split_pane), &remote_host);
             assert_eq!(s.layout.chat_view(split_pane), Some(false));
-            let launch = s.layout.launch(split_pane).expect("remote split launch");
-            assert_eq!(launch.account, None);
-            assert_eq!(launch.program, Program::Login);
             assert_eq!(s.layout.chat_view(remote_home), Some(true));
         });
+        let _ = home;
     }
 
     #[gpui::test]
@@ -1812,35 +1821,30 @@ mod tests {
             let p = s.layout.focused().unwrap();
             assert_eq!(s.layout.tabs().len(), initial_tabs + 1);
             assert_eq!(s.workspace_tabs(cx).len(), 2);
-            assert!(!s.is_split_launcher(p));
-            assert!(s.is_terminal_pane(p));
+            assert!(
+                s.is_split_launcher(p),
+                "Orca parity: Cmd+T in bot workspace opens SplitLauncher"
+            );
             assert_eq!(s.layout.host(p), &HostId::Local);
-            assert_eq!(s.layout.chat_view(p), Some(false));
-            assert!(!s.is_pane_chat_view(p, cx));
-            let launch = s.layout.launch(p).expect("Cmd+T terminal launch");
-            assert_eq!(launch.account, None);
-            assert_eq!(launch.program, Program::Login);
-            assert_eq!(launch_cwd(launch), home);
-            assert_eq!((launch.cols, launch.rows), pane::SIZE);
             assert_eq!(
                 s.focused_bot().map(|b| &b.id),
                 Some(&BotId::new("bot-1").unwrap())
             );
             assert!(
                 !s.is_tab_unclosable(1),
-                "auxiliary Terminal tab in bot workspace must be normally closable"
+                "auxiliary tab in bot workspace must be normally closable"
             );
             p
         });
         let card_sel: &'static str =
             Box::leak(format!("split-launcher-card-{}", first_term_pane.get()).into_boxed_str());
-        assert!(vcx.debug_bounds(card_sel).is_none());
+        assert!(vcx.debug_bounds(card_sel).is_some());
         assert!(
             vcx.debug_bounds("close-tab-1").is_some(),
-            "auxiliary Terminal tab renders close-tab-1 button"
+            "auxiliary tab renders close-tab-1 button"
         );
 
-        // 2. Clicking `+` opens a SECOND fresh empty terminal tab (never reuses tab 1).
+        // 2. Clicking `+` opens a SECOND SplitLauncher tab.
         shell.update(vcx, Shell::on_new_tab_button);
         vcx.run_until_parked();
 
@@ -1849,44 +1853,36 @@ mod tests {
             assert_ne!(p, first_term_pane);
             assert_eq!(s.layout.tabs().len(), initial_tabs + 2);
             assert_eq!(s.workspace_tabs(cx).len(), 3);
-            assert!(!s.is_split_launcher(p));
+            assert!(s.is_split_launcher(p));
             assert_eq!(s.layout.host(p), &HostId::Local);
-            assert_eq!(s.layout.chat_view(p), Some(false));
-            let launch = s.layout.launch(p).expect("+ button terminal launch");
-            assert_eq!(launch.account, None);
-            assert_eq!(launch.program, Program::Login);
-            assert_eq!(launch_cwd(launch), home);
             p
         });
 
-        // 3. Pressing Cmd+T again while on a bot terminal tab opens a THIRD fresh terminal tab.
+        // 3. Pressing Cmd+T again inside a launcher pane selects Terminal right there (Orca parity).
         vcx.dispatch_action(super::super::NewTab);
         vcx.run_until_parked();
 
-        let third_term_pane = shell.read_with(vcx, |s, cx| {
+        let third_term_pane = shell.read_with(vcx, |s, _| {
             let p = s.layout.focused().unwrap();
-            assert_ne!(p, first_term_pane);
-            assert_ne!(p, second_term_pane);
-            assert_eq!(s.layout.tabs().len(), initial_tabs + 3);
-            assert_eq!(s.workspace_tabs(cx).len(), 4);
+            assert_eq!(p, second_term_pane);
             assert!(!s.is_split_launcher(p));
-            assert_eq!(s.layout.host(p), &HostId::Local);
             assert_eq!(s.layout.chat_view(p), Some(false));
-            let launch = s.layout.launch(p).expect("second Cmd+T terminal launch");
+            let launch = s
+                .layout
+                .launch(p)
+                .expect("Cmd+T terminal launch from launcher");
             assert_eq!(launch.program, Program::Login);
             assert_eq!(launch_cwd(launch), home);
             p
         });
 
-        // 4. Cmd+Alt+T returns to the single Home conversation without starting a duplicate bot
-        // session and keeps auxiliary terminal tabs coexisting in the bot workspace.
+        // 4. Cmd+Alt+T returns to the Home conversation without starting a duplicate session.
         vcx.dispatch_action(super::super::NewAgentTab);
         vcx.run_until_parked();
         shell.read_with(vcx, |s, _| {
             assert_eq!(s.layout.focused(), Some(original_pane));
-            assert_eq!(s.layout.tabs().len(), initial_tabs + 3);
+            assert_eq!(s.layout.tabs().len(), initial_tabs + 2);
             assert!(s.layout.pane_exists(first_term_pane));
-            assert!(s.layout.pane_exists(second_term_pane));
             assert!(s.layout.pane_exists(third_term_pane));
         });
         assert!(
@@ -1897,9 +1893,8 @@ mod tests {
                 .any(|r| matches!(r, BotRpcRequest::StartBotSession { .. }))
         );
 
-        // 5. Closing auxiliary Terminal tabs leaves only the single Home tab.
+        // 5. Closing auxiliary tabs leaves only the Home tab.
         shell.update(vcx, |s, cx| {
-            s.request_close_tab(3, cx);
             s.request_close_tab(2, cx);
             s.request_close_tab(1, cx);
         });
@@ -1907,7 +1902,7 @@ mod tests {
         assert_eq!(shell.read_with(vcx, |s, _| s.layout.tabs().len()), 1);
         assert!(shell.read_with(vcx, |s, _| s.is_bot_home_tab(0)));
 
-        // 6. Remote bot workspace `+` and `Cmd+T` target `bot.host` directly as empty terminals.
+        // 6. Remote bot workspace `+` and `Cmd+T` open SplitLauncher targeting `bot.host`.
         let remote_host = HostId::Remote("studio".into());
         let remote_home = shell.update(vcx, |s, _| {
             let mut remote_bot = test_bot("bot-remote", "remote-bot", SessionId(89));
@@ -1925,10 +1920,8 @@ mod tests {
         let remote_tab_1 = shell.read_with(vcx, |s, _| {
             let p = s.layout.focused().unwrap();
             assert_ne!(p, remote_home);
-            assert!(!s.is_split_launcher(p));
+            assert!(s.is_split_launcher(p));
             assert_eq!(s.layout.host(p), &remote_host);
-            assert_eq!(s.layout.chat_view(p), Some(false));
-            assert_eq!(s.layout.launch(p).unwrap().program, Program::Login);
             p
         });
         shell.update(vcx, |s, cx| {
@@ -1944,10 +1937,8 @@ mod tests {
             let p = s.layout.focused().unwrap();
             assert_ne!(p, remote_home);
             assert_ne!(p, remote_tab_1);
-            assert!(!s.is_split_launcher(p));
+            assert!(s.is_split_launcher(p));
             assert_eq!(s.layout.host(p), &remote_host);
-            assert_eq!(s.layout.chat_view(p), Some(false));
-            assert_eq!(s.layout.launch(p).unwrap().program, Program::Login);
         });
 
         // 7. Non-bot workspace `+`, `Cmd+T`, and `split_pane` keep their standard behavior.
@@ -2020,88 +2011,53 @@ mod tests {
         });
         vcx.run_until_parked();
 
-        // 1. Split in bot workspace under DefaultViewMode::Chat -> direct empty terminal, not Chat or SplitLauncher.
+        // 1. Split in bot workspace under DefaultViewMode::Chat opens SplitLauncher (Side chat, Terminal, Files).
         shell.update(vcx, |s, cx| {
             s.split_pane(original_pane, Axis::Horizontal, cx);
         });
         vcx.run_until_parked();
-        let split_pane = shell.update(vcx, |s, cx| {
+        let split_pane = shell.update(vcx, |s, _| {
             let p = s.layout.focused().unwrap();
             assert_ne!(p, original_pane);
-            assert!(!s.is_split_launcher(p));
+            assert!(s.is_split_launcher(p));
             assert_eq!(s.layout.chat_view(p), Some(false));
-            assert!(!s.is_pane_chat_view(p, cx));
-            let launch = s.layout.launch(p).expect("split launch");
-            assert_eq!(launch.program, Program::Login);
-            assert_eq!(launch_cwd(launch), home);
-            // Even once a live PTY session attaches, explicit `chat_view == Some(false)` keeps Terminal view.
-            s.layout.set_session(p, SessionId(901));
-            assert_eq!(s.layout.chat_view(p), Some(false));
-            assert!(
-                !s.is_pane_chat_view(p, cx),
-                "bot split terminal must stay in Terminal view under DefaultViewMode::Chat"
-            );
-            assert!(
-                s.is_pane_chat_view(original_pane, cx),
-                "bot Home pane must remain in Chat view"
-            );
-            cx.notify();
             p
         });
-        vcx.run_until_parked();
         let split_card: &'static str =
             Box::leak(format!("split-launcher-card-{}", split_pane.get()).into_boxed_str());
-        assert!(vcx.debug_bounds(split_card).is_none());
+        assert!(vcx.debug_bounds(split_card).is_some());
 
-        // 2. `+` button in bot workspace under DefaultViewMode::Chat -> direct empty terminal tab.
+        // 2. `+` button in bot workspace opens SplitLauncher tab.
         shell.update(vcx, Shell::on_new_tab_button);
         vcx.run_until_parked();
-        let plus_pane = shell.update(vcx, |s, cx| {
+        let plus_pane = shell.update(vcx, |s, _| {
             let p = s.layout.focused().unwrap();
             assert_ne!(p, split_pane);
-            assert!(!s.is_split_launcher(p));
+            assert!(s.is_split_launcher(p));
             assert_eq!(s.layout.chat_view(p), Some(false));
-            let launch = s.layout.launch(p).expect("+ button launch");
-            assert_eq!(launch.program, Program::Login);
-            assert_eq!(launch_cwd(launch), home);
-            s.layout.set_session(p, SessionId(902));
-            assert_eq!(s.layout.chat_view(p), Some(false));
-            assert!(
-                !s.is_pane_chat_view(p, cx),
-                "bot `+` terminal tab must stay in Terminal view under DefaultViewMode::Chat"
-            );
-            cx.notify();
             p
         });
-        vcx.run_until_parked();
         let plus_card: &'static str =
             Box::leak(format!("split-launcher-card-{}", plus_pane.get()).into_boxed_str());
-        assert!(vcx.debug_bounds(plus_card).is_none());
+        assert!(vcx.debug_bounds(plus_card).is_some());
 
-        // 3. `Cmd+T` shortcut in bot workspace under DefaultViewMode::Chat -> direct empty terminal tab.
+        // 3. `Cmd+T` inside launcher selects Terminal right there under DefaultViewMode::Chat.
         vcx.dispatch_action(super::super::NewTab);
         vcx.run_until_parked();
         let cmd_t_pane = shell.update(vcx, |s, cx| {
             let p = s.layout.focused().unwrap();
-            assert_ne!(p, plus_pane);
+            assert_eq!(p, plus_pane);
             assert!(!s.is_split_launcher(p));
             assert_eq!(s.layout.chat_view(p), Some(false));
-            let launch = s.layout.launch(p).expect("Cmd+T launch");
+            let launch = s.layout.launch(p).expect("Cmd+T terminal launch");
             assert_eq!(launch.program, Program::Login);
             assert_eq!(launch_cwd(launch), home);
             s.layout.set_session(p, SessionId(903));
             assert_eq!(s.layout.chat_view(p), Some(false));
-            assert!(
-                !s.is_pane_chat_view(p, cx),
-                "bot Cmd+T terminal tab must stay in Terminal view under DefaultViewMode::Chat"
-            );
-            cx.notify();
+            assert!(!s.is_pane_chat_view(p, cx));
             p
         });
-        vcx.run_until_parked();
-        let cmd_t_card: &'static str =
-            Box::leak(format!("split-launcher-card-{}", cmd_t_pane.get()).into_boxed_str());
-        assert!(vcx.debug_bounds(cmd_t_card).is_none());
+        let _ = cmd_t_pane;
 
         // 4. Cmd+Alt+T focuses the single Home chat pane (Chat view) without starting a duplicate bot session.
         vcx.dispatch_action(super::super::NewAgentTab);
@@ -2139,50 +2095,25 @@ mod tests {
             .into_boxed_str(),
         );
         assert!(
-            vcx.debug_bounds(row_sel).is_none(),
-            "bot launcher must never render Open chat with {{bot}} row"
+            vcx.debug_bounds(row_sel).is_some(),
+            "Orca parity: bot launcher renders Side chat row for {{bot}}"
         );
 
         vcx.dispatch_action(super::super::NewAgentTab);
         vcx.run_until_parked();
 
         assert!(
-            !calls
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|r| matches!(r, BotRpcRequest::StartBotSession { .. }))
+            calls.lock().unwrap().iter().any(|r| matches!(
+                r,
+                BotRpcRequest::StartBotSession {
+                    cwd: None,
+                    prompt: None,
+                    ..
+                }
+            )),
+            "launching default agent from bot launcher starts a bare Side chat (no BOTS_REUSE_HOME_CAPABILITY)"
         );
-        let (visible, focused, launchers_left) = shell.read_with(vcx, |s, _| {
-            (
-                s.layout.visible(),
-                s.layout.focused(),
-                s.split_launchers.len(),
-            )
-        });
-        assert_eq!(visible, vec![original_pane]);
-        assert_eq!(focused, Some(original_pane));
-        assert_eq!(launchers_left, 0);
-
-        // 2. Existing SplitLauncher tab + Cmd+Alt+T closes unused tab and focuses existing Home tab.
-        shell.update(vcx, open_test_bot_launcher_tab);
-        vcx.run_until_parked();
-        assert_eq!(shell.read_with(vcx, |s, _| s.layout.tabs().len()), 2);
-
-        vcx.dispatch_action(super::super::NewAgentTab);
-        vcx.run_until_parked();
-        let (tab_count, focused_after_tab, home_session) = shell.read_with(vcx, |s, _| {
-            (
-                s.layout.tabs().len(),
-                s.layout.focused(),
-                s.layout.session(original_pane),
-            )
-        });
-        assert_eq!(tab_count, 1);
-        assert_eq!(focused_after_tab, Some(original_pane));
-        assert_eq!(home_session, Some(SessionId(42)));
-
-        // 3. Existing SplitLauncher tab + Cmd+T converts that launcher pane into Terminal in place.
+        // 2. Existing SplitLauncher tab + Cmd+T converts that launcher pane into Terminal in place.
         let launcher_tab_pane = shell.update(vcx, open_test_bot_launcher_tab);
         vcx.run_until_parked();
         assert!(shell.read_with(vcx, |s, _| s.is_split_launcher(launcher_tab_pane)));
@@ -2190,7 +2121,6 @@ mod tests {
         vcx.run_until_parked();
         shell.read_with(vcx, |s, _| {
             assert!(!s.is_split_launcher(launcher_tab_pane));
-            assert_eq!(s.layout.tabs().len(), 2);
             assert_eq!(s.layout.chat_view(launcher_tab_pane), Some(false));
             let launch = s.layout.launch(launcher_tab_pane).unwrap();
             assert_eq!(launch.program, Program::Login);
@@ -2263,6 +2193,12 @@ mod tests {
         assert_eq!(
             shell.read_with(vcx, |s, _| s.split_launchers.get(&pane).map(|l| l.selected)),
             Some(2)
+        );
+        vcx.dispatch_action(MoveDown);
+        vcx.run_until_parked();
+        assert_eq!(
+            shell.read_with(vcx, |s, _| s.split_launchers.get(&pane).map(|l| l.selected)),
+            Some(3)
         );
         vcx.dispatch_action(MoveDown);
         vcx.run_until_parked();
@@ -2401,6 +2337,8 @@ mod tests {
             open_test_bot_launcher_split(s, original_pane, Axis::Horizontal, cx)
         });
         vcx.run_until_parked();
+        vcx.dispatch_action(MoveDown);
+        vcx.run_until_parked();
         vcx.dispatch_action(Enter {
             secondary: false,
             shift: false,
@@ -2424,7 +2362,7 @@ mod tests {
         vcx.run_until_parked();
         assert!(!shell.read_with(vcx, |s, _| s.layout.pane_exists(empty_pane)));
 
-        // Launcher split from original -> Cmd+Alt+T detaches unused split launcher and focuses original Home
+        // Launcher split from original -> Cmd+Alt+T launches a bare Side chat (Orca parity)
         let chat_pane = shell.update(vcx, |s, cx| {
             open_test_bot_launcher_split(s, original_pane, Axis::Horizontal, cx)
         });
@@ -2432,19 +2370,18 @@ mod tests {
         assert!(shell.read_with(vcx, |s, _| s.is_split_launcher(chat_pane)));
         vcx.dispatch_action(super::super::NewAgentTab);
         vcx.run_until_parked();
-        assert!(!shell.read_with(vcx, |s, _| s.layout.pane_exists(chat_pane)));
-        assert_eq!(
-            shell.read_with(vcx, |s, _| s.layout.focused()),
-            Some(original_pane)
-        );
         assert!(
-            !calls
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|r| matches!(r, BotRpcRequest::StartBotSession { .. })),
-            "Cmd+Alt+T in launcher must focus existing Home without starting a new session"
+            calls.lock().unwrap().iter().any(|r| matches!(
+                r,
+                BotRpcRequest::StartBotSession {
+                    cwd: None,
+                    prompt: None,
+                    ..
+                }
+            )),
+            "Cmd+Alt+T in bot launcher starts a bare Side chat (no BOTS_REUSE_HOME_CAPABILITY)"
         );
+        let _ = original_pane;
     }
 
     #[gpui::test]
@@ -2497,26 +2434,25 @@ mod tests {
             "launching guard must prevent duplicate StartBotSession RPCs"
         );
 
-        // Clear launching flag and pick `"claude"` against bot with `"claude-code"` -> detaches
-        // duplicate launcher and focuses the single Home pane without any RPC.
+        // Clear launching flag and pick `"claude"` against bot with `"claude-code"` -> starts
+        // a bare Side chat (`StartBotSession` without `BOTS_REUSE_HOME_CAPABILITY`).
         shell.update(vcx, |s, cx| {
             s.clear_split_launcher_launching(pane);
             s.launch_agent_in_launcher_pane(pane, "claude".to_owned(), cx);
         });
         vcx.run_until_parked();
         assert!(
-            !calls
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|r| matches!(r, BotRpcRequest::StartBotSession { .. })),
-            "canonical_id must match claude-code bot when claude is selected"
+            calls.lock().unwrap().iter().any(|r| matches!(
+                r,
+                BotRpcRequest::StartBotSession {
+                    cwd: None,
+                    prompt: None,
+                    ..
+                }
+            )),
+            "picking bot agent in launcher must start a bare side chat"
         );
-        assert!(!shell.read_with(vcx, |s, _| s.layout.pane_exists(pane)));
-        assert_eq!(
-            shell.read_with(vcx, |s, _| s.layout.focused()),
-            Some(original_pane)
-        );
+        let _ = original_pane;
     }
 
     #[gpui::test]
@@ -2732,6 +2668,8 @@ mod tests {
             l.selected = 99;
             cx.notify();
         });
+        vcx.run_until_parked();
+        vcx.dispatch_action(MoveDown);
         vcx.run_until_parked();
         vcx.dispatch_action(Enter {
             secondary: false,

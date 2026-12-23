@@ -309,7 +309,52 @@ fn launch_overrides_encode_decode_and_apply_across_providers() {
         ]
     );
 
-    // Claude: --model + --effort max
+    // Claude & OpenClaude: --model + --effort xhigh / max (rejects minimal)
+    let mut claude_xhigh = agents.profiles["claude"].clone();
+    apply_launch_overrides(
+        "claude",
+        &mut claude_xhigh,
+        &LaunchOverrides {
+            model: Some("claude-opus-5-6".to_owned()),
+            effort: Some("xhigh".to_owned()),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        claude_xhigh.argv(Permission::Yolo),
+        [
+            "claude",
+            "--model",
+            "claude-opus-5-6",
+            "--effort",
+            "xhigh",
+            "--dangerously-skip-permissions",
+        ]
+    );
+    let (_, openclaude) = agents.resolve("openclaude").unwrap();
+    assert!(
+        validate_launch_overrides(
+            "openclaude",
+            openclaude,
+            &LaunchOverrides {
+                model: Some("opus".to_owned()),
+                effort: Some("xhigh".to_owned()),
+            }
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_launch_overrides(
+            "claude",
+            &agents.profiles["claude"],
+            &LaunchOverrides {
+                model: None,
+                effort: Some("minimal".to_owned()),
+            }
+        )
+        .is_err()
+    );
+
     let mut claude_profile = agents.profiles["claude"].clone();
     apply_launch_overrides(
         "claude",

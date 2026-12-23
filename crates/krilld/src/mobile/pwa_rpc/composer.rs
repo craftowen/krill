@@ -101,6 +101,7 @@ struct Live<'a> {
     registry: &'a Weak<Registry>,
     dir: Option<&'a Path>,
     session: SessionId,
+    screen_cache: std::sync::OnceLock<Option<Screen>>,
 }
 
 impl Live<'_> {
@@ -118,9 +119,11 @@ impl Live<'_> {
             .is_some_and(|registry| registry.agent_working(self.session))
     }
 
-    /// Read-only, so it also works while the agent is busy.
+    /// Read-only, so it also works while the agent is busy. Cached per Live instance.
     fn screen(&self) -> Option<Screen> {
-        self.registry.upgrade()?.session_capture(self.session)
+        self.screen_cache
+            .get_or_init(|| self.registry.upgrade()?.session_capture(self.session))
+            .clone()
     }
 }
 
@@ -248,11 +251,21 @@ impl Backend {
     }
 
     fn composer_catalog(&self, context: &Context, session: u64) -> Value {
+        let live = self.live(session);
+        self.composer_catalog_with_live(context, session, &live)
+    }
+
+    fn composer_catalog_with_live(
+        &self,
+        context: &Context,
+        session: u64,
+        live: &Live<'_>,
+    ) -> Value {
         let mut models = context.models();
         if cfg!(windows) {
             set(&mut models, "reason", WINDOWS_UNAVAILABLE.into());
         } else if let Some(adapter) = adapter(&context.agent) {
-            adapter.control(context, &self.live(session), &mut models);
+            adapter.control(context, live, &mut models);
         }
         if let Some(pending) = self.pending_model_for(SessionId(session), &context.agent) {
             if let Some(model) = pending.model {
@@ -272,6 +285,131 @@ impl Backend {
 
     pub(super) fn clear_pending_model(&self, id: SessionId) {
         lock(&self.pending_models).remove(&id);
+    }
+
+    /// Waits briefly (bounded up to ~3.5s) for an active queued model/effort change on `session`
+    /// to finish (or applies it directly if idle and no worker holds the slot) before a prompt
+    /// enters the PTY, preventing stale-model execution or PTY races with `run_pending_model_worker`.
+    pub(super) fn flush_pending_model_before_prompt(&self, session: u64) {
+        const FLUSH_TIMEOUT: Duration = Duration::from_millis(3_500);
+        const POLL_STEP: Duration = Duration::from_millis(40);
+
+        let id = SessionId(session);
+        if !lock(&self.pending_models).contains_key(&id) {
+            return;
+        }
+        let Some(reg) = self.registry.upgrade() else {
+            return;
+        };
+        if reg.agent_working(id) || reg.mobile_composer_tap(id).is_err() {
+            return;
+        }
+        let deadline = Instant::now() + FLUSH_TIMEOUT;
+        loop {
+            let (pending_opt, worker_active) = {
+                // Strictly preserve lock order: `pending_models` -> `pending_model_workers`.
+                let map = lock(&self.pending_models);
+                let entry = map.get(&id).cloned();
+                let active = lock(&self.pending_model_workers).contains(&id);
+                (entry, active)
+            };
+            let Some(pending) = pending_opt else {
+                return;
+            };
+            if reg.agent_working(id) || reg.mobile_composer_tap(id).is_err() {
+                return;
+            }
+            if worker_active {
+                if Instant::now() >= deadline {
+                    return;
+                }
+                std::thread::sleep(POLL_STEP);
+                continue;
+            }
+            let claimed = {
+                let map = lock(&self.pending_models);
+                if map
+                    .get(&id)
+                    .is_none_or(|cur| cur.generation != pending.generation)
+                {
+                    continue;
+                }
+                lock(&self.pending_model_workers).insert(id)
+            };
+            if !claimed {
+                if Instant::now() >= deadline {
+                    return;
+                }
+                std::thread::sleep(POLL_STEP);
+                continue;
+            }
+            let mut slot =
+                PendingWorkerSlot::new(id, &self.pending_models, &self.pending_model_workers);
+            loop {
+                let Some(current) = slot.next_pending() else {
+                    return;
+                };
+                if reg.agent_working(id) || reg.mobile_composer_tap(id).is_err() {
+                    let needs_worker = slot.release_slot_keeping_pending();
+                    if needs_worker {
+                        let should_spawn = {
+                            let map = lock(&self.pending_models);
+                            map.contains_key(&id) && lock(&self.pending_model_workers).insert(id)
+                        };
+                        if should_spawn {
+                            self.spawn_pending_model_worker(id);
+                        }
+                    }
+                    return;
+                }
+                let outcome = apply_pending_model_once(
+                    &self.registry,
+                    self.dir.as_deref(),
+                    &self.pending_models,
+                    id,
+                    &current,
+                );
+                match outcome {
+                    Err(err) if is_queueable_wait_error(&err) => {
+                        if Instant::now() >= deadline {
+                            let needs_worker = slot.release_slot_keeping_pending();
+                            if needs_worker {
+                                let should_spawn = {
+                                    let map = lock(&self.pending_models);
+                                    map.contains_key(&id)
+                                        && lock(&self.pending_model_workers).insert(id)
+                                };
+                                if should_spawn {
+                                    self.spawn_pending_model_worker(id);
+                                }
+                            }
+                            return;
+                        }
+                        std::thread::sleep(POLL_STEP);
+                    }
+                    Ok(_) | Err(_) => {
+                        super::composer_status::invalidate_all();
+                        if slot.release_if_empty(Some(current.generation), false) {
+                            return;
+                        }
+                        if Instant::now() >= deadline {
+                            let needs_worker = slot.release_slot_keeping_pending();
+                            if needs_worker {
+                                let should_spawn = {
+                                    let map = lock(&self.pending_models);
+                                    map.contains_key(&id)
+                                        && lock(&self.pending_model_workers).insert(id)
+                                };
+                                if should_spawn {
+                                    self.spawn_pending_model_worker(id);
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn session_accepts_queued_model(
@@ -420,7 +558,8 @@ impl Backend {
         let registry = self.registry.upgrade().ok_or_else(invalid)?;
         let snapshot = registry.resolve_chat_transcript(SessionId(session));
         let mut value = super::composer_status::read(&snapshot, &context)?;
-        let catalog = self.composer_catalog(&context, session);
+        let live = self.live(session);
+        let catalog = self.composer_catalog_with_live(&context, session, &live);
         set(
             &mut value,
             "models",
@@ -441,7 +580,6 @@ impl Backend {
         }
         set(&mut value, "effort_supported", false.into());
         if let Some(adapter) = adapter(&context.agent) {
-            let live = self.live(session);
             adapter.observe(&context, &live, &catalog, &snapshot, &mut value);
         }
         if let Some(pending) = self.pending_model_for(SessionId(session), &context.agent) {
@@ -561,6 +699,7 @@ impl Backend {
             registry: &self.registry,
             dir: self.dir.as_deref(),
             session: SessionId(session),
+            screen_cache: std::sync::OnceLock::new(),
         }
     }
 
@@ -685,6 +824,65 @@ impl<'a> PendingWorkerSlot<'a> {
         self.active = false;
         true
     }
+
+    fn release_slot_keeping_pending(&mut self) -> bool {
+        let map = lock(self.models);
+        let still_pending = map.contains_key(&self.id);
+        lock(self.workers).remove(&self.id);
+        self.active = false;
+        still_pending
+    }
+}
+
+fn apply_pending_model_once(
+    registry: &Weak<Registry>,
+    dir: Option<&Path>,
+    pending_models: &Mutex<HashMap<SessionId, PendingModelChange>>,
+    id: SessionId,
+    pending: &PendingModelChange,
+) -> io::Result<Value> {
+    let Some(adapter) = adapter(&pending.context.agent) else {
+        return Ok(json!({"applied":false}));
+    };
+    let live = Live {
+        registry,
+        dir,
+        session: id,
+        screen_cache: std::sync::OnceLock::new(),
+    };
+    if matches!(pending.context.agent.as_str(), "claude" | "pi") {
+        if let Some(ref model) = pending.model {
+            match adapter.set_model(&pending.context, &live, model, None) {
+                Ok(_) => {
+                    if let Some(ref effort) = pending.effort {
+                        // Model applied; narrow pending entry to effort-only so a retry never re-sends `/model`.
+                        {
+                            let mut map = lock(pending_models);
+                            if let Some(cur) = map.get_mut(&id)
+                                && cur.generation == pending.generation
+                            {
+                                cur.model = None;
+                            }
+                        }
+                        adapter.set_effort(&pending.context, &live, effort)
+                    } else {
+                        Ok(json!({"applied":true}))
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        } else if let Some(ref effort) = pending.effort {
+            adapter.set_effort(&pending.context, &live, effort)
+        } else {
+            Ok(json!({"applied":true}))
+        }
+    } else if let Some(ref model) = pending.model {
+        adapter.set_model(&pending.context, &live, model, pending.effort.as_deref())
+    } else if let Some(ref effort) = pending.effort {
+        adapter.set_effort(&pending.context, &live, effort)
+    } else {
+        Ok(json!({"applied":true}))
+    }
 }
 
 impl Drop for PendingWorkerSlot<'_> {
@@ -729,50 +927,13 @@ fn run_pending_model_worker(
             let _ = slot.release_if_empty(None, true);
             return;
         }
-        let Some(adapter) = adapter(&pending.context.agent) else {
+        if adapter(&pending.context.agent).is_none() {
             if slot.release_if_empty(Some(pending.generation), false) {
                 return;
             }
             continue;
-        };
-        let live = Live {
-            registry,
-            dir,
-            session: id,
-        };
-        let outcome = if matches!(pending.context.agent.as_str(), "claude" | "pi") {
-            if let Some(ref model) = pending.model {
-                match adapter.set_model(&pending.context, &live, model, None) {
-                    Ok(_) => {
-                        if let Some(ref effort) = pending.effort {
-                            // Model applied; narrow pending entry to effort-only so a retry never re-sends `/model`.
-                            {
-                                let mut map = lock(pending_models);
-                                if let Some(cur) = map.get_mut(&id)
-                                    && cur.generation == pending.generation
-                                {
-                                    cur.model = None;
-                                }
-                            }
-                            adapter.set_effort(&pending.context, &live, effort)
-                        } else {
-                            Ok(json!({"applied":true}))
-                        }
-                    }
-                    Err(err) => Err(err),
-                }
-            } else if let Some(ref effort) = pending.effort {
-                adapter.set_effort(&pending.context, &live, effort)
-            } else {
-                Ok(json!({"applied":true}))
-            }
-        } else if let Some(ref model) = pending.model {
-            adapter.set_model(&pending.context, &live, model, pending.effort.as_deref())
-        } else if let Some(ref effort) = pending.effort {
-            adapter.set_effort(&pending.context, &live, effort)
-        } else {
-            Ok(json!({"applied":true}))
-        };
+        }
+        let outcome = apply_pending_model_once(registry, dir, pending_models, id, &pending);
         match outcome {
             Err(err) if is_queueable_wait_error(&err) => {
                 std::thread::sleep(PENDING_POLL_INTERVAL);
@@ -817,6 +978,9 @@ pub(crate) fn launch_models(home: &Path, agents: &Agents, agent: &str) -> BotAge
     let context = resolve(home, home, agent, None, agents, |key| {
         std::env::var(key).ok()
     });
+    if context.agent == "claude" {
+        return claude::launch_models(&context);
+    }
     if context.agent == "agy" {
         agy::Agy.settle(&context);
         return agy::launch_models(&context);

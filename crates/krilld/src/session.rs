@@ -220,6 +220,13 @@ type Captured = (Arc<Screen>, Revision, Seq, krill_proto::term_modes::Modes);
 struct Shared {
     id: SessionId,
     clients: Mutex<crate::attach::roles::Clients>,
+    /// Serializes high-level composer/prompt turns (model/effort slash commands and automated
+    /// prompt submissions) per session.
+    ///
+    /// Lock ordering invariant: `composer_turn` is ALWAYS acquired OUTSIDE `input -> clients -> live`,
+    /// NEVER while holding any of them. Raw human terminal input (`write_human_input`) and
+    /// `Interrupt` (`Esc`/`Ctrl+C`) must NEVER acquire `composer_turn`.
+    composer_turn: Mutex<()>,
     /// 사용자 입력 프레임 하나를 끝까지 쓰는 동안 쥔다(프레임끼리 섞이지 않게). `clients`와 따로 둬 입력이 막혀도
     /// 새 연결·역할·크기 요청은 막히지 않는다(OWE-579).
     input: Mutex<input::State>,
@@ -366,6 +373,7 @@ impl Session {
         let shared = Arc::new(Shared {
             id,
             clients: Mutex::default(),
+            composer_turn: Mutex::default(),
             input: Mutex::default(),
             capture: Mutex::default(),
             history_access: Mutex::default(),
@@ -1095,6 +1103,13 @@ impl Tap {
         expected_last_input_ns: u64,
     ) -> io::Result<Option<u64>> {
         input::write_input_if_untouched(self, bytes, expected_last_input_ns)
+    }
+
+    /// Acquires the per-session composer/prompt turn serialization lock.
+    ///
+    /// Lock ordering invariant: ALWAYS acquire OUTSIDE `input -> clients -> live`.
+    pub(crate) fn lock_composer_turn(&self) -> MutexGuard<'_, ()> {
+        lock(&self.0.composer_turn)
     }
 
     pub(crate) fn write_interrupt(

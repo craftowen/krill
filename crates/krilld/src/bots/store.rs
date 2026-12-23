@@ -22,17 +22,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use krill_proto::SessionId;
 use krill_proto::bots::{
     ActsFor, BOT_MEMORY_SEED, BotAccessRequest, BotAccessRequestStatus, BotAvatarData, BotConfig,
-    BotConnectorConfig, BotEventRuleConfig, BotGroupChat, BotId, BotItemsStale, BotMcpToolConfig,
-    BotMember, BotMemoryHistoryEntry, BotMemoryTopicInfo, BotOffer, BotPackageExportOptions,
-    BotScheduleConfig, BotSettingsExtras, BotSlug, BotSuggestion, CreateBotParams,
-    CreateBotV2Params, DefaultTrackerBots, ExternalBotCandidate, ExternalBotSourceApp,
-    ExternalConversationLink, ExternalSource, FieldPatch, LookAroundEvery, MAX_AVATAR_PNG_BYTES,
-    MAX_RPC_AVATAR_PNG_BYTES, MAX_RPC_ZIP_BYTES, MemoryDeletionViolation, TidyEvery,
-    UpdateBotExtrasParams, UpdateBotParams, append_memory_fact, assert_bot_owns_home,
-    bot_slug_from_name, default_mascot, discover_external_bots as proto_discover_external_bots,
-    export_bot_home_zip, find_bot_mcp_app, find_bot_template, forget_memory_fact, import_bot_zip,
-    init_bot_home, materialize_bot_skills, soul_description, strip_png_metadata, validate_bot_name,
-    validate_bot_slug, validate_memory_edit,
+    BotConnectorConfig, BotEventRuleConfig, BotFolder, BotGroupChat, BotId, BotItemsStale,
+    BotMcpToolConfig, BotMember, BotMemoryHistoryEntry, BotMemoryTopicInfo, BotOffer,
+    BotPackageExportOptions, BotScheduleConfig, BotSettingsExtras, BotSlug, BotSuggestion,
+    CreateBotParams, CreateBotV2Params, DefaultTrackerBots, ExternalBotCandidate,
+    ExternalBotSourceApp, ExternalConversationLink, ExternalSource, FieldPatch, LookAroundEvery,
+    MAX_AVATAR_PNG_BYTES, MAX_BOT_FOLDERS, MAX_RPC_AVATAR_PNG_BYTES, MAX_RPC_ZIP_BYTES,
+    MemoryDeletionViolation, TidyEvery, UpdateBotExtrasParams, UpdateBotParams, append_memory_fact,
+    assert_bot_owns_home, bot_slug_from_name, default_mascot,
+    discover_external_bots as proto_discover_external_bots, export_bot_home_zip, find_bot_mcp_app,
+    find_bot_template, forget_memory_fact, import_bot_zip, init_bot_home, materialize_bot_skills,
+    soul_description, strip_png_metadata, validate_bot_name, validate_bot_slug,
+    validate_memory_edit,
 };
 use krill_proto::os::fs::DirBuilderExt as _;
 use krill_proto::os::{canonicalize, write_atomic_0600};
@@ -71,13 +72,15 @@ const LINKS_FILE: &str = "links.json";
 const ACCESS_REQUESTS_FILE: &str = "access_requests.json";
 const ACCESS_META_FILE: &str = "access_meta.json";
 const GROUPS_FILE: &str = "groups.json";
+const FOLDERS_FILE: &str = "folders.json";
+static NEXT_FOLDER_SEQ: AtomicU64 = AtomicU64::new(1);
 const SUGGESTIONS_FILE: &str = "suggestions.json";
 const IMPORTED_SOURCES_FILE: &str = "imported_sources.json";
 const DEFAULT_TRACKERS_FILE: &str = "default-trackers.json";
 const EVENTS_FILE: &str = "events.json";
 const AVATAR_FILE: &str = "avatar.png";
 const MAX_JSON_BYTES: usize = 8 * 1024 * 1024;
-const MAX_TEXT_FILE_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_TEXT_FILE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PENDING_ACCESS_PER_BOT: usize = 50;
 const ACCESS_NOTIFY_THROTTLE_MS: u64 = 60_000;
 const PAIRING_CODE_CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -417,6 +420,9 @@ impl BotStore {
                     prompt: s.prompt.to_owned(),
                     enabled: false,
                     timezone: None,
+                    once: false,
+                    run_at_ms: None,
+                    last_fired_ms: None,
                 })
                 .collect();
             for app_id in t.mcp_apps {
@@ -699,7 +705,8 @@ impl BotStore {
             bot.agent_id = next;
         }
         if agent_changed {
-            // Clear stale provider-specific model/effort unless the caller explicitly sets new ones.
+            // Clear stale provider-specific model/effort (and 2-tier worker overrides) unless
+            // the caller explicitly sets new ones.
             if matches!(params.model, FieldPatch::Unchanged) {
                 bot.model = None;
             }
@@ -777,6 +784,65 @@ impl BotStore {
         Ok(updated)
     }
 
+    /// Filters newly added fact lines against the 14-day Re-add Guard, archives any blocked lines
+    /// to `memory/archive-readd.md`, and returns `(filtered_content, blocked_lines)`.
+    pub(crate) fn filter_readd_guarded(
+        &self,
+        bot_id: &BotId,
+        before: &str,
+        candidate: &str,
+        owner_prompt: Option<&str>,
+        now_ms: u64,
+    ) -> (String, Vec<String>) {
+        let Ok(Some(bot)) = self.get_bot(bot_id) else {
+            return (candidate.to_owned(), Vec::new());
+        };
+        let home = self.bot_home(&bot);
+        let removed =
+            crate::bots::memory_history::recent_removed_facts(&home, now_ms).unwrap_or_default();
+        if removed.is_empty() {
+            return (candidate.to_owned(), Vec::new());
+        }
+        let (filtered, blocked) = crate::bots::memory_history::filter_readd_guarded_facts(
+            before,
+            candidate,
+            &removed,
+            owner_prompt,
+        );
+        if !blocked.is_empty() {
+            crate::bots::memory_history::archive_readd_blocked(&home, &blocked).ok();
+        }
+        (filtered, blocked)
+    }
+
+    /// Records a `system:readd_guard` history entry when `UpdateMemory` or MCP `memory_update`
+    /// strips a recently removed fact before committing.
+    pub(crate) fn record_readd_guard_entry(
+        &self,
+        bot_id: &BotId,
+        before: &str,
+        after: &str,
+        now_ms: u64,
+    ) {
+        if before == after {
+            return;
+        }
+        if let Ok(Some(bot)) = self.get_bot(bot_id) {
+            let home = self.bot_home(&bot);
+            crate::bots::memory_history::record_change(
+                &home,
+                bot_id,
+                "system:readd_guard",
+                "readd_guard",
+                before,
+                after,
+                now_ms,
+                false,
+            )
+            .ok();
+        }
+    }
+
     /// Marks `first_run_completed = true` if not already completed. Returns `true` if changed.
     pub fn mark_first_run_completed(&self, bot_id: &BotId, now_ms: u64) -> io::Result<bool> {
         let _guard = lock(&self.io_lock);
@@ -788,6 +854,34 @@ impl BotStore {
             return Ok(false);
         }
         bot.first_run_completed = true;
+        bot.updated_at_ms = now_ms;
+        let updated = bot.clone();
+        init_bot_home(&self.root, &updated, None)?;
+        self.write_json(BOTS_INDEX_FILE, &bots)?;
+        Ok(true)
+    }
+
+    /// Records `last_fired_ms = Some(now_ms)` for a schedule after successful delivery/spawn, and
+    /// sets `enabled = false` when `disable_once` is true (automatic run of a one-shot schedule).
+    pub fn mark_schedule_fired(
+        &self,
+        bot_id: &BotId,
+        schedule_id: &str,
+        disable_once: bool,
+        now_ms: u64,
+    ) -> io::Result<bool> {
+        let _guard = lock(&self.io_lock);
+        let mut bots: Vec<BotConfig> = self.read_bots()?;
+        let Some(bot) = bots.iter_mut().find(|b| &b.id == bot_id) else {
+            return Ok(false);
+        };
+        let Some(sched) = bot.schedules.iter_mut().find(|s| s.id == schedule_id) else {
+            return Ok(false);
+        };
+        sched.last_fired_ms = Some(now_ms);
+        if disable_once && sched.once {
+            sched.enabled = false;
+        }
         bot.updated_at_ms = now_ms;
         let updated = bot.clone();
         init_bot_home(&self.root, &updated, None)?;
@@ -883,6 +977,28 @@ impl BotStore {
         });
         if groups_changed {
             self.write_json(GROUPS_FILE, &groups)?;
+        }
+
+        let mut folders: Vec<BotFolder> = self.read_json_or_default(FOLDERS_FILE)?;
+        let mut folders_changed = false;
+        for folder in &mut folders {
+            let before_bots = folder.bot_ids.len();
+            folder.bot_ids.retain(|id| id != bot_id);
+            if folder.bot_ids.len() != before_bots {
+                folders_changed = true;
+            }
+            if !removed_group_ids.is_empty() {
+                let before_groups = folder.group_ids.len();
+                folder
+                    .group_ids
+                    .retain(|gid| !removed_group_ids.contains(gid));
+                if folder.group_ids.len() != before_groups {
+                    folders_changed = true;
+                }
+            }
+        }
+        if folders_changed {
+            self.write_json(FOLDERS_FILE, &folders)?;
         }
 
         let mut suggestions: Vec<BotSuggestion> = self.read_json_or_default(SUGGESTIONS_FILE)?;
@@ -1637,6 +1753,11 @@ impl BotStore {
         if is_sender_allowed_with_workspace(bot, source, workspace_id, sender_id, channel_id) {
             return Ok(AccessDecision::Allowed);
         }
+        if matches!(connector_acts_for(bot, source), Some(ActsFor::Member(_))) {
+            return Ok(AccessDecision::Denied(
+                "connector is restricted to a specific member".to_owned(),
+            ));
+        }
 
         let mut reqs: Vec<BotAccessRequest> = self.read_json_or_default(ACCESS_REQUESTS_FILE)?;
         let mut meta_map: BTreeMap<String, AccessMetaEntry> =
@@ -1965,7 +2086,20 @@ impl BotStore {
                 format!("group not found: {group_id}"),
             ));
         }
-        self.write_json(GROUPS_FILE, &groups)
+        self.write_json(GROUPS_FILE, &groups)?;
+        let mut folders: Vec<BotFolder> = self.read_json_or_default(FOLDERS_FILE)?;
+        let mut folders_changed = false;
+        for folder in &mut folders {
+            let before_groups = folder.group_ids.len();
+            folder.group_ids.retain(|gid| gid != group_id);
+            if folder.group_ids.len() != before_groups {
+                folders_changed = true;
+            }
+        }
+        if folders_changed {
+            self.write_json(FOLDERS_FILE, &folders)?;
+        }
+        Ok(())
     }
 
     /// Reorders group chats matching `group_ids` first while keeping any unlisted groups after.
@@ -1986,6 +2120,207 @@ impl BotStore {
         }
         reordered.extend(by_id.into_values());
         self.write_json(GROUPS_FILE, &reordered)?;
+        Ok(reordered)
+    }
+
+    // ---------- Bot Folders ----------
+
+    /// Lists all persisted sidebar bot folders in display order.
+    pub fn list_folders(&self) -> io::Result<Vec<BotFolder>> {
+        let _guard = lock(&self.io_lock);
+        self.read_json_or_default(FOLDERS_FILE)
+    }
+
+    /// Creates a new sidebar bot folder, enforcing single-folder membership across all folders.
+    pub fn create_folder(
+        &self,
+        name: &str,
+        color: Option<String>,
+        bot_ids: Vec<BotId>,
+        group_ids: Vec<String>,
+        now_ms: u64,
+    ) -> io::Result<BotFolder> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "folder name must not be empty",
+            ));
+        }
+        if trimmed.len() > 64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "folder name exceeds 64 bytes",
+            ));
+        }
+        let _guard = lock(&self.io_lock);
+        let mut folders: Vec<BotFolder> = self.read_json_or_default(FOLDERS_FILE)?;
+        if folders.len() >= MAX_BOT_FOLDERS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("maximum number of bot folders ({MAX_BOT_FOLDERS}) reached"),
+            ));
+        }
+        let seq = NEXT_FOLDER_SEQ.fetch_add(1, Ordering::Relaxed);
+        let id = format!("folder-{now_ms}-{seq}");
+        let mut unique_bots = Vec::new();
+        for bid in bot_ids {
+            if !unique_bots.contains(&bid) {
+                unique_bots.push(bid);
+            }
+        }
+        let mut unique_groups = Vec::new();
+        for gid in group_ids {
+            let g = gid.trim();
+            if !g.is_empty() && !unique_groups.iter().any(|existing: &String| existing == g) {
+                unique_groups.push(g.to_owned());
+            }
+        }
+        // Single-folder membership invariant: remove newly assigned bots/groups from other folders.
+        for existing in &mut folders {
+            existing.bot_ids.retain(|b| !unique_bots.contains(b));
+            existing.group_ids.retain(|g| !unique_groups.contains(g));
+        }
+        let folder = BotFolder {
+            id,
+            name: trimmed.to_owned(),
+            color: color.and_then(|c| {
+                let t = c.trim();
+                (!t.is_empty()).then(|| t.to_owned())
+            }),
+            collapsed: false,
+            bot_ids: unique_bots,
+            group_ids: unique_groups,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        };
+        folders.push(folder.clone());
+        self.write_json(FOLDERS_FILE, &folders)?;
+        Ok(folder)
+    }
+
+    /// Updates a sidebar bot folder's metadata or membership while keeping single-folder membership.
+    #[expect(clippy::too_many_arguments, reason = "folder patch fields")]
+    pub fn update_folder(
+        &self,
+        folder_id: &str,
+        name: Option<String>,
+        color: FieldPatch<String>,
+        collapsed: Option<bool>,
+        bot_ids: Option<Vec<BotId>>,
+        group_ids: Option<Vec<String>>,
+        now_ms: u64,
+    ) -> io::Result<BotFolder> {
+        let _guard = lock(&self.io_lock);
+        let mut folders: Vec<BotFolder> = self.read_json_or_default(FOLDERS_FILE)?;
+        let Some(pos) = folders.iter().position(|f| f.id == folder_id) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("folder not found: {folder_id}"),
+            ));
+        };
+        if let Some(new_name) = name {
+            let trimmed = new_name.trim();
+            if trimmed.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "folder name must not be empty",
+                ));
+            }
+            if trimmed.len() > 64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "folder name exceeds 64 bytes",
+                ));
+            }
+            if let Some(target) = folders.get_mut(pos) {
+                trimmed.clone_into(&mut target.name);
+            }
+        }
+        if let Some(target) = folders.get_mut(pos) {
+            color.apply(&mut target.color);
+            if let Some(c) = collapsed {
+                target.collapsed = c;
+            }
+        }
+        if let Some(new_bots) = bot_ids {
+            let mut unique_bots = Vec::new();
+            for bid in new_bots {
+                if !unique_bots.contains(&bid) {
+                    unique_bots.push(bid);
+                }
+            }
+            for (idx, folder) in folders.iter_mut().enumerate() {
+                if idx != pos {
+                    folder.bot_ids.retain(|b| !unique_bots.contains(b));
+                }
+            }
+            if let Some(target) = folders.get_mut(pos) {
+                target.bot_ids = unique_bots;
+            }
+        }
+        if let Some(new_groups) = group_ids {
+            let mut unique_groups = Vec::new();
+            for gid in new_groups {
+                let g = gid.trim();
+                if !g.is_empty() && !unique_groups.iter().any(|existing: &String| existing == g) {
+                    unique_groups.push(g.to_owned());
+                }
+            }
+            for (idx, folder) in folders.iter_mut().enumerate() {
+                if idx != pos {
+                    folder.group_ids.retain(|g| !unique_groups.contains(g));
+                }
+            }
+            if let Some(target) = folders.get_mut(pos) {
+                target.group_ids = unique_groups;
+            }
+        }
+        let updated = {
+            let Some(target) = folders.get_mut(pos) else {
+                return Err(io::Error::other("folder vanished during update"));
+            };
+            target.updated_at_ms = now_ms;
+            target.clone()
+        };
+        self.write_json(FOLDERS_FILE, &folders)?;
+        Ok(updated)
+    }
+
+    /// Deletes a sidebar bot folder without deleting any of its member bots or groups.
+    pub fn delete_folder(&self, folder_id: &str) -> io::Result<Vec<BotFolder>> {
+        let _guard = lock(&self.io_lock);
+        let mut folders: Vec<BotFolder> = self.read_json_or_default(FOLDERS_FILE)?;
+        let before = folders.len();
+        folders.retain(|f| f.id != folder_id);
+        if folders.len() == before {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("folder not found: {folder_id}"),
+            ));
+        }
+        self.write_json(FOLDERS_FILE, &folders)?;
+        Ok(folders)
+    }
+
+    /// Reorders sidebar bot folders matching `folder_ids` first while keeping unlisted folders after.
+    pub fn reorder_folders(&self, folder_ids: &[String]) -> io::Result<Vec<BotFolder>> {
+        let _guard = lock(&self.io_lock);
+        let folders: Vec<BotFolder> = self.read_json_or_default(FOLDERS_FILE)?;
+        let mut by_id: BTreeMap<String, BotFolder> =
+            folders.into_iter().map(|f| (f.id.clone(), f)).collect();
+        let mut reordered = Vec::with_capacity(by_id.len());
+        for fid in folder_ids {
+            let Some(folder) = by_id.remove(fid) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("folder not found in reorder list: {fid}"),
+                ));
+            };
+            reordered.push(folder);
+        }
+        reordered.extend(by_id.into_values());
+        self.write_json(FOLDERS_FILE, &reordered)?;
         Ok(reordered)
     }
 
@@ -2883,6 +3218,17 @@ fn read_text_bounded(path: &Path) -> io::Result<String> {
     fs::read_to_string(path)
 }
 
+/// Returns the configured [`ActsFor`] policy for messaging connectors (`Telegram`, `Slack`, `Discord`).
+#[must_use]
+pub(crate) fn connector_acts_for(bot: &BotConfig, source: ExternalSource) -> Option<&ActsFor> {
+    match source {
+        ExternalSource::Telegram => Some(&bot.connectors.telegram.acts_for),
+        ExternalSource::Slack => Some(&bot.connectors.slack.acts_for),
+        ExternalSource::Discord => Some(&bot.connectors.discord.acts_for),
+        _ => None,
+    }
+}
+
 fn is_sender_allowed_with_workspace(
     bot: &BotConfig,
     source: ExternalSource,
@@ -2890,6 +3236,10 @@ fn is_sender_allowed_with_workspace(
     sender_id: &str,
     channel_id: &str,
 ) -> bool {
+    if let Some(ActsFor::Member(target)) = connector_acts_for(bot, source) {
+        let expected = target.trim();
+        return !expected.is_empty() && sender_id == expected;
+    }
     if bot.members.iter().any(|m| {
         m.source == source
             && m.id == sender_id
@@ -5072,6 +5422,198 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         // MEMORY.md must remain intact and readable.
         assert_eq!(store.get_memory(&bot.id).unwrap(), near_cap);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn p3_acts_for_member_restricts_access_and_empty_member_fails_closed() {
+        let root = temp_dir("acts-for-member");
+        let store = BotStore::new(root.clone());
+        let bot = store
+            .create_bot(
+                CreateBotParams {
+                    name: "MemberBot".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let mut conns = bot.connectors.clone();
+        conns.slack.enabled = true;
+        conns.slack.allowed_channel_ids = vec!["C_SHARED".to_owned()];
+        conns.slack.allowed_user_ids = Vec::new();
+        conns.slack.acts_for = ActsFor::Member("U_ONLY".to_owned());
+        store.set_connector_config(&bot.id, conns, 1_100).unwrap();
+
+        assert!(matches!(
+            store
+                .check_or_request_access_with_workspace(
+                    &bot.id,
+                    ExternalSource::Slack,
+                    Some("T1"),
+                    "U_ONLY",
+                    "Only",
+                    "C_SHARED",
+                    1_200,
+                )
+                .unwrap(),
+            AccessDecision::Allowed
+        ));
+        // Non-member denied immediately (no Pending access request) even on allowed channel.
+        assert!(matches!(
+            store
+                .check_or_request_access_with_workspace(
+                    &bot.id,
+                    ExternalSource::Slack,
+                    Some("T1"),
+                    "U_OTHER",
+                    "Other",
+                    "C_SHARED",
+                    1_300,
+                )
+                .unwrap(),
+            AccessDecision::Denied(_)
+        ));
+        assert!(
+            store
+                .list_access_requests(Some(&bot.id))
+                .unwrap()
+                .is_empty()
+        );
+
+        // Empty Member("") fails closed even for empty sender_id.
+        let mut conns_empty = store.get_bot(&bot.id).unwrap().unwrap().connectors;
+        conns_empty.slack.acts_for = ActsFor::Member("   ".to_owned());
+        store
+            .set_connector_config(&bot.id, conns_empty, 1_400)
+            .unwrap();
+        assert!(matches!(
+            store
+                .check_or_request_access_with_workspace(
+                    &bot.id,
+                    ExternalSource::Slack,
+                    Some("T1"),
+                    "",
+                    "Blank",
+                    "C_SHARED",
+                    1_500,
+                )
+                .unwrap(),
+            AccessDecision::Denied(_)
+        ));
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn p5_bot_folder_crud_single_membership_reorder_and_auto_prune() {
+        let root = temp_dir("folders");
+        let store = BotStore::new(root.clone());
+        let mk_bot = |name: &str, ts: u64| {
+            store
+                .create_bot(
+                    CreateBotParams {
+                        name: name.to_owned(),
+                        agent_id: "claude".to_owned(),
+                        description: String::new(),
+                        emoji: None,
+                        avatar: None,
+                        model: None,
+                        effort: None,
+                        permission_mode: None,
+                        workspace: None,
+                        template_id: None,
+                        initial_soul: None,
+                    },
+                    ts,
+                )
+                .unwrap()
+        };
+        let b1 = mk_bot("Alpha", 1_000);
+        let b2 = mk_bot("Beta", 1_100);
+        let grp = store
+            .create_group(
+                "Team",
+                vec![b1.id.clone(), b2.id.clone()],
+                "Team".to_owned(),
+                1_200,
+            )
+            .unwrap();
+
+        let f1 = store
+            .create_folder(
+                "Core",
+                Some("#112233".to_owned()),
+                vec![b1.id.clone()],
+                vec![grp.id.clone()],
+                1_300,
+            )
+            .unwrap();
+        let f2 = store
+            .create_folder(
+                "Ops",
+                None,
+                vec![b1.id.clone(), b2.id.clone()],
+                Vec::new(),
+                1_400,
+            )
+            .unwrap();
+        // Single-folder invariant: assigning b1 to f2 removed b1 from f1.
+        let folders = store.list_folders().unwrap();
+        assert_eq!(folders.len(), 2);
+        assert!(folders[0].bot_ids.is_empty());
+        assert_eq!(folders[0].group_ids, vec![grp.id.clone()]);
+        assert_eq!(folders[1].bot_ids, vec![b1.id.clone(), b2.id.clone()]);
+
+        // Reorder folders.
+        let reordered = store
+            .reorder_folders(&[f2.id.clone(), f1.id.clone()])
+            .unwrap();
+        assert_eq!(reordered[0].id, f2.id);
+        assert_eq!(reordered[1].id, f1.id);
+
+        // Update collapsed & color clear.
+        let updated = store
+            .update_folder(
+                &f1.id,
+                Some("Core Ops".to_owned()),
+                FieldPatch::Clear,
+                Some(true),
+                None,
+                None,
+                1_500,
+            )
+            .unwrap();
+        assert_eq!(updated.name, "Core Ops");
+        assert_eq!(updated.color, None);
+        assert!(updated.collapsed);
+
+        // Delete bot auto-prunes folder membership.
+        store.delete_bot(&b2.id, true).unwrap();
+        let after_bot_del = store.list_folders().unwrap();
+        let f2_after = after_bot_del.iter().find(|f| f.id == f2.id).unwrap();
+        assert_eq!(f2_after.bot_ids, vec![b1.id.clone()]);
+
+        // Delete group auto-prunes folder membership.
+        store.delete_group(&grp.id).unwrap();
+        let after_grp_del = store.list_folders().unwrap();
+        let f1_after = after_grp_del.iter().find(|f| f.id == f1.id).unwrap();
+        assert!(f1_after.group_ids.is_empty());
+
+        // Delete folder preserves bots.
+        let remaining = store.delete_folder(&f2.id).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert!(store.get_bot(&b1.id).unwrap().is_some());
 
         fs::remove_dir_all(&root).ok();
     }

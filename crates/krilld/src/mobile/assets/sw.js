@@ -8,5 +8,15 @@ self.addEventListener('fetch',event=>{
  if(event.request.method!=='GET'||url.origin!==location.origin)return;
  if(url.searchParams.has('auth')||['pair','key','credential','token'].some(key=>url.searchParams.has(key))){event.respondWith(fetch(event.request,{cache:'no-store'}).catch(async error=>{if(url.pathname==='/'){const shell=await (await caches.open(CACHE)).match(url.origin+'/');if(shell)return shell;}throw error;}));return;}
  if(!SHELL.includes(url.pathname))return;
- event.respondWith((async()=>{const cache=await caches.open(CACHE),key=url.origin+url.pathname;try{const response=await fetch(event.request,{cache:'no-store',...(globalThis.AbortSignal?.timeout?{signal:AbortSignal.timeout(3500)}:{})});if(response.ok&&!response.redirected)await cache.put(key,response.clone());else if(response.status>=500){const hit=await cache.match(key);if(hit)return hit;}return response;}catch(error){const hit=await cache.match(key);if(hit)return hit;throw error;}})());
+ event.respondWith((async()=>{const cache=await caches.open(CACHE),key=url.origin+url.pathname,hit=await cache.match(key);const refresh=fetch(event.request,{cache:'no-store',...(globalThis.AbortSignal?.timeout?{signal:AbortSignal.timeout(3500)}:{})}).then(async response=>{if(response.ok&&!response.redirected)await cache.put(key,response.clone());return response;});if(hit){const bg=refresh.catch(()=>{});event.waitUntil?.(bg);return hit;}return refresh;})());
+});
+self.addEventListener('notificationclick',event=>{
+ event.notification?.close();
+ const hash=typeof event.notification?.data?.hash==='string'?event.notification.data.hash:'#/';
+ event.waitUntil((async()=>{
+  const wins=await self.clients.matchAll({type:'window',includeUncontrolled:true});
+  const target=wins.find(w=>'focus' in w);
+  if(target){await target.focus();target.postMessage({type:'krill-navigate',hash});return;}
+  if(self.clients.openWindow)await self.clients.openWindow('/'+hash);
+ })());
 });

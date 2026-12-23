@@ -23,6 +23,7 @@ pub mod login_guard;
 pub mod mobile;
 pub mod monitor;
 mod os;
+pub mod plugins;
 pub mod registry;
 pub mod rejoin;
 pub mod remote_fs;

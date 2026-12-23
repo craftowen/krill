@@ -44,6 +44,9 @@ fn sample_bot_config() -> BotConfig {
         prompt: "Review waiting pull requests".to_owned(),
         enabled: true,
         timezone: Some("UTC".to_owned()),
+        once: false,
+        run_at_ms: None,
+        last_fired_ms: None,
     });
     cfg.mcp_tools.push(BotMcpToolConfig {
         id: "sentry".to_owned(),
@@ -187,6 +190,9 @@ fn bot_config_json_roundtrip_and_validation() {
         prompt: "hi".to_owned(),
         enabled: false,
         timezone: None,
+        once: false,
+        run_at_ms: None,
+        last_fired_ms: None,
     });
     assert!(invalid.validate().is_err());
 
@@ -1867,6 +1873,8 @@ fn v2_rpc_roundtrip_read_only_and_debug_redaction() {
             created_at_ms: 500,
             kind: BotSessionKind::External,
             last_error: None,
+            last_message: None,
+            last_activity_at_ms: 0,
         }]),
         BotRpcResponse::GroupView(BotGroupView {
             group,
@@ -3557,6 +3565,8 @@ fn v045_send_bot_chat_prompt_and_session_tool_wire_compat() {
             created_at_ms: 10,
             kind: BotSessionKind::Home,
             last_error: None,
+            last_message: None,
+            last_activity_at_ms: 0,
         },
         BotSessionSummary {
             session_id: crate::SessionId(2),
@@ -3569,6 +3579,8 @@ fn v045_send_bot_chat_prompt_and_session_tool_wire_compat() {
             created_at_ms: 20,
             kind: BotSessionKind::External,
             last_error: None,
+            last_message: None,
+            last_activity_at_ms: 0,
         },
     ]);
     assert_eq!(decoded_legacy_sessions, expected_default_sessions);
@@ -3593,6 +3605,8 @@ fn v045_send_bot_chat_prompt_and_session_tool_wire_compat() {
             created_at_ms: 30,
             kind: BotSessionKind::Group,
             last_error: Some("Sign-in required".to_owned()),
+            last_message: None,
+            last_activity_at_ms: 0,
         },
         BotSessionSummary {
             session_id: crate::SessionId(11),
@@ -3605,6 +3619,8 @@ fn v045_send_bot_chat_prompt_and_session_tool_wire_compat() {
             created_at_ms: 40,
             kind: BotSessionKind::Schedule,
             last_error: None,
+            last_message: None,
+            last_activity_at_ms: 0,
         },
     ]);
     let ext_frame = extended_sessions.encode().unwrap();
@@ -3996,5 +4012,424 @@ fn home_coordination_stays_private_and_out_of_the_transcript() {
             let turn = format!("{prompt}\n\n어제 작업 이어서 해 줘");
             assert_eq!(strip_launch_preamble(&turn), Some("어제 작업 이어서 해 줘"));
         }
+    }
+}
+
+#[test]
+fn bot_session_summary_v058_last_message_roundtrip_and_n_minus_1_compat() {
+    let bot_id = BotId::new("bot-preview").unwrap();
+    let sessions = BotRpcResponse::BotSessions(vec![
+        BotSessionSummary {
+            session_id: crate::SessionId(1),
+            bot_id: bot_id.clone(),
+            link_id: None,
+            pid: 100,
+            live: true,
+            working: false,
+            label: "Home".to_owned(),
+            created_at_ms: 1_000,
+            kind: BotSessionKind::Home,
+            last_error: None,
+            last_message: Some("Krill v0.5.7 배포 완료했습니다.".to_owned()),
+            last_activity_at_ms: 5_000,
+        },
+        BotSessionSummary {
+            session_id: crate::SessionId(2),
+            bot_id,
+            link_id: Some("slack:C1:T1".to_owned()),
+            pid: 101,
+            live: false,
+            working: false,
+            label: "Slack".to_owned(),
+            created_at_ms: 2_000,
+            kind: BotSessionKind::External,
+            last_error: Some("Disconnected".to_owned()),
+            last_message: None,
+            last_activity_at_ms: 0,
+        },
+    ]);
+    // Binary postcard frame roundtrip preserves v0.5.8 fields.
+    let frame = sessions.encode().unwrap();
+    let (kind, body) = crate::ipc::read_frame(&mut frame.as_slice())
+        .unwrap()
+        .unwrap();
+    assert_eq!(kind, BOT_REPLY);
+    let decoded = BotRpcResponse::decode(kind, &body).unwrap();
+    assert_eq!(decoded, sessions);
+
+    // An N-1 v0.4.5 client reads base WireV044 + v045_meta and ignores trailing v058 bytes.
+    let (mut legacy_resp, mut tail) = postcard::take_from_bytes::<BotRpcResponse>(&body).unwrap();
+    if let BotRpcResponse::BotSessions(ref mut list) = legacy_resp {
+        for s in list.iter_mut() {
+            let ((k, err), next) =
+                postcard::take_from_bytes::<(BotSessionKind, Option<String>)>(tail).unwrap();
+            s.kind = k;
+            s.last_error = err;
+            tail = next;
+        }
+        assert_eq!(list[0].kind, BotSessionKind::Home);
+        assert_eq!(list[0].last_message, None);
+        assert_eq!(list[1].last_error.as_deref(), Some("Disconnected"));
+    } else {
+        panic!("expected BotSessions");
+    }
+
+    // Human-readable JSON roundtrip (used by mobile PWA).
+    let json = serde_json::to_string(&sessions).unwrap();
+    assert!(json.contains("Krill v0.5.7 배포 완료했습니다."));
+    let json_decoded: BotRpcResponse = serde_json::from_str(&json).unwrap();
+    assert_eq!(json_decoded, sessions);
+}
+
+#[test]
+fn bot_config_v0510_trailer_slot_and_legacy_json_compat() {
+    let bot_default = sample_bot_config();
+
+    // Default bot config emits zero extra wire bytes so N-1 golden bytes stay identical.
+    let raw_default =
+        postcard::to_stdvec(&BotRpcResponse::Bot(Box::new(bot_default.clone()))).unwrap();
+    let frame_default = BotRpcResponse::Bot(Box::new(bot_default.clone()))
+        .encode()
+        .unwrap();
+    let (_, body_default) = crate::ipc::read_frame(&mut frame_default.as_slice())
+        .unwrap()
+        .unwrap();
+    assert_eq!(body_default, raw_default);
+
+    // Bots with v0.5.14 schedule metadata must emit the v0.5.10 3-tuple compat slot immediately
+    // before v0.5.14 schedule metadata so N-1 peers never misalign schedule fields.
+    let mut bot_sched = sample_bot_config();
+    bot_sched.schedules.push(BotScheduleConfig {
+        id: "once-compat".to_owned(),
+        name: "Once compat".to_owned(),
+        cron: String::new(),
+        prompt: "Ping".to_owned(),
+        enabled: true,
+        timezone: Some("UTC".to_owned()),
+        once: true,
+        run_at_ms: Some(1_800_000_000_000),
+        last_fired_ms: None,
+    });
+
+    for resp in [
+        BotRpcResponse::Bot(Box::new(bot_sched.clone())),
+        BotRpcResponse::Bots(vec![bot_default.clone(), bot_sched.clone()]),
+        BotRpcResponse::ImportedExternalBots {
+            imported: vec![bot_sched.clone()],
+            candidates: Vec::new(),
+        },
+    ] {
+        let frame = resp.encode().unwrap();
+        let (kind, body) = crate::ipc::read_frame(&mut frame.as_slice())
+            .unwrap()
+            .unwrap();
+        assert_eq!(kind, BOT_REPLY);
+        let decoded = BotRpcResponse::decode(kind, &body).unwrap();
+        assert_eq!(decoded, resp);
+
+        // Verify the v0.5.10 3-tuple slot sits directly after the base postcard body.
+        let (legacy, tail) = postcard::take_from_bytes::<BotRpcResponse>(&body).unwrap();
+        let count = match legacy {
+            BotRpcResponse::Bot(_) | BotRpcResponse::ImportedExternalBots { .. } => 1,
+            BotRpcResponse::Bots(list) => list.len(),
+            other => panic!("unexpected legacy variant: {other:?}"),
+        };
+        let mut cursor = tail;
+        for _ in 0..count {
+            let (slot, next) =
+                postcard::take_from_bytes::<(Option<String>, Option<String>, bool)>(cursor)
+                    .unwrap();
+            assert_eq!(slot, (None, None, false));
+            cursor = next;
+        }
+        assert!(!cursor.is_empty(), "v0.5.14 schedule meta must follow slot");
+    }
+
+    // Serialized JSON omits removed legacy fields, and legacy persisted JSON containing them
+    // continues deserializing cleanly without error.
+    let serialized_json = serde_json::to_string(&bot_default).unwrap();
+    assert!(!serialized_json.contains("worker_model"));
+    assert!(!serialized_json.contains("worker_effort"));
+    assert!(!serialized_json.contains("parallel_turns_enabled"));
+
+    let mut legacy_val: serde_json::Value = serde_json::from_str(&serialized_json).unwrap();
+    legacy_val["worker_model"] = serde_json::json!("o3");
+    legacy_val["worker_effort"] = serde_json::json!("high");
+    legacy_val["parallel_turns_enabled"] = serde_json::json!(false);
+    let from_legacy: BotConfig = serde_json::from_value(legacy_val).unwrap();
+    assert_eq!(from_legacy, bot_default);
+}
+
+#[test]
+fn bot_preamble_conditional_wake_connector_rules_and_no_suggestion_chips() {
+    let mut bot = sample_bot_config();
+    bot.connectors = BotConnectorConfig::default();
+    let without_connectors = build_session_preamble(&bot, None, None, None, None, true);
+    assert!(!without_connectors.contains("krill bot reply"));
+    assert!(!without_connectors.contains("<!-- suggestion:"));
+    assert!(!without_connectors.contains("active-jobs strip"));
+    assert_eq!(strip_launch_preamble(&without_connectors), Some(""));
+
+    bot.connectors.slack.enabled = true;
+    let with_slack = build_session_preamble(&bot, None, None, None, None, true);
+    assert!(with_slack.contains("krill bot reply"));
+    assert!(!with_slack.contains("<!-- suggestion:"));
+    assert_eq!(strip_launch_preamble(&with_slack), Some(""));
+}
+
+#[test]
+fn bot_parallel_turns_rpc_roundtrip() {
+    let bot_id = BotId::new("bot-parallel").unwrap();
+    let requests = [
+        BotRpcRequest::SendBotParallelTurn {
+            bot_id: bot_id.clone(),
+            home_session_id: crate::SessionId(11),
+            prompt: "음악 틀어줘".to_owned(),
+        },
+        BotRpcRequest::ListBotParallelTurns {
+            bot_id: bot_id.clone(),
+            home_session_id: Some(crate::SessionId(11)),
+            include_finished: true,
+        },
+        BotRpcRequest::CancelBotParallelTurn {
+            bot_id: bot_id.clone(),
+            turn_id: "pt-1".to_owned(),
+        },
+        BotRpcRequest::SendBotParallelTurnFollowUp {
+            bot_id: bot_id.clone(),
+            turn_id: "pt-1".to_owned(),
+            prompt: "볼륨 조금 낮춰줘".to_owned(),
+        },
+        BotRpcRequest::UpdateBotWorkerConfig {
+            bot_id: bot_id.clone(),
+            worker_model: Some("claude-opus-4-6".to_owned()),
+            clear_worker_model: false,
+            worker_effort: Some("high".to_owned()),
+            clear_worker_effort: false,
+            parallel_turns_enabled: Some(true),
+        },
+    ];
+    assert!(requests[1].is_read_only());
+    assert!(!requests[0].is_read_only());
+    assert!(!requests[2].is_read_only());
+    assert!(!requests[3].is_read_only());
+    assert!(!requests[4].is_read_only());
+
+    for req in requests {
+        let frame = req.encode().unwrap();
+        let (kind, body) = crate::ipc::read_frame(&mut frame.as_slice())
+            .unwrap()
+            .unwrap();
+        assert_eq!(kind, BOT_REQ);
+        let decoded = BotRpcRequest::decode(kind, &body).unwrap();
+        assert_eq!(decoded, req);
+    }
+
+    let turn = BotParallelTurn {
+        turn_id: "pt-1".to_owned(),
+        bot_id,
+        home_session_id: crate::SessionId(11),
+        worker_session_id: Some(crate::SessionId(22)),
+        prompt: "음악 틀어줘".to_owned(),
+        reply_to_preview: "음악 틀어줘".to_owned(),
+        status: BotParallelTurnStatus::Running,
+        reply_text: Some("재생 목록을 준비하고 있습니다.".to_owned()),
+        error: None,
+        model: Some("claude-opus-4-6".to_owned()),
+        warm_start: true,
+        synced_to_home: false,
+        started_at_ms: 1_700_000_000_000,
+        updated_at_ms: 1_700_000_001_000,
+        finished_at_ms: None,
+    };
+    assert!(turn.status.is_active());
+    for resp in [
+        BotRpcResponse::ParallelTurn(Box::new(turn.clone())),
+        BotRpcResponse::ParallelTurns(vec![turn]),
+    ] {
+        let frame = resp.encode().unwrap();
+        let (kind, body) = crate::ipc::read_frame(&mut frame.as_slice())
+            .unwrap()
+            .unwrap();
+        let decoded = BotRpcResponse::decode(kind, &body).unwrap();
+        assert_eq!(decoded, resp);
+    }
+}
+
+#[test]
+fn v0514_oneshot_schedule_events_and_folder_rpc_roundtrip() {
+    let bot_id = BotId::new("bot-v0514").unwrap();
+    let mut cfg = sample_bot_config();
+    cfg.id = bot_id.clone();
+    cfg.schedules.push(BotScheduleConfig {
+        id: "once-reminder".to_owned(),
+        name: "One-shot check".to_owned(),
+        cron: String::new(),
+        prompt: "Check release tag".to_owned(),
+        enabled: true,
+        timezone: Some("UTC".to_owned()),
+        once: true,
+        run_at_ms: Some(1_800_000_000_000),
+        last_fired_ms: Some(1_799_999_000_000),
+    });
+    assert!(cfg.validate().is_ok());
+
+    // run_at_ms == Some(0) must be rejected.
+    let mut bad = cfg.clone();
+    bad.schedules.last_mut().unwrap().run_at_ms = Some(0);
+    assert!(bad.validate().is_err());
+
+    // Postcard wire roundtrip preserves once/run_at_ms/last_fired_ms via trailing extension.
+    for resp in [
+        BotRpcResponse::Bot(Box::new(cfg.clone())),
+        BotRpcResponse::Bots(vec![cfg.clone()]),
+        BotRpcResponse::ImportedExternalBots {
+            candidates: Vec::new(),
+            imported: vec![cfg.clone()],
+        },
+    ] {
+        let frame = resp.encode().unwrap();
+        let (kind, body) = crate::ipc::read_frame(&mut frame.as_slice())
+            .unwrap()
+            .unwrap();
+        let decoded = BotRpcResponse::decode(kind, &body).unwrap();
+        assert_eq!(decoded, resp);
+    }
+
+    let req_update = BotRpcRequest::UpdateBot(Box::new(UpdateBotParams {
+        bot_id: bot_id.clone(),
+        name: None,
+        description: None,
+        emoji: FieldPatch::Unchanged,
+        avatar: FieldPatch::Unchanged,
+        agent_id: None,
+        model: FieldPatch::Unchanged,
+        effort: FieldPatch::Unchanged,
+        permission_mode: None,
+        workspace: FieldPatch::Unchanged,
+        paused: None,
+        first_run_completed: None,
+        notifications: None,
+        schedules: Some(cfg.schedules.clone()),
+        look_around: None,
+        memory_tidy: None,
+        mcp_tools: None,
+    }));
+    let frame = req_update.encode().unwrap();
+    let (kind, body) = crate::ipc::read_frame(&mut frame.as_slice())
+        .unwrap()
+        .unwrap();
+    assert_eq!(BotRpcRequest::decode(kind, &body).unwrap(), req_update);
+
+    // Raw N-1 postcard encoding of BotScheduleConfig decodes safely with default once=false/None.
+    let raw_sched = postcard::to_stdvec(&cfg.schedules[1]).unwrap();
+    let decoded_sched: BotScheduleConfig = postcard::from_bytes(&raw_sched).unwrap();
+    assert!(!decoded_sched.once);
+    assert_eq!(decoded_sched.run_at_ms, None);
+    assert_eq!(decoded_sched.last_fired_ms, None);
+
+    // JSON roundtrip preserves all one-shot fields.
+    let json_sched = serde_json::to_string(&cfg.schedules[1]).unwrap();
+    let parsed_sched: BotScheduleConfig = serde_json::from_str(&json_sched).unwrap();
+    assert_eq!(parsed_sched, cfg.schedules[1]);
+
+    // GetBotEvents + BotFolder RPCs roundtrip and read-only classification.
+    let folder = BotFolder {
+        id: "folder-1".to_owned(),
+        name: "Engineering".to_owned(),
+        color: Some("#3366ff".to_owned()),
+        collapsed: true,
+        bot_ids: vec![bot_id.clone()],
+        group_ids: vec!["grp-1".to_owned()],
+        created_at_ms: 100,
+        updated_at_ms: 200,
+    };
+    let reqs = vec![
+        (
+            BotRpcRequest::GetBotEvents {
+                bot_id: bot_id.clone(),
+            },
+            true,
+        ),
+        (BotRpcRequest::ListBotFolders, true),
+        (
+            BotRpcRequest::CreateBotFolder {
+                name: "Engineering".to_owned(),
+                color: Some("#3366ff".to_owned()),
+                bot_ids: vec![bot_id.clone()],
+                group_ids: vec!["grp-1".to_owned()],
+            },
+            false,
+        ),
+        (
+            BotRpcRequest::UpdateBotFolder {
+                folder_id: "folder-1".to_owned(),
+                name: Some("Platform".to_owned()),
+                color: FieldPatch::Clear,
+                collapsed: Some(false),
+                bot_ids: None,
+                group_ids: Some(Vec::new()),
+            },
+            false,
+        ),
+        (
+            BotRpcRequest::DeleteBotFolder {
+                folder_id: "folder-1".to_owned(),
+            },
+            false,
+        ),
+        (
+            BotRpcRequest::ReorderBotFolders {
+                folder_ids: vec!["folder-2".to_owned(), "folder-1".to_owned()],
+            },
+            false,
+        ),
+        (
+            BotRpcRequest::RestartBotSession {
+                bot_id: BotId::new("bot-restart").unwrap(),
+                session_id: Some(crate::SessionId(42)),
+            },
+            false,
+        ),
+        (
+            BotRpcRequest::RestartBotSession {
+                bot_id: BotId::new("bot-restart").unwrap(),
+                session_id: None,
+            },
+            false,
+        ),
+    ];
+    let restart_bytes = BotRpcRequest::RestartBotSession {
+        bot_id: BotId::new("bot-restart").unwrap(),
+        session_id: None,
+    }
+    .encode_wire_body()
+    .unwrap();
+    assert_eq!(restart_bytes.first().copied(), Some(114));
+    for (req, expect_ro) in reqs {
+        assert_eq!(req.is_read_only(), expect_ro);
+        let frame = req.encode().unwrap();
+        let (kind, body) = crate::ipc::read_frame(&mut frame.as_slice())
+            .unwrap()
+            .unwrap();
+        assert_eq!(BotRpcRequest::decode(kind, &body).unwrap(), req);
+    }
+
+    for resp in [
+        BotRpcResponse::BotEvents(vec![BotEventRuleConfig {
+            id: "ev-1".to_owned(),
+            source: "github".to_owned(),
+            event: "pr_opened".to_owned(),
+            prompt: "Review PR".to_owned(),
+            enabled: true,
+        }]),
+        BotRpcResponse::BotFolders(vec![folder.clone()]),
+        BotRpcResponse::BotFolder(folder),
+    ] {
+        let frame = resp.encode().unwrap();
+        let (kind, body) = crate::ipc::read_frame(&mut frame.as_slice())
+            .unwrap()
+            .unwrap();
+        assert_eq!(BotRpcResponse::decode(kind, &body).unwrap(), resp);
     }
 }

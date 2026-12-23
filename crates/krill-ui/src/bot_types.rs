@@ -53,6 +53,8 @@ pub struct BotSidebarView {
     pub hide_sleeping_workers: bool,
     /// Selected bots to show (`"<host_key>:<bot_id>"`). Empty means all bots are shown.
     pub selected_bots: BTreeSet<String>,
+    /// Collapsed sidebar folders (`"<host_key>:<folder_id>"`).
+    pub collapsed_folders: BTreeSet<String>,
 }
 
 impl BotSidebarView {
@@ -60,6 +62,40 @@ impl BotSidebarView {
     #[must_use]
     pub fn bot_filter_key(host_key: &str, bot_id: &str) -> String {
         format!("{host_key}:{bot_id}")
+    }
+
+    /// Stable persistence key for `(host_key, folder_id)`.
+    #[must_use]
+    pub fn folder_key(host_key: &str, folder_id: &str) -> String {
+        format!("{host_key}:{folder_id}")
+    }
+
+    /// Whether a specific `(host_key, folder_id)` is collapsed.
+    #[must_use]
+    pub fn is_folder_collapsed(&self, host_key: &str, folder_id: &str) -> bool {
+        self.collapsed_folders
+            .contains(&Self::folder_key(host_key, folder_id))
+    }
+
+    /// Toggles collapsed state for `(host_key, folder_id)`, returning the new collapsed value.
+    pub fn toggle_folder_collapsed(&mut self, host_key: &str, folder_id: &str) -> bool {
+        let key = Self::folder_key(host_key, folder_id);
+        if self.collapsed_folders.remove(&key) {
+            false
+        } else {
+            self.collapsed_folders.insert(key);
+            true
+        }
+    }
+
+    /// Explicitly sets collapsed state for `(host_key, folder_id)`.
+    pub fn set_folder_collapsed(&mut self, host_key: &str, folder_id: &str, collapsed: bool) {
+        let key = Self::folder_key(host_key, folder_id);
+        if collapsed {
+            self.collapsed_folders.insert(key);
+        } else {
+            self.collapsed_folders.remove(&key);
+        }
     }
 
     /// Whether a specific `(host_key, bot_id)` is explicitly checked in `selected_bots`.

@@ -336,8 +336,7 @@ impl View {
         let choices = match &self.settings.agent_models {
             Some((agent, found))
                 if krill_proto::agent::canonical_id(agent) == runtime_canon
-                    && !found.models.is_empty()
-                    && crate::agent_models::prefers_discovered(runtime_canon) =>
+                    && crate::agent_models::uses_discovered(runtime_canon, &found.models) =>
             {
                 found.models.clone()
             }
@@ -415,6 +414,7 @@ impl View {
         let this = cx.weak_entity();
         let bot_id_model = bot.id.clone();
         let choices_for_menu = choices.clone();
+        let choices_for_model_btn = choices.clone();
         let model_button = Button::new("bot-settings-agent-model")
             .debug_selector(|| "bot-settings-agent-model".into())
             .outline()
@@ -505,7 +505,7 @@ impl View {
                         .checked(current.is_none())
                         .on_click(pick(None)),
                 );
-                for choice in &choices {
+                for choice in &choices_for_model_btn {
                     let is_checked = matched_choice_id.as_deref() == Some(choice.id.as_str())
                         || current.as_deref() == Some(choice.id.as_str());
                     menu = menu.item(
@@ -666,8 +666,33 @@ impl View {
                     .into_any_element()
             });
         let runtime_notice = self.render_runtime_change_banner(bot, p, cx);
+        let restart_button = (!bot.paused).then(|| {
+            let bid = bot.id.clone();
+            let live_home_sid = self
+                .bot_sessions
+                .iter()
+                .find(|s| {
+                    s.bot_id == bot.id
+                        && s.live
+                        && s.kind == krill_proto::bots::BotSessionKind::Home
+                })
+                .map(|s| s.session_id);
+            div().flex().pt_2().child(
+                ui::secondary(
+                    "bot-settings-agent-restart",
+                    super::i18n::RUNTIME_RESTART_SESSION_BTN.get(),
+                )
+                .debug_selector(|| "bot-settings-agent-restart".into())
+                .disabled(self.chats.loading)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.restart_bot_session(bid.clone(), live_home_sid, cx);
+                })),
+            )
+        });
+
         Self::settings_screen("bot-settings-agent-page")
             .child(body)
+            .children(restart_button)
             .children(runtime_notice)
     }
 

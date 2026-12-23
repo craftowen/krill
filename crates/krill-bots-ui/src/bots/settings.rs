@@ -33,8 +33,10 @@ pub(super) fn schedule_edit_heading() -> &'static str {
 /// Non-blocking notice shown in Bot Settings after runtime/model/workspace changes (`D-05`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RuntimeChangeNotice {
-    /// Model or effort changed while a Home session is live (applies to new chats unless restarted).
+    /// Model or effort changed while a Home session is actively working; user can restart when ready.
     ModelOrEffortPendingRestart,
+    /// Model or effort changed and the idle Home session was restarted with `--resume`.
+    SessionRestarted,
     /// Agent runtime or linked project changed, resetting the active bot session.
     SessionReset,
 }
@@ -906,6 +908,9 @@ impl View {
                 prompt,
                 enabled: true,
                 timezone,
+                once: false,
+                run_at_ms: None,
+                last_fired_ms: None,
             });
         }
         self.persist_schedules(bot_id, next, true, cx);
@@ -1889,6 +1894,9 @@ mod tests {
             prompt: "check".to_owned(),
             enabled: true,
             timezone: None,
+            once: false,
+            run_at_ms: None,
+            last_fired_ms: None,
         };
         vcx.update(|_, cx| {
             view.update(cx, |v, cx| {
@@ -1955,6 +1963,9 @@ mod tests {
             prompt: "Summarize".to_owned(),
             enabled: false,
             timezone: Some("Asia/Seoul".to_owned()),
+            once: false,
+            run_at_ms: None,
+            last_fired_ms: None,
         }];
         let bots_state = Arc::new(Mutex::new(vec![bot]));
         let bs = bots_state.clone();
@@ -2033,6 +2044,8 @@ mod tests {
                     created_at_ms: 1_700_000_000_000,
                     kind: krill_proto::bots::BotSessionKind::Home,
                     last_error: None,
+                    last_message: None,
+                    last_activity_at_ms: 0,
                 });
                 v.settings.workspace = Some("/work/repo-b".to_owned());
                 if let Some(i) = &v.settings.workspace_input {

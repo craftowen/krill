@@ -1179,7 +1179,7 @@ impl Shell {
         let back_label = if subpage.is_some() {
             text::SV_BACK_SETTINGS.get()
         } else {
-            text::BP_BACK_HOME.get()
+            text::BACK.get()
         };
         let sep = || div().flex_none().text_color(p.muted_foreground).child("/");
         div()
@@ -1334,6 +1334,7 @@ impl Shell {
             let menu_host = bot.host.clone();
             let menu_bot = bot.id.clone();
             let menu_title = title.clone();
+            let bot_paused = bot.paused;
             move |menu: gpui_component::menu::PopupMenu| {
                 let action = |req: fn(BotId, krill_proto::SessionId) -> BotRpcRequest| {
                     let this = this.clone();
@@ -1360,6 +1361,20 @@ impl Shell {
                                 .ok();
                         }),
                 );
+                let menu = if bot_paused {
+                    menu
+                } else {
+                    menu.item(
+                        PopupMenuItem::new(text::SB_RESTART_SESSION.get())
+                            .icon(Icon::default().data(ui::icons::ROTATE_CCW_SVG))
+                            .on_click(action(|bot_id, session_id| {
+                                BotRpcRequest::RestartBotSession {
+                                    bot_id,
+                                    session_id: Some(session_id),
+                                }
+                            })),
+                    )
+                };
                 let menu = if live {
                     menu.item(
                         PopupMenuItem::new(text::CHAT_STOP_BTN.get())
@@ -1473,18 +1488,30 @@ impl Shell {
             (None, false)
         };
         let is_new = !home && now.saturating_sub(s.created_at_ms / 1000) < 600;
-        let preview: SharedString = if home {
-            text::BP_SAY_HI.format(&[("name", &bot.name)]).into()
-        } else {
-            s.link_id.clone().unwrap_or_default().into()
-        };
+        let preview: SharedString = s
+            .last_message
+            .as_deref()
+            .map(krill_bots_ui::bots::sidebar_view::strip_inline_markdown)
+            .filter(|t| !t.is_empty())
+            .map_or_else(
+                || {
+                    if home {
+                        text::BP_SAY_HI.format(&[("name", &bot.name)]).into()
+                    } else {
+                        s.link_id.clone().unwrap_or_default().into()
+                    }
+                },
+                SharedString::from,
+            );
         let since_unix_ns = self
             .sidebar
             .read(cx)
             .session_on(&bot.host, s.session_id)
             .map(|x| x.status.since_unix_ns);
-        let age =
-            ui::format_short_time_ago_secs(chat_activity_secs(since_unix_ns, s.created_at_ms), now);
+        let age = ui::format_short_time_ago_secs(
+            chat_activity_secs(since_unix_ns, s.created_at_ms.max(s.last_activity_at_ms)),
+            now,
+        );
         let status_dot: Option<AnyElement> = if is_waiting || waiting_workers > 0 {
             Some(
                 div()
@@ -1942,27 +1969,27 @@ impl Shell {
                 .bot_ui
                 .opening
                 .contains(&(bot.host.clone(), bot.id.clone()));
-        let home_btn = if compact {
-            Button::new("bot-chats-home")
-                .debug_selector(|| "bot-chats-home".into())
+        let new_chat_btn = if compact {
+            Button::new("bot-chats-new")
+                .debug_selector(|| "bot-chats-new".into())
                 .outline()
                 .small()
                 .h(px(28.))
-                .icon(Icon::new(gpui_kit_assets::IconName::House))
-                .tooltip(text::BP_BACK_HOME.get())
-                .accessibility_label(text::BP_BACK_HOME.get())
+                .icon(Icon::new(gpui_kit_assets::IconName::Plus))
+                .tooltip(text::BP_NEW_CHAT.get())
+                .accessibility_label(text::BP_NEW_CHAT.get())
                 .disabled(home_disabled)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_bot_home_on(&home_host, home_id.clone(), None, cx);
+                    this.start_bot_side_chat_on(&home_host, home_id.clone(), None, cx);
                 }))
         } else {
-            ui::secondary("bot-chats-home", text::BP_BACK_HOME.get())
-                .debug_selector(|| "bot-chats-home".into())
+            ui::secondary("bot-chats-new", text::BP_NEW_CHAT.get())
+                .debug_selector(|| "bot-chats-new".into())
                 .h(px(28.))
-                .icon(Icon::new(gpui_kit_assets::IconName::House))
+                .icon(Icon::new(gpui_kit_assets::IconName::Plus))
                 .disabled(home_disabled)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_bot_home_on(&home_host, home_id.clone(), None, cx);
+                    this.start_bot_side_chat_on(&home_host, home_id.clone(), None, cx);
                 }))
         };
         let toolbar = div()
@@ -1973,7 +2000,7 @@ impl Shell {
             .px_0p5()
             .pb_2()
             .children(search)
-            .child(home_btn);
+            .child(new_chat_btn);
         let now = super::bot_section::now_secs();
         let host = bot.host.clone();
         let orch = self.orch_snapshot_for(&host);
@@ -2426,22 +2453,49 @@ impl Shell {
             BotRpcRequest::StopBotSession { session_id, .. } => Some(*session_id),
             _ => None,
         };
+        let restart_info = match &request {
+            BotRpcRequest::RestartBotSession { bot_id, session_id } => {
+                Some((bot_id.clone(), *session_id))
+            }
+            _ => None,
+        };
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move { krill_bots_ui::bots::rpc::call_checked(&rpc, &request) })
                 .await;
             this.update(cx, |this, cx| {
-                if let Err(err) = res {
-                    if let Some(sid) = rollback_deleted {
-                        this.bot_ui
-                            .panel
-                            .deleted_chats
-                            .remove(&(host_owned.clone(), sid));
+                match res {
+                    Ok(krill_proto::bots::BotRpcResponse::SessionStarted {
+                        bot_id,
+                        session_id: new_sid,
+                        ..
+                    }) if restart_info.is_some() => {
+                        if let Some((_, Some(old_sid))) = restart_info {
+                            this.rebind_bot_session_in_place_on(
+                                &host_owned,
+                                &bot_id,
+                                old_sid,
+                                new_sid,
+                                cx,
+                            );
+                        } else {
+                            this.open_bot_session_on(&host_owned, &bot_id, new_sid, cx);
+                        }
+                        this.notice = Some(text::CHAT_SESSION_RESTARTED.get().to_owned());
                     }
-                    this.notice = Some(err);
-                    cx.notify();
+                    Ok(_) => {}
+                    Err(err) => {
+                        if let Some(sid) = rollback_deleted {
+                            this.bot_ui
+                                .panel
+                                .deleted_chats
+                                .remove(&(host_owned.clone(), sid));
+                        }
+                        this.notice = Some(err);
+                    }
                 }
+                cx.notify();
                 this.refresh_bots_for_host(&host_owned, true, cx);
             })
             .ok();

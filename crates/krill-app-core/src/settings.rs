@@ -397,8 +397,14 @@ pub struct Settings {
     /// 사이드바 봇 섹션에 표시할 봇 필터(`<host_key>:<bot_id>`). 비어 있으면 전체 표시.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub bot_sidebar_selected_bots: std::collections::BTreeSet<String>,
+    /// 사이드바 봇 섹션에서 접힌 폴더 키(`<host_key>:<folder_id>`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub bot_sidebar_collapsed_folders: std::collections::BTreeSet<String>,
     /// 봇 워커가 만든 워크스페이스를 프로젝트에서 숨기고 봇 아래에만 둔다(Orca `hideBotCreatedWorkspaces`, 기본 켬).
     pub hide_bot_workspaces: bool,
+    /// 봇 작업 중 추가 메시지를 대기열에 넣을지(Orca `botFollowUps === 'queue'`, 기본 거짓 = 즉시 반영/steer).
+    #[serde(default, alias = "botQueueFollowUps")]
+    pub bot_queue_follow_ups: bool,
     /// 새 봇 만들기 상단의 외부 봇 가져오기 안내 배너를 다시 보지 않음(기본 거짓).
     #[serde(default)]
     pub bot_import_nudge_dismissed: bool,
@@ -429,6 +435,15 @@ pub struct Settings {
     /// 원격 예측 로컬 에코 표시 스타일(`underline` | `dim` | `none`, 기본 `underline`).
     #[serde(default)]
     pub remote_predictive_echo_style: RemotePredictiveEchoStyle,
+    /// 커뮤니티 플러그인 다크 앱 테마 선택값(`plugin:<publisher>.<id>:<theme_id>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_ui_theme_dark: Option<String>,
+    /// 커뮤니티 플러그인 라이트 앱 테마 선택값(`plugin:<publisher>.<id>:<theme_id>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_ui_theme_light: Option<String>,
+    /// 커뮤니티 플러그인 번역 팩 선택값(`<publisher>.<id>:<locale>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_language_pack: Option<String>,
     /// 워크스페이스 자동 정리 정책(Orca `workspaceCleanupPolicy`, 기본 모든 규칙 꺼짐).
     /// TOML 테이블은 스칼라 키 뒤에 와야 하므로 구조체 끝부분에 둔다.
     #[serde(default, alias = "workspaceCleanupPolicy")]
@@ -659,7 +674,9 @@ impl Default for Settings {
             bot_sidebar_hide_paused: false,
             bot_sidebar_hide_sleeping_workers: false,
             bot_sidebar_selected_bots: std::collections::BTreeSet::new(),
+            bot_sidebar_collapsed_folders: std::collections::BTreeSet::new(),
             hide_bot_workspaces: true,
+            bot_queue_follow_ups: false,
             bot_import_nudge_dismissed: false,
             avatar_generation_agent: None,
             nested_worker_max_depth: default_nested_worker_max_depth(),
@@ -668,6 +685,9 @@ impl Default for Settings {
             prompt_cache_ttl_ms: DEFAULT_PROMPT_CACHE_TTL_MS,
             remote_predictive_echo: RemotePredictiveEcho::Off,
             remote_predictive_echo_style: RemotePredictiveEchoStyle::Underline,
+            plugin_ui_theme_dark: None,
+            plugin_ui_theme_light: None,
+            plugin_language_pack: None,
             workspace_cleanup_policy:
                 krill_proto::workspace_cleanup::WorkspaceCleanupPolicy::default(),
             terminal_custom_themes: Vec::new(),
@@ -690,6 +710,7 @@ impl Settings {
                 .clone_into(&mut self.terminal_theme_dark);
         }
         self.ui_theme_dark = theme;
+        self.plugin_ui_theme_dark = None;
     }
 
     /// 라이트 앱 테마를 바꾼다. 라이트 터미널 테마가 이전 앱 테마의 짝이면 새 테마의 짝으로 함께 바꾼다.
@@ -701,6 +722,17 @@ impl Settings {
                 .clone_into(&mut self.terminal_theme_light);
         }
         self.ui_theme_light = theme;
+        self.plugin_ui_theme_light = None;
+    }
+
+    /// 커뮤니티 플러그인 다크 앱 테마를 선택하거나 해제한다.
+    pub fn set_plugin_ui_theme_dark(&mut self, selection: Option<String>) {
+        self.plugin_ui_theme_dark = selection;
+    }
+
+    /// 커뮤니티 플러그인 라이트 앱 테마를 선택하거나 해제한다.
+    pub fn set_plugin_ui_theme_light(&mut self, selection: Option<String>) {
+        self.plugin_ui_theme_light = selection;
     }
 
     /// 모드에 적용되는 터미널 테마 선택값.
@@ -1111,7 +1143,8 @@ pub fn bindings(
         .iter()
         .map(|b| (b.action().name(), b.predicate()))
         .collect();
-    let mut out = defaults;
+    let mut out = crate::plugins::plugin_key_bindings(cx);
+    out.extend(defaults);
     let parse = |key: &str| {
         let typed = key
             .split_whitespace()
@@ -1185,8 +1218,8 @@ pub struct Config {
     dir: Option<PathBuf>,
     /// 재정의 전 기본 키맵: 초기화 시점에 묶여 있던 모든 바인딩(셸·gpui-component) + 설정 액션.
     defaults: Vec<KeyBinding>,
-    /// 설정·키맵·계정·호스트·에이전트 파일들의 마지막 수정 시각(바뀌었는지 보는 용도).
-    stamp: [Option<SystemTime>; 8],
+    /// 설정·키맵·계정·호스트·에이전트·플러그인 스탬프의 마지막 수정 시각(바뀌었는지 보는 용도).
+    stamp: [Option<SystemTime>; 9],
     /// 관리자 창에서 요청한 원격 터미널 열기 호스트(메인 셸 창이 꺼내 실행).
     pending_ssh_connect: Option<crate::ssh_hosts::SshHost>,
     /// 설정·점검 창에서 요청한 터미널 명령 자동 입력 큐(메인 셸 창이 순서대로 꺼내 실행).
@@ -1229,7 +1262,7 @@ fn modified(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
-fn file_stamps(dir: &Path) -> [Option<SystemTime>; 8] {
+fn file_stamps(dir: &Path) -> [Option<SystemTime>; 9] {
     [
         modified(&dir.join(SETTINGS_FILE)),
         modified(&dir.join(KEYS_FILE)),
@@ -1240,6 +1273,8 @@ fn file_stamps(dir: &Path) -> [Option<SystemTime>; 8] {
         // 터미널의 `krill import orca`가 쓴 projects.toml도 `on_config_changed` → 사이드바 재로드로 잇는다(OWE-744).
         modified(&dir.join("projects.toml")),
         modified(&dir.join(krill_proto::agent::FILE_NAME)),
+        // Single-file plugin registry stamp: one stat(2) per poll, zero read_dir while idle.
+        modified(&krill_proto::plugins::plugins_registry_stamp_path(dir)),
     ]
 }
 
@@ -1269,7 +1304,7 @@ pub fn notify_external_change(cx: &mut App) {
         return;
     }
     // Notify observers using memory only; even metadata may block on a remote volume.
-    cx.global_mut::<Config>().stamp = [None; 8];
+    cx.global_mut::<Config>().stamp = [None; 9];
     reload(cx);
 }
 
@@ -1280,7 +1315,7 @@ pub fn notify_agents_changed(cx: &mut App) {
     }
     let config = cx.global_mut::<Config>();
     config.pending_agents_reload = true;
-    config.stamp = [None; 8];
+    config.stamp = [None; 9];
     reload(cx);
 }
 
@@ -1675,7 +1710,7 @@ fn init_at_with_language(dir: Option<PathBuf>, language: Language, cx: &mut App)
         error: None,
         dir,
         defaults,
-        stamp: [None; 8],
+        stamp: [None; 9],
         pending_ssh_connect: None,
         pending_terminal_commands: std::collections::VecDeque::new(),
         pending_terminal_host: None,
@@ -1753,7 +1788,7 @@ fn start_reload(force: bool, cx: &mut App) {
     pending.pending_epoch = Some(epoch);
     pending.again = false;
     let work = background_file_io(cx, move || {
-        if !force && dir.as_deref().map_or([None; 8], file_stamps) == previous {
+        if !force && dir.as_deref().map_or([None; 9], file_stamps) == previous {
             return None;
         }
         Some(read_config(dir.as_deref(), settings))
@@ -1783,13 +1818,18 @@ fn start_reload(force: bool, cx: &mut App) {
                     None => {}
                 }
                 let c = cx.global_mut::<Config>();
+                let was_initial = !c.initial_loaded;
                 let agents_changed = c.stamp[7] != stamp[7];
+                let plugins_changed = c.stamp[8] != stamp[8];
                 c.initial_loaded = true;
                 c.durable = settings.clone();
                 c.settings = settings.into();
                 c.stamp = stamp;
                 c.pending_agents_reload |= agents_changed;
                 c.error = (!errors.is_empty()).then(|| errors.join("\n").into());
+                if plugins_changed || (was_initial && stamp[8].is_some()) {
+                    crate::plugins::refresh_async(cx);
+                }
                 sync_ui_theme_settings(cx);
                 crate::alert::sync_settings(cx);
                 cx.defer(apply);
@@ -1802,13 +1842,13 @@ fn start_reload(force: bool, cx: &mut App) {
     .detach();
 }
 
-type LoadedConfig = (Settings, Option<Keys>, [Option<SystemTime>; 8], Vec<String>);
+type LoadedConfig = (Settings, Option<Keys>, [Option<SystemTime>; 9], Vec<String>);
 
 fn read_config(dir: Option<&Path>, mut settings: Settings) -> LoadedConfig {
     let mut errors = Vec::new();
     // 틀린 keys.toml이면 `None`: 키맵을 건드리지 않는다(직전 재정의 유지).
     let mut keys = Some(Keys::default());
-    let mut stamp = [None; 8];
+    let mut stamp = [None; 9];
     let mut settings_read_failed = false;
     if let Some(dir) = &dir {
         stamp = file_stamps(dir);
@@ -2239,6 +2279,7 @@ pub fn bot_sidebar_view(cx: &App) -> krill_ui::bot_types::BotSidebarView {
             hide_paused: c.settings.bot_sidebar_hide_paused,
             hide_sleeping_workers: c.settings.bot_sidebar_hide_sleeping_workers,
             selected_bots: c.settings.bot_sidebar_selected_bots.clone(),
+            collapsed_folders: c.settings.bot_sidebar_collapsed_folders.clone(),
         })
 }
 
@@ -2250,6 +2291,8 @@ pub fn set_bot_sidebar_view(view: krill_ui::bot_types::BotSidebarView, cx: &mut 
             s.bot_sidebar_hide_paused = view.hide_paused;
             s.bot_sidebar_hide_sleeping_workers = view.hide_sleeping_workers;
             s.bot_sidebar_selected_bots.clone_from(&view.selected_bots);
+            s.bot_sidebar_collapsed_folders
+                .clone_from(&view.collapsed_folders);
         });
     }
 }
@@ -2263,6 +2306,18 @@ pub fn hide_bot_workspaces(cx: &App) -> bool {
 pub fn set_hide_bot_workspaces(hide: bool, cx: &mut App) {
     if cx.has_global::<Config>() && current(cx).hide_bot_workspaces != hide {
         edit(cx, move |s| s.hide_bot_workspaces = hide);
+    }
+}
+
+/// 봇이 작업 중일 때 추가 메시지를 대기열에 넣을지(Orca `botQueueFollowUps`, 기본 false = Steer).
+pub fn bot_queue_follow_ups(cx: &App) -> bool {
+    cx.try_global::<Config>()
+        .is_some_and(|c| c.settings.bot_queue_follow_ups)
+}
+
+pub fn set_bot_queue_follow_ups(queue: bool, cx: &mut App) {
+    if cx.has_global::<Config>() && current(cx).bot_queue_follow_ups != queue {
+        edit(cx, move |s| s.bot_queue_follow_ups = queue);
     }
 }
 
@@ -2507,6 +2562,8 @@ fn sync_ui_theme_settings(cx: &mut App) {
         crate::ui::UiThemeSettings {
             ui_theme_dark: s.ui_theme_dark,
             ui_theme_light: s.ui_theme_light,
+            plugin_ui_theme_dark: s.plugin_ui_theme_dark.clone(),
+            plugin_ui_theme_light: s.plugin_ui_theme_light.clone(),
             zoom: s.zoom(),
             editor_font_size: u16::from(s.editor_font_size()),
             terminal_use_separate_light_theme: s.terminal_use_separate_light_theme,
@@ -2516,6 +2573,26 @@ fn sync_ui_theme_settings(cx: &mut App) {
         },
         cx,
     );
+}
+
+/// Reapplies plugin themes, language packs, and keybindings after a daemon plugin snapshot arrives.
+pub fn refresh_plugin_runtime(cx: &mut App) {
+    if !cx.has_global::<Config>() {
+        return;
+    }
+    let dir = cx.global::<Config>().dir.clone();
+    let defaults = cx.global::<Config>().defaults.clone();
+    let keys = dir
+        .as_deref()
+        .and_then(|d| std::fs::read_to_string(d.join(KEYS_FILE)).ok())
+        .and_then(|raw| Keys::parse(&raw).ok())
+        .unwrap_or_default();
+    if let Ok(rebound) = bindings(defaults, &keys, cx) {
+        cx.clear_key_bindings();
+        cx.bind_keys(rebound);
+    }
+    sync_ui_theme_settings(cx);
+    cx.defer(apply);
 }
 
 /// 시스템 외관 변경은 System 선택일 때 외관을 따르고, Dark/Light 고정 선택일 때는 고정 모드를 유지한다.
@@ -2548,6 +2625,7 @@ struct AppliedAppearanceKey {
     window_style: WindowStyle,
     window_blur: bool,
     unfocused_pane_veil_bits: u32,
+    plugin_appearance_hash: u64,
 }
 
 #[derive(Default)]
@@ -2566,6 +2644,19 @@ fn apply(cx: &mut App) {
         cx.set_global(AppliedAppearance::default());
     }
     let previous = cx.global::<AppliedAppearance>().0;
+    crate::plugins::sync_selected_language_pack(s.plugin_language_pack.as_deref(), cx);
+    let plugin_appearance_hash = {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        s.plugin_ui_theme_dark.hash(&mut h);
+        s.plugin_ui_theme_light.hash(&mut h);
+        s.plugin_language_pack.hash(&mut h);
+        let snap_rev = cx
+            .try_global::<crate::plugins::PluginState>()
+            .map_or(0, |st| st.snapshot.revision);
+        snap_rev.hash(&mut h);
+        h.finish()
+    };
     let next = AppliedAppearanceKey {
         theme: s.theme,
         language: resolved_language,
@@ -2583,6 +2674,7 @@ fn apply(cx: &mut App) {
         window_style: s.window_style,
         window_blur: s.window_blur,
         unfocused_pane_veil_bits: s.unfocused_pane_veil().to_bits(),
+        plugin_appearance_hash,
     };
     cx.global_mut::<AppliedAppearance>().0 = Some(next);
     let language_changed = previous.is_none_or(|p| p.language != next.language);
@@ -3800,6 +3892,8 @@ pub struct SettingsView {
     space: space::Panel,
     /// 프론티어 CLI·개발 도구 설치 및 에일리어스 패널.
     install: install::Panel,
+    /// 커뮤니티 플러그인 설치·동의·관리 패널.
+    plugins_panel: plugins::Panel,
     /// 스케줄 추가/편집 모달 상태(OWE-740).
     schedule_modal: Option<schedules::ScheduleModal>,
     schedule_form_generation: u64,
@@ -4273,6 +4367,7 @@ impl SettingsView {
             quick_form: None,
             space: space::Panel::default(),
             install: install::Panel::default(),
+            plugins_panel: plugins::Panel::default(),
             schedule_modal: None,
             schedule_form_generation: 0,
             schedule_log_generation: 0,
@@ -4727,6 +4822,9 @@ impl SettingsView {
             if self.tab == AdminTab::Updates {
                 self.refresh_release_notes(cx);
             }
+            if self.tab == AdminTab::Plugins {
+                Self::plugins_enter(cx);
+            }
         }
     }
 
@@ -4785,6 +4883,9 @@ impl SettingsView {
         }
         if tab == AdminTab::Updates {
             self.refresh_release_notes(cx);
+        }
+        if tab == AdminTab::Plugins {
+            Self::plugins_enter(cx);
         }
         cx.notify();
     }
@@ -7467,11 +7568,15 @@ impl SettingsView {
                     edit(cx, move |s| s.theme = choice);
                 })
         };
-        let imported: std::rc::Rc<[(String, String)]> = s
+        let mut imported_vec: Vec<(String, String)> = s
             .terminal_custom_themes
             .iter()
             .map(|theme| (theme.name.clone(), theme.selection_value()))
             .collect();
+        for pt in crate::ui::plugin_terminal_themes() {
+            imported_vec.push((format!("{} [plugin]", pt.title), pt.selection_key));
+        }
+        let imported: std::rc::Rc<[(String, String)]> = imported_vec.into();
         // 터미널 테마가 앱 테마의 짝이 아니면 견본을 눌러도 터미널 색이 그대로라 이름과 맞추는 버튼을 둔다.
         let theme_section = |mode: ThemeMode, title: &'static str, swatches: Vec<_>| {
             let (terminal_id, match_id, imported_id, board_id) = match mode {
@@ -7621,46 +7726,99 @@ impl SettingsView {
                     )),
                 ),
         ];
+        let active_plugin_themes = crate::ui::plugin_app_themes();
         if s.theme != ThemeChoice::Light {
+            let mut swatches: Vec<_> = DarkUiTheme::ALL
+                .into_iter()
+                .enumerate()
+                .map(|(i, theme)| {
+                    crate::ui::theme_swatch(
+                        p,
+                        format!("ui-theme-swatch-dark-{i}"),
+                        theme.label(),
+                        theme.palette(),
+                        theme.terminal_theme_name(),
+                        s.plugin_ui_theme_dark.is_none() && s.ui_theme_dark == theme,
+                    )
+                    .on_click(move |_, _, cx| edit(cx, move |s| s.set_ui_theme_dark(theme)))
+                })
+                .collect();
+            for (pi, pt) in active_plugin_themes
+                .iter()
+                .filter(|t| t.base == krill_proto::plugins::manifest::ThemeBase::Dark)
+                .enumerate()
+            {
+                let sel = pt.selection_key.clone();
+                let is_selected = s
+                    .plugin_ui_theme_dark
+                    .as_deref()
+                    .is_some_and(|cur| cur.eq_ignore_ascii_case(&sel));
+                swatches.push(
+                    crate::ui::theme_swatch(
+                        p,
+                        format!("ui-theme-swatch-plugin-dark-{pi}"),
+                        pt.title.clone(),
+                        &pt.palette,
+                        s.terminal_selection(ThemeMode::Dark),
+                        is_selected,
+                    )
+                    .on_click(move |_, _, cx| {
+                        let sel = sel.clone();
+                        edit(cx, move |s| s.set_plugin_ui_theme_dark(Some(sel.clone())));
+                    }),
+                );
+            }
             theme_rows.push(theme_section(
                 ThemeMode::Dark,
                 text::DARK_THEME.get(),
-                DarkUiTheme::ALL
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, theme)| {
-                        crate::ui::theme_swatch(
-                            p,
-                            format!("ui-theme-swatch-dark-{i}"),
-                            theme.label(),
-                            theme.palette(),
-                            theme.terminal_theme_name(),
-                            s.ui_theme_dark == theme,
-                        )
-                        .on_click(move |_, _, cx| edit(cx, move |s| s.set_ui_theme_dark(theme)))
-                    })
-                    .collect(),
+                swatches,
             ));
         }
         if s.theme != ThemeChoice::Dark {
+            let mut swatches: Vec<_> = LightUiTheme::ALL
+                .into_iter()
+                .enumerate()
+                .map(|(i, theme)| {
+                    crate::ui::theme_swatch(
+                        p,
+                        format!("ui-theme-swatch-light-{i}"),
+                        theme.label(),
+                        theme.palette(),
+                        theme.terminal_theme_name(),
+                        s.plugin_ui_theme_light.is_none() && s.ui_theme_light == theme,
+                    )
+                    .on_click(move |_, _, cx| edit(cx, move |s| s.set_ui_theme_light(theme)))
+                })
+                .collect();
+            for (pi, pt) in active_plugin_themes
+                .iter()
+                .filter(|t| t.base == krill_proto::plugins::manifest::ThemeBase::Light)
+                .enumerate()
+            {
+                let sel = pt.selection_key.clone();
+                let is_selected = s
+                    .plugin_ui_theme_light
+                    .as_deref()
+                    .is_some_and(|cur| cur.eq_ignore_ascii_case(&sel));
+                swatches.push(
+                    crate::ui::theme_swatch(
+                        p,
+                        format!("ui-theme-swatch-plugin-light-{pi}"),
+                        pt.title.clone(),
+                        &pt.palette,
+                        s.terminal_selection(ThemeMode::Light),
+                        is_selected,
+                    )
+                    .on_click(move |_, _, cx| {
+                        let sel = sel.clone();
+                        edit(cx, move |s| s.set_plugin_ui_theme_light(Some(sel.clone())));
+                    }),
+                );
+            }
             theme_rows.push(theme_section(
                 ThemeMode::Light,
                 text::LIGHT_THEME.get(),
-                LightUiTheme::ALL
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, theme)| {
-                        crate::ui::theme_swatch(
-                            p,
-                            format!("ui-theme-swatch-light-{i}"),
-                            theme.label(),
-                            theme.palette(),
-                            theme.terminal_theme_name(),
-                            s.ui_theme_light == theme,
-                        )
-                        .on_click(move |_, _, cx| edit(cx, move |s| s.set_ui_theme_light(theme)))
-                    })
-                    .collect(),
+                swatches,
             ));
         }
         let language_button = |id: &'static str, label: &'static str, language: LanguageChoice| {
@@ -7772,6 +7930,59 @@ impl SettingsView {
                 )
                 .into_any_element(),
         ];
+        let active_language_packs = crate::plugins::snapshot(cx).active_language_packs;
+        if !active_language_packs.is_empty() {
+            let current_lp = s.plugin_language_pack.clone();
+            let current_label = current_lp
+                .as_deref()
+                .and_then(|sel| {
+                    let (k, loc) = sel.split_once(':')?;
+                    active_language_packs
+                        .iter()
+                        .find(|lp| lp.plugin_key == k && lp.locale == loc)
+                        .map(|lp| format!("{} ({})", lp.display_name, lp.locale))
+                })
+                .unwrap_or_else(|| text::PLUGINS_LANG_PACK_NONE.get().to_owned());
+            let lp_list = active_language_packs;
+            rows.push(
+                crate::ui::group_row()
+                    .child(search_focus.label(p, text::PLUGINS_LANG_PACK_TITLE.get(), None))
+                    .child(
+                        layout::controls().child(
+                            layout::secondary("appearance-plugin-language-pack", current_label)
+                                .dropdown_caret(true)
+                                .debug_selector(|| "appearance-plugin-language-pack".into())
+                                .dropdown_menu(move |mut menu, _, _| {
+                                    use gpui_component::menu::PopupMenuItem;
+                                    menu = menu.item(
+                                        PopupMenuItem::new(text::PLUGINS_LANG_PACK_NONE.get())
+                                            .checked(current_lp.is_none())
+                                            .on_click(|_, _, cx| {
+                                                edit(cx, |s| s.plugin_language_pack = None);
+                                            }),
+                                    );
+                                    for lp in &lp_list {
+                                        let sel = format!("{}:{}", lp.plugin_key, lp.locale);
+                                        let checked = current_lp.as_deref() == Some(sel.as_str());
+                                        let label = format!("{} ({})", lp.display_name, lp.locale);
+                                        menu = menu.item(
+                                            PopupMenuItem::new(label).checked(checked).on_click(
+                                                move |_, _, cx| {
+                                                    let sel = sel.clone();
+                                                    edit(cx, move |s| {
+                                                        s.plugin_language_pack = Some(sel.clone());
+                                                    });
+                                                },
+                                            ),
+                                        );
+                                    }
+                                    menu
+                                }),
+                        ),
+                    )
+                    .into_any_element(),
+            );
+        }
         rows.push(
             crate::ui::group_row()
                 .child(search_focus.label(
@@ -10158,6 +10369,27 @@ impl SettingsView {
                 ),
             );
 
+        let bot_queue_follow_ups_row = crate::ui::group_row()
+            .child(self.search_focus.label(
+                p,
+                text::BOT_QUEUE_FOLLOW_UPS_TITLE.get(),
+                Some(text::BOT_QUEUE_FOLLOW_UPS_DESC.get()),
+            ))
+            .child(
+                layout::controls().child(
+                    layout::switch(
+                        p,
+                        "admin-bot-queue-follow-ups",
+                        s.bot_queue_follow_ups,
+                        false,
+                        |next, _, cx| {
+                            edit(cx, move |s| s.bot_queue_follow_ups = next);
+                        },
+                    )
+                    .aria_label(text::BOT_QUEUE_FOLLOW_UPS_TITLE.get()),
+                ),
+            );
+
         // YOLO 토글은 `settings.toml` 저장과 함께 셸이 데몬에 적용할 권한 요청을 남긴다(Orca AgentPermissionsSetting 세그먼트).
         let yolo_seg = layout::segment(
             p,
@@ -10366,6 +10598,7 @@ impl SettingsView {
                     chat_auto_continue_row,
                     resume_work_on_restart_row,
                     prompt_cache_timer_row,
+                    bot_queue_follow_ups_row,
                     hooks_row,
                     auto_setup_row,
                     quick_commands_row,
@@ -13901,6 +14134,7 @@ impl Render for SettingsView {
                 AdminTab::Updates => self.render_updates_tab(&settings(cx), cx),
                 AdminTab::Mobile => self.render_mobile_tab(window, cx),
                 AdminTab::Voice => self.render_voice_tab(window, cx),
+                AdminTab::Plugins => self.render_plugins_tab(window, cx),
             };
             let body = div()
                 .flex()
@@ -14216,6 +14450,7 @@ mod feedback;
 pub mod install;
 pub(crate) mod layout;
 mod mobile;
+mod plugins;
 pub mod schedules;
 mod search;
 mod shortcuts;
