@@ -2413,13 +2413,13 @@ impl fmt::Display for BotSessionLifecycle {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StagedBotSwitch {
     pub agent_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub effort: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub permission_mode: Option<crate::agent::Permission>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub model_label: Option<String>,
 }
 
@@ -2451,17 +2451,17 @@ pub struct BotChatStateSnapshot {
     pub lifecycle: BotSessionLifecycle,
     #[serde(default)]
     pub active_agent_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub effort: Option<String>,
     #[serde(default)]
     pub permission_mode: crate::agent::Permission,
     #[serde(default)]
     pub working: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub staged_switch: Option<StagedBotSwitch>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub pending_prompt: Option<BotPendingPromptRequest>,
     #[serde(default)]
     pub streaming_text: String,

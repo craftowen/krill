@@ -4488,6 +4488,213 @@ fn v0520_structured_rpc_tags_redaction_and_bot_sessions_trailer_n_minus_1_compat
         state_resp
     );
 
+    // 2b. Binary postcard + JSON roundtrip with ALL-None and MIXED Some/None optional fields
+    //     across tags 115..=120, StagedBotSwitch, and BotChatStateSnapshot (guards against
+    //     `skip_serializing_if` breaking positional postcard decoding).
+    let none_and_mixed_reqs = [
+        (
+            115u8,
+            BotRpcRequest::SwitchBotSessionAgent {
+                bot_id: bot_id.clone(),
+                session_id: sid,
+                target_agent_id: "codex".to_owned(),
+                model: None,
+                effort: None,
+                permission_mode: None,
+            },
+        ),
+        (
+            115u8,
+            BotRpcRequest::SwitchBotSessionAgent {
+                bot_id: bot_id.clone(),
+                session_id: sid,
+                target_agent_id: "claude".to_owned(),
+                model: Some("claude-sonnet-4-6".to_owned()),
+                effort: None,
+                permission_mode: Some(crate::agent::Permission::Manual),
+            },
+        ),
+        (
+            116u8,
+            BotRpcRequest::ClearBotChat {
+                bot_id: bot_id.clone(),
+                session_id: sid,
+            },
+        ),
+        (
+            117u8,
+            BotRpcRequest::TakeoverBotTerminal {
+                bot_id: bot_id.clone(),
+                session_id: sid,
+                force: false,
+            },
+        ),
+        (
+            118u8,
+            BotRpcRequest::GetBotChatState {
+                bot_id: bot_id.clone(),
+                session_id: sid,
+            },
+        ),
+        (
+            119u8,
+            BotRpcRequest::RespondBotStructuredPrompt {
+                bot_id: bot_id.clone(),
+                session_id: sid,
+                request_id: "perm-none".to_owned(),
+                approved: false,
+                answer_text: None,
+                selected_options: Vec::new(),
+            },
+        ),
+        (
+            120u8,
+            BotRpcRequest::InterruptBotTurn {
+                bot_id: bot_id.clone(),
+                session_id: sid,
+            },
+        ),
+    ];
+    for (expected_tag, req) in &none_and_mixed_reqs {
+        let frame = req.encode().unwrap();
+        let (k, b) = read_frame(&mut frame.as_slice()).unwrap().unwrap();
+        assert_eq!(k, BOT_REQ);
+        assert_eq!(b.first().copied(), Some(*expected_tag));
+        assert_eq!(BotRpcRequest::decode(k, &b).unwrap(), *req);
+
+        let ctrl = Request::Bot(req.clone());
+        let cframe = ctrl.encode().unwrap();
+        let (ck, cb) = read_frame(&mut cframe.as_slice()).unwrap().unwrap();
+        assert_eq!(Request::decode(ck, &cb).unwrap(), ctrl);
+    }
+
+    let staged_cases = [
+        StagedBotSwitch {
+            agent_id: "codex".to_owned(),
+            model: None,
+            effort: None,
+            permission_mode: None,
+            model_label: None,
+        },
+        StagedBotSwitch {
+            agent_id: "claude".to_owned(),
+            model: Some("claude-opus-4-6".to_owned()),
+            effort: None,
+            permission_mode: Some(crate::agent::Permission::Yolo),
+            model_label: None,
+        },
+        StagedBotSwitch {
+            agent_id: "codex".to_owned(),
+            model: None,
+            effort: Some("high".to_owned()),
+            permission_mode: None,
+            model_label: Some("Codex High".to_owned()),
+        },
+    ];
+    for staged in &staged_cases {
+        let bytes = postcard::to_stdvec(staged).unwrap();
+        let decoded: StagedBotSwitch = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded, *staged);
+    }
+
+    let snapshot_cases = [
+        // All optional fields None / strings empty (standard AtRest desktop call).
+        BotChatStateSnapshot {
+            bot_id: bot_id.clone(),
+            session_id: sid,
+            engine_mode: BotEngineMode::Structured,
+            lifecycle: BotSessionLifecycle::AtRest,
+            active_agent_id: "claude".to_owned(),
+            model: None,
+            effort: None,
+            permission_mode: crate::agent::Permission::Manual,
+            working: false,
+            staged_switch: None,
+            pending_prompt: None,
+            streaming_text: String::new(),
+            streaming_reasoning: String::new(),
+            runtime_fence: 1,
+        },
+        // Mixed: model Some, effort None, staged_switch Some(all None), pending_prompt None.
+        BotChatStateSnapshot {
+            bot_id: bot_id.clone(),
+            session_id: sid,
+            engine_mode: BotEngineMode::Structured,
+            lifecycle: BotSessionLifecycle::Live,
+            active_agent_id: "claude".to_owned(),
+            model: Some("claude-sonnet-4-6".to_owned()),
+            effort: None,
+            permission_mode: crate::agent::Permission::Yolo,
+            working: true,
+            staged_switch: Some(staged_cases[0].clone()),
+            pending_prompt: None,
+            streaming_text: "hello".to_owned(),
+            streaming_reasoning: String::new(),
+            runtime_fence: 2,
+        },
+        // Mixed: model None, effort Some, staged_switch None, pending_prompt Some(empty options).
+        BotChatStateSnapshot {
+            bot_id: bot_id.clone(),
+            session_id: sid,
+            engine_mode: BotEngineMode::Pty,
+            lifecycle: BotSessionLifecycle::PtyTakeover,
+            active_agent_id: "codex".to_owned(),
+            model: None,
+            effort: Some("medium".to_owned()),
+            permission_mode: crate::agent::Permission::Manual,
+            working: true,
+            staged_switch: None,
+            pending_prompt: Some(BotPendingPromptRequest {
+                request_id: "q-1".to_owned(),
+                kind: "question".to_owned(),
+                title: String::new(),
+                text: "Proceed?".to_owned(),
+                tool_name: String::new(),
+                options: Vec::new(),
+                multi_select: true,
+            }),
+            streaming_text: String::new(),
+            streaming_reasoning: "thinking".to_owned(),
+            runtime_fence: 3,
+        },
+        // Mixed: staged_switch with partial Some/None fields.
+        BotChatStateSnapshot {
+            bot_id: bot_id.clone(),
+            session_id: sid,
+            engine_mode: BotEngineMode::Structured,
+            lifecycle: BotSessionLifecycle::Live,
+            active_agent_id: "claude".to_owned(),
+            model: None,
+            effort: None,
+            permission_mode: crate::agent::Permission::Manual,
+            working: false,
+            staged_switch: Some(staged_cases[1].clone()),
+            pending_prompt: None,
+            streaming_text: String::new(),
+            streaming_reasoning: String::new(),
+            runtime_fence: 4,
+        },
+    ];
+    for snap in &snapshot_cases {
+        let resp = BotRpcResponse::BotChatState(Box::new(snap.clone()));
+        let frame = resp.encode().unwrap();
+        let (k, b) = read_frame(&mut frame.as_slice()).unwrap().unwrap();
+        assert_eq!(k, BOT_REPLY);
+        assert_eq!(b.first().copied(), Some(53));
+        assert_eq!(BotRpcResponse::decode(k, &b).unwrap(), resp);
+
+        let reply = Reply::Bot(resp.clone());
+        let rframe = reply.encode().unwrap();
+        let (rk, rb) = read_frame(&mut rframe.as_slice()).unwrap().unwrap();
+        assert_eq!(Reply::decode(rk, &rb).unwrap(), reply);
+
+        let json_str = serde_json::to_string(&resp).unwrap();
+        assert_eq!(
+            serde_json::from_str::<BotRpcResponse>(&json_str).unwrap(),
+            resp
+        );
+    }
+
     // 3. BotSessions (tag 30) 3rd sequential trailer slot (v0520) backward & forward compat:
     //    Case A: ONLY v0.5.20 fields non-default (v045 and v058 fields default) -> emits
     //            WireV044 + v045 + v058 + v0520 so v0.4.4 / v0.4.5 / v0.5.19 decoders stay aligned.
