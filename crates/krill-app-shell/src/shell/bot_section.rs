@@ -819,6 +819,10 @@ impl Shell {
                             last_error: None,
                             last_message: None,
                             last_activity_at_ms: 0,
+                            engine_mode: krill_proto::bots::BotEngineMode::Pty,
+                            lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+                            active_agent_id: None,
+                            staged_agent_id: None,
                         };
                         if let Some(row) = this
                             .sidebar_bots
@@ -1001,6 +1005,10 @@ impl Shell {
                             last_error: None,
                             last_message: None,
                             last_activity_at_ms: 0,
+                            engine_mode: krill_proto::bots::BotEngineMode::Pty,
+                            lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+                            active_agent_id: None,
+                            staged_agent_id: None,
                         };
                         if let Some(row) = this
                             .sidebar_bots
@@ -2875,6 +2883,10 @@ mod split_rebind_tests {
             last_error: None,
             last_message: None,
             last_activity_at_ms: 0,
+            engine_mode: krill_proto::bots::BotEngineMode::Pty,
+            lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+            active_agent_id: None,
+            staged_agent_id: None,
         }
     }
 

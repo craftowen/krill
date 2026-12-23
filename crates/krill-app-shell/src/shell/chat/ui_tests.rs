@@ -3539,6 +3539,10 @@ fn bot_for(session: SessionId, paused: bool) -> krill_bots_ui::bots::SidebarBot 
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     };
     let mut row = krill_bots_ui::bots::rpc::sidebar_snapshot(
         &[cfg],
@@ -4613,6 +4617,10 @@ fn wave2b_bot_chat_flush_stage_banner_autohide_side_chat_and_resume_search(
             last_error: None,
             last_message: None,
             last_activity_at_ms: 0,
+            engine_mode: krill_proto::bots::BotEngineMode::Pty,
+            lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+            active_agent_id: None,
+            staged_agent_id: None,
         };
         let mut row = krill_bots_ui::bots::rpc::sidebar_snapshot(
             &[cfg],
@@ -5036,6 +5044,10 @@ fn s2_16_18_19_20_wave2b_permission_host_cards_steer_queue_and_lifecycle(cx: &mu
             last_error: None,
             last_message: None,
             last_activity_at_ms: 0,
+            engine_mode: krill_proto::bots::BotEngineMode::Pty,
+            lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+            active_agent_id: None,
+            staged_agent_id: None,
         };
         let mut row = krill_bots_ui::bots::rpc::sidebar_snapshot(
             &[cfg],
@@ -9011,6 +9023,10 @@ fn chat8_paused_and_exited_sessions_block_submit_preserve_draft_and_show_exited_
                 last_error: None,
                 last_message: None,
                 last_activity_at_ms: 0,
+                engine_mode: krill_proto::bots::BotEngineMode::Pty,
+                lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+                active_agent_id: None,
+                staged_agent_id: None,
             });
             s.sidebar_bots = vec![b];
             s.bot_ui.resume_bot_session_override = Some(Arc::new(move |_host, old| {

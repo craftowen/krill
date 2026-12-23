@@ -2046,6 +2046,10 @@ mod tests {
                     last_error: None,
                     last_message: None,
                     last_activity_at_ms: 0,
+                    engine_mode: krill_proto::bots::BotEngineMode::Pty,
+                    lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+                    active_agent_id: None,
+                    staged_agent_id: None,
                 });
                 v.settings.workspace = Some("/work/repo-b".to_owned());
                 if let Some(i) = &v.settings.workspace_input {

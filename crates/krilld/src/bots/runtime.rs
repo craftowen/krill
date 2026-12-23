@@ -1648,6 +1648,10 @@ impl BotRuntime {
                         last_error,
                         last_message,
                         last_activity_at_ms: effective_activity_at_ms,
+                        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+                        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+                        active_agent_id: None,
+                        staged_agent_id: None,
                     }
                 },
             )

@@ -1920,6 +1920,10 @@ fn bot_panel_chat_rename_blur_clears_input_and_updates_right_panel_view(cx: &mut
                     last_error: None,
                     last_message: None,
                     last_activity_at_ms: 0,
+                    engine_mode: krill_proto::bots::BotEngineMode::Pty,
+                    lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+                    active_agent_id: None,
+                    staged_agent_id: None,
                 },
                 BotSessionSummary {
                     session_id: side_sid,
@@ -1934,6 +1938,10 @@ fn bot_panel_chat_rename_blur_clears_input_and_updates_right_panel_view(cx: &mut
                     last_error: None,
                     last_message: None,
                     last_activity_at_ms: 0,
+                    engine_mode: krill_proto::bots::BotEngineMode::Pty,
+                    lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+                    active_agent_id: None,
+                    staged_agent_id: None,
                 },
             ];
             let mut row = krill_bots_ui::bots::rpc::sidebar_snapshot(&[cfg], &[], &[], &sessions)

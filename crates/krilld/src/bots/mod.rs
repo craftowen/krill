@@ -12,6 +12,7 @@ pub mod google;
 pub mod groups;
 pub mod http_client;
 pub mod items;
+pub mod journal;
 pub mod look_around;
 pub mod mcp_oauth;
 pub mod memory_history;
@@ -2530,6 +2531,14 @@ impl BotsManager {
                         Err(err) => err.into_rpc_response(),
                     }
                 }
+            }
+            BotRpcRequest::SwitchBotSessionAgent { .. }
+            | BotRpcRequest::ClearBotChat { .. }
+            | BotRpcRequest::TakeoverBotTerminal { .. }
+            | BotRpcRequest::GetBotChatState { .. }
+            | BotRpcRequest::RespondBotStructuredPrompt { .. }
+            | BotRpcRequest::InterruptBotTurn { .. } => {
+                BotRpcResponse::Error("not yet implemented".to_owned())
             }
             BotRpcRequest::StopBotSession { bot_id, session_id } => {
                 let owned = self.runtime.session_belongs_to_bot(session_id, &bot_id);
@@ -5143,6 +5152,12 @@ fn authorize_bot_session_rpc(
         | BotRpcRequest::StartSuggestion { .. }
         | BotRpcRequest::ResetBotChat { .. }
         | BotRpcRequest::RestartBotSession { .. }
+        | BotRpcRequest::SwitchBotSessionAgent { .. }
+        | BotRpcRequest::ClearBotChat { .. }
+        | BotRpcRequest::TakeoverBotTerminal { .. }
+        | BotRpcRequest::GetBotChatState { .. }
+        | BotRpcRequest::RespondBotStructuredPrompt { .. }
+        | BotRpcRequest::InterruptBotTurn { .. }
         | BotRpcRequest::StopBotSession { .. }
         | BotRpcRequest::RetryBotKickoff { .. }
         | BotRpcRequest::TakeOverWorkspace { .. }
@@ -5308,6 +5323,12 @@ const fn bot_rpc_variant_name(req: &BotRpcRequest) -> &'static str {
         BotRpcRequest::StopBotSession { .. } => "StopBotSession",
         BotRpcRequest::ResetBotChat { .. } => "ResetBotChat",
         BotRpcRequest::RestartBotSession { .. } => "RestartBotSession",
+        BotRpcRequest::SwitchBotSessionAgent { .. } => "SwitchBotSessionAgent",
+        BotRpcRequest::ClearBotChat { .. } => "ClearBotChat",
+        BotRpcRequest::TakeoverBotTerminal { .. } => "TakeoverBotTerminal",
+        BotRpcRequest::GetBotChatState { .. } => "GetBotChatState",
+        BotRpcRequest::RespondBotStructuredPrompt { .. } => "RespondBotStructuredPrompt",
+        BotRpcRequest::InterruptBotTurn { .. } => "InterruptBotTurn",
         BotRpcRequest::RetryBotKickoff { .. } => "RetryBotKickoff",
         BotRpcRequest::SendBotRunAgain { .. } => "SendBotRunAgain",
         BotRpcRequest::SendBotMail { .. } => "SendBotMail",

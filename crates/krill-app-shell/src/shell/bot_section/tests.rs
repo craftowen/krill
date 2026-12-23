@@ -55,6 +55,10 @@ fn chat(bot: &str, sid: u64, label: &str) -> BotSessionSummary {
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     }
 }
 
@@ -1468,6 +1472,10 @@ fn sidebar_snapshot_drops_stale_pre_creation_chats_from_reused_bot_id() {
             last_error: None,
             last_message: None,
             last_activity_at_ms: 0,
+            engine_mode: krill_proto::bots::BotEngineMode::Pty,
+            lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+            active_agent_id: None,
+            staged_agent_id: None,
         },
         BotSessionSummary {
             session_id: SessionId(41801),
@@ -1482,6 +1490,10 @@ fn sidebar_snapshot_drops_stale_pre_creation_chats_from_reused_bot_id() {
             last_error: None,
             last_message: None,
             last_activity_at_ms: 0,
+            engine_mode: krill_proto::bots::BotEngineMode::Pty,
+            lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+            active_agent_id: None,
+            staged_agent_id: None,
         },
         BotSessionSummary {
             session_id: SessionId(41774),
@@ -1496,6 +1508,10 @@ fn sidebar_snapshot_drops_stale_pre_creation_chats_from_reused_bot_id() {
             last_error: None,
             last_message: None,
             last_activity_at_ms: 0,
+            engine_mode: krill_proto::bots::BotEngineMode::Pty,
+            lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+            active_agent_id: None,
+            staged_agent_id: None,
         },
     ];
 
@@ -1598,6 +1614,10 @@ fn opening_new_bot_from_existing_bot_tab_switches_right_panel_and_folder(cx: &mu
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     };
     let sess_fixer = BotSessionSummary {
         session_id: SessionId(41801),
@@ -1612,6 +1632,10 @@ fn opening_new_bot_from_existing_bot_tab_switches_right_panel_and_folder(cx: &mu
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     };
 
     let sb_bots = krill_bots_ui::bots::rpc::sidebar_snapshot(
@@ -1730,6 +1754,10 @@ fn remote_bots_load_and_open_while_launch_host_is_local_with_zero_local_bots(
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     };
 
     let local_rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(|req| match req {
@@ -3107,6 +3135,10 @@ fn multi_host_bots_show_host_badge_route_actions_isolate_same_id_and_prune_on_di
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     };
     let remote_session = BotSessionSummary {
         session_id: SessionId(501),
@@ -3121,6 +3153,10 @@ fn multi_host_bots_show_host_badge_route_actions_isolate_same_id_and_prune_on_di
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     };
     let remote_group = BotGroupSummary {
         group: BotGroupChat {
@@ -4988,6 +5024,10 @@ fn bot_chat_titles_menu_inline_rename_and_regenerate_flow(cx: &mut TestAppContex
             last_error: None,
             last_message: None,
             last_activity_at_ms: 0,
+            engine_mode: krill_proto::bots::BotEngineMode::Pty,
+            lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+            active_agent_id: None,
+            staged_agent_id: None,
         },
         BotSessionSummary {
             session_id: side_sid,
@@ -5002,6 +5042,10 @@ fn bot_chat_titles_menu_inline_rename_and_regenerate_flow(cx: &mut TestAppContex
             last_error: None,
             last_message: None,
             last_activity_at_ms: 0,
+            engine_mode: krill_proto::bots::BotEngineMode::Pty,
+            lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+            active_agent_id: None,
+            staged_agent_id: None,
         },
     ];
 
@@ -5697,6 +5741,10 @@ fn s01_s05_s07_s13_s14_s17_s19_u19_bot_section_and_lifecycle_regressions(cx: &mu
                 last_error: None,
                 last_message: None,
                 last_activity_at_ms: 0,
+                engine_mode: krill_proto::bots::BotEngineMode::Pty,
+                lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+                active_agent_id: None,
+                staged_agent_id: None,
             });
             s.apply_sidebar_state(0, vec![b], Vec::new(), cx);
             let pane = s.layout.focused().unwrap();

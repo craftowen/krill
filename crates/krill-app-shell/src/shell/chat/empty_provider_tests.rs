@@ -272,6 +272,10 @@ fn chat_without_agent_detection_distinguishes_plain_shell_agents_and_bots(cx: &m
             last_error: None,
             last_message: None,
             last_activity_at_ms: 0,
+            engine_mode: krill_proto::bots::BotEngineMode::Pty,
+            lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+            active_agent_id: None,
+            staged_agent_id: None,
         };
         let row = krill_bots_ui::bots::rpc::sidebar_snapshot(&[cfg], &[], &[], &[home_summary])
             .bots

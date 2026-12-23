@@ -1892,6 +1892,10 @@ impl View {
                                 last_error: None,
                                 last_message: None,
                                 last_activity_at_ms: 0,
+                                engine_mode: krill_proto::bots::BotEngineMode::Pty,
+                                lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+                                active_agent_id: None,
+                                staged_agent_id: None,
                             });
                         }
                         this.emit_sessions_changed(cx);
@@ -2185,6 +2189,10 @@ impl View {
                                 last_error: None,
                                 last_message: None,
                                 last_activity_at_ms: 0,
+                                engine_mode: krill_proto::bots::BotEngineMode::Pty,
+                                lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+                                active_agent_id: None,
+                                staged_agent_id: None,
                             });
                         }
                         this.emit_sessions_changed(cx);
@@ -4027,6 +4035,10 @@ mod host_switch_tests {
                         last_error: None,
                         last_message: None,
                         last_activity_at_ms: 0,
+                        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+                        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+                        active_agent_id: None,
+                        staged_agent_id: None,
                     });
                     Ok(BotRpcResponse::SessionStarted {
                         bot_id: bot_id.clone(),
@@ -4160,6 +4172,10 @@ mod host_switch_tests {
                         last_error: None,
                         last_message: None,
                         last_activity_at_ms: 0,
+                        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+                        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+                        active_agent_id: None,
+                        staged_agent_id: None,
                     }]))
                 }
                 _ => Ok(BotRpcResponse::Ok),
@@ -4186,6 +4202,10 @@ mod host_switch_tests {
                     last_error: None,
                     last_message: None,
                     last_activity_at_ms: 0,
+                    engine_mode: krill_proto::bots::BotEngineMode::Pty,
+                    lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+                    active_agent_id: None,
+                    staged_agent_id: None,
                 }];
             });
         });
