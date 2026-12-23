@@ -6,6 +6,7 @@
 # branch protection의 required check에는 `ci-macos`만 건다(matrix 잡 이름은 skip 시 펼쳐지지 않는다).
 # dev push는 경량 스모크(cargo check)와 의존성 캐시 워밍을 실행해 dev 대상 PR의 캐시 히트를 보장하고
 # PR 간 의미 충돌을 머지 직후 즉시 탐지한다. 전체 CI는 PR·야간 후보·main에서 실행한다.
+# main·dev push는 release/** 동일 SHA 검증 증거가 있으면 reuse-macos-ci로 중복 실행을 건너뛴다.
 # 저장소 검사는 ci.yml, 제품 전체·네이티브 패키징 검사는 이 워크플로가 담당한다.
 name: ci-macos
 
@@ -96,7 +97,7 @@ jobs:
   dev-smoke:
     name: smoke & cache warm (macos-15)
     needs: [changes, reuse]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.changes.outputs.rust == 'true'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.changes.outputs.rust == 'true' && needs.reuse.outputs.reuse != 'true'
     runs-on: macos-15
     timeout-minutes: 90
     steps:
@@ -358,7 +359,7 @@ jobs:
               [ "$TEST" = skipped ]
               [ "$PACKAGING" = skipped ]
               ;;
-            true:false:false|false:true:true|false:true:false|false:false:false)
+            true:true:true|true:true:false|true:false:false|false:true:true|false:true:false|false:false:false)
               [ "$DEV_SMOKE" = skipped ]
               [ "$CLIPPY" = skipped ]
               [ "$TEST" = skipped ]

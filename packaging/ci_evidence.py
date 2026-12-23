@@ -40,6 +40,7 @@ REUSE_JOBS = {
     "ci-macos.yml": "reuse-macos-ci",
     "ci-windows.yml": "reuse-windows-ci",
 }
+REUSABLE_REFS = frozenset({"refs/heads/main", "refs/heads/dev"})
 
 
 class EvidenceError(RuntimeError):
@@ -211,7 +212,7 @@ def main():
     evidence = Evidence(args.repo or "")
     if args.action == "reuse":
         proof = None
-        if os.environ.get("GITHUB_EVENT_NAME") == "push" and os.environ.get("GITHUB_REF") == "refs/heads/main":
+        if os.environ.get("GITHUB_EVENT_NAME") == "push" and os.environ.get("GITHUB_REF") in REUSABLE_REFS:
             try:
                 proof = evidence.reusable(args.workflow, args.sha or "")
             except (EvidenceError, ValueError, KeyError, TypeError) as error:

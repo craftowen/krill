@@ -51,6 +51,8 @@ class WorkflowTests(unittest.TestCase):
         # single cache writer shard (`gui`) plus dev-smoke, shard completeness & flaky checks.
         self.assertIn("branches: [dev, main, 'release/**']", macos)
         self.assertIn("smoke & cache warm (macos-15)", macos)
+        dev_smoke_job = macos.split("\n  dev-smoke:\n", 1)[1].split("\n  packaging:\n", 1)[0]
+        self.assertRegex(dev_smoke_job, r"(?m)^    if:.*needs\.reuse\.outputs\.reuse != 'true'")
         self.assertIn("name: clippy (macos-15)", macos)
         self.assertIn("name: nextest (macos-15, ${{ matrix.shard }})", macos)
         self.assertIn("shard: [gui, daemon, core]", macos)
