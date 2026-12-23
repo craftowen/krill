@@ -7584,6 +7584,92 @@ async function v0522MobileSweepRegressions(){
   sBox.receiveEntry();
   assert.deepEqual(actLog,['hB'],'switches to Host B when session 99 arrives');
   assert.equal(went.at(-1),'/host/hB/group/wt-b/s/99','navigates directly to Host B session 99');
+
+  // 1f. Single-host /?session=<id> on first receiveEntry() MUST apply snapshot + showConnection (not hang on Connecting…).
+  {
+   const makeBox=(entries,activeId,initialDeepLink,initialState={})=>{
+    const went=[],errs=[],actLog=[],conns=[],replaced=[];
+    const params=new URLSearchParams(initialDeepLink?`session=${initialDeepLink}`:'');
+    const active=entries.find(e=>e.id===activeId)||entries[0];
+    const box={
+     deepLink:initialDeepLink,parameters:params,location:{pathname:'/',hash:''},
+     history:{replaceState(_s,_t,u){replaced.push(u);}},
+     activeView:{id:active.id},transport:active.transport,entryDrawPending:false,document:{hidden:false},
+     requestAnimationFrame:fn=>fn(),
+     pool:{entries:()=>entries},
+     state:{snapshot:null,cached:false,sessions:new Map(),groups:new Map(),connection:{phase:'connecting',message:'Connecting…'},...initialState},
+     endpoint:{describeHost(){},profiles:()=>entries.map(e=>({id:e.id,name:e.id}))},
+     group(d){box.state.snapshot=d;box.state.sessions=new Map((d.sessions||[]).map(s=>[s.id,{...s,groupKey:s.worktree_key}]));box.state.groups=new Map((d.sessions||[]).map(s=>[s.worktree_key,{key:s.worktree_key,sessions:[s]}]));},
+     // Mirrors app.js activateEntrySilent(entry) early return when entry is already active.
+     activateEntrySilent(e){if(!e||e.transport===box.transport&&box.activeView?.id===e.id)return;actLog.push(e.id);box.activeView={id:e.id};box.transport=e.transport;box.state.connection=e.connection;box.state.cached=e.cached;if(e.snapshot)box.group(e.snapshot);},
+     groupRoute:(g,id)=>`/host/${box.activeView.id}/group/${g.key}/s/${id}`,
+     go:p=>went.push(p),error:e=>errs.push(e.message),
+     showConnection(c){box.state.connection=c;conns.push(c.phase);},
+     M:{},update(){},render(){},root:{querySelector:()=>null},pendingRecent:null,Number,Error,
+    };
+    vm.createContext(box);
+    vm.runInContext(snapLine+'\n'+rxLine+'\nglobalThis.snapshot=snapshot;globalThis.receiveEntry=receiveEntry;',box);
+    return {box,went,errs,actLog,conns,replaced,params};
+   };
+
+   // Cold single-host /?session=42: hit IS active host -> activateEntrySilent is a no-op, yet snapshot & showConnection MUST run!
+   const liveSnap={sessions:[{id:42,state:'Waiting',worktree_key:'wt-local'}]};
+   const eSingle={id:'local',transport:{},snapshot:liveSnap,cached:false,connection:{phase:'ready',message:'Connected'}};
+   const single=makeBox([eSingle],'local','42');
+   single.box.receiveEntry();
+   assert.equal(single.box.state.snapshot,liveSnap,'single-host /?session=<id> applies initial live snapshot');
+   assert.equal(single.box.state.sessions.has(42),true,'single-host /?session=<id> populates state.sessions');
+   assert.equal(single.box.state.connection.phase,'ready','single-host /?session=<id> runs showConnection -> ready');
+   assert.equal(single.box.deepLink,null,'single-host /?session=<id> clears deepLink');
+   assert.equal(single.params.get('session'),null,'single-host /?session=<id> removes ?session query param');
+   assert.equal(single.went.at(-1),'/host/local/group/wt-local/s/42','single-host /?session=<id> navigates to session');
+   assert.equal(single.errs.length,0,'single-host /?session=<id> reports no error');
+
+   // Single-host /?session=42 transitioning cached -> live: cached frame waits, live frame clears cached & navigates!
+   const cachedSnap={sessions:[{id:42,state:'Waiting',worktree_key:'wt-local'}]};
+   const eCached={id:'local',transport:{},snapshot:cachedSnap,cached:true,connection:{phase:'connecting',message:'Connecting…'}};
+   const cachedFlow=makeBox([eCached],'local','42',{snapshot:cachedSnap,cached:true});
+   cachedFlow.box.receiveEntry();
+   assert.equal(cachedFlow.box.deepLink,'42','cached snapshot does not prematurely consume deepLink');
+   assert.equal(cachedFlow.went.length,0,'cached snapshot does not navigate prematurely');
+   eCached.snapshot=liveSnap;eCached.cached=false;eCached.connection={phase:'ready',message:'Connected'};
+   cachedFlow.box.receiveEntry();
+   assert.equal(cachedFlow.box.state.cached,false,'live snapshot clears state.cached');
+   assert.equal(cachedFlow.box.state.connection.phase,'ready','live snapshot transitions connection to ready');
+   assert.equal(cachedFlow.went.at(-1),'/host/local/group/wt-local/s/42','navigates after live snapshot arrives');
+
+   // Multi-host /?session=99: active Host A lacks 99, Host B arrives with 99 -> switches host, calls showConnection, navigates!
+   const snapA={sessions:[{id:1,state:'Working',worktree_key:'wt-a'}]};
+   const snapB={sessions:[{id:99,state:'Waiting',worktree_key:'wt-b'}]};
+   const eA={id:'hA',transport:{},snapshot:snapA,cached:false,connection:{phase:'ready',message:'Connected'}};
+   const eB={id:'hB',transport:{},snapshot:snapB,cached:false,connection:{phase:'ready',message:'Connected'}};
+   const multi=makeBox([eA,eB],'hA','99',{snapshot:snapA});
+   multi.box.receiveEntry();
+   assert.deepEqual(multi.actLog,['hB'],'multi-host /?session=99 switches from active Host A to Host B');
+   assert.equal(multi.box.state.connection.phase,'ready','multi-host switch calls showConnection on Host B');
+   assert.equal(multi.conns.at(-1),'ready','multi-host switch logs Host B ready connection');
+   assert.equal(multi.params.get('session'),null,'multi-host switch strips ?session query param');
+   assert.equal(multi.went.at(-1),'/host/hB/group/wt-b/s/99','multi-host switch navigates to Host B session');
+
+   // Multi-host equal numeric session ID: active Host A is preferred over earlier Host B in entries list!
+   const sameA={id:'hA',transport:{},snapshot:{sessions:[{id:7,state:'Waiting',worktree_key:'wt-a'}]},cached:false,connection:{phase:'ready',message:'Connected'}};
+   const sameB={id:'hB',transport:{},snapshot:{sessions:[{id:7,state:'Waiting',worktree_key:'wt-b'}]},cached:false,connection:{phase:'ready',message:'Connected'}};
+   const sameId=makeBox([sameB,sameA],'hA','7');
+   sameId.box.receiveEntry();
+   assert.deepEqual(sameId.actLog,[],'active host with matching session ID stays active without hijacking to Host B');
+   assert.equal(sameId.box.state.connection.phase,'ready','active host connection reaches ready');
+   assert.equal(sameId.went.at(-1),'/host/hA/group/wt-a/s/7','navigates on active host');
+
+   // Not-found branch when active host fails (blocked/error) MUST still call showConnection(entry.connection)!
+   const eErr={id:'local',transport:{},snapshot:null,cached:false,connection:{phase:'error',blocked:true,message:'Pairing required'}};
+   const failed=makeBox([eErr],'local','999');
+   failed.box.receiveEntry();
+   assert.equal(failed.box.state.connection.phase,'error','not-found branch never skips showConnection for active host');
+   assert.equal(failed.box.state.connection.blocked,true,'blocked connection status propagates to state.connection');
+   assert.equal(failed.box.deepLink,null,'not-found branch clears deepLink');
+   assert.equal(failed.errs.at(-1),'Session not found','not-found branch surfaces Session not found error');
+   assert.equal(failed.went.at(-1),'/projects','not-found branch redirects to /projects');
+  }
  }
 
  // 2. Bug #4 & #10: Multi-host VAPID ping-pong prevention, swReady timeout, disableHost endpoint omission & extras cleanup, settings loadPushCfg & 410 sync.
