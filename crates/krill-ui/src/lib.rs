@@ -2,6 +2,7 @@
 
 pub mod admin_tab;
 pub mod bot_types;
+pub mod clipboard;
 pub mod commands;
 pub mod i18n;
 pub mod keys;
