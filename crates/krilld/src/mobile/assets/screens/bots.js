@@ -697,18 +697,19 @@ if (!gv || typeof gv !== "object") return null;
 const msgs = Array.isArray(gv.messages) ? gv.messages.slice(-40) : [];
 return { ...gv, messages: msgs };
 }
-function savePrefetchedChatToDb(ctx, bucket, sid, res) {
+function savePrefetchedChatToDb(ctx, bucket, sid, res, reqOffset = 0) {
 if (!res || !res.bound) return;
-const start = res.page_start ?? (res.reset ? 0 : 0);
+const prev = bucket.persistable ? M.localDb?.get?.(bucket.hostId, bucket.scope, "chat", String(sid)) : null;
+const cleared = typeof res.cleared_at_ms === "number" && res.cleared_at_ms > (prev?.clearedAtMs || 0);
+const start = typeof res.page_start === "number" ? res.page_start : (res.reset || cleared ? 0 : (Number.isSafeInteger(reqOffset) && reqOffset >= 0 ? reqOffset : 0));
 const rawItems = Array.isArray(res.items) ? res.items : [];
 const incoming = rawItems.map((item, idx) => ({
 ...item,
 id: item.id || `${start}:${idx}`,
 _pageStart: start,
 }));
-const prev = bucket.persistable ? M.localDb?.get?.(bucket.hostId, bucket.scope, "chat", String(sid)) : null;
 let merged = incoming;
-if (!res.reset && prev && Array.isArray(prev.items) && (!prev.generation || !res.generation || prev.generation === res.generation)) {
+if (!res.reset && !cleared && prev && Array.isArray(prev.items) && (!prev.generation || !res.generation || prev.generation === res.generation)) {
 const seen = new Set(prev.items.map((x) => x.id));
 merged = [...prev.items, ...incoming.filter((x) => !seen.has(x.id))];
 }
@@ -716,6 +717,12 @@ const tail = merged.slice(-40).map((it) => {
 if (typeof it.text === "string" && it.text.length > 12000) return { ...it, text: it.text.slice(0, 12000) };
 return it;
 });
+const prevPages = !res.reset && !cleared && Array.isArray(prev?.pages)
+? prev.pages.filter((p) => p && typeof p === "object" && !Array.isArray(p) && Number.isSafeInteger(p.start) && Number.isSafeInteger(p.next))
+: [];
+const pages = typeof res.next_offset === "number" && Number.isSafeInteger(start) && start >= 0 && res.next_offset >= 0 && start !== res.next_offset
+? [...prevPages.filter((p) => p.start !== start), { start, next: res.next_offset }].slice(-2)
+: prevPages.slice(-2);
 const snap = {
 items: tail,
 offset: typeof res.next_offset === "number" ? res.next_offset : (prev?.offset || 0),
@@ -724,7 +731,7 @@ agent: res.agent || prev?.agent || "",
 bound: true,
 clearedAtMs: typeof res.cleared_at_ms === "number" ? res.cleared_at_ms : prev?.clearedAtMs,
 botNotes: Array.isArray(res.bot_notes) ? res.bot_notes.slice(-20) : (prev?.botNotes || []),
-pages: typeof res.next_offset === "number" ? [[start, res.next_offset]] : (prev?.pages || []),
+pages,
 at: Date.now(),
 };
 if (bucket.persistable) M.localDb?.set?.(bucket.hostId, bucket.scope, "chat", String(sid), snap);
@@ -828,7 +835,7 @@ offset: prevOff,
 ...(prevOff ? {} : { latest: true }),
 });
 if (ctx.signal?.aborted) return;
-savePrefetchedChatToDb(ctx, bucket, homeSid, res);
+savePrefetchedChatToDb(ctx, bucket, homeSid, res, prevOff);
 });
 }
 }
@@ -969,6 +976,12 @@ safeStorageRemove(`${BOTS_SEED_PREFIX}${hostId}`);
 M.localDb?.purgeHost?.(hostId);
 },
 invalidate: invalidateBotsCache,
+findHost(botId) {
+for (const b of botsCacheBuckets.values()) {
+if ((b.hub?.bots || []).some((x) => x.id === botId || x.slug === botId)) return b.hostId;
+}
+return null;
+},
 };
 const statusTone = (status) => {
 if (status === "needs_you") return "waiting";
@@ -1393,13 +1406,16 @@ lc !== "closed" &&
 (lc === "at_rest" || em === "structured" || isAtRestBotSession(botSess, cachedState)),
 );
 const navigateToTerm = async () => {
-if (!ctx.state.sessions?.get?.(sid)) {
+const cur = ctx.state.sessions?.get?.(sid);
+if (!cur || cur._synthetic) {
+if (cur?._synthetic) ctx.state.sessions?.delete?.(sid);
 try {
 await refreshHost(ctx, hostId);
 } catch {}
 }
 if (ctx.signal.aborted) return;
-const session = ctx.state.sessions?.get?.(sid);
+const rawSess = ctx.state.sessions?.get?.(sid);
+const session = rawSess && !rawSess._synthetic ? rawSess : null;
 const group =
 (session && ctx.state.groups?.get?.(session.groupKey)) ||
 (session ? { key: session.groupKey, sessions: [session] } : null);
@@ -1426,6 +1442,7 @@ if (cachedState) {
 cachedState.lifecycle = "pty_takeover";
 cachedState.engine_mode = "pty";
 }
+if (ctx.state.sessions?.get?.(sid)?._synthetic) ctx.state.sessions.delete(sid);
 try {
 await refreshHost(ctx, hostId);
 } catch {}
@@ -3790,6 +3807,10 @@ return true;
 };
 async function loadGroup(groupId, threadId, hostId = activeGroupHost, opts = {}) {
 if (!ready() || !groupId) return;
+if (opts.silent && loadingEarlierGroup) {
+syncGroupPolling();
+return;
+}
 const isSwitch = groupId !== activeGroupId || (hostId ?? null) !== (activeGroupHost ?? null);
 if (isSwitch) {
 groupSendSeq++;
@@ -3829,8 +3850,63 @@ if (hostId && !filteredHosts().some((h) => (h.id ?? null) === (hostId ?? null)))
 const nearBottom =
 !opts.silent ||
 (groupMsgBox.scrollHeight || 0) - (groupMsgBox.scrollTop || 0) - (groupMsgBox.clientHeight || 0) <= 24;
+const prevTop = groupMsgBox.scrollTop || 0;
+let anchorId = null,
+anchorRel = 0;
+if (!nearBottom) {
+const boxRect = groupMsgBox.getBoundingClientRect?.(),
+boxTop = boxRect?.top ?? 0;
+const vis = Array.from(groupMsgBox.children || []).find((n) =>
+n.dataset?.msgId &&
+(boxRect && n.getBoundingClientRect
+? n.getBoundingClientRect().bottom > boxTop
+: (n.offsetTop || 0) + (n.clientHeight || 0) > prevTop),
+);
+if (vis) {
+anchorId = vis.dataset.msgId;
+anchorRel =
+boxRect && vis.getBoundingClientRect
+? vis.getBoundingClientRect().top - boxTop
+: (vis.offsetTop || 0) - prevTop;
+}
+}
 groupFailure = null;
-groupView = res?.group || null;
+const curView = !isSwitch ? groupView : null;
+const nextRaw = res?.group || null;
+const nextTid =
+threadId ||
+nextRaw?.active_thread_id ||
+nextRaw?.threads?.[0]?.thread_id ||
+nextRaw?.messages?.at?.(-1)?.thread_id ||
+null;
+const sameRoom = Boolean(
+curView &&
+nextRaw &&
+(curView.group?.id || activeGroupId) === (nextRaw.group?.id || groupId) &&
+(activeThreadId || curView.active_thread_id || null) === nextTid,
+);
+if (sameRoom && Array.isArray(curView.messages) && curView.messages.length && Array.isArray(nextRaw.messages)) {
+const incoming = nextRaw.messages;
+const inIds = new Set(incoming.map((m) => m.message_id));
+const overlap = curView.messages.findIndex((m) => inIds.has(m.message_id));
+if (overlap > 0) {
+groupView = {
+...nextRaw,
+messages: [...curView.messages.slice(0, overlap), ...incoming],
+has_earlier: Boolean(curView.has_earlier),
+};
+} else if (overlap < 0 && opts.silent && !nearBottom) {
+groupView = {
+...nextRaw,
+messages: curView.messages,
+has_earlier: Boolean(curView.has_earlier),
+};
+} else {
+groupView = nextRaw;
+}
+} else {
+groupView = nextRaw;
+}
 activeGroupId = groupView?.group?.id || groupId;
 activeGroupHost = hostId ?? null;
 if (groupView && grpBucket && !threadId) {
@@ -3839,17 +3915,22 @@ grpBucket.groups.set(activeGroupId, compact);
 if (grpBucket.persistable) M.localDb?.set?.(grpBucket.hostId, grpBucket.scope, "group", activeGroupId, compact);
 }
 syncAudienceFromView(groupView, isSwitch);
-activeThreadId =
-threadId ||
-groupView?.active_thread_id ||
-groupView?.threads?.[0]?.thread_id ||
-groupView?.messages?.at?.(-1)?.thread_id ||
-null;
+activeThreadId = nextTid;
 const nextMsgCount = groupView?.messages?.length || 0;
 const nextLastId = groupView?.messages?.at?.(-1)?.message_id || null;
 const changed = !opts.silent || nextLastId !== prevLastId || nextMsgCount !== prevMsgCount;
 draw();
 if (nearBottom && changed) setGroupMsgScrollTop(groupMsgBox.scrollHeight);
+else if (!nearBottom) {
+const boxRect = groupMsgBox.getBoundingClientRect?.();
+const target = anchorId && Array.from(groupMsgBox.children || []).find((n) => n.dataset?.msgId === anchorId);
+if (target && boxRect && target.getBoundingClientRect) {
+const delta = target.getBoundingClientRect().top - (boxRect.top ?? 0) - anchorRel;
+if (Math.abs(delta) >= 0.5) setGroupMsgScrollTop((groupMsgBox.scrollTop || 0) + delta);
+} else {
+setGroupMsgScrollTop(prevTop);
+}
+}
 } finally {
 if (!ctx.signal.aborted && activeGroupId) syncGroupPolling();
 }
@@ -4312,6 +4393,7 @@ msgNodes.push(el("p", t("No messages yet."), "muted"));
 } else {
 for (const msg of msgs) {
 const item = el("div", undefined, "bot-group-msg");
+if (msg.message_id) item.dataset.msgId = String(msg.message_id);
 const senderName =
 msg.sender_id === "owner" || msg.sender_name === "owner"
 ? t("You")
@@ -5008,7 +5090,15 @@ const statusNotice = el("div", undefined, "bot-chat-notices");
 const chatStage = el("div", undefined, "bot-chat-stage");
 screen.append(header, chatStage);
 root.append(screen);
-const pendingTab = ctx.state?.ui?.botPendingTab || null;
+const routeSessionId = Number.isSafeInteger(Number(ctx.route?.sessionId)) && Number(ctx.route?.sessionId) > 0
+? Number(ctx.route.sessionId)
+: null;
+const routeItemUid = ctx.route?.itemUid ? String(ctx.route.itemUid) : null;
+let pendingRouteSid = routeSessionId;
+let pendingScrollItemUid = routeItemUid;
+let triedClosedForRouteItem = false;
+const probedHosts = new Set();
+const pendingTab = ctx.state?.ui?.botPendingTab || (routeItemUid ? "work" : null);
 if (ctx.state?.ui) ctx.state.ui.botPendingTab = null;
 let panelOpen = false;
 let panelTab = pendingTab === "settings" ? "settings" : "items";
@@ -5034,7 +5124,7 @@ let toolsData = null;
 let toolsLoaded = false;
 let toolsLoading = false;
 let botSessions = [];
-let activeSessionId = null;
+let activeSessionId = routeSessionId;
 let chatHandle = null;
 let chatMountedSid = null;
 let chatStarting = false;
@@ -5056,7 +5146,7 @@ let savedPanelScrollTop = 0;
 let lastMarkedOpenedEventId = null;
 const avatars = new Map();
 const cardMap = new Map();
-const expandedItems = new Set();
+const expandedItems = new Set(routeItemUid ? [routeItemUid] : []);
 const collapsedItems = new Set();
 const busyOffers = new Set();
 const busyConnectors = new Set();
@@ -5987,7 +6077,10 @@ bot = allBots.find((b) => b.id === botId) || null;
 botSessions = allBotSessions.filter((s) => s.bot_id === botId);
 }
 if (h1 && bot?.name) h1.textContent = bot.name;
-const picked = pickDefaultBotSession(botSessions, bucket.activeSessions.get(botId), activeSessionId);
+const wantRouteSid = pendingRouteSid;
+const picked = (wantRouteSid && botSessions.some((s) => Number(s.session_id) === wantRouteSid))
+? wantRouteSid
+: (wantRouteSid || pickDefaultBotSession(botSessions, bucket.activeSessions.get(botId), activeSessionId));
 if (picked) {
 activeSessionId = picked;
 chatRefusal = null;
@@ -6025,6 +6118,11 @@ throw err;
 }
 }
 ctx.toast?.(t("Context cleared"));
+const cachedEntry = ctx.state.chatCache?.get?.(targetSid);
+if (cachedEntry) {
+cachedEntry.queuedPrompts = [];
+cachedEntry.queuePaused = false;
+}
 if (chatMountedSid === targetSid) {
 await chatHandle?.pollNow?.();
 chatHandle?.refreshBotChatState?.(true)?.catch?.(() => {});
@@ -6458,9 +6556,38 @@ soulLoading = false;
 if (!ctx.signal.aborted) draw();
 }
 }
+const botSubpath = (id) =>
+routeSessionId
+? `/bots/${encodeURIComponent(id)}/chat/${routeSessionId}`
+: routeItemUid
+? `/bots/${encodeURIComponent(id)}/item/${encodeURIComponent(routeItemUid)}`
+: `/bots/${encodeURIComponent(id)}`;
+async function findBotOnOtherHost(curHid) {
+if (ctx.route?.groupHostId) return false;
+const others = (ctx.getConnections?.() || []).filter(
+(h) => h.id && h.id !== curHid && !probedHosts.has(h.id) && h.connection?.phase === "ready" && !h.cached && h.snapshot?.capabilities?.bots,
+);
+for (const h of others) {
+probedHosts.add(h.id);
+const bkt = botsCacheBucket(ctx, h.id);
+let hit = (bkt.hub?.bots || []).find((b) => b.id === botId || b.slug === botId);
+if (!hit) {
+const r = await rpcHost(ctx, h.id, { action: "bots.list", limit: 100 }).catch(() => null);
+if (ctx.signal.aborted) return false;
+hit = (r?.bots || []).find((b) => b.id === botId || b.slug === botId);
+}
+if (hit?.id) {
+ctx.activateHost?.(h.id);
+ctx.go(`/host/${encodeURIComponent(h.id)}${botSubpath(hit.id)}`, true);
+return true;
+}
+}
+return false;
+}
 async function load(force = false) {
 if (!ready()) {
 failure = null;
+if (!bot) findBotOnOtherHost(activeHostId()).catch(() => {});
 draw();
 return;
 }
@@ -6554,13 +6681,16 @@ slugMatch = allBots.find((b) => b.slug === botId);
 }
 if (slugMatch && slugMatch.id && slugMatch.id !== botId) {
 const slugRoute = hid
-? `/host/${encodeURIComponent(hid)}/bots/${encodeURIComponent(slugMatch.id)}`
-: `/bots/${encodeURIComponent(slugMatch.id)}`;
+? `/host/${encodeURIComponent(hid)}${botSubpath(slugMatch.id)}`
+: botSubpath(slugMatch.id);
 ctx.go(slugRoute, true);
 return;
 }
+if (await findBotOnOtherHost(hid)) return;
 }
-activeSessionId = pickDefaultBotSession(botSessions, bucket.activeSessions.get(botId), activeSessionId);
+const routeHit = pendingRouteSid && botSessions.some((s) => Number(s.session_id) === pendingRouteSid) ? pendingRouteSid : null;
+activeSessionId = routeHit || pickDefaultBotSession(botSessions, bucket.activeSessions.get(botId), pendingRouteSid || activeSessionId);
+pendingRouteSid = null;
 if (activeSessionId) {
 chatRefusal = null;
 bucket.activeSessions.set(botId, Number(activeSessionId));
@@ -6613,11 +6743,12 @@ if (!bot) {
 const slugMatch = allBots.find((b) => b.slug === botId);
 if (slugMatch && slugMatch.id && slugMatch.id !== botId) {
 const slugRoute = hid
-? `/host/${encodeURIComponent(hid)}/bots/${encodeURIComponent(slugMatch.id)}`
-: `/bots/${encodeURIComponent(slugMatch.id)}`;
+? `/host/${encodeURIComponent(hid)}${botSubpath(slugMatch.id)}`
+: botSubpath(slugMatch.id);
 ctx.go(slugRoute, true);
 return;
 }
+if (await findBotOnOtherHost(hid)) return;
 }
 if (h1 && bot?.name) h1.textContent = bot.name;
 items = itemsRes?.items || [];
@@ -6633,7 +6764,9 @@ botSessions = allBotSessions.filter((s) => s.bot_id === botId);
 allGroups = grpRes?.groups || [];
 allRequests = [...(bucket.hub?.requests || allRequests).filter((r) => r.bot_id !== botId), ...requests];
 allStatuses = [...(bucket.hub?.statuses || allStatuses).filter((s) => s.bot_id !== botId), ...statuses];
-activeSessionId = pickDefaultBotSession(botSessions, bucket.activeSessions.get(botId), activeSessionId);
+const routeHit2 = pendingRouteSid && botSessions.some((s) => Number(s.session_id) === pendingRouteSid) ? pendingRouteSid : null;
+activeSessionId = routeHit2 || pickDefaultBotSession(botSessions, bucket.activeSessions.get(botId), pendingRouteSid || activeSessionId);
+pendingRouteSid = null;
 if (activeSessionId) {
 chatRefusal = null;
 bucket.activeSessions.set(botId, Number(activeSessionId));
@@ -7869,6 +8002,22 @@ panelTab === "items"
 ? renderChatsNodes()
 : renderSettingsNodes();
 sync(panelBody, paneNodes);
+focusPendingRouteItem();
+}
+function focusPendingRouteItem() {
+if (!pendingScrollItemUid || !panelOpen || panelTab !== "items") return false;
+const hit = cardMap.get(pendingScrollItemUid) || [...cardMap.values()].find((e) => e.current?.uid === pendingScrollItemUid);
+if (hit?.card) {
+pendingScrollItemUid = null;
+hit.card.scrollIntoView?.({ block: "nearest" });
+return true;
+}
+if (loaded && !loading && !includeClosed && !triedClosedForRouteItem && ready()) {
+triedClosedForRouteItem = true;
+includeClosed = true;
+load(true).catch(() => {});
+}
+return false;
 }
 function openBotPanelSheet(initialTab = "items", opts = {}) {
 panelTab = initialTab === "settings" ? "settings" : initialTab === "chats" ? "chats" : "items";
@@ -7881,16 +8030,19 @@ const savedTop = opts.preserveScroll
 if (!opts.preserveScroll) savedPanelScrollTop = 0;
 ctx.sheet(bot?.name || botId, [], "", (body, sheetSignal) => {
 body.append(panelWrap);
+const hadPendingScroll = Boolean(pendingScrollItemUid && panelTab === "items");
 renderBotPanel();
+if (!hadPendingScroll) {
 panelBody.scrollTop = savedTop;
 panelBody.scrollLeft = 0;
 if (typeof requestAnimationFrame === "function") {
 requestAnimationFrame(() => {
-if (!sheetSignal?.aborted) {
+if (!sheetSignal?.aborted && !pendingScrollItemUid) {
 panelBody.scrollTop = savedTop;
 panelBody.scrollLeft = 0;
 }
 });
+}
 }
 sheetSignal?.addEventListener?.(
 "abort",
@@ -9138,6 +9290,7 @@ if (nowReady && nextSnapSig !== lastDetailSnapSig) {
 lastDetailSnapSig = nextSnapSig;
 scheduleDetailSnapRefresh();
 }
+if (!bot && loaded && !loading) findBotOnOtherHost(activeHostId()).catch(() => {});
 draw();
 },
 cleanup() {

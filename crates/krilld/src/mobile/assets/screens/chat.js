@@ -1209,7 +1209,11 @@ if (Array.isArray(snap.botNotes)) {
 entry.botNotes = snap.botNotes;
 entry.botNotesSig = JSON.stringify(snap.botNotes);
 }
-if (Array.isArray(snap.pages)) entry.pages = snap.pages.slice(-2);
+if (Array.isArray(snap.pages)) {
+entry.pages = snap.pages
+.filter((p) => p && typeof p === "object" && !Array.isArray(p) && Number.isSafeInteger(p.start) && Number.isSafeInteger(p.next) && p.start >= 0 && p.next >= 0 && p.start !== p.next)
+.slice(-2);
+}
 return true;
 };
 const persistEntryToLocalDb = () => {
@@ -1360,7 +1364,7 @@ if (
 anchorIsTarget &&
 anchor.node.parentElement &&
 typeof feedTop === "number" &&
-anchor.top < feedTop
+anchor.top < 0
 ) {
 const nextTop = anchor.node.getBoundingClientRect?.().top;
 if (typeof nextTop === "number") {
@@ -1552,6 +1556,7 @@ lastViewport = feed.clientHeight,
 programmaticScroll = false,
 programmaticScrollTarget = null,
 programmaticScrollUntil = 0,
+layoutShrinkUntil = 0,
 userScrollIntentAt = 0;
 function clearProgrammaticScroll() {
 programmaticScrollTarget = null;
@@ -1604,22 +1609,34 @@ top < lastTop - 1 &&
 (recentUserIntent ||
 (lastHeight === feed.scrollHeight &&
 lastViewport === feed.clientHeight));
-const prevTop = lastTop;
+const prevTop = lastTop,
+prevHeight = lastHeight,
+downward = top > prevTop + 1,
+shrunk =
+feed.scrollHeight < prevHeight - 1 ||
+(!downward && Date.now() <= layoutShrinkUntil);
 syncScroll();
-const downward = top > prevTop + 1;
+const userReachedBottom =
+!shrunk && (downward || (recentUserIntent && top >= prevTop - 0.5));
 // A reader back at the newest row resumes live updates without discarding loaded history. A trimmed window keeps its place.
-if (gap <= 2 && entry.live && !earlierPending && entry.items.at(-1)?.id === entry.live.items.at(-1)?.id) {
+if (
+gap <= 2 &&
+(following || userReachedBottom) &&
+entry.live &&
+!earlierPending &&
+entry.items.at(-1)?.id === entry.live.items.at(-1)?.id
+) {
 returnToLatest({ preserveHistory: true });
 return;
 }
-if (gap <= 2) {
+if (gap <= 2 && (following || userReachedBottom)) {
 following = true;
 if (entry.unreadFromId) {
 entry.unreadFromId = null;
 unreadDivider?.remove();
 }
 } else if (upward) following = false;
-else if (downward && gap <= 24 && !entry.live) {
+else if (downward && !shrunk && gap <= 24 && !entry.live) {
 following = true;
 if (entry.unreadFromId) {
 entry.unreadFromId = null;
@@ -2540,15 +2557,14 @@ const sess = state.sessions?.get(sessionId);
 if (!sess) return;
 const sKey = ctx.sessionKey?.(sessionId) ?? sessionId,
 normAgent = normScopeAgent(sess.agent),
-cwd = sess.cwd || "",
 groupKey = sess.groupKey || "",
 provider = sess.provider || "",
 accountId = sess.account_id || "",
-profileId = sess.profile_id || "";
+profileId = sess.profile_id || "",
+isCwdGroup = (g) => typeof g === "string" && g.startsWith("cwd:");
 const key = JSON.stringify([
 sKey,
 normAgent,
-cwd,
 groupKey,
 provider,
 accountId,
@@ -2559,7 +2575,6 @@ const changed = entry.readScope !== undefined;
 const wasSynthetic = !!entry.readScopeSynthetic;
 const prevKey = entry.readScopeSessionKey;
 const prevAgent = entry.readScopeAgent || "";
-const prevCwd = entry.readScopeCwd || "";
 const prevGroup = entry.readScopeGroup || "";
 const prevProvider = entry.readScopeProvider || "";
 const prevAccount = entry.readScopeAccount || "";
@@ -2567,26 +2582,31 @@ const prevProfile = entry.readScopeProfile || "";
 entry.readScope = key;
 entry.readScopeSynthetic = !!sess._synthetic;
 entry.readScopeSessionKey = sKey;
-entry.readScopeAgent = normAgent;
-entry.readScopeCwd = cwd;
-entry.readScopeGroup = groupKey;
-entry.readScopeProvider = provider;
-entry.readScopeAccount = accountId;
-entry.readScopeProfile = profileId;
+entry.readScopeAgent = normAgent || prevAgent;
+entry.readScopeGroup = groupKey || prevGroup;
+entry.readScopeProvider = provider || prevProvider;
+entry.readScopeAccount = accountId || prevAccount;
+entry.readScopeProfile = profileId || prevProfile;
 if (!changed) return;
 const sameSession = prevKey === sKey,
-compatibleAgent = !prevAgent || !normAgent || prevAgent === normAgent,
 entryAgent = normScopeAgent(entry.agent),
-agentHydrationMatch = !prevAgent && (!entryAgent || entryAgent === normAgent),
-firstHydration =
-sameSession &&
-(prevAgent === normAgent || agentHydrationMatch) &&
-(!prevCwd || prevCwd === cwd) &&
-prevGroup === groupKey &&
-prevProvider === provider &&
-prevAccount === accountId &&
-prevProfile === profileId;
-if ((wasSynthetic && !sess._synthetic && compatibleAgent) || firstHydration) {
+compatibleAgent =
+(!prevAgent || !normAgent || prevAgent === normAgent) &&
+(!entryAgent || !normAgent || entryAgent === normAgent),
+compatibleGroup =
+prevGroup === groupKey || (isCwdGroup(prevGroup) && isCwdGroup(groupKey)),
+compatibleMeta =
+(!prevProvider || !provider || prevProvider === provider) &&
+(!prevAccount || !accountId || prevAccount === accountId) &&
+(!prevProfile || !profileId || prevProfile === profileId);
+if (
+(wasSynthetic && !sess._synthetic && compatibleAgent) ||
+(sameSession && compatibleAgent && compatibleGroup && compatibleMeta)
+) {
+if (inFlight && !entry.loaded && !entry.items.length) {
+refreshLatest = true;
+refreshPollQueued = true;
+}
 return;
 }
 earlierEpoch++;
@@ -3304,8 +3324,9 @@ async function clearBotContext() {
 if (!active() || !resolvedBotId || state.connection?.phase !== "ready")
 return { unsupported: true };
 if (connUnsupported(entry.botClearUnsupported)) return { unsupported: true };
+let res;
 try {
-await ctx.rpc({
+res = await ctx.rpc({
 action: "bots.chat.clear",
 bot_id: resolvedBotId,
 session_id: sessionId,
@@ -3320,6 +3341,8 @@ throw err;
 if (!ownsEntry()) return { ok: true };
 entry.progress = null;
 entry.stagedSwitch = null;
+entry.queuedPrompts = [];
+entry.queuePaused = false;
 if (entry.botChatState) {
 entry.botChatState.staged_switch = null;
 entry.botChatState.pending_prompt = null;
@@ -3328,21 +3351,25 @@ entry.botChatState.streaming_reasoning = "";
 entry.botChatState.working = false;
 entry.botChatState.lifecycle = "at_rest";
 }
+const appliedState = applyBotChatState(res);
 syncStreamingPreview();
 syncStructuredPrompt();
 syncAgent();
+renderQueuedStrip();
 updateStatus();
 ctx.toast?.(t("Context cleared"));
 if (!disposed) {
 await pollNow();
-refreshBotChatState(true).catch(() => {});
+if (!appliedState) refreshBotChatState(true).catch(() => {});
 refreshStatus(true).catch(() => {});
 await ctx.refresh?.();
 }
 return { ok: true };
 }
 let botStateFlight = null,
-botStateTimer = null;
+botStateTimer = null,
+botStateQueued = false,
+botStateFailures = 0;
 function clearBotStateTimer() {
 clearTimeout(botStateTimer);
 botStateTimer = null;
@@ -3355,7 +3382,7 @@ resolvedBotId &&
 hasStructuredBotCap(),
 );
 }
-function scheduleBotStatePoll() {
+function scheduleBotStatePoll(delay = 300, allowRetry = false) {
 clearBotStateTimer();
 if (
 disposed ||
@@ -3366,18 +3393,18 @@ state.connection?.phase !== "ready" ||
 !shouldPollBotChatState()
 )
 return;
-if (!isBotWorkingNow()) return;
+if (!isBotWorkingNow() && !entry.botChatState?.pending_prompt && !allowRetry) return;
 botStateTimer = setTimeout(() => {
 botStateTimer = null;
 if (!disposed && isVisible() && shouldPollBotChatState()) {
 refreshBotChatState(true).catch(() => {});
 }
-}, 300);
+}, delay);
 botStateTimer?.unref?.();
 }
 function applyBotChatState(raw) {
 const snap = raw?.state && typeof raw.state === "object" ? raw.state : raw;
-if (!snap || typeof snap !== "object") return;
+if (!snap || typeof snap !== "object") return false;
 const hasData =
 Boolean(
 snap.engine_mode ||
@@ -3390,7 +3417,7 @@ snap.streaming_reasoning ||
 typeof snap.working === "boolean" ||
 typeof snap.runtime_fence === "number",
 );
-if (!hasData) return;
+if (!hasData) return false;
 const prevWorking = Boolean(entry.botChatState?.working);
 entry.botChatState = snap;
 if (snap.active_agent_id) {
@@ -3420,6 +3447,7 @@ scheduleBotStatePoll();
 if (prevWorking && snap.working === false && !disposed) {
 pollNow().catch(() => {});
 }
+return true;
 }
 async function refreshBotChatState(force = false) {
 if (
@@ -3429,7 +3457,10 @@ state.cached ||
 state.connection?.phase !== "ready"
 )
 return;
-if (botStateFlight) return force ? botStateFlight : botStateFlight.catch(() => {});
+if (botStateFlight) {
+if (force) botStateQueued = true;
+return force ? botStateFlight : botStateFlight.catch(() => {});
+}
 const owner = ctx.transport,
 linkEpoch = state.connection?.generation;
 const p = Promise.resolve().then(async () => {
@@ -3445,14 +3476,29 @@ owner !== ctx.transport ||
 linkEpoch !== state.connection?.generation
 )
 return;
+botStateFailures = 0;
 applyBotChatState(res);
 } catch (err) {
 if (isUnsupportedStructuredAction(err)) {
 entry.botStateUnsupported = state.connection?.generation ?? true;
+botStateQueued = false;
 clearBotStateTimer();
+} else if (
+!disposed &&
+active() &&
+owner === ctx.transport &&
+linkEpoch === state.connection?.generation
+) {
+botStateFailures = Math.min(botStateFailures + 1, 5);
+const wantRetry = Boolean(force && entry.progress && entry.progress.phase !== "error");
+scheduleBotStatePoll(Math.min(5000, 300 * (1 << Math.min(botStateFailures, 4))), wantRetry);
 }
 } finally {
 if (botStateFlight === p) botStateFlight = null;
+if (botStateQueued && !disposed && active() && shouldPollBotChatState()) {
+botStateQueued = false;
+refreshBotChatState(true).catch(() => {});
+}
 }
 });
 botStateFlight = p;
@@ -4728,6 +4774,10 @@ trimmedText &&
 M.outbox &&
 outboxScopeKey()
 ) {
+if (/^\/(clear|new)$/i.test(trimmedText)) {
+ctx.error?.(Error(t("Reconnect to desktop first")));
+return;
+}
 try {
 M.outbox.enqueue({
 scopeKey: outboxScopeKey(),
@@ -4823,7 +4873,7 @@ t(
 voiceCtl?.onSend?.(text);
 const maybeClear = /^\/(clear|new)$/i.test(text.trim());
 if (
-text.trim().toLowerCase() === "/clear" &&
+maybeClear &&
 !attList.length &&
 supportsStructuredBotActions() &&
 !connUnsupported(entry.botClearUnsupported)
@@ -4966,6 +5016,10 @@ failures = 0;
 pollStatus.hidden = true;
 following = true;
 clearTranscript(true);
+{
+const sc = resolveChatDbScope();
+if (sc && M.localDb) M.localDb.del(sc.hostId, sc.scope, "chat", String(sessionId));
+}
 entry.agent = rpcRes.agent || prevAgent || "";
 entry.model = null;
 if (liveQuestion?._fromLivePrompt) setQuestion(null);
@@ -6242,31 +6296,41 @@ return (
 }
 function readerAnchor() {
 if (following || !(feed.clientHeight > 0)) return null;
-const top = feed.getBoundingClientRect?.().top,
+const feedRect = feed.getBoundingClientRect?.(),
+feedTop = feedRect?.top ?? 0,
+useRect = Boolean(feedRect),
 visibleNodes = Array.from(feed.children || []).filter((card) =>
-card.getBoundingClientRect
-? card.getBoundingClientRect().bottom > top
+useRect && card.getBoundingClientRect
+? card.getBoundingClientRect().bottom > feedTop
 : (card.offsetTop || 0) + (card.clientHeight || 0) > feed.scrollTop,
 ),
 node = visibleNodes.find(isStableAnchorNode) || visibleNodes[0] || null;
 return node
 ? {
 node,
-top: node.getBoundingClientRect
-? node.getBoundingClientRect().top
+top:
+useRect && node.getBoundingClientRect
+? node.getBoundingClientRect().top - feedTop
 : (node.offsetTop || 0) - feed.scrollTop,
 }
 : null;
 }
 function restoreReader(anchor) {
 if (!following && anchor && anchor.node.parentElement) {
-const top = anchor.node.getBoundingClientRect
-? anchor.node.getBoundingClientRect().top
+const feedRect = feed.getBoundingClientRect?.(),
+top =
+feedRect && anchor.node.getBoundingClientRect
+? anchor.node.getBoundingClientRect().top - (feedRect.top ?? 0)
 : (anchor.node.offsetTop || 0) - feed.scrollTop;
 const delta = top - anchor.top;
 if (Math.abs(delta) < 0.5) return;
 setFeedScrollTop((feed.scrollTop || 0) + delta);
 }
+}
+function finishCardRemoval(anchor) {
+restoreReader(anchor);
+if (!following) layoutShrinkUntil = Date.now() + 180;
+syncScroll();
 }
 function optimisticText() {
 const p = entry.progress;
@@ -6333,7 +6397,7 @@ streamingCard = null;
 streamingReasonEl = null;
 streamingBodyEl = null;
 streamingSig = "";
-restoreReader(anchor);
+finishCardRemoval(anchor);
 }
 return;
 }
@@ -6378,7 +6442,7 @@ structuredPromptCard = null;
 structuredPromptSig = "";
 structuredPromptErr = "";
 structuredPromptDraft = null;
-restoreReader(anchor);
+finishCardRemoval(anchor);
 }
 return;
 }
@@ -6600,6 +6664,7 @@ const text = optimisticText(),
 phase = entry.progress?.phase || "";
 if (!text) {
 if (optimisticCard) {
+const anchor = readerAnchor();
 optimisticCard.remove();
 resize?.unobserve(optimisticCard);
 optimisticCard = null;
@@ -6617,6 +6682,7 @@ const empty = el("div", undefined, "chat-empty");
 empty.append(el("p", t("Start a conversation"), "muted"));
 feed.append(empty);
 }
+finishCardRemoval(anchor);
 }
 return;
 }
@@ -8430,13 +8496,23 @@ botNotesChanged = true;
 }
 }
 const rItems = res.items || [];
-const reset = Boolean(res.reset || changed || (latest && wasResetHistory)),
-metaChanged =
+const metaChanged =
 entry.agent !== (res.agent || "") || entry.bound !== !!res.bound;
 const hadItems = entry.items.length,
-wasLoaded = entry.loaded,
-anchor =
-(!sameTail && (rItems.length || metaChanged)) || !pollStatus.hidden
+wasLoaded = entry.loaded;
+const generationChanged = Boolean(
+!res.bound ||
+(entry.generation &&
+res.generation &&
+entry.generation !== res.generation),
+);
+const keepReading = !following && !generationChanged && hadItems > 0;
+const reset = Boolean(
+generationChanged ||
+(!keepReading && (res.reset || changed || (latest && wasResetHistory))),
+);
+const anchor =
+(!sameTail && (rItems.length || metaChanged || reset)) || !pollStatus.hidden
 ? readerAnchor()
 : null;
 const generationSwitched = Boolean(
@@ -8451,12 +8527,6 @@ entry.progress.phase !== "sending" &&
 (generationSwitched || rItems.length > 0)
 )
 entry.progress.rendered = true;
-const generationChanged = Boolean(
-!res.bound ||
-(entry.generation &&
-res.generation &&
-entry.generation !== res.generation),
-);
 if (reset) {
 clearTranscript(generationChanged);
 following = true;
@@ -8475,10 +8545,18 @@ before = entry.items.length,
 prevIds = new Set(entry.items.map((item) => item.id));
 let reconciled = false;
 if (incoming.length) {
-if (latest && !reset && !sameTail) {
+if ((latest || (keepReading && res.reset)) && !reset && !sameTail) {
 const incomingIds = new Set(incoming.map((item) => item.id)),
-overlap = entry.items.findIndex((old) => incomingIds.has(old.id)),
-next =
+overlap = entry.items.findIndex((old) => incomingIds.has(old.id));
+if (overlap < 0 && !following && hadItems > 0) {
+entry.live = {
+items: incoming,
+offset: typeof res.next_offset === "number" ? res.next_offset : entry.offset,
+};
+const firstNew = incoming.find((item) => !isPureQuietAssistant(item));
+if (firstNew) entry.unreadFromId ||= firstNew.id;
+} else {
+const next =
 overlap >= 0
 ? [...entry.items.slice(0, overlap), ...incoming]
 : incoming;
@@ -8486,6 +8564,7 @@ reconciled =
 next.length !== entry.items.length ||
 next.some((item, i) => !sameItem(entry.items[i], item));
 if (reconciled) entry.items = next;
+}
 } else if (!sameTail) {
 const seen = new Set(entry.items.map((item) => item.id));
 entry.items.push(...incoming.filter((item) => !seen.has(item.id)));
@@ -8768,7 +8847,9 @@ start = 0;
 if (!res.bound && !(res.items || []).length) return;
 }
 latest = true;
-changed = true;
+changed = Boolean(
+entry.generation && res.generation && entry.generation !== res.generation,
+);
 }
 if (!res.bound && (entry.items.length || entry.latestRecovery)) {
 requestLatest();
@@ -8778,7 +8859,7 @@ throw new Error(t("Transcript changed. Return to latest and retry."));
 const rItems = res.items || [],
 sameTail =
 latest &&
-!resetHistory &&
+(!resetHistory || !following) &&
 !changed &&
 !res.reset &&
 entry.generation === res.generation &&
@@ -8947,7 +9028,8 @@ index = items.findIndex((item) => item.id === first.id);
 const prefix = index >= 0 ? items.slice(0, index) : items;
 const previous = entry.items,
 live = entry.live;
-if (!filling && !live)
+const stillFilling = filling && following;
+if (!stillFilling && !live)
 entry.live = { items: previous.slice(), offset: entry.offset };
 const seen = new Set(previous.map((item) => item.id));
 entry.items = [
@@ -8958,7 +9040,7 @@ return true;
 }),
 ...previous,
 ];
-trimItems(filling);
+trimItems(stillFilling);
 const anchorGroup = [...toolRuns.values()].find(
 (group) => group.details === anchor?.node,
 ),

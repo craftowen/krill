@@ -160,5 +160,24 @@ test('localDb persists hub/workspace/chat/group records across cold reload, warm
  await localIdb.drain();await p;
  assert.equal(db2.get(host,scope,'chat','42'),null);
  assert.equal(rows.size,0);
- db2.close();f.cache.close();
+ db2.close();
+ // Cold-tab purgeHost/clear still opens IndexedDB and deletes persisted rows even before warm()/get().
+ const db3=f.context.KrillMobile.storage.createLocalDb({indexedDB:localIdb,now:f.at});
+ const w3=db3.set(host,scope,'chat','99',{items:[{id:'0:0',kind:'assistant',text:'stale'}],offset:10,bound:true});
+ const wOther=db3.set('relay:host-b','scope-b','chat','100',{items:[{id:'0:0',kind:'assistant',text:'keep'}],offset:10,bound:true});
+ await localIdb.drain();await w3;await wOther;
+ db3.close();
+ const coldPurge=f.context.KrillMobile.storage.createLocalDb({indexedDB:localIdb,now:f.at});
+ const pr=coldPurge.purgeHost(host);
+ await localIdb.drain();
+ assert.equal(await pr,true,'cold-tab purgeHost opens IDB and deletes target host rows');
+ assert.equal(rows.size,1,'cold-tab purgeHost preserves other host rows');
+ assert(![...rows.values()].some(r=>r.host===host),'target host rows purged from disk');
+ coldPurge.close();
+ const coldClear=f.context.KrillMobile.storage.createLocalDb({indexedDB:localIdb,now:f.at});
+ const cr=coldClear.clear();
+ await localIdb.drain();
+ assert.equal(await cr,true,'cold-tab clear opens IDB and wipes all rows');
+ assert.equal(rows.size,0,'cold-tab clear leaves zero rows on disk');
+ coldClear.close();f.cache.close();
 });

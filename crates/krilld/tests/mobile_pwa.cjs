@@ -115,17 +115,38 @@ async function serviceWorkerTests(){
  assert.equal(sw.shown.at(-1).title,'Krill');assert.equal(sw.shown.at(-1).opts.body,'Plain alert text');assert.equal(sw.shown.at(-1).opts.data.hash,'#/');
  await sw.push({json:()=>({title:'',body:'Needs you',hash:'/bots/b2/item/it-9',category:'bot_needs'})});
  assert.equal(sw.shown.at(-1).title,'Krill');assert.equal(sw.shown.at(-1).opts.tag,'krill:bot_needs');assert.equal(sw.shown.at(-1).opts.data.hash,'#/bots/b2/item/it-9');
- // notificationclick: focuses existing window and posts krill-navigate; otherwise opens origin URL cleanly.
+ // notificationclick: focuses existing window and posts krill-navigate; focus() rejection still delivers krill-navigate; otherwise opens origin URL cleanly.
  let closed=0,focused=0;const msgs=[];
  sw.setWindows([{url:'https://desktop.tail123.ts.net:18449/',focused:false,async focus(){focused++;},postMessage:m=>msgs.push(m)}]);
  await sw.click({close(){closed++;},data:{hash:'#/bots/b1/chat/7'}});
  assert.equal(closed,1);assert.equal(focused,1);assert.deepEqual(JSON.parse(JSON.stringify(msgs)),[{type:'krill-navigate',hash:'#/bots/b1/chat/7'}]);assert.equal(sw.opened.length,0);
+ sw.setWindows([{url:'https://desktop.tail123.ts.net:18449/',focused:false,async focus(){throw Error('NotAllowedError');},postMessage:m=>msgs.push(m)}]);
+ await sw.click({close(){closed++;},data:{hash:'#/bots/b1/item/it-3'}});
+ assert.deepEqual(JSON.parse(JSON.stringify(msgs.at(-1))),{type:'krill-navigate',hash:'#/bots/b1/item/it-3'},'focus() rejection must still deliver krill-navigate');
  sw.setWindows([]);
  await sw.click({close(){closed++;},data:{hash:'#/bots/b2/item/it-9'}});
  await sw.click({close(){closed++;},data:{hash:'#/session/42'}});
  await sw.click({close(){closed++;},data:{hash:'https://evil.test/phish'}});
  await sw.click({close(){closed++;},data:{}});
  assert.deepEqual(sw.opened,['https://desktop.tail123.ts.net:18449/#/bots/b2/item/it-9','https://desktop.tail123.ts.net:18449/#/session/42','https://desktop.tail123.ts.net:18449/#/https://evil.test/phish','https://desktop.tail123.ts.net:18449/#/']);
+ // Production Cloudflare Pages /sw.js (when present in local checkout) must also handle push & notificationclick.
+ const cloudSwPath=path.resolve(__dirname,'../../../cloud/mobile/public/sw.js');
+ if(fs.existsSync(cloudSwPath)){
+  const cloudSource=fs.readFileSync(cloudSwPath,'utf8'),cListeners=new Map(),cShown=[],cOpened=[],cMsgs=[];let cWindows=[];
+  const cLoc=new URL('https://krill-mobile.pages.dev/');
+  const cCtx=vm.createContext({URL,location:cLoc,caches:{async open(){return {async match(){},async put(){}};},async keys(){return [];},async delete(){return true;}},fetch:async()=>({ok:true,redirected:false,clone(){return this;}}),self:{location:cLoc,addEventListener:(t,fn)=>cListeners.set(t,fn),skipWaiting:async()=>{},registration:{showNotification:async(title,opts)=>cShown.push({title,opts})},clients:{claim:async()=>{},matchAll:async()=>cWindows,openWindow:async u=>cOpened.push(u)}}});
+  cCtx.globalThis=cCtx;vm.runInContext(cloudSource,cCtx);
+  assert(cListeners.has('push'),'cloud/mobile/public/sw.js missing push listener');
+  assert(cListeners.has('notificationclick'),'cloud/mobile/public/sw.js missing notificationclick listener');
+  let p;cListeners.get('push')({data:{json:()=>({title:'Pages Bot',body:'Ready',tag:'bot_reply:b1:9',hash:'#/bots/b1/chat/9'})},waitUntil:v=>{p=v;}});await p;
+  assert.deepEqual(JSON.parse(JSON.stringify(cShown.at(-1))),{title:'Pages Bot',opts:{body:'Ready',tag:'bot_reply:b1:9',renotify:true,icon:'/icon-192.png',badge:'/icon-192.png',data:{hash:'#/bots/b1/chat/9'}}});
+  cWindows=[{url:'https://krill-mobile.pages.dev/m/0123456789abcdef/',focused:false,async focus(){throw Error('blocked');},postMessage:m=>cMsgs.push(m)}];
+  cListeners.get('notificationclick')({notification:{close(){},data:{hash:'#/bots/b1/chat/9'}},waitUntil:v=>{p=v;}});await p;
+  assert.deepEqual(JSON.parse(JSON.stringify(cMsgs)),[{type:'krill-navigate',hash:'#/bots/b1/chat/9'}]);
+  cWindows=[];
+  cListeners.get('notificationclick')({notification:{close(){},data:{hash:'/bots/b2/item/it-4'}},waitUntil:v=>{p=v;}});await p;
+  assert.deepEqual(cOpened,['https://krill-mobile.pages.dev/#/bots/b2/item/it-4']);
+ }
  console.log('PASS service worker v7: SWR cached hit + background 3500ms refresh, 5xx/timeout cache preservation, auth bypass, push fallback and notificationclick routing');
 }
 // Fixed-origin bootstrap and transport, with real crypto and deterministic sockets.
