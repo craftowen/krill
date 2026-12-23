@@ -951,6 +951,7 @@ pub struct Shell {
     pub(super) sidebar_bots: Vec<krill_bots_ui::bots::SidebarBot>,
     /// Multi-bot group rooms displayed in the sidebar Bots section and right panel.
     pub(in crate::shell) sidebar_groups: Vec<bot_section::SidebarGroup>,
+    pub(in crate::shell) sidebar_folders: Vec<bot_section::SidebarFolder>,
     /// Orca's sidebar Bots section, New bot and templates dialogs.
     bot_ui: bot_section::BotUi,
     voice: voice::ShellVoiceState,
@@ -1470,6 +1471,13 @@ impl Shell {
             cx.notify();
         })
         .detach();
+        krill_app_core::plugins::ensure_global(cx);
+        cx.observe_global::<krill_app_core::plugins::PluginState>(|this, cx| {
+            this.push_appearance(cx);
+            cx.notify();
+        })
+        .detach();
+        krill_app_core::plugins::refresh_async(cx);
         let diff = cx.new(|cx| {
             let mut panel = krill_app_core::diff::Panel::unconnected(folder, cx);
             panel.set_tab(panel_tab, cx);
@@ -1723,6 +1731,7 @@ impl Shell {
             bots_attention_count: 0,
             sidebar_bots: Vec::new(),
             sidebar_groups: Vec::new(),
+            sidebar_folders: Vec::new(),
             bot_ui: bot_section::BotUi::default(),
             voice: voice::ShellVoiceState::default(),
             split_launchers: HashMap::new(),
@@ -2710,7 +2719,7 @@ impl Shell {
     ) {
         use jump::ActionKind as Kind;
         use krill_app_core::i18n::catalog::jump as jtext;
-        let actions = [
+        let mut actions: Vec<_> = [
             (Kind::NewWorktree, jtext::ACT_NEW_WORKTREE.get()),
             (Kind::NewTab, jtext::ACT_NEW_TAB.get()),
             (Kind::SplitRight, jtext::ACT_SPLIT_RIGHT.get()),
@@ -2736,10 +2745,23 @@ impl Shell {
         .into_iter()
         .map(|(kind, label)| jump::ActionEntry::new(kind, label.to_owned()))
         .collect();
-        (
-            actions,
-            krill_app_core::settings::current(cx).quick_commands,
-        )
+        for (idx, cmd) in krill_app_core::plugins::active_commands(cx)
+            .into_iter()
+            .enumerate()
+        {
+            actions.push(jump::ActionEntry::new(
+                Kind::PluginCommand(idx),
+                format!("{} ({})", cmd.title, cmd.plugin_name),
+            ));
+        }
+        let mut quick_commands = krill_app_core::settings::current(cx).quick_commands;
+        for q in krill_app_core::plugins::active_quick_commands(cx) {
+            quick_commands.push(krill_app_core::commands::QuickCommand {
+                name: format!("{} [{}]", q.name, q.plugin_name),
+                text: q.text,
+            });
+        }
+        (actions, quick_commands)
     }
 
     /// ⇧⌘P: 명령 팔레트(OWE-865). Jump와 같은 슬롯을 쓰되 액션부터 보여주고,
@@ -2973,14 +2995,139 @@ impl Shell {
                 true
             }
             jump::ActionKind::QuickCommand(index) => {
-                if let Some(command) = krill_app_core::settings::current(cx)
-                    .quick_commands
+                let user_cmds = krill_app_core::settings::current(cx).quick_commands;
+                if let Some(command) = user_cmds.get(index).cloned() {
+                    self.inject_command(&command, window, cx);
+                } else if let Some(pq) = index.checked_sub(user_cmds.len()).and_then(|pi| {
+                    krill_app_core::plugins::active_quick_commands(cx)
+                        .get(pi)
+                        .cloned()
+                }) {
+                    let cmd = krill_app_core::commands::QuickCommand {
+                        name: pq.name,
+                        text: pq.text,
+                    };
+                    self.inject_command(&cmd, window, cx);
+                }
+                true
+            }
+            jump::ActionKind::PluginCommand(index) => {
+                if let Some(cmd) = krill_app_core::plugins::active_commands(cx)
                     .get(index)
                     .cloned()
                 {
-                    self.inject_command(&command, window, cx);
+                    self.run_plugin_command(&cmd.plugin_key, &cmd.command_id, window, cx)
+                } else {
+                    false
                 }
+            }
+        }
+    }
+
+    pub(super) fn run_plugin_command(
+        &mut self,
+        plugin_key: &str,
+        command_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use krill_proto::plugins::manifest::BuiltInAction;
+        let Some(cmd) = krill_app_core::plugins::find_active_command(cx, plugin_key, command_id)
+        else {
+            return false;
+        };
+        if let Some(text) = cmd.quick_command_text {
+            let quick = krill_app_core::commands::QuickCommand {
+                name: cmd.title,
+                text,
+            };
+            self.inject_command(&quick, window, cx);
+            return true;
+        }
+        let Some(action) = cmd.action else {
+            return false;
+        };
+        match action {
+            BuiltInAction::SettingsOpen | BuiltInAction::SettingsAppearance => {
+                self.open_settings(
+                    krill_app_core::settings::AdminTab::Appearance,
+                    Some(window),
+                    cx,
+                );
+                false
+            }
+            BuiltInAction::SettingsPlugins => {
+                self.open_settings(
+                    krill_app_core::settings::AdminTab::Plugins,
+                    Some(window),
+                    cx,
+                );
+                false
+            }
+            BuiltInAction::SettingsShortcuts => {
+                self.open_settings(
+                    krill_app_core::settings::AdminTab::Shortcuts,
+                    Some(window),
+                    cx,
+                );
+                false
+            }
+            BuiltInAction::JumpOpen => {
+                self.toggle_jump(window, cx);
+                false
+            }
+            BuiltInAction::CommandsOpen => {
+                self.toggle_command_palette(window, cx);
+                false
+            }
+            BuiltInAction::SidebarToggle => {
+                self.toggle_sidebar(cx);
                 true
+            }
+            BuiltInAction::RightPanelToggle => {
+                self.toggle_panel(cx);
+                true
+            }
+            BuiltInAction::RightPanelFiles => {
+                self.toggle_explorer(window, cx);
+                false
+            }
+            BuiltInAction::RightPanelSearch => {
+                self.toggle_workspace_search(window, cx);
+                false
+            }
+            BuiltInAction::RightPanelHistory => {
+                self.toggle_history(cx);
+                false
+            }
+            BuiltInAction::NewTerminal => {
+                self.on_new_tab_button(cx);
+                true
+            }
+            BuiltInAction::ZoomIn => {
+                krill_app_core::settings::edit(cx, |s| s.zoom = s.zoom_step(1));
+                true
+            }
+            BuiltInAction::ZoomOut => {
+                krill_app_core::settings::edit(cx, |s| s.zoom = s.zoom_step(-1));
+                true
+            }
+            BuiltInAction::ZoomReset => {
+                krill_app_core::settings::edit(cx, |s| s.zoom = 1.0);
+                true
+            }
+            BuiltInAction::OpenBots => {
+                self.open_bots(Some(window), cx);
+                false
+            }
+            BuiltInAction::OpenAutomations => {
+                krill_app_core::settings::edit(cx, |s| s.show_automations_button = true);
+                self.open_automations(Some(window), cx);
+                false
+            }
+            BuiltInAction::OpenArtifacts => {
+                self.open_artifacts(Some(window), cx);
+                false
             }
         }
     }
@@ -9992,7 +10139,9 @@ impl Render for Shell {
             || self.bot_ui.templates.is_some()
             || self.bot_ui.group_dialog.is_some()
             || self.bot_ui.delete.is_some()
-            || self.bot_ui.delete_group.is_some();
+            || self.bot_ui.delete_group.is_some()
+            || self.bot_ui.delete_folder.is_some()
+            || self.bot_ui.create_folder.is_some();
         if bot_dialog_open && self.bot_ui.dialog_restore_focus.is_none() {
             self.bot_ui.dialog_restore_focus = Some(
                 pre_bot_dialog_focus
@@ -10258,6 +10407,16 @@ impl Render for Shell {
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
             .on_action(cx.listener(
+                |this, action: &krill_app_core::plugins::RunPluginCommand, window, cx| {
+                    if this.has_dialog_or_viewer_overlay() {
+                        return;
+                    }
+                    if this.run_plugin_command(&action.plugin_key, &action.command_id, window, cx) {
+                        window.focus(&this.focus, cx);
+                    }
+                },
+            ))
+            .on_action(cx.listener(
                 |this, _: &krill_app_core::settings::OpenSettings, window, cx| {
                     if this.has_dialog_or_viewer_overlay() {
                         return;
@@ -10450,6 +10609,7 @@ impl Render for Shell {
                     || this.dashboard.is_some()
                     || this.bot_ui.renaming.is_some()
                     || this.bot_ui.renaming_group.is_some()
+                    || this.bot_ui.renaming_folder.is_some()
                     || this.tab_rename.is_some()
                     || this.pane_rename.is_some()
                 {
@@ -11238,6 +11398,8 @@ impl Shell {
             || self.bot_ui.group_dialog.is_some()
             || self.bot_ui.delete.is_some()
             || self.bot_ui.delete_group.is_some()
+            || self.bot_ui.delete_folder.is_some()
+            || self.bot_ui.create_folder.is_some()
             || self.has_chat_image_viewer()
             || self.confirm_close_tab.is_some()
             || self.pending_running_close.is_some()
@@ -11276,6 +11438,16 @@ impl Shell {
         }
         if self.has_chat_image_viewer() {
             self.close_chat_image_viewer(window, cx);
+            return true;
+        }
+        if self.bot_ui.delete_folder.is_some() {
+            self.bot_ui.delete_folder = None;
+            cx.notify();
+            return true;
+        }
+        if self.bot_ui.create_folder.is_some() {
+            self.bot_ui.create_folder = None;
+            cx.notify();
             return true;
         }
         if self.bot_ui.delete_group.is_some() {

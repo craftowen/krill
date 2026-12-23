@@ -35,6 +35,11 @@ pub(crate) enum BotCommand {
         cwd: Option<String>,
         json: bool,
     },
+    Restart {
+        bot: String,
+        session_id: Option<u64>,
+        json: bool,
+    },
     // Offline Catalog
     Templates {
         category: Option<BotTemplateCategory>,
@@ -233,6 +238,8 @@ pub(crate) enum BotCommand {
         prompt: String,
         timezone: Option<String>,
         enabled: bool,
+        once: bool,
+        run_at_ms: Option<u64>,
         json: bool,
     },
     SchedulesSetEnabled {
@@ -773,6 +780,7 @@ pub(crate) fn parse_command(
         "update" | "edit" => parse_update(rest, default_bot),
         "rm" | "remove" | "delete" => parse_remove(rest, default_bot),
         "start" | "chat" => parse_start(rest, default_bot),
+        "restart" => parse_restart(rest, default_bot),
         "templates" | "template" => parse_templates(rest),
         "skills" | "skill" => parse_skills(rest),
         "apps" | "app" => parse_apps(rest),
@@ -1332,6 +1340,34 @@ fn parse_start(args: &[String], default_bot: Option<&str>) -> Result<BotCommand,
         bot: require_bot(bot, default_bot, "start")?,
         prompt,
         cwd,
+        json,
+    })
+}
+
+fn parse_restart(args: &[String], default_bot: Option<&str>) -> Result<BotCommand, CliError> {
+    let mut bot: Option<String> = None;
+    let mut session_id: Option<u64> = None;
+    let mut json = false;
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx) {
+        if arg == "--json" {
+            json = true;
+        } else if let Some(val) = take_opt(args, &mut idx, "--bot")? {
+            bot = Some(val.to_owned());
+        } else if let Some(val) = take_opt(args, &mut idx, "--session")? {
+            session_id = Some(parse_session_id(val, "restart")?);
+        } else if !arg.starts_with('-') && bot.is_none() {
+            bot = Some(arg.clone());
+        } else {
+            return Err(CliError::usage(format!(
+                "unexpected argument '{arg}' for restart"
+            )));
+        }
+        idx = idx.saturating_add(1);
+    }
+    Ok(BotCommand::Restart {
+        bot: require_bot(bot, default_bot, "restart")?,
+        session_id,
         json,
     })
 }
@@ -4104,10 +4140,15 @@ fn parse_schedules(args: &[String], default_bot: Option<&str>) -> Result<BotComm
             let mut prompt: Option<String> = None;
             let mut timezone: Option<String> = None;
             let mut enabled = true;
+            let mut once = false;
+            let mut at_raw: Option<String> = None;
+            let mut in_raw: Option<String> = None;
             let mut idx = 0usize;
             while let Some(arg) = tail.get(idx) {
                 if arg == "--json" {
                     json = true;
+                } else if arg == "--once" {
+                    once = true;
                 } else if arg == "--disabled" {
                     enabled = false;
                 } else if arg == "--enabled" {
@@ -4128,6 +4169,10 @@ fn parse_schedules(args: &[String], default_bot: Option<&str>) -> Result<BotComm
                     name = Some(val.to_owned());
                 } else if let Some(val) = take_opt(tail, &mut idx, "--cron")? {
                     cron = Some(val.to_owned());
+                } else if let Some(val) = take_opt(tail, &mut idx, "--at")? {
+                    at_raw = Some(val.to_owned());
+                } else if let Some(val) = take_opt(tail, &mut idx, "--in")? {
+                    in_raw = Some(val.to_owned());
                 } else if let Some(val) = take_opt(tail, &mut idx, "--prompt")? {
                     prompt = Some(val.to_owned());
                 } else if let Some(val) = take_opt(tail, &mut idx, "--timezone")? {
@@ -4139,14 +4184,41 @@ fn parse_schedules(args: &[String], default_bot: Option<&str>) -> Result<BotComm
                 }
                 idx = idx.saturating_add(1);
             }
+            if at_raw.is_some() && in_raw.is_some() {
+                return Err(CliError::usage(
+                    "schedules add accepts either --at or --in, not both",
+                ));
+            }
+            let run_at_ms = if let Some(raw) = at_raw {
+                once = true;
+                Some(parse_schedule_at_ms(&raw)?)
+            } else if let Some(raw) = in_raw {
+                once = true;
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                let delta_ms = parse_schedule_in_ms(&raw)?;
+                Some(now_ms.saturating_add(delta_ms))
+            } else {
+                None
+            };
             let name = name
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| CliError::usage("schedules add requires --name <name>"))?;
-            let cron = cron
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| CliError::usage("schedules add requires --cron <expr>"))?;
-            Cron::parse(&cron)
-                .map_err(|e| CliError::usage(format!("invalid cron expression '{cron}': {e}")))?;
+            let cron = match cron.filter(|s| !s.trim().is_empty()) {
+                Some(expr) => {
+                    Cron::parse(&expr).map_err(|e| {
+                        CliError::usage(format!("invalid cron expression '{expr}': {e}"))
+                    })?;
+                    expr
+                }
+                None if once && run_at_ms.is_some() => String::new(),
+                None => {
+                    return Err(CliError::usage(
+                        "schedules add requires --cron <expr> (or --at / --in for a one-shot run)",
+                    ));
+                }
+            };
             let prompt = prompt
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| CliError::usage("schedules add requires --prompt <text>"))?;
@@ -4170,6 +4242,8 @@ fn parse_schedules(args: &[String], default_bot: Option<&str>) -> Result<BotComm
                 prompt,
                 timezone,
                 enabled,
+                once,
+                run_at_ms,
                 json,
             })
         }
@@ -4678,6 +4752,77 @@ fn parse_import_external(args: &[String]) -> Result<BotCommand, CliError> {
         apply,
         json,
     })
+}
+
+fn parse_schedule_at_ms(raw: &str) -> Result<u64, CliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::usage("--at must not be empty"));
+    }
+    if let Ok(ms) = trimmed.parse::<u64>() {
+        if ms == 0 {
+            return Err(CliError::usage("--at unix_ms must be greater than 0"));
+        }
+        return Ok(ms);
+    }
+    let epoch_secs = krill_proto::time::parse_rfc3339_epoch(trimmed).ok_or_else(|| {
+        CliError::usage(format!(
+            "invalid --at timestamp '{trimmed}'; expected RFC3339 (e.g. 2026-12-20T09:00:00Z) or unix_ms"
+        ))
+    })?;
+    if epoch_secs <= 0 {
+        return Err(CliError::usage("--at timestamp must be after Unix epoch"));
+    }
+    u64::try_from(epoch_secs)
+        .ok()
+        .and_then(|s| s.checked_mul(1_000))
+        .ok_or_else(|| CliError::usage("--at timestamp out of range"))
+}
+
+fn parse_schedule_in_ms(raw: &str) -> Result<u64, CliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::usage("--in duration must not be empty"));
+    }
+    let mut total_ms = 0u64;
+    let mut num = String::new();
+    let mut saw_part = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_digit() {
+            num.push(ch);
+        } else {
+            let value: u64 = num.parse().map_err(|_| {
+                CliError::usage(format!(
+                    "invalid --in duration '{trimmed}'; expected e.g. 30m, 2h, 1d, or 1h30m"
+                ))
+            })?;
+            num.clear();
+            let unit_ms = match ch.to_ascii_lowercase() {
+                's' => 1_000u64,
+                'm' => 60_000u64,
+                'h' => 3_600_000u64,
+                'd' => 86_400_000u64,
+                _ => {
+                    return Err(CliError::usage(format!(
+                        "unsupported unit '{ch}' in --in duration '{trimmed}'; use s, m, h, or d"
+                    )));
+                }
+            };
+            let part = value
+                .checked_mul(unit_ms)
+                .ok_or_else(|| CliError::usage("--in duration overflows"))?;
+            total_ms = total_ms
+                .checked_add(part)
+                .ok_or_else(|| CliError::usage("--in duration overflows"))?;
+            saw_part = true;
+        }
+    }
+    if !num.is_empty() || !saw_part || total_ms == 0 {
+        return Err(CliError::usage(format!(
+            "invalid --in duration '{trimmed}'; expected positive duration e.g. 30m, 2h, 1d"
+        )));
+    }
+    Ok(total_ms)
 }
 
 fn validate_schedule_timezone(spec: &str) -> Result<(), CliError> {

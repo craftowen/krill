@@ -7,6 +7,7 @@
 pub mod chat_log;
 pub mod composio;
 pub mod connectors;
+pub mod events;
 pub mod google;
 pub mod groups;
 pub mod http_client;
@@ -15,13 +16,11 @@ pub mod look_around;
 pub mod mcp_oauth;
 pub mod memory_history;
 pub mod memory_tidy;
-pub mod parallel_turns;
 pub mod recent_chats;
 pub mod runtime;
 pub mod secrets;
 pub mod store;
 pub mod title_gen;
-pub mod title_sanitize;
 pub mod tool_relay;
 pub mod trackers;
 
@@ -36,8 +35,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use krill_proto::SessionId;
 use krill_proto::bots::{
     ActsFor, BotAccessRequestStatus, BotConfig, BotConnectorStatus, BotId, BotItemActor,
-    BotItemDecision, BotItemStatus, BotParallelTurn, BotRpcRequest, BotRpcResponse, BotSessionKind,
-    BotSlug, ConnectorHealthState, CreateBotItemParams, ExternalConversationLink, ExternalSource,
+    BotItemDecision, BotItemStatus, BotRpcRequest, BotRpcResponse, BotSessionKind, BotSlug,
+    ConnectorHealthState, CreateBotItemParams, ExternalConversationLink, ExternalSource,
     FieldPatch, UpdateBotItemParams, UpdateBotParams, client_supports_item_waiting,
     downgrade_response_for_legacy_client,
 };
@@ -56,10 +55,6 @@ use crate::bots::groups::GroupCoordinator;
 use crate::bots::items::BotItemsStore;
 use crate::bots::look_around::{LookAroundTracker, SchedulerStateStore};
 use crate::bots::memory_tidy::MemoryTidyTracker;
-use crate::bots::parallel_turns::{
-    BotParallelTurnsStore, FollowUpPlan, WarmStandbySlot, build_parallel_worker_prompt,
-    can_prewarm_agent_id,
-};
 use crate::bots::runtime::{BotRuntime, RestartCutTurn};
 use crate::bots::secrets::SecretVault;
 use crate::bots::store::{BotStore, MemoryUpdateError};
@@ -80,7 +75,6 @@ pub struct BotsManager {
     tool_relay: Arc<BotToolRelay>,
     pub(crate) runtime: Arc<BotRuntime>,
     groups: Arc<GroupCoordinator>,
-    parallel_turns: Arc<BotParallelTurnsStore>,
     scheduler_state: Arc<SchedulerStateStore>,
     connectors: OnceLock<Arc<ConnectorManager>>,
     google_poller: OnceLock<Arc<GoogleTriggerChecker>>,
@@ -92,6 +86,7 @@ pub struct BotsManager {
     look_around_tracker: LookAroundTracker,
     active_cron_sessions: Mutex<HashMap<(BotId, String), SessionId>>,
     in_flight_composio: Mutex<HashSet<BotId>>,
+    in_flight_tidies: Mutex<HashSet<BotId>>,
     in_flight_schedules: Mutex<HashSet<(BotId, String)>>,
     in_flight_suggestions: Mutex<HashSet<(BotId, String)>>,
     runtime_rehydrated: OnceLock<()>,
@@ -145,7 +140,6 @@ impl BotsManager {
         let tool_relay = Arc::new(BotToolRelay::new(Arc::clone(&secrets)));
         let runtime = Arc::new(BotRuntime::with_root(bots_root.clone()));
         let groups = Arc::new(GroupCoordinator::new(bots_root.clone()));
-        let parallel_turns = Arc::new(BotParallelTurnsStore::new(bots_root.clone()));
         let scheduler_state = Arc::new(SchedulerStateStore::new(bots_root));
 
         let manager = Arc::new(Self {
@@ -156,7 +150,6 @@ impl BotsManager {
             tool_relay,
             runtime,
             groups,
-            parallel_turns,
             scheduler_state,
             connectors: OnceLock::new(),
             google_poller: OnceLock::new(),
@@ -168,6 +161,7 @@ impl BotsManager {
             look_around_tracker: LookAroundTracker::default(),
             active_cron_sessions: Mutex::new(HashMap::new()),
             in_flight_composio: Mutex::new(HashSet::new()),
+            in_flight_tidies: Mutex::new(HashSet::new()),
             in_flight_schedules: Mutex::new(HashSet::new()),
             in_flight_suggestions: Mutex::new(HashSet::new()),
             runtime_rehydrated: OnceLock::new(),
@@ -185,9 +179,6 @@ impl BotsManager {
             Arc::downgrade(&manager.store),
             Arc::downgrade(&manager.groups),
         );
-        manager
-            .runtime
-            .attach_parallel_turns(Arc::downgrade(&manager.parallel_turns));
         manager
             .tool_relay
             .set_builtin_handler(Arc::new(DaemonBuiltinMcpHandler {
@@ -245,8 +236,6 @@ impl BotsManager {
             },
             boot_ts,
         );
-        self.parallel_turns
-            .reconcile_on_boot(|sid| registry.is_bot_session_live(sid), boot_ts);
         self.reconcile_enabled_workers();
         // D-10: Re-register surviving live `owner_turn_pending` external-linked turns in
         // `ConversationRouter::active_turns` so their replies route back to the originating
@@ -353,547 +342,6 @@ impl BotsManager {
         &self.groups
     }
 
-    /// Access to the inline parallel turns & warm standby pool store.
-    #[must_use]
-    pub fn parallel_turns(&self) -> &Arc<BotParallelTurnsStore> {
-        &self.parallel_turns
-    }
-
-    /// Returns whether `session_id` is an internal parallel worker or warm standby session.
-    #[must_use]
-    pub fn is_internal_parallel_session(&self, session_id: SessionId) -> bool {
-        self.parallel_turns.is_internal_session(session_id)
-    }
-
-    /// Returns whether `session_id` is a bot's primary personal `Home` session.
-    #[must_use]
-    pub fn is_bot_home_session(&self, session_id: SessionId) -> bool {
-        self.runtime.session_kind(session_id) == Some(BotSessionKind::Home)
-            && !self.parallel_turns.is_internal_session(session_id)
-    }
-
-    /// Launches an immediate non-blocking parallel turn for a busy personal `Home` chat.
-    /// Reuses a matching live warm standby worker if available, otherwise spawns an isolated
-    /// parallel worker session using `worker_model`/`worker_effort` (falling back to `model`/`effort`).
-    pub(crate) fn send_bot_parallel_turn(
-        &self,
-        registry: &Registry,
-        bot_id: &BotId,
-        home_session_id: SessionId,
-        prompt: &str,
-    ) -> Result<BotParallelTurn, runtime::BotStartError> {
-        self.send_bot_parallel_turn_with_context(registry, bot_id, home_session_id, prompt, None)
-    }
-
-    fn send_bot_parallel_turn_with_context(
-        &self,
-        registry: &Registry,
-        bot_id: &BotId,
-        home_session_id: SessionId,
-        prompt: &str,
-        prior_parallel_exchange: Option<(&str, Option<&str>)>,
-    ) -> Result<BotParallelTurn, runtime::BotStartError> {
-        self.ensure_runtime_rehydrated(registry);
-        let trimmed = prompt.trim();
-        if trimmed.is_empty() {
-            return Err(runtime::BotStartError::Other(
-                "parallel prompt must not be empty".to_owned(),
-            ));
-        }
-        let bot = self
-            .store
-            .get_bot(bot_id)
-            .map_err(|err| runtime::BotStartError::Other(err.to_string()))?
-            .ok_or_else(|| {
-                runtime::BotStartError::Other(format!("bot not found: {}", bot_id.as_str()))
-            })?;
-        if bot.paused {
-            return Err(runtime::BotStartError::Refused(
-                krill_proto::bots::BotSessionRefusal::bot_paused(&bot.name),
-            ));
-        }
-        if !bot.parallel_turns_enabled {
-            return Err(runtime::BotStartError::Other(
-                "parallel turns are disabled for this bot".to_owned(),
-            ));
-        }
-        let eff_model = bot
-            .worker_model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                bot.model
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            });
-        let eff_effort = bot
-            .worker_effort
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                bot.effort
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            });
-        let ts = now_ms();
-        let reserved = self
-            .parallel_turns
-            .reserve_turn(
-                bot_id,
-                home_session_id,
-                trimmed,
-                eff_model.map(ToOwned::to_owned),
-                ts,
-            )
-            .map_err(runtime::BotStartError::Other)?;
-
-        let (home_prompt, home_reply) = self.runtime.home_context_snapshot(home_session_id);
-        let worker_prompt = build_parallel_worker_prompt(
-            trimmed,
-            home_prompt.as_deref(),
-            home_reply.as_deref(),
-            prior_parallel_exchange,
-        );
-
-        let (claimed_standby, stale_sids) = self.parallel_turns.claim_standby(
-            bot_id,
-            &bot.agent_id,
-            eff_model,
-            eff_effort,
-            |sid| registry.is_bot_session_live(sid) && !registry.agent_working(sid),
-        );
-        for sid in stale_sids {
-            registry.kill_bot_session(sid).ok();
-            self.runtime.on_session_removed(&self.tool_relay, sid);
-        }
-
-        let mut warm_start = false;
-        let worker_sid = if let Some(standby_sid) = claimed_standby {
-            if self
-                .runtime
-                .deliver_owner_prompt(registry, &self.store, bot_id, standby_sid, &worker_prompt)
-                .is_ok()
-            {
-                warm_start = true;
-                standby_sid
-            } else {
-                registry.kill_bot_session(standby_sid).ok();
-                self.runtime
-                    .on_session_removed(&self.tool_relay, standby_sid);
-                match self.runtime.start_parallel_worker_session(
-                    registry,
-                    &self.store,
-                    &self.secrets,
-                    &self.tool_relay,
-                    &self.composio_base_url,
-                    bot_id,
-                    Some(&worker_prompt),
-                    eff_model,
-                    eff_effort,
-                ) {
-                    Ok((sid, _pid)) => sid,
-                    Err(err) => {
-                        self.parallel_turns.rollback_reservation(&reserved.turn_id);
-                        return Err(err);
-                    }
-                }
-            }
-        } else {
-            match self.runtime.start_parallel_worker_session(
-                registry,
-                &self.store,
-                &self.secrets,
-                &self.tool_relay,
-                &self.composio_base_url,
-                bot_id,
-                Some(&worker_prompt),
-                eff_model,
-                eff_effort,
-            ) {
-                Ok((sid, _pid)) => sid,
-                Err(err) => {
-                    self.parallel_turns.rollback_reservation(&reserved.turn_id);
-                    return Err(err);
-                }
-            }
-        };
-
-        let bound = self
-            .parallel_turns
-            .bind_worker(
-                &reserved.turn_id,
-                worker_sid,
-                eff_model.map(ToOwned::to_owned),
-                warm_start,
-                now_ms(),
-            )
-            .unwrap_or(reserved);
-
-        // Proactively refill the 1-slot warm standby in the background for the next parallel turn.
-        self.maybe_prewarm_standby(registry, &bot);
-        Ok(bound)
-    }
-
-    /// Lists parallel turns for `bot_id`, enriching active turns with live assistant reply
-    /// previews and reconciling any hookless workers that already settled to `Done` or exited.
-    pub(crate) fn list_bot_parallel_turns(
-        &self,
-        registry: &Registry,
-        bot_id: &BotId,
-        home_session_id: Option<SessionId>,
-        include_finished: bool,
-    ) -> Vec<BotParallelTurn> {
-        self.ensure_runtime_rehydrated(registry);
-        let mut turns = self
-            .parallel_turns
-            .list_turns(bot_id, home_session_id, include_finished);
-        let ts = now_ms();
-        let mut needs_refresh = false;
-        for turn in &mut turns {
-            if !turn.status.is_active() {
-                continue;
-            }
-            let Some(worker_sid) = turn.worker_session_id else {
-                continue;
-            };
-            if !registry.is_bot_session_live(worker_sid) {
-                if let Some(failed) = self.parallel_turns.fail_worker_session(
-                    worker_sid,
-                    "parallel worker exited before completing",
-                    ts,
-                ) {
-                    *turn = failed;
-                }
-                continue;
-            }
-            let settled_done = !registry.agent_working(worker_sid)
-                && registry
-                    .mobile_session_status_nonblocking(worker_sid)
-                    .is_some_and(|st| {
-                        st.state == krill_proto::control::AgentState::Done
-                            && st.source.is_some()
-                            && (st.since_unix_ns / 1_000_000) > turn.started_at_ms
-                    });
-            if settled_done {
-                self.runtime.on_inferred_turn_done(
-                    registry,
-                    &self.store,
-                    self.connectors.get().map(Arc::as_ref),
-                    Some(self.groups.as_ref()),
-                    worker_sid,
-                );
-                needs_refresh = true;
-                continue;
-            }
-            if let Some(preview) = self
-                .runtime
-                .live_parallel_reply_preview(registry, worker_sid)
-            {
-                self.parallel_turns
-                    .update_live_preview(&turn.turn_id, &preview, ts);
-                turn.reply_text = Some(preview);
-                turn.updated_at_ms = ts;
-            }
-        }
-        if needs_refresh {
-            return self
-                .parallel_turns
-                .list_turns(bot_id, home_session_id, include_finished);
-        }
-        turns
-    }
-
-    /// Cancels an active parallel turn and terminates its dedicated worker PTY.
-    pub(crate) fn cancel_bot_parallel_turn(
-        &self,
-        registry: &Registry,
-        bot_id: &BotId,
-        turn_id: &str,
-    ) -> Result<BotParallelTurn, String> {
-        self.ensure_runtime_rehydrated(registry);
-        let (updated, worker_sid) = self.parallel_turns.cancel_turn(bot_id, turn_id, now_ms())?;
-        if let Some(sid) = worker_sid {
-            registry.kill_bot_session(sid).ok();
-            self.runtime.on_session_removed(&self.tool_relay, sid);
-        }
-        Ok(updated)
-    }
-
-    /// Sends a follow-up prompt directly to an existing parallel turn (reusing its live idle
-    /// worker session when available, or starting a fresh parallel turn carrying prior context).
-    pub(crate) fn send_bot_parallel_turn_followup(
-        &self,
-        registry: &Registry,
-        bot_id: &BotId,
-        turn_id: &str,
-        prompt: &str,
-    ) -> Result<BotParallelTurn, runtime::BotStartError> {
-        self.ensure_runtime_rehydrated(registry);
-        let trimmed = prompt.trim();
-        if trimmed.is_empty() {
-            return Err(runtime::BotStartError::Other(
-                "follow-up prompt must not be empty".to_owned(),
-            ));
-        }
-        let bot = self
-            .store
-            .get_bot(bot_id)
-            .map_err(|err| runtime::BotStartError::Other(err.to_string()))?
-            .ok_or_else(|| {
-                runtime::BotStartError::Other(format!("bot not found: {}", bot_id.as_str()))
-            })?;
-        if bot.paused {
-            return Err(runtime::BotStartError::Refused(
-                krill_proto::bots::BotSessionRefusal::bot_paused(&bot.name),
-            ));
-        }
-        let plan = self
-            .parallel_turns
-            .plan_followup(bot_id, turn_id, |sid| {
-                registry.is_bot_session_live(sid) && !registry.agent_working(sid)
-            })
-            .map_err(runtime::BotStartError::Other)?;
-        match plan {
-            FollowUpPlan::ReuseWorker {
-                turn_id: existing_tid,
-                worker_session_id,
-                ..
-            } => {
-                let ts = now_ms();
-                let reopened = self
-                    .parallel_turns
-                    .reopen_for_followup(bot_id, &existing_tid, trimmed, ts)
-                    .map_err(runtime::BotStartError::Other)?;
-                if let Err(err) = self.runtime.deliver_owner_prompt(
-                    registry,
-                    &self.store,
-                    bot_id,
-                    worker_session_id,
-                    trimmed,
-                ) {
-                    self.parallel_turns.fail_worker_session(
-                        worker_session_id,
-                        &err.message(),
-                        now_ms(),
-                    );
-                    return Err(err);
-                }
-                Ok(reopened)
-            }
-            FollowUpPlan::SpawnWithContext {
-                home_session_id,
-                prior_prompt,
-                prior_reply,
-            } => self.send_bot_parallel_turn_with_context(
-                registry,
-                bot_id,
-                home_session_id,
-                trimmed,
-                Some((prior_prompt.as_str(), prior_reply.as_deref())),
-            ),
-        }
-    }
-
-    /// Updates 2-tier worker model/effort overrides and parallel-turns toggle with full validation
-    /// and immediate warm-standby invalidation when worker config changes.
-    #[expect(clippy::too_many_arguments, reason = "worker config RPC parameters")]
-    pub(crate) fn update_bot_worker_config(
-        &self,
-        registry: &Registry,
-        bot_id: &BotId,
-        mut worker_model: Option<String>,
-        clear_worker_model: bool,
-        mut worker_effort: Option<String>,
-        clear_worker_effort: bool,
-        parallel_turns_enabled: Option<bool>,
-        ts: u64,
-    ) -> Result<BotConfig, String> {
-        let prev = self
-            .store
-            .get_bot(bot_id)
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| format!("bot not found: {}", bot_id.as_str()))?;
-        let mut model_patch = if clear_worker_model {
-            FieldPatch::Clear
-        } else if let Some(m) = worker_model.take() {
-            let trimmed = m.trim().to_owned();
-            if trimmed.is_empty() {
-                FieldPatch::Clear
-            } else {
-                FieldPatch::Set(trimmed)
-            }
-        } else {
-            FieldPatch::Unchanged
-        };
-        let mut effort_patch = if clear_worker_effort {
-            FieldPatch::Clear
-        } else if let Some(e) = worker_effort.take() {
-            let trimmed = e.trim().to_owned();
-            if trimmed.is_empty() {
-                FieldPatch::Clear
-            } else {
-                FieldPatch::Set(trimmed)
-            }
-        } else {
-            FieldPatch::Unchanged
-        };
-        if krill_proto::agent::canonical_id(&prev.agent_id) == "agy"
-            && let FieldPatch::Set(ref m) = model_patch
-        {
-            let req_eff = match &effort_patch {
-                FieldPatch::Set(e) => Some(e.as_str()),
-                FieldPatch::Clear => None,
-                FieldPatch::Unchanged => {
-                    if krill_proto::agent::strip_agy_effort_suffix(m).1.is_some() {
-                        None
-                    } else {
-                        prev.worker_effort.as_deref()
-                    }
-                }
-            };
-            if let Some((family, eff)) = crate::mobile::fold_agy_model_selection(None, m, req_eff) {
-                model_patch = FieldPatch::Set(family);
-                effort_patch = FieldPatch::Set(eff);
-            }
-        }
-        let next_model = match &model_patch {
-            FieldPatch::Set(m) => Some(m.as_str()),
-            FieldPatch::Clear => None,
-            FieldPatch::Unchanged => prev.worker_model.as_deref(),
-        };
-        let next_effort = match &effort_patch {
-            FieldPatch::Set(e) => Some(e.as_str()),
-            FieldPatch::Clear => None,
-            FieldPatch::Unchanged => prev.worker_effort.as_deref(),
-        };
-        if next_model.is_some() || next_effort.is_some() {
-            validate_bot_launch_overrides(
-                registry,
-                &prev.agent_id,
-                next_model.or(prev.model.as_deref()),
-                next_effort,
-            )?;
-        }
-        let updated = self
-            .store
-            .update_bot_worker_config(
-                bot_id,
-                model_patch,
-                effort_patch,
-                parallel_turns_enabled,
-                ts,
-            )
-            .map_err(|err| err.to_string())?;
-        if (prev.worker_model != updated.worker_model
-            || prev.worker_effort != updated.worker_effort
-            || !updated.parallel_turns_enabled)
-            && let Some(standby_sid) = self.parallel_turns.drain_standby_for_bot(bot_id)
-        {
-            registry.kill_bot_session(standby_sid).ok();
-            self.runtime
-                .on_session_removed(&self.tool_relay, standby_sid);
-        }
-        Ok(updated)
-    }
-
-    /// Spawns a single zero-token warm standby worker in the background when a bot's `Home`
-    /// session becomes active, so the next parallel prompt starts sub-second.
-    pub(crate) fn maybe_prewarm_standby(&self, registry: &Registry, bot: &BotConfig) {
-        if !bot.parallel_turns_enabled
-            || bot.paused
-            || !can_prewarm_agent_id(&bot.agent_id)
-            || !registry.is_holder_connected()
-        {
-            return;
-        }
-        let eff_model = bot
-            .worker_model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                bot.model
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-            .map(ToOwned::to_owned);
-        let eff_effort = bot
-            .worker_effort
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                bot.effort
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-            .map(ToOwned::to_owned);
-        let (should_prewarm, dead_slot) = self.parallel_turns.begin_prewarm(
-            &bot.id,
-            &bot.agent_id,
-            eff_model.as_deref(),
-            eff_effort.as_deref(),
-            |sid| registry.is_bot_session_live(sid),
-        );
-        if let Some(dead_sid) = dead_slot {
-            registry.kill_bot_session(dead_sid).ok();
-            self.runtime.on_session_removed(&self.tool_relay, dead_sid);
-        }
-        if !should_prewarm {
-            return;
-        }
-        let Some(mgr_weak) = self.self_weak.get().cloned() else {
-            self.parallel_turns.finish_prewarm(&bot.id, None);
-            return;
-        };
-        let reg_weak = lock(&self.registry).clone();
-        let bot_id = bot.id.clone();
-        let agent_id = bot.agent_id.clone();
-        let slug = bot.slug.as_str().to_owned();
-        let spawn_res = std::thread::Builder::new()
-            .name(format!("bot-standby-{slug}"))
-            .stack_size(512 * 1024)
-            .spawn(move || {
-                let (Some(mgr), Some(reg)) = (mgr_weak.upgrade(), reg_weak.upgrade()) else {
-                    return;
-                };
-                let launch = mgr.runtime.start_parallel_worker_session(
-                    &reg,
-                    &mgr.store,
-                    &mgr.secrets,
-                    &mgr.tool_relay,
-                    &mgr.composio_base_url,
-                    &bot_id,
-                    None,
-                    eff_model.as_deref(),
-                    eff_effort.as_deref(),
-                );
-                let ts = now_ms();
-                let slot = launch.ok().map(|(sid, _pid)| WarmStandbySlot {
-                    session_id: sid,
-                    agent_id,
-                    model: eff_model,
-                    effort: eff_effort,
-                    created_at_ms: ts,
-                    last_used_at_ms: ts,
-                });
-                if let Some(replaced_sid) = mgr.parallel_turns.finish_prewarm(&bot_id, slot) {
-                    reg.kill_bot_session(replaced_sid).ok();
-                    mgr.runtime
-                        .on_session_removed(&mgr.tool_relay, replaced_sid);
-                }
-            });
-        if spawn_res.is_err() {
-            self.parallel_turns.finish_prewarm(&bot.id, None);
-        }
-    }
-
     /// Access to the bot runtime session tracker.
     #[must_use]
     pub(crate) fn runtime(&self) -> &Arc<BotRuntime> {
@@ -961,6 +409,17 @@ impl BotsManager {
             ));
             let reg_w = self.registry_weak();
             let mgr_w = self.self_weak.get().cloned().unwrap_or_default();
+            checker.set_on_events(Arc::new({
+                let reg_w = reg_w.clone();
+                let mgr_w = mgr_w.clone();
+                move |bot, events| {
+                    if let (Some(reg), Some(mgr)) = (reg_w.upgrade(), mgr_w.upgrade()) {
+                        mgr.dispatch_detected_events(&reg, bot, events, now_ms())
+                    } else {
+                        0
+                    }
+                }
+            }));
             checker.set_on_new_items(Arc::new(move |bot, count| {
                 if let (Some(reg), Some(mgr)) = (reg_w.upgrade(), mgr_w.upgrade()) {
                     let prompt = format!(
@@ -994,6 +453,17 @@ impl BotsManager {
             ));
             let reg_w = self.registry_weak();
             let mgr_w = self.self_weak.get().cloned().unwrap_or_default();
+            poller.set_on_events(Arc::new({
+                let reg_w = reg_w.clone();
+                let mgr_w = mgr_w.clone();
+                move |bot, _source, events| {
+                    if let (Some(reg), Some(mgr)) = (reg_w.upgrade(), mgr_w.upgrade()) {
+                        mgr.dispatch_detected_events(&reg, bot, events, now_ms())
+                    } else {
+                        0
+                    }
+                }
+            }));
             poller.set_on_new_items(Arc::new(move |bot, source, count| {
                 if let (Some(reg), Some(mgr)) = (reg_w.upgrade(), mgr_w.upgrade()) {
                     let prompt = format!(
@@ -1221,33 +691,9 @@ impl BotsManager {
                 krill_proto::bots::BotSessionRefusal::bot_paused(&bot.name),
             ));
         }
-        let is_home_live = self.is_bot_home_session(session_id);
-        let unsynced_bridge = is_home_live
-            .then(|| {
-                self.parallel_turns
-                    .format_unsynced_home_context(bot_id, session_id)
-            })
-            .flatten();
-        let bridged_prompt: std::borrow::Cow<'_, str> = if let Some((_, ref ctx)) = unsynced_bridge
-        {
-            std::borrow::Cow::Owned(format!("{ctx}\n\n{trimmed}"))
-        } else {
-            std::borrow::Cow::Borrowed(prompt)
-        };
         if registry.is_bot_session_live(session_id) {
-            self.runtime.deliver_owner_prompt(
-                registry,
-                &self.store,
-                bot_id,
-                session_id,
-                bridged_prompt.as_ref(),
-            )?;
-            if let Some((turn_ids, _)) = unsynced_bridge {
-                self.parallel_turns.mark_synced_to_home(&turn_ids);
-            }
-            if is_home_live {
-                self.maybe_prewarm_standby(registry, &bot);
-            }
+            self.runtime
+                .deliver_owner_prompt(registry, &self.store, bot_id, session_id, prompt)?;
             return Ok(None);
         }
         match self.runtime.bot_for_session(session_id) {
@@ -1305,33 +751,9 @@ impl BotsManager {
         let is_home_kind = self.runtime.session_kind(session_id) == Some(BotSessionKind::Home);
         let home_lock = is_home_kind.then(|| self.runtime.home_launch_lock(bot_id));
         let _home_guard = home_lock.as_ref().map(|m| lock(m));
-        let is_home_live = self.is_bot_home_session(session_id);
-        let unsynced_bridge = is_home_live
-            .then(|| {
-                self.parallel_turns
-                    .format_unsynced_home_context(bot_id, session_id)
-            })
-            .flatten();
-        let bridged_prompt: std::borrow::Cow<'_, str> = if let Some((_, ref ctx)) = unsynced_bridge
-        {
-            std::borrow::Cow::Owned(format!("{ctx}\n\n{trimmed}"))
-        } else {
-            std::borrow::Cow::Borrowed(prompt)
-        };
         if registry.is_bot_session_live(session_id) {
-            self.runtime.deliver_owner_prompt(
-                registry,
-                &self.store,
-                bot_id,
-                session_id,
-                bridged_prompt.as_ref(),
-            )?;
-            if let Some((turn_ids, _)) = unsynced_bridge {
-                self.parallel_turns.mark_synced_to_home(&turn_ids);
-            }
-            if is_home_live {
-                self.maybe_prewarm_standby(registry, &bot);
-            }
+            self.runtime
+                .deliver_owner_prompt(registry, &self.store, bot_id, session_id, prompt)?;
             return Ok(None);
         }
         // D-01 / D-07: Only resume dormant sessions that still have persisted agent launch metadata
@@ -1802,12 +1224,6 @@ impl BotsManager {
                 self.connectors.get().map(Arc::as_ref),
                 Some(self.groups.as_ref()),
             );
-            // Reap unused warm standby worker slots after 180s idle to stay within memory budget.
-            for expired_sid in self.parallel_turns.take_expired_standby(ts_ms) {
-                registry.kill_bot_session(expired_sid).ok();
-                self.runtime
-                    .on_session_removed(&self.tool_relay, expired_sid);
-            }
             let pending_cuts = self.runtime.pending_unnotified_restart_cuts();
             if !pending_cuts.is_empty() {
                 self.report_pending_restart_cuts(&pending_cuts);
@@ -1853,19 +1269,10 @@ impl BotsManager {
                     && self
                         .memory_tidy_tracker
                         .is_due(&bot.id, extras.tidy_every, bot_tz, ts_ms)
+                    && lock(&self.in_flight_tidies).insert(bot.id.clone())
                 {
-                    if memory_tidy::run_memory_tidy_tracked(
-                        &self.store,
-                        Some(&self.scheduler_state),
-                        &bot.id,
-                        ts_ms,
-                    )
-                    .is_ok()
-                        && let Ok(content) = self.store.get_memory(&bot.id)
-                    {
-                        self.runtime.refresh_memory_snapshot(&bot.id, &content);
-                    }
                     self.memory_tidy_tracker.record(&bot.id, ts_ms);
+                    self.spawn_scheduled_memory_tidy(bot.id.clone(), bot.slug.as_str(), ts_ms);
                 }
                 if bot.look_around.enabled
                     && self.scheduler_state.look_around_is_due(
@@ -1911,6 +1318,16 @@ impl BotsManager {
                     if !sched.enabled {
                         continue;
                     }
+                    if sched.once
+                        && let Some(run_at_ms) = sched.run_at_ms
+                        && ts_ms >= run_at_ms
+                    {
+                        self.spawn_due_schedule(bot.id.clone(), sched.clone(), minute);
+                        continue;
+                    }
+                    if sched.cron.trim().is_empty() {
+                        continue;
+                    }
                     let Ok(cal) =
                         look_around::cron_calendar_for_tz(secs, sched.timezone.as_deref())
                     else {
@@ -1925,6 +1342,54 @@ impl BotsManager {
             }
         }))
         .ok();
+    }
+
+    fn spawn_scheduled_memory_tidy(&self, bot_id: BotId, slug: &str, ts_ms: u64) {
+        let Some(mgr_w) = self.self_weak.get().cloned() else {
+            lock(&self.in_flight_tidies).remove(&bot_id);
+            return;
+        };
+        let bid_err = bot_id.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("bot-tidy-{slug}"))
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                struct InFlightGuard {
+                    mgr: Weak<BotsManager>,
+                    bot_id: BotId,
+                }
+                impl Drop for InFlightGuard {
+                    fn drop(&mut self) {
+                        if let Some(m) = self.mgr.upgrade() {
+                            lock(&m.in_flight_tidies).remove(&self.bot_id);
+                        }
+                    }
+                }
+                let _guard = InFlightGuard {
+                    mgr: mgr_w.clone(),
+                    bot_id: bot_id.clone(),
+                };
+                let Some(mgr) = mgr_w.upgrade() else {
+                    return;
+                };
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if memory_tidy::run_memory_tidy_tracked(
+                        &mgr.store,
+                        Some(&mgr.scheduler_state),
+                        &bot_id,
+                        ts_ms,
+                    )
+                    .is_ok()
+                        && let Ok(content) = mgr.store.get_memory(&bot_id)
+                    {
+                        mgr.runtime.refresh_memory_snapshot(&bot_id, &content);
+                    }
+                }))
+                .ok();
+            });
+        if spawned.is_err() {
+            lock(&self.in_flight_tidies).remove(&bid_err);
+        }
     }
 
     fn spawn_composio_poll(&self, bot: BotConfig, ts_ms: u64) {
@@ -1958,30 +1423,36 @@ impl BotsManager {
                     return;
                 };
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if let Ok(created) = composio::poll_composio_triggers(
+                    if let Ok((created, detected)) = composio::poll_composio_triggers_events(
                         &bot,
                         &mgr.secrets,
                         &mgr.items,
                         &mgr.composio_base_url,
                         ts_ms,
-                    ) && !created.is_empty()
-                    {
-                        let prompt = format!(
-                            "[{} new Composio trigger item(s) arrived. Review `items_list` and take action if needed.]",
-                            created.len()
-                        );
-                        mgr.runtime
-                            .deliver_or_wake_bot(
-                                &reg,
-                                &mgr.store,
-                                &mgr.secrets,
-                                &mgr.tool_relay,
-                                &mgr.composio_base_url,
-                                &bot.id,
-                                &prompt,
-                                ts_ms,
-                            )
-                            .ok();
+                    ) {
+                        let handled = if detected.is_empty() {
+                            0
+                        } else {
+                            mgr.dispatch_detected_events(&reg, &bot, &detected, ts_ms)
+                        };
+                        if created.len() > handled {
+                            let remaining = created.len() - handled;
+                            let prompt = format!(
+                                "[{remaining} new Composio trigger item(s) arrived. Review `items_list` and take action if needed.]"
+                            );
+                            mgr.runtime
+                                .deliver_or_wake_bot(
+                                    &reg,
+                                    &mgr.store,
+                                    &mgr.secrets,
+                                    &mgr.tool_relay,
+                                    &mgr.composio_base_url,
+                                    &bot.id,
+                                    &prompt,
+                                    ts_ms,
+                                )
+                                .ok();
+                        }
                     }
                 }))
                 .ok();
@@ -1989,6 +1460,85 @@ impl BotsManager {
         if spawned.is_err() {
             lock(&self.in_flight_composio).remove(&bid_err);
         }
+    }
+
+    /// Dispatches structured external events against `bot`'s `events.json` rules.
+    /// Skips paused bots, persists deduplication (7-day TTL) and 60s per-rule cooldown, coalesces
+    /// multiple matching events per `(bot_id, rule_id)` into one fenced prompt, and returns the
+    /// number of distinct events handled by a matched rule.
+    pub(crate) fn dispatch_detected_events(
+        &self,
+        registry: &Registry,
+        bot: &BotConfig,
+        events: &[events::DetectedBotEvent],
+        now_ms: u64,
+    ) -> usize {
+        if bot.paused || events.is_empty() {
+            return 0;
+        }
+        let Ok(rules) = self.store.get_events(&bot.id) else {
+            return 0;
+        };
+        if rules.iter().all(|r| !r.enabled) {
+            return 0;
+        }
+        let mut grouped: std::collections::BTreeMap<
+            String,
+            (
+                krill_proto::bots::BotEventRuleConfig,
+                Vec<events::DetectedBotEvent>,
+            ),
+        > = std::collections::BTreeMap::new();
+        let mut matched_event_keys = std::collections::BTreeSet::new();
+        for ev in events {
+            let matching_rules = events::match_event_rules(&rules, ev);
+            if matching_rules.is_empty() {
+                continue;
+            }
+            let claimed = self
+                .scheduler_state
+                .try_claim_event_dedup(&bot.id, &ev.dedup_key, now_ms)
+                .unwrap_or(true);
+            if !claimed {
+                // Already dispatched earlier within TTL; still suppress redundant generic sync wake.
+                matched_event_keys.insert(ev.dedup_key.clone());
+                continue;
+            }
+            matched_event_keys.insert(ev.dedup_key.clone());
+            for rule in matching_rules {
+                grouped
+                    .entry(rule.id.clone())
+                    .or_insert_with(|| (rule, Vec::new()))
+                    .1
+                    .push(ev.clone());
+            }
+        }
+        for (rule_id, (rule, batch)) in grouped {
+            if batch.is_empty() {
+                continue;
+            }
+            let cooldown_ok = self
+                .scheduler_state
+                .try_claim_event_rule(&bot.id, &rule_id, now_ms)
+                .unwrap_or(true);
+            if !cooldown_ok {
+                continue;
+            }
+            let prompt = events::build_event_trigger_prompt(&rule, &batch);
+            self.runtime
+                .deliver_or_wake_bot(
+                    registry,
+                    &self.store,
+                    &self.secrets,
+                    &self.tool_relay,
+                    &self.composio_base_url,
+                    &bot.id,
+                    &prompt,
+                    now_ms,
+                )
+                .ok();
+        }
+        matched_event_keys.len()
     }
 
     fn spawn_due_schedule(
@@ -2124,6 +1674,7 @@ impl BotsManager {
         if self.schedule_session_turn_running(registry, bot_id, &sched.id) {
             return Ok(());
         }
+        self.runtime.reset_mail_hops_for_bot(bot_id);
         let key = (bot_id.clone(), sched.id.clone());
         let target = {
             let mut active = lock(&self.active_cron_sessions);
@@ -2176,6 +1727,14 @@ impl BotsManager {
                 .deliver_turn(registry, &self.store, sid, bot_id, &sched.prompt)
             {
                 Ok(()) => {
+                    self.store
+                        .mark_schedule_fired(
+                            bot_id,
+                            &sched.id,
+                            minute.is_some() && sched.once,
+                            now_ms(),
+                        )
+                        .ok();
                     self.scheduler_state
                         .clear_schedule_error(bot_id, &sched.id)
                         .ok();
@@ -2216,6 +1775,14 @@ impl BotsManager {
         ) {
             Ok((sid, _)) => {
                 lock(&self.active_cron_sessions).insert(key, sid);
+                self.store
+                    .mark_schedule_fired(
+                        bot_id,
+                        &sched.id,
+                        minute.is_some() && sched.once,
+                        now_ms(),
+                    )
+                    .ok();
                 self.scheduler_state
                     .clear_schedule_error(bot_id, &sched.id)
                     .ok();
@@ -2590,18 +2157,6 @@ impl BotsManager {
                                     );
                                 }
                             }
-                            if (prev.agent_id != bot.agent_id
-                                || prev.model != bot.model
-                                || prev.effort != bot.effort
-                                || prev.workspace != bot.workspace
-                                || bot.paused)
-                                && let Some(standby_sid) =
-                                    self.parallel_turns.drain_standby_for_bot(&bot.id)
-                            {
-                                registry.kill_bot_session(standby_sid).ok();
-                                self.runtime
-                                    .on_session_removed(&self.tool_relay, standby_sid);
-                            }
                         }
                         self.reconcile_for_bot(&bot);
                         BotRpcResponse::Bot(Box::new(bot))
@@ -2640,10 +2195,6 @@ impl BotsManager {
                     .stop_all_for_bot(registry, &self.tool_relay, &bot_id);
                 for sid in stopped {
                     self.cleanup_removed_session(sid, ts);
-                }
-                for sid in self.parallel_turns.delete_bot_turns(&bot_id) {
-                    registry.kill_bot_session(sid).ok();
-                    self.runtime.on_session_removed(&self.tool_relay, sid);
                 }
                 google::cancel_google_oauth(&bot_id);
                 if let Some(oauth) = self.mcp_oauth.get() {
@@ -2924,6 +2475,62 @@ impl BotsManager {
                     Err(err) => BotRpcResponse::Error(err.to_string()),
                 }
             }
+            BotRpcRequest::RestartBotSession { bot_id, session_id } => {
+                let bot = match self.store.get_bot(&bot_id) {
+                    Ok(Some(b)) => b,
+                    Ok(None) => return BotRpcResponse::Error(format!("bot not found: {bot_id}")),
+                    Err(err) => return BotRpcResponse::Error(err.to_string()),
+                };
+                if bot.paused {
+                    return runtime::BotStartError::Refused(
+                        krill_proto::bots::BotSessionRefusal::bot_paused(&bot.name),
+                    )
+                    .into_rpc_response();
+                }
+                let is_home_lock = match session_id {
+                    None => true,
+                    Some(sid) => self.runtime.session_kind(sid) == Some(BotSessionKind::Home),
+                };
+                let home_lock = is_home_lock.then(|| self.runtime.home_launch_lock(&bot_id));
+                let _home_guard = home_lock.as_ref().map(|m| lock(m));
+                let (old_sid, _kind) = match self
+                    .runtime
+                    .resolve_restart_target(registry, &bot, session_id)
+                {
+                    Ok(target) => target,
+                    Err(err) => return BotRpcResponse::Error(err),
+                };
+                if let Some(old_sid) = old_sid {
+                    match registry.restart_live_bot_session(old_sid) {
+                        Ok((new_sid, pid)) => BotRpcResponse::SessionStarted {
+                            bot_id,
+                            session_id: new_sid,
+                            pid,
+                        },
+                        Err(err) => BotRpcResponse::Error(err),
+                    }
+                } else {
+                    match self.runtime.start_bot_session_with_kind(
+                        registry,
+                        &self.store,
+                        &self.secrets,
+                        &self.tool_relay,
+                        &self.composio_base_url,
+                        &bot_id,
+                        None,
+                        None,
+                        None,
+                        BotSessionKind::Home,
+                    ) {
+                        Ok((new_sid, pid)) => BotRpcResponse::SessionStarted {
+                            bot_id,
+                            session_id: new_sid,
+                            pid,
+                        },
+                        Err(err) => err.into_rpc_response(),
+                    }
+                }
+            }
             BotRpcRequest::StopBotSession { bot_id, session_id } => {
                 let owned = self.runtime.session_belongs_to_bot(session_id, &bot_id);
                 match self
@@ -3010,32 +2617,57 @@ impl BotsManager {
                 bot_id,
                 content,
                 allow_deletions,
-            } => match self.store.apply_memory_with_history(
-                &bot_id,
-                &content,
-                allow_deletions,
-                &memory_actor,
-                "update",
-                ts,
-            ) {
-                Ok(_) => {
-                    if caller_bot.is_none() {
-                        self.runtime.refresh_memory_snapshot(&bot_id, &content);
+            } => {
+                // Apply 14-day Re-add Guard for bot sessions only (never blocking owner edits).
+                let (effective_content, blocked_readds) = if caller_bot.is_some() {
+                    let before = self.store.get_memory(&bot_id).unwrap_or_default();
+                    self.store
+                        .filter_readd_guarded(&bot_id, &before, &content, None, ts)
+                } else {
+                    (content, Vec::new())
+                };
+                match self.store.apply_memory_with_history(
+                    &bot_id,
+                    &effective_content,
+                    allow_deletions,
+                    &memory_actor,
+                    "update",
+                    ts,
+                ) {
+                    Ok(_) => {
+                        if !blocked_readds.is_empty() {
+                            let before_raw = self.store.get_memory(&bot_id).unwrap_or_default();
+                            self.store.record_readd_guard_entry(
+                                &bot_id,
+                                &before_raw,
+                                &effective_content,
+                                ts,
+                            );
+                            tracing::info!(
+                                bot_id = %bot_id,
+                                blocked = blocked_readds.len(),
+                                "blocked re-addition of recently removed MEMORY.md facts via UpdateMemory"
+                            );
+                        }
+                        if caller_bot.is_none() {
+                            self.runtime
+                                .refresh_memory_snapshot(&bot_id, &effective_content);
+                        }
+                        BotRpcResponse::MemoryUpdated {
+                            content: effective_content,
+                            restored_facts: Vec::new(),
+                            removed_count: 0,
+                        }
                     }
-                    BotRpcResponse::MemoryUpdated {
-                        content,
-                        restored_facts: Vec::new(),
-                        removed_count: 0,
+                    Err(MemoryUpdateError::DeletionBlocked(violation)) => {
+                        BotRpcResponse::Error(format!(
+                            "MemoryDeletionViolation: {violation} ({})",
+                            violation.deleted_facts.join("; ")
+                        ))
                     }
+                    Err(MemoryUpdateError::Io(err)) => BotRpcResponse::Error(err.to_string()),
                 }
-                Err(MemoryUpdateError::DeletionBlocked(violation)) => {
-                    BotRpcResponse::Error(format!(
-                        "MemoryDeletionViolation: {violation} ({})",
-                        violation.deleted_facts.join("; ")
-                    ))
-                }
-                Err(MemoryUpdateError::Io(err)) => BotRpcResponse::Error(err.to_string()),
-            },
+            }
             BotRpcRequest::ForgetMemoryFact { bot_id, fact } => {
                 match self.store.forget_memory_fact(&bot_id, &fact, &memory_actor) {
                     Ok((content, removed_count)) => {
@@ -3339,7 +2971,10 @@ impl BotsManager {
                 }
                 match self.items.create_item(&params, &default_actor, ts) {
                     Ok(item) => {
-                        let item = if let Some((_, sid)) = caller_bot {
+                        let item = if let Some((ref bot_id, sid)) = caller_bot {
+                            if let Some(lid) = self.runtime.session_link_for_bot(sid, bot_id) {
+                                self.items.set_origin_link(&item.uid, &lid).ok();
+                            }
                             self.items
                                 .record_session_and_group_provenance(&item.uid, sid, None)
                                 .ok()
@@ -3348,6 +2983,7 @@ impl BotsManager {
                         } else {
                             item
                         };
+                        self.maybe_post_slack_question_card(&item);
                         registry.notify_orch();
                         BotRpcResponse::Item(Box::new(item))
                     }
@@ -3364,7 +3000,10 @@ impl BotsManager {
                     .update_item_with_outcome(&params, &default_actor, allow_wake, ts)
                 {
                     Ok(mut outcome) => {
-                        if let Some((_, sid)) = caller_bot {
+                        if let Some((ref bot_id, sid)) = caller_bot {
+                            if let Some(lid) = self.runtime.session_link_for_bot(sid, bot_id) {
+                                self.items.set_origin_link(&outcome.item.uid, &lid).ok();
+                            }
                             let group_link =
                                 self.runtime.group_key_for_session(sid).map(|(gid, tid)| {
                                     krill_proto::bots::BotItemLink::Dispatch(format!(
@@ -3380,6 +3019,11 @@ impl BotsManager {
                             {
                                 outcome.item = updated;
                             }
+                        }
+                        if caller_bot.is_some()
+                            && outcome.item.status == krill_proto::bots::BotItemStatus::NeedsYou
+                        {
+                            self.maybe_post_slack_question_card(&outcome.item);
                         }
                         self.finish_owner_reply_on_item(registry, outcome, ts)
                     }
@@ -3715,12 +3359,13 @@ impl BotsManager {
                 subject,
                 body,
                 thread_id,
-            } => match self.runtime.send_bot_mail(
+            } => match self.runtime.send_bot_mail_from_session(
                 registry,
                 &self.store,
                 &self.secrets,
                 &self.tool_relay,
                 &self.composio_base_url,
+                peer_session,
                 &from,
                 &to_bot,
                 &subject,
@@ -4089,64 +3734,59 @@ impl BotsManager {
                     Err(err) => BotRpcResponse::Error(err.to_string()),
                 }
             }
-            BotRpcRequest::SendBotParallelTurn {
-                bot_id,
-                home_session_id,
-                prompt,
-            } => match self.send_bot_parallel_turn(registry, &bot_id, home_session_id, &prompt) {
-                Ok(turn) => BotRpcResponse::ParallelTurn(Box::new(turn)),
-                Err(runtime::BotStartError::Refused(refusal)) => {
-                    BotRpcResponse::SessionRefused(Box::new(refusal))
-                }
-                Err(runtime::BotStartError::Other(err)) => BotRpcResponse::Error(err),
+            BotRpcRequest::SendBotParallelTurn { .. }
+            | BotRpcRequest::CancelBotParallelTurn { .. }
+            | BotRpcRequest::SendBotParallelTurnFollowUp { .. }
+            | BotRpcRequest::UpdateBotWorkerConfig { .. } => BotRpcResponse::Error(
+                "parallel turns removed; use standard chat steer/queue or side chats".to_owned(),
+            ),
+            BotRpcRequest::ListBotParallelTurns { .. } => BotRpcResponse::ParallelTurns(Vec::new()),
+            BotRpcRequest::GetBotEvents { bot_id } => match self.store.get_events(&bot_id) {
+                Ok(events) => BotRpcResponse::BotEvents(events),
+                Err(err) => BotRpcResponse::Error(err.to_string()),
             },
-            BotRpcRequest::ListBotParallelTurns {
-                bot_id,
-                home_session_id,
-                include_finished,
-            } => BotRpcResponse::ParallelTurns(self.list_bot_parallel_turns(
-                registry,
-                &bot_id,
-                home_session_id,
-                include_finished,
-            )),
-            BotRpcRequest::CancelBotParallelTurn { bot_id, turn_id } => {
-                match self.cancel_bot_parallel_turn(registry, &bot_id, &turn_id) {
-                    Ok(turn) => BotRpcResponse::ParallelTurn(Box::new(turn)),
-                    Err(err) => BotRpcResponse::Error(err),
+            BotRpcRequest::ListBotFolders => match self.store.list_folders() {
+                Ok(folders) => BotRpcResponse::BotFolders(folders),
+                Err(err) => BotRpcResponse::Error(err.to_string()),
+            },
+            BotRpcRequest::CreateBotFolder {
+                name,
+                color,
+                bot_ids,
+                group_ids,
+            } => match self
+                .store
+                .create_folder(&name, color, bot_ids, group_ids, ts)
+            {
+                Ok(folder) => BotRpcResponse::BotFolder(folder),
+                Err(err) => BotRpcResponse::Error(err.to_string()),
+            },
+            BotRpcRequest::UpdateBotFolder {
+                folder_id,
+                name,
+                color,
+                collapsed,
+                bot_ids,
+                group_ids,
+            } => match self
+                .store
+                .update_folder(&folder_id, name, color, collapsed, bot_ids, group_ids, ts)
+            {
+                Ok(folder) => BotRpcResponse::BotFolder(folder),
+                Err(err) => BotRpcResponse::Error(err.to_string()),
+            },
+            BotRpcRequest::DeleteBotFolder { folder_id } => {
+                match self.store.delete_folder(&folder_id) {
+                    Ok(folders) => BotRpcResponse::BotFolders(folders),
+                    Err(err) => BotRpcResponse::Error(err.to_string()),
                 }
             }
-            BotRpcRequest::SendBotParallelTurnFollowUp {
-                bot_id,
-                turn_id,
-                prompt,
-            } => match self.send_bot_parallel_turn_followup(registry, &bot_id, &turn_id, &prompt) {
-                Ok(turn) => BotRpcResponse::ParallelTurn(Box::new(turn)),
-                Err(runtime::BotStartError::Refused(refusal)) => {
-                    BotRpcResponse::SessionRefused(Box::new(refusal))
+            BotRpcRequest::ReorderBotFolders { folder_ids } => {
+                match self.store.reorder_folders(&folder_ids) {
+                    Ok(folders) => BotRpcResponse::BotFolders(folders),
+                    Err(err) => BotRpcResponse::Error(err.to_string()),
                 }
-                Err(runtime::BotStartError::Other(err)) => BotRpcResponse::Error(err),
-            },
-            BotRpcRequest::UpdateBotWorkerConfig {
-                bot_id,
-                worker_model,
-                clear_worker_model,
-                worker_effort,
-                clear_worker_effort,
-                parallel_turns_enabled,
-            } => match self.update_bot_worker_config(
-                registry,
-                &bot_id,
-                worker_model,
-                clear_worker_model,
-                worker_effort,
-                clear_worker_effort,
-                parallel_turns_enabled,
-                ts,
-            ) {
-                Ok(bot) => BotRpcResponse::Bot(Box::new(bot)),
-                Err(err) => BotRpcResponse::Error(err),
-            },
+            }
             BotRpcRequest::GetDefaultTrackerBots => match self.store.get_default_tracker_bots() {
                 Ok(defaults) => BotRpcResponse::DefaultTrackerBots(defaults),
                 Err(err) => BotRpcResponse::Error(err.to_string()),
@@ -5097,6 +4737,7 @@ impl BotsManager {
                 ts,
             )
             .ok();
+            self.maybe_update_slack_question_card(&outcome.item);
         }
         if outcome.should_wake_bot {
             if let (Some(mgr), Some(reg)) = (
@@ -5154,6 +4795,92 @@ impl BotsManager {
         BotRpcResponse::Item(Box::new(outcome.item))
     }
 
+    /// Asynchronously posts a Slack Block Kit quick-reply question card when a Slack-origin item
+    /// enters `NeedsYou` with decision options, persisting the posted `origin_card_ts`.
+    fn maybe_post_slack_question_card(&self, item: &krill_proto::bots::BotItem) {
+        if item.status != krill_proto::bots::BotItemStatus::NeedsYou {
+            return;
+        }
+        let has_options = item
+            .events
+            .iter()
+            .rev()
+            .find(|ev| !ev.decisions.is_empty())
+            .is_some_and(|ev| ev.decisions.iter().any(|d| d.options.len() >= 2));
+        if !has_options {
+            return;
+        }
+        let Ok((Some(link_id), existing_card_ts)) = self.items.get_origin_link_and_card(&item.uid)
+        else {
+            return;
+        };
+        if existing_card_ts.is_some() {
+            return;
+        }
+        let Ok(Some(link)) = self.store.get_link(&link_id) else {
+            return;
+        };
+        if link.source != ExternalSource::Slack {
+            return;
+        }
+        let Some(connectors) = self.connectors.get().cloned() else {
+            return;
+        };
+        let Some(mgr_w) = self.self_weak.get().cloned() else {
+            return;
+        };
+        let item_clone = item.clone();
+        let blocks = connectors::slack::SlackSender::build_item_question_blocks(&item_clone);
+        let fallback = format!("Item #{}: {}", item_clone.number, item_clone.title);
+        std::thread::Builder::new()
+            .name(format!("bot-slack-card-{}", item_clone.number))
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if let Ok(card_ts) =
+                        connectors.send_item_question_card(&link, &fallback, &blocks)
+                        && let Some(mgr) = mgr_w.upgrade()
+                    {
+                        mgr.items.set_origin_card_ts(&item_clone.uid, &card_ts).ok();
+                    }
+                }))
+                .ok();
+            })
+            .ok();
+    }
+
+    /// Asynchronously updates an existing Slack Block Kit question card (e.g. clearing buttons
+    /// after the owner answers from desktop or mobile).
+    fn maybe_update_slack_question_card(&self, item: &krill_proto::bots::BotItem) {
+        let Ok((Some(link_id), Some(card_ts))) = self.items.get_origin_link_and_card(&item.uid)
+        else {
+            return;
+        };
+        let Ok(Some(link)) = self.store.get_link(&link_id) else {
+            return;
+        };
+        if link.source != ExternalSource::Slack {
+            return;
+        }
+        let Some(connectors) = self.connectors.get().cloned() else {
+            return;
+        };
+        let blocks = connectors::slack::SlackSender::build_item_question_blocks(item);
+        let fallback = format!("Item #{}: {}", item.number, item.title);
+        std::thread::Builder::new()
+            .name(format!("bot-slack-card-upd-{}", item.number))
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    connectors
+                        .update_item_question_card(&link, &card_ts, &fallback, &blocks)
+                        .ok();
+                }))
+                .ok();
+            })
+            .ok();
+    }
+
     /// Delivers the owner's answer to the session that asked: its group thread (`FLOW-5`), the
     /// live session, or a dormant non-Home chat resumed in place (`FLOW-8`), falling back to the
     /// bot's Home session.
@@ -5168,6 +4895,7 @@ impl BotsManager {
             .get_bot(&outcome.item.owner_bot_id)
             .map_err(|err| err.to_string())?
             .ok_or_else(|| format!("bot not found: {}", outcome.item.owner_bot_id.as_str()))?;
+        self.runtime.reset_mail_hops_for_bot(&bot.id);
         let wake_prompt = format!(
             "[Owner answered item #{}: {}]\nDecision: {}",
             outcome.item.number, outcome.item.title, outcome.answer_summary
@@ -5414,6 +5142,7 @@ fn authorize_bot_session_rpc(
         | BotRpcRequest::RegenerateBotChatTitle { .. }
         | BotRpcRequest::StartSuggestion { .. }
         | BotRpcRequest::ResetBotChat { .. }
+        | BotRpcRequest::RestartBotSession { .. }
         | BotRpcRequest::StopBotSession { .. }
         | BotRpcRequest::RetryBotKickoff { .. }
         | BotRpcRequest::TakeOverWorkspace { .. }
@@ -5459,7 +5188,13 @@ fn authorize_bot_session_rpc(
         | BotRpcRequest::ListBotParallelTurns { .. }
         | BotRpcRequest::CancelBotParallelTurn { .. }
         | BotRpcRequest::SendBotParallelTurnFollowUp { .. }
-        | BotRpcRequest::UpdateBotWorkerConfig { .. } => deny("owner-only bot RPC"),
+        | BotRpcRequest::UpdateBotWorkerConfig { .. }
+        | BotRpcRequest::GetBotEvents { .. }
+        | BotRpcRequest::ListBotFolders
+        | BotRpcRequest::CreateBotFolder { .. }
+        | BotRpcRequest::UpdateBotFolder { .. }
+        | BotRpcRequest::DeleteBotFolder { .. }
+        | BotRpcRequest::ReorderBotFolders { .. } => deny("owner-only bot RPC"),
     }
 }
 
@@ -5564,8 +5299,15 @@ const fn bot_rpc_variant_name(req: &BotRpcRequest) -> &'static str {
         BotRpcRequest::CancelBotParallelTurn { .. } => "CancelBotParallelTurn",
         BotRpcRequest::SendBotParallelTurnFollowUp { .. } => "SendBotParallelTurnFollowUp",
         BotRpcRequest::UpdateBotWorkerConfig { .. } => "UpdateBotWorkerConfig",
+        BotRpcRequest::GetBotEvents { .. } => "GetBotEvents",
+        BotRpcRequest::ListBotFolders => "ListBotFolders",
+        BotRpcRequest::CreateBotFolder { .. } => "CreateBotFolder",
+        BotRpcRequest::UpdateBotFolder { .. } => "UpdateBotFolder",
+        BotRpcRequest::DeleteBotFolder { .. } => "DeleteBotFolder",
+        BotRpcRequest::ReorderBotFolders { .. } => "ReorderBotFolders",
         BotRpcRequest::StopBotSession { .. } => "StopBotSession",
         BotRpcRequest::ResetBotChat { .. } => "ResetBotChat",
+        BotRpcRequest::RestartBotSession { .. } => "RestartBotSession",
         BotRpcRequest::RetryBotKickoff { .. } => "RetryBotKickoff",
         BotRpcRequest::SendBotRunAgain { .. } => "SendBotRunAgain",
         BotRpcRequest::SendBotMail { .. } => "SendBotMail",
@@ -5769,7 +5511,7 @@ impl ConnectorBridge for DaemonConnectorBridge {
 
     fn dispatch_external_message_with_hooks(
         &self,
-        msg: InboundExternalMessage,
+        mut msg: InboundExternalMessage,
         on_bound: &mut dyn FnMut(SessionId, Option<u64>),
         on_rollback: &mut dyn FnMut(SessionId, Option<u64>),
     ) -> io::Result<DispatchOutcome> {
@@ -5781,6 +5523,14 @@ impl ConnectorBridge for DaemonConnectorBridge {
             .registry
             .upgrade()
             .ok_or_else(|| io::Error::other("daemon registry unavailable"))?;
+        // Fold matching messaging-connector event rules into this message after access allowed
+        // instead of double-waking the bot's Home session.
+        if let Ok(rules) = mgr.store.get_events(&msg.bot_id)
+            && let Some(rule_block) =
+                events::build_external_message_rules_block(&rules, msg.source, "message")
+        {
+            msg.text = format!("{rule_block}\n\n{}", msg.text);
+        }
         let (link, session_id, started_new_session) =
             mgr.runtime.dispatch_external_message_with_hooks(
                 &reg,
@@ -5944,6 +5694,50 @@ impl ConnectorBridge for DaemonConnectorBridge {
             .upgrade()
             .ok_or_else(|| io::Error::other("bots manager shut down"))?;
         mgr.store.get_link(link_id)
+    }
+
+    fn get_item_origin_link(&self, item_uid: &str) -> io::Result<Option<String>> {
+        let mgr = self
+            .manager
+            .upgrade()
+            .ok_or_else(|| io::Error::other("bots manager shut down"))?;
+        mgr.items
+            .get_origin_link_and_card(item_uid)
+            .map(|(lid, _)| lid)
+    }
+
+    fn answer_bot_item(
+        &self,
+        item_id: &str,
+        option_index: u32,
+        decision_id: Option<&str>,
+        request_id: &str,
+    ) -> io::Result<krill_proto::bots::BotItem> {
+        let mgr = self
+            .manager
+            .upgrade()
+            .ok_or_else(|| io::Error::other("bots manager shut down"))?;
+        let reg = self
+            .registry
+            .upgrade()
+            .ok_or_else(|| io::Error::other("daemon registry unavailable"))?;
+        let ts = now_ms();
+        let actor = krill_proto::bots::BotItemActor::Owner {
+            device: Some("slack".to_owned()),
+        };
+        let outcome = mgr.items.answer_item_with_options(
+            item_id,
+            None,
+            Some(option_index),
+            decision_id,
+            Some(request_id),
+            &actor,
+            ts,
+            false,
+        )?;
+        let item_copy = outcome.item.clone();
+        let _ = mgr.finish_owner_reply_on_item(&reg, outcome, ts);
+        Ok(item_copy)
     }
 
     fn list_links(&self, bot_id: Option<&BotId>) -> io::Result<Vec<ExternalConversationLink>> {
@@ -6136,6 +5930,9 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                     )
                     .map_err(|e| e.to_string())?;
                 let item = if let Some(sid) = ctx.session_id {
+                    if let Some(lid) = mgr.runtime.session_link_for_bot(sid, &ctx.bot_id) {
+                        mgr.items.set_origin_link(&item.uid, &lid).ok();
+                    }
                     mgr.items
                         .record_session_and_group_provenance(&item.uid, sid, group_link.as_ref())
                         .ok()
@@ -6144,6 +5941,7 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                 } else {
                     item
                 };
+                mgr.maybe_post_slack_question_card(&item);
                 reg.notify_orch();
                 let raw = serde_json::to_string(&item).map_err(|e| e.to_string())?;
                 Ok(tool_relay::attach_ask_advice_to_mcp_result(
@@ -6209,6 +6007,9 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                     .map_err(|e| e.to_string())?;
                 // D-22: Record `chat_id` + `group:{gid}:{tid}` provenance on MCP `items_update`.
                 let item = if let Some(sid) = ctx.session_id {
+                    if let Some(lid) = mgr.runtime.session_link_for_bot(sid, &ctx.bot_id) {
+                        mgr.items.set_origin_link(&item.uid, &lid).ok();
+                    }
                     let group_link = mgr.runtime.group_key_for_session(sid).map(|(gid, tid)| {
                         krill_proto::bots::BotItemLink::Dispatch(format!("group:{gid}:{tid}"))
                     });
@@ -6220,6 +6021,9 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                 } else {
                     item
                 };
+                if item.status == krill_proto::bots::BotItemStatus::NeedsYou {
+                    mgr.maybe_post_slack_question_card(&item);
+                }
                 reg.notify_orch();
                 let raw = serde_json::to_string(&item).map_err(|e| e.to_string())?;
                 Ok(tool_relay::attach_ask_advice_to_mcp_result(
@@ -6250,10 +6054,14 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                             .to_owned(),
                     );
                 }
+                let before = mgr.store.get_memory(&ctx.bot_id).unwrap_or_default();
+                let (effective_content, blocked_readds) =
+                    mgr.store
+                        .filter_readd_guarded(&ctx.bot_id, &before, content, None, ts);
                 mgr.store
                     .apply_memory_with_history(
                         &ctx.bot_id,
-                        content,
+                        &effective_content,
                         false,
                         &memory_actor,
                         "mcp_update",
@@ -6265,8 +6073,22 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                         }
                         MemoryUpdateError::Io(io_e) => io_e.to_string(),
                     })?;
-                mgr.runtime.refresh_memory_snapshot(&ctx.bot_id, content);
-                Ok(json!({ "ok": true }).to_string())
+                if !blocked_readds.is_empty() {
+                    mgr.store.record_readd_guard_entry(
+                        &ctx.bot_id,
+                        &before,
+                        &effective_content,
+                        ts,
+                    );
+                    tracing::info!(
+                        bot_id = %ctx.bot_id,
+                        blocked = blocked_readds.len(),
+                        "blocked re-addition of recently removed MEMORY.md facts via MCP memory_update"
+                    );
+                }
+                mgr.runtime
+                    .refresh_memory_snapshot(&ctx.bot_id, &effective_content);
+                Ok(json!({ "ok": true, "blocked_readds": blocked_readds.len() }).to_string())
             }
             "memory_forget" => {
                 let fact = arguments
@@ -6305,12 +6127,13 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                     .unwrap_or("Bot mail");
                 let body = arguments.get("body").and_then(Value::as_str).unwrap_or("");
                 let thread_id = arguments.get("thread_id").and_then(Value::as_str);
-                let msg_id = mgr.runtime.send_bot_mail(
+                let msg_id = mgr.runtime.send_bot_mail_from_session(
                     &reg,
                     &mgr.store,
                     &mgr.secrets,
                     &mgr.tool_relay,
                     &mgr.composio_base_url,
+                    ctx.session_id,
                     ctx.bot_id.as_str(),
                     to_raw,
                     subject,
@@ -6565,6 +6388,9 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                         .map_err(|e| e.to_string())?
                 };
                 let asked = if let Some(sid) = ctx.session_id {
+                    if let Some(lid) = mgr.runtime.session_link_for_bot(sid, &ctx.bot_id) {
+                        mgr.items.set_origin_link(&asked.uid, &lid).ok();
+                    }
                     mgr.items
                         .record_session_and_group_provenance(&asked.uid, sid, group_link.as_ref())
                         .ok()
@@ -6573,6 +6399,7 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                 } else {
                     asked
                 };
+                mgr.maybe_post_slack_question_card(&asked);
                 reg.notify_orch();
                 let raw = serde_json::to_string(&asked).map_err(|e| e.to_string())?;
                 Ok(tool_relay::attach_ask_advice_to_mcp_result(
@@ -7962,6 +7789,9 @@ mod tests {
             prompt: "Check the Poke thread".to_owned(),
             enabled: true,
             timezone: None,
+            once: false,
+            run_at_ms: None,
+            last_fired_ms: None,
         };
 
         // Add, list, and remove its own schedule.
@@ -8615,6 +8445,9 @@ mod tests {
                     prompt: "Check inbox".to_owned(),
                     enabled: true,
                     timezone: None,
+                    once: false,
+                    run_at_ms: None,
+                    last_fired_ms: None,
                 }]),
                 look_around: None,
                 memory_tidy: None,
@@ -9229,12 +9062,26 @@ mod tests {
         assert!(asked_item.title.len() <= krill_proto::bots::BOT_ITEM_TITLE_MAX_BYTES);
         assert_eq!(asked_item.status, BotItemStatus::NeedsYou);
 
-        // MB-09: `needs-you` accepted; unrecognized status errors cleanly.
+        // MB-09: `needs-you` accepted (with 2+ options); bare bot `needs-you` and unrecognized status error cleanly.
+        let bare_err = handler
+            .call_tool(
+                &ctx_a,
+                "items_create",
+                &json!({ "title": "Bare status", "status": "needs-you" }),
+            )
+            .unwrap_err();
+        assert!(bare_err.contains("needs_you requires"), "{bare_err}");
+
         let created_json = handler
             .call_tool(
                 &ctx_a,
                 "items_create",
-                &json!({ "title": "Hyphen status", "status": "needs-you" }),
+                &json!({
+                    "title": "Hyphen status",
+                    "status": "needs-you",
+                    "ask": "Proceed?",
+                    "options": ["Yes", "No"]
+                }),
             )
             .unwrap();
         let created_item: krill_proto::bots::BotItem = serde_json::from_str(&created_json).unwrap();
@@ -10336,6 +10183,9 @@ mod tests {
             prompt: "echo cron-check".to_owned(),
             enabled: true,
             timezone: None,
+            once: false,
+            run_at_ms: None,
+            last_fired_ms: None,
         };
 
         let sid = SessionId(981);
@@ -10790,7 +10640,8 @@ mod tests {
             session_id: Some(home_sid),
             link: None,
         };
-        let bad_ask = handler
+        // P3 hard validation rejects optionless ask_owner from bot; no_question advice fires with valid options.
+        let bare_ask_err = handler
             .call_tool(
                 &ctx,
                 "ask_owner",
@@ -10799,9 +10650,25 @@ mod tests {
                     "question": "Choose one: A) Staging B) Prod?"
                 }),
             )
+            .unwrap_err();
+        assert!(
+            bare_ask_err.contains("needs_you requires"),
+            "{bare_ask_err}"
+        );
+
+        let bad_ask = handler
+            .call_tool(
+                &ctx,
+                "ask_owner",
+                &json!({
+                    "title": "Decision",
+                    "question": "Pick deployment target now",
+                    "options": ["Staging", "Prod"]
+                }),
+            )
             .unwrap();
         let bad_val: Value = serde_json::from_str(&bad_ask).unwrap();
-        assert_eq!(bad_val["advice"]["code"], "prose_choices");
+        assert_eq!(bad_val["advice"]["code"], "no_question");
 
         let good_ask = handler
             .call_tool(
@@ -11288,6 +11155,9 @@ mod tests {
             prompt: "echo race".to_owned(),
             enabled: true,
             timezone: None,
+            once: false,
+            run_at_ms: None,
+            last_fired_ms: None,
         };
         let BotRpcResponse::Bot(_) = mgr.handle_rpc(
             &reg,
@@ -12095,6 +11965,9 @@ mod tests {
             prompt: "Run nightly check".to_owned(),
             enabled: true,
             timezone: None,
+            once: false,
+            run_at_ms: None,
+            last_fired_ms: None,
         };
         let sched_res = mgr.run_schedule_locked(&reg, &bot.id, &sched, Some(12_345));
         assert!(sched_res.is_err());
@@ -13275,14 +13148,14 @@ mod tests {
     }
 
     #[test]
-    fn parallel_turns_and_worker_config_rpc_handlers_and_rbac() {
-        let state = temp_state("parallel-rpc");
+    fn deprecated_parallel_turns_rpcs_return_empty_or_removed_error() {
+        let state = temp_state("parallel-removed");
         let reg = Arc::new(Registry::new(None, Some(&state)));
         let mgr = BotsManager::new(state.clone(), Arc::downgrade(&reg));
         let bot = match mgr.handle_rpc(
             &reg,
             BotRpcRequest::CreateBot(Box::new(krill_proto::bots::CreateBotParams {
-                name: "ParallelBot".to_owned(),
+                name: "OrcaParityBot".to_owned(),
                 agent_id: "claude".to_owned(),
                 description: String::new(),
                 emoji: None,
@@ -13298,159 +13171,364 @@ mod tests {
             BotRpcResponse::Bot(b) => *b,
             other => panic!("expected Bot, got {other:?}"),
         };
-        assert!(bot.parallel_turns_enabled);
-        assert_eq!(bot.worker_model, None);
-        assert_eq!(bot.worker_effort, None);
 
-        // Toggle parallel_turns_enabled off and back on via UpdateBotWorkerConfig.
-        let updated = match mgr.handle_rpc(
+        match mgr.handle_rpc(
             &reg,
-            BotRpcRequest::UpdateBotWorkerConfig {
+            BotRpcRequest::ListBotParallelTurns {
                 bot_id: bot.id.clone(),
-                worker_model: None,
+                home_session_id: None,
+                include_finished: true,
+            },
+        ) {
+            BotRpcResponse::ParallelTurns(turns) => assert!(turns.is_empty()),
+            other => panic!("expected empty ParallelTurns, got {other:?}"),
+        }
+
+        for req in [
+            BotRpcRequest::SendBotParallelTurn {
+                bot_id: bot.id.clone(),
+                home_session_id: SessionId(1),
+                prompt: "hi".to_owned(),
+            },
+            BotRpcRequest::CancelBotParallelTurn {
+                bot_id: bot.id.clone(),
+                turn_id: "pt-1".to_owned(),
+            },
+            BotRpcRequest::SendBotParallelTurnFollowUp {
+                bot_id: bot.id.clone(),
+                turn_id: "pt-1".to_owned(),
+                prompt: "more".to_owned(),
+            },
+            BotRpcRequest::UpdateBotWorkerConfig {
+                bot_id: bot.id,
+                worker_model: Some("o3".to_owned()),
                 clear_worker_model: false,
                 worker_effort: None,
                 clear_worker_effort: false,
                 parallel_turns_enabled: Some(false),
             },
+        ] {
+            match mgr.handle_rpc(&reg, req) {
+                BotRpcResponse::Error(msg) => assert!(msg.contains("parallel turns removed")),
+                other => panic!("expected removed error, got {other:?}"),
+            }
+        }
+
+        mgr.shutdown();
+        drop(reg);
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn restart_bot_session_terminates_live_preserves_binding_and_applies_latest_model() {
+        use crate::holder::Holder;
+        use crate::holder::link::Link;
+        use crate::os::{AsFd as _, OwnedFd};
+        use krill_proto::holder::{FromHolder, ToHolder, VERSION};
+        use krill_proto::os::net::UnixStream;
+
+        let state = temp_state("restart-bot-session");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(
+            state.join("agents.toml"),
+            "[agent.claude]\nname = \"Claude Code\"\nlaunch = [\"/bin/sh\"]\n",
+        )
+        .unwrap();
+        let (daemon_end, holder_end) = UnixStream::pair().unwrap();
+        let mut holder_link = Link::new(OwnedFd::from(holder_end));
+        for msg in [
+            FromHolder::Hello {
+                version: VERSION,
+                holder_pid: 1,
+                inbox: false,
+            },
+            FromHolder::Ready,
+        ] {
+            holder_link.send(&msg.encode().unwrap(), &[]).unwrap();
+        }
+        let (holder, link_for_reader, kept, _) =
+            Holder::connect(OwnedFd::from(daemon_end)).unwrap();
+        let reg = Arc::new(Registry::new(Some((holder, kept)), Some(&state)));
+        let reg_reader = Arc::clone(&reg);
+        let reader_worker = std::thread::spawn(move || reg_reader.run_holder(link_for_reader));
+
+        let mgr = reg.bots().unwrap().clone();
+        let bot = match mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "Restart Test".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: "Restart flow".to_owned(),
+                emoji: None,
+                avatar: None,
+                model: Some("sonnet".to_owned()),
+                effort: Some("medium".to_owned()),
+                permission_mode: Some(krill_proto::agent::Permission::Manual),
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
         ) {
-            BotRpcResponse::Bot(b) => *b,
+            BotRpcResponse::Bot(b) => b,
             other => panic!("expected Bot, got {other:?}"),
         };
-        assert!(!updated.parallel_turns_enabled);
 
-        // SendBotParallelTurn while disabled fails with a clear error.
-        let err = mgr.handle_rpc(
+        // Paused bot refuses RestartBotSession with BotRefused.
+        assert!(matches!(
+            mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::UpdateBot(Box::new(UpdateBotParams {
+                    bot_id: bot.id.clone(),
+                    name: None,
+                    description: None,
+                    emoji: FieldPatch::Unchanged,
+                    avatar: FieldPatch::Unchanged,
+                    agent_id: None,
+                    model: FieldPatch::Unchanged,
+                    effort: FieldPatch::Unchanged,
+                    permission_mode: None,
+                    workspace: FieldPatch::Unchanged,
+                    paused: Some(true),
+                    first_run_completed: None,
+                    notifications: None,
+                    schedules: None,
+                    look_around: None,
+                    memory_tidy: None,
+                    mcp_tools: None,
+                })),
+            ),
+            BotRpcResponse::Bot(_)
+        ));
+        match mgr.handle_rpc(
             &reg,
-            BotRpcRequest::SendBotParallelTurn {
+            BotRpcRequest::RestartBotSession {
                 bot_id: bot.id.clone(),
-                home_session_id: SessionId(1),
-                prompt: "disabled test".to_owned(),
-            },
-        );
-        assert!(
-            matches!(err, BotRpcResponse::Error(ref msg) if msg.contains("disabled")),
-            "expected disabled error, got {err:?}"
-        );
-
-        // Re-enable parallel turns.
-        let reenabled = match mgr.handle_rpc(
-            &reg,
-            BotRpcRequest::UpdateBotWorkerConfig {
-                bot_id: bot.id.clone(),
-                worker_model: None,
-                clear_worker_model: false,
-                worker_effort: None,
-                clear_worker_effort: false,
-                parallel_turns_enabled: Some(true),
+                session_id: None,
             },
         ) {
-            BotRpcResponse::Bot(b) => *b,
-            other => panic!("expected Bot, got {other:?}"),
-        };
-        assert!(reenabled.parallel_turns_enabled);
-
-        // Seed a live parallel turn in the store (Unix mock PTY), verify ListBotParallelTurns +
-        // CancelBotParallelTurn, and verify internal parallel worker session is hidden.
-        #[cfg(unix)]
-        let cancel_target_id = {
-            let _keep_worker_live = reg
-                .insert_mock_live_session_for_test(SessionId(901), state.clone())
-                .unwrap();
-            let reserved = mgr
-                .parallel_turns
-                .reserve_turn(&bot.id, SessionId(10), "음악 틀어줘", None, now_ms())
-                .unwrap();
-            mgr.parallel_turns
-                .bind_worker(&reserved.turn_id, SessionId(901), None, true, now_ms());
-            let listed = match mgr.handle_rpc(
+            BotRpcResponse::SessionRefused(r) => {
+                assert_eq!(r.code, krill_proto::bots::BotRefusalCode::BotPaused);
+            }
+            other => panic!("expected bot_paused refusal, got {other:?}"),
+        }
+        assert!(matches!(
+            mgr.handle_rpc(
                 &reg,
-                BotRpcRequest::ListBotParallelTurns {
+                BotRpcRequest::UpdateBot(Box::new(UpdateBotParams {
                     bot_id: bot.id.clone(),
-                    home_session_id: Some(SessionId(10)),
-                    include_finished: true,
-                },
-            ) {
-                BotRpcResponse::ParallelTurns(list) => list,
-                other => panic!("expected ParallelTurns, got {other:?}"),
-            };
-            assert_eq!(listed.len(), 1);
-            assert_eq!(listed[0].turn_id, reserved.turn_id);
-            assert_eq!(
-                listed[0].status,
-                krill_proto::bots::BotParallelTurnStatus::Running
-            );
-            assert!(mgr.is_internal_parallel_session(SessionId(901)));
+                    name: None,
+                    description: None,
+                    emoji: FieldPatch::Unchanged,
+                    avatar: FieldPatch::Unchanged,
+                    agent_id: None,
+                    model: FieldPatch::Unchanged,
+                    effort: FieldPatch::Unchanged,
+                    permission_mode: None,
+                    workspace: FieldPatch::Unchanged,
+                    paused: Some(false),
+                    first_run_completed: None,
+                    notifications: None,
+                    schedules: None,
+                    look_around: None,
+                    memory_tidy: None,
+                    mcp_tools: None,
+                })),
+            ),
+            BotRpcResponse::Bot(_)
+        ));
 
-            let canceled = match mgr.handle_rpc(
-                &reg,
-                BotRpcRequest::CancelBotParallelTurn {
-                    bot_id: bot.id.clone(),
-                    turn_id: reserved.turn_id.clone(),
-                },
-            ) {
-                BotRpcResponse::ParallelTurn(t) => *t,
-                other => panic!("expected ParallelTurn, got {other:?}"),
-            };
-            assert_eq!(
-                canceled.status,
-                krill_proto::bots::BotParallelTurnStatus::Canceled
-            );
-            reserved.turn_id
-        };
-        #[cfg(not(unix))]
-        let cancel_target_id = "pt-win-rbac".to_owned();
-
-        // Unbacked dead worker session is automatically reconciled to Failed on ListBotParallelTurns.
-        let dead_reserved = mgr
-            .parallel_turns
-            .reserve_turn(&bot.id, SessionId(10), "dead worker", None, now_ms())
+        let old_sid = SessionId(410);
+        let _old_peer = reg
+            .insert_mock_live_session_for_test(old_sid, state.clone())
             .unwrap();
-        mgr.parallel_turns.bind_worker(
-            &dead_reserved.turn_id,
-            SessionId(999),
-            None,
-            false,
+        reg.remember_agent_for_test(
+            old_sid,
+            &krill_proto::control::AgentLaunch {
+                profile: "claude".to_owned(),
+                permission: krill_proto::agent::Permission::Manual,
+            },
+            Some("conv-restart-1".to_owned()),
+            &state,
+        )
+        .unwrap();
+        lock(mgr.runtime.sessions_for_test()).insert(
+            old_sid,
+            runtime::BotSessionBinding {
+                bot_id: bot.id.clone(),
+                link_id: None,
+                kind: BotSessionKind::Home,
+                memory_snapshot: krill_proto::bots::MemorySnapshot::capture(""),
+                chat_offset: 0,
+                explicit_reply_posted: false,
+                launch_token: None,
+                pid: 4100,
+                label: "Home".to_owned(),
+                label_source: runtime::BotChatLabelSource::Default,
+                first_prompt: None,
+                created_at_ms: now_ms(),
+                owner_turn_pending: false,
+                last_prompt: None,
+                status_message_id: None,
+                rate_limit_pause: None,
+            },
+        );
+        // Seed a daemon chat log line to verify `inherit_log` carries history across restart.
+        chat_log::record_turn_if_non_vault(
+            Some(mgr.store().root()),
+            "grok",
+            old_sid,
+            "user",
+            "hello before restart",
             now_ms(),
         );
-        let reconciled = match mgr.handle_rpc(
+
+        // Foreign session_id is rejected without touching old_sid.
+        match mgr.handle_rpc(
             &reg,
-            BotRpcRequest::ListBotParallelTurns {
+            BotRpcRequest::RestartBotSession {
                 bot_id: bot.id.clone(),
-                home_session_id: Some(SessionId(10)),
-                include_finished: true,
+                session_id: Some(SessionId(999_999)),
             },
         ) {
-            BotRpcResponse::ParallelTurns(list) => list,
-            other => panic!("expected ParallelTurns, got {other:?}"),
-        };
-        let dead_after = reconciled
-            .iter()
-            .find(|t| t.turn_id == dead_reserved.turn_id)
-            .expect("dead turn present");
-        assert_eq!(
-            dead_after.status,
-            krill_proto::bots::BotParallelTurnStatus::Failed
-        );
+            BotRpcResponse::Error(msg) => assert!(msg.contains("not bound")),
+            other => panic!("expected foreign session error, got {other:?}"),
+        }
 
-        // Bot session peers are strictly denied owner-only parallel/worker RPCs.
-        let denied = authorize_bot_session_rpc(
-            &mgr.store,
-            &mgr.items,
-            &bot.id,
-            true,
-            &BotRpcRequest::CancelBotParallelTurn {
+        // Update model & effort BEFORE restarting.
+        assert!(matches!(
+            mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::UpdateBot(Box::new(UpdateBotParams {
+                    bot_id: bot.id.clone(),
+                    name: None,
+                    description: None,
+                    emoji: FieldPatch::Unchanged,
+                    avatar: FieldPatch::Unchanged,
+                    agent_id: None,
+                    model: FieldPatch::Set("opus".to_owned()),
+                    effort: FieldPatch::Set("xhigh".to_owned()),
+                    permission_mode: None,
+                    workspace: FieldPatch::Unchanged,
+                    paused: None,
+                    first_run_completed: None,
+                    notifications: None,
+                    schedules: None,
+                    look_around: None,
+                    memory_tidy: None,
+                    mcp_tools: None,
+                })),
+            ),
+            BotRpcResponse::Bot(_)
+        ));
+
+        let spawned_argv = Arc::new(Mutex::new(Vec::<String>::new()));
+        let spawned_argv_srv = Arc::clone(&spawned_argv);
+        let holder_srv = std::thread::spawn(move || {
+            let mut seen_terminate = false;
+            let mut seen_spawn = false;
+            let mut released_old = false;
+            while let Some(pkt) = holder_link.recv().unwrap() {
+                let msg = ToHolder::decode(pkt.frame()).unwrap();
+                match msg {
+                    ToHolder::Terminate { req, id } => {
+                        assert_eq!(id, old_sid);
+                        seen_terminate = true;
+                        holder_link
+                            .send(&FromHolder::Done { req }.encode().unwrap(), &[])
+                            .unwrap();
+                        holder_link
+                            .send(&FromHolder::Exited { id, status: 0 }.encode().unwrap(), &[])
+                            .unwrap();
+                    }
+                    ToHolder::Spawn { req, id, argv, .. } => {
+                        assert!(
+                            seen_terminate,
+                            "old live session must be terminated BEFORE new session spawns"
+                        );
+                        seen_spawn = true;
+                        *spawned_argv_srv.lock().unwrap() = argv
+                            .into_iter()
+                            .map(|a| String::from_utf8_lossy(&a).into_owned())
+                            .collect();
+                        let (master, _peer) = UnixStream::pair().unwrap();
+                        let master_fd = OwnedFd::from(master);
+                        holder_link
+                            .send(
+                                &FromHolder::Spawned { req, id, pid: 4200 }.encode().unwrap(),
+                                &[master_fd.as_fd()],
+                            )
+                            .unwrap();
+                    }
+                    ToHolder::Release { req, id } => {
+                        if id == old_sid {
+                            released_old = true;
+                        }
+                        holder_link
+                            .send(&FromHolder::Done { req }.encode().unwrap(), &[])
+                            .unwrap();
+                        if seen_spawn && released_old {
+                            break;
+                        }
+                    }
+                    ToHolder::Kill { req, .. } => {
+                        holder_link
+                            .send(&FromHolder::Done { req }.encode().unwrap(), &[])
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let new_sid = match mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::RestartBotSession {
                 bot_id: bot.id.clone(),
-                turn_id: cancel_target_id,
+                session_id: Some(old_sid),
             },
+        ) {
+            BotRpcResponse::SessionStarted {
+                bot_id,
+                session_id,
+                pid,
+            } => {
+                assert_eq!(bot_id, bot.id);
+                assert_ne!(session_id, old_sid);
+                assert_eq!(pid, 4200);
+                session_id
+            }
+            other => panic!("expected SessionStarted, got {other:?}"),
+        };
+        holder_srv.join().unwrap();
+
+        let argv_joined = spawned_argv.lock().unwrap().join(" ");
+        assert!(
+            argv_joined.contains("opus"),
+            "restarted session must carry updated model: {argv_joined}"
         );
         assert!(
-            denied.is_err(),
-            "bot peer must be denied owner-only parallel RPC"
+            argv_joined.contains("xhigh"),
+            "restarted session must carry updated effort: {argv_joined}"
+        );
+        assert!(
+            mgr.runtime().session_belongs_to_bot(new_sid, &bot.id),
+            "new session must be bound to bot"
+        );
+        assert!(
+            !mgr.runtime().session_belongs_to_bot(old_sid, &bot.id),
+            "old session binding must be moved to new_sid"
+        );
+        let new_log_path = chat_log::log_path(&state, new_sid);
+        let new_log = fs::read_to_string(&new_log_path).expect("inherited chat log must exist");
+        assert!(
+            new_log.contains("hello before restart"),
+            "chat log must be inherited across restart: {new_log}"
         );
 
         mgr.shutdown();
         drop(reg);
+        reader_worker.join().ok();
         fs::remove_dir_all(&state).ok();
     }
 }

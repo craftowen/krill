@@ -13,6 +13,7 @@ pub enum AdminTab {
     Mobile,
     Voice,
     Shortcuts,
+    Plugins,
     Updates,
     System,
     /// 내비에 없는 하위 페이지. 프로젝트 메뉴·에이전트 탭에서 연다.
@@ -36,7 +37,7 @@ gpui_kit_assets::icon_assets!(
 );
 
 impl AdminTab {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Appearance,
         Self::Agents,
         Self::Accounts,
@@ -44,6 +45,7 @@ impl AdminTab {
         Self::Mobile,
         Self::Voice,
         Self::Shortcuts,
+        Self::Plugins,
         Self::Updates,
         Self::System,
     ];
@@ -76,6 +78,7 @@ impl AdminTab {
             Self::Project => "admin-tab-project",
             Self::QuickCommands => "admin-tab-quick-commands",
             Self::Shortcuts => "admin-tab-shortcuts",
+            Self::Plugins => "admin-tab-plugins",
             Self::System => "admin-tab-system",
             Self::Updates => "admin-tab-updates",
             Self::Disk => "admin-tab-disk",
@@ -99,6 +102,7 @@ impl AdminTab {
             Self::Project => text::TAB_PROJECT,
             Self::QuickCommands => text::TAB_QUICK_COMMANDS,
             Self::Shortcuts => text::TAB_SHORTCUTS,
+            Self::Plugins => text::TAB_PLUGINS,
             Self::System => text::TAB_SYSTEM,
             Self::Updates => text::TAB_UPDATES,
             Self::Disk => text::TAB_DISK,
@@ -118,6 +122,7 @@ impl AdminTab {
             Self::Project => text::TAB_PROJECT_DESC,
             Self::QuickCommands => text::TAB_QUICK_COMMANDS_DESC,
             Self::Shortcuts => text::SHORTCUTS_DESC,
+            Self::Plugins => text::TAB_PLUGINS_DESC,
             Self::System => text::TAB_SYSTEM_DESC,
             Self::Updates => text::TAB_UPDATES_DESC,
             Self::Disk => text::TAB_DISK_DESC,
@@ -138,7 +143,7 @@ impl AdminTab {
             Self::Appearance => IconName::Palette,
             Self::Accounts => IconName::User,
             Self::Agents => IconName::Bot,
-            Self::Install => IconName::Package,
+            Self::Install | Self::Plugins => IconName::Package,
             Self::Machines => IconName::Monitor,
             Self::Project | Self::QuickCommands => IconName::Cpu,
             Self::Shortcuts => IconName::Keyboard,

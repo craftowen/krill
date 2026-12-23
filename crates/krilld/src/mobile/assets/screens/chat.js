@@ -128,27 +128,30 @@ if (["default", "opus", "sonnet", "haiku", "fable"].includes(stripped))
 return titleWord(stripped);
 return stripped;
 }
+const IMG_RE = /\.(?:png|jpe?g|gif|webp|bmp|svg|avif|heic|heif|ico)(?:[?#].*)?$/i;
+const isImgRef = (p) => M.isImagePath ? M.isImagePath(p) : IMG_RE.test(String(p || ""));
+const decUri = (h) => { const [r, f] = String(h || "").replace(/^file:\/\/(?:localhost)?/i, "").split("#"); let d = r; try { d = decodeURIComponent(r); } catch {} return [d, f && /^L\d+(?:-L?\d+)?/i.test(f) ? `#${f}` : "", d.split(/[\\/]/).filter(Boolean).pop() || d]; };
+const imgAria = (o, l) => `${o?.t ? o.t("View image") : "View image"}: ${l}`;
+function makeImageTrigger(el, src, alt, o) {
+const [d, , base] = decUri(src), l = String(alt || "").trim() || base, b = el("button", undefined, "chat-md-image-trigger"), g = svgIcon("image");
+b.type = "button"; b.setAttribute("title", d); b.setAttribute("aria-label", imgAria(o, l));
+if (g) b.append(g); b.append(el("span", l));
+b.addEventListener("click", () => o?.onImageChip ? o.onImageChip(d, base) : M.openImageViewer ? M.openImageViewer({ path: d, name: base }) : o?.onFileChip?.(d, d));
+return b;
+}
 function makeFileChip(el, rawHref, label, richOpts) {
-const [rawPath, hashPart] = rawHref.replace(/^file:\/\/(?:localhost)?/i, "").split("#");
-let decoded = rawPath;
-try { decoded = decodeURIComponent(rawPath); } catch {}
-const base = decoded.split(/[\\/]/).filter(Boolean).pop() || decoded;
-const lineBadge = hashPart && /^L\d+(?:-L?\d+)?/i.test(hashPart) ? `#${hashPart}` : "";
-const cleanLabel = label && !/^file:\/\//i.test(label) ? (lineBadge && !label.includes("#") ? `${label}${lineBadge}` : label) : `${base}${lineBadge}`;
-const chip = el("span", cleanLabel, "chat-file-chip");
-chip.setAttribute("role", "button");
-chip.setAttribute("title", `${decoded}${lineBadge}`);
+const [decoded, lineBadge, base] = decUri(rawHref), isImg = isImgRef(decoded),
+cleanLabel = label && !/^file:\/\//i.test(label) ? (lineBadge && !label.includes("#") ? `${label}${lineBadge}` : label) : `${base}${lineBadge}`,
+chip = el("span", cleanLabel, isImg ? "chat-file-chip chat-file-chip-image" : "chat-file-chip");
+chip.setAttribute("role", "button"); chip.setAttribute("title", `${decoded}${lineBadge}`);
+if (isImg) { chip.setAttribute("aria-label", imgAria(richOpts, cleanLabel)); const g = svgIcon("image"); if (g) chip.insertBefore(g, chip.children?.[0] || null); }
 chip.tabIndex = 0;
-const copyPath = () => {
-if (richOpts?.onFileChip) { richOpts.onFileChip(`${decoded}${lineBadge}`, decoded); return; }
-try { globalThis.navigator?.clipboard?.writeText?.(`${decoded}${lineBadge}`); } catch {}
-};
-chip.addEventListener("click", copyPath);
-chip.addEventListener("keydown", (e) => {
-if (e.key === "Enter" || e.key === " ") { e.preventDefault(); copyPath(); }
-});
+const act = () => isImg && richOpts?.onImageChip ? richOpts.onImageChip(decoded, base) : richOpts?.onFileChip ? richOpts.onFileChip(`${decoded}${lineBadge}`, decoded) : isImg && M.openImageViewer ? M.openImageViewer({ path: decoded, name: base }) : (() => { try { globalThis.navigator?.clipboard?.writeText?.(`${decoded}${lineBadge}`); } catch {} })();
+chip.addEventListener("click", act);
+chip.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); act(); } });
 return chip;
 }
+const isLocalImgSrc = (s) => /^file:\/\//i.test(s = String(s || "").trim()) || Boolean(s) && !(/^[a-z][a-z0-9+.-]*:/i.test(s) && !/^[a-z]:[\\/]/i.test(s));
 // Build inline formatting with text nodes/elements only; transcript HTML never becomes markup.
 function renderInline(el, parent, text, depth = 0, richOpts = null) {
 if (depth >= 8) {
@@ -156,12 +159,12 @@ parent.append(el("span", text));
 return;
 }
 const tokens =
-/\\([\\`*_~[\]])|(`+)(.*?)\2(?!`)|(\*\*|__|~~|\*)(?=\S)(.+?\S|\S)\4|(?<![A-Za-z0-9_])_(?=\S)(.+?\S|\S)_(?![A-Za-z0-9_])|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|(file:\/\/[^\s<>)\]]+)/gi;
+/\\([\\`*_~[\]])|(`+)(.*?)\2(?!`)|(\*\*|__|~~|\*)(?=\S)(.+?\S|\S)\4|(?<![A-Za-z0-9_])_(?=\S)(.+?\S|\S)_(?![A-Za-z0-9_])|!\[([^\]\n]*)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|(file:\/\/[^\s<>)\]]+)|<(https?:\/\/[^\s<>]+)>|(https?:\/\/[^\s<>"'`\u3000-\u303f\uff00-\uffef]+)/gi;
 let end = 0;
 for (const match of text.matchAll(tokens)) {
 if (match.index > end)
 parent.append(el("span", text.slice(end, match.index)));
-const [, escaped, ticks, code, mark, body, ubody, label, href, bareFile] = match;
+const [, escaped, ticks, code, mark, body, ubody, imgAlt, imgSrc, label, href, bareFile, angleUrl, bareUrl] = match;
 let trailing = "";
 if (escaped) parent.append(el("span", escaped));
 else if (ticks) parent.append(el("code", code, "chat-inline-code"));
@@ -171,6 +174,19 @@ mark === "~~" ? "del" : mark === "**" || mark === "__" ? "strong" : "em",
 node = el(tag);
 renderInline(el, node, ubody ?? body, depth + 1, richOpts);
 parent.append(node);
+} else if (imgSrc !== undefined) {
+if (isLocalImgSrc(imgSrc)) {
+parent.append(makeImageTrigger(el, imgSrc, imgAlt, richOpts));
+} else if (/^https?:\/\//i.test(imgSrc)) {
+const node = el("a");
+node.setAttribute("href", imgSrc);
+node.setAttribute("target", "_blank");
+node.setAttribute("rel", "noopener noreferrer");
+node.append(el("span", imgAlt || imgSrc));
+parent.append(node);
+} else {
+parent.append(el("span", match[0]));
+}
 } else if (bareFile) {
 let cleanHref = bareFile;
 while (cleanHref.length > 7 && /[.,;:!?]$/.test(cleanHref)) {
@@ -179,6 +195,43 @@ cleanHref = cleanHref.slice(0, -1);
 }
 parent.append(makeFileChip(el, cleanHref, "", richOpts));
 if (trailing) parent.append(el("span", trailing));
+} else if (angleUrl || bareUrl) {
+let cleanHref = angleUrl || bareUrl;
+if (bareUrl) {
+while (cleanHref.length > 8) {
+const last = cleanHref.slice(-1);
+if (/[.,;:!?]/.test(last)) {
+trailing = last + trailing;
+cleanHref = cleanHref.slice(0, -1);
+continue;
+}
+if (last === ")" || last === "]" || last === "}" || last === ">") {
+const openChar = last === ")" ? "(" : last === "]" ? "[" : last === "}" ? "{" : "<";
+let openCount = 0;
+let closeCount = 0;
+for (const ch of cleanHref) {
+if (ch === openChar) openCount++;
+else if (ch === last) closeCount++;
+}
+if (closeCount > openCount) {
+trailing = last + trailing;
+cleanHref = cleanHref.slice(0, -1);
+continue;
+}
+}
+break;
+}
+}
+if (/^https?:\/\//i.test(cleanHref)) {
+const node = el("a", cleanHref, "chat-link");
+node.setAttribute("href", cleanHref);
+node.setAttribute("target", "_blank");
+node.setAttribute("rel", "noopener noreferrer");
+parent.append(node);
+if (trailing) parent.append(el("span", trailing));
+} else {
+parent.append(el("span", match[0]));
+}
 } else if (/^(https?:\/\/|mailto:)/i.test(href)) {
 const node = el("a");
 node.setAttribute("href", href);
@@ -195,6 +248,11 @@ if (end < text.length) parent.append(el("span", text.slice(end)));
 }
 const SVG_NS = "http://www.w3.org/2000/svg";
 const CHAT_SVG_SHAPES = {
+image: [
+{ tag: "rect", x: "3", y: "3", width: "18", height: "18", rx: "2", ry: "2" },
+{ tag: "circle", cx: "9", cy: "9", r: "1.5" },
+{ tag: "path", d: "m21 15-5-5L5 21" },
+],
 stop: [{ tag: "rect", x: "6", y: "6", width: "12", height: "12", rx: "2" }],
 textWrap: [
 { tag: "path", d: "m16 16-3 3 3 3" },
@@ -2156,12 +2214,6 @@ choiceList.setAttribute("role", "listbox");
 choiceList.setAttribute("aria-label", t("Commands, skills and files"));
 const box = el("div", undefined, "chat-composer-box"),
 queuedStrip = el("div", undefined, "chat-queued-strip"),
-parallelFollowUpPill = el("div", undefined, "chat-parallel-followup-pill"),
-parallelFollowUpLabel = el("span", "", "chat-parallel-followup-label"),
-parallelFollowUpClear = button("×", () => {
-entry.parallelFollowUp = null;
-syncParallelFollowUpPill();
-}, "ghost small"),
 workingActions = el("div", undefined, "chat-working-actions"),
 queueBtn = button(
 t("Queue"),
@@ -2181,10 +2233,6 @@ fromDraft: true,
 ),
 rateLimitBanner = el("div", undefined, "chat-rate-limit-banner");
 queuedStrip.hidden = true;
-parallelFollowUpPill.hidden = true;
-parallelFollowUpClear.type = "button";
-parallelFollowUpClear.setAttribute("aria-label", t("Cancel"));
-parallelFollowUpPill.append(parallelFollowUpLabel, parallelFollowUpClear);
 workingActions.hidden = true;
 queueBtn.type = "button";
 queueBtn.hidden = true;
@@ -2216,7 +2264,7 @@ sizeInput(true);
 syncWorkingControls();
 },
 });
-box.append(suggestions, statusLine, queuedStrip, parallelFollowUpPill, attachment, input, workingActions, statusRow);
+box.append(suggestions, statusLine, queuedStrip, attachment, input, workingActions, statusRow);
 box.addEventListener("click", (event) => {
 if (!active() || liveQuestion || input.disabled) return;
 const target = event?.target;
@@ -2806,9 +2854,13 @@ sizeInput();
 dispatchPrompt({ text: "/clear", photos: [], steer: false, fromDraft: true });
 return;
 }
+const before = input.value.slice(0, token.start),
+after = input.value.slice(token.end),
+lead = token.start > 0 && !/\s$/.test(before) ? " " : "",
+trail = /^\s/.test(after) ? "" : " ";
 input.selectionStart = token.start;
 input.selectionEnd = token.end;
-insertText(choice.text + " ");
+insertText(lead + choice.text + trail);
 }
 input.setAttribute("aria-controls", choiceList.id);
 input.setAttribute("aria-haspopup", "listbox");
@@ -2986,7 +3038,7 @@ id: item.id,
 group: "models",
 current: isCurrent,
 label:
-isCurrent && matchesStatus && agent === "claude" && status?.model
+isCurrent && matchesStatus && agent === "claude" && status?.model && (!item.label || !/\d/.test(item.label))
 ? fullModel(status.model)
 : label,
 efforts: effortSupported
@@ -3063,7 +3115,7 @@ label: t(EFFORT_LABELS.get(eff) || eff),
 }
 return items;
 }
-function paintModelSheetError(message) {
+function paintModelSheetError(message, restartInfo = null) {
 if (picker?.kind !== "models" || suggestions.hidden) return;
 const items = modelSheetState ? buildModelSheetItems(modelSheetState) : choices;
 paintChoices(items.length ? items : [], message);
@@ -3071,6 +3123,14 @@ for (const child of Array.from(modelDialog.children || [])) {
 if (String(child.className || "").includes("chat-picker-note")) {
 child.className = "danger chat-picker-note";
 }
+}
+if (restartInfo && typeof opts.onRestartBotSession === "function") {
+const btn = button(t("Restart session"), () => {
+closeSuggestions();
+Promise.resolve(opts.onRestartBotSession(restartInfo)).catch(() => {});
+}, "secondary small");
+btn.dataset.restartBotSession = "true";
+modelDialog.append(btn);
 }
 }
 async function applyModel(choice, effort, applyOpts = {}) {
@@ -3242,7 +3302,11 @@ silentSync: true,
 } else if (active() && version === suggestVersion) {
 if (prevSheetState) modelSheetState = prevSheetState;
 queuedEffort = null;
-paintModelSheetError(t(result?.reason || "Model change was not confirmed."));
+const restartInfo =
+result?.restart_required === true && botSession && typeof opts.onRestartBotSession === "function"
+? { requestedModel: result.requested_model || null }
+: null;
+paintModelSheetError(t(result?.reason || "Model change was not confirmed."), restartInfo);
 }
 } catch (error) {
 if (
@@ -3282,6 +3346,9 @@ void applyModel(activeModelChoice, followEffort, { effortOnly: true });
 } else {
 void applyModel(null, followEffort, { modelHint: followModelId, botFallback });
 }
+} else if (!entry.modelPending) {
+if (!disposed) flushQueued();
+ctx.flushOutbox?.();
 }
 }
 }
@@ -3529,14 +3596,28 @@ if (wrapped) pre.dataset.wrapped = "true";
 else delete pre.dataset.wrapped;
 }
 }
+function copyChatPath(target) {
+run(async () => {
+await writeClipboardText(el, t, target);
+if (!disposed) ctx.toast?.(t("Path copied"));
+});
+}
+function openChatImage(path, name) {
+if (!M.openImageViewer) return false;
+const sid = +sessionId;
+const hostId = resolveChatDbScope()?.hostId || (ctx.getConnections?.() || []).find((h) => h?.active)?.id || null;
+M.openImageViewer({ path, name: name || String(path || "").split(/[\\/]/).filter(Boolean).pop() || undefined, sessionId: Number.isSafeInteger(sid) && sid > 0 ? sid : undefined, hostId, rpc: (req) => ctx.rpc(req) });
+return true;
+}
 function richOptsFor(key) {
 return {
 t,
+onImageChip: (path, name) => {
+if (!openChatImage(path, name)) copyChatPath(path || name);
+},
 onFileChip: (label, path) => {
-run(async () => {
-await writeClipboardText(el, t, path || label);
-if (!disposed) ctx.toast?.(t("Path copied"));
-});
+const target = path || label;
+if (!isImgRef(target) || !openChatImage(target)) copyChatPath(target);
 },
 renderCodeWrap: (block, pre) => {
 const wrapKey = `code-wrap:${key}:${block.blockIndex}`,
@@ -3791,8 +3872,7 @@ else sendBtn.textContent = label;
 }
 sendBtn.disabled = stopMode
 ? stopDisabled()
-: !!entry.modelPending ||
-!!liveQuestion ||
+: !!liveQuestion ||
 entry.sending ||
 hasBusyOrErr;
 const showWorkingDraft = working && hasDraft;
@@ -3812,17 +3892,52 @@ queueBtn.disabled = queueDisabled;
 steerBtn.disabled = steerDisabled;
 if (prevWorkingHidden !== workingActions.hidden) syncComposerHeight();
 }
+const outboxScopeKey = () => ctx.outboxScope?.() || null;
+let resolvedBotId = opts.botId || null;
+const outboxTargetKey = () => (resolvedBotId || opts.botId ? `bot:${resolvedBotId || opts.botId}:${sessionId}` : `session:${sessionId}`);
+const unsubOutbox = M.outbox?.onChange?.(() => { if (!disposed) renderQueuedStrip(); });
 function renderQueuedStrip() {
 const items = entry.queuedPrompts || [];
+const outboxItems = M.outbox && outboxScopeKey() ? M.outbox.list(outboxScopeKey(), outboxTargetKey()) : [];
 queuedStrip.replaceChildren();
-queuedStrip.hidden = !items.length;
-if (!items.length) return;
+queuedStrip.hidden = !items.length && !outboxItems.length;
+if (!items.length && !outboxItems.length) return;
 const workingNow = isWorkingSession();
 const sendDisabled =
 entry.sending ||
 !!liveQuestion ||
 !!entry.modelPending ||
 state.connection?.phase !== "ready";
+for (const ob of outboxItems) {
+const row = el("div", undefined, `chat-queued-item outbox-item is-${ob.status}`);
+const copy = el("div", undefined, "outbox-copy");
+const pill = el("span", t(ob.status === "sending" ? "Sending…" : ob.status === "failed" ? "Failed" : "Queued offline"), `bot-status-pill ${ob.status === "failed" ? "blocked" : ob.status === "sending" ? "working" : "unknown"}`);
+const label = el("span", String(ob.text || "").trim(), "chat-queued-label");
+const top = el("div", undefined, "outbox-top");
+top.append(pill, label);
+copy.append(top);
+if (ob.status === "failed" && ob.error) copy.append(el("small", ob.error, "account-error"));
+const rowActions = el("div", undefined, "chat-queued-actions");
+if (ob.status === "failed") {
+rowActions.append(button(t("Retry"), () => M.outbox.retry(ob.id), "ghost small"));
+}
+if (ob.status !== "sending") {
+rowActions.append(button(t("Edit"), () => {
+M.outbox.remove(ob.id);
+entry.draftVersion = (entry.draftVersion || 0) + 1;
+input.value = ob.text || "";
+if (input.value) drafts.set(sessionId, input.value);
+else drafts.delete(sessionId);
+saveDrafts();
+sizeInput();
+updateComposer();
+input.focus?.();
+}, "ghost small"));
+rowActions.append(button(t("Cancel"), () => M.outbox.remove(ob.id), "ghost small"));
+}
+row.append(copy, rowActions);
+queuedStrip.append(row);
+}
 for (const [idx, item] of items.entries()) {
 const firstAtt = item.attachments?.[0] || item.photo,
 row = el("div", undefined, "chat-queued-item"),
@@ -3983,7 +4098,6 @@ Array.isArray(photos) && photos.length ? photos : photo ? [photo] : [];
 if (
 !active() ||
 liveQuestion ||
-entry.modelPending ||
 entry.sending ||
 attList.some((a) => a.status === "pending" || a.status === "error")
 )
@@ -3995,33 +4109,66 @@ text.trim() === "/model" &&
 !attList.length &&
 capability("composer_models")
 ) {
+if (entry.modelPending) return;
 openModelCommand(0, text.length);
 return;
 }
 if (!String(text || "").trim() && !attList.length) return;
-const trimmedText = String(text || "").trim();
-if (
-!steer &&
-fromDraft &&
-entry.parallelFollowUp &&
-trimmedText &&
-!trimmedText.startsWith("/") &&
-!attList.length
-) {
-sendParallelFollowUp(entry.parallelFollowUp.turnId, trimmedText);
+if (entry.modelPending) {
+if (!fromDraft) return;
+if (!(entry.queuedPrompts?.length > 0)) entry.queuePaused = false;
+entry.queuedPrompts ||= [];
+entry.queuedPrompts.push({
+id: ++queueSeq,
+text,
+attachments: attList.slice(),
+photo: attList[0] || null,
+});
+entry.draftVersion = (entry.draftVersion || 0) + 1;
+input.value = "";
+drafts.delete(sessionId);
+saveDrafts();
+if (attList.length) {
+entry.photoVersion++;
+entry.attachments = [];
+syncEntryPhoto();
+}
+closeSuggestions();
+sizeInput();
+updateComposer();
+ctx.toast?.(t("Queued — will send once model change finishes."));
 return;
 }
-const homeBusy =
-state.sessions?.get(sessionId)?.state === "Working" || isWorkingSession();
+const trimmedText = String(text || "").trim();
 if (
-!steer &&
-fromDraft &&
-homeBusy &&
-canUseParallelTurns() &&
+!attList.length &&
 trimmedText &&
-!trimmedText.startsWith("/")
+(state.connection?.phase !== "ready" || state.cached) &&
+M.outbox &&
+outboxScopeKey()
 ) {
-sendParallelTurn(text, attList);
+try {
+M.outbox.enqueue({
+scopeKey: outboxScopeKey(),
+hostId: ctx.activeHostId?.() || "",
+deviceId: ctx.activeDeviceId?.() || "",
+kind: "chat_prompt",
+targetKey: outboxTargetKey(),
+botId: resolvedBotId || opts.botId || null,
+sessionId,
+text,
+});
+entry.draftVersion = (entry.draftVersion || 0) + 1;
+input.value = "";
+drafts.delete(sessionId);
+saveDrafts();
+closeSuggestions();
+sizeInput();
+updateComposer();
+ctx.toast?.(t("Queued offline — will send when reconnected."));
+} catch (err) {
+ctx.error?.(err);
+}
 return;
 }
 const hadLive = !!entry.live;
@@ -4821,878 +4968,8 @@ floatLiveCard = liveCard;
 floatRateBanner = rateLimitBanner;
 resize?.observe(liveCard);
 resize?.observe(rateLimitBanner);
-const jobsStrip = el("section", undefined, "chat-jobs-strip");
-jobsStrip.hidden = true;
-let botItemsList = Array.isArray(opts.getBotItems?.()) ? opts.getBotItems() : [];
-let resolvedBotId = opts.botId || null;
-let jobsExpanded = false;
-let inlineActionIdx = 0;
-let inlineCardNode = null;
-let nextChipsNode = null;
-let botItemsFetchedAt = 0;
-const itemActionBusy = new Set();
-const canSend = () => !disposed && !state.cached && state.connection?.phase === "ready";
-const parallelTurnsBox = el("div", undefined, "chat-parallel-turns");
-parallelTurnsBox.hidden = true;
-let parallelPollTimer = null;
-let parallelPollInFlight = false;
-let parallelSeq = 0;
-const parallelActionBusy = new Set();
-function clearParallelPollTimer() {
-if (parallelPollTimer) {
-clearTimeout(parallelPollTimer);
-parallelPollTimer = null;
-}
-}
-function isParallelActiveStatus(st) {
-return st === "starting" || st === "running";
-}
-function isUnsupportedParallelErr(err) {
-const msg = String(err?.message || err || "").toLowerCase();
-return (
-msg.includes("unknown variant") ||
-msg.includes("invalid") ||
-msg.includes("unsupported") ||
-msg.includes("deserialize")
-);
-}
-function canUseParallelTurns() {
-const bid = resolvedBotId || opts.botId;
-if (!bid || entry.parallelUnsupported) return false;
-const isHome =
-typeof opts.isHomeSession === "function"
-? Boolean(opts.isHomeSession())
-: Boolean(entry.isBotHome);
-if (!isHome) return false;
-const enabled =
-typeof opts.parallelTurnsEnabled === "function"
-? Boolean(opts.parallelTurnsEnabled())
-: entry.parallelTurnsEnabled !== false;
-return enabled;
-}
-function syncParallelFollowUpPill() {
-const fu = entry.parallelFollowUp;
-parallelFollowUpPill.hidden = !fu;
-if (fu) {
-parallelFollowUpLabel.textContent = `${t("Follow up")}: ${fu.preview || fu.turnId}`;
-}
-syncComposerHeight();
-}
-function mergeServerParallelTurns(serverTurns) {
-const incoming = Array.isArray(serverTurns) ? serverTurns : [];
-const optimistic = (Array.isArray(entry.parallelTurns) ? entry.parallelTurns : []).filter(
-(pt) => String(pt?.turn_id || "").startsWith("pending-pt-"),
-);
-entry.parallelTurns = [...incoming, ...optimistic];
-}
-function scheduleParallelPoll() {
-clearParallelPollTimer();
-if (disposed || !visible) return;
-const hasActive = (entry.parallelTurns || []).some((pt) =>
-isParallelActiveStatus(pt?.status),
-);
-if (!hasActive) return;
-parallelPollTimer = setTimeout(() => {
-parallelPollTimer = null;
-pollParallelTurns();
-}, 2000);
-}
-function pollParallelTurns() {
-const bid = resolvedBotId || opts.botId;
-if (disposed || !visible || !bid || !canSend() || parallelPollInFlight) return;
-parallelPollInFlight = true;
-Promise.resolve(
-ctx.rpc({
-action: "bots.chat.parallel_turns",
-bot_id: bid,
-home_session_id: sessionId,
-include_finished: true,
-}),
-)
-.then((res) => {
-if (disposed) return;
-if (Array.isArray(res?.parallel_turns)) {
-mergeServerParallelTurns(res.parallel_turns);
-syncParallelTurns();
-}
-})
-.catch((err) => {
-if (isUnsupportedParallelErr(err)) entry.parallelUnsupported = true;
-})
-.finally(() => {
-parallelPollInFlight = false;
-if (!disposed) scheduleParallelPoll();
-});
-}
-function cancelParallelTurn(turnId) {
-const bid = resolvedBotId || opts.botId;
-if (!bid || !turnId || parallelActionBusy.has(turnId)) return;
-if (String(turnId).startsWith("pending-pt-")) {
-entry.parallelTurns = (entry.parallelTurns || []).filter((t) => t.turn_id !== turnId);
-syncParallelTurns();
-return;
-}
-parallelActionBusy.add(turnId);
-syncParallelTurns();
-Promise.resolve(
-ctx.rpc({ action: "bots.chat.parallel_cancel", bot_id: bid, turn_id: turnId }),
-)
-.then((res) => {
-if (disposed) return;
-if (res?.parallel_turn) {
-entry.parallelTurns = (entry.parallelTurns || []).map((t) =>
-t.turn_id === res.parallel_turn.turn_id ? res.parallel_turn : t,
-);
-syncParallelTurns();
-}
-})
-.catch((err) => {
-if (!disposed) ctx.toast?.(err?.message || t("Request failed"));
-})
-.finally(() => {
-parallelActionBusy.delete(turnId);
-if (!disposed) syncParallelTurns();
-});
-}
-function sendParallelTurn(rawText, attList) {
-const trimmed = String(rawText || "").trim();
-if (!trimmed && !attList.length) return;
-const photoAtts = attList.filter((a) => !isFileAttachment(a));
-const fileAtts = attList.filter((a) => isFileAttachment(a));
-const tempId = `pending-pt-${++parallelSeq}`;
-const nowMs = Date.now();
-const preview = trimmed.replace(/\s+/g, " ").slice(0, 72);
-entry.parallelTurns ||= [];
-entry.parallelTurns.push({
-turn_id: tempId,
-bot_id: resolvedBotId || opts.botId,
-home_session_id: sessionId,
-worker_session_id: null,
-prompt: trimmed,
-reply_to_preview: preview,
-status: "starting",
-reply_text: null,
-error: null,
-warm_start: false,
-started_at_ms: nowMs,
-updated_at_ms: nowMs,
-});
-entry.draftVersion = (entry.draftVersion || 0) + 1;
-input.value = "";
-drafts.delete(sessionId);
-saveDrafts();
-if (attList.length) {
-entry.photoVersion++;
-entry.attachments = [];
-syncEntryPhoto();
-}
-closeSuggestions();
-sizeInput();
-followLatest({ preserveHistory: true });
-syncParallelTurns();
-updateComposer();
-pinLatestSoon();
-const photoFields =
-photoAtts.length > 1
-? { photos: photoAtts.map((a) => a.prepared) }
-: photoAtts.length === 1
-? { photo: photoAtts[0].prepared }
-: {};
-const attachmentFields = fileAtts.length
-? { attachments: fileAtts.map((a) => a.prepared.attachmentId) }
-: {};
-Promise.resolve(
-ctx.rpc({
-action: "prompt",
-session: sessionId,
-text: rawText,
-mode: "parallel",
-...photoFields,
-...attachmentFields,
-}),
-)
-.then((res) => {
-if (disposed) return;
-if (res?.parallel_turn) {
-entry.parallelTurns = (entry.parallelTurns || []).map((t) =>
-t.turn_id === tempId ? res.parallel_turn : t,
-);
-syncParallelTurns();
-scheduleParallelPoll();
-pinLatestSoon();
-} else {
-entry.parallelTurns = (entry.parallelTurns || []).filter((t) => t.turn_id !== tempId);
-syncParallelTurns();
-}
-})
-.catch((err) => {
-if (disposed) return;
-entry.parallelTurns = (entry.parallelTurns || []).filter((t) => t.turn_id !== tempId);
-syncParallelTurns();
-if (isUnsupportedParallelErr(err)) {
-entry.parallelUnsupported = true;
-entry.queuedPrompts ||= [];
-entry.queuedPrompts.push({
-id: ++queueSeq,
-text: rawText,
-attachments: attList.slice(),
-photo: attList[0] || null,
-});
-updateComposer();
-} else {
-ctx.toast?.(err?.message || t("Request failed"));
-}
-});
-}
-function sendParallelFollowUp(turnId, trimmedPrompt) {
-const bid = resolvedBotId || opts.botId;
-if (!bid || !turnId || !trimmedPrompt) return;
-entry.parallelFollowUp = null;
-syncParallelFollowUpPill();
-entry.draftVersion = (entry.draftVersion || 0) + 1;
-input.value = "";
-drafts.delete(sessionId);
-saveDrafts();
-closeSuggestions();
-sizeInput();
-parallelActionBusy.add(turnId);
-const nowMs = Date.now();
-entry.parallelTurns = (entry.parallelTurns || []).map((pt) =>
-pt.turn_id === turnId
-? {
-...pt,
-prompt: trimmedPrompt,
-reply_to_preview: trimmedPrompt.replace(/\s+/g, " ").slice(0, 72),
-status: "running",
-reply_text: null,
-error: null,
-started_at_ms: nowMs,
-updated_at_ms: nowMs,
-}
-: pt,
-);
-syncParallelTurns();
-updateComposer();
-pinLatestSoon();
-Promise.resolve(
-ctx.rpc({
-action: "bots.chat.parallel_followup",
-bot_id: bid,
-turn_id: turnId,
-prompt: trimmedPrompt,
-}),
-)
-.then((res) => {
-if (disposed) return;
-if (res?.parallel_turn) {
-const updated = res.parallel_turn;
-const exists = (entry.parallelTurns || []).some((pt) => pt.turn_id === updated.turn_id);
-entry.parallelTurns = exists
-? (entry.parallelTurns || []).map((pt) =>
-pt.turn_id === updated.turn_id ? updated : pt,
-)
-: [...(entry.parallelTurns || []), updated];
-syncParallelTurns();
-scheduleParallelPoll();
-pinLatestSoon();
-}
-})
-.catch((err) => {
-if (!disposed) {
-ctx.toast?.(err?.message || t("Request failed"));
-pollParallelTurns();
-}
-})
-.finally(() => {
-parallelActionBusy.delete(turnId);
-if (!disposed) syncParallelTurns();
-});
-}
-function syncParallelTurns() {
-const turns = Array.isArray(entry.parallelTurns) ? entry.parallelTurns : [];
-parallelTurnsBox.replaceChildren();
-if (!turns.length) {
-parallelTurnsBox.hidden = true;
-if (parallelTurnsBox.parentElement === feed) parallelTurnsBox.remove();
-clearParallelPollTimer();
-return;
-}
-parallelTurnsBox.hidden = false;
-for (const turn of turns) {
-const row = el("div", undefined, "chat-parallel-entry");
-row.dataset.turnId = String(turn.turn_id || "");
-const userWrap = el("div", undefined, "chat-parallel-user");
-const userMeta = el("div", undefined, "chat-parallel-user-meta");
-userMeta.append(el("span", t("Parallel"), "chat-parallel-badge"));
-if (turn.warm_start) {
-userMeta.append(el("span", t("Warm"), "chat-parallel-badge is-warm"));
-}
-userWrap.append(userMeta, el("p", String(turn.prompt || ""), "chat-parallel-user-text"));
-const activeTurn = isParallelActiveStatus(turn.status);
-const cardCls = activeTurn
-? "chat-parallel-card is-active"
-: turn.status === "done"
-? "chat-parallel-card is-done"
-: turn.status === "failed"
-? "chat-parallel-card is-failed"
-: "chat-parallel-card is-canceled";
-const card = el("section", undefined, cardCls);
-const head = el("div", undefined, "chat-parallel-head");
-const quote = el(
-"span",
-`\u21AA ${String(turn.reply_to_preview || turn.prompt || "").trim()}`,
-"chat-parallel-quote",
-);
-const statusText =
-turn.status === "starting"
-? t("Starting worker…")
-: turn.status === "running"
-? t("Working in parallel")
-: turn.status === "done"
-? t("Done")
-: turn.status === "failed"
-? t("Failed")
-: t("Canceled");
-head.append(quote, el("span", statusText, "chat-parallel-status"));
-const replyText = String(turn.reply_text || "").trim();
-let bodyNode;
-if (replyText) {
-bodyNode = el("p", replyText, "chat-parallel-body");
-} else if (turn.status === "failed") {
-bodyNode = el(
-"p",
-String(turn.error || t("Failed")),
-"chat-parallel-body is-error",
-);
-} else if (activeTurn) {
-bodyNode = el(
-"p",
-t("Running in parallel alongside Home"),
-"chat-parallel-body muted",
-);
-} else if (turn.status === "canceled") {
-bodyNode = el("p", t("Canceled"), "chat-parallel-body muted");
-} else {
-bodyNode = el("p", t("Parallel turn completed."), "chat-parallel-body muted");
-}
-const actions = el("div", undefined, "chat-parallel-actions");
-const busy = parallelActionBusy.has(turn.turn_id);
-if (activeTurn) {
-const cancelBtn = button(
-t("Cancel"),
-() => cancelParallelTurn(turn.turn_id),
-"ghost small danger",
-);
-cancelBtn.disabled = busy;
-actions.append(cancelBtn);
-} else if (!String(turn.turn_id || "").startsWith("pending-pt-")) {
-const fuBtn = button(
-t("Follow up"),
-() => {
-entry.parallelFollowUp = {
-turnId: turn.turn_id,
-preview: String(turn.reply_to_preview || turn.prompt || "").trim(),
-};
-syncParallelFollowUpPill();
-try {
-input.focus();
-} catch {}
-},
-"ghost small",
-);
-fuBtn.disabled = busy;
-actions.append(fuBtn);
-}
-card.append(head, bodyNode, actions);
-row.append(userWrap, card);
-parallelTurnsBox.append(row);
-}
-if (parallelTurnsBox.parentElement !== feed) {
-feed.append(parallelTurnsBox);
-resize?.observe(parallelTurnsBox);
-} else if (feed.lastElementChild !== parallelTurnsBox) {
-feed.append(parallelTurnsBox);
-}
-scheduleParallelPoll();
-}
-function openBotItemsForChat() {
-const now = Date.now();
-const rank = { needs_you: 0, working: 1, waiting: 2, planned: 3 };
-return (Array.isArray(botItemsList) ? botItemsList : [])
-.filter((it) => {
-if (!it || !(it.status in rank)) return false;
-const until = Number(it.snoozed_until_ms || 0);
-return !(until > now);
-})
-.sort(
-(a, b) =>
-rank[a.status] - rank[b.status] ||
-Number(b.last_activity_at_ms || 0) - Number(a.last_activity_at_ms || 0) ||
-Number(b.number || 0) - Number(a.number || 0),
-);
-}
-function activeDispatchesForChat() {
-const orch = state.snapshot?.orchestration;
-if (!orch || !Array.isArray(orch.runs) || !Array.isArray(orch.dispatches)) return [];
-const runIds = new Set(
-orch.runs
-.filter((r) => Number(r.coordinator_session_id) === Number(sessionId))
-.map((r) => r.id),
-);
-if (!runIds.size) return [];
-return orch.dispatches.filter((d) => runIds.has(d.run_id) && d.status === "active");
-}
-function cleanWorkerSummaryText(raw) {
-const text = String(raw || "").trim();
-if (!text) return "";
-const m = /^Worker\s+'[^']+'\s+(finished|failed):\s*(.+)$/is.exec(text);
-if (!m) return text;
-const body = m[2].trim();
-return body || text;
-}
-function latestBotItemSummary(item) {
-const evs = Array.isArray(item?.events) ? item.events : [];
-for (let i = evs.length - 1; i >= 0; i--) {
-const txt = String(evs[i]?.text || "").trim();
-if (!txt || /^status\s*(?:->|:)/i.test(txt)) continue;
-const clean = cleanWorkerSummaryText(txt);
-return clean.length > 360 ? `${clean.slice(0, 359)}…` : clean;
-}
-const fb = cleanWorkerSummaryText(item?.description || item?.done_means || "");
-return fb.length > 360 ? `${fb.slice(0, 359)}…` : fb;
-}
-function prefillForBotItem(item) {
-const title = String(item?.title || "").trim();
-const shortTitle = title.length > 44 ? `${title.slice(0, 43)}…` : title;
-if (jobsExpanded) {
-jobsExpanded = false;
-renderActiveJobsStrip();
-}
-insertText(`[#${item.number} ${shortTitle}] `);
-input?.focus?.();
-}
-function applyUpdatedBotItem(updated) {
-if (!updated?.uid) return;
-const next = Array.isArray(botItemsList) ? botItemsList.slice() : [];
-const idx = next.findIndex((it) => it.uid === updated.uid);
-if (idx >= 0) next[idx] = updated;
-else next.unshift(updated);
-botItemsList = next;
-opts.onBotItemUpdated?.(updated);
-syncJobsAndActionCards();
-syncParallelTurns();
-syncParallelFollowUpPill();
-}
-async function mutateBotItem(item, payload, toastMsg) {
-if (!item?.uid || itemActionBusy.has(item.uid) || !canSend()) return;
-itemActionBusy.add(item.uid);
-syncJobsAndActionCards();
-syncParallelTurns();
-syncParallelFollowUpPill();
-try {
-const res = await ctx.rpc(payload);
-if (res?.item) applyUpdatedBotItem(res.item);
-if (toastMsg) ctx.toast?.(toastMsg);
-} catch (err) {
-ctx.toast?.(String(err?.message || err || t("Request failed")), "error");
-} finally {
-itemActionBusy.delete(item.uid);
-if (!disposed) syncJobsAndActionCards();
-syncParallelTurns();
-syncParallelFollowUpPill();
-}
-}
-async function fetchBotItemsIfStandalone() {
-if (opts.getBotItems || !resolvedBotId || !canSend()) return;
-if (Date.now() - botItemsFetchedAt < 15000) return;
-botItemsFetchedAt = Date.now();
-try {
-const res = await ctx.rpc({
-action: "bots.items",
-bot_id: resolvedBotId,
-include_closed: false,
-include_snoozed: false,
-capabilities: ["item_waiting"],
-});
-if (!disposed && Array.isArray(res?.items)) {
-botItemsList = res.items;
-syncJobsAndActionCards();
-syncParallelTurns();
-syncParallelFollowUpPill();
-}
-} catch {}
-}
-function setJobsDrawerOpen(nextOpen) {
-const want = Boolean(nextOpen);
-if (jobsExpanded === want) return;
-jobsExpanded = want;
-renderActiveJobsStrip();
-}
-function renderActiveJobsStrip() {
-const openItems = openBotItemsForChat();
-const dispatches = activeDispatchesForChat();
-const total = openItems.length + dispatches.length;
-jobsStrip.replaceChildren();
-if (!total) {
-jobsExpanded = false;
-jobsStrip.hidden = true;
-jobsStrip.classList?.remove?.("is-open");
-return;
-}
-jobsStrip.hidden = false;
-jobsStrip.classList?.toggle?.("is-open", jobsExpanded);
-const needsCnt = openItems.filter((it) => it.status === "needs_you").length;
-const summaryLbl =
-total === 1 ? t("1 active job") : t("{0} active jobs", total);
-if (!jobsExpanded) {
-const tabBtn = button(
-"",
-() => setJobsDrawerOpen(true),
-`chat-jobs-tab chat-jobs-toggle${needsCnt > 0 ? " is-needs" : ""}`,
-);
-tabBtn.type = "button";
-tabBtn.setAttribute("aria-expanded", "false");
-tabBtn.setAttribute("aria-label", summaryLbl);
-tabBtn.setAttribute("title", summaryLbl);
-const dot = el(
-"span",
-undefined,
-`status-dot ${needsCnt > 0 ? "waiting" : "working"}`,
-);
-dot.setAttribute("aria-hidden", "true");
-const cnt = el("span", total > 99 ? "99+" : String(total), "chat-jobs-tab-count");
-tabBtn.append(dot, cnt);
-jobsStrip.append(tabBtn);
-return;
-}
-const backdrop = el("div", undefined, "chat-jobs-backdrop");
-backdrop.addEventListener("click", () => setJobsDrawerOpen(false));
-const drawer = el("aside", undefined, "chat-jobs-drawer");
-drawer.setAttribute("role", "dialog");
-drawer.setAttribute("aria-label", summaryLbl);
-let drawerTouch = null;
-drawer.addEventListener(
-"touchstart",
-(ev) => {
-const pt = ev?.touches?.[0];
-drawerTouch = pt ? { x: pt.clientX, y: pt.clientY } : null;
-},
-{ passive: true },
-);
-drawer.addEventListener(
-"touchend",
-(ev) => {
-const pt = ev?.changedTouches?.[0];
-if (!drawerTouch || !pt) return;
-const dx = pt.clientX - drawerTouch.x;
-const dy = pt.clientY - drawerTouch.y;
-drawerTouch = null;
-if (dx > 48 && Math.abs(dx) > Math.abs(dy) * 1.4) setJobsDrawerOpen(false);
-},
-{ passive: true },
-);
-const head = el("div", undefined, "chat-jobs-drawer-head");
-const dot = el(
-"span",
-undefined,
-`status-dot ${needsCnt > 0 ? "waiting" : "working"}`,
-);
-dot.setAttribute("aria-hidden", "true");
-const closeBtn = button(
-"×",
-() => setJobsDrawerOpen(false),
-"ghost small chat-jobs-toggle chat-jobs-close",
-);
-closeBtn.type = "button";
-closeBtn.setAttribute("aria-expanded", "true");
-closeBtn.setAttribute("aria-label", t("Close"));
-head.append(dot, el("strong", summaryLbl, "chat-jobs-summary"), closeBtn);
-const list = el("div", undefined, "chat-jobs-drawer-list");
-for (const it of openItems.slice(0, 12)) {
-const row = el("div", undefined, `chat-jobs-row${it.status === "needs_you" ? " is-needs" : ""}`);
-const info = el("div", undefined, "chat-jobs-row-info");
-info.append(el("span", `#${it.number} ${it.title || ""}`, "chat-jobs-row-title"));
-const statusLbl = t(it.status) || it.status;
-const metaText = it.waiting_reason
-? `${statusLbl} · ${it.waiting_reason}`
-: statusLbl;
-info.append(el("span", metaText, "chat-jobs-row-meta muted"));
-const acts = el("div", undefined, "chat-jobs-row-actions");
-const busy = itemActionBusy.has(it.uid);
-const fuBtn = button(t("Follow up"), () => prefillForBotItem(it), "ghost small");
-fuBtn.type = "button";
-fuBtn.disabled = busy;
-const doneBtn = button(
-t("Done"),
-() =>
-mutateBotItem(
-it,
-{ action: "bots.item.update", item_id: it.uid, status: "done" },
-t("Marked #{0} done", it.number),
-),
-"secondary small",
-);
-doneBtn.type = "button";
-doneBtn.disabled = busy;
-acts.append(fuBtn, doneBtn);
-row.append(info, acts);
-list.append(row);
-}
-for (const d of dispatches.slice(0, 6)) {
-const row = el("div", undefined, "chat-jobs-row is-worker");
-const info = el("div", undefined, "chat-jobs-row-info");
-info.append(el("span", d.worker_name || d.id, "chat-jobs-row-title"));
-info.append(el("span", d.agent || "worker", "chat-jobs-row-meta muted"));
-row.append(info);
-list.append(row);
-}
-drawer.append(head, list);
-if (typeof opts.onOpenBotPanel === "function") {
-const manageBtn = button(
-t("Manage all tasks"),
-() => {
-setJobsDrawerOpen(false);
-opts.onOpenBotPanel();
-},
-"secondary chat-jobs-manage-btn",
-);
-manageBtn.type = "button";
-drawer.append(manageBtn);
-}
-jobsStrip.append(backdrop, drawer);
-}
-function syncInlineActionCards() {
-if (inlineCardNode) {
-resize?.unobserve?.(inlineCardNode);
-inlineCardNode.remove();
-inlineCardNode = null;
-}
-const needsItems = openBotItemsForChat().filter((it) => it.status === "needs_you");
-if (!needsItems.length) return;
-const total = needsItems.length;
-const idx = ((inlineActionIdx % total) + total) % total;
-inlineActionIdx = idx;
-const item = needsItems[idx];
-const busy = itemActionBusy.has(item.uid);
-const waiting = M.botsUi?.waitingQuestion?.(item) || null;
-const decNodes =
-typeof M.botsUi?.buildDecisionNodes === "function"
-? M.botsUi.buildDecisionNodes(ctx, t, {
-item,
-disabled: busy,
-ready: canSend,
-onSubmitAnswer: async (answerPayload) => {
-await mutateBotItem(item, {
-action: "bots.item.answer",
-item_id: item.uid,
-...answerPayload,
-});
-},
-onRerender: () => syncInlineActionCards(),
-})
-: [];
-const isDecision = Boolean(waiting || decNodes.length);
-const card = el(
-"article",
-undefined,
-`chat-card chat-action-card ${isDecision ? "is-decision" : "is-completion"}`,
-);
-card.dataset.itemUid = item.uid;
-const head = el("div", undefined, "chat-action-head");
-head.append(
-el("span", t(isDecision ? "Decision needed" : "Confirm done"), "chat-action-badge"),
-el("span", `#${item.number} ${item.title || ""}`, "chat-action-title"),
-);
-if (total > 1) {
-const nav = el("div", undefined, "chat-action-nav");
-const prev = button(
-"‹",
-() => {
-inlineActionIdx = (idx - 1 + total) % total;
-syncInlineActionCards();
-},
-"ghost small",
-);
-prev.type = "button";
-const next = button(
-"›",
-() => {
-inlineActionIdx = (idx + 1) % total;
-syncInlineActionCards();
-},
-"ghost small",
-);
-next.type = "button";
-nav.append(prev, el("span", `${idx + 1}/${total}`, "chat-action-step muted"), next);
-head.append(nav);
-}
-card.append(head);
-if (isDecision) {
-for (const n of decNodes) card.append(n);
-const foot = el("div", undefined, "chat-action-btns");
-const replyBtn = button(t("Reply in chat"), () => prefillForBotItem(item), "ghost small");
-replyBtn.type = "button";
-replyBtn.disabled = busy;
-const doneBtn = button(
-t("Mark done"),
-() =>
-mutateBotItem(
-item,
-{ action: "bots.item.update", item_id: item.uid, status: "done" },
-t("Marked #{0} done", item.number),
-),
-"ghost small",
-);
-doneBtn.type = "button";
-doneBtn.disabled = busy;
-foot.append(replyBtn, doneBtn);
-card.append(foot);
-} else {
-const summary = latestBotItemSummary(item);
-if (summary) card.append(el("p", summary, "chat-action-summary muted"));
-const btns = el("div", undefined, "chat-action-btns");
-const doneBtn = button(
-t("Mark done"),
-() =>
-mutateBotItem(
-item,
-{ action: "bots.item.update", item_id: item.uid, status: "done" },
-t("Marked #{0} done", item.number),
-),
-"primary small",
-);
-doneBtn.type = "button";
-doneBtn.disabled = busy;
-const changesBtn = button(
-t("Request changes"),
-() => prefillForBotItem(item),
-"secondary small",
-);
-changesBtn.type = "button";
-changesBtn.disabled = busy;
-const snoozeBtn = button(
-t("Snooze 4h"),
-() =>
-mutateBotItem(
-item,
-{
-action: "bots.item.update",
-item_id: item.uid,
-snoozed_until_ms: { set: Date.now() + 4 * 3600 * 1000 },
-},
-t("Snoozed #{0} for 4h", item.number),
-),
-"ghost small",
-);
-snoozeBtn.type = "button";
-snoozeBtn.disabled = busy;
-btns.append(doneBtn, changesBtn, snoozeBtn);
-card.append(btns);
-}
-const anchorBefore =
-(fallbackPermCard?.parentElement === feed ? fallbackPermCard : null) ||
-(optimisticCard?.parentElement === feed ? optimisticCard : null);
-if (anchorBefore) feed.insertBefore(card, anchorBefore);
-else feed.append(card);
-resize?.observe?.(card);
-inlineCardNode = card;
-}
-function syncNextActionChips() {
-if (nextChipsNode) {
-resize?.unobserve?.(nextChipsNode);
-nextChipsNode.remove();
-nextChipsNode = null;
-}
-if (isWorkingSession() || liveQuestion || !entry.items.length) return;
-let latestAssistant = null;
-for (let i = entry.items.length - 1; i >= 0; i--) {
-const it = entry.items[i];
-if (it.kind === "assistant" && !isPureQuietAssistant(it)) {
-latestAssistant = it;
-break;
-}
-if (it.kind === "user") break;
-}
-if (!latestAssistant) return;
-const { chips } = extractChatSuggestions(latestAssistant.text);
-if (!chips.length) return;
-const wrap = el("div", undefined, "chat-next-chips");
-wrap.setAttribute("role", "group");
-wrap.setAttribute("aria-label", t("Next actions"));
-for (const promptText of chips) {
-const chip = button(
-promptText,
-() => {
-if (!active() || !canSend()) return;
-dispatchPrompt({ text: promptText, photos: [], steer: false, fromDraft: false });
-},
-"secondary small chat-next-chip",
-);
-chip.type = "button";
-wrap.append(chip);
-}
-const anchorBefore =
-(inlineCardNode?.parentElement === feed ? inlineCardNode : null) ||
-(fallbackPermCard?.parentElement === feed ? fallbackPermCard : null) ||
-(optimisticCard?.parentElement === feed ? optimisticCard : null);
-if (anchorBefore) feed.insertBefore(wrap, anchorBefore);
-else feed.append(wrap);
-resize?.observe?.(wrap);
-nextChipsNode = wrap;
-}
-function syncJobsAndActionCards() {
-renderActiveJobsStrip();
-syncInlineActionCards();
-syncNextActionChips();
-}
-shell.append(history, pollStatus, searchBar, feed, skeleton, streamingDots, processToggleBtn, jumpBtn, liveCard, rateLimitBanner, composer, jobsStrip, actionsDialog);
+shell.append(history, pollStatus, searchBar, feed, skeleton, streamingDots, processToggleBtn, jumpBtn, liveCard, rateLimitBanner, composer, actionsDialog);
 root.replaceChildren(shell);
-let edgeSwipeStart = null;
-shell.addEventListener?.(
-"touchstart",
-(ev) => {
-if (jobsExpanded) return;
-const pt = ev?.touches?.[0];
-if (!pt) return;
-const rightEdge = shell.getBoundingClientRect?.().right || globalThis.innerWidth || 0;
-if (rightEdge > 0 && rightEdge - pt.clientX <= 28) {
-edgeSwipeStart = { x: pt.clientX, y: pt.clientY };
-} else {
-edgeSwipeStart = null;
-}
-},
-{ passive: true, signal: ctx.signal },
-);
-shell.addEventListener?.(
-"touchend",
-(ev) => {
-if (!edgeSwipeStart || jobsExpanded) {
-edgeSwipeStart = null;
-return;
-}
-const pt = ev?.changedTouches?.[0];
-const dx = pt ? pt.clientX - edgeSwipeStart.x : 0;
-const dy = pt ? pt.clientY - edgeSwipeStart.y : 0;
-edgeSwipeStart = null;
-if (
-dx < -36 &&
-Math.abs(dx) > Math.abs(dy) * 1.4 &&
-openBotItemsForChat().length + activeDispatchesForChat().length > 0
-) {
-setJobsDrawerOpen(true);
-}
-},
-{ passive: true, signal: ctx.signal },
-);
-if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
-document.addEventListener(
-"keydown",
-(ev) => {
-if (ev?.key === "Escape" && jobsExpanded) setJobsDrawerOpen(false);
-},
-{ signal: ctx.signal },
-);
-}
 // Only a complete live terminal screen supplies an answer target. Historical cards stay inert.
 let liveQuestion = null,
 activeQuestionKey = null,
@@ -6525,9 +5802,6 @@ if (!node) continue;
 const cls = String(node.className || "");
 if (
 cls.includes("chat-bot-note") ||
-cls.includes("chat-action-card") ||
-cls.includes("chat-next-chips") ||
-cls.includes("chat-parallel-turns") ||
 cls.includes("chat-unread-divider") ||
 cls.includes("chat-empty") ||
 cls.includes("chat-optimistic") ||
@@ -7131,9 +6405,6 @@ syncLiveCardVisibility();
 syncOptimistic();
 if (incremental && ((entry.botNotes && entry.botNotes.length) || botNoteCards.size))
 syncBotNotes();
-syncJobsAndActionCards();
-syncParallelTurns();
-syncParallelFollowUpPill();
 skeleton.hidden = !(
 !entry.loaded &&
 !entry.items.length &&
@@ -7205,12 +6476,21 @@ const attRow = el("div", undefined, "chat-user-attachments");
 let imgNum = 0;
 for (const rawPath of attPaths) {
 const base = rawPath.split(/[\\/]/).filter(Boolean).pop() || rawPath,
-isImg = /\.(?:png|jpe?g|gif|webp|bmp|heic|heif|svg)$/i.test(base),
+isImg = isImgRef(base),
 isMobileHashImg = isImg && /^mobile-[0-9a-f]{24,}\.[a-z0-9]+$/i.test(base),
 label = isImg ? (isMobileHashImg ? t("Photo #{0}", ++imgNum) : `#${++imgNum} ${base}`) : base,
-chip = el("span", label, "chat-file-chip chat-user-attachment-chip");
+chip = el(isImg ? "button" : "span", label, isImg ? "chat-file-chip chat-user-attachment-chip chat-file-chip-image" : "chat-file-chip chat-user-attachment-chip");
 chip.setAttribute("title", rawPath);
 chip.dataset.attachmentPath = rawPath;
+if (isImg) {
+chip.type = "button";
+chip.setAttribute("aria-label", imgAria(richOpts, label));
+const glyph = svgIcon("image");
+if (glyph) chip.insertBefore(glyph, chip.children?.[0] || null);
+chip.addEventListener("click", () => {
+if (!openChatImage(rawPath, base)) copyChatPath(rawPath);
+});
+}
 attRow.append(chip);
 }
 bubble.append(attRow);
@@ -8250,7 +7530,6 @@ if (firstUnread) entry.unreadFromId ||= firstUnread.id;
 }
 if (typeof res.bot_id === "string" && res.bot_id) {
 resolvedBotId = res.bot_id;
-fetchBotItemsIfStandalone();
 }
 if (typeof res.next_offset === "number") entry.offset = res.next_offset;
 if (fromPush && subscribed) {
@@ -8818,12 +8097,7 @@ pollNow,
 refreshStatus,
 setQuestion,
 openQuestion,
-setBotItems(nextItems) {
-botItemsList = Array.isArray(nextItems) ? nextItems : [];
-if (!disposed) syncJobsAndActionCards();
-syncParallelTurns();
-syncParallelFollowUpPill();
-},
+setBotItems(_nextItems) {},
 setVisible(next) {
 const changed = visible !== !!next;
 visible = !!next;
@@ -8842,9 +8116,6 @@ pollQueued = true;
 if (picker && picker.scope !== scope()) closeSuggestions();
 updateStatus();
 updateComposer();
-syncJobsAndActionCards();
-syncParallelTurns();
-syncParallelFollowUpPill();
 syncChatSubscription();
 pollNow(); refreshStatus();
 },
@@ -8860,6 +8131,7 @@ closeSuggestions();
 discovery.clear();
 discovering.clear();
 disposed = true;
+unsubOutbox?.();
 pushHandlers.delete(handlePush);
 if (subscribed) {
 subscribed = false;
@@ -8895,7 +8167,6 @@ clearCopiedCode();
 clearTimeout(pollTimer);
 clearTimeout(appliedTimer);
 clearTimeout(stopCooldownTimer);
-clearParallelPollTimer();
 clearRunElapsedTimer();
 clearStatusRetry();
 clearProgrammaticScroll();

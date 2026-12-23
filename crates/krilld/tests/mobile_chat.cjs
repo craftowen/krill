@@ -219,6 +219,7 @@ function fixture(options = {}) {
     getBotModel: options.getBotModel,
     loadBotModels: options.loadBotModels,
     onPickBotModel: options.onPickBotModel,
+    onRestartBotSession: options.onRestartBotSession,
     onSessionSwitch: options.onSessionSwitch,
     onSendExited: options.onSendExited,
     getQuestion: options.getQuestion,
@@ -1636,7 +1637,8 @@ async function composerDiscovery() {
     "Model",
     "pending request is not a model change",
   );
-  assert.equal(model.find("primary composer-send").disabled, true);
+  assert.equal(model.find("primary composer-send").disabled, false);
+  assert.equal(model.find("composer-pill").disabled, true);
   assert.equal(model.find("chat-input").value, "unsent draft");
   changing.resolve({ applied: false, reason: "Native composer busy" });
   await flush();
@@ -1951,21 +1953,24 @@ async function composerRaces() {
     await flush();
     const token = f.entry.modelPending;
     assert(token);
-    assert.equal(f.find("primary composer-send").disabled, true);
+    assert.equal(f.find("primary composer-send").disabled, false);
+    assert.equal(modelButton(f).disabled, true);
     f.remount();
     await flush();
     f.input("newer unsent draft");
     assert.equal(f.entry.modelPending, token);
     assert.equal(
       f.find("primary composer-send").disabled,
-      true,
-      "pending model operation locks remounted Send",
+      false,
+      "Send remains tappable during modelPending so prompts queue instead of being dropped",
     );
     assert.equal(modelButton(f).disabled, true);
     f.submit();
     modelButton(f).action();
     await flush();
     assert(!f.calls.some((q) => q.action === "prompt"));
+    assert.equal(f.entry.queuedPrompts.length, 1);
+    assert.equal(f.entry.queuedPrompts[0].text, "newer unsent draft");
     assert.equal(f.calls.filter((q) => q.action === "set_model").length, 1);
     assert.equal(
       f.calls.filter((q) => q.action === "composer_models").length,
@@ -1977,8 +1982,18 @@ async function composerRaces() {
     assert.equal(f.entry.modelPending, null);
     assert.equal(f.find("primary composer-send").disabled, false);
     assert.equal(f.find("composer-model-name").textContent, applied ? "Model B" : "Model A");
-    assert.equal(f.find("chat-input").value, "newer unsent draft");
-    assert.equal(f.state.drafts.get(7), "newer unsent draft");
+    assert.equal(f.find("chat-input").value, "");
+    assert.equal(f.state.drafts.get(7), undefined);
+    // Session default state is "Waiting", so queued prompt waits until session is idle ("Done").
+    assert.equal(f.entry.queuedPrompts.length, 1);
+    f.state.sessions.get(7).state = "Done";
+    f.update();
+    await flush();
+    assert.equal(
+      f.calls.filter((q) => q.action === "prompt" && q.text === "newer unsent draft").length,
+      1,
+      "queued prompt auto-flushes once modelPending clears and session is idle",
+    );
     f.dispose();
   }
   const changed = fixture({ capabilities });
@@ -2047,7 +2062,7 @@ async function composerRaces() {
     "old host completion cannot release the new host lock",
   );
   assert.equal(host.entry.model.id, "a");
-  assert.equal(host.find("primary composer-send").disabled, true);
+  assert.equal(modelButton(host).disabled, true);
   assert.equal(host.state.drafts.get(7), "new host draft");
   assert.equal(oldEntry.modelPending, null);
   newSet.resolve({ applied: true, model: "b" });
@@ -10228,204 +10243,424 @@ async function unboundEmptyAndVisibilityTransitions() {
       });
       await flush();
 
-      // 1) Suggestion directives are stripped from assistant bubble and rendered as tap-to-send chips.
+      // Orca parity: suggestion HTML comments are stripped from bubbles, and no removed chips / jobs drawer / action cards / parallel turns render.
       const assistantCard = f.root.descendants().find((n) => n.className === "chat-card chat-assistant");
       assert(assistantCard && !assistantCard.textContent.includes("suggestion:"), "suggestion HTML comments must be stripped from bubble");
-      const chips = f.root.descendants().filter((n) => n.tag === "button" && String(n.className).includes("chat-next-chip"));
-      assert.equal(chips.length, 2, "must render 2 follow-up next-action chips");
-      await chips[0].action();
-      await flush();
-      assert(
-        f.calls.some((c) => c.action === "prompt" && c.text === "Run live verify"),
-        "tapping next-action chip dispatches follow-up prompt",
-      );
-
-      // 2) Active Jobs stay hidden behind a right-edge slide tab by default, expand into right drawer on demand, and dismiss cleanly.
-      const jobsStrip = f.root.descendants().find((n) => String(n.className).includes("chat-jobs-strip"));
-      assert(jobsStrip && !jobsStrip.hidden, "Active Jobs overlay must be active with open items and worker");
-      assert(!jobsStrip.descendants().find((n) => String(n.className).includes("chat-jobs-bar")), "top jobs bar must not clutter chat viewport");
-      assert(!jobsStrip.descendants().find((n) => String(n.className).includes("chat-jobs-drawer")), "jobs drawer starts collapsed by default");
-      const toggle = jobsStrip.descendants().find((n) => String(n.className).includes("chat-jobs-tab"));
-      assert(toggle && toggle.textContent.includes("3"), "right-edge slide tab shows active job count");
-      await toggle.action();
-      await flush();
-      const drawer = jobsStrip.descendants().find((n) => String(n.className).includes("chat-jobs-drawer"));
-      assert(drawer, "tapping right-edge slide tab opens Active Jobs right drawer");
-      assert(drawer.textContent.includes("fix-auth"), "Active Jobs drawer includes active worker dispatch");
-      const closeDrawerBtn = drawer.descendants().find((n) => String(n.className).includes("chat-jobs-close"));
-      assert(closeDrawerBtn, "Active Jobs drawer exposes close button");
-      await closeDrawerBtn.action();
-      await flush();
-      assert(!jobsStrip.descendants().find((n) => String(n.className).includes("chat-jobs-drawer")), "closing drawer returns to minimal chat");
-
-      // 3) Inline Decision Card renders and dispatches bots.item.answer.
-      const decCard = f.root.descendants().find((n) => String(n.className).includes("chat-action-card is-decision"));
-      assert(decCard, "must render inline Decision Card for needs_you item with decision");
-      const shipBtn = decCard.descendants().find((n) => n.tag === "button" && n.textContent === "Ship now");
-      await shipBtn.action();
-      await flush();
-      assert(
-        f.calls.some((c) => c.action === "bots.item.answer" && c.item_id === "item-dec-1" && c.option_index === 0),
-        "clicking inline decision button calls bots.item.answer",
-      );
-
-      // 4) Inline Completion Confirm Card renders for plain needs_you item (no decisions) and handles Mark done / Request changes.
-      currentItems = [
-        {
-          uid: "item-comp-3",
-          number: 17,
-          title: "Optimize PWA",
-          status: "needs_you",
-          last_activity_at_ms: 3000,
-          events: [
-            {
-              id: 60,
-              kind: "commented",
-              actor: { type: "bot", bot_id: "krill" },
-              text: "Worker 'pwa-opt' finished: IndexedDB cache verified",
-              decisions: [],
-            },
-          ],
-        },
-      ];
-      f.setBotItems(currentItems);
-      await flush();
-      const compCard = f.root.descendants().find((n) => String(n.className).includes("chat-action-card is-completion"));
-      assert(compCard, "must render inline Completion Confirm Card for plain needs_you item");
-      assert(compCard.textContent.includes("IndexedDB cache verified"));
-      const reqChangesBtn = compCard.descendants().find((n) => n.tag === "button" && n.textContent === "추가 수정");
-      await reqChangesBtn.action();
-      await flush();
-      const textarea = f.root.descendants().find((n) => n.tag === "textarea");
-      assert(textarea.value.includes("[#17 Optimize PWA]"), "Request changes prefills composer with item tag");
-      const markDoneBtn = compCard.descendants().find((n) => n.tag === "button" && n.textContent === "완료 처리");
-      await markDoneBtn.action();
-      await flush();
-      assert(
-        f.calls.some((c) => c.action === "bots.item.update" && c.item_id === "item-comp-3" && c.status === "done"),
-        "Mark done calls bots.item.update with status done",
-      );
-      assert(updatedItems.length >= 2, "onBotItemUpdated notified for both inline mutations");
+      assert.equal(f.root.descendants().filter((n) => String(n.className).includes("chat-next-chip")).length, 0, "clickable follow-up chips must not render");
+      assert(!f.root.descendants().find((n) => String(n.className).includes("chat-jobs-strip")), "right-edge jobs drawer must not render");
+      assert(!f.root.descendants().find((n) => String(n.className).includes("chat-action-card")), "inline action cards must not render");
+      assert(!f.root.descendants().find((n) => String(n.className).includes("chat-parallel-turns")), "pinned-bottom parallel turns must not render");
+      assert(!f.calls.some((c) => c.action === "bots.chat.parallel_turns"), "must not poll removed parallel turns");
       f.dispose();
-      console.log("PASS mobile inline action cards (decision + completion confirm), Active Jobs Strip, and next-action chips");
+      console.log("PASS mobile Orca parity: suggestion comments stripped, no follow-up chips / jobs drawer / action cards / parallel turns");
     }
 
-    // Inline Parallel Turns on busy personal bot Home chat: non-blocking send, reply_to card, Cancel, Follow-up pill, and N-1 fallback.
+    // Bug 6 + Bug 7 regressions:
+    // (a) Send while modelPending queues into queuedPrompts (never dropped, never concurrent) and auto-flushes after set_model resolves + triggers flushOutbox.
     {
-      let parallelTurns = [];
-      let unsupported = false;
-      const fp = fixture({
-        lang: "ko",
-        session: { id: 7, agent: "claude", cwd: "/repo", state: "Working" },
-        botSession: true,
-        botId: "krill",
-        isHomeSession: () => true,
-        parallelTurnsEnabled: () => true,
+      const setModelGate = deferred();
+      const events = [];
+      let flushOutboxCalls = 0;
+      const toasts = [];
+      const fQ = fixture({
+        capabilities: { chat_composer: true, composer_models: true, model_set: true },
+        session: { id: 7, agent: "agy", state: "Done", cwd: "/work" },
         handler: async (req) => {
-          if (req.action === "chat_poll") {
+          if (req.action === "chat_poll") return { bound: true, agent: "agy", generation: "g1", items: [], next_offset: 0 };
+          if (req.action === "chat_composer") return { agent: "agy", supported: true, model: "gemini-4-argon", effort: "high", effort_supported: true };
+          if (req.action === "composer_models") {
             return {
-              generation: "g-pt",
-              agent: "claude",
-              bound: true,
-              page_start: 0,
-              next_offset: 1,
-              session_state: "Working",
-              bot_id: "krill",
-              is_bot_home: true,
-              parallel_turns_enabled: true,
-              parallel_turns: parallelTurns,
-              items: [{ id: "u0", kind: "user", text: "긴 리팩토링 작업해줘" }],
+              supported: true,
+              current: "gemini-4-argon",
+              items: [
+                { id: "gemini-4-argon", label: "Gemini 4 Argon", efforts: ["low", "high"] },
+                { id: "gemini-4-neon", label: "Gemini 4 Neon", efforts: ["high"] },
+              ],
             };
           }
-          if (req.action === "prompt" && req.mode === "parallel") {
-            if (unsupported) throw Error("unknown variant `parallel`");
-            const turn = {
-              turn_id: "pt-1",
-              bot_id: "krill",
-              home_session_id: 7,
-              worker_session_id: 99,
-              prompt: req.text,
-              reply_to_preview: req.text,
-              status: "running",
-              reply_text: "음악을 재생 중입니다.",
-              error: null,
-              warm_start: true,
-              started_at_ms: 1000,
-              updated_at_ms: 1500,
-            };
-            parallelTurns = [turn];
-            return { sent: true, parallel_turn: turn };
+          if (req.action === "set_model") {
+            events.push("set_model:start");
+            const res = await setModelGate.promise;
+            events.push("set_model:end");
+            return res;
           }
-          if (req.action === "bots.chat.parallel_cancel") {
-            parallelTurns = parallelTurns.map((t) =>
-              t.turn_id === req.turn_id ? { ...t, status: "canceled" } : t,
-            );
-            return { ok: true, parallel_turn: parallelTurns[0] };
-          }
-          if (req.action === "bots.chat.parallel_followup") {
-            const next = {
-              ...parallelTurns[0],
-              prompt: req.prompt,
-              reply_to_preview: req.prompt,
-              status: "running",
-              reply_text: "볼륨을 낮췄습니다.",
-            };
-            parallelTurns = [next];
-            return { ok: true, parallel_turn: next };
+          if (req.action === "prompt") {
+            events.push(`prompt:${req.text}`);
+            return { sent: true };
           }
           return { ok: true };
         },
       });
+      fQ.ctx.toast = (msg) => toasts.push(msg);
+      fQ.ctx.flushOutbox = () => { flushOutboxCalls++; };
       await flush();
 
-      // 1) Sending while Home is Working dispatches mode:"parallel" instead of queueing.
-      fp.input("음악 틀어줘");
-      fp.submit();
+      // Open model picker and trigger set_model (in flight).
+      fQ.find("composer-pill").action();
       await flush();
-      assert.equal(fp.entry.queuedPrompts?.length || 0, 0, "busy Home parallel submit bypasses queuedPrompts");
-      assert(
-        fp.calls.some((c) => c.action === "prompt" && c.mode === "parallel" && c.text === "음악 틀어줘"),
-        "sends prompt with mode: parallel",
-      );
-      const ptBox = fp.find("chat-parallel-turns");
-      assert(ptBox && !ptBox.hidden, "renders .chat-parallel-turns inline");
-      assert(ptBox.textContent.includes("음악 틀어줘"), "shows prompt & reply_to preview");
-      assert(ptBox.textContent.includes("즉시 시작"), "shows warm-start badge");
-      assert(ptBox.textContent.includes("음악을 재생 중입니다."), "shows live reply preview");
+      const neonOpt = fQ
+        .find("chat-composer-options")
+        .descendants()
+        .find((n) => n.attrs?.role === "option" && n.textContent.includes("Gemini 4 Neon"));
+      assert(neonOpt, "model option rendered");
+      neonOpt.action();
+      await flush();
+      assert(fQ.entry.modelPending, "modelPending active while set_model in flight");
 
-      // 2) Cancel active parallel turn -> status becomes canceled and Follow up button appears.
-      const cancelBtn = ptBox.descendants().find((n) => n.tag === "button" && n.textContent === "취소");
-      assert(cancelBtn, "active parallel turn exposes Cancel button");
-      await cancelBtn.action();
+      // Dismiss picker locally (e.g. remount or user closes after picking) and send a prompt while modelPending.
+      fQ.remount();
       await flush();
-      assert(
-        fp.calls.some((c) => c.action === "bots.chat.parallel_cancel" && c.turn_id === "pt-1"),
-        "Cancel dispatches bots.chat.parallel_cancel",
-      );
-      const fuBtn = ptBox.descendants().find((n) => n.tag === "button" && n.textContent === "이어서");
-      assert(fuBtn, "finished/canceled parallel turn exposes Follow up button");
-      await fuBtn.action();
+      fQ.ctx.toast = (msg) => toasts.push(msg);
+      fQ.ctx.flushOutbox = () => { flushOutboxCalls++; };
+      fQ.input("대표님한테 슬랙 디엠으로 보고해줘");
+      assert.equal(fQ.find("primary composer-send").disabled, false, "Send stays tappable during modelPending");
+      fQ.submit();
       await flush();
-      const fuPill = fp.find("chat-parallel-followup-pill");
-      assert(fuPill && !fuPill.hidden, "clicking Follow up shows reply-target pill above composer");
-      fp.input("볼륨 낮춰줘");
-      fp.submit();
-      await flush();
-      assert(
-        fp.calls.some((c) => c.action === "bots.chat.parallel_followup" && c.turn_id === "pt-1" && c.prompt === "볼륨 낮춰줘"),
-        "submitting with follow-up pill sends bots.chat.parallel_followup",
-      );
-      assert.equal(fuPill.hidden, true, "follow-up pill clears after send");
 
-      // 3) N-1 unsupported daemon falls back gracefully to queuedPrompts without dropping user text.
-      unsupported = true;
-      fp.input("레거시 폴백 메시지");
-      fp.submit();
+      assert.equal(fQ.find("chat-input").value, "", "input cleared immediately upon queueing");
+      assert.equal(fQ.entry.queuedPrompts.length, 1, "prompt queued while modelPending");
+      assert.equal(fQ.entry.queuedPrompts[0].text, "대표님한테 슬랙 디엠으로 보고해줘");
+      assert.equal(fQ.find("chat-queued-strip").hidden, false, "queued strip shown immediately");
+      assert(
+        toasts.some((m) => m === "Queued — will send once model change finishes."),
+        `expected queued toast, got ${JSON.stringify(toasts)}`,
+      );
+      assert.deepEqual(events, ["set_model:start"], "prompt MUST NOT run concurrently with set_model");
+
+      // Bare `/model` during modelPending must NOT be queued as a prompt.
+      fQ.input("/model");
+      fQ.submit();
       await flush();
-      assert.equal(fp.entry.queuedPrompts?.length || 0, 1, "unsupported daemon falls back to queuedPrompts");
-      assert.equal(fp.entry.queuedPrompts[0].text, "레거시 폴백 메시지");
-      fp.dispose();
-      console.log("PASS mobile inline parallel turns: busy Home non-blocking send, reply_to card, Cancel, Follow-up pill, and N-1 queue fallback");
+      assert.equal(fQ.entry.queuedPrompts.length, 1, "bare /model is not queued as a prompt");
+
+      // Verify Korean translation exists in i18n.js.
+      const i18nSrc = fs.readFileSync(path.join(__dirname, "../src/mobile/assets/i18n.js"), "utf8");
+      assert(
+        i18nSrc.includes('"Queued — will send once model change finishes.": "모델 변경이 끝나면 자동으로 전송됩니다."'),
+        "Korean i18n translation present for modelPending queued toast",
+      );
+
+      // Resolve set_model -> queued prompt auto-flushes strictly AFTER set_model ends and triggers flushOutbox.
+      setModelGate.resolve({ applied: true, model: "gemini-4-neon", label: "Gemini 4 Neon", effort: "high" });
+      await flush();
+      await flush();
+      assert.equal(fQ.entry.modelPending, null);
+      assert.equal(fQ.entry.queuedPrompts.length, 0, "queued prompt drained automatically");
+      assert.deepEqual(
+        events,
+        ["set_model:start", "set_model:end", "prompt:대표님한테 슬랙 디엠으로 보고해줘"],
+        "prompt fires strictly after set_model finishes",
+      );
+      assert(flushOutboxCalls >= 1, "applyModel finally triggers ctx.flushOutbox");
+      fQ.dispose();
+    }
+
+    // (b) selectChoice spacing edge cases: no double spaces before leading whitespace, leading space after non-whitespace.
+    {
+      const fSp = fixture({
+        capabilities: { command_catalog: true, mention_files: true },
+        session: { id: 7, agent: "agy", state: "Done", cwd: "/work" },
+        handler: async (req) => {
+          if (req.action === "command_catalog") {
+            return { items: [{ name: "help", text: "/help", kind: "Command" }] };
+          }
+          if (req.action === "mention_files") {
+            return { items: [{ path: "src/app.js" }], truncated: false };
+          }
+          return { bound: true, agent: "agy", items: [], next_offset: 0 };
+        },
+      });
+      await flush();
+
+      // Case 1: inserting before existing leading whitespace must NOT produce double space.
+      const ta = fSp.find("chat-input");
+      ta.value = "/he world";
+      ta.selectionStart = ta.selectionEnd = 3;
+      ta.dispatchEvent(new Event("input"));
+      await flush();
+      const helpOpt = fSp
+        .find("chat-composer-options")
+        .descendants()
+        .find((n) => n.attrs?.role === "option" && n.textContent.includes("/help"));
+      assert(helpOpt, "command option present");
+      helpOpt.action();
+      await flush();
+      assert.equal(ta.value, "/help world", "no double space when followed by whitespace");
+
+      const drainSuggestTimers = () => {
+        for (const [id, fn] of [...fSp.timers]) {
+          if (id === 1) continue;
+          fSp.timers.delete(id);
+          fn();
+        }
+      };
+
+      // Case 2: file mention before existing leading whitespace must NOT produce double space.
+      ta.value = "check @src next";
+      ta.selectionStart = ta.selectionEnd = 10;
+      ta.dispatchEvent(new Event("input"));
+      drainSuggestTimers();
+      await flush();
+      const fileOpt = fSp
+        .find("chat-composer-options")
+        .descendants()
+        .find((n) => n.attrs?.role === "option" && n.textContent.includes("src/app.js"));
+      assert(fileOpt, "file mention option present");
+      fileOpt.action();
+      await flush();
+      assert.equal(
+        ta.value,
+        'check "src/app.js" next',
+        "inserts file mention without creating double trailing space before whitespace",
+      );
+
+      // Case 3: file mention at end of input adds trailing space.
+      ta.value = "read @src";
+      ta.selectionStart = ta.selectionEnd = 9;
+      ta.dispatchEvent(new Event("input"));
+      drainSuggestTimers();
+      await flush();
+      const fileOpt2 = fSp
+        .find("chat-composer-options")
+        .descendants()
+        .find((n) => n.attrs?.role === "option" && n.textContent.includes("src/app.js"));
+      assert(fileOpt2, "second file mention option present");
+      fileOpt2.action();
+      await flush();
+      assert.equal(ta.value, 'read "src/app.js" ', "ensures trailing space at EOL");
+
+      // Case 4: file mention right before non-whitespace adds separating trailing space.
+      ta.value = "read @srcnext";
+      ta.selectionStart = ta.selectionEnd = 9;
+      ta.dispatchEvent(new Event("input"));
+      drainSuggestTimers();
+      await flush();
+      const fileOpt3 = fSp
+        .find("chat-composer-options")
+        .descendants()
+        .find((n) => n.attrs?.role === "option" && n.textContent.includes("src/app.js"));
+      assert(fileOpt3, "third file mention option present");
+      fileOpt3.action();
+      await flush();
+      assert.equal(
+        ta.value,
+        'read "src/app.js" next',
+        "adds separating space before non-whitespace tail",
+      );
+
+      // Also verify chat.js preserves the non-whitespace leading-space guard in selectChoice.
+      const chatSrc = fs.readFileSync(path.join(__dirname, "../src/mobile/assets/screens/chat.js"), "utf8");
+      assert(
+        chatSrc.includes('lead = token.start > 0 && !/\\s$/.test(before) ? " " : ""'),
+        "selectChoice guards leading space when token.start > 0 after non-whitespace",
+      );
+      fSp.dispose();
+    }
+
+    // (c) M.outbox drain respects entry.modelPending (defers while modelPending, drains once cleared, does not block other sessions).
+    {
+      const storageSrc = fs.readFileSync(path.join(__dirname, "../src/mobile/assets/storage.js"), "utf8");
+      const appSrc = fs.readFileSync(path.join(__dirname, "../src/mobile/assets/app.js"), "utf8");
+      assert(appSrc.includes("flushOutbox:typeof flushActiveOutbox==='function'?flushActiveOutbox:undefined"), "app.js exposes flushOutbox on ctx");
+      assert(appSrc.includes("isOutboxSessionModelPending"), "app.js checks modelPending before outbox drain");
+
+      // Exercise storage.js M.createOutbox().nextReady(scopeKey, skip) + flushOutboxEntry contract directly.
+      const storeMap = new Map();
+      const sandbox = {
+        KrillMobile: {},
+        localStorage: {
+          getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+          setItem: (k, v) => storeMap.set(k, String(v)),
+          removeItem: (k) => storeMap.delete(k),
+        },
+        JSON,
+        Date,
+        Map,
+        Set,
+        Array,
+        Object,
+        Number,
+        String,
+        Boolean,
+        Error,
+        TextEncoder,
+      };
+      sandbox.globalThis = sandbox;
+      vm.runInNewContext(storageSrc, sandbox, { filename: "storage.js" });
+      const outbox = sandbox.KrillMobile.createOutbox();
+      const scopeKey = JSON.stringify(["host-1", "dev-1"]);
+      const chatCache = new Map([
+        [7, { modelPending: { scope: "s7" } }],
+        [8, { modelPending: null }],
+      ]);
+      outbox.enqueue({
+        scopeKey,
+        hostId: "host-1",
+        deviceId: "dev-1",
+        kind: "chat_prompt",
+        targetKey: "session:7",
+        sessionId: 7,
+        text: "held for session 7",
+      });
+      outbox.enqueue({
+        scopeKey,
+        hostId: "host-1",
+        deviceId: "dev-1",
+        kind: "chat_prompt",
+        targetKey: "session:8",
+        sessionId: 8,
+        text: "ready for session 8",
+      });
+
+      const sent = [];
+      const flushWithModelGuard = async () => {
+        while (true) {
+          const item = outbox.nextReady(
+            scopeKey,
+            (e) => e.kind === "chat_prompt" && Boolean(chatCache.get(Number(e.sessionId))?.modelPending),
+          );
+          if (!item) break;
+          outbox.update(item.id, { status: "sending", error: null });
+          sent.push({ sessionId: item.sessionId, text: item.text });
+          outbox.remove(item.id);
+        }
+      };
+
+      await flushWithModelGuard();
+      assert.deepEqual(
+        sent,
+        [{ sessionId: 8, text: "ready for session 8" }],
+        "session 7 outbox item deferred while modelPending; session 8 still drains",
+      );
+      assert.equal(outbox.list(scopeKey, "session:7").length, 1, "session 7 item stays queued");
+
+      // Clear modelPending on session 7 and trigger flushOutbox -> drains immediately.
+      chatCache.get(7).modelPending = null;
+      await flushWithModelGuard();
+      assert.deepEqual(sent, [
+        { sessionId: 8, text: "ready for session 8" },
+        { sessionId: 7, text: "held for session 7" },
+      ]);
+      assert.equal(outbox.list(scopeKey, "session:7").length, 0, "session 7 outbox drained once modelPending cleared");
+
+      // Claude Opus 5.6 regression: live session on claude-opus-5-5 preserves "Opus 5.6" label and allows switching to Opus 5.6.
+      let opus56Current = "claude-opus-5-5";
+      const opus56View = fixture({
+        capabilities: { chat_composer: true, composer_models: true, model_set: true },
+        handler: async (req) => {
+          if (req.action === "chat_composer")
+            return {
+              agent: "claude",
+              model: "claude-opus-5-5",
+              model_label: "Opus 5.5",
+              effort: "xhigh",
+              effort_supported: true,
+              efforts: ["low", "medium", "high", "xhigh", "max"],
+              models: [],
+            };
+          if (req.action === "composer_models")
+            return {
+              supported: true,
+              current: opus56Current,
+              items: [
+                { id: "default", label: "Default (recommended)" },
+                { id: "opus", label: "Opus 5.6", efforts: ["low", "medium", "high", "xhigh", "max"], default_effort: "medium" },
+                { id: "sonnet", label: "Sonnet 5.6", efforts: ["low", "medium", "high", "xhigh", "max"], default_effort: "medium" },
+                { id: "claude-opus-5-5", label: "Opus 5.5", efforts: ["low", "medium", "high", "max"] },
+              ],
+            };
+          if (req.action === "set_model") {
+            opus56Current = req.model;
+            return { applied: true, supported: true, model: req.model, label: "Opus 5.6" };
+          }
+          return { generation: "g-opus56", agent: "claude", bound: true, items: [], next_offset: 0 };
+        },
+      });
+      await flush();
+      opus56View.find("composer-pill").action();
+      await flush();
+      const opus56Options = opus56View
+        .find("chat-composer-suggestions")
+        .descendants()
+        .filter((n) => n.attrs?.role === "option");
+      const opus56Chip = opus56Options.find((n) => n.descendants().some((c) => c.textContent === "Opus 5.6"));
+      const opus55Chip = opus56Options.find((n) => n.descendants().some((c) => c.textContent === "Opus 5.5"));
+      assert(opus56Chip, "Opus 5.6 option preserved and not overwritten by live claude-opus-5-5");
+      assert(opus55Chip, "Running Opus 5.5 option listed alongside Opus 5.6");
+      assert.notEqual(opus56Chip.attrs["aria-current"], "true", "Opus 5.6 starts unchecked while Opus 5.5 is active");
+      assert.equal(opus55Chip.attrs["aria-current"], "true", "Running Opus 5.5 is marked current");
+      opus56Chip.click();
+      await flush();
+      assert.equal(
+        opus56View.calls.findLast((c) => c.action === "set_model")?.model,
+        "opus",
+        "tapping Opus 5.6 sends set_model with opus",
+      );
+      // Even when current==="opus" while lagging status.model is still "claude-opus-5-5", versioned "Opus 5.6" label is preserved.
+      opus56View.find("composer-pill").action();
+      await flush();
+      opus56View.find("composer-pill").action();
+      await flush();
+      const reopenedOpus56 = opus56View
+        .find("chat-composer-suggestions")
+        .descendants()
+        .filter((n) => n.attrs?.role === "option")
+        .find((n) => n.descendants().some((c) => c.textContent === "Opus 5.6"));
+      assert(reopenedOpus56, "versioned Opus 5.6 label is never overwritten by lagging status.model claude-opus-5-5");
+      opus56View.dispose();
+
+      // Restart-required model switch on bot chat renders one-click Restart session button.
+      let restartPayload = null;
+      const restartView = fixture({
+        capabilities: { hybrid_chat: true, chat_composer: true, composer_models: true, model_set: true, bots_session_restart: true },
+        botSession: true,
+        onRestartBotSession: (info) => {
+          restartPayload = info;
+        },
+        handler: async (req) => {
+          if (req.action === "chat_composer")
+            return { agent: "claude", model: "claude-opus-5-5", model_label: "Opus 5.5", effort: "high", effort_supported: true, efforts: ["low", "medium", "high", "xhigh", "max"], models: [] };
+          if (req.action === "composer_models")
+            return {
+              supported: true,
+              current: "claude-opus-5-5",
+              items: [
+                { id: "opus", label: "Opus 5.6", efforts: ["low", "medium", "high", "xhigh", "max"] },
+                { id: "claude-opus-5-5", label: "Opus 5.5", efforts: ["low", "medium", "high", "max"] },
+              ],
+            };
+          if (req.action === "set_model")
+            return {
+              applied: false,
+              supported: true,
+              restart_required: true,
+              requested_model: req.model,
+              reason: "This running Claude session is still on Opus 5.5. Restart the session to switch to Opus 5.6.",
+            };
+          return { generation: "g-restart", agent: "claude", bound: true, items: [], next_offset: 0 };
+        },
+      });
+      await flush();
+      restartView.find("composer-pill").action();
+      await flush();
+      const restartOpt = restartView
+        .find("chat-composer-suggestions")
+        .descendants()
+        .find((n) => n.attrs?.role === "option" && n.descendants().some((c) => c.textContent === "Opus 5.6"));
+      assert(restartOpt, "Opus 5.6 option present for restart-required test");
+      restartOpt.click();
+      await flush();
+      const restartBtn = restartView
+        .find("chat-composer-suggestions")
+        .descendants()
+        .find((n) => n.dataset?.restartBotSession === "true");
+      assert(restartBtn, "restart-required bot model error renders one-click Restart session button");
+      restartBtn.click();
+      await flush();
+      assert.deepEqual({ ...restartPayload }, { requestedModel: "opus" }, "Restart session button forwards requested_model");
+      restartView.dispose();
+
+      console.log("PASS Bug 6+7 regressions: modelPending Send queueing/auto-flush, selectChoice spacing, and outbox modelPending deferral");
     }
   }
 }

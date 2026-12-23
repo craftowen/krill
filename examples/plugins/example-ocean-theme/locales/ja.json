@@ -1,0 +1,15 @@
+{
+  "locale": "ja",
+  "strings": {
+    "settings.TAB_APPEARANCE": "外観",
+    "settings.TAB_PLUGINS": "プラグイン",
+    "settings.TAB_PLUGINS_DESC": "コミュニティのテーマ、翻訳、ショートカット、クイックコマンド、スキルプラグインを管理します。",
+    "settings.PLUGINS_MASTER_TITLE": "プラグインシステム",
+    "settings.PLUGINS_INSTALL_TITLE": "プラグインをインストール",
+    "settings.PLUGINS_INSPECT_BTN": "確認する",
+    "settings.PLUGINS_RELOAD_BTN": "再読み込み",
+    "settings.PLUGINS_LANG_PACK_TITLE": "プラグイン言語パック",
+    "settings.THEME": "テーマ",
+    "settings.LANGUAGE": "言語"
+  }
+}

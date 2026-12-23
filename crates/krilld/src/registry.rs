@@ -79,6 +79,16 @@ const SIGHUP: i32 = libc::SIGHUP;
 /// holder 프로토콜 값(POSIX 번호). Windows holder는 아직 없다(Phase 3).
 #[cfg(windows)]
 const SIGHUP: i32 = 1;
+/// Graceful bot-restart fallback kill signal when `Terminate` does not exit within budget.
+#[cfg(unix)]
+const SIGKILL: i32 = libc::SIGKILL;
+/// holder 프로토콜 값(POSIX 번호). Windows holder는 아직 없다(Phase 3).
+#[cfg(windows)]
+const SIGKILL: i32 = 9;
+/// Time to wait for a live bot session to flush its transcript and exit on restart.
+const BOT_RESTART_TERMINATE_WAIT: Duration = Duration::from_secs(3);
+/// Additional time to wait after escalating to `SIGKILL` on a stuck bot session.
+const BOT_RESTART_FORCE_KILL_WAIT: Duration = Duration::from_millis(500);
 /// Operation-not-supported errno translated identically across macOS/Linux/Windows by `control::wire_errno`.
 #[cfg(unix)]
 const UNSUPPORTED_ERRNO: i32 = libc::EOPNOTSUPP;
@@ -199,6 +209,8 @@ struct State {
     exited: HashMap<SessionId, i32>,
     /// 닫기를 요청받은 세션. `Exited`가 오면 바로 지운다.
     closing: HashSet<SessionId>,
+    /// 대화 보존 재시작 중인 봇 세션. `Exited`가 와도 메타데이터와 봇 바인딩을 보존한다.
+    restarting: HashSet<SessionId>,
     /// 명시적 `Close`로 닫힌 세션. 재부팅 소실 세션과 구분해 `Cold`·`Resume` 부활을 막는다.
     closed: HashSet<SessionId>,
     /// 이미 `Resume`으로 새 세션에 인계된 옛 세션. 중복 `Resume`이 빈 로그인 셸을 또 띄우지 않게 한다.
@@ -329,6 +341,7 @@ pub struct Registry {
     mobile: OnceLock<Arc<crate::mobile::gateway::Gateway>>,
     self_ref: OnceLock<std::sync::Weak<Self>>,
     bots: OnceLock<Arc<crate::bots::BotsManager>>,
+    plugins: OnceLock<Arc<crate::plugins::PluginsManager>>,
     bots_boot_started: OnceLock<()>,
     worker_boot_started: OnceLock<()>,
     voice: OnceLock<Arc<crate::voice::VoiceService>>,
@@ -440,6 +453,7 @@ impl Registry {
             mobile: OnceLock::new(),
             self_ref: OnceLock::new(),
             bots: OnceLock::new(),
+            plugins: OnceLock::new(),
             bots_boot_started: OnceLock::new(),
             worker_boot_started: OnceLock::new(),
             voice: OnceLock::new(),
@@ -1535,6 +1549,39 @@ impl Registry {
                 Err(krill_proto::ipc::Error::BadLength(bytes)) => {
                     BotRpcResponse::Error(krill_proto::orchestration::frame_limit_error(bytes))
                         .encode()?
+                }
+                Err(e) => return Err(e.into()),
+            };
+            return s.write_all(&frame);
+        }
+        if k == krill_proto::plugins::PLUGIN_REQ && n.ext_features & ipc::EXT_FEAT_PLUGINS != 0 {
+            use krill_proto::plugins::rpc::{PluginRpcReply, PluginRpcRequest};
+            let req = krill_proto::plugins::decode_request(k, &body)?;
+            let is_observer = role == Role::Observer;
+            let read_only = matches!(
+                req,
+                PluginRpcRequest::List
+                    | PluginRpcRequest::GetLogs { .. }
+                    | PluginRpcRequest::InspectSource { .. }
+                    | PluginRpcRequest::ReadLanguagePack { .. }
+                    | PluginRpcRequest::ReadSkill { .. }
+            );
+            let reply = if !peer.scope.full() || (is_observer && !read_only) {
+                peer.deny("plugins", &self.audit);
+                PluginRpcReply::Error {
+                    code: "permission_denied".to_owned(),
+                    message: "permission denied".to_owned(),
+                }
+            } else {
+                self.on_plugin_rpc(req)
+            };
+            let frame = match krill_proto::plugins::encode_reply(&reply) {
+                Ok(f) => f,
+                Err(krill_proto::ipc::Error::BadLength(bytes)) => {
+                    krill_proto::plugins::encode_reply(&PluginRpcReply::Error {
+                        code: "frame_too_large".to_owned(),
+                        message: krill_proto::orchestration::frame_limit_error(bytes),
+                    })?
                 }
                 Err(e) => return Err(e.into()),
             };
@@ -3426,9 +3473,21 @@ impl Registry {
         &self,
         peer: &Peer,
         old: SessionId,
+        c: Create,
+        allow_exited_agent_pty: bool,
+        initial_prompt: Option<&str>,
+    ) -> Result<Reply, Failure> {
+        self.resume_inner_with_claim(peer, old, c, allow_exited_agent_pty, initial_prompt, None)
+    }
+
+    fn resume_inner_with_claim(
+        &self,
+        peer: &Peer,
+        old: SessionId,
         mut c: Create,
         allow_exited_agent_pty: bool,
         initial_prompt: Option<&str>,
+        existing_claim: Option<ResumeClaim<'_>>,
     ) -> Result<Reply, Failure> {
         if !peer.authorize("resume", old, &self.audit) {
             return Err(Failure::Denied);
@@ -3461,7 +3520,10 @@ impl Registry {
         }
         // 같은 세션의 동시 재개는 먼저 잡은 쪽만 진행한다. 두 창이 동시에 눌러도
         // `claude --resume`이 두 번 뜨지 않는다(K-25).
-        let _claim = self.claim_resume(old).ok_or(Failure::BadRequest)?;
+        let _claim = match existing_claim {
+            Some(claim) => claim,
+            None => self.claim_resume(old).ok_or(Failure::BadRequest)?,
+        };
         if lock(&self.state).unregistered_kept.contains(&old) {
             return Err(Failure::BadRequest);
         }
@@ -5047,14 +5109,19 @@ impl Registry {
     /// holder를 잃은 뒤에는 [`crate::rejoin`]의 종료 감시가 부른다.
     pub(crate) fn on_exited(&self, id: SessionId, status: i32) {
         let commit = lock(&self.hook_commit);
-        let closing = {
+        let (closing, restarting) = {
             let mut st = lock(&self.state);
             st.exited.insert(id, status);
-            st.closing.contains(&id)
+            (st.closing.contains(&id), st.restarting.contains(&id))
         };
         self.status.exited(id);
         drop(commit);
         self.codex_servers.unregister_session(id);
+        if restarting {
+            // Keep `old`'s stored agent metadata, bot runtime binding, scrollback, and chat log
+            // intact until `restart_live_bot_session` runs `resume_inner_with_claim` and rebinds.
+            return;
+        }
         self.cascade_parent_end(id);
         if !closing {
             self.prune_ended_pending_account_handoff(id);
@@ -6143,6 +6210,18 @@ impl Registry {
         submit: bool,
         expected_last_input_ns: Option<u64>,
     ) -> io::Result<bool> {
+        let _composer_turn = submit.then(|| tap.lock_composer_turn());
+        Self::deliver_input_to_tap_under_turn(tap, bytes, submit, expected_last_input_ns)
+    }
+
+    /// Inner delivery helper for callers (such as [`prompt_delivery::deliver_and_confirm_submit`])
+    /// that already hold [`Tap::lock_composer_turn`] across pre-paste checks and post-submit confirm.
+    pub(crate) fn deliver_input_to_tap_under_turn(
+        tap: &Tap,
+        bytes: &[u8],
+        submit: bool,
+        expected_last_input_ns: Option<u64>,
+    ) -> io::Result<bool> {
         let (screen, _, _, modes) = tap.capture_shared_with_modes();
         if krill_proto::screen::agy::auth_login_screen(&screen) {
             tracing::warn!(
@@ -6626,6 +6705,30 @@ impl Registry {
         self.session_cwd(SessionId(sid))
     }
 
+    /// Lazily returns the daemon plugin manager if a persistent `state_dir` is configured.
+    #[must_use]
+    pub fn plugins_manager(&self) -> Option<Arc<crate::plugins::PluginsManager>> {
+        let state_dir = self.dir.as_ref()?;
+        Some(Arc::clone(self.plugins.get_or_init(|| {
+            Arc::new(crate::plugins::PluginsManager::new(state_dir.clone()))
+        })))
+    }
+
+    /// Dispatches a [`krill_proto::plugins::rpc::PluginRpcRequest`].
+    #[must_use]
+    pub fn on_plugin_rpc(
+        &self,
+        req: krill_proto::plugins::rpc::PluginRpcRequest,
+    ) -> krill_proto::plugins::rpc::PluginRpcReply {
+        let Some(mgr) = self.plugins_manager() else {
+            return krill_proto::plugins::rpc::PluginRpcReply::Error {
+                code: "unavailable".to_owned(),
+                message: "plugins require a persistent daemon state directory".to_owned(),
+            };
+        };
+        mgr.handle_rpc(req)
+    }
+
     /// Dispatches a [`krill_proto::bots::BotRpcRequest`] carrying connection peer/observer context.
     pub(crate) fn on_bot_rpc_for_peer(
         &self,
@@ -6853,6 +6956,166 @@ impl Registry {
         }
     }
 
+    /// Gracefully terminates a live bot session (waiting for it to flush its JSONL transcript and
+    /// release writer locks while preserving stored agent metadata and bot bindings), then
+    /// relaunches via `resume_inner_with_claim` so the bot picks up its latest config (`model`,
+    /// `effort`, `permission_mode`, `SOUL.md`, `MEMORY.md`, MCP config, fresh grant token) while
+    /// preserving conversation history (`--resume`), scrollback, chat log, and external bindings.
+    pub(crate) fn restart_live_bot_session(
+        &self,
+        old: SessionId,
+    ) -> Result<(SessionId, u32), String> {
+        struct RestartGuard<'a> {
+            state: &'a Mutex<State>,
+            id: SessionId,
+            inserted_closing: bool,
+        }
+        impl Drop for RestartGuard<'_> {
+            fn drop(&mut self) {
+                let mut st = lock(self.state);
+                st.restarting.remove(&self.id);
+                if self.inserted_closing && st.sessions.contains_key(&self.id) {
+                    st.closing.remove(&self.id);
+                }
+            }
+        }
+
+        let peer = Peer {
+            pid: None,
+            scope: Scope::Full,
+        };
+        let size = self
+            .session_tap(old)
+            .and_then(|tap| tap.size().ok())
+            .unwrap_or(WinSize {
+                cols: 120,
+                rows: 40,
+            });
+        let create = Create {
+            program: Program::Login,
+            cwd: Vec::new(),
+            cols: size.cols,
+            rows: size.rows,
+            account: None,
+        };
+        if self.is_closed(old) {
+            return Err(format!("bot session {} is already closed", old.0));
+        }
+        {
+            let st = lock(&self.state);
+            if st.resumed.contains(&old) {
+                return Err(format!("bot session {} was already restarted", old.0));
+            }
+            if st.unregistered_kept.contains(&old) {
+                return Err(format!("bot session {} is unavailable for restart", old.0));
+            }
+        }
+        let claim = self
+            .claim_resume(old)
+            .ok_or_else(|| format!("bot session {} is already restarting", old.0))?;
+        if self.is_closed(old) || lock(&self.state).resumed.contains(&old) {
+            return Err(format!("bot session {} is no longer restartable", old.0));
+        }
+
+        let is_live = {
+            let st = lock(&self.state);
+            st.sessions.contains_key(&old) && !st.exited.contains_key(&old)
+        };
+        let _restart_guard = if is_live {
+            let holder = self
+                .holder
+                .as_ref()
+                .ok_or_else(|| "no holder available".to_owned())?;
+            let inserted_closing = {
+                let mut st = lock(&self.state);
+                st.restarting.insert(old);
+                st.closing.insert(old)
+            };
+            let guard = RestartGuard {
+                state: &self.state,
+                id: old,
+                inserted_closing,
+            };
+            self.cancel_queued_account_switch(old);
+            let end = |req| {
+                if holder.version() >= TERMINATE_SINCE {
+                    ToHolder::Terminate { req, id: old }
+                } else {
+                    ToHolder::Kill {
+                        req,
+                        id: old,
+                        signal: SIGHUP,
+                    }
+                }
+            };
+            let mut already_exited = false;
+            match holder.request(end) {
+                Ok((FromHolder::Done { .. }, _)) => {}
+                Ok((FromHolder::Failed { errno, .. }, _)) if errno == libc::ESRCH => {
+                    already_exited = true;
+                }
+                Ok((FromHolder::Failed { errno, .. }, _)) => {
+                    return Err(format!(
+                        "failed to terminate bot session {} (errno {errno})",
+                        old.0
+                    ));
+                }
+                Ok(_) => {
+                    return Err(format!(
+                        "unexpected holder reply terminating bot session {}",
+                        old.0
+                    ));
+                }
+                Err(_) => return Err("no holder available".to_owned()),
+            }
+            if !already_exited {
+                let wait_until = |budget: Duration| {
+                    let deadline = Instant::now() + budget;
+                    while Instant::now() < deadline {
+                        let exited = {
+                            let st = lock(&self.state);
+                            !st.sessions.contains_key(&old) || st.exited.contains_key(&old)
+                        };
+                        if exited {
+                            return true;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    let st = lock(&self.state);
+                    !st.sessions.contains_key(&old) || st.exited.contains_key(&old)
+                };
+                if !wait_until(BOT_RESTART_TERMINATE_WAIT) {
+                    tracing::warn!(
+                        session = old.0,
+                        "bot session did not exit after graceful terminate; escalating to SIGKILL"
+                    );
+                    holder
+                        .request(|req| ToHolder::Kill {
+                            req,
+                            id: old,
+                            signal: SIGKILL,
+                        })
+                        .ok();
+                    if !wait_until(BOT_RESTART_FORCE_KILL_WAIT) {
+                        return Err(format!(
+                            "timed out waiting for bot session {} to exit before restart",
+                            old.0
+                        ));
+                    }
+                }
+            }
+            Some(guard)
+        } else {
+            None
+        };
+
+        match self.resume_inner_with_claim(&peer, old, create, true, None, Some(claim)) {
+            Ok(Reply::Resumed { session, pid }) => Ok((session, pid)),
+            Ok(other) => Err(format!("unexpected restart reply: {other:?}")),
+            Err(fail) => Err(format!("failed to restart bot session {}: {fail:?}", old.0)),
+        }
+    }
+
     /// Closes/terminates a bot-managed PTY session cleanly, or permanently marks a dormant
     /// post-reboot bot session closed so it cannot be resurrected on a later restart.
     pub(crate) fn kill_bot_session(&self, id: SessionId) -> io::Result<()> {
@@ -6977,6 +7240,24 @@ impl Registry {
     /// fallback shell (`AgentState::Exited`).
     pub(crate) fn is_bot_session_live(&self, id: SessionId) -> bool {
         self.is_session_live(id) && !self.is_agent_exited(id)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn remember_agent_for_test(
+        &self,
+        id: SessionId,
+        launch: &control::AgentLaunch,
+        agent_session_id: Option<String>,
+        cwd: &Path,
+    ) -> io::Result<()> {
+        use krill_proto::os::ffi::OsStrExt as _;
+        self.agents.remember_session(
+            id,
+            launch,
+            agent_session_id,
+            cwd.as_os_str().as_bytes().to_vec(),
+            None,
+        )
     }
 
     #[cfg(all(test, unix))]
@@ -8203,327 +8484,6 @@ impl Registry {
         }
     }
 
-    fn current_unix_ms() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .and_then(|d| u64::try_from(d.as_millis()).ok())
-            .unwrap_or(0)
-    }
-
-    fn cap_inline_text(text: &str, max_chars: usize) -> String {
-        let mut out = String::new();
-        let mut prev_ws = false;
-        for ch in text.trim().chars() {
-            let ws = ch.is_whitespace();
-            if ws {
-                if !prev_ws && !out.is_empty() {
-                    out.push(' ');
-                }
-                prev_ws = true;
-                continue;
-            }
-            prev_ws = false;
-            if out.chars().count() >= max_chars {
-                out.push('…');
-                break;
-            }
-            out.push(ch);
-        }
-        out
-    }
-
-    fn worker_item_title(
-        task_title: Option<&str>,
-        dispatch: &krill_proto::orchestration::Dispatch,
-    ) -> String {
-        use crate::bots::title_sanitize::{
-            is_worker_role_preamble, strip_paths_and_worktree_tokens,
-        };
-        if let Some(title) = task_title.map(str::trim).filter(|t| !t.is_empty()) {
-            let clean = strip_paths_and_worktree_tokens(title);
-            let candidate = if clean.is_empty() {
-                title
-            } else {
-                clean.as_str()
-            };
-            return Self::cap_inline_text(candidate, 72);
-        }
-        let mut fallback_line: Option<String> = None;
-        for raw_line in dispatch.prompt.lines() {
-            let trimmed = raw_line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("```") {
-                continue;
-            }
-            // Split sentence clauses separated by ". " so role/path prefixes like
-            // "해솔 ERP 작업자. worktree /Users/... 실제 작업 내용" yield the actual task.
-            for clause in trimmed.split(". ") {
-                let cleaned = strip_paths_and_worktree_tokens(clause);
-                if cleaned.is_empty() {
-                    continue;
-                }
-                if is_worker_role_preamble(&cleaned) {
-                    if fallback_line.is_none() {
-                        fallback_line = Some(cleaned);
-                    }
-                    continue;
-                }
-                return Self::cap_inline_text(&cleaned, 72);
-            }
-        }
-        let worker = dispatch.worker_name.trim();
-        if !worker.is_empty() {
-            let humanized = worker.replace(['-', '_'], " ");
-            return Self::cap_inline_text(&humanized, 72);
-        }
-        if let Some(line) = fallback_line {
-            return Self::cap_inline_text(&line, 72);
-        }
-        format!("Worker {}", dispatch.id)
-    }
-
-    /// Keeps a bot's tracked `BotItem` in sync whenever a bot coordinator session dispatches a
-    /// background worker: reuses an already-linked or freshly created unlinked open item, or
-    /// auto-creates a `Working` item linked to `dispatch:<id>` so it shows live in chat.
-    fn sync_bot_item_on_worker_start(
-        &self,
-        coord_sid: Option<u64>,
-        dispatch: &krill_proto::orchestration::Dispatch,
-        task_title: Option<&str>,
-    ) {
-        use krill_proto::bots::{
-            BotItemActor, BotItemLink, BotItemStatus, CreateBotItemParams, FieldPatch,
-            UpdateBotItemParams,
-        };
-        let Some(coord_sid) = coord_sid else {
-            return;
-        };
-        let Some(bots) = self.bots_if_configured() else {
-            return;
-        };
-        let session_id = SessionId(coord_sid);
-        let Some(bot_id) = bots.bot_id_for_session_in(self, session_id) else {
-            return;
-        };
-        let now_ms = Self::current_unix_ms();
-        let actor = BotItemActor::Bot {
-            bot_id: bot_id.clone(),
-            session_id: Some(session_id),
-        };
-        let dispatch_link = BotItemLink::Dispatch(dispatch.id.clone());
-        if let Ok(Some(_)) = bots.items().find_item_by_link(&bot_id, &dispatch_link) {
-            return;
-        }
-        if let Some(retry_of) = dispatch.retry_of.as_deref()
-            && let Ok(Some(existing)) = bots
-                .items()
-                .find_item_by_link(&bot_id, &BotItemLink::Dispatch(retry_of.to_owned()))
-        {
-            if let Err(err) = bots
-                .items()
-                .add_link(&existing.uid, &dispatch_link, &actor, now_ms)
-            {
-                tracing::warn!(error = %err, "auto-link retry dispatch to bot item failed");
-            }
-            if existing.status != BotItemStatus::Working
-                && let Err(err) = bots.items().update_item(
-                    &UpdateBotItemParams {
-                        item_id: existing.uid,
-                        title: None,
-                        description: None,
-                        done_means: None,
-                        status: Some(BotItemStatus::Working),
-                        comment: None,
-                        decisions: Vec::new(),
-                        close_note: None,
-                        snoozed_until_ms: FieldPatch::Unchanged,
-                        waiting_reason: None,
-                    },
-                    &actor,
-                    now_ms,
-                )
-            {
-                tracing::warn!(error = %err, "auto-mark retried bot item working failed");
-            }
-            return;
-        }
-        // If the coordinator created an open unlinked item just seconds before calling
-        // `worker-start`, attach this dispatch to it instead of duplicating the deliverable.
-        if let Ok(open_items) = bots
-            .items()
-            .list_items(Some(&bot_id), None, false, true, now_ms)
-            && let Some(recent) = open_items.into_iter().find(|item| {
-                matches!(item.status, BotItemStatus::Planned | BotItemStatus::Working)
-                    && now_ms.saturating_sub(item.created_at_ms) <= 30_000
-                    && !item
-                        .links
-                        .iter()
-                        .any(|link| matches!(link, BotItemLink::Dispatch(_)))
-            })
-        {
-            if let Err(err) = bots
-                .items()
-                .add_link(&recent.uid, &dispatch_link, &actor, now_ms)
-            {
-                tracing::warn!(error = %err, "auto-link recent bot item to dispatch failed");
-            }
-            if recent.status != BotItemStatus::Working
-                && let Err(err) = bots.items().update_item(
-                    &UpdateBotItemParams {
-                        item_id: recent.uid,
-                        title: None,
-                        description: None,
-                        done_means: None,
-                        status: Some(BotItemStatus::Working),
-                        comment: None,
-                        decisions: Vec::new(),
-                        close_note: None,
-                        snoozed_until_ms: FieldPatch::Unchanged,
-                        waiting_reason: None,
-                    },
-                    &actor,
-                    now_ms,
-                )
-            {
-                tracing::warn!(error = %err, "auto-mark recent bot item working failed");
-            }
-            return;
-        }
-        let params = CreateBotItemParams {
-            bot_id: bot_id.clone(),
-            title: Self::worker_item_title(task_title, dispatch),
-            description: None,
-            done_means: None,
-            status: Some(BotItemStatus::Working),
-            links: vec![dispatch_link],
-            waiting_reason: None,
-        };
-        match bots.items().create_item(&params, &actor, now_ms) {
-            Ok(item) => {
-                if let Err(err) = bots
-                    .items()
-                    .record_session_and_group_provenance(&item.uid, session_id, None)
-                {
-                    tracing::warn!(error = %err, "record provenance for auto-created bot item failed");
-                }
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "auto-create bot item for worker dispatch failed");
-            }
-        }
-    }
-
-    /// Records a worker completion or launch failure as an activity comment on its linked
-    /// `BotItem` without auto-escalating to `NeedsYou`. The coordinator bot receives the
-    /// `worker_done` mail, verifies the outcome, summarizes it in the owner's language, and
-    /// either marks the item `Done` or opens a structured `--ask`/`--option` decision gate.
-    fn sync_bot_item_on_worker_outcome(
-        &self,
-        coord_sid: Option<u64>,
-        dispatch_id: &str,
-        worker_name: &str,
-        failed: bool,
-        summary: &str,
-    ) {
-        use krill_proto::bots::{
-            BotItemActor, BotItemLink, BotItemStatus, FieldPatch, UpdateBotItemParams,
-        };
-        let Some(coord_sid) = coord_sid else {
-            return;
-        };
-        let Some(bots) = self.bots_if_configured() else {
-            return;
-        };
-        let session_id = SessionId(coord_sid);
-        let Some(bot_id) = bots.bot_id_for_session_in(self, session_id) else {
-            return;
-        };
-        let link = BotItemLink::Dispatch(dispatch_id.to_owned());
-        let Ok(Some(item)) = bots.items().find_item_by_link(&bot_id, &link) else {
-            return;
-        };
-        if !matches!(
-            item.status,
-            BotItemStatus::Planned | BotItemStatus::Working | BotItemStatus::Waiting
-        ) {
-            return;
-        }
-        let clean_summary = Self::cap_inline_text(summary, 480);
-        let comment = if clean_summary.is_empty() {
-            let label = if failed { "failed" } else { "finished" };
-            format!("Worker '{worker_name}' {label}.")
-        } else if failed {
-            format!("Failed ({worker_name}): {clean_summary}")
-        } else {
-            clean_summary
-        };
-        let actor = BotItemActor::Bot {
-            bot_id,
-            session_id: Some(session_id),
-        };
-        let now_ms = Self::current_unix_ms();
-        if let Err(err) = bots.items().update_item(
-            &UpdateBotItemParams {
-                item_id: item.uid,
-                title: None,
-                description: None,
-                done_means: None,
-                status: None,
-                comment: Some(comment),
-                decisions: Vec::new(),
-                close_note: None,
-                snoozed_until_ms: FieldPatch::Unchanged,
-                waiting_reason: None,
-            },
-            &actor,
-            now_ms,
-        ) {
-            tracing::warn!(kind = ?err.kind(), "auto-update bot item on worker outcome failed");
-        }
-    }
-
-    fn sync_bot_item_on_worker_done_message(
-        &self,
-        params: &krill_proto::orchestration::SendParams,
-    ) {
-        use krill_proto::orchestration::MessageType;
-        if params.msg_type != MessageType::WorkerDone {
-            return;
-        }
-        let Some(dispatch_id) = params.dispatch_id.as_deref() else {
-            return;
-        };
-        let Ok(store) = self.orchestration_snapshot() else {
-            return;
-        };
-        let dispatch = store.dispatches.iter().find(|d| d.id == dispatch_id);
-        let run_id = params
-            .run_id
-            .as_deref()
-            .or_else(|| dispatch.map(|d| d.run_id.as_str()));
-        let coord_sid = run_id.and_then(|rid| {
-            store
-                .runs
-                .iter()
-                .find(|r| r.id == rid)
-                .and_then(|r| r.coordinator_session_id)
-        });
-        let worker_name = dispatch
-            .map(|d| d.worker_name.as_str())
-            .filter(|w| !w.is_empty())
-            .unwrap_or(params.from.as_str());
-        let failed = params
-            .outcome
-            .as_deref()
-            .is_some_and(|o| o.eq_ignore_ascii_case("failed"));
-        let summary = if params.summary.trim().is_empty() {
-            params.body.as_str()
-        } else {
-            params.summary.as_str()
-        };
-        self.sync_bot_item_on_worker_outcome(coord_sid, dispatch_id, worker_name, failed, summary);
-    }
-
     fn orchestration(
         &self,
         peer: &Peer,
@@ -8648,8 +8608,7 @@ impl Registry {
                     });
                     Ok((dispatch, coord_sid, task_title))
                 })
-                .map(|(d, coord_sid, task_title)| {
-                    self.sync_bot_item_on_worker_start(coord_sid, &d, task_title.as_deref());
+                .map(|(d, _coord_sid, _task_title)| {
                     self.notify_orch();
                     OrchResponse::Dispatch(Box::new(d))
                 })
@@ -8684,8 +8643,7 @@ impl Registry {
                     });
                     Ok((dispatch, coord_sid, task_title))
                 })
-                .map(|(dispatch, coord_sid, task_title)| {
-                    self.sync_bot_item_on_worker_start(coord_sid, &dispatch, task_title.as_deref());
+                .map(|(dispatch, _coord_sid, _task_title)| {
                     self.notify_orch();
                     OrchResponse::DispatchV2(Box::new(dispatch))
                 })
@@ -8724,7 +8682,7 @@ impl Registry {
                     .map(SessionId);
                 Ok((dispatch, orphan_session, coord_sid))
             })
-            .map(|(dispatch, orphan_session, coord_sid)| {
+            .map(|(dispatch, orphan_session, _coord_sid)| {
                 if let Some(orphan) = orphan_session {
                     self.close(
                         &Peer {
@@ -8735,13 +8693,6 @@ impl Registry {
                     )
                     .ok();
                 }
-                self.sync_bot_item_on_worker_outcome(
-                    coord_sid,
-                    &dispatch.id,
-                    &dispatch.worker_name,
-                    true,
-                    &reason,
-                );
                 self.notify_orch();
                 OrchResponse::DispatchV2(Box::new(dispatch))
             }),
@@ -8788,7 +8739,6 @@ impl Registry {
                     ))
                 } else {
                     OrchestrationStore::mutate(&dir, |s| s.send_message(&params)).map(|msgs| {
-                        self.sync_bot_item_on_worker_done_message(&params);
                         self.notify_orch();
                         // Mail is committed even when a best-effort PTY pointer cannot be sent.
                         if let Err(error) = self.notify_idle_orchestration_mail(&dir) {
@@ -9061,7 +9011,6 @@ impl Registry {
                     ))
                 } else {
                     OrchestrationStore::mutate(&dir, |s| s.send_message(&params)).map(|msgs| {
-                        self.sync_bot_item_on_worker_done_message(&params);
                         self.notify_orch();
                         let quiet = notes_quiet_ms.unwrap_or(DEFAULT_ORCH_MAIL_QUIET_MS);
                         let map =
@@ -13054,9 +13003,7 @@ mod spawn_observability_tests {
     #[cfg(unix)]
     #[test]
     fn bot_worker_dispatch_auto_tracks_and_transitions_bot_item() -> io::Result<()> {
-        use krill_proto::bots::{
-            BotItemActor, BotItemLink, BotItemStatus, BotSessionKind, CreateBotItemParams,
-        };
+        use krill_proto::bots::BotSessionKind;
         use krill_proto::orchestration::{MessageType, OrchAction, OrchResponse, SendParams};
 
         let dir =
@@ -13131,30 +13078,19 @@ mod spawn_observability_tests {
             other => panic!("expected Dispatch, got {other:?}"),
         };
 
-        let items_after_start = bots.items().list_items(
-            Some(&bot_id),
-            None,
-            false,
-            true,
-            Registry::current_unix_ms(),
-        )?;
-        assert_eq!(items_after_start.len(), 1);
-        let auto_item = &items_after_start[0];
-        assert_eq!(auto_item.status, BotItemStatus::Working);
-        assert_eq!(auto_item.title, "Fix login token refresh bug");
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+            .unwrap_or(0);
+        let items_after_start =
+            bots.items()
+                .list_items(Some(&bot_id), None, false, true, now_ms)?;
         assert!(
-            !auto_item.title.contains("fix-login:"),
-            "auto-created title must not leak raw worker slug prefix"
-        );
-        assert!(
-            auto_item
-                .links
-                .contains(&BotItemLink::Dispatch(dispatch1.id.clone()))
+            items_after_start.is_empty(),
+            "Orca parity: StartWorker must NOT auto-create BotItem rows from raw worker prompts"
         );
 
-        // 2) Worker reports WorkerDone -> records clean summary comment while keeping status
-        // Working so the coordinator bot reviews, reports in owner language, and decides whether
-        // to mark Done or ask a structured NeedsYou question (never auto-creating bare NeedsYou).
         let _ = reg
             .orchestration(
                 &peer,
@@ -13173,85 +13109,12 @@ mod spawn_observability_tests {
             )
             .unwrap();
 
-        let refreshed = bots.items().get_item(&auto_item.uid)?.unwrap();
-        assert_eq!(
-            refreshed.status,
-            BotItemStatus::Working,
-            "worker_done must not auto-escalate raw worker output into bare NeedsYou"
-        );
+        let items_after_done = bots
+            .items()
+            .list_items(Some(&bot_id), None, false, true, now_ms)?;
         assert!(
-            refreshed
-                .events
-                .iter()
-                .any(|e| e.text == "Login refresh fixed and unit tests pass")
-        );
-
-        // 2b) Path-heavy role-preamble prompts sanitize cleanly without leaking worktree paths.
-        let mut path_dispatch = dispatch1.clone();
-        path_dispatch.worker_name = "haesol-gcal-fix".to_owned();
-        path_dispatch.prompt = "해솔 ERP 작업자. worktree /Users/owen/Documents/wProject/haesol-tax-system\n구글 캘린더 종일 교육 일정 수정".to_owned();
-        let sanitized = Registry::worker_item_title(None, &path_dispatch);
-        assert_eq!(sanitized, "구글 캘린더 종일 교육 일정 수정");
-        assert!(!sanitized.contains("/Users/"));
-        assert!(!sanitized.contains("worktree"));
-
-        // 3) If coordinator created a Planned item just before worker-start, reuse and link it (no duplicate).
-        let now_ms = Registry::current_unix_ms();
-        let manual = bots.items().create_item(
-            &CreateBotItemParams {
-                bot_id: bot_id.clone(),
-                title: "Refactor cache".to_owned(),
-                description: None,
-                done_means: None,
-                status: Some(BotItemStatus::Planned),
-                links: Vec::new(),
-                waiting_reason: None,
-            },
-            &BotItemActor::Bot {
-                bot_id: bot_id.clone(),
-                session_id: Some(coord_sid),
-            },
-            now_ms,
-        )?;
-        let dispatch2 = match reg
-            .orchestration(
-                &peer,
-                OrchAction::StartWorker {
-                    run_id: run.id.clone(),
-                    task_id: None,
-                    worker_name: "refactor-cache".to_owned(),
-                    agent: "claude".to_owned(),
-                    session_id: None,
-                    cwd: dir.to_string_lossy().into_owned(),
-                    prompt: "Refactor cache layer".to_owned(),
-                    depth: 1,
-                    max_depth: 2,
-                },
-            )
-            .unwrap()
-        {
-            Reply::Orchestration(OrchResponse::Dispatch(d)) => *d,
-            other => panic!("expected Dispatch, got {other:?}"),
-        };
-
-        let all_open = bots.items().list_items(
-            Some(&bot_id),
-            None,
-            false,
-            true,
-            Registry::current_unix_ms(),
-        )?;
-        assert_eq!(
-            all_open.len(),
-            2,
-            "must reuse recent unlinked item instead of duplicating"
-        );
-        let linked_manual = bots.items().get_item(&manual.uid)?.unwrap();
-        assert_eq!(linked_manual.status, BotItemStatus::Working);
-        assert!(
-            linked_manual
-                .links
-                .contains(&BotItemLink::Dispatch(dispatch2.id))
+            items_after_done.is_empty(),
+            "Orca parity: WorkerDone must NOT auto-create or mutate BotItem rows"
         );
 
         std::fs::remove_dir_all(&dir).ok();

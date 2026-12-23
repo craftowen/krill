@@ -519,97 +519,6 @@ impl View {
         self.start_patch_update(req_host, params, prev_bot, cx);
     }
 
-    /// Updates 2-tier worker model/effort overrides and parallel-turns toggle on `bot_id` via
-    /// [`BotRpcRequest::UpdateBotWorkerConfig`] with optimistic UI state and rollback on error.
-    #[expect(clippy::too_many_arguments, reason = "worker config update fields")]
-    pub(super) fn patch_bot_worker_config(
-        &mut self,
-        bot_id: BotId,
-        worker_model: Option<String>,
-        clear_worker_model: bool,
-        worker_effort: Option<String>,
-        clear_worker_effort: bool,
-        parallel_turns_enabled: Option<bool>,
-        cx: &mut Context<Self>,
-    ) {
-        let req_host = self.host.clone();
-        let origin_host_gen = self.host_gen;
-        let host_name = self.refusal_host_name();
-        let prev_bot = self.bots.iter().find(|b| b.id == bot_id).cloned();
-        if let Some(bot) = self.bots.iter_mut().find(|b| b.id == bot_id) {
-            if clear_worker_model {
-                bot.worker_model = None;
-            } else if let Some(ref m) = worker_model {
-                let t = m.trim();
-                bot.worker_model = (!t.is_empty()).then(|| t.to_owned());
-            }
-            if clear_worker_effort {
-                bot.worker_effort = None;
-            } else if let Some(ref e) = worker_effort {
-                let t = e.trim();
-                bot.worker_effort = (!t.is_empty()).then(|| t.to_owned());
-            }
-            if let Some(enabled) = parallel_turns_enabled {
-                bot.parallel_turns_enabled = enabled;
-            }
-        }
-        self.error = None;
-        self.notice = None;
-        let rpc = self.rpc.clone();
-        let req_bot = bot_id.clone();
-        let req = BotRpcRequest::UpdateBotWorkerConfig {
-            bot_id,
-            worker_model,
-            clear_worker_model,
-            worker_effort,
-            clear_worker_effort,
-            parallel_turns_enabled,
-        };
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { call_checked_on(&rpc, &req, host_name.as_deref()) })
-                .await;
-            this.update(cx, |this, cx| {
-                if this.host_gen != origin_host_gen || this.host != req_host {
-                    return;
-                }
-                match res {
-                    Ok(BotRpcResponse::Bot(updated)) => {
-                        let confirmed = *updated;
-                        if this.selected_bot_id.as_ref() == Some(&req_bot) {
-                            this.settings.sync_from_bot(&confirmed);
-                        }
-                        if this.update_existing_bot_config(confirmed) {
-                            this.emit_badge(cx);
-                        }
-                        this.error = None;
-                    }
-                    Ok(_) => {
-                        if let Some(prev) = prev_bot
-                            && let Some(slot) = this.bots.iter_mut().find(|b| b.id == req_bot)
-                        {
-                            *slot = prev;
-                        }
-                        this.error = Some(super::rpc::unexpected_response_error().into());
-                    }
-                    Err(err) => {
-                        if let Some(prev) = prev_bot
-                            && let Some(slot) = this.bots.iter_mut().find(|b| b.id == req_bot)
-                        {
-                            *slot = prev;
-                        }
-                        this.error = Some(err.into());
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-        cx.notify();
-    }
-
     fn start_patch_update(
         &mut self,
         req_host: crate::hosts::HostId,
@@ -702,11 +611,15 @@ impl View {
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty());
                             let effort_changed = prev_effort.as_deref() != next_effort;
-                            let had_live_home_session = this.bot_sessions.iter().any(|s| {
-                                s.bot_id == confirmed.id
-                                    && s.live
-                                    && s.kind == krill_proto::bots::BotSessionKind::Home
-                            });
+                            let live_home_session = this
+                                .bot_sessions
+                                .iter()
+                                .find(|s| {
+                                    s.bot_id == confirmed.id
+                                        && s.live
+                                        && s.kind == krill_proto::bots::BotSessionKind::Home
+                                })
+                                .map(|s| (s.session_id, s.working));
                             if let Some(next_for_bot) =
                                 this.settings.patch_queue.iter_mut().find(|p| {
                                     p.req_host() == &req_host && p.bot_id() == &confirmed.id
@@ -720,6 +633,7 @@ impl View {
                                     queued.apply_to(&mut merged);
                                 }
                             }
+                            let mut auto_restart_home = None;
                             if same_bot {
                                 this.settings.sync_from_bot(&merged);
                                 this.soul_memory.sync_config_from_bot(&merged);
@@ -728,12 +642,18 @@ impl View {
                                         merged.id.clone(),
                                         super::settings::RuntimeChangeNotice::SessionReset,
                                     ));
-                                } else if (model_changed || effort_changed) && had_live_home_session
+                                } else if (model_changed || effort_changed)
+                                    && !merged.paused
+                                    && let Some((live_sid, is_working)) = live_home_session
                                 {
-                                    this.settings.runtime_change_notice = Some((
-                                        merged.id.clone(),
-                                        super::settings::RuntimeChangeNotice::ModelOrEffortPendingRestart,
-                                    ));
+                                    if is_working {
+                                        this.settings.runtime_change_notice = Some((
+                                            merged.id.clone(),
+                                            super::settings::RuntimeChangeNotice::ModelOrEffortPendingRestart,
+                                        ));
+                                    } else {
+                                        auto_restart_home = Some((merged.id.clone(), live_sid));
+                                    }
                                 }
                             }
                             if provider_changed || workspace_changed {
@@ -761,6 +681,9 @@ impl View {
                                     this.emit_sessions_changed(cx);
                                 }
                                 this.emit_badge(cx);
+                            }
+                            if let Some((bid, sid)) = auto_restart_home {
+                                this.restart_bot_session(bid, Some(sid), cx);
                             }
                         } else {
                             this.settings
@@ -1613,7 +1536,7 @@ impl View {
                 .xsmall()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.settings.runtime_change_notice = None;
-                    this.reset_bot_chat(bot_id.clone(), live_home_sid, cx);
+                    this.restart_bot_session(bot_id.clone(), live_home_sid, cx);
                 }));
                 (
                     "bot-settings-model-restart-notice",
@@ -1621,6 +1544,11 @@ impl View {
                     Some(btn),
                 )
             }
+            RuntimeChangeNotice::SessionRestarted => (
+                "bot-settings-session-restarted-notice",
+                super::i18n::RUNTIME_SESSION_RESTARTED_NOTICE.get(),
+                None,
+            ),
             RuntimeChangeNotice::SessionReset => (
                 "bot-settings-session-reset-notice",
                 super::i18n::RUNTIME_SESSION_RESET_NOTICE.get(),

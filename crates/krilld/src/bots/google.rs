@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
+use crate::bots::events::DetectedBotEvent;
 use crate::bots::http_client::{
     self, HttpRequest, SsrfPolicy, base64url_encode, parse_query_params, percent_encode,
 };
@@ -696,12 +697,24 @@ pub fn poll_bot_google(
     endpoints: &GoogleEndpoints,
     current_ms: u64,
 ) -> Result<usize, BotErrorDetail> {
+    poll_bot_google_events(bot, secrets, items, endpoints, current_ms).map(|(c, _)| c)
+}
+
+/// Polls enabled Google Workspace services and returns `(created_count, detected_events)`.
+pub fn poll_bot_google_events(
+    bot: &BotConfig,
+    secrets: &SecretVault,
+    items: &BotItemsStore,
+    endpoints: &GoogleEndpoints,
+    current_ms: u64,
+) -> Result<(usize, Vec<DetectedBotEvent>), BotErrorDetail> {
     let token = ensure_valid_access_token(bot, secrets, endpoints, current_ms)?;
     let auth_header = format!("Bearer {}", *token);
     let actor = BotItemActor::System {
         reason: "google-poller".to_owned(),
     };
     let mut created = 0usize;
+    let mut detected_events = Vec::new();
 
     if bot.connectors.google.services.gmail {
         let gmail_base = endpoints.gmail_base_url.trim_end_matches('/');
@@ -785,12 +798,13 @@ pub fn poll_bot_google(
                 let description = raw_desc
                     .as_deref()
                     .and_then(crate::bots::items::clamp_item_description);
+                let link_url = format!("https://mail.google.com/mail/u/0/#inbox/{id}");
                 if items
                     .create_item(
                         &CreateBotItemParams {
                             bot_id: bot.id.clone(),
-                            title,
-                            description,
+                            title: title.clone(),
+                            description: description.clone(),
                             done_means: None,
                             status: Some(BotItemStatus::Planned),
                             links: vec![link],
@@ -802,6 +816,17 @@ pub fn poll_bot_google(
                     .is_ok()
                 {
                     created = created.saturating_add(1);
+                    detected_events.push(
+                        DetectedBotEvent::new(
+                            "google",
+                            "new_email",
+                            format!("gmail:{id}"),
+                            title,
+                            description.unwrap_or_default(),
+                            Some(link_url),
+                        )
+                        .with_alias("gmail"),
+                    );
                 }
             }
         }
@@ -837,7 +862,7 @@ pub fn poll_bot_google(
                         || format!("https://calendar.google.com/calendar/event?eid={id}"),
                         ToOwned::to_owned,
                     );
-                let link = BotItemLink::Url(link_url);
+                let link = BotItemLink::Url(link_url.clone());
                 if items
                     .find_item_by_link(&bot.id, &link)
                     .ok()
@@ -851,18 +876,20 @@ pub fn poll_bot_google(
                     .and_then(serde_json::Value::as_str)
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or("Upcoming calendar event");
+                let title = crate::bots::items::clamp_item_title(&format!(
+                    "Calendar: {}",
+                    truncate_chars(summary.trim(), 120)
+                ));
+                let description = ev
+                    .get("description")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(crate::bots::items::clamp_item_description);
                 if items
                     .create_item(
                         &CreateBotItemParams {
                             bot_id: bot.id.clone(),
-                            title: crate::bots::items::clamp_item_title(&format!(
-                                "Calendar: {}",
-                                truncate_chars(summary.trim(), 120)
-                            )),
-                            description: ev
-                                .get("description")
-                                .and_then(serde_json::Value::as_str)
-                                .and_then(crate::bots::items::clamp_item_description),
+                            title: title.clone(),
+                            description: description.clone(),
                             done_means: None,
                             status: Some(BotItemStatus::Planned),
                             links: vec![link],
@@ -874,6 +901,17 @@ pub fn poll_bot_google(
                     .is_ok()
                 {
                     created = created.saturating_add(1);
+                    detected_events.push(
+                        DetectedBotEvent::new(
+                            "google",
+                            "calendar_event",
+                            format!("gcal:{id}"),
+                            title,
+                            description.unwrap_or_default(),
+                            Some(link_url),
+                        )
+                        .with_alias("calendar"),
+                    );
                 }
             }
         }
@@ -910,7 +948,7 @@ pub fn poll_bot_google(
                         || format!("https://drive.google.com/file/d/{id}/view"),
                         ToOwned::to_owned,
                     );
-                let link = BotItemLink::Url(link_url);
+                let link = BotItemLink::Url(link_url.clone());
                 if items
                     .find_item_by_link(&bot.id, &link)
                     .ok()
@@ -923,14 +961,15 @@ pub fn poll_bot_google(
                     .get("name")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("Drive file");
+                let title = crate::bots::items::clamp_item_title(&format!(
+                    "Drive: {}",
+                    truncate_chars(name.trim(), 120)
+                ));
                 if items
                     .create_item(
                         &CreateBotItemParams {
                             bot_id: bot.id.clone(),
-                            title: crate::bots::items::clamp_item_title(&format!(
-                                "Drive: {}",
-                                truncate_chars(name.trim(), 120)
-                            )),
+                            title: title.clone(),
                             description: None,
                             done_means: None,
                             status: Some(BotItemStatus::Planned),
@@ -943,12 +982,23 @@ pub fn poll_bot_google(
                     .is_ok()
                 {
                     created = created.saturating_add(1);
+                    detected_events.push(
+                        DetectedBotEvent::new(
+                            "google",
+                            "drive_updated",
+                            format!("gdrive:{id}"),
+                            title,
+                            String::new(),
+                            Some(link_url),
+                        )
+                        .with_alias("drive"),
+                    );
                 }
             }
         }
     }
 
-    Ok(created)
+    Ok((created, detected_events))
 }
 
 /// Tests Google OAuth token / Workspace API connectivity for `TestConnector`.
@@ -1070,6 +1120,7 @@ pub fn test_google(
 
 /// Callback invoked whenever background Google polling creates `> 0` new items.
 pub type GoogleNewItemsCallback = Arc<dyn Fn(&BotConfig, usize) + Send + Sync>;
+pub type GoogleEventsCallback = Arc<dyn Fn(&BotConfig, &[DetectedBotEvent]) -> usize + Send + Sync>;
 
 #[derive(Default)]
 struct GoogleWakeState {
@@ -1090,6 +1141,7 @@ pub struct GoogleTriggerChecker {
     endpoints: GoogleEndpoints,
     statuses: Arc<Mutex<BTreeMap<BotId, BotConnectorStatus>>>,
     on_new_items: Arc<Mutex<Option<GoogleNewItemsCallback>>>,
+    on_events: Arc<Mutex<Option<GoogleEventsCallback>>>,
     running: AtomicBool,
     reconcile_lock: Mutex<()>,
     lifecycle: Mutex<Option<RunningGooglePoller>>,
@@ -1125,6 +1177,7 @@ impl GoogleTriggerChecker {
             endpoints,
             statuses: Arc::new(Mutex::new(BTreeMap::new())),
             on_new_items: Arc::new(Mutex::new(None)),
+            on_events: Arc::new(Mutex::new(None)),
             running: AtomicBool::new(false),
             reconcile_lock: Mutex::new(()),
             lifecycle: Mutex::new(None),
@@ -1134,6 +1187,12 @@ impl GoogleTriggerChecker {
     /// Registers a callback invoked whenever background Google polling creates new [`BotItem`]s.
     pub fn set_on_new_items(&self, cb: GoogleNewItemsCallback) {
         *lock(&self.on_new_items) = Some(cb);
+    }
+
+    /// Registers a callback invoked with structured [`DetectedBotEvent`]s; returns how many were
+    /// handled by event rules so generic item-sync wakes are suppressed for them.
+    pub fn set_on_events(&self, cb: GoogleEventsCallback) {
+        *lock(&self.on_events) = Some(cb);
     }
 
     /// Starts the poller thread if ≥1 bot has `google.enabled`, wakes immediately to check
@@ -1240,6 +1299,7 @@ impl GoogleTriggerChecker {
         let endpoints = self.endpoints.clone();
         let statuses = Arc::clone(&self.statuses);
         let on_new_items = Arc::clone(&self.on_new_items);
+        let on_events = Arc::clone(&self.on_events);
         let stop_bg = Arc::clone(&stop);
 
         if let Ok(handle) = thread::Builder::new()
@@ -1303,7 +1363,8 @@ impl GoogleTriggerChecker {
                                 continue;
                             }
                             last_polled.insert(bot.id.clone(), ts);
-                            let res = poll_bot_google(&bot, &secrets, &items, &endpoints, ts);
+                            let res =
+                                poll_bot_google_events(&bot, &secrets, &items, &endpoints, ts);
                             let still_active = !lock(&stop_bg.0).stop
                                 && store.get_bot(&bot.id).ok().flatten().is_some_and(|live| {
                                     !live.paused && live.connectors.google.enabled
@@ -1313,11 +1374,18 @@ impl GoogleTriggerChecker {
                                 continue;
                             }
                             let st = match res {
-                                Ok(new_count) => {
-                                    if new_count > 0
+                                Ok((new_count, events)) => {
+                                    let handled = if !events.is_empty()
+                                        && let Some(ev_cb) = lock(&on_events).as_ref().cloned()
+                                    {
+                                        ev_cb(&bot, &events)
+                                    } else {
+                                        0
+                                    };
+                                    if new_count > handled
                                         && let Some(cb) = lock(&on_new_items).as_ref().cloned()
                                     {
-                                        cb(&bot, new_count);
+                                        cb(&bot, new_count - handled);
                                     }
                                     BotConnectorStatus {
                                         bot_id: bot.id.clone(),

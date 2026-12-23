@@ -2,7 +2,11 @@
 //! Only settings owns the active language; views resolve keys when rendering.
 
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::collections::HashMap;
+use std::sync::{
+    OnceLock, RwLock,
+    atomic::{AtomicBool, AtomicU8, Ordering},
+};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -17,6 +21,82 @@ pub struct Locale(Language);
 impl gpui::Global for Locale {}
 
 static ACTIVE: AtomicU8 = AtomicU8::new(0);
+static HAS_LANGUAGE_PACK: AtomicBool = AtomicBool::new(false);
+
+const MAX_INTERNED_TRANSLATION_BYTES: usize = 512 * 1024;
+
+#[derive(Debug, Default)]
+struct LanguagePackState {
+    active_meta: Option<(String, String, String)>,
+    active_overrides: HashMap<String, &'static str>,
+    interned_pool: HashMap<String, &'static str>,
+    interned_bytes: usize,
+}
+
+static LANGUAGE_PACK: OnceLock<RwLock<LanguagePackState>> = OnceLock::new();
+
+fn language_pack_state() -> &'static RwLock<LanguagePackState> {
+    LANGUAGE_PACK.get_or_init(|| RwLock::new(LanguagePackState::default()))
+}
+
+/// Applies or clears a community plugin language pack overlay (`Message.id -> text`).
+/// Uses a bounded, content-deduplicated intern pool so repeated reloads allocate zero extra memory.
+pub fn set_plugin_language_pack(
+    pack: Option<&krill_proto::plugins::rpc::ResolvedPluginLanguagePack>,
+) {
+    let Ok(mut state) = language_pack_state().write() else {
+        return;
+    };
+    state.active_overrides.clear();
+    let Some(pack) = pack else {
+        state.active_meta = None;
+        HAS_LANGUAGE_PACK.store(false, Ordering::Release);
+        return;
+    };
+    state.active_meta = Some((
+        pack.plugin_key.clone(),
+        pack.locale.clone(),
+        pack.display_name.clone(),
+    ));
+    for (id, text) in &pack.strings {
+        if id.is_empty() || text.is_empty() {
+            continue;
+        }
+        let static_str: &'static str = if let Some(&existing) = state.interned_pool.get(text) {
+            existing
+        } else {
+            let next = state.interned_bytes.saturating_add(text.len());
+            if next > MAX_INTERNED_TRANSLATION_BYTES {
+                continue;
+            }
+            let leaked: &'static str = Box::leak(text.clone().into_boxed_str());
+            state.interned_bytes = next;
+            state.interned_pool.insert(text.clone(), leaked);
+            leaked
+        };
+        state.active_overrides.insert(id.clone(), static_str);
+    }
+    HAS_LANGUAGE_PACK.store(!state.active_overrides.is_empty(), Ordering::Release);
+}
+
+/// Returns `(plugin_key, locale, display_name)` for the currently active plugin language pack.
+#[must_use]
+pub fn active_plugin_language_pack() -> Option<(String, String, String)> {
+    language_pack_state()
+        .read()
+        .ok()
+        .and_then(|s| s.active_meta.clone())
+}
+
+fn lookup_plugin_translation(id: &str) -> Option<&'static str> {
+    if !HAS_LANGUAGE_PACK.load(Ordering::Acquire) {
+        return None;
+    }
+    language_pack_state()
+        .read()
+        .ok()
+        .and_then(|s| s.active_overrides.get(id).copied())
+}
 
 pub fn language() -> Language {
     if ACTIVE.load(Ordering::Relaxed) == 0 {
@@ -87,6 +167,9 @@ impl Message {
     }
 
     pub fn get(self) -> &'static str {
+        if let Some(translated) = lookup_plugin_translation(self.id) {
+            return translated;
+        }
         self.in_language(language())
     }
 
@@ -458,6 +541,21 @@ catalog! {
         SB_BROWSE_TEMPLATES => ("템플릿 둘러보기", "Browse templates"),
         SB_IMPORT => ("다른 앱에서 가져오기…", "Import from another app…"),
         SB_NEW_GROUP => ("새 그룹", "New group"),
+        SB_NEW_FOLDER => ("새 폴더", "New folder"),
+        SB_FOLDER_NAME_PLACEHOLDER => ("폴더 이름", "Folder name"),
+        SB_CREATE_FOLDER_TITLE => ("새 폴더 만들기", "Create folder"),
+        SB_CREATE_FOLDER_BTN => ("만들기", "Create"),
+        SB_RENAME_FOLDER => ("폴더 이름 변경", "Rename folder"),
+        SB_DELETE_FOLDER => ("폴더 삭제", "Delete folder"),
+        SB_DELETE_FOLDER_TITLE => ("{name} 폴더를 삭제할까요?", "Delete {name}?"),
+        SB_DELETE_FOLDER_BODY => ("폴더만 삭제되며 안의 봇과 그룹은 그대로 보존됩니다.", "Only the folder is removed. All bots and groups inside remain intact."),
+        SB_DELETE_FOLDER_BTN => ("삭제", "Delete"),
+        SB_MOVE_TO_FOLDER => ("폴더로 이동", "Move to folder"),
+        SB_REMOVE_FROM_FOLDER => ("폴더에서 빼기", "Remove from folder"),
+        SB_NO_FOLDERS => ("폴더 없음", "No folders"),
+        SB_FOLDER_FOLD => ("{name} 폴더 접기", "Fold {name} folder"),
+        SB_FOLDER_UNFOLD => ("{name} 폴더 펼치기", "Unfold {name} folder"),
+        SB_FOLDER_EMPTY => ("빈 폴더", "Empty folder"),
         SB_EMPTY_TITLE => ("AI 팀원을 만나 보세요", "Meet your AI teammate"),
         SB_EMPTY_BODY => ("어디서든 물어보세요. 에이전트 여러 개를 돌리고 배운 것을 기억합니다.", "Ask from anywhere. It runs a fleet of agents and remembers what it learns."),
         SB_CREATE_A_BOT => ("봇 만들기", "Create a bot"),
@@ -478,6 +576,7 @@ catalog! {
         SB_RENAME => ("이름 변경", "Rename"),
         SB_HIDE_BOT_WORKSPACES => ("봇 워크스페이스 숨기기", "Hide bot workspaces"),
         SB_OPEN => ("열기", "Open"),
+        SB_RESTART_SESSION => ("세션 재시작", "Restart session"),
         SB_RENAME_CHAT => ("채팅 이름 변경", "Rename chat"),
         SB_REGENERATE_CHAT_TITLE => ("제목 다시 생성", "Regenerate title"),
         SB_CHAT_TITLE_PLACEHOLDER => ("채팅 제목", "Chat title"),
@@ -548,7 +647,6 @@ catalog! {
         BP_UNFOLD => ("{name} 펼치기", "Unfold {name}"),
         BP_RUNNING_COUNT => ("{n}개 실행 중", "{n} running"),
         BP_MORE => ("더 보기", "More"),
-        BP_BACK_HOME => ("홈으로 돌아가기", "Back to Home"),
         BP_SETTINGS_TITLE => ("봇 설정", "Bot settings"),
         SV_SETTINGS => ("설정", "Settings"),
         SV_BACK_SETTINGS => ("설정으로 돌아가기", "Back to Settings"),
@@ -594,15 +692,8 @@ catalog! {
         SV_NOTIFY_FAILED => ("끝내지 못함", "Could not finish"),
         SV_NOTIFY_FAILED_DESC => ("실행이 실패하거나 중단됐을 때", "When a run fails or stops."),
         SV_AGENT_DESC => ("봇 대화와 자동화에 씁니다. 새 모델은 새 대화부터 적용되고, 홈 채팅은 지금 모델을 유지합니다.", "Used for bot conversations and automations. A new model applies to new conversations; the Home Chat keeps its current one."),
-        SV_PARALLEL_GROUP => ("병렬 턴 및 워커 모델", "Parallel turns & worker model"),
-        SV_PARALLEL_DESC => ("홈 채팅이 작업 중일 때 새 요청을 대기하지 않고 병렬 워커로 바로 처리합니다.", "Handles new Home chat requests immediately in parallel workers instead of waiting in a queue."),
-        SV_PARALLEL_TOGGLE => ("홈 채팅 병렬 턴", "Home chat parallel turns"),
-        SV_PARALLEL_TOGGLE_DESC => ("응답 중에도 새 메시지를 별도 워커로 동시에 처리하고 결과를 같은 채팅에 표시합니다.", "Run new messages concurrently on background workers and show replies inline in the same chat."),
-        SV_WORKER_MODEL_LABEL => ("워커 모델 (2단)", "Worker model (Tier 2)"),
-        SV_WORKER_MODEL_INHERIT => ("봇 기본 모델 사용", "Use bot default model"),
-        SV_WORKER_EFFORT_LABEL => ("워커 추론 강도", "Worker reasoning effort"),
-        SV_WORKER_RESET => ("워커 기본값으로 되돌리기", "Reset worker defaults"),
-        SV_WORKER_USING_DEFAULT => ("병렬 워커가 봇 기본 모델과 추론 강도를 그대로 씁니다.", "Parallel workers inherit the bot’s default model and effort."),
+        BOT_QUEUE_FOLLOW_UPS => ("봇 작업 중 추가 메시지 대기열에 넣기", "Queue follow-ups while a bot works"),
+        BOT_QUEUE_FOLLOW_UPS_DESC => ("봇이 작업을 마칠 때까지 기다렸다가 보냅니다. 끄면 다음 단계에서 바로 반영합니다.", "Wait until the bot finishes. When off, it reads follow-ups at its next step."),
         SV_PERMISSIONS_FOOT => ("새 세션의 시작 권한입니다. 그 밖의 일은 세션에서 묻습니다.", "The starting permission for new sessions. Anything beyond it asks in the session."),
         SV_THIS_COMPUTER => ("이 컴퓨터", "This computer"),
         SV_PAIRED_SERVER => ("페어링된 서버 · 이 봇의 채팅, 도구, 자동화를 실행합니다", "Paired server · runs this bot’s chats, tools and automations"),
@@ -1094,6 +1185,9 @@ catalog! {
         CHAT_FOCUS_BTN => ("열기", "Focus"),
         CHAT_RESET_BTN => ("새 스레드", "Reset Chat"),
         CHAT_STOP_BTN => ("중지", "Stop"),
+        CHAT_RESTART_BTN => ("세션 재시작", "Restart session"),
+        CHAT_APPLY_RESTART_BTN => ("세션 재시작하여 적용", "Apply & restart session"),
+        CHAT_SESSION_RESTARTED => ("변경한 모델·추론 설정으로 세션을 재시작했습니다.", "Session restarted with updated model/effort."),
         CHAT_RETRY_KICKOFF_BTN => ("첫 인사 재시도", "Retry Kickoff"),
         CHAT_RUN_AGAIN_BTN => ("다시 실행", "Run Again"),
         CHAT_TAKEOVER_BTN => ("작업공간 인수", "Take Over"),
@@ -2678,6 +2772,46 @@ catalog! {
         RESOURCES_TITLE => ("개인정보 · 기록", "Privacy & History"),
         TAB_APPEARANCE => ("모양", "Appearance"),
         TAB_APPEARANCE_DESC => ("언어, 테마, 화면 배율과 터미널 글꼴을 설정합니다.", "Set language, theme, UI scale, and terminal font."),
+        TAB_PLUGINS => ("플러그인", "Plugins"),
+        TAB_PLUGINS_DESC => ("커뮤니티 테마, 번역, 단축키, 빠른 명령과 스킬 플러그인을 설치하고 관리합니다.", "Install and manage community theme, translation, shortcut, quick command, and skill plugins."),
+        PLUGINS_MASTER_TITLE => ("플러그인 시스템", "Plugin system"),
+        PLUGINS_MASTER_DESC => ("끄면 설치된 모든 플러그인의 테마, 번역, 명령과 단축키가 즉시 중단됩니다.", "When off, all installed plugin themes, translations, commands, and shortcuts stop immediately."),
+        PLUGINS_INSTALL_TITLE => ("플러그인 설치", "Install plugin"),
+        PLUGINS_INSTALL_DESC => ("로컬 폴더 경로 또는 Git 저장소 URL(선택: 태그/브랜치)을 입력해 설치 전 검증과 동의를 거칩니다.", "Enter a local folder path or Git repository URL (optional tag/branch) to inspect and approve before enabling."),
+        PLUGINS_SOURCE_PLACEHOLDER => ("/경로/플러그인 또는 https://github.com/owner/repo.git", "/path/to/plugin or https://github.com/owner/repo.git"),
+        PLUGINS_REF_PLACEHOLDER => ("선택: 태그 또는 브랜치 (예: v1.0.0)", "Optional tag or branch (e.g. v1.0.0)"),
+        PLUGINS_INSPECT_BTN => ("검토하기", "Inspect"),
+        PLUGINS_INSTALL_APPROVE_BTN => ("승인 후 설치", "Approve & install"),
+        PLUGINS_INSTALL_DATA_BTN => ("설치 및 활성화", "Install & enable"),
+        PLUGINS_CANCEL_BTN => ("취소", "Cancel"),
+        PLUGINS_RELOAD_BTN => ("다시 불러오기", "Reload"),
+        PLUGINS_ENABLE_BTN => ("켜기", "Enable"),
+        PLUGINS_APPROVE_ENABLE_BTN => ("권한 승인 및 켜기", "Approve & enable"),
+        PLUGINS_DISABLE_BTN => ("끄기", "Disable"),
+        PLUGINS_ROLLBACK_BTN => ("이전 버전 복원", "Rollback"),
+        PLUGINS_REMOVE_BTN => ("삭제", "Remove"),
+        PLUGINS_INSTALLED_TITLE => ("설치된 플러그인 ({count})", "Installed plugins ({count})"),
+        PLUGINS_EMPTY => ("설치된 플러그인이 없습니다. 위에서 로컬 폴더나 Git URL로 첫 플러그인을 설치해 보세요.", "No plugins installed yet. Install one from a local folder or Git URL above."),
+        PLUGINS_CONSENT_TITLE => ("플러그인 승인 검토 (보안 표면)", "Plugin approval review (Security surface)"),
+        PLUGINS_CONSENT_DECL_WARN => ("이 플러그인은 선언적 명령, 단축키, 빠른 명령 또는 상태바 항목을 추가합니다. 내용을 확인한 뒤 승인하세요.", "This plugin adds declarative commands, shortcuts, quick commands, or status bar items. Review before approving."),
+        PLUGINS_CONSENT_DATA_INFO => ("이 플러그인은 코드 실행이 없는 정적 데이터(테마, 번역, 프리셋, 스킬)만 포함합니다.", "This plugin contains static data only (themes, translations, presets, skills) with no code execution."),
+        PLUGINS_TRUST_LOCAL => ("로컬 설치", "Local"),
+        PLUGINS_TRUST_DEV => ("개발 폴더", "Dev"),
+        PLUGINS_TRUST_GIT => ("미검증 Git", "Unverified Git"),
+        PLUGINS_TRUST_OFFICIAL => ("공식", "Official"),
+        PLUGINS_TIER_DATA => ("data (정적 데이터)", "data (static)"),
+        PLUGINS_TIER_DECL => ("declarative (선언적)", "declarative"),
+        PLUGINS_STATUS_ACTIVE => ("활성", "Active"),
+        PLUGINS_STATUS_PENDING => ("승인 대기", "Pending approval"),
+        PLUGINS_STATUS_DISABLED => ("비활성", "Disabled"),
+        PLUGINS_STATUS_ERROR => ("로드 오류 (격리됨)", "Load error (isolated)"),
+        PLUGINS_CONFLICTS_TITLE => ("단축키 충돌 ({count}건 격리됨)", "Shortcut conflicts ({count} isolated)"),
+        PLUGINS_LOGS_TITLE => ("최근 플러그인 감사·오류 로그", "Recent plugin audit & error logs"),
+        PLUGINS_APP_THEMES_SECTION => ("커뮤니티 플러그인 앱 테마", "Community plugin app themes"),
+        PLUGINS_TERM_THEMES_SECTION => ("커뮤니티 플러그인 터미널 테마", "Community plugin terminal themes"),
+        PLUGINS_LANG_PACK_TITLE => ("플러그인 번역 팩", "Plugin language pack"),
+        PLUGINS_LANG_PACK_NONE => ("사용 안 함 (내장 한국어/영어)", "None (built-in ko/en)"),
+        PLUGINS_UNSUPPORTED_DAEMON => ("실행 중인 데몬이 플러그인 IPC(KFE1)를 지원하지 않습니다. Krill을 다시 시작하거나 업데이트하세요.", "Running daemon does not support plugin IPC (KFE1). Restart or update Krill."),
         TAB_REMOTE => ("원격", "Remote"),
         TAB_REMOTE_DESC => ("이 컴퓨터와 다른 컴퓨터의 원격 접속 및 SSH 호스트를 관리합니다.", "Manage incoming access to this computer and outgoing SSH or remote machine connections."),
         TAB_SYSTEM => ("시스템", "System"),
@@ -2736,6 +2870,8 @@ catalog! {
         RESUME_WORK_ON_RESTART_DESC => ("재부팅이나 데몬 크래시로 터미널 워커가 끊어지면 저장된 에이전트 대화를 한 번 자동으로 이어갑니다.", "Automatically resumes a terminal worker's saved agent conversation once if a reboot or daemon crash cuts its terminal."),
         PROMPT_CACHE_TIMER_TITLE => ("프롬프트 캐시 타이머", "Prompt cache timer"),
         PROMPT_CACHE_TIMER_DESC => ("턴 완료 후 프롬프트 캐시 만료까지 남은 시간을 채팅 입력창에 표시합니다. 기본 TTL은 5분입니다.", "Shows a countdown in the chat composer until the prompt cache expires after a turn. Default TTL is 5 minutes."),
+        BOT_QUEUE_FOLLOW_UPS_TITLE => ("봇 작업 중 후속 메시지 대기열에 넣기", "Queue follow-ups while a bot works"),
+        BOT_QUEUE_FOLLOW_UPS_DESC => ("켜면 봇이 현재 작업을 마친 뒤 후속 메시지를 보냅니다. 끄면 다음 단계에서 바로 반영합니다.", "Wait until the bot finishes. When off, it reads follow-ups at its next step."),
         YOLO_TITLE => ("에이전트 자동 승인 (YOLO 모드)", "Auto-approve (YOLO mode)"),
         YOLO_DESC => ("켜면 파일 수정, 명령 실행 전에 묻지 않습니다. 원치 않는 변경이 생길 수 있습니다.", "When on, agents edit files and run commands without asking. Unwanted changes can happen."),
         SECTION_AGENT_SAFETY => ("권한과 안전", "Permissions and safety"),
@@ -3596,38 +3732,6 @@ catalog! {
         QUESTION_SKIP => ("건너뛰기", "Skip"),
         QUESTION_NEXT_BTN => ("다음", "Next"),
         QUESTION_CANCEL => ("취소", "Cancel"),
-        BOT_CARD_DECISION_BADGE => ("결정 필요", "Decision needed"),
-        BOT_CARD_COMPLETION_BADGE => ("완료 확인", "Confirm done"),
-        BOT_CARD_MARK_DONE => ("완료 처리", "Mark done"),
-        BOT_CARD_REQUEST_CHANGES => ("추가 수정 요청", "Request changes"),
-        BOT_CARD_SNOOZE_4H => ("4시간 보류", "Snooze 4h"),
-        BOT_CARD_REPLY_IN_CHAT => ("직접 입력", "Reply in chat"),
-        BOT_CARD_DONE_SHORT => ("완료", "Done"),
-        BOT_CARD_FOLLOW_UP_SHORT => ("이어서", "Follow up"),
-        BOT_CARD_RECOMMENDED => ("추천", "Recommended"),
-        BOT_CARD_EXPAND_JOBS => ("진행 중인 작업 펼치기", "Expand active jobs"),
-        BOT_CARD_COLLAPSE_JOBS => ("진행 중인 작업 접기", "Collapse active jobs"),
-        BOT_CARD_PREV_ITEM => ("이전 확인 항목", "Previous item"),
-        BOT_CARD_NEXT_ITEM => ("다음 확인 항목", "Next item"),
-        BOT_CARD_STATUS_WORKING => ("진행 중", "Working"),
-        BOT_CARD_STATUS_WAITING => ("대기 중", "Waiting"),
-        BOT_CARD_STATUS_NEEDS_YOU => ("확인 필요", "Needs you"),
-        BOT_CARD_STATUS_PLANNED => ("예정", "Planned"),
-        PARALLEL_TURN_BADGE => ("병렬 처리", "Parallel"),
-        PARALLEL_TURN_WARM_BADGE => ("즉시 시작", "Warm"),
-        PARALLEL_TURN_REPLY_TO => ("답장 대상", "Replying to"),
-        PARALLEL_TURN_STATUS_STARTING => ("워커 준비 중…", "Starting worker…"),
-        PARALLEL_TURN_STATUS_RUNNING => ("병렬 작업 중", "Working in parallel"),
-        PARALLEL_TURN_STATUS_DONE => ("완료", "Done"),
-        PARALLEL_TURN_STATUS_FAILED => ("실패", "Failed"),
-        PARALLEL_TURN_STATUS_CANCELED => ("중단됨", "Canceled"),
-        PARALLEL_TURN_CANCEL => ("중단", "Cancel"),
-        PARALLEL_TURN_FOLLOW_UP => ("이어서 지시", "Follow up"),
-        PARALLEL_TURN_OPEN_TERMINAL => ("터미널", "Terminal"),
-        PARALLEL_TURN_FOLLOW_UP_PLACEHOLDER => ("이 병렬 작업에 이어서 지시하기…", "Follow up on this parallel turn…"),
-        PARALLEL_TURN_FOLLOW_UP_SEND => ("전송", "Send"),
-        PARALLEL_TURN_EMPTY_REPLY => ("작업이 완료되었습니다.", "Completed."),
-        PARALLEL_TURN_SEND_HINT => ("병렬 실행됨 · 홈 작업과 동시에 처리 중", "Running in parallel alongside Home"),
         QUESTION_ANSWERED => ("응답됨", "Answered"),
         APPROVAL_REASON => ("사유", "Reason"),
         APPROVAL_NEEDS_ACCESS => ("접근 필요", "Needs access to"),
@@ -5013,6 +5117,23 @@ pub const SETTINGS_SEARCH_INDEX: &[(crate::admin_tab::AdminTab, Message, &[&str]
         &["확대", "축소", "크기", "scale"],
     ),
     (
+        crate::admin_tab::AdminTab::Plugins,
+        catalog::settings::PLUGINS_MASTER_TITLE,
+        &[
+            "플러그인",
+            "커뮤니티",
+            "테마",
+            "번역",
+            "언어팩",
+            "단축키",
+            "plugin",
+            "plugins",
+            "extension",
+            "extensions",
+            "language pack",
+        ],
+    ),
+    (
         crate::admin_tab::AdminTab::Appearance,
         catalog::settings::TERMINAL_FONT,
         &[
@@ -5247,6 +5368,19 @@ pub const SETTINGS_SEARCH_INDEX: &[(crate::admin_tab::AdminTab, Message, &[&str]
             "prompt cache",
             "cache timer",
             "ttl",
+        ],
+    ),
+    (
+        crate::admin_tab::AdminTab::Agents,
+        catalog::settings::BOT_QUEUE_FOLLOW_UPS_TITLE,
+        &[
+            "봇",
+            "후속",
+            "대기열",
+            "즉시 반영",
+            "queue follow-ups",
+            "steer",
+            "bot follow ups",
         ],
     ),
     (

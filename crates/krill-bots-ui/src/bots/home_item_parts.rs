@@ -705,6 +705,7 @@ impl View {
                                 cx.emit(OpenSession {
                                     bot_id: open_bot.clone(),
                                     session_id,
+                                    replaced_session_id: None,
                                 });
                             }
                         }))
@@ -2342,6 +2343,9 @@ mod tests {
             prompt: "Handle deploy webhook".to_owned(),
             enabled: true,
             timezone: None,
+            once: false,
+            run_at_ms: None,
+            last_fired_ms: None,
         });
         let item = BotItem {
             uid: "item-c".to_owned(),

@@ -1154,19 +1154,34 @@ pub(crate) fn format_schedules(
     let mut out = String::new();
     writeln!(
         out,
-        "{:<18} {:<20} {:<16} {:<8} TZ",
-        "ID", "NAME", "CRON", "ENABLED"
+        "{:<18} {:<20} {:<20} {:<8} {:<8} LAST_FIRED",
+        "ID", "NAME", "SCHEDULE", "ENABLED", "TZ"
     )
     .ok();
     for s in schedules {
+        let sched_col = if s.once {
+            if let Some(run_at) = s.run_at_ms {
+                format!("[once] @{run_at}")
+            } else if !s.cron.trim().is_empty() {
+                format!("[once] {}", s.cron)
+            } else {
+                "[once]".to_owned()
+            }
+        } else {
+            s.cron.clone()
+        };
+        let last_fired = s
+            .last_fired_ms
+            .map_or_else(|| "-".to_owned(), |ts| ts.to_string());
         writeln!(
             out,
-            "{:<18} {:<20} {:<16} {:<8} {}",
+            "{:<18} {:<20} {:<20} {:<8} {:<8} {}",
             s.id,
             s.name,
-            s.cron,
+            sched_col,
             if s.enabled { "yes" } else { "no" },
-            s.timezone.as_deref().unwrap_or("-")
+            s.timezone.as_deref().unwrap_or("-"),
+            last_fired
         )
         .ok();
     }

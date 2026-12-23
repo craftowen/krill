@@ -213,6 +213,7 @@ impl View {
             NeedOpen::Session(session_id) => cx.emit(OpenSession {
                 bot_id: bot_id.clone(),
                 session_id: *session_id,
+                replaced_session_id: None,
             }),
             NeedOpen::Connectors if in_group => {
                 cx.emit(super::OpenBotConnectors(bot_id.clone()));

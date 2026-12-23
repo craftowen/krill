@@ -174,8 +174,7 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
 #[gpui::test]
 fn bot_chats_fold_their_workers_and_rows_say_what_needs_you(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx, "bot-sidebar-orca-tree");
-    click(cx, "bot-fold-krill");
-    // Home Chat, then the other chat, at Orca's 24 px, indented under the picture.
+    // Orca parity: bots start expanded; Home Chat, then the other chat, at 24 px, indented under the picture.
     let row = cx.debug_bounds("bot-row-krill").unwrap();
     let home = cx.debug_bounds("bot-chat-21").unwrap();
     let side = cx.debug_bounds("bot-chat-22").unwrap();
@@ -854,18 +853,19 @@ fn working_bot_row_shows_one_spinner_at_row_end_and_aligns_with_group_row(cx: &m
     });
     cx.run_until_parked();
 
+    // Bots start expanded; clicking folds them.
     click(cx, "bot-fold-idle");
     click(cx, "bot-fold-scout");
-    // Unfolded working bot: mark sits on its fold strip after the row's left/avatar side.
+    // Folded working bot: mark sits on its fold strip after the row's left/avatar side.
     let scout_row = cx.debug_bounds("bot-row-scout").expect("scout row");
     let scout_mark = cx
         .debug_bounds("bot-fold-mark-scout")
         .expect("scout fold mark");
     assert!(scout_mark.left() > scout_row.center().x);
-    // Idle bot unfolded: no working mark on its fold strip; folded: worker's spinner shows once.
-    assert!(cx.debug_bounds("bot-fold-mark-idle").is_none());
-    click(cx, "bot-fold-idle");
+    // Folded idle bot shows its worker's spinner once; unfolding hides the fold mark.
     assert!(cx.debug_bounds("bot-fold-mark-idle").is_some());
+    click(cx, "bot-fold-idle");
+    assert!(cx.debug_bounds("bot-fold-mark-idle").is_none());
     // Bare bot with no chats has no fold toggle at all.
     assert!(cx.debug_bounds("bot-fold-bare").is_none());
     // Folded working bot with working workers still shows exactly one fold mark (no duplicate).
@@ -995,7 +995,6 @@ fn bot_sidebar_times_match_projects_size_and_folded_avatars_show_blue_unread_dot
     });
     cx.run_until_parked();
 
-    click(cx, "bot-fold-krill");
     // Commit 8 (096a87bc): bot row, group row, and chat row times render at TEXT_2XS (<= 14px tall).
     let bot_age = cx.debug_bounds("bot-row-age-krill").expect("bot row age");
     let group_age = cx
@@ -1088,7 +1087,6 @@ fn remote_host_bot_chat_workers_render_open_by_default_and_fold_cleanly(cx: &mut
     });
     cx.run_until_parked();
 
-    click(cx, "bot-fold-remote-krill");
     let home = cx.debug_bounds("bot-chat-21").expect("remote bot chat");
     let worker = cx
         .debug_bounds("bot-worker-d1")
@@ -2002,7 +2000,6 @@ fn domain_a_parity_collapsed_edges_up_next_chat_controls_and_chat_search(cx: &mu
         cx.debug_bounds("bot-row-up-next-krill").is_some(),
         "BotUpNextCount badge must render on active bot row"
     );
-    click(cx, "bot-fold-krill");
     // Hovering a chat row reveals its `⋯` BotChatMoreButton in place of the trailing age.
     let home_chat = cx.debug_bounds("bot-chat-21").expect("Home Chat row");
     assert!(
@@ -3173,6 +3170,17 @@ fn multi_host_bots_show_host_badge_route_actions_isolate_same_id_and_prune_on_di
             }
             Ok(BotRpcResponse::Bot(Box::new(updated)))
         }
+        BotRpcRequest::WithCapabilities { request, .. } => match request.as_ref() {
+            BotRpcRequest::StartBotSession { bot_id, .. } => {
+                local_mut_bg.lock().unwrap().push(format!("start:{bot_id}"));
+                Ok(BotRpcResponse::SessionStarted {
+                    bot_id: bot_id.clone(),
+                    session_id: SessionId(701),
+                    pid: 9001,
+                })
+            }
+            _ => Ok(BotRpcResponse::Ok),
+        },
         BotRpcRequest::StartBotSession { bot_id, .. } => {
             local_mut_bg.lock().unwrap().push(format!("start:{bot_id}"));
             Ok(BotRpcResponse::SessionStarted {
@@ -3231,6 +3239,20 @@ fn multi_host_bots_show_host_badge_route_actions_isolate_same_id_and_prune_on_di
             }
             Ok(BotRpcResponse::Bot(Box::new(updated)))
         }
+        BotRpcRequest::WithCapabilities { request, .. } => match request.as_ref() {
+            BotRpcRequest::StartBotSession { bot_id, .. } => {
+                remote_mut_bg
+                    .lock()
+                    .unwrap()
+                    .push(format!("start:{bot_id}"));
+                Ok(BotRpcResponse::SessionStarted {
+                    bot_id: bot_id.clone(),
+                    session_id: SessionId(702),
+                    pid: 9002,
+                })
+            }
+            _ => Ok(BotRpcResponse::Ok),
+        },
         BotRpcRequest::StartBotSession { bot_id, .. } => {
             remote_mut_bg
                 .lock()
@@ -4264,7 +4286,11 @@ fn chat1_opening_exited_home_chat_routes_through_start_bot_session_and_respects_
     let calls_ref = Arc::clone(&rpc_calls);
     let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| {
         calls_ref.lock().unwrap().push(req.clone());
-        match req {
+        let inner = match req {
+            BotRpcRequest::WithCapabilities { request, .. } => request.as_ref(),
+            other => other,
+        };
+        match inner {
             BotRpcRequest::StartBotSession { bot_id, .. } => Ok(BotRpcResponse::SessionStarted {
                 bot_id: bot_id.clone(),
                 session_id: SessionId(701),
@@ -4333,9 +4359,14 @@ fn chat1_opening_exited_home_chat_routes_through_start_bot_session_and_respects_
     let calls = rpc_calls.lock().unwrap();
     let started: Vec<_> = calls
         .iter()
-        .filter_map(|r| match r {
-            BotRpcRequest::StartBotSession { bot_id, .. } => Some(bot_id.as_str().to_owned()),
-            _ => None,
+        .filter_map(|r| {
+            match match r {
+                BotRpcRequest::WithCapabilities { request, .. } => request.as_ref(),
+                other => other,
+            } {
+                BotRpcRequest::StartBotSession { bot_id, .. } => Some(bot_id.as_str().to_owned()),
+                _ => None,
+            }
         })
         .collect();
     assert_eq!(
@@ -4418,16 +4449,21 @@ fn bots2_open_bot_home_optimistic_insert_expands_sidebar_and_stages_draft(cx: &m
     let (view, cx) = open(cx, state_path("bots2-open-bot-home-handoff"));
     let started_kickoffs: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
     let kickoffs_ref = Arc::clone(&started_kickoffs);
-    let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| match req {
-        BotRpcRequest::StartBotSession { bot_id, prompt, .. } => {
-            kickoffs_ref.lock().unwrap().push(prompt.clone());
-            Ok(BotRpcResponse::SessionStarted {
-                bot_id: bot_id.clone(),
-                session_id: SessionId(820),
-                pid: 4420,
-            })
+    let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| {
+        match match req {
+            BotRpcRequest::WithCapabilities { request, .. } => request.as_ref(),
+            other => other,
+        } {
+            BotRpcRequest::StartBotSession { bot_id, prompt, .. } => {
+                kickoffs_ref.lock().unwrap().push(prompt.clone());
+                Ok(BotRpcResponse::SessionStarted {
+                    bot_id: bot_id.clone(),
+                    session_id: SessionId(820),
+                    pid: 4420,
+                })
+            }
+            _ => Ok(BotRpcResponse::Ok),
         }
-        _ => Ok(BotRpcResponse::Ok),
     });
 
     let cfg = BotConfig::new(
@@ -5012,18 +5048,20 @@ fn bot_chat_titles_menu_inline_rename_and_regenerate_flow(cx: &mut TestAppContex
     });
 
     // 2. Non-home bot chat menu contains Rename + Regenerate (and Home Chat menu does NOT;
-    //    external/non-Chat sessions expose Rename without Regenerate).
+    //    external/non-Chat sessions expose Rename without Regenerate). All three expose Restart.
     let home_actions = super::chats::bot_chat_menu_actions(true, false);
+    assert!(home_actions.contains(&super::chats::BotChatMenuAction::Restart));
     assert!(!home_actions.contains(&super::chats::BotChatMenuAction::Rename));
     assert!(!home_actions.contains(&super::chats::BotChatMenuAction::RegenerateTitle));
     let side_actions = super::chats::bot_chat_menu_actions(false, true);
+    assert!(side_actions.contains(&super::chats::BotChatMenuAction::Restart));
     assert!(side_actions.contains(&super::chats::BotChatMenuAction::Rename));
     assert!(side_actions.contains(&super::chats::BotChatMenuAction::RegenerateTitle));
     let external_actions = super::chats::bot_chat_menu_actions(false, false);
+    assert!(external_actions.contains(&super::chats::BotChatMenuAction::Restart));
     assert!(external_actions.contains(&super::chats::BotChatMenuAction::Rename));
     assert!(!external_actions.contains(&super::chats::BotChatMenuAction::RegenerateTitle));
 
-    click(cx, "bot-fold-krill");
     // 3. Inline rename flow (sidebar): renders input, commits via RenameBotChat, updates label & tab!
     cx.update(|window, cx| {
         view.update(cx, |s, cx| {
@@ -5324,7 +5362,11 @@ fn opening_bot_home_with_exited_agent_state_resumes_in_place_even_if_summary_liv
     let calls_ref = Arc::clone(&rpc_calls);
     let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| {
         calls_ref.lock().unwrap().push(req.clone());
-        match req {
+        let inner = match req {
+            BotRpcRequest::WithCapabilities { request, .. } => request.as_ref(),
+            other => other,
+        };
+        match inner {
             BotRpcRequest::StartBotSession { bot_id, .. } => Ok(BotRpcResponse::SessionStarted {
                 bot_id: bot_id.clone(),
                 session_id: SessionId(701),
@@ -5374,9 +5416,14 @@ fn opening_bot_home_with_exited_agent_state_resumes_in_place_even_if_summary_liv
     let calls = rpc_calls.lock().unwrap();
     let started: Vec<_> = calls
         .iter()
-        .filter_map(|r| match r {
-            BotRpcRequest::StartBotSession { bot_id, .. } => Some(bot_id.as_str().to_owned()),
-            _ => None,
+        .filter_map(|r| {
+            match match r {
+                BotRpcRequest::WithCapabilities { request, .. } => request.as_ref(),
+                other => other,
+            } {
+                BotRpcRequest::StartBotSession { bot_id, .. } => Some(bot_id.as_str().to_owned()),
+                _ => None,
+            }
         })
         .collect();
     assert_eq!(

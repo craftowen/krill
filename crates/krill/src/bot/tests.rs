@@ -1368,6 +1368,9 @@ fn parses_and_executes_v2_items_memory_schedules_tools_groups_sessions_avatar_co
         prompt: "Check".to_owned(),
         enabled: true,
         timezone: Some("UTC".to_owned()),
+        once: false,
+        run_at_ms: None,
+        last_fired_ms: None,
     }];
 
     // format_bot_detail prints all v2 metadata
@@ -3802,6 +3805,10 @@ fn l05_cli_read_timeout_and_would_block_normalization() {
             bot_id: bot_id.clone(),
             session_id: None,
         },
+        BotRpcRequest::RestartBotSession {
+            bot_id: bot_id.clone(),
+            session_id: Some(SessionId(42)),
+        },
         BotRpcRequest::AnswerBotItemWithOptions {
             item_id: "bot-1#1".into(),
             answer_text: Some("ok".into()),
@@ -4257,4 +4264,80 @@ fn l06_groups_send_selected_and_items_answer_multi_and_skip_remaining() {
     )
     .unwrap_err();
     assert_eq!(err.code, 2, "unknown --decision-id must return usage error");
+}
+
+#[test]
+fn p1_cli_schedules_add_once_in_and_at_parse_and_format() {
+    let cmd_in = parse_command(
+        &s(&[
+            "schedules",
+            "add",
+            "--bot",
+            "helper",
+            "--name",
+            "Check build",
+            "--once",
+            "--in",
+            "30m",
+            "--prompt",
+            "Check CI status",
+        ]),
+        None,
+    )
+    .unwrap();
+    match cmd_in {
+        BotCommand::SchedulesAdd {
+            once,
+            run_at_ms,
+            cron,
+            ..
+        } => {
+            assert!(once);
+            assert!(run_at_ms.is_some_and(|t| t > 0));
+            assert!(cron.is_empty());
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let cmd_at = parse_command(
+        &s(&[
+            "schedules",
+            "add",
+            "--bot",
+            "helper",
+            "--name",
+            "Deploy check",
+            "--at",
+            "2026-12-20T09:00:00Z",
+            "--prompt",
+            "Verify deploy",
+        ]),
+        None,
+    )
+    .unwrap();
+    match cmd_at {
+        BotCommand::SchedulesAdd {
+            once, run_at_ms, ..
+        } => {
+            assert!(once);
+            assert!(run_at_ms.is_some_and(|t| t > 1_700_000_000_000));
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let sched = BotScheduleConfig {
+        id: "once-1".to_owned(),
+        name: "Ping".to_owned(),
+        cron: String::new(),
+        prompt: "hi".to_owned(),
+        enabled: true,
+        timezone: None,
+        once: true,
+        run_at_ms: Some(1_800_000_000_000),
+        last_fired_ms: Some(1_799_999_999_000),
+    };
+    let out =
+        super::format::format_schedules(&BotId::new("helper").unwrap(), &[sched], false).unwrap();
+    assert!(out.contains("[once] @1800000000000"));
+    assert!(out.contains("1799999999000"));
 }

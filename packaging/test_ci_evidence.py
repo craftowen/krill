@@ -8,11 +8,13 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ci_evidence import CANDIDATE_BRANCH, CHECKS, Evidence, EvidenceError, Pending, main, report_flaky
 
 SHA = "a" * 40
@@ -248,11 +250,21 @@ class MacosGateTests(unittest.TestCase):
                                       DEV_SMOKE=smoke, CLIPPY="skipped", TEST="skipped", PACKAGING="skipped"),
                         smoke == expected_smoke,
                     )
-        # dev_push can never be combined with reuse=true or non-skipped full jobs.
-        self.assertFalse(self.accepted(DEV_PUSH="true", REUSED="true", RUST_CHANGED="true",
-                                       DEV_SMOKE="skipped", CLIPPY="skipped", TEST="skipped", PACKAGING="skipped"))
+        # dev_push without reuse cannot run full jobs.
         self.assertFalse(self.accepted(DEV_PUSH="true", REUSED="false", RUST_CHANGED="true",
                                        DEV_SMOKE="success", CLIPPY="success", TEST="skipped", PACKAGING="skipped"))
+
+    def test_dev_push_with_reuse_requires_all_macos_jobs_to_be_skipped(self):
+        jobs = ("DEV_SMOKE", "CLIPPY", "TEST", "PACKAGING")
+        for changed in ("true", "false"):
+            base = dict(DEV_PUSH="true", REUSED="true", RUST_CHANGED=changed,
+                        DEV_SMOKE="skipped", CLIPPY="skipped", TEST="skipped", PACKAGING="skipped")
+            with self.subTest(changed=changed, case="all_skipped"):
+                self.assertTrue(self.accepted(**base))
+            for job in jobs:
+                for state in ("success", "failure", "cancelled"):
+                    with self.subTest(changed=changed, job=job, state=state):
+                        self.assertFalse(self.accepted(**{**base, job: state}))
 
     def test_failed_prerequisites_cannot_pass_through_a_docs_or_reuse_skip(self):
         for prerequisite in ("CHANGES", "PROOF"):
@@ -305,16 +317,56 @@ class WindowsGateTests(unittest.TestCase):
 
 
 class ReuseCommandTests(unittest.TestCase):
-    def test_missing_or_unverifiable_evidence_falls_back_to_full_ci_and_pr_never_reuses(self):
-        for event, reference in (("push", "refs/heads/main"), ("pull_request", "refs/pull/1/merge")):
-            with tempfile.TemporaryDirectory() as temporary:
-                output = Path(temporary) / "output"
-                env = {"GITHUB_EVENT_NAME": event, "GITHUB_REF": reference, "GITHUB_OUTPUT": str(output)}
-                with patch.dict(os.environ, env), patch("ci_evidence.Evidence.reusable", side_effect=EvidenceError("offline")) as mocked:
-                    with patch("sys.argv", ["ci_evidence.py", "reuse", "--repo", REPO, "--sha", SHA, "--workflow", "ci.yml"]):
-                        main()
-                self.assertEqual(output.read_text(), "reuse=false\n")
-                self.assertEqual(mocked.call_count, 1 if event == "push" else 0)
+    def run_reuse(self, event, reference, **reusable_mock_kwargs):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "output"
+            summary = Path(temporary) / "summary.md"
+            env = {
+                "GITHUB_EVENT_NAME": event,
+                "GITHUB_REF": reference,
+                "GITHUB_OUTPUT": str(output),
+                "GITHUB_STEP_SUMMARY": str(summary),
+            }
+            with patch.dict(os.environ, env), \
+                    patch("ci_evidence.Evidence.reusable", **reusable_mock_kwargs) as mocked, \
+                    patch("sys.stdout", new_callable=io.StringIO) as out, \
+                    patch("sys.stderr", new_callable=io.StringIO):
+                with patch("sys.argv", ["ci_evidence.py", "reuse", "--repo", REPO, "--sha", SHA, "--workflow", "ci-macos.yml"]):
+                    main()
+            summary_text = summary.read_text() if summary.exists() else ""
+            return output.read_text(), summary_text, out.getvalue(), mocked
+
+    def test_main_and_dev_pushes_reuse_verified_candidate_and_fall_back_on_error(self):
+        sample_proof = {"workflow": "ci-macos.yml", "sha": SHA, "branch": CANDIDATE_BRANCH, "run_id": 100, "attempt": 2}
+        for reference in ("refs/heads/main", "refs/heads/dev"):
+            with self.subTest(reference=reference, outcome="success"):
+                output, summary, stdout, mocked = self.run_reuse("push", reference, return_value=sample_proof)
+                self.assertEqual(output, "reuse=true\n")
+                self.assertIn(f"https://github.com/{REPO}/actions/runs/100", summary)
+                self.assertEqual(json.loads(stdout), sample_proof)
+                mocked.assert_called_once_with("ci-macos.yml", SHA)
+            with self.subTest(reference=reference, outcome="error"):
+                output, summary, stdout, mocked = self.run_reuse("push", reference, side_effect=EvidenceError("offline"))
+                self.assertEqual(output, "reuse=false\n")
+                self.assertEqual(summary, "")
+                self.assertIsNone(json.loads(stdout))
+                mocked.assert_called_once_with("ci-macos.yml", SHA)
+
+    def test_non_reusable_events_and_branches_never_call_reusable(self):
+        sample_proof = {"workflow": "ci-macos.yml", "sha": SHA, "branch": CANDIDATE_BRANCH, "run_id": 100, "attempt": 2}
+        cases = (
+            ("pull_request", "refs/pull/1/merge"),
+            ("push", "refs/heads/feat/x"),
+            ("push", "refs/heads/release/nightly"),
+            ("workflow_dispatch", "refs/heads/dev"),
+        )
+        for event, reference in cases:
+            with self.subTest(event=event, reference=reference):
+                output, summary, stdout, mocked = self.run_reuse(event, reference, return_value=sample_proof)
+                self.assertEqual(output, "reuse=false\n")
+                self.assertEqual(summary, "")
+                self.assertIsNone(json.loads(stdout))
+                self.assertEqual(mocked.call_count, 0)
 
 
 class FlakyTests(unittest.TestCase):

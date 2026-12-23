@@ -1783,6 +1783,44 @@ fn new_bot_dialog_lists_the_agents_own_models_and_launches_the_pick(cx: &mut Tes
     vcx.run_until_parked();
     let claude = ids(vcx);
     assert!(claude.contains(&"fable".to_owned()) && !claude.contains(&"opus[1m]".to_owned()));
+    assert!(
+        vcx.update(|_, cx| {
+            dialog
+                .read(cx)
+                .model_choices()
+                .iter()
+                .any(|m| m.id == "opus" && m.label == "Opus 5.6")
+        }),
+        "custom-only discovered list retains builtin Opus 5.6 native alias"
+    );
+
+    // An updated krilld reporting native Claude aliases drives dynamic labels (Opus 5.6 / future Opus 5.7).
+    state.lock().unwrap().agent_models.insert(
+        "claude".to_owned(),
+        BotAgentModels {
+            models: vec![
+                model("opus", "Opus 5.7"),
+                model("fable", "Fable 5.2"),
+                model("sonnet", "Sonnet 5.7"),
+                model("haiku", "Haiku 5.5"),
+            ],
+            reason: None,
+        },
+    );
+    vcx.update(|_, cx| dialog.update(cx, |d, cx| d.set_runtime("codex", cx)));
+    vcx.run_until_parked();
+    vcx.update(|_, cx| dialog.update(cx, |d, cx| d.set_runtime("claude", cx)));
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(|_, cx| {
+            dialog
+                .read(cx)
+                .model_choices()
+                .iter()
+                .any(|m| m.id == "opus" && m.label == "Opus 5.7")
+        }),
+        "dynamic Claude catalog with native aliases overrides static fallback"
+    );
 
     // A daemon that predates the request keeps the built-in list, without a notice.
     vcx.update(|_, cx| dialog.update(cx, |d, cx| d.set_runtime("codex", cx)));
@@ -2241,6 +2279,9 @@ fn home_panel_selects_rows_steps_items_and_lists_asks(cx: &mut TestAppContext) {
         prompt: "triage".to_owned(),
         enabled: true,
         timezone: None,
+        once: false,
+        run_at_ms: None,
+        last_fired_ms: None,
     });
     mock.bots.push(bot);
     for (uid, n, status) in [
@@ -3159,6 +3200,9 @@ fn bot_refusal_text_and_automation_rows_surface_specific_reasons() {
         prompt: "Triage issues".to_owned(),
         enabled: true,
         timezone: None,
+        once: false,
+        run_at_ms: None,
+        last_fired_ms: None,
     });
     let up = BotUpcoming {
         schedules: vec![BotScheduleUpcoming {
@@ -5153,13 +5197,23 @@ fn bots_4_and_23_korean_template_identity_long_template_edit_and_model_effort_al
     use crate::hosts::HostId;
     use crate::i18n::Language;
 
-    // BOTS-23: effort_options_for_model aligns protocol validation (Claude excludes xhigh),
-    // per-model caps (Haiku & GPT-5.4 Mini cap at high), and agy suffix handling.
+    // BOTS-23: effort_options_for_model aligns protocol validation (Claude Opus/Sonnet/Fable support xhigh),
+    // per-model caps (Haiku & GPT-5.4 Mini cap at high, including versioned `claude-haiku-5-5`), and agy suffix handling.
     let claude_opus = super::rpc::effort_options_for_model("claude", Some("opus"));
-    assert_eq!(claude_opus, vec!["", "low", "medium", "high", "max"]);
-    assert!(!claude_opus.contains(&"xhigh"));
+    assert_eq!(
+        claude_opus,
+        vec!["", "low", "medium", "high", "xhigh", "max"]
+    );
+    assert_eq!(
+        super::rpc::effort_options_for_model("claude", Some("claude-opus-5-6")),
+        vec!["", "low", "medium", "high", "xhigh", "max"]
+    );
     let claude_haiku = super::rpc::effort_options_for_model("claude", Some("haiku"));
     assert_eq!(claude_haiku, vec!["", "low", "medium", "high"]);
+    assert_eq!(
+        super::rpc::effort_options_for_model("claude", Some("claude-haiku-5-5")),
+        vec!["", "low", "medium", "high"]
+    );
     let codex_mini = super::rpc::effort_options_for_model("codex", Some("gpt-5.4-mini"));
     assert_eq!(codex_mini, vec!["", "low", "medium", "high"]);
     assert!(super::rpc::effort_options_for_model("agy", Some("gemini-4-neon")).len() > 1);

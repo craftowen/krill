@@ -393,7 +393,17 @@ impl Shell {
                         sb.register_bot_session(host.clone(), ev.session_id, meta, cx);
                     });
                 }
-                this.open_bot_session_on(&host, &ev.bot_id, ev.session_id, cx);
+                if let Some(old_sid) = ev.replaced_session_id {
+                    this.rebind_bot_session_in_place_on(
+                        &host,
+                        &ev.bot_id,
+                        old_sid,
+                        ev.session_id,
+                        cx,
+                    );
+                } else {
+                    this.open_bot_session_on(&host, &ev.bot_id, ev.session_id, cx);
+                }
             },
         )
         .detach();
@@ -707,6 +717,22 @@ impl Shell {
         }
         if self
             .bot_ui
+            .delete_folder
+            .as_ref()
+            .is_some_and(|(h, _)| stale.contains(h))
+        {
+            self.bot_ui.delete_folder = None;
+        }
+        if self
+            .bot_ui
+            .create_folder
+            .as_ref()
+            .is_some_and(|(h, ..)| stale.contains(h))
+        {
+            self.bot_ui.create_folder = None;
+        }
+        if self
+            .bot_ui
             .renaming
             .as_ref()
             .is_some_and(|(h, ..)| stale.contains(h))
@@ -720,6 +746,14 @@ impl Shell {
             .is_some_and(|(h, ..)| stale.contains(h))
         {
             self.bot_ui.renaming_group = None;
+        }
+        if self
+            .bot_ui
+            .renaming_folder
+            .as_ref()
+            .is_some_and(|(h, ..)| stale.contains(h))
+        {
+            self.bot_ui.renaming_folder = None;
         }
         if self
             .bot_ui
@@ -770,6 +804,7 @@ impl Shell {
 
         let mut bots = Vec::new();
         let mut groups = Vec::new();
+        let mut folders = Vec::new();
         let mut attention = 0usize;
         for host in &ordered_hosts {
             if let Some(state) = self.bot_ui.hosts.get(host) {
@@ -779,6 +814,12 @@ impl Shell {
                     bot_section::SidebarGroup {
                         host: host.clone(),
                         summary,
+                    }
+                }));
+                folders.extend(state.folders.iter().cloned().map(|folder| {
+                    bot_section::SidebarFolder {
+                        host: host.clone(),
+                        folder,
                     }
                 }));
             }
@@ -792,6 +833,7 @@ impl Shell {
             || force_loaded
             || !bots.is_empty()
             || !groups.is_empty()
+            || !folders.is_empty()
             || all_active_probed;
         if next_loaded {
             self.bot_ui.loaded_fallback_task = None;
@@ -799,11 +841,13 @@ impl Shell {
         if self.bots_attention_count != attention
             || self.sidebar_bots != bots
             || self.sidebar_groups != groups
+            || self.sidebar_folders != folders
             || self.bot_ui.loaded != next_loaded
         {
             self.bots_attention_count = attention;
             self.sidebar_bots = bots;
             self.sidebar_groups = groups;
+            self.sidebar_folders = folders;
             self.bot_ui.loaded = next_loaded;
             self.bot_ui.panel.stale = true;
             self.deduplicate_bot_home_panes(cx);
@@ -1082,6 +1126,7 @@ impl Shell {
                             }
                             state.probed = true;
                             state.groups_synced = true;
+                            state.folders_synced = true;
                             state.unsupported = None;
                             state.consecutive_failures = 0;
                             state.next_retry_at = None;
@@ -1090,6 +1135,7 @@ impl Shell {
                             let has_bots = !sidebar_state.snapshot.bots.is_empty();
                             state.snapshot = sidebar_state.snapshot;
                             state.groups = sidebar_state.groups;
+                            state.folders = sidebar_state.folders;
                             let sessions = sidebar_state.sessions;
                             let avatars = sidebar_state.avatars;
                             fetch_orch = host_owned.is_remote() && has_bots;
@@ -1109,6 +1155,7 @@ impl Shell {
                             state.retry_task = None;
                             state.snapshot = krill_bots_ui::bots::SidebarSnapshot::default();
                             state.groups.clear();
+                            state.folders.clear();
                             this.sidebar.update(cx, |sb, cx| {
                                 sb.set_bot_sessions(
                                     host_owned.clone(),

@@ -80,6 +80,173 @@ pub fn arrange_entries(
     entries.into_iter().map(|(entry, _)| entry).collect()
 }
 
+/// Arrange facts plus rollup metrics for a bot or group inside folder grouping.
+#[derive(Debug, Clone, Copy)]
+pub struct FolderArrangeItem<'a> {
+    pub facts: ArrangeFacts<'a>,
+    pub attention: usize,
+    pub working: usize,
+    pub unread: bool,
+}
+
+/// One folder definition resolved to index lists inside the caller's bot/group slices.
+#[derive(Debug, Clone)]
+pub struct ArrangeFolder<'a> {
+    /// Persistence key (`"<host_key>:<folder_id>"`) matching `view.collapsed_folders`.
+    pub key: &'a str,
+    pub bot_indices: Vec<usize>,
+    pub group_indices: Vec<usize>,
+}
+
+/// One arranged folder section with filtered/sorted members and rolled-up counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArrangedFolder {
+    pub index: usize,
+    pub entries: Vec<SidebarEntry>,
+    pub attention_count: usize,
+    pub working_count: usize,
+    pub unread: bool,
+    pub visible_count: usize,
+    pub collapsed: bool,
+}
+
+/// Output of [`arrange_with_folders`]: folder sections above unfoldered root entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArrangedSidebar {
+    pub folders: Vec<ArrangedFolder>,
+    pub unfoldered: Vec<SidebarEntry>,
+}
+
+fn sort_sidebar_entries(
+    entries: &mut Vec<(SidebarEntry, &ArrangeFacts<'_>)>,
+    sort: BotSidebarSort,
+) {
+    match sort {
+        BotSidebarSort::Manual => {}
+        BotSidebarSort::Name => entries.sort_by_cached_key(|(_, f)| f.name.to_lowercase()),
+        BotSidebarSort::Recent => entries.sort_by_key(|(_, f)| std::cmp::Reverse(f.activity_at)),
+        BotSidebarSort::Smart => entries.sort_by_key(|(_, f)| {
+            (
+                std::cmp::Reverse(f.needs_you),
+                std::cmp::Reverse(f.activity_at),
+            )
+        }),
+    }
+}
+
+/// Groups bots and groups into folders while preserving `ArrangeFacts` filtering and
+/// `BotSidebarSort` ordering inside each folder and among unfoldered root entries.
+///
+/// When `query` is non-empty, returns flat matching/visible order in `unfoldered` (with no
+/// folder sections) so folded bots remain immediately discoverable during search.
+#[must_use]
+pub fn arrange_with_folders(
+    bots: &[FolderArrangeItem<'_>],
+    groups: &[FolderArrangeItem<'_>],
+    folders: &[ArrangeFolder<'_>],
+    view: &BotSidebarView,
+) -> ArrangedSidebar {
+    let mut claimed_bots = vec![false; bots.len()];
+    let mut claimed_groups = vec![false; groups.len()];
+    let is_visible = |f: &ArrangeFacts<'_>| !(f.excluded || view.hide_paused && f.paused);
+    let mut arranged_folders = Vec::with_capacity(folders.len());
+
+    for (index, folder) in folders.iter().enumerate() {
+        let mut entries: Vec<(SidebarEntry, &ArrangeFacts<'_>)> = Vec::new();
+        let mut attention_count = 0usize;
+        let mut working_count = 0usize;
+        let mut unread = false;
+
+        for &bot_idx in &folder.bot_indices {
+            if let Some(item) = bots.get(bot_idx)
+                && !claimed_bots[bot_idx]
+            {
+                claimed_bots[bot_idx] = true;
+                if is_visible(&item.facts) {
+                    attention_count = attention_count.saturating_add(if item.attention > 0 {
+                        item.attention
+                    } else {
+                        usize::from(item.facts.needs_you)
+                    });
+                    working_count = working_count.saturating_add(item.working);
+                    unread |= item.unread;
+                    entries.push((SidebarEntry::Bot(bot_idx), &item.facts));
+                }
+            }
+        }
+        for &group_idx in &folder.group_indices {
+            if let Some(item) = groups.get(group_idx)
+                && !claimed_groups[group_idx]
+            {
+                claimed_groups[group_idx] = true;
+                if is_visible(&item.facts) {
+                    attention_count = attention_count.saturating_add(if item.attention > 0 {
+                        item.attention
+                    } else {
+                        usize::from(item.facts.needs_you)
+                    });
+                    working_count = working_count.saturating_add(item.working);
+                    unread |= item.unread;
+                    entries.push((SidebarEntry::Group(group_idx), &item.facts));
+                }
+            }
+        }
+        sort_sidebar_entries(&mut entries, view.sort);
+        let entries: Vec<SidebarEntry> = entries.into_iter().map(|(e, _)| e).collect();
+        let visible_count = entries.len();
+        arranged_folders.push(ArrangedFolder {
+            index,
+            entries,
+            attention_count,
+            working_count,
+            unread,
+            visible_count,
+            collapsed: view.collapsed_folders.contains(folder.key),
+        });
+    }
+
+    let mut unfoldered: Vec<(SidebarEntry, &ArrangeFacts<'_>)> = bots
+        .iter()
+        .enumerate()
+        .filter(|(i, item)| !claimed_bots[*i] && is_visible(&item.facts))
+        .map(|(i, item)| (SidebarEntry::Bot(i), &item.facts))
+        .chain(
+            groups
+                .iter()
+                .enumerate()
+                .filter(|(i, item)| !claimed_groups[*i] && is_visible(&item.facts))
+                .map(|(i, item)| (SidebarEntry::Group(i), &item.facts)),
+        )
+        .collect();
+    sort_sidebar_entries(&mut unfoldered, view.sort);
+
+    ArrangedSidebar {
+        folders: arranged_folders,
+        unfoldered: unfoldered.into_iter().map(|(e, _)| e).collect(),
+    }
+}
+
+/// Flattens an [`ArrangedSidebar`] into root order or returns a flat search list when `query` is
+/// non-empty so folded bots and groups are always discoverable.
+#[must_use]
+pub fn arrange_with_folders_for_query(
+    bots: &[FolderArrangeItem<'_>],
+    groups: &[FolderArrangeItem<'_>],
+    folders: &[ArrangeFolder<'_>],
+    view: &BotSidebarView,
+    query: &str,
+) -> ArrangedSidebar {
+    if !query.trim().is_empty() {
+        let bot_facts: Vec<ArrangeFacts<'_>> = bots.iter().map(|b| b.facts).collect();
+        let group_facts: Vec<ArrangeFacts<'_>> = groups.iter().map(|g| g.facts).collect();
+        return ArrangedSidebar {
+            folders: Vec::new(),
+            unfoldered: arrange_entries(&bot_facts, &group_facts, view),
+        };
+    }
+    arrange_with_folders(bots, groups, folders, view)
+}
+
 /// A marked span, in byte offsets of the searched text.
 pub type SearchRange = std::ops::Range<usize>;
 
@@ -663,5 +830,120 @@ mod tests {
             strip_inline_markdown("## [인생-방향성.md](file:///Users/a/b) **updated** `now`"),
             "인생-방향성.md updated now"
         );
+    }
+
+    fn folder_item(
+        name: &str,
+        paused: bool,
+        needs_you: bool,
+        at: u64,
+        attention: usize,
+        working: usize,
+        unread: bool,
+    ) -> FolderArrangeItem<'_> {
+        FolderArrangeItem {
+            facts: facts(name, paused, needs_you, at),
+            attention,
+            working,
+            unread,
+        }
+    }
+
+    #[test]
+    fn arrange_with_folders_groups_sorts_rolls_up_and_preserves_empty() {
+        let bots = [
+            folder_item("zeta", false, false, 10, 0, 1, false),
+            folder_item("Alpha", false, true, 20, 2, 0, true),
+            folder_item("paused-bot", true, true, 99, 5, 1, true),
+            folder_item("Root Bot", false, false, 50, 0, 0, false),
+        ];
+        let groups = [
+            folder_item("Ops Group", false, true, 30, 1, 1, false),
+            folder_item("Root Group", false, false, 40, 0, 0, false),
+        ];
+        let folders = [
+            ArrangeFolder {
+                key: "local:f-work",
+                bot_indices: vec![0, 1, 2],
+                group_indices: vec![0],
+            },
+            ArrangeFolder {
+                key: "local:f-empty",
+                bot_indices: Vec::new(),
+                group_indices: Vec::new(),
+            },
+        ];
+
+        let mut view = BotSidebarView {
+            sort: BotSidebarSort::Name,
+            hide_paused: true,
+            ..Default::default()
+        };
+        view.set_folder_collapsed("local", "f-work", true);
+
+        let arranged = arrange_with_folders(&bots, &groups, &folders, &view);
+        assert_eq!(arranged.folders.len(), 2);
+
+        let work = &arranged.folders[0];
+        assert!(work.collapsed);
+        assert_eq!(work.visible_count, 3);
+        assert_eq!(work.attention_count, 3);
+        assert_eq!(work.working_count, 2);
+        assert!(work.unread);
+        assert_eq!(
+            work.entries,
+            vec![
+                SidebarEntry::Bot(1),   // Alpha
+                SidebarEntry::Group(0), // Ops Group
+                SidebarEntry::Bot(0),   // zeta
+            ]
+        );
+
+        let empty = &arranged.folders[1];
+        assert!(!empty.collapsed);
+        assert_eq!(empty.visible_count, 0);
+        assert_eq!(empty.attention_count, 0);
+        assert_eq!(empty.working_count, 0);
+        assert!(!empty.unread);
+        assert!(empty.entries.is_empty());
+
+        assert_eq!(
+            arranged.unfoldered,
+            vec![SidebarEntry::Bot(3), SidebarEntry::Group(1)]
+        );
+
+        // Search flattens collapsed folders so folded bots stay discoverable.
+        let flat = arrange_with_folders_for_query(&bots, &groups, &folders, &view, "alpha");
+        assert!(flat.folders.is_empty());
+        assert_eq!(flat.unfoldered.len(), 5);
+        assert!(flat.unfoldered.contains(&SidebarEntry::Bot(1)));
+    }
+
+    #[test]
+    fn arrange_with_folders_deduplicates_claimed_members_and_respects_excluded() {
+        let mut excluded_bot = folder_item("Hidden", false, true, 10, 4, 0, true);
+        excluded_bot.facts.excluded = true;
+        let bots = [
+            folder_item("Shared", false, false, 20, 0, 1, false),
+            excluded_bot,
+        ];
+        let folders = [
+            ArrangeFolder {
+                key: "local:f1",
+                bot_indices: vec![0, 1],
+                group_indices: Vec::new(),
+            },
+            ArrangeFolder {
+                key: "local:f2",
+                bot_indices: vec![0],
+                group_indices: Vec::new(),
+            },
+        ];
+        let arranged = arrange_with_folders(&bots, &[], &folders, &BotSidebarView::default());
+        assert_eq!(arranged.folders[0].entries, vec![SidebarEntry::Bot(0)]);
+        assert_eq!(arranged.folders[0].attention_count, 0);
+        assert_eq!(arranged.folders[0].working_count, 1);
+        assert!(arranged.folders[1].entries.is_empty());
+        assert!(arranged.unfoldered.is_empty());
     }
 }

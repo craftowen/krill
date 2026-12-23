@@ -72,18 +72,18 @@ fn render_diff_block(palette: &ui::Palette, text: &str) -> AnyElement {
         .into_any_element()
 }
 
-struct SegmentStyle<'a> {
-    pane: super::super::PaneId,
-    session: SessionId,
-    key: &'a ChatKey,
-    abs_idx: usize,
-    markdown: bool,
-    stream_fade: bool,
-    full_width: bool,
-    text_size: gpui::Rems,
-    text_color: gpui::Hsla,
-    epoch: u64,
-    palette: &'a ui::Palette,
+pub(super) struct SegmentStyle<'a> {
+    pub(super) pane: super::super::PaneId,
+    pub(super) session: SessionId,
+    pub(super) key: &'a ChatKey,
+    pub(super) abs_idx: usize,
+    pub(super) markdown: bool,
+    pub(super) stream_fade: bool,
+    pub(super) full_width: bool,
+    pub(super) text_size: gpui::Rems,
+    pub(super) text_color: gpui::Hsla,
+    pub(super) epoch: u64,
+    pub(super) palette: &'a ui::Palette,
 }
 
 impl Shell {
@@ -188,7 +188,7 @@ impl Shell {
     }
 
     #[inline(never)]
-    fn append_chat_segments<T: gpui::ParentElement>(
+    pub(super) fn append_chat_segments<T: gpui::ParentElement>(
         &mut self,
         mut container: T,
         text: &str,
@@ -211,6 +211,7 @@ impl Shell {
         let log = self.chat.logs.get(style.key);
         let compact = style.markdown
             && !style.stream_fade
+            && self.chat_bot(style.key).is_none()
             && !self.chat.finds.contains_key(style.key)
             && log.is_some_and(|l| {
                 !l.detailed_view
@@ -1597,6 +1598,7 @@ impl Shell {
             && empty_draft
             && turn_settled
             && !has_pending_prompts
+            && self.chat_bot(&key).is_none()
             && krill_app_core::settings::native_chat_prompt_suggestions(cx))
         .then(|| self.render_suggestion_chips(pane, &key, abs_idx, palette, cx))
         .flatten();
@@ -5619,16 +5621,8 @@ impl Shell {
         }
         let pre_activity_cards: Arc<[super::PendingChatPrompt]> = Arc::from(pre_activity);
         let post_activity_cards: Arc<[super::PendingChatPrompt]> = Arc::from(post_activity);
-        let parallel_cards: Arc<[krill_proto::bots::BotParallelTurn]> = Arc::from(
-            self.chat
-                .parallel_turns
-                .get(&key)
-                .cloned()
-                .unwrap_or_default(),
-        );
         let pending_len = pre_activity_cards.len() + post_activity_cards.len();
-        let feed_is_empty =
-            display_feed.is_empty() && pending_len == 0 && parallel_cards.is_empty();
+        let feed_is_empty = display_feed.is_empty() && pending_len == 0;
         let show_minimap = !feed_is_empty && display_feed.user_turns().len() >= 4;
         // P0-3: Top header bar sits ABOVE `feed`, so `feed` needs no overlaid `pt(48.)`.
         // A-01: Reserve right padding for `chat-turn-minimap` when visible so it never overlaps
@@ -5667,7 +5661,7 @@ impl Shell {
                     }
                 }),
             );
-        let tail_len = pending_len + usize::from(show_live_tail) + parallel_cards.len();
+        let tail_len = pending_len + usize::from(show_live_tail);
         let tail_rev = {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -5681,24 +5675,6 @@ impl Shell {
                     .as_ref()
                     .is_some_and(|(ck, cid, _)| *ck == key && *cid == item.id);
                 copied.hash(&mut hasher);
-            }
-            parallel_cards.len().hash(&mut hasher);
-            let now_secs_for_parallel = self.chat_now_epoch_ms() / 1_000;
-            for pt in parallel_cards.iter() {
-                pt.turn_id.hash(&mut hasher);
-                (pt.status as u8).hash(&mut hasher);
-                pt.updated_at_ms.hash(&mut hasher);
-                pt.reply_text.hash(&mut hasher);
-                pt.error.hash(&mut hasher);
-                pt.worker_session_id.hash(&mut hasher);
-                pt.warm_start.hash(&mut hasher);
-                self.chat
-                    .parallel_actions_in_flight
-                    .contains(&pt.turn_id)
-                    .hash(&mut hasher);
-                if pt.status.is_active() {
-                    now_secs_for_parallel.hash(&mut hasher);
-                }
             }
             show_live_tail.hash(&mut hasher);
             stop_cooling_down.hash(&mut hasher);
@@ -6050,7 +6026,6 @@ impl Shell {
             let row_count = rows.len();
             let list_state_for_rows = list_state.clone();
             let pending_key = key.clone();
-            let parallel_rows = parallel_cards.clone();
             let live_activity_for_rows = live_activity.clone();
             let live_elapsed_for_rows = active_elapsed_label.clone();
             let in_feed_primary = following_tail;
@@ -6103,15 +6078,6 @@ impl Shell {
                                         pending_item,
                                         cx,
                                     )
-                                })
-                                .unwrap_or_else(|_| div().into_any_element());
-                        }
-                        let parallel_ix = post_ix.saturating_sub(post_rows.len());
-                        if let Some(turn) = parallel_rows.get(parallel_ix) {
-                            let key_for_row = pending_key.clone();
-                            return owner
-                                .update(cx, |this, cx| {
-                                    this.render_parallel_turn_card(&key_for_row, pane, turn, cx)
                                 })
                                 .unwrap_or_else(|_| div().into_any_element());
                         }

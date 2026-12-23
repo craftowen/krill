@@ -44,7 +44,6 @@ pub(super) fn local_key(session: SessionId) -> ChatKey {
 
 mod actions;
 mod body;
-mod bot_action_cards;
 mod bot_rows;
 mod catalog;
 mod code_view;
@@ -52,7 +51,6 @@ mod composer;
 mod images;
 mod inline_visual;
 mod keywords;
-mod parallel_turns;
 mod presentation;
 mod prompt;
 #[cfg(test)]
@@ -104,7 +102,12 @@ pub(crate) struct ComposerMeta {
     pub unavailable_reason: Option<String>,
     /// Populated ONLY when a `set_model` or `set_effort` call fails or returns `applied == false`.
     pub apply_error: Option<String>,
+    /// True when the agent rejected an in-place model change and requires a session restart.
+    pub restart_required: bool,
+    /// The model ID requested when `restart_required` is true.
+    pub requested_model: Option<String>,
     pub pending: bool,
+    pub model_queued: bool,
     pub rate_limited: bool,
     pub live_prompt: Option<krill_proto::screen::prompt::PromptKind>,
 }
@@ -137,6 +140,7 @@ pub(crate) struct ComposerRollbackSnapshot {
     pub model_label: Option<String>,
     pub current_model_id: Option<String>,
     pub effort: Option<String>,
+    pub model_queued: bool,
 }
 
 #[derive(Default)]
@@ -919,19 +923,6 @@ type InlineVisualCacheEntry = (
 pub(crate) struct ChatState {
     /// Each bot's item changes, as chat lines, and when they were read (Orca's item note rows).
     pub(super) bot_notes: BTreeMap<BotKey, (std::time::Instant, Vec<BotNote>)>,
-    /// Full `BotItem` snapshot per bot for inline decision/completion cards and active-jobs strip.
-    pub(super) bot_items: BTreeMap<BotKey, Vec<krill_proto::bots::BotItem>>,
-    pub(super) active_jobs_expanded: BTreeSet<ChatKey>,
-    pub(super) inline_action_index: BTreeMap<ChatKey, usize>,
-    pub(super) bot_item_actions_in_flight: BTreeSet<String>,
-    pub(super) parallel_turns: BTreeMap<ChatKey, Vec<krill_proto::bots::BotParallelTurn>>,
-    pub(super) parallel_poll_tasks: BTreeMap<ChatKey, Task<()>>,
-    pub(super) parallel_poll_timers: BTreeMap<ChatKey, Task<()>>,
-    pub(super) parallel_last_poll: BTreeMap<ChatKey, std::time::Instant>,
-    pub(super) parallel_actions_in_flight: BTreeSet<String>,
-    pub(super) parallel_followup_target: BTreeMap<ChatKey, (String, String)>,
-    pub(super) parallel_rpc_unsupported: BTreeSet<krill_app_core::hosts::HostId>,
-    pub(super) home_work: BTreeMap<BotKey, worker_dock::HomeWork>,
     pub(super) bot_notes_tasks: BTreeMap<BotKey, Task<()>>,
     /// Each bot's SOUL.md first paragraph, the persona line its empty chat says (Orca).
     pub(super) bot_souls: BTreeMap<BotKey, String>,
@@ -1838,15 +1829,16 @@ pub(crate) fn apply_composer_status_json(raw: &str, meta: &mut ComposerMeta) -> 
     {
         meta.model = Some(model.to_owned());
         // CHAT-13: keep `current_model_id` synchronized when the terminal switches models directly.
+        let exact = composer::has_exact_model_match(Some(model), &meta.models);
         if meta
             .current_model_id
             .as_deref()
-            .is_some_and(|cur| !composer::model_is_selected(Some(model), cur))
+            .is_some_and(|cur| !composer::model_choice_is_selected(Some(model), cur, exact))
         {
             meta.current_model_id = meta
                 .models
                 .iter()
-                .find(|item| composer::model_is_selected(Some(model), &item.id))
+                .find(|item| composer::model_choice_is_selected(Some(model), &item.id, exact))
                 .map(|item| item.id.clone());
         }
     }
@@ -1914,6 +1906,10 @@ pub(crate) fn apply_composer_status_json(raw: &str, meta: &mut ComposerMeta) -> 
     {
         meta.rate_limited = rate_limited;
     }
+    meta.model_queued = data
+        .get("model_queued")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     if let Some(live_prompt) = data.get("live_prompt") {
         meta.live_prompt = if live_prompt.is_null() {
             None
@@ -1950,6 +1946,10 @@ pub(crate) fn apply_composer_models_json(raw: &str, meta: &mut ComposerMeta) {
             meta.models = parsed;
         }
     }
+    meta.model_queued = data
+        .get("model_queued")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     if meta.supported {
         meta.unavailable_reason = None;
     } else {
@@ -1971,6 +1971,8 @@ pub(crate) fn apply_composer_set_json(raw: &str, meta: &mut ComposerMeta) -> boo
             .and_then(serde_json::Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        meta.restart_required = false;
+        meta.requested_model = None;
         return false;
     }
     let Some(data) = root.get("data") else {
@@ -2002,9 +2004,10 @@ pub(crate) fn apply_composer_set_json(raw: &str, meta: &mut ComposerMeta) -> boo
         } else if model_changed {
             // CHAT-14: replace or clear stale `model_label` when `set_model` omits `"label"`.
             meta.model_label = new_model.as_deref().and_then(|m| {
+                let exact = composer::has_exact_model_match(Some(m), &meta.models);
                 meta.models
                     .iter()
-                    .find(|item| composer::model_is_selected(Some(m), &item.id))
+                    .find(|item| composer::model_choice_is_selected(Some(m), &item.id, exact))
                     .map(|item| item.label.clone())
             });
         }
@@ -2017,11 +2020,27 @@ pub(crate) fn apply_composer_set_json(raw: &str, meta: &mut ComposerMeta) -> boo
             }
             _ => {}
         }
+        meta.model_queued = data
+            .get("queued")
+            .or_else(|| data.get("model_queued"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
         meta.apply_error = None;
+        meta.restart_required = false;
+        meta.requested_model = None;
         true
     } else {
         meta.apply_error = data
             .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        meta.restart_required = data
+            .get("restart_required")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        meta.requested_model = data
+            .get("requested_model")
             .and_then(serde_json::Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
@@ -2262,9 +2281,6 @@ impl Shell {
         let bot_id = bot.id.clone();
         let bot_key: BotKey = (key.0.clone(), bot_id.clone());
         let home = super::bot_section::is_bot_home_session_record(&bot, key.1);
-        if home {
-            self.refresh_bot_parallel_turns(key, false, cx);
-        }
         let created_at_ms = bot
             .sessions
             .iter()
@@ -2360,24 +2376,6 @@ impl Shell {
                     let previous = this.chat.bot_notes.remove(&task_bot_key).map(|(_, n)| n);
                     let notes = match (items, memory) {
                         (Ok(BotRpcResponse::Items(items)), memory) => {
-                            let now = this.chat_now_epoch_ms();
-                            changed |= this.chat.bot_items.get(&task_bot_key) != Some(&items);
-                            this.chat
-                                .bot_items
-                                .insert(task_bot_key.clone(), items.clone());
-                            let work = worker_dock::HomeWork::from_statuses(
-                                items
-                                    .iter()
-                                    .filter(|item| {
-                                        item.owner_bot_id == task_bot_key.1
-                                            && item
-                                                .snoozed_until_ms
-                                                .is_none_or(|until| until <= now)
-                                    })
-                                    .map(|item| item.status),
-                            );
-                            changed |= this.chat.home_work.insert(task_bot_key.clone(), work)
-                                != Some(work);
                             let mut notes = bot_notes(&items);
                             if let Ok(BotRpcResponse::MemoryHistory(entries)) = memory {
                                 notes.extend(memory_notes(&entries));
@@ -2890,7 +2888,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.chat.prompt_tasks.contains_key(key) || self.chat.prompt_review.contains(key) {
+        if self.chat.prompt_tasks.contains_key(key)
+            || self.chat.prompt_review.contains(key)
+            || self.chat_composer_apply_in_flight(key)
+        {
             return;
         }
         if self.chat_submit_blocked_reason(key, cx).is_some() || self.is_chat_without_agent(key, cx)
@@ -5181,9 +5182,12 @@ impl Shell {
             .get(key)
             .and_then(|a| a.optimistic_model.as_deref())
             .or_else(|| meta.and_then(|m| m.current_model_id.as_deref().or(m.model.as_deref())));
+        let has_exact_match = composer::has_exact_model_match(active_model, &models);
         let initial_idx = models
             .iter()
-            .position(|item| composer::model_is_selected(active_model, &item.id))
+            .position(|item| {
+                composer::model_choice_is_selected(active_model, &item.id, has_exact_match)
+            })
             .unwrap_or(0);
         let list_scroll = gpui::ScrollHandle::new();
         list_scroll.scroll_to_item(initial_idx);
@@ -6167,6 +6171,13 @@ impl Shell {
         true
     }
 
+    pub(super) fn chat_composer_apply_in_flight(&self, key: &ChatKey) -> bool {
+        self.chat
+            .composer_applies
+            .get(key)
+            .is_some_and(|a| a.in_flight.is_some())
+    }
+
     pub(super) fn select_chat_model(
         &mut self,
         key: &ChatKey,
@@ -6263,11 +6274,14 @@ impl Shell {
             let log = self.chat.logs.entry(key.clone()).or_default();
             log.meta.pending = true;
             log.meta.apply_error = None;
+            log.meta.restart_required = false;
+            log.meta.requested_model = None;
             ComposerRollbackSnapshot {
                 model: log.meta.model.clone(),
                 model_label: log.meta.model_label.clone(),
                 current_model_id: log.meta.current_model_id.clone(),
                 effort: log.meta.effort.clone(),
+                model_queued: log.meta.model_queued,
             }
         };
         self.chat.composer_poll_tasks.remove(key);
@@ -6318,11 +6332,14 @@ impl Shell {
             let log = self.chat.logs.entry(key.clone()).or_default();
             log.meta.pending = true;
             log.meta.apply_error = None;
+            log.meta.restart_required = false;
+            log.meta.requested_model = None;
             ComposerRollbackSnapshot {
                 model: log.meta.model.clone(),
                 model_label: log.meta.model_label.clone(),
                 current_model_id: log.meta.current_model_id.clone(),
                 effort: log.meta.effort.clone(),
+                model_queued: log.meta.model_queued,
             }
         };
         self.chat.composer_poll_tasks.remove(key);
@@ -6393,6 +6410,8 @@ impl Shell {
                 Ok(raw) => apply_composer_set_json(&raw, &mut log.meta),
                 Err(err) => {
                     log.meta.apply_error = Some(err.to_string());
+                    log.meta.restart_required = false;
+                    log.meta.requested_model = None;
                     false
                 }
             }
@@ -6444,6 +6463,7 @@ impl Shell {
             if let Some(log) = self.chat.logs.get_mut(key) {
                 log.meta.pending = false;
             }
+            self.flush_queued_chat_prompt_if_ready(key, cx);
             cx.notify();
         } else {
             let rollback = self.chat.composer_applies.get_mut(key).and_then(|a| {
@@ -6463,8 +6483,10 @@ impl Shell {
                     log.meta.model_label = snap.model_label;
                     log.meta.current_model_id = snap.current_model_id;
                     log.meta.effort = snap.effort;
+                    log.meta.model_queued = snap.model_queued;
                 }
             }
+            self.flush_queued_chat_prompt_if_ready(key, cx);
             cx.notify();
         }
     }
@@ -6881,6 +6903,7 @@ impl Shell {
         }
     }
 
+    #[cfg(all(test, unix))]
     pub(super) fn steer_chat_prompt(
         &mut self,
         key: &ChatKey,
@@ -6942,6 +6965,22 @@ impl Shell {
         }
     }
 
+    pub(super) fn submit_alternate_chat_prompt(
+        &mut self,
+        key: &ChatKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mode = if self.chat_bot(key).is_some()
+            && !krill_app_core::settings::bot_queue_follow_ups(cx)
+        {
+            ChatSubmitMode::Queue
+        } else {
+            ChatSubmitMode::Steer
+        };
+        self.submit_chat_prompt_with_mode(key, mode, false, window, cx);
+    }
+
     fn submit_chat_prompt_with_mode(
         &mut self,
         key: &ChatKey,
@@ -6950,6 +6989,35 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Orca parity: busy bot chats default to Steer ("Pick up at the next step") unless
+        // `bot_queue_follow_ups` is enabled (Queue = "Wait until done").
+        let is_bot_chat = self.chat_bot(key).is_some();
+        let mode = if mode == ChatSubmitMode::Auto
+            && is_bot_chat
+            && !krill_app_core::settings::bot_queue_follow_ups(cx)
+            && self.session_agent_state(&key.0, key.1, cx)
+                == krill_proto::control::AgentState::Working
+            && self
+                .chat
+                .draft_attachments
+                .get(key)
+                .is_none_or(Vec::is_empty)
+            && !self.chat.prompt_review.contains(key)
+            && !self.chat_composer_apply_in_flight(key)
+            && self
+                .chat_pane(key)
+                .is_none_or(|pane| !self.paste_queue.has_pending_for(pane))
+            && self.chat.inputs.get(key).is_some_and(|(input, _)| {
+                let text = input.read(cx).value();
+                let trimmed = text.trim();
+                !trimmed.is_empty()
+                    && !trimmed.eq_ignore_ascii_case("/clear")
+                    && !trimmed.eq_ignore_ascii_case("/new")
+            }) {
+            ChatSubmitMode::Steer
+        } else {
+            mode
+        };
         let steer = mode == ChatSubmitMode::Steer;
         // CHAT-16: Clicking Send / Queue / Steer commits active Korean IME text before submitting.
         if unmark_ime && let Some((input, _)) = self.chat.inputs.get(key) {
@@ -7076,57 +7144,6 @@ impl Shell {
             );
             return;
         }
-        // Route pinned parallel-turn follow-up (`[이어서 지시]`) directly to the targeted turn
-        // regardless of whether the primary `Home` session is currently working or idle.
-        if mode == ChatSubmitMode::Auto
-            && self.chat.parallel_followup_target.contains_key(key)
-            && let Some(input) = self.chat.inputs.get(key).map(|(input, _)| input.clone())
-            && !Self::chat_input_is_composing(&input, window, cx)
-        {
-            let (raw_text, tokens) = {
-                let state = input.read(cx);
-                (state.value().to_string(), state.tokens().to_vec())
-            };
-            let attachments = self
-                .chat
-                .draft_attachments
-                .get(key)
-                .cloned()
-                .unwrap_or_default();
-            let drop_policy = self.chat_drop_policy(key, cx);
-            if let Some(base_payload) = build_chat_payload_with_tokens_for_policy(
-                &raw_text,
-                &tokens,
-                &attachments,
-                drop_policy,
-            ) {
-                let base_display = strip_image_token_spans(&raw_text, &tokens);
-                if let Some((bot_id, turn_id)) =
-                    self.pending_parallel_followup_target(key, mode, &base_display)
-                {
-                    self.record_chat_prompt_history(key, &base_display);
-                    self.chat.draft_attachments.remove(key);
-                    self.chat.image_tokens.remove(key);
-                    input.update(cx, |state, cx| {
-                        state.set_placeholder(ctext::PROMPT_PLACEHOLDER.get(), window, cx);
-                        state.set_value(String::new(), window, cx);
-                    });
-                    if let Some(ac) = self.chat.autocomplete.get_mut(key) {
-                        ac.close();
-                        ac.dismissed = None;
-                    }
-                    self.dispatch_bot_parallel_followup(
-                        key,
-                        bot_id,
-                        turn_id,
-                        base_display,
-                        base_payload,
-                        cx,
-                    );
-                    return;
-                }
-            }
-        }
         let working = agent_state == krill_proto::control::AgentState::Working;
         let has_pending_paste = self
             .chat_pane(key)
@@ -7134,10 +7151,14 @@ impl Shell {
         let in_flight_delivery = !has_pending_paste
             && !self.chat.prompt_review.contains(key)
             && self.chat.prompt_tasks.contains_key(key);
-        if !has_pending_paste
-            && (working || in_flight_delivery)
-            && matches!(mode, ChatSubmitMode::Auto | ChatSubmitMode::Queue)
-        {
+        let composer_apply_in_flight =
+            !self.chat.prompt_review.contains(key) && self.chat_composer_apply_in_flight(key);
+        let queue_for_working_or_delivery = (working || in_flight_delivery)
+            && matches!(mode, ChatSubmitMode::Auto | ChatSubmitMode::Queue);
+        'queue_prompt: {
+            if has_pending_paste || !(queue_for_working_or_delivery || composer_apply_in_flight) {
+                break 'queue_prompt;
+            }
             let Some((input, _)) = self.chat.inputs.get(key) else {
                 return;
             };
@@ -7169,6 +7190,17 @@ impl Shell {
             if side_prefix.is_some() && base_display.trim().is_empty() {
                 return;
             }
+            // When serializing behind an in-flight model/effort apply while otherwise idle,
+            // let `/clear` and bare `/model` fall through to their immediate handlers below.
+            if !queue_for_working_or_delivery && attachments.is_empty() && side_prefix.is_none() {
+                let agent_for_norm = self.chat_agent_id(key, cx);
+                if catalog::is_clear_slash_command_for_agent(&agent_for_norm, &base_payload)
+                    || (base_payload.trim().eq_ignore_ascii_case("/model")
+                        && self.chat.logs.get(key).is_some_and(|l| l.meta.supported))
+                {
+                    break 'queue_prompt;
+                }
+            }
             // S-06: Enforce the A-03 `/btw` / `/side` bot guard BEFORE queueing during
             // `Working` or in-flight delivery so side-chat commands never enter `queued_prompts`
             // and get flushed into `SendBotChatPrompt`.
@@ -7188,10 +7220,6 @@ impl Shell {
                 return;
             }
             let side_prefix = self.chat.side_chat_mode.remove(key);
-            let parallel_bot_id = side_prefix
-                .is_none()
-                .then(|| self.should_dispatch_bot_parallel_turn(key, mode, &base_display))
-                .flatten();
             let (display_text, submitted_payload) = match side_prefix {
                 Some(prefix) => (prefix.compose(&base_display), prefix.compose(&base_payload)),
                 None => (base_display, base_payload),
@@ -7229,18 +7257,6 @@ impl Shell {
             if let Some(ac) = self.chat.autocomplete.get_mut(key) {
                 ac.close();
                 ac.dismissed = None;
-            }
-            if let Some(bot_id) = parallel_bot_id {
-                self.dispatch_bot_parallel_turn(
-                    key,
-                    bot_id,
-                    display_text,
-                    submitted_payload,
-                    attachments,
-                    insert_pos,
-                    cx,
-                );
-                return;
             }
             self.chat.next_pending_id = self.chat.next_pending_id.wrapping_add(1);
             let queued_id = self.chat.next_pending_id;
@@ -7669,7 +7685,10 @@ impl Shell {
         key: &ChatKey,
         cx: &mut Context<Self>,
     ) {
-        if self.chat.prompt_tasks.contains_key(key) || self.chat.prompt_review.contains(key) {
+        if self.chat.prompt_tasks.contains_key(key)
+            || self.chat.prompt_review.contains(key)
+            || self.chat_composer_apply_in_flight(key)
+        {
             return;
         }
         if self.chat_submit_blocked_reason(key, cx).is_some() || self.is_chat_without_agent(key, cx)
@@ -10012,8 +10031,6 @@ impl Shell {
                 }
                 // Read the cards again now rather than on the next refresh.
                 this.chat.bot_notes.retain(|(h, _), _| h != &host);
-                this.chat.bot_items.retain(|(h, _), _| h != &host);
-                this.chat.home_work.retain(|(h, _), _| h != &host);
                 cx.notify();
             })
             .ok();
@@ -10085,8 +10102,6 @@ impl Shell {
                     this.notice = Some(err);
                 }
                 this.chat.bot_notes.retain(|(h, _), _| h != &host);
-                this.chat.bot_items.retain(|(h, _), _| h != &host);
-                this.chat.home_work.retain(|(h, _), _| h != &host);
                 this.refresh_bots_for_host(&host, true, cx);
                 cx.notify();
             })
@@ -10931,13 +10946,15 @@ impl Shell {
         };
         input.update(cx, |state, cx| {
             let current = state.value().to_string();
-            let start_u16 = catalog::utf8_to_utf16_offset(&current, replace_range.start);
-            let end_u16 = catalog::utf8_to_utf16_offset(&current, replace_range.end);
+            let (start, end, adjusted_insert) =
+                adjust_autocomplete_insertion(&current, replace_range, &insert_text);
+            let start_u16 = catalog::utf8_to_utf16_offset(&current, start);
+            let end_u16 = catalog::utf8_to_utf16_offset(&current, end);
             state.focus(window, cx);
             gpui::EntityInputHandler::replace_text_in_range(
                 state,
                 Some(start_u16..end_u16),
-                &insert_text,
+                &adjusted_insert,
                 window,
                 cx,
             );
@@ -10956,7 +10973,40 @@ impl Shell {
         cx.notify();
         true
     }
+}
 
+fn adjust_autocomplete_insertion(
+    current: &str,
+    replace_range: std::ops::Range<usize>,
+    insert_text: &str,
+) -> (usize, usize, String) {
+    let start = catalog::clamp_char_boundary(current, replace_range.start);
+    let mut end = catalog::clamp_char_boundary(current, replace_range.end).max(start);
+    let before = current.get(..start).unwrap_or("");
+    let after = current.get(end..).unwrap_or("");
+    let prev_char = before.chars().next_back();
+    let next_char = after.chars().next();
+
+    let mut adjusted = insert_text.to_owned();
+    if prev_char.is_some_and(|ch| !ch.is_whitespace()) && !adjusted.starts_with(char::is_whitespace)
+    {
+        adjusted.insert(0, ' ');
+    }
+    if adjusted.ends_with(' ') {
+        if next_char == Some(' ') {
+            end += 1;
+        } else if next_char == Some('\t') {
+            adjusted.pop();
+        }
+    } else if next_char.is_some_and(|ch| !ch.is_whitespace())
+        && !adjusted.ends_with(char::is_whitespace)
+    {
+        adjusted.push(' ');
+    }
+    (start, end, adjusted)
+}
+
+impl Shell {
     pub(super) fn chat_find_is_open(&self, _cx: &gpui::App) -> bool {
         let Some(pane) = self.layout.focused() else {
             return false;
@@ -11759,7 +11809,6 @@ mod turn_index_guard_tests {
                     }],
                     updated_at_ms: 1_000,
                     schedules: Vec::new(),
-                    parallel_turns_enabled: true,
                 });
                 let pending_id = 77;
                 s.chat

@@ -3429,7 +3429,7 @@ fn fake_holder_registry(
     let events_bg = Arc::clone(&events);
     let holder_worker = std::thread::spawn(move || {
         let mut holder_link = holder_link;
-        let mut children: HashMap<SessionId, UnixStream> = HashMap::new();
+        let mut sessions: HashMap<SessionId, (UnixStream, UnixStream)> = HashMap::new();
         while !stop_bg.load(Ordering::SeqCst) {
             let pkt = match holder_link.recv() {
                 Ok(Some(pkt)) => pkt,
@@ -3465,7 +3465,6 @@ fn fake_holder_registry(
                 ToHolder::Spawn { req, id, .. } => {
                     spawn_calls_bg.fetch_add(1, Ordering::SeqCst);
                     let (master, child) = UnixStream::pair().unwrap();
-                    children.insert(id, child);
                     holder_link
                         .send(
                             &FromHolder::Spawned {
@@ -3478,9 +3477,14 @@ fn fake_holder_registry(
                             &[master.as_fd()],
                         )
                         .unwrap();
+                    // Keep `master` alongside `child` until Terminate/Kill/Release (mirroring
+                    // real `krill-holder`): on macOS XNU, closing an `AF_UNIX` socket while it is
+                    // still in flight in `SCM_RIGHTS` lets `unp_gc()` disconnect it (`POLLIN |
+                    // POLLHUP` EOF) even while `child` stays open.
+                    sessions.insert(id, (master, child));
                 }
                 ToHolder::Terminate { req, id } | ToHolder::Kill { req, id, .. } => {
-                    children.remove(&id);
+                    sessions.remove(&id);
                     holder_link
                         .send(&FromHolder::Done { req }.encode().unwrap(), &[])
                         .unwrap();
@@ -3489,7 +3493,7 @@ fn fake_holder_registry(
                         .unwrap();
                 }
                 ToHolder::Release { req, id } => {
-                    children.remove(&id);
+                    sessions.remove(&id);
                     holder_link
                         .send(&FromHolder::Done { req }.encode().unwrap(), &[])
                         .unwrap();

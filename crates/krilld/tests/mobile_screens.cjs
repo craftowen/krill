@@ -1195,11 +1195,11 @@ async function botsScreens(){
  const panelAbort=new AbortController();
  panelSheet[3](panelHost,panelAbort.signal);
  const panelTabs=panelHost.descendants().filter(n=>n.dataset?.botTab);
- assert.deepEqual(panelTabs.map(n=>n.dataset.botTab),['work','automations','settings'],'Bot Panel sheet has 3 segment tabs');
+ assert.deepEqual(panelTabs.map(n=>n.dataset.botTab),['items','chats','settings'],'Bot Panel sheet has Items, Chats, and Settings gear button (Orca MobileBotPanel)');
  const findInPanel=(lbl)=>panelHost.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')===lbl);
- // Work tab inside Bot Panel: collapsible item cards + Look Around + External reply + background refresh preserves focus/draft
+ // Items tab inside Bot Panel: collapsible item cards + inline Automations + Look Around + External reply
  const itemDetails=panelHost.querySelector('.bot-item-details');
- assert(itemDetails&&itemDetails.hidden,'item details start collapsed in Work tab');
+ assert(itemDetails&&itemDetails.hidden,'item details start collapsed in Items tab');
  await findInPanel('Details').action();
  assert(!panelHost.querySelector('.bot-item-details').hidden,'tapping Details expands item details inside open panel');
  await findInPanel('Look Around').action();
@@ -1213,9 +1213,8 @@ async function botsScreens(){
  await findInPanel('Send reply').action();
  assert(df.calls.some(c=>c.action==='bots.reply'&&c.bot_id==='b1'&&c.text==='Ack'));
 
- // Automations tab inside Bot Panel: lists all schedules (active + paused) and supports Run now + Pause/Enable toggle
- await panelTabs.find(n=>n.dataset.botTab==='automations').action();
- assert(panelHost.textContent.includes('Nightly triage')&&panelHost.textContent.includes('Weekly digest'),'Automations tab shows all schedules');
+ // Inline Automations live right below Items (matching Orca MobileBotItemsTab)
+ assert(panelHost.textContent.includes('Nightly triage')&&panelHost.textContent.includes('Weekly digest'),'Items tab shows inline automations');
  const autoRunBtns=panelHost.descendants().filter(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Run now');
  assert(autoRunBtns.length>=2,'Look Around + schedules have Run now buttons');
  await autoRunBtns[1].action();
@@ -1223,7 +1222,11 @@ async function botsScreens(){
  await findInPanel('Pause').action();
  assert(df.calls.some(c=>c.action==='bots.schedule.toggle'&&c.bot_id==='b1'&&c.schedule_id==='nightly'&&c.enabled===false));
 
- // Settings tab inside Bot Panel: Pause/Resume, agy provider switch, SOUL & MEMORY auto-loaded
+ // Chats tab inside Bot Panel: Home + Side chats + New chat action
+ await panelTabs.find(n=>n.dataset.botTab==='chats').action();
+ assert(panelHost.textContent.includes('New chat'),'Chats tab exposes + New chat');
+
+ // Settings gear button in Bot Panel header opens Settings view (SOUL & MEMORY auto-loaded)
  await panelTabs.find(n=>n.dataset.botTab==='settings').action();
  await df.flush();
  assert(panelHost.textContent.includes('SOUL.md'),'Settings tab loads SOUL.md');
@@ -1235,7 +1238,7 @@ async function botsScreens(){
  df.sheets.at(-1)[3](agentBody);
  await df.flush();
  const selects=agentBody.querySelectorAll('select');
- assert.equal(selects.length,5,'Agent sheet renders provider, model, effort, worker model, and worker effort selects');
+ assert.equal(selects.length,3,'Agent sheet renders only provider, model, and effort selects (no parallel/worker tier 2)');
  selects[0].value='agy';
  emit(selects[0],'change');
  await df.flush();
@@ -1245,7 +1248,7 @@ async function botsScreens(){
  await saveBtn.action();
  await df.flush();
  assert(df.calls.some(c=>c.action==='bots.update'&&c.bot_id==='b1'&&c.agent_id==='agy'&&c.model==='gemini-3.8-flash-low'));
- assert(df.calls.some(c=>c.action==='bots.worker_config.update'&&c.bot_id==='b1'&&c.parallel_turns_enabled===true),'Agent save persists 2-tier worker config & parallel turns toggle');
+ assert(!df.calls.some(c=>c.action==='bots.worker_config.update'),'Agent save does not call removed bots.worker_config.update');
  assert(df.find('.bot-session-header').textContent.includes('Antigravity'),'header displays Antigravity for agy bot');
  panelAbort.abort();
  panelHost.remove();
@@ -1333,7 +1336,7 @@ async function botsScreens(){
   const dlBody=dl.ctx.el('div');
   dl.sheets.at(-1)[3](dlBody);
   const settingsBtn=dlBody.descendants().find(n=>n.dataset?.botTab==='settings');
-  assert.equal(settingsBtn.getAttribute('aria-selected'),'true','deep-link opens Bot Panel on Settings tab');
+  assert.equal(settingsBtn.getAttribute('aria-pressed'),'true','deep-link opens Bot Panel on Settings view');
   dl.abort.abort();
  }
 
@@ -1370,9 +1373,9 @@ async function botsScreens(){
  await rf.find('.bot-panel-btn').action();
  const rfPanel=rf.ctx.el('div');
  rf.sheets.at(-1)[3](rfPanel);
- await rfPanel.descendants().find(n=>n.dataset?.botTab==='automations').action();
+ await rfPanel.descendants().find(n=>n.dataset?.botTab==='items').action();
  const runRow=rfPanel.querySelector('.bot-automation-run-row');
- assert(runRow,'failed automation run card must render in Bot Panel Automations tab');
+ assert(runRow,'failed automation run card must render inline in Bot Panel Items tab');
  assert(runRow.textContent.includes('Hermes')&&runRow.textContent.includes('0.20.5')&&runRow.textContent.includes('0.23.0'),runRow.textContent);
  assert(!runRow.textContent.includes('this computer'),runRow.textContent);
  // Switching agent in Bot Panel Settings -> Agent sheet ensures Home Chat and toasts why it was refused (#46862).
@@ -1840,7 +1843,7 @@ async function mobileAuditWave2Regressions(){
   df.doc.body.append(panelHost);
   const panelAbort=new AbortController();
   df.sheets.at(-1)[3](panelHost,panelAbort.signal);
-  await panelHost.descendants().find(n=>n.dataset?.botTab==='work').action();
+  await panelHost.descendants().find(n=>n.dataset?.botTab==='items').action();
   const replyArea=panelHost.querySelector('.bot-reply-card').querySelector('textarea');
   replyArea.focus();replyArea.value='draft reply';emit(replyArea,'input');
   df.view.update();
@@ -2463,8 +2466,8 @@ async function sweepW2MobileRegressions(){
   assert.equal(df.sheets.at(-1)[4]?.side,'right','MB-52: Bot Panel opens as right slide-over drawer');
   const pBody=df.ctx.el('div');
   df.sheets.at(-1)[3](pBody);
-  const workTab=pBody.descendants().find(n=>n.dataset?.botTab==='work');
-  assert(workTab.textContent.includes('1')&&!workTab.textContent.includes('2'),'MB-52: Work tab badge excludes actively snoozed needs_you items');
+  const itemsTab=pBody.descendants().find(n=>n.dataset?.botTab==='items');
+  assert(itemsTab.textContent.includes('1')&&!itemsTab.textContent.includes('2'),'MB-52: Items tab badge excludes actively snoozed needs_you items');
   df.abort.abort();
  }
 
@@ -2597,7 +2600,7 @@ async function sweepW2MobileRegressions(){
   await df.find('.bot-panel-btn').action();
   const autoRoot=df.ctx.el('div');
   df.sheets.at(-1)[3](autoRoot);
-  await autoRoot.descendants().find(n=>n.dataset?.botTab==='automations').action();
+  await autoRoot.descendants().find(n=>n.dataset?.botTab==='items').action();
   const runBtn=autoRoot.querySelector('.bot-automation-row').querySelectorAll('button').find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Run now');
   await assert.doesNotReject(()=>runBtn.action(),'MB-51: Run now catches refusal error');
   assert(toasts.some(m=>m.includes("Bot 'B1' is paused")),'MB-51: localized mobileBotRefusalText shown in toast');
@@ -3194,9 +3197,9 @@ async function mobileI18nAuditRegressions(){
   const settingsTab=koPanel.descendants().find(n=>n.dataset?.botTab==='settings');
   await settingsTab.action();
   assert(koPanel.textContent.includes('매우 높음')&&!koPanel.textContent.includes('xhigh'),'bot.effort localized in Settings');
-  // Switch to Automations tab and verify last_error passes through safeMsg/t
-  const autoTab=koPanel.descendants().find(n=>n.dataset?.botTab==='automations');
-  await autoTab.action();
+  // Verify inline Automations last_error passes through safeMsg/t inside Items tab
+  const itemsTab=koPanel.descendants().find(n=>n.dataset?.botTab==='items');
+  await itemsTab.action();
   assert(koPanel.textContent.includes('커넥터 워커에서 오류가 발생했습니다'),'run.last_error localized via safeMsg');
   bf.abort.abort();
 
@@ -4489,7 +4492,7 @@ async function uiMobileAuditRegressions(){
   pBody.scrollTop=280;
   f.view.update();
   assert.equal(pBody.scrollTop,280,'Bug 2b: same-tab background update preserves panelBody.scrollTop');
-  await sheetBody.descendants().find(n=>n.dataset?.botTab==='automations').action();
+  await sheetBody.descendants().find(n=>n.dataset?.botTab==='chats').action();
   assert.equal(pBody.scrollTop,0,'Bug 2b: switching Bot Panel tab resets panelBody.scrollTop to 0');
   pBody.scrollTop=190;
   await f.find('.bot-panel-btn').action();
@@ -5146,10 +5149,10 @@ async function botsSheetUxAuditRegressions(){
  f.sheets.at(-1)[3](pBody,panelAc.signal);
  const scrollBody=pBody.descendants().find(n=>n.className==='bot-panel-body');
  scrollBody.scrollLeft=18;
- const autoTab=pBody.descendants().find(n=>n.dataset?.botTab==='automations');
- await autoTab.action();
+ const chatsTab=pBody.descendants().find(n=>n.dataset?.botTab==='chats');
+ await chatsTab.action();
  assert.equal(scrollBody.scrollLeft,0,'BC-02: tab switch resets panelBody.scrollLeft to 0');
- await pBody.descendants().find(n=>n.dataset?.botTab==='work').action();
+ await pBody.descendants().find(n=>n.dataset?.botTab==='items').action();
  const closedChip=pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Include closed');
  assert.equal(closedChip.getAttribute('aria-pressed'),'false','BC-06: Include closed sets aria-pressed');
  const linkEl=pBody.descendants().find(n=>n.tagName==='A'&&n.className==='bot-link-chip');
@@ -6484,5 +6487,589 @@ async function botHomeReturnPromptIsolationAndWorkingStatusRegressions(){
  }
  console.log('PASS botHomeReturnPromptIsolationAndWorkingStatusRegressions');
 }
-async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
+async function pluginsMobileRegressions(){
+ const rpcs=[];
+ const pluginsPayload={
+  system_enabled:true,revision:1,installed_count:2,active_count:1,error_count:0,keybinding_conflicts:0,
+  plugins:[
+   {key:'local.example-ocean-theme',name:'Ocean Horizon Pack',version:'1.0.0',execution:'data',enabled:true,consent_state:'approved',consent_fingerprint:'fp1',load_error:null,summary:{themes:2}},
+   {key:'local.example-dev-shortcuts',name:'Dev Shortcuts Pack',version:'1.0.0',execution:'declarative',enabled:false,consent_state:'pending',consent_fingerprint:'fp2',load_error:null,summary:{quick_commands:2}},
+  ],
+ };
+ const f=fixture('settings',{
+  route:{name:'settings'},
+  rpc:async(req)=>{
+   rpcs.push(req);
+   if(req.action==='plugins.list'||req.action==='plugins.reload')return pluginsPayload;
+   if(req.action==='plugins.set_enabled'){
+    const updated={...pluginsPayload,active_count:req.enabled?1:0,plugins:pluginsPayload.plugins.map(p=>p.key===req.plugin_key?{...p,enabled:req.enabled}:p)};
+    return updated;
+   }
+   if(req.action==='save_quick_commands')return {quick_commands:req.commands};
+   return {};
+  },
+ });
+ f.ctx.connections=[{id:'pc',name:'Mac',active:true,connection:{phase:'ready'},snapshot:{plugins:pluginsPayload}}];
+ f.view.update();
+ await f.flush();
+ const sec=f.find('.me-plugins-section');
+ assert(sec&&!sec.hidden,'plugins section is visible when desktop is connected');
+ const trig=sec.descendants().find(n=>String(n.className||'').includes('settings-disclosure-trigger'));
+ trig.action();
+ await f.flush();
+ assert(rpcs.some(r=>r.action==='plugins.list'),'opening plugins disclosure requests plugins.list');
+ const rows=sec.descendants().filter(n=>String(n.className||'').includes('plugin-mobile-row'));
+ assert.equal(rows.length,2,'both plugins rendered');
+ const switches=rows.map(r=>r.descendants().find(n=>n.tagName==='INPUT'&&n.type==='checkbox'));
+ assert.equal(switches[0].checked,true);
+ assert.equal(switches[0].disabled,false);
+ assert.equal(switches[1].disabled,true,'pending-consent declarative plugin cannot be enabled from mobile');
+ switches[0].checked=false;
+ emit(switches[0],'change');
+ await f.flush();
+ assert(rpcs.some(r=>r.action==='plugins.set_enabled'&&r.plugin_key==='local.example-ocean-theme'&&r.enabled===false),'toggling approved plugin calls plugins.set_enabled');
+ f.abort.abort();
+
+ // Quick actions sheet keeps plugin commands runnable and strips them on user save.
+ const savedPayloads=[];
+ const qf=fixture('settings',{
+  route:{subpage:'terminal'},
+  state:{
+   snapshot:{
+    quick_commands:[
+     {name:'My Cmd',text:'echo hi'},
+     {name:'Git Status (Short)',text:'git status -sb',plugin_key:'local.example-dev-shortcuts',plugin_name:'Dev Shortcuts Pack',read_only:true},
+    ],
+   },
+  },
+  rpc:async(req)=>{
+   if(req.action==='save_quick_commands'){savedPayloads.push(req.commands);return {quick_commands:req.commands};}
+   return {};
+  },
+ });
+ await qf.flush();
+ const cards=qf.root.descendants().filter(n=>String(n.className||'').includes('quick-action-card'));
+ assert.equal(cards.length,2,'both user and plugin quick actions rendered');
+ assert(cards[1].textContent.includes('[Dev Shortcuts Pack]'),'plugin quick action shows plugin badge');
+ assert(!cards[1].descendants().some(n=>String(n.className||'').includes('quick-action-controls')),'plugin quick action is read-only');
+ const delBtn=cards[0].descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Delete');
+ await delBtn.action({stopPropagation(){}});
+ await qf.flush();
+ assert.equal(savedPayloads.length,1);
+ assert.deepEqual(savedPayloads[0],[],'saving user quick actions never persists plugin quick commands');
+ qf.abort.abort();
+ console.log('PASS pluginsMobileRegressions');
+}
+async function imageViewerRegressions(){
+ // 1. Test real openImageViewer from app.js (blob, multi-chunk media.image_read, drop_get, SVG-as-blob, zoom, ESC, backdrop, error/retry, URL.revokeObjectURL).
+ const appSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/app.js'),'utf8');
+ const startIdx=appSrc.indexOf(' const stripFileUri=');
+ const endIdx=appSrc.indexOf(' async function readQr(');
+ assert(startIdx>0&&endIdx>startIdx,'located openImageViewer block in app.js');
+ const viewerBlock=appSrc.slice(startIdx,endIdx);
+ function makeViewerHarness(){
+  const created=[],revoked=[],copied=[],toasts=[];
+  const makeEl=(tag,text='',cls='')=>{
+   const ev=new EventTarget();
+   const node=Object.assign(ev,{tagName:String(tag).toUpperCase(),children:[],parentElement:null,attrs:{},style:{},className:cls,_text:text===undefined?'':String(text),hidden:false,disabled:false,open:false,value:0,max:1,naturalWidth:0,naturalHeight:0,offsetWidth:320,offsetHeight:240,clientWidth:320,clientHeight:240,isConnected:true,
+    classList:{toggle:(k,f)=>{const s=new Set(node.className.split(' ').filter(Boolean));const on=f??!s.has(k);on?s.add(k):s.delete(k);node.className=[...s].join(' ');}},
+    append(...xs){for(const x of xs){x.parentElement=node;node.children.push(x);}},
+    remove(){if(node.parentElement)node.parentElement.children=node.parentElement.children.filter(c=>c!==node);node.parentElement=null;node.isConnected=false;},
+    setAttribute(k,v){node.attrs[k]=String(v);if(k==='src')node.src=String(v);},
+    getAttribute(k){return node.attrs[k]??null;},
+    removeAttribute(k){delete node.attrs[k];if(k==='src')delete node.src;},
+    closest(){return null;},
+    showModal(){node.open=true;},
+    close(){node.open=false;node.dispatchEvent(new Event('close'));},
+    focus(){doc.activeElement=node;},
+    click(){node.clicked=true;},
+    descendants(){return node.children.flatMap(c=>[c,...c.descendants()]);},
+   });
+   return node;
+  };
+  const body=makeEl('body'),appRoot=makeEl('div',undefined,'');appRoot.id='mobile-app';body.append(appRoot);
+  const trigger=makeEl('button','open');body.append(trigger);
+  const doc={body,activeElement:trigger,getElementById:id=>id==='mobile-app'?appRoot:null};
+  const M={};
+  const sb={M,document:doc,state:{cached:false},transport:null,pool:null,imageViewer:null,
+   el:makeEl,button:(label,fn,cls='')=>{const b=makeEl('button',label,cls);b.setAttribute('aria-label',label);b.action=fn;b.addEventListener('click',fn);return b;},
+   t:s=>s,toast:m=>toasts.push(m),
+   URL:{createObjectURL:b=>{const u=`blob:krill-test/${created.length+1}`;created.push({u,b});return u;},revokeObjectURL:u=>revoked.push(u)},
+   Blob:class{constructor(parts,opts={}){this.parts=parts;this.type=opts.type||'';this.size=parts.reduce((s,p)=>s+(p?.byteLength??p?.length??0),0);}},
+   File:class{constructor(parts,name,opts={}){this.parts=parts;this.name=name;this.type=opts.type||'';}},
+   Uint8Array,atob:s=>Buffer.from(s,'base64').toString('binary'),
+   navigator:{clipboard:{writeText:async v=>copied.push(v)}},
+   setTimeout,clearTimeout,Event,
+  };
+  vm.createContext(sb);
+  vm.runInContext(viewerBlock,sb);
+  return {sb,M,doc,appRoot,trigger,created,revoked,copied,toasts};
+ }
+ // 1a. Blob mode + zoom + focus restore + revokeObjectURL.
+ {
+  const h=makeViewerHarness(),blob=new h.sb.Blob([new Uint8Array([1,2,3])],{type:'image/svg+xml'});
+  const close=h.M.openImageViewer({blob,name:'diagram.svg'});
+  const dlg=h.appRoot.descendants().find(n=>n.tagName==='DIALOG');
+  assert(dlg&&dlg.className==='image-viewer-dialog'&&dlg.attrs.role==='dialog'&&dlg.attrs['aria-modal']==='true');
+  assert(!dlg.descendants().some(n=>n.tagName==='SVG'&&n.attrs.xmlns),'SVG must render via img blob URL, never inline svg');
+  const img=dlg.descendants().find(n=>n.tagName==='IMG');
+  assert(img&&/^blob:/.test(img.src));
+  assert(!dlg.descendants().find(n=>n.attrs['aria-label']==='Copy path'),'blob mode hides Copy path');
+  img.naturalWidth=640;img.naturalHeight=480;img.onload();
+  assert(dlg.descendants().find(n=>n.className==='iv-meta').textContent.includes('640×480'));
+  const zin=dlg.descendants().find(n=>n.attrs['aria-label']==='Zoom in');
+  const zl=dlg.descendants().find(n=>n.className==='iv-zl');
+  zin.action();assert.equal(zl.textContent,'150%');
+  zl.action();assert.equal(zl.textContent,'Fit');
+  close();
+  assert.deepEqual(h.revoked,[h.created[0].u],'close revokes blob URL');
+  assert.equal(h.doc.activeElement,h.trigger,'close restores focus');
+  assert.equal(h.appRoot.children.length,0,'dialog removed on close');
+ }
+ // 1b. Multi-chunk media.image_read + progress + Copy path + ESC close.
+ {
+  const h=makeViewerHarness(),c1=Buffer.alloc(384*1024,1),c2=Buffer.alloc(20*1024,2),calls=[];
+  h.M.openImageViewer({path:'file:///tmp/big%20shot.png',name:'big shot.png',sessionId:7,rpc:async req=>{
+   calls.push(req);
+   if(req.offset===0)return {mime:'image/png',name:'big shot.png',size:c1.length+c2.length,offset:0,data:c1.toString('base64'),eof:false};
+   return {mime:'image/png',name:'big shot.png',size:c1.length+c2.length,offset:c1.length,data:c2.toString('base64'),eof:true};
+  }});
+  for(let i=0;i<20;i++)await Promise.resolve();
+  assert.equal(calls.length,2);assert.equal(calls[0].action,'media.image_read');assert.equal(calls[0].session,7);assert.equal(calls[1].offset,c1.length);
+  assert.equal(h.created[0].b.size,c1.length+c2.length);assert.equal(h.created[0].b.type,'image/png');
+  const dlg=h.appRoot.descendants().find(n=>n.tagName==='DIALOG');
+  await dlg.descendants().find(n=>n.attrs['aria-label']==='Copy path').action();
+  assert.equal(h.copied[0],'/tmp/big shot.png');
+  const cancel=new Event('cancel',{cancelable:true});dlg.dispatchEvent(cancel);
+  assert.deepEqual(h.revoked,[h.created[0].u],'ESC revokes blob URL');
+ }
+ // 1c. drop_get mode + inferred MIME + image error revoke + Retry + backdrop close.
+ {
+  const h=makeViewerHarness();let attempt=0;
+  h.M.openImageViewer({dropId:'d'.repeat(32),name:'snap.webp',rpc:async req=>{
+   assert.equal(req.action,'drop_get');
+   if(++attempt===1)throw Error('boom');
+   return {data:Buffer.from('RIFF').toString('base64'),size:4,eof:true};
+  }});
+  for(let i=0;i<10;i++)await Promise.resolve();
+  const dlg=h.appRoot.descendants().find(n=>n.tagName==='DIALOG');
+  const retry=dlg.descendants().find(n=>n.attrs['aria-label']==='Retry');
+  assert(!dlg.descendants().find(n=>n.className==='iv-err').hidden,'error shown');
+  retry.action();for(let i=0;i<10;i++)await Promise.resolve();
+  assert.equal(h.created[0].b.type,'image/webp');
+  const img=dlg.descendants().find(n=>n.tagName==='IMG');img.onerror();
+  assert.deepEqual(h.revoked,[h.created[0].u],'img.onerror revokes blob URL');
+  const stage=dlg.descendants().find(n=>n.className==='iv-stage');
+  const mkPtr=(t,id)=>Object.assign(new Event(t,{bubbles:true}),{pointerId:id,clientX:10,clientY:10});
+  stage.dispatchEvent(mkPtr('pointerdown',1));stage.dispatchEvent(mkPtr('pointerup',1));
+  assert.equal(h.appRoot.children.length,0,'backdrop click closes viewer');
+ }
+ // 2. Chat entry points (file:// chips, user attachment chips, markdown ![alt](src)).
+ {
+  const opened=[],copied=[],doc={activeElement:null,hidden:false,createElementNS:(_,t)=>new (class{constructor(){this.tagName=t.toUpperCase();this.attrs={};this.children=[];}setAttribute(k,v){this.attrs[k]=String(v);}append(...xs){this.children.push(...xs);}})()};
+  const mk=(tag,text='',cls='')=>{
+   const ev=new EventTarget();
+   return Object.assign(ev,{tagName:tag.toUpperCase(),className:cls,children:[],parentElement:null,dataset:{},attrs:{},style:{},_text:text===undefined?'':String(text),hidden:false,disabled:false,tabIndex:0,
+    get textContent(){return this._text+this.children.map(c=>c.textContent||'').join('');},
+    set textContent(v){this.children=[];this._text=String(v??'');},
+    append(...xs){for(const x of xs)this.children.push(x);},
+    prepend(...xs){this.children.unshift(...xs);},
+    insertBefore(n,b){const i=this.children.indexOf(b);if(i<0)this.children.push(n);else this.children.splice(i,0,n);},
+    replaceChildren(...xs){this.children=[...xs];this._text='';},
+    setAttribute(k,v){this.attrs[k]=String(v);},
+    getAttribute(k){return this.attrs[k]??null;},
+    descendants(){return this.children.flatMap(c=>[c,...(c.descendants?c.descendants():[])]);},
+    matches(s){return s.startsWith('.')?String(this.className).split(' ').includes(s.slice(1)):this.tagName===s.toUpperCase();},
+    querySelector(s){return this.descendants().find(n=>n.matches?.(s))||null;},
+    querySelectorAll(s){return this.descendants().filter(n=>n.matches?.(s));},
+    classList:{add:(...v)=>{},toggle:()=>false,contains:()=>false},
+    focus(){},scrollIntoView(){},addEventListener:EventTarget.prototype.addEventListener,dispatchEvent:EventTarget.prototype.dispatchEvent,
+   });
+  };
+  const chatRoot=mk('div'),M={openImageViewer:o=>opened.push(o),isImagePath:p=>/\.(png|jpe?g|gif|webp|bmp|svg|avif|heic|heif|ico)(?:[?#].*)?$/i.test(String(p))};
+  const sb={KrillMobile:M,isSecureContext:true,document:doc,navigator:{clipboard:{writeText:async v=>copied.push(v)}},AbortController,Date,console,setTimeout,clearTimeout,setInterval,clearInterval,localStorage:{getItem:()=>null,setItem(){}},Event,Buffer,URL};
+  vm.createContext(sb);
+  vm.runInContext(fs.readFileSync(path.join(__dirname,'../src/mobile/assets/screens/chat.js'),'utf8'),sb);
+  const state={sessions:new Map([[9,{id:9,agent:'claude',state:'Done'}]]),groups:new Map(),drafts:new Map(),preferences:{},connection:{phase:'ready'},snapshot:{capabilities:{chat_tail:true,image_viewer:true}}};
+  const ctx={el:mk,state,signal:new AbortController().signal,t:s=>s,button:(l,fn,c='')=>{const b=mk('button',l,c);b.action=fn;b.addEventListener('click',fn);return b;},icon:()=>mk('svg'),toast(){},error(){},act:fn=>Promise.resolve().then(fn),getConnections:()=>[{id:'pc1',active:true}],
+   rpc:async req=>req.action==='chat_poll'?{bound:true,agent:'claude',generation:'g1',next_offset:1,items:[
+    {id:'u1',kind:'user',text:'see',file_path:'/tmp/mobile-0123456789abcdef0123456789abcdef.jpg\n/tmp/spec.pdf',at:'2026-12-19T00:00:00Z'},
+    {id:'a1',kind:'assistant',text:'Look at ![Arch](file:///tmp/arch.png) and ![Rel](./shot.webp) and ![Ext](https://example.com/e.png) and ![Bad](javascript:alert(1)) plus file:///tmp/inline.png and file:///repo/src/lib.rs',at:'2026-12-19T00:00:01Z'},
+   ]}:{}};
+  const handle=M.chat.mount(chatRoot,{ctx,sessionId:9});
+  for(let i=0;i<25;i++)await Promise.resolve();
+  const nodes=chatRoot.descendants();
+  const userImg=nodes.find(n=>String(n.className).includes('chat-user-attachment-chip')&&String(n.dataset.attachmentPath).endsWith('.jpg'));
+  const userPdf=nodes.find(n=>String(n.className).includes('chat-user-attachment-chip')&&String(n.dataset.attachmentPath).endsWith('.pdf'));
+  assert(userImg&&userImg.tagName==='BUTTON','user attached image chip is a button');
+  assert(userPdf&&userPdf.tagName==='SPAN','non-image attachment chip remains span');
+  userImg.dispatchEvent(new Event('click'));
+  assert.equal(opened.at(-1).path,'/tmp/mobile-0123456789abcdef0123456789abcdef.jpg');
+  const mdTriggers=nodes.filter(n=>String(n.className)==='chat-md-image-trigger');
+  assert.equal(mdTriggers.length,2,'local/file:// markdown images render clickable triggers');
+  mdTriggers[0].dispatchEvent(new Event('click'));assert.equal(opened.at(-1).path,'/tmp/arch.png');
+  mdTriggers[1].dispatchEvent(new Event('click'));assert.equal(opened.at(-1).path,'./shot.webp');
+  assert(nodes.some(n=>n.tagName==='A'&&n.attrs.href==='https://example.com/e.png'),'remote markdown image stays external link');
+  assert(!nodes.some(n=>n.tagName==='IMG'),'chat never renders raw remote/local <img>');
+  const imgChip=nodes.find(n=>String(n.className).includes('chat-file-chip-image')&&n.attrs.title==='/tmp/inline.png');
+  const codeChip=nodes.find(n=>String(n.className)==='chat-file-chip'&&n.attrs.title==='/repo/src/lib.rs');
+  assert(imgChip&&codeChip,'image and non-image file:// chips rendered');
+  imgChip.dispatchEvent(new Event('click'));assert.equal(opened.at(-1).path,'/tmp/inline.png');assert.equal(opened.at(-1).sessionId,9);
+  codeChip.dispatchEvent(new Event('click'));for(let i=0;i<10;i++)await Promise.resolve();assert.equal(copied.at(-1),'/repo/src/lib.rs');
+  handle.unmount();
+ }
+ // 3. Bot item file: links (screens/bots.js).
+ {
+  const opened=[];
+  const f=fixture('bots',{globals:{},state:{snapshot:{capabilities:{bots:true,image_viewer:true}}}});
+  f.M.openImageViewer=o=>opened.push(o);
+  const el=f.ctx.el,t=s=>s;
+  const imgLink=f.M.bots?.formatItemLinkNode?null:null;
+  // Trigger via real item card rendering in bots.js
+  const botsSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/screens/bots.js'),'utf8');
+  const bs=botsSrc.indexOf('const formatItemLinkNode =');const be=botsSrc.indexOf('const formatEventText =');
+  const sb={M:f.M,LINK_KIND_LABEL:{file:'File'},safeHref:()=>null};vm.createContext(sb);
+  const fmt=vm.runInContext(botsSrc.slice(bs,be)+'\nformatItemLinkNode;',sb);
+  const btn=fmt(el,{file:'/tmp/chart.png'},t,false,(p,n)=>f.M.openImageViewer({path:p,name:n}));
+  const plain=fmt(el,{file:'/tmp/notes.md'},t,false,(p,n)=>f.M.openImageViewer({path:p,name:n}));
+  assert.equal(btn.tagName,'BUTTON');assert(String(btn.className).includes('bot-link-image'));
+  btn.dispatchEvent(new Event('click'));assert.equal(opened[0].path,'/tmp/chart.png');assert.equal(opened[0].name,'chart.png');
+  assert.equal(plain.tagName,'SPAN');assert(String(plain.className).includes('muted'));
+  f.abort.abort();
+ }
+ // 4. Krill Drop View button + inferred image MIME on Download (screens/details.js).
+ {
+  const opened=[],shared=[];
+  const f=fixture('drop',{globals:{btoa:s=>Buffer.from(s,'binary').toString('base64'),atob:s=>Buffer.from(s,'base64').toString('binary'),Blob:class{constructor(parts,opts={}){this.parts=parts;this.type=opts.type||'';}},File:class{constructor(parts,name,opts={}){this.parts=parts;this.name=name;this.type=opts.type||'';}},navigator:{canShare:()=>true,share:async({files})=>shared.push(...files)}},
+   rpc:req=>req.action==='drop_list'?{inbox:'/inbox',items:[{id:'img1',name:'photo.png',size:4,modified_unix_ms:0},{id:'doc1',name:'note.md',size:4,modified_unix_ms:0}]}:req.action==='drop_get'?{data:Buffer.from('test').toString('base64'),size:4,eof:true}:{}});
+  f.M.openImageViewer=o=>opened.push(o);
+  await f.flush();
+  const viewBtns=f.all().filter(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='View');
+  assert.equal(viewBtns.length,1,'only image Drop item gets View button');
+  await viewBtns[0].action();assert.equal(opened[0].dropId,'img1');assert.equal(opened[0].name,'photo.png');
+  await f.all().filter(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='Download')[0].action();
+  await f.flush();assert.equal(shared[0].type,'image/png','Drop Download infers image/png MIME');
+  f.abort.abort();
+ }
+ // 5. Git Source Control View image control (screens/details.js).
+ {
+  const opened=[];
+  const f=fixture('git',{route:{sessionId:7},rpc:req=>req.path===null?{branch:'main',files:['assets/logo.png','gone.png','src/main.rs']}:req.path==='assets/logo.png'?{patch:'Binary files a/assets/logo.png and b/assets/logo.png differ\n'}:req.path==='gone.png'?{patch:'deleted file mode 100644\nBinary files a/gone.png and /dev/null differ\n'}:{patch:'+ok'}});
+  f.M.openImageViewer=o=>opened.push(o);
+  await f.flush();
+  await f.byText('assets/logo.png').action();await f.flush();
+  const prevBtn=f.byText('View image');assert(prevBtn,'image diff shows View image button');
+  assert(f.find('.git-patch').textContent.includes('Image file. Tap View image to preview.'));
+  await prevBtn.action();assert.equal(opened[0].path,'assets/logo.png');assert.equal(opened[0].sessionId,7);
+  await f.byText('gone.png').action();await f.flush();assert(!f.byText('View image'),'deleted image hides View image button');
+  await f.byText('src/main.rs').action();await f.flush();assert(!f.byText('View image'),'non-image diff hides View image button');
+  assert.equal(f.find('.git-selected').nextSibling,f.find('.git-patch'));
+  f.abort.abort();
+ }
+ console.log('PASS imageViewerRegressions: lightbox blob/chunks/zoom/ESC/backdrop/revoke + all 6 entry points');
+}
+async function wave2bRegressions(){
+ const assets=path.join(__dirname,'../src/mobile/assets');
+ // 1. client.js read-only & long RPC tables include every Wave 2B action.
+ {
+  const clientSrc=fs.readFileSync(path.join(assets,'client.js'),'utf8');
+  for(const act of ['bots.folders.list','bots.events.list','bots.tools.list','bots.memory.topics.list','bots.memory.topics.get','bots.memory.tidy.status']){
+   assert(clientSrc.includes(`"${act}"`),`client.js isRead missing ${act}`);
+  }
+  const longBlock=/LONG_RPC_ACTIONS\s*=\s*new Set\(\[([\s\S]*?)\]\)/.exec(clientSrc)?.[1]||'';
+  for(const act of ['bots.connectors.configure','bots.memory.tidy']){
+   assert(longBlock.includes(`"${act}"`),`client.js LONG_RPC_ACTIONS missing ${act}`);
+  }
+ }
+ // 2. sw.js has notificationclick handler sending krill-navigate.
+ {
+  const swSrc=fs.readFileSync(path.join(assets,'sw.js'),'utf8');
+  assert(swSrc.includes('notificationclick'),'sw.js missing notificationclick');
+  assert(swSrc.includes('krill-navigate'),'sw.js missing krill-navigate');
+ }
+ // 3. Persistent offline outbox: enqueue, FIFO, boot recovery, target blocking, retry, cancel, purgeHost, 32 KiB limit.
+ {
+  const store=new Map();
+  const fakeLS={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)};
+  const storageSrc=fs.readFileSync(path.join(assets,'storage.js'),'utf8');
+  const ctx={KrillMobile:{},localStorage:fakeLS,globalThis:null,console,JSON,Object,Array,Map,Set,Number,String,Error,Date,Uint8Array,TextEncoder,Math,Boolean,encodeURIComponent,Promise};
+  ctx.globalThis=ctx;
+  vm.runInNewContext(storageSrc,ctx,{filename:'assets/storage.js'});
+  const ob=ctx.KrillMobile.createOutbox({storage:fakeLS,now:()=>1000});
+  const scopeA=JSON.stringify(['hA','d1']),scopeB=JSON.stringify(['hB','d2']);
+  const e1=ob.enqueue({scopeKey:scopeA,hostId:'hA',deviceId:'d1',kind:'chat_prompt',targetKey:'session:1',sessionId:1,text:'first'});
+  const e2=ob.enqueue({scopeKey:scopeA,hostId:'hA',deviceId:'d1',kind:'chat_prompt',targetKey:'session:1',sessionId:1,text:'second'});
+  const e3=ob.enqueue({scopeKey:scopeA,hostId:'hA',deviceId:'d1',kind:'group_send',targetKey:'group:g1:',groupId:'g1',text:'group msg'});
+  ob.enqueue({scopeKey:scopeB,hostId:'hB',deviceId:'d2',kind:'chat_prompt',targetKey:'session:2',sessionId:2,text:'other host'});
+  assert.throws(()=>ob.enqueue({scopeKey:scopeA,hostId:'hA',deviceId:'d1',kind:'chat_prompt',targetKey:'session:9',text:'x'.repeat(33*1024)}),/32 KiB/);
+  // Mark e1 as sending and simulate reboot -> boot recovery converts sending to failed (never auto-replayed).
+  ob.update(e1.id,{status:'sending'});
+  assert.equal(ob.hasSending(),true);
+  const ob2=ctx.KrillMobile.createOutbox({storage:fakeLS,now:()=>2000});
+  assert.equal(ob2.hasSending(),false,'reboot must clear sending state');
+  const recovered=ob2.list(scopeA,'session:1')[0];
+  assert.equal(recovered.status,'failed');
+  assert.match(recovered.error,/Interrupted while sending/);
+  // Failed head blocks e2 on session:1, while group:g1: continues FIFO!
+  assert.equal(ob2.nextReady(scopeA).id,e3.id);
+  ob2.remove(e3.id);
+  assert.equal(ob2.nextReady(scopeA),null,'failed head must block targetKey');
+  ob2.retry(e1.id);
+  assert.equal(ob2.nextReady(scopeA).id,e1.id,'retried head resumes FIFO');
+  assert.equal(e2.text,'second');
+  // Purge hA leaves hB intact.
+  ob2.purgeHost('hA');
+  assert.equal(ob2.listAll(scopeA).length,0);
+  assert.equal(ob2.listAll(scopeB).length,1);
+ }
+ // 4. Notifications settings section: honest note, permission button, toggle persistence.
+ {
+  const perms={permission:'default',requested:0};
+  class FakeNotification{static get permission(){return perms.permission;}static async requestPermission(){perms.requested++;perms.permission='granted';return 'granted';}}
+  const f=fixture('settings',{route:{subpage:null},globals:{Notification:FakeNotification}});
+  await f.flush();
+  assert(f.all().some(n=>String(n.textContent||'').includes('Locked-screen push when the app is closed is not supported.')),'honest notification note missing');
+  const enBtn=f.all('button').find(b=>b.textContent==='Enable'&&b.className.includes('primary'));
+  assert(enBtn,'Enable notifications button present');
+  await enBtn.action();await f.flush();
+  assert.equal(perms.requested,1);
+  assert.equal(f.state.preferences.notifications.enabled,true);
+  const doneChk=f.all('input').find(n=>n.dataset.notifKey==='sessionDone');
+  assert(doneChk,'sessionDone switch present');
+  doneChk.checked=false;doneChk.dispatchEvent(new Event('change'));
+  assert.equal(f.state.preferences.notifications.sessionDone,false);
+  f.abort.abort();
+ }
+ // 5. Mobile folders create / collapse / rollup badge + unfoldered bots.
+ {
+  const savedPrefs=[];
+  const f=fixture('bots',{
+   state:{connection:{phase:'ready',message:'Connected'},cached:false,preferences:{},snapshot:{capabilities:{bots:true,bots_bundle:true,bot_folders:true},repositories:[],workspaces:[],sessions:[]}},
+   rpc:req=>{
+    if(req.action==='bots.hub')return {bots:[{id:'b1',name:'Alpha',agent_id:'claude',paused:false},{id:'b2',name:'Beta',agent_id:'claude',paused:false}],items:[{id:'i1',owner_bot_id:'b1',status:'needs_you',title:'Check'}],requests:[],statuses:[],groups:[],folders:[{id:'f1',name:'Ops',bot_ids:['b1'],group_ids:[],collapsed:false}],sessions:[],etag:'e1'};
+    return {};
+   },
+   extraCtx:{savePreferences:p=>{savedPrefs.push(p);Object.assign(f.state.preferences,p);}},
+  });
+  await f.flush();
+  const folderSec=f.find('.bot-folder-section');
+  assert(folderSec,'folder section rendered');
+  assert.equal(folderSec.dataset.folderId,'f1');
+  assert(folderSec.descendants().some(n=>n.className==='orca-bot-needs-count'&&n.textContent==='1'),'rolled-up attention badge missing');
+  const toggleBtn=folderSec.descendants().find(n=>n.className==='bot-folder-toggle');
+  await toggleBtn.action();await f.flush();
+  const collapsedVals=Object.values(f.state.preferences?.collapsedBotFolders||{});
+  assert(collapsedVals.includes(true),`collapsed state persisted: ${JSON.stringify(f.state.preferences)}`);
+  f.abort.abort();
+ }
+ // 6. Full Bot Settings Edit: Automations (one-shot schedule + event rules) & Settings (connector configure, MCP tools, topics, tidy).
+ {
+  const calls=[];
+  const f=fixture('bots',{
+   route:{botId:'b1',tab:'automations'},
+   state:{connection:{phase:'ready',message:'Connected'},cached:false,preferences:{},snapshot:{capabilities:{bots:true,bots_bundle:true,bot_settings_full:true,bot_events:true,bot_oneshot_schedules:true},repositories:[],workspaces:[],sessions:[]}},
+   rpc:req=>{
+    calls.push(req);
+    if(req.action==='bots.workspace')return {bot:{id:'b1',name:'Alpha',agent_id:'claude',paused:false,schedules:[{id:'s1',name:'Once Ping',cron:'',prompt:'hi',enabled:true,once:true,run_at_ms:Date.now()+60000}],mcp_tools:[{id:'t1',name:'Docs',endpoint_url:'https://example.com/mcp',enabled:true}],connectors:{}},items:[],statuses:[{bot_id:'b1',source:'github',enabled:true,state:'connected'}],suggestions:[],offers:[],requests:[],events:[{id:'ev1',source:'github',event:'pr.opened',prompt:'Review',enabled:true}],upcoming:{schedules:[]},sessions:[]};
+    if(req.action==='bots.soul.get')return {content:'SOUL'};
+    if(req.action==='bots.memory.get')return {content:'- fact'};
+    if(req.action==='bots.memory.topics.list')return {topics:[{topic:'deploy',bytes:12,updated_at_ms:1000}]};
+    if(req.action==='bots.memory.tidy.status')return {status:{enabled:false,interval_secs:3600,last_run_ms:1000,last_tidy_id:'td1',undoable:true}};
+    if(req.action==='bots.memory.tidy')return {summary:'Tidied 1 dup'};
+    if(req.action==='bots.memory.tidy.undo')return {content:'- restored'};
+    if(req.action==='bots.tools.list')return {mcp_tools:[{id:'t1',name:'Docs',endpoint_url:'https://example.com/mcp',enabled:true}],composio_connections:[]};
+    if(req.action==='bots.events.set')return {events:req.events};
+    return {};
+   },
+  });
+  await f.flush();
+  const panelBtn=f.all('button').find(b=>b.dataset?.botPanelTrigger==='true');
+  assert(panelBtn,'Bot panel trigger button present');
+  await panelBtn.action();await f.flush();
+  const panelHost=f.root.ownerDocument?f.root.ownerDocument.createElement('div'):f.root;
+  const lastSheet=f.sheets.at(-1);
+  if(typeof lastSheet?.[3]==='function')lastSheet[3](panelHost);
+  else if(lastSheet?.body)panelHost.append(lastSheet.body);
+  await f.flush();
+  const itemsTab=panelHost.descendants().find(n=>n.dataset?.botTab==='items');
+  assert(itemsTab,'Items tab present (with inline automations)');
+  await itemsTab.action();await f.flush();
+  assert(panelHost.textContent.includes('One-shot'),'one-shot badge missing');
+  assert(panelHost.textContent.includes('Event Rules'),'Event Rules section missing');
+  assert(panelHost.descendants().some(b=>b.tagName==='BUTTON'&&b.textContent==='+ New schedule'),'Add schedule button missing');
+  assert(panelHost.descendants().some(b=>b.tagName==='BUTTON'&&b.textContent==='+ Add rule'),'Add event rule button missing');
+  const setTab=panelHost.descendants().find(n=>n.dataset?.botTab==='settings');
+  assert(setTab,'Settings tab present');
+  await setTab.action();await f.flush();await f.flush();
+  assert(panelHost.descendants().some(b=>b.tagName==='BUTTON'&&b.textContent==='Configure'),'Connector Configure button missing');
+  assert(panelHost.textContent.includes('MCP Tools & Composio'),'MCP Tools section missing');
+  assert(panelHost.textContent.includes('New OAuth sign-ins are completed on Krill desktop.'),'honest OAuth note missing');
+  assert(panelHost.textContent.includes('memory/deploy.md'),'topic memory row missing');
+  const tidyBtn=panelHost.descendants().find(b=>b.tagName==='BUTTON'&&b.textContent==='Run tidy');
+  assert(tidyBtn,'Run tidy button missing');
+  await tidyBtn.action();await f.flush();
+  assert(calls.some(c=>c.action==='bots.memory.tidy'),'bots.memory.tidy RPC not called');
+  assert(panelHost.descendants().some(b=>b.tagName==='BUTTON'&&b.textContent==='Undo tidy'),'Undo tidy button missing');
+  f.abort.abort();
+ }
+ console.log('PASS wave2bRegressions: outbox/boot-recovery/notifications/folders/schedules/events/connectors/MCP/topics/tidy');
+ // 7. Bare URL autolink & angle-bracket autolink & parallel turn rich rendering (msg-7894).
+ {
+  const chatSrc=fs.readFileSync(path.join(assets,'screens/chat.js'),'utf8');
+  const appCss=fs.readFileSync(path.join(assets,'app.css'),'utf8');
+  assert(appCss.includes('.chat-md a{color:var(--accent-text);text-decoration:underline;text-underline-offset:.2em;overflow-wrap:anywhere;cursor:pointer;touch-action:manipulation}'),'tappable .chat-md a styling missing');
+  assert(!chatSrc.includes('chat-parallel-turns'),'parallel turns chrome must stay removed');
+  const fakeDoc=()=>({
+   createElement(tag){
+    const kids=[],attrs=new Map();
+    const node={tagName:tag.toUpperCase(),className:'',textContent:'',children:kids,append:(...xs)=>kids.push(...xs),setAttribute:(k,v)=>attrs.set(k,String(v)),getAttribute:k=>attrs.get(k)??null,classList:{add(){}},addEventListener(){},descendants(){return kids.flatMap(k=>typeof k==='object'&&k?[k,...(k.descendants?.()||[])]:[]);}};
+    return node;
+   },
+  });
+  const doc=fakeDoc(),el=(tag,txt,cls)=>{const n=doc.createElement(tag);if(txt!==undefined)n.textContent=txt;if(cls)n.className=cls;return n;};
+  const sandbox={KrillMobile:{},console,RegExp,String,Array,Map,Set,Object,Number,Boolean,Math};
+  vm.runInNewContext(chatSrc,sandbox,{filename:'assets/screens/chat.js'});
+  const render=s=>sandbox.KrillMobile.chat.renderRichText(el,s,{t:x=>x});
+  const linksOf=node=>node.descendants().filter(n=>n.tagName==='A').map(a=>({href:a.getAttribute('href'),target:a.getAttribute('target'),rel:a.getAttribute('rel'),cls:a.className,text:a.textContent}));
+  // bare https URL
+  const r1=render('See https://krill.page/docs now');
+  assert.deepEqual(linksOf(r1),[{href:'https://krill.page/docs',target:'_blank',rel:'noopener noreferrer',cls:'chat-link',text:'https://krill.page/docs'}]);
+  // bare URL inside parens with Korean trailing comma
+  const r2=render('(https://github.com/craftowen/krill/releases/tag/v0.5.13, 정식 공개)');
+  assert.deepEqual(linksOf(r2),[{href:'https://github.com/craftowen/krill/releases/tag/v0.5.13',target:'_blank',rel:'noopener noreferrer',cls:'chat-link',text:'https://github.com/craftowen/krill/releases/tag/v0.5.13'}]);
+  // balanced parens URL
+  const r3=render('Docs: https://en.wikipedia.org/wiki/Rust_(programming_language).');
+  assert.deepEqual(linksOf(r3),[{href:'https://en.wikipedia.org/wiki/Rust_(programming_language)',target:'_blank',rel:'noopener noreferrer',cls:'chat-link',text:'https://en.wikipedia.org/wiki/Rust_(programming_language)'}]);
+  // angle-bracket autolink
+  const r4=render('Link: <https://example.com/path?a=1>');
+  assert.deepEqual(linksOf(r4),[{href:'https://example.com/path?a=1',target:'_blank',rel:'noopener noreferrer',cls:'chat-link',text:'https://example.com/path?a=1'}]);
+  // inline code URL NOT linkified
+  const r5=render('Run `https://example.com/code` only');
+  assert.equal(linksOf(r5).length,0,'inline code URL must not be linkified');
+  // javascript:/data: NOT linkified
+  const r6=render('Bad <javascript:alert(1)> and data:text/html,hi');
+  assert.equal(linksOf(r6).length,0,'non-http schemes must not be linkified');
+  console.log('PASS autolinkRegressions: bare URLs, Korean parens comma, balanced parens, angle autolink, inline code exclusion, scheme safety, parallel turn');
+ }
+ // 8. Claude Opus 5.6 & xhigh effort support in mobile Bot Agent sheet + loadBotModels.
+ {
+  let mountedChatOpts=null;
+  const claudeBot={id:'b-c56',name:'Claude 5.6 Bot',emoji:'🤖',agent_id:'claude',model:'opus',effort:'xhigh',paused:false,schedules:[],look_around:{enabled:false},memory_tidy:{enabled:false}};
+  const f=fixture('bots',{
+   route:{botId:'b-c56'},
+   state:{
+    connection:{phase:'ready'},
+    snapshot:{capabilities:{bots:true,bots_bundle:true,bots_item_waiting:true},truncated:false,agents:[{id:'claude',name:'Claude Code'}],sessions:[{id:601,agent:'claude',state:'Done',exited:true}]},
+    sessions:new Map([[601,{id:601,agent:'claude',state:'Done',exited:true}]]),
+    chatCache:new Map(),
+   },
+   rpc:async req=>{
+    if(req.action==='bots.workspace')return {bot:claudeBot,bots:[claudeBot],items:[],statuses:[],suggestions:[],requests:[],sessions:[{session_id:601,bot_id:'b-c56',live:false,working:false,kind:'chat',label:'Home'}],etag:'e-c56'};
+    if(req.action==='bots.models')return {models:[{id:'opus',label:'Opus 5.6'},{id:'sonnet',label:'Sonnet 5.6'},{id:'haiku',label:'Haiku 5.5'}]};
+    return {};
+   },
+  });
+  f.M.chat={mount:(node,opts)=>{mountedChatOpts=opts;node.append(f.ctx.el('div','chat','chat-view'));return {setVisible(){},update(){},setQuestion(){},unmount(){}};}};
+  await f.flush();
+  assert(mountedChatOpts,'Claude bot detail mounts embedded chat');
+  const loaded=await mountedChatOpts.loadBotModels();
+  assert.equal(loaded.supported,true);
+  const opusItem=loaded.items.find(m=>m.id==='opus');
+  assert.equal(opusItem?.label,'Opus 5.6');
+  assert(opusItem?.efforts?.includes('xhigh'),'loadBotModels defaultEfforts for claude includes xhigh');
+  await f.find('.bot-panel-btn').action();
+  const pBody=f.ctx.el('div');
+  f.sheets.at(-1)[3](pBody,new AbortController().signal);
+  await pBody.descendants().find(n=>n.dataset?.botTab==='settings').action();
+  await f.flush();
+  await pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Agent').action();
+  const eaBody=f.ctx.el('div');
+  f.sheets.at(-1)[3](eaBody,new AbortController().signal);
+  await f.flush();
+  const selects=eaBody.descendants().filter(n=>n.tagName==='SELECT');
+  assert(selects[1].children.some(o=>o.value==='opus'&&o.textContent.includes('Opus 5.6')),'Mobile Agent sheet lists Opus 5.6');
+  assert(selects[2].children.some(o=>o.value==='xhigh'),'Mobile Agent sheet effort select includes xhigh for claude');
+  assert.equal(selects.length,3,'Mobile Agent sheet has no Tier 2 worker selects');
+  f.abort.abort();
+ }
+ // 9. Live Bot Session Restart (`bots.chat.restart`) in Agent sheet, More menu, and Session actions.
+ {
+  const rpcCalls=[];
+  let botState={id:'b-rst',name:'Restart Bot',emoji:'🤖',agent_id:'claude',model:'sonnet',effort:'medium',paused:false,schedules:[],look_around:{enabled:false},memory_tidy:{enabled:false}};
+  let sessions=[{session_id:701,bot_id:'b-rst',live:true,working:false,kind:'home',label:'Home'}];
+  const f=fixture('bots',{
+   route:{botId:'b-rst'},
+   state:{
+    connection:{phase:'ready'},
+    snapshot:{capabilities:{bots:true,bots_bundle:true,bots_item_waiting:true,bots_session_restart:true},truncated:false,agents:[{id:'claude',name:'Claude Code'}],sessions:[{id:701,agent:'claude',state:'Idle',exited:false}]},
+    sessions:new Map([[701,{id:701,agent:'claude',state:'Idle',exited:false}]]),
+    chatCache:new Map(),
+   },
+   rpc:async req=>{
+    rpcCalls.push(req);
+    if(req.action==='bots.workspace')return {bot:botState,bots:[botState],items:[],statuses:[],suggestions:[],requests:[],sessions,etag:'e-rst-'+sessions[0].session_id};
+    if(req.action==='bots.models')return {models:[{id:'opus',label:'Opus 5.6'},{id:'sonnet',label:'Sonnet 5.6'}]};
+    if(req.action==='bots.update'){botState={...botState,model:req.model||botState.model,effort:req.effort||botState.effort};return {bot:botState};}
+    if(req.action==='bots.chat.restart'){sessions=[{session_id:702,bot_id:'b-rst',live:true,working:false,kind:'home',label:'Home'}];return {bot_id:'b-rst',session_id:702,pid:4242};}
+    return {};
+   },
+  });
+  await f.flush();
+  await f.find('.bot-more-btn').action();
+  const moreActions=f.sheets.at(-1)[1];
+  assert(moreActions.some(a=>a.label==='Restart session'),'Bot More menu includes Restart session');
+  await f.find('.bot-panel-btn').action();
+  const pBody=f.ctx.el('div');
+  f.sheets.at(-1)[3](pBody,new AbortController().signal);
+  await pBody.descendants().find(n=>n.dataset?.botTab==='settings').action();
+  await f.flush();
+  await pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Agent').action();
+  const eaBody=f.ctx.el('div');
+  f.sheets.at(-1)[3](eaBody,new AbortController().signal);
+  await f.flush();
+  const buttons=eaBody.descendants().filter(n=>n.tagName==='BUTTON');
+  assert(buttons.some(b=>b.textContent==='Restart session'),'Agent sheet shows Restart session button for live session');
+  const selects=eaBody.descendants().filter(n=>n.tagName==='SELECT');
+  selects[1].value='opus';
+  await buttons.find(b=>b.textContent==='Save').action();
+  await f.flush();
+  assert(rpcCalls.some(c=>c.action==='bots.chat.restart'&&c.bot_id==='b-rst'&&c.session_id===701),'Saving model change on idle live Home session calls bots.chat.restart');
+  // Working Home session does NOT auto-restart on model save.
+  f.abort.abort();
+  const workingCalls=[];
+  const fWork=fixture('bots',{
+   route:{botId:'b-rst-w'},
+   state:{
+    connection:{phase:'ready'},
+    snapshot:{capabilities:{bots:true,bots_bundle:true,bots_item_waiting:true,bots_session_restart:true},truncated:false,agents:[{id:'claude',name:'Claude Code'}],sessions:[{id:703,agent:'claude',state:'Working',exited:false}]},
+    sessions:new Map([[703,{id:703,agent:'claude',state:'Working',exited:false}]]),
+    chatCache:new Map(),
+   },
+   rpc:async req=>{
+    workingCalls.push(req);
+    if(req.action==='bots.workspace')return {bot:{...botState,id:'b-rst-w',model:'opus'},bots:[{...botState,id:'b-rst-w',model:'opus'}],items:[],statuses:[],suggestions:[],requests:[],sessions:[{session_id:703,bot_id:'b-rst-w',live:true,working:true,kind:'home',label:'Home'}],etag:'e-rst-w'};
+    if(req.action==='bots.models')return {models:[{id:'opus',label:'Opus 5.6'},{id:'sonnet',label:'Sonnet 5.6'}]};
+    if(req.action==='bots.update')return {bot:{...botState,id:'b-rst-w',model:req.model||'sonnet'}};
+    return {};
+   },
+  });
+  await fWork.flush();
+  await fWork.find('.bot-panel-btn').action();
+  const pBody2=fWork.ctx.el('div');
+  fWork.sheets.at(-1)[3](pBody2,new AbortController().signal);
+  await pBody2.descendants().find(n=>n.dataset?.botTab==='settings').action();
+  await fWork.flush();
+  await pBody2.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Agent').action();
+  const eaBody2=fWork.ctx.el('div');
+  fWork.sheets.at(-1)[3](eaBody2,new AbortController().signal);
+  await fWork.flush();
+  const selects2=eaBody2.descendants().filter(n=>n.tagName==='SELECT');
+  selects2[1].value='sonnet';
+  await eaBody2.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Save').action();
+  await fWork.flush();
+  assert(!workingCalls.some(c=>c.action==='bots.chat.restart'),'Saving model change while working does NOT interrupt with bots.chat.restart');
+  fWork.abort.abort();
+ }
+}
+async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();await imageViewerRegressions();await wave2bRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};

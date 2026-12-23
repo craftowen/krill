@@ -22,6 +22,7 @@ use krill_proto::bots::{
 };
 use krill_proto::os::ffi::OsStrExt as _;
 
+use crate::bots::events::DetectedBotEvent;
 use crate::bots::http_client::{self, HttpRequest, SsrfPolicy};
 use crate::bots::items::BotItemsStore;
 use crate::bots::secrets::SecretVault;
@@ -92,6 +93,17 @@ pub fn poll_github_bot(
     endpoints: &TrackerEndpoints,
     current_ms: u64,
 ) -> Result<usize, BotErrorDetail> {
+    poll_github_bot_events(bot, secrets, items, endpoints, current_ms).map(|(c, _)| c)
+}
+
+/// Polls GitHub PRs/issues/notifications and returns `(created_count, detected_events)`.
+pub fn poll_github_bot_events(
+    bot: &BotConfig,
+    secrets: &SecretVault,
+    items: &BotItemsStore,
+    endpoints: &TrackerEndpoints,
+    current_ms: u64,
+) -> Result<(usize, Vec<DetectedBotEvent>), BotErrorDetail> {
     let token = resolve_secret_with_fallback(
         secrets,
         &bot.id,
@@ -110,6 +122,7 @@ pub fn poll_github_bot(
         reason: "github-poller".to_owned(),
     };
     let mut created = 0usize;
+    let mut events = Vec::new();
 
     if let Some(token) = token {
         let auth = format!("Bearer {}", *token);
@@ -129,9 +142,12 @@ pub fn poll_github_bot(
             }
             if let Ok(list) = resp.json::<Vec<serde_json::Value>>() {
                 for notif in list {
-                    created = created.saturating_add(ingest_github_notification(
-                        items, &bot.id, &notif, &actor, current_ms,
-                    ));
+                    if let Some(ev) =
+                        ingest_github_notification(items, &bot.id, &notif, &actor, current_ms)
+                    {
+                        created = created.saturating_add(1);
+                        events.push(ev);
+                    }
                 }
             }
         } else {
@@ -154,9 +170,12 @@ pub fn poll_github_bot(
                 }
                 if let Ok(prs) = resp.json::<Vec<serde_json::Value>>() {
                     for pr in prs {
-                        created = created.saturating_add(ingest_github_pr(
-                            items, &bot.id, repo, &pr, &actor, current_ms,
-                        ));
+                        if let Some(ev) =
+                            ingest_github_pr(items, &bot.id, repo, &pr, &actor, current_ms)
+                        {
+                            created = created.saturating_add(1);
+                            events.push(ev);
+                        }
                     }
                 }
 
@@ -174,14 +193,17 @@ pub fn poll_github_bot(
                 }
                 if let Ok(issues) = issues_resp.json::<Vec<serde_json::Value>>() {
                     for issue in issues {
-                        created = created.saturating_add(ingest_github_issue(
-                            items, &bot.id, repo, &issue, &actor, current_ms,
-                        ));
+                        if let Some(ev) =
+                            ingest_github_issue(items, &bot.id, repo, &issue, &actor, current_ms)
+                        {
+                            created = created.saturating_add(1);
+                            events.push(ev);
+                        }
                     }
                 }
             }
         }
-        return Ok(created);
+        return Ok((created, events));
     }
 
     if !bot.connectors.github.use_gh_cli {
@@ -196,9 +218,10 @@ pub fn poll_github_bot(
     // Fallback to local `gh` CLI (`CREATE_NO_WINDOW` via `background_command`).
     if bot.connectors.github.repos.is_empty() {
         let json = run_gh_cli(&["api", "notifications?per_page=10"])?;
-        created = created.saturating_add(ingest_github_notifications_json(
-            items, &bot.id, &json, &actor, current_ms,
-        ));
+        let new_events =
+            ingest_github_notifications_json(items, &bot.id, &json, &actor, current_ms);
+        created = created.saturating_add(new_events.len());
+        events.extend(new_events);
     } else {
         for repo in &bot.connectors.github.repos {
             let repo = repo.trim();
@@ -209,24 +232,30 @@ pub fn poll_github_bot(
             let json = run_gh_cli(&["api", &endpoint])?;
             if let Ok(prs) = serde_json::from_str::<Vec<serde_json::Value>>(&json) {
                 for pr in prs {
-                    created = created.saturating_add(ingest_github_pr(
-                        items, &bot.id, repo, &pr, &actor, current_ms,
-                    ));
+                    if let Some(ev) =
+                        ingest_github_pr(items, &bot.id, repo, &pr, &actor, current_ms)
+                    {
+                        created = created.saturating_add(1);
+                        events.push(ev);
+                    }
                 }
             }
             let issues_endpoint = format!("repos/{repo}/issues?state=open&per_page=10");
             let issues_json = run_gh_cli(&["api", &issues_endpoint])?;
             if let Ok(issues) = serde_json::from_str::<Vec<serde_json::Value>>(&issues_json) {
                 for issue in issues {
-                    created = created.saturating_add(ingest_github_issue(
-                        items, &bot.id, repo, &issue, &actor, current_ms,
-                    ));
+                    if let Some(ev) =
+                        ingest_github_issue(items, &bot.id, repo, &issue, &actor, current_ms)
+                    {
+                        created = created.saturating_add(1);
+                        events.push(ev);
+                    }
                 }
             }
         }
     }
 
-    Ok(created)
+    Ok((created, events))
 }
 
 fn ingest_github_notification(
@@ -235,7 +264,7 @@ fn ingest_github_notification(
     notif: &serde_json::Value,
     actor: &BotItemActor,
     current_ms: u64,
-) -> usize {
+) -> Option<DetectedBotEvent> {
     let title = notif
         .get("subject")
         .and_then(|s| s.get("title"))
@@ -252,13 +281,13 @@ fn ingest_github_notification(
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
     if raw_url.is_empty() {
-        return 0;
+        return None;
     }
     let html_url = github_api_url_to_html_url(raw_url);
     let link = if subject_type.eq_ignore_ascii_case("PullRequest") {
-        BotItemLink::Pr(html_url)
+        BotItemLink::Pr(html_url.clone())
     } else {
-        BotItemLink::Url(html_url)
+        BotItemLink::Url(html_url.clone())
     };
     let reason = notif
         .get("reason")
@@ -269,8 +298,27 @@ fn ingest_github_notification(
     } else {
         BotItemStatus::Planned
     };
-    usize::from(create_dedup_item(
-        items, bot_id, title, None, status, link, actor, current_ms,
+    if !create_dedup_item(items, bot_id, title, None, status, link, actor, current_ms) {
+        return None;
+    }
+    let event_name = if subject_type.eq_ignore_ascii_case("PullRequest") {
+        if reason == "review_requested" {
+            "pr_review_requested"
+        } else {
+            "pr_opened"
+        }
+    } else if subject_type.eq_ignore_ascii_case("Issue") {
+        "issue_opened"
+    } else {
+        "notification"
+    };
+    Some(DetectedBotEvent::new(
+        "github",
+        event_name,
+        format!("github:{html_url}"),
+        title,
+        reason,
+        Some(html_url),
     ))
 }
 
@@ -280,16 +328,16 @@ fn ingest_github_notifications_json(
     json: &str,
     actor: &BotItemActor,
     current_ms: u64,
-) -> usize {
-    let mut created = 0_usize;
+) -> Vec<DetectedBotEvent> {
+    let mut events = Vec::new();
     if let Ok(list) = serde_json::from_str::<Vec<serde_json::Value>>(json) {
         for notif in list {
-            created = created.saturating_add(ingest_github_notification(
-                items, bot_id, &notif, actor, current_ms,
-            ));
+            if let Some(ev) = ingest_github_notification(items, bot_id, &notif, actor, current_ms) {
+                events.push(ev);
+            }
         }
     }
-    created
+    events
 }
 
 fn ingest_github_issue(
@@ -299,14 +347,12 @@ fn ingest_github_issue(
     issue: &serde_json::Value,
     actor: &BotItemActor,
     current_ms: u64,
-) -> usize {
+) -> Option<DetectedBotEvent> {
     // GitHub `/issues` endpoint also includes PRs marked with a `pull_request` object.
     if issue.get("pull_request").is_some_and(|v| !v.is_null()) {
-        return 0;
+        return None;
     }
-    let Some(html_url) = issue.get("html_url").and_then(serde_json::Value::as_str) else {
-        return 0;
-    };
+    let html_url = issue.get("html_url").and_then(serde_json::Value::as_str)?;
     let number = issue.get("number").and_then(serde_json::Value::as_u64);
     let raw_title = issue
         .get("title")
@@ -325,19 +371,29 @@ fn ingest_github_issue(
     } else {
         BotItemStatus::Planned
     };
-    let body = issue
+    let body: Option<String> = issue
         .get("body")
         .and_then(serde_json::Value::as_str)
         .map(|s| s.chars().take(1_000).collect());
-    usize::from(create_dedup_item(
+    if !create_dedup_item(
         items,
         bot_id,
         &title,
-        body,
+        body.clone(),
         status,
         BotItemLink::Url(html_url.to_owned()),
         actor,
         current_ms,
+    ) {
+        return None;
+    }
+    Some(DetectedBotEvent::new(
+        "github",
+        "issue_opened",
+        format!("github:{html_url}"),
+        title,
+        body.unwrap_or_default(),
+        Some(html_url.to_owned()),
     ))
 }
 
@@ -366,10 +422,8 @@ fn ingest_github_pr(
     pr: &serde_json::Value,
     actor: &BotItemActor,
     current_ms: u64,
-) -> usize {
-    let Some(html_url) = pr.get("html_url").and_then(serde_json::Value::as_str) else {
-        return 0;
-    };
+) -> Option<DetectedBotEvent> {
+    let html_url = pr.get("html_url").and_then(serde_json::Value::as_str)?;
     let number = pr.get("number").and_then(serde_json::Value::as_u64);
     let raw_title = pr
         .get("title")
@@ -388,19 +442,34 @@ fn ingest_github_pr(
     } else {
         BotItemStatus::Planned
     };
-    let body = pr
+    let body: Option<String> = pr
         .get("body")
         .and_then(serde_json::Value::as_str)
         .map(|s| s.chars().take(1_000).collect());
-    usize::from(create_dedup_item(
+    if !create_dedup_item(
         items,
         bot_id,
         &title,
-        body,
+        body.clone(),
         status,
         BotItemLink::Pr(html_url.to_owned()),
         actor,
         current_ms,
+    ) {
+        return None;
+    }
+    let event_name = if has_reviewers {
+        "pr_review_requested"
+    } else {
+        "pr_opened"
+    };
+    Some(DetectedBotEvent::new(
+        "github",
+        event_name,
+        format!("github:{html_url}"),
+        title,
+        body.unwrap_or_default(),
+        Some(html_url.to_owned()),
     ))
 }
 
@@ -560,6 +629,17 @@ pub fn poll_linear_bot(
     endpoints: &TrackerEndpoints,
     current_ms: u64,
 ) -> Result<usize, BotErrorDetail> {
+    poll_linear_bot_events(bot, secrets, items, endpoints, current_ms).map(|(c, _)| c)
+}
+
+/// Polls Linear assigned/active issues and returns `(created_count, detected_events)`.
+pub fn poll_linear_bot_events(
+    bot: &BotConfig,
+    secrets: &SecretVault,
+    items: &BotItemsStore,
+    endpoints: &TrackerEndpoints,
+    current_ms: u64,
+) -> Result<(usize, Vec<DetectedBotEvent>), BotErrorDetail> {
     let api_key = resolve_secret_with_fallback(
         secrets,
         &bot.id,
@@ -632,7 +712,7 @@ pub fn poll_linear_bot(
         .and_then(|i| i.get("nodes"))
         .and_then(serde_json::Value::as_array);
     let Some(nodes) = nodes else {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     };
 
     let team_filter = &bot.connectors.linear.team_keys;
@@ -640,6 +720,7 @@ pub fn poll_linear_bot(
         reason: "linear-poller".to_owned(),
     };
     let mut created = 0usize;
+    let mut events = Vec::new();
 
     for node in nodes {
         let team_key = node
@@ -672,17 +753,25 @@ pub fn poll_linear_bot(
             items,
             &bot.id,
             &title,
-            desc,
+            desc.clone(),
             BotItemStatus::Planned,
             BotItemLink::Url(url.to_owned()),
             &actor,
             current_ms,
         ) {
             created = created.saturating_add(1);
+            events.push(DetectedBotEvent::new(
+                "linear",
+                "issue_assigned",
+                format!("linear:{url}"),
+                title,
+                desc.unwrap_or_default(),
+                Some(url.to_owned()),
+            ));
         }
     }
 
-    Ok(created)
+    Ok((created, events))
 }
 
 #[expect(clippy::too_many_arguments, reason = "item deduplication helper")]
@@ -996,6 +1085,8 @@ pub fn test_linear(
 
 /// Callback invoked when background tracker polling discovers new items (`has_needs_you` indicates actionable gate).
 pub type TrackerNewItemsCallback = Arc<dyn Fn(&BotConfig, ExternalSource, usize) + Send + Sync>;
+pub type TrackerEventsCallback =
+    Arc<dyn Fn(&BotConfig, ExternalSource, &[DetectedBotEvent]) -> usize + Send + Sync>;
 
 #[derive(Default)]
 struct TrackerWakeState {
@@ -1016,6 +1107,7 @@ pub struct TrackerPoller {
     endpoints: TrackerEndpoints,
     statuses: Arc<Mutex<BTreeMap<(BotId, ExternalSource), BotConnectorStatus>>>,
     on_new_items: Arc<Mutex<Option<TrackerNewItemsCallback>>>,
+    on_events: Arc<Mutex<Option<TrackerEventsCallback>>>,
     running: AtomicBool,
     reconcile_lock: Mutex<()>,
     lifecycle: Mutex<Option<RunningTrackerPoller>>,
@@ -1051,6 +1143,7 @@ impl TrackerPoller {
             endpoints,
             statuses: Arc::new(Mutex::new(BTreeMap::new())),
             on_new_items: Arc::new(Mutex::new(None)),
+            on_events: Arc::new(Mutex::new(None)),
             running: AtomicBool::new(false),
             reconcile_lock: Mutex::new(()),
             lifecycle: Mutex::new(None),
@@ -1060,6 +1153,12 @@ impl TrackerPoller {
     /// Registers a callback invoked when background tracker polling discovers new items.
     pub fn set_on_new_items(&self, cb: TrackerNewItemsCallback) {
         *lock(&self.on_new_items) = Some(cb);
+    }
+
+    /// Registers a callback invoked with structured [`DetectedBotEvent`]s; returns how many events
+    /// were handled by event rules so generic item-sync wakes can be suppressed for them.
+    pub fn set_on_events(&self, cb: TrackerEventsCallback) {
+        *lock(&self.on_events) = Some(cb);
     }
 
     /// Starts the poller thread if ≥1 bot enables GitHub or Linear and wakes immediately; stops it otherwise.
@@ -1197,6 +1296,7 @@ impl TrackerPoller {
         let endpoints = self.endpoints.clone();
         let statuses = Arc::clone(&self.statuses);
         let on_new_items = Arc::clone(&self.on_new_items);
+        let on_events = Arc::clone(&self.on_events);
         let stop_bg = Arc::clone(&stop);
 
         if let Ok(handle) = thread::Builder::new()
@@ -1289,20 +1389,33 @@ impl TrackerPoller {
                                                 )
                                             })
                                         });
-                                    let res =
-                                        poll_github_bot(&bot, &secrets, &items, &endpoints, ts);
+                                    let res = poll_github_bot_events(
+                                        &bot, &secrets, &items, &endpoints, ts,
+                                    );
                                     let still_active = !lock(&stop_bg.0).stop
                                         && store.get_bot(&bot.id).ok().flatten().is_some_and(
                                             |live| !live.paused && live.connectors.github.enabled,
                                         );
                                     if still_active {
                                         let st = match res {
-                                            Ok(new_count) => {
-                                                if new_count > 0
+                                            Ok((new_count, events)) => {
+                                                let handled = if !events.is_empty()
+                                                    && let Some(ev_cb) =
+                                                        lock(&on_events).as_ref().cloned()
+                                                {
+                                                    ev_cb(&bot, ExternalSource::GitHub, &events)
+                                                } else {
+                                                    0
+                                                };
+                                                if new_count > handled
                                                     && let Some(cb) =
                                                         lock(&on_new_items).as_ref().cloned()
                                                 {
-                                                    cb(&bot, ExternalSource::GitHub, new_count);
+                                                    cb(
+                                                        &bot,
+                                                        ExternalSource::GitHub,
+                                                        new_count - handled,
+                                                    );
                                                 }
                                                 ok_status(
                                                     &bot.id,
@@ -1341,20 +1454,33 @@ impl TrackerPoller {
                                         .get(&key)
                                         .and_then(|s| s.account_label.clone())
                                         .or_else(|| Some("Linear GraphQL".to_owned()));
-                                    let res =
-                                        poll_linear_bot(&bot, &secrets, &items, &endpoints, ts);
+                                    let res = poll_linear_bot_events(
+                                        &bot, &secrets, &items, &endpoints, ts,
+                                    );
                                     let still_active = !lock(&stop_bg.0).stop
                                         && store.get_bot(&bot.id).ok().flatten().is_some_and(
                                             |live| !live.paused && live.connectors.linear.enabled,
                                         );
                                     if still_active {
                                         let st = match res {
-                                            Ok(new_count) => {
-                                                if new_count > 0
+                                            Ok((new_count, events)) => {
+                                                let handled = if !events.is_empty()
+                                                    && let Some(ev_cb) =
+                                                        lock(&on_events).as_ref().cloned()
+                                                {
+                                                    ev_cb(&bot, ExternalSource::Linear, &events)
+                                                } else {
+                                                    0
+                                                };
+                                                if new_count > handled
                                                     && let Some(cb) =
                                                         lock(&on_new_items).as_ref().cloned()
                                                 {
-                                                    cb(&bot, ExternalSource::Linear, new_count);
+                                                    cb(
+                                                        &bot,
+                                                        ExternalSource::Linear,
+                                                        new_count - handled,
+                                                    );
                                                 }
                                                 ok_status(
                                                     &bot.id,
@@ -1978,7 +2104,7 @@ mod tests {
         ]"#;
 
         let created = ingest_github_notifications_json(&items, &bot_id, payload, &actor, 5_000);
-        assert_eq!(created, 4);
+        assert_eq!(created.len(), 4);
 
         let all = items
             .list_items(Some(&bot_id), None, true, true, 5_000)

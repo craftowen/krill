@@ -287,7 +287,13 @@ fn excluded_known_alias_is_rejected_before_any_pty_write() {
         config: Some(root.clone()),
         env: BTreeMap::new(),
     };
-    assert_eq!(choices(&context), vec![("opus", "Opus")]);
+    assert_eq!(
+        resolved_choices(&context)
+            .iter()
+            .map(|c| (c.id.as_str(), c.confirm_label.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("opus", "Opus")]
+    );
     let pty = rustix_openpty::openpty(None, None).unwrap();
     rustix::fs::fcntl_setfl(
         &pty.user,
@@ -461,6 +467,233 @@ fn live_footer_overrides_stale_transcript_model_and_effort() {
     assert_eq!(same_family["model"], "claude-opus-5-5");
     assert_eq!(same_family["model_label"], "Opus 5.5");
     assert_eq!(same_family["effort"], "low");
+
+    let upgraded_opus = screen(&[
+        "Claude Code v2.1.354",
+        RULE,
+        "❯\u{a0}",
+        RULE,
+        "  Opus 5.6 · xhigh | main*",
+    ]);
+    let mut moved_version = json!({
+        "agent": "claude",
+        "model": "claude-opus-5-5",
+        "model_label": "Opus 5.5",
+        "effort": "high",
+        "context": {"percent": 44}
+    });
+    merge_screen_observation(&mut moved_version, &upgraded_opus);
+    assert_eq!(moved_version["model"], "opus");
+    assert_eq!(moved_version["model_label"], "Opus 5.6");
+    assert_eq!(moved_version["effort"], "xhigh");
+    assert!(
+        moved_version["context"].is_null(),
+        "upgrading from Opus 5.5 to Opus 5.6 must reset stale context usage"
+    );
+}
+
+#[test]
+fn served_catalog_and_launch_models_track_latest_claude_releases() {
+    use std::{collections::BTreeMap, fs};
+    let root = std::env::temp_dir().join(format!("krill-claude-served-{}", std::process::id()));
+    fs::remove_dir_all(&root).ok();
+    let cat_dir = root.join("cache/model-catalog");
+    fs::create_dir_all(&cat_dir).unwrap();
+
+    // Older catalog (lower fetchedAt) with Opus 5.5 as main.
+    fs::write(
+        cat_dir.join("1000-cc.json"),
+        r#"{
+            "version": 2,
+            "fetchedAt": 1790000000000,
+            "catalog": {
+                "surface": "cc",
+                "config": {
+                    "id": "cc",
+                    "models": [
+                        {
+                            "id": "claude-opus-5-5",
+                            "name": "Opus 5.5",
+                            "section": "main",
+                            "runtime": {
+                                "effort_levels": ["low", "medium", "high", "max"],
+                                "default_effort": "medium",
+                                "family": "opus"
+                            }
+                        }
+                    ]
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+
+    // Newer catalog (2.1.354) with Opus 5.6 + Sonnet 5.6 main and Opus 5.5 overflow.
+    fs::write(
+        cat_dir.join("2000-cc.json"),
+        r#"{
+            "version": 2,
+            "fetchedAt": 1797896428680,
+            "catalog": {
+                "surface": "cc",
+                "config": {
+                    "id": "cc",
+                    "models": [
+                        {
+                            "id": "claude-opus-5-6",
+                            "name": "Opus 5.6",
+                            "short_name": "Opus",
+                            "section": "main",
+                            "runtime": {
+                                "max_input_tokens": 1000000,
+                                "effort_levels": ["low", "medium", "high", "xhigh", "max", "unsupported"],
+                                "default_effort": "medium",
+                                "family": "opus"
+                            }
+                        },
+                        {
+                            "id": "claude-fable-5-2",
+                            "name": "Fable 5.2",
+                            "section": "main",
+                            "runtime": {
+                                "effort_levels": ["low", "medium", "high", "xhigh", "max"],
+                                "default_effort": "high",
+                                "family": "fable"
+                            }
+                        },
+                        {
+                            "id": "claude-sonnet-5-6",
+                            "name": "Sonnet 5.6",
+                            "section": "main",
+                            "runtime": {
+                                "effort_levels": ["low", "medium", "high", "xhigh", "max"],
+                                "default_effort": "medium"
+                            }
+                        },
+                        {
+                            "id": "claude-haiku-5-5",
+                            "name": "Haiku 5.5",
+                            "section": "main",
+                            "runtime": {
+                                "effort_levels": ["low", "medium", "high"],
+                                "default_effort": "medium",
+                                "family": "haiku"
+                            }
+                        },
+                        {
+                            "id": "claude-opus-5-5",
+                            "name": "Opus 5.5",
+                            "section": "overflow",
+                            "runtime": {
+                                "effort_levels": ["low", "medium", "high", "max"],
+                                "default_effort": "medium",
+                                "family": "opus"
+                            }
+                        }
+                    ]
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+
+    // Ignored sidecar files even when their fetchedAt is huge.
+    let ignored_future = r#"{
+        "version": 2,
+        "fetchedAt": 9999999999999,
+        "catalog": {
+            "config": {
+                "models": [{"id": "claude-opus-9-9", "name": "Ignored 9.9", "section": "main", "runtime": {"family": "opus"}}]
+            }
+        }
+    }"#;
+    fs::write(cat_dir.join("3000-cc.badges.json"), ignored_future).unwrap();
+    fs::write(cat_dir.join("published-3000-cc.json"), ignored_future).unwrap();
+
+    let context = Context {
+        home: root.clone(),
+        cwd: root.clone(),
+        agent: "claude".into(),
+        config: Some(root.clone()),
+        env: BTreeMap::new(),
+    };
+
+    let served = served_catalog(&context);
+    assert_eq!(served.len(), 5);
+    assert_eq!(served[0].id, "claude-opus-5-6");
+    assert_eq!(served[0].name, "Opus 5.6");
+    assert_eq!(
+        served[0].efforts,
+        vec!["low", "medium", "high", "xhigh", "max"]
+    );
+    assert_eq!(served[2].family.as_deref(), Some("sonnet"));
+
+    // Even with no settings.json `model` key, launch_models returns dynamic aliases.
+    let launch = launch_models(&context);
+    assert_eq!(launch.reason, None);
+    let pairs: Vec<(&str, &str)> = launch
+        .models
+        .iter()
+        .map(|m| (m.id.as_str(), m.label.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("opus", "Opus 5.6"),
+            ("fable", "Fable 5.2"),
+            ("sonnet", "Sonnet 5.6"),
+            ("haiku", "Haiku 5.5"),
+        ]
+    );
+
+    // Future Opus 5.7 + extra main family automatically surface without code changes.
+    fs::write(
+        cat_dir.join("4000-cc.json"),
+        r#"{
+            "version": 2,
+            "fetchedAt": 1805000000000,
+            "catalog": {
+                "surface": "cc",
+                "config": {
+                    "id": "cc",
+                    "models": [
+                        {
+                            "id": "claude-opus-5-7",
+                            "name": "Opus 5.7",
+                            "section": "main",
+                            "runtime": {
+                                "effort_levels": ["low", "medium", "high", "xhigh", "max"],
+                                "default_effort": "high",
+                                "family": "opus"
+                            }
+                        },
+                        {
+                            "id": "claude-nova-1-0",
+                            "name": "Nova 1.0",
+                            "section": "main",
+                            "runtime": {
+                                "effort_levels": ["medium", "high"],
+                                "family": "nova"
+                            }
+                        }
+                    ]
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let future_choices = resolved_choices(&context);
+    let opus_choice = future_choices.iter().find(|c| c.id == "opus").unwrap();
+    assert_eq!(opus_choice.label, "Opus 5.7");
+    assert_eq!(opus_choice.confirm_label, "Opus");
+    assert!(
+        future_choices
+            .iter()
+            .any(|c| c.id == "claude-nova-1-0" && c.label == "Nova 1.0")
+    );
+
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -716,5 +949,316 @@ mod pty_tests {
             !has_native_ui(&screen(&["READY"])),
             "plain mock shell with READY alone must not authorize Claude model control"
         );
+    }
+
+    #[test]
+    fn narrow_mobile_wrapped_composer_command_matches_up_to_four_lines() {
+        let mut wrapped = screen(&[
+            "Claude Code v2.1.330",
+            RULE,
+            "❯\u{a0}/model",
+            "  sonnet",
+            RULE,
+            "  Opus 5.5 · high",
+        ]);
+        wrapped.cursor.line = 3;
+        wrapped.cursor.column = 8;
+        assert!(composer(&wrapped, Some("/model sonnet")));
+        assert!(!composer(&wrapped, Some("/model opus")));
+        assert!(!composer(&wrapped, None));
+
+        // Hidden/moved cursor outside composer still finds 3-line mid-word wrapped command.
+        let mut wrapped_3 = screen(&[
+            "Claude Code v2.1.330",
+            RULE,
+            "❯\u{a0}/eff",
+            "  ort",
+            "  xhigh",
+            RULE,
+            "  Opus 5.5 · high",
+        ]);
+        wrapped_3.cursor.line = 0;
+        wrapped_3.cursor.column = 0;
+        assert!(composer(&wrapped_3, Some("/effort xhigh")));
+        assert!(!composer(&wrapped_3, Some("/effort low")));
+
+        // More than 4 interior rows is rejected.
+        let mut too_tall = screen(&[
+            "Claude Code v2.1.330",
+            RULE,
+            "❯\u{a0}/model",
+            "  sonnet",
+            "",
+            "",
+            "",
+            RULE,
+        ]);
+        too_tall.cursor.line = 0;
+        assert!(!composer(&too_tall, Some("/model sonnet")));
+    }
+
+    #[test]
+    fn live_models_separates_running_opus_5_5_from_selectable_opus_5_6_and_sets_explicit_id() {
+        let root = std::env::temp_dir().join(format!("krill-claude-pty-56-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        let cat_dir = root.join("cache/model-catalog");
+        std::fs::create_dir_all(&cat_dir).unwrap();
+        std::fs::write(
+            cat_dir.join("21354-cc.json"),
+            r#"{
+                "version": 2,
+                "fetchedAt": 1797896428680,
+                "catalog": {
+                    "surface": "cc",
+                    "config": {
+                        "id": "cc",
+                        "models": [
+                            {
+                                "id": "claude-opus-5-6",
+                                "name": "Opus 5.6",
+                                "section": "main",
+                                "runtime": {
+                                    "effort_levels": ["low", "medium", "high", "xhigh", "max"],
+                                    "default_effort": "medium",
+                                    "family": "opus"
+                                }
+                            },
+                            {
+                                "id": "claude-sonnet-5-6",
+                                "name": "Sonnet 5.6",
+                                "section": "main",
+                                "runtime": {
+                                    "effort_levels": ["low", "medium", "high", "xhigh", "max"],
+                                    "default_effort": "medium",
+                                    "family": "sonnet"
+                                }
+                            },
+                            {
+                                "id": "claude-haiku-5-5",
+                                "name": "Haiku 5.5",
+                                "section": "main",
+                                "runtime": {
+                                    "effort_levels": ["low", "medium", "high"],
+                                    "default_effort": "medium",
+                                    "family": "haiku"
+                                }
+                            },
+                            {
+                                "id": "claude-opus-5-5",
+                                "name": "Opus 5.5",
+                                "section": "overflow",
+                                "runtime": {
+                                    "effort_levels": ["low", "medium", "high", "max"],
+                                    "default_effort": "medium",
+                                    "family": "opus"
+                                }
+                            }
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let ctx = Context {
+            home: root.clone(),
+            cwd: root.clone(),
+            agent: "claude".into(),
+            config: Some(root.clone()),
+            env: BTreeMap::new(),
+        };
+
+        // pty_fixture starts on `Opus 5.5 · medium` while served main `opus` is `Opus 5.6`.
+        let (session, mut user) = pty_fixture(946);
+        let live_catalog = models(&ctx, &session.tap()).unwrap();
+        assert_eq!(live_catalog["supported"], true);
+        assert_eq!(live_catalog["current"], "claude-opus-5-5");
+        let items = live_catalog["items"].as_array().unwrap();
+        let opus_row = items.iter().find(|i| i["id"] == "opus").unwrap();
+        assert_eq!(opus_row["label"], "Opus 5.6");
+        assert_eq!(
+            opus_row["efforts"],
+            json!(["low", "medium", "high", "xhigh", "max"])
+        );
+        assert_eq!(opus_row["default_effort"], "medium");
+        let running_row = items.iter().find(|i| i["id"] == "claude-opus-5-5").unwrap();
+        assert_eq!(running_row["label"], "Opus 5.5");
+
+        // Resolve & reject checks: explicit served IDs succeed, forged/unknown IDs fail closed.
+        let resolved_56 = resolve_target_model(&ctx, None, "claude-opus-5-6").unwrap();
+        assert_eq!(resolved_56.id, "claude-opus-5-6");
+        assert_eq!(resolved_56.friendly_label, "Opus 5.6");
+        assert_eq!(resolved_56.confirm_label, "Opus 5.6");
+        for bad in ["forged", "claude-opus-9-9", "opus\n/exit", "../bad", ""] {
+            assert_eq!(
+                resolve_target_model(&ctx, None, bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "must reject {bad:?}"
+            );
+            assert_eq!(
+                set_model(&ctx, &session.tap(), false, bad)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput,
+                "set_model must reject {bad:?}"
+            );
+        }
+
+        // Switching explicitly to `claude-opus-5-6` confirms `Opus 5.6` and returns friendly label.
+        let responder = std::thread::spawn(move || {
+            read_bytes(&mut user, b"/model claude-opus-5-6");
+            user.write_all(b"\x1b[3;1H\x1b[2K\xe2\x9d\xaf\xc2\xa0/model claude-opus-5-6")
+                .unwrap();
+            read_bytes(&mut user, b"\r");
+            let done = format!(
+                "\x1b[2J\x1b[HClaude Code v2.1.354\r\n  Set model to Opus 5.6 and saved as your default for new sessions\r\n{RULE}\r\n❯\u{a0}\r\n{RULE}\r\n  Opus 5.6 · medium\x1b[4;3H"
+            );
+            user.write_all(done.as_bytes()).unwrap();
+            user
+        });
+        let applied = set_model(&ctx, &session.tap(), false, "claude-opus-5-6").unwrap();
+        assert_eq!(applied["applied"], true);
+        assert_eq!(applied["model"], "claude-opus-5-6");
+        assert_eq!(applied["label"], "Opus 5.6");
+        let user = responder.join().unwrap();
+
+        // Once running `Opus 5.6`, `models()` marks `current == "opus"` without an extra overflow row.
+        let after_catalog = models(&ctx, &session.tap()).unwrap();
+        assert_eq!(after_catalog["current"], "opus");
+        assert!(
+            !after_catalog["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["id"] == "claude-opus-5-6")
+        );
+
+        drop(user);
+        session.wait().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn allowlist_pinned_older_version_does_not_leak_newer_main_alias() {
+        let root = std::env::temp_dir().join(format!(
+            "krill-claude-allowlist-pin-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let catalog_dir = root.join("cache/model-catalog");
+        std::fs::create_dir_all(&catalog_dir).unwrap();
+        std::fs::write(
+            catalog_dir.join("acct-cc.json"),
+            r#"{
+                "version": 2,
+                "fetchedAt": 1797896428680,
+                "catalog": {
+                    "surface": "cc",
+                    "config": {
+                        "id": "cc",
+                        "models": [
+                            {"id": "claude-opus-5-6", "name": "Opus 5.6", "section": "main", "runtime": {"family": "opus"}},
+                            {"id": "claude-opus-5-5", "name": "Opus 5.5", "section": "overflow", "runtime": {"family": "opus"}}
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("settings.json"),
+            r#"{"availableModels":["claude-opus-5-5"]}"#,
+        )
+        .unwrap();
+        let ctx = Context {
+            home: root.clone(),
+            cwd: root.clone(),
+            agent: "claude".into(),
+            config: Some(root.clone()),
+            env: BTreeMap::new(),
+        };
+        let choices = resolved_choices(&ctx);
+        assert!(
+            choices
+                .iter()
+                .any(|c| c.id == "claude-opus-5-5" && c.label == "Opus 5.5"),
+            "pinned older model must stay selectable: {choices:?}"
+        );
+        assert!(
+            !choices.iter().any(|c| c.id == "opus"),
+            "pinning claude-opus-5-5 must not leak the newer opus (Opus 5.6) alias: {choices:?}"
+        );
+        assert_eq!(
+            resolve_target_model(&ctx, None, "claude-opus-5-6")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn set_model_same_family_upgrade_does_not_false_confirm_old_version() {
+        let root = std::env::temp_dir().join(format!(
+            "krill-claude-old-proc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let catalog_dir = root.join("cache/model-catalog");
+        std::fs::create_dir_all(&catalog_dir).unwrap();
+        std::fs::write(
+            catalog_dir.join("acct-cc.json"),
+            r#"{
+                "version": 2,
+                "fetchedAt": 1797896428680,
+                "catalog": {
+                    "surface": "cc",
+                    "config": {
+                        "id": "cc",
+                        "models": [
+                            {"id": "claude-opus-5-6", "name": "Opus 5.6", "section": "main", "runtime": {"family": "opus"}},
+                            {"id": "claude-opus-5-5", "name": "Opus 5.5", "section": "overflow", "runtime": {"family": "opus"}}
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let ctx = Context {
+            home: root.clone(),
+            cwd: root.clone(),
+            agent: "claude".into(),
+            config: Some(root.clone()),
+            env: BTreeMap::new(),
+        };
+        let (session, mut user) = pty_fixture(947);
+        let responder = std::thread::spawn(move || {
+            read_bytes(&mut user, b"/model opus");
+            user.write_all(b"\x1b[3;1H\x1b[2K\xe2\x9d\xaf\xc2\xa0/model opus")
+                .unwrap();
+            read_bytes(&mut user, b"\r");
+            let kept_old = format!(
+                "\x1b[2J\x1b[HClaude Code v2.1.353\r\n  Kept model as Opus 5.5\r\n{RULE}\r\n❯\u{a0}\r\n{RULE}\r\n  Opus 5.5 · medium\x1b[4;3H"
+            );
+            user.write_all(kept_old.as_bytes()).unwrap();
+            user
+        });
+        let result = set_model(&ctx, &session.tap(), false, "opus").unwrap();
+        assert_eq!(result["applied"], false);
+        assert!(
+            result["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("Opus 5.5") && r.contains("Opus 5.6")),
+            "pre-update process keeping Opus 5.5 must explain restart needed: {result}"
+        );
+        let user = responder.join().unwrap();
+        drop(user);
+        session.wait().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
