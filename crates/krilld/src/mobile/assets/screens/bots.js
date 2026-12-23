@@ -3807,6 +3807,10 @@ return true;
 };
 async function loadGroup(groupId, threadId, hostId = activeGroupHost, opts = {}) {
 if (!ready() || !groupId) return;
+if (opts.silent && loadingEarlierGroup) {
+syncGroupPolling();
+return;
+}
 const isSwitch = groupId !== activeGroupId || (hostId ?? null) !== (activeGroupHost ?? null);
 if (isSwitch) {
 groupSendSeq++;
@@ -3846,8 +3850,63 @@ if (hostId && !filteredHosts().some((h) => (h.id ?? null) === (hostId ?? null)))
 const nearBottom =
 !opts.silent ||
 (groupMsgBox.scrollHeight || 0) - (groupMsgBox.scrollTop || 0) - (groupMsgBox.clientHeight || 0) <= 24;
+const prevTop = groupMsgBox.scrollTop || 0;
+let anchorId = null,
+anchorRel = 0;
+if (!nearBottom) {
+const boxRect = groupMsgBox.getBoundingClientRect?.(),
+boxTop = boxRect?.top ?? 0;
+const vis = Array.from(groupMsgBox.children || []).find((n) =>
+n.dataset?.msgId &&
+(boxRect && n.getBoundingClientRect
+? n.getBoundingClientRect().bottom > boxTop
+: (n.offsetTop || 0) + (n.clientHeight || 0) > prevTop),
+);
+if (vis) {
+anchorId = vis.dataset.msgId;
+anchorRel =
+boxRect && vis.getBoundingClientRect
+? vis.getBoundingClientRect().top - boxTop
+: (vis.offsetTop || 0) - prevTop;
+}
+}
 groupFailure = null;
-groupView = res?.group || null;
+const curView = !isSwitch ? groupView : null;
+const nextRaw = res?.group || null;
+const nextTid =
+threadId ||
+nextRaw?.active_thread_id ||
+nextRaw?.threads?.[0]?.thread_id ||
+nextRaw?.messages?.at?.(-1)?.thread_id ||
+null;
+const sameRoom = Boolean(
+curView &&
+nextRaw &&
+(curView.group?.id || activeGroupId) === (nextRaw.group?.id || groupId) &&
+(activeThreadId || curView.active_thread_id || null) === nextTid,
+);
+if (sameRoom && Array.isArray(curView.messages) && curView.messages.length && Array.isArray(nextRaw.messages)) {
+const incoming = nextRaw.messages;
+const inIds = new Set(incoming.map((m) => m.message_id));
+const overlap = curView.messages.findIndex((m) => inIds.has(m.message_id));
+if (overlap > 0) {
+groupView = {
+...nextRaw,
+messages: [...curView.messages.slice(0, overlap), ...incoming],
+has_earlier: Boolean(curView.has_earlier),
+};
+} else if (overlap < 0 && opts.silent && !nearBottom) {
+groupView = {
+...nextRaw,
+messages: curView.messages,
+has_earlier: Boolean(curView.has_earlier),
+};
+} else {
+groupView = nextRaw;
+}
+} else {
+groupView = nextRaw;
+}
 activeGroupId = groupView?.group?.id || groupId;
 activeGroupHost = hostId ?? null;
 if (groupView && grpBucket && !threadId) {
@@ -3856,17 +3915,22 @@ grpBucket.groups.set(activeGroupId, compact);
 if (grpBucket.persistable) M.localDb?.set?.(grpBucket.hostId, grpBucket.scope, "group", activeGroupId, compact);
 }
 syncAudienceFromView(groupView, isSwitch);
-activeThreadId =
-threadId ||
-groupView?.active_thread_id ||
-groupView?.threads?.[0]?.thread_id ||
-groupView?.messages?.at?.(-1)?.thread_id ||
-null;
+activeThreadId = nextTid;
 const nextMsgCount = groupView?.messages?.length || 0;
 const nextLastId = groupView?.messages?.at?.(-1)?.message_id || null;
 const changed = !opts.silent || nextLastId !== prevLastId || nextMsgCount !== prevMsgCount;
 draw();
 if (nearBottom && changed) setGroupMsgScrollTop(groupMsgBox.scrollHeight);
+else if (!nearBottom) {
+const boxRect = groupMsgBox.getBoundingClientRect?.();
+const target = anchorId && Array.from(groupMsgBox.children || []).find((n) => n.dataset?.msgId === anchorId);
+if (target && boxRect && target.getBoundingClientRect) {
+const delta = target.getBoundingClientRect().top - (boxRect.top ?? 0) - anchorRel;
+if (Math.abs(delta) >= 0.5) setGroupMsgScrollTop((groupMsgBox.scrollTop || 0) + delta);
+} else {
+setGroupMsgScrollTop(prevTop);
+}
+}
 } finally {
 if (!ctx.signal.aborted && activeGroupId) syncGroupPolling();
 }
@@ -4329,6 +4393,7 @@ msgNodes.push(el("p", t("No messages yet."), "muted"));
 } else {
 for (const msg of msgs) {
 const item = el("div", undefined, "bot-group-msg");
+if (msg.message_id) item.dataset.msgId = String(msg.message_id);
 const senderName =
 msg.sender_id === "owner" || msg.sender_name === "owner"
 ? t("You")

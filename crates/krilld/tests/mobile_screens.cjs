@@ -7767,7 +7767,57 @@ async function v0522MobileSweepRegressions(){
   fSyn.abort.abort();
  }
 
- console.log('PASS v0522MobileSweepRegressions: deep-links (#/bots/chat, #/bots/item, cold drawer, multi-host), VAPID owner lock, swReady timeout, disableHost/410 sync, client.js isRead/LONG, outbox secondary sid, prefetch pages/clear, image viewer dblclick, takeover synthetic guard');
+ // 8. Bug C5: Mobile Group Chat 2s silent loadGroup poll merges new messages onto loaded earlier prefix and preserves scrolled-up position!
+ {
+  const mkMsg=(i)=>({message_id:'gm-'+i,sender_id:'b1',sender_name:'Alpha',body:'Group msg '+i,created_at_ms:1000+i,in_progress:i===120});
+  const latest60=Array.from({length:60},(_,i)=>mkMsg(61+i));
+  const older60=Array.from({length:60},(_,i)=>mkMsg(1+i));
+  const nextLatest60=[...latest60.slice(1),{message_id:'gm-121',sender_id:'b1',sender_name:'Alpha',body:'Group msg 121',created_at_ms:1121,in_progress:false}];
+  let pollPhase=0,holdEarlier=null;
+  const grpMeta={id:'g-scroll',name:'Ops Room',bot_ids:['b1'],reply_mode:'mentions'};
+  const fGrp=fixture('bots',{
+   route:{groupId:'g-scroll'},
+   state:{connection:{phase:'ready'},snapshot:{capabilities:{bots:true,bots_bundle:true},sessions:[]},sessions:new Map(),chatCache:new Map()},
+   rpc:async req=>{
+    if(req.action==='bots.hub')return {bots:[{id:'b1',name:'Alpha',agent_id:'claude',paused:false}],items:[],requests:[],statuses:[],groups:[grpMeta],sessions:[],etag:'e-g'};
+    if(req.action==='bots.groups.read'){
+     if(req.before_message_id){
+      if(holdEarlier)return new Promise(r=>{holdEarlier=r;});
+      return {group:{group:grpMeta,active_thread_id:'t1',threads:[{thread_id:'t1'}],messages:older60,has_earlier:false,active_run:true}};
+     }
+     const msgs=pollPhase===0?latest60:nextLatest60;
+     return {group:{group:grpMeta,active_thread_id:'t1',threads:[{thread_id:'t1'}],messages:msgs,has_earlier:true,active_run:pollPhase===0}};
+    }
+    return {};
+   }
+  });
+  await fGrp.flush();
+  const msgBox=fGrp.find('.bot-group-messages');
+  assert(msgBox,'C5 setup: group message box rendered');
+  assert.equal(msgBox.children.length,60,'C5 setup: initial 60 messages loaded');
+  // Load earlier 60 messages -> total 120 messages (gm-1..gm-120), has_earlier=false.
+  const earlierBtn=fGrp.all().find(n=>n.tagName==='BUTTON'&&/earlier/i.test(n.textContent||''));
+  assert(earlierBtn,'C5 setup: load earlier button present');
+  msgBox.scrollHeight=1200;msgBox.clientHeight=400;msgBox.scrollTop=0;
+  await earlierBtn.action();await fGrp.flush();
+  assert.equal(msgBox.children.length,120,'C5: earlier 60 messages prepended');
+  assert.equal(msgBox.children[0].dataset.msgId,'gm-1');
+  // Scroll up mid-history (!nearBottom) and fire 2s silent poll returning only latest 60 (gm-62..gm-121)!
+  msgBox.scrollHeight=2400;msgBox.clientHeight=400;msgBox.scrollTop=180;
+  pollPhase=1;
+  const pollTimer=[...fGrp.timers.entries()].find(([,t])=>t.ms===2000);
+  assert(pollTimer,'C5 setup: 2s group poll timer scheduled while active_run');
+  fGrp.timers.delete(pollTimer[0]);
+  pollTimer[1].fn();
+  await fGrp.flush();
+  assert.equal(msgBox.children.length,121,'C5: 2s silent poll merges new tail onto earlier prefix instead of truncating to 60');
+  assert.equal(msgBox.children[0].dataset.msgId,'gm-1','C5: oldest loaded earlier message preserved');
+  assert.equal(msgBox.children.at(-1).dataset.msgId,'gm-121','C5: newly arrived message appended at tail');
+  assert.equal(msgBox.scrollTop,180,'C5: scrolled-up reading position does not teleport to bottom on 2s poll');
+  fGrp.abort.abort();
+ }
+
+ console.log('PASS v0522MobileSweepRegressions: deep-links (#/bots/chat, #/bots/item, cold drawer, multi-host), VAPID owner lock, swReady timeout, disableHost/410 sync, client.js isRead/LONG, outbox secondary sid, prefetch pages/clear, image viewer dblclick, takeover synthetic guard, C5 group chat poll merge');
 }
 async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();await imageViewerRegressions();await wave2bRegressions();await structuredBotsV0520Regressions();await webPushV0521Regressions();await v0522MobileSweepRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};

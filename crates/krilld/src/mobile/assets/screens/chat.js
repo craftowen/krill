@@ -1364,7 +1364,7 @@ if (
 anchorIsTarget &&
 anchor.node.parentElement &&
 typeof feedTop === "number" &&
-anchor.top < feedTop
+anchor.top < 0
 ) {
 const nextTop = anchor.node.getBoundingClientRect?.().top;
 if (typeof nextTop === "number") {
@@ -1556,6 +1556,7 @@ lastViewport = feed.clientHeight,
 programmaticScroll = false,
 programmaticScrollTarget = null,
 programmaticScrollUntil = 0,
+layoutShrinkUntil = 0,
 userScrollIntentAt = 0;
 function clearProgrammaticScroll() {
 programmaticScrollTarget = null;
@@ -1608,22 +1609,34 @@ top < lastTop - 1 &&
 (recentUserIntent ||
 (lastHeight === feed.scrollHeight &&
 lastViewport === feed.clientHeight));
-const prevTop = lastTop;
+const prevTop = lastTop,
+prevHeight = lastHeight,
+downward = top > prevTop + 1,
+shrunk =
+feed.scrollHeight < prevHeight - 1 ||
+(!downward && Date.now() <= layoutShrinkUntil);
 syncScroll();
-const downward = top > prevTop + 1;
+const userReachedBottom =
+!shrunk && (downward || (recentUserIntent && top >= prevTop - 0.5));
 // A reader back at the newest row resumes live updates without discarding loaded history. A trimmed window keeps its place.
-if (gap <= 2 && entry.live && !earlierPending && entry.items.at(-1)?.id === entry.live.items.at(-1)?.id) {
+if (
+gap <= 2 &&
+(following || userReachedBottom) &&
+entry.live &&
+!earlierPending &&
+entry.items.at(-1)?.id === entry.live.items.at(-1)?.id
+) {
 returnToLatest({ preserveHistory: true });
 return;
 }
-if (gap <= 2) {
+if (gap <= 2 && (following || userReachedBottom)) {
 following = true;
 if (entry.unreadFromId) {
 entry.unreadFromId = null;
 unreadDivider?.remove();
 }
 } else if (upward) following = false;
-else if (downward && gap <= 24 && !entry.live) {
+else if (downward && !shrunk && gap <= 24 && !entry.live) {
 following = true;
 if (entry.unreadFromId) {
 entry.unreadFromId = null;
@@ -2544,15 +2557,14 @@ const sess = state.sessions?.get(sessionId);
 if (!sess) return;
 const sKey = ctx.sessionKey?.(sessionId) ?? sessionId,
 normAgent = normScopeAgent(sess.agent),
-cwd = sess.cwd || "",
 groupKey = sess.groupKey || "",
 provider = sess.provider || "",
 accountId = sess.account_id || "",
-profileId = sess.profile_id || "";
+profileId = sess.profile_id || "",
+isCwdGroup = (g) => typeof g === "string" && g.startsWith("cwd:");
 const key = JSON.stringify([
 sKey,
 normAgent,
-cwd,
 groupKey,
 provider,
 accountId,
@@ -2563,7 +2575,6 @@ const changed = entry.readScope !== undefined;
 const wasSynthetic = !!entry.readScopeSynthetic;
 const prevKey = entry.readScopeSessionKey;
 const prevAgent = entry.readScopeAgent || "";
-const prevCwd = entry.readScopeCwd || "";
 const prevGroup = entry.readScopeGroup || "";
 const prevProvider = entry.readScopeProvider || "";
 const prevAccount = entry.readScopeAccount || "";
@@ -2571,26 +2582,31 @@ const prevProfile = entry.readScopeProfile || "";
 entry.readScope = key;
 entry.readScopeSynthetic = !!sess._synthetic;
 entry.readScopeSessionKey = sKey;
-entry.readScopeAgent = normAgent;
-entry.readScopeCwd = cwd;
-entry.readScopeGroup = groupKey;
-entry.readScopeProvider = provider;
-entry.readScopeAccount = accountId;
-entry.readScopeProfile = profileId;
+entry.readScopeAgent = normAgent || prevAgent;
+entry.readScopeGroup = groupKey || prevGroup;
+entry.readScopeProvider = provider || prevProvider;
+entry.readScopeAccount = accountId || prevAccount;
+entry.readScopeProfile = profileId || prevProfile;
 if (!changed) return;
 const sameSession = prevKey === sKey,
-compatibleAgent = !prevAgent || !normAgent || prevAgent === normAgent,
 entryAgent = normScopeAgent(entry.agent),
-agentHydrationMatch = !prevAgent && (!entryAgent || entryAgent === normAgent),
-firstHydration =
-sameSession &&
-(prevAgent === normAgent || agentHydrationMatch) &&
-(!prevCwd || prevCwd === cwd) &&
-prevGroup === groupKey &&
-prevProvider === provider &&
-prevAccount === accountId &&
-prevProfile === profileId;
-if ((wasSynthetic && !sess._synthetic && compatibleAgent) || firstHydration) {
+compatibleAgent =
+(!prevAgent || !normAgent || prevAgent === normAgent) &&
+(!entryAgent || !normAgent || entryAgent === normAgent),
+compatibleGroup =
+prevGroup === groupKey || (isCwdGroup(prevGroup) && isCwdGroup(groupKey)),
+compatibleMeta =
+(!prevProvider || !provider || prevProvider === provider) &&
+(!prevAccount || !accountId || prevAccount === accountId) &&
+(!prevProfile || !profileId || prevProfile === profileId);
+if (
+(wasSynthetic && !sess._synthetic && compatibleAgent) ||
+(sameSession && compatibleAgent && compatibleGroup && compatibleMeta)
+) {
+if (inFlight && !entry.loaded && !entry.items.length) {
+refreshLatest = true;
+refreshPollQueued = true;
+}
 return;
 }
 earlierEpoch++;
@@ -6280,31 +6296,41 @@ return (
 }
 function readerAnchor() {
 if (following || !(feed.clientHeight > 0)) return null;
-const top = feed.getBoundingClientRect?.().top,
+const feedRect = feed.getBoundingClientRect?.(),
+feedTop = feedRect?.top ?? 0,
+useRect = Boolean(feedRect),
 visibleNodes = Array.from(feed.children || []).filter((card) =>
-card.getBoundingClientRect
-? card.getBoundingClientRect().bottom > top
+useRect && card.getBoundingClientRect
+? card.getBoundingClientRect().bottom > feedTop
 : (card.offsetTop || 0) + (card.clientHeight || 0) > feed.scrollTop,
 ),
 node = visibleNodes.find(isStableAnchorNode) || visibleNodes[0] || null;
 return node
 ? {
 node,
-top: node.getBoundingClientRect
-? node.getBoundingClientRect().top
+top:
+useRect && node.getBoundingClientRect
+? node.getBoundingClientRect().top - feedTop
 : (node.offsetTop || 0) - feed.scrollTop,
 }
 : null;
 }
 function restoreReader(anchor) {
 if (!following && anchor && anchor.node.parentElement) {
-const top = anchor.node.getBoundingClientRect
-? anchor.node.getBoundingClientRect().top
+const feedRect = feed.getBoundingClientRect?.(),
+top =
+feedRect && anchor.node.getBoundingClientRect
+? anchor.node.getBoundingClientRect().top - (feedRect.top ?? 0)
 : (anchor.node.offsetTop || 0) - feed.scrollTop;
 const delta = top - anchor.top;
 if (Math.abs(delta) < 0.5) return;
 setFeedScrollTop((feed.scrollTop || 0) + delta);
 }
+}
+function finishCardRemoval(anchor) {
+restoreReader(anchor);
+if (!following) layoutShrinkUntil = Date.now() + 180;
+syncScroll();
 }
 function optimisticText() {
 const p = entry.progress;
@@ -6371,7 +6397,7 @@ streamingCard = null;
 streamingReasonEl = null;
 streamingBodyEl = null;
 streamingSig = "";
-restoreReader(anchor);
+finishCardRemoval(anchor);
 }
 return;
 }
@@ -6416,7 +6442,7 @@ structuredPromptCard = null;
 structuredPromptSig = "";
 structuredPromptErr = "";
 structuredPromptDraft = null;
-restoreReader(anchor);
+finishCardRemoval(anchor);
 }
 return;
 }
@@ -6638,6 +6664,7 @@ const text = optimisticText(),
 phase = entry.progress?.phase || "";
 if (!text) {
 if (optimisticCard) {
+const anchor = readerAnchor();
 optimisticCard.remove();
 resize?.unobserve(optimisticCard);
 optimisticCard = null;
@@ -6655,6 +6682,7 @@ const empty = el("div", undefined, "chat-empty");
 empty.append(el("p", t("Start a conversation"), "muted"));
 feed.append(empty);
 }
+finishCardRemoval(anchor);
 }
 return;
 }
@@ -8468,13 +8496,23 @@ botNotesChanged = true;
 }
 }
 const rItems = res.items || [];
-const reset = Boolean(res.reset || changed || (latest && wasResetHistory)),
-metaChanged =
+const metaChanged =
 entry.agent !== (res.agent || "") || entry.bound !== !!res.bound;
 const hadItems = entry.items.length,
-wasLoaded = entry.loaded,
-anchor =
-(!sameTail && (rItems.length || metaChanged)) || !pollStatus.hidden
+wasLoaded = entry.loaded;
+const generationChanged = Boolean(
+!res.bound ||
+(entry.generation &&
+res.generation &&
+entry.generation !== res.generation),
+);
+const keepReading = !following && !generationChanged && hadItems > 0;
+const reset = Boolean(
+generationChanged ||
+(!keepReading && (res.reset || changed || (latest && wasResetHistory))),
+);
+const anchor =
+(!sameTail && (rItems.length || metaChanged || reset)) || !pollStatus.hidden
 ? readerAnchor()
 : null;
 const generationSwitched = Boolean(
@@ -8489,12 +8527,6 @@ entry.progress.phase !== "sending" &&
 (generationSwitched || rItems.length > 0)
 )
 entry.progress.rendered = true;
-const generationChanged = Boolean(
-!res.bound ||
-(entry.generation &&
-res.generation &&
-entry.generation !== res.generation),
-);
 if (reset) {
 clearTranscript(generationChanged);
 following = true;
@@ -8513,10 +8545,18 @@ before = entry.items.length,
 prevIds = new Set(entry.items.map((item) => item.id));
 let reconciled = false;
 if (incoming.length) {
-if (latest && !reset && !sameTail) {
+if ((latest || (keepReading && res.reset)) && !reset && !sameTail) {
 const incomingIds = new Set(incoming.map((item) => item.id)),
-overlap = entry.items.findIndex((old) => incomingIds.has(old.id)),
-next =
+overlap = entry.items.findIndex((old) => incomingIds.has(old.id));
+if (overlap < 0 && !following && hadItems > 0) {
+entry.live = {
+items: incoming,
+offset: typeof res.next_offset === "number" ? res.next_offset : entry.offset,
+};
+const firstNew = incoming.find((item) => !isPureQuietAssistant(item));
+if (firstNew) entry.unreadFromId ||= firstNew.id;
+} else {
+const next =
 overlap >= 0
 ? [...entry.items.slice(0, overlap), ...incoming]
 : incoming;
@@ -8524,6 +8564,7 @@ reconciled =
 next.length !== entry.items.length ||
 next.some((item, i) => !sameItem(entry.items[i], item));
 if (reconciled) entry.items = next;
+}
 } else if (!sameTail) {
 const seen = new Set(entry.items.map((item) => item.id));
 entry.items.push(...incoming.filter((item) => !seen.has(item.id)));
@@ -8806,7 +8847,9 @@ start = 0;
 if (!res.bound && !(res.items || []).length) return;
 }
 latest = true;
-changed = true;
+changed = Boolean(
+entry.generation && res.generation && entry.generation !== res.generation,
+);
 }
 if (!res.bound && (entry.items.length || entry.latestRecovery)) {
 requestLatest();
@@ -8816,7 +8859,7 @@ throw new Error(t("Transcript changed. Return to latest and retry."));
 const rItems = res.items || [],
 sameTail =
 latest &&
-!resetHistory &&
+(!resetHistory || !following) &&
 !changed &&
 !res.reset &&
 entry.generation === res.generation &&
@@ -8985,7 +9028,8 @@ index = items.findIndex((item) => item.id === first.id);
 const prefix = index >= 0 ? items.slice(0, index) : items;
 const previous = entry.items,
 live = entry.live;
-if (!filling && !live)
+const stillFilling = filling && following;
+if (!stillFilling && !live)
 entry.live = { items: previous.slice(), offset: entry.offset };
 const seen = new Set(previous.map((item) => item.id));
 entry.items = [
@@ -8996,7 +9040,7 @@ return true;
 }),
 ...previous,
 ];
-trimItems(filling);
+trimItems(stillFilling);
 const anchorGroup = [...toolRuns.values()].find(
 (group) => group.details === anchor?.node,
 ),

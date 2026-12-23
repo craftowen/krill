@@ -1449,7 +1449,7 @@ async function stableLatestRefresh() {
   });
   assert.equal(feed.children[3], kept);
   assert.equal(feed.scrollTop, 300);
-  // Model chrome above the feed to prove error show/hide compensates the reader's viewport top.
+  // Model chrome above the feed to prove error show/hide preserves the reader's feed-relative position without clipping behind chrome or shifting scrollTop (C4).
   const status = feed.parentElement.children[1];
   feed.getBoundingClientRect = () => ({ top: status.hidden ? 0 : 50 });
   for (const child of feed.children)
@@ -1457,15 +1457,17 @@ async function stableLatestRefresh() {
       top: (status.hidden ? 0 : 50) + child.offsetTop - feed.scrollTop,
       bottom: (status.hidden ? 0 : 50) + child.offsetTop + 100 - feed.scrollTop,
     });
-  const readerTop = kept.getBoundingClientRect().top;
+  const readerRelTop = kept.getBoundingClientRect().top - feed.getBoundingClientRect().top;
   f.handler = async () => {
     throw Error("offline");
   };
   f.update();
   await flush();
-  assert.equal(kept.getBoundingClientRect().top, readerTop);
+  assert.equal(kept.getBoundingClientRect().top - feed.getBoundingClientRect().top, readerRelTop);
+  assert.equal(feed.scrollTop, 300);
   await f.poll({ generation: "g2", bound: true, items: [], next_offset: 1001 });
-  assert.equal(kept.getBoundingClientRect().top, readerTop);
+  assert.equal(kept.getBoundingClientRect().top - feed.getBoundingClientRect().top, readerRelTop);
+  assert.equal(feed.scrollTop, 300);
   f.dispose();
   console.log(
     "PASS CLS chat: latest merge retains cards/disclosure/following, updates content, trims and error chrome preserve reader anchor",
@@ -2612,18 +2614,30 @@ async function recoveryOwnership() {
   const oldPage = historyPage(200, 230),
     fresh = { ...historyPage(0, 1), generation: "fresh" };
   // An observed A -> B -> A identity cycle cannot revive A's pending response.
-  // Note: command_context is a volatile/trimmable composer-discovery hash (tested in composerScope),
-  // NOT a destructive transcript-wipe trigger (MOB-3).
+  // Note: command_context (MOB-3) and transient cwd / late-hydrating empty->populated
+  // metadata (C1) are NOT destructive transcript-wipe triggers; genuine non-empty
+  // switches of account_id, profile_id, provider, agent, or groupKey still clear immediately.
   for (const field of [
     "account_id",
     "profile_id",
     "provider",
     "agent",
-    "cwd",
     "groupKey",
   ]) {
     for (const earlier of [false, true]) {
-      const f = fixture({ handler: async () => oldPage });
+      const f = fixture({
+        session: {
+          id: 7,
+          state: "Waiting",
+          cwd: "/work",
+          account_id: "acct-a",
+          profile_id: "prof-a",
+          provider: "prov-a",
+          agent: "claude",
+          groupKey: "g-a",
+        },
+        handler: async () => oldPage,
+      });
       await flush();
       const pending = deferred(),
         sess = f.state.sessions.get(7),
@@ -2656,7 +2670,10 @@ async function recoveryOwnership() {
     }
   }
   // Check a changed identity even when the snapshot update callback has not run yet.
-  const silent = fixture({ handler: async () => oldPage });
+  const silent = fixture({
+    session: { id: 7, state: "Waiting", cwd: "/work", account_id: "acct-a" },
+    handler: async () => oldPage,
+  });
   await flush();
   const stale = deferred();
   silent.handler = () => stale.promise;
@@ -7769,13 +7786,14 @@ async function unboundEmptyAndVisibilityTransitions() {
       });
       await flush();
       assert.equal(f3.entry.items.length, 1);
-      // Real snapshot hydrates agent "Antigravity" + cwd + command_context + _synthetic:false -> MUST NOT wipe.
+      // Real snapshot hydrates agent "Antigravity" + cwd + account_id + command_context + _synthetic:false -> MUST NOT wipe.
       f3.state.sessions.set(7, {
         id: 7,
         agent: "Antigravity",
         state: "Working",
         cwd: "/bots/b1",
         groupKey: "cwd:/bots/b1",
+        account_id: "acct-a",
         command_context: "ctx-hash-1",
         _synthetic: false,
       });
@@ -11200,6 +11218,238 @@ async function unboundEmptyAndVisibilityTransitions() {
       }
 
       console.log("PASS v0.5.22 mobile_chat stabilization regressions: clearBotContext+/new, botState poll resilience, offline /clear block, localDb tuple guard & PTY clear purge");
+
+      // v0.5.22 scroll-teleport regressions (C1..C4)
+      // C1: mid-session cwd, cwd: groupKey, empty agent flicker, and late metadata hydration never wipe or teleport scrolled-up chat.
+      {
+        const items = Array.from({ length: 20 }, (_, i) => ({ id: "c1-" + i, kind: "assistant", text: "Turn " + i }));
+        const f = fixture({
+          session: { id: 7, state: "Working", agent: "claude", cwd: "/work", groupKey: "cwd:/work" },
+          handler: async (req) =>
+            req.action === "chat_poll"
+              ? { generation: "g-c1", agent: "claude", bound: true, page_start: 0, next_offset: items.length, items }
+              : {},
+        });
+        await flush();
+        const feed = f.find("chat-feed");
+        feed.scrollTop = 300;
+        feed.dispatchEvent(new Event("scroll"));
+        assert.equal(f.find("chat-jump-bottom").hidden, false, "C1 setup: user is scrolled up");
+        const sess = f.state.sessions.get(7);
+        sess.cwd = "/work/subdir";
+        sess.groupKey = "cwd:/work/subdir";
+        sess.agent = "";
+        sess.account_id = "acct-late";
+        sess.provider = "anthropic";
+        sess.profile_id = "prof-late";
+        f.update();
+        await flush();
+        assert.equal(f.entry.items.length, 20, "C1: mid-session cwd/late metadata must not wipe transcript");
+        assert.equal(feed.scrollTop, 300, "C1: scrollTop must not jump on mid-session cwd/metadata update");
+        assert.equal(f.find("chat-jump-bottom").hidden, false, "C1: scrolled-up state preserved");
+        f.dispose();
+      }
+
+      // C2: transient !bound followed by same-generation latest:true recovery preserves scrolled-up reader position.
+      {
+        const baseItems = Array.from({ length: 20 }, (_, i) => ({ id: "c2-" + i, kind: "assistant", text: "Line " + i }));
+        let mode = "init";
+        const f = fixture({
+          capabilities: { chat_tail: true },
+          handler: async (req) => {
+            if (req.action !== "chat_poll") return {};
+            if (mode === "init") return { generation: "g-c2", agent: "claude", bound: true, page_start: 0, next_offset: 20, items: baseItems };
+            if (mode === "recover" && !req.latest) return { generation: "g-c2", agent: "claude", bound: false, reset: true, items: [], next_offset: 0 };
+            return {
+              generation: "g-c2",
+              agent: "claude",
+              bound: true,
+              page_start: 0,
+              next_offset: 21,
+              items: [...baseItems, { id: "c2-20", kind: "assistant", text: "New tail reply" }],
+            };
+          },
+        });
+        await flush();
+        const feed = f.find("chat-feed");
+        feed.scrollTop = 250;
+        feed.dispatchEvent(new Event("scroll"));
+        assert.equal(f.find("chat-jump-bottom").hidden, false, "C2 setup: scrolled up");
+        mode = "recover";
+        f.update();
+        await flush();
+        assert.equal(f.entry.items.length, 21, "C2: reconciled tail item on same-generation recovery");
+        assert.equal(feed.scrollTop, 250, "C2: same-generation recovery must not teleport scrolled-up reader");
+        assert.equal(f.find("chat-jump-bottom").hidden, false, "C2: following stays false after same-generation recovery");
+        f.dispose();
+      }
+
+      // C3: layout-shrink clamp (streamingCard.remove() shrinking scrollHeight to gap=0 without user scroll) must NOT flip following=true.
+      {
+        let chatState = {
+          bot_id: "b-c3",
+          session_id: 7,
+          engine_mode: "structured",
+          lifecycle: "live",
+          active_agent_id: "claude",
+          working: true,
+          streaming_text: "Long streaming answer...".repeat(10),
+        };
+        const baseItems = Array.from({ length: 15 }, (_, i) => ({ id: "c3-" + i, kind: "assistant", text: "Msg " + i }));
+        let committed = false;
+        const f = fixture({
+          botSession: true,
+          botId: "b-c3",
+          capabilities: { bots_structured: true },
+          getBotSession: () => ({ session_id: 7, bot_id: "b-c3", live: true, working: chatState.working, engine_mode: "structured", lifecycle: chatState.lifecycle }),
+          handler: async (req) => {
+            if (req.action === "bots.chat.state") return structuredClone(chatState);
+            if (req.action === "chat_poll") {
+              const items = committed ? [...baseItems, { id: "c3-final", kind: "assistant", text: "Final reply" }] : baseItems;
+              return { generation: "g-c3", agent: "claude", bound: true, page_start: 0, next_offset: items.length, items };
+            }
+            return {};
+          },
+        });
+        await flush();
+        const feed = f.find("chat-feed");
+        assert(feed.children.some((c) => String(c.className).includes("chat-streaming-preview")), "C3 setup: streaming card present");
+        const initialMax = feed.scrollHeight - feed.clientHeight;
+        // User scrolls up near bottom (gap = 40px)
+        feed.scrollTop = initialMax - 40;
+        feed.dispatchEvent(new Event("scroll"));
+        assert.equal(f.find("chat-jump-bottom").hidden, false, "C3 setup: scrolled up near bottom");
+        // Turn finishes -> streamingCard removed -> scrollHeight shrinks by 100px and browser clamps scrollTop to new max (gap = 0)
+        chatState = { ...chatState, working: false, streaming_text: "" };
+        for (const [tid, fn] of [...f.timers]) {
+          if (fn.ms === 300) { f.timers.delete(tid); fn(); }
+        }
+        await flush();
+        const clampedTop = feed.scrollHeight - feed.clientHeight;
+        feed.scrollTop = clampedTop;
+        feed.dispatchEvent(new Event("scroll"));
+        assert.equal(f.find("chat-jump-bottom").hidden, false, "C3: shrink-clamp scroll at gap=0 without user intent must NOT re-engage following");
+        // Next poll delivers committed reply -> must stay scrolled up, NOT teleport to bottom!
+        committed = true;
+        f.update();
+        await flush();
+        assert.equal(feed.scrollTop, clampedTop, "C3: committed reply after shrink-clamp must not teleport scrollTop to bottom");
+        assert.equal(f.find("chat-jump-bottom").hidden, false, "C3: following remains false");
+        // Genuine user downward scroll to bottom DOES re-engage following!
+        feed.scrollTop = feed.scrollHeight - feed.clientHeight;
+        feed.dispatchEvent(new Event("scroll"));
+        assert.equal(f.find("chat-jump-bottom").hidden, true, "C3: genuine downward scroll to bottom re-engages following");
+        f.dispose();
+      }
+
+      // C4(a): readerAnchor uses feed-relative coordinates (nodeRect.top - feedRect.top), invariant to above-feed header shift.
+      {
+        const items = Array.from({ length: 10 }, (_, i) => ({ id: "c4a-" + i, kind: "assistant", text: "Card " + i }));
+        let extra = false;
+        const f = fixture({
+          handler: async (req) => {
+            if (req.action !== "chat_poll") return {};
+            const list = extra ? [...items, { id: "c4a-10", kind: "assistant", text: "Appended" }] : items;
+            return { generation: "g-c4a", agent: "claude", bound: true, page_start: 0, next_offset: list.length, items: list };
+          },
+        });
+        await flush();
+        const feed = f.find("chat-feed");
+        let feedViewportTop = 80;
+        feed.scrollTop = 200;
+        feed.dispatchEvent(new Event("scroll"));
+        feed.getBoundingClientRect = () => ({ top: feedViewportTop, bottom: feedViewportTop + feed.clientHeight, height: feed.clientHeight });
+        feed.children.forEach((child, idx) => {
+          child.getBoundingClientRect = () => {
+            const relTop = idx * 100 - feed.scrollTop;
+            return { top: feedViewportTop + relTop, bottom: feedViewportTop + relTop + 100, height: 100 };
+          };
+        });
+        // Header above feed grows by +44px mid-poll (viewport top shifts 80 -> 124, relative top unchanged!)
+        extra = true;
+        const origRpc = f.ctx.rpc;
+        f.ctx.rpc = async (req) => {
+          const r = await origRpc(req);
+          feedViewportTop = 124;
+          return r;
+        };
+        f.update();
+        await flush();
+        assert.equal(feed.scrollTop, 200, "C4a: readerAnchor uses feed-relative top so above-feed header shift causes 0px scroll jump");
+        f.dispose();
+      }
+
+      // C4(b): >3s visibilityChanged while !following with non-overlapping distant tail stashes into entry.live instead of evicting reader items.
+      {
+        let fakeNow = 10_000;
+        class FakeDate extends Date { static now() { return fakeNow; } }
+        const oldItems = Array.from({ length: 10 }, (_, i) => ({ id: "c4b-old-" + i, kind: "assistant", text: "Old " + i }));
+        const distantTail = Array.from({ length: 10 }, (_, i) => ({ id: "c4b-new-" + i, kind: "assistant", text: "New " + i }));
+        let returnDistant = false;
+        const f = fixture({
+          Date: FakeDate,
+          capabilities: { chat_tail: true },
+          handler: async (req) => {
+            if (req.action !== "chat_poll") return {};
+            if (!returnDistant) return { generation: "g-c4b", agent: "claude", bound: true, page_start: 0, next_offset: 10, items: oldItems };
+            return { generation: "g-c4b", agent: "claude", bound: true, page_start: 200, next_offset: 210, items: distantTail };
+          },
+        });
+        await flush();
+        const feed = f.find("chat-feed");
+        feed.scrollTop = 150;
+        feed.dispatchEvent(new Event("scroll"));
+        // Hide and return >3s later while !following, with >128 new items (non-overlapping tail)
+        returnDistant = true;
+        f.doc.hidden = true;
+        f.doc.visibilityState = "hidden";
+        f.doc.dispatchEvent(new Event("visibilitychange"));
+        fakeNow += 6000;
+        f.doc.hidden = false;
+        f.doc.visibilityState = "visible";
+        f.doc.dispatchEvent(new Event("visibilitychange"));
+        await flush();
+        assert.equal(f.entry.items[0].id, "c4b-old-0", "C4b: >3s visibility resume with non-overlapping tail preserves reader items");
+        assert.equal(f.entry.live?.items?.[0]?.id, "c4b-new-0", "C4b: distant tail stashed into entry.live");
+        assert.equal(feed.scrollTop, 150, "C4b: reader scrollTop preserved");
+        assert.equal(f.find("chat-jump-bottom").hidden, false, "C4b: jump-to-latest stays visible");
+        f.dispose();
+      }
+
+      // C4(c): user scrolls up during in-flight filling loadEarlier -> trims from end (not start), preserving newly prepended oldest items.
+      {
+        const initialTail = Array.from({ length: 600 }, (_, i) => ({ id: "c4c-t-" + i, kind: "assistant", text: "Tail " + i }));
+        const olderBatch = Array.from({ length: 500 }, (_, i) => ({ id: "c4c-o-" + i, kind: "assistant", text: "Old " + i }));
+        let resolveEarlier;
+        const f = fixture({
+          capabilities: { chat_tail: true },
+          handler: async (req) => {
+            if (req.action !== "chat_poll") return {};
+            if (req.end_offset === 500) {
+              return new Promise((r) => { resolveEarlier = r; });
+            }
+            return { generation: "g-c4c", agent: "claude", bound: true, page_start: 500, next_offset: 1100, items: initialTail };
+          },
+        });
+        // Feed is unscrollable (needsHistoryFill() === true) when mounted -> starts filling loadEarlier
+        const feed = f.find("chat-feed");
+        feed.clientHeight = 70000;
+        await flush();
+        assert(resolveEarlier, "C4c setup: filling loadEarlier in flight");
+        // User scrolls up BEFORE the filling RPC resolves!
+        feed.clientHeight = 400;
+        feed.dispatchEvent(new Event("touchstart"));
+        feed.scrollTop = 200;
+        feed.dispatchEvent(new Event("scroll"));
+        assert.equal(f.find("chat-jump-bottom").hidden, false, "C4c setup: user switched to !following mid-fill");
+        resolveEarlier({ generation: "g-c4c", agent: "claude", bound: true, page_start: 0, next_offset: 500, items: olderBatch });
+        await flush();
+        assert.equal(f.entry.items[0].id, "c4c-o-0", "C4c: scroll-up during filling prepend keeps oldest items instead of trimming from start");
+        assert(f.entry.live, "C4c: live tail preserved when user scrolled up during filling prepend");
+        f.dispose();
+      }
+
+      console.log("PASS v0.5.22 mobile_chat scroll-teleport regressions (C1..C4): syncReadScope cwd/meta, same-gen recovery, shrink-clamp scroll, feed-relative readerAnchor, visibilityChanged, filling race");
     }
   }
 }
