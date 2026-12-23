@@ -17119,10 +17119,16 @@ mod tests {
         fs::remove_dir_all(&state).ok();
         fs::create_dir_all(&state).unwrap();
 
-        // Create a real executable fake-claude script speaking stream-json NDJSON over stdio.
-        let fake_claude = state.join("fake-claude.sh");
+        // Create a real executable fake `claude` binary speaking stream-json NDJSON over stdio
+        // (named `claude` so `executable_id` matches `"claude"` for PTY takeover `--resume`).
+        let fake_claude = state.join("claude");
         let script = r#"#!/usr/bin/env python3
 import json, sys
+
+if "--version" in sys.argv[1:]:
+    sys.stdout.write("2.1.299 (Claude Code)\n")
+    sys.stdout.flush()
+    sys.exit(0)
 
 for raw in sys.stdin:
     line = raw.strip()
@@ -17170,6 +17176,16 @@ for raw in sys.stdin:
         let mut perms = fs::metadata(&fake_claude).unwrap().permissions();
         perms.set_mode(0o755);
         fs::set_permissions(&fake_claude, perms).unwrap();
+
+        let escaped_claude = fake_claude
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        fs::write(
+            state.join("agents.toml"),
+            format!("[agent.claude]\nname = \"Claude Code\"\nlaunch = [\"{escaped_claude}\"]\n"),
+        )
+        .unwrap();
 
         let (daemon_sock, holder_sock) = UnixStream::pair().unwrap();
         let mut holder_link = Link::new(OwnedFd::from(holder_sock));
@@ -17270,19 +17286,27 @@ for raw in sys.stdin:
             "expected real fake-claude stdio reply in bot-chats.db"
         );
 
-        // Seed the Claude JSONL transcript in the isolated test HOME so `probe_claude_transcript`
-        // confirms the native session exists on disk and selects `--resume <uuid>`.
-        let claude_proj = krill_proto::os::home_dir()
-            .unwrap()
-            .join(".claude")
-            .join("projects")
-            .join("fake-bot-proj");
+        // Seed the Claude JSONL transcript in an isolated test `account_home` so
+        // `probe_claude_transcript` confirms the native session exists on disk and selects
+        // `--resume <uuid>` without writing into the real user `$HOME/.claude/projects/`.
+        let fake_claude_home = state.join("claude-home");
+        let claude_proj = fake_claude_home.join("projects").join("fake-bot-proj");
         fs::create_dir_all(&claude_proj).unwrap();
         fs::write(
             claude_proj.join("11111111-2222-4333-8444-555555555555.jsonl"),
             "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Hello\"}]}}\n",
         )
         .unwrap();
+        mgr.journal()
+            .update_session_options(
+                sid,
+                FieldPatch::Unchanged,
+                FieldPatch::Unchanged,
+                None,
+                FieldPatch::Set(fake_claude_home.to_string_lossy().into_owned()),
+                now_ms(),
+            )
+            .unwrap();
 
         // 2. TakeoverBotTerminal reuses the EXACT SAME SessionId and passes `--resume <uuid>`.
         let spawned = Arc::new(Mutex::new(None::<(SessionId, Vec<String>)>));
@@ -17319,20 +17343,21 @@ for raw in sys.stdin:
             }
         });
 
-        let BotRpcResponse::SessionStarted {
-            session_id: takeover_sid,
-            pid: takeover_pid,
-            ..
-        } = mgr.handle_rpc(
+        let takeover_resp = mgr.handle_rpc(
             &reg,
             BotRpcRequest::TakeoverBotTerminal {
                 bot_id: bot.id.clone(),
                 session_id: sid,
                 force: false,
             },
-        )
+        );
+        let BotRpcResponse::SessionStarted {
+            session_id: takeover_sid,
+            pid: takeover_pid,
+            ..
+        } = takeover_resp
         else {
-            panic!("expected SessionStarted from TakeoverBotTerminal");
+            panic!("expected SessionStarted from TakeoverBotTerminal, got {takeover_resp:?}");
         };
         holder_srv.join().unwrap();
 
