@@ -7533,6 +7533,17 @@ impl Shell {
         if self.has_blocking_overlay() || self.dashboard.is_some() {
             return;
         }
+        if !self.panel_collapsed
+            && let Some(handle) = self
+                .bot_ui
+                .panel
+                .view
+                .as_ref()
+                .and_then(|view| view.read(cx).focused_item_comment_handle(window, cx))
+        {
+            handle.dispatch_action(&gpui_component::input::Paste, window, cx);
+            return;
+        }
         if self.is_active_chat_view_in(cx)
             && let Some(pane) = self.layout.focused()
             && let Some(key) = self.chat_key(pane)

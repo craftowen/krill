@@ -6821,3 +6821,428 @@ fn structured_bot_settings_updates_preserve_sessions_in_place_while_legacy_pty_r
         "legacy live PTY bot model change must retain RestartBotSession fallback"
     );
 }
+
+#[gpui::test]
+fn bot_item_comment_box_cmd_v_pastes_clipboard_images_and_submits_with_empty_text(
+    cx: &mut TestAppContext,
+) {
+    let now = super::now_unix_ms();
+    let mut mock = MockState::default();
+    mock.bots.push(sample_bot("bot-1", "PR Bot"));
+    let mut work = sample_item("bot-1", "work", 10, BotItemStatus::Working);
+    work.last_activity_at_ms = now;
+    mock.items.push(work);
+
+    let mut ask = sample_item("bot-1", "ask", 11, BotItemStatus::NeedsYou);
+    ask.last_activity_at_ms = now;
+    ask.events.push(BotItemEvent {
+        id: 2,
+        item_uid: "ask".to_owned(),
+        kind: BotItemEventKind::Commented,
+        actor: BotItemActor::Bot {
+            bot_id: BotId::new("bot-1").unwrap(),
+            session_id: None,
+        },
+        text: "Need decisions".to_owned(),
+        decisions: vec![
+            BotItemDecision {
+                question: "Ship tonight?".to_owned(),
+                options: vec!["Yes".to_owned(), "No".to_owned()],
+                recommended: Some(0),
+                multi: false,
+            },
+            BotItemDecision {
+                question: "Notify team?".to_owned(),
+                options: vec!["Slack".to_owned(), "Skip".to_owned()],
+                recommended: None,
+                multi: false,
+            },
+        ],
+        created_at_ms: now,
+    });
+    mock.items.push(ask);
+
+    let state = Arc::new(Mutex::new(mock));
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+    });
+    let rpc = make_mock_rpc(state.clone());
+    let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+    vcx.simulate_resize(gpui::size(px(340.), px(900.)));
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.show_in_panel(&BotId::new("bot-1").unwrap(), DetailTab::Items, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    let click = |vcx: &mut VisualTestContext, sel: &'static str| {
+        let at = vcx.debug_bounds(sel).unwrap_or_else(|| panic!("{sel}"));
+        vcx.simulate_click(at.center(), Modifiers::default());
+        vcx.run_until_parked();
+    };
+
+    // 1. Open regular Working item, focus its comment box, paste a PNG clipboard image, and send with empty text.
+    click(vcx, "bot-home-item-work");
+    assert!(vcx.debug_bounds("bot-item-comment-box").is_some());
+
+    let png_bytes = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let png = gpui::Image::from_bytes(gpui::ImageFormat::Png, png_bytes.clone());
+    vcx.write_to_clipboard(gpui::ClipboardItem::new_image(&png));
+    vcx.update(|window, cx| {
+        let inp = view
+            .read(cx)
+            .items
+            .comment_inputs
+            .get("work")
+            .unwrap()
+            .clone();
+        inp.update(cx, |s, cx| s.focus(window, cx));
+        window.dispatch_action(Box::new(gpui_component::input::Paste), cx);
+    });
+    vcx.run_until_parked();
+
+    let saved_png = vcx.update(|_, cx| {
+        let v = view.read(cx);
+        let atts = v
+            .items
+            .attachments
+            .get("work")
+            .expect("clipboard PNG must be attached");
+        assert_eq!(atts.len(), 1);
+        let inp = v.items.comment_inputs.get("work").unwrap();
+        assert_eq!(
+            inp.read(cx).value().as_ref(),
+            "",
+            "image paste must stop propagation and leave textarea empty"
+        );
+        atts[0].clone()
+    });
+    assert_eq!(saved_png.extension().and_then(|e| e.to_str()), Some("png"));
+    assert_eq!(std::fs::read(&saved_png).unwrap(), png_bytes);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&saved_png).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    assert!(vcx.debug_bounds("bot-item-attachment-0").is_some());
+    assert!(vcx.debug_bounds("bot-item-attachment-remove-0").is_some());
+
+    // Clicking Send with empty text submits the pasted image attachment and clears draft attachments.
+    click(vcx, "bot-item-comment-send");
+    let expected_png_bullet = format!("- {}", saved_png.display());
+    assert!(
+        state.lock().unwrap().requests.iter().any(|r| matches!(
+            r,
+            BotRpcRequest::AddItemComment { item_id, text, .. }
+                if item_id == "work" && text.contains(&expected_png_bullet)
+        )),
+        "expected AddItemComment carrying pasted image path"
+    );
+    vcx.update(|_, cx| assert!(!view.read(cx).items.attachments.contains_key("work")));
+    assert!(vcx.debug_bounds("bot-item-attachment-0").is_none());
+
+    // 2. Open NeedsYou question item, paste JPEG bytes declared as PNG (magic-byte sniffed as .jpg),
+    //    and submit via question reply flow with empty text.
+    click(vcx, "bot-item-back");
+    click(vcx, "bot-home-item-ask");
+    let fake_jpg_bytes = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+    let fake_jpg = gpui::Image::from_bytes(gpui::ImageFormat::Png, fake_jpg_bytes.clone());
+    vcx.write_to_clipboard(gpui::ClipboardItem::new_image(&fake_jpg));
+    vcx.update(|window, cx| {
+        let inp = view
+            .read(cx)
+            .items
+            .comment_inputs
+            .get("ask")
+            .unwrap()
+            .clone();
+        inp.update(cx, |s, cx| s.focus(window, cx));
+        // Exercise the OS menu `Edit -> Paste` forwarding path as well.
+        let handle = view
+            .read(cx)
+            .focused_item_comment_handle(window, cx)
+            .expect("focused comment input handle");
+        handle.dispatch_action(&gpui_component::input::Paste, window, cx);
+    });
+    vcx.run_until_parked();
+
+    let saved_jpg = vcx.update(|_, cx| {
+        let atts = view
+            .read(cx)
+            .items
+            .attachments
+            .get("ask")
+            .expect("sniffed JPEG must be attached");
+        assert_eq!(atts.len(), 1);
+        atts[0].clone()
+    });
+    assert_eq!(saved_jpg.extension().and_then(|e| e.to_str()), Some("jpg"));
+    assert_eq!(std::fs::read(&saved_jpg).unwrap(), fake_jpg_bytes);
+
+    click(vcx, "bot-item-comment-send");
+    let expected_jpg_bullet = format!("- {}", saved_jpg.display());
+    assert!(
+        state.lock().unwrap().requests.iter().any(|r| matches!(
+            r,
+            BotRpcRequest::AnswerBotItem {
+                item_id,
+                answer_text: Some(text),
+                ..
+            } if item_id == "ask" && text.contains(&expected_jpg_bullet)
+        )),
+        "expected AnswerBotItem carrying pasted image path"
+    );
+    vcx.update(|_, cx| assert!(!view.read(cx).items.attachments.contains_key("ask")));
+
+    std::fs::remove_file(saved_png).ok();
+    std::fs::remove_file(saved_jpg).ok();
+}
+
+#[gpui::test]
+fn bot_item_comment_box_cmd_v_plain_text_passes_through_without_attaching(cx: &mut TestAppContext) {
+    let now = super::now_unix_ms();
+    let mut mock = MockState::default();
+    mock.bots.push(sample_bot("bot-1", "PR Bot"));
+    let mut work = sample_item("bot-1", "work", 12, BotItemStatus::Working);
+    work.last_activity_at_ms = now;
+    mock.items.push(work);
+
+    let state = Arc::new(Mutex::new(mock));
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+    });
+    let rpc = make_mock_rpc(state);
+    let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+    vcx.simulate_resize(gpui::size(px(340.), px(900.)));
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.show_in_panel(&BotId::new("bot-1").unwrap(), DetailTab::Items, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    let row = vcx.debug_bounds("bot-home-item-work").unwrap();
+    vcx.simulate_click(row.center(), Modifiers::default());
+    vcx.run_until_parked();
+
+    // Plain text paste must NOT stop propagation and must insert into Textarea normally.
+    vcx.write_to_clipboard(gpui::ClipboardItem::new_string("plain reply text".into()));
+    vcx.update(|window, cx| {
+        let inp = view
+            .read(cx)
+            .items
+            .comment_inputs
+            .get("work")
+            .unwrap()
+            .clone();
+        inp.update(cx, |s, cx| s.focus(window, cx));
+        window.dispatch_action(Box::new(gpui_component::input::Paste), cx);
+    });
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(!v.items.attachments.contains_key("work"));
+        let inp = v.items.comment_inputs.get("work").unwrap();
+        assert_eq!(inp.read(cx).value().as_ref(), "plain reply text");
+    });
+    assert!(vcx.debug_bounds("bot-item-attachment-0").is_none());
+
+    // Rich text accompanied by an image representation (e.g. Word/Slack) must paste text, not attach.
+    let icon = gpui::Image::from_bytes(
+        gpui::ImageFormat::Tiff,
+        vec![b'I', b'I', b'*', 0x00, 0x08, 0x00, 0x00, 0x00],
+    );
+    vcx.write_to_clipboard(gpui::ClipboardItem {
+        entries: vec![
+            gpui::ClipboardEntry::String(gpui::ClipboardString::new(" + more".into())),
+            gpui::ClipboardEntry::Image(icon),
+        ],
+    });
+    vcx.update(|window, cx| {
+        let inp = view
+            .read(cx)
+            .items
+            .comment_inputs
+            .get("work")
+            .unwrap()
+            .clone();
+        inp.update(cx, |s, cx| s.focus(window, cx));
+        window.dispatch_action(Box::new(gpui_component::input::Paste), cx);
+    });
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(!v.items.attachments.contains_key("work"));
+        let inp = v.items.comment_inputs.get("work").unwrap();
+        assert_eq!(inp.read(cx).value().as_ref(), "plain reply text + more");
+    });
+}
+
+#[gpui::test]
+fn bot_item_comment_box_cmd_v_dedup_multi_external_paths_and_remove(cx: &mut TestAppContext) {
+    let now = super::now_unix_ms();
+    let mut mock = MockState::default();
+    mock.bots.push(sample_bot("bot-1", "PR Bot"));
+    let mut work = sample_item("bot-1", "work", 13, BotItemStatus::Working);
+    work.last_activity_at_ms = now;
+    mock.items.push(work);
+
+    let state = Arc::new(Mutex::new(mock));
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+    });
+    let rpc = make_mock_rpc(state);
+    let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+    vcx.simulate_resize(gpui::size(px(340.), px(900.)));
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.show_in_panel(&BotId::new("bot-1").unwrap(), DetailTab::Items, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    let click = |vcx: &mut VisualTestContext, sel: &'static str| {
+        let at = vcx.debug_bounds(sel).unwrap_or_else(|| panic!("{sel}"));
+        vcx.simulate_click(at.center(), Modifiers::default());
+        vcx.run_until_parked();
+    };
+    click(vcx, "bot-home-item-work");
+
+    let paste = |vcx: &mut VisualTestContext, item: gpui::ClipboardItem| {
+        vcx.write_to_clipboard(item);
+        vcx.update(|window, cx| {
+            let inp = view
+                .read(cx)
+                .items
+                .comment_inputs
+                .get("work")
+                .unwrap()
+                .clone();
+            inp.update(cx, |s, cx| s.focus(window, cx));
+            window.dispatch_action(Box::new(gpui_component::input::Paste), cx);
+        });
+        vcx.run_until_parked();
+    };
+
+    let img_a = gpui::Image::from_bytes(
+        gpui::ImageFormat::Png,
+        vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0xAA],
+    );
+    let img_b = gpui::Image::from_bytes(
+        gpui::ImageFormat::Gif,
+        b"GIF89a\x01\x00\x01\x00\x00".to_vec(),
+    );
+    let img_c = gpui::Image::from_bytes(
+        gpui::ImageFormat::Webp,
+        b"RIFF\x0c\x00\x00\x00WEBPVP8 ".to_vec(),
+    );
+
+    // 1. Duplicate paste of image A deduplicates.
+    paste(vcx, gpui::ClipboardItem::new_image(&img_a));
+    paste(vcx, gpui::ClipboardItem::new_image(&img_a));
+    vcx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).items.attachments.get("work").map(Vec::len),
+            Some(1)
+        );
+    });
+
+    // 2. Second distinct image B appends cleanly.
+    paste(vcx, gpui::ClipboardItem::new_image(&img_b));
+    vcx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).items.attachments.get("work").map(Vec::len),
+            Some(2)
+        );
+    });
+    assert!(vcx.debug_bounds("bot-item-attachment-0").is_some());
+    assert!(vcx.debug_bounds("bot-item-attachment-1").is_some());
+
+    // 3. Copied existing image file via ExternalPaths attaches original path (not Finder icon TIFF).
+    let tmp_dir = std::env::temp_dir().join(format!("krill-bot-paste-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let external_img = tmp_dir.join("copied-shot.png");
+    std::fs::write(&external_img, b"png").unwrap();
+    paste(
+        vcx,
+        gpui::ClipboardItem {
+            entries: vec![
+                gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                    vec![external_img.clone()].into(),
+                )),
+                gpui::ClipboardEntry::String(gpui::ClipboardString::new("copied-shot.png".into())),
+                gpui::ClipboardEntry::Image(img_c.clone()),
+            ],
+        },
+    );
+    vcx.update(|_, cx| {
+        let atts = view.read(cx).items.attachments.get("work").unwrap();
+        assert_eq!(atts.len(), 3);
+        assert_eq!(atts[2], external_img);
+    });
+
+    // 4. Dead screenshot temp path + filename String + real image C falls back to saving image C.
+    paste(
+        vcx,
+        gpui::ClipboardItem {
+            entries: vec![
+                gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                    vec![tmp_dir.join("deleted-shot.png")].into(),
+                )),
+                gpui::ClipboardEntry::String(gpui::ClipboardString::new("deleted-shot.png".into())),
+                gpui::ClipboardEntry::Image(img_c),
+            ],
+        },
+    );
+    let all_paths = vcx.update(|_, cx| {
+        let atts = view.read(cx).items.attachments.get("work").unwrap().clone();
+        assert_eq!(atts.len(), 4);
+        assert_eq!(atts[3].extension().and_then(|e| e.to_str()), Some("webp"));
+        atts
+    });
+
+    // 5. Removing pasted attachments via the `x` button updates state and cleans up the map entry.
+    click(vcx, "bot-item-attachment-remove-0");
+    vcx.update(|_, cx| {
+        let atts = view.read(cx).items.attachments.get("work").unwrap();
+        assert_eq!(atts.len(), 3);
+        assert_eq!(atts[0], all_paths[1]);
+    });
+    for _ in 0..3 {
+        click(vcx, "bot-item-attachment-remove-0");
+    }
+    vcx.update(|_, cx| assert!(!view.read(cx).items.attachments.contains_key("work")));
+    assert!(vcx.debug_bounds("bot-item-attachment-0").is_none());
+
+    // 6. Remote host never attaches unreachable local temp files.
+    vcx.update(|_, cx| {
+        view.update(cx, |v, _| {
+            v.host = crate::hosts::HostId::Remote("mac-mini".into());
+        });
+    });
+    paste(vcx, gpui::ClipboardItem::new_image(&img_a));
+    vcx.update(|_, cx| assert!(!view.read(cx).items.attachments.contains_key("work")));
+
+    for p in all_paths {
+        if p != external_img {
+            std::fs::remove_file(p).ok();
+        }
+    }
+    std::fs::remove_dir_all(tmp_dir).ok();
+}
