@@ -7198,5 +7198,261 @@ async function structuredBotsV0520Regressions(){
  }
  console.log('PASS structuredBotsV0520Regressions: at-rest Ready UX, zero-restart settings, Clear context, hybrid PTY takeover busy->force, N-1 fallback, ko i18n hygiene');
 }
-async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();await imageViewerRegressions();await wave2bRegressions();await structuredBotsV0520Regressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
+async function webPushV0521Regressions(){
+ const assetsDir=path.join(__dirname,'../src/mobile/assets');
+ const appSrc=fs.readFileSync(path.join(assetsDir,'app.js'),'utf8');
+ const pushStart=appSrc.indexOf(' const notifyBaselines=new Map()');
+ const pushEnd=appSrc.indexOf('\n const extractNotifyState=',pushStart);
+ assert(pushStart>=0&&pushEnd>pushStart,'app.js M.push block present');
+ const pushBlock=appSrc.slice(pushStart,pushEnd);
+ const makeKeyBytes=(first,fill,len)=>{const b=new Uint8Array(len).fill(fill);b[0]=first;return b;};
+ const toB64Url=bytes=>Buffer.from(bytes).toString('base64url');
+ const vapidBytes=makeKeyBytes(4,0x2a,65),vapidKey=toB64Url(vapidBytes);
+ const vapid2Bytes=makeKeyBytes(4,0x7b,65),vapid2Key=toB64Url(vapid2Bytes);
+ const p256Bytes=makeKeyBytes(4,0x55,65),authBytes=new Uint8Array(16).fill(0x99);
+ const makeFakeSub=(endpoint,appKeyBytes,{useJsonOnly=false}={})=>{
+  let unsubbed=0;
+  return {
+   endpoint,
+   options:{applicationServerKey:appKeyBytes.buffer.slice(appKeyBytes.byteOffset,appKeyBytes.byteOffset+appKeyBytes.byteLength)},
+   getKey:useJsonOnly?()=>null:name=>name==='p256dh'?p256Bytes.buffer.slice(0):name==='auth'?authBytes.buffer.slice(0):null,
+   toJSON:()=>({endpoint,keys:{p256dh:toB64Url(p256Bytes),auth:toB64Url(authBytes)}}),
+   async unsubscribe(){unsubbed++;return true;},
+   get unsubbed(){return unsubbed;}
+  };
+ };
+ const loadPushRuntime=({state,Notification,navigator,document,localStorage,location,go,render,URL:URLCtor=URL}={})=>{
+  const lsMap=new Map(),ls=localStorage||{getItem:k=>lsMap.has(k)?lsMap.get(k):null,setItem:(k,v)=>lsMap.set(k,String(v)),removeItem:k=>lsMap.delete(k)};
+  const box={M:{},state:state||{preferences:{},ui:{}},Notification,navigator:navigator||{},document:document||{hidden:false},localStorage:ls,location:location||{hash:'#/'},go:go||(()=>{}),render:render||(()=>{}),atob,btoa,Uint8Array,Map,Object,JSON,Error,Promise,Boolean,String,URL:URLCtor};
+  vm.createContext(box);
+  vm.runInContext(pushBlock,box);
+  return {push:box.M.push,box,lsMap};
+ };
+
+ // 1. Settings Web Push full lifecycle: push.config -> requestPermission -> pushManager.subscribe -> push.subscribe -> push.update_prefs -> push.test -> push.unsubscribe + sub.unsubscribe.
+ {
+  const perms={permission:'default',requested:0};
+  class FakeNotification{static get permission(){return perms.permission;}static async requestPermission(){perms.requested++;perms.permission='granted';return 'granted';}}
+  let activeSub=null,subCalls=0;
+  const pushManager={
+   async getSubscription(){return activeSub;},
+   async subscribe(opts){subCalls++;assert.equal(opts.userVisibleOnly,true);assert.deepEqual(Buffer.from(opts.applicationServerKey),Buffer.from(vapidBytes));activeSub=makeFakeSub('https://web.push.apple.com/sub-1',opts.applicationServerKey);return activeSub;}
+  };
+  const fakeNav={userAgent:'Mozilla/5.0 (Macintosh)',serviceWorker:{ready:Promise.resolve({pushManager})}};
+  const rpcCalls=[];let daemonSub=false,daemonPrefs={bot_reply:true,bot_needs:true,bot_permission:true,bot_access:true,session_waiting:true,session_done:true},failNextUpdate=false,testReply={ok:true,delivered:1,failed:0};
+  const {push}=loadPushRuntime({Notification:FakeNotification,navigator:fakeNav});
+  const toasts=[];
+  const f=fixture('settings',{
+   route:{subpage:null},
+   globals:{Notification:FakeNotification,navigator:fakeNav,KrillMobile:{push,terminal:{fontScales:[1],keys:[]},install:{offer:null}}},
+   rpc:async req=>{
+    rpcCalls.push(req);
+    if(req.action==='push.config')return {ok:true,supported:true,vapid_public_key:vapidKey,subscribed:daemonSub,endpoint_host:daemonSub?'web.push.apple.com':null,prefs:daemonPrefs,subscription_count:daemonSub?1:0};
+    if(req.action==='push.subscribe'){daemonSub=true;daemonPrefs={...daemonPrefs,...(req.prefs||{})};return {ok:true,subscribed:true,endpoint_host:'web.push.apple.com',prefs:daemonPrefs};}
+    if(req.action==='push.update_prefs'){if(failNextUpdate){failNextUpdate=false;throw Error('update failed');}daemonPrefs={...req.prefs};return {ok:true,prefs:daemonPrefs};}
+    if(req.action==='push.test')return testReply;
+    if(req.action==='push.unsubscribe'){daemonSub=false;return {ok:true,subscribed:false};}
+    return {};
+   }
+  });
+  f.ctx.toast=m=>toasts.push(m);
+  f.ctx.connections=[{id:'pc1',name:'Mac',active:true,connection:{phase:'ready'},snapshot:{capabilities:{web_push:true},sessions:[]}}];
+  f.ctx.rpcForHost=(_hid,req)=>f.ctx.rpc(req);
+  f.view.update();await f.flush();
+  assert(rpcCalls.some(c=>c.action==='push.config'),'Settings fetches push.config on mount when web_push is supported');
+  assert(f.root.textContent.includes('Not subscribed'),'Shows Not subscribed before enabling');
+  assert(!f.root.textContent.includes('Locked-screen push when the app is closed is not supported.'),'Replaces legacy unsupported copy when web_push is supported');
+  assert.equal(f.find('.notify-test-row').hidden,true,'Send test push hidden before subscribing');
+  const enBtn=f.all().find(n=>n.tagName==='BUTTON'&&n.className.includes('primary')&&n.textContent==='Enable');
+  assert(enBtn,'Enable button visible');
+  await enBtn.action();await f.flush();
+  assert.equal(perms.requested,1);assert.equal(subCalls,1);
+  const subReq=rpcCalls.find(c=>c.action==='push.subscribe');
+  assert(subReq,'push.subscribe RPC sent');
+  assert.equal(subReq.endpoint,'https://web.push.apple.com/sub-1');
+  assert.equal(subReq.keys.p256dh,toB64Url(p256Bytes));
+  assert.equal(subReq.keys.auth,toB64Url(authBytes));
+  assert.deepEqual(subReq.prefs,{bot_reply:true,bot_needs:true,bot_permission:true,bot_access:true,session_waiting:true,session_done:true});
+  assert(f.root.textContent.includes('Background push active (web.push.apple.com)'),'Displays live active push status with host');
+  assert.equal(enBtn.hidden,true,'Enable button hides once subscribed');
+  assert.equal(f.find('.notify-test-row').hidden,false,'Send test push visible once subscribed');
+  assert.equal(push.isSubscribed('pc1'),true,'M.push tracks subscribed state for dedup');
+
+  // Category switch -> local prefs + push.update_prefs; whenVisible -> local only; failed update rolls back.
+  const chkOf=k=>f.all().find(n=>n.tagName==='INPUT'&&n.dataset.notifKey===k);
+  for(const k of ['enabled','botReply','botNeeds','botPermission','botAccess','sessionWaiting','sessionDone','whenVisible'])assert(chkOf(k),`switch ${k} present`);
+  chkOf('botReply').checked=false;emit(chkOf('botReply'),'change');await f.flush();
+  assert.equal(f.state.preferences.notifications.botReply,false);
+  assert.equal(rpcCalls.filter(c=>c.action==='push.update_prefs').at(-1).prefs.bot_reply,false);
+  const updCount=rpcCalls.filter(c=>c.action==='push.update_prefs').length;
+  chkOf('whenVisible').checked=true;emit(chkOf('whenVisible'),'change');await f.flush();
+  assert.equal(f.state.preferences.notifications.whenVisible,true);
+  assert.equal(rpcCalls.filter(c=>c.action==='push.update_prefs').length,updCount,'whenVisible is local-only and does not call push.update_prefs');
+  failNextUpdate=true;
+  chkOf('botPermission').checked=false;emit(chkOf('botPermission'),'change');await f.flush();
+  assert.equal(f.state.preferences.notifications.botPermission,true,'failed push.update_prefs rolls back local pref');
+  assert.equal(chkOf('botPermission').checked,true,'failed push.update_prefs rolls back switch');
+
+  // Send test push: success + failure feedback.
+  const testBtn=f.find('.notify-test-btn');
+  await testBtn.action();await f.flush();
+  assert(f.find('.notify-test-status').textContent.includes('Test notification sent'));
+  assert(!f.find('.notify-test-status').classList.contains('is-error'));
+  testReply={ok:false,delivered:0,failed:1,status_code:410,error:'Subscription expired'};
+  await testBtn.action();await f.flush();
+  assert(f.find('.notify-test-status').textContent.includes('Subscription expired'));
+  assert(f.find('.notify-test-status').classList.contains('is-error'));
+
+  // Master toggle OFF -> push.unsubscribe + browser sub.unsubscribe().
+  const prevSub=activeSub;
+  chkOf('enabled').checked=false;emit(chkOf('enabled'),'change');await f.flush();
+  const unsubReq=rpcCalls.find(c=>c.action==='push.unsubscribe');
+  assert(unsubReq,'push.unsubscribe RPC sent');
+  assert.equal(unsubReq.endpoint,'https://web.push.apple.com/sub-1');
+  assert.equal(prevSub.unsubbed,1,'browser PushSubscription.unsubscribe() called');
+  assert.equal(f.state.preferences.notifications.enabled,false);
+  assert.equal(push.isSubscribed('pc1'),false);
+  assert.equal(f.find('.notify-test-row').hidden,true);
+  f.abort.abort();
+ }
+
+ // 2. Subscription reuse on matching VAPID key vs unsubscribe+resubscribe on VAPID key rotation + toJSON fallback.
+ {
+  const existingMatching=makeFakeSub('https://fcm.googleapis.com/same',vapidBytes,{useJsonOnly:true});
+  let currentSub=existingMatching,newSubCalls=0;
+  const pm={
+   async getSubscription(){return currentSub;},
+   async subscribe(opts){newSubCalls++;currentSub=makeFakeSub('https://fcm.googleapis.com/rotated',opts.applicationServerKey);return currentSub;}
+  };
+  const {push}=loadPushRuntime({navigator:{serviceWorker:{ready:Promise.resolve({pushManager:pm})}}});
+  const reused=await push.subscribeBrowser(vapidKey);
+  assert.equal(reused.matched,true);assert.equal(newSubCalls,0);assert.equal(existingMatching.unsubbed,0);
+  assert.equal(reused.info.keys.p256dh,toB64Url(p256Bytes));assert.equal(reused.info.keys.auth,toB64Url(authBytes));
+  const rotated=await push.subscribeBrowser(vapid2Key);
+  assert.equal(rotated.matched,false);assert.equal(existingMatching.unsubbed,1);assert.equal(newSubCalls,1);
+  assert.equal(rotated.info.endpoint,'https://fcm.googleapis.com/rotated');
+ }
+
+ // 3. iOS Home Screen non-standalone guide vs iOS standalone & N-1 older daemon fallback.
+ {
+  class GrantedNotif{static get permission(){return 'granted';}}
+  const iosNonStandalone=fixture('settings',{
+   route:{subpage:null},
+   globals:{Notification:GrantedNotif,navigator:{userAgent:'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)',standalone:false},matchMedia:()=>({matches:false})}
+  });
+  iosNonStandalone.ctx.connections=[{id:'pc1',name:'Mac',active:true,connection:{phase:'ready'},snapshot:{capabilities:{web_push:true},sessions:[]}}];
+  iosNonStandalone.ctx.rpcForHost=async()=>({ok:true,supported:true,vapid_public_key:vapidKey,subscribed:false,endpoint_host:null,prefs:{},subscription_count:0});
+  iosNonStandalone.view.update();await iosNonStandalone.flush();
+  assert.equal(iosNonStandalone.find('.notify-ios-guide').hidden,false,'iOS non-standalone displays Home Screen install guidance');
+  assert(iosNonStandalone.root.textContent.includes('Home Screen app required'));
+  iosNonStandalone.abort.abort();
+
+  const iosStandalone=fixture('settings',{
+   route:{subpage:null},
+   globals:{Notification:GrantedNotif,navigator:{userAgent:'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)',standalone:true},matchMedia:()=>({matches:true})}
+  });
+  iosStandalone.ctx.connections=[{id:'pc1',name:'Mac',active:true,connection:{phase:'ready'},snapshot:{capabilities:{web_push:true},sessions:[]}}];
+  iosStandalone.ctx.rpcForHost=async()=>({ok:true,supported:true,vapid_public_key:vapidKey,subscribed:false,endpoint_host:null,prefs:{},subscription_count:0});
+  iosStandalone.view.update();await iosStandalone.flush();
+  assert.equal(iosStandalone.find('.notify-ios-guide').hidden,true,'iOS standalone hides Home Screen guidance');
+  iosStandalone.abort.abort();
+
+  // N-1 daemon without capabilities.web_push: zero push.* RPCs, honest legacy copy, push-only rows hidden.
+  const legacyCalls=[];
+  const n1=fixture('settings',{route:{subpage:null},globals:{Notification:GrantedNotif}});
+  n1.ctx.connections=[{id:'old',name:'Old Mac',active:true,connection:{phase:'ready'},snapshot:{capabilities:{bots:true},sessions:[]}}];
+  n1.ctx.rpcForHost=async(_id,req)=>{legacyCalls.push(req);return {};};
+  n1.view.update();await n1.flush();
+  assert(!legacyCalls.some(c=>String(c.action).startsWith('push.')),'N-1 daemon without web_push makes zero push.* RPCs');
+  assert(n1.root.textContent.includes('Locked-screen push when the app is closed is not supported.'),'N-1 fallback retains honest foreground-only note');
+  assert.equal(n1.all().find(n=>n.tagName==='INPUT'&&n.dataset.notifKey==='botReply').parentElement.hidden,true,'push-only botReply row hidden on N-1 daemon');
+  assert.equal(n1.all().find(n=>n.tagName==='INPUT'&&n.dataset.notifKey==='botPermission').parentElement.hidden,true,'push-only botPermission row hidden on N-1 daemon');
+  n1.abort.abort();
+ }
+
+ // 4. Auto-sync once per host connection (re-syncs on daemon loss / endpoint rotation, never spams) + dedup while hidden.
+ {
+  let sub=makeFakeSub('https://web.push.apple.com/ep-1',vapidBytes);
+  const pm={async getSubscription(){return sub;},async subscribe(o){sub=makeFakeSub('https://web.push.apple.com/ep-new',o.applicationServerKey);return sub;}};
+  const doc={hidden:true},st={preferences:{notifications:{enabled:true,botReply:true,botNeeds:true,whenVisible:false}},ui:{}};
+  const {push}=loadPushRuntime({state:st,document:doc,Notification:{permission:'granted'},navigator:{serviceWorker:{ready:Promise.resolve({pushManager:pm})}}});
+  const calls=[];let daemonSubscribed=false;
+  const rpc=async req=>{
+   calls.push(req);
+   if(req.action==='push.config')return {ok:true,supported:true,vapid_public_key:vapidKey,subscribed:daemonSubscribed,endpoint_host:daemonSubscribed?'web.push.apple.com':null,prefs:{},subscription_count:daemonSubscribed?1:0};
+   if(req.action==='push.subscribe'){daemonSubscribed=true;return {ok:true,subscribed:true,endpoint_host:'web.push.apple.com',prefs:req.prefs};}
+   return {};
+  };
+  assert.equal(await push.syncHost('h1',rpc,{web_push:true}),true);
+  assert.deepEqual(calls.map(c=>c.action),['push.config','push.subscribe'],'syncs missing daemon subscription once');
+  // Second tick on same connection does zero RPCs.
+  assert.equal(await push.syncHost('h1',rpc,{web_push:true}),true);
+  assert.equal(calls.length,2,'never spams repeated push.config on same connection');
+  // Reconnect with unchanged endpoint: checks push.config once, skips redundant push.subscribe.
+  push.resetHost('h1');
+  assert.equal(await push.syncHost('h1',rpc,{web_push:true}),true);
+  assert.deepEqual(calls.map(c=>c.action),['push.config','push.subscribe','push.config']);
+  // Reconnect after browser endpoint rotation: re-subscribes with new endpoint!
+  sub=makeFakeSub('https://web.push.apple.com/ep-2',vapidBytes);
+  push.resetHost('h1');
+  assert.equal(await push.syncHost('h1',rpc,{web_push:true}),true);
+  assert.deepEqual(calls.map(c=>c.action),['push.config','push.subscribe','push.config','push.config','push.subscribe']);
+  assert.equal(calls.at(-1).endpoint,'https://web.push.apple.com/ep-2');
+
+  // Dedup while hidden vs foreground whenVisible vs unsubscribed host.
+  doc.hidden=true;
+  assert.equal(push.shouldFireLocal('h1',{pref:'botNeeds'}),false,'suppresses local notification while hidden when Web Push is subscribed');
+  assert.equal(push.shouldFireLocal('h-unsub',{pref:'botNeeds'}),true,'allows local notification while hidden when Web Push is NOT subscribed');
+  doc.hidden=false;st.preferences.notifications.whenVisible=false;
+  assert.equal(push.shouldFireLocal('h1',{pref:'botNeeds'}),false,'suppresses foreground notification when whenVisible is off');
+  st.preferences.notifications.whenVisible=true;
+  assert.equal(push.shouldFireLocal('h1',{pref:'botNeeds'}),true,'fires foreground notification when whenVisible is on');
+ }
+
+ // 5. Deep-link routing: parseRoute + navigateHash for #/bots/<id>/chat/<sid>, #/bots/<id>/item/<uid>, #/bots/<id>, #/session/<sid>.
+ {
+  const parseLine=appSrc.split('\n').find(l=>l.includes('function parseRoute('));
+  const sessions=new Map([[42,{id:42,groupKey:'wt-main'}]]);
+  const rBox={location:{hash:'#/bots/b1/chat/42'},hostRoute:()=>'/host/local',installRestoreHash:null,state:{sessions,snapshot:{sessions:[]},cached:false},deepLink:null};
+  vm.createContext(rBox);vm.runInContext(parseLine+'\nglobalThis.parseRoute=parseRoute;globalThis.getDeepLink=()=>deepLink;',rBox);
+  assert.deepEqual({...rBox.parseRoute()},{screen:'bots',botId:'b1',sessionId:42,subpage:'b1/chat/42'});
+  rBox.location.hash='#/bots/b1/item/item-9';
+  assert.deepEqual({...rBox.parseRoute()},{screen:'bots',botId:'b1',itemUid:'item-9',subpage:'b1/item/item-9'});
+  rBox.location.hash='#/bots/b1';
+  assert.deepEqual({...rBox.parseRoute()},{screen:'bots',botId:'b1',subpage:'b1'});
+  rBox.location.hash='#/session/42';
+  assert.deepEqual({...rBox.parseRoute()},{screen:'session',groupKey:'wt-main',sessionId:42});
+  rBox.state.snapshot=null;rBox.location.hash='#/session/99';
+  assert.deepEqual({...rBox.parseRoute()},{screen:'session',sessionId:99});
+  assert.equal(rBox.getDeepLink(),'99','cold-boot #/session/<sid> queues deepLink until live snapshot');
+  rBox.location.hash='#/session/bad';
+  assert.throws(()=>rBox.parseRoute(),/Invalid session link/);
+
+  const went=[];const navState={preferences:{},ui:{}};
+  const {push}=loadPushRuntime({state:navState,location:{hash:'#/'},go:p=>went.push(p)});
+  push.navigateHash('#/bots/b1/item/u7');
+  assert.equal(navState.ui.botPendingTab,'work','item deep link queues Work/Items panel');
+  assert.equal(went.at(-1),'/bots/b1/item/u7');
+  push.navigateHash('#/bots/b1/chat/42');
+  assert.equal(went.at(-1),'/bots/b1/chat/42');
+  push.navigateHash('#/session/42');
+  assert.equal(went.at(-1),'/session/42');
+ }
+
+ // 6. v0.5.21 Web Push i18n hygiene: ko translations present, zero middle dots / long dashes / emoji bullets.
+ {
+  const i18nSrc=fs.readFileSync(path.join(assetsDir,'i18n.js'),'utf8');
+  const box=vm.createContext({navigator:{language:'ko-KR'},document:{documentElement:{lang:''}}});
+  vm.runInContext(i18nSrc,box);
+  const K=box.KrillMobile.i18n;
+  for(const key of ['Background push','Background push active','Not subscribed','Permission blocked','Home Screen app required','Subscribe','Subscribing…','Background push enabled','Background push disabled','Send test push','Sending test…','Test notification sent','Test push failed','Test push failed: {0}','Test push failed (HTTP {0})','Bot replies','Bot needs you','Bot permission requests','Bot access requests','Session waiting','Session done','Notify while app is open','Background push delivers bot and session alerts even when the app is closed or locked.','Add Krill to your Home Screen from Safari Share to receive lock-screen push alerts on iOS.','Could not enable background push.']){
+   const val=K.t(key,'err');
+   assert.notEqual(val,key.replace('{0}','err'),`ko translation present for ${key}`);
+   assert(!/[·—–•]/.test(val),`ko translation for ${key} must not contain middle dot, long dash, or bullet: ${val}`);
+   assert(!/[·—–•]/.test(key),`en copy for ${key} must not contain middle dot, long dash, or bullet`);
+  }
+ }
+ console.log('PASS webPushV0521Regressions: push.config/subscribe/update_prefs/test/unsubscribe, VAPID key rotation, iOS guide, N-1 fallback, auto-sync, hidden dedup, deep-link routing, ko i18n hygiene');
+}
+async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();await imageViewerRegressions();await wave2bRegressions();await structuredBotsV0520Regressions();await webPushV0521Regressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};
