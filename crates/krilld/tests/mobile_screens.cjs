@@ -29,7 +29,7 @@ function fixture(screen='orchestration',options={}){
  }
  doc.body=new Element('body');doc.activeElement=doc.body;doc.createElementNS=(_,tag)=>new Element(tag);const root=new Element('main');doc.body.append(root);
  let timerId=0;const timers=new Map(),calls=[],errors=[],routes=[],headers=[],sheets=[],saved=[],buttons=[],abort=new AbortController();const state={snapshot:{host:{display_name:'Test desktop'},orchestration:{gates:[],questions:[],runs:[],tasks:[]},repositories:[]},connection:{phase:'ready'},groups:new Map(),sessions:new Map(),drafts:new Map(),preferences:{},logs:[],ui:{search:'',filter:'all'},...options.state};
- const el=(...args)=>new Element(...args),ctx={el,state,signal:abort.signal,route:options.route||{},t:(s,...values)=>{copyKeys.add(s);return options.t?.(s,...values)??s;},go:r=>routes.push(r),backTo:r=>routes.push(r),longPress:(node,action)=>{node._longPress=action;return ()=>{};},groupRoute:(g,id)=>`/host/local/group/${g?.key}/s/${id}`,rollup:s=>['Waiting','Blocked','Working','Done','Exited','Unknown'].find(v=>s.some(x=>(x.exited?'Exited':x.state)===v))||'Unknown',icon:name=>{const s=el('svg');if(name)s.dataset.iconName=name;return s;},dot:v=>el('span',undefined,`status-dot ${String(v).toLowerCase()}`),button(label,action,cls=''){const b=el('button',ctx.t(label),cls);b.setAttribute('aria-label',ctx.t(label));b.action=action;buttons.push(b);return b;},header(title,fallback,onBack){headers.push({title,fallback,onBack});const h=el('header'),copy=el('div',undefined,'header-copy');copy.append(el('h1',ctx.t(title)));h.append(copy);return h;},linkRow(title,description,route){const b=ctx.button('',()=>ctx.go(route),'setting-link'),copy=el('span',undefined,'link-copy');copy.append(el('strong',ctx.t(title)));if(description)copy.append(el('small',ctx.t(description)));b.append(copy);return b;},sheet:(...v)=>sheets.push(v),act:fn=>Promise.resolve().then(fn).catch(e=>errors.push(e)),rpc:async req=>{calls.push(req);return options.rpc?.(req)??{};},createSession:(group,agent,req)=>{calls.push(req);routes.push(`/host/local/group/${group.key}/s/new`);},refresh:async()=>options.refresh?.(),error:e=>errors.push(e),savePreferences:patch=>{saved.push(patch);Object.assign(state.preferences,patch);},rerender(){ctx.rerenders++;},rerenders:0,scanQr(){ctx.scans++;},scans:0,pasteLink(){},install:{show(){ctx.installShown++;}},installShown:0,transport:{reconnect(){},resume(){}}};
+ const el=(...args)=>new Element(...args),ctx={el,state,signal:abort.signal,route:options.route||{},t:(s,...values)=>{copyKeys.add(s);return options.t?.(s,...values)??s;},go:r=>routes.push(r),backTo:r=>routes.push(r),longPress:(node,action)=>{node._longPress=action;return ()=>{};},groupRoute:(g,id)=>{if(!g)return '/host/local';const s=id||g.sessions?.find(x=>!x.exited&&x.state!=='Exited')?.id;return `/host/local/group/${encodeURIComponent(g.key)}`+(s?`/s/${s}`:'');},rollup:s=>['Waiting','Blocked','Working','Done','Exited','Unknown'].find(v=>s.some(x=>(x.exited?'Exited':x.state)===v))||'Unknown',icon:name=>{const s=el('svg');if(name)s.dataset.iconName=name;return s;},dot:v=>el('span',undefined,`status-dot ${String(v).toLowerCase()}`),button(label,action,cls=''){const b=el('button',ctx.t(label),cls);b.setAttribute('aria-label',ctx.t(label));b.action=action;buttons.push(b);return b;},header(title,fallback,onBack){headers.push({title,fallback,onBack});const h=el('header'),copy=el('div',undefined,'header-copy');copy.append(el('h1',ctx.t(title)));h.append(copy);return h;},linkRow(title,description,route){const b=ctx.button('',()=>ctx.go(route),'setting-link'),copy=el('span',undefined,'link-copy');copy.append(el('strong',ctx.t(title)));if(description)copy.append(el('small',ctx.t(description)));b.append(copy);return b;},sheet:(...v)=>sheets.push(v),act:fn=>Promise.resolve().then(fn).catch(e=>errors.push(e)),rpc:async req=>{calls.push(req);return options.rpc?.(req)??{};},createSession:(group,agent,req)=>{calls.push(req);routes.push(`/host/local/group/${group.key}/s/new`);},refresh:async()=>options.refresh?.(),error:e=>errors.push(e),savePreferences:patch=>{saved.push(patch);Object.assign(state.preferences,patch);},rerender(){ctx.rerenders++;},rerenders:0,scanQr(){ctx.scans++;},scans:0,pasteLink(){},install:{show(){ctx.installShown++;}},installShown:0,transport:{reconnect(){},resume(){}}};
  ctx.getConnections=()=>ctx.connections||[];ctx.selectHost=(id,after,targetRoute)=>{ctx.selected=id;if(targetRoute)ctx.go(targetRoute,true);after?.();};ctx.openRecent=(id,locator)=>{ctx.opened={id,locator};};ctx.reconnectHost=id=>{ctx.reconnected=id;};ctx.renameHost=id=>{ctx.renamed=id;};ctx.forgetHost=id=>{ctx.forgot=id;};
  const sandbox={document:doc,AbortController,Date,console,setTimeout:(fn,ms)=>{timers.set(++timerId,{fn,ms});return timerId;},clearTimeout:id=>timers.delete(id),setInterval:(fn,ms)=>{timers.set(++timerId,{fn,ms,interval:true});return timerId;},clearInterval:id=>timers.delete(id),KrillMobile:{terminal:{fontScales:[1,1.25],keys:[{id:'esc',label:'Esc'},{id:'tab',label:'Tab'}]},install:options.install||{offer:null}},navigator:{},...options.globals};vm.createContext(sandbox);for(const file of ['details','home','workspaces','session','settings','bots'])vm.runInContext(fs.readFileSync(path.join(options.assetRoot||path.join(__dirname,'../src/mobile/assets/screens'),`${file}.js`),'utf8'),sandbox);
  const view=sandbox.KrillMobile.screens[screen](root,ctx),all=()=>root.descendants(),find=(selector)=>root.querySelector(selector),byText=(label)=>all().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')===label),flush=async()=>{for(let i=0;i<40;i++)await Promise.resolve();};
@@ -87,10 +87,10 @@ async function workspaceTree(){
  console.log('PASS workspace tree: project and worktree folds stay on the phone and non-default, keyed session rows route, search opens projects');
 }
 async function emptyWorkspace(){
- const f=fixture('workspaces',{rpc:()=>({session:99})}),g={key:'empty',label:'PC 이름',path:'/repo/empty',repoKey:'repo',pinned:true,sessions:[]};groups(f);f.state.groups.set(g.key,g);f.state.snapshot.capabilities={workspace_create:true};f.state.snapshot.agents=[{id:'codex',name:'Codex'}];f.view.update();const row=f.all().find(n=>n.dataset.group===g.key);assert(row);assert.equal(row.querySelector('.terminal-count').textContent,'0');await row.action();assert.equal(f.routes.length,0);assert.equal(f.sheets.at(-1)[0],'New session');const sheetBody=new f.root.constructor('div');f.sheets.at(-1)[3](sheetBody);await sheetBody.querySelector('.new-tab-tile').action();assert.deepEqual(JSON.parse(JSON.stringify(f.calls)),[{action:'create_terminal',workspace:g.key,agent:'codex'}]);assert(f.routes.at(-1).endsWith('/s/new'));f.abort.abort();
- // Execute the app's actual grouping function: empty catalog entries survive and attach sessions by key.
- const source=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/app.js'),'utf8'),line=source.split('\n').find(l=>l.includes('function group(data)')),sandbox={state:{},M:f.M};vm.createContext(sandbox);vm.runInContext(line+'globalThis.groupSnapshot=group;',sandbox);sandbox.groupSnapshot({workspaces:[{key:'a',label:'PC 이름',path:'/repo/a',repo_key:'r',pinned:true,primary:true,depth:2,icon:{kind:'emoji',value:'🚀'}},{key:'empty',label:'빈 작업 공간',path:'/repo/empty',repo_key:'r'}],sessions:[{id:1,worktree_key:'a',group_label:'폴더명',cwd:'/repo/a'}]});assert.equal(sandbox.state.groups.size,2);assert.equal(sandbox.state.groups.get('empty').sessions.length,0);assert.equal(sandbox.state.groups.get('a').label,'PC 이름');assert.equal(sandbox.state.groups.get('a').depth,2);assert.equal(sandbox.state.groups.get('a').primary,true);assert.equal(sandbox.state.groups.get('a').icon.value,'🚀');assert.equal(sandbox.state.groups.get('a').sessions[0].id,1);sandbox.hostRoute=()=>'/host/desktop';vm.runInContext(source.split('\n').find(l=>l.includes('const groupRoute='))+'globalThis.routeFor=groupRoute;',sandbox);assert.equal(sandbox.routeFor(sandbox.state.groups.get('empty')),'/host/desktop');assert(sandbox.routeFor(sandbox.state.groups.get('empty'),99).endsWith('/s/99'));sandbox.groupSnapshot({sessions:[{id:2,worktree_key:'old',group_label:'구버전'}]});assert.equal(sandbox.state.groups.size,1);assert.equal(sandbox.state.groups.get('old').label,'구버전');
- console.log('PASS workspace catalog: sessionless rows, PC names, session grouping, legacy snapshot and scoped session creation');
+ const f=fixture('workspaces',{rpc:()=>({session:99})}),g={key:'empty',label:'PC 이름',path:'/repo/empty',repoKey:'repo',pinned:true,sessions:[]};groups(f);f.state.groups.set(g.key,g);f.state.snapshot.capabilities={workspace_create:true};f.state.snapshot.agents=[{id:'codex',name:'Codex'}];f.view.update();const row=f.all().find(n=>n.dataset.group===g.key);assert(row);assert.equal(row.querySelector('.terminal-count').textContent,'0');await row.action();assert.equal(f.sheets.length,0,'tapping empty workspace navigates to empty group view instead of opening bottom sheet');assert.equal(f.routes.at(-1),'/host/local/group/empty');f.abort.abort();
+ // Execute the app's actual grouping function & groupRoute: empty catalog entries survive and route to empty group view while skipping exited sessions.
+ const source=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/app.js'),'utf8'),line=source.split('\n').find(l=>l.includes('function group(data)')),sandbox={state:{},M:f.M};vm.createContext(sandbox);vm.runInContext(line+'globalThis.groupSnapshot=group;',sandbox);sandbox.groupSnapshot({workspaces:[{key:'a',label:'PC 이름',path:'/repo/a',repo_key:'r',pinned:true,primary:true,depth:2,icon:{kind:'emoji',value:'🚀'}},{key:'empty',label:'빈 작업 공간',path:'/repo/empty',repo_key:'r'}],sessions:[{id:1,worktree_key:'a',group_label:'폴더명',cwd:'/repo/a'}]});assert.equal(sandbox.state.groups.size,2);assert.equal(sandbox.state.groups.get('empty').sessions.length,0);assert.equal(sandbox.state.groups.get('a').label,'PC 이름');assert.equal(sandbox.state.groups.get('a').depth,2);assert.equal(sandbox.state.groups.get('a').primary,true);assert.equal(sandbox.state.groups.get('a').icon.value,'🚀');assert.equal(sandbox.state.groups.get('a').sessions[0].id,1);sandbox.hostRoute=()=>'/host/desktop';vm.runInContext(source.split('\n').find(l=>l.includes('const groupRoute='))+'globalThis.routeFor=groupRoute;',sandbox);assert.equal(sandbox.routeFor(sandbox.state.groups.get('empty')),'/host/desktop/group/empty');assert.equal(sandbox.routeFor(null),'/host/desktop');assert.equal(sandbox.routeFor({key:'ex',sessions:[{id:5,state:'Exited'},{id:6,exited:true}]}),'/host/desktop/group/ex');assert.equal(sandbox.routeFor({key:'mix',sessions:[{id:5,state:'Exited'},{id:8,state:'Done'}]}),'/host/desktop/group/mix/s/8');assert(sandbox.routeFor(sandbox.state.groups.get('empty'),99).endsWith('/s/99'));sandbox.groupSnapshot({sessions:[{id:2,worktree_key:'old',group_label:'구버전'}]});assert.equal(sandbox.state.groups.size,1);assert.equal(sandbox.state.groups.get('old').label,'구버전');
+ console.log('PASS workspace catalog: sessionless rows, PC names, session grouping, legacy snapshot and empty group routing');
 }
 // Orca 작업 공간 옵션: PC와 같은 기능으로 프로젝트·작업 공간을 숨기고 묶고 정렬한다. 바꾸면 바로 다시 그리고 이 폰에만 저장한다. 숨은 항목도 검색하면 보인다.
 async function desktopVisibility(){
@@ -1378,12 +1378,15 @@ async function botsScreens(){
  assert(runRow,'failed automation run card must render inline in Bot Panel Items tab');
  assert(runRow.textContent.includes('Hermes')&&runRow.textContent.includes('0.20.5')&&runRow.textContent.includes('0.23.0'),runRow.textContent);
  assert(!runRow.textContent.includes('this computer'),runRow.textContent);
- // Switching agent in Bot Panel Settings -> Agent sheet ensures Home Chat and toasts why it was refused (#46862).
+ // Switching agent in Bot Panel Settings -> Agent sheet performs zero-PTY in-place switch (no forced sheet close or bots.chat.open restart).
+ let rfCloses=0;
+ rf.ctx.closeSheet=()=>{rfCloses++;};
  await rfPanel.descendants().find(n=>n.dataset?.botTab==='settings').action();
  await rfPanel.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='Agent').action();
  const switchBody=rf.ctx.el('div');
  rf.sheets.at(-1)[3](switchBody);
  await rf.flush();
+ const openBefore=rf.calls.filter(c=>c.action==='bots.chat.open').length;
  const swSelects=switchBody.querySelectorAll('select');
  swSelects[0].value='agy';
  emit(swSelects[0],'change');
@@ -1391,9 +1394,9 @@ async function botsScreens(){
  const swSave=switchBody.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='Save');
  await swSave.action();
  await rf.flush();
- const lastToast=toasts.at(-1)||'';
- assert(lastToast.includes('Hermes')&&lastToast.includes('0.20.5')&&lastToast.includes('0.23.0'),lastToast);
- assert(!lastToast.includes('this computer'),lastToast);
+ assert.equal(rfCloses,0,'switching provider in Agent sheet does NOT force closeSheet');
+ assert.equal(rf.calls.filter(c=>c.action==='bots.chat.open').length,openBefore,'switching provider does NOT force ensureBotHomeChat/bots.chat.open');
+ assert.equal(toasts.at(-1),'Saved');
  rf.abort.abort();
 
  // 7. Korean i18n coverage for all Bot UX & Orca 1.4.274 copy
@@ -1547,23 +1550,18 @@ async function mobileAuditWave2Regressions(){
   box.setDeviceFilter('all');
   assert.equal(renders,1,'all filter preserves current transport without full remount');assert.equal(updates,2);
 
-  // workspaces.js passes hostId to ctx.createSessionForHost when starting a session on a sessionless workspace.
+  // workspaces.js navigates to the empty group view on sessionless workspaces (switching host first if inactive).
   const wf=fixture('workspaces');
-  const createdForHost=[];
-  wf.ctx.createSessionForHost=(hostId,group,agent,req)=>{createdForHost.push({hostId,workspace:group.key,agent,req});return Promise.resolve();};
-  const hB={id:'host-b',name:'MacBook',active:true,connection:{phase:'ready'},cached:false,snapshot:{capabilities:{workspace_create:true},agents:[{id:'claude',name:'Claude'}],repositories:[{key:'r1',label:'Repo'}],workspaces:[{key:'w-empty',repo_key:'r1',label:'Empty',path:'/tmp/e'}],sessions:[]}};
+  const hB={id:'host-b',name:'MacBook',active:false,connection:{phase:'ready'},cached:false,snapshot:{capabilities:{workspace_create:true},agents:[{id:'claude',name:'Claude'}],repositories:[{key:'r1',label:'Repo'}],workspaces:[{key:'w-empty',repo_key:'r1',label:'Empty',path:'/tmp/e'}],sessions:[]}};
   wf.ctx.connections=[hB];
   wf.state.groups=new Map([['w-empty',{key:'w-empty',label:'Empty',path:'/tmp/e',repoKey:'r1',sessions:[]}]]);
   wf.view.update();
   const row=wf.all().find(n=>n.dataset.group==='w-empty');
   assert(row,'sessionless workspace row rendered');
   await row.action();
-  const sheetBody=wf.ctx.el('div');
-  wf.sheets.at(-1)[3](sheetBody);
-  await sheetBody.querySelector('.new-tab-tile').action();
-  assert.equal(createdForHost.length,1);
-  assert.equal(createdForHost[0].hostId,'host-b');
-  assert.equal(createdForHost[0].workspace,'w-empty');
+  assert.equal(wf.ctx.selected,'host-b','inactive host is selected before entering empty workspace group');
+  assert.equal(wf.routes.at(-1),'/host/local/group/w-empty','tapping sessionless workspace navigates to empty group route');
+  assert.equal(wf.sheets.length,0,'no bottom sheet opened on empty workspace tap');
   wf.abort.abort();
  }
 
@@ -7905,5 +7903,89 @@ async function v0522MobileSweepRegressions(){
 
  console.log('PASS v0522MobileSweepRegressions: deep-links (#/bots/chat, #/bots/item, cold drawer, multi-host), VAPID owner lock, swReady timeout, disableHost/410 sync, client.js isRead/LONG, outbox secondary sid, prefetch pages/clear, image viewer dblclick, takeover synthetic guard, C5 group chat poll merge');
 }
-async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();await imageViewerRegressions();await wave2bRegressions();await structuredBotsV0520Regressions();await webPushV0521Regressions();await v0522MobileSweepRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
+async function v0523MobileUxAnd8ProviderRegressions(){
+ // 1. iPad split-sidebar tapping an empty workspace navigates to its empty group route (clearing previous project in right pane).
+ {
+  const sf=fixture('workspaces',{state:{snapshot:{capabilities:{workspace_create:true},repositories:[{key:'r1',label:'Proj'}],workspaces:[{key:'empty-a',repo_key:'r1',label:'Alpha',path:'/tmp/a'}],sessions:[]}}});
+  sf.view.cleanup?.();
+  const sbRoot=sf.ctx.el('aside');
+  sf.state.groups=new Map([['empty-a',{key:'empty-a',label:'Alpha',path:'/tmp/a',repoKey:'r1',sessions:[]}]]);
+  sf.M.screens.workspaces(sbRoot,{...sf.ctx,sidebar:true});
+  const row=sbRoot.descendants().find(n=>n.dataset?.group==='empty-a');
+  assert(row,'sidebar renders empty project group');
+  await row.action();
+  assert.equal(sf.routes.at(-1),'/host/local/group/empty-a','iPad sidebar tap enters empty workspace view');
+  assert.equal(sf.sheets.length,0,'iPad sidebar tap does not open modal sheet');
+  sf.abort.abort();
+ }
+
+ // 2. Switching bot provider across all 8 BOT_RUNTIMES in Bot Settings -> Agent sheet stays open cleanly,
+ //    NEVER calls closeSheet / bots.chat.open / bots.chat.restart, and triggers refreshBotChatState(true).
+ {
+  const ALL_8=['claude','codex','agy','opencode','pi','cursor','omp','grok'];
+  let botState={id:'b-8p',name:'EightBot',emoji:'🤖',agent_id:'claude',model:null,effort:null,paused:false,schedules:[],look_around:{enabled:false},memory_tidy:{enabled:false}};
+  let working=false;
+  const calls=[],toasts=[];
+  let closeCalls=0,refreshStateCalls=0;
+  const f=fixture('bots',{
+   route:{botId:'b-8p'},
+   state:{
+    connection:{phase:'ready'},
+    snapshot:{capabilities:{bots:true,bots_bundle:true,bots_structured:true},truncated:false,agents:ALL_8.map(id=>({id,name:id})),sessions:[]},
+    sessions:new Map(),
+    chatCache:new Map(),
+   },
+   rpc:async req=>{
+    calls.push(req);
+    if(req.action==='bots.workspace')return {bot:botState,bots:[botState],items:[],statuses:[],suggestions:[],requests:[],sessions:[{session_id:901,bot_id:'b-8p',pid:0,live:true,working,kind:'home',label:'Home',engine_mode:'structured',lifecycle:working?'live':'at_rest',active_agent_id:botState.agent_id}],etag:'e-8p-'+botState.agent_id};
+    if(req.action==='bots.models')return {models:[]};
+    if(req.action==='bots.update'){botState={...botState,agent_id:req.agent_id};return {bot:botState};}
+    return {};
+   },
+  });
+  f.ctx.closeSheet=()=>{closeCalls++;};
+  f.ctx.toast=m=>toasts.push(m);
+  f.M.chat={mount:(node)=>{node.append(f.ctx.el('div','chat','chat-view'));return {setVisible(){},update(){},setQuestion(){},setBotItems(){},pollNow:async()=>{},refreshBotChatState:async()=>{refreshStateCalls++;},unmount(){}};}};
+  await f.flush();
+  await f.find('.bot-panel-btn').action();
+  const pBody=f.ctx.el('div');
+  f.sheets.at(-1)[3](pBody,new AbortController().signal);
+  await pBody.descendants().find(n=>n.dataset?.botTab==='settings').action();
+  await f.flush();
+  await pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Agent').action();
+  const eaBody=f.ctx.el('div');
+  f.sheets.at(-1)[3](eaBody,new AbortController().signal);
+  await f.flush();
+  const selects=eaBody.descendants().filter(n=>n.tagName==='SELECT');
+  const saveBtn=eaBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Save');
+  for(const target of ['codex','agy','opencode','pi','cursor','omp','grok','claude']){
+   working=(target==='grok');
+   selects[0].value=target;
+   emit(selects[0],'change');
+   await f.flush();
+   await saveBtn.action();
+   await f.flush();
+   assert.equal(toasts.at(-1),working?'Applied on next turn':'Saved',`provider switch to ${target} shows expected toast`);
+  }
+  assert.equal(closeCalls,0,'switching across all 8 providers NEVER closes Agent sheet');
+  assert(!calls.some(c=>c.action==='bots.chat.open'),'switching across all 8 providers NEVER forces ensureBotHomeChat/bots.chat.open');
+  assert(!calls.some(c=>c.action==='bots.chat.restart'),'switching across all 8 providers NEVER forces bots.chat.restart');
+  assert.equal(calls.filter(c=>c.action==='bots.update').length,8,'all 8 provider switches sent bots.update');
+  assert.equal(refreshStateCalls,8,'each provider switch called chatHandle.refreshBotChatState(true)');
+  f.abort.abort();
+ }
+
+ // 3. New ko i18n key for empty workspace view is present and clean.
+ {
+  const i18nSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/i18n.js'),'utf8');
+  const box=vm.createContext({navigator:{language:'ko-KR'},document:{documentElement:{lang:''}}});
+  vm.runInContext(i18nSrc,box);
+  const val=box.KrillMobile.i18n.t('No open terminals in {0}','Krill');
+  assert.notEqual(val,'No open terminals in Krill');
+  assert(val.includes('Krill'));
+  assert(!/[·—–•]/.test(val),`ko translation hygiene: ${val}`);
+ }
+ console.log('PASS v0523MobileUxAnd8ProviderRegressions: iPad sidebar empty workspace nav, 8-provider zero-PTY Bot Settings switch without sheet close/restart, ko i18n');
+}
+async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();await imageViewerRegressions();await wave2bRegressions();await structuredBotsV0520Regressions();await webPushV0521Regressions();await v0522MobileSweepRegressions();await v0523MobileUxAnd8ProviderRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};

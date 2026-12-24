@@ -1376,19 +1376,6 @@ const route = targetHostId
 : `/bots/${encodeURIComponent(botId)}`;
 ctx.go(route, Boolean(ctx.route?.botId));
 };
-/** Ensures a bot's Home Chat starts after an agent switch; resolves with the worded refusal, or null (`5fba3d89`). */
-async function ensureBotHomeChat(ctx, t, botId, hostId) {
-try {
-await rpcHost(ctx, hostId, {
-action: "bots.chat.open",
-bot_id: botId,
-});
-return null;
-} catch (error) {
-const refusal = readBotRefusal(error);
-return refusal ? mobileBotRefusalText(refusal, t) : null;
-}
-}
 async function openBotTerminalSession(ctx, t, sessionId, hostId, takeoverOpts = null) {
 const sid = Number(sessionId);
 if (!Number.isSafeInteger(sid) || sid <= 0) throw Error(t("Could not open bot chat"));
@@ -6928,7 +6915,7 @@ seen.add(a.id);
 choices.push({ id: a.id, name: a.name || M.agentName?.(a.id) || a.id });
 }
 }
-const curAgent = bot.agent_id === "antigravity" ? "agy" : bot.agent_id || "claude";
+let curAgent = bot.agent_id === "antigravity" ? "agy" : bot.agent_id || "claude";
 if (!seen.has(curAgent)) choices.unshift({ id: curAgent, name: M.agentName?.(curAgent) || curAgent });
 const agentSelect = el("select");
 agentSelect.setAttribute("aria-label", t("Agent"));
@@ -7097,20 +7084,23 @@ agent_id: nextAgent,
 ...(nextEffort ? { effort: nextEffort } : { clear_effort: true }),
 });
 if (res?.bot) bot = res.bot;
+invalidateBotsCache(ctx, activeHostId(), botId);
+if (agentChanged) {
+curAgent = nextAgent;
+ctx.toast?.(t(liveHome?.working ? "Applied on next turn" : "Saved"));
+chatHandle?.refreshBotChatState?.(true)?.catch?.(() => {});
+} else {
 if (!sheetSignal?.aborted) ctx.closeSheet?.();
 const liveHomeStructured = Boolean(
-liveHome && (isStructuredBotSession(liveHome) || isAtRestBotSession(liveHome)),
+liveHome &&
+(isStructuredBotSession(liveHome) ||
+isAtRestBotSession(liveHome) ||
+hostSupportsBotsStructured(ctx, activeHostId())),
 );
-if (agentChanged && !bot?.paused) {
+if ((modelChanged || effortChanged) && !bot?.paused && liveHome) {
 if (liveHomeStructured) {
 ctx.toast?.(t(liveHome.working ? "Applied on next turn" : "Saved"));
-} else {
-const refusal = await ensureBotHomeChat(ctx, t, botId);
-ctx.toast?.(refusal || t("Saved"), refusal ? 3000 : undefined);
-}
-} else if ((modelChanged || effortChanged) && !bot?.paused && liveHome) {
-if (liveHomeStructured) {
-ctx.toast?.(t(liveHome.working ? "Applied on next turn" : "Saved"));
+chatHandle?.refreshBotChatState?.(true)?.catch?.(() => {});
 } else if (!liveHome.working) {
 await restartBotSession({
 sessionId: Number(liveHome.session_id),
@@ -7122,6 +7112,7 @@ ctx.toast?.(t("Saved. Restart session after it finishes to apply."), 3500);
 }
 } else {
 ctx.toast?.(t("Saved"));
+}
 }
 await refreshHost(ctx, null).catch(() => {});
 await load(true);
