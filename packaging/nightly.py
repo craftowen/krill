@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -37,6 +38,8 @@ DISPATCH_RETRY_DELAY = 15
 START_GRACE = 5
 # 외장 빌드 볼륨(/Volumes/krill-build) I/O·TCC 블로킹 시 잠금을 오래 점유하지 않도록 제한하는 프로브 타임아웃(초).
 VOLUME_PROBE_TIMEOUT = 15
+VOLUME_PROBE_ATTEMPTS = 2
+VOLUME_PROBE_RETRY_DELAY = 3
 AUTHORIZATION = "사용자 지시: 매일 한국시간 자정 dev 전체 검증 후 main·태그·릴리스 자동 배포"
 # `start`가 사용자 출고 지시를 실행기에 넘기는 환경 변수. 보호 ref push 사유로 쓴다.
 REASON_ENV = "KRILL_RELEASE_REASON"
@@ -202,57 +205,109 @@ def launch_agent(runner, config, logs):
 _VOLUME_PROBE_SCRIPT = """\
 import os, sys, tempfile
 from pathlib import Path
+def stage(name):
+    sys.stdout.write(name + "\\n")
+    sys.stdout.flush()
+stage("resolve-volume")
 volume = Path(sys.argv[1]).resolve()
 targets = volume / "targets"
+stage("ismount")
 if not os.path.ismount(volume):
     sys.stderr.write(f"external build volume is not mounted: {volume}\\n")
     sys.exit(10)
+stage("resolve-paths")
 root = Path(sys.argv[2]).resolve()
 target = Path(sys.argv[3]).resolve()
 if volume not in root.parents or targets not in target.parents:
     sys.stderr.write(f"nightly work and Cargo targets must stay on {volume}\\n")
     sys.exit(11)
+stage("mkdir")
 root.mkdir(parents=True, exist_ok=True)
+stage("write")
 with tempfile.TemporaryFile(dir=root) as probe:
     probe.write(b"nightly volume access check")
+stage("done")
 """
 
 
+def _close_pipes(proc):
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            with contextlib.suppress(OSError):
+                stream.close()
+
+
+def _drain_nonblocking(stream, max_bytes=65536):
+    if stream is None:
+        return b""
+    chunks = []
+    total = 0
+    with contextlib.suppress(OSError, ValueError):
+        fd = stream.fileno()
+        os.set_blocking(fd, False)
+        while total < max_bytes:
+            ready, _, _ = select.select([fd], [], [], 0)
+            if not ready:
+                break
+            try:
+                chunk = os.read(fd, min(4096, max_bytes - total))
+            except BlockingIOError:
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    return b"".join(chunks)
+
+
 def probe_volume_access(volume, run_root, target_dir, timeout=VOLUME_PROBE_TIMEOUT,
-                        probe_script=_VOLUME_PROBE_SCRIPT):
+                        probe_script=_VOLUME_PROBE_SCRIPT, attempts=VOLUME_PROBE_ATTEMPTS,
+                        retry_delay=None):
     """외장 볼륨 마운트·경로 경계·쓰기 접근을 자식 프로세스로 타임아웃 제한해 확인한다.
 
     macOS 이동식 볼륨 TCC 대기나 APFS I/O 멈춤은 부모 프로세스의 동기 syscall을 영구 블로킹할 수 있어
-    별도 자식 프로세스에서 검사하고, 초과 시 kill만 보낸 뒤 즉시 실패해 run.lock/publish.lock을 놓는다.
+    별도 자식 프로세스에서 검사하고, 초과 시 kill만 보낸 뒤 비차단으로 진행 단계를 회수한다.
+    일시적 콜드스타트 지연에 대비해 제한된 횟수만큼 재시도한 뒤 실패해 run.lock/publish.lock을 놓는다.
     """
-    proc = subprocess.Popen(
-        [sys.executable, "-c", probe_script, str(volume), str(run_root), str(target_dir)],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        rc = proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        with contextlib.suppress(OSError):
-            proc.kill()
-        if proc.stderr is not None:
-            with contextlib.suppress(OSError):
-                proc.stderr.close()
-        raise NightlyError(
-            f"external build volume access timed out after {timeout}s: {volume}"
-        ) from None
-    stderr = ""
-    if proc.stderr is not None:
-        try:
-            stderr = proc.stderr.read().strip()
-        finally:
-            proc.stderr.close()
-    if rc != 0:
-        raise NightlyError(
-            stderr or f"external build volume access check failed (exit {rc}): {volume}"
+    if attempts < 1:
+        raise ValueError("attempts must be >= 1")
+    delay = max(0, min(VOLUME_PROBE_RETRY_DELAY, timeout) if retry_delay is None else retry_delay)
+    last_stage = "startup"
+    for attempt in range(1, attempts + 1):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", probe_script, str(volume), str(run_root), str(target_dir)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
+        try:
+            rc = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            output = _drain_nonblocking(proc.stdout).decode("utf-8", errors="replace")
+            _close_pipes(proc)
+            lines = [line.strip() for line in output.splitlines() if line.strip()]
+            last_stage = lines[-1] if lines else "startup"
+            if attempt < attempts:
+                if delay:
+                    time.sleep(delay)
+                continue
+            raise NightlyError(
+                f"external build volume access timed out after {timeout}s "
+                f"({attempts} attempt(s), last stage: {last_stage}): {volume}"
+            ) from None
+        stderr = ""
+        try:
+            if rc != 0 and proc.stderr is not None:
+                stderr = proc.stderr.read().decode("utf-8", errors="replace").strip()
+        finally:
+            _close_pipes(proc)
+        if rc != 0:
+            raise NightlyError(
+                stderr or f"external build volume access check failed (exit {rc}): {volume}"
+            )
+        return
 
 
 def preflight(config):

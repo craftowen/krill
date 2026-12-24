@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """야간 배포의 실패 차단·커밋 고정·자산 출처 검증. 실제 빌드·원격 쓰기는 하지 않는다."""
 
+import contextlib
 import fcntl
 import hashlib
 import io
@@ -1082,6 +1083,166 @@ class VolumeProbeTests(unittest.TestCase):
                 root / "targets/nightly",
                 timeout=5,
                 probe_script=script,
+            )
+
+    def test_probe_volume_access_retries_after_transient_timeout_and_succeeds(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            counter = Path(temporary) / "count"
+            script = (
+                "import sys, time; from pathlib import Path; "
+                f"p = Path({str(counter)!r}); "
+                "n = int(p.read_text()) + 1 if p.exists() else 1; "
+                "p.write_text(str(n)); "
+                "sys.stdout.write('write\\n'); sys.stdout.flush(); "
+                "time.sleep(10) if n == 1 else sys.exit(0)"
+            )
+            nightly.probe_volume_access(
+                Path("/Volumes/krill-build"),
+                Path("/Volumes/krill-build/nightly"),
+                Path("/Volumes/krill-build/targets/nightly"),
+                timeout=1.0,
+                probe_script=script,
+                attempts=2,
+                retry_delay=0,
+            )
+            self.assertEqual(int(counter.read_text()), 2)
+
+    def test_probe_volume_access_exhausts_retries_and_reports_last_stage(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            counter = Path(temporary) / "write_count"
+            write_script = (
+                "import sys, time; from pathlib import Path; "
+                f"p = Path({str(counter)!r}); "
+                "n = int(p.read_text()) + 1 if p.exists() else 1; "
+                "p.write_text(str(n)); "
+                "sys.stdout.write('resolve-volume\\nwrite\\n'); sys.stdout.flush(); "
+                "time.sleep(10)"
+            )
+            started = time.monotonic()
+            with self.assertRaisesRegex(
+                nightly.NightlyError,
+                r"timed out after 1\.0s \(2 attempt\(s\), last stage: write\): /Volumes/krill-build",
+            ):
+                nightly.probe_volume_access(
+                    Path("/Volumes/krill-build"),
+                    Path("/Volumes/krill-build/nightly"),
+                    Path("/Volumes/krill-build/targets/nightly"),
+                    timeout=1.0,
+                    probe_script=write_script,
+                    attempts=2,
+                    retry_delay=0,
+                )
+            self.assertLess(time.monotonic() - started, 5.0)
+            self.assertEqual(int(counter.read_text()), 2)
+
+            startup_counter = Path(temporary) / "startup_count"
+            startup_script = (
+                "import time; from pathlib import Path; "
+                f"p = Path({str(startup_counter)!r}); "
+                "n = int(p.read_text()) + 1 if p.exists() else 1; "
+                "p.write_text(str(n)); "
+                "time.sleep(10)"
+            )
+            started = time.monotonic()
+            with self.assertRaisesRegex(
+                nightly.NightlyError,
+                r"timed out after 0\.6s \(2 attempt\(s\), last stage: startup\): /Volumes/krill-build",
+            ):
+                nightly.probe_volume_access(
+                    Path("/Volumes/krill-build"),
+                    Path("/Volumes/krill-build/nightly"),
+                    Path("/Volumes/krill-build/targets/nightly"),
+                    timeout=0.6,
+                    probe_script=startup_script,
+                    attempts=2,
+                    retry_delay=None,
+                )
+            self.assertLess(time.monotonic() - started, 5.0)
+            self.assertEqual(int(startup_counter.read_text()), 2)
+
+    def test_probe_volume_access_does_not_retry_on_nonzero_exit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            counter = Path(temporary) / "count"
+            script = (
+                "import sys; from pathlib import Path; "
+                f"p = Path({str(counter)!r}); "
+                "n = int(p.read_text()) + 1 if p.exists() else 1; "
+                "p.write_text(str(n)); "
+                "sys.stderr.write('external build volume is not mounted: fake\\n'); "
+                "sys.exit(10)"
+            )
+            with self.assertRaisesRegex(nightly.NightlyError, "not mounted"):
+                nightly.probe_volume_access(
+                    Path("/Volumes/krill-build"),
+                    Path("/Volumes/krill-build/nightly"),
+                    Path("/Volumes/krill-build/targets/nightly"),
+                    timeout=5,
+                    probe_script=script,
+                    attempts=3,
+                    retry_delay=0,
+                )
+            self.assertEqual(int(counter.read_text()), 1)
+
+    def test_probe_volume_access_timeout_with_stdout_held_open_does_not_block(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            pid_file = Path(temporary) / "grandchild.pid"
+
+            def cleanup_grandchild():
+                if pid_file.exists():
+                    with contextlib.suppress(OSError, ValueError):
+                        os.kill(int(pid_file.read_text().strip()), signal.SIGKILL)
+
+            self.addCleanup(cleanup_grandchild)
+            script = (
+                "import subprocess, sys, time; from pathlib import Path; "
+                "child = subprocess.Popen(['/bin/sleep', '30'], "
+                "stdin=subprocess.DEVNULL, stdout=None, stderr=subprocess.DEVNULL, start_new_session=True); "
+                f"Path({str(pid_file)!r}).write_text(str(child.pid)); "
+                "sys.stdout.write('mkdir\\n'); sys.stdout.flush(); "
+                "time.sleep(30)"
+            )
+            started = time.monotonic()
+            with self.assertRaisesRegex(
+                nightly.NightlyError,
+                r"timed out after 1\.0s \(1 attempt\(s\), last stage: mkdir\): /Volumes/krill-build",
+            ):
+                nightly.probe_volume_access(
+                    Path("/Volumes/krill-build"),
+                    Path("/Volumes/krill-build/nightly"),
+                    Path("/Volumes/krill-build/targets/nightly"),
+                    timeout=1.0,
+                    probe_script=script,
+                    attempts=1,
+                    retry_delay=0,
+                )
+            self.assertLess(time.monotonic() - started, 5.0)
+            grandchild_pid = int(pid_file.read_text().strip())
+            os.kill(grandchild_pid, 0)
+
+    def test_volume_probe_script_emits_flushed_stage_markers_in_order(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            script = "import os\nos.path.ismount = lambda _p: True\n" + nightly._VOLUME_PROBE_SCRIPT
+            result = subprocess.run(
+                [sys.executable, "-c", script, str(root), str(root / "nightly"), str(root / "targets/nightly")],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stderr, "")
+            self.assertEqual(
+                result.stdout.splitlines(),
+                ["resolve-volume", "ismount", "resolve-paths", "mkdir", "write", "done"],
+            )
+
+    def test_probe_volume_access_rejects_invalid_attempts(self):
+        with self.assertRaises(ValueError):
+            nightly.probe_volume_access(
+                Path("/Volumes/krill-build"),
+                Path("/Volumes/krill-build/nightly"),
+                Path("/Volumes/krill-build/targets/nightly"),
+                attempts=0,
             )
 
 
