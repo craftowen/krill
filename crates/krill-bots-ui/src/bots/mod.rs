@@ -165,6 +165,15 @@ pub struct SessionsChanged {
     pub sessions: BTreeMap<SessionId, BotSessionMeta>,
 }
 
+/// Notify the host `Shell` proactively before `UpdateBot` switches a bot's provider so any
+/// legacy live PTY attachment on open panes of that bot is detached without closing panes or
+/// the Settings modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotProviderSwitching {
+    pub host: HostId,
+    pub bot_id: BotId,
+}
+
 /// Active sub-tab inside a bot's detail view.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DetailTab {
@@ -294,6 +303,7 @@ impl EventEmitter<SessionsChanged> for View {}
 impl EventEmitter<OpenSettingsPage> for View {}
 impl EventEmitter<RequestDeleteBot> for View {}
 impl EventEmitter<BotDeleted> for View {}
+impl EventEmitter<BotProviderSwitching> for View {}
 
 impl std::fmt::Debug for View {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

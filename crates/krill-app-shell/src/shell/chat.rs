@@ -2964,17 +2964,19 @@ impl Shell {
             .is_some_and(|s| krill_bots_ui::bots::is_ready_bot_session(s, None))
     }
 
-    /// Returns `true` when `pane` is a bot pane in Chat View whose lifecycle is `AtRest` or whose
-    /// engine is `Structured`, so `Shell::sync()` skips attaching a PTY until Terminal takeover.
+    /// Returns `true` when `pane` is a bot pane that is not in explicit `PtyTakeover`,
+    /// so `Shell::sync()` defaults to Structured-first and never attempts a PTY `Attach`.
     pub(super) fn should_skip_pty_attach_for_pane(&self, pane: PaneId, cx: &gpui::App) -> bool {
-        if !self.is_pane_chat_view(pane, cx) {
-            return false;
-        }
         let Some(session) = self.layout.session(pane) else {
             return false;
         };
         let key = (self.layout.host(pane).clone(), session);
-        if self.chat_bot(&key).is_none() && !self.is_bot_bound_session(&key.0, key.1, cx) {
+        let is_bot_pane = self.layout.is_bot_pane(pane)
+            || self.bot_for_pane(pane).is_some()
+            || self.is_bot_home_pane(pane)
+            || self.chat_bot(&key).is_some()
+            || self.is_bot_bound_session(&key.0, key.1, cx);
+        if !is_bot_pane {
             return false;
         }
         if self.effective_bot_lifecycle(&key)
@@ -2982,7 +2984,7 @@ impl Shell {
         {
             return false;
         }
-        self.is_bot_session_at_rest(&key) || self.is_bot_session_structured(&key)
+        true
     }
 
     /// Returns `true` when `(host, session)` is a bot chat on a structured-capable daemon.
@@ -3085,6 +3087,9 @@ impl Shell {
         }
         if changed_bots.is_empty() {
             return;
+        }
+        for (host, bot_id) in agent_changed_bots.keys() {
+            self.detach_live_bot_panes_for_provider_switch(host, bot_id, cx);
         }
         let visible_keys: Vec<ChatKey> = self
             .visible_chat_panes(cx)

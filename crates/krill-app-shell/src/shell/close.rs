@@ -83,23 +83,142 @@ impl Shell {
     }
 
     /// 보이던 워크스페이스의 탭이 모두 닫히면 다른 워크스페이스로 넘어가지 않고 빈 화면으로 남는다(Orca 패리티).
+    /// 4가지 불변식을 모든 닫기 경로에서 강제한다:
+    /// (a) 비활성 상태(`before_focused == None`)에서 백그라운드 칸이 닫혀도 다른 프로젝트 탭을 활성화하지 않는다.
+    /// (b) `before_focused`가 살아남으면 그 탭과 칸을 그대로 복원한다.
+    /// (c) `before_focused`가 닫히면 같은 워크스페이스 내 생존 탭(분할 형제 -> MRU -> 오른쪽 -> 왼쪽)만 고른다.
+    /// (d) 같은 워크스페이스에 남은 탭이 0개면 `layout.deactivate()`하고 `active_workspace`를 유지한다.
     pub(super) fn close_with_policy(
         &mut self,
         policy: Policy,
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut Layout),
     ) {
-        let shown: Vec<PaneId> = self
-            .workspace_tabs(cx)
-            .into_iter()
-            .flat_map(|index| self.layout.tab_panes(index))
-            .collect();
-        self.change_with_policy(true, policy, cx, |layout| {
-            f(layout);
-            if !shown.is_empty() && !shown.iter().any(|pane| layout.pane_exists(*pane)) {
-                layout.deactivate();
+        self.close_with_policy_inner(policy, None, true, false, cx, f);
+    }
+
+    pub(super) fn close_with_policy_and_focus(
+        &mut self,
+        policy: Policy,
+        explicit_focus: Option<PaneId>,
+        close_overlays: bool,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Layout),
+    ) {
+        self.close_with_policy_inner(policy, explicit_focus, close_overlays, false, cx, f);
+    }
+
+    pub(super) fn close_with_policy_clearing_workspace(
+        &mut self,
+        policy: Policy,
+        close_overlays: bool,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Layout),
+    ) {
+        self.close_with_policy_inner(policy, None, close_overlays, true, cx, f);
+    }
+
+    fn close_with_policy_inner(
+        &mut self,
+        policy: Policy,
+        explicit_focus: Option<PaneId>,
+        close_overlays: bool,
+        clear_workspace_if_emptied: bool,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Layout),
+    ) {
+        let before_focused = self.layout.focused();
+        let before_active = self.layout.active();
+        let before_explicit_ws = before_focused
+            .and_then(|_| self.explicit_tab_workspace(before_active, cx))
+            .or_else(|| self.active_workspace.clone());
+        let before_ws_tabs = if before_focused.is_some() {
+            self.tabs_in_workspace(before_active, cx)
+        } else {
+            Vec::new()
+        };
+        let mut fallback_candidates: Vec<PaneId> = Vec::new();
+        if let Some(prev) = before_focused {
+            if let Some(tab_idx) = self.layout.tab_of_pane(prev) {
+                for pane in self.layout.tab_panes(tab_idx) {
+                    if pane != prev && !fallback_candidates.contains(&pane) {
+                        fallback_candidates.push(pane);
+                    }
+                }
             }
+            let ordered_tabs = self
+                .layout
+                .mru_order()
+                .into_iter()
+                .filter(|i| before_ws_tabs.contains(i))
+                .chain(
+                    before_ws_tabs
+                        .iter()
+                        .copied()
+                        .filter(|&i| i > before_active),
+                )
+                .chain(
+                    before_ws_tabs
+                        .iter()
+                        .rev()
+                        .copied()
+                        .filter(|&i| i < before_active),
+                );
+            for tab_idx in ordered_tabs {
+                if let Some(tab) = self.layout.tabs().get(tab_idx) {
+                    if !fallback_candidates.contains(&tab.focused) {
+                        fallback_candidates.push(tab.focused);
+                    }
+                    for pane in self.layout.tab_panes(tab_idx) {
+                        if !fallback_candidates.contains(&pane) {
+                            fallback_candidates.push(pane);
+                        }
+                    }
+                }
+            }
+        }
+        let mut emptied_before_workspace = false;
+        self.change_with_policy_options(true, policy, close_overlays, cx, |layout| {
+            f(layout);
+            if let Some(target) = explicit_focus
+                && let Some(tab_idx) = layout.tab_of_pane(target)
+            {
+                layout.activate(tab_idx);
+                layout.focus(target);
+                return;
+            }
+            let Some(prev) = before_focused else {
+                layout.deactivate();
+                return;
+            };
+            if let Some(tab_idx) = layout.tab_of_pane(prev) {
+                layout.activate(tab_idx);
+                layout.focus(prev);
+                return;
+            }
+            if let Some(next) = fallback_candidates
+                .iter()
+                .copied()
+                .find(|pane| layout.pane_exists(*pane))
+                && let Some(tab_idx) = layout.tab_of_pane(next)
+            {
+                layout.activate(tab_idx);
+                layout.focus(next);
+                return;
+            }
+            layout.deactivate();
+            emptied_before_workspace = true;
         });
+        if emptied_before_workspace {
+            if clear_workspace_if_emptied {
+                self.active_workspace = None;
+                self.sidebar
+                    .update(cx, |s, cx| s.select_workspace(None, cx));
+            } else {
+                self.active_workspace = before_explicit_ws;
+            }
+            self.sync_empty_workspace_chrome(cx);
+        }
     }
 
     /// 미저장 파일 확인이 끝나 실제로 제거된 칸만 종료한다. 같은 세션을 보는 다른 칸은 보존한다.
@@ -292,23 +411,24 @@ impl Shell {
         policy: Policy,
         cx: &mut Context<Self>,
     ) {
-        self.close_with_policy(policy, cx, |layout| {
-            let focused = layout.focused();
+        self.close_session_panes_with_overlays(host, session, policy, true, cx);
+    }
+
+    pub(super) fn close_session_panes_with_overlays(
+        &mut self,
+        host: &krill_app_core::hosts::HostId,
+        session: krill_proto::SessionId,
+        policy: Policy,
+        close_overlays: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_with_policy_and_focus(policy, None, close_overlays, cx, |layout| {
             for index in (0..layout.tabs().len()).rev() {
                 for pane in layout.tab_panes(index) {
                     if layout.host(pane) == host && layout.session(pane) == Some(session) {
                         layout.activate(index);
                         layout.focus(pane);
                         layout.close_pane();
-                    }
-                }
-            }
-            if let Some(focused) = focused {
-                for index in 0..layout.tabs().len() {
-                    if layout.tab_panes(index).contains(&focused) {
-                        layout.activate(index);
-                        layout.focus(focused);
-                        break;
                     }
                 }
             }
