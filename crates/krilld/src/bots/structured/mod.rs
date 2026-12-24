@@ -1,16 +1,18 @@
-//! Structured Bot Engine (`v0.5.20`): pure-`std` bidirectional NDJSON / JSON-RPC stdio drivers
-//! for Claude Code (`stream-json`) and Codex (`codex app-server`), bounded in-memory streaming
-//! preview, live model catalog cache, persisted orphan-reaping PID book, and prioritized
-//! cross-provider transcript handoff.
+//! Structured Bot Engine (`v0.5.23`): pure-`std` bidirectional Zero-PTY NDJSON / JSON-RPC stdio
+//! drivers covering all 8 Krill Bot runtimes (`claude`, `codex`, `pi`, and ACP for `agy`,
+//! `opencode`, `cursor`, `omp`, `grok`), bounded in-memory streaming preview, live model catalog
+//! cache, persisted orphan-reaping PID book, and prioritized cross-provider transcript handoff.
 //!
 //! # Lock Ordering
 //! Callers must NEVER hold `StructuredEngine::sessions` across child-process spawns, blocking
 //! control RPCs, stdin writes, or process shutdown. Always clone the `Arc<dyn StructuredDriver>`
 //! out of the map, release the lock, and then perform I/O.
 
+pub mod acp;
 pub mod claude;
 pub mod codex;
 pub mod handoff;
+pub mod pi;
 
 #[cfg(test)]
 mod tests;
@@ -56,13 +58,13 @@ pub(crate) const MAX_STDERR_CAPTURE_BYTES: usize = 8 * 1024;
 const BOTS_SUBDIR: &str = "bots";
 const STRUCTURED_PIDS_FILE: &str = "structured-pids.json";
 
-/// Returns `true` when `agent_id` resolves to a provider backed by a native structured driver
-/// (`"claude"` or `"codex"`).
+/// Returns `true` when `agent_id` resolves to any of the 8 native Zero-PTY structured bot
+/// runtimes (`claude`, `codex`, `agy`, `opencode`, `cursor`, `pi`, `omp`, `grok`).
 #[must_use]
 pub fn supports_structured_provider(agent_id: &str) -> bool {
     matches!(
         krill_proto::agent::canonical_id(agent_id),
-        "claude" | "codex"
+        "claude" | "codex" | "agy" | "opencode" | "opencode2" | "cursor" | "pi" | "omp" | "grok"
     )
 }
 
@@ -173,6 +175,8 @@ pub struct StructuredLaunchConfig {
     pub mcp_config_path: Option<PathBuf>,
     /// Optional Codex `config` table overrides passed in `thread/start` / `thread/resume`.
     pub codex_config_overrides: BTreeMap<String, Value>,
+    /// Optional ACP `mcpServers` entries passed in `session/new` / `session/resume` / `session/load`.
+    pub acp_mcp_servers: Vec<Value>,
     /// Context boundary identifier (used for deterministic Claude `UUIDv4` generation).
     pub context_boundary_id: String,
     /// Optional existing provider-native session/thread id to resume.
@@ -204,6 +208,7 @@ impl Default for StructuredLaunchConfig {
             append_system_prompt: None,
             mcp_config_path: None,
             codex_config_overrides: BTreeMap::new(),
+            acp_mcp_servers: Vec::new(),
             context_boundary_id: String::new(),
             resume_native_id: None,
             extra_env: Vec::new(),
@@ -779,6 +784,9 @@ pub(crate) fn is_managed_structured_pid(entry: &PersistedStructuredPid) -> bool 
                 has_stream_json && has_input_fmt
             }
             "codex" => args.iter().any(|a| a == "app-server"),
+            "pi" => args.iter().any(|a| a == "--mode") && args.iter().any(|a| a == "rpc"),
+            "agy" | "opencode" | "opencode2" | "cursor" | "omp" => args.iter().any(|a| a == "acp"),
+            "grok" => args.iter().any(|a| a == "agent") && args.iter().any(|a| a == "stdio"),
             _ => false,
         }
     }
@@ -793,6 +801,20 @@ pub(crate) fn is_managed_structured_pid(entry: &PersistedStructuredPid) -> bool 
             "claude" => lower == "claude" || lower == "node" || lower == "cmd",
             "codex" => {
                 lower == "codex" || lower.starts_with("codex-") || lower == "node" || lower == "cmd"
+            }
+            "agy" => {
+                lower == "agy" || lower == "antigravity-cli" || lower == "node" || lower == "cmd"
+            }
+            "opencode" | "opencode2" => {
+                lower == "opencode" || lower == "opencode2" || lower == "node" || lower == "cmd"
+            }
+            "cursor" => {
+                lower == "cursor-agent" || lower == "cursor" || lower == "node" || lower == "cmd"
+            }
+            "pi" => lower == "pi" || lower == "node" || lower == "cmd",
+            "omp" => lower == "omp" || lower == "bun" || lower == "node" || lower == "cmd",
+            "grok" => {
+                lower == "grok" || lower.starts_with("grok-") || lower == "node" || lower == "cmd"
             }
             _ => false,
         }
@@ -1165,6 +1187,10 @@ impl StructuredEngine {
         let driver: Arc<dyn StructuredDriver> = match canon.as_str() {
             "claude" => Arc::new(claude::ClaudeStreamDriver::spawn(cfg, sink)?),
             "codex" => Arc::new(codex::CodexAppServerDriver::spawn(cfg, sink)?),
+            "pi" => Arc::new(pi::PiRpcDriver::spawn(cfg, sink)?),
+            "agy" | "opencode" | "opencode2" | "cursor" | "omp" | "grok" => {
+                Arc::new(acp::AcpDriver::spawn(cfg, sink)?)
+            }
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,

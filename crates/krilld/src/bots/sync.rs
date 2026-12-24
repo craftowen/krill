@@ -110,8 +110,9 @@ impl Drop for SessionSyncGuard<'_> {
     }
 }
 
-/// Returns the preferred [`BotEngineMode`] for `agent_id` (`Structured` for `claude`/`codex`,
-/// `Pty` for fallback CLIs).
+/// Returns the preferred [`BotEngineMode`] for `agent_id` (`Structured` for all 8 Zero-PTY
+/// structured providers: `claude`, `codex`, `agy`, `opencode`, `cursor`, `pi`, `omp`, `grok`;
+/// `Pty` only for custom/unknown fallback CLIs).
 #[must_use]
 pub fn engine_mode_for_provider(agent_id: &str) -> BotEngineMode {
     if structured::supports_structured_provider(agent_id) {
@@ -585,15 +586,45 @@ pub fn sync_bot_launch_options(
     let perm_opt = permission_changed.then_some(next_bot.permission_mode);
 
     if agent_changed {
-        // Never nuke chat history on `agent_id` change for journal-backed chats: switch idle
-        // sessions in place and stage on busy sessions so active turns finish cleanly first.
-        let journal_sessions = mgr
+        // Never destroy chat history or close open bot tabs on `agent_id` change: promote any
+        // legacy non-journal PTY bindings into `bot-chats.db` first, then switch every idle
+        // session in place (stopping ONLY any legacy backend PTY via `kill_bot_session_keep_id`
+        // so `SessionId`, journal history, and runtime binding stay 100% alive) and stage busy
+        // sessions so active turns finish cleanly first.
+        let mut sessions = mgr
             .journal()
             .list_bot_sessions(Some(&next_bot.id), false)
             .unwrap_or_default();
-        let journal_ids: HashSet<SessionId> =
-            journal_sessions.iter().map(|rec| rec.session_id).collect();
-        for rec in journal_sessions {
+        let mut seen_ids: HashSet<SessionId> = sessions.iter().map(|rec| rec.session_id).collect();
+        let legacy_sids: Vec<SessionId> = mgr
+            .runtime()
+            .session_ids_for_bot(&next_bot.id)
+            .into_iter()
+            .filter(|sid| !seen_ids.contains(sid))
+            .collect();
+        for sid in legacy_sids {
+            match mgr.ensure_journal_session_for_binding_seeded(
+                registry,
+                next_bot,
+                Some(prev_bot),
+                sid,
+                now_ms,
+            ) {
+                Ok(rec) => {
+                    seen_ids.insert(sid);
+                    sessions.push(rec);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        bot = %next_bot.id,
+                        session = sid.0,
+                        kind = ?err.kind(),
+                        "failed to promote legacy bot binding to journal during agent switch"
+                    );
+                }
+            }
+        }
+        for rec in sessions {
             let sid = rec.session_id;
             if mgr.is_session_busy_for_control(registry, sid) {
                 let staged = StagedBotSwitch {
@@ -628,33 +659,6 @@ pub fn sync_bot_launch_options(
         }
         // Clear cron sessions so scheduled runs launch under the newly selected provider.
         mgr.clear_active_cron_sessions_for_bot(&next_bot.id);
-        // Legacy pre-v0.5.20 PTY-only bindings without a `bot-chats.db` row cannot switch
-        // in place; prune only those legacy bindings and unbind external links attached to them.
-        let legacy_sids: Vec<SessionId> = mgr
-            .runtime()
-            .session_ids_for_bot(&next_bot.id)
-            .into_iter()
-            .filter(|sid| !journal_ids.contains(sid))
-            .collect();
-        if !legacy_sids.is_empty() {
-            for sid in legacy_sids {
-                if let Ok(stopped) = mgr.runtime().reset_chat(
-                    registry,
-                    mgr.store(),
-                    mgr.tool_relay(),
-                    &next_bot.id,
-                    Some(sid),
-                    now_ms,
-                ) {
-                    for stopped_sid in stopped {
-                        mgr.cleanup_removed_session(stopped_sid, now_ms);
-                    }
-                }
-            }
-            if journal_ids.is_empty() {
-                mgr.store().unbind_bot_links(&next_bot.id, now_ms).ok();
-            }
-        }
         return;
     }
 

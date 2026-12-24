@@ -17538,7 +17538,7 @@ value = "{}"
             )
             .unwrap();
         let agy_rec = mgr.journal().get_session(agy_sid).unwrap().unwrap();
-        assert_eq!(agy_rec.engine_mode, BotEngineMode::Pty);
+        assert_eq!(agy_rec.engine_mode, BotEngineMode::Structured);
         assert_eq!(agy_rec.lifecycle, BotSessionLifecycle::AtRest);
 
         let agy_model_res: Value = serde_json::from_str(
