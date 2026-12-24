@@ -149,12 +149,12 @@ pub fn is_group_session(session: &BotSessionSummary) -> bool {
     session.kind == krill_proto::bots::BotSessionKind::Group || session.label.contains(" (group:")
 }
 
-/// Whether `agent_id` runs on the v0.5.20 structured stdio engine (`claude` / `codex`).
+/// Whether `agent_id` runs on the structured zero-PTY stdio engine (all 8 `BOT_RUNTIMES`).
 #[must_use]
 pub fn supports_structured_engine_for_agent(agent_id: &str) -> bool {
     matches!(
         krill_proto::agent::canonical_id(agent_id),
-        "claude" | "codex"
+        "claude" | "codex" | "agy" | "opencode" | "cursor" | "pi" | "omp" | "grok"
     )
 }
 
@@ -221,7 +221,25 @@ pub fn is_structured_bot_session(
         .map(|s| s.engine_mode)
         .or_else(|| session.map(|s| s.engine_mode))
         .unwrap_or(BotEngineMode::Pty);
-    engine == BotEngineMode::Structured
+    if engine == BotEngineMode::Structured {
+        return true;
+    }
+    if lifecycle == Some(BotSessionLifecycle::AtRest)
+        || session.is_some_and(|s| s.pid == 0 && s.last_error.is_none())
+    {
+        let active_agent = state
+            .map(|s| s.active_agent_id.as_str())
+            .filter(|a| !a.trim().is_empty())
+            .or_else(|| {
+                session
+                    .and_then(|s| s.active_agent_id.as_deref())
+                    .filter(|a| !a.trim().is_empty())
+            });
+        if active_agent.is_some_and(supports_structured_engine_for_agent) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether `session` is ready to receive prompts (never shown as exited/dead).

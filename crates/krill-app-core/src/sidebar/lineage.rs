@@ -910,6 +910,7 @@ impl Sidebar {
                         }
                         s.creating_background.retain(|(id, _, _)| *id != dialog_id);
                     }
+                    s.selected_host = Some(created_host.clone());
                     s.selected_worktree = Some(created_path.clone());
                     s.rebuild(cx);
                     if let Some(idx) = s.rows.iter().enumerate().position(|(i, r)| {
@@ -1155,6 +1156,23 @@ impl Sidebar {
                 } else {
                     for removed in &removed_paths {
                         s.remove_worktree_lineage_local(removed, cx);
+                        if s.selected_host
+                            .as_ref()
+                            .is_none_or(|h| s.same_machine_host(h, &host))
+                            && s.selected_worktree
+                                .as_deref()
+                                .is_some_and(|sel| super::path_identity::same(sel, removed))
+                        {
+                            s.selected_worktree = None;
+                            s.selected_host = None;
+                            if s.cursor.is_some_and(|c| {
+                                s.same_machine_host(s.row_host(c), &host)
+                                    && s.cursor_folder()
+                                        .is_some_and(|f| super::path_identity::same(&f, removed))
+                            }) {
+                                s.cursor = None;
+                            }
+                        }
                         match &host {
                             crate::hosts::HostId::Local => {
                                 for list in s.snapshot.trees.values_mut() {
@@ -1174,6 +1192,10 @@ impl Sidebar {
                         }
                     }
                     s.persist(cx);
+                    cx.emit(super::WorkspaceRemoved {
+                        host: host.clone(),
+                        paths: removed_paths,
+                    });
                     if host.is_local() {
                         if s.task.is_some() {
                             s.refresh(cx);

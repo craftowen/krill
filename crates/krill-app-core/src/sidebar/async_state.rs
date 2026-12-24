@@ -166,6 +166,9 @@ impl Startup {
         sidebar.expanded_cards = ui.expanded_cards;
         sidebar.shown_external = ui.shown_external;
         sidebar.removed_projects = ui.removed_projects;
+        if sidebar.selected_worktree != ui.selected_worktree {
+            sidebar.selected_host = None;
+        }
         sidebar.selected_worktree = ui.selected_worktree;
         sidebar.parents = lin.parents;
         sidebar.collapsed_lineage = lin.collapsed_lineage;

@@ -511,6 +511,8 @@ pub(super) struct WorktreeContext<'a> {
     pub unread: Option<&'a BTreeSet<SessionId>>,
     pub unread_worktrees: Option<&'a BTreeSet<PathBuf>>,
     pub focused: Option<SessionId>,
+    /// 현재 활성(선택) 워크트리 경로. 탭이 0개여도 `hide_sleeping`에서 숨기지 않는다.
+    pub active_worktree: Option<&'a Path>,
     pub awake_worktrees: Option<&'a BTreeSet<PathBuf>>,
     pub automation_worktrees: Option<&'a BTreeSet<PathBuf>>,
     pub cli_worktrees: Option<&'a BTreeSet<PathBuf>>,
@@ -561,6 +563,9 @@ pub(super) fn is_worktree_awake(
     if prefs.get(path).is_some_and(|p| p.pinned)
         || ctx.unread_worktrees.is_some_and(|u| u.contains(path))
         || ctx.recently_created.is_some_and(|r| r.contains(path))
+        || ctx
+            .active_worktree
+            .is_some_and(|active| super::path_identity::same(active, path))
     {
         return true;
     }
@@ -911,6 +916,13 @@ pub(super) fn rows_with_options<'a>(
                     set.insert(path.clone());
                 }
             }
+        }
+        if let Some(active) = ctx.active_worktree
+            && !ctx
+                .sleeping_worktrees
+                .is_some_and(|s| s.iter().any(|p| super::path_identity::same(p, active)))
+        {
+            set.insert(active.to_path_buf());
         }
         set
     });
@@ -1302,6 +1314,11 @@ impl Sidebar {
             focused: self
                 .focused
                 .filter(|_| self.same_machine_host(&HostId::Local, &self.focused_host)),
+            active_worktree: self.selected_worktree.as_deref().filter(|_| {
+                self.selected_host
+                    .as_ref()
+                    .is_none_or(|h| self.same_machine_host(&HostId::Local, h))
+            }),
             awake_worktrees: None,
             automation_worktrees: Some(&self.automation_worktrees),
             cli_worktrees: Some(&self.cli_worktrees),
@@ -1384,6 +1401,11 @@ impl Sidebar {
             focused: self
                 .focused
                 .filter(|_| self.same_machine_host(&host_id, &self.focused_host)),
+            active_worktree: self.selected_worktree.as_deref().filter(|_| {
+                self.selected_host
+                    .as_ref()
+                    .is_some_and(|h| self.same_machine_host(&host_id, h))
+            }),
             awake_worktrees: None,
             automation_worktrees: Some(&self.automation_worktrees),
             cli_worktrees: Some(&self.cli_worktrees),

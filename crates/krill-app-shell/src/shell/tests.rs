@@ -9874,7 +9874,9 @@ fn command_palette_digit_runs_settings_action(cx: &mut TestAppContext) {
     assert_eq!(layout_of(&view, cx).tabs().len(), tabs_before);
 }
 
-/// OWE-865: ⌘J 팔레트에서 세션 없는 워크트리를 Enter로 열면 새 탭에 새 세션을 만든다.
+/// OWE-865 / Focus-UX: ⌘J 팔레트에서 세션 없는 워크트리를 Enter로 열면
+/// 원치 않는 셸 PTY를 자동 스폰하지 않고 해당 워크스페이스의 빈 화면으로 진입하며,
+/// 이어서 ⌘T를 누르면 그 워크스페이스에 새 탭을 만든다.
 #[gpui::test]
 fn jump_palette_opens_sessionless_worktree_in_new_tab(cx: &mut TestAppContext) {
     use krill_proto::SessionId;
@@ -9946,6 +9948,19 @@ fn jump_palette_opens_sessionless_worktree_in_new_tab(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     assert!(cx.update(|_, cx| view.read(cx).jump.is_none()));
+    let layout = layout_of(&view, cx);
+    assert_eq!(layout.tabs().len(), 1);
+    assert_eq!(layout.focused(), None);
+    view.read_with(cx, |s, cx| {
+        assert_eq!(
+            s.active_project_workspace_opt(cx).map(|w| w.folder),
+            Some(PathBuf::from("/repo/empty"))
+        );
+    });
+
+    cx.simulate_keystrokes("cmd-t");
+    cx.run_until_parked();
+
     let layout = layout_of(&view, cx);
     assert_eq!(layout.tabs().len(), 2);
     let pane = layout.active_tab().focused;
@@ -12452,6 +12467,18 @@ fn jump_sessionless_remote_worktree_uses_its_host(cx: &mut TestAppContext) {
                 .find(|t| t.host == remote)
                 .unwrap();
             s.open_palette_worktree(&entry, cx);
+            // Opening a 0-tab remote worktree enters its project-scoped empty workspace cleanly
+            // without spawning an unwanted shell PTY; explicit Cmd+T spawns on that remote host.
+            assert_eq!(s.layout.focused(), None);
+            assert_eq!(s.launch_host, remote);
+            assert_eq!(
+                s.active_project_workspace_opt(cx),
+                Some(workspaces::Workspace {
+                    host: remote.clone(),
+                    folder: PathBuf::from("/srv/repo/empty"),
+                })
+            );
+            s.new_tab_on_launch_host(cx);
             let pane = s.layout.focused().unwrap();
             assert_eq!(s.layout.host(pane), &remote);
             assert_eq!(s.launch_for(pane).cwd, b"/srv/repo/empty");

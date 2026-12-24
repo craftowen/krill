@@ -676,17 +676,20 @@ impl Sidebar {
         if let Some(cursor) = self.cursor
             && let Some(folder) = self.cursor_folder()
         {
-            return self.row_host(index) == self.row_host(cursor) && folder == path;
+            return self.same_machine_host(self.row_host(index), self.row_host(cursor))
+                && super::path_identity::same(&folder, path);
         }
         if let Some(focused) = self
             .focused
             .and_then(|id| self.folder_on(&self.focused_host, id))
         {
             return self.same_machine_host(self.row_host(index), &self.focused_host)
-                && focused == path;
+                && super::path_identity::same(focused, path);
         }
-        self.selected_workspace()
-            .is_some_and(|(host, folder)| self.row_host(index) == &host && folder == path)
+        self.selected_workspace().is_some_and(|(host, folder)| {
+            self.same_machine_host(self.row_host(index), &host)
+                && super::path_identity::same(&folder, path)
+        })
     }
 
     pub(super) fn is_session_focused(&self, index: usize, id: krill_proto::SessionId) -> bool {

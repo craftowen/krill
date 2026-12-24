@@ -104,8 +104,7 @@ impl Shell {
                     self.observed_sessions.remove(&(host, session));
                 }
             }
-            self.close_with_policy(close::Policy::Preserve, cx, |layout| {
-                let focused = layout.focused().filter(|p| !stale_panes.contains(p));
+            self.close_with_policy_and_focus(close::Policy::Preserve, None, false, cx, |layout| {
                 for index in (0..layout.tabs().len()).rev() {
                     for pane in layout.tab_panes(index) {
                         if stale_panes.contains(&pane) {
@@ -115,30 +114,16 @@ impl Shell {
                         }
                     }
                 }
-                if let Some(focused) = focused {
-                    for index in 0..layout.tabs().len() {
-                        if layout.tab_panes(index).contains(&focused) {
-                            layout.activate(index);
-                            layout.focus(focused);
-                            break;
-                        }
-                    }
-                }
             });
         }
         self.startup_reconcile_panes
             .retain(|pane| self.layout.pane_exists(*pane));
-        let primary = self
-            .sidebar
-            .read(cx)
-            .selected_workspace()
-            .map(|(host, folder)| Workspace { host, folder })
-            .or_else(|| {
-                // A restored layout can be ready before sidebar selection is
-                // restored (or selection can be empty). Reconcile the workspace
-                // already on screen without requiring a sidebar click first.
-                self.tab_workspace(self.layout.active(), cx)
-            });
+        let primary = self.active_project_workspace_opt(cx).or_else(|| {
+            // A restored layout can be ready before sidebar selection is
+            // restored (or selection can be empty). Reconcile the workspace
+            // already on screen without requiring a sidebar click first.
+            self.tab_workspace(self.layout.active(), cx)
+        });
         let mut targets = Vec::new();
         if let Some(ws) = &primary {
             targets.push(ws.clone());
@@ -178,7 +163,12 @@ impl Shell {
         if let Some(focused) = focused {
             self.layout.activate(active);
             self.layout.focus(focused);
-        } else if let Some(tab) = imported_primary_tab {
+        } else if let Some(tab) = imported_primary_tab
+            && self
+                .active_workspace
+                .as_ref()
+                .is_none_or(|ws| primary.as_ref() == Some(ws))
+        {
             self.layout.activate(tab);
             self.sync(cx);
         } else {
@@ -334,18 +324,29 @@ impl Shell {
         self.dashboard = None;
         self.sync_sidebar_visibility(cx);
         self.close_settings(None, cx);
+        let folder = self
+            .sidebar
+            .read(cx)
+            .workspace_for_path_on(&host, folder)
+            .unwrap_or_else(|| folder.to_path_buf());
         let workspace = Workspace {
             host: host.clone(),
-            folder: folder.to_path_buf(),
+            folder: folder.clone(),
         };
         if let Some(index) =
-            (0..self.layout.tabs().len()).find(|i| self.tab_contains_workspace(*i, &workspace, cx))
+            (0..self.layout.tabs().len()).find(|&i| self.tab_contains_workspace(i, &workspace, cx))
         {
+            self.launch_host.clone_from(&host);
+            self.active_workspace = Some(workspace);
             self.change(true, cx, |l| {
                 l.activate(index);
             });
+        } else if let Some(session) = self.live_openable_session_for_workspace(&host, &folder, cx) {
+            self.launch_host.clone_from(&host);
+            self.active_workspace = Some(workspace);
+            self.open_session_on(host, session, cx);
         } else {
-            self.new_folder_tab_on(host, folder, Program::Login, cx);
+            self.enter_empty_workspace_on(host, folder, cx);
         }
     }
 
@@ -576,11 +577,13 @@ impl Shell {
     }
 
     pub(super) fn active_workspace(&self, cx: &App) -> Workspace {
-        if let Some(ws) = self.tab_workspace(self.layout.active(), cx) {
+        if self.layout.focused().is_some()
+            && let Some(ws) = self.tab_workspace(self.layout.active(), cx)
+        {
             return ws;
         }
-        if let Some((host, folder)) = self.sidebar.read(cx).selected_workspace() {
-            return Workspace { host, folder };
+        if let Some(ws) = self.active_workspace_opt(cx) {
+            return ws;
         }
         Workspace {
             host: self.launch_host.clone(),
@@ -588,7 +591,66 @@ impl Shell {
         }
     }
 
-    pub(super) fn pane_workspace(&self, pane: PaneId, cx: &App) -> Option<Workspace> {
+    pub(super) fn is_synthetic_workspace(ws: &Workspace) -> bool {
+        ws.folder
+            .to_str()
+            .is_some_and(|s| s.starts_with("/.krill-group/") || s.starts_with("/.krill-bot/"))
+    }
+
+    pub(super) fn is_bot_home_workspace(&self, ws: &Workspace) -> bool {
+        self.sidebar_bots.iter().any(|bot| {
+            bot.host == ws.host
+                && Self::bot_folder_on(&ws.host, bot)
+                    .is_some_and(|f| krill_proto::path::equivalent(&f, &ws.folder))
+        })
+    }
+
+    /// 명시적인 워크스페이스 컨텍스트(활성 탭의 명시 워크스페이스 -> `self.active_workspace` -> 사이드바 선택).
+    /// 기본 빈 시작 탭(launch/session/file 없음)이나 삭제된 봇·그룹에서는 `None`을 반환한다.
+    pub(super) fn active_workspace_opt(&self, cx: &App) -> Option<Workspace> {
+        if self.layout.focused().is_some() {
+            return self
+                .explicit_tab_workspace(self.layout.active(), cx)
+                .or_else(|| self.active_workspace.clone())
+                .or_else(|| {
+                    self.sidebar
+                        .read(cx)
+                        .selected_workspace()
+                        .map(|(host, folder)| Workspace { host, folder })
+                });
+        }
+        self.active_workspace.clone().or_else(|| {
+            self.sidebar
+                .read(cx)
+                .selected_workspace()
+                .map(|(host, folder)| Workspace { host, folder })
+        })
+    }
+
+    /// 프로젝트/워크트리/폴더 기준 활성 워크스페이스(그룹·봇 홈 제외).
+    pub(super) fn active_project_workspace_opt(&self, cx: &App) -> Option<Workspace> {
+        self.active_workspace_opt(cx)
+            .filter(|ws| !Self::is_synthetic_workspace(ws) && !self.is_bot_home_workspace(ws))
+    }
+
+    pub(super) fn explicit_tab_workspace(&self, index: usize, cx: &App) -> Option<Workspace> {
+        let selected = self
+            .sidebar
+            .read(cx)
+            .selected_workspace()
+            .map(|(host, folder)| Workspace { host, folder });
+        if let Some(selected) = selected.filter(|workspace| {
+            self.layout
+                .tab_panes(index)
+                .into_iter()
+                .any(|pane| self.explicit_pane_workspace(pane, cx).as_ref() == Some(workspace))
+        }) {
+            return Some(selected);
+        }
+        self.explicit_pane_workspace(*self.layout.tab_panes(index).first()?, cx)
+    }
+
+    pub(super) fn explicit_pane_workspace(&self, pane: PaneId, cx: &App) -> Option<Workspace> {
         if !self.layout.pane_exists(pane) {
             return None;
         }
@@ -604,7 +666,16 @@ impl Shell {
         {
             return Some(Workspace { host, folder });
         }
-        // 실행 폴더는 영속 상태다. 라이브 cwd(cd)는 워크스페이스 소속을 바꾸지 않는다.
+        if self.layout.is_bot_pane(pane) {
+            let tag = self.layout.session(pane).map_or_else(
+                || format!("pane-{pane:?}"),
+                |sid| format!("session-{}", sid.0),
+            );
+            return Some(Workspace {
+                host,
+                folder: PathBuf::from(format!("/.krill-bot/{tag}")),
+            });
+        }
         let folder = self
             .layout
             .launch(pane)
@@ -620,16 +691,144 @@ impl Shell {
                 self.layout
                     .file(pane)
                     .and_then(|file| self.sidebar.read(cx).workspace_for_path_on(&host, file))
-            })
-            .unwrap_or_else(|| {
-                PathBuf::from(std::ffi::OsString::from_vec(self.launch_for(pane).cwd))
-            });
+            })?;
         let folder = self
             .sidebar
             .read(cx)
             .workspace_for_path_on(&host, &folder)
             .unwrap_or(folder);
         Some(Workspace { host, folder })
+    }
+
+    pub(super) fn pane_workspace(&self, pane: PaneId, cx: &App) -> Option<Workspace> {
+        if let Some(explicit) = self.explicit_pane_workspace(pane, cx) {
+            return Some(explicit);
+        }
+        if !self.layout.pane_exists(pane) {
+            return None;
+        }
+        let host = self.layout.host(pane).clone();
+        let folder = PathBuf::from(std::ffi::OsString::from_vec(self.launch_for(pane).cwd));
+        let folder = self
+            .sidebar
+            .read(cx)
+            .workspace_for_path_on(&host, &folder)
+            .unwrap_or(folder);
+        Some(Workspace { host, folder })
+    }
+
+    fn live_openable_session_for_workspace(
+        &self,
+        host: &HostId,
+        folder: &Path,
+        cx: &App,
+    ) -> Option<krill_proto::SessionId> {
+        let sidebar = self.sidebar.read(cx);
+        if let Some(session) = sidebar.session_for_workspace(host, folder)
+            && !self.workspace_closing.contains(&(host.clone(), session))
+            && !self.is_bot_bound_session(host, session, cx)
+        {
+            return Some(session);
+        }
+        sidebar
+            .live_sessions_in_workspace(host, folder)
+            .into_iter()
+            .find(|&session| {
+                !self.workspace_closing.contains(&(host.clone(), session))
+                    && !self.is_bot_bound_session(host, session, cx)
+            })
+    }
+
+    pub(super) fn enter_empty_workspace_on(
+        &mut self,
+        host: HostId,
+        folder: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.dashboard = None;
+        self.sync_sidebar_visibility(cx);
+        self.close_settings(None, cx);
+        let ws = Workspace {
+            host: host.clone(),
+            folder: folder.clone(),
+        };
+        self.launch_host.clone_from(&host);
+        self.active_workspace = Some(ws);
+        self.last_synced_selection = Some((host.clone(), folder.clone()));
+        self.sidebar
+            .update(cx, |s, cx| s.select_workspace(Some((host, folder)), cx));
+        if self.layout.focused().is_some() {
+            self.change(true, cx, Layout::deactivate);
+        } else {
+            self.sync_empty_workspace_chrome(cx);
+        }
+    }
+
+    pub(super) fn sync_empty_workspace_chrome(&mut self, cx: &mut Context<Self>) {
+        if let Some(ws) = self.active_project_workspace_opt(cx) {
+            self.launch_host.clone_from(&ws.host);
+            self.last_synced_selection = Some((ws.host.clone(), ws.folder.clone()));
+            self.sidebar.update(cx, |s, cx| {
+                s.select_workspace(Some((ws.host, ws.folder)), cx);
+            });
+            self.sync_diff_workspace(cx);
+        } else {
+            let _ = self.sync_history_host(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn handle_removed_workspaces(
+        &mut self,
+        host: &HostId,
+        paths: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let matches_removed = |ws: &Workspace| {
+            &ws.host == host
+                && paths
+                    .iter()
+                    .any(|p| krill_proto::path::equivalent(&ws.folder, p))
+        };
+        if self.active_workspace.as_ref().is_some_and(matches_removed) {
+            self.active_workspace = None;
+        }
+        if self.last_synced_selection.as_ref().is_some_and(|(h, f)| {
+            h == host && paths.iter().any(|p| krill_proto::path::equivalent(f, p))
+        }) {
+            self.last_synced_selection = None;
+        }
+        let matching_panes: Vec<PaneId> = (0..self.layout.tabs().len())
+            .flat_map(|i| self.layout.tab_panes(i))
+            .filter(|&pane| {
+                self.explicit_pane_workspace(pane, cx)
+                    .as_ref()
+                    .is_some_and(matches_removed)
+            })
+            .collect();
+        if matching_panes.is_empty() {
+            cx.notify();
+        } else {
+            self.close_with_policy_clearing_workspace(
+                close::Policy::Preserve,
+                false,
+                cx,
+                |layout| {
+                    for index in (0..layout.tabs().len()).rev() {
+                        for pane in layout.tab_panes(index) {
+                            if matching_panes.contains(&pane) {
+                                layout.activate(index);
+                                layout.focus(pane);
+                                layout.close_pane();
+                            }
+                        }
+                    }
+                },
+            );
+        }
     }
 
     pub(super) fn open_workspace_on(
@@ -643,6 +842,10 @@ impl Shell {
             .read(cx)
             .workspace_for_path_on(&host, &folder)
             .unwrap_or(folder);
+        let workspace = Workspace {
+            host: host.clone(),
+            folder: folder.clone(),
+        };
         self.launch_host = host.clone();
         let target = self.layout.mru_order().into_iter().find(|&index| {
             self.tab_workspace(index, cx).is_some_and(|w| {
@@ -653,14 +856,15 @@ impl Shell {
             self.dashboard = None;
             self.close_settings(None, cx);
             self.launch_host = host;
+            self.active_workspace = Some(workspace);
             self.change(true, cx, |l| l.activate(index));
             return;
         }
-        let session = self.sidebar.read(cx).session_for_workspace(&host, &folder);
-        if let Some(session) = session {
+        if let Some(session) = self.live_openable_session_for_workspace(&host, &folder, cx) {
+            self.active_workspace = Some(workspace);
             self.open_session_on(host, session, cx);
         } else {
-            self.new_folder_tab_on(host, &folder, Program::Login, cx);
+            self.enter_empty_workspace_on(host, folder, cx);
         }
     }
 
@@ -729,36 +933,28 @@ impl Shell {
 
     pub(super) fn close_workspace_tabs(
         &mut self,
-        closing: Vec<usize>,
+        mut closing: Vec<usize>,
         prefer: usize,
         cx: &mut Context<Self>,
     ) {
-        let tabs = self.workspace_tabs(cx);
-        let remaining = std::iter::once(prefer)
-            .filter(|i| !closing.contains(i))
-            .chain(
-                self.layout
-                    .mru_order()
-                    .into_iter()
-                    .filter(|i| tabs.contains(i)),
-            )
-            .chain(tabs.iter().copied().filter(|&i| i > prefer))
-            .chain(tabs.iter().rev().copied().filter(|&i| i < prefer))
-            .find(|i| !closing.contains(i))
-            .and_then(|i| self.layout.tabs().get(i))
-            .map(|t| t.focused);
+        closing.sort_unstable();
+        closing.dedup();
+        let target_index = closing.first().copied().unwrap_or(prefer);
+        let target_tabs = self.tabs_in_workspace(target_index, cx);
+        let explicit_focus = if !closing.contains(&prefer)
+            && prefer != self.layout.active()
+            && target_tabs.contains(&prefer)
+        {
+            self.layout.tabs().get(prefer).map(|t| t.focused)
+        } else {
+            None
+        };
         for &i in &closing {
             self.record_closed_tab(i, cx);
         }
-        self.close_layout(cx, |l| {
+        self.close_with_policy_and_focus(close::Policy::Terminate, explicit_focus, true, cx, |l| {
             for i in closing.into_iter().rev() {
                 l.close_tab(i);
-            }
-            if let Some(pane) = remaining
-                && let Some(index) = l.tabs().iter().position(|tab| tab.root.contains(pane))
-            {
-                l.activate(index);
-                l.focus(pane);
             }
         });
     }

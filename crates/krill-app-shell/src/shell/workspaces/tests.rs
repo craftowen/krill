@@ -3,6 +3,7 @@ use crate::shell::tests::{layout_of, open, state_path};
 use gpui::{Modifiers, TestAppContext};
 use krill_proto::SessionId;
 
+mod focus_ux;
 mod reconciliation;
 mod session_order;
 

@@ -10298,3 +10298,152 @@ fn sidebar_filters_and_persistence_preserve_group_by(cx: &mut TestAppContext) {
     });
     fs::remove_dir_all(&dir).ok();
 }
+
+#[gpui::test]
+fn host_aware_selection_remote_focus_empty_folder_hide_sleeping_and_removal(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_component::init);
+    let (view, vcx) = cx.add_window_view(|_, _| Sidebar::new_loaded(None));
+    let removed_events: Arc<std::sync::Mutex<Vec<WorkspaceRemoved>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let removed_sink = removed_events.clone();
+    vcx.update(|_, cx| {
+        cx.subscribe(&view, move |_, ev: &WorkspaceRemoved, _| {
+            removed_sink.lock().unwrap().push(ev.clone());
+        })
+        .detach();
+    });
+
+    let shared = PathBuf::from("/work/shared");
+    let sleep_wt = PathBuf::from("/repo/sleep-wt");
+    let non_git = PathBuf::from("/tmp/non-git-folder");
+    let studio = HostId::Remote("studio".into());
+
+    vcx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            let mut exited_sess = session(9, AgentState::Exited, Some("/work/shared"));
+            exited_sess.status.source = Some(krill_proto::control::Source::Process);
+            let mut bot_sess = session(10, AgentState::Working, Some("/work/shared"));
+            bot_sess.status.agent = "claude".into();
+            let live_sess = session(11, AgentState::Working, Some("/work/shared"));
+            s.snapshot = Snapshot {
+                sessions: vec![exited_sess, bot_sess, live_sess],
+                trees: BTreeMap::from([
+                    (PathBuf::from("/work"), vec![shared.clone()]),
+                    (
+                        PathBuf::from("/repo"),
+                        vec![PathBuf::from("/repo"), sleep_wt.clone()],
+                    ),
+                ]),
+            };
+            s.set_bot_sessions(
+                HostId::Local,
+                BTreeMap::from([(
+                    SessionId(10),
+                    krill_ui::bot_types::BotSessionMeta {
+                        bot_id: krill_proto::bots::BotId::new("bot-1").unwrap(),
+                        bot_name: "Bot".into(),
+                        emoji: None,
+                        avatar_color: None,
+                    },
+                )]),
+                cx,
+            );
+            s.set_remote_snapshot_for_test(
+                "studio",
+                HostStatus::Connected,
+                Snapshot {
+                    sessions: vec![session(51, AgentState::Working, Some("/work/shared"))],
+                    trees: BTreeMap::from([(PathBuf::from("/work"), vec![shared.clone()])]),
+                },
+                cx,
+            );
+
+            // 1. session_for_workspace skips exited and bot-owned sessions.
+            assert_eq!(
+                s.session_for_workspace(&HostId::Local, &shared),
+                Some(SessionId(11))
+            );
+
+            // 2. set_focused_on updates host-aware selected_workspace even for Remote hosts with same path as Local.
+            s.set_focused_on(studio.clone(), Some(SessionId(51)), cx);
+            s.cursor = None;
+            assert_eq!(
+                s.selected_workspace(),
+                Some((studio.clone(), shared.clone()))
+            );
+
+            // 3. Explicitly selected non-git folder with 0 live sessions stays selected.
+            s.select_workspace(Some((HostId::Local, non_git.clone())), cx);
+            assert_eq!(
+                s.selected_workspace(),
+                Some((HostId::Local, non_git.clone()))
+            );
+
+            // 4. Active empty worktree stays visible under hide_sleeping and highlighted in worktree_card_active.
+            s.options.filters.hide_sleeping = true;
+            s.options.filters.always_show_default_branch = false;
+            s.set_focused(None, cx);
+            s.select_workspace(Some((HostId::Local, sleep_wt.clone())), cx);
+            let idx = s
+                .rows
+                .iter()
+                .position(|r| matches!(r, Row::Worktree(p) if p == &sleep_wt))
+                .expect("active empty worktree must stay visible under hide_sleeping");
+            assert!(
+                s.worktree_card_active(idx, &sleep_wt),
+                "active empty worktree card must remain highlighted"
+            );
+
+            // 5. Keyboard activate on Row::Session updates host-aware selected_workspace.
+            let local_sess_row = s.rows.iter().enumerate().find_map(|(i, r)| {
+                (s.row_host(i) == &studio
+                    && matches!(r, Row::Session(sess, _) if sess.id == SessionId(51)))
+                .then_some(i)
+            });
+            if let Some(row_idx) = local_sess_row {
+                s.cursor = Some(row_idx);
+            }
+        });
+    });
+
+    // Trigger keyboard activate on a remote session row if expanded, or expand and activate.
+    vcx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.options.filters.hide_sleeping = false;
+            s.expanded_cards.insert(shared.clone());
+            s.collapsed.remove(&shared);
+            s.remote_collapsed
+                .insert((studio.clone(), shared.clone()), false);
+            s.rebuild(cx);
+            let idx = s
+                .rows
+                .iter()
+                .enumerate()
+                .find_map(|(i, r)| {
+                    (s.row_host(i) == &studio
+                        && matches!(r, Row::Session(sess, _) if sess.id == SessionId(51)))
+                    .then_some(i)
+                })
+                .expect("remote session row");
+            s.cursor = Some(idx);
+            s.activate(window, cx);
+            assert_eq!(
+                s.selected_workspace(),
+                Some((studio.clone(), shared.clone()))
+            );
+
+            // 6. remove_project clears matching selected_workspace and emits WorkspaceRemoved.
+            s.select_workspace(Some((HostId::Local, sleep_wt.clone())), cx);
+            s.remove_project(PathBuf::from("/repo"), cx);
+            assert_eq!(s.selected_workspace(), None);
+        });
+    });
+
+    let events = removed_events.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].host, HostId::Local);
+    assert!(events[0].paths.contains(&PathBuf::from("/repo")));
+    assert!(events[0].paths.contains(&sleep_wt));
+}

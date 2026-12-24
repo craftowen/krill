@@ -6803,7 +6803,7 @@ fn structured_bot_settings_updates_preserve_sessions_in_place_while_legacy_pty_r
         );
     });
 
-    // 5. Legacy live PTY bot changing model still triggers RestartBotSession fallback.
+    // 5. Legacy live PTY bot changing model now applies in-place with ZERO RestartBotSession.
     vcx.update(|_, cx| {
         view.update(cx, |v, cx| {
             v.show_in_panel(&p_id, DetailTab::Settings, cx);
@@ -6818,11 +6818,21 @@ fn structured_bot_settings_updates_preserve_sessions_in_place_while_legacy_pty_r
     vcx.run_until_parked();
 
     assert!(
-        state.lock().unwrap().requests.iter().any(
+        !state.lock().unwrap().requests.iter().any(
             |r| matches!(r, BotRpcRequest::RestartBotSession { bot_id, .. } if bot_id == &p_id)
         ),
-        "legacy live PTY bot model change must retain RestartBotSession fallback"
+        "UpdateBot must never auto-restart sessions; all 8 providers apply updates in-place"
     );
+    vcx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(
+            v.settings.runtime_change_notice,
+            Some((
+                p_id.clone(),
+                super::settings::RuntimeChangeNotice::LiveUpdated
+            ))
+        );
+    });
 }
 
 #[gpui::test]
@@ -7248,4 +7258,145 @@ fn bot_item_comment_box_cmd_v_dedup_multi_external_paths_and_remove(cx: &mut Tes
         }
     }
     std::fs::remove_dir_all(tmp_dir).ok();
+}
+
+#[gpui::test]
+fn all_eight_bot_runtimes_are_structured_zero_pty_and_switch_in_place_emitting_detach_event(
+    cx: &mut TestAppContext,
+) {
+    use krill_proto::bots::{
+        BotEngineMode, BotSessionKind, BotSessionLifecycle, FieldPatch, UpdateBotParams,
+    };
+
+    // 1. All 8 BOT_RUNTIMES report structured support and infer (Structured, AtRest) at pid=0.
+    assert_eq!(super::rpc::BOT_RUNTIMES.len(), 8);
+    for rt in super::rpc::BOT_RUNTIMES {
+        assert!(
+            super::rpc::supports_structured_engine_for_agent(rt.id),
+            "runtime {} must be structured zero-PTY",
+            rt.id
+        );
+        assert_eq!(
+            super::rpc::inferred_started_session_mode(rt.id, 0),
+            (BotEngineMode::Structured, BotSessionLifecycle::AtRest),
+            "runtime {} pid=0 must infer (Structured, AtRest)",
+            rt.id
+        );
+        let summary = BotSessionSummary {
+            session_id: SessionId(1),
+            bot_id: BotId::new("b-all").unwrap(),
+            link_id: None,
+            pid: 0,
+            live: false,
+            working: false,
+            label: "Home".into(),
+            created_at_ms: 1,
+            kind: BotSessionKind::Home,
+            last_error: None,
+            last_message: None,
+            last_activity_at_ms: 0,
+            engine_mode: BotEngineMode::Pty,
+            lifecycle: BotSessionLifecycle::AtRest,
+            active_agent_id: Some(rt.id.to_owned()),
+            staged_agent_id: None,
+        };
+        assert!(
+            super::rpc::is_structured_bot_session(Some(&summary), None),
+            "AtRest session on {} must be recognized as structured",
+            rt.id
+        );
+    }
+
+    // 2. Switching across all 8 providers via patch_bot emits BotProviderSwitching proactively,
+    //    never invokes RestartBotSession, preserves sessions, and transitions to (Structured, AtRest).
+    let mut mock = MockState::default();
+    let mut bot = sample_bot("zero-pty-bot", "Zero PTY Bot");
+    bot.agent_id = "claude".to_owned();
+    let bid = bot.id.clone();
+    let created = bot.created_at_ms;
+    mock.bots.push(bot);
+    mock.sessions.push(BotSessionSummary {
+        session_id: SessionId(901),
+        bot_id: bid.clone(),
+        link_id: None,
+        pid: 4444,
+        live: true,
+        working: false,
+        label: "Home".to_owned(),
+        created_at_ms: created + 10,
+        kind: BotSessionKind::Home,
+        last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
+        engine_mode: BotEngineMode::Pty,
+        lifecycle: BotSessionLifecycle::Live,
+        active_agent_id: Some("claude".to_owned()),
+        staged_agent_id: None,
+    });
+
+    let state = Arc::new(Mutex::new(mock));
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+    });
+    let rpc = make_mock_rpc(state.clone());
+    let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+    let switching_events: Arc<Mutex<Vec<super::BotProviderSwitching>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let switching_sink = switching_events.clone();
+    vcx.update(|_, cx| {
+        cx.subscribe(&view, move |_, ev: &super::BotProviderSwitching, _| {
+            switching_sink.lock().unwrap().push(ev.clone());
+        })
+        .detach();
+    });
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.show_in_panel(&bid, DetailTab::Settings, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    for target in [
+        "agy", "opencode", "cursor", "pi", "omp", "grok", "codex", "claude",
+    ] {
+        let params = UpdateBotParams {
+            agent_id: Some(target.to_owned()),
+            model: FieldPatch::Clear,
+            effort: FieldPatch::Clear,
+            ..super::settings_root::patch(&state.lock().unwrap().bots[0])
+        };
+        vcx.update(|_, cx| view.update(cx, |v, cx| v.patch_bot(params, cx)));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let v = view.read(cx);
+            let sessions = v.sessions_for_bot(&bid);
+            assert_eq!(
+                sessions.len(),
+                1,
+                "provider {target} switch must preserve session"
+            );
+            assert_eq!(sessions[0].session_id, SessionId(901));
+            assert_eq!(sessions[0].active_agent_id.as_deref(), Some(target));
+            assert_eq!(sessions[0].engine_mode, BotEngineMode::Structured);
+            assert_eq!(sessions[0].lifecycle, BotSessionLifecycle::AtRest);
+        });
+    }
+
+    assert_eq!(
+        switching_events.lock().unwrap().len(),
+        8,
+        "each provider switch must proactively emit BotProviderSwitching"
+    );
+    assert!(
+        !state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|r| matches!(r, BotRpcRequest::RestartBotSession { .. })),
+        "zero-PTY provider switches must never send RestartBotSession"
+    );
 }

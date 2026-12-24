@@ -39,8 +39,6 @@ pub(super) enum RuntimeChangeNotice {
     AgentSwitchedInPlace,
     /// Agent, model, or effort change was staged for the next turn because a turn is currently running.
     SwitchStaged,
-    /// Model or effort changed while a legacy PTY Home session is actively working; user can restart when ready.
-    ModelOrEffortPendingRestart,
     /// Model or effort changed and the idle legacy PTY Home session was restarted with `--resume`.
     SessionRestarted,
     /// Linked project changed, resetting the active bot session.
@@ -731,6 +729,16 @@ impl View {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
+        let switching_provider = params.agent_id.as_deref().is_some_and(|next| {
+            let next_canon = krill_proto::agent::canonical_id(next);
+            prev_agent.as_deref().is_some_and(|prev| prev != next_canon)
+        });
+        if switching_provider {
+            cx.emit(super::BotProviderSwitching {
+                host: req_host.clone(),
+                bot_id: bot_id_check.clone(),
+            });
+        }
         let save_tok = self.settings.begin_save();
         self.error = None;
         self.notice = None;
@@ -785,6 +793,8 @@ impl View {
                         } else if provider_changed {
                             let next_agent =
                                 krill_proto::agent::canonical_id(&updated.agent_id).to_owned();
+                            let structured =
+                                super::rpc::supports_structured_engine_for_agent(&next_agent);
                             for sess in &mut this.bot_sessions {
                                 if sess.bot_id == updated.id {
                                     if sess.working {
@@ -792,6 +802,16 @@ impl View {
                                     } else {
                                         sess.active_agent_id = Some(next_agent.clone());
                                         sess.staged_agent_id = None;
+                                        if structured
+                                            && sess.lifecycle
+                                                != krill_proto::bots::BotSessionLifecycle::Closed
+                                        {
+                                            sess.engine_mode =
+                                                krill_proto::bots::BotEngineMode::Structured;
+                                            sess.lifecycle =
+                                                krill_proto::bots::BotSessionLifecycle::AtRest;
+                                            sess.pid = 0;
+                                        }
                                     }
                                 }
                             }
