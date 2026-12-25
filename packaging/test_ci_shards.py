@@ -5,7 +5,15 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from ci_shards import HELPER_BINS, SHARDS, build_commands, verify, workspace_packages
+from ci_shards import (
+    HELPER_BINS,
+    ROOT,
+    SHARDS,
+    UNIFIED_FEATURE_TEST,
+    build_commands,
+    verify,
+    workspace_packages,
+)
 
 
 class ShardTests(unittest.TestCase):
@@ -45,9 +53,15 @@ class ShardTests(unittest.TestCase):
             self.assertEqual(len(cmds), 2)
             build_cmd, nextest_cmd = cmds
             if shard == "gui":
+                # A test target keeps dev-dependency features on, so nextest reuses this build.
                 self.assertEqual(
                     build_cmd,
-                    ["cargo", "build", "--profile", "test", "--locked", "--workspace", "--bins"],
+                    ["cargo", "build", "--profile", "test", "--locked", "--workspace"]
+                    + [arg for name in HELPER_BINS["gui"] for arg in ("--bin", name)]
+                    + ["--test", UNIFIED_FEATURE_TEST],
+                )
+                self.assertTrue(
+                    (ROOT / "crates/krill-app/tests" / f"{UNIFIED_FEATURE_TEST}.rs").is_file()
                 )
             else:
                 self.assertEqual(
