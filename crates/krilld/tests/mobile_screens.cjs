@@ -3594,7 +3594,7 @@ async function v0334MobileFixesRegressions(){
  const idxNonSess=css.indexOf('body:not([data-screen=session]) #notice');
  const idxTabBar=css.indexOf('body:has(.tab-bar) #notice{bottom:calc(76px');
  const idxWsTab=css.indexOf('body:has(.workspace-bottom-bar):has(.tab-bar) #notice{bottom:calc(144px');
- const idxComposer=css.indexOf('body:has(.chat-composer) #notice{bottom:min(calc(100svh - 120px),calc(var(--chat-float-bottom,var(--chat-composer-h,110px))');
+ const idxComposer=css.indexOf('body:has(.chat-composer) #notice{bottom:min(calc(var(--vv-height,100svh) - 120px),calc(var(--chat-float-bottom,var(--chat-composer-h,110px))');
  assert(idxNonSess>0&&idxTabBar>idxNonSess&&idxWsTab>idxTabBar&&idxComposer>idxWsTab,'MOB-06/LIVE-03: ordered :has() #notice rules clear tab bar, workspace bar, and composer');
  assert(/\.chat-model-sheet\{[^}]*bottom:\s*var\(--keyboard-inset,0px\)/.test(css)&&/\.chat-model-sheet\{[^}]*var\(--keyboard-inset,0px\)/.test(css),'MOB-07: .chat-model-sheet offsets bottom and max-height for virtual keyboard');
  assert(css.includes('.scanner-frame{')&&css.includes('border:2px solid var(--on-accent)')&&css.includes('.scanner-close{position:absolute;top:calc(8px + env(safe-area-inset-top));right:12px;background:rgb(0 0 0 / 45%);color:var(--on-accent)}')&&css.includes('.scanner:not(.photo-only) .scanner-link{color:var(--on-accent);'),'MOB-08: live scanner controls use invariant white --on-accent');
@@ -4780,7 +4780,8 @@ async function uiMobileAuditRegressions(){
   ]){
    assert(cssSrc.includes(rule),`Bug 8/7 CSS contract: ${rule}`);
   }
-  assert(termSrc.includes('.agents-search-bar'),'Bug 8: MkKeyboard scroll reset covers .agents-search-bar');
+  assert(appSrc.includes('.agents-search-bar'),'Bug 8: MkKeyboard scroll reset covers .agents-search-bar');
+  const mkKbSrc=appSrc.slice(appSrc.indexOf('globalThis.MkKeyboard='),appSrc.indexOf('\n(()=>{'));
   // Exercise real MkKeyboard.measure when focus is inside .agents-search-bar with iOS keyboard open.
   let scrolledTo=null;
   const vvListeners={};
@@ -4797,7 +4798,7 @@ async function uiMobileAuditRegressions(){
    KrillMobile:{},MkCrypto:{},TextDecoder,TextEncoder,Uint8Array,
   });
   kbBox.globalThis=kbBox;
-  vm.runInContext(termSrc,kbBox);
+  vm.runInContext(mkKbSrc,kbBox);
   vvListeners.resize?.();
   assert.deepEqual(scrolledTo,[0,0],'Bug 8: MkKeyboard resets iOS viewport pan when .agents-search-bar input is focused');
  }
@@ -7555,7 +7556,8 @@ async function v0522MobileSweepRegressions(){
   fMulti.abort.abort();
 
   // 1e. Multi-host cold-boot #/session/99 waits for connecting Host B instead of failing Session not found.
-  const snapLine=appSrc.split('\n').slice(169,173).join('\n');
+  const appAllLines=appSrc.split('\n'),snapIdx=appAllLines.findIndex(l=>l.includes('function snapshot('));
+  const snapLine=appAllLines.slice(snapIdx,snapIdx+4).join('\n');
   const rxLine=appSrc.split('\n').find(l=>l.includes('function receiveEntry()'));
   const went=[],errs=[],actLog=[];
   const entryA={id:'hA',transport:{},snapshot:{sessions:[]},cached:false,connection:{phase:'ready'}};
@@ -7987,5 +7989,134 @@ async function v0523MobileUxAnd8ProviderRegressions(){
  }
  console.log('PASS v0523MobileUxAnd8ProviderRegressions: iPad sidebar empty workspace nav, 8-provider zero-PTY Bot Settings switch without sheet close/restart, ko i18n');
 }
-async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();await imageViewerRegressions();await wave2bRegressions();await structuredBotsV0520Regressions();await webPushV0521Regressions();await v0522MobileSweepRegressions();await v0523MobileUxAnd8ProviderRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
+async function orcaParityMobileBotsAuditRegressions(){
+ // 1. #230-3 & #229-16: Bot Group Chat single header, horizontal thread/mention strips, keyed DOM reuse, full renderRichText, in_progress dots, copy btn, jump FAB, @mention autocomplete, optimistic send.
+ {
+  const botsList=[
+   {id:'b1',name:'Krill Bot',slug:'krill',agent_id:'claude',paused:false},
+   {id:'b2',name:'Ops Monitor',slug:'ops',agent_id:'codex',paused:false},
+  ];
+  let msgs=[
+   {message_id:'g1',sender_id:'owner',sender_name:'owner',body:'Deploy check',created_at_ms:1000},
+   {message_id:'g2',sender_id:'b1',sender_name:'Krill Bot',body:'```js\nconsole.log(1)\n```',created_at_ms:2000,in_progress:true},
+  ];
+  let sendDef=null;
+  const f=fixture('bots',{
+   route:{groupId:'grp1'},
+   state:{snapshot:{capabilities:{bots:true,bots_bundle:true},bots:{rev:'r1'}}},
+   rpc:async req=>{
+    if(req.action==='bots.hub')return {bots:botsList,items:[],requests:[],statuses:[],groups:[{id:'grp1',name:'Core Team',bot_ids:['b1','b2']}],sessions:[],etag:'eg1'};
+    if(req.action==='bots.groups.read')return {group:{group:{id:'grp1',name:'Core Team',bot_ids:['b1','b2']},messages:msgs.slice(),threads:[{thread_id:'t1',title:'Main thread'}],active_thread_id:'t1',has_earlier:false,active_run:true}};
+    if(req.action==='bots.groups.send'){
+     sendDef=deferred();
+     await sendDef.promise;
+     msgs=[...msgs,{message_id:'g3',sender_id:'owner',sender_name:'owner',body:req.text,created_at_ms:3000}];
+     return {ok:true,dispatched_bots:['b1']};
+    }
+    return {};
+   },
+  });
+  // Attach real renderRichText from chat.js so code copy/wrap rendering is exercised end-to-end
+  const chatBox={KrillMobile:{},document:f.doc,navigator:{},AbortController,Date,console,setTimeout,clearTimeout,setInterval,clearInterval,localStorage:{getItem:()=>null,setItem(){}},Event,URL};
+  vm.createContext(chatBox);
+  vm.runInContext(fs.readFileSync(path.join(__dirname,'../src/mobile/assets/screens/chat.js'),'utf8'),chatBox);
+  f.M.chat=chatBox.KrillMobile.chat;
+  await f.flush();
+  // Single compact header: outer Bots page-header is hidden when group view is open
+  assert.equal(f.find('.title-header').hidden,true,'#230-3: outer Bots header hidden when Group Chat is open');
+  assert(f.find('.bot-group-threads'),'#230-3: compact horizontal thread strip class applied');
+  assert(f.find('.bot-group-mentions'),'#230-3: compact horizontal mentions strip class applied');
+  const msgBox=f.find('.bot-group-messages');
+  const firstNode=msgBox.children[0];
+  const inProgNode=msgBox.children[1];
+  assert.equal(inProgNode.dataset.inProgress,'true','#230-3: in_progress message carries data-in-progress=true');
+  assert(inProgNode.descendants().some(n=>n.className==='bot-group-working-dots'),'#230-3: in_progress message renders animated working dots');
+  assert(inProgNode.descendants().some(n=>n.className==='chat-code-copy')&&inProgNode.descendants().some(n=>n.className==='chat-code-wrap-btn'),'#229-16: group messages pass renderCodeCopy & renderCodeWrap to renderRichText');
+  assert(firstNode.descendants().some(n=>String(n.className).includes('bot-group-msg-copy')),'#229-16: completed group messages expose per-message Copy button');
+  // @mention autocomplete popup
+  const ta=f.find('.bot-group-input');
+  assert.equal(ta.rows,1,'#229-16: group textarea uses auto-growing rows=1');
+  ta.value='hi @op';ta.selectionStart=6;ta.dispatchEvent(new Event('input'));
+  const popup=f.find('.bot-group-mention-popup');
+  assert.equal(popup.hidden,false,'#229-16: typing @op opens @mention autocomplete popup');
+  assert(popup.textContent.includes('@Ops Monitor'),'#229-16: @mention popup matches Ops Monitor');
+  popup.children[0].action();
+  assert.equal(ta.value,'hi @Ops Monitor ','#229-16: picking @mention inserts handle cleanly');
+  assert.equal(popup.hidden,true,'#229-16: @mention popup closes after selection');
+  // Optimistic send + keyed DOM reuse across poll
+  const sendBtn=f.find('.bot-group-send-btn');
+  const sendP=sendBtn.action();
+  await Promise.resolve();
+  assert(msgBox.children.some(n=>String(n.className).includes('is-optimistic')),'#229-16: optimistic owner bubble appears immediately on group send');
+  assert.equal(msgBox.children[0],firstNode,'#229-16: keyed DOM reuse preserves existing message node when new bubble appends');
+  sendDef.resolve();
+  await sendP;await f.flush();
+  assert(!msgBox.children.some(n=>String(n.className).includes('is-optimistic')),'#229-16: optimistic bubble replaced cleanly after server response');
+  assert.equal(msgBox.children[0],firstNode,'#229-16: keyed DOM reuse preserves existing node after server poll');
+  f.abort.abort();
+ }
+
+ // 2. #230-9 + #230-17 + #230-4: Empty Bot Home unified composer, no duplicate ← Items in settings drawer, Search messages in More menu, no duplicate offline hint in Bot Detail.
+ {
+  const bObj={id:'b-ops',name:'Ops Monitor',agent_id:'claude',model:'claude-sonnet-4-6',effort:'high',description:'Watches CI',paused:false};
+  const f=fixture('bots',{
+   route:{botId:'b-ops'},
+   state:{connection:{phase:'ready'},snapshot:{capabilities:{bots:true,bots_bundle:true}}},
+   rpc:async req=>{
+    if(req.action==='bots.workspace')return {bot:bObj,bots:[bObj],items:[],statuses:[],suggestions:[],requests:[],sessions:[],etag:'eo1'};
+    return {};
+   },
+  });
+  await f.flush();
+  const emptyForm=f.find('.bot-first-chat-form');
+  assert(emptyForm,'#230-9: empty bot home renders .bot-first-chat-form');
+  assert(emptyForm.querySelector('.chat-composer-box'),'#230-9: empty bot home uses unified .chat-composer-box');
+  assert(emptyForm.querySelector('.chat-input')&&emptyForm.querySelector('.chat-input').rows===1,'#230-9: empty bot home uses auto-growing .chat-input');
+  assert(emptyForm.querySelector('.bot-first-chat-send'),'#230-9: empty bot home uses circular send button');
+  assert(emptyForm.textContent.includes('Sonnet 4.6'),'#230-9: empty bot home displays configured model pill');
+  // Disconnected Bot Detail omits duplicate unclickable bots-offline-hint (since #connection-banner is shown)
+  f.state.connection={phase:'disconnected'};
+  f.view.update();
+  assert(!f.find('.bots-offline-hint'),'#230-4: disconnected Bot Detail omits duplicate unclickable offline hint');
+  // Bot Settings drawer omits duplicate ← Items button
+  f.state.connection={phase:'ready'};f.view.update();
+  await f.find('.bot-panel-btn').action();
+  const pBody=f.ctx.el('div');
+  f.sheets.at(-1)[3](pBody,new AbortController().signal);
+  await pBody.descendants().find(n=>n.dataset?.botTab==='settings').action();
+  assert(!pBody.descendants().some(n=>String(n.className||'').includes('bot-settings-back')),'#230-17: settings drawer omits duplicate ← Items back button');
+  f.abort.abort();
+
+  // Bot More menu includes Search messages when chatHandle.openSearch is available
+  let searched=0;
+  const fLive=fixture('bots',{
+   route:{botId:'b-ops'},
+   state:{connection:{phase:'ready'},snapshot:{capabilities:{bots:true,bots_bundle:true}}},
+   rpc:async req=>{
+    if(req.action==='bots.workspace')return {bot:bObj,bots:[bObj],items:[],statuses:[],suggestions:[],requests:[],sessions:[{session_id:42,bot_id:'b-ops',pid:0,live:true,kind:'home',label:'Home',engine_mode:'structured',lifecycle:'at_rest'}],etag:'eo2'};
+    return {};
+   },
+  });
+  fLive.M.chat={mount:(node)=>{node.append(fLive.ctx.el('div','c','chat-view'));return {setVisible(){},update(){},setQuestion(){},openSearch(){searched++;},unmount(){}};}};
+  await fLive.flush();
+  await fLive.find('.bot-more-btn').action();
+  const searchAct=fLive.sheets.at(-1)[1].find(a=>a.label==='Search messages');
+  assert(searchAct,'#230-1: Bot More menu exposes Search messages');
+  searchAct.action();
+  assert.equal(searched,1,'#230-1: Search messages invokes chatHandle.openSearch()');
+  fLive.abort.abort();
+ }
+
+ // 3. #230-4 + #229-8 + #229-9(d) + #229-15: app.js connection banner visible on bot subpages, hoisted MkKeyboard, pointerdown keepFocus, terminal.js lightbox pinch exclusion.
+ {
+  const appSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/app.js'),'utf8');
+  const termSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/terminal.js'),'utf8');
+  assert(appSrc.includes('!activeRouteSubpage'),'#230-4: app.js showConnection only suppresses banner on main tab hubs, keeping it visible on bot chat/group subpages');
+  assert(appSrc.includes('globalThis.MkKeyboard')&&appSrc.includes('--vv-height')&&appSrc.includes("'pointerdown'"),'#229-8/#229-9: MkKeyboard hoisted in app.js with --vv-height and pointerdown keepFocus');
+  assert(appSrc.includes('openImageViewer,writeClipboardText,isImeEnter'),'#229-15: app.js shares writeClipboardText and isImeEnter for LAN HTTP copy and IME');
+  assert(termSrc.includes('.image-viewer-dialog'),'#229-15: terminal.js excludes .image-viewer-dialog from document pinch capture');
+ }
+ console.log('PASS orcaParityMobileBotsAuditRegressions: Group Chat overhaul, Empty Bot composer, #connection-banner on subpages, More Search, no duplicate drawer back, hoisted MkKeyboard & lightbox pinch guard');
+}
+async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();await imageViewerRegressions();await wave2bRegressions();await structuredBotsV0520Regressions();await webPushV0521Regressions();await orcaParityMobileBotsAuditRegressions();await v0522MobileSweepRegressions();await v0523MobileUxAnd8ProviderRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};

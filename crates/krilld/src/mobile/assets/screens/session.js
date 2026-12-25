@@ -1344,9 +1344,17 @@
     function actions(target) {
       target = state.sessions.get(target.id);
       if (!target) return;
+      const narrowSearch =
+        viewMode === "chat" &&
+        typeof chatHandle?.openSearch === "function" &&
+        typeof globalThis.matchMedia === "function" &&
+        globalThis.matchMedia("(max-width: 430px)")?.matches;
       const entries = [
         ...(target.id === activeSession().id
           ? [
+              ...(narrowSearch
+                ? [{ label: t("Search messages"), action: () => chatHandle.openSearch() }]
+                : []),
               { label: t("Quick actions"), action: quickActions },
               ...(viewMode === "term"
                 ? [{ label: t("Select text"), action: screenText }]

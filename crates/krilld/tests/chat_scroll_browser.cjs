@@ -346,7 +346,65 @@ async function main(){
   assert(Math.abs(teleportCheck.c2Top-teleportCheck.midTop)<=1&&!teleportCheck.c2JumpHidden,`Chromium C2 failed: ${JSON.stringify(teleportCheck)}`);
   assert(!teleportCheck.afterShrinkJumpHidden&&!teleportCheck.c3JumpHidden&&teleportCheck.c3Gap>10,`Chromium C3 shrink-clamp failed: ${JSON.stringify(teleportCheck)}`);
   assert(teleportCheck.relDelta<=1,`Chromium C4 feed-relative readerAnchor failed: delta=${teleportCheck.relDelta}`);
-  console.log('PASS Chromium 390x844 & 320x844 chat prefetch, automatic pagination, no manual earlier button, bots/agents 64px scroll layout, Orca parity (no jobs strip / action cards / next chips / parallel turns), stable reader anchor, trusted touch, dictation stability, immediate scroll-to-bottom on submit, bulk work-process toggle, and C1-C4 scroll-teleport guards');
+  // Orca-parity live Chromium layout checks: #230-1 composer zero-collision at 320x568 & uncapped at 1024x768, #230-11 single-row search + <mark> highlight, #230-14 blocked dot mask.
+  await browser('set','viewport','320','568');
+  const orcaNarrow=await evaluate(`
+   const waitFrames=()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+   const app=document.getElementById("mobile-app");
+   app.replaceChildren();
+   const screen=el("section",undefined,"session screen");
+   const mainEl=el("main");mainEl.style.cssText="flex:1;min-height:0;display:flex;flex-direction:column";
+   screen.append(mainEl);app.append(screen);
+   const sess={id:91,agent:"claude",state:"Done",cwd:"/work",groupKey:"g91",pid:0};
+   state.sessions.set(91,sess);
+   state.snapshot={capabilities:{chat_tail:true,composer_models:true,command_catalog:true,bots_structured:true}};
+   ctx.rpc=async q=>{
+    if(q.action==="chat_poll")return {generation:"go1",agent:"claude",bound:true,page_start:0,next_offset:2,engine_mode:"structured",lifecycle:"at_rest",working:false,items:[
+     {id:"o1",kind:"user",text:"https://example.com/v0.5.23입니다."},
+     {id:"o2",kind:"assistant",text:"여기에 테이블 검색 대상이 있습니다."},
+    ]};
+    if(q.action==="chat_composer")return {supported:true,agent:"claude",model:"claude-sonnet-4-6",effort:"high",context:{percent:42}};
+    return {};
+   };
+   window.orcaHandle=KrillMobile.chat.mount(mainEl,{
+    ctx,sessionId:91,botSession:true,botId:"b91",
+    getBotModel:()=>({agent:"claude",model:"claude-sonnet-4-6",label:"Sonnet 4.6",effort:"high"}),
+    getBotAgents:()=>[{id:"claude",name:"Claude Code",current:true},{id:"codex",name:"Codex",current:false}],
+   });
+   await new Promise(r=>setTimeout(r,80));await waitFrames();
+   const searchBtn=mainEl.querySelector(".chat-search-toggle");
+   const pill=mainEl.querySelector(".composer-pill");
+   const agentPill=mainEl.querySelector(".composer-agent-pill");
+   const pr=pill.getBoundingClientRect(),ar=agentPill.getBoundingClientRect();
+   const searchDisplay=getComputedStyle(searchBtn).display;
+   window.orcaHandle.openSearch();await waitFrames();
+   const sBar=mainEl.querySelector(".chat-search-bar");
+   const sIn=mainEl.querySelector(".chat-search-input");
+   sIn.value="테이블";sIn.dispatchEvent(new Event("input"));await waitFrames();
+   const sBarH=sBar.getBoundingClientRect().height;
+   const marks=[...mainEl.querySelectorAll("mark.chat-search-mark")].map(m=>({text:m.textContent,active:m.classList.contains("chat-search-mark-active")}));
+   window.orcaHandle.closeSearch();await waitFrames();
+   const marksAfter=mainEl.querySelectorAll("mark.chat-search-mark").length;
+   const blockedDot=el("span",undefined,"status-dot blocked");
+   mainEl.append(blockedDot);
+   const blockedMask=getComputedStyle(blockedDot).webkitMaskImage||getComputedStyle(blockedDot).maskImage;
+   return {searchDisplay,pillW:pr.width,pillR:pr.right,agentL:ar.left,agentW:ar.width,sBarH,marks,marksAfter,blockedMask};
+  `);
+  assert.equal(orcaNarrow.searchDisplay,'none',`#230-1: search toggle hidden at 320px (${JSON.stringify(orcaNarrow)})`);
+  assert(orcaNarrow.pillW>=44&&orcaNarrow.agentW>=40&&orcaNarrow.pillR<=orcaNarrow.agentL+0.5,`#230-1: 320px pills keep legible width without colliding (${JSON.stringify(orcaNarrow)})`);
+  assert(orcaNarrow.sBarH<=54,`#230-11: 320px search bar stays single-row (${orcaNarrow.sBarH}px)`);
+  assert(orcaNarrow.marks.length===1&&orcaNarrow.marks[0].text==='테이블'&&orcaNarrow.marks[0].active,`#230-11: live Chromium renders active inline <mark> (${JSON.stringify(orcaNarrow.marks)})`);
+  assert.equal(orcaNarrow.marksAfter,0,'#230-11: closing search cleans up <mark> in live Chromium');
+  assert.equal(orcaNarrow.blockedMask,'none',`#230-14: .status-dot.blocked has no ? SVG mask (${orcaNarrow.blockedMask})`);
+  await browser('set','viewport','1024','768');
+  const orcaWide=await evaluate(`
+   const agentPill=document.querySelector(".composer-agent-pill");
+   const maxW=getComputedStyle(agentPill).maxWidth;
+   window.orcaHandle?.unmount?.();
+   return {maxW};
+  `);
+  assert.equal(orcaWide.maxW,'none',`#230-1: 1024px lifts 112px max-width cap on agent pill (${orcaWide.maxW})`);
+  console.log('PASS Chromium 390x844, 320x568 & 1024x768 chat prefetch, automatic pagination, no manual earlier button, bots/agents 64px scroll layout, Orca parity, stable reader anchor, trusted touch, dictation stability, immediate scroll-to-bottom on submit, bulk work-process toggle, C1-C4 scroll-teleport guards, 320px/1024px composer non-collision, single-row search <mark> highlight & blocked dot mask');
  }finally{for(const p of pending.values()){clearTimeout(p.timer);p.reject(Error('CDP closed'));}socket?.close();await browser('close').catch(()=>{});await new Promise(resolve=>server.close(resolve));}
 }
 main().catch(error=>{console.error(error);process.exitCode=1;});
