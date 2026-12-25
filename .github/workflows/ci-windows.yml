@@ -108,7 +108,8 @@ jobs:
         with:
           toolchain: "1.98"
 
-      # dev 대상 PR·dev push는 fxc 셰이더·release 경로 검증을 유지하면서 LTO=off·codegen-units=16으로 단축한다.
+      # dev 대상 PR·dev push는 fxc 셰이더·release 경로(debug_assertions 꺼짐) 컴파일·링크만 확인하고 실행 파일은
+      # 쓰지 않으므로 LTO=off·codegen-units=16·opt-level=0으로 단축한다(release.yml audit-windows와 같은 방식).
       # main·release/** push 및 기타 이벤트는 Cargo.toml의 풀 프로필(lto=thin, codegen-units=16)로 검증한다.
       - name: Configure release build profile
         id: profile
@@ -118,9 +119,12 @@ jobs:
         run: |
           if [ "$FAST_RELEASE" = "true" ]; then
             echo "cache_key=ci-windows-release-fast" >> "$GITHUB_OUTPUT"
-            echo "CARGO_PROFILE_RELEASE_LTO=off" >> "$GITHUB_ENV"
-            echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16" >> "$GITHUB_ENV"
-            echo "Using fast release profile (LTO=off, codegen-units=16) for dev/PR validation."
+            {
+              echo "CARGO_PROFILE_RELEASE_LTO=off"
+              echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16"
+              echo "CARGO_PROFILE_RELEASE_OPT_LEVEL=0"
+            } >> "$GITHUB_ENV"
+            echo "Using fast release profile (LTO=off, codegen-units=16, opt-level=0) for dev/PR validation."
           else
             echo "cache_key=ci-windows-release-full" >> "$GITHUB_OUTPUT"
             echo "Using full release profile (Cargo.toml: lto=thin, codegen-units=16)."
