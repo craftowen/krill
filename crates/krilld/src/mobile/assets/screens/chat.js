@@ -159,26 +159,31 @@ parent.append(el("span", text));
 return;
 }
 const tokens =
-/\\([\\`*_~[\]])|(`+)(.*?)\2(?!`)|(\*\*|__|~~|\*)(?=\S)(.+?\S|\S)\4|(?<![A-Za-z0-9_])_(?=\S)(.+?\S|\S)_(?![A-Za-z0-9_])|!\[([^\]\n]*)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|(file:\/\/[^\s<>)\]]+)|<(https?:\/\/[^\s<>]+)>|(https?:\/\/[^\s<>"'`\u3000-\u303f\uff00-\uffef]+)/gi;
+/\\([\\`*_~[\]])|(`+)(.*?)\2(?!`)|(\*\*\*|___)(?=\S)(.+?\S|\S)\4|(\*\*|__|~~)(?=\S)(.+?\S|\S)\6|(?<![A-Za-z0-9])\*(?=\S)(?!\*)(.+?\S|\S)\*(?![A-Za-z0-9])|(?<![A-Za-z0-9_])_(?=\S)(.+?\S|\S)_(?![A-Za-z0-9_])|!\[([^\]\n]*)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|(file:\/\/[^\s<>)\]]+)|<(https?:\/\/[^\s<>]+)>|(https?:\/\/[^\s<>"'`\u1100-\u11ff\u3130-\u318f\uac00-\ud7af\u3000-\u303f\uff00-\uffef]+)/gi;
 let end = 0;
 for (const match of text.matchAll(tokens)) {
 if (match.index > end)
 parent.append(el("span", text.slice(end, match.index)));
-const [, escaped, ticks, code, mark, body, ubody, imgAlt, imgSrc, label, href, bareFile, angleUrl, bareUrl] = match;
+const [, escaped, ticks, code, biMark, biBody, mark, body, starBody, ubody, imgAlt, imgSrc, label, href, bareFile, angleUrl, bareUrl] = match;
 let trailing = "";
 if (escaped) parent.append(el("span", escaped));
 else if (ticks) parent.append(el("code", code, "chat-inline-code"));
-else if (mark || ubody !== undefined) {
+else if (biMark) {
+const strong = el("strong"), em = el("em");
+renderInline(el, em, biBody, depth + 1, richOpts);
+strong.append(em);
+parent.append(strong);
+} else if (mark || starBody !== undefined || ubody !== undefined) {
 const tag =
 mark === "~~" ? "del" : mark === "**" || mark === "__" ? "strong" : "em",
 node = el(tag);
-renderInline(el, node, ubody ?? body, depth + 1, richOpts);
+renderInline(el, node, ubody ?? starBody ?? body, depth + 1, richOpts);
 parent.append(node);
 } else if (imgSrc !== undefined) {
 if (isLocalImgSrc(imgSrc)) {
 parent.append(makeImageTrigger(el, imgSrc, imgAlt, richOpts));
 } else if (/^https?:\/\//i.test(imgSrc)) {
-const node = el("a");
+const node = el("a", undefined, "chat-link");
 node.setAttribute("href", imgSrc);
 node.setAttribute("target", "_blank");
 node.setAttribute("rel", "noopener noreferrer");
@@ -233,7 +238,7 @@ if (trailing) parent.append(el("span", trailing));
 parent.append(el("span", match[0]));
 }
 } else if (/^(https?:\/\/|mailto:)/i.test(href)) {
-const node = el("a");
+const node = el("a", undefined, "chat-link");
 node.setAttribute("href", href);
 node.setAttribute("target", "_blank");
 node.setAttribute("rel", "noopener noreferrer");
@@ -448,11 +453,22 @@ const token = String(info || "")
 if (!token) return "Code";
 return CODE_LANG_LABELS.get(token.toLowerCase()) || token;
 }
-function fenceLine(line) {
-const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+function fenceLine(line, allowIndented = false) {
+const match = allowIndented
+? /^(\s*)(`{3,}|~{3,})(.*)$/.exec(line)
+: /^( {0,3})(`{3,}|~{3,})(.*)$/.exec(line);
 return match
-? { char: match[1][0], length: match[1].length, info: match[2] }
+? { indent: match[1].replace(/\t/g, "  ").length, char: match[2][0], length: match[2].length, info: match[3] }
 : null;
+}
+function isInsideBufferedList(buffer) {
+for (let i = buffer.length - 1; i >= 0; i--) {
+const l = buffer[i];
+if (!l.trim()) return false;
+if (/^\s*(?:[-*+]|[0-9]+[.)])\s+/.test(l)) return true;
+if (!/^\s+/.test(l)) return false;
+}
+return false;
 }
 function parseRichBlocks(text) {
 const raw = String(text || "").replace(/\r\n?/g, "\n"),
@@ -480,7 +496,10 @@ buffer = [];
 opening = null;
 continue;
 }
-} else if (fence.char !== "`" || !fence.info.includes("`")) {
+} else if (
+(fence.char !== "`" || !fence.info.includes("`")) &&
+!(fence.indent > 0 && isInsideBufferedList(buffer))
+) {
 if (buffer.length) {
 out.push({ kind: "prose", text: buffer.join("\n") });
 buffer = [];
@@ -605,14 +624,43 @@ const KNOWN_CHAT_KINDS = new Set([
 "permission",
 "bot_decision_answer",
 ]);
-function renderRichText(el, text, richOpts) {
+function renderRichText(el, text, richOpts, mdDepth = 0) {
 const translate = richOpts?.t || ((s) => s),
 wrap = el("div", undefined, "chat-md"),
 blocks = parseRichBlocks(text);
+let nextBlockIndex = blocks.reduce((m, b) => Math.max(m, typeof b.blockIndex === "number" ? b.blockIndex + 1 : 0), 0);
 const rich = (tag, value, cls) => {
 const node = el(tag, undefined, cls);
 renderInline(el, node, value, 0, richOpts);
 return node;
+};
+const buildCodeBlock = (block) => {
+const codeWrap = el("div", undefined, "chat-code-wrap"),
+head = el("div", undefined, "chat-code-head"),
+langEl = el(
+"span",
+block.lang === "Code" || block.lang === "Plain text"
+? translate(block.lang)
+: block.lang,
+"chat-code-lang",
+),
+actions = el("div", undefined, "chat-code-actions"),
+pre = el("pre", undefined, "chat-code"),
+codeEl = el("code");
+if (richOpts?.streaming) codeEl.textContent = String(block.code ?? "");
+else highlightCode(el, codeEl, block.code, block.lang);
+pre.append(codeEl);
+if (richOpts?.renderCodeWrap) {
+const wrapBtn = richOpts.renderCodeWrap(block, pre);
+if (wrapBtn) actions.append(wrapBtn);
+}
+if (richOpts?.renderCodeCopy) {
+const copyBtn = richOpts.renderCodeCopy(block);
+if (copyBtn) actions.append(copyBtn);
+}
+head.append(langEl, actions);
+codeWrap.append(head, pre);
+return codeWrap;
 };
 const cells = (line) => {
 const trimmed = line.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "");
@@ -628,45 +676,34 @@ cur += ch;
 out.push(cur.trim());
 return out;
 };
-const tableLine = (line) => /^\s*\|.*\|\s*$/.test(line),
-separator = (line) => cells(line).every((s) => /^:?-{1,}:?$/.test(s)),
+const hasUnescapedPipe = (line) => {
+let inCode = false;
+for (let i = 0; i < line.length; i++) {
+const ch = line[i];
+if (ch === "\\" && !inCode) { i++; continue; }
+if (ch === "`") { inCode = !inCode; continue; }
+if (ch === "|" && !inCode) return true;
+}
+return false;
+};
+const tableLine = (line) => Boolean(line && line.trim() && hasUnescapedPipe(line)),
+separator = (line) => {
+if (!tableLine(line)) return false;
+const cs = cells(line);
+return cs.length > 0 && cs.every((s) => /^:?-{1,}:?$/.test(s)) && (cs.length > 1 || /^\s*\|.*\|\s*$/.test(line));
+},
 hrLine = (line) =>
 /^(?: {0,3}(?:-[ \t]*){3,}| {0,3}(?:\*[ \t]*){3,}| {0,3}(?:_[ \t]*){3,})$/.test(
 line,
 );
 for (const block of blocks) {
 if (block.kind === "code") {
-const codeWrap = el("div", undefined, "chat-code-wrap"),
-head = el("div", undefined, "chat-code-head"),
-langEl = el(
-"span",
-block.lang === "Code" || block.lang === "Plain text"
-? translate(block.lang)
-: block.lang,
-"chat-code-lang",
-),
-actions = el("div", undefined, "chat-code-actions"),
-pre = el("pre", undefined, "chat-code"),
-codeEl = el("code");
-highlightCode(el, codeEl, block.code, block.lang);
-pre.append(codeEl);
-if (richOpts?.renderCodeWrap) {
-const wrapBtn = richOpts.renderCodeWrap(block, pre);
-if (wrapBtn) actions.append(wrapBtn);
-}
-if (richOpts?.renderCodeCopy) {
-const copyBtn = richOpts.renderCodeCopy(block);
-if (copyBtn) actions.append(copyBtn);
-}
-head.append(langEl, actions);
-codeWrap.append(head, pre);
-wrap.append(codeWrap);
+wrap.append(buildCodeBlock(block));
 continue;
 }
 const lines = block.text.split("\n"),
 listStack = [];
-let quote = null,
-para = [];
+let para = [];
 const flushPara = () => {
 if (!para.length) return;
 if (richOpts?.preserveLineBreaks && para.length > 1) {
@@ -687,28 +724,30 @@ trimmed = line.trim();
 if (!trimmed) {
 flushPara();
 listStack.length = 0;
-quote = null;
 continue;
 }
-if (tableLine(line)) {
+if (tableLine(line) && n + 1 < lines.length && separator(lines[n + 1])) {
 flushPara();
 listStack.length = 0;
-quote = null;
 const table = el("table", undefined, "chat-table"),
+thead = el("thead"),
+tbody = el("tbody"),
 scroll = el("div", undefined, "chat-table-wrap"),
-header = tableLine(lines[n + 1] || "") && separator(lines[n + 1]);
-let first = true;
+headRow = el("tr");
+for (const value of cells(line)) headRow.append(rich("th", value));
+thead.append(headRow);
+n += 2;
 while (n < lines.length && tableLine(lines[n])) {
-const row = el("tr");
 if (!separator(lines[n])) {
-for (const value of cells(lines[n]))
-row.append(rich(first && header ? "th" : "td", value));
-table.append(row);
-first = false;
+const row = el("tr");
+for (const value of cells(lines[n])) row.append(rich("td", value));
+tbody.append(row);
 }
 n++;
 }
 n--;
+table.append(thead);
+if (tbody.children?.length) table.append(tbody);
 scroll.append(table);
 wrap.append(scroll);
 continue;
@@ -716,7 +755,6 @@ continue;
 if (hrLine(line)) {
 flushPara();
 listStack.length = 0;
-quote = null;
 wrap.append(el("hr", undefined, "chat-hr"));
 continue;
 }
@@ -726,20 +764,29 @@ quoted = trimmed.match(/^>\s?(.*)$/);
 if (heading) {
 flushPara();
 listStack.length = 0;
-quote = null;
 const level = Math.min(6, heading[1].length + 1);
 wrap.append(rich("h" + level, heading[2], "chat-h"));
 } else if (quoted) {
 flushPara();
 listStack.length = 0;
-if (!quote) {
-quote = el("blockquote", undefined, "chat-quote");
-wrap.append(quote);
+const quoteLines = [];
+while (n < lines.length) {
+const qm = lines[n].trim().match(/^>\s?(.*)$/);
+if (!qm) break;
+quoteLines.push(qm[1]);
+n++;
 }
-quote.append(rich("p", quoted[1], "chat-p"));
+n--;
+const quote = el("blockquote", undefined, "chat-quote");
+if (mdDepth < 4) {
+const inner = renderRichText(el, quoteLines.join("\n"), richOpts, mdDepth + 1);
+quote.append(...Array.from(inner.children || []));
+} else {
+for (const ql of quoteLines) quote.append(rich("p", ql, "chat-p"));
+}
+wrap.append(quote);
 } else if (bullet) {
 flushPara();
-quote = null;
 const indent = bullet[1].replace(/\t/g, "  ").length,
 tag = bullet[3] ? "ol" : "ul";
 while (listStack.length && listStack[listStack.length - 1].indent > indent)
@@ -776,9 +823,37 @@ li = rich("li", bullet[4], "chat-li");
 }
 top.node.append(li);
 top.lastLi = li;
+} else if (listStack.length && /^\s+/.test(line)) {
+const top = listStack[listStack.length - 1],
+targetLi = top?.lastLi;
+const indFence = fenceLine(line, true);
+if (targetLi && indFence && (indFence.char !== "`" || !indFence.info.includes("`"))) {
+const codeLines = [];
+n++;
+while (n < lines.length) {
+const closeF = fenceLine(lines[n], true);
+if (closeF && closeF.char === indFence.char && closeF.length >= indFence.length && !closeF.info.trim()) break;
+codeLines.push(lines[n].replace(new RegExp(`^ {0,${indFence.indent}}`), ""));
+n++;
+}
+targetLi.append(
+buildCodeBlock({
+kind: "code",
+lang: fenceLang(indFence.info),
+code: codeLines.join("\n"),
+blockIndex: nextBlockIndex++,
+}),
+);
+} else if (targetLi) {
+const target = targetLi.className?.includes("chat-task-li") ? targetLi.children?.[1] || targetLi : targetLi;
+if (richOpts?.preserveLineBreaks) target.append(el("br"));
+else target.append(el("span", " "));
+renderInline(el, target, trimmed, 0, richOpts);
+} else {
+para.push(trimmed);
+}
 } else {
 listStack.length = 0;
-quote = null;
 para.push(trimmed);
 }
 }
@@ -921,11 +996,9 @@ rest = rest.slice(0, -BOT_QUIET_MARKER.length).trimEnd();
 }
 return rest.trim() ? rest : "";
 }
-function extractChatSuggestions(raw) {
+function stripChatSuggestions(raw) {
 const lines = String(raw || "").split(/\r?\n/);
 const kept = [];
-const chips = [];
-const seen = new Set();
 let inBlock = false;
 for (const line of lines) {
 const trimmed = line.trim();
@@ -934,38 +1007,35 @@ inBlock = true;
 continue;
 }
 if (inBlock) {
-if (/^```\s*$/.test(trimmed)) {
-inBlock = false;
+if (/^```\s*$/.test(trimmed)) inBlock = false;
 continue;
 }
-const item = trimmed.replace(/^[-*•]\s+/, "").trim();
-if (item && !seen.has(item.toLowerCase()) && chips.length < 3) {
-seen.add(item.toLowerCase());
-chips.push(item);
-}
-continue;
-}
-const htmlMatch = trimmed.match(/^<!--\s*suggestion\s*:\s*(.+?)\s*-->$/i);
-const brkMatch = !htmlMatch ? trimmed.match(/^\[suggestion\s*:\s*(.+?)\]$/i) : null;
-const found = htmlMatch?.[1] || brkMatch?.[1];
-if (found) {
-const val = found.trim();
-if (val && !seen.has(val.toLowerCase()) && chips.length < 3) {
-seen.add(val.toLowerCase());
-chips.push(val);
-}
-continue;
-}
+if (/^(?:<!--\s*suggestion\s*:\s*.+?\s*-->|\[suggestion\s*:\s*.+?\])$/i.test(trimmed)) continue;
 kept.push(line);
 }
-return { cleanText: kept.join("\n").trimEnd(), chips };
+return kept.join("\n").trimEnd();
 }
 function assistantDisplayText(item) {
 const raw = String(item?.text ?? "");
 if ((item?.kind || "assistant") !== "assistant") return raw;
 const stripped = stripQuietMarker(raw);
 const base = stripped === null ? raw : stripped;
-return extractChatSuggestions(base).cleanText;
+return stripChatSuggestions(base);
+}
+const READ_ONLY_TOOLS = /^(?:read|view|read_file|notebookread|grep|glob|websearch|webfetch|web_search|web_fetch|search_files|find_by_name|list_dir|ls)$/i;
+function isImeEnterEvent(e, endedAt = 0, composing = false) {
+if (typeof M.isImeEnter === "function") return M.isImeEnter(e, endedAt, composing);
+return Boolean(composing || e?.isComposing || e?.keyCode === 229 || (e?.key === "Enter" && endedAt > 0 && Date.now() - endedAt < 80));
+}
+function bindImeEnter(fieldEl, onEnter) {
+let comp = false, endedAt = 0;
+fieldEl.addEventListener("compositionstart", () => { comp = true; });
+fieldEl.addEventListener("compositionend", () => { comp = false; endedAt = Date.now(); });
+fieldEl.addEventListener("keydown", (ev) => {
+if (ev.key !== "Enter") { endedAt = 0; return; }
+if (isImeEnterEvent(ev, endedAt, comp)) return;
+onEnter(ev);
+});
 }
 function normEngineMode(v) {
 const s = String(v || "").trim().toLowerCase();
@@ -1255,10 +1325,32 @@ composer = el("form", undefined, "chat-composer");
 const statusRow = el("div", undefined, "chat-status-row"),
 statusLine = el("div", undefined, "chat-status"),
 statusBadge = el("span", t("Idle"), "badge"),
-statusText = el("span", "", "chat-live-text");
+statusText = el("span", "", "chat-live-text"),
+statusDismissBtn = button(
+t("Dismiss"),
+(e) => {
+e?.stopPropagation?.();
+entry.progress = null;
+entry.dismissedErr = statusText.textContent || "";
+delete statusLine.dataset.expanded;
+updateStatus();
+},
+"icon-button chat-status-dismiss",
+"close",
+);
+statusDismissBtn.type = "button";
+statusDismissBtn.hidden = true;
 statusLine.setAttribute("role", "status");
 statusLine.setAttribute("aria-live", "polite");
-statusLine.append(statusBadge, statusText);
+statusLine.addEventListener("click", (e) => {
+if (e?.target?.closest?.("button")) return;
+if (!statusLine.dataset.expandable) return;
+const next = statusLine.dataset.expanded !== "true";
+if (next) statusLine.dataset.expanded = "true";
+else delete statusLine.dataset.expanded;
+syncComposerHeight();
+});
+statusLine.append(statusBadge, statusText, statusDismissBtn);
 const history = el("div", undefined, "chat-actions chat-history");
 function returnToLatest(opts = {}) {
 if (!active()) return;
@@ -1281,9 +1373,13 @@ jumpBtn.hidden = true;
 const jumpGlyph = svgIcon("arrowDown");
 if (jumpGlyph) jumpBtn.replaceChildren(jumpGlyph);
 function syncJumpButton() {
-jumpBtn.hidden = !entry.items.length || (following && !entry.live);
+const blocked = Boolean(
+!suggestions.hidden ||
+((structuredPromptCard?.parentElement === feed || fallbackPermCard?.parentElement === feed) && following),
+);
+jumpBtn.hidden = blocked || !entry.items.length || (following && !entry.live);
 // New messages arrived below the reader: mark the jump button instead of moving them.
-jumpBtn.dataset.unread = String(!jumpBtn.hidden && !following && Boolean(entry.unreadFromId));
+jumpBtn.dataset.unread = String(!jumpBtn.hidden && !following && Boolean(entry.unreadFromId || entry.streamingUnread));
 }
 const processToggleBtn = button(
 t("Expand all work steps"),
@@ -1313,8 +1409,17 @@ return targets;
 }
 function syncProcessToggleButton() {
 const targets = workProcessTargets();
-processToggleBtn.hidden = !targets.length;
-if (!targets.length) return;
+const keyboardOpen = Boolean(globalThis.document?.documentElement?.classList?.contains?.("keyboard-open"));
+const blocked = Boolean(
+!targets.length ||
+structuredPromptCard?.parentElement === feed ||
+fallbackPermCard?.parentElement === feed ||
+liveQuestion ||
+!suggestions.hidden ||
+keyboardOpen,
+);
+processToggleBtn.hidden = blocked;
+if (blocked) return;
 const anyOpen = targets.some((item) => Boolean(item.details.open));
 const label = t(
 anyOpen ? "Collapse all work steps" : "Expand all work steps",
@@ -1475,18 +1580,24 @@ let sizedValue = null,
 sizedWidth = -1;
 function sizeInput(force = false) {
 if (!input.style) return;
+const kbOpen = Boolean(globalThis.document?.documentElement?.classList?.contains?.("keyboard-open"));
+const vvH = globalThis.MkKeyboard?.vvHeight?.() || globalThis.visualViewport?.height || 0;
+const maxH = kbOpen ? Math.min(96, Math.max(56, vvH > 0 ? Math.round(vvH * 0.22) : 96)) : 140;
 const width = input.clientWidth || 0;
-if (!force && sizedValue === input.value && sizedWidth === width) return;
+if (!force && sizedValue === input.value && sizedWidth === width && sizeInput._maxH === maxH) return;
 const prev = input.style.height;
 sizedValue = input.value;
 sizedWidth = width;
+sizeInput._maxH = maxH;
 input.style.height = "auto";
 if (input.scrollHeight)
 input.style.height =
-Math.min(140, Math.max(36, input.scrollHeight)) + "px";
+Math.min(maxH, Math.max(36, input.scrollHeight)) + "px";
 syncComposerHeight();
 if (input.style.height !== prev) {
+const atEnd = typeof input.selectionStart !== "number" || input.selectionStart >= input.value.length;
 if (
+atEnd &&
 globalThis.document?.activeElement === input &&
 input.scrollHeight > (input.clientHeight || 0)
 )
@@ -1631,6 +1742,7 @@ return;
 }
 if (gap <= 2 && (following || userReachedBottom)) {
 following = true;
+entry.streamingUnread = false;
 if (entry.unreadFromId) {
 entry.unreadFromId = null;
 unreadDivider?.remove();
@@ -1638,6 +1750,7 @@ unreadDivider?.remove();
 } else if (upward) following = false;
 else if (downward && !shrunk && gap <= 24 && !entry.live) {
 following = true;
+entry.streamingUnread = false;
 if (entry.unreadFromId) {
 entry.unreadFromId = null;
 unreadDivider?.remove();
@@ -1679,6 +1792,7 @@ earlierQueued = false;
 failedEarlier = false;
 autoBlocked = null;
 entry.unreadFromId = null;
+entry.streamingUnread = false;
 unreadDivider?.remove();
 pollStatus.hidden = true;
 if (entry.live && !resetHistory) {
@@ -1734,6 +1848,7 @@ if (!disposed) pinLatest();
 const resize = globalThis.ResizeObserver
 ? new ResizeObserver(() => {
 syncComposerHeight();
+clampSuggestionsHeight();
 pinLatest();
 })
 : null;
@@ -1742,6 +1857,8 @@ resize?.observe(composer);
 const unsubscribeKeyboard = globalThis.MkKeyboard?.subscribe?.(() => {
 if (!disposed && visible) {
 sizeInput(true);
+clampSuggestionsHeight();
+syncProcessToggleButton();
 pinLatest();
 }
 });
@@ -1781,12 +1898,11 @@ return "wrench";
 }
 function syncRunSummary(targetRun, isTail) {
 if (!targetRun) return;
-const sessState = state.sessions?.get(sessionId)?.state,
-isActive = Boolean(
+const isActive = Boolean(
 isTail &&
 !entry.live &&
 targetRun.endIndex === entry.items.length &&
-sessState === "Working",
+isBotWorkingNow(),
 );
 if (isActive) targetRun.details.dataset.active = "true";
 else delete targetRun.details.dataset.active;
@@ -1814,7 +1930,7 @@ const statusPart = targetRun.errors
 : "",
 stepParts = [
 ...[...targetRun.steps].map(([step, n]) => formatToolStep(step, n, t)),
-!targetRun.tools && targetRun.thoughts
+targetRun.thoughts && (!targetRun.tools || targetRun.count === 1)
 ? targetRun.thoughts === 1
 ? t("Thought 1 time")
 : t("Thought {0} times", targetRun.thoughts)
@@ -1915,7 +2031,7 @@ tailRun &&
 tailRun.minAtMs !== null &&
 !entry.live &&
 tailRun.endIndex === entry.items.length &&
-state.sessions?.get(sessionId)?.state === "Working",
+isBotWorkingNow(),
 );
 if (!needsTick) {
 clearRunElapsedTimer();
@@ -2003,7 +2119,14 @@ closeSuggestions();
 input.addEventListener("compositionend", () => {
 composing = false;
 compositionEndedAt = Date.now();
+entry.draftVersion = (entry.draftVersion || 0) + 1;
+input.value
+? drafts.set(sessionId, input.value)
+: drafts.delete(sessionId);
+saveDrafts();
+sizeInput();
 suggest();
+syncWorkingControls();
 });
 function currentAttachments() {
 if (Array.isArray(entry.attachments) && entry.attachments.length)
@@ -2019,9 +2142,9 @@ attachment.setAttribute("role", "status");
 const searchBar = el("div", undefined, "chat-search-bar"),
 searchInput = el("input", undefined, "chat-search-input"),
 searchCount = el("span", "", "chat-search-count muted"),
-searchPrevBtn = button(t("Previous"), () => stepSearch(-1), "ghost small"),
-searchNextBtn = button(t("Next"), () => stepSearch(1), "ghost small"),
-searchCloseBtn = button(t("Close"), () => closeSearch(), "ghost small"),
+searchPrevBtn = button(t("Previous"), () => stepSearch(-1), "icon-button chat-search-nav", "chevronUp"),
+searchNextBtn = button(t("Next"), () => stepSearch(1), "icon-button chat-search-nav", "chevronDown"),
+searchCloseBtn = button(t("Close"), () => closeSearch(), "icon-button chat-search-nav", "close"),
 actionsDialog = el("dialog", undefined, "chat-actions-sheet");
 searchBar.hidden = true;
 searchInput.type = "search";
@@ -2727,6 +2850,21 @@ suggestTimer = null,
 picker = null,
 choices = [],
 choiceIndex = 0;
+function clampSuggestionsHeight() {
+if (!suggestions?.style) return;
+if (suggestions.hidden || picker?.kind === "models" || picker?.kind === "agents") {
+suggestions.style.maxHeight = "";
+return;
+}
+const composerTop = composer.getBoundingClientRect?.().top;
+const visibleTop = globalThis.MkKeyboard?.offsetTop?.() || globalThis.visualViewport?.offsetTop || 0;
+if (typeof composerTop === "number" && Number.isFinite(composerTop) && composerTop > 0) {
+const maxH = Math.max(120, Math.min(368, Math.floor(composerTop - visibleTop - 16)));
+suggestions.style.maxHeight = `${maxH}px`;
+} else {
+suggestions.style.maxHeight = "";
+}
+}
 function closeSuggestions() {
 suggestVersion++;
 clearTimeout(suggestTimer);
@@ -2735,11 +2873,14 @@ picker = null;
 choices = [];
 delete suggestions.dataset.kind;
 delete suggestions.dataset.pending;
+if (suggestions.style) suggestions.style.maxHeight = "";
 if (modelDialog.open && typeof modelDialog.close === "function")
 modelDialog.close();
 suggestions.hidden = true;
 input.setAttribute("aria-expanded", "false");
 input.setAttribute("aria-activedescendant", "");
+syncProcessToggleButton();
+syncJumpButton();
 }
 function paintChoices(items, message) {
 const isModels = picker?.kind === "models",
@@ -2836,6 +2977,7 @@ if (!isSheet) node.addEventListener("pointerdown", (event) => event.preventDefau
 item.node = node;
 }
 if (isSheet) {
+if (suggestions.style) suggestions.style.maxHeight = "";
 modelDialog.setAttribute("aria-label", t(isAgents ? "Switch agent" : "Model"));
 modelDialog.replaceChildren(el("div", undefined, "sheet-handle"), head);
 if (items.length) {
@@ -2854,8 +2996,11 @@ modelDialog.close();
 suggestions.append(head);
 if (message) suggestions.append(el("p", message, "muted"));
 suggestions.append(choiceList);
+clampSuggestionsHeight();
 }
 markChoice();
+syncProcessToggleButton();
+syncJumpButton();
 }
 function markChoice() {
 for (const [i, item] of choices.entries())
@@ -2961,40 +3106,70 @@ let items;
 if (token.kind === "commands") {
 const query = token.query.toLocaleLowerCase();
 const rawCmds = Array.isArray(data?.items) ? data.items.slice() : [];
-if (
-structuredSlashFallback &&
-!rawCmds.some((it) => String(it?.text || "").trim().toLowerCase() === "/clear")
-) {
+const hasCmd = (cmd) => rawCmds.some((it) => String(it?.text || "").trim().toLowerCase() === cmd);
+if (structuredSlashFallback && !hasCmd("/clear")) {
 rawCmds.unshift({
 name: "clear",
 text: "/clear",
 kind: "Command",
 scope: "Built-in",
-description: "Clear context",
+description: "Clear the conversation and start fresh",
 });
 }
-items = rawCmds
-.filter(
-(item) =>
-typeof item.text === "string" &&
-!/[\r\n\x00-\x1f\x7f]/.test(item.text) &&
-`${item.name} ${item.text} ${item.description}`
-.toLocaleLowerCase()
-.includes(query),
-)
+if (!hasCmd("/effort") && (hasCmd("/model") || typeof opts.loadBotModels === "function")) {
+rawCmds.push({
+name: "effort",
+text: "/effort",
+kind: "Command",
+scope: "Built-in",
+description: "Set reasoning effort level",
+});
+}
+if (!hasCmd("/new") && (hasCmd("/clear") || typeof opts.clearBotContext === "function")) {
+rawCmds.push({
+name: "new",
+text: "/new",
+kind: "Command",
+scope: "Built-in",
+description: "Start a new conversation",
+});
+}
+const validCmds = rawCmds.filter(
+(item) => typeof item.text === "string" && !/[\r\n\x00-\x1f\x7f]/.test(item.text),
+);
+let matched;
+if (!query) {
+matched = validCmds;
+} else {
+const prefixHits = [], containsHits = [], descHits = [];
+for (const item of validCmds) {
+const nm = String(item.name || item.text.replace(/^\//, "")).toLocaleLowerCase();
+const tx = item.text.toLocaleLowerCase();
+if (nm.startsWith(query) || tx.startsWith("/" + query)) prefixHits.push(item);
+else if (nm.includes(query) || tx.includes(query)) containsHits.push(item);
+else {
+const desc = (item.description ? t(item.description) : "").toLocaleLowerCase();
+if (query.length >= 3 && desc.includes(query)) descHits.push(item);
+}
+}
+matched = prefixHits.length || containsHits.length ? [...prefixHits, ...containsHits] : descHits;
+}
+items = matched
 .slice(0, 80)
 .map((item) => ({
 label: item.text,
 detail: [
 t(item.kind || "Command"),
-item.scope === "Built-in" && item.description
-? t(item.description)
-: item.description,
+item.description ? t(item.description) : "",
 ]
 .filter(Boolean)
 .join(" · "),
 text: item.text,
 }));
+if (query && !items.length) {
+closeSuggestions();
+return;
+}
 } else
 items = (data?.items || [])
 .filter(
@@ -3089,12 +3264,12 @@ current.query !== token.query
 closeSuggestions();
 return;
 }
-if (choice.text === "/model" && capability("composer_models")) {
+if ((choice.text === "/model" || choice.text === "/effort") && (capability("composer_models") || typeof opts.loadBotModels === "function")) {
 openModelCommand(token.start, token.end);
 return;
 }
 if (
-choice.text === "/clear" &&
+(choice.text === "/clear" || (choice.text === "/new" && typeof opts.clearBotContext === "function")) &&
 !currentAttachments().length &&
 !input.value.slice(0, token.start).trim() &&
 !input.value.slice(token.end).trim()
@@ -3105,7 +3280,7 @@ input.value = "";
 drafts.delete(sessionId);
 saveDrafts();
 sizeInput();
-dispatchPrompt({ text: "/clear", photos: [], steer: false, fromDraft: true });
+dispatchPrompt({ text: choice.text, photos: [], steer: false, fromDraft: true });
 return;
 }
 const before = input.value.slice(0, token.start),
@@ -3125,8 +3300,17 @@ globalThis.MkKeyboard?.sync?.();
 if (picker?.kind !== "models" && picker?.kind !== "agents") suggest();
 });
 input.addEventListener("keydown", (event) => {
-if (composing || event.isComposing || event.keyCode === 229) return;
-if (event.key === "Enter" && Date.now() - compositionEndedAt < 80) return;
+const modEnterDuringHangul = Boolean(
+(event.metaKey || event.ctrlKey) &&
+(event.key === "Enter" || event.keyCode === 13) &&
+(composing || event.isComposing) &&
+/[ㄱ-ㅣ가-힣]/.test(input.value || ""),
+);
+if (!modEnterDuringHangul && isImeEnterEvent(event, compositionEndedAt, composing)) return;
+if (modEnterDuringHangul) {
+composing = false;
+compositionEndedAt = Date.now();
+}
 if (event.key !== "Enter") compositionEndedAt = 0;
 if (!suggestions.hidden) {
 if (event.key === "Escape") {
@@ -3561,7 +3745,7 @@ const [, discovered] = await Promise.all([
 refreshStatus(true).catch(() => { /* demock: allow refreshStatus already resets composerStatus/syncAgent; keep picker usable */ }),
 discover("composer_models"),
 ]);
-if (!discovered?.supported && canBotModelFallback) {
+if ((!discovered?.supported || !(discovered.items || discovered.models || []).length) && canBotModelFallback) {
 useBotFallback = true;
 if (picker) picker.botFallback = true;
 data = await opts.loadBotModels();
@@ -4364,6 +4548,7 @@ function closeActionsSheet(restoreFocus = true) {
 if (actionsDialog.open && typeof actionsDialog.close === "function")
 actionsDialog.close();
 actionsDialog.open = false;
+delete actionsDialog.dataset.fallbackBackdrop;
 actionsDialog.replaceChildren();
 const prev = lastActionsFocus;
 lastActionsFocus = null;
@@ -4413,8 +4598,16 @@ switchToTerm();
 button(t("Close"), () => closeActionsSheet(), "secondary"),
 );
 actionsDialog.replaceChildren(el("div", undefined, "sheet-handle"), list);
-if (!actionsDialog.open && typeof actionsDialog.showModal === "function")
+let shownModal = false;
+if (!actionsDialog.open && typeof actionsDialog.showModal === "function") {
+try {
 actionsDialog.showModal();
+shownModal = true;
+} catch {
+shownModal = false;
+}
+}
+if (!shownModal) actionsDialog.dataset.fallbackBackdrop = "true";
 actionsDialog.open = true;
 }
 function messageMeta(item) {
@@ -5561,9 +5754,55 @@ if (e.target === actionsDialog) closeActionsSheet();
 let searchOpen = false,
 searchQuery = "",
 searchHits = [],
-searchIdx = -1;
+searchIdx = -1,
+searchComp = false,
+searchCompEndedAt = 0;
+function clearSearchMarks(container) {
+if (!container?.querySelectorAll) return;
+for (const mark of Array.from(container.querySelectorAll("mark.chat-search-mark"))) {
+const parent = mark.parentNode;
+if (!parent) continue;
+parent.replaceChild(globalThis.document.createTextNode(mark.textContent || ""), mark);
+parent.normalize?.();
+}
+}
+function highlightSearchInCard(card, qLower, isActiveCard) {
+if (!qLower || !card?.querySelectorAll || typeof globalThis.document?.createTextNode !== "function") return null;
+const qLen = qLower.length;
+let firstMark = null;
+const walk = (node) => {
+if (!node) return;
+if (node.nodeType === 1) {
+const tag = String(node.tagName || "").toUpperCase();
+if (tag === "BUTTON" || tag === "FOOTER" || tag === "MARK" || tag === "SVG" || tag === "SCRIPT" || tag === "STYLE") return;
+for (const child of Array.from(node.childNodes || [])) walk(child);
+return;
+}
+if (node.nodeType !== 3) return;
+const val = node.nodeValue || "";
+const lower = val.toLowerCase();
+let pos = lower.indexOf(qLower);
+if (pos < 0) return;
+const parent = node.parentNode;
+if (!parent) return;
+let cursor = 0;
+while (pos >= 0) {
+if (pos > cursor) parent.insertBefore(globalThis.document.createTextNode(val.slice(cursor, pos)), node);
+const mark = el("mark", val.slice(pos, pos + qLen), isActiveCard && !firstMark ? "chat-search-mark chat-search-mark-active" : "chat-search-mark");
+if (!firstMark) firstMark = mark;
+parent.insertBefore(mark, node);
+cursor = pos + qLen;
+pos = lower.indexOf(qLower, cursor);
+}
+if (cursor < val.length) parent.insertBefore(globalThis.document.createTextNode(val.slice(cursor)), node);
+parent.removeChild(node);
+};
+walk(card);
+return firstMark;
+}
 function applySearch(shouldScroll = true) {
 const q = searchOpen ? String(searchQuery || "").trim().toLowerCase() : "";
+clearSearchMarks(feed);
 const cardsList = Array.from(feed.children || []).filter((n) =>
 String(n.className || "").split(/\s+/).includes("chat-card"),
 );
@@ -5593,6 +5832,11 @@ return;
 if (searchIdx < 0 || searchIdx >= searchHits.length) searchIdx = 0;
 const activeCard = searchHits[searchIdx];
 setClass(activeCard, "chat-search-active", true);
+let activeMark = null;
+for (const n of searchHits) {
+const mark = highlightSearchInCard(n, q, n === activeCard);
+if (n === activeCard) activeMark = mark;
+}
 searchCount.textContent = `${searchIdx + 1} / ${searchHits.length}`;
 searchPrevBtn.disabled = false;
 searchNextBtn.disabled = false;
@@ -5600,7 +5844,7 @@ if (shouldScroll) {
 following = false;
 syncJumpButton();
 syncLiveCardVisibility();
-activeCard.scrollIntoView?.({ block: "center", inline: "nearest" });
+(activeMark || activeCard).scrollIntoView?.({ block: "center", inline: "nearest" });
 }
 }
 function stepSearch(delta) {
@@ -5626,6 +5870,8 @@ function toggleSearch() {
 if (searchOpen) closeSearch();
 else openSearch();
 }
+searchInput.addEventListener("compositionstart", () => { searchComp = true; });
+searchInput.addEventListener("compositionend", () => { searchComp = false; searchCompEndedAt = Date.now(); });
 searchInput.addEventListener("input", () => {
 searchQuery = searchInput.value;
 searchIdx = 0;
@@ -5636,7 +5882,7 @@ if (e.key === "Escape") {
 e.preventDefault?.();
 closeSearch();
 } else if (e.key === "Enter") {
-if (e.isComposing || e.keyCode === 229) return;
+if (isImeEnterEvent(e, searchCompEndedAt, searchComp)) return;
 e.preventDefault?.();
 stepSearch(e.shiftKey ? -1 : 1);
 }
@@ -5864,8 +6110,8 @@ permOtherBtn.disabled = isBusy || state.connection?.phase !== "ready" || !String
 permOtherInput.addEventListener("input", () => {
 permOtherBtn.disabled = isBusy || state.connection?.phase !== "ready" || !String(permOtherInput.value || "").trim();
 });
-permOtherInput.addEventListener("keydown", (ev) => {
-if (ev.key === "Enter" && !ev.isComposing && ev.keyCode !== 229 && !permOtherBtn.disabled) {
+bindImeEnter(permOtherInput, (ev) => {
+if (!permOtherBtn.disabled) {
 ev.preventDefault?.();
 permOtherBtn.click?.();
 }
@@ -5930,6 +6176,8 @@ fallbackPermCard.remove();
 resize?.unobserve(fallbackPermCard);
 fallbackPermCard = null;
 fallbackPermMode = null;
+syncProcessToggleButton();
+syncJumpButton();
 }
 return;
 }
@@ -5964,6 +6212,7 @@ fallbackPermMode = null;
 if (!disposed) syncLiveFallbackPrompt();
 });
 fallbackPermCard.replaceChildren(...children);
+syncProcessToggleButton();
 pinLatest();
 }
 function syncQuestionCards() {
@@ -6003,6 +6252,7 @@ if (panelOpen(replyPanel)) renderReplyPanel(replyPanel);
 }
 function renderLiveQuestion() {
 syncLiveCardVisibility();
+syncProcessToggleButton();
 updateComposer();
 syncAgent();
 if (!liveQuestion) {
@@ -6187,8 +6437,8 @@ otherBtn.disabled = true;
 otherInput.addEventListener("input", () => {
 otherBtn.disabled = entry.questionSending || state.connection?.phase !== "ready" || !String(otherInput.value || "").trim();
 });
-otherInput.addEventListener("keydown", (ev) => {
-if (ev.key === "Enter" && !ev.isComposing && ev.keyCode !== 229 && !otherBtn.disabled) {
+bindImeEnter(otherInput, (ev) => {
+if (!otherBtn.disabled) {
 ev.preventDefault?.();
 otherBtn.click?.();
 }
@@ -6376,13 +6626,17 @@ curSessState !== "Working"
 p.rendered = true;
 return "";
 }
+const normOpt = (s) => String(s || "").trim().replace(/\s+/g, " ");
+const wantText = normOpt(p.text);
 if (
-entry.items.some(
-(item) =>
-!p.ids.has(item.id) &&
-(item.kind === "user" ||
-(item.kind === "assistant" && !isPureQuietAssistant(item) && !isDividerItem(item))),
-)
+entry.items.some((item) => {
+if (p.ids.has(item.id) || item.kind !== "user") return false;
+const got = normOpt(item.text);
+if (wantText && got === wantText) return true;
+if ((p.photo || p.fileLabel) && userAttachmentPaths(item).length > 0 && (!wantText || got === wantText))
+return true;
+return !wantText && !got;
+})
 ) {
 p.rendered = true;
 return "";
@@ -6393,23 +6647,31 @@ let streamingCard = null,
 streamingReasonEl = null,
 streamingBodyEl = null,
 streamingSig = "",
+streamingRenderedAt = 0,
+streamingThrottleTimer = null,
 structuredPromptCard = null,
 structuredPromptSig = "",
 structuredPromptBusy = false,
 structuredPromptErr = "",
 structuredPromptDraft = null;
+function clearStreamingThrottle() {
+clearTimeout(streamingThrottleTimer);
+streamingThrottleTimer = null;
+}
 function hasLiveStreamingPreview() {
 if (!botSession || entry.live) return false;
 const st = entry.botChatState;
 return Boolean(String(st?.streaming_text || "") || String(st?.streaming_reasoning || ""));
 }
-function syncStreamingPreview() {
+function syncStreamingPreview(forceRender = false) {
 const st = botSession && !entry.live ? entry.botChatState : null;
 const text = String(st?.streaming_text || "");
 const reasoning = String(st?.streaming_reasoning || "");
 const show = Boolean(text || reasoning);
 const sig = show ? `${reasoning.length}:${reasoning}\0${text.length}:${text}` : "";
 if (!show) {
+clearStreamingThrottle();
+streamingRenderedAt = 0;
 if (streamingCard) {
 const anchor = readerAnchor();
 streamingCard.remove();
@@ -6422,6 +6684,24 @@ finishCardRemoval(anchor);
 }
 return;
 }
+const hadCard = Boolean(streamingCard);
+const sigChanged = streamingSig !== sig;
+const now = Date.now();
+if (hadCard && sigChanged && !forceRender && streamingRenderedAt > 0 && now - streamingRenderedAt < 60) {
+if (!following) {
+entry.streamingUnread = true;
+syncJumpButton();
+}
+if (!streamingThrottleTimer) {
+streamingThrottleTimer = setTimeout(() => {
+streamingThrottleTimer = null;
+if (!disposed) syncStreamingPreview(true);
+}, Math.max(16, 60 - (now - streamingRenderedAt)));
+streamingThrottleTimer?.unref?.();
+}
+return;
+}
+clearStreamingThrottle();
 const anchor = readerAnchor();
 for (const child of Array.from(feed.children || []))
 if (child.className === "chat-empty") child.remove();
@@ -6437,14 +6717,23 @@ if (streamingCard.parentElement !== feed || nextSiblingOf(feed, streamingCard) !
 feed.insertBefore(streamingCard, before);
 resize?.observe(streamingCard);
 }
-if (streamingSig !== sig) {
+if (sigChanged) {
 streamingSig = sig;
+streamingRenderedAt = now;
 streamingReasonEl.hidden = !reasoning;
-if (reasoning) streamingReasonEl.textContent = reasoning;
-else streamingReasonEl.textContent = "";
+streamingReasonEl.textContent = reasoning || "";
 streamingBodyEl.hidden = !text;
-if (text) streamingBodyEl.textContent = text;
-else streamingBodyEl.textContent = "";
+if (text) {
+streamingBodyEl.replaceChildren(
+renderRichText(el, text, { ...richOptsFor("stream"), streaming: true }),
+);
+} else {
+streamingBodyEl.replaceChildren();
+}
+if (!following) {
+entry.streamingUnread = true;
+syncJumpButton();
+}
 }
 if (following) pinLatest();
 else restoreReader(anchor);
@@ -6463,6 +6752,7 @@ structuredPromptCard = null;
 structuredPromptSig = "";
 structuredPromptErr = "";
 structuredPromptDraft = null;
+syncProcessToggleButton();
 finishCardRemoval(anchor);
 }
 return;
@@ -6498,6 +6788,7 @@ feed.children?.[feed.children.length - 1] !== structuredPromptCard
 feed.append(structuredPromptCard);
 resize?.observe(structuredPromptCard);
 }
+syncProcessToggleButton();
 if (structuredPromptSig === sig) return;
 structuredPromptSig = sig;
 const submitStructured = ({ approved, answerText, selectedOptions }) => {
@@ -6528,6 +6819,7 @@ t(req.kind === "question" ? "Answer sent" : approved ? "Approved" : "Denied"),
 );
 if (!disposed) {
 syncStructuredPrompt();
+updateStatus();
 await pollNow();
 refreshBotChatState(true).catch(() => {});
 }
@@ -6549,31 +6841,43 @@ syncStructuredPrompt();
 const isQuestion = req.kind === "question";
 const titleSuffix = req.title || req.tool_name || "";
 const heading = titleSuffix
-? `${t(isQuestion ? "Question" : "Permission")} ${titleSuffix}`
+? `${t(isQuestion ? "Question" : "Permission")} · ${titleSuffix}`
 : t(isQuestion ? "Question" : "Permission");
 const children = [el("header", heading, "chat-role")];
-if (req.text) children.push(el("p", req.text, "chat-p"));
+if (req.text) {
+children.push(
+renderRichText(el, req.text, { ...richOptsFor("structured-prompt"), preserveLineBreaks: true }),
+);
+}
 const optsList = Array.isArray(req.options) ? req.options : [];
 const disabled = structuredPromptBusy || !isReady;
 if (optsList.length > 0) {
-const row = el("div", undefined, "chat-perm-actions");
+const optRow = el("div", undefined, "chat-perm-options");
+const footerRow = el("div", undefined, "chat-perm-footer");
 if (req.multi_select) {
 optsList.forEach((opt, i) => {
 const lbl = String(opt?.label || i + 1);
 const on = structuredPromptDraft.selected.has(lbl);
 const b = button(
-lbl,
+opt?.description ? "" : `${on ? "☑ " : "☐ "}${lbl}`,
 () => {
 if (structuredPromptDraft.selected.has(lbl)) structuredPromptDraft.selected.delete(lbl);
 else structuredPromptDraft.selected.add(lbl);
 structuredPromptSig = "";
 syncStructuredPrompt();
 },
-on ? "primary small" : "secondary small",
+`${on ? "primary" : "secondary"} small chat-perm-opt`,
 );
+if (opt?.description) {
+b.setAttribute("aria-label", `${lbl} — ${opt.description}`);
+b.replaceChildren(
+el("span", `${on ? "☑ " : "☐ "}${lbl}`, "chat-perm-opt-label"),
+el("small", String(opt.description), "chat-perm-opt-desc muted"),
+);
+}
 b.setAttribute("aria-pressed", String(on));
 b.disabled = disabled;
-row.append(b);
+optRow.append(b);
 });
 const submitBtn = button(
 t("Send answer"),
@@ -6592,22 +6896,29 @@ t(isQuestion ? "Cancel" : "Deny"),
 "ghost small",
 );
 denyBtn.disabled = disabled;
-row.append(submitBtn, denyBtn);
+footerRow.append(submitBtn, denyBtn);
 } else {
 optsList.forEach((opt, i) => {
 const lbl = String(opt?.label || i + 1);
 const b = button(
-opt?.description ? `${lbl} (${opt.description})` : lbl,
+opt?.description ? "" : lbl,
 () =>
 submitStructured({
 approved: true,
 selectedOptions: [lbl],
 answerText: lbl,
 }),
-i === 0 ? "primary small" : "secondary small",
+`${i === 0 ? "primary" : "secondary"} small chat-perm-opt`,
 );
+if (opt?.description) {
+b.setAttribute("aria-label", `${lbl} — ${opt.description}`);
+b.replaceChildren(
+el("span", lbl, "chat-perm-opt-label"),
+el("small", String(opt.description), "chat-perm-opt-desc muted"),
+);
+}
 b.disabled = disabled;
-row.append(b);
+optRow.append(b);
 });
 const denyBtn = button(
 t(isQuestion ? "Cancel" : "Deny"),
@@ -6615,9 +6926,9 @@ t(isQuestion ? "Cancel" : "Deny"),
 "ghost small",
 );
 denyBtn.disabled = disabled;
-row.append(denyBtn);
+footerRow.append(denyBtn);
 }
-children.push(row);
+children.push(optRow, footerRow);
 } else if (isQuestion) {
 const ansRow = el("div", undefined, "chat-other-row");
 const ansInput = el("input");
@@ -6646,16 +6957,18 @@ ansInput.addEventListener("input", () => {
 structuredPromptDraft.answerText = ansInput.value;
 sendAns.disabled = disabled || !String(ansInput.value || "").trim();
 });
-ansInput.addEventListener("keydown", (ev) => {
-if (ev.key === "Enter" && !ev.isComposing && ev.keyCode !== 229 && !sendAns.disabled) {
+bindImeEnter(ansInput, (ev) => {
+if (!sendAns.disabled) {
 ev.preventDefault?.();
 sendAns.click?.();
 }
 });
-ansRow.append(ansInput, sendAns, cancelBtn);
-children.push(ansRow);
+ansRow.append(ansInput);
+const footerRow = el("div", undefined, "chat-perm-footer");
+footerRow.append(sendAns, cancelBtn);
+children.push(ansRow, footerRow);
 } else {
-const row = el("div", undefined, "chat-perm-actions");
+const row = el("div", undefined, "chat-perm-actions chat-perm-footer");
 const approveBtn = button(
 t("Approve"),
 () => submitStructured({ approved: true }),
@@ -7089,6 +7402,13 @@ idx++
 const item = entry.items[idx];
 if (item.kind && !KNOWN_CHAT_KINDS.has(item.kind)) continue;
 if (isPureQuietAssistant(item)) continue;
+if (
+!isDividerItem(item) &&
+(item.kind || "assistant") === "assistant" &&
+!assistantDisplayText(item).trim() &&
+!userAttachmentPaths(item).length
+)
+continue;
 const key = itemKey(item, idx),
 isFoldedNote = Boolean(foldable[idx]);
 if (!run && idx >= runEnd)
@@ -7421,9 +7741,17 @@ syncTailRunSummary();
 renderedCount = entry.items.length;
 renderedItems = entry.items;
 if (
-!entry.items.some((item) => !isPureQuietAssistant(item)) &&
+!entry.items.some(
+(item) =>
+!isPureQuietAssistant(item) &&
+!(
+!isDividerItem(item) &&
+(item.kind || "assistant") === "assistant" &&
+!assistantDisplayText(item).trim() &&
+!userAttachmentPaths(item).length
+),
+) &&
 !botNoteCards.size &&
-!(entry.parallelTurns && entry.parallelTurns.length) &&
 entry.loaded &&
 !optimisticText() &&
 !hasLiveStreamingPreview() &&
@@ -7463,6 +7791,7 @@ entry.disclosures ||= new Map();
 if (node.open) entry.disclosures.set(current, true);
 else entry.disclosures.delete(current);
 syncProcessToggleButton();
+syncJumpButton();
 });
 }
 function lazyDetails(details, build) {
@@ -7531,15 +7860,27 @@ isImg = isImgRef(base),
 isMobileHashImg = isImg && /^mobile-[0-9a-f]{24,}\.[a-z0-9]+$/i.test(base),
 label = isImg ? (isMobileHashImg ? t("Photo #{0}", ++imgNum) : `#${++imgNum} ${base}`) : base,
 chip = el(isImg ? "button" : "span", label, isImg ? "chat-file-chip chat-user-attachment-chip chat-file-chip-image" : "chat-file-chip chat-user-attachment-chip");
+if (isImg) chip.type = "button";
 chip.setAttribute("title", rawPath);
 chip.dataset.attachmentPath = rawPath;
 if (isImg) {
-chip.type = "button";
 chip.setAttribute("aria-label", imgAria(richOpts, label));
 const glyph = svgIcon("image");
 if (glyph) chip.insertBefore(glyph, chip.children?.[0] || null);
 chip.addEventListener("click", () => {
 if (!openChatImage(rawPath, base)) copyChatPath(rawPath);
+});
+} else {
+chip.setAttribute("role", "button");
+chip.tabIndex = 0;
+chip.setAttribute("aria-label", `${label} · ${t("Copy path")}`);
+const act = () => richOpts.onFileChip?.(rawPath, rawPath);
+chip.addEventListener("click", act);
+chip.addEventListener("keydown", (e) => {
+if (e.key === "Enter" || e.key === " ") {
+e.preventDefault();
+act();
+}
 });
 }
 attRow.append(chip);
@@ -7647,7 +7988,7 @@ head.append(caretWrap);
 }
 rememberDetails(details, key);
 details.append(head);
-if (item.file_path)
+if (item.file_path && !READ_ONLY_TOOLS.test(String(item.tool_name || "").trim()))
 details.append(
 button(
 t("Current diff"),
@@ -7698,13 +8039,16 @@ el(
 "chat-role",
 ),
 ];
+const hasLivePty = !botSession || effectiveLifecycle() === "pty_takeover" || (!isStructuredBot() && !isAtRestBot());
 if (!fillLivePromptControls(children, item.text, lp, permBusy, (busy) => {
 permBusy = busy;
 permMode = null;
 if (!disposed) syncPermission();
 })) {
-children.push(el("p", item.text, "chat-p"));
-if (!(isStructuredBot() && entry.botChatState?.pending_prompt)) {
+children.push(
+renderRichText(el, item.text || "", { ...richOpts, preserveLineBreaks: true }),
+);
+if (hasLivePty && !(isStructuredBot() && entry.botChatState?.pending_prompt)) {
 children.push(
 el(
 "p",
@@ -7713,6 +8057,8 @@ t("Historical request. Confirm the current request in Term."),
 ),
 button(t("Confirm in Term"), () => switchToTerm(), "ghost small"),
 );
+} else if (!hasLivePty) {
+children.push(el("p", t("Historical request."), "muted"));
 }
 }
 card.replaceChildren(...children);
@@ -7974,11 +8320,15 @@ copyBtn.hidden = !has;
 copyBtn.disabled = !has;
 sendAnswerBtn.hidden = true;
 sendAnswerBtn.disabled = true;
+const hasLivePty = !botSession || effectiveLifecycle() === "pty_takeover" || (!isStructuredBot() && !isAtRestBot());
+termBtn.hidden = !hasLivePty;
 termBtn.textContent = t("Confirm in Term");
 termBtn.setAttribute("aria-label", termBtn.textContent);
-statusNote.textContent = t(
+statusNote.textContent = hasLivePty
+? t(
 "These are answer notes only. Confirm the current question and enter your answer in Term.",
-);
+)
+: t("Past question");
 statusNote.hidden = false;
 statusNote.dataset.error = "false";
 }
@@ -8232,20 +8582,38 @@ unconfirmed && !(progress.phase === "error" && progress.definitive)
 : "",
 badge = t(status),
 bare = (text) => text.replace(/[….]+$/, "");
-statusLine.hidden =
-!liveQuestion && !progress && !sessionErr && !(botSession && exitedNow) &&
-state.connection?.phase === "ready" &&
-!["Waiting", "Blocked", "Working"].includes(status);
-statusBadge.textContent = badge;
-statusBadge.dataset.state = status;
-statusText.textContent = [
+const fullStatusMsg = [
 receipt,
 bare(message) === bare(badge) ? "" : message,
 draft.length > 240 ? draft.slice(0, 240) + "…" : draft,
 ]
 .filter(Boolean)
 .join(" · ");
-statusLine.title = statusText.textContent;
+const isErrorStatus = status === "Blocked" || progress?.phase === "error";
+const suppressedByDismiss = Boolean(
+isErrorStatus &&
+entry.dismissedErr &&
+entry.dismissedErr === fullStatusMsg &&
+!progress,
+);
+if (!isErrorStatus && entry.dismissedErr) entry.dismissedErr = "";
+statusLine.hidden =
+suppressedByDismiss ||
+(!liveQuestion && !progress && !sessionErr && !(botSession && exitedNow) &&
+state.connection?.phase === "ready" &&
+!["Waiting", "Blocked", "Working"].includes(status));
+statusBadge.textContent = badge;
+statusBadge.dataset.state = status;
+statusText.textContent = fullStatusMsg;
+statusLine.title = fullStatusMsg;
+if (isErrorStatus && fullStatusMsg) {
+statusLine.dataset.expandable = "true";
+statusDismissBtn.hidden = false;
+} else {
+delete statusLine.dataset.expandable;
+delete statusLine.dataset.expanded;
+statusDismissBtn.hidden = true;
+}
 skeleton.hidden = !(
 !entry.loaded &&
 !entry.items.length &&
@@ -8256,7 +8624,8 @@ streamingDots.hidden = !(
 state.connection?.phase === "ready" &&
 workingNow &&
 !liveQuestion &&
-!hasLiveStreamingPreview()
+!hasLiveStreamingPreview() &&
+!entry.botChatState?.pending_prompt?.request_id
 );
 syncTailRunSummary();
 syncAgent();
@@ -8276,6 +8645,10 @@ entry.items = [];
 entry.retainedBytes = 0;
 if (clearSessionState) entry.disclosures?.clear();
 if (clearSessionState) entry.unreadFromId = null;
+entry.streamingUnread = false;
+entry.dismissedErr = "";
+clearStreamingThrottle();
+streamingRenderedAt = 0;
 unreadDivider?.remove();
 entry.pages = [];
 entry.live = null;
@@ -8314,6 +8687,7 @@ resize?.observe(composer);
 if (floatLiveCard) resize?.observe(floatLiveCard);
 if (floatRateBanner) resize?.observe(floatRateBanner);
 syncProcessToggleButton();
+syncJumpButton();
 }
 // Pages are chronological links. Cursor numbers may decrease between live pages.
 function rememberPage(start, next) {
@@ -8474,12 +8848,17 @@ ctx.rpc({ action: "chat_subscribe", session: sessionId, offset: sentOffset }),
 clearSub();
 }
 }
-function applyAuthoritativeSessionState(nextState) {
+function applyAuthoritativeSessionState(nextState, explicitWorking) {
 if (typeof nextState !== "string" || !nextState) return;
 const sess = state.sessions?.get?.(sessionId);
 if (sess && sess.state !== nextState) {
 sess.state = nextState;
 if (nextState === "Exited") sess.exited = true;
+}
+if (entry.botChatState && explicitWorking === undefined) {
+if (nextState === "Working") entry.botChatState.working = true;
+else if (["Done", "Waiting", "Blocked", "Exited"].includes(nextState))
+entry.botChatState.working = false;
 }
 opts.onSessionState?.(sessionId, nextState);
 ctx.onSessionState?.(sessionId, nextState);
@@ -8490,22 +8869,13 @@ res,
 { start, latest, resetHistory: wasResetHistory, changed, sameTail, fromPush },
 ) {
 if (typeof res.session_state === "string" && res.session_state) {
-applyAuthoritativeSessionState(res.session_state);
+applyAuthoritativeSessionState(
+res.session_state,
+typeof res.working === "boolean" ? res.working : undefined,
+);
 }
 if (typeof res.is_bot_home === "boolean") {
 entry.isBotHome = res.is_bot_home;
-}
-if (typeof res.parallel_turns_enabled === "boolean") {
-entry.parallelTurnsEnabled = res.parallel_turns_enabled;
-}
-let parallelTurnsChanged = false;
-if (Array.isArray(res.parallel_turns)) {
-const pSig = JSON.stringify(res.parallel_turns);
-if (pSig !== (entry.parallelTurnsSig || "")) {
-entry.parallelTurnsSig = pSig;
-mergeServerParallelTurns(res.parallel_turns);
-parallelTurnsChanged = true;
-}
 }
 let botNotesChanged = false;
 if (Array.isArray(res.bot_notes)) {
@@ -8616,13 +8986,51 @@ subscribedConn = state.connection?.generation ?? null;
 lastSuccess = entry.lastSuccess = Date.now();
 failures = 0;
 pollStatus.hidden = true;
+const hasInlineBotState = Boolean(
+botSession &&
+("streaming_text" in res ||
+"streaming_reasoning" in res ||
+"pending_prompt" in res ||
+typeof res.working === "boolean" ||
+typeof res.lifecycle === "string" ||
+typeof res.engine_mode === "string" ||
+typeof res.active_agent_id === "string" ||
+typeof res.runtime_fence === "number" ||
+"staged_switch" in res),
+);
+const committedAssistant = incoming.some(
+(item) =>
+!prevIds.has(item.id) &&
+!isDividerItem(item) &&
+(item.kind || "assistant") === "assistant" &&
+Boolean(assistantDisplayText(item).trim()),
+);
+if (hasInlineBotState) {
+const merged = { ...(entry.botChatState || {}) };
+if ("streaming_text" in res) merged.streaming_text = res.streaming_text || "";
+if ("streaming_reasoning" in res) merged.streaming_reasoning = res.streaming_reasoning || "";
+if ("pending_prompt" in res) merged.pending_prompt = res.pending_prompt || null;
+if (typeof res.working === "boolean") merged.working = res.working;
+if (typeof res.lifecycle === "string" && res.lifecycle) merged.lifecycle = res.lifecycle;
+if (typeof res.engine_mode === "string" && res.engine_mode) merged.engine_mode = res.engine_mode;
+if (typeof res.active_agent_id === "string" && res.active_agent_id) merged.active_agent_id = res.active_agent_id;
+if (typeof res.runtime_fence === "number") merged.runtime_fence = res.runtime_fence;
+if ("staged_switch" in res) merged.staged_switch = res.staged_switch || null;
+if (committedAssistant && merged.working === false) {
+merged.streaming_text = "";
+merged.streaming_reasoning = "";
+}
+applyBotChatState(merged);
+} else if (botSession && committedAssistant && entry.botChatState && (res.session_state === "Done" || entry.botChatState.working === false)) {
+entry.botChatState.streaming_text = "";
+entry.botChatState.streaming_reasoning = "";
+}
 if (
 reconciled ||
 entry.items.length !== before ||
 trimmed ||
 metaChanged ||
 botNotesChanged ||
-parallelTurnsChanged ||
 !wasLoaded ||
 (reset && (hadItems || !renderedItems))
 )
@@ -8636,7 +9044,8 @@ incoming.some(
 (item) => item.kind === "permission" || item.kind === "question",
 ),
 ).catch(() => {});
-if (shouldPollBotChatState()) refreshBotChatState(fromPush || incoming.length > 0).catch(() => {});
+if (shouldPollBotChatState() && !hasInlineBotState)
+refreshBotChatState(fromPush || incoming.length > 0).catch(() => {});
 syncChatSubscription();
 }
 function applyCrossClientClear(clearedAtMs, resAgent) {
@@ -9177,6 +9586,9 @@ if (shouldPollBotChatState()) refreshBotChatState(true).catch(() => {});
 schedule();
 return {
 insertText,
+openSearch,
+closeSearch,
+toggleSearch,
 pollNow,
 refreshStatus,
 refreshBotChatState,
@@ -9260,6 +9672,7 @@ clearTimeout(stopCooldownTimer);
 clearRunElapsedTimer();
 clearStatusRetry();
 clearBotStateTimer();
+clearStreamingThrottle();
 clearProgrammaticScroll();
 pollTimer = null;
 stopCooldownTimer = null;

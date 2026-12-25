@@ -4613,5 +4613,20 @@ async function testEmptyWorkspaceGroupAndSplitClosePromotion() {
   console.log(
     "PASS v0.5.23 focus-UX: empty workspace group view, safe last-session close/exit, and Tablet Split View close promotion",
   );
+
+  // Narrow viewport (<= 430px) chat actions menu exposes Search messages (#230-1/#229-4)
+  {
+    const srcSession = fs.readFileSync(
+      path.join(__dirname, "../src/mobile/assets/screens/session.js"),
+      "utf8",
+    );
+    assert(
+      srcSession.includes("max-width: 430px") &&
+        srcSession.includes('t("Search messages")') &&
+        srcSession.includes("chatHandle.openSearch"),
+      "#230-1/#229-4: session.js exposes Search messages in actions sheet on narrow viewports <=430px",
+    );
+    console.log("PASS mobile_session narrow-viewport Search messages menu contract (#230-1/#229-4)");
+  }
 }
 module.exports = { fixture, main };
