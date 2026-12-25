@@ -1381,7 +1381,37 @@ fn load_auto_titles_from_sidebar_path(sidebar_path: Option<&Path>) -> BTreeMap<S
     if !krill_proto::git::is_auto_rename_enabled(Some(dir)) {
         return BTreeMap::new();
     }
-    krill_proto::git::load_session_auto_titles(dir)
+    load_session_auto_titles_cached(dir)
+}
+
+type AutoTitlesCacheEntry = (Option<external::FileStamp>, BTreeMap<SessionId, String>);
+
+static AUTO_TITLES_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<BTreeMap<PathBuf, AutoTitlesCacheEntry>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
+
+fn load_session_auto_titles_cached(state_dir: &Path) -> BTreeMap<SessionId, String> {
+    let path = state_dir.join(krill_proto::git::SESSION_TITLES_FILE);
+    let stamp = external::FileStamp::of(&path);
+    if let Ok(guard) = AUTO_TITLES_CACHE.lock()
+        && let Some((cached_stamp, map)) = guard.get(&path)
+        && *cached_stamp == stamp
+    {
+        return map.clone();
+    }
+    let map = krill_proto::git::load_session_auto_titles(state_dir);
+    if let Ok(mut guard) = AUTO_TITLES_CACHE.lock() {
+        if guard.len() >= 32 && !guard.contains_key(&path) {
+            guard.clear();
+        }
+        guard.insert(path, (stamp, map.clone()));
+    }
+    map
+}
+
+/// Prompt history file stamp helper shared with shell orchestration polling.
+pub fn prompt_history_file_stamp(state_dir: &Path) -> Option<external::FileStamp> {
+    external::FileStamp::of(&state_dir.join(krill_proto::git::SESSION_PROMPTS_FILE))
 }
 
 fn load_prompt_histories_from_sidebar_path(
@@ -1641,7 +1671,9 @@ impl Sidebar {
     pub fn reload_external(&mut self, cx: &mut Context<Self>) {
         self.disk.generation = self.disk.generation.wrapping_add(1);
         self.disk.task = None;
+        self.disk.wake = None;
         self.ensure_external_polling(cx);
+        self.setup_prompt.notify_wake();
     }
 
     #[must_use]
@@ -1666,6 +1698,8 @@ impl Sidebar {
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.visible != visible {
             self.visible = visible;
+            self.disk.notify_wake();
+            self.setup_prompt.notify_wake();
             self.sync_polling(cx);
         }
     }
@@ -1675,6 +1709,8 @@ impl Sidebar {
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
         if self.active != active {
             self.active = active;
+            self.disk.notify_wake();
+            self.setup_prompt.notify_wake();
             if active && self.visible {
                 self.refresh(cx);
             } else {

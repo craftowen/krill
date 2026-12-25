@@ -2755,7 +2755,20 @@ pub fn edit(cx: &mut App, f: impl Fn(&mut Settings) + Send + 'static) {
                 }
                 Err(error) => {
                     c.settings = c.durable.clone().into();
-                    c.error = Some(format!("{SETTINGS_FILE}: {error}").into());
+                    let notice = match error {
+                        PersistSettingsError::InvalidSettings => {
+                            format!("{SETTINGS_FILE}: {}", text::INVALID_SETTINGS.get())
+                        }
+                        PersistSettingsError::Io(io_err) => {
+                            tracing::warn!(
+                                file = SETTINGS_FILE,
+                                error = %io_err,
+                                "failed to persist settings"
+                            );
+                            format!("{SETTINGS_FILE}: {}", text::IO_GENERIC.get())
+                        }
+                    };
+                    c.error = Some(notice.into());
                 }
             }
             sync_ui_theme_settings(cx);
@@ -2765,27 +2778,33 @@ pub fn edit(cx: &mut App, f: impl Fn(&mut Settings) + Send + 'static) {
     .detach();
 }
 
+#[derive(Debug)]
+enum PersistSettingsError {
+    InvalidSettings,
+    Io(std::io::Error),
+}
+
 fn persist_settings_edit(
     dir: &Path,
     edit: impl Fn(&mut Settings),
-) -> Result<(Settings, Option<SystemTime>), String> {
+) -> Result<(Settings, Option<SystemTime>), PersistSettingsError> {
     let path = dir.join(SETTINGS_FILE);
     let base = match std::fs::read_to_string(&path) {
         Ok(body) => {
-            Settings::parse(&body).map_err(|_| text::INVALID_SETTINGS.get().to_owned())?;
+            Settings::parse(&body).map_err(|_| PersistSettingsError::InvalidSettings)?;
             Some(body)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(PersistSettingsError::Io(error)),
     };
     let mut settings = base
         .as_deref()
         .map(Settings::parse)
         .transpose()
-        .map_err(|_| text::INVALID_SETTINGS.get().to_owned())?
+        .map_err(|_| PersistSettingsError::InvalidSettings)?
         .unwrap_or_default();
     edit(&mut settings);
-    save_settings(&path, &settings, base.as_deref()).map_err(|error| error.to_string())?;
+    save_settings(&path, &settings, base.as_deref()).map_err(PersistSettingsError::Io)?;
     sync_auto_rename_file(Some(dir), settings.auto_rename_branch_from_work);
     sync_workspace_trust_file(Some(dir), settings.workspace_trust_preset_enabled);
     Ok((settings, modified(&path)))
@@ -3750,6 +3769,8 @@ pub struct SettingsView {
     _update_state: Subscription,
     /// 사이드바 'Krill 모바일'에서 연 단독 페이지 모드. 설정 내비 없이 페어링 화면만 그린다.
     mobile_page: bool,
+    /// 단독 설정 창(`own_window == true`)에서 마지막으로 적용한 창 제목(중복 `AppKit` 호출 방지).
+    last_window_title: Option<&'static str>,
     remote_krill: Option<gpui::Entity<crate::link_ui::PairingView>>,
     /// 펼친 머신 행. 머신의 경로 중 하나로 가리킨다.
     machine_open: Option<crate::hosts::HostId>,
@@ -4278,6 +4299,7 @@ impl SettingsView {
                 }
             }),
             mobile_page: false,
+            last_window_title: None,
             remote_krill: None,
             machine_open: None,
             machine_add: None,
@@ -14018,8 +14040,15 @@ impl SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let own_window = window.root::<Self>().flatten().is_some();
         if self.mobile_page {
-            window.set_window_title(crate::i18n::catalog::mobile::TITLE.get());
+            if own_window {
+                let title = crate::i18n::catalog::mobile::TITLE.get();
+                if self.last_window_title != Some(title) {
+                    window.set_window_title(title);
+                    self.last_window_title = Some(title);
+                }
+            }
             return self.render_mobile_page(window, cx).into_any_element();
         }
         if let Some(modal) = &self.schedule_modal {
@@ -14074,7 +14103,13 @@ impl Render for SettingsView {
         } else if !has_modal && let Some(focus) = self.modal_return_focus.take() {
             window.focus(&focus, cx);
         }
-        window.set_window_title(text::TITLE.get());
+        if own_window {
+            let title = text::TITLE.get();
+            if self.last_window_title != Some(title) {
+                window.set_window_title(title);
+                self.last_window_title = Some(title);
+            }
+        }
         let error = cx.try_global::<Config>().and_then(|c| c.error.clone());
         let settings = |cx: &App| {
             cx.try_global::<Config>()
@@ -14197,14 +14232,8 @@ impl Render for SettingsView {
                         )
                         .child(body)
                         .children(error.map(|e| {
-                            div()
-                                .p_2()
-                                .rounded(crate::ui::RADIUS_SM)
-                                .bg(p.warning)
-                                .text_color(p.warning_foreground)
+                            crate::ui::error_banner(p, crate::i18n::cached_notice(&e))
                                 .font_family(crate::ui::FONT_UI)
-                                .text_size(crate::ui::TEXT_XS)
-                                .child(crate::i18n::cached_notice(&e))
                         })),
                 );
             div()
@@ -14237,6 +14266,11 @@ impl Render for SettingsView {
             .id("admin-center")
             .debug_selector(|| "admin-center".into())
             .key_context(key_context)
+            .capture_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                if this.armed.is_some() && ev.keystroke.key == "tab" {
+                    this.disarm(cx);
+                }
+            }))
             .capture_action(
                 cx.listener(|this, _: &gpui_component::input::Escape, window, cx| {
                     if this.input_is_composing(window, cx) {
@@ -14290,7 +14324,8 @@ impl Render for SettingsView {
                     }
                 }),
             )
-            .track_focus(&self.focus)
+            .when(!has_modal, |d| crate::ui::modal_focus_scope(d, &self.focus))
+            .when(has_modal, |d| d.track_focus(&self.focus))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 this.focus_search(window, cx);
             }))

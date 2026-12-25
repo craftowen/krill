@@ -308,6 +308,12 @@ pub struct View {
     query: String,
     items: Vec<Item>,
     rows: Vec<PresentedRow>,
+    rows_rev: u64,
+    filtered_indices: Vec<usize>,
+    filtered_key: (u64, String),
+    list_state: gpui::ListState,
+    #[cfg(test)]
+    rendered_row_count: std::cell::Cell<usize>,
     next: Option<String>,
     selected_slug: Option<String>,
     armed_delete: Option<ArmedDelete>,
@@ -387,6 +393,12 @@ impl View {
                 .map(|p| p.artifacts.clone())
                 .unwrap_or_default(),
             rows: Vec::new(),
+            rows_rev: 0,
+            filtered_indices: Vec::new(),
+            filtered_key: (u64::MAX, String::new()),
+            list_state: gpui::ListState::new(0, gpui::ListAlignment::Top, px(240.)),
+            #[cfg(test)]
+            rendered_row_count: std::cell::Cell::new(0),
             next: cached_page.and_then(|p| p.next_cursor),
             selected_slug: None,
             armed_delete: None,
@@ -421,6 +433,7 @@ impl View {
     }
 
     pub(super) fn rebuild_rows(&mut self) {
+        self.rows_rev = self.rows_rev.wrapping_add(1);
         self.rows = self
             .items
             .iter()
@@ -449,6 +462,215 @@ impl View {
                 }
             })
             .collect();
+        self.sync_filtered_rows();
+    }
+
+    fn sync_filtered_rows(&mut self) {
+        if self.filtered_key.0 == self.rows_rev && self.filtered_key.1 == self.query {
+            return;
+        }
+        let terms: Vec<&str> = self.query.split_whitespace().collect();
+        self.filtered_indices.clear();
+        for (index, row) in self.rows.iter().enumerate() {
+            if terms.iter().all(|term| row.search_haystack.contains(term)) {
+                self.filtered_indices.push(index);
+            }
+        }
+        self.filtered_key.0 = self.rows_rev;
+        self.filtered_key.1.clone_from(&self.query);
+        self.list_state.reset(self.filtered_indices.len());
+    }
+
+    fn render_artifact_row(
+        &self,
+        index: usize,
+        p: &ui::Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let Some(row) = self.rows.get(index) else {
+            return div().into_any_element();
+        };
+        let Some(item) = self.items.get(index) else {
+            return div().into_any_element();
+        };
+        #[cfg(test)]
+        self.rendered_row_count
+            .set(self.rendered_row_count.get().saturating_add(1));
+        let open = item.share_url.clone();
+        let copy = open.clone();
+        let slug = row.slug.clone();
+        let slug_select = slug.clone();
+        let slug_copy = slug.clone();
+        let slug_delete = slug.clone();
+        let is_selected = self.selected_slug.as_deref() == Some(slug.as_str());
+        let is_copied = self.copied_slug.as_deref() == Some(slug.as_str());
+        let is_deleting = self.deleting_slug.as_deref() == Some(slug.as_str());
+        let id = format!("artifact-row-{index}");
+        let selector = id.clone();
+
+        div()
+            .id(id)
+            .debug_selector(move || selector.clone())
+            .w_full()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(p.border)
+            .cursor_pointer()
+            .when(is_selected, |d| d.bg(p.accent.opacity(0.6)))
+            .hover(|s| {
+                s.bg(if is_selected {
+                    p.accent.opacity(0.6)
+                } else {
+                    p.muted.opacity(0.25)
+                })
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.select_slug(Some(slug_select.clone()), cx);
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(120.))
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_size(ui::TEXT_SM)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.foreground)
+                            .truncate()
+                            .child(row.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(ui::TEXT_XS)
+                            .text_color(p.muted_foreground)
+                            .truncate()
+                            .child(item.share_url.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(84.))
+                    .flex_none()
+                    .text_size(ui::TEXT_XS)
+                    .text_color(p.muted_foreground)
+                    .truncate()
+                    .child(row.type_label),
+            )
+            .child(
+                div()
+                    .w(px(72.))
+                    .flex_none()
+                    .text_size(ui::TEXT_XS)
+                    .text_color(p.muted_foreground)
+                    .truncate()
+                    .child(row.size_label.clone()),
+            )
+            .child(
+                div()
+                    .w(px(136.))
+                    .flex_none()
+                    .text_size(ui::TEXT_XS)
+                    .text_color(p.muted_foreground)
+                    .truncate()
+                    .child(row.updated_label.clone()),
+            )
+            .child(
+                div()
+                    .w(px(136.))
+                    .flex_none()
+                    .text_size(ui::TEXT_XS)
+                    .text_color(p.muted_foreground)
+                    .truncate()
+                    .child(row.expires_label.clone()),
+            )
+            .child(
+                div()
+                    .w(gpui::rems(13.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_1()
+                    .child(
+                        ui::button_with_reserved_label(
+                            format!("artifact-copy-{index}"),
+                            text::COPY.get(),
+                            crate::i18n::link_ui::COPIED_LINK.get(),
+                            is_copied,
+                        )
+                        .small()
+                        .ghost()
+                        .debug_selector(move || format!("artifact-copy-{index}"))
+                        .disabled(!item.openable())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.armed_delete = None;
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                            this.copied_slug = Some(slug_copy.clone());
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        ui::secondary(format!("artifact-open-{index}"), text::OPEN.get())
+                            .debug_selector(move || format!("artifact-open-{index}"))
+                            .disabled(!item.openable())
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(clean) =
+                                    crate::terminal::path_link::sanitize_http_url(&open)
+                                {
+                                    cx.open_url(&clean);
+                                }
+                            }),
+                    )
+                    .child({
+                        let row_delete_armed = self.armed_delete.as_ref()
+                            == Some(&ArmedDelete::Row(slug_delete.clone()));
+                        let out_slug = slug_delete.clone();
+                        ui::button_with_tooltip(
+                            (if row_delete_armed {
+                                Button::new(format!("artifact-delete-{index}")).danger()
+                            } else {
+                                Button::new(format!("artifact-delete-{index}")).ghost()
+                            })
+                            .small()
+                            .debug_selector(move || format!("artifact-delete-{index}"))
+                            .icon(IconName::Delete)
+                            .disabled(is_deleting)
+                            .when(row_delete_armed, |btn| {
+                                btn.on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                                    if this.armed_delete.as_ref()
+                                        == Some(&ArmedDelete::Row(out_slug.clone()))
+                                    {
+                                        this.armed_delete = None;
+                                        cx.notify();
+                                    }
+                                }))
+                            })
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.activate_row_delete(slug_delete.clone(), cx);
+                                },
+                            )),
+                            format!("artifact-delete-{index}"),
+                            if row_delete_armed {
+                                crate::i18n::catalog::settings::CONFIRM_AGAIN.get()
+                            } else {
+                                text::DELETE.get()
+                            },
+                        )
+                    }),
+            )
+            .into_any_element()
     }
 
     pub fn on_hide(&mut self, cx: &mut Context<Self>) {
@@ -1153,225 +1375,58 @@ impl Render for View {
                 .child(self.render_empty_state(p, cx))
                 .into_any_element()
         } else {
-            let mut rows = div()
-                .id("artifact-list")
-                .debug_selector(|| "artifact-list".into())
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col();
-
-            let mut visible = 0usize;
-            for (index, row) in self.rows.iter().enumerate().filter(|(_, row)| {
-                self.query
-                    .split_whitespace()
-                    .all(|term| row.search_haystack.contains(term))
-            }) {
-                let item = &self.items[index];
-                visible += 1;
-                let open = item.share_url.clone();
-                let copy = open.clone();
-                let slug = row.slug.clone();
-                let slug_select = slug.clone();
-                let slug_copy = slug.clone();
-                let slug_delete = slug.clone();
-                let is_selected = self.selected_slug.as_deref() == Some(slug.as_str());
-                let is_copied = self.copied_slug.as_deref() == Some(slug.as_str());
-                let is_deleting = self.deleting_slug.as_deref() == Some(slug.as_str());
-                let id = format!("artifact-row-{index}");
-                let selector = id.clone();
-
-                rows = rows.child(
-                    div()
-                        .id(id)
-                        .debug_selector(move || selector.clone())
-                        .w_full()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .px_3()
-                        .py_2()
-                        .border_b_1()
-                        .border_color(p.border)
-                        .cursor_pointer()
-                        .when(is_selected, |d| d.bg(p.accent.opacity(0.6)))
-                        .hover(|s| {
-                            s.bg(if is_selected {
-                                p.accent.opacity(0.6)
-                            } else {
-                                p.muted.opacity(0.25)
-                            })
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_slug(Some(slug_select.clone()), cx);
-                        }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(120.))
-                                .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_size(ui::TEXT_SM)
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.foreground)
-                                        .truncate()
-                                        .child(row.title.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(ui::TEXT_XS)
-                                        .text_color(p.muted_foreground)
-                                        .truncate()
-                                        .child(item.share_url.clone()),
-                                ),
+            self.sync_filtered_rows();
+            #[cfg(test)]
+            self.rendered_row_count.set(0);
+            let visible = self.filtered_indices.len();
+            let rows = if visible == 0 {
+                div()
+                    .id("artifact-list")
+                    .debug_selector(|| "artifact-list".into())
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .when(
+                        !self.items.is_empty() && !self.loading && self.error.is_none(),
+                        |d| {
+                            d.child(
+                                div()
+                                    .id("artifacts-empty")
+                                    .debug_selector(|| "artifacts-empty".into())
+                                    .px_3()
+                                    .py_6()
+                                    .text_center()
+                                    .text_size(ui::TEXT_XS)
+                                    .text_color(p.muted_foreground)
+                                    .child(text::NO_MATCHES.get()),
+                            )
+                        },
+                    )
+                    .into_any_element()
+            } else {
+                let list_state = self.list_state.clone();
+                div()
+                    .id("artifact-list")
+                    .debug_selector(|| "artifact-list".into())
+                    .flex_1()
+                    .min_h_0()
+                    .size_full()
+                    .child(
+                        gpui::list(
+                            list_state,
+                            cx.processor(|this, vis_ix: usize, _, cx| {
+                                let p = ui::palette(cx);
+                                let Some(&index) = this.filtered_indices.get(vis_ix) else {
+                                    return div().into_any_element();
+                                };
+                                this.render_artifact_row(index, p, cx)
+                            }),
                         )
-                        .child(
-                            div()
-                                .w(px(84.))
-                                .flex_none()
-                                .text_size(ui::TEXT_XS)
-                                .text_color(p.muted_foreground)
-                                .truncate()
-                                .child(row.type_label),
-                        )
-                        .child(
-                            div()
-                                .w(px(72.))
-                                .flex_none()
-                                .text_size(ui::TEXT_XS)
-                                .text_color(p.muted_foreground)
-                                .truncate()
-                                .child(row.size_label.clone()),
-                        )
-                        .child(
-                            div()
-                                .w(px(136.))
-                                .flex_none()
-                                .text_size(ui::TEXT_XS)
-                                .text_color(p.muted_foreground)
-                                .truncate()
-                                .child(row.updated_label.clone()),
-                        )
-                        .child(
-                            div()
-                                .w(px(136.))
-                                .flex_none()
-                                .text_size(ui::TEXT_XS)
-                                .text_color(p.muted_foreground)
-                                .truncate()
-                                .child(row.expires_label.clone()),
-                        )
-                        .child(
-                            div()
-                                .w(gpui::rems(13.))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .gap_1()
-                                .child(
-                                    ui::button_with_reserved_label(
-                                        format!("artifact-copy-{index}"),
-                                        text::COPY.get(),
-                                        crate::i18n::link_ui::COPIED_LINK.get(),
-                                        is_copied,
-                                    )
-                                    .small()
-                                    .ghost()
-                                    .debug_selector(move || format!("artifact-copy-{index}"))
-                                    .disabled(!item.openable())
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.armed_delete = None;
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copy.clone(),
-                                            ));
-                                            this.copied_slug = Some(slug_copy.clone());
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    ui::secondary(
-                                        format!("artifact-open-{index}"),
-                                        text::OPEN.get(),
-                                    )
-                                    .debug_selector(move || format!("artifact-open-{index}"))
-                                    .disabled(!item.openable())
-                                    .on_click(
-                                        move |_, _, cx| {
-                                            cx.stop_propagation();
-                                            if let Some(clean) =
-                                                crate::terminal::path_link::sanitize_http_url(&open)
-                                            {
-                                                cx.open_url(&clean);
-                                            }
-                                        },
-                                    ),
-                                )
-                                .child({
-                                    let row_delete_armed = self.armed_delete.as_ref()
-                                        == Some(&ArmedDelete::Row(slug_delete.clone()));
-                                    let out_slug = slug_delete.clone();
-                                    ui::button_with_tooltip(
-                                        (if row_delete_armed {
-                                            Button::new(format!("artifact-delete-{index}")).danger()
-                                        } else {
-                                            Button::new(format!("artifact-delete-{index}")).ghost()
-                                        })
-                                        .small()
-                                        .debug_selector(move || format!("artifact-delete-{index}"))
-                                        .icon(IconName::Delete)
-                                        .disabled(is_deleting)
-                                        .when(row_delete_armed, |btn| {
-                                            btn.on_mouse_down_out(cx.listener(
-                                                move |this, _, _, cx| {
-                                                    if this.armed_delete.as_ref()
-                                                        == Some(&ArmedDelete::Row(out_slug.clone()))
-                                                    {
-                                                        this.armed_delete = None;
-                                                        cx.notify();
-                                                    }
-                                                },
-                                            ))
-                                        })
-                                        .on_click(
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.activate_row_delete(slug_delete.clone(), cx);
-                                            }),
-                                        ),
-                                        format!("artifact-delete-{index}"),
-                                        if row_delete_armed {
-                                            crate::i18n::catalog::settings::CONFIRM_AGAIN.get()
-                                        } else {
-                                            text::DELETE.get()
-                                        },
-                                    )
-                                }),
-                        ),
-                );
-            }
-
-            if visible == 0 && !self.items.is_empty() && !self.loading && self.error.is_none() {
-                rows = rows.child(
-                    div()
-                        .id("artifacts-empty")
-                        .debug_selector(|| "artifacts-empty".into())
-                        .px_3()
-                        .py_6()
-                        .text_center()
-                        .text_size(ui::TEXT_XS)
-                        .text_color(p.muted_foreground)
-                        .child(text::NO_MATCHES.get()),
-                );
-            }
+                        .size_full(),
+                    )
+                    .into_any_element()
+            };
 
             div()
                 .flex_1()
@@ -1919,6 +1974,66 @@ mod regression_tests {
             f32::from(retry.right()),
             f32::from(banner.right())
         );
+    }
+
+    #[gpui::test]
+    fn artifacts_list_virtualizes_200_rows_and_caches_filter(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let items: Vec<Item> = (0..200)
+            .map(|i| Item {
+                artifact: Artifact {
+                    slug: format!("art-{i:03}"),
+                    title: Some(format!("Artifact Title {i:03}")),
+                    original_file_name: Some(format!("doc-{i:03}.html")),
+                    source_content_type: Some("text/html".into()),
+                    updated_at: None,
+                    expires_at: None,
+                    retention_days: Some(30),
+                    byte_size: Some(1024),
+                },
+                share_url: format!("https://share.krill.page/p/art-{i:03}"),
+            })
+            .collect();
+        let page_items = items.clone();
+        let (view, vcx) = cx.add_window_view(|_, cx| {
+            View::with_calls(
+                Arc::new(move |_| {
+                    Ok(Page {
+                        artifacts: page_items.clone(),
+                        next_cursor: None,
+                    })
+                }),
+                Arc::new(|_| Ok(())),
+                None,
+                cx,
+            )
+        });
+        vcx.simulate_resize(gpui::size(px(960.), px(600.)));
+        vcx.run_until_parked();
+
+        let (total_filtered, rendered) = vcx.update(|_, cx| {
+            let v = view.read(cx);
+            (v.filtered_indices.len(), v.rendered_row_count.get())
+        });
+        assert_eq!(total_filtered, 200);
+        assert!(
+            rendered > 0 && rendered < 45,
+            "200 artifacts must virtualize via gpui::list (rendered={rendered}, expected < 45)"
+        );
+
+        // Filtering updates cached indices cleanly.
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.query = "art-199".into();
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        let filtered_after = vcx.update(|_, cx| view.read(cx).filtered_indices.clone());
+        assert_eq!(filtered_after, vec![199]);
     }
 }
 

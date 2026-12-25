@@ -252,6 +252,7 @@ fn prepended_rows_keep_the_rows_on_screen_in_place(cx: &mut gpui::TestAppContext
     });
     let mut list = ChatList {
         host: local_key(SessionId(1)).0,
+        scroll_obs: ChatList::test_scroll_obs(&initial),
         feed: initial,
         layout_revision: 0,
         epoch: 1,
@@ -390,6 +391,7 @@ fn work_run_list_sync_preserves_anchor_across_boundary_prepend_head_drain_and_ta
     });
     let mut list = ChatList {
         host: local_key(SessionId(1)).0,
+        scroll_obs: ChatList::test_scroll_obs(&feed),
         feed,
         layout_revision: log.layout_revision,
         epoch: log.epoch,
@@ -1061,6 +1063,7 @@ fn apply_chat_poll_does_not_set_unread_from_for_quiet_only_assistant_items(
             (pane, sid),
             ChatList {
                 host: key.0.clone(),
+                scroll_obs: ChatList::test_scroll_obs(&feed),
                 feed,
                 layout_revision: 0,
                 epoch: 1,
@@ -1171,6 +1174,7 @@ fn b2_chat_list_sync_keeps_reader_anchor_across_straddling_fold_notes_and_turn_c
 
     let mut list = ChatList {
         host: local_key(SessionId(1)).0,
+        scroll_obs: ChatList::test_scroll_obs(&initial),
         feed: initial,
         layout_revision: log.layout_revision,
         epoch: log.epoch,
@@ -1345,6 +1349,7 @@ fn b3_tail_rev_tick_and_tail_append_do_not_remeasure_existing_rows_or_shift_scro
 
     let mut list = ChatList {
         host: local_key(SessionId(1)).0,
+        scroll_obs: ChatList::test_scroll_obs(&feed),
         feed: Arc::clone(&feed),
         layout_revision: log.layout_revision,
         epoch: log.epoch,
@@ -1470,6 +1475,7 @@ fn b4_same_binding_reset_preserves_scrolled_up_anchor_and_avoids_double_reset(
         assert!(!state.is_following_tail());
         let mut list = ChatList {
             host: key.0.clone(),
+            scroll_obs: ChatList::test_scroll_obs(&initial_feed),
             feed: initial_feed,
             layout_revision: log.layout_revision,
             epoch: log.epoch,
@@ -1635,6 +1641,7 @@ fn b5_background_flush_queued_prompt_preserves_scrolled_up_state(cx: &mut gpui::
             (pane, sid),
             ChatList {
                 host: key.0.clone(),
+                scroll_obs: ChatList::test_scroll_obs(&feed),
                 feed,
                 layout_revision: log.layout_revision,
                 epoch: log.epoch,
@@ -1817,5 +1824,84 @@ fn b1_gpui_list_layout_items_does_not_reengage_follow_tail_with_unmeasured_trail
     assert!(
         !state.is_following_tail(),
         "appending unmeasured tail items must not cause layout_items to re-engage follow_tail"
+    );
+}
+
+#[gpui::test]
+fn chat_list_scroll_handler_notifies_only_on_visual_transitions(cx: &mut gpui::TestAppContext) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let (shell_view, shell_cx) = open(cx, state_path("chat-scroll-handler-filter"));
+    let owner = shell_view.downgrade();
+    let shell_notifies = Rc::new(Cell::new(0usize));
+    let shell_notifies_obs = Rc::clone(&shell_notifies);
+    shell_cx.update(|_, cx| {
+        cx.observe(&shell_view, move |_, _| {
+            shell_notifies_obs.set(shell_notifies_obs.get().saturating_add(1));
+        })
+        .detach();
+    });
+    shell_cx.run_until_parked();
+
+    // 80 assistant items (no minimap since < 4 user turns), base_index 1_000.
+    // Scrolling in the middle keeps (following_tail=false, near_top=false, active_minimap_turn=None)
+    // constant across dozens of trackpad scroll events.
+    let items: Vec<Arc<ChatItem>> = (0..80)
+        .map(|i| {
+            Arc::new(ChatItem {
+                kind: ChatItemKind::Assistant,
+                text: format!("scroll-msg-{i}"),
+                ..Default::default()
+            })
+        })
+        .collect();
+    let feed = Arc::new(work_run::DisplayFeed::project(1_000, &items));
+    let list = ChatList::new(local_key(SessionId(1)).0, &feed, 0, 0, 0, 1, 0, owner);
+    list.set_base_index(1_000);
+
+    // Mount the list in a separate test window so Shell::notify() re-renders do not replace its hitboxes.
+    let win = cx.add_empty_window();
+    let harness = win.update(|_, cx| cx.new(|_| FixedHeightListHarness(list.state.clone())));
+    win.draw(
+        gpui::point(gpui::px(0.), gpui::px(0.)),
+        gpui::size(gpui::px(200.), gpui::px(200.)),
+        |_, _| harness.clone().into_any_element(),
+    );
+    win.run_until_parked();
+
+    let notifies_before = shell_notifies.get();
+    // First upward scroll transitions following_tail: true -> false (1 notify).
+    win.simulate_event(gpui::ScrollWheelEvent {
+        position: gpui::point(gpui::px(100.), gpui::px(100.)),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(20.))),
+        ..Default::default()
+    });
+    // Next 20 small upward ticks stay in the middle (not following tail, not near top).
+    for _ in 0..20 {
+        win.simulate_event(gpui::ScrollWheelEvent {
+            position: gpui::point(gpui::px(100.), gpui::px(100.)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(15.))),
+            ..Default::default()
+        });
+    }
+    win.run_until_parked();
+
+    let (events, notifies) = {
+        let obs = list.scroll_obs.borrow();
+        (obs.scroll_events, obs.notifies)
+    };
+    let shell_notify_delta = shell_notifies.get() - notifies_before;
+    assert!(
+        events >= 20,
+        "expected >=20 scroll wheel events to hit handler, got {events}"
+    );
+    assert_eq!(
+        notifies, 1,
+        "21 scroll events with only 1 following_tail transition must emit exactly 1 notify (was {events})"
+    );
+    assert_eq!(
+        shell_notify_delta, 1,
+        "Shell observer must wake exactly once across 21 scroll events (got {shell_notify_delta})"
     );
 }

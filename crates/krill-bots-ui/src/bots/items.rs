@@ -109,6 +109,34 @@ pub(super) struct FailedComment {
     pub skip_remaining: bool,
 }
 
+pub(super) struct ItemsTabListCache {
+    key: Option<(BotId, ItemFilter, u64)>,
+    counts_key: Option<(BotId, u64)>,
+    layout_key: (Option<String>, Option<String>),
+    pub(super) filter_counts: [usize; ItemFilter::ALL_FILTERS.len()],
+    pub(super) has_bot_items: bool,
+    pub(super) filtered_indices: Vec<usize>,
+    pub(super) list_state: gpui::ListState,
+    #[cfg(test)]
+    pub(super) rendered_card_rows: std::cell::Cell<usize>,
+}
+
+impl Default for ItemsTabListCache {
+    fn default() -> Self {
+        Self {
+            key: None,
+            counts_key: None,
+            layout_key: (None, None),
+            filter_counts: [0; ItemFilter::ALL_FILTERS.len()],
+            has_bot_items: false,
+            filtered_indices: Vec::new(),
+            list_state: gpui::ListState::new(0, gpui::ListAlignment::Top, px(240.)),
+            #[cfg(test)]
+            rendered_card_rows: std::cell::Cell::new(0),
+        }
+    }
+}
+
 #[derive(Default)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -125,6 +153,8 @@ pub(super) struct ItemsState {
     pub(super) items_rev: u64,
     /// Home: virtualized row projection and `gpui::ListState` for `bots-tab-items-body`.
     pub(super) home_list: super::home::HomeListCache,
+    /// Items inbox tab: cached filter counts, filtered indices, and virtualized `ListState`.
+    pub(super) items_tab_list: ItemsTabListCache,
     pub(super) filter: ItemFilter,
     pub(super) new_title_input: Option<Entity<InputState>>,
     pub(super) new_desc_input: Option<Entity<InputState>>,
@@ -662,6 +692,19 @@ impl View {
                 InputState::new(window, cx).placeholder(text::ITEM_CLOSE_NOTE_PLACEHOLDER.get())
             });
             self.items.close_note_inputs.insert(uid.to_owned(), input);
+        }
+        if let Some((event_id, decision_count)) = self
+            .items
+            .items
+            .iter()
+            .find(|i| i.uid == uid)
+            .and_then(|item| {
+                super::home_item::waiting_question(item).map(|ev| (ev.id, ev.decisions.len()))
+            })
+        {
+            for didx in 0..decision_count {
+                self.ensure_decision_input(uid, &format!("{event_id}:{didx}"), window, cx);
+            }
         }
     }
 
@@ -1676,6 +1719,55 @@ impl View {
         }
     }
 
+    fn sync_items_tab_list_cache(&mut self, bot_id: &BotId) {
+        let rev = self.items.items_rev;
+        let filter = self.items.filter;
+        let counts_key = (bot_id.clone(), rev);
+        if self.items.items_tab_list.counts_key.as_ref() != Some(&counts_key) {
+            let mut counts = [0usize; ItemFilter::ALL_FILTERS.len()];
+            let mut any = false;
+            for item in &self.items.items {
+                if item.owner_bot_id != *bot_id {
+                    continue;
+                }
+                any = true;
+                for (slot, candidate) in counts.iter_mut().zip(ItemFilter::ALL_FILTERS) {
+                    if candidate.matches(item.status) {
+                        *slot = slot.saturating_add(1);
+                    }
+                }
+            }
+            self.items.items_tab_list.filter_counts = counts;
+            self.items.items_tab_list.has_bot_items = any;
+            self.items.items_tab_list.counts_key = Some(counts_key);
+        }
+
+        let list_key = (bot_id.clone(), filter, rev);
+        let list_changed = self.items.items_tab_list.key.as_ref() != Some(&list_key);
+        if list_changed {
+            self.items.items_tab_list.filtered_indices.clear();
+            for (idx, item) in self.items.items.iter().enumerate() {
+                if item.owner_bot_id == *bot_id && filter.matches(item.status) {
+                    self.items.items_tab_list.filtered_indices.push(idx);
+                }
+            }
+            self.items.items_tab_list.key = Some(list_key);
+            let len = self.items.items_tab_list.filtered_indices.len();
+            self.items.items_tab_list.list_state.reset(len);
+        }
+
+        let layout_key = (
+            self.items.expanded_item_uid.clone(),
+            self.items.editing_item_uid.clone(),
+        );
+        if self.items.items_tab_list.layout_key != layout_key {
+            self.items.items_tab_list.layout_key = layout_key;
+            if !list_changed {
+                self.items.items_tab_list.list_state.remeasure();
+            }
+        }
+    }
+
     pub(super) fn render_items_tab(
         &mut self,
         bot: &BotConfig,
@@ -1684,17 +1776,9 @@ impl View {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         self.ensure_items_inputs(&bot.id, window, cx);
-        let item_uids: Vec<String> = self
-            .items
-            .items
-            .iter()
-            .filter(|i| i.owner_bot_id == bot.id)
-            .map(|i| i.uid.clone())
-            .collect();
-        let has_bot_items = !item_uids.is_empty();
-        for uid in item_uids {
-            self.ensure_per_item_inputs(&uid, window, cx);
-        }
+        self.sync_items_tab_list_cache(&bot.id);
+        let has_bot_items = self.items.items_tab_list.has_bot_items;
+        let filter_counts = self.items.items_tab_list.filter_counts;
 
         let bot_id_create = bot.id.clone();
         let bot_id_mark_read = bot.id.clone();
@@ -1702,6 +1786,7 @@ impl View {
         let mut filters = div()
             .id("bots-items-filters")
             .debug_selector(|| "bots-items-filters".into())
+            .flex_none()
             .flex()
             .flex_wrap()
             .items_center()
@@ -1709,13 +1794,7 @@ impl View {
             .gap_2();
 
         let mut pill_row = div().flex().flex_wrap().items_center().gap_1();
-        for filter in ItemFilter::ALL_FILTERS {
-            let count = self
-                .items
-                .items
-                .iter()
-                .filter(|item| item.owner_bot_id == bot.id && filter.matches(item.status))
-                .count();
+        for (filter, count) in ItemFilter::ALL_FILTERS.into_iter().zip(filter_counts) {
             let fid = filter.id();
             pill_row = pill_row.child(
                 ui::segment(
@@ -1739,6 +1818,7 @@ impl View {
         });
 
         let composer = ui::card(p)
+            .flex_none()
             .flex()
             .flex_col()
             .gap_2()
@@ -1787,48 +1867,80 @@ impl View {
                     .map(|i| div().w_full().child(Input::new(i).small())),
             );
 
-        let filtered: Vec<BotItem> = self
-            .items
-            .items
-            .iter()
-            .filter(|item| item.owner_bot_id == bot.id && self.items.filter.matches(item.status))
-            .cloned()
-            .collect();
+        #[cfg(test)]
+        self.items.items_tab_list.rendered_card_rows.set(0);
 
-        let mut list = div()
-            .id("bots-items-list")
-            .debug_selector(|| "bots-items-list".into())
-            .flex()
-            .flex_col()
-            .gap_2p5();
-
-        if filtered.is_empty() {
-            list = list.child(
-                ui::card(p)
-                    .debug_selector(|| "bots-items-empty".into())
-                    .py_6()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .text_size(ui::TEXT_XS)
-                            .text_color(p.muted_foreground)
-                            .child(text::ITEMS_EMPTY.get()),
-                    ),
-            );
+        let list = if self.items.items_tab_list.filtered_indices.is_empty() {
+            div()
+                .id("bots-items-list")
+                .debug_selector(|| "bots-items-list".into())
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(
+                    ui::card(p)
+                        .debug_selector(|| "bots-items-empty".into())
+                        .py_6()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .text_size(ui::TEXT_XS)
+                                .text_color(p.muted_foreground)
+                                .child(text::ITEMS_EMPTY.get()),
+                        ),
+                )
         } else {
-            for item in &filtered {
-                list = list.child(self.render_item_card(bot, item, p, window, cx));
-            }
-        }
+            let list_state = self.items.items_tab_list.list_state.clone();
+            let bot_owned = bot.clone();
+            div()
+                .id("bots-items-list")
+                .debug_selector(|| "bots-items-list".into())
+                .role(gpui::Role::List)
+                .flex_1()
+                .min_h_0()
+                .size_full()
+                .child(
+                    gpui::list(
+                        list_state,
+                        cx.processor(move |this, vis_ix: usize, window, cx| {
+                            let Some(&item_ix) =
+                                this.items.items_tab_list.filtered_indices.get(vis_ix)
+                            else {
+                                return div().into_any_element();
+                            };
+                            let Some(item) = this.items.items.get(item_ix).cloned() else {
+                                return div().into_any_element();
+                            };
+                            #[cfg(test)]
+                            this.items.items_tab_list.rendered_card_rows.set(
+                                this.items
+                                    .items_tab_list
+                                    .rendered_card_rows
+                                    .get()
+                                    .saturating_add(1),
+                            );
+                            this.ensure_per_item_inputs(&item.uid, window, cx);
+                            let p = ui::palette(cx);
+                            div()
+                                .w_full()
+                                .pb_2p5()
+                                .child(this.render_item_card(&bot_owned, &item, p, window, cx))
+                                .into_any_element()
+                        }),
+                    )
+                    .size_full(),
+                )
+        };
 
         div()
             .id("bots-tab-items-body")
             .debug_selector(|| "bots-tab-items-body".into())
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
+            .size_full()
             .px_5()
             .py_4()
             .flex()
@@ -3386,6 +3498,66 @@ mod tests {
             vcx.debug_bounds("bots-item-fallback-u-owner-prose-2")
                 .is_some(),
             "owner prose fallback choice 2 must render in modal"
+        );
+    }
+
+    #[gpui::test]
+    fn items_tab_virtualizes_200_items_and_caches_filter_counts(cx: &mut gpui::TestAppContext) {
+        let now = now_unix_ms();
+        let bot_id = BotId::new("bot-items-virt").unwrap();
+        let cfg = BotConfig::new(bot_id.clone(), "VirtBot", "agy", now).unwrap();
+        let items: Vec<BotItem> = (0..200)
+            .map(|i| {
+                let status = if i % 4 == 0 {
+                    BotItemStatus::NeedsYou
+                } else {
+                    BotItemStatus::Working
+                };
+                sample_item(
+                    &bot_id,
+                    &format!("u-virt-{i:03}"),
+                    i + 1,
+                    status,
+                    now - i * 1_000,
+                )
+            })
+            .collect();
+        let bots_rpc = vec![cfg];
+        let items_rpc = items.clone();
+        let rpc: super::super::BotRpcCall = Arc::new(move |req| match req {
+            BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(bots_rpc.clone())),
+            BotRpcRequest::ListItems { .. } => Ok(BotRpcResponse::Items(items_rpc.clone())),
+            _ => Ok(BotRpcResponse::Ok),
+        });
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx));
+        vcx.simulate_resize(gpui::size(px(960.), px(640.)));
+        vcx.run_until_parked();
+
+        let (filtered_len, counts, rendered, inputs_created) = vcx.update(|_, cx| {
+            let v = view.read(cx);
+            (
+                v.items.items_tab_list.filtered_indices.len(),
+                v.items.items_tab_list.filter_counts,
+                v.items.items_tab_list.rendered_card_rows.get(),
+                v.items.comment_inputs.len(),
+            )
+        });
+        assert_eq!(filtered_len, 200);
+        assert_eq!(counts[0], 200, "All filter count");
+        assert_eq!(counts[1], 50, "NeedsYou filter count");
+        assert_eq!(counts[2], 150, "Working filter count");
+        assert!(
+            rendered > 0 && rendered < 35,
+            "200 items must virtualize via gpui::list (rendered={rendered}, expected < 35)"
+        );
+        assert!(
+            inputs_created < 35,
+            "per-item inputs must be created lazily for rendered rows only (got {inputs_created})"
         );
     }
 }

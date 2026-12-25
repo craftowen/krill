@@ -15697,25 +15697,38 @@ fn bot_group_chat_timeline_auto_scrolls_on_load_and_send_and_preserves_scroll_up
     });
     cx.run_until_parked();
 
-    // 1. Initial load scrolls down to the bottom of the overflowing timeline.
+    // 1. Initial load scrolls down to the bottom of the overflowing virtualized timeline.
     view.read_with(cx, |s, _| {
         let state = s.bot_ui.group_chat.rooms.get(&key).unwrap();
-        let max_y = f32::from(state.scroll.max_offset().y);
-        let cur_y = -f32::from(state.scroll.offset().y);
+        let list = state
+            .timeline
+            .list_state
+            .as_ref()
+            .expect("virtualized group timeline ListState must initialize");
         assert!(
-            max_y > 50.0,
-            "timeline must overflow viewport; max_y={max_y}"
+            list.item_count() >= 10,
+            "timeline must hold loaded messages; count={}",
+            list.item_count()
         );
         assert!(
-            (max_y - cur_y) <= 24.0,
-            "initial load must scroll to bottom (cur_y={cur_y}, max_y={max_y})"
+            list.is_following_tail(),
+            "initial load must follow tail at bottom"
+        );
+        assert!(
+            list.logical_scroll_top().item_ix > 0,
+            "timeline must overflow viewport; logical_scroll_top={:?}",
+            list.logical_scroll_top()
         );
     });
 
     // 2. When user scrolls up away from bottom, a polled reply preserves scroll position.
     view.update(cx, |s, cx| {
         let state = s.bot_ui.group_chat.rooms.get_mut(&key).unwrap();
-        state.scroll.set_offset(point(px(0.), px(0.)));
+        let list = state.timeline.list_state.as_ref().unwrap();
+        list.scroll_to(gpui::ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.),
+        });
         state.follow_paused = true;
         room_msgs.lock().unwrap().push(BotGroupMessage {
             message_id: "m-reply".into(),
@@ -15733,10 +15746,16 @@ fn bot_group_chat_timeline_auto_scrolls_on_load_and_send_and_preserves_scroll_up
     cx.run_until_parked();
     view.read_with(cx, |s, _| {
         let state = s.bot_ui.group_chat.rooms.get(&key).unwrap();
+        let list = state.timeline.list_state.as_ref().unwrap();
         assert!(
-            f32::from(state.scroll.offset().y).abs() < 1.0,
+            !list.is_following_tail(),
+            "polled reply while scrolled up must keep follow_tail paused"
+        );
+        assert_eq!(
+            list.logical_scroll_top().item_ix,
+            0,
             "polled reply must preserve scrolled-up reading position: {:?}",
-            state.scroll.offset().y
+            list.logical_scroll_top()
         );
     });
 
@@ -15754,11 +15773,15 @@ fn bot_group_chat_timeline_auto_scrolls_on_load_and_send_and_preserves_scroll_up
     cx.run_until_parked();
     view.read_with(cx, |s, _| {
         let state = s.bot_ui.group_chat.rooms.get(&key).unwrap();
-        let max_y = f32::from(state.scroll.max_offset().y);
-        let cur_y = -f32::from(state.scroll.offset().y);
+        let list = state.timeline.list_state.as_ref().unwrap();
         assert!(
-            (max_y - cur_y) <= 24.0,
-            "sending a message must scroll timeline back to bottom (cur_y={cur_y}, max_y={max_y})"
+            list.is_following_tail(),
+            "sending a message must re-enable follow_tail"
+        );
+        assert!(
+            list.logical_scroll_top().item_ix > 0,
+            "sending a message must scroll timeline back to bottom; logical_scroll_top={:?}",
+            list.logical_scroll_top()
         );
     });
 }

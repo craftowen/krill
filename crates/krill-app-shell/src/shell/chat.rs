@@ -1059,6 +1059,86 @@ fn resolve_reader_anchor(
 }
 
 const CHAT_LIST_OVERDRAW: gpui::Pixels = gpui::px(320.);
+const MINIMAP_MAX_PIPS: usize = 16;
+
+pub(super) fn sampled_minimap_turns(
+    user_turns: &[(usize, usize, gpui::SharedString)],
+) -> Vec<(usize, usize, gpui::SharedString)> {
+    if user_turns.len() <= MINIMAP_MAX_PIPS {
+        user_turns.to_vec()
+    } else {
+        (0..MINIMAP_MAX_PIPS)
+            .filter_map(|i| {
+                let idx = (i * (user_turns.len() - 1)) / (MINIMAP_MAX_PIPS - 1);
+                user_turns.get(idx).cloned()
+            })
+            .collect()
+    }
+}
+
+pub(super) fn active_minimap_turn_for_scroll(
+    user_turns: &[(usize, usize, gpui::SharedString)],
+    scroll_top_row: usize,
+) -> Option<usize> {
+    if user_turns.len() < 4 {
+        return None;
+    }
+    if user_turns.len() <= MINIMAP_MAX_PIPS {
+        return user_turns
+            .iter()
+            .rfind(|(_, row_ix, _)| *row_ix <= scroll_top_row)
+            .or_else(|| user_turns.first())
+            .map(|(n, _, _)| *n);
+    }
+    let last = user_turns.len() - 1;
+    let mut active: Option<usize> = None;
+    for i in 0..MINIMAP_MAX_PIPS {
+        let idx = (i * last) / (MINIMAP_MAX_PIPS - 1);
+        if let Some((turn_num, row_ix, _)) = user_turns.get(idx) {
+            if i == 0 || *row_ix <= scroll_top_row {
+                active = Some(*turn_num);
+            } else {
+                break;
+            }
+        }
+    }
+    active
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ChatScrollVisual {
+    following_tail: bool,
+    near_top: bool,
+    active_minimap_turn: Option<usize>,
+}
+
+struct ChatScrollObserver {
+    feed: Arc<work_run::DisplayFeed>,
+    base_index: usize,
+    last_visual: ChatScrollVisual,
+    #[cfg(test)]
+    scroll_events: usize,
+    #[cfg(test)]
+    notifies: usize,
+}
+
+fn compute_chat_scroll_visual(
+    feed: &work_run::DisplayFeed,
+    base_index: usize,
+    top_row: usize,
+    following_tail: bool,
+) -> ChatScrollVisual {
+    let near_top = match feed.get(top_row) {
+        Some(row) => row.span().start().saturating_sub(base_index) < CHAT_PRELOAD_ITEMS / 2,
+        None => feed.is_empty(),
+    };
+    let active_minimap_turn = active_minimap_turn_for_scroll(feed.user_turns(), top_row);
+    ChatScrollVisual {
+        following_tail,
+        near_top,
+        active_minimap_turn,
+    }
+}
 
 struct ChatList {
     host: krill_app_core::hosts::HostId,
@@ -1069,6 +1149,7 @@ struct ChatList {
     epoch: u64,
     binding_epoch: u64,
     state: gpui::ListState,
+    scroll_obs: std::rc::Rc<std::cell::RefCell<ChatScrollObserver>>,
 }
 
 impl ChatList {
@@ -1086,14 +1167,59 @@ impl ChatList {
         binding_epoch: u64,
         owner: gpui::WeakEntity<Shell>,
     ) -> Self {
+        let base_index = feed.rows().first().map_or(0, |r| r.span().start());
         let state = gpui::ListState::new(
             feed.len() + pending_len,
             gpui::ListAlignment::Bottom,
             CHAT_LIST_OVERDRAW,
         );
         state.set_follow_mode(gpui::FollowMode::Tail);
-        state.set_scroll_handler(move |_, _, cx| {
-            owner.update(cx, |_, cx| cx.notify()).ok();
+        let initial_visual = compute_chat_scroll_visual(
+            feed,
+            base_index,
+            state.logical_scroll_top().item_ix,
+            state.is_following_tail(),
+        );
+        let scroll_obs = std::rc::Rc::new(std::cell::RefCell::new(ChatScrollObserver {
+            feed: Arc::clone(feed),
+            base_index,
+            last_visual: initial_visual,
+            #[cfg(test)]
+            scroll_events: 0,
+            #[cfg(test)]
+            notifies: 0,
+        }));
+        let scroll_obs_for_handler = std::rc::Rc::clone(&scroll_obs);
+        // Only notify Shell when scroll crosses a visual/chrome transition boundary
+        // (following_tail, near_top preload trigger, or active minimap turn), eliminating
+        // 60-120Hz full-window re-render storms during trackpad scrolling.
+        state.set_scroll_handler(move |ev, _, cx| {
+            let changed = {
+                let mut obs = scroll_obs_for_handler.borrow_mut();
+                #[cfg(test)]
+                {
+                    obs.scroll_events = obs.scroll_events.saturating_add(1);
+                }
+                let next = compute_chat_scroll_visual(
+                    &obs.feed,
+                    obs.base_index,
+                    ev.visible_range.start,
+                    ev.is_following_tail,
+                );
+                if next == obs.last_visual {
+                    false
+                } else {
+                    obs.last_visual = next;
+                    #[cfg(test)]
+                    {
+                        obs.notifies = obs.notifies.saturating_add(1);
+                    }
+                    true
+                }
+            };
+            if changed {
+                owner.update(cx, |_, cx| cx.notify()).ok();
+            }
         });
         Self {
             host,
@@ -1104,7 +1230,44 @@ impl ChatList {
             epoch,
             binding_epoch,
             state,
+            scroll_obs,
         }
+    }
+
+    #[cfg(all(test, unix))]
+    fn test_scroll_obs(
+        feed: &Arc<work_run::DisplayFeed>,
+    ) -> std::rc::Rc<std::cell::RefCell<ChatScrollObserver>> {
+        let base_index = feed.rows().first().map_or(0, |r| r.span().start());
+        std::rc::Rc::new(std::cell::RefCell::new(ChatScrollObserver {
+            feed: Arc::clone(feed),
+            base_index,
+            last_visual: ChatScrollVisual::default(),
+            scroll_events: 0,
+            notifies: 0,
+        }))
+    }
+
+    fn set_base_index(&self, base_index: usize) {
+        let mut obs = self.scroll_obs.borrow_mut();
+        obs.base_index = base_index;
+        obs.last_visual = compute_chat_scroll_visual(
+            &obs.feed,
+            base_index,
+            self.state.logical_scroll_top().item_ix,
+            self.state.is_following_tail(),
+        );
+    }
+
+    fn update_scroll_observer(&self, feed: &Arc<work_run::DisplayFeed>) {
+        let mut obs = self.scroll_obs.borrow_mut();
+        obs.feed = Arc::clone(feed);
+        obs.last_visual = compute_chat_scroll_visual(
+            feed,
+            obs.base_index,
+            self.state.logical_scroll_top().item_ix,
+            self.state.is_following_tail(),
+        );
     }
 
     fn near_top(&self, base_index: usize, raw_threshold: usize) -> bool {
@@ -1147,6 +1310,7 @@ impl ChatList {
             }
             self.pending_len = pending_len;
             self.binding_epoch = binding_epoch;
+            self.update_scroll_observer(feed);
             return self.state.clone();
         }
         let prev = self.feed.rows();
@@ -1296,6 +1460,7 @@ impl ChatList {
         self.layout_revision = layout_revision;
         self.epoch = epoch;
         self.binding_epoch = binding_epoch;
+        self.update_scroll_observer(feed);
         self.state.clone()
     }
 }
@@ -1515,6 +1680,12 @@ pub(crate) struct ChatState {
     bot_structured_prompt_input_subs: BTreeMap<(ChatKey, String), gpui::Subscription>,
     /// Per-bot `(updated_at_ms, agent_id, permission)` fingerprint to detect Bot Settings updates.
     bot_config_fingerprints: BTreeMap<BotKey, (u64, String, krill_proto::agent::Permission)>,
+    /// Cached `(raw_non_empty, trimmed_non_empty)` composer state so `InputEvent::Change` only
+    /// notifies `Shell` on visual chrome transitions instead of every typed character.
+    composer_non_empty: BTreeMap<ChatKey, (bool, bool)>,
+    /// Per-pane cache for `render_auth_required_banner` terminal screen scan keyed by `Weak<Screen>`.
+    pub(super) auth_prompt_screen_cache:
+        std::cell::RefCell<HashMap<PaneId, (std::rc::Weak<krill_term::grid::Screen>, bool)>>,
     #[cfg(test)]
     pub(super) launch_ready_hook: Option<LaunchReadyHook>,
     #[cfg(test)]
@@ -4304,6 +4475,10 @@ impl Shell {
         let chat = &mut self.chat;
         let keep = |key: &ChatKey| shown.contains(key);
         chat.pane_widths.retain(|pane, _| live_panes.contains(pane));
+        chat.auth_prompt_screen_cache
+            .borrow_mut()
+            .retain(|pane, _| live_panes.contains(pane));
+        chat.composer_non_empty.retain(|key, _| keep(key));
         chat.launch_prompt_tasks
             .retain(|pane, _| live_panes.contains(pane));
         chat.carried_drafts
@@ -7923,17 +8098,29 @@ impl Shell {
                         }
                     }
                     InputEvent::Change => {
-                        this.chat.prompt_review.remove(&focus_key);
-                        this.chat.prompt_failed.remove(&focus_key);
-                        this.chat.prompt_error_messages.remove(&focus_key);
-                        this.chat.multiline_blocked.remove(&focus_key);
+                        let mut visual_changed = false;
+                        visual_changed |= this.chat.prompt_review.remove(&focus_key);
+                        visual_changed |= this.chat.prompt_failed.remove(&focus_key);
+                        visual_changed |=
+                            this.chat.prompt_error_messages.remove(&focus_key).is_some();
+                        visual_changed |= this.chat.multiline_blocked.remove(&focus_key);
                         this.chat.history_cursor.remove(&focus_key);
                         this.chat.history_saved_draft.remove(&focus_key);
+                        let (raw_non_empty, trimmed_non_empty) = {
+                            let val = state.read(cx).value();
+                            (!val.is_empty(), !val.trim().is_empty())
+                        };
+                        let prev_non_empty = this
+                            .chat
+                            .composer_non_empty
+                            .insert(focus_key.clone(), (raw_non_empty, trimmed_non_empty))
+                            .unwrap_or((false, false));
+                        visual_changed |= prev_non_empty != (raw_non_empty, trimmed_non_empty);
                         // CHAT-27: if the user clears an abandoned queued edit, release `editing_queued`
                         // and any saved draft so `/btw` side-chat pill works again and a stale draft
                         // cannot overwrite the composer on a later submit.
-                        if this.chat.editing_queued.contains(&focus_key)
-                            && state.read(cx).value().trim().is_empty()
+                        if !trimmed_non_empty
+                            && this.chat.editing_queued.contains(&focus_key)
                             && this
                                 .chat
                                 .draft_attachments
@@ -7943,10 +8130,26 @@ impl Shell {
                             this.chat.editing_queued.remove(&focus_key);
                             this.chat.editing_queued_pos.remove(&focus_key);
                             this.chat.editing_queued_saved_draft.remove(&focus_key);
+                            visual_changed = true;
                         }
+                        let prev_side_chat = this.chat.side_chat_mode.get(&focus_key).cloned();
+                        let prev_ac = this.chat.autocomplete.get(&focus_key).map(|ac| {
+                            (ac.trigger.clone(), ac.loading, ac.items.len(), ac.selected)
+                        });
                         this.sync_side_chat_pill(&focus_key, window, cx);
                         this.sync_chat_autocomplete(&focus_key, window, cx);
-                        cx.notify();
+                        if this.chat.side_chat_mode.get(&focus_key) != prev_side_chat.as_ref() {
+                            visual_changed = true;
+                        }
+                        let next_ac = this.chat.autocomplete.get(&focus_key).map(|ac| {
+                            (ac.trigger.clone(), ac.loading, ac.items.len(), ac.selected)
+                        });
+                        if next_ac != prev_ac {
+                            visual_changed = true;
+                        }
+                        if visual_changed {
+                            cx.notify();
+                        }
                     }
                     InputEvent::Blur => {
                         cx.notify();

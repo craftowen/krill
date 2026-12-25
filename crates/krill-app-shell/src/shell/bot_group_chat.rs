@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use gpui::{
     AnyElement, Bounds, Context, Entity, Focusable as _, FontWeight, KeyDownEvent, MouseDownEvent,
-    Pixels, Point, ScrollHandle, SharedString, Subscription, Task, Window, canvas, div, point,
-    prelude::*, px,
+    Pixels, Point, ScrollHandle, SharedString, Subscription, Task, Window, canvas, div, prelude::*,
+    px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
@@ -72,6 +72,7 @@ impl LoadEarlierScrollPreserve {
     }
 
     /// Computes the shifted `y` offset (`<= 0.0`) once GPUI layout grows `max_y` past `max_y_before`.
+    #[cfg(test)]
     fn reconcile(&mut self, offset_y: f32, max_y: f32) -> Option<f32> {
         let old_max_y = self.max_y_before?;
         if max_y > old_max_y {
@@ -86,6 +87,7 @@ impl LoadEarlierScrollPreserve {
     /// Consumes one follow-up render frame budget while waiting for GPUI layout to measure
     /// prepended items. Clears preservation once the frame budget is exhausted so later bottom
     /// messages never jump upward.
+    #[cfg(test)]
     fn take_reconcile_frame(&mut self) -> bool {
         if self.max_y_before.is_none() {
             self.wait_frames = 0;
@@ -193,6 +195,45 @@ fn classify_no_reply_hint(
     GroupNoReplyHint::NoMentionInMentionsMode
 }
 
+#[derive(Clone)]
+pub(super) enum GroupTimelineRow {
+    LoadEarlier,
+    Owner {
+        msg: std::sync::Arc<BotGroupMessage>,
+    },
+    PeerRequest {
+        message_id: SharedString,
+        from_name: SharedString,
+        to_name: SharedString,
+    },
+    BotTurn {
+        msg: std::sync::Arc<BotGroupMessage>,
+    },
+}
+
+impl GroupTimelineRow {
+    fn first_message_id(&self) -> Option<&str> {
+        match self {
+            Self::LoadEarlier => None,
+            Self::Owner { msg } | Self::BotTurn { msg } => Some(msg.message_id.as_str()),
+            Self::PeerRequest { message_id, .. } => Some(message_id.as_ref()),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct GroupTimelineCache {
+    pub(super) rows: std::sync::Arc<Vec<GroupTimelineRow>>,
+    sig: u64,
+    expanded_sig: u64,
+    live_sig: u64,
+    pub(super) list_state: Option<gpui::ListState>,
+    #[cfg(test)]
+    pub(super) rendered_rows: std::cell::Cell<usize>,
+}
+
+const GROUP_LIST_OVERDRAW: gpui::Pixels = gpui::px(320.);
+
 #[derive(Default)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -214,7 +255,7 @@ pub(super) struct RoomState {
     pub action_error: Option<String>,
     /// Inline actionable hint shown when a sent message dispatched zero bots (`S-03`).
     pub no_reply_hint: Option<GroupNoReplyHint>,
-    pub composer: Option<(Entity<TextareaState>, [Subscription; 2])>,
+    pub composer: Option<(Entity<TextareaState>, Subscription)>,
     pub draft: String,
     pub mention_selected: usize,
     /// `@` byte position and the query typed after it when the `@mention` popup was dismissed
@@ -239,6 +280,25 @@ pub(super) struct RoomState {
     /// Optimistically posted owner messages buffered if sent before initial `ReadGroupRoom`
     /// returns (`CHAT-12`).
     pub pending_optimistic_messages: Vec<krill_proto::bots::BotGroupMessage>,
+    /// Virtualized timeline row projection and `gpui::ListState` (matching 1:1 `ChatList`).
+    pub timeline: GroupTimelineCache,
+}
+
+impl RoomState {
+    pub(super) fn scroll_to_bottom(&mut self) {
+        self.scroll.scroll_to_bottom();
+        if let Some(list) = &self.timeline.list_state {
+            list.set_follow_mode(gpui::FollowMode::Tail);
+        }
+    }
+
+    pub(super) fn is_following_tail(&self) -> bool {
+        if let Some(list) = &self.timeline.list_state {
+            list.is_following_tail()
+        } else {
+            is_group_timeline_near_bottom(&self.scroll)
+        }
+    }
 }
 
 fn is_group_timeline_near_bottom(scroll: &ScrollHandle) -> bool {
@@ -973,6 +1033,32 @@ impl Shell {
         self.close_matching_panes(matching, cx);
     }
 
+    /// Drops cached group chat room state (including composer `TextareaState` and subscriptions)
+    /// for rooms that are no longer open in any layout pane and have no in-flight send/stop.
+    pub(super) fn prune_group_chat_rooms(&mut self) {
+        if self.bot_ui.group_chat.rooms.is_empty() {
+            return;
+        }
+        let open_keys: HashSet<GroupRoomKey> = (0..self.layout.tabs().len())
+            .flat_map(|tab_ix| self.layout.tab_panes(tab_ix))
+            .filter_map(|pane| {
+                let target = self.layout.group_pane(pane)?;
+                let host = self.layout.host(pane).clone();
+                Some(GroupRoomKey {
+                    host,
+                    group_id: target.group_id.clone(),
+                    thread_id: target.thread_id.clone(),
+                })
+            })
+            .collect();
+        self.bot_ui.group_chat.rooms.retain(|key, state| {
+            open_keys.contains(key)
+                || state.sending
+                || state.stopping_all
+                || !state.stopping_bots.is_empty()
+        });
+    }
+
     #[cfg(all(test, unix))]
     pub(in crate::shell) fn open_bot_group(
         &mut self,
@@ -1634,16 +1720,15 @@ impl Shell {
                             state.follow_paused = false;
                             state.initial_scrolled.set(true);
                             state.load_earlier_scroll.cancel();
-                            state.scroll.scroll_to_bottom();
+                            state.scroll_to_bottom();
                         } else if (next_tail != prev_tail || next_tail_sig != prev_tail_sig)
                             && next_tail.is_some()
                             && !state.loading_earlier
                             && !state.load_earlier_scroll.is_active()
                         {
-                            if !state.follow_paused || is_group_timeline_near_bottom(&state.scroll)
-                            {
+                            if !state.follow_paused || state.is_following_tail() {
                                 state.follow_paused = false;
-                                state.scroll.scroll_to_bottom();
+                                state.scroll_to_bottom();
                             } else {
                                 state.follow_paused = true;
                             }
@@ -1796,20 +1881,35 @@ impl Shell {
             window,
             move |this, state, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Change => {
-                    let val = state.read(cx).value().to_string();
-                    let cursor = state.read(cx).cursor();
+                    let (val, cursor) = {
+                        let s = state.read(cx);
+                        (s.value().to_string(), s.cursor())
+                    };
                     let members = this.group_members_for_key(&sub_key);
                     let active = mention_query_at_cursor(&val, cursor, &members);
+                    let mut visual_changed = false;
                     if let Some(room) = this.bot_ui.group_chat.rooms.get_mut(&sub_key) {
-                        room.draft = val;
-                        room.mention_dismissed_at = retain_mention_dismissal(
+                        let was_empty = room.draft.trim().is_empty();
+                        let prev_active =
+                            mention_query_at_cursor(&room.draft, room.draft.len(), &members);
+                        let prev_dismissed = room.mention_dismissed_at.clone();
+                        let next_dismissed = retain_mention_dismissal(
                             room.mention_dismissed_at.take(),
                             active.as_ref().map(|(at, _, q)| (*at, q.as_str())),
                         );
+                        let is_empty = val.trim().is_empty();
+                        visual_changed = was_empty != is_empty
+                            || active.is_some()
+                            || prev_active.is_some()
+                            || prev_dismissed != next_dismissed;
+                        room.draft = val;
+                        room.mention_dismissed_at = next_dismissed;
                         room.mention_selected = 0;
                         room.mention_scroll.scroll_to_item(0);
                     }
-                    cx.notify();
+                    if visual_changed {
+                        cx.notify();
+                    }
                 }
                 InputEvent::PressEnter { shift: false, .. } => {
                     if Self::chat_input_is_composing(state, window, cx) {
@@ -1823,7 +1923,6 @@ impl Shell {
                 _ => {}
             },
         );
-        let obs = cx.observe(&input, |_, _, cx| cx.notify());
         let initial_draft = entry.draft.clone();
         let focus_now = std::mem::take(&mut entry.focus_composer) == ComposerFocus::Focus;
         if !initial_draft.is_empty() || focus_now {
@@ -1838,7 +1937,7 @@ impl Shell {
                 }
             });
         }
-        entry.composer = Some((input.clone(), [sub, obs]));
+        entry.composer = Some((input.clone(), sub));
         input
     }
 
@@ -2425,7 +2524,7 @@ impl Shell {
             state.follow_paused = false;
             state.load_earlier_scroll.cancel();
             state.initial_scrolled.set(true);
-            state.scroll.scroll_to_bottom();
+            state.scroll_to_bottom();
         }
 
         let voice_text = text_body.clone();
@@ -2540,7 +2639,7 @@ impl Shell {
                                 room_state.load_earlier_scroll.cancel();
                                 room_state.last_tail_message_id = Some(posted_id);
                                 room_state.initial_scrolled.set(true);
-                                room_state.scroll.scroll_to_bottom();
+                                room_state.scroll_to_bottom();
                             } else {
                                 // CHAT-12: Buffer the posted message until initial `ReadGroupRoom`
                                 // finishes so the message renders immediately and never disappears.
@@ -2571,7 +2670,7 @@ impl Shell {
                             room_state.follow_paused = false;
                             room_state.load_earlier_scroll.cancel();
                             room_state.initial_scrolled.set(true);
-                            room_state.scroll.scroll_to_bottom();
+                            room_state.scroll_to_bottom();
                         }
                         GroupSendOutcome::Unexpected => {
                             tracing::warn!(
@@ -2949,12 +3048,6 @@ impl Shell {
             .unwrap_or_default();
 
         let p = ui::palette(cx);
-        let room_snapshot = self
-            .bot_ui
-            .group_chat
-            .rooms
-            .get(&key)
-            .and_then(|r| r.room.clone());
         let audience = self
             .bot_ui
             .group_chat
@@ -3001,22 +3094,23 @@ impl Shell {
             .and_then(|r| r.no_reply_hint.clone());
         let dismissible_action_error = action_error.is_some();
         let error_msg = action_error.or(poll_error);
-        let expanded_turns = self
+
+        let active_turns: Vec<BotGroupTurnInfo> = self
             .bot_ui
             .group_chat
             .rooms
             .get(&key)
-            .map(|r| r.expanded_turns.clone())
-            .unwrap_or_default();
-
-        let active_turns: Vec<BotGroupTurnInfo> = room_snapshot
-            .as_ref()
+            .and_then(|r| r.room.as_ref())
             .map(|v| v.active_turns.clone())
             .or_else(|| summary.as_ref().map(|s| s.active_turns.clone()))
             .unwrap_or_default();
         let active_run = !active_turns.is_empty()
-            || room_snapshot
-                .as_ref()
+            || self
+                .bot_ui
+                .group_chat
+                .rooms
+                .get(&key)
+                .and_then(|r| r.room.as_ref())
                 .is_some_and(|v| v.messages.iter().any(|m| m.in_progress));
 
         let prompts = self.collect_member_prompts(&key, &members, cx);
@@ -3025,7 +3119,6 @@ impl Shell {
             pane,
             &key,
             group.as_ref(),
-            room_snapshot.as_ref(),
             &members,
             &audience,
             p,
@@ -3035,10 +3128,8 @@ impl Shell {
             pane,
             &key,
             group.as_ref(),
-            room_snapshot.as_ref(),
             &members,
             &active_turns,
-            &expanded_turns,
             loading_earlier,
             p,
             cx,
@@ -3271,12 +3362,17 @@ impl Shell {
         pane: PaneId,
         key: &GroupRoomKey,
         group: Option<&krill_proto::bots::BotGroupChat>,
-        room: Option<&BotGroupRoomView>,
         members: &[SidebarBot],
         audience: &BotGroupReplyAudience,
         p: &ui::Palette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let room = self
+            .bot_ui
+            .group_chat
+            .rooms
+            .get(key)
+            .and_then(|r| r.room.as_ref());
         let pid = pane.get();
         let title = group.map_or_else(|| key.group_id.clone(), |g| g.name.clone());
         let member_ids: Vec<BotId> = group.map_or_else(Vec::new, |g| g.bot_ids.clone());
@@ -3504,56 +3600,33 @@ impl Shell {
             )
     }
 
-    #[expect(clippy::too_many_arguments, reason = "group timeline render")]
+    #[expect(clippy::too_many_arguments, reason = "timeline row projection inputs")]
     fn render_group_timeline(
         &mut self,
         pane: PaneId,
         key: &GroupRoomKey,
         group: Option<&krill_proto::bots::BotGroupChat>,
-        room: Option<&BotGroupRoomView>,
         members: &[SidebarBot],
         active_turns: &[BotGroupTurnInfo],
-        expanded_turns: &HashSet<String>,
         loading_earlier: bool,
         p: &ui::Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        use std::hash::{Hash as _, Hasher as _};
         let pid = pane.get();
-        let buffered = self
+        let (has_room, has_messages, loading, poll_err) = self
             .bot_ui
             .group_chat
             .rooms
             .get(key)
-            .map(|r| r.pending_optimistic_messages.clone())
-            .unwrap_or_default();
-        let mut messages: Vec<krill_proto::bots::BotGroupMessage> = match room {
-            Some(r) => r.messages.clone(),
-            None => Vec::new(),
-        };
-        for pending in buffered {
-            if !messages
-                .iter()
-                .any(|m| optimistic_message_matches_server(&pending, m))
-            {
-                messages.push(pending);
-            }
-        }
-        let loading = self
-            .bot_ui
-            .group_chat
-            .rooms
-            .get(key)
-            .is_some_and(|r| r.loading);
-        let poll_err = self
-            .bot_ui
-            .group_chat
-            .rooms
-            .get(key)
-            .and_then(|r| r.error.clone());
-        let has_earlier = room.is_some_and(|r| r.has_earlier);
+            .map_or((false, false, false, None), |r| {
+                let room_has_msgs = r.room.as_ref().is_some_and(|rv| !rv.messages.is_empty());
+                let any_msgs = room_has_msgs || !r.pending_optimistic_messages.is_empty();
+                (r.room.is_some(), any_msgs, r.loading, r.error.clone())
+            });
 
-        if messages.is_empty() {
-            if room.is_none() && loading {
+        if !has_messages {
+            if !has_room && loading {
                 return div()
                     .id(SharedString::from(format!("bot-group-loading-state-{pid}")))
                     .debug_selector(|| "bot-group-loading-state".into())
@@ -3577,9 +3650,7 @@ impl Shell {
             }
             // S-11: Do not render a fake empty conversation when room history failed to load
             // (e.g. local daemon unavailable or network error).
-            if room.is_none()
-                && let Some(err) = poll_err
-            {
+            if !has_room && let Some(err) = poll_err {
                 let retry_key = key.clone();
                 return div()
                     .id(SharedString::from(format!("bot-group-error-state-{pid}")))
@@ -3657,132 +3728,225 @@ impl Shell {
                 .into_any_element();
         }
 
-        let mut list = div()
-            .w_full()
-            .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
-            .mx_auto()
-            .flex()
-            .flex_col()
-            .gap_4();
+        // Sync cached virtual timeline rows & ListState without cloning `r.messages` every frame.
+        let (rows, list_state) = {
+            let room_state = self.bot_ui.group_chat.rooms.entry(key.clone()).or_default();
+            let has_earlier = room_state.room.as_ref().is_some_and(|r| r.has_earlier);
 
-        if has_earlier {
-            let load_key = key.clone();
-            list = list.child(
-                div().w_full().flex().justify_center().child(
-                    Button::new(SharedString::from(format!("group-load-earlier-{pid}")))
-                        .debug_selector(|| "group-load-earlier".into())
-                        .ghost()
-                        .xsmall()
-                        .disabled(loading_earlier)
-                        .label(if loading_earlier {
-                            text::GRP_LOADING.get()
+            let mut sig_hasher = std::collections::hash_map::DefaultHasher::new();
+            has_earlier.hash(&mut sig_hasher);
+            if let Some(rv) = &room_state.room {
+                rv.messages.len().hash(&mut sig_hasher);
+                for m in &rv.messages {
+                    m.message_id.hash(&mut sig_hasher);
+                    m.sender_id.hash(&mut sig_hasher);
+                    m.sender_name.hash(&mut sig_hasher);
+                    m.body.len().hash(&mut sig_hasher);
+                    m.body.as_bytes().last().hash(&mut sig_hasher);
+                    m.in_progress.hash(&mut sig_hasher);
+                    m.mentions.hash(&mut sig_hasher);
+                }
+            }
+            room_state
+                .pending_optimistic_messages
+                .len()
+                .hash(&mut sig_hasher);
+            for pending in &room_state.pending_optimistic_messages {
+                pending.message_id.hash(&mut sig_hasher);
+                pending.body.len().hash(&mut sig_hasher);
+            }
+            for m in members {
+                m.id.hash(&mut sig_hasher);
+                m.name.hash(&mut sig_hasher);
+            }
+            let sig = sig_hasher.finish();
+
+            let mut exp_hasher = std::collections::hash_map::DefaultHasher::new();
+            loading_earlier.hash(&mut exp_hasher);
+            room_state.expanded_turns.len().hash(&mut exp_hasher);
+            let mut sorted_exp: Vec<&str> = room_state
+                .expanded_turns
+                .iter()
+                .map(String::as_str)
+                .collect();
+            sorted_exp.sort_unstable();
+            for id in sorted_exp {
+                id.hash(&mut exp_hasher);
+            }
+            let expanded_sig = exp_hasher.finish();
+
+            let mut live_hasher = std::collections::hash_map::DefaultHasher::new();
+            active_turns.len().hash(&mut live_hasher);
+            for t in active_turns {
+                t.message_id.hash(&mut live_hasher);
+                t.bot_id.hash(&mut live_hasher);
+                t.session_id.hash(&mut live_hasher);
+                if let Some(items) = room_state.member_items.get(&t.session_id) {
+                    items.len().hash(&mut live_hasher);
+                    if let Some(last) = items.last() {
+                        last.text.len().hash(&mut live_hasher);
+                    }
+                }
+            }
+            let live_sig = live_hasher.finish();
+
+            if room_state.timeline.list_state.is_none() || room_state.timeline.sig != sig {
+                let server_msgs = room_state
+                    .room
+                    .as_ref()
+                    .map_or(&[][..], |r| r.messages.as_slice());
+                let mut next_rows = Vec::with_capacity(
+                    server_msgs.len()
+                        + room_state.pending_optimistic_messages.len()
+                        + usize::from(has_earlier)
+                        + 4,
+                );
+                if has_earlier {
+                    next_rows.push(GroupTimelineRow::LoadEarlier);
+                }
+                let mut last_bot_sender: Option<(SharedString, Vec<BotId>)> = None;
+                let mut push_message = |msg: &BotGroupMessage| {
+                    if msg.sender_id == "owner" || msg.sender_id == "user" {
+                        last_bot_sender = None;
+                        next_rows.push(GroupTimelineRow::Owner {
+                            msg: std::sync::Arc::new(msg.clone()),
+                        });
+                    } else {
+                        let to_name = members
+                            .iter()
+                            .find(|b| b.id.as_str() == msg.sender_id)
+                            .map_or(msg.sender_name.as_str(), |b| b.name.as_str());
+                        if let Some((ref from_name, ref prev_mentions)) = last_bot_sender
+                            && prev_mentions.iter().any(|id| id.as_str() == msg.sender_id)
+                        {
+                            next_rows.push(GroupTimelineRow::PeerRequest {
+                                message_id: SharedString::from(msg.message_id.clone()),
+                                from_name: from_name.clone(),
+                                to_name: SharedString::from(to_name.to_owned()),
+                            });
+                        }
+                        next_rows.push(GroupTimelineRow::BotTurn {
+                            msg: std::sync::Arc::new(msg.clone()),
+                        });
+                        last_bot_sender =
+                            Some((SharedString::from(to_name.to_owned()), msg.mentions.clone()));
+                    }
+                };
+                for msg in server_msgs {
+                    push_message(msg);
+                }
+                for pending in &room_state.pending_optimistic_messages {
+                    if !server_msgs
+                        .iter()
+                        .any(|m| optimistic_message_matches_server(pending, m))
+                    {
+                        push_message(pending);
+                    }
+                }
+
+                let old_rows = &room_state.timeline.rows;
+                let old_len = old_rows.len();
+                let new_len = next_rows.len();
+                if let Some(list) = &room_state.timeline.list_state {
+                    let old_first_id = old_rows.iter().find_map(GroupTimelineRow::first_message_id);
+                    let prepended_anchor = old_first_id.and_then(|anchor| {
+                        let old_idx = old_rows
+                            .iter()
+                            .position(|r| r.first_message_id() == Some(anchor))?;
+                        let new_idx = next_rows
+                            .iter()
+                            .position(|r| r.first_message_id() == Some(anchor))?;
+                        (new_idx > old_idx).then_some((old_idx, new_idx))
+                    });
+                    if let Some((old_idx, new_idx)) = prepended_anchor {
+                        let old_top = list.logical_scroll_top();
+                        list.splice(0..old_idx, new_idx);
+                        let delta = new_idx - old_idx;
+                        if !list.is_following_tail() {
+                            list.scroll_to(gpui::ListOffset {
+                                item_ix: old_top.item_ix.saturating_add(delta),
+                                offset_in_item: old_top.offset_in_item,
+                            });
+                        }
+                    } else if new_len >= old_len && old_len > 0 {
+                        let prefix_same = old_rows
+                            .iter()
+                            .zip(next_rows.iter())
+                            .take_while(|(a, b)| a.first_message_id() == b.first_message_id())
+                            .count();
+                        if prefix_same == old_len {
+                            if new_len > old_len {
+                                list.splice(old_len..old_len, new_len - old_len);
+                            }
+                            if old_len > 0 {
+                                list.remeasure_items(old_len.saturating_sub(1)..new_len);
+                            }
+                        } else if prefix_same > 0 {
+                            list.splice(prefix_same..old_len, new_len - prefix_same);
                         } else {
-                            text::GRP_LOAD_EARLIER.get()
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.load_earlier_group_messages(load_key.clone(), cx);
-                        })),
-                ),
-            );
-        }
+                            list.reset(new_len);
+                            if !room_state.follow_paused {
+                                list.set_follow_mode(gpui::FollowMode::Tail);
+                            }
+                        }
+                    } else {
+                        list.reset(new_len);
+                        if !room_state.follow_paused {
+                            list.set_follow_mode(gpui::FollowMode::Tail);
+                        }
+                    }
+                } else {
+                    let list = gpui::ListState::new(
+                        new_len,
+                        gpui::ListAlignment::Bottom,
+                        GROUP_LIST_OVERDRAW,
+                    );
+                    list.set_follow_mode(gpui::FollowMode::Tail);
+                    room_state.timeline.list_state = Some(list);
+                    room_state.initial_scrolled.set(true);
+                }
+                room_state.timeline.rows = std::sync::Arc::new(next_rows);
+                room_state.timeline.sig = sig;
+                room_state.timeline.expanded_sig = expanded_sig;
+                room_state.timeline.live_sig = live_sig;
+            } else if room_state.timeline.expanded_sig != expanded_sig {
+                if let Some(list) = &room_state.timeline.list_state {
+                    list.remeasure();
+                }
+                room_state.timeline.expanded_sig = expanded_sig;
+            } else if room_state.timeline.live_sig != live_sig {
+                if let Some(list) = &room_state.timeline.list_state {
+                    let len = room_state.timeline.rows.len();
+                    if len > 0 {
+                        let start = len.saturating_sub(active_turns.len().saturating_add(2));
+                        list.remeasure_items(start..len);
+                    }
+                }
+                room_state.timeline.live_sig = live_sig;
+            }
+            #[cfg(test)]
+            room_state.timeline.rendered_rows.set(0);
+            let list_state = room_state.timeline.list_state.clone().unwrap_or_else(|| {
+                gpui::ListState::new(0, gpui::ListAlignment::Bottom, GROUP_LIST_OVERDRAW)
+            });
+            (std::sync::Arc::clone(&room_state.timeline.rows), list_state)
+        };
 
         let now = now_unix_ms();
-        let member_items_map = self
-            .bot_ui
-            .group_chat
-            .rooms
-            .get(key)
-            .map(|r| &r.member_items);
-
-        let mut last_bot_sender: Option<(String, &[BotId])> = None;
-        for msg in &messages {
-            if msg.sender_id == "owner" || msg.sender_id == "user" {
-                last_bot_sender = None;
-                list = list.child(Self::render_owner_message(pid, msg, now, p));
-            } else {
-                let to_name = members
-                    .iter()
-                    .find(|b| b.id.as_str() == msg.sender_id)
-                    .map_or(msg.sender_name.as_str(), |b| b.name.as_str());
-                if let Some((ref from_name, prev_mentions)) = last_bot_sender
-                    && prev_mentions.iter().any(|id| id.as_str() == msg.sender_id)
-                {
-                    list = list.child(
-                        div()
-                            .id(SharedString::from(format!("grp-peer-{}", msg.message_id)))
-                            .debug_selector(|| "group-peer-request".into())
-                            .w_full()
-                            .text_center()
-                            .text_size(ui::TEXT_XS)
-                            .text_color(p.muted_foreground)
-                            .child(
-                                text::GRP_PEER_SAID_ONE
-                                    .format(&[("from", from_name), ("to", to_name)]),
-                            ),
-                    );
-                }
-                let turn = active_turns.iter().find(|t| {
-                    t.message_id == msg.message_id
-                        || t.bot_id.as_str() == msg.sender_id && msg.in_progress
-                });
-                let live_preview = turn.and_then(|t| {
-                    member_items_map
-                        .and_then(|m| m.get(&t.session_id))
-                        .and_then(|items| live_preview_from_items(items))
-                });
-                let expanded = expanded_turns.contains(&msg.message_id);
-                list = list.child(self.render_bot_turn(
-                    key,
-                    msg,
-                    turn,
-                    members,
-                    live_preview.as_deref(),
-                    expanded,
-                    now,
-                    p,
-                    cx,
-                ));
-                last_bot_sender = Some((to_name.to_owned(), msg.mentions.as_slice()));
-            }
-        }
-
-        let mut needs_preserve_frame = false;
-        let scroll = self.bot_ui.group_chat.rooms.get_mut(key).map(|r| {
-            if !r.initial_scrolled.get()
-                && r.room.as_ref().is_some_and(|rv| !rv.messages.is_empty())
-            {
-                r.initial_scrolled.set(true);
-                r.load_earlier_scroll.cancel();
-                r.scroll.scroll_to_bottom();
-            } else if !r.loading_earlier {
-                let cur_y = f32::from(r.scroll.offset().y);
-                let max_y = f32::from(r.scroll.max_offset().y);
-                if let Some(next_y) = r.load_earlier_scroll.reconcile(cur_y, max_y) {
-                    r.scroll.set_offset(point(px(0.), px(next_y)));
-                }
-                if r.load_earlier_scroll.take_reconcile_frame() {
-                    needs_preserve_frame = true;
-                }
-            }
-            r.scroll.clone()
-        });
-        if needs_preserve_frame {
-            let weak = cx.weak_entity();
-            cx.defer(move |cx| {
-                weak.update(cx, |_, cx| cx.notify()).ok();
-            });
-        }
-
+        let owner = cx.weak_entity();
+        let row_key = key.clone();
+        let members_arc = std::sync::Arc::new(members.to_vec());
+        let active_turns_arc = std::sync::Arc::new(active_turns.to_vec());
         let wheel_key = key.clone();
+        let wheel_list = list_state.clone();
         let dismiss_key = key.clone();
-        let mut scroller = div()
+
+        div()
             .id(SharedString::from(format!("bot-group-timeline-{pid}")))
             .debug_selector(|| "bot-group-timeline".into())
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .px_4()
-            .py_4()
+            .size_full()
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -3813,14 +3977,122 @@ impl Shell {
                     && !state.loading_earlier
                     && !state.load_earlier_scroll.is_active()
                 {
-                    state.follow_paused = !is_group_timeline_near_bottom(&state.scroll);
+                    state.follow_paused = !wheel_list.is_following_tail();
                 }
             }))
-            .child(list);
-        if let Some(handle) = scroll {
-            scroller = scroller.track_scroll(&handle);
-        }
-        scroller.into_any_element()
+            .child(
+                gpui::list(list_state, move |row_ix, _, cx| {
+                    let Some(row) = rows.get(row_ix).cloned() else {
+                        return div().into_any_element();
+                    };
+                    let row_key = row_key.clone();
+                    let members_arc = std::sync::Arc::clone(&members_arc);
+                    let active_turns_arc = std::sync::Arc::clone(&active_turns_arc);
+                    let is_first = row_ix == 0;
+                    owner
+                        .update(cx, |this, cx| {
+                            #[cfg(test)]
+                            if let Some(st) = this.bot_ui.group_chat.rooms.get(&row_key) {
+                                st.timeline
+                                    .rendered_rows
+                                    .set(st.timeline.rendered_rows.get().saturating_add(1));
+                            }
+                            let p = ui::palette(cx);
+                            let inner: AnyElement = match &row {
+                                GroupTimelineRow::LoadEarlier => {
+                                    let load_key = row_key.clone();
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .justify_center()
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "group-load-earlier-{pid}"
+                                            )))
+                                            .debug_selector(|| "group-load-earlier".into())
+                                            .ghost()
+                                            .xsmall()
+                                            .disabled(loading_earlier)
+                                            .label(if loading_earlier {
+                                                text::GRP_LOADING.get()
+                                            } else {
+                                                text::GRP_LOAD_EARLIER.get()
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.load_earlier_group_messages(
+                                                    load_key.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                        )
+                                        .into_any_element()
+                                }
+                                GroupTimelineRow::Owner { msg } => {
+                                    Self::render_owner_message(pid, msg, now, p).into_any_element()
+                                }
+                                GroupTimelineRow::PeerRequest {
+                                    message_id,
+                                    from_name,
+                                    to_name,
+                                } => div()
+                                    .id(SharedString::from(format!("grp-peer-{message_id}")))
+                                    .debug_selector(|| "group-peer-request".into())
+                                    .w_full()
+                                    .text_center()
+                                    .text_size(ui::TEXT_XS)
+                                    .text_color(p.muted_foreground)
+                                    .child(text::GRP_PEER_SAID_ONE.format(&[
+                                        ("from", from_name.as_ref()),
+                                        ("to", to_name.as_ref()),
+                                    ]))
+                                    .into_any_element(),
+                                GroupTimelineRow::BotTurn { msg } => {
+                                    let turn = active_turns_arc.iter().find(|t| {
+                                        t.message_id == msg.message_id
+                                            || t.bot_id.as_str() == msg.sender_id && msg.in_progress
+                                    });
+                                    let room_ref = this.bot_ui.group_chat.rooms.get(&row_key);
+                                    let live_preview = turn.and_then(|t| {
+                                        room_ref
+                                            .and_then(|r| r.member_items.get(&t.session_id))
+                                            .and_then(|items| live_preview_from_items(items))
+                                    });
+                                    let expanded = room_ref.is_some_and(|r| {
+                                        r.expanded_turns.contains(&msg.message_id)
+                                    });
+                                    this.render_bot_turn(
+                                        &row_key,
+                                        msg,
+                                        turn,
+                                        &members_arc,
+                                        live_preview.as_deref(),
+                                        expanded,
+                                        now,
+                                        p,
+                                        cx,
+                                    )
+                                    .into_any_element()
+                                }
+                            };
+                            div()
+                                .w_full()
+                                .px_4()
+                                .when(is_first, gpui::Styled::pt_4)
+                                .pb_4()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
+                                        .mx_auto()
+                                        .child(inner),
+                                )
+                                .into_any_element()
+                        })
+                        .unwrap_or_else(|_| div().into_any_element())
+                })
+                .size_full(),
+            )
+            .into_any_element()
     }
 
     fn render_owner_message(
@@ -4095,7 +4367,10 @@ impl Shell {
 
         if show_body {
             let body_el = if is_working {
-                let content = live_preview.unwrap_or(msg.body.trim()).to_owned();
+                let content: SharedString = live_preview
+                    .unwrap_or_else(|| msg.body.trim())
+                    .to_owned()
+                    .into();
                 if expanded {
                     let shell = cx.weak_entity();
                     let link_host = key.host.clone();
@@ -4147,6 +4422,7 @@ impl Shell {
                 }
             } else {
                 let (content, _clamped) = group_turn_display_body(&msg.body, expanded);
+                let content: SharedString = content.into();
                 let shell = cx.weak_entity();
                 let link_host = key.host.clone();
                 let link_base = bot_base_dir.clone();
@@ -5940,6 +6216,7 @@ mod tests {
 
     #[test]
     fn group_mention_click_inside_composer_does_not_dismiss() {
+        use gpui::point;
         let composer = Bounds {
             origin: point(px(100.), px(400.)),
             size: gpui::size(px(500.), px(90.)),

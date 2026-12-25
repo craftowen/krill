@@ -839,8 +839,10 @@ impl Shell {
             div()
                 .id("empty-tabbar-workspace")
                 .debug_selector(|| "empty-tabbar-workspace".into())
+                .min_w_0()
+                .max_w(px(260.))
+                .overflow_hidden()
                 .flex()
-                .flex_none()
                 .items_center()
                 .gap(ui::SPACE_1)
                 .ml(ui::SPACE_3)
@@ -852,14 +854,20 @@ impl Shell {
                 .border_color(p.border)
                 .text_size(ui::TEXT_XS)
                 .text_color(p.muted_foreground)
-                .child(div().text_color(p.foreground).child(name))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(p.foreground)
+                        .child(name),
+                )
                 .when_some(remote_label, |d, host_label| {
-                    d.child(ui::icons::svg_icon(
+                    d.child(div().flex_none().child(ui::icons::svg_icon(
                         ui::icons::SERVER_SVG,
                         ui::ICON_XS,
                         p.muted_foreground,
-                    ))
-                    .child(host_label)
+                    )))
+                    .child(div().min_w_0().truncate().child(host_label))
                 })
                 .into_any_element(),
         )
