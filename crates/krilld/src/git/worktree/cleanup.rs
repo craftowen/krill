@@ -43,7 +43,6 @@ pub struct CleanupContext {
     pub live_session_cwds: Vec<PathBuf>,
     pub session_state_unknown: bool,
     pub pinned_worktrees: BTreeSet<PathBuf>,
-    pub finished_automation_worktrees: BTreeSet<PathBuf>,
     /// Extra worktrees known to hold released dispatches. Dispatches persisted under
     /// `state_dir` are always consulted too. Either way only Krill child worktrees (recorded
     /// lineage, never the main worktree) can match the `orchestration_workers` rule.
@@ -64,7 +63,6 @@ impl Default for CleanupContext {
             live_session_cwds: Vec::new(),
             session_state_unknown: false,
             pinned_worktrees: BTreeSet::new(),
-            finished_automation_worktrees: BTreeSet::new(),
             released_orchestration_worktrees: BTreeSet::new(),
             active_orchestration_worktrees: BTreeSet::new(),
             bot_held_worktrees: BTreeSet::new(),
@@ -115,7 +113,6 @@ pub fn evaluate_repo(
 
     let canonical_live_cwds = canonicalize_paths(&ctx.live_session_cwds);
     let canonical_pinned = canonicalize_set(&ctx.pinned_worktrees);
-    let canonical_automations = canonicalize_set(&ctx.finished_automation_worktrees);
     let mut bot_held = ctx.bot_held_worktrees.clone();
     if let Some(dir) = ctx.state_dir.as_deref() {
         bot_held.extend(krill_proto::workspace_cleanup::bot_held_worktrees(dir));
@@ -144,7 +141,6 @@ pub fn evaluate_repo(
             &wt_store,
             &canonical_live_cwds,
             &canonical_pinned,
-            &canonical_automations,
             &canonical_bot_held,
             &worker_use,
             ctx,
@@ -417,7 +413,6 @@ fn collect_facts(
     wt_store: &WorktreeStore,
     canonical_live_cwds: &[PathBuf],
     canonical_pinned: &BTreeSet<PathBuf>,
-    canonical_automations: &BTreeSet<PathBuf>,
     canonical_bot_held: &BTreeSet<PathBuf>,
     worker_use: &OrchestrationWorktreeUse,
     ctx: &CleanupContext,
@@ -438,7 +433,6 @@ fn collect_facts(
         has_live_session: has_live_session_in(&entry.path, canonical_live_cwds),
         session_state_unknown: ctx.session_state_unknown,
         has_bot_hold: has_bot_hold_in(canonical_bot_held, &entry.path),
-        is_finished_automation_run: set_contains_path(canonical_automations, &entry.path),
         is_released_orchestration_worker: worker_use.is_released_child_worker(
             &entry.path,
             is_main,
@@ -586,7 +580,6 @@ fn recheck_before_action(
         // Preserve the matched rule trigger so evaluation only re-checks safety guards.
         is_merged: original.reason == Some(CleanupRuleReason::Merged),
         is_unchanged_from_base: original.reason == Some(CleanupRuleReason::Unchanged),
-        is_finished_automation_run: original.reason == Some(CleanupRuleReason::AutomationRun),
         is_released_orchestration_worker: still_released_worker,
         idle_days: if matches!(
             original.reason,

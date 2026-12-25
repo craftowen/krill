@@ -13272,7 +13272,6 @@ fn tier1_disk_history_scan_and_cleanup_policy_settings_roundtrip() {
             merged: CleanupRule::toggle(true),
             unchanged: CleanupRule::after_days(true, 3),
             inactive: CleanupRule::inactive(true, 14, CleanupInactiveAction::Delete),
-            automation_runs: CleanupRule::toggle(true),
             orchestration_workers: CleanupRule::toggle(true),
         },
         ..Settings::default()

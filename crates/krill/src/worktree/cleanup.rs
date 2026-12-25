@@ -58,10 +58,6 @@ const ACTIVE_GIT_OP_MARKERS: [&str; 8] = [
     "index.lock",
 ];
 
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent CLI rule toggle overrides"
-)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct PolicyOverrides {
     enabled: bool,
@@ -70,7 +66,6 @@ struct PolicyOverrides {
     rule_merged: bool,
     rule_unchanged_days: Option<u32>,
     rule_inactive_days: Option<u32>,
-    rule_automation_runs: bool,
     rule_orchestration_workers: bool,
 }
 
@@ -92,9 +87,6 @@ impl PolicyOverrides {
             base.inactive = CleanupRule::inactive(true, days, action);
         } else if let Some(action) = self.inactive_action {
             base.inactive.action = Some(action);
-        }
-        if self.rule_automation_runs {
-            base.automation_runs = CleanupRule::toggle(true);
         }
         if self.rule_orchestration_workers {
             base.orchestration_workers = CleanupRule::toggle(true);
@@ -483,10 +475,6 @@ fn parse_cleanup_args(args: &[OsString]) -> Result<CleanupArgs, String> {
                     let val = utf8(it.next().ok_or("missing --inactive-days value")?)?;
                     out.policy.enabled = true;
                     out.policy.rule_inactive_days = Some(parse_u32_days(val)?);
-                }
-                "--rule-automation-runs" => {
-                    out.policy.enabled = true;
-                    out.policy.rule_automation_runs = true;
                 }
                 "--rule-orchestration-workers" => {
                     out.policy.enabled = true;
@@ -1174,7 +1162,6 @@ fn cli_recheck_before_action(
         git_status_unknown: entries_unknown,
         is_merged: original.reason == Some(CleanupRuleReason::Merged),
         is_unchanged_from_base: original.reason == Some(CleanupRuleReason::Unchanged),
-        is_finished_automation_run: original.reason == Some(CleanupRuleReason::AutomationRun),
         is_released_orchestration_worker: still_released_worker,
         idle_days: if matches!(
             original.reason,

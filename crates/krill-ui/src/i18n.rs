@@ -3176,8 +3176,6 @@ catalog! {
         CLEANUP_POLICY_DAYS_14 => ("14일", "14d"),
         CLEANUP_POLICY_DAYS_30 => ("30일", "30d"),
         CLEANUP_POLICY_DAYS_90 => ("90일", "90d"),
-        CLEANUP_POLICY_AUTOMATIONS => ("완료된 자동화 실행 정리", "Clean up finished automation runs"),
-        CLEANUP_POLICY_AUTOMATIONS_DESC => ("종료된 자동화 작업 워크트리를 정리 대상으로 포함합니다.", "Include finished automation run worktrees in cleanup."),
         CLEANUP_POLICY_WORKERS => ("해제된 워커 워크트리 정리", "Clean up released worker worktrees"),
         CLEANUP_POLICY_WORKERS_DESC => ("오케스트레이션에서 해제된 자식 워크트리를 정리 대상으로 포함합니다.", "Include released orchestration child worktrees in cleanup."),
         AUTOMATIONS_SUCCEEDED => ("성공", "Succeeded"),
@@ -5669,11 +5667,6 @@ pub const SETTINGS_SEARCH_INDEX: &[(crate::admin_tab::AdminTab, Message, &[&str]
         crate::admin_tab::AdminTab::Disk,
         catalog::settings::CLEANUP_POLICY_INACTIVE,
         &["비활성", "보관", "inactive", "archive", "cleanup policy"],
-    ),
-    (
-        crate::admin_tab::AdminTab::Disk,
-        catalog::settings::CLEANUP_POLICY_AUTOMATIONS,
-        &["자동화", "automation runs", "cleanup policy"],
     ),
     (
         crate::admin_tab::AdminTab::Disk,
