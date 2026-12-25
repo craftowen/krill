@@ -55,43 +55,54 @@
     resetTimer = setTimeout(resetZoom, 60);
   };
 
+  let pinchMoveActive = false;
+  const onPinchMove = (e) => {
+    if (inViewer(e.target)) return;
+    const count = e.touches?.length || 0;
+    if (count > 1) {
+      if (zoomed() && !inTerminal(e.target) && count === 2) {
+        const span = touchSpan(e.touches);
+        if (pinchStartSpan > 0 && span > 0 && span < pinchStartSpan) return;
+      }
+      if (e.cancelable) e.preventDefault();
+    }
+  };
+  const setPinchMove = (on) => {
+    if (on === pinchMoveActive) return;
+    pinchMoveActive = on;
+    if (on) doc?.addEventListener?.("touchmove", onPinchMove, options);
+    else doc?.removeEventListener?.("touchmove", onPinchMove, options);
+  };
+
+  // Passive document touchstart preserves 60/120fps compositor scrolling app-wide;
+  // attach non-passive touchmove only while 2+ fingers are down.
   doc?.addEventListener?.(
     "touchstart",
     (e) => {
       if (inViewer(e.target)) return;
       activeTouches = e.touches?.length || 0;
       if (activeTouches > 1) {
-        if (zoomed() && !inTerminal(e.target)) {
-          pinchStartSpan = activeTouches === 2 ? touchSpan(e.touches) : 0;
-          return;
-        }
+        pinchStartSpan =
+          zoomed() && !inTerminal(e.target) && activeTouches === 2
+            ? touchSpan(e.touches)
+            : 0;
+        setPinchMove(true);
+      } else {
         pinchStartSpan = 0;
-        if (e.cancelable) e.preventDefault();
+        setPinchMove(false);
       }
     },
-    options,
-  );
-  doc?.addEventListener?.(
-    "touchmove",
-    (e) => {
-      if (inViewer(e.target)) return;
-      const count = e.touches?.length || 0;
-      if (count > 1) {
-        if (zoomed() && !inTerminal(e.target) && count === 2) {
-          const span = touchSpan(e.touches);
-          if (pinchStartSpan > 0 && span > 0 && span < pinchStartSpan) return;
-        }
-        if (e.cancelable) e.preventDefault();
-      }
-    },
-    options,
+    { capture: true, passive: true },
   );
   for (const type of ["touchend", "touchcancel"])
     doc?.addEventListener?.(
       type,
       (e) => {
         activeTouches = e.touches?.length || 0;
-        if (activeTouches < 2) pinchStartSpan = 0;
+        if (activeTouches < 2) {
+          pinchStartSpan = 0;
+          setPinchMove(false);
+        }
         if (activeTouches === 0) scheduleReset();
       },
       { capture: true, passive: true },
@@ -127,15 +138,6 @@
       if (inViewer(e.target)) return;
       if (!(zoomed() && !inTerminal(e.target)) && e.cancelable) e.preventDefault();
       scheduleReset();
-    },
-    options,
-  );
-  doc?.addEventListener?.(
-    "wheel",
-    (e) => {
-      if (!e.ctrlKey) return;
-      if (zoomed() && e.deltaY > 0) return;
-      if (e.cancelable) e.preventDefault();
     },
     options,
   );
@@ -231,22 +233,31 @@ globalThis.MkTerminalCodec = (() => {
       },
     };
   }
+  const INDEX_COLORS = Array.from({ length: 256 }, (_, index) =>
+    Object.freeze({ index }),
+  );
   function color(r) {
     switch (r.n(2)) {
       case 0:
         return null;
       case 1:
-        return { index: r.byte() };
+        return INDEX_COLORS[r.byte()];
       case 2:
         return `rgb(${r.byte()},${r.byte()},${r.byte()})`;
     }
   }
 
   function cells(r) {
-    return Array.from({ length: r.n(2048) }, () => {
+    const count = r.n(2048),
+      out = new Array(count);
+    for (let i = 0; i < count; i++) {
       const ch = r.text(4),
-        zero = Array.from({ length: r.n(8) }, () => r.text(4)).join("");
-      return {
+        zc = r.n(8);
+      let zero = "";
+      if (zc > 0) {
+        for (let j = 0; j < zc; j++) zero += r.text(4);
+      }
+      out[i] = {
         ch,
         zero,
         text: zero ? (ch + zero).normalize("NFC") : ch,
@@ -255,12 +266,14 @@ globalThis.MkTerminalCodec = (() => {
         underline: color(r),
         flags: r.n(65535),
       };
-    });
+    }
+    return out;
   }
   function update(bytes, model) {
     const r = reader(bytes);
     model.revision = r.u();
     model.seq = r.u();
+    model.version = (model.version || 0) + 1;
     const done = r.bool(),
       dirty = new Set();
     for (let count = r.n(100000); count--; ) {
@@ -646,7 +659,7 @@ globalThis.MkTerminalCodec = (() => {
   const BG = "#161a22",
     FG = "#e6ecf3";
   const PALETTE = [
-    "#484f58",
+    "#6e7681",
     "#ff7b72",
     "#3fb950",
     "#d29922",
@@ -654,7 +667,7 @@ globalThis.MkTerminalCodec = (() => {
     "#bc8cff",
     "#39c5cf",
     "#b1bac4",
-    "#6e7681",
+    "#8b949e",
     "#ffa198",
     "#56d364",
     "#e3b341",
@@ -663,10 +676,7 @@ globalThis.MkTerminalCodec = (() => {
     "#56d4dd",
     "#ffffff",
   ];
-  const color = (c, fallback) => {
-    if (c == null) return fallback;
-    if (typeof c === "string") return c;
-    const n = c.index;
+  const PALETTE_256 = Array.from({ length: 256 }, (_, n) => {
     if (n < 16) return PALETTE[n];
     if (n >= 232) {
       const g = 8 + (n - 232) * 10;
@@ -675,6 +685,11 @@ globalThis.MkTerminalCodec = (() => {
     const k = n - 16,
       levels = [0, 95, 135, 175, 215, 255];
     return `rgb(${levels[Math.floor(k / 36)]},${levels[Math.floor(k / 6) % 6]},${levels[k % 6]})`;
+  });
+  const color = (c, fallback) => {
+    if (c == null) return fallback;
+    if (typeof c === "string") return c;
+    return PALETTE_256[c.index] || fallback;
   };
 
   const phoneLike = () =>
@@ -1255,9 +1270,15 @@ globalThis.MkTerminalCodec = (() => {
       this.listen(this.menuButton, "click", () =>
         this.openMenu(this.menuButton, this.menuItems),
       );
-      this.listen(this.recentButton, "click", () =>
-        this.openMenu(this.recentButton, this.recentItems()),
-      );
+      this.listen(this.recentButton, "click", () => {
+        const ctrl =
+          typeof AbortController === "function" ? new AbortController() : null;
+        this.openMenu(
+          this.recentButton,
+          this.recentItems(ctrl?.signal),
+          ctrl,
+        );
+      });
       this.listen(this.menu, "click", (e) => {
         if (e.target?.closest?.(".key-menu-item") !== null) this.closeMenu();
       });
@@ -1369,6 +1390,14 @@ globalThis.MkTerminalCodec = (() => {
         this.port,
         "wheel",
         (e) => {
+          if (e.ctrlKey) {
+            if (
+              !((globalThis.visualViewport?.scale ?? 1) > 1.01 && e.deltaY > 0) &&
+              e.cancelable
+            )
+              e.preventDefault();
+            return;
+          }
           if (
             Math.abs(e.deltaY) >= Math.abs(e.deltaX) &&
             e.deltaY &&
@@ -1420,6 +1449,7 @@ globalThis.MkTerminalCodec = (() => {
       let mouseDown = false;
       this.listen(this.port, "pointerdown", (e) => {
         mouseDown = e.pointerType === "mouse" && e.button === 0;
+        this.flushText();
       });
       this.listen(this.port, "click", (e) => {
         if (
@@ -1455,6 +1485,7 @@ globalThis.MkTerminalCodec = (() => {
         this.port,
         "touchstart",
         (e) => {
+          this.flushText();
           this.stopMomentum();
           const t = e.touches[0];
           if (this.pinch && e.touches.length === 1) this.clearPinch();
@@ -1670,14 +1701,31 @@ globalThis.MkTerminalCodec = (() => {
         (external || (!this.historyWindowed && this.stick))
       );
     }
+    cachedQuestionMenu() {
+      if (!this.ready || !this.screenComplete || this.disposed || this.retired)
+        return null;
+      const rev = this.model.revision,
+        seq = this.model.seq,
+        ver = this.model.version || 0,
+        rows = this.model.rows,
+        cached = this.questionMenuCache;
+      if (
+        cached &&
+        cached.rev === rev &&
+        cached.seq === seq &&
+        cached.ver === ver &&
+        cached.rows === rows
+      )
+        return cached.menu;
+      const menu = questionMenu(rows);
+      this.questionMenuCache = { rev, seq, ver, rows, menu };
+      return menu;
+    }
     syncQuestion() {
       if (!this.question) return;
-      const menu =
-        this.ready && this.screenComplete
-          ? questionMenu(this.model.rows)
-          : null;
+      const menu = this.cachedQuestionMenu();
       this.liveQuestion = menu;
-      this.publishQuestion();
+      this.publishQuestion(menu);
       if (!menu) {
         if (this.screenComplete) this.questionSentKey = null;
         this.question.hidden = true;
@@ -1776,11 +1824,9 @@ globalThis.MkTerminalCodec = (() => {
       if (layoutChanged && this.stick)
         this.setScrollTop(this.port.scrollHeight);
     }
-    getQuestion() {
+    getQuestion(precomputedMenu) {
       const menu =
-        this.ready && this.screenComplete && !this.disposed && !this.retired
-          ? questionMenu(this.model.rows)
-          : null;
+        arguments.length > 0 ? precomputedMenu : this.cachedQuestionMenu();
       if (!menu) return null;
       return {
         ...menu,
@@ -1796,8 +1842,11 @@ globalThis.MkTerminalCodec = (() => {
           !this.replyPending,
       };
     }
-    publishQuestion() {
-      let snapshot = this.getQuestion();
+    publishQuestion(precomputedMenu) {
+      let snapshot =
+        arguments.length > 0
+          ? this.getQuestion(precomputedMenu)
+          : this.getQuestion();
       if (!this.screenComplete && this.ready && this.lastQuestion)
         snapshot = { ...this.lastQuestion, enabled: false };
       else this.lastQuestion = snapshot;
@@ -2298,10 +2347,14 @@ globalThis.MkTerminalCodec = (() => {
       this.repeatToken = (this.repeatToken || 0) + 1;
       this.heldPointer = null;
     }
-    openMenu(anchor, items) {
+    openMenu(anchor, items, controller = null) {
       const reopen = this.menu.hidden || this.menuAnchor !== anchor;
       this.closeMenu();
-      if (!reopen) return;
+      if (!reopen) {
+        controller?.abort();
+        return;
+      }
+      this.menuAbort = controller;
       this.menu.replaceChildren(...items);
       this.menu.dataset.anchor = anchor === this.menuButton ? "lead" : "keys";
       this.menuAnchor = anchor;
@@ -2309,6 +2362,8 @@ globalThis.MkTerminalCodec = (() => {
       this.menu.hidden = false;
     }
     closeMenu() {
+      this.menuAbort?.abort();
+      this.menuAbort = null;
       if (this.menu.hidden) return;
       this.menu.hidden = true;
       if (this.menuAnchor !== this.menuButton)
@@ -2316,7 +2371,7 @@ globalThis.MkTerminalCodec = (() => {
       this.menuAnchor?.setAttribute("aria-expanded", "false");
       this.menuAnchor = null;
     }
-    recentItems() {
+    recentItems(signal) {
       const recent = recentInputs;
       if (!recent.length) {
         const empty = button("key-menu-item recent-empty", "No recent input");
@@ -2327,15 +2382,19 @@ globalThis.MkTerminalCodec = (() => {
         const b = button("key-menu-item recent-item", text);
         b.setAttribute("role", "menuitem");
         // Recent input comes back into the composer, never straight to the PTY.
-        this.listen(b, "click", () => {
-          this.closeMenu();
-          this.setInputMode("buffered");
-          this.bufferedVersion = (this.bufferedVersion || 0) + 1;
-          this.command.value = text;
-          drafts.set(this.stateKey, text);
-          this.sizeCommand();
-          this.focus();
-        });
+        b.addEventListener(
+          "click",
+          () => {
+            this.closeMenu();
+            this.setInputMode("buffered");
+            this.bufferedVersion = (this.bufferedVersion || 0) + 1;
+            this.command.value = text;
+            drafts.set(this.stateKey, text);
+            this.sizeCommand();
+            this.focus();
+          },
+          signal ? { signal } : { signal: this.abort.signal },
+        );
         return b;
       });
     }
@@ -3064,42 +3123,53 @@ globalThis.MkTerminalCodec = (() => {
       this.syncQuestion();
       this.capture.blur();
       this.stopRepeat();
+      this.pasteAbort =
+        typeof AbortController === "function" ? new AbortController() : null;
+      const pasteSig = { signal: this.pasteAbort?.signal || this.abort.signal };
       let composing = false;
-      this.listen(editor, "compositionstart", () => (composing = true));
-      this.listen(editor, "compositionend", () => (composing = false));
-      this.listen(cancel, "click", () => {
-        this.cancelPaste();
-        this.focus();
-      });
-      this.listen(review, "submit", (e) => {
-        e.preventDefault();
-        if (
-          composing ||
-          e.isComposing ||
-          send.disabled ||
-          review !== this.pasteReview
-        )
-          return;
-        send.disabled = true;
-        const value = editor.value
-          .replace(/\r\n?/g, "\n")
-          .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "");
-        if (
-          (!value && !prefix) ||
-          generation !== this.generation ||
-          inputGeneration !== this.inputGeneration ||
-          !this.isVisible()
-        ) {
+      editor.addEventListener("compositionstart", () => (composing = true), pasteSig);
+      editor.addEventListener("compositionend", () => (composing = false), pasteSig);
+      cancel.addEventListener(
+        "click",
+        () => {
           this.cancelPaste();
-          return;
-        }
-        const bytes =
-          this.termModes && this.termModes.flags & 32
-            ? "\x1b[200~" + value + "\x1b[201~"
-            : value.replace(/\n/g, "\r");
-        this.cancelPaste();
-        this.guard(() => this.controlInput(prefix + bytes));
-      });
+          this.focus();
+        },
+        pasteSig,
+      );
+      review.addEventListener(
+        "submit",
+        (e) => {
+          e.preventDefault();
+          if (
+            composing ||
+            e.isComposing ||
+            send.disabled ||
+            review !== this.pasteReview
+          )
+            return;
+          send.disabled = true;
+          const value = editor.value
+            .replace(/\r\n?/g, "\n")
+            .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "");
+          if (
+            (!value && !prefix) ||
+            generation !== this.generation ||
+            inputGeneration !== this.inputGeneration ||
+            !this.isVisible()
+          ) {
+            this.cancelPaste();
+            return;
+          }
+          const bytes =
+            this.termModes && this.termModes.flags & 32
+              ? "\x1b[200~" + value + "\x1b[201~"
+              : value.replace(/\n/g, "\r");
+          this.cancelPaste();
+          this.guard(() => this.controlInput(prefix + bytes));
+        },
+        pasteSig,
+      );
       editor.focus({ preventScroll: true });
     }
 
@@ -3162,6 +3232,8 @@ globalThis.MkTerminalCodec = (() => {
     }
     cancelPaste() {
       const had = !!this.pasteReview;
+      this.pasteAbort?.abort();
+      this.pasteAbort = null;
       this.pasteReview?.remove();
       this.pasteReview = null;
       if (had) this.syncQuestion();
@@ -3450,14 +3522,23 @@ globalThis.MkTerminalCodec = (() => {
       this.keepaliveDeadTimer?.clear();
       this.keepaliveDeadTimer = null;
     }
-    scheduleKeepalive() {
+    scheduleKeepalive(delay = 25000) {
       this.stopKeepalive();
       if (this.disposed || !this.ready || !this.isVisible()) return;
       const generation = this.generation;
+      this.rxSinceArm = false;
+      this.keepaliveArmedAt = this.now();
       this.keepaliveTimer = setTimeout(() => {
         this.keepaliveTimer = null;
         if (this.disposed || generation !== this.generation || !this.ready || !this.isVisible())
           return;
+        if (this.rxSinceArm) {
+          const elapsed = this.now() - (this.lastRx || 0);
+          this.scheduleKeepalive(
+            elapsed >= 0 && elapsed < 25000 ? Math.max(100, 25000 - elapsed) : 25000,
+          );
+          return;
+        }
         if (
           this.pendingInputs.size ||
           this.pendingRoles.length ||
@@ -3475,7 +3556,7 @@ globalThis.MkTerminalCodec = (() => {
           if (generation === this.generation && this.ready && this.isVisible())
             this.disconnect("disconnected", "Disconnected");
         }, 8000);
-      }, 25000);
+      }, delay);
     }
     queueFit() {
       clearTimeout(this.fitTimer);
@@ -3681,7 +3762,7 @@ globalThis.MkTerminalCodec = (() => {
         return;
       }
       this.socket = socket;
-      this.lastRx = Date.now();
+      this.lastRx = this.now();
       this.connectionTimer = patient(() => {
         if (generation === this.generation)
           this.disconnect("disconnected", "Terminal connection timed out");
@@ -3692,12 +3773,15 @@ globalThis.MkTerminalCodec = (() => {
 
       const onMessage = (e) => {
         if (generation !== this.generation || this.disposed) return;
-        this.lastRx = Date.now();
+        this.lastRx = this.now();
+        if (this.keepaliveTimer && this.lastRx - (this.keepaliveArmedAt || 0) >= 1000)
+          this.rxSinceArm = true;
         if (this.keepaliveDeadTimer) {
           this.keepaliveDeadTimer.clear();
           this.keepaliveDeadTimer = null;
         }
-        if (this.ready && this.isVisible()) this.scheduleKeepalive();
+        if (this.ready && this.isVisible() && !this.keepaliveTimer)
+          this.scheduleKeepalive();
         try {
           if (phase === 0) {
             const challenge = JSON.parse(e.data),
@@ -3801,11 +3885,11 @@ globalThis.MkTerminalCodec = (() => {
                       "ready",
                       `${this.model.cols} × ${this.model.lines}`,
                     );
+                  else this.syncQuestion();
                   if (this.model.title !== this.title) {
                     this.title = this.model.title;
                     this.options.onTitle?.(this.title || "");
                   }
-                  this.syncQuestion();
                 }
               } catch (error) {
                 try {
@@ -5252,24 +5336,68 @@ globalThis.MkTerminalCodec = (() => {
       this.cursorKey = cursorKey;
       this.cursorLine = cursor?.line;
       if (moved) this.syncLatest();
+      if (this.fontCacheSize !== font) {
+        this.fontCacheSize = font;
+        this.fontFaces = [
+          `400 ${font}px ${FAMILY}`,
+          `600 ${font}px ${FAMILY}`,
+          `italic 400 ${font}px ${FAMILY}`,
+          `italic 600 ${font}px ${FAMILY}`,
+        ];
+      }
+      const fontFaces = this.fontFaces;
       ctx.fillStyle = BG;
       if (full) ctx.fillRect(0, 0, cssW, cssH);
       else
         for (const y of dirty) if (y < m.lines) ctx.fillRect(0, y * h, cssW, h);
       for (let y = 0; y < m.lines; y++) {
         if (!full && !dirty.has(y)) continue;
+        const row = m.rows[y],
+          rowLen = row?.length || 0;
+        // Pass 1: merge contiguous non-default background runs into minimal fillRect calls.
+        let bgColor = "",
+          bgStart = 0,
+          bgWidth = 0;
+        for (let x = 0; x < rowLen; x++) {
+          const c = row[x],
+            f = c.flags;
+          if (f & 16) continue;
+          const width = f & 8 ? w * 2 : w;
+          const bg = f & 4 ? color(c.fg, FG) : color(c.bg, BG);
+          if (bg !== BG) {
+            const xPx = x * w;
+            if (bg === bgColor && Math.abs(bgStart + bgWidth - xPx) < 0.01) {
+              bgWidth += width;
+            } else {
+              if (bgColor) {
+                ctx.fillStyle = bgColor;
+                ctx.fillRect(bgStart, y * h, bgWidth, h);
+              }
+              bgColor = bg;
+              bgStart = xPx;
+              bgWidth = width;
+            }
+          } else if (bgColor) {
+            ctx.fillStyle = bgColor;
+            ctx.fillRect(bgStart, y * h, bgWidth, h);
+            bgColor = "";
+          }
+        }
+        if (bgColor) {
+          ctx.fillStyle = bgColor;
+          ctx.fillRect(bgStart, y * h, bgWidth, h);
+        }
         let runText = "",
           runX = 0,
           runLen = 0,
           runFg = "",
           runFlags = 0,
-          runUl = "",
-          runKey = "";
+          runUl = "";
         const flushRun = () => {
           if (!runText) return;
           ctx.fillStyle = runFg;
           ctx.globalAlpha = runFlags & 128 ? 0.65 : 1;
-          const face = `${runFlags & 2 ? "italic " : ""}${runFlags & 1 ? "600" : "400"} ${font}px ${FAMILY}`;
+          const face = fontFaces[runFlags & 3];
           if (face !== this.font) {
             ctx.font = face;
             this.font = face;
@@ -5291,18 +5419,12 @@ globalThis.MkTerminalCodec = (() => {
           ctx.globalAlpha = 1;
           runText = "";
         };
-        for (let x = 0; x < (m.rows[y]?.length || 0); x++) {
-          const c = m.rows[y][x],
+        for (let x = 0; x < rowLen; x++) {
+          const c = row[x],
             f = c.flags;
           if (f & 16) continue;
           const width = f & 8 ? w * 2 : w;
-          let fg = color(c.fg, FG),
-            bg = color(c.bg, BG);
-          if (f & 4) [fg, bg] = [bg, fg];
-          if (bg !== BG) {
-            ctx.fillStyle = bg;
-            ctx.fillRect(x * w, y * h, width, h);
-          }
+          const fg = f & 4 ? color(c.bg, BG) : color(c.fg, FG);
           if (f & 256) {
             flushRun();
             continue;
@@ -5311,7 +5433,7 @@ globalThis.MkTerminalCodec = (() => {
             flushRun();
             ctx.fillStyle = fg;
             ctx.globalAlpha = f & 128 ? 0.65 : 1;
-            const face = `${f & 2 ? "italic " : ""}${f & 1 ? "600" : "400"} ${font}px ${FAMILY}`;
+            const face = fontFaces[f & 3];
             if (face !== this.font) {
               ctx.font = face;
               this.font = face;
@@ -5334,9 +5456,14 @@ globalThis.MkTerminalCodec = (() => {
             continue;
           }
           const sf = (f & 231) | (f & 512 ? 32 : 0),
-            ul = sf & 32 ? color(c.underline, fg) : "",
-            key = `${fg}\0${bg}\0${sf}\0${ul}`;
-          if (runText && x === runX + runLen && key === runKey) {
+            ul = sf & 32 ? color(c.underline, fg) : "";
+          if (
+            runText &&
+            x === runX + runLen &&
+            fg === runFg &&
+            sf === runFlags &&
+            ul === runUl
+          ) {
             runText += c.text;
             runLen++;
           } else {
@@ -5347,7 +5474,6 @@ globalThis.MkTerminalCodec = (() => {
             runFg = fg;
             runFlags = sf;
             runUl = ul;
-            runKey = key;
           }
         }
         flushRun();
@@ -5364,7 +5490,7 @@ globalThis.MkTerminalCodec = (() => {
           ctx.strokeRect(x + 0.5, y + 0.5, cw - 1, h - 1);
         }
       }
-      this.syncText(full ? null : dirty);
+      this.queueTextSync(full ? null : dirty);
 
       this.labelTimer ??= setTimeout(() => {
         this.labelTimer = null;
@@ -5373,7 +5499,29 @@ globalThis.MkTerminalCodec = (() => {
       }, 500);
     }
 
+    queueTextSync(rows) {
+      const layer = this.textLayer,
+        m = this.model,
+        initial = layer.children.length !== m.lines;
+      if (!rows || initial) this.textStale = true;
+      else
+        for (const y of rows)
+          if (y < m.lines) (this.textRows ||= new Set()).add(y);
+      if (this.touching || this.momentum) return;
+      if (initial) {
+        this.syncText(new Set());
+        return;
+      }
+      clearTimeout(this.textSyncTimer);
+      this.textSyncTimer = setTimeout(() => {
+        this.textSyncTimer = null;
+        if (!this.disposed) this.syncText(new Set());
+      }, 180);
+    }
+
     syncText(rows) {
+      clearTimeout(this.textSyncTimer);
+      this.textSyncTimer = null;
       const layer = this.textLayer,
         m = this.model;
       if (!rows || layer.children.length !== m.lines) this.textStale = true;
@@ -5505,9 +5653,15 @@ globalThis.MkTerminalCodec = (() => {
         : drafts.delete(this.stateKey);
       this.disconnect();
       this.disposed = true;
+      this.menuAbort?.abort();
+      this.menuAbort = null;
+      this.pasteAbort?.abort();
+      this.pasteAbort = null;
       this.abort.abort();
       this.observer?.disconnect();
       clearTimeout(this.labelTimer);
+      clearTimeout(this.textSyncTimer);
+      this.textSyncTimer = null;
       if (this.rafId)
         (globalThis.cancelAnimationFrame || clearTimeout)(this.rafId);
       if (this.sizeFrame) {

@@ -48,10 +48,32 @@
       : owner.scope !== undefined ||
         !owner.snapshot ||
         owner.snapshot === ctx.state.snapshot);
-  function cacheCommands(ctx, commands) {
+  function sameCommandList(a, b) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length)
+      return false;
+    for (let i = 0; i < a.length; i++) {
+      if (
+        a[i]?.name !== b[i]?.name ||
+        a[i]?.text !== b[i]?.text ||
+        a[i]?.plugin_key !== b[i]?.plugin_key ||
+        a[i]?.plugin_name !== b[i]?.plugin_name ||
+        a[i]?.read_only !== b[i]?.read_only
+      )
+        return false;
+    }
+    return true;
+  }
+  function cacheCommands(ctx, commands, persist = false) {
     const next = normalizeCommands(commands),
       scope = commandScope(ctx);
     ctx.state.preferences ||= {};
+    const prev =
+      scope === undefined
+        ? ctx.state.preferences.quickCommands
+        : (ctx.state.preferences.quickCommandsByScope?.[scope] ??
+            ctx.state.preferences.quickCommandsByHost?.[scope]);
+    if (!persist && sameCommandList(prev, next) && sameCommandList(ctx.state.preferences.quickCommands, next))
+      return prev;
     const patch =
       scope === undefined
         ? { quickCommands: next }
@@ -67,7 +89,7 @@
             },
           };
     Object.assign(ctx.state.preferences, patch);
-    ctx.savePreferences?.(patch);
+    if (persist) ctx.savePreferences?.(patch);
     return next;
   }
   const dirtyCommandScopes = new Map();
@@ -81,7 +103,7 @@
     const commands = ctx.state.snapshot?.quick_commands,
       scope = commandScope(ctx);
     return Array.isArray(commands)
-      ? cacheCommands(ctx, commands)
+      ? cacheCommands(ctx, commands, false)
       : normalizeCommands(
           scope === undefined
             ? ctx.state.preferences?.quickCommands
@@ -92,7 +114,7 @@
   async function saveCommands(ctx, commands) {
     const owner = commandOwner(ctx);
     if (!ownsCommands(ctx, owner)) return;
-    const next = cacheCommands(ctx, commands),
+    const next = cacheCommands(ctx, commands, true),
       userOnly = next
         .filter((c) => !c.plugin_key && !c.read_only)
         .map(({ name, text }) => ({ name, text })),
@@ -106,7 +128,7 @@
       if (ownsCommands(ctx, owner)) {
         dirtyCommandScopes.delete(scopeKey);
         if (Array.isArray(res?.quick_commands)) {
-          const saved = cacheCommands(ctx, res.quick_commands);
+          const saved = cacheCommands(ctx, res.quick_commands, true);
           if (ctx.state.snapshot) ctx.state.snapshot.quick_commands = saved;
         }
       }
@@ -920,7 +942,7 @@
       modeBar.setAttribute("aria-label", t("Mode"));
       const modeButtons = [
           ["chat", "Chat"],
-          ["term", "CLI"],
+          ["term", "Term"],
         ].map(([mode, label]) => {
           const b = button(
             t(label),
@@ -988,8 +1010,6 @@
         ctx.backTo ? ctx.backTo("/projects") : go("/projects"),
       ),
       title = header.querySelector("h1"),
-      tabs = el("nav", undefined, "session-tabs"),
-      scroll = el("div", undefined, "tab-scroll"),
       openPicker = () =>
         openNewSessionSheet(
           ctx,
@@ -1002,15 +1022,11 @@
             }),
           group.label,
         ),
-      add = button(t("Create Tab"), openPicker, "tab-add", "plus"),
       body = el("div", undefined, "screen-fallback session-empty"),
       copy = el("p", "", "muted"),
       cta = button(t("New session"), openPicker, "primary");
-    tabs.setAttribute("aria-label", t("Terminals"));
-    scroll.setAttribute("role", "tablist");
-    tabs.append(scroll, add);
     body.append(copy, cta);
-    screen.append(header, tabs, body);
+    screen.append(header, body);
     root.append(screen);
     function draw() {
       group = state.groups.get(route.groupKey);
@@ -1027,8 +1043,8 @@
       copy.textContent = t("No open terminals in {0}", group.label);
       const hasCap = Boolean(state.snapshot?.capabilities?.workspace_create),
         disabled = state.connection.phase !== "ready" || !!state.cached;
-      add.hidden = cta.hidden = !hasCap;
-      add.disabled = cta.disabled = disabled;
+      cta.hidden = !hasCap;
+      cta.disabled = disabled;
     }
     draw();
     return { update: draw };
@@ -1309,6 +1325,7 @@
         }
       }
       placeTabs();
+      M.syncBodyFlags?.();
     }
     function setViewMode(next) {
       if (disposed || (next === "chat" && !M.chat?.mount)) return;
@@ -1380,7 +1397,10 @@
             t("Terminal #{0}", target.id),
         ),
         entries,
-        [t(target.state || "Unknown"), summaryText.textContent]
+        [
+          target.state && target.state !== "Unknown" ? t(target.state) : "",
+          summaryText.textContent,
+        ]
           .filter(Boolean)
           .join(" · "),
         context
@@ -1399,13 +1419,14 @@
         t(
           "Insert a saved skill, command, or prompt. Press Enter separately to run.",
         ),
-        (body) => {
+        (body, sheetSignal) => {
           const manager = el("div", undefined, "quick-actions-manager");
           body.append(manager);
           quickHandle = commandEditor(
             manager,
             Object.assign(Object.create(ctx), {
               commandSession: activeSession,
+              signal: sheetSignal || ctx.signal,
             }),
             (text) => {
               ctx.closeSheet();
@@ -1622,6 +1643,7 @@
     // Tablet widths (>=600px) keep the top tab strip consistently across portrait and landscape.
     function placeTabs() {
       if (disposed || !tabsPlaceable) return;
+      const prevDock = tabs.dataset.dock || "";
       const slot =
         viewMode === "term" &&
         !splitSession &&
@@ -1635,6 +1657,10 @@
       } else {
         if (tabs.parentElement !== screen) screen.insertBefore(tabs, panels);
         delete tabs.dataset.dock;
+      }
+      if ((tabs.dataset.dock || "") !== prevDock) {
+        lastTabSig = "";
+        M.syncBodyFlags?.();
       }
     }
     function attach() {
@@ -1774,6 +1800,7 @@
       handle.setInputActive?.(activePane === 0);
       if (viewMode !== "chat" && activePane === 0) M.activeTerminal = handle;
       placeTabs();
+      M.syncBodyFlags?.();
     }
 
     const tablet = globalThis.matchMedia?.("(min-width:600px)") || {
@@ -1830,10 +1857,15 @@
     splitControls.append(directionButton);
     screen.insertBefore(splitControls, panels);
     function syncDirection() {
-      const columns =
+      const winW = Number(globalThis.innerWidth) || 0,
+        winH = Number(globalThis.innerHeight) || 0,
+        landscapeWide = winW >= 900 && winH > 0 && winW > winH,
+        minAuto = landscapeWide ? 640 : 800,
+        minCols = landscapeWide ? 600 : 721,
+        columns =
           direction === "columns"
-            ? panelWidth >= 721
-            : direction === "auto" && panelWidth >= 800,
+            ? panelWidth >= minCols
+            : direction === "auto" && panelWidth >= minAuto,
         layout = columns ? "columns" : "rows",
         fallback = direction === "columns" && !columns;
       panels.dataset.layout = layout;
@@ -2033,6 +2065,11 @@
             ? secondaryHandle
             : handle;
       persistSplit();
+      const activeId = activeSession()?.id;
+      if (activeId !== undefined && (state.ui ||= {}).activeSessionId !== activeId) {
+        state.ui.activeSessionId = activeId;
+        ctx.syncSidebar?.();
+      }
       drawPaneTitle(primaryTitle, session, 0);
       drawPaneTitle(secondaryTitle, splitSession, 1);
       if (changed) draw();
@@ -2483,8 +2520,17 @@
       handle?.unmount();
       for (const id of [...parked.keys()]) unpark(id);
       chatHandle?.unmount();
+      if (
+        state.ui?.activeSessionId === selectedId ||
+        state.ui?.activeSessionId === splitSession?.id
+      ) {
+        delete state.ui.activeSessionId;
+        ctx.syncSidebar?.();
+      }
       if (M.activeTerminal === handle) M.activeTerminal = null;
+      M.syncBodyFlags?.();
     }
+    let lastTabSig = "";
     function draw() {
       if (disposed) return;
       quickHandle?.update?.();
@@ -2506,6 +2552,10 @@
       }
       const active = activeSession(),
         activeGroup = state.groups.get(active.groupKey) || group;
+      if ((state.ui ||= {}).activeSessionId !== active.id) {
+        state.ui.activeSessionId = active.id;
+        ctx.syncSidebar?.();
+      }
       ctx.rememberSession?.(active, activeGroup);
       title.textContent = activeGroup.label;
       gitBtn.hidden = active.branch === null || active.branch === undefined;
@@ -2516,135 +2566,153 @@
       );
       if (splitSession) tabs.dataset.activePane = String(activePane);
       else delete tabs.dataset.activePane;
-      const left = scroll.scrollLeft,
-        bounds =
-          scroll.clientWidth > 0 && scroll.getBoundingClientRect
-            ? scroll.getBoundingClientRect()
-            : null,
-        visibleTabs = bounds
-          ? Array.from(scroll.children).filter((tab) => {
-              const r = tab.getBoundingClientRect();
-              return r.right > bounds.left && r.left < bounds.right;
-            })
-          : [],
-        anchor =
-          visibleTabs.find(
-            (tab) => tab.getAttribute?.("aria-selected") === "true",
-          ) || visibleTabs[0],
-        anchorLeft = anchor?.getBoundingClientRect().left,
-        seen = new Map(),
-        wanted = new Set(),
-        tabNodes = [];
-      for (const s of activeGroup.sessions.filter(live)) {
-        const status = s.exited ? "Exited" : s.state || "Unknown",
-          agent = sessionAgent(s),
-          base =
-            cleanTitle(s.title) ||
-            titles.get(s.id) ||
-            agentName(agent) ||
-            t("Shell"),
-          n = (seen.get(base) || 0) + 1;
-        seen.set(base, n);
-        const label = n > 1 ? `${base} ${n}` : base;
-        wanted.add(s.id);
-        let e = tabEntries.get(s.id);
-        if (!e) {
-          const abort = new AbortController(),
-            tab = button(
-              "",
+      const liveSessions = activeGroup.sessions.filter(live),
+        canCreate = Boolean(state.snapshot?.capabilities?.session_create),
+        tabSig = JSON.stringify([
+          active.id,
+          splitSession?.id ?? null,
+          activePane,
+          tabs.dataset.dock || "",
+          canCreate,
+          liveSessions.map((s) => [
+            s.id,
+            s.exited,
+            s.state || "Unknown",
+            cleanTitle(s.title) || titles.get(s.id) || "",
+            sessionAgent(s),
+          ]),
+        ]);
+      if (revealTab || tabSig !== lastTabSig) {
+        lastTabSig = tabSig;
+        const left = scroll.scrollLeft,
+          bounds =
+            scroll.clientWidth > 0 && scroll.getBoundingClientRect
+              ? scroll.getBoundingClientRect()
+              : null,
+          visibleTabs = bounds
+            ? Array.from(scroll.children).filter((tab) => {
+                const r = tab.getBoundingClientRect();
+                return r.right > bounds.left && r.left < bounds.right;
+              })
+            : [],
+          anchor =
+            visibleTabs.find(
+              (tab) => tab.getAttribute?.("aria-selected") === "true",
+            ) || visibleTabs[0],
+          anchorLeft = anchor?.getBoundingClientRect().left,
+          seen = new Map(),
+          wanted = new Set(),
+          tabNodes = [];
+        for (const s of liveSessions) {
+          const status = s.exited ? "Exited" : s.state || "Unknown",
+            agent = sessionAgent(s),
+            base =
+              cleanTitle(s.title) ||
+              titles.get(s.id) ||
+              agentName(agent) ||
+              t("Shell"),
+            n = (seen.get(base) || 0) + 1;
+          seen.set(base, n);
+          const label = n > 1 ? `${base} ${n}` : base;
+          wanted.add(s.id);
+          let e = tabEntries.get(s.id);
+          if (!e) {
+            const abort = new AbortController(),
+              tab = button(
+                "",
+                () => {
+                  const latest = state.sessions.get(s.id);
+                  if (latest) selectTab(latest);
+                },
+                "session-tab",
+              ),
+              dot = ctx.dot(status),
+              labelNode = el("span", undefined, "tab-label");
+            tab.append(dot, labelNode);
+            e = { tab, dot, label: labelNode, abort, agent: null, mark: null };
+            e.stop = ctx.longPress(
+              tab,
               () => {
                 const latest = state.sessions.get(s.id);
-                if (latest) selectTab(latest);
+                if (latest) actions(latest);
               },
-              "session-tab",
-            ),
-            dot = ctx.dot(status),
-            labelNode = el("span", undefined, "tab-label");
-          tab.append(dot, labelNode);
-          e = { tab, dot, label: labelNode, abort, agent: null, mark: null };
-          e.stop = ctx.longPress(
-            tab,
-            () => {
-              const latest = state.sessions.get(s.id);
-              if (latest) actions(latest);
-            },
-            abort.signal,
+              abort.signal,
+            );
+            tab.addEventListener(
+              "contextmenu",
+              (event) => {
+                event.preventDefault();
+                const latest = state.sessions.get(s.id);
+                if (latest) actions(latest);
+              },
+              { signal: abort.signal },
+            );
+            tabEntries.set(s.id, e);
+          }
+          const { tab } = e;
+          tab.dataset.session = s.id;
+          tab.disabled =
+            !!splitSession &&
+            s.id === (activePane === 1 ? selectedId : splitSession.id);
+          tab.tabIndex = s.id === active.id ? 0 : -1;
+          tab.setAttribute("role", "tab");
+          tab.setAttribute("aria-selected", String(s.id === active.id));
+          tab.setAttribute(
+            "aria-label",
+            `${label} · ${t(status)} · ${t("Terminal #{0}", s.id)}`,
           );
-          tab.addEventListener(
-            "contextmenu",
-            (event) => {
-              event.preventDefault();
-              const latest = state.sessions.get(s.id);
-              if (latest) actions(latest);
-            },
-            { signal: abort.signal },
-          );
-          tabEntries.set(s.id, e);
+          tab.title = `${label} · ${t(status)}`;
+          e.dot.className = `status-dot ${status.toLowerCase()}`;
+          e.dot.setAttribute("aria-label", t(status));
+          if (e.agent !== agent) {
+            e.mark?.remove();
+            e.mark = agentIcon(agent);
+            e.agent = agent;
+            tab.insertBefore(e.mark, e.label);
+          }
+          if (e.label.textContent !== label) e.label.textContent = label;
+          tabNodes.push(tab);
         }
-        const { tab } = e;
-        tab.dataset.session = s.id;
-        tab.disabled =
-          !!splitSession &&
-          s.id === (activePane === 1 ? selectedId : splitSession.id);
-        tab.tabIndex = s.id === active.id ? 0 : -1;
-        tab.setAttribute("role", "tab");
-        tab.setAttribute("aria-selected", String(s.id === active.id));
-        tab.setAttribute(
-          "aria-label",
-          `${label} · ${t(status)} · ${t("Terminal #{0}", s.id)}`,
-        );
-        tab.title = `${label} · ${t(status)}`;
-        e.dot.className = `status-dot ${status.toLowerCase()}`;
-        e.dot.setAttribute("aria-label", t(status));
-        if (e.agent !== agent) {
-          e.mark?.remove();
-          e.mark = agentIcon(agent);
-          e.agent = agent;
-          tab.insertBefore(e.mark, e.label);
+        for (const [id, e] of tabEntries)
+          if (!wanted.has(id)) {
+            e.abort.abort();
+            e.stop?.();
+            e.tab.remove();
+            tabEntries.delete(id);
+          }
+        const focused = globalThis.document?.activeElement;
+        let before = null;
+        for (const tab of tabNodes.reverse()) {
+          if (
+            tab.parentElement !== scroll ||
+            (tab.nextSibling !== before &&
+              tab !== focused &&
+              !tab.contains?.(focused))
+          )
+            scroll.insertBefore(tab, before);
+          before = tab;
         }
-        if (e.label.textContent !== label) e.label.textContent = label;
-        tabNodes.push(tab);
-      }
-      for (const [id, e] of tabEntries)
-        if (!wanted.has(id)) {
-          e.abort.abort();
-          e.stop?.();
-          e.tab.remove();
-          tabEntries.delete(id);
+        if (revealTab) {
+          revealTab = false;
+          revealTabInScroll(scroll, scroll.querySelector("[aria-selected=true]"));
+        } else {
+          scroll.scrollLeft = left;
+          if (anchor?.parentElement === scroll)
+            scroll.scrollLeft += anchor.getBoundingClientRect().left - anchorLeft;
         }
-      const focused = globalThis.document?.activeElement;
-      let before = null;
-      for (const tab of tabNodes.reverse()) {
-        if (
-          tab.parentElement !== scroll ||
-          (tab.nextSibling !== before &&
-            tab !== focused &&
-            !tab.contains?.(focused))
-        )
-          scroll.insertBefore(tab, before);
-        before = tab;
-      }
-      if (revealTab) {
-        revealTab = false;
-        revealTabInScroll(scroll, scroll.querySelector("[aria-selected=true]"));
-      } else {
-        scroll.scrollLeft = left;
-        if (anchor?.parentElement === scroll)
-          scroll.scrollLeft += anchor.getBoundingClientRect().left - anchorLeft;
-      }
-      const liveSessions = activeGroup.sessions.filter(live),
-        bgNeedsYou = liveSessions.some(
+        const bgNeedsYou = liveSessions.some(
           (s) => s.id !== active.id && ["Waiting", "Blocked"].includes(s.state),
         );
-      tabCountBox.textContent =
-        liveSessions.length > 99 ? "99+" : String(liveSessions.length);
-      tabCountAlert.hidden = !bgNeedsYou;
-      tabCountBtn.setAttribute(
-        "aria-label",
-        t("Tabs ({0})", liveSessions.length),
-      );
-      tabCountBtn.title = t("Tabs ({0})", liveSessions.length);
-      if (state.snapshot?.capabilities?.session_create) {
+        tabCountBox.textContent =
+          liveSessions.length > 99 ? "99+" : String(liveSessions.length);
+        tabCountAlert.hidden = !bgNeedsYou;
+        tabCountBtn.setAttribute(
+          "aria-label",
+          t("Tabs ({0})", liveSessions.length),
+        );
+        tabCountBtn.title = t("Tabs ({0})", liveSessions.length);
+      }
+      if (canCreate) {
         if (!add) {
           add = button(t("Create Tab"), newSession, "tab-add", "plus");
           tabs.append(add);

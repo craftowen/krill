@@ -45,15 +45,16 @@
  function captureView(root){return scrollSelectors.flatMap(selector=>[...root.querySelectorAll(selector)].map((node,index)=>({selector,index,top:node.scrollTop,left:node.scrollLeft})));}
  function restoreView(root,view){
   if(!Array.isArray(view))return;
-  let pending=view.filter(row=>scrollSelectors.includes(row?.selector)&&Number.isSafeInteger(row.index)&&row.index>=0&&Number.isFinite(row.top)&&Number.isFinite(row.left)&&row.top>=0&&row.left>=0),observer,timer;
-  const stop=()=>{observer?.disconnect();clearTimeout(timer);for(const name of ['pointerdown','keydown','input'])root.removeEventListener(name,stop,true);};
-  const apply=(force=false)=>{pending=pending.filter(row=>{const node=root.querySelectorAll(row.selector)[row.index];if(!node||!force&&(row.top>node.scrollHeight-node.clientHeight||row.left>node.scrollWidth-node.clientWidth))return true;node.scrollTop=row.top;node.scrollLeft=row.left;return false;});if(!pending.length)stop();};
-  observer=new MutationObserver(()=>apply());observer.observe(root.documentElement||root,{childList:true,subtree:true,attributes:true,attributeFilter:['style','class','open']});
+  let pending=view.filter(row=>scrollSelectors.includes(row?.selector)&&Number.isSafeInteger(row.index)&&row.index>=0&&Number.isFinite(row.top)&&Number.isFinite(row.left)&&row.top>=0&&row.left>=0),observer,timer,raf=null,deferTimer=null;
+  const stop=()=>{observer?.disconnect();clearTimeout(timer);if(raf!=null&&typeof cancelAnimationFrame==='function'){cancelAnimationFrame(raf);raf=null;}if(deferTimer!=null){clearTimeout(deferTimer);deferTimer=null;}for(const name of ['pointerdown','keydown','input'])root.removeEventListener(name,stop,true);};
+  const apply=(force=false)=>{raf=null;deferTimer=null;pending=pending.filter(row=>{const node=root.querySelectorAll(row.selector)[row.index];if(!node||!force&&(row.top>node.scrollHeight-node.clientHeight||row.left>node.scrollWidth-node.clientWidth))return true;node.scrollTop=row.top;node.scrollLeft=row.left;return false;});if(!pending.length)stop();};
+  const scheduleApply=()=>{if(raf!=null||deferTimer!=null)return;if(typeof requestAnimationFrame==='function')raf=requestAnimationFrame(()=>apply(false));else deferTimer=setTimeout(()=>apply(false),50);};
+  observer=new MutationObserver(scheduleApply);observer.observe(root.documentElement||root,{childList:true,subtree:true,attributes:true,attributeFilter:['style','class','open']});
   for(const name of ['pointerdown','keydown','input'])root.addEventListener(name,stop,true);timer=setTimeout(()=>{apply(true);stop();},5000);apply();
  }
  function create(options){
   const {endpoint}=options,current=/^\/m\/([0-9a-f]{16})\/$/.exec(location.pathname)?.[1];
-  let timer,applyTimer,initialTimer,work,controller,started=false,stopped=false,navigating=false,pending=null,holds=0,composing=false,lastInput=Date.now(),lastCheck=-Infinity;
+  let timer,applyTimer,initialTimer,work,controller,started=false,stopped=false,navigating=false,applying=false,pending=null,holds=0,composing=false,lastInput=Date.now(),lastCheck=-Infinity;
   const identity=()=>endpoint.updateIdentity?.(),enabled=()=>!!(current&&identity()&&!stopped&&!navigating&&!options.blocked?.());
   const idle=()=>enabled()&&!!navigator.serviceWorker?.controller&&!document.hidden&&!composing&&!holds&&Date.now()-lastInput>=1500&&!options.busy?.();
   const clearInitial=()=>{clearTimeout(initialTimer);initialTimer=null;};
@@ -62,9 +63,10 @@
   const retry=()=>{clearTimeout(applyTimer);if(pending&&!stopped)applyTimer=setTimeout(apply,1000);};
   const clearPending=(cooldown=false)=>{if(endpoint.updatePending){endpoint.clearUpdatePending(cooldown);options.resume?.('backoff');}};
   async function apply(){
-   if(!pending)return;if(!idle()){clearPending();retry();return;}
+   if(applying||!pending)return;if(!idle()){clearPending();retry();return;}
    const candidate=pending,key=identity();
    if(candidate.identity!==key){pending=null;clearPending();return;}
+   applying=true;
    try{
     const found=await endpoint.probeUpdate({signal:controller.signal});
     if(pending!==candidate||!idle()||identity()!==key){clearPending();retry();return;}
@@ -75,7 +77,7 @@
     if(!endpoint.commitUpdate(found)){sessionStorage.removeItem(KEY);clearPending();retry();return;}
     navigating=true;clearTimeout(timer);clearTimeout(applyTimer);clearInitial();
     location.replace(`/m/${candidate.hash}/`+location.search+location.hash);
-   }catch{clearPending();retry();}
+   }catch{clearPending();retry();}finally{applying=false;}
   }
   async function run(){
    const key=identity();controller?.abort();controller=new AbortController();const signal=controller.signal,timeout=setTimeout(()=>controller.abort(),15000);
@@ -107,6 +109,6 @@
   function stop(){stopped=true;invalidate();clearTimeout(timer);clearInitial();endpoint.setUpdateHandler?.(null);for(const [name,fn] of events)document.removeEventListener(name,fn,true);globalThis.removeEventListener('pageshow',resume);globalThis.removeEventListener('online',resume);navigator.serviceWorker?.removeEventListener?.('controllerchange',resume);}
   return {start,stop,check,invalidate,restore,get held(){return holds>0;},hold(){holds++;let released=false;return ()=>{if(!released){released=true;holds--;activity();}};}};
  }
- function pickFile(picker){const release=M.update?.hold?.()||(()=>{}),done=()=>{picker.removeEventListener('change',done);picker.removeEventListener('cancel',done);release();};picker.addEventListener('change',done);picker.addEventListener('cancel',done);try{picker.click();}catch(error){done();throw error;}}
+ function pickFile(picker){const release=M.update?.hold?.()||(()=>{});let fallbackTimer=null,finished=false;const done=()=>{if(finished)return;finished=true;clearTimeout(fallbackTimer);picker.removeEventListener('change',done);picker.removeEventListener('cancel',done);globalThis.removeEventListener?.('focus',armFallback);document.removeEventListener?.('visibilitychange',onVis);release();};const armFallback=()=>{if(finished)return;clearTimeout(fallbackTimer);fallbackTimer=setTimeout(done,1000);};const onVis=()=>{if(!document.hidden)armFallback();};picker.addEventListener('change',done);picker.addEventListener('cancel',done);globalThis.addEventListener?.('focus',armFallback);document.addEventListener?.('visibilitychange',onVis);try{picker.click();}catch(error){done();throw error;}}
  M.updates={create,prepare,manifest,pickFile,captureView,restoreView};
 })();

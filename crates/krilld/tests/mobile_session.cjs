@@ -4434,8 +4434,8 @@ async function testEmptyWorkspaceGroupAndSplitClosePromotion() {
       .descendants()
       .find((n) => n.classList.contains("session-tabs"));
     assert(
-      tabBar && tabBar.descendants().some((n) => n.classList.contains("tab-add")),
-      "empty tab bar includes + button",
+      !tabBar,
+      "empty workspace omits redundant empty tab strip above New session CTA",
     );
     const newBtn = emptyRoot
       .descendants()
@@ -4627,6 +4627,52 @@ async function testEmptyWorkspaceGroupAndSplitClosePromotion() {
       "#230-1/#229-4: session.js exposes Search messages in actions sheet on narrow viewports <=430px",
     );
     console.log("PASS mobile_session narrow-viewport Search messages menu contract (#230-1/#229-4)");
+  }
+
+  // Perf #8 + Part B #8 + Part C #6/#17: readCommands no-write, sheetSignal forwarding, Term label, no Unknown enum, landscape Automatic columns split
+  {
+    const srcSession = fs.readFileSync(
+      path.join(__dirname, "../src/mobile/assets/screens/session.js"),
+      "utf8",
+    );
+    assert(
+      srcSession.includes("signal: sheetSignal || ctx.signal"),
+      "Part B #8: quickActions forwards sheetSignal to commandEditor",
+    );
+    const f = fixture(
+      [
+        { id: 7, title: "Main", cwd: "/repo", state: "Unknown", agent: "claude", exited: false },
+        { id: 8, title: "Side", cwd: "/repo", state: "Done", agent: "", exited: false },
+      ],
+      { chat_tail: true, session_create: true },
+      false,
+    );
+    f.state.snapshot.agents = [{ id: "claude", name: "Claude Code", installed: true }];
+    let prefSaves = 0;
+    const origSavePref = f.ctx.savePreferences;
+    f.ctx.savePreferences = (patch) => {
+      prefSaves++;
+      return origSavePref?.(patch);
+    };
+    f.view.update();
+    assert.equal(prefSaves, 0, "Perf #8: readCommands / update never calls savePreferences()");
+    // Actions sheet omits raw Unknown status enum
+    f.buttons.find((b) => b.getAttribute("aria-label") === "Terminal actions")?.action?.();
+    const actSheet = f.sheets.at(-1);
+    assert(actSheet && !String(actSheet.subtitle || "").includes("Unknown"), "Part C #17: Terminal actions omits raw Unknown enum");
+    // New session sheet uses Term label (not CLI)
+    const addBtn = f.buttons.find((b) => b.getAttribute("aria-label") === "New session");
+    if (addBtn) {
+      addBtn.action();
+      const nsSheet = f.sheets.at(-1);
+      const nsBody = f.ctx.el("div");
+      nsSheet.build?.(nsBody, new AbortController().signal);
+      const labels = nsBody.descendants().filter((n) => n.tagName === "BUTTON").map((b) => b.textContent);
+      assert(labels.includes("Term"), "Part C #17: New session picker uses Term label");
+      assert(!labels.includes("CLI"), "Part C #17: New session picker drops mismatched CLI label");
+    }
+    f.view.cleanup();
+    console.log("PASS v0.5.25 session regressions: readCommands no-write, sheetSignal, Term label, no raw Unknown");
   }
 }
 module.exports = { fixture, main };

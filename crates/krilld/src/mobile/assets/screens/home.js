@@ -167,6 +167,8 @@
   const captureAnchor=()=>{if(!(list.clientHeight>0))return null;const nodes=Array.from(list.querySelectorAll('.agent-list-row'));const focused=nodes.filter(n=>n.contains(document.activeElement)).at(-1);if(!focused&&!(list.scrollTop>0))return null;const top=list.getBoundingClientRect().top,node=focused||nodes.find(n=>n.getBoundingClientRect().bottom>top);return node?{node,top:node.getBoundingClientRect().top}:null;};
   const restoreAnchor=a=>{if(a&&a.node.isConnected!==false&&list.contains(a.node))list.scrollTop+=a.node.getBoundingClientRect().top-a.top;};
   const rowPool=new Map(),secPool=new Map();
+  let latestDoneEntries=[];
+  const doneClearBtn=button(t('Clear'),()=>{if(latestDoneEntries.length){clearEntries(latestDoneEntries);draw();}},'text-button agents-clear-btn');
   const buildRow=(entry,showDev)=>{
    let rec=rowPool.get(entry.key);
    if(!rec){
@@ -265,10 +267,9 @@
     if(buckets.needs_you.length)renderSection('needs_you',t('Needs you'),'needs',sortEntries(buckets.needs_you,true));
     if(buckets.working.length)renderSection('working',t('Working'),'working',sortEntries(buckets.working,false));
     if(buckets.done.length){
-     const doneSorted=sortEntries(buckets.done,false);
-     const clrBtn=button(t('Clear'),()=>{clearEntries(doneSorted);draw();},'text-button agents-clear-btn');
-     renderSection('done',t('Done'),'done',doneSorted,clrBtn);
-    }
+     latestDoneEntries=sortEntries(buckets.done,false);
+     renderSection('done',t('Done'),'done',latestDoneEntries,doneClearBtn);
+    }else latestDoneEntries=[];
     if(buckets.offline.length)renderSection('offline',t('Offline'),'offline',sortEntries(buckets.offline,false));
    }else{
     const map=new Map();

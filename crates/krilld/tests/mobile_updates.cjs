@@ -233,3 +233,24 @@ test('view handoff includes Git patch, settings and connection logs',()=>{
    api.stop();
   }
  });
+test('updates apply mutex prevents double commit and pickFile releases on iOS focus fallback',async()=>{
+ const f=fixture();f.api.start();await f.api.check();
+ // Double tick / visibilitychange at idle must only redirect once (applying mutex).
+ f.doc.dispatchEvent(new Event('visibilitychange'));
+ await f.advance(1500);
+ await f.advance(1500);
+ assert.equal(f.redirects.length,1,'applying mutex prevents concurrent duplicate navigations');
+ f.api.stop();
+ // pickFile without cancel event (iOS Safari) releases hold after focus + grace timer.
+ const g=fixture();g.api.start();await g.api.check();
+ const picker=new EventTarget();picker.click=()=>{};
+ g.context.KrillMobile.update=g.api;
+ g.context.KrillMobile.updates.pickFile(picker);
+ await g.advance(2000);
+ assert.equal(g.redirects.length,0,'hold stays active while file picker is open');
+ g.events.dispatchEvent(new Event('focus'));
+ await g.advance(1100);
+ await g.advance(2000);
+ assert.equal(g.redirects.length,1,'focus fallback releases file picker hold so prepared update applies');
+ g.api.stop();
+});

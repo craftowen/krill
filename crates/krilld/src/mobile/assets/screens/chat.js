@@ -152,21 +152,28 @@ chip.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " "
 return chip;
 }
 const isLocalImgSrc = (s) => /^file:\/\//i.test(s = String(s || "").trim()) || Boolean(s) && !(/^[a-z][a-z0-9+.-]*:/i.test(s) && !/^[a-z]:[\\/]/i.test(s));
+const INLINE_TOKENS =
+/\\([\\`*_~[\]])|(`+)(.*?)\2(?!`)|(\*\*\*|___)(?=\S)(.+?\S|\S)\4|(\*\*|__|~~)(?=\S)(.+?\S|\S)\6|(?<![A-Za-z0-9])\*(?=\S)(?!\*)(.+?\S|\S)\*(?![A-Za-z0-9])|(?<![A-Za-z0-9_])_(?=\S)(.+?\S|\S)_(?![A-Za-z0-9_])|!\[([^\]\n]*)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|(file:\/\/[^\s<>)\]]+)|<(https?:\/\/[^\s<>]+)>|(https?:\/\/[^\s<>"'`\u1100-\u11ff\u3130-\u318f\uac00-\ud7af\u3000-\u303f\uff00-\uffef]+)/gi;
+function appendText(el, parent, str) {
+if (!str) return;
+const doc = globalThis.document;
+if (typeof doc?.createTextNode === "function")
+parent.append(doc.createTextNode(str));
+else parent.append(el("span", str));
+}
 // Build inline formatting with text nodes/elements only; transcript HTML never becomes markup.
 function renderInline(el, parent, text, depth = 0, richOpts = null) {
 if (depth >= 8) {
-parent.append(el("span", text));
+appendText(el, parent, text);
 return;
 }
-const tokens =
-/\\([\\`*_~[\]])|(`+)(.*?)\2(?!`)|(\*\*\*|___)(?=\S)(.+?\S|\S)\4|(\*\*|__|~~)(?=\S)(.+?\S|\S)\6|(?<![A-Za-z0-9])\*(?=\S)(?!\*)(.+?\S|\S)\*(?![A-Za-z0-9])|(?<![A-Za-z0-9_])_(?=\S)(.+?\S|\S)_(?![A-Za-z0-9_])|!\[([^\]\n]*)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|(file:\/\/[^\s<>)\]]+)|<(https?:\/\/[^\s<>]+)>|(https?:\/\/[^\s<>"'`\u1100-\u11ff\u3130-\u318f\uac00-\ud7af\u3000-\u303f\uff00-\uffef]+)/gi;
 let end = 0;
-for (const match of text.matchAll(tokens)) {
+for (const match of text.matchAll(INLINE_TOKENS)) {
 if (match.index > end)
-parent.append(el("span", text.slice(end, match.index)));
+appendText(el, parent, text.slice(end, match.index));
 const [, escaped, ticks, code, biMark, biBody, mark, body, starBody, ubody, imgAlt, imgSrc, label, href, bareFile, angleUrl, bareUrl] = match;
 let trailing = "";
-if (escaped) parent.append(el("span", escaped));
+if (escaped) appendText(el, parent, escaped);
 else if (ticks) parent.append(el("code", code, "chat-inline-code"));
 else if (biMark) {
 const strong = el("strong"), em = el("em");
@@ -187,10 +194,10 @@ const node = el("a", undefined, "chat-link");
 node.setAttribute("href", imgSrc);
 node.setAttribute("target", "_blank");
 node.setAttribute("rel", "noopener noreferrer");
-node.append(el("span", imgAlt || imgSrc));
+appendText(el, node, imgAlt || imgSrc);
 parent.append(node);
 } else {
-parent.append(el("span", match[0]));
+appendText(el, parent, match[0]);
 }
 } else if (bareFile) {
 let cleanHref = bareFile;
@@ -199,7 +206,7 @@ trailing = cleanHref.slice(-1) + trailing;
 cleanHref = cleanHref.slice(0, -1);
 }
 parent.append(makeFileChip(el, cleanHref, "", richOpts));
-if (trailing) parent.append(el("span", trailing));
+if (trailing) appendText(el, parent, trailing);
 } else if (angleUrl || bareUrl) {
 let cleanHref = angleUrl || bareUrl;
 if (bareUrl) {
@@ -233,9 +240,9 @@ node.setAttribute("href", cleanHref);
 node.setAttribute("target", "_blank");
 node.setAttribute("rel", "noopener noreferrer");
 parent.append(node);
-if (trailing) parent.append(el("span", trailing));
+if (trailing) appendText(el, parent, trailing);
 } else {
-parent.append(el("span", match[0]));
+appendText(el, parent, match[0]);
 }
 } else if (/^(https?:\/\/|mailto:)/i.test(href)) {
 const node = el("a", undefined, "chat-link");
@@ -246,117 +253,41 @@ renderInline(el, node, label, depth + 1, richOpts);
 parent.append(node);
 } else if (/^file:\/\//i.test(href)) {
 parent.append(makeFileChip(el, href, label, richOpts));
-} else parent.append(el("span", match[0]));
+} else appendText(el, parent, match[0]);
 end = match.index + match[0].length;
 }
-if (end < text.length) parent.append(el("span", text.slice(end)));
+if (end < text.length) appendText(el, parent, text.slice(end));
 }
 const SVG_NS = "http://www.w3.org/2000/svg";
-const CHAT_SVG_SHAPES = {
-image: [
-{ tag: "rect", x: "3", y: "3", width: "18", height: "18", rx: "2", ry: "2" },
-{ tag: "circle", cx: "9", cy: "9", r: "1.5" },
-{ tag: "path", d: "m21 15-5-5L5 21" },
-],
-stop: [{ tag: "rect", x: "6", y: "6", width: "12", height: "12", rx: "2" }],
-textWrap: [
-{ tag: "path", d: "m16 16-3 3 3 3" },
-{ tag: "path", d: "M3 12h14.5a1 1 0 0 1 0 7H13" },
-{ tag: "path", d: "M3 19h6" },
-{ tag: "path", d: "M3 5h18" },
-],
-brain: [
-{ tag: "path", d: "M12 18V5" },
-{ tag: "path", d: "M15 13a4.17 4.17 0 0 1-3-4 4.17 4.17 0 0 1-3 4" },
-{ tag: "path", d: "M17.598 6.5A3 3 0 1 0 12 5a3 3 0 1 0-5.598 1.5" },
-{ tag: "path", d: "M17.997 5.125a4 4 0 0 1 2.526 5.77" },
-{ tag: "path", d: "M18 18a4 4 0 0 0 2-7.464" },
-{ tag: "path", d: "M19.967 17.483A4 4 0 1 1 12 18a4 4 0 1 1-7.967-.517" },
-{ tag: "path", d: "M6 18a4 4 0 0 1-2-7.464" },
-{ tag: "path", d: "M6.003 5.125a4 4 0 0 0-2.526 5.77" },
-],
-eye: [
-{
-tag: "path",
-d: "M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0",
-},
-{ tag: "circle", cx: "12", cy: "12", r: "3" },
-],
-search: [
-{ tag: "path", d: "m21 21-4.34-4.34" },
-{ tag: "circle", cx: "11", cy: "11", r: "8" },
-],
-folder: [
-{
-tag: "path",
-d: "M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z",
-},
-],
-"square-terminal": [
-{ tag: "path", d: "m7 11 2-2-2-2" },
-{ tag: "path", d: "M11 13h4" },
-{ tag: "rect", width: "18", height: "18", x: "3", y: "3", rx: "2", ry: "2" },
-],
-pencil: [
-{
-tag: "path",
-d: "M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z",
-},
-{ tag: "path", d: "m15 5 4 4" },
-],
-globe: [
-{ tag: "circle", cx: "12", cy: "12", r: "10" },
-{ tag: "path", d: "M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" },
-{ tag: "path", d: "M2 12h20" },
-],
-plug: [
-{ tag: "path", d: "M12 22v-5" },
-{ tag: "path", d: "M15 8V2" },
-{
-tag: "path",
-d: "M17 8a1 1 0 0 1 1 1v4a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V9a1 1 0 0 1 1-1z",
-},
-{ tag: "path", d: "M9 8V2" },
-],
-bot: [
-{ tag: "path", d: "M12 8V4H8" },
-{ tag: "rect", width: "16", height: "12", x: "4", y: "8", rx: "2" },
-{ tag: "path", d: "M2 14h2" },
-{ tag: "path", d: "M20 14h2" },
-{ tag: "path", d: "M15 13v2" },
-{ tag: "path", d: "M9 13v2" },
-],
-"list-checks": [
-{ tag: "path", d: "M13 5h8" },
-{ tag: "path", d: "M13 12h8" },
-{ tag: "path", d: "M13 19h8" },
-{ tag: "path", d: "m3 17 2 2 4-4" },
-{ tag: "path", d: "m3 7 2 2 4-4" },
-],
-wrench: [
-{
-tag: "path",
-d: "M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.106-3.105c.32-.322.863-.22.983.218a6 6 0 0 1-8.259 7.057l-7.91 7.91a1 1 0 0 1-2.999-3l7.91-7.91a6 6 0 0 1 7.057-8.259c.438.12.54.662.219.984z",
-},
-],
-chevronRight: [{ tag: "path", d: "m9 18 6-6-6-6" }],
-chevronsDownUp: [
-{ tag: "path", d: "m7 20 5-5 5 5" },
-{ tag: "path", d: "m7 4 5 5 5-5" },
-],
-chevronsUpDown: [
-{ tag: "path", d: "m7 15 5 5 5-5" },
-{ tag: "path", d: "m7 9 5-5 5 5" },
-],
-arrowDown: [{ tag: "path", d: "M12 5v14m-7-7 7 7 7-7" }],
-check: [{ tag: "path", d: "M20 6 9 17l-5-5" }],
-moreHorizontal: [
-{ tag: "circle", cx: "12", cy: "12", r: "1.5" },
-{ tag: "circle", cx: "19", cy: "12", r: "1.5" },
-{ tag: "circle", cx: "5", cy: "12", r: "1.5" },
-],
+const CHAT_ICON_ALIAS = {
+"square-terminal": "squareTerminal",
+"list-checks": "listChecks",
+moreHorizontal: "more",
 };
-function svgIcon(name) {
+const CHAT_ICON_PATHS = {
+image: "M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM9 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3ZM21 15l-5-5L5 21",
+stop: "M8 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z",
+textWrap: "m16 16-3 3 3 3M3 12h14.5a1 1 0 0 1 0 7H13M3 19h6M3 5h18",
+brain: "M12 18V5M15 13a4.17 4.17 0 0 1-3-4 4.17 4.17 0 0 1-3 4M17.598 6.5A3 3 0 1 0 12 5a3 3 0 1 0-5.598 1.5M17.997 5.125a4 4 0 0 1 2.526 5.77M18 18a4 4 0 0 0 2-7.464M19.967 17.483A4 4 0 1 1 12 18a4 4 0 1 1-7.967-.517M6 18a4 4 0 0 1-2-7.464M6.003 5.125a4 4 0 0 0-2.526 5.77",
+eye: "M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0",
+search: "m21 21-4.3-4.3M19 11a8 8 0 1 1-16 0 8 8 0 0 1 16 0",
+folder: "M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z",
+"square-terminal": "m7 11 2-2-2-2m4 6h4M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z",
+pencil: "M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497zM15 5l4 4",
+globe: "M12 2a10 10 0 1 0 0 20 10 10 0 1 0 0-20ZM12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20ZM2 12h20",
+plug: "M12 22v-5M15 8V2M17 8a1 1 0 0 1 1 1v4a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V9a1 1 0 0 1 1-1zM9 8V2",
+bot: "M12 8V4H8M4 8h16v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8Zm5 5v2m6-2v2M2 14h2m16 0h2",
+"list-checks": "M13 5h8M13 12h8M13 19h8m-18-2 2 2 4-4M3 7l2 2 4-4",
+wrench: "M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94z",
+chevronRight: "m9 18 6-6-6-6",
+chevronsDownUp: ["m7 20 5-5 5 5", "m7 4 5 5 5-5"],
+chevronsUpDown: ["m7 15 5 5 5-5", "m7 9 5-5 5 5"],
+arrowDown: "M12 5v14m-7-7 7 7 7-7",
+check: "M20 6 9 17l-5-5",
+moreHorizontal: "M5 12h.01M12 12h.01M19 12h.01",
+};
+function svgIcon(name, iconFn) {
+if (typeof iconFn === "function") return iconFn(CHAT_ICON_ALIAS[name] || name);
 const doc = globalThis.document,
 svg = doc?.createElementNS?.(SVG_NS, "svg");
 if (!svg) return null;
@@ -371,10 +302,10 @@ svg.setAttribute("stroke-width", "1.8");
 svg.setAttribute("stroke-linecap", "round");
 svg.setAttribute("stroke-linejoin", "round");
 }
-for (const shape of CHAT_SVG_SHAPES[name] || CHAT_SVG_SHAPES.wrench) {
-const node = doc.createElementNS(SVG_NS, shape.tag);
-for (const [k, v] of Object.entries(shape))
-if (k !== "tag") node.setAttribute(k, v);
+const raw = CHAT_ICON_PATHS[name] || CHAT_ICON_PATHS.wrench;
+for (const d of Array.isArray(raw) ? raw : [raw]) {
+const node = doc.createElementNS(SVG_NS, "path");
+node.setAttribute("d", d);
 svg.append(node);
 }
 return svg;
@@ -563,6 +494,11 @@ const HIGHLIGHT_TYPES = new Set([
 "i128","int","isize","number","object","str","string","u8","u16","u32","u64",
 "u128","usize","void","Result","Option","Vec","String","Map","Set","Promise",
 ]);
+const HL_HASH_LANG = /^(python|bash|shell|zsh|yaml|toml|ruby|dockerfile)$/i;
+const HL_HASH_RE = /(\/\*[\s\S]*?\*\/|\/\/[^\n]*|#[^\n]*)|("(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`)|(@[A-Za-z_]\w*)|(\b(?:0[xXbBoO][\da-fA-F_]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?[a-zA-Z_]*)\b)|(\b[A-Za-z_$][\w$]*\b)|([+\-*/%=!<>&|^~?:]+)/g;
+const HL_SQL_RE = /(\/\*[\s\S]*?\*\/|--[^\n]*)|("(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')|(\b\d+(?:\.\d+)?\b)|(\b[A-Za-z_]\w*\b)|([+\-*/%=<>!|]+)/g;
+const HL_DEF_RE = /(\/\*[\s\S]*?\*\/|\/\/[^\n]*|<!--[\s\S]*?-->)|("(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`)|(@[A-Za-z_]\w*|#\[[^\]]*\])|(\b(?:0[xXbBoO][\da-fA-F_]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?[a-zA-Z_]*)\b)|(\b[A-Za-z_$][\w$]*\b)|([+\-*/%=!<>&|^~?:]+)/g;
+const HL_COLON_RE = /\s*:/y;
 function highlightCode(el, codeEl, code, langLabel) {
 const raw = String(code ?? "");
 if (!raw) return;
@@ -586,16 +522,12 @@ codeEl.append(el("span", line + suffix, cls));
 });
 return;
 }
-const hashComment = /^(python|bash|shell|zsh|yaml|toml|ruby|dockerfile)$/i.test(lang),
+const hashComment = HL_HASH_LANG.test(lang),
 sqlComment = lang === "sql",
-pattern = hashComment
-? /(\/\*[\s\S]*?\*\/|\/\/[^\n]*|#[^\n]*)|("(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`)|(@[A-Za-z_]\w*)|(\b(?:0[xXbBoO][\da-fA-F_]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?[a-zA-Z_]*)\b)|(\b[A-Za-z_$][\w$]*\b)|([+\-*/%=!<>&|^~?:]+)/g
-: sqlComment
-? /(\/\*[\s\S]*?\*\/|--[^\n]*)|("(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')|(\b\d+(?:\.\d+)?\b)|(\b[A-Za-z_]\w*\b)|([+\-*/%=<>!|]+)/g
-: /(\/\*[\s\S]*?\*\/|\/\/[^\n]*|<!--[\s\S]*?-->)|("(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`)|(@[A-Za-z_]\w*|#\[[^\]]*\])|(\b(?:0[xXbBoO][\da-fA-F_]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?[a-zA-Z_]*)\b)|(\b[A-Za-z_$][\w$]*\b)|([+\-*/%=!<>&|^~?:]+)/g;
+pattern = hashComment ? HL_HASH_RE : sqlComment ? HL_SQL_RE : HL_DEF_RE;
 let last = 0;
 for (const m of raw.matchAll(pattern)) {
-if (m.index > last) codeEl.append(el("span", raw.slice(last, m.index)));
+if (m.index > last) appendText(el, codeEl, raw.slice(last, m.index));
 const [full] = m;
 let cls;
 if (m[1]) cls = "tok-com";
@@ -603,16 +535,21 @@ else if (m[2]) cls = "tok-str";
 else if (sqlComment ? false : m[3]) cls = "tok-meta";
 else if (sqlComment ? m[3] : m[4]) cls = "tok-num";
 else if (sqlComment ? m[4] : m[5]) {
-const nextChar = raw[m.index + full.length];
+const nextPos = m.index + full.length,
+nextChar = raw[nextPos];
 if (HIGHLIGHT_KEYWORDS.has(full)) cls = "tok-kw";
 else if (HIGHLIGHT_TYPES.has(full) || (/^[A-Z]/.test(full) && /[a-z]/.test(full))) cls = "tok-ty";
 else if (nextChar === "(") cls = "tok-fn";
-else if (lang === "json" && raw.slice(m.index + full.length).match(/^\s*:/)) cls = "tok-var";
+else if (lang === "json") {
+HL_COLON_RE.lastIndex = nextPos;
+if (HL_COLON_RE.test(raw)) cls = "tok-var";
+}
 } else cls = "tok-op";
-codeEl.append(el("span", full, cls));
+if (cls) codeEl.append(el("span", full, cls));
+else appendText(el, codeEl, full);
 last = m.index + full.length;
 }
-if (last < raw.length) codeEl.append(el("span", raw.slice(last)));
+if (last < raw.length) appendText(el, codeEl, raw.slice(last));
 }
 const KNOWN_CHAT_KINDS = new Set([
 "user",
@@ -1286,7 +1223,13 @@ entry.pages = snap.pages
 }
 return true;
 };
-const persistEntryToLocalDb = () => {
+let persistDbTimer = null,
+persistDbDirty = false;
+const flushEntryToLocalDb = () => {
+clearTimeout(persistDbTimer);
+persistDbTimer = null;
+if (!persistDbDirty) return;
+persistDbDirty = false;
 const sc = resolveChatDbScope();
 if (!sc || !M.localDb || !entry.bound || !entry.loaded) return;
 const tail = entry.items.slice(-40).map((it) => {
@@ -1307,6 +1250,35 @@ pages: Array.isArray(entry.pages) ? entry.pages.slice(-2) : [],
 at: Date.now(),
 });
 };
+const persistEntryToLocalDb = (immediate = false) => {
+persistDbDirty = true;
+if (immediate || typeof setTimeout !== "function") {
+flushEntryToLocalDb();
+return;
+}
+if (persistDbTimer) return;
+persistDbTimer = setTimeout(() => {
+persistDbTimer = null;
+flushEntryToLocalDb();
+}, 1500);
+persistDbTimer?.unref?.();
+};
+const shortTimers = new Set();
+const scheduleShortTimer = (fn, ms) => {
+const id = setTimeout(() => {
+shortTimers.delete(id);
+fn();
+}, ms);
+id?.unref?.();
+shortTimers.add(id);
+return id;
+};
+const clearShortTimer = (id) => {
+if (!id) return;
+shortTimers.delete(id);
+clearTimeout(id);
+};
+const chatIcon = (name) => svgIcon(name, ctx.icon);
 const dbScope = resolveChatDbScope();
 if (dbScope && M.localDb && !entry.loaded && !entry.items.length) {
 const dbHit = M.localDb.get(dbScope.hostId, dbScope.scope, "chat", String(sessionId));
@@ -1412,6 +1384,9 @@ const targets = workProcessTargets();
 const keyboardOpen = Boolean(globalThis.document?.documentElement?.classList?.contains?.("keyboard-open"));
 const blocked = Boolean(
 !targets.length ||
+entry.sending ||
+entry.progress?.phase === "sending" ||
+entry.botChatState?.pending_prompt?.request_id ||
 structuredPromptCard?.parentElement === feed ||
 fallbackPermCard?.parentElement === feed ||
 liveQuestion ||
@@ -1430,7 +1405,7 @@ processToggleBtn.setAttribute("aria-pressed", String(anyOpen));
 processToggleBtn.dataset.expanded = String(anyOpen);
 if (processToggleExpanded !== anyOpen) {
 processToggleExpanded = anyOpen;
-const glyph = svgIcon(anyOpen ? "chevronsDownUp" : "chevronsUpDown");
+const glyph = chatIcon(anyOpen ? "chevronsDownUp" : "chevronsUpDown");
 if (glyph) processToggleBtn.replaceChildren(glyph);
 }
 }
@@ -1516,12 +1491,8 @@ floatRateBanner = null;
 function rootComposerTargets() {
 const doc = globalThis.document;
 if (!doc) return [];
-const targets = [];
 const app = doc.getElementById?.("mobile-app");
-if (app?.style) targets.push(app);
-if (doc.documentElement?.style && doc.documentElement !== app)
-targets.push(doc.documentElement);
-return targets;
+return app?.style ? [app] : [];
 }
 let lastComposerH = null,
 lastFloatBottom = null,
@@ -1589,19 +1560,25 @@ const prev = input.style.height;
 sizedValue = input.value;
 sizedWidth = width;
 sizeInput._maxH = maxH;
+let nextH = prev;
+if (!input.value) {
+nextH = "36px";
+if (prev !== nextH) input.style.height = nextH;
+} else {
 input.style.height = "auto";
-if (input.scrollHeight)
-input.style.height =
-Math.min(maxH, Math.max(36, input.scrollHeight)) + "px";
-syncComposerHeight();
+const sh = input.scrollHeight || 0;
+if (sh) {
+nextH = Math.min(maxH, Math.max(36, sh)) + "px";
+input.style.height = nextH;
+}
+}
+if (nextH !== prev || force || lastComposerH === null) syncComposerHeight();
 if (input.style.height !== prev) {
 const atEnd = typeof input.selectionStart !== "number" || input.selectionStart >= input.value.length;
-if (
-atEnd &&
-globalThis.document?.activeElement === input &&
-input.scrollHeight > (input.clientHeight || 0)
-)
-input.scrollTop = input.scrollHeight;
+const sh = input.scrollHeight || 0,
+ch = input.clientHeight || 0;
+if (atEnd && globalThis.document?.activeElement === input && sh > ch)
+input.scrollTop = sh;
 pinLatest();
 }
 }
@@ -1896,6 +1873,28 @@ return TOOL_CATEGORY_ICONS[only] || "wrench";
 }
 return "wrench";
 }
+const observedTail = new Set();
+function syncObservedTail() {
+if (!resize) return;
+const kids = Array.from(feed.children || []);
+const keep = new Set(kids.slice(-4));
+if (streamingCard?.parentElement === feed) keep.add(streamingCard);
+if (optimisticCard?.parentElement === feed) keep.add(optimisticCard);
+if (structuredPromptCard?.parentElement === feed) keep.add(structuredPromptCard);
+if (fallbackPermCard?.parentElement === feed) keep.add(fallbackPermCard);
+for (const n of observedTail) {
+if (!keep.has(n)) {
+resize.unobserve?.(n);
+observedTail.delete(n);
+}
+}
+for (const n of keep) {
+if (!observedTail.has(n)) {
+resize.observe(n);
+observedTail.add(n);
+}
+}
+}
 function syncRunSummary(targetRun, isTail) {
 if (!targetRun) return;
 const isActive = Boolean(
@@ -1904,32 +1903,32 @@ isTail &&
 targetRun.endIndex === entry.items.length &&
 isBotWorkingNow(),
 );
-if (isActive) targetRun.details.dataset.active = "true";
-else delete targetRun.details.dataset.active;
 const progressCount =
 targetRun.totalTools > 0
 ? `${targetRun.completedTools}/${targetRun.totalTools}`
 : targetRun.thoughts > 0
 ? `${targetRun.thoughts}/${targetRun.thoughts}`
 : "";
-if (isActive && progressCount)
-targetRun.details.dataset.progress = progressCount;
-else delete targetRun.details.dataset.progress;
 let elapsedBadge = "";
 if (targetRun.minAtMs !== null) {
 const endMs = isActive ? Date.now() : targetRun.maxAtMs;
 if (endMs !== null && endMs >= targetRun.minAtMs)
 elapsedBadge = formatElapsedSecs((endMs - targetRun.minAtMs) / 1000, t);
 }
-if (elapsedBadge) targetRun.details.dataset.elapsed = elapsedBadge;
-else delete targetRun.details.dataset.elapsed;
+const hasDiff = Boolean(
+targetRun.diffFiles?.size ||
+targetRun.diffAdded ||
+targetRun.diffDeleted,
+);
 const statusPart = targetRun.errors
 ? t("Tool error")
 : !targetRun.count && targetRun.tools
 ? t("Tool activity")
 : "",
 stepParts = [
-...[...targetRun.steps].map(([step, n]) => formatToolStep(step, n, t)),
+...[...targetRun.steps]
+.filter(([step]) => !(hasDiff && step === "edit"))
+.map(([step, n]) => formatToolStep(step, n, t)),
 targetRun.thoughts && (!targetRun.tools || targetRun.count === 1)
 ? targetRun.thoughts === 1
 ? t("Thought 1 time")
@@ -1970,25 +1969,13 @@ mainParts = [statusPart, ...stepParts, finalDetail].filter(Boolean);
 const mainText = mainParts
 .map((p) => String(p || "").replace(/^[\s·•]+|[\s·•]+$/g, "").trim())
 .filter(Boolean)
-.join(" · "),
-summaryNodes = [],
-iconWrap = el("span", undefined, "chat-tool-summary-icon"),
-glyph = svgIcon(runCategoryIcon(targetRun));
-iconWrap.setAttribute("aria-hidden", "true");
-if (glyph) iconWrap.append(glyph);
-summaryNodes.push(iconWrap);
-if (mainText)
-summaryNodes.push(el("span", mainText, "chat-tool-summary-text"));
-const hasDiff = Boolean(
-targetRun.diffFiles?.size ||
-targetRun.diffAdded ||
-targetRun.diffDeleted,
-);
+.join(" · ");
+let diffText = "";
 if (hasDiff) {
 const fileCount = targetRun.diffFiles?.size || 1,
 files = String(fileCount),
 added = String(targetRun.diffAdded || 0),
-deleted = String(targetRun.diffDeleted || 0),
+deleted = String(targetRun.diffDeleted || 0);
 diffText = t(
 fileCount === 1
 ? "Changed 1 file (+{1} -{2})"
@@ -2000,19 +1987,40 @@ deleted,
 .replace("{0}", files)
 .replace("{1}", added)
 .replace("{2}", deleted);
+}
+const catIcon = runCategoryIcon(targetRun),
+sig = `${isActive ? 1 : 0}\0${progressCount}\0${elapsedBadge}\0${catIcon}\0${mainText}\0${diffText}`;
+if (targetRun._summarySig === sig) return;
+targetRun._summarySig = sig;
+if (isActive) targetRun.details.dataset.active = "true";
+else delete targetRun.details.dataset.active;
+if (isActive && progressCount)
+targetRun.details.dataset.progress = progressCount;
+else delete targetRun.details.dataset.progress;
+if (elapsedBadge) targetRun.details.dataset.elapsed = elapsedBadge;
+else delete targetRun.details.dataset.elapsed;
+const summaryNodes = [],
+iconWrap = el("span", undefined, "chat-tool-summary-icon"),
+glyph = chatIcon(catIcon);
+iconWrap.setAttribute("aria-hidden", "true");
+if (glyph) iconWrap.append(glyph);
+summaryNodes.push(iconWrap);
+if (mainText)
+summaryNodes.push(el("span", mainText, "chat-tool-summary-text"));
+if (diffText) {
 summaryNodes.push(
 el("span", diffText, "chat-run-diff-summary"),
 );
 }
 if (elapsedBadge) {
-if (mainText || hasDiff)
+if (mainText || diffText)
 summaryNodes.push(el("span", " · ", "chat-tool-summary-sep"));
 summaryNodes.push(
 el("span", elapsedBadge, "chat-tool-summary-elapsed"),
 );
 }
 const caretWrap = el("span", undefined, "chat-tool-summary-caret"),
-caretGlyph = svgIcon("chevronRight");
+caretGlyph = chatIcon("chevronRight");
 caretWrap.setAttribute("aria-hidden", "true");
 if (caretGlyph) caretWrap.append(caretGlyph);
 summaryNodes.push(caretWrap);
@@ -2281,6 +2289,8 @@ stagedBadge.setAttribute("role", "status");
 stagedBadge.dataset.stagedSwitch = "true";
 contextMeter.hidden = true;
 function setContextRing(host, usage) {
+if (host._ringUsage === usage) return;
+host._ringUsage = usage;
 const doc = globalThis.document,
 svg = doc?.createElementNS?.(SVG_NS, "svg");
 if (!svg) {
@@ -2591,6 +2601,7 @@ session_id: sessionId,
 force,
 });
 } catch (err) {
+if (disposed || ctx.signal?.aborted) return;
 if (isUnsupportedStructuredAction(err)) {
 entry.takeoverUnsupported = state.connection?.generation ?? true;
 onSwitchTerm();
@@ -2602,6 +2613,7 @@ return;
 }
 throw err;
 }
+if (disposed || ctx.signal?.aborted) return;
 if (!force && res?.busy === true) {
 openTakeoverBusySheet();
 return;
@@ -4238,6 +4250,7 @@ if (nextAgent) stagedBadge.dataset.stagedAgent = nextAgent;
 else delete stagedBadge.dataset.stagedAgent;
 if (prevHidden) syncComposerHeight();
 }
+let lastAgentIconKey = null;
 function syncAgent() {
 const context = scope(),
 agent = chatAgent(),
@@ -4314,10 +4327,15 @@ supportsStructuredBotActions() && !connUnsupported(entry.agentSwitchUnsupported)
 agentBtn.hidden = !showAgentSwitch;
 if (showAgentSwitch) {
 const aLabel = agentName(agent) || t("Agent");
-agentBtnName.textContent = aLabel;
+if (agentBtnName.textContent !== aLabel) agentBtnName.textContent = aLabel;
 const aAria = `${t("Switch agent")}: ${aLabel}`;
+if (agentBtn.title !== aAria) {
 agentBtn.setAttribute("aria-label", aAria);
 agentBtn.title = aAria;
+}
+const nextIconKey = agent || "";
+if (lastAgentIconKey !== nextIconKey) {
+lastAgentIconKey = nextIconKey;
 const iconNode = typeof agentIcon === "function" ? agentIcon(agent, { el, icon: ctx.icon }) : null;
 if (iconNode) {
 agentBtnIcon.hidden = false;
@@ -4325,6 +4343,7 @@ agentBtnIcon.replaceChildren(iconNode);
 } else {
 agentBtnIcon.hidden = true;
 agentBtnIcon.replaceChildren();
+}
 }
 agentBtn.disabled = Boolean(entry.agentSwitchPending) || state.connection?.phase !== "ready";
 }
@@ -4350,14 +4369,14 @@ ctx.toast?.(t("Copied"));
 return;
 }
 const prevTimer = copyTimers.get(node);
-if (prevTimer) clearTimeout(prevTimer);
+if (prevTimer) clearShortTimer(prevTimer);
 if (ctx.icon && String(node.className || "").includes("chat-copy")) {
 node.replaceChildren(ctx.icon("check"));
 node.setAttribute("aria-label", t("Copied"));
 node.dataset.copied = "true";
 copyTimers.set(
 node,
-setTimeout(() => {
+scheduleShortTimer(() => {
 copyTimers.delete(node);
 if (disposed) return;
 node.replaceChildren(ctx.icon("copy"));
@@ -4374,7 +4393,7 @@ node.textContent = t("Copied");
 node.dataset.copied = "true";
 copyTimers.set(
 node,
-setTimeout(() => {
+scheduleShortTimer(() => {
 copyTimers.delete(node);
 if (disposed) return;
 node.textContent = prev;
@@ -4737,18 +4756,30 @@ const outboxScopeKey = () => ctx.outboxScope?.() || null;
 let resolvedBotId = opts.botId || null;
 const outboxTargetKey = () => (resolvedBotId || opts.botId ? `bot:${resolvedBotId || opts.botId}:${sessionId}` : `session:${sessionId}`);
 const unsubOutbox = M.outbox?.onChange?.(() => { if (!disposed) renderQueuedStrip(); });
+let lastQueuedSig = "";
 function renderQueuedStrip() {
 const items = entry.queuedPrompts || [];
 const outboxItems = M.outbox && outboxScopeKey() ? M.outbox.list(outboxScopeKey(), outboxTargetKey()) : [];
-queuedStrip.replaceChildren();
-queuedStrip.hidden = !items.length && !outboxItems.length;
-if (!items.length && !outboxItems.length) return;
 const workingNow = isWorkingSession();
 const sendDisabled =
 entry.sending ||
 !!liveQuestion ||
 !!entry.modelPending ||
 state.connection?.phase !== "ready";
+const sig = !items.length && !outboxItems.length
+? ""
+: JSON.stringify([
+workingNow,
+sendDisabled,
+Boolean(entry.queuePaused),
+outboxItems.map((ob) => [ob.id, ob.status, ob.text, ob.error || ""]),
+items.map((it) => [it.id, it.text || "", it.failed ? 1 : 0, it.attachments?.length || 0, it.photo ? 1 : 0]),
+]);
+if (sig === lastQueuedSig && queuedStrip.hidden === !sig) return;
+lastQueuedSig = sig;
+queuedStrip.replaceChildren();
+queuedStrip.hidden = !items.length && !outboxItems.length;
+if (!items.length && !outboxItems.length) return;
 for (const ob of outboxItems) {
 const row = el("div", undefined, `chat-queued-item outbox-item is-${ob.status}`);
 const copy = el("div", undefined, "outbox-copy");
@@ -5034,9 +5065,18 @@ ids: new Set(entry.items.map((item) => item.id)),
 };
 entry.progress = progress;
 entry.sending = true;
+let clearedDraftOnSend = false;
+let sendAccepted = false;
+if (fromDraft && (entry.draftVersion || 0) === version && input.value === text) {
+input.value = "";
+drafts.delete(sessionId);
+saveDrafts();
+clearedDraftOnSend = true;
+}
 closeSuggestions();
 if (hadLive) renderItems();
 updateComposer();
+syncProcessToggleButton();
 pinLatestSoon();
 let targetSessionId = sessionId;
 let lockedNextEntry = null;
@@ -5094,6 +5134,7 @@ supportsStructuredBotActions() &&
 ) {
 const clearRes = await clearBotContext();
 if (!clearRes?.unsupported) {
+sendAccepted = true;
 if (
 fromDraft &&
 (entry.draftVersion || 0) === version &&
@@ -5113,6 +5154,7 @@ if (!Number.isSafeInteger(nextSid) || nextSid <= 0) {
 throw Object.assign(Error(t("Could not open bot chat")), { definitive: true });
 }
 targetSessionId = nextSid;
+sendAccepted = true;
 if (entry.progress === progress) entry.progress.phase = "accepted";
 entry.notifyComposer?.();
 if (fromDraft) {
@@ -5180,6 +5222,7 @@ rpcRes = await ctx.rpc(rpcPayload);
 throw rpcErr;
 }
 }
+sendAccepted = true;
 const switchedSid = Number(rpcRes?.session_id);
 if (
 Number.isSafeInteger(switchedSid) &&
@@ -5295,6 +5338,18 @@ if (entry.progress === progress && entry.progress.phase === "sending") {
 entry.progress.phase = "error";
 entry.progress.error = message;
 entry.progress.definitive = isDefinitive;
+}
+if (
+clearedDraftOnSend &&
+!sendAccepted &&
+targetSessionId === sessionId &&
+text &&
+(disposed || !input.value) &&
+!drafts.get(sessionId)
+) {
+drafts.set(sessionId, text);
+saveDrafts();
+entry.notifyComposer?.({ restore: true, text });
 }
 if (targetSessionId !== sessionId) {
 const nextEntry = state.chatCache?.get?.(targetSessionId);
@@ -5674,13 +5729,12 @@ await pollNow();
 refreshBotChatState(true).catch(() => {});
 await ctx.refresh?.();
 for (const delay of [350, 1000]) {
-const tmr = setTimeout(() => {
+scheduleShortTimer(() => {
 if (disposed || !isWorkingSession()) return;
 pollNow().catch?.(() => {});
 refreshBotChatState(true).catch?.(() => {});
 ctx.refresh?.().catch?.(() => {});
 }, delay);
-tmr?.unref?.();
 }
 }
 } catch (err) {
@@ -5756,7 +5810,8 @@ searchQuery = "",
 searchHits = [],
 searchIdx = -1,
 searchComp = false,
-searchCompEndedAt = 0;
+searchCompEndedAt = 0,
+hadSearchMarks = false;
 function clearSearchMarks(container) {
 if (!container?.querySelectorAll) return;
 for (const mark of Array.from(container.querySelectorAll("mark.chat-search-mark"))) {
@@ -5801,6 +5856,7 @@ walk(card);
 return firstMark;
 }
 function applySearch(shouldScroll = true) {
+if (!searchOpen && !hadSearchMarks) return;
 const q = searchOpen ? String(searchQuery || "").trim().toLowerCase() : "";
 clearSearchMarks(feed);
 const cardsList = Array.from(feed.children || []).filter((n) =>
@@ -5811,6 +5867,7 @@ setClass(n, "chat-search-hit", false);
 setClass(n, "chat-search-active", false);
 }
 if (!q) {
+hadSearchMarks = false;
 searchHits = [];
 searchIdx = -1;
 searchCount.textContent = searchOpen && searchInput.value ? t("No matches") : "";
@@ -5823,12 +5880,14 @@ String(n.textContent || "").toLowerCase().includes(q),
 );
 for (const n of searchHits) setClass(n, "chat-search-hit", true);
 if (!searchHits.length) {
+hadSearchMarks = false;
 searchIdx = -1;
 searchCount.textContent = t("No matches");
 searchPrevBtn.disabled = true;
 searchNextBtn.disabled = true;
 return;
 }
+hadSearchMarks = true;
 if (searchIdx < 0 || searchIdx >= searchHits.length) searchIdx = 0;
 const activeCard = searchHits[searchIdx];
 setClass(activeCard, "chat-search-active", true);
@@ -6567,15 +6626,31 @@ return (
 }
 function readerAnchor() {
 if (following || !(feed.clientHeight > 0)) return null;
+const kids = feed.children || [];
+if (!kids.length) return null;
 const feedRect = feed.getBoundingClientRect?.(),
 feedTop = feedRect?.top ?? 0,
 useRect = Boolean(feedRect),
-visibleNodes = Array.from(feed.children || []).filter((card) =>
+belowTop = (card) =>
 useRect && card.getBoundingClientRect
 ? card.getBoundingClientRect().bottom > feedTop
-: (card.offsetTop || 0) + (card.clientHeight || 0) > feed.scrollTop,
-),
-node = visibleNodes.find(isStableAnchorNode) || visibleNodes[0] || null;
+: (card.offsetTop || 0) + (card.clientHeight || 0) > feed.scrollTop;
+let lo = 0,
+hi = kids.length;
+while (lo < hi) {
+const mid = (lo + hi) >> 1;
+if (belowTop(kids[mid])) hi = mid;
+else lo = mid + 1;
+}
+if (lo >= kids.length) return null;
+let node = null;
+for (let i = lo; i < kids.length; i++) {
+if (isStableAnchorNode(kids[i])) {
+node = kids[i];
+break;
+}
+}
+node ||= kids[lo];
 return node
 ? {
 node,
@@ -6646,6 +6721,9 @@ return p.text || (p.fileLabel ? p.fileLabel : p.photo ? t("Photo") : "");
 let streamingCard = null,
 streamingReasonEl = null,
 streamingBodyEl = null,
+streamingFixedEl = null,
+streamingTailEl = null,
+streamingPrefix = "",
 streamingSig = "",
 streamingRenderedAt = 0,
 streamingThrottleTimer = null,
@@ -6654,6 +6732,27 @@ structuredPromptSig = "",
 structuredPromptBusy = false,
 structuredPromptErr = "",
 structuredPromptDraft = null;
+function streamSplitIndex(text) {
+let fence = null,
+splitAt = 0,
+i = 0;
+while (i < text.length) {
+const nl = text.indexOf("\n", i),
+end = nl < 0 ? text.length : nl,
+line = text.slice(i, end).trimStart();
+if (!fence) {
+const m = line.match(/^(`{3,}|~{3,})/);
+if (m) fence = m[1][0].repeat(m[1].length);
+else if (!line && i > 0) splitAt = end + (nl >= 0 ? 1 : 0);
+} else if (line.startsWith(fence) && line.slice(fence.length).trim() === "") {
+fence = null;
+if (nl >= 0 && text[nl + 1] === "\n") splitAt = nl + 2;
+}
+if (nl < 0) break;
+i = nl + 1;
+}
+return splitAt;
+}
 function clearStreamingThrottle() {
 clearTimeout(streamingThrottleTimer);
 streamingThrottleTimer = null;
@@ -6676,9 +6775,13 @@ if (streamingCard) {
 const anchor = readerAnchor();
 streamingCard.remove();
 resize?.unobserve(streamingCard);
+observedTail.delete(streamingCard);
 streamingCard = null;
 streamingReasonEl = null;
 streamingBodyEl = null;
+streamingFixedEl = null;
+streamingTailEl = null;
+streamingPrefix = "";
 streamingSig = "";
 finishCardRemoval(anchor);
 }
@@ -6710,12 +6813,16 @@ streamingCard = el("article", undefined, "chat-card chat-assistant chat-streamin
 streamingCard.dataset.chatStreaming = "true";
 streamingReasonEl = el("div", undefined, "chat-streaming-reasoning");
 streamingBodyEl = el("div", undefined, "chat-streaming-body");
+streamingFixedEl = el("div", undefined, "chat-streaming-fixed");
+streamingTailEl = el("div", undefined, "chat-streaming-tail");
+streamingBodyEl.append(streamingFixedEl, streamingTailEl);
 streamingCard.append(streamingReasonEl, streamingBodyEl);
+streamingPrefix = "";
 }
 const before = structuredPromptCard?.parentElement === feed ? structuredPromptCard : null;
 if (streamingCard.parentElement !== feed || nextSiblingOf(feed, streamingCard) !== before) {
 feed.insertBefore(streamingCard, before);
-resize?.observe(streamingCard);
+syncObservedTail();
 }
 if (sigChanged) {
 streamingSig = sig;
@@ -6724,11 +6831,34 @@ streamingReasonEl.hidden = !reasoning;
 streamingReasonEl.textContent = reasoning || "";
 streamingBodyEl.hidden = !text;
 if (text) {
-streamingBodyEl.replaceChildren(
-renderRichText(el, text, { ...richOptsFor("stream"), streaming: true }),
-);
+const streamRichOpts = { ...richOptsFor("stream"), streaming: true };
+const splitAt = streamSplitIndex(text);
+if (splitAt > 0 && text.startsWith(streamingPrefix)) {
+if (splitAt > streamingPrefix.length) {
+const delta = text.slice(streamingPrefix.length, splitAt).trim();
+if (delta) streamingFixedEl.append(renderRichText(el, delta, streamRichOpts));
+streamingPrefix = text.slice(0, splitAt);
+}
+const tail = text.slice(splitAt);
+if (tail) streamingTailEl.replaceChildren(renderRichText(el, tail, streamRichOpts));
+else streamingTailEl.replaceChildren();
+} else if (splitAt > 0) {
+streamingFixedEl.replaceChildren(renderRichText(el, text.slice(0, splitAt).trim(), streamRichOpts));
+streamingPrefix = text.slice(0, splitAt);
+const tail = text.slice(splitAt);
+if (tail) streamingTailEl.replaceChildren(renderRichText(el, tail, streamRichOpts));
+else streamingTailEl.replaceChildren();
 } else {
-streamingBodyEl.replaceChildren();
+if (streamingPrefix) {
+streamingFixedEl.replaceChildren();
+streamingPrefix = "";
+}
+streamingTailEl.replaceChildren(renderRichText(el, text, streamRichOpts));
+}
+} else {
+streamingPrefix = "";
+streamingFixedEl.replaceChildren();
+streamingTailEl.replaceChildren();
 }
 if (!following) {
 entry.streamingUnread = true;
@@ -7069,6 +7199,7 @@ if (statusEl) statusEl.remove();
 if (timeEl) timeEl.hidden = false;
 }
 }
+syncProcessToggleButton();
 }
 function parseItemMs(at) {
 if (typeof at === "number" && Number.isFinite(at)) return at;
@@ -7715,7 +7846,6 @@ fallbackPermCard?.parentElement === feed
 : null;
 if (at !== node) {
 feed.insertBefore(node, at || null);
-resize?.observe(node);
 }
 }
 } else {
@@ -7732,10 +7862,11 @@ const node = desired[idx];
 const at = feed.children?.[idx];
 if (at !== node) {
 feed.insertBefore(node, at || null);
-resize?.observe(node);
 }
 }
 }
+syncObservedTail();
+feed.classList?.toggle?.("is-large-feed", (feed.children?.length || 0) >= 80);
 tailRun = run;
 syncTailRunSummary();
 renderedCount = entry.items.length;
@@ -8655,6 +8786,7 @@ entry.live = null;
 entry.agent = "";
 entry.bound = false;
 cards.clear();
+observedTail.clear();
 noteCards.clear();
 for (const node of botNoteCards.values()) node.remove();
 botNoteCards.clear();
@@ -9038,6 +9170,7 @@ renderItems(!reset && !trimmed && !reconciled ? before : undefined);
 updateStatus();
 restoreReader(anchor);
 pruneCache(state);
+if (!sameTail && (incoming.length || botNotesChanged || reset || !wasLoaded || reconciled))
 persistEntryToLocalDb();
 refreshStatus(
 incoming.some(
@@ -9541,6 +9674,7 @@ schedule();
 }
 function visibilityChanged() {
 if (!isVisible()) {
+flushEntryToLocalDb();
 earlierEpoch++;
 prefetchedEarlier = null;
 earlierQueued = false;
@@ -9613,7 +9747,6 @@ pollQueued = false;
 pollQueued = true;
 }
 if (picker && picker.scope !== scope()) closeSuggestions();
-updateStatus();
 updateComposer();
 syncStreamingPreview();
 syncStructuredPrompt();
@@ -9626,6 +9759,11 @@ if (disposed) return;
 clearRootComposerVars();
 voiceCtl?.cleanup?.();
 syncDraft();
+M.flushDrafts?.();
+flushEntryToLocalDb();
+for (const id of shortTimers) clearTimeout(id);
+shortTimers.clear();
+observedTail.clear();
 earlierEpoch++;
 earlierQueued = false;
 pollQueued = false;
