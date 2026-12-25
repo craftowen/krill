@@ -1927,7 +1927,7 @@ const statusPart = targetRun.errors
 : "",
 stepParts = [
 ...[...targetRun.steps]
-.filter(([step]) => !(hasDiff && step === "edit"))
+.filter(([step]) => !(hasDiff && step === "changed"))
 .map(([step, n]) => formatToolStep(step, n, t)),
 targetRun.thoughts && (!targetRun.tools || targetRun.count === 1)
 ? targetRun.thoughts === 1

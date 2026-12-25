@@ -8281,6 +8281,9 @@ async function v0525AuditAndUxFixesRegressions(){
   assert(css.includes('::-webkit-search-cancel-button{display:none}'),'Part C #13: duplicate native WebKit search clear button hidden');
   assert(css.includes('#mobile-app .bot-group-msg-copy{width:34px;height:34px;'),'Part C #11: group copy button >= 32x32 touch target');
   assert(css.includes('.bot-panel-settings-btn.active'),'Part C #9: Bot Drawer Settings tab has active highlight rule');
+  assert(css.includes(':root[data-theme=light] .session .terminal-pane .terminal-mount{')&&!css.includes(':root[data-theme=light] .session .terminal-mount{'),'#320-1: Light dark-terminal tokens scoped strictly to .terminal-pane (never chatMount)');
+  assert(css.includes('.bot-decision-box .bot-decision-options{flex-direction:column;align-items:stretch}')&&!css.includes('\n.bot-decision-options{flex-direction:column;align-items:stretch}'),'#320-2: vertical decision option layout scoped to .bot-decision-box so Bot Drawer filter chips stay horizontal');
+  assert(app.includes("Object.create(state.ui||null)"),'#320-3: syncTablet sidebar inherits live state.ui.activeSessionId via prototype chain');
   assert(app.includes("typeof hideNotice==='function'&&hideNotice()"),'Part C #5: route change clears stale #notice');
  }
  console.log('PASS v0.5.25 audit & UX regressions: saveWorkspaceToLocalDb, folders seed, loadToolsList, group copy/i18n, Needs You sort, decision input focus, Drop progress guard, plugin revert & CSS contracts');

@@ -11855,15 +11855,17 @@ async function unboundEmptyAndVisibilityTransitions() {
                 bound: true,
                 agent: "claude",
                 items: [
-                  { id: "t1", kind: "tool_call", tool_name: "Edit", file_path: "a.js", diff: "+a\n-b" },
+                  { id: "t1", kind: "tool_call", tool_name: "Edit", file_path: "a.js", text: "--- a/a.js\n+++ b/a.js\n@@ -1 +1 @@\n-old\n+new\n" },
+                  { id: "r1", kind: "reasoning", text: "Check edit" },
                   { id: "m1", kind: "assistant", text: "Done" },
                 ],
-                next_offset: 2,
+                next_offset: 3,
               };
             },
           });
           await flush();
           const summaryTxt = fx.find("chat-tool-run")?.children?.[0]?.textContent || "";
+          assert(fx.find("chat-run-diff-summary")?.textContent?.includes("+1 -1"), "Part C #17: real diff summary renders (+1 -1)");
           assert.equal(
             (summaryTxt.match(/Changed 1 file/g) || []).length,
             1,
