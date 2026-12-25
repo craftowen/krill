@@ -7,10 +7,12 @@ import unittest
 
 from ci_shards import (
     HELPER_BINS,
+    PREBUILD_TEST,
     ROOT,
     SHARDS,
-    UNIFIED_FEATURE_TEST,
+    TARGETS,
     build_commands,
+    target_kinds,
     verify,
     workspace_packages,
 )
@@ -32,62 +34,83 @@ class ShardTests(unittest.TestCase):
                 pkg = root / "crates" / name
                 pkg.mkdir(parents=True)
                 (pkg / "Cargo.toml").write_text(f'[package]\nname = "{name}"\n', encoding="utf-8")
-            self.assertEqual(
-                verify(root, shards={"a": ("alpha",), "b": ("beta",)}, helper_bins={"a": ("beta",)}),
-                {"alpha", "beta"},
-            )
+            every = ("--lib", "--tests", "--bins")
+
+            def check(shards, helper_bins=None, targets=None):
+                return verify(root, shards=shards, helper_bins=helper_bins or {},
+                              targets=targets or dict.fromkeys(shards, every))
+
+            self.assertEqual(check({"a": ("alpha",), "b": ("beta",)}, {"a": ("beta",)}), {"alpha", "beta"})
             with self.assertRaisesRegex(ValueError, "missing"):
-                verify(root, shards={"a": ("alpha",)}, helper_bins={})
+                check({"a": ("alpha",)})
             with self.assertRaisesRegex(ValueError, "unknown"):
-                verify(root, shards={"a": ("alpha", "beta", "gamma")}, helper_bins={})
+                check({"a": ("alpha", "beta", "gamma")})
             with self.assertRaisesRegex(ValueError, "duplicate"):
-                verify(root, shards={"a": ("alpha",), "b": ("alpha", "beta")}, helper_bins={})
+                check({"a": ("alpha",), "b": ("alpha", "beta")})
             with self.assertRaisesRegex(ValueError, "empty"):
-                verify(root, shards={"a": (), "b": ("alpha", "beta")}, helper_bins={})
+                check({"a": (), "b": ("alpha", "beta")})
             with self.assertRaisesRegex(ValueError, "helper_bins"):
-                verify(root, shards={"a": ("alpha", "beta")}, helper_bins={"a": ("ghost",)})
+                check({"a": ("alpha", "beta")}, {"a": ("ghost",)})
+
+            # The same crates may be split by target kind, but no kind may be dropped or run twice.
+            both = {"a": ("alpha", "beta"), "b": ("alpha", "beta")}
+            rest = ("--bins", "--test", "*")
+            self.assertEqual(check(both, targets={"a": ("--lib",), "b": rest}), {"alpha", "beta"})
+            with self.assertRaisesRegex(ValueError, "missing=.*'bin'"):
+                check(both, targets={"a": ("--lib",), "b": ("--test", "*")})
+            with self.assertRaisesRegex(ValueError, "duplicate.*'lib'"):
+                check(both, targets={"a": ("--lib",), "b": every})
+            with self.assertRaisesRegex(ValueError, "target flags"):
+                check(both, targets={"a": every})
+
+    def test_target_flags_map_to_cargo_target_kinds(self):
+        self.assertEqual(target_kinds(("--tests",)), {"lib", "bin", "test"})
+        self.assertEqual(target_kinds(TARGETS["core"]), {"bin", "test"})
+        with self.assertRaisesRegex(ValueError, "every integration test"):
+            target_kinds(("--test", "integration"))
+        with self.assertRaisesRegex(ValueError, "unknown target flag"):
+            target_kinds(("--examples",))
+
+    def test_non_gui_shards_share_one_feature_set(self):
+        # Cargo resolves features per `-p` selection; a different selection recompiles dependencies.
+        self.assertEqual(SHARDS["daemon"], SHARDS["core"])
+        selection = [arg for pkg in SHARDS["core"] for arg in ("-p", pkg)]
+        for shard in ("daemon", "core"):
+            for cmd in build_commands(shard, platform="darwin"):
+                self.assertEqual([arg for i, arg in enumerate(cmd)
+                                  if arg == "-p" or cmd[i - 1] == "-p"], selection)
 
     def test_commands_build_only_required_helpers_in_test_profile(self):
         for shard in SHARDS:
-            cmds = build_commands(shard, timings=(shard == "gui"), platform="darwin")
-            self.assertEqual(len(cmds), 2)
-            build_cmd, nextest_cmd = cmds
-            if shard == "gui":
-                # A test target keeps dev-dependency features on, so nextest reuses this build.
-                self.assertEqual(
-                    build_cmd,
-                    ["cargo", "build", "--profile", "test", "--locked", "--workspace"]
-                    + [arg for name in HELPER_BINS["gui"] for arg in ("--bin", name)]
-                    + ["--test", UNIFIED_FEATURE_TEST],
-                )
-                self.assertTrue(
-                    (ROOT / "crates/krill-app/tests" / f"{UNIFIED_FEATURE_TEST}.rs").is_file()
-                )
-            else:
-                self.assertEqual(
-                    build_cmd[:6], ["cargo", "build", "--profile", "test", "--locked", "--bins"]
-                )
-                self.assertNotIn("krill-app", build_cmd)
-                self.assertNotIn("--workspace", build_cmd)
-                for helper in HELPER_BINS[shard]:
-                    self.assertIn(helper, build_cmd)
-            self.assertIn("--cargo-profile", nextest_cmd)
-            self.assertEqual(nextest_cmd[nextest_cmd.index("--cargo-profile") + 1], "test")
-            for target_flag in ("--lib", "--tests", "--bins"):
-                self.assertIn(target_flag, nextest_cmd)
-            if shard == "gui":
-                self.assertIn("--timings", nextest_cmd)
-                self.assertNotIn("krilld", nextest_cmd)
-            else:
-                self.assertNotIn("--timings", nextest_cmd)
-            for pkg in SHARDS[shard]:
-                self.assertIn(pkg, nextest_cmd)
+            for platform in ("darwin", "win32"):
+                *builds, nextest = build_commands(shard, timings=(shard == "gui"), platform=platform)
+                with self.subTest(shard=shard, platform=platform):
+                    self.assertEqual(len(builds), int(platform == "darwin" and shard in HELPER_BINS))
+                    self.assertEqual(nextest[:3], ["cargo", "nextest", "run"])
+                    self.assertEqual(nextest[nextest.index("--cargo-profile") + 1], "test")
+                    self.assertEqual("--timings" in nextest, shard == "gui")
+                    self.assertNotIn("--no-run", nextest)
+                    for arg in (*TARGETS[shard], *SHARDS[shard]):
+                        self.assertIn(arg, nextest)
+                    for build in builds:
+                        self.assertEqual(build[:5], ["cargo", "build", "--profile", "test", "--locked"])
+                        # The test target turns on dev-dependency features, so nextest reuses the build.
+                        self.assertEqual(build[-2:], ["--test", PREBUILD_TEST[shard]])
+                        self.assertEqual([build[i + 1] for i, arg in enumerate(build) if arg == "--bin"],
+                                         list(HELPER_BINS[shard]))
+        self.assertTrue((ROOT / "crates/krill-app/tests" / f"{PREBUILD_TEST['gui']}.rs").is_file())
+        self.assertTrue((ROOT / "crates/krill-log/tests" / f"{PREBUILD_TEST['daemon']}.rs").is_file())
+        # The unit shard must not compile the plain krilld library that only its binary needs.
+        self.assertNotIn("krilld", HELPER_BINS["daemon"])
 
-        # Windows gui shard skips non-GUI helper prebuild because helper-spawning tests are unix-only/ignored.
-        win_gui_cmds = build_commands("gui", timings=False, platform="win32")
-        self.assertEqual(len(win_gui_cmds), 1)
-        self.assertEqual(win_gui_cmds[0][:3], ["cargo", "nextest", "run"])
-        self.assertNotIn("krilld", win_gui_cmds[0])
+    def test_binaries_for_core_come_from_packages_with_integration_tests(self):
+        # Cargo leaves a package's binaries in target/debug/ only when it builds its integration tests.
+        for package in ("krilld", "krill", "krill-holder", "krill-link"):
+            tests = ROOT / "crates" / package / "tests"
+            self.assertTrue(list(tests.glob("*.rs")) + list(tests.glob("*/main.rs")), package)
+
+    def test_no_run_compiles_without_running(self):
+        self.assertIn("--no-run", build_commands("core", platform="darwin", no_run=True)[-1])
 
 
 if __name__ == "__main__":

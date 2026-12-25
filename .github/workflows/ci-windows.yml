@@ -151,8 +151,9 @@ jobs:
       - name: Build app and release shaders
         run: cargo build -p krill-app --release --locked
 
-  # 3개 크레이트 샤드(gui·daemon·core)로 병렬 실행한다.
-  # 캐시 10 GiB 한도 보호: 전체 외부·vendor 의존성을 포함하는 gui 샤드만 캐시를 저장하고 나머지는 읽기 전용으로 쓴다.
+  # 3개 크레이트 샤드(gui·daemon·core)로 병렬 실행한다. 나누는 기준은 packaging/ci_shards.py다.
+  # 캐시 10 GiB 한도 보호: 캐시는 기능 조합마다 하나만 둔다. gui 샤드가 GUI 조합을, core 샤드가 daemon과
+  # 함께 쓰는 비GUI 조합을 저장하고 daemon은 읽기만 한다.
   test:
     name: nextest (MSVC, ${{ matrix.shard }})
     needs: reuse
@@ -188,11 +189,11 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: v1-vendor-${{ steps.vendor.outputs.vendor-hash }}-${{ steps.vendor.outputs.sdk }}-${{ steps.vendor.outputs.image }}-${{ hashFiles('packaging/vendor_cache.py') }}
-          shared-key: ci-windows-test
+          shared-key: ${{ matrix.shard == 'gui' && 'ci-windows-test' || 'ci-windows-test-core' }}
           cache-directories: ${{ steps.vendor.outputs.vendor-directory }}
           cache-bin: 'false'
           cache-on-failure: true
-          save-if: ${{ matrix.shard == 'gui' && github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/nightly') }}
+          save-if: ${{ (matrix.shard == 'gui' || matrix.shard == 'core') && github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/nightly') }}
 
       - name: Verify restored vendor and external configuration
         shell: bash
