@@ -777,6 +777,7 @@ pub struct Shell {
         HashMap<krill_app_core::hosts::HostId, Arc<krill_proto::orchestration::OrchestrationStore>>,
     /// 마지막으로 받은 페이지 스냅샷의 (세대, 전체 바이트).
     remote_orch_generations: HashMap<krill_app_core::hosts::HostId, (u64, u32)>,
+    remote_orch_last_poll: HashMap<krill_app_core::hosts::HostId, std::time::Instant>,
     remote_orch_in_flight: HashSet<krill_app_core::hosts::HostId>,
     orch_poll: Option<Task<()>>,
     fits: fit::Pending,
@@ -1584,8 +1585,14 @@ impl Shell {
         };
         let chrome_sync = cx.observe_self(|this, cx| {
             this.status_bar_view.update(cx, |_, cx| cx.notify());
-            this.right_panel_view.update(cx, |_, cx| cx.notify());
-            let pane_views: Vec<_> = this.pane_views.values().cloned().collect();
+            if !this.panel_collapsed {
+                this.right_panel_view.update(cx, |_, cx| cx.notify());
+            }
+            let visible = this.layout.visible();
+            let pane_views: Vec<_> = visible
+                .into_iter()
+                .filter_map(|id| this.pane_views.get(&id).cloned())
+                .collect();
             for view in pane_views {
                 view.update(cx, |_, cx| cx.notify());
             }
@@ -1626,6 +1633,7 @@ impl Shell {
             orch_snapshot: Arc::default(),
             remote_orch_snapshots: HashMap::new(),
             remote_orch_generations: HashMap::new(),
+            remote_orch_last_poll: HashMap::new(),
             remote_orch_in_flight: HashSet::new(),
             orch_poll: None,
             fits: fit::Pending::default(),
@@ -1947,12 +1955,13 @@ impl Shell {
                         this.record_workspace_nav(cx);
                     }
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        tracing::warn!(error = %e, writable, "failed to load persisted layout");
                         let message = if writable {
                             text::LAYOUT_RECOVERED.get()
                         } else {
                             text::LAYOUT_UNREADABLE.get()
                         };
-                        this.notice = Some(format!("{message}: {e}"));
+                        this.notice = Some(message.to_owned());
                     }
                     _ => {}
                 }
@@ -1999,6 +2008,8 @@ impl Shell {
             .retain(|host, _| targets.contains_key(host));
         self.remote_orch_generations
             .retain(|host, _| targets.contains_key(host));
+        self.remote_orch_last_poll
+            .retain(|host, _| targets.contains_key(host));
         let keep: HashSet<krill_app_core::hosts::HostId> = targets.keys().cloned().collect();
         self.sidebar.update(cx, |sb, cx| {
             sb.retain_remote_orchestration(|h| keep.contains(h), cx);
@@ -2017,6 +2028,8 @@ impl Shell {
             return;
         };
         let prev_generation = self.remote_orch_generations.get(&host).copied();
+        self.remote_orch_last_poll
+            .insert(host.clone(), std::time::Instant::now());
         self.remote_orch_in_flight.insert(host.clone());
         let fetch_target = target.clone();
         cx.spawn(async move |this, cx| {
@@ -2057,62 +2070,103 @@ impl Shell {
 
     /// Snapshot reads and file locks happen only on this serial background loop.
     fn poll_orchestration(cx: &mut Context<Self>) -> Task<()> {
+        const POLL_ACTIVE: Duration = Duration::from_secs(1);
+        const POLL_INACTIVE: Duration = Duration::from_secs(6);
+        const REMOTE_ORCH_ACTIVE: Duration = Duration::from_secs(12);
+        const REMOTE_ORCH_INACTIVE: Duration = Duration::from_secs(30);
+
         cx.spawn(async move |this, cx| {
-            let mut tick: u64 = 0;
+            let mut last_prompt_stamp: Option<(
+                PathBuf,
+                Option<krill_app_core::sidebar::external::FileStamp>,
+            )> = None;
             loop {
-                let Ok((dir, screens, mut previous, old_ports)) = this.read_with(cx, |this, cx| {
-                    let cache = this.ports_cache.borrow();
-                    let mut previous = HashMap::new();
-                    let screens = this
-                        .live
-                        .iter()
-                        .filter_map(|(pane, live)| {
-                            let id = (this.layout.host(*pane).clone(), live.pane.session()?.0);
+                let Ok((dir, window_active, pending_texts, mut previous, old_ports, screens)) =
+                    this.read_with(cx, |this, cx| {
+                        let window_active = this.security.is_window_active();
+                        let mut cache = this.ports_cache.borrow_mut();
+                        let mut previous = HashMap::new();
+                        let mut pending_texts = Vec::new();
+                        let mut screens = Vec::new();
+                        for (pane, live) in &this.live {
+                            let Some(session) = live.pane.session() else {
+                                continue;
+                            };
+                            let id = (this.layout.host(*pane).clone(), session.0);
                             let screen = live.pane.shown();
-                            // 직전 결과는 새 결과가 올 때까지 캐시에 남겨 계속 표시한다.
-                            if let Some(old) = cache.get(&id) {
+                            if let Some(old) = cache.get_mut(&id) {
                                 if old.matches(&screen) {
-                                    return None;
+                                    continue;
+                                }
+                                // Extract compact plain text instead of cloning the full `Screen` grid.
+                                let text = popout::screen_plain_text(&screen);
+                                if old.matches_text(&text) {
+                                    old.update_screen_ref(&screen);
+                                    continue;
                                 }
                                 previous.insert(id.clone(), old.data());
+                                pending_texts.push((id.clone(), text));
+                                screens.push((id, screen));
+                            } else {
+                                let text = popout::screen_plain_text(&screen);
+                                pending_texts.push((id.clone(), text));
+                                screens.push((id, screen));
                             }
-                            Some((id, screen))
-                        })
-                        .collect::<Vec<_>>();
-                    let old_ports = previous
-                        .iter()
-                        .map(|(id, (_, entries))| (id.clone(), entries.clone()))
-                        .collect::<HashMap<_, _>>();
-                    (this.state_dir(cx), screens, previous, old_ports)
-                }) else {
+                        }
+                        let old_ports = previous
+                            .iter()
+                            .map(|(id, (_, entries))| (id.clone(), entries.clone()))
+                            .collect::<HashMap<_, _>>();
+                        (
+                            this.state_dir(cx),
+                            window_active,
+                            pending_texts,
+                            previous,
+                            old_ports,
+                            screens,
+                        )
+                    })
+                else {
                     return;
                 };
-                let copies = screens
-                    .iter()
-                    .map(|(id, screen)| (id.clone(), (**screen).clone()))
-                    .collect::<Vec<_>>();
-                let (snapshot, prompts, ports) = cx
+                let prev_prompt_stamp = last_prompt_stamp.clone();
+                let (snapshot, prompts, next_prompt_stamp, ports) = cx
                     .background_executor()
                     .spawn(async move {
-                        let prompts = dir
-                            .as_deref()
-                            .map(krill_proto::git::load_session_prompt_histories);
+                        let (prompts, next_prompt_stamp) = if let Some(dir_ref) = dir.as_deref() {
+                            let stamp = krill_app_core::sidebar::prompt_history_file_stamp(dir_ref);
+                            let next_key = (dir_ref.to_path_buf(), stamp);
+                            if prev_prompt_stamp.as_ref() == Some(&next_key) {
+                                (None, prev_prompt_stamp)
+                            } else {
+                                (
+                                    Some(krill_proto::git::load_session_prompt_histories(dir_ref)),
+                                    Some(next_key),
+                                )
+                            }
+                        } else {
+                            (None, None)
+                        };
                         let snapshot = dir.map(|dir| {
                             Arc::new(krill_proto::orchestration::OrchestrationStore::load_cached(
                                 &dir,
                             ))
                         });
-                        let ports = copies
+                        let ports = pending_texts
                             .into_iter()
-                            .map(|(id, screen)| {
-                                let result =
-                                    popout::detect_ports(id.1, &screen, previous.remove(&id));
+                            .map(|(id, text)| {
+                                let result = popout::detect_ports_from_text(
+                                    id.1,
+                                    text,
+                                    previous.remove(&id),
+                                );
                                 (id, result)
                             })
                             .collect::<HashMap<_, _>>();
-                        (snapshot, prompts, ports)
+                        (snapshot, prompts, next_prompt_stamp, ports)
                     })
                     .await;
+                last_prompt_stamp = next_prompt_stamp;
                 if this
                     .update(cx, |this, cx| {
                         let mut changed = false;
@@ -2137,10 +2191,21 @@ impl Shell {
                                 orch_hosts.push(bot.host.clone());
                             }
                         }
+                        let remote_interval = if window_active {
+                            REMOTE_ORCH_ACTIVE
+                        } else {
+                            REMOTE_ORCH_INACTIVE
+                        };
+                        let now = std::time::Instant::now();
                         for host in orch_hosts {
-                            if !this.remote_orch_snapshots.contains_key(&host)
-                                || tick.is_multiple_of(3)
-                            {
+                            if !this.is_remote_host_live(&host, cx) {
+                                continue;
+                            }
+                            let due = !this.remote_orch_snapshots.contains_key(&host)
+                                || this.remote_orch_last_poll.get(&host).is_none_or(|at| {
+                                    now.saturating_duration_since(*at) >= remote_interval
+                                });
+                            if due {
                                 this.fetch_remote_orchestration(host, cx);
                             }
                         }
@@ -2177,8 +2242,12 @@ impl Shell {
                 {
                     return;
                 }
-                tick = tick.wrapping_add(1);
-                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let sleep = if window_active {
+                    POLL_ACTIVE
+                } else {
+                    POLL_INACTIVE
+                };
+                cx.background_executor().timer(sleep).await;
             }
         })
     }
@@ -4327,6 +4396,9 @@ impl Shell {
         self.sidebar
             .update(cx, |s, cx| s.set_local_reconnecting(reconnecting, cx));
         if self.link != Link::Up && link == Link::Up {
+            self.chat
+                .bot_state_unsupported
+                .remove(&krill_app_core::hosts::HostId::Local);
             self.restore_generation = self.restore_generation.wrapping_add(1);
             for old in self.restore_on_reconnect.drain() {
                 self.restore_attempted.remove(&old);
@@ -5654,6 +5726,7 @@ impl Shell {
         self.restore_hidden_sessions(&visible, cx);
         self.forget_closed_tab_targets(cx);
         self.prune_chat_sessions();
+        self.prune_group_chat_rooms();
         let layout = &self.layout;
         let paste_queue = &self.paste_queue;
         self.creations.retain(|p, _| layout.pane_exists(*p));
@@ -12027,25 +12100,63 @@ impl Shell {
     }
 
     fn render_empty_workspace(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        type EmptyActionHandler = Box<dyn Fn(&mut Shell, &mut Window, &mut Context<Shell>)>;
         krill_app_core::star_nag::ensure_checked(cx);
         let p = krill_app_core::ui::palette(cx);
-        let action_row = |id: &'static str, label: &'static str, shortcut: &'static str| {
+        let action_row = |id: &'static str,
+                          label: &'static str,
+                          shortcut: &'static str,
+                          on_activate: EmptyActionHandler,
+                          cx: &mut Context<Self>| {
+            let on_activate = std::rc::Rc::new(on_activate);
+            let on_click = std::rc::Rc::clone(&on_activate);
+            let on_key = std::rc::Rc::clone(&on_activate);
             div()
                 .id(id)
                 .debug_selector(move || id.into())
+                .role(gpui::Role::Button)
+                .aria_label(label)
+                .tab_index(0)
+                .w_full()
+                .min_w_0()
                 .cursor_pointer()
                 .px_3()
                 .py_1p5()
                 .rounded(krill_app_core::ui::RADIUS_SM)
+                .border_1()
+                .border_color(krill_app_core::ui::transparent())
                 .hover(|s| s.bg(p.accent))
+                .focus(|s| s.border_color(p.ring).bg(p.accent))
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap_6()
+                .gap_3()
                 .text_size(krill_app_core::ui::TEXT_SM)
                 .text_color(p.muted_foreground)
-                .child(div().text_color(p.foreground).child(label))
-                .child(krill_app_core::ui::keycap(p, shortcut))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    on_click(this, window, cx);
+                }))
+                .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                    if !ev.keystroke.modifiers.modified()
+                        && matches!(ev.keystroke.key.as_str(), "enter" | "space")
+                    {
+                        cx.stop_propagation();
+                        on_key(this, window, cx);
+                    }
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(p.foreground)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .child(krill_app_core::ui::keycap(p, shortcut)),
+                )
         };
         if let Some(ws) = self.active_project_workspace_opt(cx) {
             let sb = self.sidebar.read(cx);
@@ -12072,214 +12183,244 @@ impl Shell {
                 None => display_path,
             };
             let has_closed_tab = self.closed_tabs.iter().any(|t| t.workspace == ws);
+            let new_terminal_row = action_row(
+                "empty-new-terminal",
+                text::NEW_TERMINAL.get(),
+                text::SHORTCUT_NEW_TAB.get(),
+                Box::new(|this, _, cx| {
+                    this.new_tab_on_launch_host(cx);
+                }),
+                cx,
+            );
+            let new_agent_row = action_row(
+                "empty-new-agent",
+                text::EMPTY_NEW_AGENT.get(),
+                text::SHORTCUT_NEW_AGENT_TAB.get(),
+                Box::new(|this, _, cx| {
+                    if this.link == Link::Up && this.agents.is_some() {
+                        this.new_default_agent(cx);
+                    } else {
+                        this.new_tab_on_launch_host(cx);
+                    }
+                }),
+                cx,
+            );
+            let open_file_row = action_row(
+                "empty-open-file",
+                text::EMPTY_OPEN_FILE.get(),
+                text::SHORTCUT_QUICK_OPEN.get(),
+                Box::new(|this, window, cx| {
+                    this.toggle_quick_open(window, cx);
+                }),
+                cx,
+            );
+            let reopen_row = has_closed_tab.then(|| {
+                action_row(
+                    "empty-reopen-closed-tab",
+                    text::EMPTY_REOPEN_CLOSED_TAB.get(),
+                    text::SHORTCUT_REOPEN_CLOSED_TAB.get(),
+                    Box::new(|this, _, cx| {
+                        this.reopen_closed_tab(cx);
+                    }),
+                    cx,
+                )
+            });
             return div()
                 .id("empty-workspace")
                 .debug_selector(|| "empty-workspace".into())
                 .relative()
                 .size_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_6()
+                .overflow_y_scroll()
                 .child(
                     div()
-                        .debug_selector(|| "empty-project-header".into())
+                        .min_h_full()
+                        .w_full()
+                        .px_4()
+                        .py_6()
                         .flex()
                         .flex_col()
                         .items_center()
-                        .gap_1p5()
-                        .max_w(px(480.))
-                        .px_4()
-                        .when_some(remote_label, |d, host_label| {
-                            d.child(
-                                div()
-                                    .debug_selector(|| "empty-project-remote-badge".into())
-                                    .flex()
-                                    .items_center()
-                                    .gap(krill_app_core::ui::SPACE_1)
-                                    .px(krill_app_core::ui::SPACE_2)
-                                    .py(px(2.))
-                                    .rounded(krill_app_core::ui::RADIUS_XS)
-                                    .bg(p.secondary)
-                                    .border_1()
-                                    .border_color(p.border)
-                                    .text_size(krill_app_core::ui::TEXT_XS)
-                                    .text_color(p.muted_foreground)
-                                    .child(krill_app_core::ui::icons::svg_icon(
-                                        krill_app_core::ui::icons::SERVER_SVG,
-                                        krill_app_core::ui::ICON_XS,
-                                        p.muted_foreground,
-                                    ))
-                                    .child(host_label),
-                            )
-                        })
+                        .justify_center()
+                        .gap_6()
                         .child(
                             div()
-                                .debug_selector(|| "empty-project-name".into())
-                                .text_size(krill_app_core::ui::TEXT_LG)
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(p.foreground)
-                                .child(display_name),
-                        )
-                        .child(
-                            div()
-                                .debug_selector(|| "empty-project-path".into())
-                                .max_w_full()
-                                .truncate()
-                                .font_family(krill_app_core::ui::FONT_MONO)
-                                .text_size(krill_app_core::ui::TEXT_SM)
-                                .text_color(p.muted_foreground)
-                                .child(meta_line),
-                        )
-                        .child(
-                            div()
-                                .debug_selector(|| "empty-workspace-caption".into())
-                                .pt_1()
-                                .text_size(krill_app_core::ui::TEXT_SM)
-                                .text_color(p.muted_foreground)
-                                .child(text::EMPTY_WORKSPACE_CAPTION.get()),
-                        ),
-                )
-                .child(
-                    div()
-                        .w(px(240.))
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            action_row(
-                                "empty-new-terminal",
-                                text::NEW_TERMINAL.get(),
-                                text::SHORTCUT_NEW_TAB.get(),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.new_tab_on_launch_host(cx);
-                            })),
-                        )
-                        .child(
-                            action_row(
-                                "empty-new-agent",
-                                text::EMPTY_NEW_AGENT.get(),
-                                text::SHORTCUT_NEW_AGENT_TAB.get(),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.link == Link::Up && this.agents.is_some() {
-                                    this.new_default_agent(cx);
-                                } else {
-                                    this.new_tab_on_launch_host(cx);
-                                }
-                            })),
-                        )
-                        .child(
-                            action_row(
-                                "empty-open-file",
-                                text::EMPTY_OPEN_FILE.get(),
-                                text::SHORTCUT_QUICK_OPEN.get(),
-                            )
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.toggle_quick_open(window, cx);
-                                },
-                            )),
-                        )
-                        .when(has_closed_tab, |d| {
-                            d.child(
-                                action_row(
-                                    "empty-reopen-closed-tab",
-                                    text::EMPTY_REOPEN_CLOSED_TAB.get(),
-                                    text::SHORTCUT_REOPEN_CLOSED_TAB.get(),
+                                .debug_selector(|| "empty-project-header".into())
+                                .w_full()
+                                .max_w(px(480.))
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_1p5()
+                                .px_4()
+                                .when_some(remote_label, |d, host_label| {
+                                    d.child(
+                                        div()
+                                            .debug_selector(|| "empty-project-remote-badge".into())
+                                            .max_w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(krill_app_core::ui::SPACE_1)
+                                            .px(krill_app_core::ui::SPACE_2)
+                                            .py(px(2.))
+                                            .rounded(krill_app_core::ui::RADIUS_XS)
+                                            .bg(p.secondary)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .text_size(krill_app_core::ui::TEXT_XS)
+                                            .text_color(p.muted_foreground)
+                                            .child(div().flex_none().child(
+                                                krill_app_core::ui::icons::svg_icon(
+                                                    krill_app_core::ui::icons::SERVER_SVG,
+                                                    krill_app_core::ui::ICON_XS,
+                                                    p.muted_foreground,
+                                                ),
+                                            ))
+                                            .child(div().min_w_0().truncate().child(host_label)),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .debug_selector(|| "empty-project-name".into())
+                                        .max_w_full()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(krill_app_core::ui::TEXT_LG)
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(p.foreground)
+                                        .child(display_name),
                                 )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.reopen_closed_tab(cx);
-                                    },
-                                )),
-                            )
-                        }),
+                                .child(
+                                    div()
+                                        .debug_selector(|| "empty-project-path".into())
+                                        .max_w_full()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(krill_app_core::ui::FONT_MONO)
+                                        .text_size(krill_app_core::ui::TEXT_SM)
+                                        .text_color(p.muted_foreground)
+                                        .child(meta_line),
+                                )
+                                .child(
+                                    div()
+                                        .debug_selector(|| "empty-workspace-caption".into())
+                                        .max_w_full()
+                                        .text_center()
+                                        .pt_1()
+                                        .text_size(krill_app_core::ui::TEXT_SM)
+                                        .text_color(p.muted_foreground)
+                                        .child(text::EMPTY_WORKSPACE_CAPTION.get()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(240.))
+                                .max_w_full()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(new_terminal_row)
+                                .child(new_agent_row)
+                                .child(open_file_row)
+                                .children(reopen_row),
+                        ),
                 )
                 .into_any_element();
         }
         let has_projects = self.sidebar.read(cx).has_projects();
         let welcome = self.render_welcome_panel(window, cx);
+        let new_terminal_row = action_row(
+            "empty-new-terminal",
+            text::NEW_TERMINAL.get(),
+            text::SHORTCUT_NEW_TAB.get(),
+            Box::new(|this, _, cx| {
+                this.new_tab_on_launch_host(cx);
+            }),
+            cx,
+        );
+        let new_agent_row = action_row(
+            "empty-new-agent",
+            text::EMPTY_NEW_AGENT.get(),
+            text::SHORTCUT_NEW_AGENT_TAB.get(),
+            Box::new(|this, _, cx| {
+                if this.link == Link::Up && this.agents.is_some() {
+                    this.new_default_agent(cx);
+                } else {
+                    this.new_tab_on_launch_host(cx);
+                }
+            }),
+            cx,
+        );
+        let open_file_row = action_row(
+            "empty-open-file",
+            text::EMPTY_OPEN_FILE.get(),
+            text::SHORTCUT_QUICK_OPEN.get(),
+            Box::new(|this, window, cx| {
+                this.toggle_quick_open(window, cx);
+            }),
+            cx,
+        );
         div()
             .id("empty-workspace")
             .debug_selector(|| "empty-workspace".into())
             .relative()
             .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_6()
+            .overflow_y_scroll()
             .child(
                 div()
+                    .min_h_full()
+                    .w_full()
+                    .px_4()
+                    .py_6()
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap_2()
-                    .child(
-                        krill_app_core::ui::icons::brand_mark_tile(48.)
-                            .debug_selector(|| "empty-brand-tile".into()),
-                    )
+                    .justify_center()
+                    .gap_6()
                     .child(
                         div()
-                            .text_size(krill_app_core::ui::TEXT_LG)
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(p.foreground)
-                            .child(text::APP_TITLE.get()),
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                krill_app_core::ui::icons::brand_mark_tile(48.)
+                                    .debug_selector(|| "empty-brand-tile".into()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(krill_app_core::ui::TEXT_LG)
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(p.foreground)
+                                    .child(text::APP_TITLE.get()),
+                            )
+                            // 환영 패널의 첫 항목이 같은 내용이라 그동안은 한 줄 문구를 숨긴다.
+                            .when(welcome.is_none(), |d| {
+                                d.child(
+                                    div()
+                                        .debug_selector(|| "empty-tagline".into())
+                                        .max_w_full()
+                                        .text_center()
+                                        .text_size(krill_app_core::ui::TEXT_SM)
+                                        .text_color(p.muted_foreground)
+                                        .child(text::EMPTY_TAGLINE.get()),
+                                )
+                            }),
                     )
-                    // 환영 패널의 첫 항목이 같은 내용이라 그동안은 한 줄 문구를 숨긴다.
-                    .when(welcome.is_none(), |d| {
-                        d.child(
-                            div()
-                                .debug_selector(|| "empty-tagline".into())
-                                .text_size(krill_app_core::ui::TEXT_SM)
-                                .text_color(p.muted_foreground)
-                                .child(text::EMPTY_TAGLINE.get()),
-                        )
-                    }),
-            )
-            .children(welcome)
-            .child(
-                div()
-                    .w(px(240.))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
+                    .children(welcome)
                     .child(
-                        action_row(
-                            "empty-new-terminal",
-                            text::NEW_TERMINAL.get(),
-                            text::SHORTCUT_NEW_TAB.get(),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.new_tab_on_launch_host(cx);
-                        })),
-                    )
-                    .child(
-                        action_row(
-                            "empty-new-agent",
-                            text::EMPTY_NEW_AGENT.get(),
-                            text::SHORTCUT_NEW_AGENT_TAB.get(),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.link == Link::Up && this.agents.is_some() {
-                                this.new_default_agent(cx);
-                            } else {
-                                this.new_tab_on_launch_host(cx);
-                            }
-                        })),
-                    )
-                    .child(
-                        action_row(
-                            "empty-open-file",
-                            text::EMPTY_OPEN_FILE.get(),
-                            text::SHORTCUT_QUICK_OPEN.get(),
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_quick_open(window, cx);
-                        })),
+                        div()
+                            .w(px(240.))
+                            .max_w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(new_terminal_row)
+                            .child(new_agent_row)
+                            .child(open_file_row),
                     ),
             )
             .children(krill_app_core::star_nag::landing_star_pill(
@@ -12823,17 +12964,65 @@ fn fetch_orch_pages(
     })
 }
 
-fn fetch_remote_orchestration_snapshot(
+struct PooledOrchConn {
+    stream: krill_proto::os::net::UnixStream,
+    features: u64,
+    epoch: u64,
+    last_used: std::time::Instant,
+}
+
+const ORCH_POOL_IDLE_TTL: Duration = Duration::from_secs(60);
+
+static REMOTE_ORCH_CONN_POOL: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<krill_app_core::hosts::HostId, PooledOrchConn>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+pub(super) fn invalidate_remote_orch_connections(host: &krill_app_core::hosts::HostId) {
+    if let Ok(mut pool) = REMOTE_ORCH_CONN_POOL.lock() {
+        pool.remove(host);
+    }
+}
+
+fn checkout_pooled_orch_conn(target: &krill_app_core::hosts::HostTarget) -> Option<PooledOrchConn> {
+    let mut pool = REMOTE_ORCH_CONN_POOL.lock().ok()?;
+    let conn = pool.remove(target.host())?;
+    if conn.epoch != target.transport_epoch() || conn.last_used.elapsed() > ORCH_POOL_IDLE_TTL {
+        return None;
+    }
+    Some(conn)
+}
+
+fn return_pooled_orch_conn(
     target: &krill_app_core::hosts::HostTarget,
-    prev_generation: Option<(u64, u32)>,
-) -> std::io::Result<RemoteOrchFetch> {
-    use krill_proto::control::{FEAT_CONTROL, Reply, Request};
-    use krill_proto::orchestration::{FEAT_ORCH_SNAPSHOT_PAGE, OrchAction, OrchResponse};
-    use krill_proto::screen::Msg as _;
-    use std::io::Write as _;
+    stream: krill_proto::os::net::UnixStream,
+    features: u64,
+    epoch: u64,
+) {
+    if !target.is_current() || epoch != target.transport_epoch() {
+        return;
+    }
+    if let Ok(mut pool) = REMOTE_ORCH_CONN_POOL.lock() {
+        pool.insert(
+            target.host().clone(),
+            PooledOrchConn {
+                stream,
+                features,
+                epoch,
+                last_used: std::time::Instant::now(),
+            },
+        );
+    }
+}
+
+fn connect_remote_orch_stream(
+    target: &krill_app_core::hosts::HostTarget,
+) -> std::io::Result<(krill_proto::os::net::UnixStream, u64, u64)> {
+    use krill_proto::control::FEAT_CONTROL;
 
     let hello = daemon::client_hello(ClientRole::App, "krill-app-orch");
-    let mut conn = target.connect(&hello).map_err(std::io::Error::other)?;
+    let (conn, epoch) = target
+        .connect_with_epoch(&hello)
+        .map_err(std::io::Error::other)?;
     if conn.negotiated.features & FEAT_CONTROL == 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
@@ -12843,14 +13032,25 @@ fn fetch_remote_orchestration_snapshot(
     let timeout = Duration::from_secs(2);
     conn.stream.set_read_timeout(Some(timeout))?;
     conn.stream.set_write_timeout(Some(timeout))?;
+    Ok((conn.stream, conn.negotiated.features, epoch))
+}
+
+fn exchange_remote_orch_snapshot(
+    stream: &mut krill_proto::os::net::UnixStream,
+    features: u64,
+    prev_generation: Option<(u64, u32)>,
+) -> std::io::Result<RemoteOrchFetch> {
+    use krill_proto::control::{Reply, Request};
+    use krill_proto::orchestration::{FEAT_ORCH_SNAPSHOT_PAGE, OrchAction, OrchResponse};
+    use krill_proto::screen::Msg as _;
+    use std::io::Write as _;
 
     let mut request = |action: &OrchAction| -> std::io::Result<OrchResponse> {
         let encoded = Request::Orchestration(action.clone())
             .encode()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
-        conn.stream.write_all(&encoded)?;
-        let (kind, body) =
-            ipc::read_frame(&mut conn.stream)?.ok_or(std::io::ErrorKind::UnexpectedEof)?;
+        stream.write_all(&encoded)?;
+        let (kind, body) = ipc::read_frame(stream)?.ok_or(std::io::ErrorKind::UnexpectedEof)?;
         match Reply::decode(kind, &body)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?
         {
@@ -12863,7 +13063,7 @@ fn fetch_remote_orchestration_snapshot(
         }
     };
 
-    if conn.negotiated.features & FEAT_ORCH_SNAPSHOT_PAGE != 0 {
+    if features & FEAT_ORCH_SNAPSHOT_PAGE != 0 {
         return fetch_orch_pages(prev_generation, request);
     }
 
@@ -12879,6 +13079,66 @@ fn fetch_remote_orchestration_snapshot(
             std::io::ErrorKind::InvalidData,
             "unexpected orchestration snapshot reply",
         )),
+    }
+}
+
+fn fetch_remote_orchestration_snapshot(
+    target: &krill_app_core::hosts::HostTarget,
+    prev_generation: Option<(u64, u32)>,
+) -> std::io::Result<RemoteOrchFetch> {
+    if !target.is_current() {
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
+    let (mut stream, mut features, mut epoch, mut from_pool) =
+        if let Some(pooled) = checkout_pooled_orch_conn(target) {
+            (pooled.stream, pooled.features, pooled.epoch, true)
+        } else {
+            let (stream, features, epoch) = connect_remote_orch_stream(target)?;
+            (stream, features, epoch, false)
+        };
+
+    let mut result = exchange_remote_orch_snapshot(&mut stream, features, prev_generation);
+    if let Err(ref err) = result
+        && from_pool
+        && target.is_current()
+        && matches!(
+            err.kind(),
+            std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::WouldBlock
+        )
+    {
+        drop(stream);
+        let (fresh_stream, fresh_features, fresh_epoch) = connect_remote_orch_stream(target)?;
+        stream = fresh_stream;
+        features = fresh_features;
+        epoch = fresh_epoch;
+        from_pool = false;
+        result = exchange_remote_orch_snapshot(&mut stream, features, prev_generation);
+    }
+
+    if !target.is_current() {
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
+    match result {
+        Ok(fetched) => {
+            target.record_outcome_for_epoch(epoch, true, None);
+            return_pooled_orch_conn(target, stream, features, epoch);
+            Ok(fetched)
+        }
+        Err(err) => {
+            if !from_pool
+                && err.kind() != std::io::ErrorKind::Unsupported
+                && err.kind() != std::io::ErrorKind::Interrupted
+                && err.kind() != std::io::ErrorKind::TimedOut
+            {
+                target.record_outcome_for_epoch(epoch, false, Some(&err));
+            }
+            Err(err)
+        }
     }
 }
 

@@ -13353,3 +13353,101 @@ fn space_history_scan_skips_reparse_or_symlink_and_cli_runner_uses_temp_dir() {
 
     fs::remove_dir_all(&d).ok();
 }
+
+#[gpui::test]
+fn settings_modal_and_mobile_page_trap_tab_focus_in_modal_focus_scope(
+    cx: &mut gpui::TestAppContext,
+) {
+    struct ModalHost {
+        outside_focus: gpui::FocusHandle,
+        settings: gpui::Entity<SettingsView>,
+    }
+
+    impl gpui::Render for ModalHost {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            gpui::div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(
+                    gpui::div()
+                        .id("outside-workspace-btn")
+                        .track_focus(&self.outside_focus)
+                        .tab_index(0)
+                        .child("outside"),
+                )
+                .child(gpui::div().flex_1().min_h_0().child(self.settings.clone()))
+        }
+    }
+
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+    });
+    let (host, vcx) = cx.add_window_view(|_, cx| {
+        let outside_focus = cx.focus_handle();
+        let settings = cx.new(SettingsView::new);
+        ModalHost {
+            outside_focus,
+            settings,
+        }
+    });
+    vcx.simulate_resize(gpui::size(px(1000.), px(720.)));
+    vcx.run_until_parked();
+
+    let (outside_focus, settings_focus) = vcx.update(|_, cx| {
+        let h = host.read(cx);
+        (h.outside_focus.clone(), h.settings.read(cx).focus_handle())
+    });
+    vcx.update(|window, cx| window.focus(&settings_focus, cx));
+    vcx.run_until_parked();
+
+    for _ in 0..8 {
+        vcx.simulate_keystrokes("tab");
+        vcx.run_until_parked();
+        let escaped = vcx.update(|window, cx| {
+            outside_focus.is_focused(window) || !settings_focus.contains_focused(window, cx)
+        });
+        assert!(
+            !escaped,
+            "Tab must stay trapped inside Settings modal_focus_scope"
+        );
+    }
+
+    // Also verify Mobile pairing page traps Tab inside modal_focus_scope.
+    vcx.update(|_, cx| {
+        let settings = host.read(cx).settings.clone();
+        settings.update(cx, |s, cx| s.set_mobile_page(true, cx));
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| window.focus(&settings_focus, cx));
+    vcx.run_until_parked();
+    for _ in 0..6 {
+        vcx.simulate_keystrokes("tab");
+        vcx.run_until_parked();
+        let escaped = vcx.update(|window, cx| {
+            outside_focus.is_focused(window) || !settings_focus.contains_focused(window, cx)
+        });
+        assert!(
+            !escaped,
+            "Tab must stay trapped inside Mobile modal_focus_scope"
+        );
+    }
+}
+
+#[test]
+fn persist_settings_io_error_returns_typed_io_variant() {
+    let dir = std::env::temp_dir().join(format!("krill-settings-io-err-{}", std::process::id()));
+    fs::remove_dir_all(&dir).ok();
+    fs::create_dir_all(dir.join(SETTINGS_FILE)).unwrap();
+    let res = persist_settings_edit(&dir, |s| s.notifications = false);
+    assert!(
+        matches!(res, Err(PersistSettingsError::Io(_))),
+        "directory at settings.toml path must return PersistSettingsError::Io, got {res:?}"
+    );
+    fs::remove_dir_all(&dir).ok();
+}

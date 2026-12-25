@@ -1663,62 +1663,68 @@ impl SettingsView {
         });
         let sidebar_toggle = sidebar_toggle.tooltip(sidebar_toggle_tooltip);
 
-        div()
-            .id("mobile-page")
-            .debug_selector(|| "mobile-page".into())
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|_, ev: &gpui::KeyDownEvent, window, cx| {
-                if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() {
-                    cx.stop_propagation();
-                    super::close_settings_page_for(Some(cx.entity_id()), window, cx);
-                }
-            }))
-            .size_full()
-            .relative()
-            .overflow_y_scroll()
-            .bg(p.background)
-            .text_color(p.foreground)
-            .font_family(crate::ui::FONT_UI)
-            .text_size(crate::ui::TEXT_MD)
-            .child(
-                div()
-                    .min_h_full()
-                    .px(crate::ui::SPACE_4)
-                    .pt_12()
-                    .pb_8()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_center()
-                    .gap_x(px(40.))
-                    .gap_y_8()
-                    .child(card)
-                    .child(phone),
-            )
-            .child(
-                div()
-                    .id("mobile-page-toolbar")
-                    .debug_selector(|| "mobile-page-toolbar".into())
-                    .absolute()
-                    .top_3()
-                    .right_3()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(sidebar_toggle)
-                    .child(
-                        Button::new("mobile-page-close")
-                            .icon(IconName::Close)
-                            .ghost()
-                            .small()
-                            .tooltip(text::PAGE_CLOSE.get())
-                            .accessibility_label(text::PAGE_CLOSE.get())
-                            .debug_selector(|| "mobile-page-close".into())
-                            .on_click(cx.listener(|_, _, window, cx| {
-                                super::close_settings_page_for(Some(cx.entity_id()), window, cx);
-                            })),
-                    ),
-            )
+        crate::ui::modal_focus_scope(
+            div()
+                .id("mobile-page")
+                .debug_selector(|| "mobile-page".into())
+                .on_key_down(cx.listener(|_, ev: &gpui::KeyDownEvent, window, cx| {
+                    if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() {
+                        cx.stop_propagation();
+                        super::close_settings_page_for(Some(cx.entity_id()), window, cx);
+                    }
+                }))
+                .size_full()
+                .relative()
+                .overflow_y_scroll()
+                .bg(p.background)
+                .text_color(p.foreground)
+                .font_family(crate::ui::FONT_UI)
+                .text_size(crate::ui::TEXT_MD)
+                .child(
+                    div()
+                        .min_h_full()
+                        .px(crate::ui::SPACE_4)
+                        .pt_12()
+                        .pb_8()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_center()
+                        .gap_x(px(40.))
+                        .gap_y_8()
+                        .child(card)
+                        .child(phone),
+                )
+                .child(
+                    div()
+                        .id("mobile-page-toolbar")
+                        .debug_selector(|| "mobile-page-toolbar".into())
+                        .absolute()
+                        .top_3()
+                        .right_3()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(sidebar_toggle)
+                        .child(
+                            Button::new("mobile-page-close")
+                                .icon(IconName::Close)
+                                .ghost()
+                                .small()
+                                .tooltip(text::PAGE_CLOSE.get())
+                                .accessibility_label(text::PAGE_CLOSE.get())
+                                .debug_selector(|| "mobile-page-close".into())
+                                .on_click(cx.listener(|_, _, window, cx| {
+                                    super::close_settings_page_for(
+                                        Some(cx.entity_id()),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                ),
+            &self.focus,
+        )
     }
 }
 

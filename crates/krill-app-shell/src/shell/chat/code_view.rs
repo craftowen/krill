@@ -104,8 +104,14 @@ impl IntoElement for SelectableHighlightedText {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct SelectableTextState {
+    handle: TextSelectionHandle,
+    last_selected_text: Option<String>,
+}
+
 impl Element for SelectableHighlightedText {
-    type RequestLayoutState = TextSelectionHandle;
+    type RequestLayoutState = SelectableTextState;
     type PrepaintState = Hitbox;
 
     fn id(&self) -> Option<ElementId> {
@@ -123,19 +129,24 @@ impl Element for SelectableHighlightedText {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let handle = if let Some(global_id) = global_id {
-            window.with_element_state(global_id, |retained: Option<TextSelectionHandle>, _| {
-                let handle =
-                    retained.unwrap_or_else(|| TextSelectionHandle::new(self.text.clone(), cx));
-                (handle.clone(), handle)
+        let state = if let Some(global_id) = global_id {
+            window.with_element_state(global_id, |retained: Option<SelectableTextState>, _| {
+                let state = retained.unwrap_or_else(|| SelectableTextState {
+                    handle: TextSelectionHandle::new(self.text.clone(), cx),
+                    last_selected_text: None,
+                });
+                (state.clone(), state)
             })
         } else {
-            TextSelectionHandle::new(self.text.clone(), cx)
+            SelectableTextState {
+                handle: TextSelectionHandle::new(self.text.clone(), cx),
+                last_selected_text: None,
+            }
         };
         let (layout_id, ()) = self
             .styled_text
             .request_layout(global_id, inspector_id, window, cx);
-        (layout_id, handle)
+        (layout_id, state)
     }
 
     fn prepaint(
@@ -143,7 +154,7 @@ impl Element for SelectableHighlightedText {
         global_id: Option<&GlobalElementId>,
         inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        handle: &mut Self::RequestLayoutState,
+        state: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
@@ -152,8 +163,8 @@ impl Element for SelectableHighlightedText {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         let registration = TextSelectionRegistration::new(hitbox.clone(), bounds)
             .with_text_bounds(vec![bounds])
-            .with_rendered_element(handle, window, cx);
-        handle.register(registration, window, cx);
+            .with_rendered_element(&state.handle, window, cx);
+        state.handle.register(registration, window, cx);
         hitbox
     }
 
@@ -162,14 +173,14 @@ impl Element for SelectableHighlightedText {
         global_id: Option<&GlobalElementId>,
         inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        handle: &mut Self::RequestLayoutState,
+        state: &mut Self::RequestLayoutState,
         _: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
         let layout = self.styled_text.layout().clone();
-        let selected_text_before = TextSelection::selected_text(window, cx);
-        let projection = handle.update_runs(
+        let has_selection = TextSelection::has_selection(window, cx);
+        let projection = state.handle.update_runs(
             &[TextSelectionRun::new(
                 self.text.clone(),
                 layout.clone(),
@@ -177,8 +188,27 @@ impl Element for SelectableHighlightedText {
             )],
             cx,
         );
-        if selected_text_before != TextSelection::selected_text(window, cx) {
-            window.refresh();
+        let has_projected_ranges = projection.ranges().iter().any(Option::is_some);
+        if has_selection || has_projected_ranges {
+            let selected_after = TextSelection::selected_text(window, cx);
+            if state.last_selected_text.as_deref() != Some(selected_after.as_str()) {
+                state.last_selected_text = Some(selected_after);
+                if let Some(global_id) = global_id {
+                    let updated = state.clone();
+                    window.with_element_state(global_id, |_: Option<SelectableTextState>, _| {
+                        ((), updated)
+                    });
+                }
+                window.refresh();
+            }
+        } else if state.last_selected_text.is_some() {
+            state.last_selected_text = None;
+            if let Some(global_id) = global_id {
+                let updated = state.clone();
+                window.with_element_state(global_id, |_: Option<SelectableTextState>, _| {
+                    ((), updated)
+                });
+            }
         }
         for range in projection.ranges().iter().flatten().cloned() {
             Self::paint_selection(&layout, range, self.selection_color, window);

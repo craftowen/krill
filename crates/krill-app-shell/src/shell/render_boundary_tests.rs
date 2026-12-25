@@ -1995,3 +1995,336 @@ fn bot_panel_chat_rename_blur_clears_input_and_updates_right_panel_view(cx: &mut
         "stale bot-panel-chat-rename input must not remain in RightPanelView after blur"
     );
 }
+
+#[gpui::test]
+fn chrome_sync_skips_hidden_tabs_and_collapsed_right_panel(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, state_path("render-boundary-hidden-tabs"));
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+
+    let pane_tab0 = layout_of(&view, cx).active_tab().focused;
+    // Open 4 more tabs so 4 tabs are hidden while tab 4 is active.
+    let mut hidden_panes = vec![pane_tab0];
+    for _ in 0..4 {
+        cx.update(|_, cx| {
+            view.update(cx, |s, cx| {
+                s.new_tab_on_launch_host(cx);
+            });
+        });
+        cx.run_until_parked();
+        hidden_panes.push(layout_of(&view, cx).active_tab().focused);
+    }
+    let active_pane = hidden_panes.pop().unwrap();
+    // Collapse right panel.
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.panel_collapsed = true;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let (active_before, hidden_before, right_before) = cx.update(|_, cx| {
+        let s = view.read(cx);
+        let hidden: Vec<usize> = hidden_panes
+            .iter()
+            .map(|&p| pane_view_renders(s, p, cx))
+            .collect();
+        (
+            pane_view_renders(s, active_pane, cx),
+            hidden,
+            s.right_panel_view.read(cx).renders,
+        )
+    });
+
+    for _ in 0..6 {
+        cx.update(|_, cx| {
+            view.update(cx, |_, cx| cx.notify());
+        });
+        cx.run_until_parked();
+    }
+
+    let (active_after, hidden_after, right_after) = cx.update(|_, cx| {
+        let s = view.read(cx);
+        let hidden: Vec<usize> = hidden_panes
+            .iter()
+            .map(|&p| pane_view_renders(s, p, cx))
+            .collect();
+        (
+            pane_view_renders(s, active_pane, cx),
+            hidden,
+            s.right_panel_view.read(cx).renders,
+        )
+    });
+
+    assert_eq!(
+        active_after - active_before,
+        6,
+        "visible active pane must receive all 6 Shell notifies"
+    );
+    for (idx, (before, after)) in hidden_before.iter().zip(hidden_after.iter()).enumerate() {
+        assert_eq!(
+            after - before,
+            0,
+            "hidden tab pane #{idx} must NOT re-render on Shell::notify (was 6 before)"
+        );
+    }
+    assert_eq!(
+        right_after - right_before,
+        0,
+        "collapsed right_panel_view must NOT re-render on Shell::notify (was 6 before)"
+    );
+}
+
+#[gpui::test]
+fn chat_composer_typing_notifies_shell_only_on_visual_transitions(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, state_path("render-boundary-chat-typing"));
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+
+    let pane = layout_of(&view, cx).active_tab().focused;
+    let session = SessionId(77);
+    let key = (krill_app_core::hosts::HostId::Local, session);
+    let input = cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.change(false, cx, |l| l.set_session(pane, session));
+            s.ensure_chat_input(key.clone(), window, cx)
+        })
+    });
+    cx.run_until_parked();
+
+    let renders_before = cx.update(|_, cx| view.read(cx).renders);
+    // Type 30 ordinary characters: only char #1 (empty -> non-empty) should notify Shell!
+    for ch in "abcdefghijklmnopqrstuvwxyz1234".chars() {
+        cx.update(|window, cx| {
+            input.update(cx, |st, cx| {
+                let mut next = st.value().to_string();
+                next.push(ch);
+                st.set_value(next, window, cx);
+            });
+        });
+        cx.run_until_parked();
+    }
+    let renders_after = cx.update(|_, cx| view.read(cx).renders);
+    let delta = renders_after - renders_before;
+    assert!(
+        delta <= 2,
+        "typing 30 chars must only notify Shell on empty->non-empty transition, not per char (delta={delta}, was >=30)"
+    );
+}
+
+#[gpui::test]
+fn group_chat_virtualizes_200_messages_and_prunes_closed_rooms(cx: &mut TestAppContext) {
+    use krill_proto::bots::{
+        BotGroupChat, BotGroupMessage, BotGroupReplyAudience, BotGroupRoomView, BotId,
+    };
+
+    let (view, cx) = open(cx, state_path("render-boundary-group-chat-virt"));
+    cx.update(|window, _| window.activate_window());
+    cx.simulate_resize(gpui::size(px(1000.), px(640.)));
+    cx.run_until_parked();
+
+    let bot_a = BotId::new("bot-alpha").unwrap();
+    let key = super::bot_group_chat::GroupRoomKey {
+        host: krill_app_core::hosts::HostId::Local,
+        group_id: "grp-perf".into(),
+        thread_id: Some("main".into()),
+    };
+    let messages: Vec<BotGroupMessage> = (0..200)
+        .map(|i| BotGroupMessage {
+            message_id: format!("m-{i:03}"),
+            group_id: "grp-perf".into(),
+            thread_id: "main".into(),
+            sender_id: if i % 2 == 0 {
+                "owner".into()
+            } else {
+                bot_a.as_str().to_owned()
+            },
+            sender_name: if i % 2 == 0 {
+                "You".into()
+            } else {
+                "Alpha".into()
+            },
+            body: format!("Message body number {i} with **markdown** content"),
+            mentions: Vec::new(),
+            created_at_ms: 1_700_000_000_000 + u64::try_from(i).unwrap() * 1_000,
+            in_progress: false,
+        })
+        .collect();
+    let room_view = BotGroupRoomView {
+        group: BotGroupChat {
+            id: "grp-perf".into(),
+            name: "Perf Group".into(),
+            description: String::new(),
+            bot_ids: vec![bot_a],
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        },
+        reply_audience: BotGroupReplyAudience::All,
+        threads: Vec::new(),
+        active_thread_id: Some("main".into()),
+        messages,
+        has_earlier: false,
+        active_turns: Vec::new(),
+    };
+
+    let group_pane = cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            let p = s.layout.active_tab().focused;
+            s.change(false, cx, |l| {
+                l.set_group_pane(
+                    p,
+                    Some(krill_app_core::layout::GroupPaneTarget {
+                        group_id: "grp-perf".into(),
+                        thread_id: Some("main".into()),
+                    }),
+                );
+            });
+            let entry = s.bot_ui.group_chat.rooms.entry(key.clone()).or_default();
+            entry.room = Some(room_view);
+            cx.notify();
+            p
+        })
+    });
+    cx.run_until_parked();
+
+    let (total_rows, rendered_rows) = cx.update(|_, cx| {
+        let room = &view.read(cx).bot_ui.group_chat.rooms[&key];
+        (room.timeline.rows.len(), room.timeline.rendered_rows.get())
+    });
+    assert_eq!(total_rows, 200);
+    assert!(
+        rendered_rows > 0 && rendered_rows < 40,
+        "200-message group chat must virtualize via gpui::list (rendered={rendered_rows}, was 200)"
+    );
+
+    // Verify P1 #3: closing the group tab prunes its RoomState (and composer subscription).
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.new_tab_on_launch_host(cx);
+            s.close_matching_panes(vec![group_pane], cx);
+        });
+    });
+    cx.run_until_parked();
+    let remaining = cx.update(|_, cx| view.read(cx).bot_ui.group_chat.rooms.contains_key(&key));
+    assert!(
+        !remaining,
+        "closed group chat pane must prune its RoomState and composer subscription"
+    );
+}
+
+#[gpui::test]
+fn bots_section_memo_cache_bot_state_unsupported_and_auth_scan(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, state_path("render-boundary-bots-cache-and-auth"));
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+
+    // 1. Zero-alloc ASCII case-insensitive auth prompt scan.
+    let make_row = |text: &str| -> Vec<Cell> {
+        text.chars()
+            .map(|ch| Cell {
+                ch,
+                ..Cell::default()
+            })
+            .collect()
+    };
+    assert!(Shell::screen_row_contains_ascii_icase(
+        &make_row("  Please Sign In With ChatGPT to continue  "),
+        b"sign in with chatgpt"
+    ));
+    assert!(!Shell::screen_row_contains_ascii_icase(
+        &make_row("Ready for next prompt"),
+        b"sign in with chatgpt"
+    ));
+
+    // 2. P1 #1: `bot_state_unsupported` must clear on local reconnect (`Link::Down -> Link::Up`).
+    let local = krill_app_core::hosts::HostId::Local;
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.chat.bot_state_unsupported.insert(local.clone());
+            s.set_link(super::Link::Down, cx);
+            assert!(s.chat.bot_state_unsupported.contains(&local));
+            s.set_link(super::Link::Up, cx);
+            assert!(
+                !s.chat.bot_state_unsupported.contains(&local),
+                "reconnecting local daemon must clear bot_state_unsupported"
+            );
+        });
+    });
+
+    // 3. Perf #5: Bots section memoization avoids recomputation across unrelated Shell notifies.
+    let bot_id = krill_proto::bots::BotId::new("bot-memo-1").unwrap();
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            let cfg =
+                krill_proto::bots::BotConfig::new(bot_id.clone(), "MemoBot", "agy", 1).unwrap();
+            let row = krill_bots_ui::bots::rpc::sidebar_snapshot(&[cfg], &[], &[], &[])
+                .bots
+                .remove(0);
+            s.sidebar_bots.push(row);
+            s.bot_ui.loaded = true;
+            s.bot_ui.section_cache_computations.set(0);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let after_first = cx.update(|_, cx| view.read(cx).bot_ui.section_cache_computations.get());
+    assert_eq!(after_first, 1);
+
+    for _ in 0..5 {
+        cx.update(|_, cx| {
+            view.update(cx, |_, cx| cx.notify());
+        });
+        cx.run_until_parked();
+    }
+    let after_five = cx.update(|_, cx| view.read(cx).bot_ui.section_cache_computations.get());
+    assert_eq!(
+        after_five, 1,
+        "5 unrelated Shell renders must hit bots section memo cache (computations stayed at 1, was 6)"
+    );
+}
+
+#[gpui::test]
+fn empty_workspace_keyboard_and_narrow_tabbar_badge_bounded(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, state_path("render-boundary-empty-ws-narrow"));
+    cx.update(|window, _| window.activate_window());
+    cx.simulate_resize(gpui::size(px(720.), px(420.)));
+    cx.run_until_parked();
+
+    // Close all tabs and bind a very long active project workspace path.
+    let long_ws = std::path::PathBuf::from(format!(
+        "/tmp/{}",
+        "very-long-workspace-project-name-for-overflow-check".repeat(3)
+    ));
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            let panes: Vec<_> = (0..s.layout.tabs().len())
+                .flat_map(|i| s.layout.tab_panes(i))
+                .collect();
+            s.close_matching_panes(panes, cx);
+            s.active_workspace = Some(super::workspaces::Workspace {
+                host: krill_app_core::hosts::HostId::Local,
+                folder: long_ws.clone(),
+            });
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // Empty workspace renders inside narrow/short window with bounded tabbar badge.
+    let badge = cx
+        .debug_bounds("empty-tabbar-workspace")
+        .expect("empty-tabbar-workspace badge must render");
+    assert!(
+        f32::from(badge.size.width) <= 261.0,
+        "empty-tabbar-workspace badge width {} must be capped <= 260px so trailing chrome stays visible",
+        f32::from(badge.size.width)
+    );
+    let new_term = cx
+        .debug_bounds("empty-new-terminal")
+        .expect("empty-new-terminal action row must render");
+    assert!(
+        f32::from(new_term.right()) <= 720.0,
+        "empty-new-terminal must stay inside 720px viewport"
+    );
+}

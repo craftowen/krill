@@ -610,7 +610,11 @@ impl Shell {
         self.host_targets.contains_key(host)
     }
 
-    fn is_remote_host_live(&self, host: &krill_app_core::hosts::HostId, cx: &App) -> bool {
+    pub(super) fn is_remote_host_live(
+        &self,
+        host: &krill_app_core::hosts::HostId,
+        cx: &App,
+    ) -> bool {
         let Some(remote_id) = host.remote_id() else {
             return self.link == Link::Up;
         };
@@ -976,6 +980,8 @@ impl Shell {
         // (`last_error.is_some()`) so flapping SSH hosts don't spin at the 2s base delay.
         // Recovery (`Ok(_)`) resets `consecutive_failures` to 0.
         for host in reconnected_hosts {
+            self.chat.bot_state_unsupported.remove(host);
+            super::invalidate_remote_orch_connections(host);
             if let Some(state) = self.bot_ui.hosts.get_mut(host) {
                 if state.last_error.is_none() {
                     state.consecutive_failures = 0;
@@ -1082,6 +1088,8 @@ impl Shell {
             }
             krill_bots_ui::bots::invalidate_host_connections(host);
             krill_app_core::agent_history::invalidate_host_connections(host);
+            super::invalidate_remote_orch_connections(host);
+            self.chat.bot_state_unsupported.remove(host);
         } else if epoch_changed {
             // Transport epoch bumps on failed RPCs (record_outcome(false)) as well as reconnects.
             // Drop stale pooled sockets without wiping active retry backoff, which would otherwise
@@ -1089,6 +1097,8 @@ impl Shell {
             state.transport_epoch = transport_epoch;
             krill_bots_ui::bots::invalidate_host_connections(host);
             krill_app_core::agent_history::invalidate_host_connections(host);
+            super::invalidate_remote_orch_connections(host);
+            self.chat.bot_state_unsupported.remove(host);
         }
 
         if !force {

@@ -222,10 +222,11 @@ pub fn refresh_async(cx: &mut App) {
                     cx.global_mut::<PluginState>().last_error = None;
                     apply_snapshot(snap, cx);
                 }
-                Ok(PluginRpcReply::Error { message, .. }) => {
+                Ok(PluginRpcReply::Error { code, message }) => {
+                    tracing::warn!(code = %code, message = %message, "plugin refresh RPC failed");
                     let s = cx.global_mut::<PluginState>();
                     s.busy = false;
-                    s.last_error = Some(message);
+                    s.last_error = Some(crate::i18n::cached_notice(&message));
                     cx.refresh_windows();
                 }
                 Ok(_) => {}
@@ -350,9 +351,10 @@ pub fn run_rpc_async(
                     cx.refresh_windows();
                 }
                 Ok(PluginRpcReply::Error { code, message }) => {
+                    tracing::warn!(code = %code, message = %message, "plugin RPC returned error");
                     let s = cx.global_mut::<PluginState>();
                     s.busy = false;
-                    s.last_error = Some(format!("{code}: {message}"));
+                    s.last_error = Some(crate::i18n::cached_notice(&message));
                     cx.refresh_windows();
                 }
                 Ok(_) => {
@@ -360,9 +362,11 @@ pub fn run_rpc_async(
                     cx.refresh_windows();
                 }
                 Err(e) => {
+                    tracing::warn!(error = %e, "plugin RPC transport failed");
                     let s = cx.global_mut::<PluginState>();
                     s.busy = false;
-                    s.last_error = Some(e.to_string());
+                    s.last_error =
+                        Some(crate::i18n::catalog::settings::IO_GENERIC.get().to_owned());
                     cx.refresh_windows();
                 }
             }

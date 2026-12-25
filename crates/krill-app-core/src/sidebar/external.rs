@@ -9,8 +9,46 @@ use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
+
+/// Cross-platform metadata stamp (`modified`, `len`, plus Unix `ino`/`ctime`) for cheap file caches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    /// Reads the current metadata stamp for `path`, or `None` if inaccessible/missing.
+    #[must_use]
+    pub fn of(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        Some(Self::from_metadata(&meta))
+    }
+
+    #[must_use]
+    pub fn from_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            ctime: meta.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
 
 use gpui::{Context, Div, Hsla, Stateful, div, prelude::*, px};
 use serde::Deserialize;
@@ -315,6 +353,19 @@ pub fn load_comments_from_sidebar_path(sidebar_path: Option<&Path>) -> BTreeMap<
         .unwrap_or_default()
 }
 
+/// 이미 로드된 `WorktreeStore`에서 워크트리별 코멘트를 추출한다(`worktree-comments.toml` 재파싱 방지).
+pub(super) fn comments_from_store(store: &Store) -> BTreeMap<PathBuf, String> {
+    store
+        .comments
+        .iter()
+        .filter_map(|(k, v)| {
+            let clean = sanitize(v);
+            (!clean.is_empty()).then(|| (PathBuf::from(k), clean))
+        })
+        .take(MAX_COMMENTS)
+        .collect()
+}
+
 /// 상태 디렉터리의 `worktree-comments.toml`에서 워크트리별 코멘트를 읽는다.
 pub fn load_comments(state_dir: &Path) -> BTreeMap<PathBuf, String> {
     let mut bytes = Vec::new();
@@ -333,15 +384,7 @@ pub fn load_comments(state_dir: &Path) -> BTreeMap<PathBuf, String> {
         return BTreeMap::new();
     };
     let store: Store = toml::from_str(text).unwrap_or_default();
-    store
-        .comments
-        .into_iter()
-        .filter_map(|(k, v)| {
-            let clean = sanitize(&v);
-            (!clean.is_empty()).then(|| (PathBuf::from(k), clean))
-        })
-        .take(MAX_COMMENTS)
-        .collect()
+    comments_from_store(&store)
 }
 
 /// 테스트·내부 호출에서 워크트리 코멘트를 상태 디렉터리에 기록한다.
@@ -729,7 +772,7 @@ fn write_projects_body(path: &Path, body: &str) -> io::Result<()> {
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct ImportedProjectsFile {
+pub(super) struct ImportedProjectsFile {
     #[serde(default)]
     projects: Vec<ImportedProject>,
     #[serde(default)]
@@ -801,8 +844,8 @@ struct ImportedWorktreeLineage {
 
 /// `<state_dir>/projects.toml`에 등록된 이관 프로젝트 경로 집합(OWE-900 자동 접힘 판정용).
 /// 보관·원격 프로젝트를 제외한 로컬 프로젝트의 다듬은 경로만 담는다.
-pub(super) fn imported_repo_paths(state_dir: &Path) -> BTreeSet<String> {
-    let Some(file) = load_imported_projects(state_dir) else {
+pub(super) fn imported_repo_paths_from(file: Option<&ImportedProjectsFile>) -> BTreeSet<String> {
+    let Some(file) = file else {
         return BTreeSet::new();
     };
     file.projects
@@ -813,7 +856,42 @@ pub(super) fn imported_repo_paths(state_dir: &Path) -> BTreeSet<String> {
         .collect()
 }
 
-fn load_imported_projects(state_dir: &Path) -> Option<ImportedProjectsFile> {
+type ProjectsCacheEntry = (Option<FileStamp>, Option<Arc<ImportedProjectsFile>>);
+
+static PROJECTS_FILE_CACHE: LazyLock<Mutex<BTreeMap<PathBuf, ProjectsCacheEntry>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+#[cfg(test)]
+pub(super) static IMPORTED_PROJECTS_PARSES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// `(mtime, len, ino/ctime)` 캐시를 거쳐 `<state_dir>/projects.toml`을 1회만 파싱한다.
+pub(super) fn load_imported_projects_cached(state_dir: &Path) -> Option<Arc<ImportedProjectsFile>> {
+    let path = state_dir.join(PROJECTS_FILE);
+    let stamp = FileStamp::of(&path);
+    if let Ok(guard) = PROJECTS_FILE_CACHE.lock()
+        && let Some((cached_stamp, cached_file)) = guard.get(&path)
+        && *cached_stamp == stamp
+    {
+        return cached_file.clone();
+    }
+    let parsed = load_imported_projects_uncached(state_dir).map(Arc::new);
+    // repair_projects_file_on_disk may have rewritten the file, so re-stat before caching.
+    let final_stamp = FileStamp::of(&path);
+    if let Ok(mut guard) = PROJECTS_FILE_CACHE.lock() {
+        if guard.len() >= 64 && !guard.contains_key(&path) {
+            guard.clear();
+        }
+        guard.insert(path, (final_stamp, parsed.clone()));
+    }
+    parsed
+}
+
+fn load_imported_projects(state_dir: &Path) -> Option<Arc<ImportedProjectsFile>> {
+    load_imported_projects_cached(state_dir)
+}
+
+fn load_imported_projects_uncached(state_dir: &Path) -> Option<ImportedProjectsFile> {
     let mut bytes = Vec::new();
     let file = fs::File::open(state_dir.join(PROJECTS_FILE)).ok()?;
     if file
@@ -825,6 +903,8 @@ fn load_imported_projects(state_dir: &Path) -> Option<ImportedProjectsFile> {
         return None;
     }
     let text = std::str::from_utf8(&bytes).ok()?;
+    #[cfg(test)]
+    IMPORTED_PROJECTS_PARSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut parsed: ImportedProjectsFile = toml::from_str(text).ok()?;
     if sanitize_imported_projects(&mut parsed) {
         repair_projects_file_on_disk(state_dir, text);
@@ -1074,7 +1154,16 @@ pub fn include_imported_projects(
     trees: &mut BTreeMap<PathBuf, Vec<PathBuf>>,
     meta: &mut super::Meta,
 ) {
-    let Some(file) = load_imported_projects(state_dir) else {
+    let file = load_imported_projects_cached(state_dir);
+    include_imported_projects_from(file.as_deref(), trees, meta);
+}
+
+pub(super) fn include_imported_projects_from(
+    file: Option<&ImportedProjectsFile>,
+    trees: &mut BTreeMap<PathBuf, Vec<PathBuf>>,
+    meta: &mut super::Meta,
+) {
+    let Some(file) = file else {
         return;
     };
     for proj in &file.projects {
@@ -1259,6 +1348,7 @@ pub(super) fn imported_entry<'a, T>(
 
 /// `<state_dir>/projects.toml` 표시 설정을 읽는다. 동등한 경로의 설정이 있으면
 /// 사용자가 해제한 핀·비운 이름도 그대로 보존한다(`OWE-767`).
+#[cfg(test)]
 pub(super) fn apply_imported_project_prefs(
     state_dir: &Path,
     prefs: &mut super::Preferences,
@@ -1266,7 +1356,18 @@ pub(super) fn apply_imported_project_prefs(
     issues: &mut BTreeMap<PathBuf, String>,
     statuses: &mut BTreeMap<PathBuf, krill_proto::orchestration::WorkspaceStatus>,
 ) {
-    let Some(file) = load_imported_projects(state_dir) else {
+    let file = load_imported_projects_cached(state_dir);
+    apply_imported_project_prefs_from(file.as_deref(), prefs, comments, issues, statuses);
+}
+
+pub(super) fn apply_imported_project_prefs_from(
+    file: Option<&ImportedProjectsFile>,
+    prefs: &mut super::Preferences,
+    comments: &mut BTreeMap<PathBuf, String>,
+    issues: &mut BTreeMap<PathBuf, String>,
+    statuses: &mut BTreeMap<PathBuf, krill_proto::orchestration::WorkspaceStatus>,
+) {
+    let Some(file) = file else {
         return;
     };
     for proj in &file.projects {
@@ -1530,8 +1631,19 @@ fn default_icon_cache_dir() -> Option<PathBuf> {
 }
 
 /// 사이드바에 표시할 프로젝트별(`repo_paths` + `folder_paths`) 표시 이름·배지 색·아이콘 맵을 계산한다.
+#[cfg(test)]
 pub(super) fn resolve_project_visuals(
     state_dir: Option<&Path>,
+    repo_paths: &[PathBuf],
+    folder_paths: &[PathBuf],
+) -> BTreeMap<PathBuf, ProjectVisualMeta> {
+    let file = state_dir.and_then(load_imported_projects_cached);
+    resolve_project_visuals_from(state_dir, file.as_deref(), repo_paths, folder_paths)
+}
+
+pub(super) fn resolve_project_visuals_from(
+    state_dir: Option<&Path>,
+    file: Option<&ImportedProjectsFile>,
     repo_paths: &[PathBuf],
     folder_paths: &[PathBuf],
 ) -> BTreeMap<PathBuf, ProjectVisualMeta> {
@@ -1540,10 +1652,8 @@ pub(super) fn resolve_project_visuals(
         .or_else(default_icon_cache_dir);
     let mut imported_map: BTreeMap<PathBuf, ImportedVisualEntry> = BTreeMap::new();
     let mut imported_by_key: BTreeMap<String, ImportedVisualEntry> = BTreeMap::new();
-    if let Some(dir) = state_dir
-        && let Some(file) = load_imported_projects(dir)
-    {
-        for proj in file.projects {
+    if let Some(file) = file {
+        for proj in &file.projects {
             if proj.archived || proj.path.trim().is_empty() {
                 continue;
             }
@@ -1563,7 +1673,7 @@ pub(super) fn resolve_project_visuals(
             let entry = ImportedVisualEntry {
                 display_name,
                 badge_color,
-                repo_icon: proj.repo_icon,
+                repo_icon: proj.repo_icon.clone(),
                 is_git,
             };
             let proj_key = super::basename(&key).to_lowercase();

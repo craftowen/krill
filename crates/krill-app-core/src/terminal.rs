@@ -59,7 +59,7 @@ pub fn font_size(window: &Window, cx: &App) -> Pixels {
 }
 
 /// Typography settings applied to terminal shaping and cell layout.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TerminalFontConfig {
     pub weight: u16,
     pub bold_weight: u16,
@@ -152,26 +152,88 @@ pub fn ligature_features(enabled: bool) -> FontFeatures {
     ]))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CellMetricsKey {
+    family: SharedString,
+    font_size_bits: u32,
+    font_cfg: TerminalFontConfig,
+    line_height_bits: u32,
+    cell_width_bits: u32,
+}
+
+const CELL_METRICS_CACHE_CAP: usize = 8;
+
+#[derive(Default)]
+struct CellMetricsCache {
+    entries: Vec<(CellMetricsKey, CellMetrics)>,
+    #[cfg(test)]
+    computations: usize,
+}
+
+impl CellMetricsCache {
+    fn get_or_compute(
+        &mut self,
+        key: CellMetricsKey,
+        compute: impl FnOnce() -> CellMetrics,
+    ) -> CellMetrics {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            let entry = self.entries.remove(pos);
+            let metrics = entry.1;
+            self.entries.push(entry);
+            return metrics;
+        }
+        #[cfg(test)]
+        {
+            self.computations = self.computations.saturating_add(1);
+        }
+        let metrics = compute();
+        if self.entries.len() >= CELL_METRICS_CACHE_CAP {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, metrics));
+        metrics
+    }
+}
+
+thread_local! {
+    static CELL_METRICS_CACHE: RefCell<CellMetricsCache> = RefCell::new(CellMetricsCache::default());
+}
+
 /// 칸 크기와 가로 글리프 가운데 정렬 오프셋.
+/// `(family, font_size_bits, font_cfg, line_height_bits, cell_width_bits)` 키로 캐시해
+/// 렌더·레이아웃·페인트 프레임마다 CoreText `resolve_font`/`advance`/`ascent`/`descent` 반복 호출을 없앤다.
 pub fn cell_metrics(window: &Window, cx: &App) -> CellMetrics {
     let font_size = font_size(window, cx);
-    let text = window.text_system();
     let family = crate::settings::terminal_font_family(cx);
     let font_cfg = TerminalFontConfig::from_settings(cx);
-    let id = text.resolve_font(&term_font(&family, false, false, font_cfg));
-    let face_width = text
-        .advance(id, font_size, 'm')
-        .map_or(font_size * 0.6, |s| s.width);
-    let ascent = text.ascent(id, font_size);
-    let descent = text.descent(id, font_size);
-    compute_cell_metrics(
-        font_size,
-        face_width,
-        ascent,
-        descent,
-        crate::settings::terminal_line_height(cx),
-        crate::settings::terminal_cell_width(cx),
-    )
+    let line_height = crate::settings::terminal_line_height(cx);
+    let cell_width = crate::settings::terminal_cell_width(cx);
+    let key = CellMetricsKey {
+        family: family.clone(),
+        font_size_bits: f32::from(font_size).to_bits(),
+        font_cfg,
+        line_height_bits: line_height.to_bits(),
+        cell_width_bits: cell_width.to_bits(),
+    };
+    CELL_METRICS_CACHE.with(|cache| {
+        cache.borrow_mut().get_or_compute(key, || {
+            let text = window.text_system();
+            let id = text.resolve_font(&term_font(&family, false, false, font_cfg));
+            let face_width = text
+                .advance(id, font_size, 'm')
+                .map_or(font_size * 0.6, |s| s.width);
+            let ascent = text.ascent(id, font_size);
+            let descent = text.descent(id, font_size);
+            compute_cell_metrics(
+                font_size,
+                face_width,
+                ascent,
+                descent,
+                line_height,
+                cell_width,
+            )
+        })
+    })
 }
 
 /// 칸 크기: 'm' 폭 × 셀 폭 배율, 글꼴 메트릭(ascent + |descent|) × 줄 높이 배율.
@@ -1864,5 +1926,41 @@ mod shape_cache_tests {
             el.prediction = Some(overlay.clone());
             el
         });
+    }
+
+    #[test]
+    fn cell_metrics_cache_reuses_entries_across_thousand_calls() {
+        let mut cache = CellMetricsCache::default();
+        let base_key = CellMetricsKey {
+            family: SharedString::from("Menlo"),
+            font_size_bits: 14.0_f32.to_bits(),
+            font_cfg: TerminalFontConfig {
+                weight: 400,
+                bold_weight: 700,
+                ligatures: false,
+            },
+            line_height_bits: 1.2_f32.to_bits(),
+            cell_width_bits: 1.0_f32.to_bits(),
+        };
+        let expected = compute_cell_metrics(px(14.), px(8.4), px(11.0), px(-3.0), 1.2, 1.0);
+        for _ in 0..1_000 {
+            let m = cache.get_or_compute(base_key.clone(), || expected);
+            assert_eq!(m, expected);
+        }
+        assert_eq!(
+            cache.computations, 1,
+            "1,000 cell_metrics lookups with identical key must compute once (99.9% cache hit)"
+        );
+
+        let zoomed_key = CellMetricsKey {
+            font_size_bits: 16.0_f32.to_bits(),
+            ..base_key.clone()
+        };
+        let zoomed = compute_cell_metrics(px(16.), px(9.6), px(12.5), px(-3.5), 1.2, 1.0);
+        assert_eq!(cache.get_or_compute(zoomed_key, || zoomed), zoomed);
+        assert_eq!(cache.computations, 2);
+        // Original entry still hits LRU cache.
+        assert_eq!(cache.get_or_compute(base_key, || expected), expected);
+        assert_eq!(cache.computations, 2);
     }
 }
