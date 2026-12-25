@@ -29,13 +29,8 @@ pub const WORKSPACE_CLEANUP_REPORT_ROW_LIMIT: usize = 200;
 pub const WORKSPACE_CLEANUP_ROW_IGNORED_FILE_LIMIT: usize = 3;
 
 /// Canonical rule keys in evaluation order.
-pub const WORKSPACE_CLEANUP_RULE_KEYS: [&str; 5] = [
-    "merged",
-    "unchanged",
-    "inactive",
-    "automation_runs",
-    "orchestration_workers",
-];
+pub const WORKSPACE_CLEANUP_RULE_KEYS: [&str; 4] =
+    ["merged", "unchanged", "inactive", "orchestration_workers"];
 
 /// Local file protection policy.
 ///
@@ -179,8 +174,6 @@ pub struct WorkspaceCleanupPolicy {
     pub merged: CleanupRule,
     pub unchanged: CleanupRule,
     pub inactive: CleanupRule,
-    #[serde(alias = "automationRuns")]
-    pub automation_runs: CleanupRule,
     #[serde(alias = "orchestrationWorkers")]
     pub orchestration_workers: CleanupRule,
 }
@@ -196,7 +189,6 @@ impl Default for WorkspaceCleanupPolicy {
                 WORKSPACE_CLEANUP_INACTIVE_DEFAULT_DAYS,
                 CleanupInactiveAction::Archive,
             ),
-            automation_runs: CleanupRule::toggle(false),
             orchestration_workers: CleanupRule::toggle(false),
         }
     }
@@ -209,7 +201,6 @@ impl WorkspaceCleanupPolicy {
         self.merged.enabled
             || self.unchanged.enabled
             || self.inactive.enabled
-            || self.automation_runs.enabled
             || self.orchestration_workers.enabled
     }
 
@@ -230,7 +221,6 @@ impl WorkspaceCleanupPolicy {
                     .effective_after_days(WORKSPACE_CLEANUP_INACTIVE_DEFAULT_DAYS),
                 self.inactive.effective_inactive_action(),
             ),
-            automation_runs: CleanupRule::toggle(self.automation_runs.enabled),
             orchestration_workers: CleanupRule::toggle(self.orchestration_workers.enabled),
         }
     }
@@ -242,7 +232,6 @@ impl WorkspaceCleanupPolicy {
         norm.merged.enabled = false;
         norm.unchanged.enabled = false;
         norm.inactive.enabled = false;
-        norm.automation_runs.enabled = false;
         norm.orchestration_workers.enabled = false;
         norm
     }
@@ -314,7 +303,6 @@ pub enum CleanupRuleReason {
     Merged,
     Unchanged,
     Inactive,
-    AutomationRun,
     OrchestrationWorker,
 }
 
@@ -325,7 +313,6 @@ impl CleanupRuleReason {
             Self::Merged => "merged",
             Self::Unchanged => "no changes",
             Self::Inactive => "inactive",
-            Self::AutomationRun => "finished automation run",
             Self::OrchestrationWorker => "released orchestration worker",
         }
     }
@@ -537,7 +524,6 @@ pub struct WorktreePolicyFacts {
     pub has_untrusted_archive_script: bool,
     pub is_merged: bool,
     pub is_unchanged_from_base: bool,
-    pub is_finished_automation_run: bool,
     /// Only a Krill-created child worktree (recorded lineage, never the main worktree) whose
     /// dispatches are all released. Compute it with [`OrchestrationWorktreeUse`].
     pub is_released_orchestration_worker: bool,
@@ -637,8 +623,6 @@ pub fn evaluate_worktree_policy(
 
     if policy.merged.enabled && facts.is_merged {
         matched = Some((CleanupAction::Delete, CleanupRuleReason::Merged));
-    } else if policy.automation_runs.enabled && facts.is_finished_automation_run {
-        matched = Some((CleanupAction::Delete, CleanupRuleReason::AutomationRun));
     } else if policy.orchestration_workers.enabled && facts.is_released_orchestration_worker {
         matched = Some((
             CleanupAction::Delete,
@@ -1008,7 +992,6 @@ mod tests {
                 after_days: Some(99_999),
                 action: Some(CleanupInactiveAction::Delete),
             },
-            automation_runs: CleanupRule::toggle(false),
             orchestration_workers: CleanupRule::toggle(true),
         };
         let norm = raw.normalize();
@@ -1018,6 +1001,13 @@ mod tests {
         let encoded = toml::to_string(&norm).unwrap();
         let decoded: WorkspaceCleanupPolicy = toml::from_str(&encoded).unwrap();
         assert_eq!(decoded, norm);
+
+        // Settings written before the never-matching automation rule was removed still load.
+        let old = format!("{encoded}\n[automation_runs]\nenabled = true\n");
+        assert_eq!(
+            toml::from_str::<WorkspaceCleanupPolicy>(&old).unwrap(),
+            norm
+        );
     }
 
     #[test]

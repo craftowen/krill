@@ -1144,29 +1144,6 @@ impl SettingsView {
                     ),
             );
 
-        let automations_row = crate::ui::group_row()
-            .child(search_focus.label(
-                p,
-                text::CLEANUP_POLICY_AUTOMATIONS.get(),
-                text::CLEANUP_POLICY_AUTOMATIONS_DESC.get(),
-            ))
-            .child(
-                layout::controls().child(
-                    layout::switch(
-                        p,
-                        "cleanup-policy-automations",
-                        policy.automation_runs.enabled,
-                        false,
-                        move |next, _, cx| {
-                            super::edit(cx, move |s| {
-                                s.workspace_cleanup_policy.automation_runs.enabled = next;
-                            });
-                        },
-                    )
-                    .aria_label(text::CLEANUP_POLICY_AUTOMATIONS.get()),
-                ),
-            );
-
         let workers_row = crate::ui::group_row()
             .child(search_focus.label(
                 p,
@@ -1212,7 +1189,6 @@ impl SettingsView {
                     merged_row,
                     unchanged_row,
                     inactive_row,
-                    automations_row,
                     workers_row,
                 ],
             ))
