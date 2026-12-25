@@ -21,6 +21,12 @@ const MIN_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_INTERVAL: Duration = Duration::from_secs(60);
 const CHAT_DEBOUNCE: Duration = Duration::from_millis(80);
 const CHAT_FALLBACK_TICK: Duration = Duration::from_secs(1);
+const CHAT_WATCHED_FALLBACK_TICK: Duration = Duration::from_secs(5);
+
+fn is_bot_journal_db_path(path: Option<&Path>) -> bool {
+    path.and_then(Path::file_name)
+        .is_some_and(|name| name == "bot-chats.db")
+}
 
 type Sink = Box<dyn Fn(&[u8]) -> io::Result<()> + Send + Sync>;
 
@@ -38,8 +44,19 @@ struct ChatSub {
     last_notify: Option<Instant>,
     next_tick: Instant,
     watcher: Option<RecommendedWatcher>,
+    push_driven: bool,
     stale_notified_offset: Option<u64>,
     live_state_fp: Option<u64>,
+}
+
+impl ChatSub {
+    fn fallback_tick(&self) -> Duration {
+        if self.watcher.is_some() || self.push_driven {
+            CHAT_WATCHED_FALLBACK_TICK
+        } else {
+            CHAT_FALLBACK_TICK
+        }
+    }
 }
 
 /// 연결 하나의 피드. 스레드는 첫 구독 때만 만들고 연결이 끝나면 `stop`이 멈추고 회수한다.
@@ -84,6 +101,11 @@ fn watch_chat_target(
     weak_feed: Weak<Feed>,
 ) -> Option<RecommendedWatcher> {
     let path = watch_path?;
+    // Bot journal sessions wake per-SessionId via `notify_chat_session`; watching
+    // `<state_dir>/bots/` would wake every subscribed bot feed on unrelated DB writes.
+    if is_bot_journal_db_path(Some(path)) {
+        return None;
+    }
     let target_dir = path.parent()?;
     if !target_dir.exists() {
         return None;
@@ -188,7 +210,13 @@ impl Feed {
         offset: u64,
         watch_path: Option<PathBuf>,
     ) -> bool {
+        let push_driven = is_bot_journal_db_path(watch_path.as_deref());
         let watcher = watch_chat_target(watch_path.as_deref(), Weak::clone(&self.me));
+        let fallback = if watcher.is_some() || push_driven {
+            CHAT_WATCHED_FALLBACK_TICK
+        } else {
+            CHAT_FALLBACK_TICK
+        };
         let now = Instant::now();
         let mut old_sub = None;
         let armed = {
@@ -201,8 +229,9 @@ impl Feed {
                     offset,
                     watch_path,
                     last_notify: Some(now),
-                    next_tick: now + CHAT_FALLBACK_TICK,
+                    next_tick: now + fallback,
                     watcher,
+                    push_driven,
                     stale_notified_offset: None,
                     live_state_fp: None,
                 });
@@ -248,7 +277,7 @@ impl Feed {
         {
             sub.offset = next_offset;
             sub.stale_notified_offset = None;
-            sub.next_tick = Instant::now() + CHAT_FALLBACK_TICK;
+            sub.next_tick = Instant::now() + sub.fallback_tick();
             self.changed.notify_all();
         }
     }
@@ -371,7 +400,7 @@ impl Feed {
                 && let Some(sub) = state.chat_sub.as_mut()
             {
                 sub.last_notify = None;
-                sub.next_tick = now + CHAT_FALLBACK_TICK;
+                sub.next_tick = now + sub.fallback_tick();
                 let session = sub.session;
                 let offset = sub.offset;
                 let prev_path = sub.watch_path.clone();
@@ -420,9 +449,11 @@ impl Feed {
                 let mut old_watcher = None;
                 if let Some(Ok(res)) = poll {
                     if path_changed && let Some(s) = state.chat_sub.as_mut() {
+                        s.push_driven = is_bot_journal_db_path(res.watch_path.as_deref());
                         s.watch_path = res.watch_path;
                         old_watcher = s.watcher.take();
                         s.watcher = new_watcher.take();
+                        s.next_tick = Instant::now() + s.fallback_tick();
                     }
                     if let Some(delta) = res.delta
                         && let Some((frame, stale)) = chat_push(session, &delta)

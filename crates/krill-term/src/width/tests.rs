@@ -201,3 +201,31 @@ fn standalone_skin_tone_and_keycap_enclosing_do_not_merge_with_invalid_bases() {
     let spacer_enclosing = [leading_spacer, narrow('\u{20E3}', &[])];
     assert_eq!(plan(&spacer_enclosing), [(0, 1, false), (1, 2, false)]);
 }
+
+#[test]
+fn plain_ascii_fast_path_matches_general_clustering_and_detects_non_ascii() {
+    let ascii: Vec<Cell> = "hello, world! 0123456789#*"
+        .chars()
+        .map(|c| narrow(c, &[]))
+        .collect();
+    assert!(is_plain_ascii_row(&ascii));
+    let expected: Vec<(u16, u16, bool)> = (0..ascii.len())
+        .map(|i| {
+            (
+                u16::try_from(i).unwrap(),
+                u16::try_from(i + 1).unwrap(),
+                false,
+            )
+        })
+        .collect();
+    assert_eq!(plan(&ascii), expected);
+
+    // Adding a combining mark or non-ASCII disables the plain-ASCII fast path.
+    let mut with_zw = ascii.clone();
+    with_zw[3].zerowidth.push(VS16);
+    assert!(!is_plain_ascii_row(&with_zw));
+
+    let mut with_wide = ascii;
+    with_wide.push(wide('한', &[]).0);
+    assert!(!is_plain_ascii_row(&with_wide));
+}

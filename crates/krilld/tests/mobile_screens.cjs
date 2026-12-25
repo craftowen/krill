@@ -731,7 +731,7 @@ async function dropScreen(){
  const picker=f.all().find(n=>n.tagName==='INPUT'&&n.type==='file');picker.files=[{name:'사진.jpg',size,slice:(a,b)=>({arrayBuffer:async()=>new Uint8Array(b-a).buffer})}];emit(picker,'change');
  for(let i=0;i<5;i++){await f.flush();for(const [key,timer] of [...f.timers])if(timer.ms>=1000){f.timers.delete(key);timer.fn();}}
  const puts=f.calls.filter(c=>c.action==='drop_put');assert.deepEqual(puts.map(c=>c.offset),[0,0,CHUNK],'a lost reply is resent at the same offset and the PC answers what it holds');assert.equal(puts[0].upload,'07'.repeat(16));assert.equal(held,size);assert(f.root.textContent.includes('Saved to /Users/me/Downloads/Krill Drop/사진.jpg'));
- await f.byText('Download').action();await f.flush();assert.equal(shared.length,1);assert.equal(shared[0].name,'report.md');assert.equal(Buffer.from(await shared[0].parts[0].parts[0]).toString(),'hello');
+ await f.byText('Download').action();await f.flush();assert.equal(shared.length,1);assert.equal(shared[0].name,'report.md');assert.equal(Buffer.from(ArrayBuffer.isView(shared[0].parts[0])?shared[0].parts[0]:shared[0].parts[0].parts[0]).toString(),'hello');
  await f.byText('Remove').action();await f.flush();assert(f.calls.some(c=>c.action==='drop_remove'&&c.id===id));assert(f.root.textContent.includes('Nothing waiting'));f.abort.abort();
  const w=fixture('workspaces');assert(w.byText('Krill Drop').hidden,'older desktops without drop show no entry');w.state.snapshot.capabilities={drop:true};w.view.update();assert(!w.byText('Krill Drop').hidden);await w.byText('Krill Drop').action();assert.equal(w.routes.at(-1),'/drop');w.abort.abort();
  console.log('PASS Krill Drop screen: inbox path, chunked upload resumed after a lost reply, download shared as a file, remove, empty state and the capability-gated PC entry');
@@ -2277,8 +2277,9 @@ async function voicePipitoRegressions(){
   assert.deepEqual(procSizes,[1024],'createScriptProcessor uses 1024-sample buffer');
   const loud=new Float32Array(1024);loud.fill(0.25);
   lastProc.onaudioprocess({inputBuffer:{getChannelData:()=>loud}});
-  const midBarH=parseFloat(pillEl.querySelector('.voice-bars').children[2].style.height);
-  assert(midBarH>10,`loud PCM drives center bar height > 10px (got ${midBarH})`);
+  const midBarTransform=String(pillEl.querySelector('.voice-bars').children[2].style.transform||'');
+  const midBarScale=parseFloat((midBarTransform.match(/scaleY\(([^)]+)\)/)||[])[1]||'0');
+  assert(midBarScale>0.6,`loud PCM drives center bar scaleY > 0.6 (got ${midBarTransform})`);
   // Tapping mic button again while recording stops & transcribes -> suspend (no close) -> done flash
   await micP.action();
   assert.equal(suspended,1,'stopping suspends shared AudioContext instead of closing');
@@ -3592,10 +3593,10 @@ async function v0334MobileFixesRegressions(){
  // 1) CSS contracts: MOB-06/LIVE-03, MOB-07, MOB-08, MOB-09, MOB-17, MOB-18, MOB-19, MOB-20, MOB-24/LIVE-05, LIVE-02, LIVE-06, LIVE-09
  assert(!css.includes('body[data-screen=workspaces] #notice'),'MOB-06: clobbered equal-specificity workspace notice rule removed');
  const idxNonSess=css.indexOf('body:not([data-screen=session]) #notice');
- const idxTabBar=css.indexOf('body:has(.tab-bar) #notice{bottom:calc(76px');
- const idxWsTab=css.indexOf('body:has(.workspace-bottom-bar):has(.tab-bar) #notice{bottom:calc(144px');
- const idxComposer=css.indexOf('body:has(.chat-composer) #notice{bottom:min(calc(var(--vv-height,100svh) - 120px),calc(var(--chat-float-bottom,var(--chat-composer-h,110px))');
- assert(idxNonSess>0&&idxTabBar>idxNonSess&&idxWsTab>idxTabBar&&idxComposer>idxWsTab,'MOB-06/LIVE-03: ordered :has() #notice rules clear tab bar, workspace bar, and composer');
+ const idxTabBar=css.indexOf('body[data-has-tab-bar=true] #notice{bottom:calc(76px');
+ const idxWsTab=css.indexOf('body[data-has-workspace-bar=true][data-has-tab-bar=true] #notice{bottom:calc(144px');
+ const idxComposer=css.indexOf('body[data-has-composer=true] #notice{bottom:min(calc(var(--vv-height,100svh) - 120px),calc(var(--chat-float-bottom,var(--chat-composer-h,110px))');
+ assert(idxNonSess>0&&idxTabBar>idxNonSess&&idxWsTab>idxTabBar&&idxComposer>idxWsTab,'MOB-06/LIVE-03: ordered body[data-*] #notice rules clear tab bar, workspace bar, and composer');
  assert(/\.chat-model-sheet\{[^}]*bottom:\s*var\(--keyboard-inset,0px\)/.test(css)&&/\.chat-model-sheet\{[^}]*var\(--keyboard-inset,0px\)/.test(css),'MOB-07: .chat-model-sheet offsets bottom and max-height for virtual keyboard');
  assert(css.includes('.scanner-frame{')&&css.includes('border:2px solid var(--on-accent)')&&css.includes('.scanner-close{position:absolute;top:calc(8px + env(safe-area-inset-top));right:12px;background:rgb(0 0 0 / 45%);color:var(--on-accent)}')&&css.includes('.scanner:not(.photo-only) .scanner-link{color:var(--on-accent);'),'MOB-08: live scanner controls use invariant white --on-accent');
  assert(css.includes('.scanner.photo-only .scanner-hint,.scanner.photo-only .scanner-close{color:var(--foreground)}'),'MOB-08: photo-only Light override preserved');
@@ -8143,5 +8144,148 @@ async function orcaParityMobileBotsAuditRegressions(){
  }
  console.log('PASS orcaParityMobileBotsAuditRegressions: Group Chat overhaul, Empty Bot composer, #connection-banner on subpages, More Search, no duplicate drawer back, hoisted MkKeyboard & lightbox pinch guard');
 }
-async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();await imageViewerRegressions();await wave2bRegressions();await structuredBotsV0520Regressions();await webPushV0521Regressions();await orcaParityMobileBotsAuditRegressions();await v0522MobileSweepRegressions();await v0523MobileUxAnd8ProviderRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
+async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();await imageViewerRegressions();await wave2bRegressions();await structuredBotsV0520Regressions();await webPushV0521Regressions();await orcaParityMobileBotsAuditRegressions();await v0522MobileSweepRegressions();await v0523MobileUxAnd8ProviderRegressions();await v0525AuditAndUxFixesRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
+async function v0525AuditAndUxFixesRegressions(){
+ // 1) Part B #1 (P0): onBotItemUpdated persists via M.localDb without ReferenceError: saveWorkspaceToLocalDb is not defined
+ {
+  let mountedChatOpts=null;const dbWrites=[];
+  const f=fixture('bots',{
+   route:{botId:'bot-a'},
+   state:{snapshot:{capabilities:{bots:true,chat_tail:true},sessions:[{id:7,state:'Done'}]}},
+   rpc:async req=>{
+    if(req.action==='bots.list')return {bots:[{id:'bot-a',name:'Alpha',agent_id:'claude'}]};
+    if(req.action==='bots.items.list')return {items:[{uid:'it-1',owner_bot_id:'bot-a',title:'First',status:'working'}]};
+    if(req.action==='bots.sessions.list')return {sessions:[{session_id:7,bot_id:'bot-a',live:true,kind:'home'}]};
+    return {};
+   },
+   globals:{KrillMobile:{terminal:{fontScales:[1],keys:[]},install:{offer:null},localDb:{get:()=>null,set:(...a)=>{dbWrites.push(a);return Promise.resolve(true);},ready:async()=>{}},chat:{mount:(_el,opts)=>{mountedChatOpts=opts;return {update(){},unmount(){}};}}}},
+  });
+  await f.flush();
+  assert(mountedChatOpts&&typeof mountedChatOpts.onBotItemUpdated==='function');
+  assert.doesNotThrow(()=>mountedChatOpts.onBotItemUpdated({uid:'it-1',owner_bot_id:'bot-a',title:'Updated',status:'done'}));
+  assert(dbWrites.length>=1,'onBotItemUpdated persists updated workspace entry to M.localDb');
+  f.abort.abort();
+ }
+ // 2) Part B #4/#5/#11/#13 + Part C #11/#14/#15: loadBotsSeed folders, loadToolsList no infinite retry, Group Chat copy & KO dispatch error, Needs You sort, quick actions near top, decisionsBox focus stability
+ {
+  const store=new Map([['krill-bots-seed-v1:local',JSON.stringify({scope:'local',savedAt:Date.now(),hub:{bots:[{id:'b1',name:'One'},{id:'b2',name:'Two'}],folders:[{id:'f1',name:'Team',bot_ids:['b1'],group_ids:[]}],items:[],requests:[],statuses:[],groups:[{id:'g1',name:'Squad',bot_ids:['b1','b2']}],sessions:[]}})]]);
+  let clipboardErr=false;
+  const f=fixture('bots',{
+   state:{snapshot:{capabilities:{bots:true}}},
+   rpc:async req=>{
+    if(req.action==='bots.groups.read')return {group:{id:'g1',name:'Squad',bot_ids:['b1','b2']},threads:[{thread_id:'t1',title:'Main thread'}],active_thread_id:'t1',messages:[{message_id:'m1',sender_id:'b1',sender_name:'One',body:"[dispatch failed: Couldn't start Claude Code chat: timed out]",created_at_ms:1000}]};
+    return {};
+   },
+   t:(s,...v)=>{const ko={'Dispatch failed':'전달 실패','Couldn’t start {0} chat: {1}':'{0} 채팅을 시작하지 못했습니다: {1}','Copied':'복사됨'};let out=ko[s]??s;v.forEach((x,i)=>{out=out.replace(`{${i}}`,String(x));});return out;},
+   globals:{localStorage:{getItem:k=>store.get(k)||null,setItem:(k,v)=>store.set(k,v),removeItem:k=>store.delete(k)},KrillMobile:{terminal:{fontScales:[1],keys:[]},install:{offer:null},writeClipboardText:()=>clipboardErr?Promise.reject(Error('denied')):Promise.resolve()}},
+  });
+  // Folder restored synchronously from seed before RPC
+  assert(f.find('.bot-folder-section'),'Part B #4: loadBotsSeed restores persisted folders');
+  // Open New Bot sheet: quick actions (New Group Chat + New folder) sit before <form>
+  f.byText('New Bot').action();
+  const body=f.ctx.el('div');f.sheets.at(-1)[3](body,new AbortController().signal);
+  assert.equal(body.children[0].className,'bot-create-quick','Part C #15: quick actions rendered at top of New Bot sheet');
+  assert.equal(body.children[1].tagName,'FORM');
+  // Open Group Chat: circular back button, localized KO dispatch failure, copy feedback + error guard
+  await f.find('.orca-group-row').action();await f.flush();
+  assert(f.byText('Back to bots').classList.contains('bot-group-back'),'Part C #11: Group Chat back button uses circular bot-group-back');
+  assert(f.root.textContent.includes('전달 실패')&&f.root.textContent.includes('Claude Code 채팅을 시작하지 못했습니다'),'Part C #11: [dispatch failed: ...] localized in Korean UI');
+  const toasts=[];f.ctx.toast=m=>toasts.push(m);
+  f.find('.bot-group-msg-copy').action();await f.flush();
+  assert(toasts.includes('복사됨'),'Part B #2: Group Chat copy resolves true and shows Copied toast');
+  clipboardErr=true;
+  f.find('.bot-group-msg-copy').action();await f.flush();
+  assert(f.errors.length>=1,'Part B #2: rejected clipboard promise routes to ctx.error without unhandled rejection');
+  f.abort.abort();
+ }
+ // 3) Part B #5 + Perf #5 + Part C #9/#14: loadToolsList stops retrying on error, Needs You sorted first, Settings button active state, decisionsBox keeps input focus across redraw
+ {
+  let toolsCalls=0;
+  const f=fixture('bots',{
+   route:{botId:'bot-a'},
+   state:{snapshot:{capabilities:{bots:true},sessions:[]}},
+   rpc:async req=>{
+    if(req.action==='bots.list')return {bots:[{id:'bot-a',name:'Alpha',agent_id:'claude'}]};
+    if(req.action==='bots.items.list')return {items:[
+     {uid:'it-wait',owner_bot_id:'bot-a',title:'Waiting item',status:'waiting'},
+     {uid:'it-need',owner_bot_id:'bot-a',title:'Needs item',status:'needs_you',events:[{id:'ev1',kind:'question',decisions:[{question:'Why?',options:[]}]}]},
+    ]};
+    if(req.action==='bots.tools.list'){toolsCalls++;throw Error('unsupported');}
+    return {};
+   },
+  });
+  await f.flush();
+  f.find('.bot-panel-btn')?.action?.();
+  const panelBody=f.ctx.el('div');f.sheets.at(-1)[3](panelBody,new AbortController().signal);
+  const cards=panelBody.querySelectorAll('.bot-item-card');
+  assert.equal(cards[0].dataset.item,'it-need','Part C #14: Needs You items sorted first in Bot Drawer');
+  const openIn=cards[0].querySelector('.bot-decision-open-form')?.querySelector('input');
+  assert(openIn,'open-ended decision input rendered');
+  openIn.focus();
+  f.view.update();
+  assert.equal(cards[0].querySelector('.bot-decision-open-form')?.querySelector('input'),openIn,'Perf #5: background redraw preserves open-ended decision input identity');
+  assert.equal(f.doc.activeElement,openIn,'Perf #5: background redraw preserves decision input focus');
+  // Switch to Settings tab: button gets active class and failed loadToolsList is called once (no infinite retry)
+  const settingsBtn=panelBody.querySelector('.bot-panel-settings-btn');
+  settingsBtn.action();await f.flush();
+  assert(settingsBtn.classList.contains('active'),'Part C #9: Settings gear tab receives active state');
+  f.view.update();await f.flush();
+  assert.equal(toolsCalls,1,'Part B #5: failed loadToolsList does not retry infinitely on every redraw');
+  f.abort.abort();
+ }
+ // 4) Part B #3/#11 + Part C #18: Krill Drop forward-progress guards & hidden idle <progress>
+ {
+  const f=fixture('drop',{
+   state:{snapshot:{capabilities:{drop:true}}},
+   rpc:async req=>{
+    if(req.action==='drop_list')return {inbox:'/Downloads/Krill Drop',items:[{id:'d1',name:'stall.bin',size:100}]};
+    if(req.action==='drop_get')return {data:'',eof:false};
+    return {};
+   },
+  });
+  await f.flush();
+  const prog=f.find('progress');
+  assert(prog&&prog.hidden===true,'Part C #18: idle Krill Drop <progress> is hidden');
+  await f.byText('Download').action();await f.flush();
+  assert(f.errors.some(e=>/progress/i.test(String(e?.message||e))),'Part B #3: zero-progress download aborts instead of looping forever');
+  f.abort.abort();
+ }
+ // 5) Part B #7 + Part C #12: settings.js plugin toggle reverts on failure & empty plugins hint padding class
+ {
+  let failToggle=true;
+  const f=fixture('settings',{
+   state:{snapshot:{capabilities:{plugins:true}}},
+   rpc:async req=>{
+    if(req.action==='plugins.list')return {system_enabled:true,installed_count:1,active_count:0,plugins:[{key:'p1',name:'Demo',enabled:false,active:false}]};
+    if(req.action==='plugins.toggle'&&failToggle)throw Error('boom');
+    return {};
+   },
+  });
+  const trig=f.find('.plugins-disclosure-trigger');
+  trig.action();await f.flush();
+  const chk=f.find('.plugin-mobile-row')?.querySelector('input');
+  assert(chk&&chk.checked===false);
+  chk.checked=true;chk.dispatchEvent(new Event('change'));await f.flush();
+  assert.equal(chk.checked,false,'Part B #7: failed plugin toggle reverts checkbox state');
+  f.abort.abort();
+ }
+ // 6) Part C #1/#2/#3/#4/#7/#10/#13/#17/#18 + Perf #7 CSS/shell contracts
+ {
+  const css=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/app.css'),'utf8');
+  const app=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/app.js'),'utf8');
+  assert(!css.includes('body:has(')&&!css.includes('html:has('),'Perf #7: root body:has/html:has rules replaced with data-* attributes');
+  assert(css.includes('--search-mark-active-bg:#fde047')&&css.includes('--search-mark-active-fg:#0a0a0a'),'Part C #1: Light active search mark has WCAG AAA contrast');
+  assert(css.includes('.diff-line{display:block;min-width:max-content;width:100%'),'Part C #2: diff lines preserve background across horizontal scrollWidth');
+  assert(css.includes('--diff-hunk:#0550ae'),'Part C #3: Light diff hunk headers use blue token instead of red');
+  assert(css.includes('#notice[data-tone=error]')&&app.includes("toast(msg,5000,'error')"),'Part C #4: success toasts use neutral styling while errors carry data-tone=error');
+  assert(css.includes('::-webkit-search-cancel-button{display:none}'),'Part C #13: duplicate native WebKit search clear button hidden');
+  assert(css.includes('#mobile-app .bot-group-msg-copy{width:34px;height:34px;'),'Part C #11: group copy button >= 32x32 touch target');
+  assert(css.includes('.bot-panel-settings-btn.active'),'Part C #9: Bot Drawer Settings tab has active highlight rule');
+  assert(css.includes(':root[data-theme=light] .session .terminal-pane .terminal-mount{')&&!css.includes(':root[data-theme=light] .session .terminal-mount{'),'#320-1: Light dark-terminal tokens scoped strictly to .terminal-pane (never chatMount)');
+  assert(css.includes('.bot-decision-box .bot-decision-options{flex-direction:column;align-items:stretch}')&&!css.includes('\n.bot-decision-options{flex-direction:column;align-items:stretch}'),'#320-2: vertical decision option layout scoped to .bot-decision-box so Bot Drawer filter chips stay horizontal');
+  assert(app.includes("Object.create(state.ui||null)"),'#320-3: syncTablet sidebar inherits live state.ui.activeSessionId via prototype chain');
+  assert(app.includes("typeof hideNotice==='function'&&hideNotice()"),'Part C #5: route change clears stale #notice');
+ }
+ console.log('PASS v0.5.25 audit & UX regressions: saveWorkspaceToLocalDb, folders seed, loadToolsList, group copy/i18n, Needs You sort, decision input focus, Drop progress guard, plugin revert & CSS contracts');
+}
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};

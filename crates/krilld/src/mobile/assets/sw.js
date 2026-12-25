@@ -9,7 +9,7 @@ self.addEventListener('fetch',event=>{
  if(event.request.method!=='GET'||url.origin!==location.origin)return;
  if(url.searchParams.has('auth')||['pair','key','credential','token'].some(key=>url.searchParams.has(key))){event.respondWith(fetch(event.request,{cache:'no-store'}).catch(async error=>{if(url.pathname==='/'){const shell=await (await caches.open(CACHE)).match(url.origin+'/');if(shell)return shell;}throw error;}));return;}
  if(!SHELL.includes(url.pathname))return;
- event.respondWith((async()=>{const cache=await caches.open(CACHE),key=url.origin+url.pathname,hit=await cache.match(key);const refresh=fetch(event.request,{cache:'no-store',...(globalThis.AbortSignal?.timeout?{signal:AbortSignal.timeout(3500)}:{})}).then(async response=>{if(response.ok&&!response.redirected)await cache.put(key,response.clone());return response;});if(hit){const bg=refresh.catch(()=>{});event.waitUntil?.(bg);return hit;}return refresh;})());
+ event.respondWith((async()=>{const cache=await caches.open(CACHE),key=url.origin+url.pathname,hit=await cache.match(key);const refresh=fetch(event.request,{cache:'no-store',...(hit&&globalThis.AbortSignal?.timeout?{signal:AbortSignal.timeout(3500)}:{})}).then(async response=>{if(response.ok&&!response.redirected)await cache.put(key,response.clone());return response;});if(hit){const bg=refresh.catch(()=>{});event.waitUntil?.(bg);return hit;}return refresh;})());
 });
 self.addEventListener('push',event=>{
  let p={};

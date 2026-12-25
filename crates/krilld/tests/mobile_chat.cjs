@@ -1790,7 +1790,7 @@ async function composerRaces() {
       `${field} change hides pending old catalog`,
     );
     assert.equal(f.find("chat-composer-options").children.length, 0);
-    key(f, "Enter");
+    key(f, "Tab");
     assert.equal(f.find("chat-input").value, "/private");
     f.handler = async (req) =>
       req.action === "command_catalog"
@@ -4399,10 +4399,11 @@ async function main() {
       : { generation: "g1", items: [], next_offset: req.offset, bound: true };
   f.input("send once");
   f.submit();
+  assert.equal(f.find("chat-input").value, "");
   await flush();
   f.remount();
   await flush();
-  assert.equal(f.find("chat-input").value, "send once");
+  assert.equal(f.find("chat-input").value, "");
   remounted.resolve({ sent: true });
   await flush();
   assert.equal(f.find("chat-input").value, "");
@@ -9071,8 +9072,8 @@ async function unboundEmptyAndVisibilityTransitions() {
 
       // COMP-1 + COMP-3 + COMP-4 + COMP-5 + COMP-6 + COMP-7: composer vars mirroring, multi-image paste dedup/batch, signature-gated attachments, box tap focus, error clear on edit, CSS contracts.
       const appCss = fs.readFileSync(path.join(__dirname, "../src/mobile/assets/app.css"), "utf8");
-      assert(appCss.includes("body:has(.chat-composer) #notice{bottom:min(calc(var(--vv-height,100svh) - 120px),calc(var(--chat-float-bottom,var(--chat-composer-h,110px)) + 8px + var(--keyboard-inset,0px)))}"), "COMP-1: #notice anchors above live composer height");
-      assert(appCss.includes("body:has(.chat-composer) .voice-pill{bottom:min(calc(var(--vv-height,100svh) - 120px),calc(var(--chat-float-bottom,var(--chat-composer-h,110px)) + 8px + var(--keyboard-inset,0px)))}"), "COMP-1: .voice-pill anchors above live composer height");
+      assert(appCss.includes("body[data-has-composer=true] #notice{bottom:min(calc(var(--vv-height,100svh) - 120px),calc(var(--chat-float-bottom,var(--chat-composer-h,110px)) + 8px + var(--keyboard-inset,0px)));right:max(60px,calc(var(--space-md) + env(safe-area-inset-right)))}"), "COMP-1: #notice anchors above live composer height and clears floating FABs");
+      assert(appCss.includes("body[data-has-composer=true] .voice-pill{bottom:min(calc(var(--vv-height,100svh) - 120px),calc(var(--chat-float-bottom,var(--chat-composer-h,110px)) + 8px + var(--keyboard-inset,0px)))}"), "COMP-1: .voice-pill anchors above live composer height");
       assert(appCss.includes(".chat-attachments-list{display:flex;flex-wrap:nowrap;") && appCss.includes("overflow-x:auto;") && appCss.includes("max-height:84px"), "COMP-2: compact single-row horizontal attachment strip CSS");
       assert(appCss.includes(".chat-attachments-list .small::after{inset:0}"), "COMP-5: no vertical .small::after bleed in attachment strip");
       assert(appCss.includes("html.keyboard-open #mobile-app .chat-composer-box>.chat-input{max-height:min(96px,calc(var(--vv-height,100svh) * .22))}"), "COMP-2: bounded composer input height when keyboard open");
@@ -11834,12 +11835,83 @@ async function unboundEmptyAndVisibilityTransitions() {
         assert(cssAudit.includes(".chat-task-li>span{min-width:0;flex:1;overflow-wrap:anywhere}"), "#229-6: task list span wraps without overflow");
         assert(cssAudit.includes(".chat-table-wrap{width:100%;min-width:0;"), "#229-6: table wrap isolated with width:100%;min-width:0");
         assert(cssAudit.includes(".chat-user-attachments{display:flex;"), "#229-14: user attachments strip styled");
-        assert(cssAudit.includes("body:is([data-screen=session],[data-screen=bots]):has(.chat-composer) #notice"), "#229-19: iOS home indicator #notice offset covers data-screen=bots");
+        assert(cssAudit.includes("body:is([data-screen=session],[data-screen=bots])[data-has-composer=true] #notice"), "#229-19: iOS home indicator #notice offset covers data-screen=bots");
         assert(cssAudit.includes("html.keyboard-open .chat-feed{-webkit-mask-image:"), "#229-20: keyboard-open relaxes .chat-feed top fade mask");
         assert(!cssAudit.includes("field-sizing:content"), "#230-13/#229-10: conflicting field-sizing:content removed from .chat-input");
 
         fAudit.dispose();
         console.log("PASS Orca-parity mobile chat audit regressions (#229-1..20 & #230-1..17)");
+
+        // v0.5.25 chat perf, race, and UX regressions
+        // 1) Immediate draft clear on send + hide floating ↕ during Sending… + restore draft on send failure
+        {
+          const pending = deferred();
+          const fx = fixture({
+            capabilities: { chat_tail: true },
+            handler: async (req) => {
+              if (req.action === "prompt") return pending.promise;
+              return {
+                generation: "g1",
+                bound: true,
+                agent: "claude",
+                items: [
+                  { id: "t1", kind: "tool_call", tool_name: "Edit", file_path: "a.js", text: "--- a/a.js\n+++ b/a.js\n@@ -1 +1 @@\n-old\n+new\n" },
+                  { id: "r1", kind: "reasoning", text: "Check edit" },
+                  { id: "m1", kind: "assistant", text: "Done" },
+                ],
+                next_offset: 3,
+              };
+            },
+          });
+          await flush();
+          const summaryTxt = fx.find("chat-tool-run")?.children?.[0]?.textContent || "";
+          assert(fx.find("chat-run-diff-summary")?.textContent?.includes("+1 -1"), "Part C #17: real diff summary renders (+1 -1)");
+          assert.equal(
+            (summaryTxt.match(/Changed 1 file/g) || []).length,
+            1,
+            "Part C #17: tool run summary does not duplicate Changed 1 file",
+          );
+          fx.input("hello send");
+          fx.submit();
+          assert.equal(fx.find("chat-input").value, "", "Part C #5: composer draft clears immediately on send");
+          assert.equal(fx.find("chat-process-toggle").hidden, true, "Part C #5: floating ↕ hidden while Sending… is active");
+          pending.reject(Error("network drop"));
+          await flush();
+          assert.equal(fx.find("chat-input").value, "hello send", "Part C #5: failed send restores cleared draft");
+          fx.dispose();
+        }
+        // 2) Streaming preview preserves finalized paragraph DOM node across incremental appends
+        {
+          const fx = fixture({
+            botSession: true,
+            botId: "b-stream",
+            capabilities: { chat_tail: true, bots_structured: true },
+            handler: async (req) => {
+              if (req.action === "bots.chat.state")
+                return { bot_id: "b-stream", session_id: 7, working: true, streaming_text: "First paragraph.\n\nSecond growing", streaming_reasoning: "" };
+              return { generation: "g-st", bound: true, agent: "claude", items: [], next_offset: 0 };
+            },
+          });
+          await flush();
+          const body = fx.find("chat-streaming-body");
+          const firstP = body?.children?.[0]?.children?.[0] || body?.children?.[0];
+          assert(firstP && firstP.textContent.includes("First paragraph."));
+          fx.entry.botChatState = { ...fx.entry.botChatState, streaming_text: "First paragraph.\n\nSecond growing more tokens!" };
+          fx.update();
+          const afterFirstP = body?.children?.[0]?.children?.[0] || body?.children?.[0];
+          assert.equal(afterFirstP, firstP, "Perf #4: finalized streaming paragraph DOM node is reused without reparsing");
+          fx.dispose();
+        }
+        // 3) highlightCode emits real Text nodes when document.createTextNode exists
+        {
+          const fx = fixture();
+          fx.doc.createTextNode = (t) => ({ nodeType: 3, textContent: String(t), remove() {}, parentElement: null });
+          const pre = fx.ctx.el("code");
+          fx.M.chat.highlightCode(fx.ctx.el, pre, "const x = 1; // plain", "js");
+          assert(pre.children.some((n) => n.nodeType === 3), "Perf #9: highlightCode emits Text nodes instead of plain-text spans");
+          fx.dispose();
+        }
+        console.log("PASS v0.5.25 chat regressions: immediate send clear + ↕ hide + fail restore, Changed 1 file dedupe, incremental streaming preview, and Text node highlighting");
       }
     }
   }

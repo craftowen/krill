@@ -1564,8 +1564,16 @@ fn serve_mux_client(
             let _close = CloseMailboxGuard(close_clone);
             if let Ok(result) =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> io::Result<()> {
-                    while let Some((kind, body)) = ipc::read_frame(&mut outgoing)? {
-                        out_send(&ipc::encode_frame(kind, &body)?)?;
+                    let mut frame = Vec::new();
+                    while ipc::read_raw_frame_into(&mut outgoing, &mut frame)? {
+                        let large = frame.len() > 8 * 1024;
+                        out_send(&frame)?;
+                        if large {
+                            frame = Vec::new();
+                            crate::alloc::purge();
+                        } else {
+                            frame.clear();
+                        }
                     }
                     Ok(())
                 }))

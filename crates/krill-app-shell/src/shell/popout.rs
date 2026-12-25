@@ -72,6 +72,14 @@ impl PortCache {
             .is_some_and(|old| std::rc::Rc::ptr_eq(&old, screen))
     }
 
+    pub(super) fn matches_text(&self, text: &str) -> bool {
+        self.text == text
+    }
+
+    pub(super) fn update_screen_ref(&mut self, screen: &std::rc::Rc<Screen>) {
+        self.screen = std::rc::Rc::downgrade(screen);
+    }
+
     pub(super) fn entries(&self) -> &[krill_proto::orchestration::PortEntry] {
         &self.entries
     }
@@ -113,13 +121,12 @@ impl PortCache {
     }
 }
 
-/// 평문 변환·URL 감지는 백그라운드에서 실행하고 같은 텍스트면 결과를 재사용한다.
-pub(super) fn detect_ports(
+/// 이미 추출한 평문으로 URL·포트를 감지한다(UI 스레드 전체 `Screen` 클론 회피).
+pub(super) fn detect_ports_from_text(
     session: u64,
-    screen: &Screen,
+    text: String,
     previous: Option<(String, Vec<krill_proto::orchestration::PortEntry>)>,
 ) -> (String, Vec<krill_proto::orchestration::PortEntry>) {
-    let text = screen_plain_text(screen);
     if let Some((old, entries)) = previous
         && old == text
     {
@@ -127,6 +134,17 @@ pub(super) fn detect_ports(
     }
     let entries = krill_proto::orchestration::extract_local_urls(session, &text, false);
     (text, entries)
+}
+
+/// 평문 변환·URL 감지는 백그라운드에서 실행하고 같은 텍스트면 결과를 재사용한다.
+#[cfg(all(test, unix))]
+pub(super) fn detect_ports(
+    session: u64,
+    screen: &Screen,
+    previous: Option<(String, Vec<krill_proto::orchestration::PortEntry>)>,
+) -> (String, Vec<krill_proto::orchestration::PortEntry>) {
+    let text = screen_plain_text(screen);
+    detect_ports_from_text(session, text, previous)
 }
 
 /// OWE-856: 세션 수·알림 수(상태 역할·이름 노출). 알림 종은 확인할 세션이 있을 때만 보인다.
@@ -2229,19 +2247,29 @@ fn preview(screen: &Screen) -> String {
 }
 
 pub(super) fn screen_plain_text(screen: &Screen) -> String {
-    screen
+    let est_cap = screen
         .rows
-        .iter()
-        .map(|row| {
-            row.iter()
-                .flat_map(|cell| std::iter::once(cell.ch).chain(cell.zerowidth.iter().copied()))
-                .collect::<String>()
-                .trim_end()
-                .to_owned()
-        })
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+        .len()
+        .saturating_mul(usize::from(screen.cols).saturating_add(1));
+    let mut out = String::with_capacity(est_cap);
+    let mut line_buf = String::with_capacity(usize::from(screen.cols));
+    for row in &screen.rows {
+        line_buf.clear();
+        for cell in row {
+            line_buf.push(cell.ch);
+            for &zw in &cell.zerowidth {
+                line_buf.push(zw);
+            }
+        }
+        let trimmed = line_buf.trim_end();
+        if !trimmed.is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(trimmed);
+        }
+    }
+    out
 }
 
 #[derive(Clone, PartialEq, Eq)]

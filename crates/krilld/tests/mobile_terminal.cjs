@@ -104,19 +104,21 @@ async function testPageZoom(){
  assert.match(css,/-webkit-text-size-adjust:100%/,'CSS prevents iOS text auto-inflation');
  assert.match(css,/\.bot-item-form textarea,\.bot-docs-card textarea\{[^}]*font-size:calc\(16px \* var\(--ui-scale,1\)\)/,'bot textareas stay >=16px to prevent iOS focus auto-zoom');
  assert(!/\.bot-item-form textarea,\.bot-docs-card textarea\{[^}]*\bfont:inherit\b/.test(css),'bot textareas do not reset font-size below 16px');
- for(const type of ['touchstart','touchmove']){
-  assert.equal(event(doc,type,{touches:[{}]}).defaultPrevented,false,'one finger keeps native scrolling');
-  assert.equal(event(doc,type,{touches:[{},{}]}).defaultPrevented,true,'two fingers cannot zoom the page outside the terminal');
- }
+ assert.equal(event(doc,'touchstart',{touches:[{}]}).defaultPrevented,false,'one finger touchstart stays passive for compositor scroll');
+ assert.equal(event(doc,'touchmove',{touches:[{}]}).defaultPrevented,false,'one finger keeps native scrolling');
+ // Two-finger touchstart attaches dynamic non-passive touchmove guard and detaches on touchend.
+ assert.equal(event(doc,'touchstart',{touches:[{},{}]}).defaultPrevented,false,'touchstart remains passive on document');
+ assert.equal(event(doc,'touchmove',{touches:[{},{}]}).defaultPrevented,true,'two-finger touchmove cannot zoom the page outside the terminal');
+ event(doc,'touchend',{touches:[]});
  for(const type of ['gesturestart','gesturechange','gestureend'])assert.equal(event(doc,type).defaultPrevented,true,'Safari native page zoom is cancelled');
- assert.equal(event(doc,'wheel',{ctrlKey:true,deltaY:-10}).defaultPrevented,true,'trackpad/Ctrl+wheel zoom-in is cancelled');
  assert.equal(event(doc,'wheel',{ctrlKey:false,deltaY:-10}).defaultPrevented,false,'plain wheel scroll is untouched');
  let scale;const {root,handle}=await mount(1952,{preferences:{fitToPhone:false},onPreferenceChange:p=>{scale=p.textScale;}}),port=find(root,'terminal-scroll'),dock=find(root,'command-dock');
+ assert.equal(event(port,'wheel',{ctrlKey:true,deltaY:-10}).defaultPrevented,true,'trackpad/Ctrl+wheel zoom-in on terminal is cancelled');
  const touches=distance=>[{clientX:100,clientY:100},{clientX:100+distance,clientY:100}];
  // The document capture guard must leave the terminal's own listeners reachable.
  const start=new Event('touchstart',{cancelable:true});start.touches=touches(100);doc.dispatchEvent(start);port.dispatchEvent(start);
  const move=new Event('touchmove',{cancelable:true});move.touches=touches(150);doc.dispatchEvent(move);port.dispatchEvent(move);
- assert(move.defaultPrevented);event(port,'touchend',{touches:[]});event(doc,'touchend',{touches:[]});assert.equal(scale,1.5,'pinch still changes only terminal text');assert.equal(dock.style.transform,undefined);handle.unmount();
+ assert(move.defaultPrevented);event(port,'touchend',{touches:[]});event(doc,'touchend',{touches:[]});assert.equal(scale,1.5,'pinch still changes only terminal text');assert.equal(dock.style.transform,undefined);
  // If iOS/Accessibility still forces visualViewport.scale > 1, never trap the user:
  // allow pinch-out/zoom-out while continuing to block further zoom-in, and auto-reset viewport meta on settle.
  const metaWrites=[],scrollCalls=[];const fakeMeta={setAttribute(k,v){if(k==='content')metaWrites.push(v);}};
@@ -136,14 +138,15 @@ async function testPageZoom(){
   assert.equal(event(doc,'gesturestart',{scale:1}).defaultPrevented,false,'Safari gesturestart allowed while zoomed so scale<1 can unzoom');
   assert.equal(event(doc,'gesturechange',{scale:1.2}).defaultPrevented,true,'Safari gesturechange still blocks zooming in further');
   assert.equal(event(doc,'gesturechange',{scale:0.7}).defaultPrevented,false,'Safari gesturechange allows zooming back out');
-  assert.equal(event(doc,'wheel',{ctrlKey:true,deltaY:-10}).defaultPrevented,true,'Ctrl+wheel zoom-in still blocked while zoomed');
-  assert.equal(event(doc,'wheel',{ctrlKey:true,deltaY:10}).defaultPrevented,false,'Ctrl+wheel zoom-out allowed while zoomed');
+  assert.equal(event(port,'wheel',{ctrlKey:true,deltaY:-10}).defaultPrevented,true,'Ctrl+wheel zoom-in on terminal still blocked while zoomed');
+  assert.equal(event(port,'wheel',{ctrlKey:true,deltaY:10}).defaultPrevented,false,'Ctrl+wheel zoom-out on terminal allowed while zoomed');
   // Cooldown prevents infinite resize-reset loops if browser ignores viewport reset.
   const beforeWrites=metaWrites.length;
   viewport.dispatchEvent(new Event('resize'));
   await advance(80);
   assert.equal(metaWrites.length,beforeWrites,'cooldown suppresses repeated viewport rewrites');
  }finally{
+  handle.unmount();
   viewport.scale=1;
   viewport.dispatchEvent(new Event('resize'));
   await advance(80);
@@ -1017,7 +1020,7 @@ async function testFeedback2And5Regressions(){
   context.document.visibilityState='visible';
   context.document.dispatchEvent(new Event('visibilitychange'));
   await flush();
-  socket.screen('after blur touch');await advance(16);
+  socket.screen('after blur touch');await advance(200);
   assert.match(layer.children[0].textContent,/^after blur touch/,'interrupted touch no longer freezes textLayer syncText');
   handle.loadHistory(false,true);
   socket.close();
@@ -1321,9 +1324,10 @@ async function testTextLayer(){
  const {root,socket,handle}=await mount(1951);await advance(16);const layer=find(root,'terminal-text'),canvas=find(root,'terminal-grid');
  assert.equal(layer.getAttribute('aria-hidden'),'true');assert.equal(layer.children.length,24);assert.match(layer.children[0].textContent,/^Krill · live terminal/);
  assert.equal(layer.style.width,canvas.style.width);assert.equal(layer.style.marginTop,`-${canvas.style.height}`);assert.equal(layer.style.fontSize,find(root,'terminal-history').style.fontSize);
- const row=layer.children[0];socket.screen('first edit');await advance(16);assert.match(layer.children[0].textContent,/^first edit/);assert.notEqual(layer.children[0],row);assert.equal(layer.children.length,24);
+ const row=layer.children[0];socket.screen('first edit');await advance(16);assert.equal(layer.children[0],row,'burst updates debounce hidden textLayer DOM mutations for 180ms');await advance(180);assert.match(layer.children[0].textContent,/^first edit/);assert.notEqual(layer.children[0],row);assert.equal(layer.children.length,24);
+ socket.screen('flush on tap');await advance(16);event(find(root,'terminal-scroll'),'pointerdown',{pointerType:'touch',button:0});assert.match(layer.children[0].textContent,/^flush on tap/,'pointerdown flushes pending textLayer immediately');
  let selected=true;context.getSelection=()=>({isCollapsed:!selected,rangeCount:1,getRangeAt:()=>({intersectsNode:node=>node===layer})});
- socket.screen('while selecting');await advance(16);assert.match(layer.children[0].textContent,/^first edit/,'selected rows stay put');
+ socket.screen('while selecting');await advance(200);assert.match(layer.children[0].textContent,/^flush on tap/,'selected rows stay put');
  selected=false;context.document.dispatchEvent(new Event('selectionchange'));assert.match(layer.children[0].textContent,/^while selecting/,'released selection catches up');
  delete context.getSelection;handle.unmount();console.log('PASS canvas text layer aligns with cells, patches dirty rows, holds while selected');
 }
@@ -1754,6 +1758,21 @@ async function testFailurePaths(){
   live.handle.unmount();
   delete context.document.hidden;
   console.log('PASS freeze-safe terminal connectionTimer and 25s idle RESYNC keepalive');
+ }
+ // Perf #3/#6 + Part B #8: passive document touchstart (no global scroll block), debounced syncText flush on pointerdown.
+ {
+  assert(source.includes('"touchstart"')&&source.includes('{ capture: true, passive: true }')&&source.includes('const setPinchMove'),'global document touchstart stays passive and non-passive touchmove is gated to multi-touch');
+  const live=await mount(793,{preferences:{autoFit:false,fitToPhone:false}});
+  live.socket.screen('initial frame');
+  await advance(16);
+  live.socket.screen('debounced frame text');
+  await advance(16);
+  const txtNode=find(live.root,'terminal-text'),portNode=find(live.root,'terminal-scroll');
+  assert(!txtNode.textContent.includes('debounced frame text'),'syncText defers DOM text rebuild for 180ms during frame bursts');
+  event(portNode,'pointerdown');
+  assert(txtNode.textContent.includes('debounced frame text'),'pointerdown flushes pending syncText immediately');
+  live.handle.unmount();
+  console.log('PASS terminal passive document touchstart, dynamic multi-touch guard, and debounced syncText pointerdown flush');
  }
 }
 // These layout rules complement the real-browser port geometry probe.

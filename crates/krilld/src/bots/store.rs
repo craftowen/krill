@@ -168,18 +168,24 @@ fn stamp_regular_file(path: &Path) -> io::Result<Option<StoreFileStamp>> {
 struct StoreCache {
     bots: Option<(StoreFileStamp, Vec<BotConfig>)>,
     groups: Option<(StoreFileStamp, Vec<BotGroupChat>)>,
+    folders: Option<(StoreFileStamp, Vec<BotFolder>)>,
+    offers: Option<(StoreFileStamp, Vec<BotOffer>)>,
     access_requests: Option<(StoreFileStamp, Vec<BotAccessRequest>)>,
     suggestions: Option<(StoreFileStamp, Vec<BotSuggestion>)>,
     settings_extras: Option<(StoreFileStamp, BTreeMap<String, BotSettingsExtras>)>,
     avatars: BTreeMap<PathBuf, (StoreFileStamp, Vec<u8>)>,
     avatar_bytes: usize,
+    mutation_rev: u64,
 }
 
 impl StoreCache {
     fn invalidate_file(&mut self, filename: &str) {
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
         match filename {
             BOTS_INDEX_FILE => self.bots = None,
             GROUPS_FILE => self.groups = None,
+            FOLDERS_FILE => self.folders = None,
+            BOT_OFFERS_FILE => self.offers = None,
             ACCESS_REQUESTS_FILE => self.access_requests = None,
             SUGGESTIONS_FILE => self.suggestions = None,
             SETTINGS_EXTRAS_FILE => self.settings_extras = None,
@@ -1301,7 +1307,7 @@ impl BotStore {
 
     /// `bot_id`'s proposals, oldest first.
     pub fn list_bot_offers(&self, bot_id: &BotId) -> io::Result<Vec<BotOffer>> {
-        let offers: Vec<BotOffer> = self.read_json_or_default(BOT_OFFERS_FILE)?;
+        let offers: Vec<BotOffer> = self.read_offers_cached()?;
         Ok(offers.into_iter().filter(|o| &o.bot_id == bot_id).collect())
     }
 
@@ -2128,7 +2134,7 @@ impl BotStore {
     /// Lists all persisted sidebar bot folders in display order.
     pub fn list_folders(&self) -> io::Result<Vec<BotFolder>> {
         let _guard = lock(&self.io_lock);
-        self.read_json_or_default(FOLDERS_FILE)
+        self.read_folders_cached()
     }
 
     /// Creates a new sidebar bot folder, enforcing single-folder membership across all folders.
@@ -3022,6 +3028,44 @@ impl BotStore {
 
     fn read_groups_cached(&self) -> io::Result<Vec<BotGroupChat>> {
         self.read_cached_json(GROUPS_FILE, |c| &c.groups, |c, v| c.groups = v, |v| v)
+    }
+
+    fn read_folders_cached(&self) -> io::Result<Vec<BotFolder>> {
+        self.read_cached_json(FOLDERS_FILE, |c| &c.folders, |c, v| c.folders = v, |v| v)
+    }
+
+    fn read_offers_cached(&self) -> io::Result<Vec<BotOffer>> {
+        self.read_cached_json(BOT_OFFERS_FILE, |c| &c.offers, |c, v| c.offers = v, |v| v)
+    }
+
+    /// Cheap metadata fingerprint over all top-level JSON metadata files in this bot store
+    /// (zero file reads or JSON parses), used for pre-ETag cache validation in `bots.hub` /
+    /// `bots.workspace`.
+    #[must_use]
+    pub fn metadata_stamp(&self) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        lock(&self.cache).mutation_rev.hash(&mut hasher);
+        for name in [
+            BOTS_INDEX_FILE,
+            GROUPS_FILE,
+            FOLDERS_FILE,
+            BOT_OFFERS_FILE,
+            ACCESS_REQUESTS_FILE,
+            SUGGESTIONS_FILE,
+            SETTINGS_EXTRAS_FILE,
+        ] {
+            let stamp = stamp_regular_file(&self.root.join(name)).ok().flatten();
+            name.hash(&mut hasher);
+            stamp.is_some().hash(&mut hasher);
+            if let Some(st) = stamp {
+                st.len.hash(&mut hasher);
+                st.modified.hash(&mut hasher);
+                #[cfg(unix)]
+                st.identity.hash(&mut hasher);
+            }
+        }
+        hasher.finish()
     }
 
     fn read_access_requests_cached(&self) -> io::Result<Vec<BotAccessRequest>> {

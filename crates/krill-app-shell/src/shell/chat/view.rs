@@ -1316,7 +1316,7 @@ impl Shell {
         pane: super::super::PaneId,
         session: SessionId,
         abs_idx: usize,
-        item: &ChatItem,
+        item: &Arc<ChatItem>,
         row_ix: usize,
         is_last_row: bool,
         list_state: &gpui::ListState,
@@ -1350,7 +1350,7 @@ impl Shell {
         pane: super::super::PaneId,
         session: SessionId,
         abs_idx: usize,
-        item: &ChatItem,
+        item: &Arc<ChatItem>,
         row_ix: usize,
         is_last_row: bool,
         list_state: &gpui::ListState,
@@ -1402,7 +1402,9 @@ impl Shell {
             }))
         });
         let copy_button = (!item.text.trim().is_empty()).then(|| {
-            let copy_text = krill_term::select::clean_text(&item.text);
+            // Defer `krill_term::select::clean_text` into the click handler via `Arc<ChatItem>`
+            // so visible assistant cards do zero text-cleaning allocations per render frame.
+            let copy_item = Arc::clone(item);
             let copy_key = key.clone();
             Button::new(SharedString::from(format!(
                 "chat-copy-{}-{abs_idx}",
@@ -1428,13 +1430,14 @@ impl Shell {
             .small()
             .text_color(if is_copied { palette.success } else { muted_fg })
             .on_click(cx.listener(move |this, _, _, cx| {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_text.clone()));
+                let copy_text = krill_term::select::clean_text(&copy_item.text);
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_text));
                 this.mark_chat_item_copied(copy_key.clone(), abs_idx, cx);
                 cx.notify();
             }))
         });
         let quote_button = (!item.text.trim().is_empty()).then(|| {
-            let quote_text = krill_term::select::clean_text(&item.text);
+            let quote_item = Arc::clone(item);
             let quote_key = key.clone();
             Button::new(SharedString::from(format!(
                 "chat-quote-{}-{abs_idx}",
@@ -1448,6 +1451,7 @@ impl Shell {
             .small()
             .text_color(muted_fg)
             .on_click(cx.listener(move |this, _, window, cx| {
+                let quote_text = krill_term::select::clean_text(&quote_item.text);
                 this.quote_text_into_chat_composer(&quote_key, &quote_text, window, cx);
             }))
         });
@@ -5274,6 +5278,27 @@ impl Shell {
             .into_any_element()
     }
 
+    /// Zero-allocation ASCII case-insensitive substring scan over a terminal screen row.
+    pub(in crate::shell) fn screen_row_contains_ascii_icase(
+        row: &[krill_term::grid::Cell],
+        needle: &[u8],
+    ) -> bool {
+        if needle.is_empty() || row.len() < needle.len() {
+            return false;
+        }
+        let last_start = row.len() - needle.len();
+        'outer: for start in 0..=last_start {
+            for (offset, &expected) in needle.iter().enumerate() {
+                let ch = row[start + offset].ch;
+                if !ch.is_ascii() || (ch as u8).to_ascii_lowercase() != expected {
+                    continue 'outer;
+                }
+            }
+            return true;
+        }
+        false
+    }
+
     /// A-10: Displays a clear login-required guidance banner when an agent session reports
     /// auth-required / `Blocked` login state instead of looking ready-to-chat.
     fn render_auth_required_banner(
@@ -5294,14 +5319,23 @@ impl Shell {
             .and_then(|s| s.last_error.as_deref())
             .unwrap_or_default();
         let screen_has_auth_prompt = self.live.get(&pane).is_some_and(|live| {
-            live.pane.screen().rows.iter().any(|row| {
-                let line: String = row.iter().map(|c| c.ch).collect();
-                let lower = line.to_ascii_lowercase();
-                lower.contains("sign in with chatgpt")
-                    || lower.contains("sign in to continue")
-                    || lower.contains("not logged in")
-                    || lower.contains("please login")
-            })
+            let shown = live.pane.shown();
+            let mut cache = self.chat.auth_prompt_screen_cache.borrow_mut();
+            if let Some((prev_screen, cached_hit)) = cache.get(&pane)
+                && prev_screen
+                    .upgrade()
+                    .is_some_and(|prev| std::rc::Rc::ptr_eq(&prev, &shown))
+            {
+                return *cached_hit;
+            }
+            let hit = live.pane.screen().rows.iter().any(|row| {
+                Self::screen_row_contains_ascii_icase(row, b"sign in with chatgpt")
+                    || Self::screen_row_contains_ascii_icase(row, b"sign in to continue")
+                    || Self::screen_row_contains_ascii_icase(row, b"not logged in")
+                    || Self::screen_row_contains_ascii_icase(row, b"please login")
+            });
+            cache.insert(pane, (std::rc::Rc::downgrade(&shown), hit));
+            hit
         });
         let has_auth_hint = screen_has_auth_prompt
             || [title, bot_err].iter().any(|text| {
@@ -6051,6 +6085,7 @@ impl Shell {
                         ),
                 );
             }
+            let base_index = self.chat.logs.get(&key).map_or(0, |log| log.base_index);
             let owner = cx.weak_entity();
             let list = self.chat.lists.entry((pane, session)).or_insert_with(|| {
                 ChatList::new(
@@ -6072,6 +6107,7 @@ impl Shell {
                 epoch,
                 binding_epoch,
             );
+            list.set_base_index(base_index);
             following_tail = list_state.is_following_tail();
             self.trigger_load_earlier_if_near_top(pane, &key, cx);
             let owner = cx.weak_entity();
@@ -6180,22 +6216,9 @@ impl Shell {
                 // Orca `NativeChatMessageRail` (`#47553`): light the sampled turn pip whose row is
                 // at or immediately above the viewport top so >16-turn chats always highlight a pip.
                 let scroll_top_row = list_state.logical_scroll_top().item_ix;
-                let sampled: Vec<(usize, usize, SharedString)> = if user_turns.len() <= 16 {
-                    user_turns.to_vec()
-                } else {
-                    const MAX_PIPS: usize = 16;
-                    (0..MAX_PIPS)
-                        .filter_map(|i| {
-                            let idx = (i * (user_turns.len() - 1)) / (MAX_PIPS - 1);
-                            user_turns.get(idx).cloned()
-                        })
-                        .collect()
-                };
-                let active_turn_num = sampled
-                    .iter()
-                    .rfind(|(_, row_ix, _)| *row_ix <= scroll_top_row)
-                    .or_else(|| sampled.first())
-                    .map(|(n, _, _)| *n);
+                let sampled = super::sampled_minimap_turns(user_turns);
+                let active_turn_num =
+                    super::active_minimap_turn_for_scroll(user_turns, scroll_top_row);
                 let roomy = sampled.len() <= 10;
                 feed = feed.child(
                     div()

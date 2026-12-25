@@ -683,6 +683,9 @@ struct MacWindowState {
     // When the display link last delivered a frame tick, and how many stalls in a row the watchdog saw.
     last_step_at: Option<std::time::Instant>,
     link_stalls: u32,
+    /// True when the last `start_display_link` hit macOS transient `-6661` (`kCVReturnInvalidArgument`)
+    /// during display reconfiguration so the first watchdog recovery logs at `debug` instead of `warn`.
+    link_transient_invalid_display: bool,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
     activate_callback: Option<Box<dyn FnMut(bool)>>,
@@ -872,8 +875,21 @@ impl MacWindowState {
             .frame_source
             .get_or_insert_with(|| WindowFrameSource::new(data, step))
             .start(display_id);
-        if !self.quiet_stall_streak() {
-            started.log_err();
+        match started {
+            Ok(()) => {
+                self.link_transient_invalid_display = false;
+            }
+            Err(err) => {
+                let transient_invalid = err.to_string().contains("code: -6661");
+                self.link_transient_invalid_display = transient_invalid;
+                if !self.quiet_stall_streak() {
+                    if transient_invalid {
+                        log::debug!("{err:#}");
+                    } else {
+                        log::error!("{err:#}");
+                    }
+                }
+            }
         }
     }
 
@@ -1138,6 +1154,7 @@ impl MacWindow {
                 present_pending: false,
                 last_step_at: None,
                 link_stalls: 0,
+                link_transient_invalid_display: false,
                 request_frame_callback: None,
                 event_callback: None,
                 activate_callback: None,
@@ -3471,11 +3488,19 @@ fn spawn_display_link_watchdog(state: &Arc<Mutex<MacWindowState>>) {
                     .is_some_and(WindowFrameSource::is_running);
                 let quiet = lock.quiet_stall_streak();
                 if !quiet {
-                    log::warn!(
-                        "display link stalled for {}ms (stall #{}, subscribed: {subscribed}, display: {display:?}); restarting",
-                        stalled.as_millis(),
-                        lock.link_stalls,
-                    );
+                    if lock.link_stalls == 1 && lock.link_transient_invalid_display {
+                        log::debug!(
+                            "display link stalled for {}ms after transient -6661 (stall #{}, subscribed: {subscribed}, display: {display:?}); restarting",
+                            stalled.as_millis(),
+                            lock.link_stalls,
+                        );
+                    } else {
+                        log::warn!(
+                            "display link stalled for {}ms (stall #{}, subscribed: {subscribed}, display: {display:?}); restarting",
+                            stalled.as_millis(),
+                            lock.link_stalls,
+                        );
+                    }
                 }
                 if lock.link_stalls >= 2
                     && let Some(display) = display

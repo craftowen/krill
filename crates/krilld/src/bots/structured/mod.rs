@@ -1008,7 +1008,9 @@ pub(crate) fn spawn_stderr_drain(
     let buf = Arc::clone(&captured);
     std::thread::Builder::new()
         .name(thread_name)
+        .stack_size(256 * 1024)
         .spawn(move || {
+            crate::alloc::mobile_thread().ok();
             let mut chunk = [0u8; 2048];
             let mut total = 0usize;
             loop {
@@ -1292,6 +1294,44 @@ impl StructuredEngine {
         lock(&self.state).sessions.keys().copied().collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn latest_driver_id_count(&self) -> usize {
+        lock(&self.state).latest_driver_ids.len()
+    }
+
+    /// Cheap order-independent in-memory fingerprint of live structured session state
+    /// (drivers, idle status, pending prompts, active streaming lengths, usage) for pre-ETag cache checks.
+    #[must_use]
+    pub(crate) fn live_state_fingerprint(&self) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let st = lock(&self.state);
+        let mut xor_acc = 0u64;
+        let mut sum_acc = 0u64;
+        for (&sid, entry) in &st.sessions {
+            let mut eh = std::collections::hash_map::DefaultHasher::new();
+            sid.0.hash(&mut eh);
+            entry.driver_id.hash(&mut eh);
+            entry.provider.hash(&mut eh);
+            entry.driver.is_idle().hash(&mut eh);
+            entry.pending_prompt.is_some().hash(&mut eh);
+            entry.active_stream.text().len().hash(&mut eh);
+            entry.active_stream.reasoning().len().hash(&mut eh);
+            if let Some(u) = &entry.last_usage {
+                u.input_tokens.hash(&mut eh);
+                u.output_tokens.hash(&mut eh);
+                u.cache_read_input_tokens.hash(&mut eh);
+            }
+            let v = eh.finish();
+            xor_acc ^= v;
+            sum_acc = sum_acc.wrapping_add(v);
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        st.sessions.len().hash(&mut h);
+        xor_acc.hash(&mut h);
+        sum_acc.hash(&mut h);
+        h.finish()
+    }
+
     /// Returns `true` when `session_id` has no live driver OR its driver is idle with no pending
     /// interactive prompt.
     #[must_use]
@@ -1443,6 +1483,7 @@ impl StructuredEngine {
                         && entry.last_activity.elapsed() >= idle_after
                 });
                 if still_eligible {
+                    st.latest_driver_ids.remove(&sid);
                     st.sessions.remove(&sid)
                 } else {
                     None
@@ -1459,7 +1500,11 @@ impl StructuredEngine {
 
     /// Stops and removes the live driver for `session_id`, if present.
     pub fn stop_session(&self, session_id: SessionId, timeout: Duration) -> bool {
-        let removed = lock(&self.state).sessions.remove(&session_id);
+        let removed = {
+            let mut st = lock(&self.state);
+            st.latest_driver_ids.remove(&session_id);
+            st.sessions.remove(&session_id)
+        };
         if let Some(entry) = removed {
             self.pid_book.remove(session_id);
             entry.driver.shutdown(timeout);
@@ -1471,10 +1516,11 @@ impl StructuredEngine {
 
     /// Gracefully shuts down every live structured driver managed by this engine.
     pub fn shutdown_all(&self, timeout: Duration) {
-        let drained: Vec<(SessionId, ManagedSession)> =
-            std::mem::take(&mut lock(&self.state).sessions)
-                .into_iter()
-                .collect();
+        let drained: Vec<(SessionId, ManagedSession)> = {
+            let mut st = lock(&self.state);
+            st.latest_driver_ids.clear();
+            std::mem::take(&mut st.sessions).into_iter().collect()
+        };
         for (sid, entry) in drained {
             self.pid_book.remove(sid);
             entry.driver.shutdown(timeout);

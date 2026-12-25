@@ -4,13 +4,14 @@
 //! 탐색 노드·바이트·시간 예산 안에서 대화 제목·요약·메시지 본문을 인덱싱하고,
 //! 키워드·에이전트·경로 필터와 스니펫 추출·원클릭 재개 프로필 탐색을 수행한다.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
+use std::hash::{Hash as _, Hasher as _};
 use std::io::{self, BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::session::lock;
 
@@ -164,7 +165,7 @@ fn store_cached_doc_capped(path: &Path, entry: CachedVaultDoc, max_bytes: usize)
     guard.insert(path.to_path_buf(), entry);
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub(crate) struct VaultRoots {
     pub claude: Vec<PathBuf>,
     pub codex: Vec<PathBuf>,
@@ -194,8 +195,61 @@ pub(crate) fn search(state_dir: Option<&Path>, query: &SearchQuery) -> SearchSna
     search_in(&roots, query)
 }
 
+const ROOTS_CACHE_TTL: Duration = Duration::from_secs(4);
+const MAX_ROOTS_CACHE_ENTRIES: usize = 32;
+
+#[derive(Clone, PartialEq, Eq)]
+struct RootsCacheEntry {
+    at: Instant,
+    accounts_stamp: Option<(Option<SystemTime>, u64)>,
+    roots: VaultRoots,
+}
+
+fn roots_env_fingerprint(home: Option<&Path>) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    home.hash(&mut hasher);
+    for var in [
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "ANTIGRAVITY_CLI_HOME",
+        "AGY_HOME",
+        "OPENCODE_CONFIG_DIR",
+        "OPENCODE_DATA_DIR",
+        "XDG_DATA_HOME",
+        "PI_CODING_AGENT_SESSION_DIR",
+        "PI_CODING_AGENT_DIR",
+    ] {
+        std::env::var_os(var).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn accounts_file_stamp(home: &Path, state_dir: Option<&Path>) -> Option<(Option<SystemTime>, u64)> {
+    let path = crate::usage::accounts::config_path(home, state_dir);
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
+type RootsCacheMap = HashMap<(Option<PathBuf>, u64), RootsCacheEntry>;
+
 pub(super) fn collect_roots(state_dir: Option<&Path>) -> VaultRoots {
+    static CACHE: LazyLock<Mutex<RootsCacheMap>> = LazyLock::new(Mutex::default);
+
     let home = krill_proto::os::home_dir();
+    let home_ref = home.as_deref().unwrap_or_else(|| Path::new(""));
+    let env_fp = roots_env_fingerprint(home.as_deref());
+    let key = (state_dir.map(Path::to_path_buf), env_fp);
+    let accounts_stamp = accounts_file_stamp(home_ref, state_dir);
+    {
+        let cache = lock(&CACHE);
+        if let Some(entry) = cache.get(&key)
+            && entry.at.elapsed() < ROOTS_CACHE_TTL
+            && entry.accounts_stamp == accounts_stamp
+        {
+            return entry.roots.clone();
+        }
+    }
+
     let env_or_home = |var: &str, default_rel: &str| {
         std::env::var_os(var)
             .filter(|s| !s.is_empty())
@@ -246,11 +300,24 @@ pub(super) fn collect_roots(state_dir: Option<&Path>) -> VaultRoots {
         VaultRoots::push_unique(&mut roots.pi, p);
     }
 
-    let accounts = crate::usage::accounts::load_file(
-        home.as_deref().unwrap_or_else(|| Path::new("")),
-        state_dir,
-    );
+    let accounts = crate::usage::accounts::load_file(home_ref, state_dir);
     add_account_roots(&mut roots, &accounts, state_dir);
+
+    let mut cache = lock(&CACHE);
+    if cache.len() >= MAX_ROOTS_CACHE_ENTRIES && !cache.contains_key(&key) {
+        cache.retain(|_, v| v.at.elapsed() < ROOTS_CACHE_TTL);
+        if cache.len() >= MAX_ROOTS_CACHE_ENTRIES {
+            cache.clear();
+        }
+    }
+    cache.insert(
+        key,
+        RootsCacheEntry {
+            at: Instant::now(),
+            accounts_stamp,
+            roots: roots.clone(),
+        },
+    );
     roots
 }
 

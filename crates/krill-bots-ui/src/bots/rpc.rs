@@ -525,6 +525,19 @@ fn is_transient_stream_error(err: &io::Error) -> bool {
     )
 }
 
+/// Connection-level drop errors where a freshly dialed SSH relay/ControlMaster socket died
+/// mid-handshake or before sending a reply (distinct from `TimedOut` so slow hosts aren't
+/// waited on twice).
+fn is_dead_stream_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+    )
+}
+
 fn connect_bot_stream(target: &HostTarget) -> io::Result<(UnixStream, u64)> {
     let hello = daemon::client_hello(ClientRole::App, "krill-app-bots");
     let (conn, epoch) = target.connect_with_epoch(&hello).map_err(|err| match err {
@@ -735,23 +748,46 @@ fn call_daemon_bot_batch_raw(
         if all_idempotent_read && let Some(pooled) = checkout_pooled_conn(target) {
             (pooled.stream, pooled.epoch, true)
         } else {
-            let (stream, epoch) = connect_bot_stream(target)?;
-            (stream, epoch, false)
+            let connected = match connect_bot_stream(target) {
+                Ok(pair) => Ok(pair),
+                Err(err)
+                    if all_idempotent_read && is_dead_stream_error(&err) && target.is_current() =>
+                {
+                    // `connect_with_epoch` already rotated the dying SSH relay socket on error;
+                    // retry once on the fresh tunnel for idempotent reads.
+                    connect_bot_stream(target)
+                }
+                Err(err) => Err(err),
+            }?;
+            (connected.0, connected.1, false)
         };
 
     let mut result = exchange_batch_on_stream(&mut stream, reqs, read_timeout);
+    let mut outcome_recorded = false;
     if let Err(ref err) = result
-        && from_pool
         && all_idempotent_read
-        && is_transient_stream_error(err)
         && target.is_current()
     {
-        drop(stream);
-        let (fresh_stream, fresh_epoch) = connect_bot_stream(target)?;
-        stream = fresh_stream;
-        epoch = fresh_epoch;
-        from_pool = false;
-        result = exchange_batch_on_stream(&mut stream, reqs, read_timeout);
+        let retry_pooled = from_pool && is_transient_stream_error(err);
+        let retry_fresh = if !from_pool && is_dead_stream_error(err) {
+            // Report the dead stream once to let the SSH connector rotate tunnels; only retry
+            // on a fresh stream when the tunnel actually rotated (new epoch) or on an un-epoched
+            // socket (`epoch == 0`), avoiding duplicate attempts on an unrotated failing epoch.
+            target.record_outcome_for_epoch(epoch, false, Some(err));
+            outcome_recorded = true;
+            epoch == 0 || target.transport_epoch() != epoch
+        } else {
+            false
+        };
+        if retry_pooled || retry_fresh {
+            drop(stream);
+            let (fresh_stream, fresh_epoch) = connect_bot_stream(target)?;
+            stream = fresh_stream;
+            epoch = fresh_epoch;
+            from_pool = false;
+            outcome_recorded = false;
+            result = exchange_batch_on_stream(&mut stream, reqs, read_timeout);
+        }
     }
 
     if !target.is_current() {
@@ -765,6 +801,7 @@ fn call_daemon_bot_batch_raw(
         }
         Err(err) => {
             if !from_pool
+                && !outcome_recorded
                 && err.kind() != io::ErrorKind::Unsupported
                 && err.kind() != io::ErrorKind::Interrupted
                 && err.kind() != io::ErrorKind::TimedOut
@@ -3054,5 +3091,95 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert!(matches!(calls[0], BotRpcRequest::WithCapabilities { .. }));
         assert!(matches!(calls[1], BotRpcRequest::StartBotSession { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_idempotent_read_retries_once_on_unexpected_eof_while_mutation_does_not() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir =
+            std::env::temp_dir().join(format!("krill-bot-rpc-fresh-eof-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Case 1: Idempotent read (`ListBots`) hits UnexpectedEof on connection #1, retries 1x and succeeds on #2.
+        let sock_read = dir.join("read.sock");
+        let listener_read = UnixListener::bind(&sock_read).unwrap();
+        let accepts_read = Arc::new(AtomicUsize::new(0));
+        let accepts_read_bg = Arc::clone(&accepts_read);
+        let read_server = std::thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener_read.accept().unwrap();
+                accepts_read_bg.fetch_add(1, Ordering::SeqCst);
+                let hello = krill_proto::ipc::ServerHello {
+                    proto_min: krill_proto::ipc::PROTO_MIN,
+                    proto_max: krill_proto::ipc::PROTO_MAX,
+                    features: FEAT_CONTROL | FEAT_BOTS,
+                    build: "test".into(),
+                    instance_id: 1,
+                };
+                stream.write_all(&hello.encode().unwrap()).unwrap();
+                ipc::read_frame(&mut stream).ok();
+                if attempt == 0 {
+                    // Simulate dying SSH relay socket closing immediately after handshake.
+                    drop(stream);
+                    continue;
+                }
+                let (kind, body) = ipc::read_frame(&mut stream).unwrap().unwrap();
+                assert!(matches!(
+                    Request::decode(kind, &body).unwrap(),
+                    Request::Bot(BotRpcRequest::ListBots)
+                ));
+                let reply = Reply::Bot(BotRpcResponse::Bots(Vec::new()));
+                stream.write_all(&reply.encode().unwrap()).unwrap();
+            }
+        });
+        let target_read = HostTarget::remote("ssh-eof-read", sock_read);
+        invalidate_host_connections(target_read.host());
+        let replies = call_daemon_bot_batch(&target_read, &[BotRpcRequest::ListBots])
+            .expect("fresh idempotent read must retry once on UnexpectedEof and succeed");
+        assert_eq!(replies.len(), 1);
+        assert!(matches!(replies[0], Ok(BotRpcResponse::Bots(ref b)) if b.is_empty()));
+        assert_eq!(accepts_read.load(Ordering::SeqCst), 2);
+        read_server.join().unwrap();
+
+        // Case 2: Non-idempotent mutation (`DeleteBot`) must NOT retry after UnexpectedEof.
+        let sock_mut = dir.join("mut.sock");
+        let listener_mut = UnixListener::bind(&sock_mut).unwrap();
+        let accepts_mut = Arc::new(AtomicUsize::new(0));
+        let accepts_mut_bg = Arc::clone(&accepts_mut);
+        let mut_server = std::thread::spawn(move || {
+            let (mut stream, _) = listener_mut.accept().unwrap();
+            accepts_mut_bg.fetch_add(1, Ordering::SeqCst);
+            let hello = krill_proto::ipc::ServerHello {
+                proto_min: krill_proto::ipc::PROTO_MIN,
+                proto_max: krill_proto::ipc::PROTO_MAX,
+                features: FEAT_CONTROL | FEAT_BOTS,
+                build: "test".into(),
+                instance_id: 1,
+            };
+            stream.write_all(&hello.encode().unwrap()).unwrap();
+            ipc::read_frame(&mut stream).ok();
+            ipc::read_frame(&mut stream).ok();
+            drop(stream);
+        });
+        let target_mut = HostTarget::remote("ssh-eof-mut", sock_mut);
+        invalidate_host_connections(target_mut.host());
+        let bot_id = BotId::new("bot-no-retry").unwrap();
+        let err = call_daemon_bot_batch(
+            &target_mut,
+            &[BotRpcRequest::DeleteBot {
+                bot_id,
+                delete_home: false,
+            }],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(accepts_mut.load(Ordering::SeqCst), 1);
+        mut_server.join().unwrap();
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

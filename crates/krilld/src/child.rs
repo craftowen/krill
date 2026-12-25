@@ -73,8 +73,41 @@ impl<T: AsFd> AsFd for PipeReader<T> {
 /// RAII cleanup includes descendants, even if only the leader has exited.
 pub(crate) struct Process {
     child: Child,
+    reaped: bool,
     #[cfg(windows)]
     job: crate::sys::CommandJob,
+}
+
+impl Process {
+    pub(crate) fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        let status = self.child.try_wait()?;
+        if status.is_some() {
+            self.reaped = true;
+        }
+        Ok(status)
+    }
+
+    pub(crate) fn kill_and_reap(&mut self) {
+        if self.reaped {
+            return;
+        }
+        #[cfg(windows)]
+        self.job.terminate();
+        kill_and_reap(&mut self.child);
+        self.reaped = true;
+    }
+
+    pub(crate) fn terminate_gracefully(&mut self, grace: Duration) {
+        #[cfg(windows)]
+        self.job.terminate();
+        terminate_gracefully(&mut self.child, grace);
+        self.reaped = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_reaped(&self) -> bool {
+        self.reaped
+    }
 }
 
 impl std::ops::Deref for Process {
@@ -92,9 +125,13 @@ impl std::ops::DerefMut for Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
+        if self.reaped {
+            return;
+        }
         #[cfg(windows)]
         self.job.terminate();
         kill_and_reap(&mut self.child);
+        self.reaped = true;
     }
 }
 
@@ -109,6 +146,7 @@ pub(crate) fn spawn(cmd: &mut Command) -> io::Result<Process> {
     let child = cmd.spawn()?;
     let process = Process {
         child,
+        reaped: false,
         #[cfg(windows)]
         job,
     };
@@ -206,3 +244,37 @@ pub(crate) fn terminate_gracefully(child: &mut Child, grace: Duration) {
 #[cfg(all(test, windows))]
 #[path = "child/windows_tests.rs"]
 mod windows_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_marks_reaped_on_try_wait_and_skips_double_reap_on_drop() {
+        #[cfg(unix)]
+        let mut cmd = Command::new("/usr/bin/true");
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "exit", "0"]);
+            c
+        };
+        own_group(&mut cmd);
+        let mut proc = spawn(&mut cmd).unwrap();
+        assert!(!proc.is_reaped());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = proc.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "child did not exit");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(status.success());
+        assert!(proc.is_reaped());
+        // Second try_wait stays reaped and returns the cached status without signaling.
+        assert!(proc.try_wait().unwrap().is_some());
+        assert!(proc.is_reaped());
+        drop(proc);
+    }
+}

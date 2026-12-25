@@ -1269,6 +1269,82 @@ impl BotRuntime {
 
     /// Lists tracked bot sessions validated against active bots in `store`, excluding any
     /// orphaned bindings from deleted bots or stale sessions predating a bot's creation time.
+    /// Cheap order-independent in-memory fingerprint of live bot session bindings and turn
+    /// metadata (zero SQLite, zero disk I/O) for pre-ETag bundle cache validation.
+    #[must_use]
+    pub(crate) fn live_state_fingerprint(&self) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        // Canonical lock order: sessions -> turn_meta.
+        let sessions = lock(&self.inner.sessions);
+        let meta_map = lock(&self.inner.turn_meta);
+        let mut xor_acc = 0u64;
+        let mut sum_acc = 0u64;
+        for (&sid, b) in sessions.iter() {
+            let mut eh = std::collections::hash_map::DefaultHasher::new();
+            sid.0.hash(&mut eh);
+            b.bot_id.as_str().hash(&mut eh);
+            b.link_id.hash(&mut eh);
+            b.kind.as_str().hash(&mut eh);
+            b.pid.hash(&mut eh);
+            b.label.hash(&mut eh);
+            b.created_at_ms.hash(&mut eh);
+            b.owner_turn_pending.hash(&mut eh);
+            b.rate_limit_pause.is_some().hash(&mut eh);
+            if let Some(m) = meta_map.get(&sid) {
+                m.turn_seq.hash(&mut eh);
+                m.active_turn_seq.hash(&mut eh);
+                m.pending_turns.len().hash(&mut eh);
+                m.label_epoch.hash(&mut eh);
+                m.last_activity_at_ms.hash(&mut eh);
+                m.last_reply.hash(&mut eh);
+                m.engine_mode.as_str().hash(&mut eh);
+                m.lifecycle.as_str().hash(&mut eh);
+                m.provider.hash(&mut eh);
+                m.cwd.hash(&mut eh);
+                if let Some(ft) = &m.failed_turn {
+                    ft.turn_seq.hash(&mut eh);
+                    ft.error_text.hash(&mut eh);
+                }
+            }
+            let v = eh.finish();
+            xor_acc ^= v;
+            sum_acc = sum_acc.wrapping_add(v);
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        sessions.len().hash(&mut h);
+        meta_map.len().hash(&mut h);
+        xor_acc.hash(&mut h);
+        sum_acc.hash(&mut h);
+        drop(meta_map);
+        drop(sessions);
+        let taken = lock(&self.inner.taken_over_sessions);
+        taken.len().hash(&mut h);
+        let mut taken_xor = 0u64;
+        for sid in taken.iter() {
+            taken_xor ^= sid.0.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+        taken_xor.hash(&mut h);
+        h.finish()
+    }
+
+    /// O(1) in-memory lookup of `(bot_id, is_home, created_at_ms)` for a bound bot session,
+    /// avoiding `list_sessions_for_store` in `collect_bot_chat_notes`.
+    #[must_use]
+    pub(crate) fn binding_meta_for_notes(
+        &self,
+        session_id: SessionId,
+    ) -> Option<(BotId, bool, u64)> {
+        lock(&self.inner.sessions).get(&session_id).map(|b| {
+            (
+                b.bot_id.clone(),
+                b.kind == BotSessionKind::Home,
+                b.created_at_ms,
+            )
+        })
+    }
+
+    /// Lists tracked bot sessions validated against active bots in `store`, excluding any
+    /// orphaned bindings from deleted bots or stale sessions predating a bot's creation time.
     #[must_use]
     pub fn list_sessions_for_store(
         &self,

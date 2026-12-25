@@ -7,6 +7,7 @@ use krill_proto::orchestration::{OrchestrationStore, WorktreeStore};
 #[derive(Default)]
 pub(super) struct State {
     pub task: Option<Task<()>>,
+    pub wake: Option<tokio::sync::watch::Sender<u64>>,
     pub initialized: bool,
     pub dirty: bool,
     pub startup: startup::Edits,
@@ -21,6 +22,7 @@ pub(super) struct State {
     pub remote_starts: usize,
     pub poll_generation: u64,
     writes_pending: usize,
+    parked: std::cell::Cell<bool>,
     pub store: WorktreeStore,
     pub orchestration: OrchestrationStore,
     pub imported: Snapshot,
@@ -29,6 +31,39 @@ pub(super) struct State {
     /// 워크트리 폴더 생성 시각(ms). `SortBy::Created` 정렬 키.
     pub worktree_created_at: BTreeMap<PathBuf, u64>,
 }
+
+impl State {
+    pub(super) fn notify_wake(&self) {
+        if let Some(tx) = &self.wake {
+            tx.send_modify(|n| *n = n.wrapping_add(1));
+        }
+    }
+}
+
+/// Polls `timer` and `wake_rx.changed()` concurrently without adding a futures-util dependency.
+pub(super) async fn wait_timer_or_wake(
+    timer: gpui::Task<()>,
+    wake_rx: &mut tokio::sync::watch::Receiver<u64>,
+) -> bool {
+    use std::pin::pin;
+    use std::task::Poll;
+
+    let mut timer = pin!(timer);
+    let mut changed = pin!(wake_rx.changed());
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(res) = changed.as_mut().poll(cx) {
+            return Poll::Ready(res.is_ok());
+        }
+        if timer.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(true);
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+const DISK_POLL_ACTIVE: Duration = Duration::from_secs(2);
+const DISK_POLL_INACTIVE: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 pub(super) struct RemoteRefresh {
@@ -237,17 +272,45 @@ impl DiskSnapshot {
         let mut imported_meta = Meta::new();
         let mut imported_paths = BTreeSet::new();
         let mut prefs = Preferences::new();
-        let mut comments = external::load_comments_from_sidebar_path(path);
+        let mut comments = BTreeMap::new();
         let mut issues = BTreeMap::new();
         let mut statuses = BTreeMap::new();
+        let imported_file = dir.and_then(external::load_imported_projects_cached);
         if let Some(dir) = dir {
-            store = WorktreeStore::load(dir).unwrap_or_default();
-            orchestration = OrchestrationStore::load(dir).unwrap_or_default();
-            external::include_imported_projects(dir, &mut snapshot.trees, &mut meta);
-            external::include_imported_projects(dir, &mut imported.trees, &mut imported_meta);
-            imported_paths = external::imported_repo_paths(dir);
-            external::apply_imported_project_prefs(
-                dir,
+            store = WorktreeStore::load_cached(dir);
+            orchestration = OrchestrationStore::load_cached(dir);
+            comments = external::comments_from_store(&store);
+            external::include_imported_projects_from(
+                imported_file.as_deref(),
+                &mut imported.trees,
+                &mut imported_meta,
+            );
+            for (repo, trees) in &imported.trees {
+                let list = snapshot.trees.entry(repo.clone()).or_default();
+                for tree in trees {
+                    if !list.contains(tree) {
+                        list.push(tree.clone());
+                    }
+                }
+            }
+            for (wt, wt_meta) in &imported_meta {
+                let entry = meta.entry(wt.clone()).or_default();
+                if wt_meta.branch.is_some() {
+                    entry.branch.clone_from(&wt_meta.branch);
+                }
+            }
+            if imported_file.is_some() {
+                for wt_path in snapshot.trees.values().flatten() {
+                    if !imported_meta.contains_key(wt_path)
+                        && let Some(live) = ipc::branch(wt_path)
+                    {
+                        meta.entry(wt_path.clone()).or_default().branch = Some(live);
+                    }
+                }
+            }
+            imported_paths = external::imported_repo_paths_from(imported_file.as_deref());
+            external::apply_imported_project_prefs_from(
+                imported_file.as_deref(),
                 &mut prefs,
                 &mut comments,
                 &mut issues,
@@ -286,7 +349,8 @@ impl DiskSnapshot {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        let visuals = external::resolve_project_visuals(dir, &repos, &folders);
+        let visuals =
+            external::resolve_project_visuals_from(dir, imported_file.as_deref(), &repos, &folders);
         let folder_updated_at = folders
             .iter()
             .filter_map(|p| {
@@ -384,6 +448,8 @@ impl Sidebar {
                 loaded
             })
         });
+        let (wake_tx, mut wake_rx) = tokio::sync::watch::channel(0u64);
+        self.disk.wake = Some(wake_tx);
         self.disk.task = Some(cx.spawn(async move |this, cx| {
             let bg = cx.background_executor().clone();
             if let Some(initial) = initial {
@@ -407,20 +473,30 @@ impl Sidebar {
             }
             drop(startup_owner);
             loop {
-                let Ok(Some((path, snapshot, meta, generation))) = this.read_with(cx, |s, _| {
-                    (s.is_visible() && s.disk.writes_pending == 0).then(|| {
-                        (
+                // Mark any prior wakeups seen before reading state so a wakeup during I/O isn't lost.
+                let _ = wake_rx.borrow_and_update();
+                let Ok(poll_state) = this.read_with(cx, |s, _| {
+                    if s.is_visible() && s.disk.writes_pending == 0 {
+                        s.disk.parked.set(false);
+                        Some((
                             s.path.clone(),
                             s.snapshot.clone(),
                             s.meta.clone(),
                             s.disk.generation,
-                        )
-                    })
+                            s.is_active(),
+                        ))
+                    } else {
+                        s.disk.parked.set(true);
+                        None
+                    }
                 }) else {
-                    if this.read_with(cx, |_, _| ()).is_err() {
+                    return;
+                };
+                let Some((path, snapshot, meta, generation, active)) = poll_state else {
+                    // Hidden or awaiting pending disk writes: park until visibility/write-completion wakes us.
+                    if wake_rx.changed().await.is_err() {
                         return;
                     }
-                    bg.timer(Duration::from_millis(100)).await;
                     continue;
                 };
                 let data = bg
@@ -434,7 +510,14 @@ impl Sidebar {
                 {
                     return;
                 }
-                bg.timer(Duration::from_secs(2)).await;
+                let delay = if active {
+                    DISK_POLL_ACTIVE
+                } else {
+                    DISK_POLL_INACTIVE
+                };
+                if !wait_timer_or_wake(bg.timer(delay), &mut wake_rx).await {
+                    return;
+                }
             }
         }));
     }
@@ -596,6 +679,9 @@ impl Sidebar {
             if let Ok(result) = result_rx.await {
                 this.update(cx, |s, cx| {
                     s.disk.writes_pending = s.disk.writes_pending.saturating_sub(1);
+                    if s.disk.writes_pending == 0 && s.disk.parked.get() {
+                        s.disk.notify_wake();
+                    }
                     completion(s, result, cx);
                     cx.notify();
                 })
@@ -995,5 +1081,84 @@ mod tests {
             assert_eq!(s.worktree_parent(Path::new("/repo/tree")), None);
         });
         fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn disk_snapshot_parses_projects_toml_once_and_caches_unchanged_repeats() {
+        use std::sync::atomic::Ordering;
+
+        let dir =
+            std::env::temp_dir().join(format!("krill-projects-cache-bench-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let repo = dir.join("repo-a");
+        fs::create_dir_all(&repo).unwrap();
+        let projects_path = dir.join(external::PROJECTS_FILE);
+        let sidebar_path = dir.join("sidebar.bin");
+        fs::write(
+            &projects_path,
+            format!(
+                "[[projects]]\nid = \"p1\"\npath = {:?}\ndisplay_name = \"Repo A\"\npinned = true\n",
+                repo.display().to_string()
+            ),
+        )
+        .unwrap();
+
+        let before = external::IMPORTED_PROJECTS_PARSES.load(Ordering::Relaxed);
+        for _ in 0..10 {
+            let snap = DiskSnapshot::load(Some(&sidebar_path), Snapshot::default(), Meta::new());
+            assert!(snap.imported_paths.contains(&repo.display().to_string()));
+        }
+        let cold_plus_nine_repeats =
+            external::IMPORTED_PROJECTS_PARSES.load(Ordering::Relaxed) - before;
+        assert_eq!(
+            cold_plus_nine_repeats, 1,
+            "10 DiskSnapshot::load calls on unchanged projects.toml must parse only 1x total (was 50x)"
+        );
+
+        // Mutating projects.toml must invalidate the (mtime, len, ino/ctime) cache immediately.
+        let repo_b = dir.join("repo-b");
+        fs::create_dir_all(&repo_b).unwrap();
+        fs::write(
+            &projects_path,
+            format!(
+                "[[projects]]\nid = \"p1\"\npath = {:?}\ndisplay_name = \"Repo A\"\n\n[[projects]]\nid = \"p2\"\npath = {:?}\ndisplay_name = \"Repo B\"\n",
+                repo.display().to_string(),
+                repo_b.display().to_string()
+            ),
+        )
+        .unwrap();
+        let updated = DiskSnapshot::load(Some(&sidebar_path), Snapshot::default(), Meta::new());
+        assert!(
+            updated
+                .imported_paths
+                .contains(&repo_b.display().to_string())
+        );
+        let after_edit = external::IMPORTED_PROJECTS_PARSES.load(Ordering::Relaxed) - before;
+        assert_eq!(after_edit, 2, "edit must trigger exactly 1 re-parse");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[gpui::test]
+    fn wait_timer_or_wake_unblocks_immediately_without_busy_polling(cx: &mut gpui::TestAppContext) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let (tx, mut rx) = tokio::sync::watch::channel(0u64);
+        let bg = cx.background_executor.clone();
+        let woke = Rc::new(Cell::new(false));
+        let woke_flag = woke.clone();
+        let task = cx.spawn(async move |_| {
+            let keep_going = wait_timer_or_wake(bg.timer(Duration::from_secs(60)), &mut rx).await;
+            assert!(keep_going);
+            woke_flag.set(true);
+        });
+        cx.run_until_parked();
+        assert!(!woke.get(), "must remain parked before signal or 60s timer");
+        tx.send_modify(|n| *n += 1);
+        cx.run_until_parked();
+        assert!(woke.get(), "watch notification must wake immediately");
+        drop(task);
     }
 }

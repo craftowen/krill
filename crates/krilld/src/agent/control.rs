@@ -73,6 +73,13 @@ pub(crate) struct ClearedBindings {
 }
 
 const MAX_CLEARED_ENTRIES: usize = 32;
+const MAX_CONTROL_SESSION_CACHE: usize = 512;
+
+#[derive(Debug)]
+struct ClaimedCache {
+    dir_stamp: Option<cache::Stamp>,
+    by_session: std::collections::HashMap<SessionId, (Option<String>, Option<PathBuf>)>,
+}
 
 impl ClearedBindings {
     pub(crate) fn is_empty(&self) -> bool {
@@ -149,6 +156,13 @@ impl ClearedBindings {
     }
 }
 
+type ClearedCacheMap = std::collections::HashMap<
+    SessionId,
+    (Option<cache::Stamp>, Option<cache::Stamp>, ClearedBindings),
+>;
+type StoredCacheMap =
+    std::collections::HashMap<SessionId, (Option<cache::Stamp>, Option<StoredLaunch>)>;
+
 #[derive(Debug)]
 pub(crate) struct Control {
     dir: Option<PathBuf>,
@@ -163,7 +177,13 @@ pub(crate) struct Control {
     rate_limited: Mutex<std::collections::HashSet<SessionId>>,
     account_retirements: Mutex<std::collections::HashSet<SessionId>>,
     /// In-memory mirror of `agent-launches/<id>.cleared.json` for fast polling lookups.
-    cleared: Mutex<std::collections::HashMap<SessionId, ClearedBindings>>,
+    /// Stores `(dir_stamp_when_absent, file_stamp, bindings)` so empty lookups are negative-cached
+    /// without repeated `open()` ENOENT while still picking up external test/disk writes.
+    cleared: Mutex<ClearedCacheMap>,
+    /// Bounded cache of `agent-launches/<id>.json` keyed by `SessionId` and validated by file stamp.
+    stored_cache: Mutex<StoredCacheMap>,
+    /// Cached summary of `claimed_transcripts` keyed by `agent-launches/` directory stamp.
+    claimed_cache: Mutex<Option<ClaimedCache>>,
     /// Non-authoritative CWD-fallback session IDs (`agent-launches/<id>.fallback.json`, `DAEMON-4`).
     /// Used for chat history re-entry, `claimed_transcripts`, and `Registry::resume`, while
     /// preserving account-switch authoritative identity invariants.
@@ -186,6 +206,8 @@ impl Control {
             rate_limited: Mutex::default(),
             account_retirements: Mutex::default(),
             cleared: Mutex::default(),
+            stored_cache: Mutex::default(),
+            claimed_cache: Mutex::default(),
             fallback_bindings: Mutex::default(),
             verified_agy_user_transcripts: Mutex::default(),
             rules_last_error: Mutex::default(),
@@ -356,13 +378,25 @@ impl Control {
         let stamps = (cache::stamp(&key_path), cache::stamp(&rules_path));
         let mut cached = lock(&self.signed_cache);
         if let Some(old) = cached.as_ref()
-            && stamps.0.is_some()
-            && stamps.1.is_some()
             && old.stamps == stamps
         {
             return old.payload.clone();
         }
-        // Fail closed on deletion/read failures. Do not cache an unknown stamp.
+        // Fail closed on deletion/missing files while negative-caching absent stamps so
+        // steady-state polling does not repeat `open()` ENOENT syscalls.
+        if stamps.0.is_none() || stamps.1.is_none() {
+            if stamps.0.is_some()
+                && let Ok(key_text) = fs::read_to_string(&key_path)
+                && krill_proto::agent::rules::decode_public_key(&key_text).is_none()
+            {
+                *lock(&self.rules_last_error) = Some("invalid agent-rules.pub trust anchor".into());
+            }
+            *cached = Some(cache::Signed {
+                stamps,
+                payload: None,
+            });
+            return None;
+        }
         *cached = None;
         let key_text = fs::read_to_string(&key_path).ok()?;
         let Some(public) = krill_proto::agent::rules::decode_public_key(&key_text) else {
@@ -381,10 +415,7 @@ impl Control {
                 None
             }
         };
-        if stamps.0.is_some()
-            && stamps.1.is_some()
-            && stamps == (cache::stamp(&key_path), cache::stamp(&rules_path))
-        {
+        if stamps == (cache::stamp(&key_path), cache::stamp(&rules_path)) {
             *cached = Some(cache::Signed {
                 stamps,
                 payload: payload.clone(),
@@ -604,19 +635,88 @@ impl Control {
         sid.is_none_or(|current| current == recorded)
     }
 
+    fn launches_dir_stamp(&self) -> Option<cache::Stamp> {
+        let dir = self.dir.as_ref()?.join("agent-launches");
+        cache::stamp(&dir)
+    }
+
+    fn record_stored_cache_locked(
+        &self,
+        session: SessionId,
+        path: &Path,
+        stored: Option<&StoredLaunch>,
+    ) {
+        let stamp = cache::stamp(path);
+        {
+            let mut cache = lock(&self.stored_cache);
+            if cache.len() >= MAX_CONTROL_SESSION_CACHE && !cache.contains_key(&session) {
+                cache.clear();
+            }
+            cache.insert(session, (stamp, stored.cloned()));
+        }
+        let mut claimed = lock(&self.claimed_cache);
+        if let Some(entry) = claimed.as_mut() {
+            match stored {
+                Some(s) => {
+                    let sid = s.session_id.clone().filter(|v| !v.trim().is_empty());
+                    let tp = s
+                        .transcript_path
+                        .as_deref()
+                        .filter(|v| !v.trim().is_empty())
+                        .map(PathBuf::from);
+                    if sid.is_some() || tp.is_some() {
+                        entry.by_session.insert(session, (sid, tp));
+                    } else {
+                        entry.by_session.remove(&session);
+                    }
+                }
+                None => {
+                    entry.by_session.remove(&session);
+                }
+            }
+            entry.dir_stamp = self.launches_dir_stamp();
+        }
+    }
+
+    fn write_stored_locked(
+        &self,
+        session: SessionId,
+        path: &Path,
+        stored: &StoredLaunch,
+    ) -> io::Result<()> {
+        let bytes = serde_json::to_vec(stored).map_err(io::Error::other)?;
+        write_atomic_0600(path, &bytes)?;
+        self.record_stored_cache_locked(session, path, Some(stored));
+        Ok(())
+    }
+
     fn read_cleared_locked(&self, session: SessionId) -> ClearedBindings {
-        if let Some(cached) = lock(&self.cleared).get(&session) {
-            return cached.clone();
+        let dir_stamp = self.launches_dir_stamp();
+        let Ok(path) = self.cleared_path(session) else {
+            return ClearedBindings::default();
+        };
+        if let Some((cached_dir, cached_file, bindings)) = lock(&self.cleared).get(&session) {
+            if cached_file.is_none() && *cached_dir == dir_stamp {
+                return bindings.clone();
+            }
+            if cached_file.is_some() && *cached_file == cache::stamp(&path) {
+                return bindings.clone();
+            }
         }
-        let loaded = self
-            .cleared_path(session)
-            .ok()
-            .and_then(|path| fs::read(path).ok())
-            .and_then(|bytes| serde_json::from_slice::<ClearedBindings>(&bytes).ok())
-            .unwrap_or_default();
-        if !loaded.is_empty() {
-            lock(&self.cleared).insert(session, loaded.clone());
+        let file_stamp = cache::stamp(&path);
+        let loaded = if file_stamp.is_some() {
+            fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<ClearedBindings>(&bytes).ok())
+                .unwrap_or_default()
+        } else {
+            ClearedBindings::default()
+        };
+        let mut cache = lock(&self.cleared);
+        if cache.len() >= MAX_CONTROL_SESSION_CACHE && !cache.contains_key(&session) {
+            cache.clear();
         }
+        cache.insert(session, (dir_stamp, file_stamp, loaded.clone()));
         loaded
     }
 
@@ -626,17 +726,29 @@ impl Control {
         bindings: &ClearedBindings,
     ) -> io::Result<()> {
         if bindings.is_empty() {
-            lock(&self.cleared).remove(&session);
             if let Ok(path) = self.cleared_path(session) {
                 fs::remove_file(path).ok();
             }
+            let dir_stamp = self.launches_dir_stamp();
+            let mut cache = lock(&self.cleared);
+            if cache.len() >= MAX_CONTROL_SESSION_CACHE && !cache.contains_key(&session) {
+                cache.clear();
+            }
+            cache.insert(session, (dir_stamp, None, ClearedBindings::default()));
             return Ok(());
         }
-        lock(&self.cleared).insert(session, bindings.clone());
+        let mut file_stamp = None;
         if let Ok(path) = self.cleared_path(session) {
             let bytes = serde_json::to_vec(bindings).map_err(io::Error::other)?;
             write_atomic_0600(&path, &bytes)?;
+            file_stamp = cache::stamp(&path);
         }
+        let dir_stamp = self.launches_dir_stamp();
+        let mut cache = lock(&self.cleared);
+        if cache.len() >= MAX_CONTROL_SESSION_CACHE && !cache.contains_key(&session) {
+            cache.clear();
+        }
+        cache.insert(session, (dir_stamp, file_stamp, bindings.clone()));
         Ok(())
     }
 
@@ -712,8 +824,8 @@ impl Control {
             bot_instructions: None,
             launched_at: now_epoch_secs(),
         };
-        let bytes = serde_json::to_vec(&stored).map_err(io::Error::other)?;
-        write_atomic_0600(&self.launch_path(session)?, &bytes)
+        let path = self.launch_path(session)?;
+        self.write_stored_locked(session, &path, &stored)
     }
 
     /// Persists a resumed session's launch metadata while preserving `old_launched_at` and
@@ -751,8 +863,8 @@ impl Control {
             bot_instructions: None,
             launched_at: old_launched_at.or_else(now_epoch_secs),
         };
-        let bytes = serde_json::to_vec(&stored).map_err(io::Error::other)?;
-        write_atomic_0600(&self.launch_path(session)?, &bytes)
+        let path = self.launch_path(session)?;
+        self.write_stored_locked(session, &path, &stored)
     }
 
     /// 기존 파일의 불변 `launched_at`을 보존하며 원자적으로 기록한다. 구버전 파일에 필드가 없으면
@@ -766,8 +878,7 @@ impl Control {
         if stored.launched_at.is_none() {
             stored.launched_at = file_launched_at(&path);
         }
-        let bytes = serde_json::to_vec(stored).map_err(io::Error::other)?;
-        write_atomic_0600(&path, &bytes)
+        self.write_stored_locked(session, &path, stored)
     }
 
     /// 이 세션이 시스템 프롬프트로 받은 봇 지침을 실행 기록에 남긴다.
@@ -855,13 +966,31 @@ impl Control {
         if self.dir.is_none() {
             return Ok(None);
         }
-        match fs::read(self.launch_path(session)?) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(io::Error::other),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+        let path = self.launch_path(session)?;
+        let current_stamp = cache::stamp(&path);
+        {
+            let cache = lock(&self.stored_cache);
+            if let Some((cached_stamp, cached_val)) = cache.get(&session)
+                && *cached_stamp == current_stamp
+            {
+                return Ok(cached_val.clone());
+            }
         }
+        let loaded = if current_stamp.is_some() {
+            match fs::read(&path) {
+                Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(io::Error::other)?),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
+        let mut cache = lock(&self.stored_cache);
+        if cache.len() >= MAX_CONTROL_SESSION_CACHE && !cache.contains_key(&session) {
+            cache.clear();
+        }
+        cache.insert(session, (current_stamp, loaded.clone()));
+        Ok(loaded)
     }
 
     pub fn launch(&self, session: SessionId) -> io::Result<Option<AgentLaunch>> {
@@ -1113,10 +1242,8 @@ impl Control {
                     bot_instructions: None,
                     launched_at: now_epoch_secs(),
                 };
-                if let Ok(path) = self.launch_path(session)
-                    && let Ok(bytes) = serde_json::to_vec(&bound)
-                {
-                    write_atomic_0600(&path, &bytes).ok();
+                if let Ok(path) = self.launch_path(session) {
+                    self.write_stored_locked(session, &path, &bound).ok();
                 }
                 return false;
             }
@@ -1487,33 +1614,58 @@ impl Control {
             return (sids, paths);
         };
         let _guard = lock(&self.config);
-        let Ok(entries) = fs::read_dir(dir) else {
-            return (sids, paths);
-        };
-        let skip_name = format!("{}.json", exclude.0);
-        for entry in entries
-            .flatten()
-            .filter(|entry| {
-                entry.file_name().to_str().is_some_and(|n| {
-                    n != skip_name
-                        && n.strip_suffix(".json")
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .is_some()
-                })
-            })
-            .take(512)
-        {
-            let Ok(bytes) = fs::read(entry.path()) else {
-                continue;
-            };
-            let Ok(stored) = serde_json::from_slice::<StoredLaunch>(&bytes) else {
-                continue;
-            };
-            if let Some(sid) = stored.session_id.filter(|s| !s.trim().is_empty()) {
-                sids.insert(sid);
+        let dir_stamp = cache::stamp(&dir);
+        let mut claimed = lock(&self.claimed_cache);
+        let cache_hit = claimed
+            .as_ref()
+            .is_some_and(|c| c.dir_stamp == dir_stamp && dir_stamp.is_some());
+        if !cache_hit {
+            let mut by_session = std::collections::HashMap::new();
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for (sid_num, entry) in entries
+                    .flatten()
+                    .filter_map(|entry| {
+                        let sid_num = entry
+                            .file_name()
+                            .to_str()
+                            .and_then(|n| n.strip_suffix(".json"))
+                            .and_then(|s| s.parse::<u64>().ok())?;
+                        Some((SessionId(sid_num), entry))
+                    })
+                    .take(512)
+                {
+                    let Ok(bytes) = fs::read(entry.path()) else {
+                        continue;
+                    };
+                    let Ok(stored) = serde_json::from_slice::<StoredLaunch>(&bytes) else {
+                        continue;
+                    };
+                    let sid = stored.session_id.filter(|s| !s.trim().is_empty());
+                    let tp = stored
+                        .transcript_path
+                        .filter(|s| !s.trim().is_empty())
+                        .map(PathBuf::from);
+                    if sid.is_some() || tp.is_some() {
+                        by_session.insert(sid_num, (sid, tp));
+                    }
+                }
             }
-            if let Some(tp) = stored.transcript_path.filter(|s| !s.trim().is_empty()) {
-                paths.insert(PathBuf::from(tp));
+            *claimed = Some(ClaimedCache {
+                dir_stamp,
+                by_session,
+            });
+        }
+        if let Some(entry) = claimed.as_ref() {
+            for (&session, (sid, tp)) in &entry.by_session {
+                if session == exclude {
+                    continue;
+                }
+                if let Some(sid) = sid {
+                    sids.insert(sid.clone());
+                }
+                if let Some(tp) = tp {
+                    paths.insert(tp.clone());
+                }
             }
         }
         (sids, paths)
@@ -1663,6 +1815,9 @@ impl Control {
                 continue;
             }
             fs::remove_file(entry.path())?;
+            lock(&self.stored_cache).remove(&id);
+            lock(&self.cleared).remove(&id);
+            *lock(&self.claimed_cache) = None;
         }
         Ok(())
     }
@@ -1673,6 +1828,10 @@ impl Control {
         self.clear_rate_limited(session);
         let _guard = lock(&self.config);
         lock(&self.cleared).remove(&session);
+        lock(&self.stored_cache).remove(&session);
+        if let Some(claimed) = lock(&self.claimed_cache).as_mut() {
+            claimed.by_session.remove(&session);
+        }
         lock(&self.fallback_bindings).remove(&session);
         if let Ok(path) = self.launch_path(session) {
             fs::remove_file(path).ok();
@@ -1685,6 +1844,9 @@ impl Control {
         }
         if let Ok(path) = self.osc_resume_path(session) {
             fs::remove_file(path).ok();
+        }
+        if let Some(claimed) = lock(&self.claimed_cache).as_mut() {
+            claimed.dir_stamp = self.launches_dir_stamp();
         }
     }
 }

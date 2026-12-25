@@ -367,7 +367,7 @@ fn main() -> ExitCode {
             })
             .ok();
     }
-    let bot_scheduler_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let bot_scheduler_stop = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     if let Some(bot_state_dir) = registry.state_dir() {
         let r = Arc::clone(&registry);
         let stop = Arc::clone(&bot_scheduler_stop);
@@ -379,7 +379,16 @@ fn main() -> ExitCode {
                 let mut last_auto_release = std::time::Instant::now()
                     .checked_sub(std::time::Duration::from_secs(30))
                     .unwrap_or_else(std::time::Instant::now);
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                loop {
+                    {
+                        let stopped = stop
+                            .0
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if *stopped {
+                            break;
+                        }
+                    }
                     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         r.tick_bots_periodic(&bot_state_dir, std::time::SystemTime::now());
                         r.sweep_idle_chats();
@@ -402,12 +411,16 @@ fn main() -> ExitCode {
                     {
                         tracing::warn!("bot scheduler tick panicked; continuing");
                     }
-                    for _ in 0..15 {
-                        if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                            break;
-                        }
-                        thread::sleep(std::time::Duration::from_secs(1));
+                    let stopped = stop
+                        .0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if *stopped {
+                        break;
                     }
+                    stop.1
+                        .wait_timeout(stopped, std::time::Duration::from_secs(15))
+                        .ok();
                 }
             })
             .ok();
@@ -488,7 +501,11 @@ fn main() -> ExitCode {
             }
         });
     if accept.is_err() {
-        bot_scheduler_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        *bot_scheduler_stop
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        bot_scheduler_stop.1.notify_all();
         if let Some(bots) = registry.bots_if_initialized() {
             bots.shutdown();
         }
@@ -515,7 +532,11 @@ fn main() -> ExitCode {
         guard.finish();
     }
     krilld::rejoin::park_for_shutdown(&registry);
-    bot_scheduler_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    *bot_scheduler_stop
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+    bot_scheduler_stop.1.notify_all();
     if let Some(bots) = registry.bots_if_initialized() {
         bots.shutdown();
     }

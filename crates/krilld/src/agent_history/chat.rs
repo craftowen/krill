@@ -8,7 +8,7 @@
 mod opaque_replay_tests;
 
 use crate::session::lock;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
@@ -184,6 +184,19 @@ pub(crate) fn resolve_session_bounded_for(
             None,
         );
     };
+    if let Some((path, session_id)) = resolve_direct_bound_transcript(agent, stored) {
+        let snapshot = ChatPollSnapshot {
+            agent: bounded(agent.profile(), MAX_TEXT),
+            session_id: bounded(&session_id, MAX_TEXT),
+            transcript_path: bounded(&path.to_string_lossy(), MAX_TEXT),
+            next_offset: 0,
+            reset: false,
+            bound: true,
+            items: Vec::new(),
+            context_usage: None,
+        };
+        return (snapshot, Some((path, session_id)));
+    }
     let roots = collect_roots(state_dir);
     let cwd_bytes = if stored.cwd.is_empty() {
         fallback_cwd
@@ -252,6 +265,13 @@ pub(crate) fn poll_session_bounded_for(
         ) {
             return (snap, None);
         }
+    }
+    if let Some(stored) = stored
+        && let Some(agent) = agent_for_session(stored)
+        && let Some((path, session_id)) = resolve_direct_bound_transcript(agent, stored)
+    {
+        let snapshot = poll_transcript_file_until(agent, &session_id, &path, offset, None);
+        return (snapshot, Some((path, session_id)));
     }
     let roots = collect_roots(state_dir);
     poll_session_in_bounded(
@@ -873,6 +893,40 @@ fn poll_transcript_file_until(
         return poll_opencode_session(&agent_str, &sid_str, path, &path_str, offset, end_offset);
     }
 
+    let Ok(meta) = fs::metadata(path) else {
+        return ChatPollSnapshot {
+            agent: agent_str,
+            session_id: sid_str,
+            transcript_path: path_str,
+            next_offset: offset,
+            reset: false,
+            bound: false,
+            items: Vec::new(),
+            context_usage: None,
+        };
+    };
+    let meta_len = meta.len();
+    let (pre_start, pre_reset) = if offset > meta_len {
+        (0, true)
+    } else {
+        (offset, false)
+    };
+    let pre_readable = end_offset.map_or(meta_len.saturating_sub(pre_start), |end| {
+        end.min(meta_len).saturating_sub(pre_start)
+    });
+    if pre_readable == 0 {
+        return ChatPollSnapshot {
+            agent: agent_str,
+            session_id: sid_str,
+            transcript_path: path_str,
+            next_offset: pre_start,
+            reset: pre_reset,
+            bound: true,
+            items: Vec::new(),
+            context_usage: None,
+        };
+    }
+
     let Ok(mut file) = File::open(path) else {
         return ChatPollSnapshot {
             agent: agent_str,
@@ -885,7 +939,7 @@ fn poll_transcript_file_until(
             context_usage: None,
         };
     };
-    let file_len = file.metadata().map_or(0, |m| m.len());
+    let file_len = file.metadata().map_or(meta_len, |m| m.len());
     let (start_offset, reset) = if offset > file_len {
         (0, true)
     } else {
@@ -1863,7 +1917,21 @@ impl CwdFallbackFilter<'_> {
     }
 }
 
-type TranscriptPathCache = BTreeMap<String, (Instant, Option<(PathBuf, String)>)>;
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TranscriptCacheKey {
+    agent: VaultAgent,
+    roots: VaultRoots,
+    profile: String,
+    session_id: Option<String>,
+    transcript_path: Option<String>,
+    account_dir: Option<String>,
+    cwd: String,
+    min_birth_secs: Option<u64>,
+    claimed_ids: Vec<String>,
+    claimed_paths: Vec<PathBuf>,
+}
+
+type TranscriptPathCache = HashMap<TranscriptCacheKey, (Instant, Option<(PathBuf, String)>)>;
 
 fn transcript_path_cache() -> &'static Mutex<TranscriptPathCache> {
     static CACHE: OnceLock<Mutex<TranscriptPathCache>> = OnceLock::new();
@@ -1875,6 +1943,60 @@ fn transcript_path_cache() -> &'static Mutex<TranscriptPathCache> {
 /// 500ms negative cache TTL (`D-02`).
 pub(crate) fn invalidate_negative_transcript_cache() {
     lock(transcript_path_cache()).retain(|_, (_, result)| result.is_some());
+}
+
+/// Fast path for sessions that already hold a valid, existing bound transcript file on disk
+/// (avoids `collect_roots`, cache key construction, and directory scanning).
+fn resolve_direct_bound_transcript(
+    agent: VaultAgent,
+    stored: &StoredLaunch,
+) -> Option<(PathBuf, String)> {
+    let tp = stored.transcript_path.as_deref()?;
+    if !crate::agent::control::valid_transcript_path(tp)
+        || crate::agent::control::is_agy_conversation_db_path(tp)
+    {
+        return None;
+    }
+    let sid = stored.session_id.as_deref().unwrap_or("").trim();
+    let p = Path::new(tp);
+    if crate::agent::control::is_agy_compact_transcript_path(tp)
+        && let Some(full) = p.parent().map(|d| d.join("transcript_full.jsonl"))
+        && full.is_file()
+    {
+        let inferred_sid = if sid.is_empty() {
+            super::vault::agy_root_and_id_from_path(&full)
+                .map(|(_, id)| id)
+                .unwrap_or_default()
+        } else {
+            sid.to_owned()
+        };
+        return Some((full, inferred_sid));
+    }
+    if !p.is_file() {
+        return None;
+    }
+    if agent == VaultAgent::OpenCode && p.extension().is_some_and(|e| e == "db") && sid.is_empty() {
+        return None;
+    }
+    let inferred_sid = if sid.is_empty() {
+        if agent == VaultAgent::Agy
+            && let Some((_, conv_id)) = super::vault::agy_root_and_id_from_path(p)
+        {
+            conv_id
+        } else {
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            if agent == VaultAgent::Pi {
+                stem.rsplit_once('_')
+                    .map_or(stem, |(_, suffix)| suffix)
+                    .to_owned()
+            } else {
+                stem.to_owned()
+            }
+        }
+    } else {
+        sid.to_owned()
+    };
+    Some((p.to_path_buf(), inferred_sid))
 }
 
 fn resolve_transcript(
@@ -1894,10 +2016,21 @@ fn resolve_transcript_with_status(
     cwd: &str,
     filter: &CwdFallbackFilter<'_>,
 ) -> (Option<(PathBuf, String)>, bool) {
-    let key = format!(
-        "{agent:?}|{roots:?}|{stored:?}|{cwd}|{:?}|{:?}|{:?}",
-        filter.min_birth_secs, filter.claimed_ids, filter.claimed_paths
-    );
+    if let Some(direct) = resolve_direct_bound_transcript(agent, stored) {
+        return (Some(direct), false);
+    }
+    let key = TranscriptCacheKey {
+        agent,
+        roots: roots.clone(),
+        profile: stored.profile.clone(),
+        session_id: stored.session_id.clone(),
+        transcript_path: stored.transcript_path.clone(),
+        account_dir: stored.account.as_ref().map(|a| a.dir.clone()),
+        cwd: cwd.to_owned(),
+        min_birth_secs: filter.min_birth_secs,
+        claimed_ids: filter.claimed_ids.iter().cloned().collect(),
+        claimed_paths: filter.claimed_paths.iter().cloned().collect(),
+    };
     let cache = transcript_path_cache();
     let prev_positive = {
         let guard = lock(cache);

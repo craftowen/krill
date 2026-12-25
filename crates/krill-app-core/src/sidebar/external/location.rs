@@ -12,15 +12,16 @@ pub fn project_worktree_locations(
     state_dir: &Path,
     current: Option<&str>,
 ) -> BTreeMap<String, String> {
-    let mut locations: BTreeMap<_, _> = load_imported_projects(state_dir)
-        .unwrap_or_default()
-        .projects
-        .into_iter()
+    let file = load_imported_projects(state_dir);
+    let mut locations: BTreeMap<_, _> = file
+        .as_deref()
+        .map_or(&[][..], |f| f.projects.as_slice())
+        .iter()
         .filter(|p| !p.archived && p.host_id.is_none() && p.kind.as_deref() != Some("folder"))
         .map(|p| {
             (
                 project_key(Path::new(&p.path)),
-                p.worktree_base_path.unwrap_or_default(),
+                p.worktree_base_path.clone().unwrap_or_default(),
             )
         })
         .collect();

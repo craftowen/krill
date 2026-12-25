@@ -714,3 +714,61 @@ fn plan_handles_column_65534_and_oversized_rows_without_overflow() {
     tail_wide[65_535] = w[1].clone();
     let _ = plan_row(&tail_wide, &DEFAULT);
 }
+
+#[test]
+fn srgb_lut_matches_powf_within_1e5_for_all_256_values() {
+    for v in 0u8..=255 {
+        let n = f32::from(v) / 255.0;
+        let expected = if n <= 0.03928 {
+            n / 12.92
+        } else {
+            ((n + 0.055) / 1.055).powf(2.4)
+        };
+        let actual = channel_luminance(v);
+        assert!(
+            (actual - expected).abs() <= 1e-5,
+            "channel {v}: lut={actual} expected={expected}"
+        );
+    }
+}
+
+#[test]
+fn ascii_fast_path_matches_general_cluster_path_for_styled_rows() {
+    // Compare a styled plain-ASCII row against the exact same row plus a trailing CJK cell
+    // (which forces the non-ASCII path) to prove exact parity on spans, colors, and runs.
+    let mut ascii_cells = vec![
+        cell(' '),
+        styled('a', Color::Rgb(RED), Color::Default, Flags::BOLD),
+        styled(
+            'b',
+            Color::Rgb(RED),
+            Color::Default,
+            Flags::BOLD | Flags::ITALIC,
+        ),
+        styled(
+            'c',
+            Color::Default,
+            Color::Rgb(BLUE),
+            Flags::INVERSE | Flags::UNDERLINE,
+        ),
+        styled(
+            'd',
+            Color::Rgb(RED),
+            Color::Default,
+            Flags::DIM | Flags::STRIKEOUT,
+        ),
+        styled('e', Color::Default, Color::Rgb(BLUE), Flags::HIDDEN),
+        cell(' '),
+    ];
+    ascii_cells[3].underline = Color::Rgb(RED);
+    let fast_plan = plan_row(&ascii_cells, &DEFAULT);
+
+    let mut mixed_cells = ascii_cells.clone();
+    mixed_cells.extend(wide('한'));
+    let general_plan = plan_row(&mixed_cells, &DEFAULT);
+
+    assert_eq!(fast_plan.bg, general_plan.bg);
+    assert_eq!(fast_plan.underlines, general_plan.underlines);
+    assert_eq!(fast_plan.strikes, general_plan.strikes);
+    assert_eq!(fast_plan.segments[0], general_plan.segments[0]);
+}

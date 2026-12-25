@@ -20,13 +20,13 @@
   const mem=new Map(),warmed=new Map(),warmListeners=new Set();let conn=null,opening=null,closed=false,disabled=false,backoffUntil=0;
   const keyOf=(scope,kind,id)=>`${scope}\0${kind}\0${id}`;
   const isFresh=r=>r&&typeof r.at==='number'&&r.at<=now()&&now()-r.at<TTL;
-  const remember=r=>{mem.delete(r.k);mem.set(r.k,r);while(mem.size>LOCAL_LIMIT)mem.delete(mem.keys().next().value);};
+  const remember=r=>{let evicted=false;mem.delete(r.k);mem.set(r.k,r);while(mem.size>LOCAL_LIMIT){mem.delete(mem.keys().next().value);evicted=true;}return evicted;};
   function open(){
    if(closed||disabled||!indexedDB)return Promise.resolve(null);if(conn)return Promise.resolve(conn);if(opening)return opening;
-   opening=new Promise(resolve=>{let done=false,req;const finish=db=>{if(done){db?.close();return;}done=true;clearTimeout(tmr);if(!db)disabled=true;conn=db;resolve(db);},tmr=setTimeout(()=>finish(null),timeout);
+   opening=new Promise(resolve=>{let done=false,req;const finish=(db,permanent=false)=>{if(done){db?.close();return;}done=true;clearTimeout(tmr);if(!db&&permanent)disabled=true;conn=db;resolve(db);},tmr=setTimeout(()=>finish(null,false),timeout);
     try{req=indexedDB.open(LOCAL_DB,1);req.onupgradeneeded=()=>{const db=req.result;if(!db.objectStoreNames.contains(LOCAL_STORE)){const st=db.createObjectStore(LOCAL_STORE,{keyPath:'k'});st.createIndex('host','host',{unique:false});}};
-     req.onsuccess=()=>{const db=req.result;db.onversionchange=()=>{db.close();conn=null;disabled=true;};db.onclose=()=>{if(conn===db)conn=null;};if(closed)db.close();finish(closed?null:db);};req.onerror=req.onblocked=()=>finish(null);
-    }catch{finish(null);}
+     req.onsuccess=()=>{const db=req.result;db.onversionchange=()=>{db.close();conn=null;disabled=true;};db.onclose=()=>{if(conn===db)conn=null;};if(closed)db.close();finish(closed?null:db,false);};req.onerror=req.onblocked=()=>finish(null,true);
+    }catch{finish(null,true);}
    }).finally(()=>opening=null);return opening;
   }
   async function tx(mode,run){const db=await open();if(!db||closed)return null;return new Promise(resolve=>{let done=false,t,val=null;const finish=r=>{if(done)return;done=true;clearTimeout(tmr);resolve(r);},tmr=setTimeout(()=>{try{t?.abort();}catch{}finish(null);},timeout);
@@ -37,10 +37,11 @@
    if(warmed.has(scope))return warmed.get(scope);
    const p=(async()=>{
     let loaded=0;
-    await tx('readonly',store=>{
+    const res=await tx('readonly',store=>{
      const req=typeof store.index==='function'?store.index('host').openCursor(host):store.openCursor();
      req.onsuccess=()=>{const c=req.result;if(!c)return;const r=c.value;if(r&&r.host===host&&r.scope===scope&&isFresh(r)&&!mem.has(r.k)){remember(r);loaded++;}c.continue();};
     });
+    if(!res){if(warmed.get(scope)===p)warmed.delete(scope);return 0;}
     if(loaded>0)for(const fn of warmListeners)try{fn(host,scope);}catch{}
     return loaded;
    })();
@@ -57,12 +58,15 @@
    if(!host||!scope||!kind||id===undefined||id===null||data===undefined||data===null)return Promise.resolve(false);
    let serialized='';try{serialized=JSON.stringify(data);}catch{return Promise.resolve(false);}
    if(!serialized||serialized.length>LOCAL_MAX_CHARS)return Promise.resolve(false);
-   let cloned;try{cloned=JSON.parse(serialized);}catch{return Promise.resolve(false);}
-   const rec={k:keyOf(scope,kind,String(id)),host,scope,kind,id:String(id),at:now(),data:cloned};
-   remember(rec);
+   const rec={k:keyOf(scope,kind,String(id)),host,scope,kind,id:String(id),at:now(),data};
+   const evicted=remember(rec);
+   const oldest=mem.values().next().value;
+   const needsPrune=evicted||mem.size>=LOCAL_LIMIT||(oldest&&!isFresh(oldest));
+   if(needsPrune)for(const [k,r] of mem)if(!isFresh(r))mem.delete(k);
    if(now()<backoffUntil)return Promise.resolve(false);
    return tx('readwrite',store=>{
-    store.put(rec);
+    try{store.put(rec);}catch{store.put({...rec,data:JSON.parse(serialized)});}
+    if(!needsPrune)return;
     const cur=store.openCursor();const rows=[];
     cur.onsuccess=()=>{const c=cur.result;if(c){const v=c.value;if(!isFresh(v))c.delete();else rows.push([v.k,v.at]);c.continue();return;}if(rows.length>LOCAL_LIMIT){rows.sort((a,b)=>a[1]-b[1]);for(const [oldKey] of rows.slice(0,rows.length-LOCAL_LIMIT))store.delete(oldKey);}};
    }).then(res=>{if(!res)backoffUntil=now()+60000;return Boolean(res);});
@@ -108,7 +112,7 @@
   function legacy(id){try{const raw=JSON.parse(storage?.getItem(LEGACY)||'null'),book=JSON.parse(storage?.getItem('krill-mobile-hosts-v1')||'null'),auth=book?.hosts?.find(h=>h.id===id.host);if(book?.active===id.host&&identity(id.host,auth)?.scope===id.scope&&raw?.device===id.device)return {schema:VERSION,...id,at:now(),data:metadata(raw.data)};}catch{}return null;}
   async function prune(host,keep=null){return transaction('readwrite',store=>{const request=store.openCursor();request.onsuccess=()=>{const cursor=request.result;if(!cursor)return;const row=cursor.value;if(!fresh(row)||row.host===host&&row.scope!==keep)cursor.delete();cursor.continue();};});}
   function purgeLegacy(host){try{const book=JSON.parse(storage?.getItem('krill-mobile-hosts-v1')||'null'),raw=JSON.parse(storage?.getItem(LEGACY)||'null'),auth=book?.hosts?.find(h=>h.id===host);if(book?.active===host&&raw?.device===auth?.device_id||[...identities.values()].some(id=>id.host===host&&id.device===raw?.device))storage?.removeItem(LEGACY);}catch{}}
-  function invalidate(host,keep=null,send=true){let retired=false;for(const [scope,id] of identities)if(id.host===host&&scope!==keep){retired=true;bump(scope);if(lifetimes.has(scope))lifetimes.get(scope).active=false;memory.delete(scope);}purgeSeed(host,keep);if(keep===null||retired)purgeLegacy(host);sharedLocalDb.purgeHost(host,keep);for(const fn of listeners)fn(host,keep);if(send)announce({type:'invalidate',host,keep});return prune(host,keep);}
+  function invalidate(host,keep=null,send=true){let retired=false;for(const [scope,id] of identities)if(id.host===host&&scope!==keep){retired=true;bump(scope);if(lifetimes.has(scope))lifetimes.get(scope).active=false;memory.delete(scope);}purgeSeed(host,keep);if(keep===null||retired)purgeLegacy(host);sharedLocalDb.purgeHost(host,keep);for(const fn of listeners)try{fn(host,keep);}catch{}if(send)announce({type:'invalidate',host,keep});return prune(host,keep);}
   if(channel)channel.onmessage=event=>{const m=event.data;if(m?.type==='invalidate'&&typeof m.host==='string')invalidate(m.host,m.keep,false);else if(m?.type==='changed'&&typeof m.scope==='string'){bump(m.scope);memory.delete(m.scope);}};
   const authChanged=()=>{let hosts;try{hosts=JSON.parse(storage?.getItem('krill-mobile-hosts-v1')||'null')?.hosts;}catch{}if(!Array.isArray(hosts))hosts=[];const allowed=new Set(hosts.map(h=>identity(h.id,h)?.scope));for(const [scope,record] of identities)if(!allowed.has(scope))invalidate(record.host,hosts.find(h=>h.id===record.host)?identity(record.host,hosts.find(h=>h.id===record.host))?.scope:null,false);};
   const storageEvent=e=>{if(e.key===null||e.key==='krill-mobile-hosts-v1')authChanged();};globalThis.addEventListener?.('storage',storageEvent);

@@ -214,6 +214,10 @@ pub(super) struct BotUi {
     /// Focus handle captured when a bot dialog opens; `Some` doubles as "dialog was open".
     pub dialog_restore_focus: Option<FocusHandle>,
     pub spinners: ui::status::SpinnerSlots,
+    /// Memoized `render_bots_section` derived facts & arrangement keyed by input fingerprint.
+    section_cache: std::cell::RefCell<Option<(u64, std::sync::Arc<rows::BotsSectionComputed>)>>,
+    #[cfg(test)]
+    pub section_cache_computations: std::cell::Cell<usize>,
     /// The right sidebar of a bot page.
     pub panel: super::bot_panel::BotPanel,
     /// Full workspace Group Chat page state.

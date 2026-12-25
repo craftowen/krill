@@ -224,18 +224,27 @@ secret = fragment.get("key"),
 STORE = "krill-mobile-v2",
 HOSTS = "krill-mobile-hosts-v1",
 REMOVED = "krill-mobile-removed-v1:",
-removalKey = (host) =>
-REMOVED +
-C.hex(
-C.sha256(
-C.enc.encode(
-JSON.stringify([host.id, host.device_id, host.credential]),
-),
-),
-),
-removed = (host) => {
+removalKeyCache = new Map(),
+removedCache = new Map(),
+removalKey = (host) => {
+const tuple = `${host.id}\0${host.device_id}\0${host.credential}`;
+let key = removalKeyCache.get(tuple);
+if (!key) {
+if (removalKeyCache.size > 128) removalKeyCache.clear();
+key = REMOVED + C.hex(C.sha256(C.enc.encode(JSON.stringify([host.id, host.device_id, host.credential]))));
+removalKeyCache.set(tuple, key);
+}
+return key;
+},
+removed = (host, fresh = !1) => {
+if (!host) return !1;
+const key = removalKey(host);
+if (!fresh && removedCache.has(key)) return removedCache.get(key);
 try {
-return !!host && localStorage.getItem(removalKey(host)) === "1";
+const isRemoved = localStorage.getItem(key) === "1";
+if (removedCache.size > 128) removedCache.clear();
+removedCache.set(key, isRemoved);
+return isRemoved;
 } catch {
 return !1;
 }
@@ -300,21 +309,27 @@ updatePendingHash = null,
 updateCooldownHash = null,
 updateCooldownUntil = 0;
 const hostListeners = new Set();
-let storageFailed = !1;
+let storageFailed = !1,
+profilesCache = null,
+profilesLang = null;
+const invalidateProfiles = () => {
+profilesCache = null;
+};
 const persist = () => {
+invalidateProfiles();
 try {
 const latest = JSON.parse(localStorage.getItem(HOSTS) || "null"),
-live = hosts.filter((h) => !removed(h));
+live = hosts.filter((h) => !removed(h, !0));
 for (const host of latest?.hosts || [])
 validHost(host) &&
-!removed(host) &&
+!removed(host, !0) &&
 !live.some((h) => h.id === host.id) &&
 live.push(host);
 (hosts.splice(0, hosts.length, ...live),
 localStorage.setItem(
 HOSTS,
 JSON.stringify({
-active: active && !removed(active) ? active.id : null,
+active: active && !removed(active, !0) ? active.id : null,
 hosts,
 }),
 ),
@@ -324,7 +339,7 @@ storageFailed = !0;
 }
 },
 stillSaved = (host) => {
-if (!host || removed(host)) return !1;
+if (!host || removed(host, !0)) return !1;
 try {
 const latest = JSON.parse(localStorage.getItem(HOSTS) || "null");
 if (Array.isArray(latest?.hosts))
@@ -345,6 +360,10 @@ host?.preferred_route === "tailscale" && host?.routes?.tailscale
 : validRid(id);
 if (
 (globalThis.addEventListener?.("storage", (event) => {
+if (event.key === null || event.key === HOSTS || event.key?.startsWith(REMOVED)) {
+removedCache.clear();
+invalidateProfiles();
+}
 if (pairingPending || (event.key !== null && event.key !== HOSTS))
 return;
 let book2;
@@ -354,7 +373,7 @@ book2 = JSON.parse(localStorage.getItem(HOSTS) || "null");
 return;
 }
 const next = Array.isArray(book2?.hosts)
-? book2.hosts.filter((h) => validHost(h) && !removed(h))
+? book2.hosts.filter((h) => validHost(h) && !removed(h, !0))
 : [];
 (hosts.splice(0, hosts.length, ...next),
 (active =
@@ -567,6 +586,8 @@ onHostsChanged(fn) {
 return (hostListeners.add(fn), () => hostListeners.delete(fn));
 },
 reloadHosts() {
+removedCache.clear();
+invalidateProfiles();
 let latest;
 try {
 latest = JSON.parse(localStorage.getItem(HOSTS) || "null");
@@ -575,7 +596,7 @@ return !1;
 }
 const live = (
 Array.isArray(latest?.hosts) ? latest.hosts : []
-).filter((h) => validHost(h) && !removed(h));
+).filter((h) => validHost(h) && !removed(h, !0));
 hosts.splice(0, hosts.length, ...live);
 const next =
 hosts.find((h) => h.id === active?.id) ||
@@ -593,8 +614,11 @@ return (
 );
 },
 profiles() {
+const lang = M.i18n?.lang || "";
+if (profilesCache && profilesLang === lang) return profilesCache.slice();
 const tr = (s) => (M.i18n?.t ? M.i18n.t(s) : s);
-return hosts
+profilesLang = lang;
+profilesCache = hosts
 .filter((h) => !removed(h))
 .map((h) => ({
 id: h.id,
@@ -609,6 +633,7 @@ endpoint: h.fixed
 : h.origin,
 active: h.id === active?.id,
 }));
+return profilesCache.slice();
 },
 selectHost(id) {
 const host = hosts.find((h) => h.id === id && stillSaved(h));
@@ -642,6 +667,7 @@ const previous = host.alias;
 if (((host.alias = name), persist(), storageFailed))
 throw (
 previous === void 0 ? delete host.alias : (host.alias = previous),
+invalidateProfiles(),
 Error("Could not save desktop name.")
 );
 },
@@ -649,7 +675,7 @@ forgetHost(id) {
 const at = hosts.findIndex((h) => h.id === id);
 if (at < 0) return;
 const selected = active?.id === id,
-remaining = hosts.filter((h) => h.id !== id && !removed(h)),
+remaining = hosts.filter((h) => h.id !== id && !removed(h, !0)),
 next = selected ? remaining[0] || null : active,
 key = removalKey(hosts[at]);
 let oldBook, oldSaved, oldRemoved;
@@ -676,11 +702,15 @@ oldRemoved != null
 ? localStorage.setItem(key, oldRemoved)
 : localStorage.removeItem(key));
 } catch {}
+removedCache.delete(key);
+invalidateProfiles();
 throw (
 (storageFailed = !0),
 Error("Could not remove desktop. Try again.")
 );
 }
+removedCache.set(key, !0);
+invalidateProfiles();
 return (
 hosts.splice(at, 1),
 (storageFailed = !1),
@@ -933,7 +963,8 @@ auth_blocked: false,
 existing
 ? (hosts[hosts.indexOf(existing)] = active)
 : hosts.push(active),
-removed(active))
+invalidateProfiles(),
+removed(active, !0))
 )
 throw Error("Desktop is no longer saved.");
 ((saved = credentials = active),
@@ -1078,6 +1109,7 @@ hosts.splice(0, hosts.length, ...nextHosts),
 (active = saved = credentials = next),
 (useRelay = prefersRelay(next, rid)),
 (storageFailed = !1),
+invalidateProfiles(),
 !0
 );
 } catch {

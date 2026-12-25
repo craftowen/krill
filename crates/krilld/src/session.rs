@@ -545,6 +545,13 @@ impl Session {
     }
 }
 
+/// Coalesced per-tick snapshot for `status::monitor` (1 `live` lock instead of 3).
+pub(crate) struct MonitorSnapshot {
+    pub(crate) osc_status: Option<(u64, Option<crate::term::OscStatus>)>,
+    pub(crate) osc_resume: Option<(u64, Option<Vec<String>>)>,
+    pub(crate) evidence: Option<(String, String, u64)>,
+}
+
 /// 세션 화면·원본 구독 핸들(MK-023, [`crate::attach`]). 읽기만 하고 PTY 리더를 멈추지 않는다.
 #[derive(Clone)]
 pub struct Tap(Arc<Shared>);
@@ -791,8 +798,38 @@ impl Tap {
         self.0.live().engine.osc_resume_argv()
     }
 
+    /// Coalesces `osc_status`, `osc_resume_argv`, and `evidence_since` under a single `live` lock
+    /// for the background `agent-status` monitor tick.
+    pub(crate) fn monitor_snapshot(
+        &self,
+        seen_osc_seq: u64,
+        seen_resume_seq: u64,
+        seen_evidence_rev: Option<u64>,
+    ) -> MonitorSnapshot {
+        let live = self.0.live();
+        let (osc_seq, osc_raw) = live.engine.osc_status();
+        let osc_status = (osc_seq != seen_osc_seq).then_some((osc_seq, osc_raw));
+        let (resume_seq, resume_raw) = live.engine.osc_resume_argv();
+        let osc_resume = (resume_seq != seen_resume_seq).then_some((resume_seq, resume_raw));
+        let evidence = if seen_evidence_rev == Some(live.revision) {
+            None
+        } else {
+            Some((
+                live.engine.title().to_owned(),
+                live.engine.screen_text(),
+                live.revision,
+            ))
+        };
+        MonitorSnapshot {
+            osc_status,
+            osc_resume,
+            evidence,
+        }
+    }
+
     /// 보조 상태 감지용 제목·평문·revision. `seen`과 revision이 같으면 문자열화 없이 `None`이다.
     /// 제목·화면이 바뀌면 revision도 오르므로(출력·리사이즈) 캐시 무효화에 revision 하나로 충분하다.
+    #[cfg(all(test, unix))]
     pub(crate) fn evidence_since(&self, seen: Option<u64>) -> Option<(String, String, u64)> {
         let live = self.0.live();
         if seen == Some(live.revision) {

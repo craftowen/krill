@@ -185,6 +185,7 @@ impl WorkerFacts {
 }
 
 /// Everything one bot row reads, gathered once per render.
+#[derive(Clone)]
 pub(super) struct BotFacts {
     pub chats: Vec<ChatFacts>,
     /// Running workers of chats no longer listed (Orca "from closed chat").
@@ -196,6 +197,14 @@ pub(super) struct BotFacts {
     pub needs_you: bool,
     pub activity_ms: u64,
     pub active: bool,
+}
+
+/// Memoized computation output for [`Shell::render_bots_section`].
+pub(super) struct BotsSectionComputed {
+    pub facts: Vec<BotFacts>,
+    pub group_facts: Vec<super::group_rows::GroupFacts>,
+    pub order: Vec<usize>,
+    pub arranged: view::ArrangedSidebar,
 }
 
 fn ms_of_ns(ns: u64) -> u64 {
@@ -498,6 +507,259 @@ impl Shell {
         }
     }
 
+    fn bots_section_fingerprint(
+        &self,
+        focused: Option<&(krill_app_core::hosts::HostId, SessionId)>,
+        view_opts: &view::BotSidebarView,
+        cx: &gpui::App,
+    ) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::mem::discriminant(&self.language).hash(&mut h);
+        focused.hash(&mut h);
+        self.focused_bot_group()
+            .map(|g| (&g.host, &g.group.id))
+            .hash(&mut h);
+        self.bot_ui.query.hash(&mut h);
+        std::mem::discriminant(&view_opts.sort).hash(&mut h);
+        view_opts.hide_paused.hash(&mut h);
+        view_opts.hide_sleeping_workers.hash(&mut h);
+        view_opts.selected_bots.hash(&mut h);
+        view_opts.collapsed_folders.hash(&mut h);
+        self.bot_ui.panel.deleted_chats.len().hash(&mut h);
+        for deleted in &self.bot_ui.panel.deleted_chats {
+            deleted.hash(&mut h);
+        }
+        std::sync::Arc::as_ptr(&self.orch_snapshot).hash(&mut h);
+        self.remote_orch_snapshots.len().hash(&mut h);
+        for (host, snap) in &self.remote_orch_snapshots {
+            host.hash(&mut h);
+            std::sync::Arc::as_ptr(snap).hash(&mut h);
+        }
+        self.bot_ui.up_next_unseen.len().hash(&mut h);
+        for (k, v) in &self.bot_ui.up_next_unseen {
+            k.hash(&mut h);
+            v.hash(&mut h);
+        }
+        self.bot_ui.group_chat.last_seen_ms.len().hash(&mut h);
+        for (k, v) in &self.bot_ui.group_chat.last_seen_ms {
+            k.hash(&mut h);
+            v.hash(&mut h);
+        }
+        let sidebar = self.sidebar.read(cx);
+        self.sidebar_bots.len().hash(&mut h);
+        for b in &self.sidebar_bots {
+            b.host.hash(&mut h);
+            b.id.hash(&mut h);
+            b.name.hash(&mut h);
+            b.paused.hash(&mut h);
+            b.attention.hash(&mut h);
+            b.working().hash(&mut h);
+            b.sessions.len().hash(&mut h);
+            for s in &b.sessions {
+                s.session_id.hash(&mut h);
+                s.live.hash(&mut h);
+                s.working.hash(&mut h);
+                s.label.hash(&mut h);
+                s.last_activity_at_ms.hash(&mut h);
+                s.last_error.hash(&mut h);
+                s.last_message.hash(&mut h);
+                s.staged_agent_id.hash(&mut h);
+                std::mem::discriminant(&s.lifecycle).hash(&mut h);
+                sidebar.is_unread_on(&b.host, s.session_id).hash(&mut h);
+                if let Some(sb_sess) = sidebar.session_on(&b.host, s.session_id) {
+                    std::mem::discriminant(&sb_sess.status.state).hash(&mut h);
+                    sb_sess.status.title.hash(&mut h);
+                    sb_sess.status.agent.hash(&mut h);
+                    sb_sess.status.since_unix_ns.hash(&mut h);
+                    sb_sess.is_exited().hash(&mut h);
+                }
+            }
+            if let Some(orch) = self.orch_snapshot_for(&b.host) {
+                orch.dispatches.len().hash(&mut h);
+                for d in &orch.dispatches {
+                    if let Some(sid) = d.session_id.map(SessionId) {
+                        sidebar.is_unread_on(&b.host, sid).hash(&mut h);
+                        if let Some(ws) = sidebar.session_on(&b.host, sid) {
+                            std::mem::discriminant(&ws.status.state).hash(&mut h);
+                            ws.status.title.hash(&mut h);
+                            ws.is_exited().hash(&mut h);
+                        }
+                    }
+                }
+            }
+        }
+        self.sidebar_groups.len().hash(&mut h);
+        for g in &self.sidebar_groups {
+            g.host.hash(&mut h);
+            g.group.id.hash(&mut h);
+            g.group.name.hash(&mut h);
+            g.group.bot_ids.hash(&mut h);
+            g.summary.active_turns.len().hash(&mut h);
+            for t in &g.summary.active_turns {
+                t.bot_id.hash(&mut h);
+                t.session_id.hash(&mut h);
+            }
+            if let Some(m) = &g.summary.latest_message {
+                m.message_id.hash(&mut h);
+                m.created_at_ms.hash(&mut h);
+                m.in_progress.hash(&mut h);
+                m.body.len().hash(&mut h);
+            }
+        }
+        self.sidebar_folders.len().hash(&mut h);
+        for sf in &self.sidebar_folders {
+            sf.host.hash(&mut h);
+            sf.folder.id.hash(&mut h);
+            sf.folder.name.hash(&mut h);
+            sf.folder.bot_ids.hash(&mut h);
+            sf.folder.group_ids.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    fn compute_bots_section_cached(
+        &self,
+        focused: Option<&(krill_app_core::hosts::HostId, SessionId)>,
+        view_opts: &view::BotSidebarView,
+        cx: &gpui::App,
+    ) -> std::sync::Arc<BotsSectionComputed> {
+        let sig = self.bots_section_fingerprint(focused, view_opts, cx);
+        if let Some((cached_sig, cached)) = self.bot_ui.section_cache.borrow().as_ref()
+            && *cached_sig == sig
+        {
+            return std::sync::Arc::clone(cached);
+        }
+        #[cfg(test)]
+        self.bot_ui.section_cache_computations.set(
+            self.bot_ui
+                .section_cache_computations
+                .get()
+                .saturating_add(1),
+        );
+
+        let facts: Vec<BotFacts> = self
+            .sidebar_bots
+            .iter()
+            .map(|b| {
+                let bot_focused = focused.and_then(|(h, s)| (*h == b.host).then_some(*s));
+                self.bot_facts(b, bot_focused, cx)
+            })
+            .collect();
+        let group_facts: Vec<super::group_rows::GroupFacts> = self
+            .sidebar_groups
+            .iter()
+            .map(|g| self.bot_group_facts(g, cx))
+            .collect();
+        let arrange_bots: Vec<view::ArrangeFacts<'_>> = self
+            .sidebar_bots
+            .iter()
+            .zip(&facts)
+            .map(|(b, f)| view::ArrangeFacts {
+                name: &b.name,
+                paused: b.paused,
+                needs_you: f.needs_you,
+                activity_at: f.activity_ms,
+                excluded: !view_opts.contains_bot(b.host.as_key(), b.id.as_str()),
+            })
+            .collect();
+        let arrange_groups: Vec<view::ArrangeFacts<'_>> = self
+            .sidebar_groups
+            .iter()
+            .zip(&group_facts)
+            .map(|(g, f)| view::ArrangeFacts {
+                name: &g.group.name,
+                paused: f.all_paused,
+                needs_you: f.status == RowStatus::Permission,
+                activity_at: f.activity_ms,
+                excluded: view_opts.has_bot_filter()
+                    && !g
+                        .group
+                        .bot_ids
+                        .iter()
+                        .any(|bid| view_opts.is_bot_selected(g.host.as_key(), bid.as_str())),
+            })
+            .collect();
+        let order = view::arrange(&arrange_bots, view_opts);
+        let folder_bot_items: Vec<view::FolderArrangeItem<'_>> = self
+            .sidebar_bots
+            .iter()
+            .zip(&facts)
+            .zip(&arrange_bots)
+            .map(|((b, f), &af)| view::FolderArrangeItem {
+                facts: af,
+                attention: b.attention,
+                working: b.working(),
+                unread: f.unread,
+            })
+            .collect();
+        let folder_group_items: Vec<view::FolderArrangeItem<'_>> = self
+            .sidebar_groups
+            .iter()
+            .zip(&group_facts)
+            .zip(&arrange_groups)
+            .map(|((g, f), &af)| view::FolderArrangeItem {
+                facts: af,
+                attention: usize::from(f.status == RowStatus::Permission),
+                working: usize::from(f.status == RowStatus::Working),
+                unread: f.status == RowStatus::Permission
+                    || (!f.active && self.group_is_unread(&g.host, &g.group.id, &g.summary)),
+            })
+            .collect();
+        let bot_index: std::collections::HashMap<(&krill_app_core::hosts::HostId, &BotId), usize> =
+            self.sidebar_bots
+                .iter()
+                .enumerate()
+                .map(|(idx, b)| ((&b.host, &b.id), idx))
+                .collect();
+        let group_index: std::collections::HashMap<(&krill_app_core::hosts::HostId, &str), usize> =
+            self.sidebar_groups
+                .iter()
+                .enumerate()
+                .map(|(idx, g)| ((&g.host, g.group.id.as_str()), idx))
+                .collect();
+        let folder_keys: Vec<String> = self
+            .sidebar_folders
+            .iter()
+            .map(|sf| view::BotSidebarView::folder_key(sf.host.as_key(), &sf.folder.id))
+            .collect();
+        let arrange_folders: Vec<view::ArrangeFolder<'_>> = self
+            .sidebar_folders
+            .iter()
+            .zip(&folder_keys)
+            .map(|(sf, key)| view::ArrangeFolder {
+                key,
+                bot_indices: sf
+                    .folder
+                    .bot_ids
+                    .iter()
+                    .filter_map(|bid| bot_index.get(&(&sf.host, bid)).copied())
+                    .collect(),
+                group_indices: sf
+                    .folder
+                    .group_ids
+                    .iter()
+                    .filter_map(|gid| group_index.get(&(&sf.host, gid.as_str())).copied())
+                    .collect(),
+            })
+            .collect();
+        let arranged = view::arrange_with_folders_for_query(
+            &folder_bot_items,
+            &folder_group_items,
+            &arrange_folders,
+            view_opts,
+            &self.bot_ui.query,
+        );
+        let computed = std::sync::Arc::new(BotsSectionComputed {
+            facts,
+            group_facts,
+            order,
+            arranged,
+        });
+        *self.bot_ui.section_cache.borrow_mut() = Some((sig, std::sync::Arc::clone(&computed)));
+        computed
+    }
+
     /// The whole section, placed between the top navigation and Projects.
     pub(in crate::shell) fn render_bots_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
@@ -539,118 +801,13 @@ impl Shell {
             return section.into_any_element();
         }
         let focused = self.focused_session();
-        let facts: Vec<BotFacts> = self
-            .sidebar_bots
-            .iter()
-            .map(|b| {
-                let bot_focused = focused
-                    .as_ref()
-                    .and_then(|(h, s)| (*h == b.host).then_some(*s));
-                self.bot_facts(b, bot_focused, cx)
-            })
-            .collect();
-        let group_facts: Vec<super::group_rows::GroupFacts> = self
-            .sidebar_groups
-            .iter()
-            .map(|g| self.bot_group_facts(g, cx))
-            .collect();
         let view_opts = self.bot_view(cx);
-        let arrange_bots: Vec<view::ArrangeFacts<'_>> = self
-            .sidebar_bots
-            .iter()
-            .zip(&facts)
-            .map(|(b, f)| view::ArrangeFacts {
-                name: &b.name,
-                paused: b.paused,
-                needs_you: f.needs_you,
-                activity_at: f.activity_ms,
-                excluded: !view_opts.contains_bot(b.host.as_key(), b.id.as_str()),
-            })
-            .collect();
-        let arrange_groups: Vec<view::ArrangeFacts<'_>> = self
-            .sidebar_groups
-            .iter()
-            .zip(&group_facts)
-            .map(|(g, f)| view::ArrangeFacts {
-                name: &g.group.name,
-                paused: f.all_paused,
-                needs_you: f.status == RowStatus::Permission,
-                activity_at: f.activity_ms,
-                excluded: view_opts.has_bot_filter()
-                    && !g
-                        .group
-                        .bot_ids
-                        .iter()
-                        .any(|bid| view_opts.is_bot_selected(g.host.as_key(), bid.as_str())),
-            })
-            .collect();
-        let order = view::arrange(&arrange_bots, &view_opts);
-        let folder_bot_items: Vec<view::FolderArrangeItem<'_>> = self
-            .sidebar_bots
-            .iter()
-            .zip(&facts)
-            .zip(&arrange_bots)
-            .map(|((b, f), &af)| view::FolderArrangeItem {
-                facts: af,
-                attention: b.attention,
-                working: b.working(),
-                unread: f.unread,
-            })
-            .collect();
-        let folder_group_items: Vec<view::FolderArrangeItem<'_>> = self
-            .sidebar_groups
-            .iter()
-            .zip(&group_facts)
-            .zip(&arrange_groups)
-            .map(|((g, f), &af)| view::FolderArrangeItem {
-                facts: af,
-                attention: usize::from(f.status == RowStatus::Permission),
-                working: usize::from(f.status == RowStatus::Working),
-                unread: f.status == RowStatus::Permission
-                    || (!f.active && self.group_is_unread(&g.host, &g.group.id, &g.summary)),
-            })
-            .collect();
-        let folder_keys: Vec<String> = self
-            .sidebar_folders
-            .iter()
-            .map(|sf| view::BotSidebarView::folder_key(sf.host.as_key(), &sf.folder.id))
-            .collect();
-        let arrange_folders: Vec<view::ArrangeFolder<'_>> = self
-            .sidebar_folders
-            .iter()
-            .zip(&folder_keys)
-            .map(|(sf, key)| view::ArrangeFolder {
-                key,
-                bot_indices: sf
-                    .folder
-                    .bot_ids
-                    .iter()
-                    .filter_map(|bid| {
-                        self.sidebar_bots
-                            .iter()
-                            .position(|b| b.host == sf.host && &b.id == bid)
-                    })
-                    .collect(),
-                group_indices: sf
-                    .folder
-                    .group_ids
-                    .iter()
-                    .filter_map(|gid| {
-                        self.sidebar_groups
-                            .iter()
-                            .position(|g| g.host == sf.host && &g.group.id == gid)
-                    })
-                    .collect(),
-            })
-            .collect();
-        let arranged = view::arrange_with_folders_for_query(
-            &folder_bot_items,
-            &folder_group_items,
-            &arrange_folders,
-            &view_opts,
-            &self.bot_ui.query,
-        );
-        if let Some(search) = self.render_bot_search(&order, &facts, p, cx) {
+        let computed = self.compute_bots_section_cached(focused.as_ref(), &view_opts, cx);
+        let facts = &computed.facts;
+        let group_facts = &computed.group_facts;
+        let order = &computed.order;
+        let arranged = &computed.arranged;
+        if let Some(search) = self.render_bot_search(order, facts, p, cx) {
             let searching = !self.bot_ui.query.trim().is_empty();
             section = section.child(search);
             if searching {
@@ -759,8 +916,8 @@ impl Shell {
             }
             list = list.child(folder_block);
         }
-        for entry in arranged.unfoldered {
-            match entry {
+        for entry in &arranged.unfoldered {
+            match *entry {
                 view::SidebarEntry::Bot(i) => {
                     list =
                         list.child(self.render_bot_entry(&self.sidebar_bots[i], &facts[i], p, cx));

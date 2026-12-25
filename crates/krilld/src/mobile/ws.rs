@@ -43,17 +43,66 @@ pub fn upgrade(stream: &mut TcpStream, allowed_origin: Option<&str>) -> io::Resu
     upgrade_with_origins(stream, &origins)
 }
 
-/// 여러 허용 Origin(예: 고정 Pages 출처 + 활성 Tailscale Serve 출처)을 받아 WebSocket 업그레이드한다.
-pub fn upgrade_with_origins(stream: &mut TcpStream, allowed_origins: &[&str]) -> io::Result<bool> {
-    let mut bytes = Vec::new();
-    while !bytes.ends_with(b"\r\n\r\n") {
-        if bytes.len() >= 8192 {
+/// Reads HTTP upgrade headers up to `\r\n\r\n` using `peek` + `read_exact` (typically 2 syscalls
+/// instead of ~600 1-byte reads) while leaving any pipelined post-header WebSocket frame bytes
+/// untouched in the TCP receive buffer.
+fn read_http_header(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
+    const MAX_HEADER: usize = 8192;
+    let mut bytes = Vec::with_capacity(512);
+    let mut buf = [0u8; 2048];
+    loop {
+        let remaining = MAX_HEADER.saturating_sub(bytes.len());
+        if remaining == 0 {
             return Err(invalid());
         }
-        let mut byte = [0];
-        stream.read_exact(&mut byte)?;
-        bytes.extend(byte);
+        let max_peek = remaining.min(buf.len());
+        let peek_slice = buf.get_mut(..max_peek).ok_or_else(invalid)?;
+        let n = loop {
+            match stream.peek(peek_slice) {
+                Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof")),
+                Ok(n) => break n,
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        };
+        let peeked = peek_slice.get(..n).ok_or_else(invalid)?;
+        let overlap = bytes.len().min(3);
+        let prev_len = bytes.len();
+        bytes.extend_from_slice(peeked);
+        let search_start = prev_len.saturating_sub(overlap);
+        let found_end = bytes
+            .get(search_start..)
+            .and_then(|window| window.windows(4).position(|w| w == b"\r\n\r\n"))
+            .map(|pos| search_start + pos + 4);
+        if let Some(total_len) = found_end {
+            let consume = total_len.saturating_sub(prev_len);
+            bytes.truncate(total_len);
+            let discard = buf.get_mut(..consume).ok_or_else(invalid)?;
+            stream.read_exact(discard)?;
+            return Ok(bytes);
+        }
+        let discard = buf.get_mut(..n).ok_or_else(invalid)?;
+        stream.read_exact(discard)?;
     }
+}
+
+fn xor_mask_in_place(data: &mut [u8], mask: [u8; 4]) {
+    let mask64 = u64::from_ne_bytes([
+        mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3],
+    ]);
+    let (chunks, remainder) = data.as_chunks_mut::<8>();
+    for chunk in chunks {
+        let xored = u64::from_ne_bytes(*chunk) ^ mask64;
+        *chunk = xored.to_ne_bytes();
+    }
+    for (byte, key) in remainder.iter_mut().zip(mask.into_iter().cycle()) {
+        *byte ^= key;
+    }
+}
+
+/// 여러 허용 Origin(예: 고정 Pages 출처 + 활성 Tailscale Serve 출처)을 받아 WebSocket 업그레이드한다.
+pub fn upgrade_with_origins(stream: &mut TcpStream, allowed_origins: &[&str]) -> io::Result<bool> {
+    let bytes = read_http_header(stream)?;
     let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
     let mut lines = text.split("\r\n");
     let mut request = lines.next().ok_or_else(invalid)?.split_whitespace();
@@ -265,9 +314,7 @@ fn read_limited_with_ping(
         stream.read_exact(&mut mask)?;
         let mut body = vec![0; len];
         stream.read_exact(&mut body)?;
-        for (byte, key) in body.iter_mut().zip(mask.into_iter().cycle()) {
-            *byte ^= key;
-        }
+        xor_mask_in_place(&mut body, mask);
         Ok((fin, opcode, body))
     };
 
@@ -342,8 +389,10 @@ pub fn encode_masked(opcode: u8, body: &[u8], mask: [u8; 4]) -> io::Result<Vec<u
         frame.extend(u64::try_from(n).map_err(|_| invalid())?.to_be_bytes());
     }
     frame.extend_from_slice(&mask);
-    for (byte, key) in body.iter().zip(mask.into_iter().cycle()) {
-        frame.push(byte ^ key);
+    let payload_start = frame.len();
+    frame.extend_from_slice(body);
+    if let Some(payload) = frame.get_mut(payload_start..) {
+        xor_mask_in_place(payload, mask);
     }
     Ok(frame)
 }
@@ -790,6 +839,65 @@ mod tests {
         // Fragmented Ping control frame violates RFC 6455 and must be rejected.
         let bad = masked(false, 9, b"bad");
         assert!(read_with_ping(&mut bad.as_slice(), |_| Ok(())).is_err());
+    }
+    #[test]
+    fn buffered_http_upgrade_handles_split_terminator_and_preserves_pipelined_ws_frame() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = b"pipelined-ws-payload-0123456789abcdef";
+        let masked_frame = encode_masked(BINARY, payload, [0xde, 0xad, 0xbe, 0xef]).unwrap();
+
+        let client_handle = std::thread::spawn(move || {
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.set_nodelay(true).unwrap();
+            // Split the `\r\n\r\n` terminator across writes AND pipeline a WS frame right after.
+            let part1 = b"GET /ws HTTP/1.1\r\nHost: tunnel.test\r\nOrigin: https://tunnel.test\r\n\
+                          Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+                          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r";
+            client.write_all(part1).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let mut part2 = Vec::with_capacity(1 + masked_frame.len());
+            part2.push(b'\n');
+            part2.extend_from_slice(&masked_frame);
+            client.write_all(&part2).unwrap();
+            let mut resp = [0u8; 256];
+            let n = client.read(&mut resp).unwrap();
+            String::from_utf8_lossy(&resp[..n]).into_owned()
+        });
+
+        let (mut server, _) = listener.accept().unwrap();
+        assert!(upgrade(&mut server, None).unwrap());
+        let (op, body) = read(&mut server).unwrap();
+        assert_eq!(op, BINARY);
+        assert_eq!(body.as_slice(), payload);
+        drop(server);
+        let response = client_handle.join().unwrap();
+        assert!(response.starts_with("HTTP/1.1 101"));
+    }
+    #[test]
+    fn u64_chunked_masking_matches_bytewise_across_all_alignments() {
+        let mask = [0x37u8, 0xfa, 0x21, 0x3d];
+        for len in (0..=64).chain([127, 128, 129, 4095, 4096, 4097]) {
+            let input: Vec<u8> = (0..len)
+                .map(|i| u8::try_from((i * 31 + 7) % 256).unwrap())
+                .collect();
+            let expected: Vec<u8> = input
+                .iter()
+                .zip(mask.into_iter().cycle())
+                .map(|(b, k)| b ^ k)
+                .collect();
+            let mut actual = input.clone();
+            xor_mask_in_place(&mut actual, mask);
+            assert_eq!(actual, expected, "xor_mask_in_place mismatch at len={len}");
+            // Roundtrip through encode_masked -> read must recover exact input.
+            let wire = encode_masked(BINARY, &input, mask).unwrap();
+            let (op, decoded) = read(&mut wire.as_slice()).unwrap();
+            assert_eq!(op, BINARY);
+            assert_eq!(
+                decoded, input,
+                "encode_masked/read roundtrip mismatch at len={len}"
+            );
+        }
     }
     proptest::proptest! {
         #[test]

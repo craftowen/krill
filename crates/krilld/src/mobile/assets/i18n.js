@@ -1400,6 +1400,7 @@
     "Add Krill to your Home Screen from Safari Share to receive lock-screen push alerts on iOS.": "iOS에서 잠금 화면 푸시를 받으려면 Safari 공유에서 Krill을 홈 화면에 추가한 뒤 여세요.",
     "Could not enable background push.": "백그라운드 푸시를 활성화하지 못했습니다.",
     "Historical request.": "이전 요청입니다.",
+    "Dispatch failed": "전달 실패",
   };
   function detectLanguage() {
     const nav = globalThis.navigator;

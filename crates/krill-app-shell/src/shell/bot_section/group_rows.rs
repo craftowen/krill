@@ -27,6 +27,7 @@ use super::rows::{AVATAR, RowStatus, avatar_badge};
 use super::{Shell, SidebarGroup, now_secs};
 
 /// Derived sidebar row facts for one group.
+#[derive(Clone)]
 pub(super) struct GroupFacts {
     pub active: bool,
     pub all_paused: bool,

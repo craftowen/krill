@@ -18,18 +18,21 @@ use crate::registry::Registry;
 use crate::sys::ExitWatch;
 
 const POLL: Duration = Duration::from_millis(100);
+const IDLE_POLL: Duration = Duration::from_millis(500);
 const PROCESS_POLL: Duration = Duration::from_secs(1);
 
 /// `reg.screen_rules()`를 틱당 한 번만 비교해 같은 규칙이면 같은 `Arc`를 모든 세션에 공유한다.
 /// 세션별 규칙 확인은 `Arc::ptr_eq` 포인터 비교 한 번으로 끝난다(MK-091 교체 즉시 반영).
 struct RulesCache {
     shared: Arc<ScreenRules>,
+    checked_at: Option<Instant>,
 }
 
 impl Default for RulesCache {
     fn default() -> Self {
         Self {
             shared: Arc::new(ScreenRules::default()),
+            checked_at: None,
         }
     }
 }
@@ -40,6 +43,21 @@ impl RulesCache {
             self.shared = Arc::new(fetched);
         }
         Arc::clone(&self.shared)
+    }
+
+    fn current_if_due(
+        &mut self,
+        now: Instant,
+        fetch: impl FnOnce() -> ScreenRules,
+    ) -> Arc<ScreenRules> {
+        if self
+            .checked_at
+            .is_some_and(|at| now.saturating_duration_since(at) < PROCESS_POLL)
+        {
+            return Arc::clone(&self.shared);
+        }
+        self.checked_at = Some(now);
+        self.current(fetch())
     }
 }
 
@@ -182,16 +200,16 @@ impl Tracked {
         }
         ended
     }
-    fn observe_session(
+    fn observe_session_with_evidence(
         &mut self,
         tap: &crate::session::Tap,
+        fresh_evidence: Option<(String, String, u64)>,
         rules: &Arc<ScreenRules>,
         status: &AgentStatus,
         now: Instant,
     ) -> Option<Evidence> {
         self.detector.set_rules_shared(Arc::clone(rules));
-        if let Some((title, screen, rev)) = tap.evidence_since(self.evidence.as_ref().map(|e| e.0))
-        {
+        if let Some((title, screen, rev)) = fresh_evidence {
             self.evidence = Some((rev, title, screen));
         }
         let (rev, title, screen) = self.evidence.as_ref()?;
@@ -208,6 +226,18 @@ impl Tracked {
         self.detector
             .observe_with_composer(title, screen, rev, status, now, idle_composer)
     }
+
+    #[cfg(all(test, unix))]
+    fn observe_session(
+        &mut self,
+        tap: &crate::session::Tap,
+        rules: &Arc<ScreenRules>,
+        status: &AgentStatus,
+        now: Instant,
+    ) -> Option<Evidence> {
+        let fresh = tap.evidence_since(self.evidence.as_ref().map(|e| e.0));
+        self.observe_session_with_evidence(tap, fresh, rules, status, now)
+    }
 }
 
 pub(crate) fn monitor(reg: &Registry) {
@@ -220,31 +250,31 @@ pub(crate) fn monitor(reg: &Registry) {
     loop {
         // 한 바퀴의 panic이 감시 전체를 영구 정지시키지 않는다. 죽으면 GC(디스크 상한)·상태
         // 감지·동면·Exited 처리가 로그 한 줄 외에는 조용히 멈춘다(K-06).
-        if panic::catch_unwind(AssertUnwindSafe(|| {
-            tick(reg, watch.as_ref(), &mut tracked, &mut rules_cache);
-        }))
-        .is_err()
-        {
+        let Ok(active) = panic::catch_unwind(AssertUnwindSafe(|| {
+            tick(reg, watch.as_ref(), &mut tracked, &mut rules_cache)
+        })) else {
             tracing::warn!("agent-status tick panicked; continuing after backoff");
             thread::sleep(POLL * 10);
             continue;
-        }
-        thread::sleep(POLL);
+        };
+        thread::sleep(if active { POLL } else { IDLE_POLL });
     }
 }
 
-/// 감시 한 바퀴(GC·종료 감지·상태 추론·동면). panic하면 호출자(`monitor`)가 잡고 다음 바퀴에 계속한다.
+/// 감시 한 바퀴(GC·종료 감지·상태 추론·동면). 활성 세션이 있으면 `true`를 돌려준다.
+/// panic하면 호출자(`monitor`)가 잡고 다음 바퀴에 계속한다.
 fn tick(
     reg: &Registry,
     watch: Option<&ExitWatch>,
     tracked: &mut BTreeMap<SessionId, Tracked>,
     rules_cache: &mut RulesCache,
-) {
-    reg.gc_due(Instant::now(), SystemTime::now());
+) -> bool {
+    let now = Instant::now();
+    reg.gc_due(now, SystemTime::now());
     reg.retry_held_orchestration_mail();
     let exits = watch.and_then(|w| w.drain().ok()).unwrap_or_default();
     for (&id, t) in &mut *tracked {
-        if t.ended(&exits, Instant::now(), crate::sys::start_us) {
+        if t.ended(&exits, now, crate::sys::start_us) {
             reg.agent_exited(id);
         }
     }
@@ -255,17 +285,23 @@ fn tick(
         }
     });
     tracked.retain(|id, _| sessions.iter().any(|(live, _, _)| id == live));
-    // 서명 규칙 파일이 교체되면 다음 폴링부터 새 규칙을 쓴다(재시작 없음, MK-091).
-    let rules = rules_cache.current(reg.screen_rules());
+    if sessions.is_empty() {
+        return !tracked.is_empty();
+    }
+    // 서명 규칙 파일이 교체되면 다음 1Hz 폴링부터 새 규칙을 쓴다(재시작 없음, MK-091).
+    let rules = rules_cache.current_if_due(now, || reg.screen_rules());
     for (id, root, tap) in sessions {
         let t = tracked.entry(id).or_default();
-        let (osc_seq, osc_status) = tap.osc_status();
-        if osc_seq != t.osc_status_seq {
+        let snap = tap.monitor_snapshot(
+            t.osc_status_seq,
+            t.osc_resume_seq,
+            t.evidence.as_ref().map(|e| e.0),
+        );
+        if let Some((osc_seq, osc_status)) = snap.osc_status {
             t.osc_status_seq = osc_seq;
             reg.with_status(id, |s| s.apply_osc_status(id, osc_status, super::now_ns()));
         }
-        let (resume_seq, osc_resume) = tap.osc_resume_argv();
-        if resume_seq != t.osc_resume_seq {
+        if let Some((resume_seq, osc_resume)) = snap.osc_resume {
             t.osc_resume_seq = resume_seq;
             reg.remember_osc_resume_argv(id, osc_resume);
         }
@@ -273,7 +309,7 @@ fn tick(
             continue;
         };
         let now = Instant::now();
-        let evidence = t.observe_session(&tap, &rules, &status, now);
+        let evidence = t.observe_session_with_evidence(&tap, snap.evidence, &rules, &status, now);
         let Some(rev) = t.evidence.as_ref().map(|e| e.0) else {
             continue;
         };
@@ -360,6 +396,7 @@ fn tick(
             reg.on_inferred_turn_done(id);
         }
     }
+    true
 }
 
 #[cfg(test)]
