@@ -775,7 +775,8 @@ pub struct Shell {
     orch_snapshot: Arc<krill_proto::orchestration::OrchestrationStore>,
     remote_orch_snapshots:
         HashMap<krill_app_core::hosts::HostId, Arc<krill_proto::orchestration::OrchestrationStore>>,
-    remote_orch_generations: HashMap<krill_app_core::hosts::HostId, u64>,
+    /// 마지막으로 받은 페이지 스냅샷의 (세대, 전체 바이트).
+    remote_orch_generations: HashMap<krill_app_core::hosts::HostId, (u64, u32)>,
     remote_orch_in_flight: HashSet<krill_app_core::hosts::HostId>,
     orch_poll: Option<Task<()>>,
     fits: fit::Pending,
@@ -12766,23 +12767,68 @@ fn start_error_text(err: &std::io::Error) -> String {
     }
 }
 
+#[derive(Debug)]
 enum RemoteOrchFetch {
     Unchanged,
     Updated {
         store: Arc<krill_proto::orchestration::OrchestrationStore>,
-        generation: Option<u64>,
+        generation: Option<(u64, u32)>,
     },
+}
+
+/// 페이지 스냅샷을 읽는다. `prev`(직전 세대, 전체 바이트)가 있으면 그 끝 offset을 먼저 물어, 바뀐 것이
+/// 없을 때 첫 페이지(최대 512 KiB) 대신 빈 페이지만 받는다.
+fn fetch_orch_pages(
+    prev: Option<(u64, u32)>,
+    mut request: impl FnMut(
+        &krill_proto::orchestration::OrchAction,
+    ) -> std::io::Result<krill_proto::orchestration::OrchResponse>,
+) -> std::io::Result<RemoteOrchFetch> {
+    use krill_proto::orchestration::{
+        OrchAction, OrchResponse, OrchestrationStore, SNAPSHOT_CHANGED_ERROR,
+    };
+
+    if let Some((generation, total)) = prev {
+        match request(&OrchAction::SnapshotPage {
+            generation: Some(generation),
+            offset: total,
+        })? {
+            OrchResponse::SnapshotPage { .. } => return Ok(RemoteOrchFetch::Unchanged),
+            OrchResponse::Error(msg) if msg.contains(SNAPSHOT_CHANGED_ERROR) => {}
+            OrchResponse::Error(msg) => {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, msg));
+            }
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "unexpected snapshot page reply",
+                ));
+            }
+        }
+    }
+    let mut fetched = None;
+    let store = OrchestrationStore::fetch_paged(|generation, offset| {
+        let resp = request(&OrchAction::SnapshotPage { generation, offset })?;
+        if let OrchResponse::SnapshotPage {
+            generation, total, ..
+        } = &resp
+        {
+            fetched = Some((*generation, *total));
+        }
+        Ok(resp)
+    })?;
+    Ok(RemoteOrchFetch::Updated {
+        store: Arc::new(store),
+        generation: fetched,
+    })
 }
 
 fn fetch_remote_orchestration_snapshot(
     target: &krill_app_core::hosts::HostTarget,
-    prev_generation: Option<u64>,
+    prev_generation: Option<(u64, u32)>,
 ) -> std::io::Result<RemoteOrchFetch> {
     use krill_proto::control::{FEAT_CONTROL, Reply, Request};
-    use krill_proto::orchestration::{
-        FEAT_ORCH_SNAPSHOT_PAGE, OrchAction, OrchResponse, OrchestrationStore,
-        SNAPSHOT_CHANGED_ERROR,
-    };
+    use krill_proto::orchestration::{FEAT_ORCH_SNAPSHOT_PAGE, OrchAction, OrchResponse};
     use krill_proto::screen::Msg as _;
     use std::io::Write as _;
 
@@ -12818,49 +12864,7 @@ fn fetch_remote_orchestration_snapshot(
     };
 
     if conn.negotiated.features & FEAT_ORCH_SNAPSHOT_PAGE != 0 {
-        let first = request(&OrchAction::SnapshotPage {
-            generation: None,
-            offset: 0,
-        })?;
-        let (mut cached_first, mut fetched_generation) = match first {
-            OrchResponse::SnapshotPage { generation, .. }
-                if prev_generation == Some(generation) =>
-            {
-                return Ok(RemoteOrchFetch::Unchanged);
-            }
-            page @ OrchResponse::SnapshotPage { generation, .. } => (Some(page), Some(generation)),
-            OrchResponse::Error(msg) if msg.contains(SNAPSHOT_CHANGED_ERROR) => (None, None),
-            OrchResponse::Error(msg) => {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, msg));
-            }
-            _ => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "unexpected snapshot page reply",
-                ));
-            }
-        };
-        let store = OrchestrationStore::fetch_paged(|generation, offset| {
-            if generation.is_none()
-                && offset == 0
-                && let Some(page) = cached_first.take()
-            {
-                return Ok(page);
-            }
-            let resp = request(&OrchAction::SnapshotPage { generation, offset })?;
-            if let OrchResponse::SnapshotPage {
-                generation: page_gen,
-                ..
-            } = &resp
-            {
-                fetched_generation = Some(*page_gen);
-            }
-            Ok(resp)
-        })?;
-        return Ok(RemoteOrchFetch::Updated {
-            store: Arc::new(store),
-            generation: fetched_generation,
-        });
+        return fetch_orch_pages(prev_generation, request);
     }
 
     match request(&OrchAction::SnapshotV2)? {
@@ -12875,6 +12879,77 @@ fn fetch_remote_orchestration_snapshot(
             std::io::ErrorKind::InvalidData,
             "unexpected orchestration snapshot reply",
         )),
+    }
+}
+
+#[cfg(test)]
+mod orch_poll_tests {
+    use super::{RemoteOrchFetch, fetch_orch_pages};
+    use krill_proto::orchestration::{
+        OrchAction, OrchResponse, OrchestrationStore, SNAPSHOT_PAGE_BYTES, snapshot_page,
+    };
+
+    /// 데몬과 같은 `snapshot_page`로 답하고 (요청 수, 받은 페이지 바이트)를 센다.
+    fn poll(
+        store: &OrchestrationStore,
+        prev: Option<(u64, u32)>,
+    ) -> (std::io::Result<RemoteOrchFetch>, usize, usize) {
+        let wire = postcard::to_stdvec(&OrchResponse::SnapshotV2(store.clone())).unwrap();
+        let (mut calls, mut received) = (0, 0);
+        let result = fetch_orch_pages(prev, |action| {
+            let OrchAction::SnapshotPage { generation, offset } = action else {
+                panic!("unexpected action {action:?}");
+            };
+            let resp = snapshot_page(&wire, *generation, *offset);
+            calls += 1;
+            if let OrchResponse::SnapshotPage { bytes, .. } = &resp {
+                received += bytes.len();
+            }
+            Ok(resp)
+        });
+        (result, calls, received)
+    }
+
+    #[test]
+    fn unchanged_remote_store_is_confirmed_without_downloading_a_page() {
+        let mut store = OrchestrationStore::default();
+        let run = store.create_run("run", None).unwrap().id;
+        for n in 0..6 {
+            store
+                .create_task(&run, &format!("t{n}"), &"x".repeat(100_000), vec![])
+                .unwrap();
+        }
+
+        let (first, _, received) = poll(&store, None);
+        let Ok(RemoteOrchFetch::Updated {
+            store: fetched,
+            generation: Some(revision),
+        }) = first
+        else {
+            panic!("{first:?}");
+        };
+        assert_eq!(*fetched, store);
+        assert!(received > SNAPSHOT_PAGE_BYTES);
+
+        let (same, calls, received) = poll(&store, Some(revision));
+        assert!(matches!(same, Ok(RemoteOrchFetch::Unchanged)), "{same:?}");
+        assert_eq!((calls, received), (1, 0));
+
+        // 커지든 작아지든 바뀐 저장소는 처음부터 다시 받는다.
+        let mut grown = store.clone();
+        grown.create_task(&run, "new", "", vec![]).unwrap();
+        for changed in [grown, OrchestrationStore::default()] {
+            let (result, _, _) = poll(&changed, Some(revision));
+            let Ok(RemoteOrchFetch::Updated {
+                store: fetched,
+                generation: Some(next),
+            }) = result
+            else {
+                panic!("{result:?}");
+            };
+            assert_eq!(*fetched, changed);
+            assert_ne!(next, revision);
+        }
     }
 }
 
