@@ -167,3 +167,55 @@ test('local cloud/mobile/dist launcher and root scripts parse cleanly when prese
     new vm.Script(fs.readFileSync(swFile, 'utf8'), { filename: 'cloud/mobile/dist/sw.js' });
   }
 });
+
+test('direct sw.js omits AbortSignal.timeout on cold cache miss and attaches it on warm cache hit', async () => {
+  const swSrc = fs.readFileSync(path.join(assetsDir, 'sw.js'), 'utf8');
+  const listeners = {};
+  const fetchCalls = [];
+  let cachedHit = null;
+  const ctx = {
+    self: null,
+    location: new URL('http://127.0.0.1:9898/'),
+    URL,
+    Response,
+    AbortSignal: { timeout: (ms) => ({ aborted: false, _timeoutMs: ms }) },
+    caches: {
+      open: async () => ({
+        addAll: async () => {},
+        match: async () => cachedHit,
+        put: async () => {},
+      }),
+      keys: async () => [],
+      delete: async () => true,
+    },
+    fetch: async (req, opts) => {
+      fetchCalls.push({ url: typeof req === 'string' ? req : req.url, opts });
+      return new Response('ok', { status: 200 });
+    },
+    addEventListener(type, fn) { listeners[type] = fn; },
+    skipWaiting: async () => {},
+    clients: { claim: async () => {} },
+  };
+  ctx.self = ctx;
+  vm.runInNewContext(swSrc, ctx, { filename: 'sw.js' });
+  const dispatch = async (url) => {
+    let responsePromise = null;
+    const waitPromises = [];
+    listeners.fetch({
+      request: { method: 'GET', url, mode: 'cors' },
+      respondWith(p) { responsePromise = p; },
+      waitUntil(p) { waitPromises.push(p); },
+    });
+    const res = await responsePromise;
+    await Promise.all(waitPromises);
+    return res;
+  };
+  cachedHit = null;
+  await dispatch('http://127.0.0.1:9898/app.js');
+  assert.equal(fetchCalls.length, 1);
+  assert.equal(fetchCalls[0].opts?.signal, undefined, 'cold load must not attach AbortSignal.timeout');
+  cachedHit = new Response('cached', { status: 200 });
+  await dispatch('http://127.0.0.1:9898/app.js');
+  assert.equal(fetchCalls.length, 2);
+  assert.equal(fetchCalls[1].opts?.signal?._timeoutMs, 3500, 'warm SWR revalidation attaches 3.5s timeout');
+});

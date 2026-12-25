@@ -181,3 +181,43 @@ test('localDb persists hub/workspace/chat/group records across cold reload, warm
  assert.equal(rows.size,0,'cold-tab clear leaves zero rows on disk');
  coldClear.close();f.cache.close();
 });
+test('localDb skips IDB openCursor scan below limit, retries warm after transient failure, and isolates throwing invalidate listeners',async()=>{
+ const rows=new Map(),queue=[];let initialized=false,cursorScans=0,failTxOnce=false;
+ const localIdb={
+  open(){const req={};queue.push(()=>{const db={objectStoreNames:{contains:()=>initialized},createObjectStore(){initialized=true;return {createIndex(){}};},close(){db.closed=true;},transaction(){if(failTxOnce){failTxOnce=false;throw Error('transient tx fail');}const tx={abort(){tx.aborted=true;tx.onabort?.();},objectStore(){const cursorOver=list=>{cursorScans++;const r={};let at=0;const step=()=>{const k=list[at++];r.result=k===undefined?null:{value:clone(rows.get(k)),delete:()=>rows.delete(k),continue:()=>queue.unshift(step)};r.onsuccess?.();};queue.push(step);return r;};return {put(rec){queue.push(()=>rows.set(rec.k,clone(rec)));},delete(k){queue.push(()=>rows.delete(k));},clear(){queue.push(()=>rows.clear());},openCursor(){return cursorOver([...rows.keys()]);},index(){return {openCursor(h){return cursorOver([...rows.keys()].filter(k=>rows.get(k)?.host===h));}};}};}};queueMicrotask(()=>queue.push(()=>{if(!tx.aborted)tx.oncomplete?.();}));return tx;}};req.result=db;if(!initialized)req.onupgradeneeded?.();req.onsuccess?.();});return req;},
+  async drain(){for(let i=0;i<80;i++){await Promise.resolve();if(queue.length)queue.shift()();}},
+ };
+ const f=fixture();
+ const scope=f.context.KrillMobile.storage.identity(host,auth).scope;
+ const db=f.context.KrillMobile.storage.createLocalDb({indexedDB:localIdb,now:f.at});
+ const w1=db.set(host,scope,'chat','1',{items:[{id:'a',text:'one'}]});
+ const w2=db.set(host,scope,'chat','2',{items:[{id:'b',text:'two'}]});
+ await localIdb.drain();await w1;await w2;
+ assert.equal(cursorScans,0,'normal localDb.set below limit performs zero openCursor full scans');
+ db.close();
+ // Transient tx failure in warm() must clear warmedHosts so retry succeeds.
+ failTxOnce=true;
+ const db2=f.context.KrillMobile.storage.createLocalDb({indexedDB:localIdb,now:f.at});
+ const wFail=db2.warm(host,scope);await localIdb.drain();
+ assert.equal(await wFail,0,'first transient warm failure returns 0');
+ const wOk=db2.warm(host,scope);await localIdb.drain();
+ assert.equal(await wOk,2,'retry warm after transient failure loads persisted entries');
+ assert.equal(db2.get(host,scope,'chat','1').items[0].text,'one');
+ db2.close();
+ // Throwing invalidate listener must not block subsequent listeners.
+ let notified=0;
+ f.cache.onInvalidate(()=>{throw Error('bad listener');});
+ f.cache.onInvalidate(()=>{notified++;});
+ await settle(f,f.cache.removeHost(host));
+ assert.equal(notified,1,'second subscriber still notified after first listener throws');
+ // client.js profiles() memoizes removalKey SHA-256 across repeated reads until mutated.
+ let shaCalls=0;
+ const origSha=f.context.MkCrypto.sha256;
+ f.context.MkCrypto.sha256=bytes=>{shaCalls++;return origSha(bytes);};
+ f.store.set('krill-mobile-hosts-v1',JSON.stringify({active:host,hosts:[{id:host,...auth}]}));
+ vm.runInContext(client,f.context);
+ const ep=f.context.KrillMobile.transport.bootstrap();
+ ep.profiles();ep.profiles();ep.profiles();ep.profiles();
+ assert.equal(shaCalls,1,'memoized removalKey computes SHA-256 once across repeated profiles() calls');
+ f.cache.close();
+});

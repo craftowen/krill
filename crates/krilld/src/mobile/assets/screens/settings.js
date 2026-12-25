@@ -101,7 +101,7 @@ M.screens.settings=(root,ctx)=>{
   function syncSettings(){const hosts=ctx.getConnections?.()||[];text(deskCount,hosts.length?`${hosts.filter(h=>h.connection?.phase==='ready').length}/${hosts.length}`:'0');deskEmpty.hidden=hosts.length>0;sync(deskCards,hosts.map(hostRow));for(const [id,e] of hostRows)if(!hosts.some(h=>h.id===id)){e.card.remove();hostRows.delete(id);}ensureVoice();ensurePlugins();ensurePush?.();}
 
   // 3.5) Plugins disclosure card (read-only install/consent, toggle enabled plugins)
-  let pluginsOpen=false,pluginsBusy=false,pluginsData=null,pluginsTargetId=null,pluginsGen=0;
+  let pluginsOpen=false,pluginsBusy=false,pluginsData=null,pluginsTargetId=null,pluginsGen=0,pluginsAbort=null;
   const pluginsSec=el('section',undefined,'settings-group settings-disclosure me-plugins-section');
   const pluginsPanelId='plugins-settings-panel';
   const pluginsSub=el('small',t('{0} installed',0),'muted settings-disclosure-sub');
@@ -121,14 +121,19 @@ M.screens.settings=(root,ctx)=>{
   pluginsBox.append(pluginsHeadRow,pluginsListEl);
   pluginsSec.append(pluginsTrigger,pluginsBox);
   const syncPluginsDisclosure=()=>{pluginsTrigger.setAttribute('aria-expanded',String(pluginsOpen));pluginsSec.classList.toggle('is-open',pluginsOpen);pluginsBox.hidden=!pluginsOpen;};
+  const pluginSwitchEntries=[];
+  const syncPluginControls=()=>{pluginsReload.disabled=pluginsBusy;const sysOn=pluginsData?.system_enabled!==false;for(const [chk,pending] of pluginSwitchEntries)chk.disabled=pluginsBusy||pending||!sysOn;};
+  ctx.signal?.addEventListener?.('abort',()=>{pluginsAbort?.abort();pluginsAbort=null;},{once:true});
   const drawPlugins=(data)=>{
-   pluginsData=data;
+   pluginsAbort?.abort();pluginsAbort=typeof AbortController==='function'?new AbortController():null;
+   const pSig=pluginsAbort?.signal||ctx.signal;
+   pluginsData=data;pluginSwitchEntries.length=0;
    const items=Array.isArray(data?.plugins)?data.plugins:[];
    const active=Number(data?.active_count??0),installed=Number(data?.installed_count??items.length),sysOn=data?.system_enabled!==false;
    text(pluginsSub,!sysOn?t('Plugins off'):active>0?`${t('{0} active plugins',active)} · ${t('{0} installed',installed)}`:t('{0} installed',installed));
    pluginsTrigger.setAttribute('aria-label',`${t('Plugins')} · ${pluginsSub.textContent}`);
    pluginsListEl.replaceChildren();
-   if(!items.length){pluginsListEl.append(el('p',t('No plugins installed.'),'muted'));return;}
+   if(!items.length){pluginsListEl.append(el('p',t('No plugins installed.'),'muted plugins-empty-hint'));syncPluginControls();return;}
    for(const p of items){
     const row=el('div',undefined,'setting-row plugin-mobile-row'),info=el('div',undefined,'plugin-mobile-info');
     info.style.display='flex';info.style.flexDirection='column';info.style.gap='2px';info.style.minWidth='0';
@@ -136,23 +141,25 @@ M.screens.settings=(root,ctx)=>{
     const statusText=p.load_error?`${t('Error')}: ${p.load_error}`:p.consent_state==='pending'?t('Pending approval'):p.enabled&&sysOn?t('Active'):t('Disabled');
     const sub=el('small',`v${p.version||''} · ${p.execution||''} · ${statusText}`,'muted');
     info.append(title,sub);
-    const chk=el('input',undefined,'ios-switch');
-    chk.type='checkbox';chk.checked=!!p.enabled;chk.disabled=pluginsBusy||p.consent_state==='pending'||!sysOn;
+    const chk=el('input',undefined,'ios-switch'),isPending=p.consent_state==='pending';
+    chk.type='checkbox';chk.checked=!!p.enabled;chk.disabled=pluginsBusy||isPending||!sysOn;
     chk.setAttribute('aria-label',`${p.name||p.key}`);
-    chk.addEventListener('change',()=>{const next=chk.checked;ctx.act(async()=>{const h=voiceHost();if(!h)return;pluginsBusy=true;try{const res=await voiceRpcFor(h,{action:'plugins.set_enabled',plugin_key:p.key,enabled:next});pluginsBusy=false;if(!ctx.signal.aborted&&res)drawPlugins(res);}catch(e){pluginsBusy=false;chk.checked=!next;throw e;}});},{signal:ctx.signal});
+    pluginSwitchEntries.push([chk,isPending]);
+    chk.addEventListener('change',()=>{const next=chk.checked;if(pluginsBusy){chk.checked=!next;return;}const h=voiceHost();if(!h){chk.checked=!next;return;}const gen=++pluginsGen;pluginsBusy=true;syncPluginControls();ctx.act(async()=>{try{const res=await voiceRpcFor(h,{action:'plugins.set_enabled',plugin_key:p.key,enabled:next});if(ctx.signal.aborted||gen!==pluginsGen)return;pluginsBusy=false;if(res)drawPlugins(res);else syncPluginControls();}catch(e){if(gen===pluginsGen){pluginsBusy=false;chk.checked=!next;if(!ctx.signal.aborted)syncPluginControls();}throw e;}});},{signal:pSig});
     row.append(info,chk);
     pluginsListEl.append(row);
    }
+   syncPluginControls();
   };
   const loadPlugins=async(reload=false)=>{
    const h=voiceHost();if(!h)return;
-   const gen=++pluginsGen;pluginsBusy=true;pluginsReload.disabled=true;
-   try{const res=await voiceRpcFor(h,{action:reload?'plugins.reload':'plugins.list'});if(ctx.signal.aborted||gen!==pluginsGen)return;pluginsBusy=false;if(res)drawPlugins(res);}catch{}finally{if(gen===pluginsGen){pluginsBusy=false;pluginsReload.disabled=false;}}
+   const gen=++pluginsGen;pluginsBusy=true;syncPluginControls();
+   try{const res=await voiceRpcFor(h,{action:reload?'plugins.reload':'plugins.list'});if(ctx.signal.aborted||gen!==pluginsGen)return;pluginsBusy=false;if(res)drawPlugins(res);else syncPluginControls();}catch{}finally{if(gen===pluginsGen){pluginsBusy=false;syncPluginControls();}}
   };
   function ensurePlugins(){
    const h=voiceHost(),ok=!!h;pluginsSec.hidden=!ok;
-   if(!ok){pluginsTargetId=null;pluginsData=null;return;}
-   if(h.snapshot?.plugins&&(!pluginsData||pluginsTargetId!==(h.id??null))){pluginsTargetId=h.id??null;drawPlugins(h.snapshot.plugins);}
+   if(!ok){pluginsGen++;pluginsBusy=false;pluginsTargetId=null;pluginsData=null;syncPluginControls();return;}
+   if(h.snapshot?.plugins&&(!pluginsData||pluginsTargetId!==(h.id??null))){pluginsGen++;pluginsBusy=false;pluginsTargetId=h.id??null;drawPlugins(h.snapshot.plugins);}
    else if(pluginsTargetId!==(h.id??null)){pluginsTargetId=h.id??null;loadPlugins(false);}
   }
   syncSettings();updateSettings=syncSettings;list.append(voiceSec,pluginsSec);
@@ -214,7 +221,8 @@ M.screens.settings=(root,ctx)=>{
   // Accessory keys: show/hide and order (Orca TerminalShortcutSettings). terminal.js already reads orderedKeyIds.
   const defaultVisible=M.terminal.keys.map(k=>k.id),keys=group('Accessory keys'),visible=new Set(state.preferences.visibleKeyIds||defaultVisible),resetRow=el('div',undefined,'setting-row key-reset-row'),resetKeys=button(t('Reset order'),()=>{order=[...defaultVisible];visible.clear();for(const id of defaultVisible)visible.add(id);ctx.savePreferences({orderedKeyIds:[...order],visibleKeyIds:[...defaultVisible]});drawKeys();},'ghost');resetRow.append(resetKeys);let order=[...new Set([...(state.preferences.orderedKeyIds||[]),...(M.terminal.defaultKeyOrder||M.terminal.keys.map(k=>k.id))])].filter(id=>M.terminal.keys.some(k=>k.id===id));
   const move=(id,step)=>{const i=order.indexOf(id),j=i+step;if(j<0||j>=order.length)return;[order[i],order[j]]=[order[j],order[i]];const savedScrollTop=list.scrollTop;ctx.savePreferences({orderedKeyIds:[...order]});drawKeys();list.scrollTop=savedScrollTop;(keys.querySelector(`[data-key="${id}"][data-step="${step}"]:not(:disabled)`)||keys.querySelector(`[data-key="${id}"]:not(:disabled)`))?.focus({preventScroll:true});};
-  function drawKeys(){keys.replaceChildren(resetRow);order.forEach((id,i)=>{const key=M.terminal.keys.find(k=>k.id===id),r=el('div',undefined,'setting-row key-row'),check=el('input',undefined,'ios-switch');check.type='checkbox';check.checked=visible.has(id);check.setAttribute('aria-label',`${t('Show key')}: ${key.label}`);check.id=`accessory-key-${id}`;check.addEventListener('change',()=>{if(check.checked)visible.add(id);else visible.delete(id);ctx.savePreferences({visibleKeyIds:[...visible]});},{signal:ctx.signal});const label=el('label',undefined,'key-label');label.htmlFor=check.id;label.append(el('span',key.label,'mono key-name'),check);r.append(label);for(const [step,glyph,word] of [[-1,'↑','up'],[1,'↓','down']]){const b=button(`${t(word==='up'?'Move key up':'Move key down')}: ${key.label}`,()=>move(id,step),'key-move');b.textContent=glyph;b.dataset.key=id;b.dataset.step=String(step);b.disabled=step<0?i===0:i===order.length-1;r.append(b);}keys.append(r);});}
+  let keysAbort=null;ctx.signal?.addEventListener?.('abort',()=>{keysAbort?.abort();keysAbort=null;},{once:true});
+  function drawKeys(){keysAbort?.abort();keysAbort=typeof AbortController==='function'?new AbortController():null;const kSig=keysAbort?.signal||ctx.signal;keys.replaceChildren(resetRow);order.forEach((id,i)=>{const key=M.terminal.keys.find(k=>k.id===id),r=el('div',undefined,'setting-row key-row'),check=el('input',undefined,'ios-switch');check.type='checkbox';check.checked=visible.has(id);check.setAttribute('aria-label',`${t('Show key')}: ${key.label}`);check.id=`accessory-key-${id}`;check.addEventListener('change',()=>{if(check.checked)visible.add(id);else visible.delete(id);ctx.savePreferences({visibleKeyIds:[...visible]});},{signal:kSig});const label=el('label',undefined,'key-label');label.htmlFor=check.id;label.append(el('span',key.label,'mono key-name'),check);r.append(label);for(const [step,glyph,word] of [[-1,'↑','up'],[1,'↓','down']]){const b=button(`${t(word==='up'?'Move key up':'Move key down')}: ${key.label}`,()=>move(id,step),'key-move');b.textContent=glyph;b.dataset.key=id;b.dataset.step=String(step);b.disabled=step<0?i===0:i===order.length-1;r.append(b);}keys.append(r);});}
   drawKeys();const quick=group('Quick actions');quick.classList.add('quick-actions-settings');quickHandle=M.quickCommands.mount(quick,ctx);
  }
  return {update:()=>{updateSettings?.();quickHandle?.update?.();}};};})();
