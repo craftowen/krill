@@ -112,6 +112,38 @@ pub struct AnswerItemOutcome {
     pub origin_session_id: Option<krill_proto::SessionId>,
 }
 
+/// Header fields of the most recently active item, without link/event hydration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LatestItemHeader {
+    pub uid: String,
+    pub status: String,
+    pub version: u64,
+    pub updated_at_ms: u64,
+    pub last_activity_at_ms: u64,
+}
+
+/// Lightweight summary returned by [`BotItemsStore::snapshot_header_summary`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ItemsSnapshotHeader {
+    pub total_count: usize,
+    pub needs_you: usize,
+    pub latest: Option<LatestItemHeader>,
+}
+
+/// Indexed event + parent item header row returned by [`BotItemsStore::list_item_events_since`].
+#[derive(Debug, Clone)]
+pub struct BotItemEventNoteRow {
+    pub item_uid: String,
+    pub item_number: u64,
+    pub item_title: String,
+    pub item_status: BotItemStatus,
+    pub event_id: u64,
+    pub event_kind: BotItemEventKind,
+    pub actor: BotItemActor,
+    pub text: String,
+    pub created_at_ms: u64,
+}
+
 /// Lazily opened SQLite persistence for [`BotItem`], [`BotItemLink`], and [`BotItemEvent`].
 pub struct BotItemsStore {
     db_path: PathBuf,
@@ -225,7 +257,7 @@ impl BotItemsStore {
         include_snoozed: bool,
         now_ms: u64,
     ) -> io::Result<Vec<BotItem>> {
-        if !self.db_path.exists() && !self.is_open() {
+        if !self.is_open() && !self.db_path.exists() {
             return Ok(Vec::new());
         }
         self.with_conn(|conn| {
@@ -288,20 +320,177 @@ impl BotItemsStore {
 
     /// Fast count of active `needs_you` items (excluding actively snoozed) without hydrating rows or events.
     pub fn count_needs_you(&self, now_ms: u64) -> io::Result<usize> {
-        if !self.db_path.exists() && !self.is_open() {
+        if !self.is_open() && !self.db_path.exists() {
             return Ok(0);
         }
         self.with_conn(|conn| {
-            let count_i64: i64 = conn
-                .query_row(
+            let mut stmt = conn
+                .prepare(
                     "SELECT COUNT(*) FROM items \
                      WHERE status = 'needs_you' \
                      AND (snoozed_until_ms IS NULL OR snoozed_until_ms <= ?1)",
-                    params![u64_to_i64(now_ms)],
-                    |row| row.get(0),
                 )
                 .map_err(sql_err)?;
+            let count_i64: i64 = stmt
+                .query_row(params![u64_to_i64(now_ms)], |row| row.get(0))
+                .map_err(sql_err)?;
             Ok(usize::try_from(count_i64.max(0)).unwrap_or(0))
+        })
+    }
+
+    /// Lightweight 1-query header summary for `snapshot_bots_summary` (zero link/event hydration).
+    pub fn snapshot_header_summary(&self, now_ms: u64) -> io::Result<ItemsSnapshotHeader> {
+        if !self.is_open() && !self.db_path.exists() {
+            return Ok(ItemsSnapshotHeader::default());
+        }
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT \
+                        (SELECT COUNT(*) FROM items), \
+                        (SELECT COUNT(*) FROM items \
+                         WHERE status = 'needs_you' \
+                         AND (snoozed_until_ms IS NULL OR snoozed_until_ms <= ?1)), \
+                        latest.uid, latest.status, latest.version, \
+                        latest.updated_at_ms, latest.last_activity_at_ms \
+                     FROM (SELECT 1) AS _one \
+                     LEFT JOIN ( \
+                        SELECT uid, status, version, updated_at_ms, last_activity_at_ms \
+                        FROM items \
+                        ORDER BY last_activity_at_ms DESC, uid DESC \
+                        LIMIT 1 \
+                     ) AS latest ON 1 = 1",
+                )
+                .map_err(sql_err)?;
+            stmt.query_row(params![u64_to_i64(now_ms)], |row| {
+                let total_i64: i64 = row.get(0)?;
+                let needs_you_i64: i64 = row.get(1)?;
+                let uid: Option<String> = row.get(2)?;
+                let latest = if let Some(uid) = uid {
+                    Some(LatestItemHeader {
+                        uid,
+                        status: row.get::<_, String>(3)?,
+                        version: i64_to_u64(row.get::<_, i64>(4)?),
+                        updated_at_ms: i64_to_u64(row.get::<_, i64>(5)?),
+                        last_activity_at_ms: i64_to_u64(row.get::<_, i64>(6)?),
+                    })
+                } else {
+                    None
+                };
+                Ok(ItemsSnapshotHeader {
+                    total_count: usize::try_from(total_i64.max(0)).unwrap_or(0),
+                    needs_you: usize::try_from(needs_you_i64.max(0)).unwrap_or(0),
+                    latest,
+                })
+            })
+            .map_err(sql_err)
+        })
+    }
+
+    /// Returns the earliest active `snoozed_until_ms > now_ms` among open items (optionally for
+    /// `bot_id`), allowing cached hub/workspace bundles to invalidate precisely on snooze expiry.
+    pub fn earliest_active_snooze_ms(
+        &self,
+        bot_id: Option<&BotId>,
+        now_ms: u64,
+    ) -> io::Result<Option<u64>> {
+        if !self.is_open() && !self.db_path.exists() {
+            return Ok(None);
+        }
+        self.with_conn(|conn| {
+            let min_val: Option<i64> = if let Some(bid) = bot_id {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT MIN(snoozed_until_ms) FROM items \
+                         WHERE owner_bot_id = ?1 \
+                           AND status NOT IN ('done', 'canceled') \
+                           AND snoozed_until_ms IS NOT NULL \
+                           AND snoozed_until_ms > ?2",
+                    )
+                    .map_err(sql_err)?;
+                stmt.query_row(params![bid.as_str(), u64_to_i64(now_ms)], |row| row.get(0))
+                    .map_err(sql_err)?
+            } else {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT MIN(snoozed_until_ms) FROM items \
+                         WHERE status NOT IN ('done', 'canceled') \
+                           AND snoozed_until_ms IS NOT NULL \
+                           AND snoozed_until_ms > ?1",
+                    )
+                    .map_err(sql_err)?;
+                stmt.query_row(params![u64_to_i64(now_ms)], |row| row.get(0))
+                    .map_err(sql_err)?
+            };
+            Ok(min_val.map(i64_to_u64))
+        })
+    }
+
+    /// Indexed query for recent item activity notes for `bot_id` since `since_ms` without loading
+    /// or hydrating all lifetime items and links.
+    pub fn list_item_events_since(
+        &self,
+        bot_id: &BotId,
+        since_ms: u64,
+        limit: usize,
+    ) -> io::Result<Vec<BotItemEventNoteRow>> {
+        if (!self.is_open() && !self.db_path.exists()) || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(limit).unwrap_or(200);
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT e.id, e.kind, e.actor_json, e.text, e.created_at_ms, \
+                            i.uid, i.number, i.title, i.status \
+                     FROM item_events e \
+                     INNER JOIN items i ON i.uid = e.item_uid \
+                     WHERE i.owner_bot_id = ?1 \
+                       AND e.created_at_ms >= ?2 \
+                       AND e.kind NOT IN ('snoozed', 'unsnoozed') \
+                     ORDER BY e.created_at_ms DESC, e.id DESC \
+                     LIMIT ?3",
+                )
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map(
+                    params![bot_id.as_str(), u64_to_i64(since_ms), limit_i64],
+                    |row| {
+                        let event_id: i64 = row.get(0)?;
+                        let kind_raw: String = row.get(1)?;
+                        let actor_json: String = row.get(2)?;
+                        let text: String = row.get(3)?;
+                        let created_at: i64 = row.get(4)?;
+                        let item_uid: String = row.get(5)?;
+                        let item_number: i64 = row.get(6)?;
+                        let item_title: String = row.get(7)?;
+                        let status_raw: String = row.get(8)?;
+                        let actor: BotItemActor =
+                            serde_json::from_str(&actor_json).unwrap_or(BotItemActor::System {
+                                reason: "unknown".to_owned(),
+                            });
+                        Ok(BotItemEventNoteRow {
+                            item_uid,
+                            item_number: i64_to_u64(item_number),
+                            item_title,
+                            item_status: BotItemStatus::ALL
+                                .into_iter()
+                                .find(|s| s.as_str() == status_raw)
+                                .unwrap_or(BotItemStatus::Working),
+                            event_id: i64_to_u64(event_id),
+                            event_kind: parse_event_kind(&kind_raw),
+                            actor,
+                            text,
+                            created_at_ms: i64_to_u64(created_at),
+                        })
+                    },
+                )
+                .map_err(sql_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(sql_err)?);
+            }
+            Ok(out)
         })
     }
 
@@ -345,7 +534,7 @@ impl BotItemsStore {
         now_ms: u64,
         include_unseen: bool,
     ) -> io::Result<BotItemsPage> {
-        if !self.db_path.exists() && !self.is_open() {
+        if !self.is_open() && !self.db_path.exists() {
             return Ok(BotItemsPage::default());
         }
         let page_limit = limit
@@ -479,7 +668,7 @@ impl BotItemsStore {
 
     /// Loads a single item by exact `uid`, `<bot_id>#<number>`, or unambiguous `#<number>`/`<number>`.
     pub fn get_item(&self, item_id: &str) -> io::Result<Option<BotItem>> {
-        if !self.db_path.exists() && !self.is_open() {
+        if !self.is_open() && !self.db_path.exists() {
             return Ok(None);
         }
         self.with_conn(|conn| {
@@ -496,22 +685,24 @@ impl BotItemsStore {
         bot_id: &BotId,
         link: &BotItemLink,
     ) -> io::Result<Option<BotItem>> {
-        if !self.db_path.exists() && !self.is_open() {
+        if !self.is_open() && !self.db_path.exists() {
             return Ok(None);
         }
         let (kind, target) = encode_link(link);
         self.with_conn(|conn| {
-            let uid: Option<String> = conn
-                .query_row(
+            let mut stmt = conn
+                .prepare(
                     "SELECT i.uid FROM items i \
                      INNER JOIN item_links l ON l.item_uid = i.uid \
                      WHERE i.owner_bot_id = ?1 AND l.kind = ?2 AND l.target = ?3 \
                      ORDER BY i.created_at_ms DESC LIMIT 1",
-                    params![bot_id.as_str(), kind, target],
-                    |row| row.get(0),
                 )
+                .map_err(sql_err)?;
+            let uid: Option<String> = stmt
+                .query_row(params![bot_id.as_str(), kind, target], |row| row.get(0))
                 .optional()
                 .map_err(sql_err)?;
+            drop(stmt);
             match uid {
                 Some(uid) => load_item_by_uid(conn, &uid),
                 None => Ok(None),
@@ -1653,16 +1844,15 @@ impl BotItemsStore {
 
     /// The newest item event the owner has seen for `bot_id` (0 before the first open).
     pub fn items_seen_event_id(&self, bot_id: &BotId) -> io::Result<u64> {
-        if !self.db_path.exists() && !self.is_open() {
+        if !self.is_open() && !self.db_path.exists() {
             return Ok(0);
         }
         self.with_conn(|conn| {
-            let id: Option<i64> = conn
-                .query_row(
-                    "SELECT last_seen_event_id FROM items_seen WHERE bot_id = ?1",
-                    params![bot_id.as_str()],
-                    |row| row.get(0),
-                )
+            let mut stmt = conn
+                .prepare("SELECT last_seen_event_id FROM items_seen WHERE bot_id = ?1")
+                .map_err(sql_err)?;
+            let id: Option<i64> = stmt
+                .query_row(params![bot_id.as_str()], |row| row.get(0))
                 .optional()
                 .map_err(sql_err)?;
             Ok(id.and_then(|id| u64::try_from(id).ok()).unwrap_or(0))
@@ -1788,15 +1978,15 @@ impl BotItemsStore {
         old: krill_proto::SessionId,
         new: krill_proto::SessionId,
     ) -> io::Result<usize> {
-        if !self.db_path.exists() && !self.is_open() {
+        if !self.is_open() && !self.db_path.exists() {
             return Ok(0);
         }
         self.with_conn(|conn| {
-            let updated = conn
-                .execute(
-                    "UPDATE items SET chat_id = ?1 WHERE chat_id = ?2",
-                    params![new.0.to_string(), old.0.to_string()],
-                )
+            let mut stmt = conn
+                .prepare("UPDATE items SET chat_id = ?1 WHERE chat_id = ?2")
+                .map_err(sql_err)?;
+            let updated = stmt
+                .execute(params![new.0.to_string(), old.0.to_string()])
                 .map_err(sql_err)?;
             Ok(updated)
         })
@@ -1804,7 +1994,7 @@ impl BotItemsStore {
 
     /// Deletes all items (and cascaded links/events) plus `items_seen` rows owned by `bot_id`.
     pub fn delete_bot_items(&self, bot_id: &BotId) -> io::Result<usize> {
-        if !self.db_path.exists() && !self.is_open() {
+        if !self.is_open() && !self.db_path.exists() {
             return Ok(0);
         }
         self.with_conn(|conn| {
@@ -1852,6 +2042,7 @@ fn open_and_migrate(path: &PathBuf) -> io::Result<Connection> {
          PRAGMA journal_size_limit = 524288;\n\
          PRAGMA busy_timeout = 5000;\n\
          PRAGMA cache_size = -1000;\n\
+         PRAGMA temp_store = MEMORY;\n\
          PRAGMA foreign_keys = ON;\n\
          PRAGMA synchronous = NORMAL;\n\
          CREATE TABLE IF NOT EXISTS items (\n\
@@ -1885,6 +2076,7 @@ fn open_and_migrate(path: &PathBuf) -> io::Result<Connection> {
          CREATE INDEX IF NOT EXISTS idx_items_activity ON items(last_activity_at_ms DESC, uid DESC);\n\
          CREATE INDEX IF NOT EXISTS idx_items_status_activity ON items(status, last_activity_at_ms DESC, uid DESC);\n\
          CREATE INDEX IF NOT EXISTS idx_items_bot_activity ON items(owner_bot_id, last_activity_at_ms DESC, uid DESC);\n\
+         CREATE INDEX IF NOT EXISTS idx_items_chat_id ON items(chat_id);\n\
          CREATE TABLE IF NOT EXISTS item_links (\n\
              id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
              item_uid TEXT NOT NULL REFERENCES items(uid) ON DELETE CASCADE,\n\
@@ -1893,6 +2085,7 @@ fn open_and_migrate(path: &PathBuf) -> io::Result<Connection> {
              UNIQUE(item_uid, kind, target)\n\
          );\n\
          CREATE INDEX IF NOT EXISTS idx_item_links_uid ON item_links(item_uid);\n\
+         CREATE INDEX IF NOT EXISTS idx_item_links_kind_target ON item_links(kind, target);\n\
          CREATE TABLE IF NOT EXISTS item_events (\n\
              id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
              item_uid TEXT NOT NULL REFERENCES items(uid) ON DELETE CASCADE,\n\
@@ -1903,6 +2096,8 @@ fn open_and_migrate(path: &PathBuf) -> io::Result<Connection> {
              created_at_ms INTEGER NOT NULL\n\
          );\n\
          CREATE INDEX IF NOT EXISTS idx_item_events_uid ON item_events(item_uid);\n\
+         CREATE INDEX IF NOT EXISTS idx_item_events_created ON item_events(created_at_ms);\n\
+         CREATE INDEX IF NOT EXISTS idx_item_events_uid_created ON item_events(item_uid, created_at_ms);\n\
          CREATE TABLE IF NOT EXISTS items_seen (\n\
              bot_id TEXT PRIMARY KEY,\n\
              last_seen_event_id INTEGER NOT NULL DEFAULT 0,\n\
@@ -2108,7 +2303,11 @@ fn hydrate_items_batch(conn: &Connection, mut items: Vec<BotItem>) -> io::Result
                         reason: "unknown".to_owned(),
                     });
                 let decisions: Vec<BotItemDecision> =
-                    serde_json::from_str(&decisions_json).unwrap_or_default();
+                    if decisions_json.is_empty() || decisions_json == "[]" {
+                        Vec::new()
+                    } else {
+                        serde_json::from_str(&decisions_json).unwrap_or_default()
+                    };
                 Ok((
                     uid.clone(),
                     BotItemEvent {
@@ -5110,6 +5309,167 @@ mod tests {
         let (lid, cts) = store.get_origin_link_and_card(&valid.uid).unwrap();
         assert_eq!(lid.as_deref(), Some("link-slack-1"));
         assert_eq!(cts.as_deref(), Some("1700000000.123456"));
+
+        store.shutdown();
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn explain_query_plan_indexes_and_summary_helpers() {
+        let (dir, db_path) = temp_db("eqp-items");
+        let store = BotItemsStore::new(db_path);
+        let bot_id = BotId::new("bot-eqp-items").unwrap();
+        let owner = BotItemActor::Owner {
+            device: Some("owen".to_owned()),
+        };
+        let it1 = store
+            .create_item(
+                &CreateBotItemParams {
+                    bot_id: bot_id.clone(),
+                    title: "Need decision".to_owned(),
+                    description: None,
+                    done_means: None,
+                    status: Some(BotItemStatus::NeedsYou),
+                    links: vec![BotItemLink::Url("https://example.com/pr/1".to_owned())],
+                    waiting_reason: None,
+                },
+                &owner,
+                1_000,
+            )
+            .unwrap();
+        let it2 = store
+            .create_item(
+                &CreateBotItemParams {
+                    bot_id: bot_id.clone(),
+                    title: "Snoozed item".to_owned(),
+                    description: None,
+                    done_means: None,
+                    status: Some(BotItemStatus::NeedsYou),
+                    links: Vec::new(),
+                    waiting_reason: None,
+                },
+                &owner,
+                1_100,
+            )
+            .unwrap();
+        store
+            .update_item(
+                &UpdateBotItemParams {
+                    item_id: it2.uid.clone(),
+                    title: None,
+                    description: None,
+                    done_means: None,
+                    status: None,
+                    comment: Some("snoozing".to_owned()),
+                    decisions: Vec::new(),
+                    close_note: None,
+                    snoozed_until_ms: FieldPatch::Set(5_000),
+                    waiting_reason: None,
+                },
+                &owner,
+                1_200,
+            )
+            .unwrap();
+
+        // EXPLAIN QUERY PLAN proofs: zero full table SCAN items on rebind_chat_session & find_item_by_link.
+        store
+            .with_conn(|conn| {
+                let rebind_plan: Vec<String> = conn
+                    .prepare("EXPLAIN QUERY PLAN UPDATE items SET chat_id = ?1 WHERE chat_id = ?2")
+                    .map_err(sql_err)?
+                    .query_map(params![2i64, 1i64], |r| r.get::<_, String>(3))
+                    .map_err(sql_err)?
+                    .collect::<Result<_, _>>()
+                    .map_err(sql_err)?;
+                let rebind_str = rebind_plan.join(" | ");
+                assert!(
+                    rebind_str.contains("idx_items_chat_id")
+                        && !rebind_str.to_ascii_uppercase().contains("SCAN ITEMS"),
+                    "rebind_chat_session must use idx_items_chat_id: {rebind_str}"
+                );
+
+                let link_plan: Vec<String> = conn
+                    .prepare(
+                        "EXPLAIN QUERY PLAN SELECT i.uid FROM items i \
+                         INNER JOIN item_links l ON l.item_uid = i.uid \
+                         WHERE i.owner_bot_id = ?1 AND l.kind = ?2 AND l.target = ?3 \
+                         ORDER BY i.created_at_ms DESC LIMIT 1",
+                    )
+                    .map_err(sql_err)?
+                    .query_map(
+                        params![bot_id.as_str(), "url", "https://example.com/pr/1"],
+                        |r| r.get::<_, String>(3),
+                    )
+                    .map_err(sql_err)?
+                    .collect::<Result<_, _>>()
+                    .map_err(sql_err)?;
+                let link_str = link_plan.join(" | ");
+                assert!(
+                    link_str.contains("idx_item_links_kind_target")
+                        && !link_str.to_ascii_uppercase().contains("SCAN ITEMS"),
+                    "find_item_by_link must use idx_item_links_kind_target: {link_str}"
+                );
+
+                let events_plan: Vec<String> = conn
+                    .prepare(
+                        "EXPLAIN QUERY PLAN SELECT e.id, e.kind, e.actor_json, e.text, e.created_at_ms, \
+                                i.uid, i.number, i.title, i.status \
+                         FROM item_events e \
+                         INNER JOIN items i ON i.uid = e.item_uid \
+                         WHERE i.owner_bot_id = ?1 \
+                           AND e.created_at_ms >= ?2 \
+                           AND e.kind NOT IN ('snoozed', 'unsnoozed') \
+                         ORDER BY e.created_at_ms DESC, e.id DESC \
+                         LIMIT ?3",
+                    )
+                    .map_err(sql_err)?
+                    .query_map(params![bot_id.as_str(), 1_000i64, 50i64], |r| {
+                        r.get::<_, String>(3)
+                    })
+                    .map_err(sql_err)?
+                    .collect::<Result<_, _>>()
+                    .map_err(sql_err)?;
+                let events_str = events_plan.join(" | ");
+                assert!(
+                    !events_str.to_ascii_uppercase().contains("SCAN ITEMS"),
+                    "list_item_events_since must not full-scan items: {events_str}"
+                );
+                Ok(())
+            })
+            .unwrap();
+
+        // snapshot_header_summary matches count_needs_you and returns latest header without hydration.
+        let hdr = store.snapshot_header_summary(2_000).unwrap();
+        assert_eq!(hdr.total_count, 2);
+        assert_eq!(hdr.needs_you, 1);
+        assert_eq!(
+            hdr.latest.as_ref().map(|l| l.uid.as_str()),
+            Some(it2.uid.as_str())
+        );
+
+        // earliest_active_snooze_ms finds 5_000 before expiry and None at/after expiry.
+        assert_eq!(
+            store
+                .earliest_active_snooze_ms(Some(&bot_id), 2_000)
+                .unwrap(),
+            Some(5_000)
+        );
+        assert_eq!(
+            store
+                .earliest_active_snooze_ms(Some(&bot_id), 5_000)
+                .unwrap(),
+            None
+        );
+
+        // list_item_events_since returns non-snooze events >= since_ms in DESC order.
+        let events = store.list_item_events_since(&bot_id, 1_050, 50).unwrap();
+        assert!(events.iter().all(|e| e.created_at_ms >= 1_050));
+        assert!(
+            events
+                .iter()
+                .any(|e| e.item_uid == it2.uid && e.text == "snoozing")
+        );
+        assert!(!events.iter().any(|e| e.item_uid == it1.uid));
 
         store.shutdown();
         fs::remove_dir_all(&dir).ok();

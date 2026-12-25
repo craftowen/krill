@@ -3829,3 +3829,78 @@ fn pi_driver_launch_args_and_full_rpc_lifecycle() {
     );
     assert!(cmds.iter().any(|c| c["type"] == "abort"));
 }
+
+#[test]
+fn latest_driver_ids_cleaned_on_stop_evict_and_shutdown() {
+    struct IdleDriver(u32);
+    impl StructuredDriver for IdleDriver {
+        fn provider(&self) -> &'static str {
+            "claude"
+        }
+        fn pid(&self) -> u32 {
+            self.0
+        }
+        fn is_idle(&self) -> bool {
+            true
+        }
+        fn send_prompt(&self, _: &str, _: &str, _: bool) -> io::Result<StructuredSendOutcome> {
+            Ok(StructuredSendOutcome::Accepted {
+                turn_id: None,
+                steered: false,
+            })
+        }
+        fn set_model(&self, m: &str) -> io::Result<LiveOptionApply> {
+            Ok(LiveOptionApply::Applied {
+                model: Some(m.to_owned()),
+                effort: None,
+            })
+        }
+        fn set_effort(&self, e: &str) -> io::Result<LiveOptionApply> {
+            Ok(LiveOptionApply::Applied {
+                model: None,
+                effort: Some(e.to_owned()),
+            })
+        }
+        fn set_permission_mode(&self, _: Permission) -> io::Result<()> {
+            Ok(())
+        }
+        fn respond_prompt(
+            &self,
+            _: &str,
+            _: bool,
+            _: Option<&str>,
+            _: &[String],
+        ) -> io::Result<()> {
+            Ok(())
+        }
+        fn interrupt(&self) -> io::Result<()> {
+            Ok(())
+        }
+        fn shutdown(&self, _: Duration) {}
+    }
+
+    let root = unique_temp_dir("latest-driver-cleanup");
+    let _guard = TempDirGuard(root.clone());
+    let engine = StructuredEngine::new(Some(root));
+
+    let s1 = SessionId(901);
+    let s2 = SessionId(902);
+    let s3 = SessionId(903);
+    engine.attach_driver(s1, "claude", None, Arc::new(IdleDriver(0)));
+    engine.attach_driver(s2, "claude", None, Arc::new(IdleDriver(0)));
+    engine.attach_driver(s3, "claude", None, Arc::new(IdleDriver(0)));
+    assert_eq!(engine.latest_driver_id_count(), 3);
+
+    // 1. stop_session removes s1 from latest_driver_ids.
+    assert!(engine.stop_session(s1, Duration::from_millis(50)));
+    assert_eq!(engine.latest_driver_id_count(), 2);
+
+    // 2. evict_idle_if removes s2 from latest_driver_ids.
+    let evicted = engine.evict_idle_if(Duration::ZERO, |sid| sid == s2);
+    assert_eq!(evicted, vec![s2]);
+    assert_eq!(engine.latest_driver_id_count(), 1);
+
+    // 3. shutdown_all clears all remaining entries from latest_driver_ids.
+    engine.shutdown_all(Duration::from_millis(50));
+    assert_eq!(engine.latest_driver_id_count(), 0);
+}

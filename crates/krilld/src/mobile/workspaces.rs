@@ -218,14 +218,16 @@ fn git_dir(tree: &Path) -> PathBuf {
         .and_then(|s| s.strip_prefix("gitdir:").map(|p| tree.join(p.trim())))
         .unwrap_or(dot)
 }
+const MAX_REMOTE_SLUG_CACHE: usize = 512;
+type RemoteSlugCache = HashMap<PathBuf, (Option<(SystemTime, u64)>, Option<String>)>;
+static REMOTE_SLUG_CACHE: LazyLock<Mutex<RemoteSlugCache>> = LazyLock::new(Mutex::default);
+
 fn git_remote_slug(tree: &Path) -> Option<String> {
-    type RemoteCache = HashMap<PathBuf, (Option<(SystemTime, u64)>, Option<String>)>;
-    static CACHE: LazyLock<Mutex<RemoteCache>> = LazyLock::new(Mutex::default);
     let config = git_dir(tree).join("config");
     let current_stamp = fs::metadata(&config)
         .and_then(|m| m.modified().map(|t| (t, m.len())))
         .ok();
-    let mut cache = crate::session::lock(&CACHE);
+    let mut cache = crate::session::lock(&REMOTE_SLUG_CACHE);
     if let Some((stamp, slug)) = cache.get(&config)
         && *stamp == current_stamp
     {
@@ -234,6 +236,9 @@ fn git_remote_slug(tree: &Path) -> Option<String> {
     let slug = read(&config, 16384)
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .and_then(|text| remote_slug(&text));
+    if cache.len() >= MAX_REMOTE_SLUG_CACHE && !cache.contains_key(&config) {
+        cache.clear();
+    }
     cache.insert(config, (current_stamp, slug.clone()));
     slug
 }
@@ -1727,5 +1732,18 @@ value = "Rocket"
         assert!(!is_automation_worktree(Path::new(
             "/work/my-automations/run-1"
         )));
+    }
+
+    #[test]
+    fn git_remote_slug_cache_is_bounded_at_512_entries() {
+        let base = std::env::temp_dir().join(format!("krill-slug-cap-{}", std::process::id()));
+        for i in 0..(MAX_REMOTE_SLUG_CACHE + 64) {
+            let _ = git_remote_slug(&base.join(format!("nonexistent-{i}")));
+        }
+        let len = crate::session::lock(&REMOTE_SLUG_CACHE).len();
+        assert!(
+            len <= MAX_REMOTE_SLUG_CACHE,
+            "REMOTE_SLUG_CACHE exceeded cap: {len} > {MAX_REMOTE_SLUG_CACHE}"
+        );
     }
 }

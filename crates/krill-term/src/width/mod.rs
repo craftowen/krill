@@ -78,10 +78,14 @@ fn joins(previous: &Cell, next: &Cell) -> bool {
 }
 
 /// 1칸 묶음이라도 2칸으로 넘쳐 그릴 수 있는 이모지 표시(VS16)면 참. ZWJ가 있으면 ZWJ 묶음이 맡는다.
-fn vs16_single(text: &str) -> bool {
-    text.contains(VS16) && !text.contains(ZWJ)
+#[inline]
+fn cell_is_vs16_single(cell: &Cell) -> bool {
+    (cell.ch == VS16 || cell.zerowidth.contains(&VS16))
+        && cell.ch != ZWJ
+        && !cell.zerowidth.contains(&ZWJ)
 }
 
+#[inline]
 fn is_trailing_wide_spacer(row: &[Cell], idx: usize) -> bool {
     row.get(idx)
         .is_some_and(|c| c.flags.contains(Flags::SPACER))
@@ -91,51 +95,81 @@ fn is_trailing_wide_spacer(row: &[Cell], idx: usize) -> bool {
             .is_some_and(|prev| prev.flags.contains(Flags::WIDE))
 }
 
+/// Returns `true` when every cell in the addressable prefix of `row` is plain 1-column ASCII
+/// with no zero-width attachments, no `WIDE` cells, and no `SPACER` cells.
+/// Such rows have a trivial 1-to-1 cluster mapping with zero overflow and need no cluster Vec.
+#[inline]
+pub(crate) fn is_plain_ascii_row(row: &[Cell]) -> bool {
+    let check_len = row.len().min(usize::from(u16::MAX) + 1);
+    row.get(..check_len).is_some_and(|slice| {
+        slice.iter().all(|c| {
+            c.ch.is_ascii()
+                && c.zerowidth.is_empty()
+                && !c.flags.contains(Flags::WIDE)
+                && !c.flags.contains(Flags::SPACER)
+        })
+    })
+}
+
+#[inline]
+fn next_non_spacer(row: &[Cell], limit: usize, mut idx: usize) -> Option<(u16, usize)> {
+    while idx < limit {
+        if !is_trailing_wide_spacer(row, idx) {
+            let col = u16::try_from(idx).ok()?;
+            return Some((col, idx));
+        }
+        idx += 1;
+    }
+    None
+}
+
 /// 행의 칸들을 셰이핑 묶음으로 나눈다. 앞이 `WIDE`인 꼬리(`SPACER`) 칸만 묶음에 딸려 가고,
 /// 줄바꿈 앞에 혼자 놓인 선행 자리 채움 `SPACER`는 1칸으로 남긴다.
 /// 빈칸 여부(`is_blank`)는 넘침 판정에만 쓴다.
 /// AS-14: 65,535칸을 넘는 행도 panic 없이 `u16::MAX`에서 자른다(정상 krilld는 2048칸으로 자름).
 pub fn clusters(row: &[Cell]) -> Vec<Cluster> {
-    // 꼬리 WIDE SPACER만 건너뛴 (열, 칸) 목록. 열은 u32로 세고 `u16::MAX`를 넘는 칸은 버린다.
-    let cells: Vec<(u16, &Cell)> = (0u32..)
-        .zip(row)
-        .enumerate()
-        .filter(|(idx, _)| !is_trailing_wide_spacer(row, *idx))
-        .map(|(_, pair)| pair)
-        .take_while(|(col, _)| u16::try_from(*col).is_ok())
-        .filter_map(|(col, c)| u16::try_from(col).ok().map(|col| (col, c)))
-        .collect();
-    let mut out = Vec::with_capacity(cells.len());
-    let mut i = 0;
-    while i < cells.len() {
-        let start = cells[i].0;
-        let mut end = start.saturating_add(cell_cols(cells[i].1));
+    if is_plain_ascii_row(row) {
+        let len = row.len().min(usize::from(u16::MAX));
+        let mut out = Vec::with_capacity(len);
+        for col in 0..len {
+            let Ok(start) = u16::try_from(col) else {
+                break;
+            };
+            out.push(Cluster {
+                start,
+                end: start.saturating_add(1),
+                overflow: false,
+            });
+        }
+        return out;
+    }
+    // 꼬리 WIDE SPACER만 건너뛰며 직접 순회(중간 Vec·셀별 String 할당 없음).
+    // 열은 u16::MAX(65,535)까지 보되, `end > start`를 만족하는 묶음만 남긴다(AS-14).
+    let limit = row.len().min(usize::from(u16::MAX) + 1);
+    let mut out = Vec::with_capacity(limit.min(row.len()));
+    let mut current = next_non_spacer(row, limit, 0);
+    while let Some((start, i)) = current {
+        let first = &row[i];
+        let mut end = start.saturating_add(cell_cols(first));
         let mut j = i;
-        let mut ri_pair_open =
-            is_regional_indicator(cells[i].1.ch) && !cells[i].1.zerowidth.contains(&ZWJ);
+        let mut ri_pair_open = is_regional_indicator(first.ch) && !first.zerowidth.contains(&ZWJ);
+        let mut next = next_non_spacer(row, limit, j + 1);
         // 바로 이웃한 칸이 `joins`거나 짝이 열린 Regional Indicator면 묶음을 늘린다.
-        while let Some(next) = cells.get(j + 1)
-            && next.0 == end
-            && (joins(cells[j].1, next.1) || (ri_pair_open && is_regional_indicator(next.1.ch)))
+        while let Some((next_col, next_idx)) = next
+            && next_col == end
+            && (joins(&row[j], &row[next_idx])
+                || (ri_pair_open && is_regional_indicator(row[next_idx].ch)))
         {
             ri_pair_open = false;
-            end = end.saturating_add(cell_cols(next.1));
-            j += 1;
+            end = end.saturating_add(cell_cols(&row[next_idx]));
+            j = next_idx;
+            next = next_non_spacer(row, limit, j + 1);
         }
         // 넘침: 1칸 VS16 묶음 + 바로 오른쪽 칸이 빈칸이거나 행 끝(AS-16: 끝에는 가릴 칸이 없음).
         let single = j == i && end.saturating_sub(start) == 1;
-        let mut text = String::new();
-        text.push(cells[i].1.ch);
-        text.extend(cells[i].1.zerowidth.iter());
-        for (_, cell) in cells.iter().take(j + 1).skip(i + 1) {
-            text.push(cell.ch);
-            text.extend(cell.zerowidth.iter());
-        }
         let overflow = single
-            && vs16_single(&text)
-            && cells
-                .get(j + 1)
-                .is_none_or(|n| n.0 == end && n.1.is_blank());
+            && cell_is_vs16_single(first)
+            && next.is_none_or(|(nc, ni)| nc == end && row[ni].is_blank());
         // 상한에서 잘린 WIDE 시작 칸은 빈 묶음이 되니 버린다(AS-14).
         if end > start {
             out.push(Cluster {
@@ -144,7 +178,7 @@ pub fn clusters(row: &[Cell]) -> Vec<Cluster> {
                 overflow,
             });
         }
-        i = j + 1;
+        current = next;
     }
     out
 }

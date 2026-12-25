@@ -10,6 +10,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use krill_proto::control::CaptureFormat;
@@ -44,6 +45,115 @@ const SCHEDULE_AGENT_READY_WAIT: Duration = Duration::from_secs(30);
 const SCHEDULE_AGENT_READY_WAIT: Duration = Duration::from_secs(2);
 
 const PRECHECK_STREAM_LIMIT: usize = MAX_OUTPUT_BYTES.saturating_add(64);
+
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    Some(FileStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+    })
+}
+
+#[derive(Clone)]
+struct CachedScheduleMeta {
+    sched_stamp: Option<FileStamp>,
+    runs_stamp: Option<FileStamp>,
+    has_once: bool,
+    earliest_once_due_ms: Option<u64>,
+    polled_once_at_stamp: bool,
+}
+
+static SCHEDULE_FILE_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedScheduleMeta>>> =
+    LazyLock::new(Mutex::default);
+
+const MAX_SCHEDULE_FILE_CACHE: usize = 64;
+
+fn summarize_schedules(loaded: &Schedules, now_ms: u64) -> (bool, Option<u64>) {
+    let mut has_once = false;
+    let mut earliest_once_due_ms: Option<u64> = None;
+    let mut all_have_fixed_due = true;
+    for entry in &loaded.schedule {
+        if entry.once.is_some() {
+            has_once = true;
+            if entry.created_at_ms.is_some()
+                && let Some(due) = once_due_at(entry, now_ms)
+            {
+                earliest_once_due_ms = Some(earliest_once_due_ms.map_or(due, |cur| cur.min(due)));
+            } else {
+                all_have_fixed_due = false;
+            }
+        }
+    }
+    (
+        has_once,
+        all_have_fixed_due.then_some(earliest_once_due_ms).flatten(),
+    )
+}
+
+fn schedules_need_once_poll(dir: &Path, now_ms: u64) -> bool {
+    let sched_stamp = file_stamp(&dir.join(krill_proto::schedule::FILE));
+    let runs_stamp = file_stamp(&dir.join(RUNS));
+    {
+        let cache = lock(&SCHEDULE_FILE_CACHE);
+        if let Some(entry) = cache.get(dir)
+            && entry.sched_stamp == sched_stamp
+            && entry.runs_stamp == runs_stamp
+        {
+            if !entry.has_once {
+                return false;
+            }
+            if entry.polled_once_at_stamp
+                && entry.earliest_once_due_ms.is_some_and(|due| now_ms < due)
+            {
+                return false;
+            }
+            return true;
+        }
+    }
+    let Ok(loaded) = Schedules::load(dir) else {
+        return false;
+    };
+    let (has_once, earliest_once_due_ms) = summarize_schedules(&loaded, now_ms);
+    let meta = CachedScheduleMeta {
+        sched_stamp,
+        runs_stamp,
+        has_once,
+        earliest_once_due_ms,
+        polled_once_at_stamp: false,
+    };
+    let mut cache = lock(&SCHEDULE_FILE_CACHE);
+    if cache.len() >= MAX_SCHEDULE_FILE_CACHE && !cache.contains_key(dir) {
+        cache.clear();
+    }
+    cache.insert(dir.to_path_buf(), meta);
+    has_once
+}
+
+fn mark_schedule_polled(dir: &Path, schedules: &Schedules, now_ms: u64) {
+    let sched_stamp = file_stamp(&dir.join(krill_proto::schedule::FILE));
+    let runs_stamp = file_stamp(&dir.join(RUNS));
+    let (has_once, earliest_once_due_ms) = summarize_schedules(schedules, now_ms);
+    let mut cache = lock(&SCHEDULE_FILE_CACHE);
+    if cache.len() >= MAX_SCHEDULE_FILE_CACHE && !cache.contains_key(dir) {
+        cache.clear();
+    }
+    cache.insert(
+        dir.to_path_buf(),
+        CachedScheduleMeta {
+            sched_stamp,
+            runs_stamp,
+            has_once,
+            earliest_once_due_ms,
+            polled_once_at_stamp: true,
+        },
+    );
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrecheckResult {
@@ -313,8 +423,7 @@ impl Registry {
         let has_run_now = dir.join(RUN_NOW).exists();
         if !has_run_now
             && lock(&self.schedule_minute).is_some_and(|previous| previous >= minute)
-            && !Schedules::load(dir)
-                .is_ok_and(|s| s.schedule.iter().any(|entry| entry.once.is_some()))
+            && !schedules_need_once_poll(dir, now_ms)
         {
             return Ok(());
         }
@@ -328,6 +437,7 @@ impl Registry {
                     return Ok(());
                 };
                 if !loaded.schedule.iter().any(|entry| entry.once.is_some()) {
+                    mark_schedule_polled(dir, &loaded, now_ms);
                     return Ok(());
                 }
                 (loaded, false)
@@ -337,6 +447,7 @@ impl Registry {
                 (Schedules::load(dir)?, due)
             }
         };
+        mark_schedule_polled(dir, &schedules, now_ms);
         if schedules.schedule.is_empty() && !dir.join(RUNS).exists() {
             if dir.join(RUN_NOW).exists() {
                 take_run_now(dir)?;

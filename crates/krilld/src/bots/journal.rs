@@ -705,7 +705,7 @@ impl BotChatJournal {
 
     /// Loads a single session row by `session_id`, without opening SQLite if the DB does not exist.
     pub fn get_session(&self, session_id: SessionId) -> io::Result<Option<JournalSessionRecord>> {
-        if !self.db_path.exists() && !self.is_open() {
+        if !self.is_open() && !self.db_path.exists() {
             return Ok(None);
         }
         self.with_conn(|conn| load_session_by_id(conn, session_id))
@@ -717,28 +717,48 @@ impl BotChatJournal {
         bot_id: Option<&BotId>,
         include_closed: bool,
     ) -> io::Result<Vec<JournalSessionRecord>> {
-        if !self.db_path.exists() && !self.is_open() {
+        if !self.is_open() && !self.db_path.exists() {
             return Ok(Vec::new());
         }
         self.with_conn(|conn| {
-            let mut sql = format!("SELECT {SESSION_SELECT_COLS} FROM bot_chat_sessions WHERE 1=1");
-            let mut bind: Vec<rusqlite::types::Value> = Vec::new();
-            if let Some(bid) = bot_id {
-                sql.push_str(" AND bot_id = ?");
-                bind.push(rusqlite::types::Value::Text(bid.as_str().to_owned()));
-            }
-            if !include_closed {
-                sql.push_str(" AND lifecycle != 'closed'");
-            }
-            sql.push_str(" ORDER BY last_activity_at_ms DESC, session_id DESC");
-
-            let mut stmt = conn.prepare(&sql).map_err(sql_err)?;
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(bind), row_to_session)
-                .map_err(sql_err)?;
             let mut out = Vec::new();
-            for row in rows {
-                out.push(row.map_err(sql_err)?);
+            match (bot_id, include_closed) {
+                (Some(bid), true) => {
+                    let mut stmt = conn
+                        .prepare(SQL_LIST_SESSIONS_BY_BOT_ALL)
+                        .map_err(sql_err)?;
+                    let rows = stmt
+                        .query_map(params![bid.as_str()], row_to_session)
+                        .map_err(sql_err)?;
+                    for row in rows {
+                        out.push(row.map_err(sql_err)?);
+                    }
+                }
+                (Some(bid), false) => {
+                    let mut stmt = conn
+                        .prepare(SQL_LIST_SESSIONS_BY_BOT_OPEN)
+                        .map_err(sql_err)?;
+                    let rows = stmt
+                        .query_map(params![bid.as_str()], row_to_session)
+                        .map_err(sql_err)?;
+                    for row in rows {
+                        out.push(row.map_err(sql_err)?);
+                    }
+                }
+                (None, true) => {
+                    let mut stmt = conn.prepare(SQL_LIST_SESSIONS_ALL).map_err(sql_err)?;
+                    let rows = stmt.query_map([], row_to_session).map_err(sql_err)?;
+                    for row in rows {
+                        out.push(row.map_err(sql_err)?);
+                    }
+                }
+                (None, false) => {
+                    let mut stmt = conn.prepare(SQL_LIST_SESSIONS_OPEN).map_err(sql_err)?;
+                    let rows = stmt.query_map([], row_to_session).map_err(sql_err)?;
+                    for row in rows {
+                        out.push(row.map_err(sql_err)?);
+                    }
+                }
             }
             Ok(out)
         })
@@ -750,7 +770,7 @@ impl BotChatJournal {
         bot_id: &BotId,
         link_id: &str,
     ) -> io::Result<Option<JournalSessionRecord>> {
-        if !self.db_path.exists() && !self.is_open() {
+        if !self.is_open() && !self.db_path.exists() {
             return Ok(None);
         }
         let trimmed = link_id.trim();
@@ -758,12 +778,8 @@ impl BotChatJournal {
             return Ok(None);
         }
         self.with_conn(|conn| {
-            let sql = format!(
-                "SELECT {SESSION_SELECT_COLS} FROM bot_chat_sessions \
-                 WHERE bot_id = ?1 AND link_id = ?2 AND lifecycle != 'closed' \
-                 ORDER BY last_activity_at_ms DESC, session_id DESC LIMIT 1"
-            );
-            conn.query_row(&sql, params![bot_id.as_str(), trimmed], row_to_session)
+            let mut stmt = conn.prepare(SQL_FIND_SESSION_BY_LINK).map_err(sql_err)?;
+            stmt.query_row(params![bot_id.as_str(), trimmed], row_to_session)
                 .optional()
                 .map_err(sql_err)
         })
@@ -893,7 +909,7 @@ impl BotChatJournal {
         permission_mode: Option<Permission>,
         now_ms: u64,
     ) -> io::Result<usize> {
-        if !self.db_path.exists() && !self.is_open() {
+        if !self.is_open() && !self.db_path.exists() {
             return Ok(0);
         }
         let provider_norm = provider_filter.map(normalize_provider);
@@ -992,13 +1008,15 @@ impl BotChatJournal {
             .transpose()
             .map_err(io::Error::other)?;
         self.with_conn(|conn| {
-            let updated = conn
-                .execute(
+            let mut stmt = conn
+                .prepare(
                     "UPDATE bot_chat_sessions \
                      SET context_usage_json = ?1, updated_at_ms = ?2 \
                      WHERE session_id = ?3",
-                    params![json, u64_to_i64(now_ms), u64_to_i64(session_id.0)],
                 )
+                .map_err(sql_err)?;
+            let updated = stmt
+                .execute(params![json, u64_to_i64(now_ms), u64_to_i64(session_id.0)])
                 .map_err(sql_err)?;
             Ok(updated > 0)
         })
@@ -1082,7 +1100,7 @@ impl BotChatJournal {
 
     /// Deletes all sessions (and cascaded items/submissions) belonging to `bot_id`.
     pub fn delete_bot_sessions(&self, bot_id: &BotId) -> io::Result<usize> {
-        if !self.db_path.exists() && !self.is_open() {
+        if !self.is_open() && !self.db_path.exists() {
             return Ok(0);
         }
         self.with_conn(|conn| {
@@ -1118,16 +1136,20 @@ impl BotChatJournal {
         let tool_name = clamp_utf8_bytes(&item.tool_name, MAX_TEXT);
         let tool_id = clamp_utf8_bytes(&item.tool_id, MAX_TEXT);
         let file_path = clamp_utf8_bytes(&item.file_path, MAX_TEXT);
-        let bounded_opts: Vec<ChatQuestionOption> = item
-            .options
-            .iter()
-            .take(MAX_QUESTION_OPTIONS)
-            .map(|o| ChatQuestionOption {
-                label: clamp_utf8_bytes(&o.label, MAX_TEXT).to_owned(),
-                description: clamp_utf8_bytes(&o.description, MAX_TEXT).to_owned(),
-            })
-            .collect();
-        let options_json = serde_json::to_string(&bounded_opts).map_err(io::Error::other)?;
+        let options_json: std::borrow::Cow<'static, str> = if item.options.is_empty() {
+            std::borrow::Cow::Borrowed("[]")
+        } else {
+            let bounded_opts: Vec<ChatQuestionOption> = item
+                .options
+                .iter()
+                .take(MAX_QUESTION_OPTIONS)
+                .map(|o| ChatQuestionOption {
+                    label: clamp_utf8_bytes(&o.label, MAX_TEXT).to_owned(),
+                    description: clamp_utf8_bytes(&o.description, MAX_TEXT).to_owned(),
+                })
+                .collect();
+            std::borrow::Cow::Owned(serde_json::to_string(&bounded_opts).map_err(io::Error::other)?)
+        };
         let meta_json = if item.meta_json.trim().is_empty() {
             "{}"
         } else {
@@ -1140,32 +1162,9 @@ impl BotChatJournal {
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(sql_err)?;
-            let seq_i64: i64 = tx
-                .query_row(
-                    "INSERT INTO bot_chat_items (\
-                        session_id, item_key, turn_id, fence, kind, text, title, \
-                        tool_name, tool_id, file_path, is_error, multi_select, \
-                        options_json, meta_json, created_at_ms, updated_at_ms\
-                     ) VALUES (\
-                        ?1, ?2, ?3, ?4, ?5, ?6, ?7, \
-                        ?8, ?9, ?10, ?11, ?12, \
-                        ?13, ?14, ?15, ?15\
-                     ) \
-                     ON CONFLICT(session_id, item_key) DO UPDATE SET \
-                        turn_id = excluded.turn_id, \
-                        fence = excluded.fence, \
-                        kind = excluded.kind, \
-                        text = excluded.text, \
-                        title = excluded.title, \
-                        tool_name = excluded.tool_name, \
-                        tool_id = excluded.tool_id, \
-                        file_path = excluded.file_path, \
-                        is_error = excluded.is_error, \
-                        multi_select = excluded.multi_select, \
-                        options_json = excluded.options_json, \
-                        meta_json = excluded.meta_json, \
-                        updated_at_ms = excluded.updated_at_ms \
-                     RETURNING seq",
+            let seq_i64: i64 = {
+                let mut stmt = tx.prepare(SQL_UPSERT_ITEM).map_err(sql_err)?;
+                stmt.query_row(
                     params![
                         sid_i64,
                         key,
@@ -1179,13 +1178,14 @@ impl BotChatJournal {
                         file_path,
                         i64::from(item.is_error),
                         i64::from(item.multi_select),
-                        options_json,
+                        options_json.as_ref(),
                         meta_json,
                         ts_i64,
                     ],
                     |row| row.get(0),
                 )
-                .map_err(sql_err)?;
+                .map_err(sql_err)?
+            };
 
             let preview = single_line_preview(text);
             let is_user_or_assistant = matches!(
@@ -1197,16 +1197,11 @@ impl BotChatJournal {
                 .flatten();
             let last_msg_cand = is_user_or_assistant.then_some(preview.as_deref()).flatten();
 
-            tx.execute(
-                "UPDATE bot_chat_sessions \
-                 SET first_prompt = COALESCE(first_prompt, ?1), \
-                     last_message = COALESCE(?2, last_message), \
-                     last_activity_at_ms = MAX(last_activity_at_ms, ?3), \
-                     updated_at_ms = ?3 \
-                 WHERE session_id = ?4",
-                params![first_prompt_cand, last_msg_cand, ts_i64, sid_i64],
-            )
-            .map_err(sql_err)?;
+            {
+                let mut stmt = tx.prepare(SQL_TOUCH_SESSION_ON_ITEM).map_err(sql_err)?;
+                stmt.execute(params![first_prompt_cand, last_msg_cand, ts_i64, sid_i64])
+                    .map_err(sql_err)?;
+            }
 
             tx.commit().map_err(sql_err)?;
             Ok(i64_to_u64(seq_i64))
@@ -1235,7 +1230,7 @@ impl BotChatJournal {
     ) -> io::Result<Option<ChatPollSnapshot>> {
         let after_seq = decode_journal_cursor(after_seq);
         let end_seq = end_seq.map(decode_journal_cursor);
-        if !self.db_path.exists() && !self.is_open() {
+        if !self.is_open() && !self.db_path.exists() {
             return Ok(None);
         }
         let db_path_str = clamp_utf8_bytes(&self.db_path.to_string_lossy(), MAX_TEXT).to_owned();
@@ -1246,81 +1241,27 @@ impl BotChatJournal {
             let Some(session) = load_session_by_id(conn, session_id)? else {
                 return Ok(None);
             };
-            let agent = clamp_utf8_bytes(&session.provider, MAX_TEXT).to_owned();
-            let sid_i64 = u64_to_i64(session_id.0);
+            poll_items_for_session_conn(conn, &session, after_seq, end_seq, db_path_str, synth_sid)
+                .map(Some)
+        })
+    }
 
-            let max_seq_i64: i64 = conn
-                .query_row(
-                    "SELECT COALESCE(MAX(seq), 0) FROM bot_chat_items WHERE session_id = ?1",
-                    params![sid_i64],
-                    |row| row.get(0),
-                )
-                .map_err(sql_err)?;
-            let max_seq = i64_to_u64(max_seq_i64);
-            let effective_end = end_seq.map_or(max_seq, |end| end.min(max_seq));
-
-            if after_seq > effective_end {
-                return Ok(Some(ChatPollSnapshot {
-                    agent,
-                    session_id: synth_sid,
-                    transcript_path: db_path_str,
-                    next_offset: 0,
-                    reset: true,
-                    bound: true,
-                    items: Vec::new(),
-                    context_usage: session.context_usage,
-                }));
-            }
-
-            let limit_i64 = i64::try_from(MAX_CHAT_ITEMS).unwrap_or(128);
-            let mut stmt = conn
-                .prepare(&format!(
-                    "SELECT {ITEM_SELECT_COLS} FROM bot_chat_items \
-                     WHERE session_id = ?1 AND seq > ?2 AND seq <= ?3 \
-                     ORDER BY seq ASC LIMIT ?4"
-                ))
-                .map_err(sql_err)?;
-            let rows = stmt
-                .query_map(
-                    params![
-                        sid_i64,
-                        u64_to_i64(after_seq),
-                        u64_to_i64(effective_end),
-                        limit_i64,
-                    ],
-                    row_to_item,
-                )
-                .map_err(sql_err)?;
-
-            let mut items = Vec::new();
-            let mut used_bytes = 0_usize;
-            let mut next_offset = after_seq;
-
-            for row in rows {
-                let rec = row.map_err(sql_err)?;
-                let chat_item = rec.to_chat_item();
-                let est = crate::agent_history::chat::estimated_chat_item_wire_bytes(&chat_item);
-                if !items.is_empty() && used_bytes.saturating_add(est) > MAX_CHAT_RESPONSE_BYTES {
-                    break;
-                }
-                used_bytes = used_bytes.saturating_add(est);
-                next_offset = rec.seq;
-                items.push(chat_item);
-                if items.len() >= MAX_CHAT_ITEMS || used_bytes >= MAX_CHAT_RESPONSE_BYTES {
-                    break;
-                }
-            }
-
-            Ok(Some(ChatPollSnapshot {
-                agent,
-                session_id: synth_sid,
-                transcript_path: db_path_str,
-                next_offset: encode_journal_cursor(next_offset),
-                reset: false,
-                bound: true,
-                items,
-                context_usage: session.context_usage,
-            }))
+    /// Same as [`Self::poll_items_bounded`], reusing an already-loaded [`JournalSessionRecord`]
+    /// to avoid duplicate `bot_chat_sessions` lookups.
+    pub fn poll_items_bounded_for_session(
+        &self,
+        session: &JournalSessionRecord,
+        after_seq: u64,
+        end_seq: Option<u64>,
+    ) -> io::Result<ChatPollSnapshot> {
+        let after_seq = decode_journal_cursor(after_seq);
+        let end_seq = end_seq.map(decode_journal_cursor);
+        let db_path_str = clamp_utf8_bytes(&self.db_path.to_string_lossy(), MAX_TEXT).to_owned();
+        let synth_sid =
+            clamp_utf8_bytes(&synthetic_journal_session_id(session.session_id), MAX_TEXT)
+                .to_owned();
+        self.with_conn(|conn| {
+            poll_items_for_session_conn(conn, session, after_seq, end_seq, db_path_str, synth_sid)
         })
     }
 
@@ -1334,7 +1275,7 @@ impl BotChatJournal {
         before_seq: Option<u64>,
     ) -> io::Result<Option<(ChatPollSnapshot, u64)>> {
         let before_seq = before_seq.map(decode_journal_cursor);
-        if !self.db_path.exists() && !self.is_open() {
+        if !self.is_open() && !self.db_path.exists() {
             return Ok(None);
         }
         let db_path_str = clamp_utf8_bytes(&self.db_path.to_string_lossy(), MAX_TEXT).to_owned();
@@ -1345,93 +1286,25 @@ impl BotChatJournal {
             let Some(session) = load_session_by_id(conn, session_id)? else {
                 return Ok(None);
             };
-            let agent = clamp_utf8_bytes(&session.provider, MAX_TEXT).to_owned();
-            let sid_i64 = u64_to_i64(session_id.0);
-            let limit_i64 = i64::try_from(MAX_CHAT_ITEMS).unwrap_or(128);
+            latest_items_page_for_session_conn(conn, &session, before_seq, db_path_str, synth_sid)
+                .map(Some)
+        })
+    }
 
-            let mut records = Vec::new();
-            if let Some(before) = before_seq {
-                let mut stmt = conn
-                    .prepare(&format!(
-                        "SELECT {ITEM_SELECT_COLS} FROM bot_chat_items \
-                         WHERE session_id = ?1 AND seq <= ?2 \
-                         ORDER BY seq DESC LIMIT ?3"
-                    ))
-                    .map_err(sql_err)?;
-                let rows = stmt
-                    .query_map(params![sid_i64, u64_to_i64(before), limit_i64], row_to_item)
-                    .map_err(sql_err)?;
-                for row in rows {
-                    records.push(row.map_err(sql_err)?);
-                }
-            } else {
-                let mut stmt = conn
-                    .prepare(&format!(
-                        "SELECT {ITEM_SELECT_COLS} FROM bot_chat_items \
-                         WHERE session_id = ?1 \
-                         ORDER BY seq DESC LIMIT ?2"
-                    ))
-                    .map_err(sql_err)?;
-                let rows = stmt
-                    .query_map(params![sid_i64, limit_i64], row_to_item)
-                    .map_err(sql_err)?;
-                for row in rows {
-                    records.push(row.map_err(sql_err)?);
-                }
-            }
-
-            let mut accepted: Vec<(u64, ChatItem)> = Vec::new();
-            let mut used_bytes = 0_usize;
-            for rec in records {
-                let chat_item = rec.to_chat_item();
-                let est = crate::agent_history::chat::estimated_chat_item_wire_bytes(&chat_item);
-                if !accepted.is_empty() && used_bytes.saturating_add(est) > MAX_CHAT_RESPONSE_BYTES
-                {
-                    break;
-                }
-                used_bytes = used_bytes.saturating_add(est);
-                accepted.push((rec.seq, chat_item));
-                if accepted.len() >= MAX_CHAT_ITEMS || used_bytes >= MAX_CHAT_RESPONSE_BYTES {
-                    break;
-                }
-            }
-            accepted.reverse();
-
-            let next_offset = accepted
-                .last()
-                .map_or_else(|| before_seq.unwrap_or(0), |(seq, _)| *seq);
-            let start_cursor = if let Some((oldest_seq, _)) = accepted.first() {
-                let has_earlier: bool = conn
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM bot_chat_items WHERE session_id = ?1 AND seq < ?2)",
-                        params![sid_i64, u64_to_i64(*oldest_seq)],
-                        |row| row.get::<_, i64>(0),
-                    )
-                    .map_err(sql_err)?
-                    != 0;
-                if has_earlier {
-                    oldest_seq.saturating_sub(1)
-                } else {
-                    0
-                }
-            } else {
-                0
-            };
-
-            let items = accepted.into_iter().map(|(_, item)| item).collect();
-            Ok(Some((
-                ChatPollSnapshot {
-                    agent,
-                    session_id: synth_sid,
-                    transcript_path: db_path_str,
-                    next_offset: encode_journal_cursor(next_offset),
-                    reset: false,
-                    bound: true,
-                    items,
-                    context_usage: session.context_usage,
-                },
-                encode_journal_cursor(start_cursor),
-            )))
+    /// Same as [`Self::latest_items_page`], reusing an already-loaded [`JournalSessionRecord`]
+    /// to avoid duplicate `bot_chat_sessions` lookups.
+    pub fn latest_items_page_for_session(
+        &self,
+        session: &JournalSessionRecord,
+        before_seq: Option<u64>,
+    ) -> io::Result<(ChatPollSnapshot, u64)> {
+        let before_seq = before_seq.map(decode_journal_cursor);
+        let db_path_str = clamp_utf8_bytes(&self.db_path.to_string_lossy(), MAX_TEXT).to_owned();
+        let synth_sid =
+            clamp_utf8_bytes(&synthetic_journal_session_id(session.session_id), MAX_TEXT)
+                .to_owned();
+        self.with_conn(|conn| {
+            latest_items_page_for_session_conn(conn, session, before_seq, db_path_str, synth_sid)
         })
     }
 
@@ -1823,7 +1696,7 @@ impl BotChatJournal {
         max_bytes: usize,
         max_rows: usize,
     ) -> io::Result<Vec<JournalItemRecord>> {
-        if (!self.db_path.exists() && !self.is_open()) || max_bytes == 0 || max_rows == 0 {
+        if (!self.is_open() && !self.db_path.exists()) || max_bytes == 0 || max_rows == 0 {
             return Ok(Vec::new());
         }
         let sid_i64 = u64_to_i64(session_id.0);
@@ -1944,7 +1817,7 @@ impl BotChatJournal {
 
     /// Loads a single submission by `submission_id`.
     pub fn get_submission(&self, submission_id: &str) -> io::Result<Option<BotChatSubmission>> {
-        if !self.db_path.exists() && !self.is_open() {
+        if !self.is_open() && !self.db_path.exists() {
             return Ok(None);
         }
         self.with_conn(|conn| load_submission_by_id(conn, submission_id))
@@ -1956,17 +1829,12 @@ impl BotChatJournal {
         &self,
         session_id: SessionId,
     ) -> io::Result<Vec<BotChatSubmission>> {
-        if !self.db_path.exists() && !self.is_open() {
+        if !self.is_open() && !self.db_path.exists() {
             return Ok(Vec::new());
         }
         self.with_conn(|conn| {
             let mut stmt = conn
-                .prepare(&format!(
-                    "SELECT {SUBMISSION_SELECT_COLS} FROM bot_chat_submissions \
-                     WHERE session_id = ?1 \
-                       AND dispatch_state IN ('queued', 'dispatching', 'echo_observed') \
-                     ORDER BY created_at_ms ASC, submission_id ASC"
-                ))
+                .prepare(SQL_LIST_PENDING_SUBMISSIONS)
                 .map_err(sql_err)?;
             let rows = stmt
                 .query_map(params![u64_to_i64(session_id.0)], row_to_submission)
@@ -1982,20 +1850,21 @@ impl BotChatJournal {
     /// Returns `true` if `session_id` has any active (`queued` | `dispatching` | `echo_observed`)
     /// submissions (used to guard idle eviction).
     pub fn has_active_submissions(&self, session_id: SessionId) -> io::Result<bool> {
-        if !self.db_path.exists() && !self.is_open() {
+        if !self.is_open() && !self.db_path.exists() {
             return Ok(false);
         }
         self.with_conn(|conn| {
-            let exists: i64 = conn
-                .query_row(
+            let mut stmt = conn
+                .prepare(
                     "SELECT EXISTS(\
                         SELECT 1 FROM bot_chat_submissions \
                         WHERE session_id = ?1 \
                           AND dispatch_state IN ('queued', 'dispatching', 'echo_observed')\
                      )",
-                    params![u64_to_i64(session_id.0)],
-                    |row| row.get(0),
                 )
+                .map_err(sql_err)?;
+            let exists: i64 = stmt
+                .query_row(params![u64_to_i64(session_id.0)], |row| row.get(0))
                 .map_err(sql_err)?;
             Ok(exists != 0)
         })
@@ -2077,7 +1946,7 @@ impl BotChatJournal {
         error_text: &str,
         now_ms: u64,
     ) -> io::Result<bool> {
-        if submission_id.trim().is_empty() || (!self.db_path.exists() && !self.is_open()) {
+        if submission_id.trim().is_empty() || (!self.is_open() && !self.db_path.exists()) {
             return Ok(false);
         }
         self.with_conn(|conn| {
@@ -2123,7 +1992,7 @@ impl BotChatJournal {
         reason: &str,
         now_ms: u64,
     ) -> io::Result<Vec<BotChatSubmission>> {
-        if !self.db_path.exists() && !self.is_open() {
+        if !self.is_open() && !self.db_path.exists() {
             return Ok(Vec::new());
         }
         let ts_i64 = u64_to_i64(now_ms);
@@ -2171,7 +2040,7 @@ impl BotChatJournal {
         reason: &str,
         now_ms: u64,
     ) -> io::Result<Vec<BotChatSubmission>> {
-        if !self.db_path.exists() && !self.is_open() {
+        if !self.is_open() && !self.db_path.exists() {
             return Ok(Vec::new());
         }
         let ts_i64 = u64_to_i64(now_ms);
@@ -2220,7 +2089,7 @@ impl BotChatJournal {
         reason: &str,
         now_ms: u64,
     ) -> io::Result<usize> {
-        if !self.db_path.exists() && !self.is_open() {
+        if !self.is_open() && !self.db_path.exists() {
             return Ok(0);
         }
         self.with_conn(|conn| {
@@ -2261,7 +2130,7 @@ impl BotChatJournal {
         reason: &str,
         now_ms: u64,
     ) -> io::Result<usize> {
-        if !self.db_path.exists() && !self.is_open() {
+        if !self.is_open() && !self.db_path.exists() {
             return Ok(0);
         }
         self.with_conn(|conn| {
@@ -2322,6 +2191,307 @@ const SUBMISSION_SELECT_COLS: &str = "\
     submission_id, session_id, fence, prompt_text, dispatch_state, \
     echo_observed, error_text, created_at_ms, updated_at_ms";
 
+const SQL_SELECT_SESSION_BY_ID: &str = "\
+    SELECT session_id, bot_id, kind, link_id, cwd, engine_mode, lifecycle, provider, \
+    model, effort, permission_mode, account_home, runtime_fence, \
+    context_boundary_id, context_boundary_seq, provider_handles_json, \
+    provider_handoff_json, staged_switch_json, label, label_source, \
+    first_prompt, last_message, last_error, context_usage_json, \
+    created_at_ms, last_activity_at_ms, updated_at_ms \
+    FROM bot_chat_sessions WHERE session_id = ?1";
+
+const SQL_LIST_SESSIONS_BY_BOT_ALL: &str = "\
+    SELECT session_id, bot_id, kind, link_id, cwd, engine_mode, lifecycle, provider, \
+    model, effort, permission_mode, account_home, runtime_fence, \
+    context_boundary_id, context_boundary_seq, provider_handles_json, \
+    provider_handoff_json, staged_switch_json, label, label_source, \
+    first_prompt, last_message, last_error, context_usage_json, \
+    created_at_ms, last_activity_at_ms, updated_at_ms \
+    FROM bot_chat_sessions WHERE bot_id = ?1 \
+    ORDER BY last_activity_at_ms DESC, session_id DESC";
+
+const SQL_LIST_SESSIONS_BY_BOT_OPEN: &str = "\
+    SELECT session_id, bot_id, kind, link_id, cwd, engine_mode, lifecycle, provider, \
+    model, effort, permission_mode, account_home, runtime_fence, \
+    context_boundary_id, context_boundary_seq, provider_handles_json, \
+    provider_handoff_json, staged_switch_json, label, label_source, \
+    first_prompt, last_message, last_error, context_usage_json, \
+    created_at_ms, last_activity_at_ms, updated_at_ms \
+    FROM bot_chat_sessions WHERE bot_id = ?1 AND lifecycle != 'closed' \
+    ORDER BY last_activity_at_ms DESC, session_id DESC";
+
+const SQL_LIST_SESSIONS_ALL: &str = "\
+    SELECT session_id, bot_id, kind, link_id, cwd, engine_mode, lifecycle, provider, \
+    model, effort, permission_mode, account_home, runtime_fence, \
+    context_boundary_id, context_boundary_seq, provider_handles_json, \
+    provider_handoff_json, staged_switch_json, label, label_source, \
+    first_prompt, last_message, last_error, context_usage_json, \
+    created_at_ms, last_activity_at_ms, updated_at_ms \
+    FROM bot_chat_sessions \
+    ORDER BY last_activity_at_ms DESC, session_id DESC";
+
+const SQL_LIST_SESSIONS_OPEN: &str = "\
+    SELECT session_id, bot_id, kind, link_id, cwd, engine_mode, lifecycle, provider, \
+    model, effort, permission_mode, account_home, runtime_fence, \
+    context_boundary_id, context_boundary_seq, provider_handles_json, \
+    provider_handoff_json, staged_switch_json, label, label_source, \
+    first_prompt, last_message, last_error, context_usage_json, \
+    created_at_ms, last_activity_at_ms, updated_at_ms \
+    FROM bot_chat_sessions WHERE lifecycle != 'closed' \
+    ORDER BY last_activity_at_ms DESC, session_id DESC";
+
+const SQL_FIND_SESSION_BY_LINK: &str = "\
+    SELECT session_id, bot_id, kind, link_id, cwd, engine_mode, lifecycle, provider, \
+    model, effort, permission_mode, account_home, runtime_fence, \
+    context_boundary_id, context_boundary_seq, provider_handles_json, \
+    provider_handoff_json, staged_switch_json, label, label_source, \
+    first_prompt, last_message, last_error, context_usage_json, \
+    created_at_ms, last_activity_at_ms, updated_at_ms \
+    FROM bot_chat_sessions \
+    WHERE bot_id = ?1 AND link_id = ?2 AND lifecycle != 'closed' \
+    ORDER BY last_activity_at_ms DESC, session_id DESC LIMIT 1";
+
+const SQL_MAX_ITEM_SEQ: &str =
+    "SELECT COALESCE(MAX(seq), 0) FROM bot_chat_items WHERE session_id = ?1";
+
+const SQL_POLL_ITEMS: &str = "\
+    SELECT seq, session_id, item_key, turn_id, fence, kind, text, title, \
+    tool_name, tool_id, file_path, is_error, multi_select, \
+    options_json, meta_json, created_at_ms, updated_at_ms \
+    FROM bot_chat_items \
+    WHERE session_id = ?1 AND seq > ?2 AND seq <= ?3 \
+    ORDER BY seq ASC LIMIT ?4";
+
+const SQL_LATEST_ITEMS_BEFORE: &str = "\
+    SELECT seq, session_id, item_key, turn_id, fence, kind, text, title, \
+    tool_name, tool_id, file_path, is_error, multi_select, \
+    options_json, meta_json, created_at_ms, updated_at_ms \
+    FROM bot_chat_items \
+    WHERE session_id = ?1 AND seq <= ?2 \
+    ORDER BY seq DESC LIMIT ?3";
+
+const SQL_LATEST_ITEMS: &str = "\
+    SELECT seq, session_id, item_key, turn_id, fence, kind, text, title, \
+    tool_name, tool_id, file_path, is_error, multi_select, \
+    options_json, meta_json, created_at_ms, updated_at_ms \
+    FROM bot_chat_items \
+    WHERE session_id = ?1 \
+    ORDER BY seq DESC LIMIT ?2";
+
+const SQL_UPSERT_ITEM: &str = "\
+    INSERT INTO bot_chat_items (\
+        session_id, item_key, turn_id, fence, kind, text, title, \
+        tool_name, tool_id, file_path, is_error, multi_select, \
+        options_json, meta_json, created_at_ms, updated_at_ms\
+    ) VALUES (\
+        ?1, ?2, ?3, ?4, ?5, ?6, ?7, \
+        ?8, ?9, ?10, ?11, ?12, \
+        ?13, ?14, ?15, ?15\
+    ) \
+    ON CONFLICT(session_id, item_key) DO UPDATE SET \
+        turn_id = excluded.turn_id, \
+        fence = excluded.fence, \
+        kind = excluded.kind, \
+        text = excluded.text, \
+        title = excluded.title, \
+        tool_name = excluded.tool_name, \
+        tool_id = excluded.tool_id, \
+        file_path = excluded.file_path, \
+        is_error = excluded.is_error, \
+        multi_select = excluded.multi_select, \
+        options_json = excluded.options_json, \
+        meta_json = excluded.meta_json, \
+        updated_at_ms = excluded.updated_at_ms \
+    RETURNING seq";
+
+const SQL_TOUCH_SESSION_ON_ITEM: &str = "\
+    UPDATE bot_chat_sessions \
+    SET first_prompt = COALESCE(first_prompt, ?1), \
+        last_message = COALESCE(?2, last_message), \
+        last_activity_at_ms = MAX(last_activity_at_ms, ?3), \
+        updated_at_ms = ?3 \
+    WHERE session_id = ?4";
+
+const SQL_SELECT_SUBMISSION_BY_ID: &str = "\
+    SELECT submission_id, session_id, fence, prompt_text, dispatch_state, \
+    echo_observed, error_text, created_at_ms, updated_at_ms \
+    FROM bot_chat_submissions WHERE submission_id = ?1";
+
+const SQL_LIST_PENDING_SUBMISSIONS: &str = "\
+    SELECT submission_id, session_id, fence, prompt_text, dispatch_state, \
+    echo_observed, error_text, created_at_ms, updated_at_ms \
+    FROM bot_chat_submissions \
+    WHERE session_id = ?1 \
+      AND dispatch_state IN ('queued', 'dispatching', 'echo_observed') \
+    ORDER BY created_at_ms ASC, submission_id ASC";
+
+fn poll_items_for_session_conn(
+    conn: &Connection,
+    session: &JournalSessionRecord,
+    after_seq: u64,
+    end_seq: Option<u64>,
+    db_path_str: String,
+    synth_sid: String,
+) -> io::Result<ChatPollSnapshot> {
+    let agent = clamp_utf8_bytes(&session.provider, MAX_TEXT).to_owned();
+    let sid_i64 = u64_to_i64(session.session_id.0);
+
+    let max_seq_i64: i64 = {
+        let mut stmt = conn.prepare(SQL_MAX_ITEM_SEQ).map_err(sql_err)?;
+        stmt.query_row(params![sid_i64], |row| row.get(0))
+            .map_err(sql_err)?
+    };
+    let max_seq = i64_to_u64(max_seq_i64);
+    let effective_end = end_seq.map_or(max_seq, |end| end.min(max_seq));
+
+    if after_seq > effective_end {
+        return Ok(ChatPollSnapshot {
+            agent,
+            session_id: synth_sid,
+            transcript_path: db_path_str,
+            next_offset: 0,
+            reset: true,
+            bound: true,
+            items: Vec::new(),
+            context_usage: session.context_usage.clone(),
+        });
+    }
+
+    if after_seq == effective_end {
+        return Ok(ChatPollSnapshot {
+            agent,
+            session_id: synth_sid,
+            transcript_path: db_path_str,
+            next_offset: encode_journal_cursor(after_seq),
+            reset: false,
+            bound: true,
+            items: Vec::new(),
+            context_usage: session.context_usage.clone(),
+        });
+    }
+
+    let limit_i64 = i64::try_from(MAX_CHAT_ITEMS).unwrap_or(128);
+    let mut stmt = conn.prepare(SQL_POLL_ITEMS).map_err(sql_err)?;
+    let rows = stmt
+        .query_map(
+            params![
+                sid_i64,
+                u64_to_i64(after_seq),
+                u64_to_i64(effective_end),
+                limit_i64,
+            ],
+            row_to_item,
+        )
+        .map_err(sql_err)?;
+
+    let mut items = Vec::new();
+    let mut used_bytes = 0_usize;
+    let mut next_offset = after_seq;
+
+    for row in rows {
+        let rec = row.map_err(sql_err)?;
+        let chat_item = rec.to_chat_item();
+        let est = crate::agent_history::chat::estimated_chat_item_wire_bytes(&chat_item);
+        if !items.is_empty() && used_bytes.saturating_add(est) > MAX_CHAT_RESPONSE_BYTES {
+            break;
+        }
+        used_bytes = used_bytes.saturating_add(est);
+        next_offset = rec.seq;
+        items.push(chat_item);
+        if items.len() >= MAX_CHAT_ITEMS || used_bytes >= MAX_CHAT_RESPONSE_BYTES {
+            break;
+        }
+    }
+
+    Ok(ChatPollSnapshot {
+        agent,
+        session_id: synth_sid,
+        transcript_path: db_path_str,
+        next_offset: encode_journal_cursor(next_offset),
+        reset: false,
+        bound: true,
+        items,
+        context_usage: session.context_usage.clone(),
+    })
+}
+
+fn latest_items_page_for_session_conn(
+    conn: &Connection,
+    session: &JournalSessionRecord,
+    before_seq: Option<u64>,
+    db_path_str: String,
+    synth_sid: String,
+) -> io::Result<(ChatPollSnapshot, u64)> {
+    let agent = clamp_utf8_bytes(&session.provider, MAX_TEXT).to_owned();
+    let sid_i64 = u64_to_i64(session.session_id.0);
+    let limit_plus_one = i64::try_from(MAX_CHAT_ITEMS.saturating_add(1)).unwrap_or(129);
+
+    let mut accepted: Vec<(u64, ChatItem)> = Vec::new();
+    let mut used_bytes = 0_usize;
+    let mut has_earlier = false;
+
+    let mut consume_rows = |mut rows: rusqlite::Rows<'_>| -> io::Result<()> {
+        while let Some(row) = rows.next().map_err(sql_err)? {
+            if !accepted.is_empty()
+                && (accepted.len() >= MAX_CHAT_ITEMS || used_bytes >= MAX_CHAT_RESPONSE_BYTES)
+            {
+                has_earlier = true;
+                break;
+            }
+            let rec = row_to_item(row).map_err(sql_err)?;
+            let chat_item = rec.to_chat_item();
+            let est = crate::agent_history::chat::estimated_chat_item_wire_bytes(&chat_item);
+            if !accepted.is_empty() && used_bytes.saturating_add(est) > MAX_CHAT_RESPONSE_BYTES {
+                has_earlier = true;
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(est);
+            accepted.push((rec.seq, chat_item));
+        }
+        Ok(())
+    };
+
+    if let Some(before) = before_seq {
+        let mut stmt = conn.prepare(SQL_LATEST_ITEMS_BEFORE).map_err(sql_err)?;
+        let rows = stmt
+            .query(params![sid_i64, u64_to_i64(before), limit_plus_one])
+            .map_err(sql_err)?;
+        consume_rows(rows)?;
+    } else {
+        let mut stmt = conn.prepare(SQL_LATEST_ITEMS).map_err(sql_err)?;
+        let rows = stmt
+            .query(params![sid_i64, limit_plus_one])
+            .map_err(sql_err)?;
+        consume_rows(rows)?;
+    }
+
+    accepted.reverse();
+
+    let next_offset = accepted
+        .last()
+        .map_or_else(|| before_seq.unwrap_or(0), |(seq, _)| *seq);
+    let start_cursor = if has_earlier && let Some((oldest_seq, _)) = accepted.first() {
+        oldest_seq.saturating_sub(1)
+    } else {
+        0
+    };
+
+    let items = accepted.into_iter().map(|(_, item)| item).collect();
+    Ok((
+        ChatPollSnapshot {
+            agent,
+            session_id: synth_sid,
+            transcript_path: db_path_str,
+            next_offset: encode_journal_cursor(next_offset),
+            reset: false,
+            bound: true,
+            items,
+            context_usage: session.context_usage.clone(),
+        },
+        encode_journal_cursor(start_cursor),
+    ))
+}
+
 fn sidecar_path(base: &Path, suffix: &str) -> PathBuf {
     let mut os = OsString::from(base.as_os_str());
     os.push(suffix);
@@ -2356,6 +2526,7 @@ fn open_and_migrate(path: &Path) -> io::Result<Connection> {
          PRAGMA journal_size_limit = 524288;\n\
          PRAGMA busy_timeout = 5000;\n\
          PRAGMA cache_size = -1000;\n\
+         PRAGMA temp_store = MEMORY;\n\
          PRAGMA foreign_keys = ON;\n\
          PRAGMA synchronous = NORMAL;\n\
          CREATE TABLE IF NOT EXISTS bot_chat_meta (\n\
@@ -2393,6 +2564,10 @@ fn open_and_migrate(path: &Path) -> io::Result<Connection> {
          );\n\
          CREATE INDEX IF NOT EXISTS idx_bot_chat_sessions_bot \n\
              ON bot_chat_sessions(bot_id, kind, last_activity_at_ms DESC);\n\
+         CREATE INDEX IF NOT EXISTS idx_bot_chat_sessions_bot_activity \n\
+             ON bot_chat_sessions(bot_id, last_activity_at_ms DESC, session_id DESC);\n\
+         CREATE INDEX IF NOT EXISTS idx_bot_chat_sessions_activity \n\
+             ON bot_chat_sessions(last_activity_at_ms DESC, session_id DESC);\n\
          CREATE INDEX IF NOT EXISTS idx_bot_chat_sessions_link \n\
              ON bot_chat_sessions(bot_id, link_id);\n\
          CREATE TABLE IF NOT EXISTS bot_chat_items (\n\
@@ -2466,8 +2641,8 @@ fn load_session_by_id(
     conn: &Connection,
     session_id: SessionId,
 ) -> io::Result<Option<JournalSessionRecord>> {
-    let sql = format!("SELECT {SESSION_SELECT_COLS} FROM bot_chat_sessions WHERE session_id = ?1");
-    conn.query_row(&sql, params![u64_to_i64(session_id.0)], row_to_session)
+    let mut stmt = conn.prepare(SQL_SELECT_SESSION_BY_ID).map_err(sql_err)?;
+    stmt.query_row(params![u64_to_i64(session_id.0)], row_to_session)
         .optional()
         .map_err(sql_err)
 }
@@ -2476,10 +2651,8 @@ fn load_submission_by_id(
     conn: &Connection,
     submission_id: &str,
 ) -> io::Result<Option<BotChatSubmission>> {
-    let sql = format!(
-        "SELECT {SUBMISSION_SELECT_COLS} FROM bot_chat_submissions WHERE submission_id = ?1"
-    );
-    conn.query_row(&sql, params![submission_id], row_to_submission)
+    let mut stmt = conn.prepare(SQL_SELECT_SUBMISSION_BY_ID).map_err(sql_err)?;
+    stmt.query_row(params![submission_id], row_to_submission)
         .optional()
         .map_err(sql_err)
 }
@@ -2527,16 +2700,22 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<JournalSessionRec
     let lifecycle =
         BotSessionLifecycle::parse(&lifecycle_raw).unwrap_or(BotSessionLifecycle::AtRest);
     let permission_mode = perm_raw.as_deref().and_then(parse_permission);
-    let provider_handles: Vec<ProviderHandle> =
-        serde_json::from_str(&handles_json).unwrap_or_default();
+    let provider_handles: Vec<ProviderHandle> = if handles_json.is_empty() || handles_json == "[]" {
+        Vec::new()
+    } else {
+        serde_json::from_str(&handles_json).unwrap_or_default()
+    };
     let provider_handoff: Option<ProviderSwitchHandoff> = handoff_json
         .as_deref()
+        .filter(|s| !s.is_empty() && *s != "null")
         .and_then(|s| serde_json::from_str(s).ok());
     let staged_switch: Option<StagedTargetSelection> = staged_json
         .as_deref()
+        .filter(|s| !s.is_empty() && *s != "null")
         .and_then(|s| serde_json::from_str(s).ok());
     let context_usage: Option<ContextUsageSnapshot> = usage_json
         .as_deref()
+        .filter(|s| !s.is_empty() && *s != "null")
         .and_then(|s| serde_json::from_str(s).ok());
 
     Ok(JournalSessionRecord {
@@ -2590,7 +2769,11 @@ fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<JournalItemRecord> {
     let updated_at_ms: i64 = row.get(16)?;
 
     let kind = JournalItemKind::parse(&kind_raw).unwrap_or(JournalItemKind::Assistant);
-    let options: Vec<ChatQuestionOption> = serde_json::from_str(&options_json).unwrap_or_default();
+    let options: Vec<ChatQuestionOption> = if options_json.is_empty() || options_json == "[]" {
+        Vec::new()
+    } else {
+        serde_json::from_str(&options_json).unwrap_or_default()
+    };
 
     Ok(JournalItemRecord {
         seq: i64_to_u64(seq),
@@ -3637,6 +3820,94 @@ mod tests {
             remaining.first().map(|s| s.submission_id.as_str()),
             Some("sub-queued")
         );
+
+        journal.shutdown();
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn explain_query_plan_list_sessions_avoids_temp_btree() {
+        let (dir, db_path) = temp_db("eqp-sessions");
+        let journal = BotChatJournal::new(db_path);
+        let bot_id = BotId::new("bot-eqp").unwrap();
+        let sid = SessionId(7701);
+        journal
+            .upsert_at_rest_session(&base_session_params(sid.0, &bot_id, "claude", None), 1_000)
+            .unwrap();
+        let item = ChatItem {
+            kind: ChatItemKind::Assistant,
+            text: "hello".to_owned(),
+            title: String::new(),
+            tool_name: String::new(),
+            tool_id: String::new(),
+            file_path: String::new(),
+            is_error: false,
+            multi_select: false,
+            options: Vec::new(),
+            at: String::new(),
+        };
+        let seq1 = journal
+            .append_item(
+                sid,
+                &JournalItemInput::from_chat_item("k1", "t1", 1, &item),
+                1_010,
+            )
+            .unwrap();
+        let seq2 = journal
+            .append_item(
+                sid,
+                &JournalItemInput::from_chat_item("k2", "t1", 1, &item),
+                1_020,
+            )
+            .unwrap();
+
+        // Verify EXPLAIN QUERY PLAN for all four session listing queries has zero TEMP B-TREE.
+        journal
+            .with_conn(|conn| {
+                for (name, sql, bind_bot) in [
+                    ("by_bot_all", SQL_LIST_SESSIONS_BY_BOT_ALL, true),
+                    ("by_bot_open", SQL_LIST_SESSIONS_BY_BOT_OPEN, true),
+                    ("all", SQL_LIST_SESSIONS_ALL, false),
+                    ("open", SQL_LIST_SESSIONS_OPEN, false),
+                ] {
+                    let explain = format!("EXPLAIN QUERY PLAN {sql}");
+                    let mut stmt = conn.prepare(&explain).map_err(sql_err)?;
+                    let details: Vec<String> = if bind_bot {
+                        stmt.query_map(params![bot_id.as_str()], |row| row.get::<_, String>(3))
+                            .map_err(sql_err)?
+                            .collect::<Result<_, _>>()
+                            .map_err(sql_err)?
+                    } else {
+                        stmt.query_map([], |row| row.get::<_, String>(3))
+                            .map_err(sql_err)?
+                            .collect::<Result<_, _>>()
+                            .map_err(sql_err)?
+                    };
+                    let joined = details.join(" | ");
+                    assert!(
+                        !joined.to_ascii_uppercase().contains("TEMP B-TREE"),
+                        "{name} unexpectedly used TEMP B-TREE: {joined}"
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // Idle short-circuit when after_seq == max_seq returns empty page at exact next_offset.
+        let idle = journal
+            .poll_items_bounded(sid, encode_journal_cursor(seq2), None)
+            .unwrap()
+            .unwrap();
+        assert!(idle.items.is_empty());
+        assert_eq!(idle.next_offset, encode_journal_cursor(seq2));
+
+        // Latest page with end_offset == Some(seq1) returns exact 1-item window starting at 0.
+        let (page, start) = journal.latest_items_page(sid, Some(seq1)).unwrap().unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(start, 0);
+        let (full_page, full_start) = journal.latest_items_page(sid, None).unwrap().unwrap();
+        assert_eq!(full_page.items.len(), 2);
+        assert_eq!(full_start, 0);
 
         journal.shutdown();
         fs::remove_dir_all(&dir).ok();

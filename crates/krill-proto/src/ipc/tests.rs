@@ -712,3 +712,98 @@ proptest::proptest! {
         drop(ServerHello::decode_with_identity(kind, &malformed));
     }
 }
+
+#[test]
+fn read_frame_handles_partial_reads_eintr_and_empty_body() {
+    struct ChunkedReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        chunk: usize,
+        inject_eintr: bool,
+        eintr_done: bool,
+    }
+
+    impl Read for ChunkedReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.inject_eintr && !self.eintr_done {
+                self.eintr_done = true;
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "simulated eintr",
+                ));
+            }
+            let rem = &self.data[self.pos..];
+            if rem.is_empty() {
+                return Ok(0);
+            }
+            let n = rem.len().min(buf.len()).min(self.chunk);
+            buf[..n].copy_from_slice(&rem[..n]);
+            self.pos += n;
+            Ok(n)
+        }
+
+        fn read_vectored(&mut self, bufs: &mut [io::IoSliceMut<'_>]) -> io::Result<usize> {
+            if self.inject_eintr && !self.eintr_done {
+                self.eintr_done = true;
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "simulated eintr",
+                ));
+            }
+            let rem = &self.data[self.pos..];
+            if rem.is_empty() {
+                return Ok(0);
+            }
+            let mut budget = rem.len().min(self.chunk);
+            let mut total = 0;
+            for slice in bufs {
+                if budget == 0 {
+                    break;
+                }
+                let take = slice.len().min(budget);
+                slice[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+                total += take;
+                budget -= take;
+            }
+            Ok(total)
+        }
+    }
+
+    let wire = server_hello().encode().unwrap();
+    let empty_body = encode_frame(0x55, &[]).unwrap();
+    let mut combined = Vec::new();
+    combined.extend_from_slice(&wire);
+    combined.extend_from_slice(&empty_body);
+
+    for chunk in [1usize, 2, 3, 5, 7, 64] {
+        let mut r = ChunkedReader {
+            data: &combined,
+            pos: 0,
+            chunk,
+            inject_eintr: true,
+            eintr_done: false,
+        };
+        let (k1, b1) = read_frame(&mut r).unwrap().unwrap();
+        assert_eq!(ServerHello::decode(k1, &b1).unwrap(), server_hello());
+        let (k2, b2) = read_frame(&mut r).unwrap().unwrap();
+        assert_eq!(k2, 0x55);
+        assert!(b2.is_empty());
+        assert!(read_frame(&mut r).unwrap().is_none());
+    }
+
+    // Verify read_raw_frame_into produces exact wire bytes and stops on EOF.
+    let mut r = ChunkedReader {
+        data: &combined,
+        pos: 0,
+        chunk: 3,
+        inject_eintr: false,
+        eintr_done: true,
+    };
+    let mut raw = Vec::new();
+    assert!(read_raw_frame_into(&mut r, &mut raw).unwrap());
+    assert_eq!(raw, wire);
+    assert!(read_raw_frame_into(&mut r, &mut raw).unwrap());
+    assert_eq!(raw, empty_body);
+    assert!(!read_raw_frame_into(&mut r, &mut raw).unwrap());
+}

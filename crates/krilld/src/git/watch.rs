@@ -142,7 +142,11 @@ impl Watch {
                 // Stopping the stream is another fseventsd round trip; drop inline only if spawn fails.
                 thread::Builder::new()
                     .name("git-watch-stop".into())
-                    .spawn(move || drop(watcher))
+                    .stack_size(256 * 1024)
+                    .spawn(move || {
+                        crate::alloc::mobile_thread().ok();
+                        drop(watcher);
+                    })
                     .ok();
             }
             if let Some(rx) = self.pending.take() {
@@ -169,7 +173,9 @@ impl Watch {
         let watched_repo = repo.clone();
         thread::Builder::new()
             .name("git-watch-setup".into())
+            .stack_size(256 * 1024)
             .spawn(move || {
+                crate::alloc::mobile_thread().ok();
                 setup_tx.send(register(tx, &watched_repo, metadata)).ok();
             })
             .map_err(|e| e.to_string())?;
@@ -545,6 +551,7 @@ fn register(
     );
     let poller = thread::Builder::new()
         .name("git-watch-stat".into())
+        .stack_size(256 * 1024)
         .spawn(move || {
             crate::alloc::mobile_thread().ok();
             while !poller_stop.load(Ordering::Acquire) {

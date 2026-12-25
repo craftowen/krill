@@ -84,6 +84,7 @@ pub struct GroupCoordinator {
     bots_root: PathBuf,
     io_lock: Mutex<()>,
     state: Mutex<Option<GroupRuntimeData>>,
+    revision: AtomicU64,
 }
 
 impl GroupCoordinator {
@@ -94,7 +95,14 @@ impl GroupCoordinator {
             bots_root,
             io_lock: Mutex::new(()),
             state: Mutex::new(None),
+            revision: AtomicU64::new(1),
         }
+    }
+
+    /// Cheap monotonic in-memory revision bumped on every persisted group mutation.
+    #[must_use]
+    pub(crate) fn state_revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
     }
 
     pub fn update_group(
@@ -1636,6 +1644,7 @@ impl GroupCoordinator {
         self.write_json(MESSAGES_FILE, &data.messages)?;
         self.write_json(TURNS_FILE, &data.turns)?;
         self.write_json(META_FILE, &data.audiences)?;
+        self.revision.fetch_add(1, Ordering::Release);
         Ok(())
     }
 

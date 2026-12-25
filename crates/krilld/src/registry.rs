@@ -46,6 +46,58 @@ use crate::shell::{Launch, Shell};
 use crate::status::{self, Statuses};
 use crate::store::{Limits, Store};
 
+/// Direct field hasher for [`krill_proto::control::AgentStatus`] avoiding per-session
+/// `postcard::to_stdvec` heap allocation in [`Registry::dashboard_revision`] and
+/// [`Registry::live_sessions_fingerprint`].
+fn hash_agent_status(status: &krill_proto::control::AgentStatus, h: &mut impl std::hash::Hasher) {
+    use krill_proto::control::{AgentState, Confidence, ShellOs, Source};
+    use std::hash::Hash as _;
+    let state_tag: u8 = match status.state {
+        AgentState::Working => 0,
+        AgentState::Waiting => 1,
+        AgentState::Blocked => 2,
+        AgentState::Done => 3,
+        AgentState::Exited => 4,
+        AgentState::Unknown => 5,
+    };
+    let source_tag: u8 = match status.source {
+        None => 0,
+        Some(Source::Hook) => 1,
+        Some(Source::Process) => 2,
+        Some(Source::Title) => 3,
+        Some(Source::Screen) => 4,
+    };
+    let confidence_tag: u8 = match status.confidence {
+        Confidence::Low => 0,
+        Confidence::Medium => 1,
+        Confidence::High => 2,
+    };
+    [state_tag, source_tag, confidence_tag].hash(h);
+    status.agent.hash(h);
+    status.since_unix_ns.hash(h);
+    status.foreground.hash(h);
+    status.title.hash(h);
+    status.startup_stall.hash(h);
+    status.turn_error.hash(h);
+    status.subagents.len().hash(h);
+    for sub in &status.subagents {
+        sub.kind.hash(h);
+        sub.description.hash(h);
+        sub.since_unix_ns.hash(h);
+    }
+    if let Some(root) = status.root_shell.as_deref() {
+        1u8.hash(h);
+        let os_tag: u8 = match root.os {
+            ShellOs::Unix => 0,
+            ShellOs::Windows => 1,
+        };
+        os_tag.hash(h);
+        root.program.hash(h);
+    } else {
+        0u8.hash(h);
+    }
+}
+
 mod account_switch;
 pub mod admission;
 mod agent_history;
@@ -6224,14 +6276,17 @@ impl Registry {
         self.chat_poll_inner(id, offset, false)
     }
 
-    /// Serves a bounded replay range from `bot-chats.db` when `id` is a journal-backed structured
-    /// or at-rest bot session; returns `None` for non-journal sessions so callers use JSONL replay.
-    pub(crate) fn chat_poll_bounded_journal(
+    /// Serves a bounded replay range from `bot-chats.db` along with the already-loaded
+    /// [`crate::bots::journal::JournalSessionRecord`] so callers skip duplicate SQLite queries.
+    pub(crate) fn chat_poll_bounded_journal_with_session(
         &self,
         id: SessionId,
         offset: u64,
         end_offset: Option<u64>,
-    ) -> Option<krill_proto::agent_history::ChatPollSnapshot> {
+    ) -> Option<(
+        krill_proto::agent_history::ChatPollSnapshot,
+        crate::bots::journal::JournalSessionRecord,
+    )> {
         let bots = self.bots_if_configured()?;
         let rec = bots.journal().get_session(id).ok().flatten()?;
         let has_journal_cursor = crate::bots::journal::is_journal_cursor(offset)
@@ -6242,19 +6297,24 @@ impl Registry {
         {
             return None;
         }
-        bots.journal()
-            .poll_items_bounded(id, offset, end_offset)
-            .ok()
-            .flatten()
+        let snap = bots
+            .journal()
+            .poll_items_bounded_for_session(&rec, offset, end_offset)
+            .ok()?;
+        Some((snap, rec))
     }
 
-    /// Serves a reverse tail page from `bot-chats.db` when `id` is a journal-backed structured or
-    /// at-rest bot session; returns `None` for non-journal sessions so callers use JSONL paging.
-    pub(crate) fn chat_latest_page_journal(
+    /// Serves a reverse tail page from `bot-chats.db` along with the already-loaded
+    /// [`crate::bots::journal::JournalSessionRecord`] so callers skip duplicate SQLite queries.
+    pub(crate) fn chat_latest_page_journal_with_session(
         &self,
         id: SessionId,
         before_seq: Option<u64>,
-    ) -> Option<(krill_proto::agent_history::ChatPollSnapshot, u64)> {
+    ) -> Option<(
+        krill_proto::agent_history::ChatPollSnapshot,
+        u64,
+        crate::bots::journal::JournalSessionRecord,
+    )> {
         let bots = self.bots_if_configured()?;
         let rec = bots.journal().get_session(id).ok().flatten()?;
         let has_journal_cursor = before_seq.is_some_and(crate::bots::journal::is_journal_cursor);
@@ -6264,10 +6324,24 @@ impl Registry {
         {
             return None;
         }
-        bots.journal()
-            .latest_items_page(id, before_seq)
-            .ok()
-            .flatten()
+        let (snap, start) = bots
+            .journal()
+            .latest_items_page_for_session(&rec, before_seq)
+            .ok()?;
+        Some((snap, start, rec))
+    }
+
+    /// Incremental chat poll that also returns the loaded [`crate::bots::journal::JournalSessionRecord`]
+    /// (when present) so downstream mobile RPC decoration does not re-query SQLite.
+    pub(crate) fn chat_poll_with_journal(
+        &self,
+        id: SessionId,
+        offset: u64,
+    ) -> (
+        krill_proto::agent_history::ChatPollSnapshot,
+        Option<crate::bots::journal::JournalSessionRecord>,
+    ) {
+        self.chat_poll_inner_with_journal(id, offset, false)
     }
 
     fn chat_poll_inner(
@@ -6276,6 +6350,19 @@ impl Registry {
         offset: u64,
         resolve_only: bool,
     ) -> krill_proto::agent_history::ChatPollSnapshot {
+        self.chat_poll_inner_with_journal(id, offset, resolve_only)
+            .0
+    }
+
+    fn chat_poll_inner_with_journal(
+        &self,
+        id: SessionId,
+        offset: u64,
+        resolve_only: bool,
+    ) -> (
+        krill_proto::agent_history::ChatPollSnapshot,
+        Option<crate::bots::journal::JournalSessionRecord>,
+    ) {
         use krill_proto::os::ffi::OsStrExt as _;
         let journal_rec = self
             .bots_if_configured()
@@ -6287,7 +6374,7 @@ impl Registry {
         {
             if resolve_only {
                 let db_path = bots.journal().db_path().to_string_lossy().into_owned();
-                return krill_proto::agent_history::ChatPollSnapshot {
+                let snap = krill_proto::agent_history::ChatPollSnapshot {
                     agent: rec.provider.clone(),
                     session_id: crate::bots::journal::synthetic_journal_session_id(id),
                     transcript_path: db_path,
@@ -6297,9 +6384,13 @@ impl Registry {
                     items: Vec::new(),
                     context_usage: rec.context_usage.clone(),
                 };
+                return (snap, journal_rec);
             }
-            if let Ok(Some(snap)) = bots.journal().poll_items(id, offset) {
-                return snap;
+            if let Ok(snap) = bots
+                .journal()
+                .poll_items_bounded_for_session(rec, offset, None)
+            {
+                return (snap, journal_rec);
             }
         }
         let (root_pid, raw_fg, exited) = {
@@ -6420,13 +6511,16 @@ impl Registry {
                         .as_ref()
                         .is_some_and(|s| s.session_id.as_deref().is_some_and(|id| id != found.id))
                 {
-                    return krill_proto::agent_history::ChatPollSnapshot {
-                        agent: stored
-                            .as_ref()
-                            .map_or_else(String::new, |s| s.profile.clone()),
-                        reset: !resolve_only && offset > 0,
-                        ..Default::default()
-                    };
+                    return (
+                        krill_proto::agent_history::ChatPollSnapshot {
+                            agent: stored
+                                .as_ref()
+                                .map_or_else(String::new, |s| s.profile.clone()),
+                            reset: !resolve_only && offset > 0,
+                            ..Default::default()
+                        },
+                        journal_rec,
+                    );
                 }
                 self.agents
                     .bind_discovered_session(id, &found.id, Some(&found.path));
@@ -6458,33 +6552,65 @@ impl Registry {
             {
                 let explicit_clear =
                     !resolve_only && offset > 0 && cleared.effective_cleared_at_ms().is_some();
-                return krill_proto::agent_history::ChatPollSnapshot {
-                    agent: "agy".to_owned(),
-                    session_id: String::new(),
-                    transcript_path: String::new(),
-                    next_offset: if resolve_only || explicit_clear {
-                        0
-                    } else {
-                        offset
+                return (
+                    krill_proto::agent_history::ChatPollSnapshot {
+                        agent: "agy".to_owned(),
+                        session_id: String::new(),
+                        transcript_path: String::new(),
+                        next_offset: if resolve_only || explicit_clear {
+                            0
+                        } else {
+                            offset
+                        },
+                        reset: explicit_clear,
+                        bound: false,
+                        items: Vec::new(),
+                        context_usage: None,
                     },
-                    reset: explicit_clear,
-                    bound: false,
-                    items: Vec::new(),
-                    context_usage: None,
-                };
+                    journal_rec,
+                );
             }
         }
 
         // A shell-launched agent has no launch record; its transcript cannot predate its process.
-        let launched_at = self
-            .agents
-            .launched_at(id)
+        let launched_at = stored
+            .as_ref()
+            .and_then(|s| s.launched_at)
+            .or_else(|| self.agents.launched_at(id))
             .or_else(|| process_launched_at_secs(fg_pid));
         let min_birth = match (launched_at, cleared.cleared_at) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         };
-        let mut claimed = self.agents.claimed_transcripts(id);
+        // Skip scanning `agent-launches` for claimed transcripts when this session already has an
+        // authoritative, non-fallback bound transcript file on disk (resolve takes the direct path).
+        let has_authoritative_file = !stored_is_fallback
+            && stored.as_ref().is_some_and(|s| {
+                s.transcript_path.as_deref().is_some_and(|tp| {
+                    crate::agent::control::valid_transcript_path(tp)
+                        && !crate::agent::control::is_agy_conversation_db_path(tp)
+                        && {
+                            let p = Path::new(tp);
+                            let is_opencode_db =
+                                krill_proto::agent_history::VaultAgent::parse(&s.profile)
+                                    == Some(krill_proto::agent_history::VaultAgent::OpenCode)
+                                    && p.extension().is_some_and(|e| e == "db");
+                            (!is_opencode_db
+                                || s.session_id
+                                    .as_deref()
+                                    .is_some_and(|sid| !sid.trim().is_empty()))
+                                && p.is_file()
+                        }
+                })
+            });
+        let mut claimed = if has_authoritative_file {
+            (
+                std::collections::BTreeSet::new(),
+                std::collections::BTreeSet::new(),
+            )
+        } else {
+            self.agents.claimed_transcripts(id)
+        };
         for old_sid in &cleared.session_ids {
             claimed.0.insert(old_sid.clone());
         }
@@ -6591,7 +6717,7 @@ impl Registry {
         {
             if resolve_only && let Some(ref rec) = journal_rec {
                 let db_path = bots.journal().db_path().to_string_lossy().into_owned();
-                return krill_proto::agent_history::ChatPollSnapshot {
+                let snap = krill_proto::agent_history::ChatPollSnapshot {
                     agent: rec.provider.clone(),
                     session_id: crate::bots::journal::synthetic_journal_session_id(id),
                     transcript_path: db_path,
@@ -6601,18 +6727,22 @@ impl Registry {
                     items: Vec::new(),
                     context_usage: rec.context_usage.clone(),
                 };
+                return (snap, journal_rec);
             }
             // Only fall back to the SQLite journal when the caller has not already switched to
             // a native file byte offset; otherwise a transient native file miss would feed a byte
             // offset into `bot-chats.db` and spuriously trigger a journal reset.
             if !resolve_only
                 && (offset == 0 || from_journal_cursor)
-                && let Ok(Some(journal_snap)) = bots.journal().poll_items(id, offset)
+                && let Some(ref rec) = journal_rec
+                && let Ok(journal_snap) = bots
+                    .journal()
+                    .poll_items_bounded_for_session(rec, offset, None)
             {
-                return journal_snap;
+                return (journal_snap, journal_rec);
             }
         }
-        snapshot
+        (snapshot, journal_rec)
     }
 
     pub(crate) fn deliver_input_to_tap(tap: &Tap, bytes: &[u8], submit: bool) -> io::Result<()> {
@@ -7079,16 +7209,36 @@ impl Registry {
                 )
                 .hash(&mut revision);
             }
-            // AgentStatus has no Hash implementation; its small metadata serialization is
-            // independent of terminal dimensions/history.
-            if let Ok(bytes) = postcard::to_stdvec(&self.status.get(id)) {
-                bytes.hash(&mut revision);
-            }
+            hash_agent_status(&self.status.get(id), &mut revision);
         }
         revision.finish()
             ^ sidebar::revision(&self.sidebar).wrapping_mul(0xBF58_476D_1CE4_E5B9)
             ^ crate::agent_history::vault::agy_swr_revision().wrapping_mul(0x9E37_79B9_7F4A_7C15)
             ^ status::foreground_swr_revision().wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// Cheap in-memory fingerprint of live PTY session IDs, exited status, and agent status
+    /// (zero disk I/O, zero `tcgetpgrp`, zero `cwd` syscalls) for bot bundle `ETag` cache checks.
+    pub(crate) fn live_sessions_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let state = lock(&self.state);
+        let mut xor_acc = 0u64;
+        let mut sum_acc = 0u64;
+        for (&id, entry) in &state.sessions {
+            let mut eh = std::collections::hash_map::DefaultHasher::new();
+            id.0.hash(&mut eh);
+            entry.session.is_closed().hash(&mut eh);
+            state.exited.contains_key(&id).hash(&mut eh);
+            hash_agent_status(&self.status.get(id), &mut eh);
+            let v = eh.finish();
+            xor_acc ^= v;
+            sum_acc = sum_acc.wrapping_add(v);
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        state.sessions.len().hash(&mut h);
+        xor_acc.hash(&mut h);
+        sum_acc.hash(&mut h);
+        h.finish()
     }
 
     pub(crate) fn notify_orch(&self) {

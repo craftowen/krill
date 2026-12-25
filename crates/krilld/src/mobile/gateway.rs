@@ -33,8 +33,8 @@ pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
 /// 시간 초과는 실패 예산을 쓰지 않으며, PWA의 연결 단계 마감(20초)보다 짧다.
 pub(super) const AUTH_TIMEOUT: Duration = Duration::from_secs(15);
 /// 수락 스레드가 일이 없어도 깨어 reconcile(릴레이·Tailscale 감시)하는 최대 간격.
-const RECONCILE: Duration = Duration::from_secs(1);
-const NETWORK_RECHECK: Duration = Duration::from_secs(3);
+const RECONCILE: Duration = Duration::from_secs(5);
+const NETWORK_RECHECK: Duration = Duration::from_secs(10);
 /// Cloudflare·모바일 CGNAT은 양방향 무전송 WS를 끊는다. 20초 주기로 ping해 NAT 매핑을 유지하고,
 /// 응답 없는 주기가 `IDLE_PINGS`번 이어지면(LTE 전환 등으로 죽은 연결) 닫는다.
 const PING: Duration = Duration::from_secs(20);
@@ -1412,16 +1412,22 @@ fn wait(shared: &Shared, state: MutexGuard<'_, State>, listen: bool, timeout: Op
     while io::Read::read(&mut &shared.waker.rx, &mut drain).is_ok_and(|n| n > 0) {}
 }
 #[cfg(not(unix))]
-fn wait(shared: &Shared, state: MutexGuard<'_, State>, _listen: bool, timeout: Option<Duration>) {
+fn wait(shared: &Shared, state: MutexGuard<'_, State>, listen: bool, timeout: Option<Duration>) {
+    let has_listeners = listen && !state.listeners.is_empty();
     drop(match timeout {
         None => shared
             .changed
             .wait(state)
             .unwrap_or_else(std::sync::PoisonError::into_inner),
-        Some(_) => {
+        Some(t) => {
+            let wait_for = if has_listeners {
+                t.min(Duration::from_millis(200))
+            } else {
+                t
+            };
             shared
                 .changed
-                .wait_timeout(state, Duration::from_millis(50))
+                .wait_timeout(state, wait_for)
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .0
         }
@@ -1684,14 +1690,15 @@ fn bridge(
             let _guard = TcpShutdownGuard(w);
             if let Ok(result) =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> io::Result<()> {
-                    while let Some((kind, body)) = ipc::read_frame(&mut outgoing)? {
-                        let large = body.len() > 8 * 1024;
-                        let frame = ipc::encode_frame(kind, &body)?;
-                        drop(body);
+                    let mut frame = Vec::new();
+                    while ipc::read_raw_frame_into(&mut outgoing, &mut frame)? {
+                        let large = frame.len() > 8 * 1024;
                         send(&frame)?;
-                        drop(frame);
                         if large {
+                            frame = Vec::new();
                             crate::alloc::purge();
+                        } else {
+                            frame.clear();
                         }
                     }
                     Ok(())

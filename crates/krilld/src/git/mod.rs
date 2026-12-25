@@ -7,19 +7,20 @@
 //!   stdin은 닫고, krilld를 띄운 쪽에서 물려받았을 수 있는 저장소 지정 변수(`GIT_DIR` 등)는 지운다.
 
 use krill_proto::os::ffi::OsStrExt as _;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::hash::{Hash as _, Hasher as _};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::child::{AsFd, PipeReader, kill_and_reap};
+use crate::child::{AsFd, PipeReader};
 use crate::session::lock;
 
 pub mod changes;
@@ -36,6 +37,9 @@ const MAX_ARGUMENT_BYTES: usize = 64 * 1024;
 const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
 const DRAIN_BYTES: usize = 64 * 1024;
+const WORKER_IDLE_KEEPALIVE: Duration = Duration::from_secs(2);
+const RESOLVE_PROGRAM_TTL: Duration = Duration::from_secs(30);
+const MAX_RESOLVE_PROGRAM_CACHE: usize = 64;
 
 /// git 자식 실행 상한. 멈춘 훅·credential helper가 큐 워커를 영구 블록하지 않게 한다.
 #[cfg(not(test))]
@@ -324,14 +328,33 @@ fn work(shared: &Shared) {
     crate::session::purge_soon();
 }
 
-/// 다른 워커가 잡지 않은 레포의 가장 오래된 작업을 꺼내고 그 레포를 잡는다. 닫혔거나 일이 없으면 `None`.
+/// 다른 워커가 잡지 않은 레포의 가장 오래된 작업을 꺼내고 그 레포를 잡는다. 닫혔거나 유휴 보관 시간이 지나면 `None`.
 fn next(shared: &Shared) -> Option<Job> {
     let mut st = lock(&shared.state);
+    let mut idle_since: Option<Instant> = None;
     loop {
-        if st.closed || st.pending.is_empty() {
+        if st.closed {
             st.active_workers = st.active_workers.saturating_sub(1);
             return None;
         }
+        if st.pending.is_empty() {
+            let start = *idle_since.get_or_insert_with(Instant::now);
+            let Some(remaining) = WORKER_IDLE_KEEPALIVE.checked_sub(start.elapsed()) else {
+                st.active_workers = st.active_workers.saturating_sub(1);
+                return None;
+            };
+            let (guard, timeout) = shared
+                .changed
+                .wait_timeout(st, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            st = guard;
+            if timeout.timed_out() && (st.closed || st.pending.is_empty()) {
+                st.active_workers = st.active_workers.saturating_sub(1);
+                return None;
+            }
+            continue;
+        }
+        idle_since = None;
         let State { pending, busy, .. } = &mut *st;
         if let Some(job) = pending
             .iter()
@@ -357,6 +380,10 @@ fn argument_bytes(args: &[OsString]) -> usize {
     })
 }
 
+type ResolveProgramKey = (PathBuf, u64, usize);
+static RESOLVE_PROGRAM_CACHE: LazyLock<Mutex<HashMap<ResolveProgramKey, (Instant, PathBuf)>>> =
+    LazyLock::new(Mutex::default);
+
 /// 맨이름 프로그램을 `PATH` 디렉터리에서 절대 경로로 풀어 준다. std는 `PATH`를 바꾼 맨이름 실행을 `posix_spawn`으로
 /// 못 하고 `fork`+`exec`로 돌리는데, 다중 스레드 데몬의 fork 자식이 exec 전에 죽어(2026-10-27 12:04 `krilld` SIGABRT,
 /// "crashed on child side of fork pre-exec") 데몬째 사라진 적이 있다. 못 찾으면 원래 이름을 그대로 쓴다.
@@ -364,10 +391,29 @@ fn resolve_program(program: &Path, path: &OsStr) -> PathBuf {
     if program.components().count() != 1 {
         return program.to_path_buf();
     }
-    std::env::split_paths(path)
+    let path_bytes = path.as_bytes();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path_bytes.hash(&mut hasher);
+    let key = (program.to_path_buf(), hasher.finish(), path_bytes.len());
+    let now = Instant::now();
+    {
+        let cache = lock(&RESOLVE_PROGRAM_CACHE);
+        if let Some((cached_at, resolved)) = cache.get(&key)
+            && now.saturating_duration_since(*cached_at) < RESOLVE_PROGRAM_TTL
+        {
+            return resolved.clone();
+        }
+    }
+    let resolved = std::env::split_paths(path)
         .map(|dir| dir.join(program))
         .find(|candidate| candidate.is_file())
-        .unwrap_or_else(|| program.to_path_buf())
+        .unwrap_or_else(|| program.to_path_buf());
+    let mut cache = lock(&RESOLVE_PROGRAM_CACHE);
+    if cache.len() >= MAX_RESOLVE_PROGRAM_CACHE && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(key, (now, resolved.clone()));
+    resolved
 }
 
 fn command(program: &Path, repo: &Path, args: &[OsString]) -> Command {
@@ -403,11 +449,11 @@ fn run_guarded(
             .stderr(Stdio::piped()),
     )?;
     let Some(stdout) = child.stdout.take() else {
-        kill_and_reap(&mut child);
+        child.kill_and_reap();
         return Err(io::Error::other("missing git stdout"));
     };
     let Some(stderr) = child.stderr.take() else {
-        kill_and_reap(&mut child);
+        child.kill_and_reap();
         return Err(io::Error::other("missing git stderr"));
     };
     let mut stdout = PipeReader::new(stdout)?;
@@ -419,7 +465,7 @@ fn run_guarded(
     let (mut out_eof, mut err_eof) = (false, false);
     loop {
         if let Err(error) = guard() {
-            terminate_gracefully(&mut child);
+            child.terminate_gracefully(TERMINATE_GRACE);
             return Err(error);
         }
         match (
@@ -433,7 +479,7 @@ fn run_guarded(
             (Err(e), _) | (_, Err(e)) => {
                 // Output budgets abort mutations too: allow Git to release its
                 // index/worktree locks before the bounded KILL fallback.
-                terminate_gracefully(&mut child);
+                child.terminate_gracefully(TERMINATE_GRACE);
                 return Err(e);
             }
         }
@@ -443,7 +489,7 @@ fn run_guarded(
                 // limits instead of a final unbounded read from an inherited writer.
                 if !out_eof || !err_eof {
                     if Instant::now() >= deadline {
-                        terminate_gracefully(&mut child);
+                        child.terminate_gracefully(TERMINATE_GRACE);
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
                             "git output timed out",
@@ -458,7 +504,6 @@ fn run_guarded(
                     );
                     continue;
                 }
-                kill_and_reap(&mut child);
                 return Ok(Output {
                     status,
                     stdout: out,
@@ -467,14 +512,14 @@ fn run_guarded(
             }
             Ok(None) => {}
             Err(e) => {
-                kill_and_reap(&mut child);
+                child.kill_and_reap();
                 return Err(e);
             }
         }
         if Instant::now() >= deadline {
             // K-15: 바로 SIGKILL하면 `index.lock`·반쯤 만든 워크트리가 남아
             // 이후 사용자 터미널 git까지 실패한다. 먼저 SIGTERM 유예를 준다.
-            terminate_gracefully(&mut child);
+            child.terminate_gracefully(TERMINATE_GRACE);
             return Err(io::Error::new(io::ErrorKind::TimedOut, "git timed out"));
         }
         // 5ms 상한은 guard(취소·디스크 상한) 확인 주기다(이전 sleep 폴링과 같다).
@@ -520,7 +565,8 @@ fn drain(pipe: &mut impl io::Read, dst: &mut Vec<u8>, buf: &mut [u8]) -> io::Res
 
 /// K-15: 프로세스 그룹에 먼저 SIGTERM을 보내 git이 lockfile(`index.lock`)을 정리하고
 /// 스스로 죽을 기회를 준다. 유예 안에 안 죽으면 기존처럼 그룹 SIGKILL + 회수한다.
-fn terminate_gracefully(child: &mut Child) {
+#[cfg(all(test, unix))]
+fn terminate_gracefully(child: &mut std::process::Child) {
     crate::child::terminate_gracefully(child, TERMINATE_GRACE);
 }
 

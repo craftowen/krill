@@ -16,6 +16,8 @@
 //!    나머지는 빈칸으로 둔다(뒤 텍스트를 당기지 않는다). VS16 1칸 묶음은 오른쪽이 빈칸일 때만 2칸으로 넘쳐 그린다.
 //!    엔진 셀·커서·주소는 그대로다(지휘자 결정 A').
 
+use std::sync::OnceLock;
+
 pub use krill_proto::screen::{Cell, Color, Cursor, Flags, Screen};
 use krill_proto::theme::{Rgb, Theme};
 
@@ -98,13 +100,25 @@ pub const LIGHT_BG_MIN_CONTRAST: f32 = 4.5;
 /// 다크 테마의 채도 높은 기본 ANSI 색(≥ 3.0:1)은 건드리지 않으면서 배경에 묻히는 어두운 본문 글자를 끌어올린다.
 pub const DARK_BG_MIN_CONTRAST: f32 = 3.0;
 
+fn srgb_linear_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut lut = [0.0f32; 256];
+        for v in 0u8..=255 {
+            let n = f32::from(v) / 255.0;
+            lut[usize::from(v)] = if n <= 0.03928 {
+                n / 12.92
+            } else {
+                ((n + 0.055) / 1.055).powf(2.4)
+            };
+        }
+        lut
+    })
+}
+
+#[inline]
 fn channel_luminance(v: u8) -> f32 {
-    let n = f32::from(v) / 255.0;
-    if n <= 0.03928 {
-        n / 12.92
-    } else {
-        ((n + 0.055) / 1.055).powf(2.4)
-    }
+    srgb_linear_lut()[usize::from(v)]
 }
 
 /// WCAG 2.0 상대 휘도(0.0..=1.0).
@@ -135,12 +149,17 @@ pub fn is_light_background(bg: Rgb) -> bool {
     contrast_ratio_lum(0.0, lum) >= contrast_ratio_lum(1.0, lum)
 }
 
-fn min_contrast_for_theme(theme: &Theme, dim: bool) -> f32 {
-    let base = if is_light_background(theme.background) {
+#[inline]
+fn base_min_contrast_for_theme(theme: &Theme) -> f32 {
+    if is_light_background(theme.background) {
         LIGHT_BG_MIN_CONTRAST
     } else {
         DARK_BG_MIN_CONTRAST
-    };
+    }
+}
+
+#[inline]
+fn min_contrast_with_base(base: f32, dim: bool) -> f32 {
     if dim { base * 0.5 } else { base }
 }
 
@@ -211,7 +230,12 @@ pub fn ensure_contrast(fg: Rgb, bg: Rgb, ratio: f32) -> Rgb {
 
 /// (글자색, 배경) RGB. `INVERSE`면 바꾸고, `DIM`이면 바꾼 뒤의 글자색을 배경 쪽으로 섞은 뒤,
 /// 배경 대비 최소 명암비(라이트 4.5 / 다크 3.0, `DIM`은 절반)를 보장한다.
-fn colors(theme: &Theme, cell: &Cell) -> (Rgb, Rgb) {
+fn colors_with_base(
+    theme: &Theme,
+    cell: &Cell,
+    base_min_contrast: f32,
+    treat_bg: bool,
+) -> (Rgb, Rgb) {
     let fg = resolve(theme, cell.fg, true);
     let bg = resolve(theme, cell.bg, false);
     let (fg, bg) = if cell.flags.contains(Flags::INVERSE) {
@@ -230,11 +254,44 @@ fn colors(theme: &Theme, cell: &Cell) -> (Rgb, Rgb) {
     } else {
         fg
     };
-    if treat_glyph_as_background(cell.ch) {
+    if treat_bg {
         return (fg, bg);
     }
-    let min_ratio = min_contrast_for_theme(theme, dim);
+    let min_ratio = min_contrast_with_base(base_min_contrast, dim);
     (ensure_contrast(fg, bg, min_ratio), bg)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ColorCacheKey {
+    fg: Color,
+    bg: Color,
+    style_bits: u8,
+}
+
+#[inline]
+fn resolve_cell_colors_cached(
+    theme: &Theme,
+    cell: &Cell,
+    base_min_contrast: f32,
+    treat_bg: bool,
+    cache: &mut Option<(ColorCacheKey, (Rgb, Rgb))>,
+) -> (Rgb, Rgb) {
+    let style_bits = u8::from(cell.flags.contains(Flags::INVERSE))
+        | (u8::from(cell.flags.contains(Flags::DIM)) << 1)
+        | (u8::from(treat_bg) << 2);
+    let key = ColorCacheKey {
+        fg: cell.fg,
+        bg: cell.bg,
+        style_bits,
+    };
+    if let Some((cached_key, resolved)) = *cache
+        && cached_key == key
+    {
+        return resolved;
+    }
+    let resolved = colors_with_base(theme, cell, base_min_contrast, treat_bg);
+    *cache = Some((key, resolved));
+    resolved
 }
 
 /// 구간 끝에 바로 붙는 같은 색 칸이면 늘리고, 아니면 새 구간.
@@ -259,6 +316,102 @@ fn extend(spans: &mut Vec<Span>, column: u16, cols: u16, color: Rgb) {
 /// 꼬리 칸의 배경·밑줄·취소선은 그대로 둔다(엔진 열과 같다). 칸마다 글자색·글꼴도 묶음에 적어 둔다.
 pub fn plan_row(row: &[Cell], theme: &Theme) -> RowPlan {
     let mut plan = RowPlan::default();
+    if row.is_empty() {
+        return plan;
+    }
+    let base_min_contrast = base_min_contrast_for_theme(theme);
+    let mut color_cache: Option<(ColorCacheKey, (Rgb, Rgb))> = None;
+
+    // Zero-alloc cluster fast path for pure 1-column ASCII rows (dominant terminal workload).
+    if crate::width::is_plain_ascii_row(row) {
+        let n = row.len().min(usize::from(u16::MAX));
+        let Some(slice) = row.get(..n) else {
+            return plan;
+        };
+        let mut has_visible = false;
+        let mut has_decor = false;
+        for cell in slice {
+            if !cell.flags.contains(Flags::HIDDEN) && !cell.ch.is_whitespace() {
+                has_visible = true;
+            }
+            if cell.bg != Color::Default
+                || cell.flags.contains(Flags::INVERSE)
+                || cell.flags.contains(Flags::UNDERLINE)
+                || cell.flags.contains(Flags::LINK)
+                || cell.flags.contains(Flags::STRIKEOUT)
+            {
+                has_decor = true;
+            }
+            if has_visible && has_decor {
+                break;
+            }
+        }
+        if !has_visible && !has_decor {
+            return plan;
+        }
+        let mut seg = if has_visible {
+            Some(Segment {
+                column: 0,
+                wide: false,
+                overflow: false,
+                text: String::with_capacity(n),
+                runs: Vec::with_capacity(4),
+                colors: Vec::with_capacity(n),
+            })
+        } else {
+            None
+        };
+        for (idx, cell) in slice.iter().enumerate() {
+            let Ok(column) = u16::try_from(idx) else {
+                break;
+            };
+            let (fg, bg) =
+                resolve_cell_colors_cached(theme, cell, base_min_contrast, false, &mut color_cache);
+            if bg != theme.background {
+                extend(&mut plan.bg, column, 1, bg);
+            }
+            let hidden = cell.flags.contains(Flags::HIDDEN);
+            if !hidden {
+                if cell.flags.contains(Flags::UNDERLINE) || cell.flags.contains(Flags::LINK) {
+                    let color = match cell.underline {
+                        Color::Default => fg,
+                        c => ensure_contrast(
+                            resolve(theme, c, true),
+                            bg,
+                            min_contrast_with_base(
+                                base_min_contrast,
+                                cell.flags.contains(Flags::DIM),
+                            ),
+                        ),
+                    };
+                    extend(&mut plan.underlines, column, 1, color);
+                }
+                if cell.flags.contains(Flags::STRIKEOUT) {
+                    extend(&mut plan.strikes, column, 1, fg);
+                }
+            }
+            if let Some(s) = seg.as_mut() {
+                let start = s.text.len();
+                s.text.push(if hidden { ' ' } else { cell.ch });
+                s.colors.push((start, fg));
+                let (bold, italic) = (
+                    cell.flags.contains(Flags::BOLD),
+                    cell.flags.contains(Flags::ITALIC),
+                );
+                match s.runs.last_mut() {
+                    Some(run) if run.bold == bold && run.italic == italic => run.len += 1,
+                    _ => s.runs.push(Run {
+                        len: 1,
+                        bold,
+                        italic,
+                    }),
+                }
+            }
+        }
+        flush(&mut plan, seg);
+        return plan;
+    }
+
     let mut seg: Option<Segment> = None;
     // 다음 칸이 이어 붙을 열(직전 칸의 끝).
     let mut next = 0;
@@ -302,7 +455,14 @@ pub fn plan_row(row: &[Cell], theme: &Theme) -> RowPlan {
             }
             let wide = cell.flags.contains(Flags::WIDE);
             let width: u16 = if wide { 2 } else { 1 };
-            let (fg, bg) = colors(theme, cell);
+            let treat_bg = treat_glyph_as_background(cell.ch);
+            let (fg, bg) = resolve_cell_colors_cached(
+                theme,
+                cell,
+                base_min_contrast,
+                treat_bg,
+                &mut color_cache,
+            );
 
             if bg != theme.background {
                 extend(&mut plan.bg, column, width, bg);
@@ -315,7 +475,10 @@ pub fn plan_row(row: &[Cell], theme: &Theme) -> RowPlan {
                         c => ensure_contrast(
                             resolve(theme, c, true),
                             bg,
-                            min_contrast_for_theme(theme, cell.flags.contains(Flags::DIM)),
+                            min_contrast_with_base(
+                                base_min_contrast,
+                                cell.flags.contains(Flags::DIM),
+                            ),
                         ),
                     };
                     extend(&mut plan.underlines, column, width, color);

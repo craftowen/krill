@@ -708,56 +708,65 @@ fn diff(prev: &Screen, next: &Screen) -> Vec<Op> {
     if prev.cursor_style != next.cursor_style || prev.cursor_explicit != next.cursor_explicit {
         ops.push(Op::CursorStyle(next.cursor_style));
     }
-    // 커서·제목·링크만 바뀌었으면 전행 해시와 O(행²) 스크롤 탐색이 필요 없다.
-    let n = if prev.rows == next.rows {
+    // 커서·제목·링크만 바뀌었거나 변경 행이 2줄 이하(입력·스피너·상태바)면 전행 해시와 스크롤 탐색을 생략한다.
+    let mut diff_rows = 0usize;
+    for (p, r) in prev.rows.iter().zip(&next.rows) {
+        if p != r {
+            diff_rows += 1;
+            if diff_rows > 2 {
+                break;
+            }
+        }
+    }
+    let n = if diff_rows <= 2 {
         0
     } else {
         best_shift(&prev.rows, &next.rows)
     };
-    let mut links = prev.links.clone();
-    links.resize(prev.rows.len(), Vec::new());
-    let shifted;
-    let base: &[Vec<Cell>] = if n == 0 {
-        &prev.rows
-    } else {
+    let len = prev.rows.len();
+    let k = usize::from(n.unsigned_abs()).min(len);
+    if n != 0 {
         ops.push(Op::Scroll(n));
-        shifted = shift(&prev.rows, n);
-        links = shift(&links, n);
-        &shifted
-    };
-    let empty = Vec::new();
-    for (((line, b), r), bl) in (0u16..).zip(base).zip(&next.rows).zip(&links) {
-        let nl = next.links.get(usize::from(line)).unwrap_or(&empty);
-        if b != r {
+    }
+    let has_any_links =
+        prev.links.iter().any(|l| !l.is_empty()) || next.links.iter().any(|l| !l.is_empty());
+    let empty_links: Vec<Link> = Vec::new();
+    for (idx, r) in next.rows.iter().enumerate() {
+        let line = u16::try_from(idx).unwrap_or(u16::MAX);
+        let src = match n.cmp(&0) {
+            std::cmp::Ordering::Equal => Some(idx),
+            std::cmp::Ordering::Greater => idx.checked_add(k).filter(|&s| s < len),
+            std::cmp::Ordering::Less => idx.checked_sub(k),
+        };
+        let b: &[Cell] = src
+            .and_then(|s| prev.rows.get(s))
+            .map_or(&[], Vec::as_slice);
+        let row_changed = b != r.as_slice();
+        if row_changed {
             ops.push(Op::Line {
                 line,
                 cells: r.clone(),
             });
-            push_links(&mut ops, line, Some(nl));
-        } else if bl != nl {
-            ops.push(Op::Links {
-                line,
-                links: nl.clone(),
-            });
+        }
+        if has_any_links {
+            let nl = next.links.get(idx).unwrap_or(&empty_links);
+            if row_changed {
+                push_links(&mut ops, line, Some(nl));
+            } else {
+                let bl = src.and_then(|s| prev.links.get(s)).unwrap_or(&empty_links);
+                if bl != nl {
+                    ops.push(Op::Links {
+                        line,
+                        links: nl.clone(),
+                    });
+                }
+            }
         }
     }
     if prev.cursor != next.cursor {
         ops.push(Op::Cursor(next.cursor));
     }
     ops
-}
-
-/// [`Op::Scroll`]과 같은 이동을 적용한 행 사본(행이나 행별 링크).
-fn shift<T: Clone + Default>(rows: &[T], n: i16) -> Vec<T> {
-    let k = usize::from(n.unsigned_abs()).min(rows.len());
-    let blank = std::iter::repeat_n(T::default(), k);
-    if n > 0 {
-        rows.iter().skip(k).cloned().chain(blank).collect()
-    } else {
-        blank
-            .chain(rows.iter().take(rows.len() - k).cloned())
-            .collect()
-    }
 }
 
 fn row_hash(r: &[Cell]) -> u64 {

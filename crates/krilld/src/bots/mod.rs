@@ -93,6 +93,8 @@ pub struct BotsManager {
     memory_tidy_tracker: MemoryTidyTracker,
     look_around_tracker: LookAroundTracker,
     active_cron_sessions: Mutex<HashMap<(BotId, String), SessionId>>,
+    last_persisted_context_usage:
+        Mutex<HashMap<SessionId, krill_proto::agent_history::ContextUsageSnapshot>>,
     in_flight_composio: Mutex<HashSet<BotId>>,
     in_flight_tidies: Mutex<HashSet<BotId>>,
     in_flight_schedules: Mutex<HashSet<(BotId, String)>>,
@@ -192,6 +194,7 @@ impl BotsManager {
             memory_tidy_tracker: MemoryTidyTracker::default(),
             look_around_tracker: LookAroundTracker::default(),
             active_cron_sessions: Mutex::new(HashMap::new()),
+            last_persisted_context_usage: Mutex::new(HashMap::new()),
             in_flight_composio: Mutex::new(HashSet::new()),
             in_flight_tidies: Mutex::new(HashSet::new()),
             in_flight_schedules: Mutex::new(HashSet::new()),
@@ -552,6 +555,29 @@ impl BotsManager {
                     && (rec.engine_mode == BotEngineMode::Structured
                         || rec.lifecycle == BotSessionLifecycle::AtRest)
             })
+    }
+
+    /// Cheap order-independent fingerprint of active cron sessions for `bots.workspace` cache checks.
+    #[must_use]
+    pub(crate) fn active_cron_fingerprint(&self) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let guard = lock(&self.active_cron_sessions);
+        let mut xor_acc = 0u64;
+        let mut sum_acc = 0u64;
+        for ((bot_id, sched_id), sid) in guard.iter() {
+            let mut eh = std::collections::hash_map::DefaultHasher::new();
+            bot_id.as_str().hash(&mut eh);
+            sched_id.hash(&mut eh);
+            sid.0.hash(&mut eh);
+            let v = eh.finish();
+            xor_acc ^= v;
+            sum_acc = sum_acc.wrapping_add(v);
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        guard.len().hash(&mut h);
+        xor_acc.hash(&mut h);
+        sum_acc.hash(&mut h);
+        h.finish()
     }
 
     /// Returns `true` when `session_id` is backed by a live structured driver that is actively
@@ -1703,9 +1729,23 @@ impl BotsManager {
             }
             structured::StructuredEvent::ContextUsage { session_id, usage } => {
                 let proto_usage = usage.to_proto();
-                self.journal
-                    .set_context_usage(session_id, Some(&proto_usage), ts)
-                    .ok();
+                let should_write = {
+                    let mut cache = lock(&self.last_persisted_context_usage);
+                    if cache.get(&session_id) == Some(&proto_usage) {
+                        false
+                    } else {
+                        if cache.len() >= 256 && !cache.contains_key(&session_id) {
+                            cache.clear();
+                        }
+                        cache.insert(session_id, proto_usage.clone());
+                        true
+                    }
+                };
+                if should_write {
+                    self.journal
+                        .set_context_usage(session_id, Some(&proto_usage), ts)
+                        .ok();
+                }
             }
             structured::StructuredEvent::RateLimited {
                 session_id,

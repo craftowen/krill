@@ -389,8 +389,21 @@ fn decode_kfe1_tail(tail: &[u8]) -> Result<u64, Error> {
 }
 
 pub(crate) fn encode<T: Serialize>(kind: u8, v: &T) -> Result<Vec<u8>, Error> {
-    let body = postcard::to_stdvec(v).map_err(Error::Codec)?;
-    encode_frame(kind, &body)
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(&[0u8; 4]);
+    out.push(kind);
+    let mut out = postcard::to_extend(v, out).map_err(Error::Codec)?;
+    let frame_len = out.len().saturating_sub(4);
+    let len = u32::try_from(frame_len)
+        .ok()
+        .filter(|_| frame_len <= MAX_FRAME)
+        .ok_or_else(|| {
+            Error::BadLength(u64::try_from(frame_len.saturating_sub(1)).unwrap_or(u64::MAX))
+        })?;
+    if let Some(hdr) = out.get_mut(..4) {
+        hdr.copy_from_slice(&len.to_le_bytes());
+    }
+    Ok(out)
 }
 
 pub(crate) fn decode<'a, T: Deserialize<'a>>(
@@ -434,11 +447,59 @@ pub fn read_frame(r: &mut impl Read) -> io::Result<Option<(u8, Vec<u8>)>> {
         .and_then(|n| n.checked_sub(1))
         .ok_or(Error::BadLength(u64::from(len)))?;
     let mut kind = [0u8; 1];
-    r.read_exact(&mut kind)?;
     let mut body = vec![0; body_len];
-    r.read_exact(&mut body)?;
+    if body_len == 0 {
+        r.read_exact(&mut kind)?;
+    } else {
+        let body_read = loop {
+            let mut bufs = [
+                io::IoSliceMut::new(&mut kind),
+                io::IoSliceMut::new(&mut body),
+            ];
+            match r.read_vectored(&mut bufs) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "failed to fill whole frame",
+                    ));
+                }
+                Ok(n) => break n.saturating_sub(1).min(body_len),
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        };
+        if let Some(rest) = body.get_mut(body_read..)
+            && !rest.is_empty()
+        {
+            r.read_exact(rest)?;
+        }
+    }
     let [kind] = kind;
     Ok(Some((kind, body)))
+}
+
+/// Reads one complete wire frame (`[u32 LE len][u8 kind][body]`) directly into `buf` without
+/// re-encoding. Returns `Ok(false)` on clean EOF at a frame boundary.
+pub fn read_raw_frame_into(r: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<bool> {
+    let mut head = [0u8; 4];
+    match r.read_exact(&mut head) {
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+        res => res?,
+    }
+    let len = u32::from_le_bytes(head);
+    let frame_len = usize::try_from(len)
+        .ok()
+        .filter(|n| (1..=MAX_FRAME).contains(n))
+        .ok_or(Error::BadLength(u64::from(len)))?;
+    let total = frame_len.saturating_add(4);
+    buf.resize(total, 0);
+    if let Some(hdr) = buf.get_mut(..4) {
+        hdr.copy_from_slice(&head);
+    }
+    if let Some(payload) = buf.get_mut(4..total) {
+        r.read_exact(payload)?;
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

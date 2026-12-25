@@ -1,9 +1,11 @@
 //! Read-only `OpenCode` SQLite adapter. Schema reference: Orca ai-vault scanner,
 //! Copyright (c) 2026 Lovecast Inc., MIT. No provider CLI, migrations or exports run.
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -19,6 +21,198 @@ const MAX_PREFIX_ROWS: usize = 100_000;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const CURSOR_CACHE_CAP: usize = 32;
 const MAX_CHECKPOINTS_PER_ENTRY: usize = 512;
+#[cfg(unix)]
+const CONN_POOL_CAP: usize = 4;
+#[cfg(unix)]
+const CONN_IDLE_TTL: Duration = Duration::from_secs(15);
+const META_CACHE_CAP: usize = 64;
+#[cfg(windows)]
+const WIN_SCHEMA_CACHE_CAP: usize = 16;
+
+struct CachedConn {
+    #[cfg(unix)]
+    path: PathBuf,
+    conn: Connection,
+    #[cfg(unix)]
+    file_id: Option<(u64, u64)>,
+    #[cfg(unix)]
+    last_used: Instant,
+    schema_version: i64,
+    columns_cache: HashMap<&'static str, BTreeSet<String>>,
+}
+
+#[cfg(unix)]
+fn conn_pool() -> &'static Mutex<Vec<CachedConn>> {
+    static POOL: OnceLock<Mutex<Vec<CachedConn>>> = OnceLock::new();
+    POOL.get_or_init(Mutex::default)
+}
+
+#[cfg(windows)]
+type WinSchemaCache = HashMap<(PathBuf, i64), HashMap<&'static str, BTreeSet<String>>>;
+
+#[cfg(windows)]
+fn win_schema_cache() -> &'static Mutex<WinSchemaCache> {
+    static CACHE: OnceLock<Mutex<WinSchemaCache>> = OnceLock::new();
+    CACHE.get_or_init(Mutex::default)
+}
+
+type SessionMetaCache = HashMap<(PathBuf, String), (DbStamp, Option<SessionMeta>)>;
+
+fn session_meta_cache() -> &'static Mutex<SessionMetaCache> {
+    static CACHE: OnceLock<Mutex<SessionMetaCache>> = OnceLock::new();
+    CACHE.get_or_init(Mutex::default)
+}
+
+#[cfg(unix)]
+fn path_file_id(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+fn open_readonly_conn(path: &Path) -> rusqlite::Result<Connection> {
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.busy_timeout(Duration::from_millis(50))?;
+    db.set_limit(Limit::SQLITE_LIMIT_LENGTH, 1024 * 1024)?;
+    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;")?;
+    Ok(db)
+}
+
+struct ReadTxGuard {
+    entry: Option<CachedConn>,
+}
+
+impl ReadTxGuard {
+    fn finish(mut self) -> Option<CachedConn> {
+        if let Some(mut entry) = self.entry.take() {
+            entry.conn.progress_handler(0, None::<fn() -> bool>).ok();
+            entry.conn.execute_batch("ROLLBACK;").ok();
+            Some(entry)
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ReadTxGuard {
+    fn drop(&mut self) {
+        if let Some(mut entry) = self.entry.take() {
+            entry.conn.progress_handler(0, None::<fn() -> bool>).ok();
+            entry.conn.execute_batch("ROLLBACK;").ok();
+        }
+    }
+}
+
+fn with_opencode_db<T>(
+    path: &Path,
+    deadline: Option<Instant>,
+    f: impl FnOnce(&mut CachedConn) -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    #[cfg(unix)]
+    let file_id = path_file_id(path);
+    #[cfg(unix)]
+    let entry = {
+        let mut pool = crate::session::lock(conn_pool());
+        pool.retain(|c| c.last_used.elapsed() < CONN_IDLE_TTL);
+        if let Some(pos) = pool
+            .iter()
+            .position(|c| c.path == path && c.file_id == file_id && file_id.is_some())
+        {
+            pool.swap_remove(pos)
+        } else {
+            drop(pool);
+            CachedConn {
+                path: path.to_path_buf(),
+                conn: open_readonly_conn(path)?,
+                file_id,
+                last_used: Instant::now(),
+                schema_version: -1,
+                columns_cache: HashMap::new(),
+            }
+        }
+    };
+    #[cfg(windows)]
+    let entry = CachedConn {
+        conn: open_readonly_conn(path)?,
+        schema_version: -1,
+        columns_cache: HashMap::new(),
+    };
+
+    let mut tx_guard = ReadTxGuard { entry: Some(entry) };
+    let result = if let Some(entry) = tx_guard.entry.as_mut() {
+        if let Some(dl) = deadline {
+            entry
+                .conn
+                .progress_handler(1000, Some(move || scan_now() >= dl))?;
+        }
+        entry.conn.execute_batch("BEGIN;")?;
+        let schema_ver: i64 = entry
+            .conn
+            .query_row("PRAGMA schema_version", [], |r| r.get(0))
+            .unwrap_or(-1);
+        if schema_ver != entry.schema_version {
+            entry.schema_version = schema_ver;
+            entry.columns_cache.clear();
+            #[cfg(windows)]
+            if let Some(cached) =
+                crate::session::lock(win_schema_cache()).get(&(path.to_path_buf(), schema_ver))
+            {
+                entry.columns_cache.clone_from(cached);
+            }
+        }
+        f(entry)
+    } else {
+        Err(rusqlite::Error::InvalidQuery)
+    };
+    #[cfg(unix)]
+    let Some(mut entry) = tx_guard.finish() else {
+        return result;
+    };
+    #[cfg(windows)]
+    let Some(entry) = tx_guard.finish() else {
+        return result;
+    };
+
+    #[cfg(windows)]
+    if result.is_ok() && !entry.columns_cache.is_empty() {
+        let mut cache = crate::session::lock(win_schema_cache());
+        let key = (path.to_path_buf(), entry.schema_version);
+        if cache.len() >= WIN_SCHEMA_CACHE_CAP && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        cache.insert(key, entry.columns_cache);
+    }
+    #[cfg(unix)]
+    if result.is_ok() && path_file_id(path) == entry.file_id && entry.file_id.is_some() {
+        entry.last_used = Instant::now();
+        let mut pool = crate::session::lock(conn_pool());
+        pool.retain(|c| c.last_used.elapsed() < CONN_IDLE_TTL && c.path != entry.path);
+        while pool.len() >= CONN_POOL_CAP {
+            if let Some((oldest_idx, _)) = pool.iter().enumerate().min_by_key(|(_, c)| c.last_used)
+            {
+                pool.swap_remove(oldest_idx);
+            } else {
+                break;
+            }
+        }
+        pool.push(entry);
+    }
+    result
+}
+
+fn cached_columns(
+    entry: &mut CachedConn,
+    table: &'static str,
+) -> rusqlite::Result<BTreeSet<String>> {
+    if let Some(cols) = entry.columns_cache.get(table) {
+        return Ok(cols.clone());
+    }
+    let cols = columns(&entry.conn, table)?;
+    entry.columns_cache.insert(table, cols.clone());
+    Ok(cols)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileStamp<const N: usize> {
@@ -365,51 +559,45 @@ pub(super) fn message_count(path: &Path, sid: &str) -> rusqlite::Result<Option<u
     if sid.is_empty() {
         return Ok(None);
     }
-    let mut db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    db.busy_timeout(Duration::from_millis(50))?;
-    db.set_limit(Limit::SQLITE_LIMIT_LENGTH, 1024 * 1024)?;
     let deadline = scan_now() + Duration::from_millis(200);
-    db.progress_handler(1000, Some(move || scan_now() >= deadline))?;
-    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN;")?;
-    let v2_schema = columns(&db, "session_v2")?;
-    let v1_schema = columns(&db, "session")?;
-    let has_v2 = v2_schema.contains("id") && v2_schema.contains("directory");
-    let has_v1 = v1_schema.contains("id") && v1_schema.contains("directory");
-    if !has_v2 && !has_v1 {
-        return Err(rusqlite::Error::InvalidQuery);
-    }
-    let kind = if has_v2
-        && db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM session_v2 WHERE id=?1)",
+    with_opencode_db(path, Some(deadline), |entry| {
+        let v2_schema = cached_columns(entry, "session_v2")?;
+        let v1_schema = cached_columns(entry, "session")?;
+        let has_v2 = v2_schema.contains("id") && v2_schema.contains("directory");
+        let has_v1 = v1_schema.contains("id") && v1_schema.contains("directory");
+        if !has_v2 && !has_v1 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let kind = if has_v2
+            && entry.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_v2 WHERE id=?1)",
+                [sid],
+                |row| row.get::<_, bool>(0),
+            )? {
+            SessionSchema::V2
+        } else if has_v1
+            && entry.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1)",
+                [sid],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            SessionSchema::V1
+        } else {
+            return Ok(None);
+        };
+        let source = prepare_message_source_cached(entry, kind)?;
+        let count = u64::try_from(entry.conn.query_row(
+            &format!(
+                "SELECT count(*) FROM {} WHERE session_id=?1",
+                source.msg_table
+            ),
             [sid],
-            |row| row.get::<_, bool>(0),
-        )? {
-        SessionSchema::V2
-    } else if has_v1
-        && db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1)",
-            [sid],
-            |row| row.get::<_, bool>(0),
-        )?
-    {
-        SessionSchema::V1
-    } else {
-        return Ok(None);
-    };
-    let source = prepare_message_source(&db, kind)?;
-    let count = u64::try_from(db.query_row(
-        &format!(
-            "SELECT count(*) FROM {} WHERE session_id=?1",
-            source.msg_table
-        ),
-        [sid],
-        |row| row.get::<_, i64>(0),
-    )?)
-    .map_err(|_| rusqlite::Error::InvalidQuery)?;
-    Ok(Some(count))
+            |row| row.get::<_, i64>(0),
+        )?)
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        Ok(Some(count))
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -472,142 +660,158 @@ pub(crate) fn read_session_meta(path: &Path, sid: &str) -> Option<SessionMeta> {
     if sid.is_empty() || !path.is_file() {
         return None;
     }
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    db.busy_timeout(Duration::from_millis(50)).ok()?;
-    db.set_limit(Limit::SQLITE_LIMIT_LENGTH, 1024 * 1024).ok()?;
-    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN;")
-        .ok()?;
-    let mut meta = SessionMeta::default();
-
-    let v2_cols = columns(&db, "session_v2").ok().unwrap_or_default();
-    if v2_cols.contains("id") {
-        let model_col = if v2_cols.contains("model") {
-            "model"
-        } else {
-            "NULL"
-        };
-        let tok_in = if v2_cols.contains("tokens_input") {
-            "tokens_input"
-        } else {
-            "0"
-        };
-        let tok_out = if v2_cols.contains("tokens_output") {
-            "tokens_output"
-        } else {
-            "0"
-        };
-        let tok_reason = if v2_cols.contains("tokens_reasoning") {
-            "tokens_reasoning"
-        } else {
-            "0"
-        };
-        if let Ok((model_raw, tin, tout, treas)) = db.query_row(
-            &format!(
-                "SELECT {model_col},{tok_in},{tok_out},{tok_reason} FROM session_v2 WHERE id=?1 LIMIT 1"
-            ),
-            [sid],
-            |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, Option<i64>>(1)?,
-                    row.get::<_, Option<i64>>(2)?,
-                    row.get::<_, Option<i64>>(3)?,
-                ))
-            },
-        ) {
-            if let Some(raw) = model_raw.as_deref() {
-                meta.model = format_opencode_model(raw);
-            }
-            let sum = u64::try_from(tin.unwrap_or(0))
-                .unwrap_or(0)
-                .saturating_add(u64::try_from(tout.unwrap_or(0)).unwrap_or(0))
-                .saturating_add(u64::try_from(treas.unwrap_or(0)).unwrap_or(0));
-            if sum > 0 {
-                meta.tokens_used = Some(sum);
-            }
-            let msg_cols = columns(&db, "session_message").ok().unwrap_or_default();
-            if msg_cols.contains("session_id") && msg_cols.contains("data") {
-                let order = if msg_cols.contains("seq") {
-                    "seq DESC, id DESC"
-                } else if msg_cols.contains("time_created") {
-                    "time_created DESC, id DESC"
-                } else {
-                    "id DESC"
-                };
-                let type_filter = if msg_cols.contains("type") {
-                    "AND type='assistant'"
-                } else {
-                    ""
-                };
-                if let Ok(data) = db.query_row(
-                    &format!(
-                        "SELECT data FROM session_message WHERE session_id=?1 {type_filter} ORDER BY {order} LIMIT 1"
-                    ),
-                    [sid],
-                    |row| row.get::<_, String>(0),
-                ) && let Ok(val) = serde_json::from_str::<Value>(&data)
-                    && let Some(model_val) = val.get("model")
-                {
-                    if let Some(m) = format_opencode_model_value(model_val) {
-                        meta.model = Some(m);
-                    }
-                    if let Some(variant) = model_val
-                        .get("variant")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"))
-                    {
-                        meta.effort = Some(variant.to_owned());
-                    }
-                }
-            }
-            return Some(meta);
-        }
-    }
-
-    let v1_msg_cols = columns(&db, "message").ok().unwrap_or_default();
-    if v1_msg_cols.contains("session_id") && v1_msg_cols.contains("data") {
-        let order = if v1_msg_cols.contains("time_created") {
-            "time_created DESC, id DESC"
-        } else {
-            "id DESC"
-        };
-        if let Ok(mut stmt) = db.prepare(&format!(
-            "SELECT data FROM message WHERE session_id=?1 ORDER BY {order} LIMIT 16"
-        )) && let Ok(mut rows) = stmt.query([sid])
+    let stamp = read_db_stamp(path);
+    let cache_key = (path.to_path_buf(), sid.to_owned());
+    if let Some(ref st) = stamp {
+        let guard = crate::session::lock(session_meta_cache());
+        if let Some((cached_stamp, cached_meta)) = guard.get(&cache_key)
+            && cached_stamp == st
         {
-            while let Ok(Some(row)) = rows.next() {
-                if let Ok(data) = row.get::<_, String>(0)
-                    && let Ok(val) = serde_json::from_str::<Value>(&data)
-                {
-                    if let Some(m) = val
-                        .get("model")
-                        .and_then(format_opencode_model_value)
-                        .or_else(|| format_opencode_model_value(&val))
+            return cached_meta.clone();
+        }
+    }
+    let outcome = with_opencode_db(path, None, |entry| {
+        let mut meta = SessionMeta::default();
+        let v2_cols = cached_columns(entry, "session_v2").unwrap_or_default();
+        if v2_cols.contains("id") {
+            let model_col = if v2_cols.contains("model") {
+                "model"
+            } else {
+                "NULL"
+            };
+            let tok_in = if v2_cols.contains("tokens_input") {
+                "tokens_input"
+            } else {
+                "0"
+            };
+            let tok_out = if v2_cols.contains("tokens_output") {
+                "tokens_output"
+            } else {
+                "0"
+            };
+            let tok_reason = if v2_cols.contains("tokens_reasoning") {
+                "tokens_reasoning"
+            } else {
+                "0"
+            };
+            if let Ok((model_raw, tin, tout, treas)) = entry.conn.query_row(
+                &format!(
+                    "SELECT {model_col},{tok_in},{tok_out},{tok_reason} FROM session_v2 WHERE id=?1 LIMIT 1"
+                ),
+                [sid],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                    ))
+                },
+            ) {
+                if let Some(raw) = model_raw.as_deref() {
+                    meta.model = format_opencode_model(raw);
+                }
+                let sum = u64::try_from(tin.unwrap_or(0))
+                    .unwrap_or(0)
+                    .saturating_add(u64::try_from(tout.unwrap_or(0)).unwrap_or(0))
+                    .saturating_add(u64::try_from(treas.unwrap_or(0)).unwrap_or(0));
+                if sum > 0 {
+                    meta.tokens_used = Some(sum);
+                }
+                let msg_cols = cached_columns(entry, "session_message").unwrap_or_default();
+                if msg_cols.contains("session_id") && msg_cols.contains("data") {
+                    let order = if msg_cols.contains("seq") {
+                        "seq DESC, id DESC"
+                    } else if msg_cols.contains("time_created") {
+                        "time_created DESC, id DESC"
+                    } else {
+                        "id DESC"
+                    };
+                    let type_filter = if msg_cols.contains("type") {
+                        "AND type='assistant'"
+                    } else {
+                        ""
+                    };
+                    if let Ok(data) = entry.conn.query_row(
+                        &format!(
+                            "SELECT data FROM session_message WHERE session_id=?1 {type_filter} ORDER BY {order} LIMIT 1"
+                        ),
+                        [sid],
+                        |row| row.get::<_, String>(0),
+                    ) && let Ok(val) = serde_json::from_str::<Value>(&data)
+                        && let Some(model_val) = val.get("model")
                     {
-                        meta.model = Some(m);
+                        if let Some(m) = format_opencode_model_value(model_val) {
+                            meta.model = Some(m);
+                        }
+                        if let Some(variant) = model_val
+                            .get("variant")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"))
+                        {
+                            meta.effort = Some(variant.to_owned());
+                        }
                     }
-                    if let Some(variant) = val
-                        .get("variant")
-                        .or_else(|| val.pointer("/model/variant"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"))
+                }
+                return Ok(Some(meta));
+            }
+        }
+
+        let v1_msg_cols = cached_columns(entry, "message").unwrap_or_default();
+        if v1_msg_cols.contains("session_id") && v1_msg_cols.contains("data") {
+            let order = if v1_msg_cols.contains("time_created") {
+                "time_created DESC, id DESC"
+            } else {
+                "id DESC"
+            };
+            if let Ok(mut stmt) = entry.conn.prepare(&format!(
+                "SELECT data FROM message WHERE session_id=?1 ORDER BY {order} LIMIT 16"
+            )) && let Ok(mut rows) = stmt.query([sid])
+            {
+                while let Ok(Some(row)) = rows.next() {
+                    if let Ok(data) = row.get::<_, String>(0)
+                        && let Ok(val) = serde_json::from_str::<Value>(&data)
                     {
-                        meta.effort = Some(variant.to_owned());
-                    }
-                    if meta.model.is_some() {
-                        break;
+                        if let Some(m) = val
+                            .get("model")
+                            .and_then(format_opencode_model_value)
+                            .or_else(|| format_opencode_model_value(&val))
+                        {
+                            meta.model = Some(m);
+                        }
+                        if let Some(variant) = val
+                            .get("variant")
+                            .or_else(|| val.pointer("/model/variant"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"))
+                        {
+                            meta.effort = Some(variant.to_owned());
+                        }
+                        if meta.model.is_some() {
+                            break;
+                        }
                     }
                 }
             }
         }
+        Ok((meta.model.is_some() || meta.effort.is_some() || meta.tokens_used.is_some())
+            .then_some(meta))
+    })
+    .ok()
+    .flatten();
+
+    if let Some(st) = stamp
+        && read_db_stamp(path).as_ref() == Some(&st)
+    {
+        let mut guard = crate::session::lock(session_meta_cache());
+        if guard.len() >= META_CACHE_CAP && !guard.contains_key(&cache_key) {
+            guard.clear();
+        }
+        guard.insert(cache_key, (st, outcome.clone()));
     }
-    (meta.model.is_some() || meta.effort.is_some() || meta.tokens_used.is_some()).then_some(meta)
+    outcome
 }
 
 struct SessionQuery<'a> {
@@ -704,10 +908,13 @@ struct MessageSource {
     part_sql: Option<String>,
 }
 
-fn prepare_message_source(db: &Connection, kind: SessionSchema) -> rusqlite::Result<MessageSource> {
+fn prepare_message_source_cached(
+    entry: &mut CachedConn,
+    kind: SessionSchema,
+) -> rusqlite::Result<MessageSource> {
     match kind {
         SessionSchema::V2 => {
-            let schema = columns(db, "session_message")?;
+            let schema = cached_columns(entry, "session_message")?;
             needs(&schema, &["id", "session_id", "data"])?;
             let has_type = schema.contains("type");
             let has_time_created = schema.contains("time_created");
@@ -718,7 +925,7 @@ fn prepare_message_source(db: &Connection, kind: SessionSchema) -> rusqlite::Res
             } else {
                 "id"
             };
-            let parts = columns(db, "session_part")?;
+            let parts = cached_columns(entry, "session_part")?;
             let part_sql = if parts.is_empty() {
                 None
             } else {
@@ -743,9 +950,9 @@ fn prepare_message_source(db: &Connection, kind: SessionSchema) -> rusqlite::Res
             })
         }
         SessionSchema::V1 => {
-            let mut schema = columns(db, "message")?;
+            let mut schema = cached_columns(entry, "message")?;
             let msg_table = if schema.is_empty() {
-                schema = columns(db, "session_message")?;
+                schema = cached_columns(entry, "session_message")?;
                 "session_message"
             } else {
                 "message"
@@ -758,7 +965,7 @@ fn prepare_message_source(db: &Connection, kind: SessionSchema) -> rusqlite::Res
             } else {
                 "id"
             };
-            let parts = columns(db, "part")?;
+            let parts = cached_columns(entry, "part")?;
             let part_sql = if parts.is_empty() {
                 None
             } else {
@@ -841,291 +1048,289 @@ fn read_window(
         _ => (0, None),
     };
 
-    let mut db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    db.busy_timeout(Duration::from_millis(50))?;
-    db.set_limit(Limit::SQLITE_LIMIT_LENGTH, 1024 * 1024)?;
     let deadline = scan_now() + Duration::from_millis(200);
-    db.progress_handler(1000, Some(move || scan_now() >= deadline))?;
-    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN;")?;
-    let v2_schema = columns(&db, "session_v2")?;
-    let v1_schema = columns(&db, "session")?;
-    let has_v2 = v2_schema.contains("id") && v2_schema.contains("directory");
-    let has_v1 = v1_schema.contains("id") && v1_schema.contains("directory");
-    if !has_v2 && !has_v1 {
-        return Err(rusqlite::Error::InvalidQuery);
-    }
-    // Re-read the stamp once the first SELECT inside BEGIN; has pinned the SQLite read snapshot.
-    // Reuse cached checkpoints and update the cursor cache only when before == after.
-    let stamp_after = if stamp.is_some() {
-        read_db_stamp(path)
-    } else {
-        None
-    };
-    let stamp_stable = stamp.is_some() && stamp == stamp_after;
-    let (sql_offset, resume_hasher) = if stamp_stable {
-        (sql_offset, resume_hasher)
-    } else {
-        (0, None)
-    };
-    let mut batch = Batch {
-        sessions: Vec::new(),
-        truncated: false,
-        skipped: false,
-        bytes: 0,
-    };
-    let mut loaded: Vec<(Session, SessionSchema)> = Vec::new();
-    if has_v2 {
-        loaded.extend(query_sessions_from_table(
-            &db,
-            &SessionQuery {
-                table: "session_v2",
-                schema: &v2_schema,
-                kind: SessionSchema::V2,
-                id,
-                verify_end,
-                deadline,
-            },
-            &mut batch,
-        )?);
-    }
-    if has_v1 && (id.is_none() || loaded.is_empty()) {
-        let mut seen: BTreeSet<String> = loaded.iter().map(|(s, _)| s.id.clone()).collect();
-        let v1_rows = query_sessions_from_table(
-            &db,
-            &SessionQuery {
-                table: "session",
-                schema: &v1_schema,
-                kind: SessionSchema::V1,
-                id,
-                verify_end,
-                deadline,
-            },
-            &mut batch,
-        )?;
-        for (sess, kind) in v1_rows {
-            if seen.insert(sess.id.clone()) {
-                loaded.push((sess, kind));
+    with_opencode_db(path, Some(deadline), |entry| {
+        let v2_schema = cached_columns(entry, "session_v2")?;
+        let v1_schema = cached_columns(entry, "session")?;
+        let has_v2 = v2_schema.contains("id") && v2_schema.contains("directory");
+        let has_v1 = v1_schema.contains("id") && v1_schema.contains("directory");
+        if !has_v2 && !has_v1 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        // Re-read the stamp once the first SELECT inside BEGIN; has pinned the SQLite read snapshot.
+        // Reuse cached checkpoints and update the cursor cache only when before == after.
+        let stamp_after = if stamp.is_some() {
+            read_db_stamp(path)
+        } else {
+            None
+        };
+        let stamp_stable = stamp.is_some() && stamp == stamp_after;
+        let (sql_offset, resume_hasher) = if stamp_stable {
+            (sql_offset, resume_hasher)
+        } else {
+            (0, None)
+        };
+        let mut batch = Batch {
+            sessions: Vec::new(),
+            truncated: false,
+            skipped: false,
+            bytes: 0,
+        };
+        let mut loaded: Vec<(Session, SessionSchema)> = Vec::new();
+        if has_v2 {
+            loaded.extend(query_sessions_from_table(
+                &entry.conn,
+                &SessionQuery {
+                    table: "session_v2",
+                    schema: &v2_schema,
+                    kind: SessionSchema::V2,
+                    id,
+                    verify_end,
+                    deadline,
+                },
+                &mut batch,
+            )?);
+        }
+        if has_v1 && (id.is_none() || loaded.is_empty()) {
+            let mut seen: BTreeSet<String> = loaded.iter().map(|(s, _)| s.id.clone()).collect();
+            let v1_rows = query_sessions_from_table(
+                &entry.conn,
+                &SessionQuery {
+                    table: "session",
+                    schema: &v1_schema,
+                    kind: SessionSchema::V1,
+                    id,
+                    verify_end,
+                    deadline,
+                },
+                &mut batch,
+            )?;
+            for (sess, kind) in v1_rows {
+                if seen.insert(sess.id.clone()) {
+                    loaded.push((sess, kind));
+                }
             }
         }
-    }
-    if has_v2 && has_v1 && id.is_none() {
-        loaded.sort_by(|(a, _), (b, _)| b.modified.cmp(&a.modified).then_with(|| a.id.cmp(&b.id)));
-        if loaded.len() > MAX_SESSIONS {
-            batch.truncated = true;
-            loaded.truncate(MAX_SESSIONS);
-        }
-    }
-    let mut session_kinds: Vec<SessionSchema> = Vec::with_capacity(loaded.len());
-    for (sess, kind) in loaded {
-        batch.sessions.push(sess);
-        session_kinds.push(kind);
-    }
-    if messages && !batch.sessions.is_empty() {
-        let v1_source = session_kinds
-            .contains(&SessionSchema::V1)
-            .then(|| prepare_message_source(&db, SessionSchema::V1))
-            .transpose()?;
-        let v2_source = session_kinds
-            .contains(&SessionSchema::V2)
-            .then(|| prepare_message_source(&db, SessionSchema::V2))
-            .transpose()?;
-        let mut v1_part_stmt = v1_source
-            .as_ref()
-            .and_then(|src| src.part_sql.as_deref())
-            .map(|sql| db.prepare(sql))
-            .transpose()?;
-        let mut v2_part_stmt = v2_source
-            .as_ref()
-            .and_then(|src| src.part_sql.as_deref())
-            .map(|sql| db.prepare(sql))
-            .transpose()?;
-        let mut message_count = 0usize;
-        let mut part_count = 0usize;
-        let mut page_part_count = 0usize;
-        for (session, kind) in batch.sessions.iter_mut().zip(session_kinds) {
-            let (source, part_stmt) = match kind {
-                SessionSchema::V2 => (
-                    v2_source.as_ref().ok_or(rusqlite::Error::InvalidQuery)?,
-                    &mut v2_part_stmt,
-                ),
-                SessionSchema::V1 => (
-                    v1_source.as_ref().ok_or(rusqlite::Error::InvalidQuery)?,
-                    &mut v1_part_stmt,
-                ),
-            };
-            let table = source.msg_table;
-            let order = source.msg_order;
-            if id.is_some() {
-                session.message_count = u64::try_from(db.query_row(
-                    &format!("SELECT count(*) FROM {table} WHERE session_id=?1"),
-                    [&session.id],
-                    |row| row.get::<_, i64>(0),
-                )?)
-                .map_err(|_| rusqlite::Error::InvalidQuery)?;
-            }
-            let type_col = if source.has_type { "type" } else { "''" };
-            let time_col = if source.has_time_created {
-                "time_created"
-            } else {
-                "NULL"
-            };
-            let mut stmt = db.prepare(&format!(
-                "SELECT id,data,{type_col},{time_col} FROM {table} WHERE session_id=?1 ORDER BY {order} LIMIT ?2 OFFSET ?3"
-            ))?;
-            let total_rows = page_size.map_or(MAX_MESSAGES.saturating_add(1), |size| {
-                usize::try_from(
-                    offset
-                        .saturating_add(u64::try_from(size).unwrap_or(128))
-                        .max(verify_end.unwrap_or(0)),
-                )
-                .unwrap_or(usize::MAX)
+        if has_v2 && has_v1 && id.is_none() {
+            loaded.sort_by(|(a, _), (b, _)| {
+                b.modified.cmp(&a.modified).then_with(|| a.id.cmp(&b.id))
             });
-            let remaining_rows =
-                total_rows.saturating_sub(usize::try_from(sql_offset).unwrap_or(0));
-            let mut rows = stmt.query(rusqlite::params![
-                session.id,
-                i64::try_from(remaining_rows).map_err(|_| rusqlite::Error::InvalidQuery)?,
-                i64::try_from(sql_offset).map_err(|_| rusqlite::Error::InvalidQuery)?
-            ])?;
-            let mut digest = resume_hasher.clone().unwrap_or_default();
-            let initial_proof: [u8; 32] = digest.clone().finalize().into();
-            if sql_offset > 0 {
-                session.prefix_digest = initial_proof;
-                if verify_end == Some(sql_offset) {
-                    session.verified_end = Some(initial_proof);
-                }
+            if loaded.len() > MAX_SESSIONS {
+                batch.truncated = true;
+                loaded.truncate(MAX_SESSIONS);
             }
-            let mut position = sql_offset;
-            let mut recorded_checkpoints = Vec::new();
-            if id.is_some() {
-                recorded_checkpoints.push((position, digest.clone()));
-            }
-            while let Some(row) = rows.next()? {
-                if message_count
-                    >= if page_size.is_some() {
-                        MAX_PREFIX_ROWS
-                    } else {
-                        MAX_MESSAGES
-                    }
-                    || batch.bytes >= MAX_BYTES
-                    || scan_now() >= deadline
-                {
-                    batch.truncated = true;
-                    break;
-                }
-                message_count = message_count.saturating_add(1);
-                let message_id: String = row.get(0)?;
-                let data: String = row.get(1)?;
-                let msg_type: String = row.get::<_, Option<String>>(2)?.unwrap_or_default();
-                let time_created: Option<i64> = row.get(3)?;
-                batch.bytes = batch
-                    .bytes
-                    .saturating_add(data.len())
-                    .saturating_add(message_id.len());
-                digest.update(b"message");
-                hash_field(&mut digest, message_id.as_bytes());
-                if source.has_type {
-                    hash_field(&mut digest, msg_type.as_bytes());
-                }
-                if source.has_time_created {
-                    hash_field(&mut digest, &time_created.unwrap_or(0).to_le_bytes());
-                }
-                hash_field(&mut digest, data.as_bytes());
-                let Ok(mut value) = serde_json::from_str::<Value>(&data) else {
-                    batch.skipped = true;
-                    continue;
+        }
+        let mut session_kinds: Vec<SessionSchema> = Vec::with_capacity(loaded.len());
+        for (sess, kind) in loaded {
+            batch.sessions.push(sess);
+            session_kinds.push(kind);
+        }
+        if messages && !batch.sessions.is_empty() {
+            let v1_source = session_kinds
+                .contains(&SessionSchema::V1)
+                .then(|| prepare_message_source_cached(entry, SessionSchema::V1))
+                .transpose()?;
+            let v2_source = session_kinds
+                .contains(&SessionSchema::V2)
+                .then(|| prepare_message_source_cached(entry, SessionSchema::V2))
+                .transpose()?;
+            let db = &entry.conn;
+            let mut v1_part_stmt = v1_source
+                .as_ref()
+                .and_then(|src| src.part_sql.as_deref())
+                .map(|sql| db.prepare(sql))
+                .transpose()?;
+            let mut v2_part_stmt = v2_source
+                .as_ref()
+                .and_then(|src| src.part_sql.as_deref())
+                .map(|sql| db.prepare(sql))
+                .transpose()?;
+            let mut message_count = 0usize;
+            let mut part_count = 0usize;
+            let mut page_part_count = 0usize;
+            for (session, kind) in batch.sessions.iter_mut().zip(session_kinds) {
+                let (source, part_stmt) = match kind {
+                    SessionSchema::V2 => (
+                        v2_source.as_ref().ok_or(rusqlite::Error::InvalidQuery)?,
+                        &mut v2_part_stmt,
+                    ),
+                    SessionSchema::V1 => (
+                        v1_source.as_ref().ok_or(rusqlite::Error::InvalidQuery)?,
+                        &mut v1_part_stmt,
+                    ),
                 };
-                let Some(object) = value.as_object_mut() else {
-                    batch.skipped = true;
-                    continue;
+                let table = source.msg_table;
+                let order = source.msg_order;
+                if id.is_some() {
+                    session.message_count = u64::try_from(db.query_row(
+                        &format!("SELECT count(*) FROM {table} WHERE session_id=?1"),
+                        [&session.id],
+                        |row| row.get::<_, i64>(0),
+                    )?)
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                }
+                let type_col = if source.has_type { "type" } else { "''" };
+                let time_col = if source.has_time_created {
+                    "time_created"
+                } else {
+                    "NULL"
                 };
-                object.insert("id".into(), Value::String(message_id.clone()));
-                if source.has_type && !msg_type.is_empty() && !object.contains_key("role") {
-                    object.insert("role".into(), Value::String(msg_type));
-                }
-                if let Some(ts) = time_created.filter(|&n| n > 0)
-                    && !object.contains_key("time")
-                {
-                    let mut time_obj = serde_json::Map::new();
-                    time_obj.insert("created".into(), Value::from(ts));
-                    object.insert("time".into(), Value::Object(time_obj));
-                }
-                if let Some(stmt) = part_stmt {
-                    let mut rows = stmt.query(rusqlite::params![
-                        message_id,
-                        i64::try_from(MAX_PARTS.saturating_add(1)).unwrap_or(4097)
-                    ])?;
-                    let mut parts = Vec::new();
-                    while let Some(row) = rows.next()? {
-                        let visible = position >= offset
-                            && page_size.is_none_or(|size| {
-                                position < offset.saturating_add(u64::try_from(size).unwrap_or(128))
-                            });
-                        if parts.len() >= MAX_PARTS
-                            || part_count
-                                >= if page_size.is_some() {
-                                    MAX_PREFIX_ROWS
-                                } else {
-                                    MAX_PARTS
-                                }
-                            || (visible && page_part_count >= MAX_PARTS)
-                            || batch.bytes >= MAX_BYTES
-                            || scan_now() >= deadline
-                        {
-                            batch.truncated = true;
-                            break;
-                        }
-                        part_count = part_count.saturating_add(1);
-                        if visible {
-                            page_part_count = page_part_count.saturating_add(1);
-                        }
-                        let data: String = row.get(0)?;
-                        batch.bytes = batch.bytes.saturating_add(data.len());
-                        digest.update(b"part");
-                        hash_field(&mut digest, data.as_bytes());
-                        match serde_json::from_str::<Value>(&data) {
-                            Ok(part) => parts.push(part),
-                            Err(_) => batch.skipped = true,
-                        }
-                    }
-                    if kind == SessionSchema::V1 || !parts.is_empty() {
-                        object.insert("parts".into(), Value::Array(parts));
+                let mut stmt = db.prepare(&format!(
+                    "SELECT id,data,{type_col},{time_col} FROM {table} WHERE session_id=?1 ORDER BY {order} LIMIT ?2 OFFSET ?3"
+                ))?;
+                let total_rows = page_size.map_or(MAX_MESSAGES.saturating_add(1), |size| {
+                    usize::try_from(
+                        offset
+                            .saturating_add(u64::try_from(size).unwrap_or(128))
+                            .max(verify_end.unwrap_or(0)),
+                    )
+                    .unwrap_or(usize::MAX)
+                });
+                let remaining_rows =
+                    total_rows.saturating_sub(usize::try_from(sql_offset).unwrap_or(0));
+                let mut rows = stmt.query(rusqlite::params![
+                    session.id,
+                    i64::try_from(remaining_rows).map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    i64::try_from(sql_offset).map_err(|_| rusqlite::Error::InvalidQuery)?
+                ])?;
+                let mut digest = resume_hasher.clone().unwrap_or_default();
+                let initial_proof: [u8; 32] = digest.clone().finalize().into();
+                if sql_offset > 0 {
+                    session.prefix_digest = initial_proof;
+                    if verify_end == Some(sql_offset) {
+                        session.verified_end = Some(initial_proof);
                     }
                 }
-                position = position.saturating_add(1);
-                let proof: [u8; 32] = digest.clone().finalize().into();
+                let mut position = sql_offset;
+                let mut recorded_checkpoints = Vec::new();
                 if id.is_some() {
                     recorded_checkpoints.push((position, digest.clone()));
                 }
-                if position <= offset {
-                    session.prefix_digest = proof;
-                } else if page_size.is_none_or(|size| {
-                    position <= offset.saturating_add(u64::try_from(size).unwrap_or(128))
-                }) {
-                    session.messages.push(value);
-                    session.message_digests.push(proof);
+                while let Some(row) = rows.next()? {
+                    if message_count
+                        >= if page_size.is_some() {
+                            MAX_PREFIX_ROWS
+                        } else {
+                            MAX_MESSAGES
+                        }
+                        || batch.bytes >= MAX_BYTES
+                        || scan_now() >= deadline
+                    {
+                        batch.truncated = true;
+                        break;
+                    }
+                    message_count = message_count.saturating_add(1);
+                    let message_id: String = row.get(0)?;
+                    let data: String = row.get(1)?;
+                    let msg_type: String = row.get::<_, Option<String>>(2)?.unwrap_or_default();
+                    let time_created: Option<i64> = row.get(3)?;
+                    batch.bytes = batch
+                        .bytes
+                        .saturating_add(data.len())
+                        .saturating_add(message_id.len());
+                    digest.update(b"message");
+                    hash_field(&mut digest, message_id.as_bytes());
+                    if source.has_type {
+                        hash_field(&mut digest, msg_type.as_bytes());
+                    }
+                    if source.has_time_created {
+                        hash_field(&mut digest, &time_created.unwrap_or(0).to_le_bytes());
+                    }
+                    hash_field(&mut digest, data.as_bytes());
+                    let Ok(mut value) = serde_json::from_str::<Value>(&data) else {
+                        batch.skipped = true;
+                        continue;
+                    };
+                    let Some(object) = value.as_object_mut() else {
+                        batch.skipped = true;
+                        continue;
+                    };
+                    object.insert("id".into(), Value::String(message_id.clone()));
+                    if source.has_type && !msg_type.is_empty() && !object.contains_key("role") {
+                        object.insert("role".into(), Value::String(msg_type));
+                    }
+                    if let Some(ts) = time_created.filter(|&n| n > 0)
+                        && !object.contains_key("time")
+                    {
+                        let mut time_obj = serde_json::Map::new();
+                        time_obj.insert("created".into(), Value::from(ts));
+                        object.insert("time".into(), Value::Object(time_obj));
+                    }
+                    if let Some(stmt) = part_stmt {
+                        let mut rows = stmt.query(rusqlite::params![
+                            message_id,
+                            i64::try_from(MAX_PARTS.saturating_add(1)).unwrap_or(4097)
+                        ])?;
+                        let mut parts = Vec::new();
+                        while let Some(row) = rows.next()? {
+                            let visible = position >= offset
+                                && page_size.is_none_or(|size| {
+                                    position
+                                        < offset.saturating_add(u64::try_from(size).unwrap_or(128))
+                                });
+                            if parts.len() >= MAX_PARTS
+                                || part_count
+                                    >= if page_size.is_some() {
+                                        MAX_PREFIX_ROWS
+                                    } else {
+                                        MAX_PARTS
+                                    }
+                                || (visible && page_part_count >= MAX_PARTS)
+                                || batch.bytes >= MAX_BYTES
+                                || scan_now() >= deadline
+                            {
+                                batch.truncated = true;
+                                break;
+                            }
+                            part_count = part_count.saturating_add(1);
+                            if visible {
+                                page_part_count = page_part_count.saturating_add(1);
+                            }
+                            let data: String = row.get(0)?;
+                            batch.bytes = batch.bytes.saturating_add(data.len());
+                            digest.update(b"part");
+                            hash_field(&mut digest, data.as_bytes());
+                            match serde_json::from_str::<Value>(&data) {
+                                Ok(part) => parts.push(part),
+                                Err(_) => batch.skipped = true,
+                            }
+                        }
+                        if kind == SessionSchema::V1 || !parts.is_empty() {
+                            object.insert("parts".into(), Value::Array(parts));
+                        }
+                    }
+                    position = position.saturating_add(1);
+                    let proof: [u8; 32] = digest.clone().finalize().into();
+                    if id.is_some() {
+                        recorded_checkpoints.push((position, digest.clone()));
+                    }
+                    if position <= offset {
+                        session.prefix_digest = proof;
+                    } else if page_size.is_none_or(|size| {
+                        position <= offset.saturating_add(u64::try_from(size).unwrap_or(128))
+                    }) {
+                        session.messages.push(value);
+                        session.message_digests.push(proof);
+                    }
+                    if verify_end == Some(position) {
+                        session.verified_end = Some(proof);
+                    }
                 }
-                if verify_end == Some(position) {
-                    session.verified_end = Some(proof);
+                batch.truncated |= batch.bytes > MAX_BYTES || scan_now() >= deadline;
+                if let (Some(sid), Some(stamp)) = (id, stamp.as_ref())
+                    && stamp_stable
+                    && !batch.truncated
+                    && !batch.skipped
+                    && page_size.is_some()
+                    && session.id == sid
+                {
+                    store_cursor(path, sid, stamp.clone(), session, recorded_checkpoints);
                 }
-            }
-            batch.truncated |= batch.bytes > MAX_BYTES || scan_now() >= deadline;
-            if let (Some(sid), Some(stamp)) = (id, stamp.as_ref())
-                && stamp_stable
-                && !batch.truncated
-                && !batch.skipped
-                && page_size.is_some()
-                && session.id == sid
-            {
-                store_cursor(path, sid, stamp.clone(), session, recorded_checkpoints);
             }
         }
-    }
-    batch.truncated |= batch.bytes > MAX_BYTES || scan_now() >= deadline;
-    Ok(batch)
+        batch.truncated |= batch.bytes > MAX_BYTES || scan_now() >= deadline;
+        Ok(batch)
+    })
 }
 
 fn hash_field(digest: &mut Sha256, bytes: &[u8]) {

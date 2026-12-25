@@ -126,6 +126,8 @@ pub enum ResolvedIconSource {
 type IconProbeKey = (PathBuf, bool);
 type IconProbeEntry = (Option<SystemTime>, ProbedIconSource);
 
+const MAX_DETECTED_ICON_CACHE_ENTRIES: usize = 512;
+
 static DETECTED_ICON_CACHE: LazyLock<Mutex<BTreeMap<IconProbeKey, IconProbeEntry>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
@@ -800,6 +802,9 @@ pub fn probe_project_icon_source(repo_path: &Path, is_git: bool) -> ProbedIconSo
         ProbedIconSource::None
     };
     if let Ok(mut cache) = DETECTED_ICON_CACHE.lock() {
+        if cache.len() >= MAX_DETECTED_ICON_CACHE_ENTRIES && !cache.contains_key(&key) {
+            cache.clear();
+        }
         cache.insert(key, (mtime, outcome.clone()));
     }
     outcome
@@ -964,5 +969,18 @@ mod tests {
             Some(ResolvedIconSource::RemoteUrl(avatar.1.into()))
         );
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn detected_icon_cache_is_bounded_at_512_entries() {
+        for i in 0..560 {
+            let p = PathBuf::from(format!("/nonexistent/krill-icon-cap-test-{i}"));
+            assert_eq!(probe_project_icon_source(&p, false), ProbedIconSource::None);
+        }
+        let len = DETECTED_ICON_CACHE.lock().unwrap().len();
+        assert!(
+            len <= MAX_DETECTED_ICON_CACHE_ENTRIES,
+            "expected cache len <= {MAX_DETECTED_ICON_CACHE_ENTRIES}, got {len}"
+        );
     }
 }

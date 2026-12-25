@@ -204,66 +204,76 @@ pub(super) fn read(snapshot: &ChatPollSnapshot, context: &Context) -> io::Result
         }
         return Ok(state);
     }
-    if snapshot.bound
-        && same_provider(&snapshot.agent, agent)
-        && let Ok(mut file) = fs::File::open(&snapshot.transcript_path)
-    {
-        let stamp = file_stamp(&file);
-        let cached_entry = {
-            let guard = crate::session::lock(status_cache());
-            guard.get(&cache_key).cloned()
-        };
-        if let Some(ref entry) = cached_entry
-            && entry.at.elapsed() < CACHE_TTL
-            && entry.stamp == stamp
-        {
-            return Ok(entry.value.clone());
-        }
-        let len = file.metadata()?.len();
-        let file_prefix = prefix_hash(&mut file)?;
-        let read_end = if let Some(entry) = cached_entry
-            && entry.at.elapsed() < CACHE_TTL
-            && entry.read_end > 0
-            && len >= entry.read_end
-            && len.saturating_sub(entry.read_end) <= MAX_BYTES
-            && entry.prefix_hash == file_prefix
-        {
-            state = entry.value;
-            file.seek(SeekFrom::Start(entry.read_end))?;
-            let mut delta = Vec::new();
-            file.take(MAX_BYTES).read_to_end(&mut delta)?;
-            observe_chunk(&delta, false, &mut state);
-            complete_line_end(entry.read_end, &delta)
-        } else {
-            let start = len.saturating_sub(MAX_BYTES);
-            file.seek(SeekFrom::Start(start))?;
-            let mut bytes = Vec::new();
-            file.take(MAX_BYTES).read_to_end(&mut bytes)?;
-            observe_chunk(&bytes, start > 0, &mut state);
-            complete_line_end(start, &bytes)
-        };
-        let mut guard = crate::session::lock(status_cache());
-        if guard.len() >= CACHE_CAP {
-            guard.retain(|_, v| v.at.elapsed() < CACHE_TTL);
-            if guard.len() >= CACHE_CAP
-                && let Some(oldest_key) = guard
-                    .iter()
-                    .min_by_key(|(_, v)| v.at)
-                    .map(|(k, _)| k.clone())
+    if snapshot.bound && same_provider(&snapshot.agent, agent) {
+        let meta_stamp = fs::metadata(&snapshot.transcript_path)
+            .ok()
+            .map(|meta| (meta.modified().ok(), meta.len()));
+        if meta_stamp.is_some() {
+            let cached_entry = {
+                let guard = crate::session::lock(status_cache());
+                guard.get(&cache_key).cloned()
+            };
+            if let Some(ref entry) = cached_entry
+                && entry.at.elapsed() < CACHE_TTL
+                && entry.stamp == meta_stamp
             {
-                guard.remove(&oldest_key);
+                return Ok(entry.value.clone());
+            }
+            if let Ok(mut file) = fs::File::open(&snapshot.transcript_path) {
+                let stamp = file_stamp(&file);
+                if let Some(ref entry) = cached_entry
+                    && entry.at.elapsed() < CACHE_TTL
+                    && entry.stamp == stamp
+                {
+                    return Ok(entry.value.clone());
+                }
+                let len = file.metadata()?.len();
+                let file_prefix = prefix_hash(&mut file)?;
+                let read_end = if let Some(entry) = cached_entry
+                    && entry.at.elapsed() < CACHE_TTL
+                    && entry.read_end > 0
+                    && len >= entry.read_end
+                    && len.saturating_sub(entry.read_end) <= MAX_BYTES
+                    && entry.prefix_hash == file_prefix
+                {
+                    state = entry.value;
+                    file.seek(SeekFrom::Start(entry.read_end))?;
+                    let mut delta = Vec::new();
+                    file.take(MAX_BYTES).read_to_end(&mut delta)?;
+                    observe_chunk(&delta, false, &mut state);
+                    complete_line_end(entry.read_end, &delta)
+                } else {
+                    let start = len.saturating_sub(MAX_BYTES);
+                    file.seek(SeekFrom::Start(start))?;
+                    let mut bytes = Vec::new();
+                    file.take(MAX_BYTES).read_to_end(&mut bytes)?;
+                    observe_chunk(&bytes, start > 0, &mut state);
+                    complete_line_end(start, &bytes)
+                };
+                let mut guard = crate::session::lock(status_cache());
+                if guard.len() >= CACHE_CAP {
+                    guard.retain(|_, v| v.at.elapsed() < CACHE_TTL);
+                    if guard.len() >= CACHE_CAP
+                        && let Some(oldest_key) = guard
+                            .iter()
+                            .min_by_key(|(_, v)| v.at)
+                            .map(|(k, _)| k.clone())
+                    {
+                        guard.remove(&oldest_key);
+                    }
+                }
+                guard.insert(
+                    cache_key,
+                    CachedStatus {
+                        stamp,
+                        read_end,
+                        prefix_hash: file_prefix,
+                        at: Instant::now(),
+                        value: state.clone(),
+                    },
+                );
             }
         }
-        guard.insert(
-            cache_key,
-            CachedStatus {
-                stamp,
-                read_end,
-                prefix_hash: file_prefix,
-                at: Instant::now(),
-                value: state.clone(),
-            },
-        );
     }
     Ok(state)
 }

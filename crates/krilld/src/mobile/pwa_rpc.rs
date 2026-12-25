@@ -899,6 +899,31 @@ pub(super) struct Backend {
     pending_models: Arc<Mutex<HashMap<SessionId, composer::PendingModelChange>>>,
     pending_model_workers: Arc<Mutex<std::collections::HashSet<SessionId>>>,
     pending_model_seq: Arc<AtomicU64>,
+    bots_hub_cache: Mutex<HashMap<HubBundleKey, CachedBotBundle>>,
+    bots_workspace_cache: Mutex<HashMap<WorkspaceBundleKey, CachedBotBundle>>,
+}
+
+type HubBundleKey = (usize, bool);
+type WorkspaceBundleKey = (String, bool, bool, bool, bool);
+type BotChatDecor = (krill_proto::bots::BotId, bool, Option<JournalChatLiveDecor>);
+
+#[derive(Clone, Copy)]
+enum PrecomputedBotDecor<'a> {
+    Compute,
+    Ready(Option<&'a BotChatDecor>),
+}
+
+struct CachedBotBundle {
+    rev: u64,
+    etag: String,
+    ok_json: Arc<String>,
+    unchanged_json: Arc<String>,
+    next_snooze_ms: Option<u64>,
+}
+
+enum RpcResponse {
+    Value(Value),
+    PreSerializedOk(Arc<String>),
 }
 type FileStamp = Option<crate::agent::control::cache::Stamp>;
 type SnapshotDependencies = (Vec<PathBuf>, Vec<FileStamp>);
@@ -2089,6 +2114,7 @@ fn collect_bot_chat_notes(
     registry: &Registry,
     session_id: SessionId,
     cleared_at_ms: Option<u64>,
+    known_meta: Option<(&krill_proto::bots::BotId, bool, u64)>,
 ) -> Option<Vec<Value>> {
     const BOT_NOTES_TTL: Duration = Duration::from_secs(15);
     const BOT_NOTES_CAP: usize = 64;
@@ -2098,13 +2124,19 @@ fn collect_bot_chat_notes(
     static CACHE: std::sync::OnceLock<BotNotesCache> = std::sync::OnceLock::new();
 
     let mgr = registry.bots_if_configured()?;
-    let bot_id = mgr.bot_id_for_session_in(registry, session_id)?;
-    let sessions = mgr
-        .runtime()
-        .list_sessions_for_store(mgr.store(), registry, Some(&bot_id));
-    let sess_rec = sessions.iter().find(|s| s.session_id == session_id);
-    let is_home = sess_rec.is_none_or(|s| s.kind == krill_proto::bots::BotSessionKind::Home);
-    let created_at_ms = sess_rec.map_or(0, |s| s.created_at_ms);
+    let (bot_id, is_home, created_at_ms) = if let Some((bid, home, created)) = known_meta {
+        (bid.clone(), home, created)
+    } else if let Some(meta) = mgr.runtime().binding_meta_for_notes(session_id) {
+        meta
+    } else {
+        let bot_id = mgr.bot_id_for_session_in(registry, session_id)?;
+        let sess_rec = mgr.journal().get_session(session_id).ok().flatten();
+        let is_home = sess_rec
+            .as_ref()
+            .is_none_or(|s| s.kind == krill_proto::bots::BotSessionKind::Home);
+        let created_at_ms = sess_rec.map_or(0, |s| s.created_at_ms);
+        (bot_id, is_home, created_at_ms)
+    };
     let since = created_at_ms.max(cleared_at_ms.map_or(0, |ms| ms.saturating_add(1)));
 
     let (db_path, total_changes) = mgr.items().cache_stamp();
@@ -2134,77 +2166,73 @@ fn collect_bot_chat_notes(
     }
 
     let mut notes: Vec<(u64, Value)> = Vec::new();
-    let items = mgr
+    let event_rows = mgr
         .items()
-        .list_items(Some(&bot_id), None, true, true, unix_ms())
+        .list_item_events_since(&bot_id, since, 200)
         .unwrap_or_default();
-    for item in &items {
-        for event in &item.events {
-            use krill_proto::bots::{BotItemActor, BotItemEventKind, BotItemStatus};
-            if event.created_at_ms < since {
-                continue;
-            }
-            let (actor_kind, ev_session) = match &event.actor {
-                BotItemActor::Owner { .. } => ("owner", None),
-                BotItemActor::Bot {
-                    session_id: sid, ..
-                } => ("bot", *sid),
-                BotItemActor::System { .. } => ("bot", None),
-            };
-            if !is_home && ev_session != Some(session_id) {
-                continue;
-            }
-            let (action, to_status, detail) = match event.kind {
-                BotItemEventKind::Made => ("made", None, String::new()),
-                BotItemEventKind::Edited => ("edited", None, String::new()),
-                BotItemEventKind::Commented => (
-                    "commented",
-                    None,
-                    event.text.split_whitespace().collect::<Vec<_>>().join(" "),
-                ),
-                BotItemEventKind::Linked => (
-                    "linked",
-                    None,
-                    event
-                        .text
-                        .split_once(':')
-                        .map_or(event.text.as_str(), |(_, target)| target)
-                        .to_owned(),
-                ),
-                BotItemEventKind::Status => {
-                    let to = event
-                        .text
-                        .rsplit("-> ")
-                        .next()
-                        .unwrap_or_default()
-                        .split(':')
-                        .next()
-                        .unwrap_or_default()
-                        .trim();
-                    let Some(status) = BotItemStatus::ALL.into_iter().find(|s| s.as_str() == to)
-                    else {
-                        continue;
-                    };
-                    ("status", Some(status.as_str()), String::new())
-                }
-                BotItemEventKind::Snoozed | BotItemEventKind::Unsnoozed => continue,
-            };
-            notes.push((
-                event.created_at_ms,
-                json!({
-                    "id": format!("item:{}:{}", item.uid, event.id),
-                    "kind": "item",
-                    "at_ms": event.created_at_ms,
-                    "actor": actor_kind,
-                    "action": action,
-                    "status": to_status.unwrap_or_else(|| item.status.as_str()),
-                    "item_uid": item.uid,
-                    "item_number": item.number,
-                    "title": item.title,
-                    "detail": detail,
-                }),
-            ));
+    for row in &event_rows {
+        use krill_proto::bots::{BotItemActor, BotItemEventKind, BotItemStatus};
+        if row.created_at_ms < since {
+            continue;
         }
+        let (actor_kind, ev_session) = match &row.actor {
+            BotItemActor::Owner { .. } => ("owner", None),
+            BotItemActor::Bot {
+                session_id: sid, ..
+            } => ("bot", *sid),
+            BotItemActor::System { .. } => ("bot", None),
+        };
+        if !is_home && ev_session != Some(session_id) {
+            continue;
+        }
+        let (action, to_status, detail) = match row.event_kind {
+            BotItemEventKind::Made => ("made", None, String::new()),
+            BotItemEventKind::Edited => ("edited", None, String::new()),
+            BotItemEventKind::Commented => (
+                "commented",
+                None,
+                row.text.split_whitespace().collect::<Vec<_>>().join(" "),
+            ),
+            BotItemEventKind::Linked => (
+                "linked",
+                None,
+                row.text
+                    .split_once(':')
+                    .map_or(row.text.as_str(), |(_, target)| target)
+                    .to_owned(),
+            ),
+            BotItemEventKind::Status => {
+                let to = row
+                    .text
+                    .rsplit("-> ")
+                    .next()
+                    .unwrap_or_default()
+                    .split(':')
+                    .next()
+                    .unwrap_or_default()
+                    .trim();
+                let Some(status) = BotItemStatus::ALL.into_iter().find(|s| s.as_str() == to) else {
+                    continue;
+                };
+                ("status", Some(status.as_str()), String::new())
+            }
+            BotItemEventKind::Snoozed | BotItemEventKind::Unsnoozed => continue,
+        };
+        notes.push((
+            row.created_at_ms,
+            json!({
+                "id": format!("item:{}:{}", row.item_uid, row.event_id),
+                "kind": "item",
+                "at_ms": row.created_at_ms,
+                "actor": actor_kind,
+                "action": action,
+                "status": to_status.unwrap_or_else(|| row.item_status.as_str()),
+                "item_uid": row.item_uid,
+                "item_number": row.item_number,
+                "title": row.item_title,
+                "detail": detail,
+            }),
+        ));
     }
 
     if let Ok(entries) = mgr.store().get_memory_history(&bot_id, Some(40)) {
@@ -2380,19 +2408,26 @@ impl JournalChatLiveDecor {
     }
 }
 
+#[derive(Clone, Copy)]
+enum KnownJournal<'a> {
+    Loaded(Option<&'a crate::bots::journal::JournalSessionRecord>),
+}
+
 fn collect_bot_chat_decor(
     registry: &Registry,
     session_id: SessionId,
+    known_journal: KnownJournal<'_>,
 ) -> Option<(krill_proto::bots::BotId, bool, Option<JournalChatLiveDecor>)> {
     let mgr = registry.bots_if_configured()?;
-    let bid = mgr.bot_id_for_session_in(registry, session_id)?;
-    let is_home =
-        mgr.runtime().session_kind(session_id) == Some(krill_proto::bots::BotSessionKind::Home);
-    let journal_meta = mgr
-        .journal()
-        .get_session(session_id)
-        .ok()
-        .flatten()
+    let KnownJournal::Loaded(loaded_rec) = known_journal;
+    let bid = if let Some(rec) = loaded_rec {
+        rec.bot_id.clone()
+    } else {
+        mgr.bot_id_for_session_in(registry, session_id)?
+    };
+    let is_home = loaded_rec.is_some_and(|rec| rec.kind == krill_proto::bots::BotSessionKind::Home)
+        || mgr.runtime().session_kind(session_id) == Some(krill_proto::bots::BotSessionKind::Home);
+    let journal_meta = loaded_rec
         .filter(|rec| rec.lifecycle != krill_proto::bots::BotSessionLifecycle::Closed)
         .map(|rec| {
             let live_driver = mgr.structured().driver(session_id);
@@ -2431,7 +2466,7 @@ fn collect_bot_chat_decor(
             JournalChatLiveDecor {
                 engine_mode: rec.engine_mode,
                 lifecycle,
-                provider: rec.provider,
+                provider: rec.provider.clone(),
                 working,
                 runtime_fence: rec.runtime_fence,
                 streaming_text: stream.as_ref().map_or_else(String::new, |s| s.text.clone()),
@@ -2444,18 +2479,36 @@ fn collect_bot_chat_decor(
     Some((bid, is_home, journal_meta))
 }
 
-fn decorate_chat_page(
+fn decorate_chat_page_with(
     registry: &Registry,
     session_id: SessionId,
     value: &mut Value,
     include_bot_notes: bool,
+    known_journal: Option<&crate::bots::journal::JournalSessionRecord>,
+    precomputed_decor: PrecomputedBotDecor<'_>,
 ) {
     let cleared_at_ms = registry.chat_cleared_at_ms(session_id);
     let state_str = agent_state_label(registry.session_agent_state(session_id));
-    let bot_info = collect_bot_chat_decor(registry, session_id);
-    let has_journal = bot_info.as_ref().is_some_and(|(_, _, jm)| jm.is_some());
-    let bot_notes =
-        include_bot_notes.then(|| collect_bot_chat_notes(registry, session_id, cleared_at_ms));
+    let owned_decor;
+    let bot_info: Option<&BotChatDecor> = match precomputed_decor {
+        PrecomputedBotDecor::Compute => {
+            owned_decor =
+                collect_bot_chat_decor(registry, session_id, KnownJournal::Loaded(known_journal));
+            owned_decor.as_ref()
+        }
+        PrecomputedBotDecor::Ready(decor) => decor,
+    };
+    let has_journal = bot_info.is_some_and(|(_, _, jm)| jm.is_some());
+    let bot_notes = include_bot_notes.then(|| {
+        let known_meta = known_journal.map(|rec| {
+            (
+                &rec.bot_id,
+                rec.kind == krill_proto::bots::BotSessionKind::Home,
+                rec.created_at_ms,
+            )
+        });
+        collect_bot_chat_notes(registry, session_id, cleared_at_ms, known_meta)
+    });
     if let Some(object) = value.as_object_mut() {
         object.insert("session_state".into(), state_str.into());
         // Inject `cleared_at_ms` ONLY for legacy PTY sessions (`journal_meta.is_none()`):
@@ -2465,9 +2518,9 @@ fn decorate_chat_page(
         if !has_journal && let Some(ms) = cleared_at_ms {
             object.insert("cleared_at_ms".into(), ms.into());
         }
-        if let Some((ref bid, is_home, ref journal_meta)) = bot_info {
+        if let Some((bid, is_home, journal_meta)) = bot_info {
             object.insert("bot_id".into(), bid.as_str().into());
-            if is_home {
+            if *is_home {
                 object.insert("is_bot_home".into(), Value::Bool(true));
             }
             if let Some(jm) = journal_meta {
@@ -2693,6 +2746,8 @@ impl Backend {
             pending_models: Arc::default(),
             pending_model_workers: Arc::default(),
             pending_model_seq: Arc::default(),
+            bots_hub_cache: Mutex::default(),
+            bots_workspace_cache: Mutex::default(),
         }
     }
     fn voice_service(&self) -> Arc<crate::voice::VoiceService> {
@@ -2731,12 +2786,25 @@ impl Backend {
                 return Err(invalid());
             }
             let action: Action = serde_json::from_str(request).map_err(|_| invalid())?;
-            self.handle(action)
+            self.handle_raw(action)
         })();
-        let value = match result {
-            Ok(data) => json!({"ok":true,"data":data}),
+        let out = match result {
+            Ok(RpcResponse::PreSerializedOk(json)) => {
+                if json.len() < ipc::MAX_FRAME.saturating_sub(32) {
+                    (*json).clone()
+                } else {
+                    "{\"ok\":false,\"error\":\"response unavailable\"}".into()
+                }
+            }
+            Ok(RpcResponse::Value(data)) => {
+                let value = json!({"ok":true,"data":data});
+                serde_json::to_string(&value)
+                    .ok()
+                    .filter(|text| text.len() < ipc::MAX_FRAME.saturating_sub(32))
+                    .unwrap_or_else(|| "{\"ok\":false,\"error\":\"response unavailable\"}".into())
+            }
             Err(e) => {
-                if let Some(refused) = e
+                let value = if let Some(refused) = e
                     .get_ref()
                     .and_then(|inner| inner.downcast_ref::<BotRefusedIoError>())
                 {
@@ -2747,15 +2815,40 @@ impl Backend {
                     })
                 } else {
                     json!({"ok":false,"error":sanitize_mobile_rpc_error(&e)})
-                }
+                };
+                serde_json::to_string(&value)
+                    .ok()
+                    .filter(|text| text.len() < ipc::MAX_FRAME.saturating_sub(32))
+                    .unwrap_or_else(|| "{\"ok\":false,\"error\":\"response unavailable\"}".into())
             }
         };
-        let out = serde_json::to_string(&value)
-            .ok()
-            .filter(|text| text.len() < ipc::MAX_FRAME.saturating_sub(32))
-            .unwrap_or_else(|| "{\"ok\":false,\"error\":\"response unavailable\"}".into());
         crate::alloc::purge();
         out
+    }
+    fn handle_raw(&self, action: Action) -> io::Result<RpcResponse> {
+        match action {
+            Action::BotsHub {
+                limit,
+                capabilities,
+                since,
+            } => self.handle_bots_hub_raw(limit, &capabilities, since.as_deref()),
+            Action::BotsWorkspace {
+                bot_id,
+                include_closed,
+                include_snoozed,
+                include_rail,
+                capabilities,
+                since,
+            } => self.handle_bots_workspace_raw(
+                &bot_id,
+                include_closed,
+                include_snoozed,
+                include_rail,
+                &capabilities,
+                since.as_deref(),
+            ),
+            other => self.handle(other).map(RpcResponse::Value),
+        }
     }
     fn handle(&self, action: Action) -> io::Result<Value> {
         match action {
@@ -3347,30 +3440,37 @@ impl Backend {
             } => {
                 let registry = self.registry.upgrade().ok_or_else(invalid)?;
                 let sid = SessionId(session);
-                let is_bot_session = registry
-                    .bots_if_configured()
-                    .and_then(|mgr| mgr.bot_id_for_session_in(&registry, sid))
-                    .is_some();
                 if latest {
-                    let (snapshot, start) = if let Some(journal_page) =
-                        registry.chat_latest_page_journal(sid, end_offset)
+                    let (snapshot, start, journal_rec) = if let Some((snap, start, rec)) =
+                        registry.chat_latest_page_journal_with_session(sid, end_offset)
                     {
-                        journal_page
+                        (snap, start, Some(rec))
                     } else {
                         let resolved = registry.resolve_chat_transcript(sid);
                         if crate::bots::journal::is_bot_chat_journal_session_id(
                             &resolved.session_id,
-                        ) && let Some(page) = registry.bots_if_configured().and_then(|bots| {
-                            bots.journal()
-                                .latest_items_page(sid, end_offset)
-                                .ok()
-                                .flatten()
-                        }) {
-                            page
+                        ) && let Some((snap, start, rec)) =
+                            registry.bots_if_configured().and_then(|bots| {
+                                let rec = bots.journal().get_session(sid).ok().flatten()?;
+                                let (snap, start) = bots
+                                    .journal()
+                                    .latest_items_page_for_session(&rec, end_offset)
+                                    .ok()?;
+                                Some((snap, start, rec))
+                            })
+                        {
+                            (snap, start, Some(rec))
                         } else {
-                            crate::agent_history::chat::latest_page(resolved, end_offset)?
+                            let (snap, start) =
+                                crate::agent_history::chat::latest_page(resolved, end_offset)?;
+                            (snap, start, None)
                         }
                     };
+                    let is_bot_session = journal_rec.is_some()
+                        || registry
+                            .bots_if_configured()
+                            .and_then(|mgr| mgr.bot_id_for_session_in(&registry, sid))
+                            .is_some();
                     let next_offset = snapshot.next_offset;
                     let mut value = chat_page_value_for(snapshot, start, is_bot_session)?;
                     if let Some(object) = value.as_object_mut() {
@@ -3383,27 +3483,49 @@ impl Backend {
                             (start > 0 || already_has_earlier).into(),
                         );
                     }
-                    decorate_chat_page(&registry, sid, &mut value, end_offset.is_none());
+                    decorate_chat_page_with(
+                        &registry,
+                        sid,
+                        &mut value,
+                        end_offset.is_none(),
+                        journal_rec.as_ref(),
+                        PrecomputedBotDecor::Compute,
+                    );
                     if end_offset.is_none() {
                         feed::note_chat_poll(session, next_offset);
                     }
                     return Ok(value);
                 }
-                let snapshot = if let Some(end) = end_offset {
-                    if let Some(bounded) =
-                        registry.chat_poll_bounded_journal(sid, offset, Some(end))
+                let (snapshot, journal_rec) = if let Some(end) = end_offset {
+                    if let Some((bounded, rec)) =
+                        registry.chat_poll_bounded_journal_with_session(sid, offset, Some(end))
                     {
-                        bounded
+                        (bounded, Some(rec))
                     } else {
-                        let snapshot = registry.chat_poll(sid, offset);
-                        crate::agent_history::chat::replay_page(snapshot, offset, end)?
+                        let (snapshot, rec) = registry.chat_poll_with_journal(sid, offset);
+                        (
+                            crate::agent_history::chat::replay_page(snapshot, offset, end)?,
+                            rec,
+                        )
                     }
                 } else {
-                    registry.chat_poll(sid, offset)
+                    registry.chat_poll_with_journal(sid, offset)
                 };
+                let is_bot_session = journal_rec.is_some()
+                    || registry
+                        .bots_if_configured()
+                        .and_then(|mgr| mgr.bot_id_for_session_in(&registry, sid))
+                        .is_some();
                 let next_offset = snapshot.next_offset;
                 let mut value = chat_page_value_for(snapshot, offset, is_bot_session)?;
-                decorate_chat_page(&registry, sid, &mut value, end_offset.is_none());
+                decorate_chat_page_with(
+                    &registry,
+                    sid,
+                    &mut value,
+                    end_offset.is_none(),
+                    journal_rec.as_ref(),
+                    PrecomputedBotDecor::Compute,
+                );
                 if end_offset.is_none() {
                     feed::note_chat_poll(session, next_offset);
                 }
@@ -5763,7 +5885,8 @@ impl Backend {
         let ts = unix_ms();
         let bots = mgr.store().list_bots()?;
         let count = bots.len();
-        let needs_you = mgr.items().count_needs_you(ts)?;
+        let items_header = mgr.items().snapshot_header_summary(ts)?;
+        let needs_you = items_header.needs_you;
         let access_requests = mgr.store().list_access_requests(None)?;
         let pending_access = access_requests
             .iter()
@@ -5774,10 +5897,6 @@ impl Backend {
             .list_sessions_for_store(mgr.store(), &registry, None);
         let live_sessions = sessions.iter().filter(|s| s.live).count();
         let statuses = mgr.connector_statuses(None);
-        let latest_items = mgr
-            .items()
-            .list_items_page_filtered_opts(None, None, true, true, Some(1), None, ts, false)
-            .ok();
 
         let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
         let bots_root = mgr.store().root();
@@ -5852,15 +5971,13 @@ impl Backend {
             }
             ctx.update(&[0]);
         }
-        if let Some(page) = latest_items {
-            ctx.update(&(page.total_count as u64).to_le_bytes());
-            if let Some(item) = page.items.first() {
-                ctx.update(item.uid.as_bytes());
-                ctx.update(item.status.as_str().as_bytes());
-                ctx.update(&item.version.to_le_bytes());
-                ctx.update(&item.updated_at_ms.to_le_bytes());
-                ctx.update(&item.last_activity_at_ms.to_le_bytes());
-            }
+        ctx.update(&(items_header.total_count as u64).to_le_bytes());
+        if let Some(item) = &items_header.latest {
+            ctx.update(item.uid.as_bytes());
+            ctx.update(item.status.as_bytes());
+            ctx.update(&item.version.to_le_bytes());
+            ctx.update(&item.updated_at_ms.to_le_bytes());
+            ctx.update(&item.last_activity_at_ms.to_le_bytes());
         }
         let rev: String = hex(ctx.finish().as_ref()).chars().take(16).collect();
         Ok(json!({
@@ -5872,7 +5989,7 @@ impl Backend {
         }))
     }
 
-    fn finish_bundle_with_etag(mut data: Value, since: Option<&str>) -> io::Result<Value> {
+    fn shrink_bundle_and_etag(data: &mut Value) -> io::Result<(Vec<u8>, String)> {
         // Reserve space for `,"etag":"<16hex>"` (+26 bytes) inserted after the shrink loop.
         // `{"data":<data>,"ok":true}` adds exactly 19 wrapper bytes around serialized `data`.
         const BUNDLE_ETAG_OVERHEAD: usize = 26;
@@ -5951,6 +6068,11 @@ impl Backend {
             .chars()
             .take(16)
             .collect();
+        Ok((final_bytes, etag))
+    }
+
+    fn finish_bundle_with_etag(mut data: Value, since: Option<&str>) -> io::Result<Value> {
+        let (_, etag) = Self::shrink_bundle_and_etag(&mut data)?;
         if since == Some(etag.as_str()) {
             return Ok(json!({"unchanged": true, "etag": etag}));
         }
@@ -5958,6 +6080,122 @@ impl Backend {
             obj.insert("etag".into(), Value::String(etag));
         }
         Ok(data)
+    }
+
+    /// Shrinks `data`, computes the SHA-256 `ETag`, and builds the complete wire-ready
+    /// `{"ok":true,"data":{...,"etag":"..."}}` string in a single JSON serialization pass.
+    fn finish_bundle_to_cached(
+        mut data: Value,
+        rev: u64,
+        next_snooze_ms: Option<u64>,
+    ) -> io::Result<CachedBotBundle> {
+        let (final_bytes, etag) = Self::shrink_bundle_and_etag(&mut data)?;
+        let raw_data = std::str::from_utf8(&final_bytes).map_err(io::Error::other)?;
+        let ok_json = if let Some(prefix) = raw_data.strip_suffix('}') {
+            let mut out = String::with_capacity(final_bytes.len().saturating_add(48));
+            out.push_str("{\"ok\":true,\"data\":");
+            out.push_str(prefix);
+            if prefix != "{" {
+                out.push(',');
+            }
+            out.push_str("\"etag\":\"");
+            out.push_str(&etag);
+            out.push_str("\"}}");
+            Arc::new(out)
+        } else {
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("etag".into(), Value::String(etag.clone()));
+            }
+            Arc::new(
+                serde_json::to_string(&json!({"ok":true,"data":data})).map_err(io::Error::other)?,
+            )
+        };
+        let unchanged_json = Arc::new(format!(
+            "{{\"ok\":true,\"data\":{{\"etag\":\"{etag}\",\"unchanged\":true}}}}"
+        ));
+        Ok(CachedBotBundle {
+            rev,
+            etag,
+            ok_json,
+            unchanged_json,
+            next_snooze_ms,
+        })
+    }
+
+    fn bundle_response_from_cached(cached: &CachedBotBundle, since: Option<&str>) -> RpcResponse {
+        if since == Some(cached.etag.as_str()) {
+            RpcResponse::PreSerializedOk(Arc::clone(&cached.unchanged_json))
+        } else {
+            RpcResponse::PreSerializedOk(Arc::clone(&cached.ok_json))
+        }
+    }
+
+    fn compute_bot_bundle_rev(
+        mgr: &crate::bots::BotsManager,
+        registry: &Registry,
+        status_bot_id: Option<&krill_proto::bots::BotId>,
+        workspace_bot_id: Option<&krill_proto::bots::BotId>,
+        ts: u64,
+    ) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        mgr.store().metadata_stamp().hash(&mut h);
+        let (items_db, items_changes) = mgr.items().cache_stamp();
+        items_changes.hash(&mut h);
+        crate::agent::control::cache::stamp(items_db).hash(&mut h);
+        let mut items_wal = items_db.as_os_str().to_os_string();
+        items_wal.push("-wal");
+        crate::agent::control::cache::stamp(Path::new(&items_wal)).hash(&mut h);
+
+        let (journal_db, journal_changes) = mgr.journal().cache_stamp();
+        journal_changes.hash(&mut h);
+        crate::agent::control::cache::stamp(journal_db).hash(&mut h);
+        let mut journal_wal = journal_db.as_os_str().to_os_string();
+        journal_wal.push("-wal");
+        crate::agent::control::cache::stamp(Path::new(&journal_wal)).hash(&mut h);
+
+        mgr.groups().state_revision().hash(&mut h);
+        let bots_root = mgr.store().root();
+        for file in BOT_GROUP_STATE_FILES {
+            crate::agent::control::cache::stamp(&bots_root.join(file)).hash(&mut h);
+        }
+
+        registry.live_sessions_fingerprint().hash(&mut h);
+        mgr.runtime().live_state_fingerprint().hash(&mut h);
+        mgr.structured().live_state_fingerprint().hash(&mut h);
+
+        let statuses = mgr.connector_statuses(status_bot_id);
+        statuses.len().hash(&mut h);
+        for st in &statuses {
+            st.bot_id.as_str().hash(&mut h);
+            st.source.as_str().hash(&mut h);
+            st.enabled.hash(&mut h);
+            st.connected.hash(&mut h);
+            let state_tag: u8 = match st.state {
+                krill_proto::bots::ConnectorHealthState::Disabled => 0,
+                krill_proto::bots::ConnectorHealthState::Disconnected => 1,
+                krill_proto::bots::ConnectorHealthState::Connecting => 2,
+                krill_proto::bots::ConnectorHealthState::Connected => 3,
+                krill_proto::bots::ConnectorHealthState::Error => 4,
+            };
+            state_tag.hash(&mut h);
+            st.last_error.hash(&mut h);
+            st.last_sync_ms.hash(&mut h);
+        }
+
+        if let Some(bid) = workspace_bot_id {
+            (ts / 60_000).hash(&mut h);
+            mgr.active_cron_fingerprint().hash(&mut h);
+            crate::agent::control::cache::stamp(&bots_root.join("scheduler-state.json"))
+                .hash(&mut h);
+            if let Ok(Some(bot)) = mgr.store().get_bot(bid) {
+                crate::agent::control::cache::stamp(
+                    &mgr.store().bot_home(&bot).join("events.json"),
+                )
+                .hash(&mut h);
+            }
+        }
+        h.finish()
     }
 
     fn resolve_mobile_bot_avatar(
@@ -6863,12 +7101,12 @@ impl Backend {
         Ok(items_page.items)
     }
 
-    fn handle_bots_hub(
+    fn handle_bots_hub_raw(
         &self,
         limit: Option<usize>,
         capabilities: &[String],
         since: Option<&str>,
-    ) -> io::Result<Value> {
+    ) -> io::Result<RpcResponse> {
         if capabilities.len() > 32 {
             return Err(invalid());
         }
@@ -6888,19 +7126,36 @@ impl Backend {
                     "sessions": [],
                 }),
                 since.as_deref(),
-            );
+            )
+            .map(RpcResponse::Value);
         }
         let supports_waiting = krill_proto::bots::client_supports_item_waiting(capabilities);
         let registry = self.registry.upgrade().ok_or_else(invalid)?;
         let mgr = registry.bots().map_err(io::Error::other)?;
         mgr.ensure_runtime_rehydrated(&registry);
         let ts = unix_ms();
+        let rev = Self::compute_bot_bundle_rev(mgr, &registry, None, None, ts);
+        let cache_key = (bounded_limit, supports_waiting);
+        {
+            let guard = crate::session::lock(&self.bots_hub_cache);
+            if let Some(cached) = guard.get(&cache_key)
+                && cached.rev == rev
+                && cached.next_snooze_ms.is_none_or(|ms| ts < ms)
+            {
+                return Ok(Self::bundle_response_from_cached(cached, since.as_deref()));
+            }
+        }
 
         let all_bots = mgr.store().list_bots()?;
         let bots_next_cursor = (all_bots.len() > bounded_limit).then(|| bounded_limit.to_string());
         let bots_slice: Vec<_> = all_bots.into_iter().take(bounded_limit).collect();
 
         let hub_items = Self::list_hub_attention_and_working_items(mgr, ts, supports_waiting)?;
+        let next_snooze_ms = mgr
+            .items()
+            .earliest_active_snooze_ms(None, ts)
+            .ok()
+            .flatten();
         let requests: Vec<_> = mgr
             .store()
             .list_access_requests(None)?
@@ -6915,23 +7170,43 @@ impl Backend {
             .runtime()
             .list_sessions_for_store(mgr.store(), &registry, None);
 
-        Self::finish_bundle_with_etag(
-            json!({
-                "bots": to_value(bots_slice)?,
-                "bots_next_cursor": bots_next_cursor,
-                "items": to_value(hub_items)?,
-                "requests": to_value(requests)?,
-                "statuses": to_value(statuses)?,
-                "groups": to_value(groups)?,
-                "folders": to_value(folders)?,
-                "groups_rev": groups_rev,
-                "sessions": to_value(sessions)?,
-            }),
-            since.as_deref(),
-        )
+        let data = json!({
+            "bots": to_value(bots_slice)?,
+            "bots_next_cursor": bots_next_cursor,
+            "items": to_value(hub_items)?,
+            "requests": to_value(requests)?,
+            "statuses": to_value(statuses)?,
+            "groups": to_value(groups)?,
+            "folders": to_value(folders)?,
+            "groups_rev": groups_rev,
+            "sessions": to_value(sessions)?,
+        });
+        let cached = Self::finish_bundle_to_cached(data, rev, next_snooze_ms)?;
+        let resp = Self::bundle_response_from_cached(&cached, since.as_deref());
+        let mut guard = crate::session::lock(&self.bots_hub_cache);
+        if guard.len() >= 8 && !guard.contains_key(&cache_key) {
+            guard.clear();
+        }
+        guard.insert(cache_key, cached);
+        Ok(resp)
     }
 
-    fn handle_bots_workspace(
+    fn handle_bots_hub(
+        &self,
+        limit: Option<usize>,
+        capabilities: &[String],
+        since: Option<&str>,
+    ) -> io::Result<Value> {
+        match self.handle_bots_hub_raw(limit, capabilities, since)? {
+            RpcResponse::Value(v) => Ok(v),
+            RpcResponse::PreSerializedOk(raw) => {
+                let parsed: Value = serde_json::from_str(&raw).map_err(io::Error::other)?;
+                parsed.get("data").cloned().ok_or_else(invalid)
+            }
+        }
+    }
+
+    fn handle_bots_workspace_raw(
         &self,
         bot_id_raw: &str,
         include_closed: bool,
@@ -6939,7 +7214,7 @@ impl Backend {
         include_rail: bool,
         capabilities: &[String],
         since: Option<&str>,
-    ) -> io::Result<Value> {
+    ) -> io::Result<RpcResponse> {
         if capabilities.len() > 32 {
             return Err(invalid());
         }
@@ -6960,13 +7235,37 @@ impl Backend {
                     "sessions": [],
                 }),
                 since.as_deref(),
-            );
+            )
+            .map(RpcResponse::Value);
         }
         let supports_waiting = krill_proto::bots::client_supports_item_waiting(capabilities);
         let registry = self.registry.upgrade().ok_or_else(invalid)?;
         let mgr = registry.bots().map_err(io::Error::other)?;
         mgr.ensure_runtime_rehydrated(&registry);
         let ts = unix_ms();
+        let rev = Self::compute_bot_bundle_rev(
+            mgr,
+            &registry,
+            (!include_rail).then_some(&bot_id),
+            Some(&bot_id),
+            ts,
+        );
+        let cache_key = (
+            bot_id.as_str().to_owned(),
+            include_closed,
+            include_snoozed,
+            include_rail,
+            supports_waiting,
+        );
+        {
+            let guard = crate::session::lock(&self.bots_workspace_cache);
+            if let Some(cached) = guard.get(&cache_key)
+                && cached.rev == rev
+                && cached.next_snooze_ms.is_none_or(|ms| ts < ms)
+            {
+                return Ok(Self::bundle_response_from_cached(cached, since.as_deref()));
+            }
+        }
 
         let all_bots = mgr.store().list_bots()?;
         let bot = all_bots.iter().find(|b| b.id == bot_id).cloned();
@@ -6984,6 +7283,14 @@ impl Backend {
         if !supports_waiting {
             krill_proto::bots::downgrade_items_for_legacy_client(&mut items_page.items);
         }
+        let next_snooze_ms = if include_snoozed && !include_rail {
+            None
+        } else {
+            mgr.items()
+                .earliest_active_snooze_ms((!include_rail).then_some(&bot_id), ts)
+                .ok()
+                .flatten()
+        };
         let statuses = mgr.connector_statuses(Some(&bot_id));
         let suggestions = if bot.is_some() {
             crate::bots::look_around::list_suggestions(mgr.store(), Some(&bot_id), false)
@@ -7053,7 +7360,39 @@ impl Backend {
             obj.insert("groups".into(), to_value(groups)?);
             obj.insert("folders".into(), to_value(folders)?);
         }
-        Self::finish_bundle_with_etag(data, since.as_deref())
+        let cached = Self::finish_bundle_to_cached(data, rev, next_snooze_ms)?;
+        let resp = Self::bundle_response_from_cached(&cached, since.as_deref());
+        let mut guard = crate::session::lock(&self.bots_workspace_cache);
+        if guard.len() >= 16 && !guard.contains_key(&cache_key) {
+            guard.clear();
+        }
+        guard.insert(cache_key, cached);
+        Ok(resp)
+    }
+
+    fn handle_bots_workspace(
+        &self,
+        bot_id_raw: &str,
+        include_closed: bool,
+        include_snoozed: bool,
+        include_rail: bool,
+        capabilities: &[String],
+        since: Option<&str>,
+    ) -> io::Result<Value> {
+        match self.handle_bots_workspace_raw(
+            bot_id_raw,
+            include_closed,
+            include_snoozed,
+            include_rail,
+            capabilities,
+            since,
+        )? {
+            RpcResponse::Value(v) => Ok(v),
+            RpcResponse::PreSerializedOk(raw) => {
+                let parsed: Value = serde_json::from_str(&raw).map_err(io::Error::other)?;
+                parsed.get("data").cloned().ok_or_else(invalid)
+            }
+        }
     }
 
     #[expect(clippy::too_many_arguments, reason = "composite mobile todo RPC")]
@@ -7184,6 +7523,8 @@ impl Backend {
             resp => {
                 if mutates {
                     *crate::session::lock(&self.snapshot_cache) = None;
+                    crate::session::lock(&self.bots_hub_cache).clear();
+                    crate::session::lock(&self.bots_workspace_cache).clear();
                 }
                 Ok(resp)
             }
@@ -7465,11 +7806,12 @@ impl Backend {
     ) -> io::Result<feed::ChatFeedPoll> {
         let registry = self.registry.upgrade().ok_or_else(invalid)?;
         let sid = SessionId(session);
-        let snapshot = registry.chat_poll(sid, offset);
+        let (snapshot, journal_rec) = registry.chat_poll_with_journal(sid, offset);
         let next_offset = snapshot.next_offset;
         let watch_path = (!snapshot.transcript_path.is_empty())
             .then(|| PathBuf::from(&snapshot.transcript_path));
-        let bot_decor = collect_bot_chat_decor(&registry, sid);
+        let bot_decor =
+            collect_bot_chat_decor(&registry, sid, KnownJournal::Loaded(journal_rec.as_ref()));
         let live_state_fp = bot_decor
             .as_ref()
             .and_then(|(_, _, jm)| jm.as_ref().map(JournalChatLiveDecor::fingerprint));
@@ -7489,7 +7831,14 @@ impl Backend {
         }
         let is_bot_session = bot_decor.is_some();
         let mut delta = chat_page_value_for(snapshot, offset, is_bot_session)?;
-        decorate_chat_page(&registry, sid, &mut delta, true);
+        decorate_chat_page_with(
+            &registry,
+            sid,
+            &mut delta,
+            true,
+            journal_rec.as_ref(),
+            PrecomputedBotDecor::Ready(bot_decor.as_ref()),
+        );
         Ok(feed::ChatFeedPoll {
             delta: Some(delta),
             next_offset,
@@ -17589,6 +17938,175 @@ value = "{}"
         .unwrap();
         assert_eq!(open_res["ok"], true, "{open_res}");
         assert_eq!(open_res["data"]["session_id"], agy_sid.0);
+
+        mgr.shutdown();
+        drop(registry);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn bots_hub_and_workspace_etag_cache_hits_and_invalidates_on_mutations() {
+        use krill_proto::bots::{
+            BotItemActor, BotItemStatus, BotRpcRequest, BotRpcResponse, CreateBotItemParams,
+            CreateBotParams,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "mk-pwa-etag-cache-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+
+        let registry = Arc::new(Registry::new(None, Some(&dir)));
+        registry.bind_self_arc();
+        let backend = Backend::new(
+            Arc::downgrade(&registry),
+            Some(&dir),
+            ServerHello {
+                proto_min: 1,
+                proto_max: 1,
+                features: ipc::FEATURES,
+                build: "etag-cache-test".into(),
+                instance_id: 1,
+            },
+        );
+        let mgr = registry.bots().unwrap();
+        let bot = match mgr.handle_rpc(
+            &registry,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "CacheBot".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: String::new(),
+                emoji: None,
+                avatar: None,
+                model: None,
+                effort: None,
+                permission_mode: None,
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) {
+            BotRpcResponse::Bot(b) => *b,
+            other => panic!("expected Bot, got {other:?}"),
+        };
+
+        // 1. Cold bots.hub populates cache; repeat with since=etag returns unchanged from cache.
+        let hub1: Value =
+            serde_json::from_str(&backend.request(r#"{"action":"bots.hub","limit":50}"#)).unwrap();
+        assert_eq!(hub1["ok"], true, "{hub1}");
+        let etag1 = hub1["data"]["etag"].as_str().unwrap().to_owned();
+        assert_eq!(etag1.len(), 16);
+        assert_eq!(crate::session::lock(&backend.bots_hub_cache).len(), 1);
+
+        let hub_hit: Value = serde_json::from_str(
+            &backend.request(&json!({"action":"bots.hub","limit":50,"since":&etag1}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(hub_hit["ok"], true, "{hub_hit}");
+        assert_eq!(hub_hit["data"]["unchanged"], true);
+        assert_eq!(hub_hit["data"]["etag"], etag1);
+
+        // Full fetch without since hits cached ok_json and preserves identical ETag & data.
+        let hub1_again: Value =
+            serde_json::from_str(&backend.request(r#"{"action":"bots.hub","limit":50}"#)).unwrap();
+        assert_eq!(hub1_again["data"]["etag"], etag1);
+        assert_eq!(hub1_again["data"]["bots"], hub1["data"]["bots"]);
+
+        // 2. Cold bots.workspace populates cache; repeat with since=ws_etag returns unchanged.
+        let ws1: Value = serde_json::from_str(
+            &backend.request(
+                &json!({"action":"bots.workspace","bot_id":bot.id.as_str(),"include_rail":true})
+                    .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(ws1["ok"], true, "{ws1}");
+        let ws_etag1 = ws1["data"]["etag"].as_str().unwrap().to_owned();
+        assert_eq!(crate::session::lock(&backend.bots_workspace_cache).len(), 1);
+
+        let ws_hit: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action":"bots.workspace",
+                    "bot_id":bot.id.as_str(),
+                    "include_rail":true,
+                    "since":&ws_etag1
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(ws_hit["data"]["unchanged"], true);
+        assert_eq!(ws_hit["data"]["etag"], ws_etag1);
+
+        // 3. Direct DB mutation (bypassing Backend::bot_rpc!) still invalidates both caches via rev!
+        mgr.items()
+            .create_item(
+                &CreateBotItemParams {
+                    bot_id: bot.id.clone(),
+                    title: "Direct DB item".to_owned(),
+                    description: None,
+                    done_means: None,
+                    status: Some(BotItemStatus::NeedsYou),
+                    links: Vec::new(),
+                    waiting_reason: None,
+                },
+                &BotItemActor::Owner {
+                    device: Some("owen".to_owned()),
+                },
+                unix_ms(),
+            )
+            .unwrap();
+
+        let hub2: Value = serde_json::from_str(
+            &backend.request(&json!({"action":"bots.hub","limit":50,"since":&etag1}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(hub2["ok"], true, "{hub2}");
+        assert_ne!(hub2["data"]["unchanged"], Value::Bool(true), "{hub2}");
+        let etag2 = hub2["data"]["etag"].as_str().unwrap().to_owned();
+        assert_ne!(etag2, etag1);
+        assert_eq!(hub2["data"]["items"].as_array().unwrap().len(), 1);
+
+        let ws2: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action":"bots.workspace",
+                    "bot_id":bot.id.as_str(),
+                    "include_rail":true,
+                    "since":&ws_etag1
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_ne!(ws2["data"]["unchanged"], Value::Bool(true), "{ws2}");
+        let ws_etag2 = ws2["data"]["etag"].as_str().unwrap().to_owned();
+        assert_ne!(ws_etag2, ws_etag1);
+        assert_eq!(ws2["data"]["items"].as_array().unwrap().len(), 1);
+
+        // 4. Bot RPC mutation (bots.update) invalidates both hub & workspace caches.
+        let upd: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action":"bots.update",
+                    "bot_id":bot.id.as_str(),
+                    "name":"RenamedBot"
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(upd["ok"], true, "{upd}");
+        let hub3: Value = serde_json::from_str(
+            &backend.request(&json!({"action":"bots.hub","limit":50,"since":&etag2}).to_string()),
+        )
+        .unwrap();
+        assert_ne!(hub3["data"]["unchanged"], Value::Bool(true), "{hub3}");
+        assert_eq!(hub3["data"]["bots"][0]["name"], "RenamedBot");
 
         mgr.shutdown();
         drop(registry);

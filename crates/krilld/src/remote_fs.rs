@@ -12,9 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use crate::child::{
-    AsFd, PipeReader, kill_and_reap, own_group, spawn, terminate_gracefully, wait_readable,
-};
+use crate::child::{AsFd, PipeReader, own_group, spawn, wait_readable};
 use krill_proto::os::ffi::{OsStrExt as _, OsStringExt as _};
 use krill_proto::os::fs::OpenOptionsExt as _;
 use krill_proto::os::net::UnixStream;
@@ -1056,11 +1054,11 @@ fn query_git_ignored_with(
         return Vec::new();
     };
     let Some(stdout_raw) = child.stdout.take() else {
-        kill_and_reap(&mut child);
+        child.kill_and_reap();
         return Vec::new();
     };
     let Ok(mut stdout) = PipeReader::new(stdout_raw) else {
-        kill_and_reap(&mut child);
+        child.kill_and_reap();
         return Vec::new();
     };
     let stdin_handle = child.stdin.take().and_then(|mut stdin| {
@@ -1071,7 +1069,9 @@ fn query_git_ignored_with(
         }
         std::thread::Builder::new()
             .name("remote-fs-git-stdin".into())
+            .stack_size(256 * 1024)
             .spawn(move || {
+                crate::alloc::mobile_thread().ok();
                 stdin.write_all(&payload).ok();
             })
             .ok()
@@ -1090,11 +1090,11 @@ fn query_git_ignored_with(
             ) {
                 eof |= hit_eof;
                 if hit_cap {
-                    terminate_gracefully(&mut child, GIT_TERMINATE_GRACE);
+                    child.terminate_gracefully(GIT_TERMINATE_GRACE);
                     break;
                 }
             } else {
-                terminate_gracefully(&mut child, GIT_TERMINATE_GRACE);
+                child.terminate_gracefully(GIT_TERMINATE_GRACE);
                 break;
             }
         }
@@ -1102,13 +1102,12 @@ fn query_git_ignored_with(
             Ok(Some(_)) => {
                 if !eof {
                     if Instant::now() >= deadline {
-                        terminate_gracefully(&mut child, GIT_TERMINATE_GRACE);
+                        child.terminate_gracefully(GIT_TERMINATE_GRACE);
                         break;
                     }
                     wait_readable(&[Some(&stdout as &dyn AsFd)], Duration::from_millis(5));
                     continue;
                 }
-                kill_and_reap(&mut child);
                 break;
             }
             Ok(None) if Instant::now() < deadline => {
@@ -1118,7 +1117,7 @@ fn query_git_ignored_with(
                 );
             }
             Ok(None) | Err(_) => {
-                terminate_gracefully(&mut child, GIT_TERMINATE_GRACE);
+                child.terminate_gracefully(GIT_TERMINATE_GRACE);
                 break;
             }
         }
@@ -1473,11 +1472,11 @@ fn git_ls_files_with(program: &Path, root: &Path, deadline: Instant) -> Option<V
                 eof |= hit_eof;
                 if hit_cap {
                     truncated = true;
-                    terminate_gracefully(&mut child, GIT_TERMINATE_GRACE);
+                    child.terminate_gracefully(GIT_TERMINATE_GRACE);
                     break true;
                 }
             } else {
-                terminate_gracefully(&mut child, GIT_TERMINATE_GRACE);
+                child.terminate_gracefully(GIT_TERMINATE_GRACE);
                 break false;
             }
         }
@@ -1485,13 +1484,12 @@ fn git_ls_files_with(program: &Path, root: &Path, deadline: Instant) -> Option<V
             Ok(Some(status)) => {
                 if !eof {
                     if Instant::now() >= deadline {
-                        terminate_gracefully(&mut child, GIT_TERMINATE_GRACE);
+                        child.terminate_gracefully(GIT_TERMINATE_GRACE);
                         break false;
                     }
                     wait_readable(&[Some(&stdout as &dyn AsFd)], Duration::from_millis(5));
                     continue;
                 }
-                kill_and_reap(&mut child);
                 break status.success();
             }
             Ok(None) if Instant::now() < deadline => {
@@ -1501,7 +1499,7 @@ fn git_ls_files_with(program: &Path, root: &Path, deadline: Instant) -> Option<V
                 );
             }
             Ok(None) | Err(_) => {
-                terminate_gracefully(&mut child, GIT_TERMINATE_GRACE);
+                child.terminate_gracefully(GIT_TERMINATE_GRACE);
                 break false;
             }
         }

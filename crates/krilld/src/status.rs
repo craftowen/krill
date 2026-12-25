@@ -264,23 +264,25 @@ impl Statuses {
             entry.osc_status.clone_from(&next);
             entry.osc_active
         };
-        let mut map = lock(&self.map).clone();
         if let Some(osc) = next {
-            if let Some(r) = map.get(&session)
-                && matches!(r.status.source, Some(Source::Process | Source::Hook))
-            {
-                return false;
-            }
-            let r = map.entry(session).or_insert_with(|| Record {
-                status: AgentStatus::UNKNOWN,
-                last: Vec::new(),
-                last_ns: 0,
-            });
-            let hook_ns = r.last_ns;
-            r.set(osc.state, Source::Title, ns);
-            r.last_ns = hook_ns;
-            r.status.confidence = Confidence::High;
-            *lock(&self.map) = map.clone();
+            let snapshot = {
+                let mut map = lock(&self.map);
+                if let Some(r) = map.get(&session)
+                    && matches!(r.status.source, Some(Source::Process | Source::Hook))
+                {
+                    return false;
+                }
+                let r = map.entry(session).or_insert_with(|| Record {
+                    status: AgentStatus::UNKNOWN,
+                    last: Vec::new(),
+                    last_ns: 0,
+                });
+                let hook_ns = r.last_ns;
+                r.set(osc.state, Source::Title, ns);
+                r.last_ns = hook_ns;
+                r.status.confidence = Confidence::High;
+                self.path.is_some().then(|| map.clone())
+            };
             if osc.state == AgentState::Done {
                 let mut errors = lock(&self.turn_errors);
                 match osc.detail {
@@ -298,7 +300,9 @@ impl Statuses {
                 .entry(session)
                 .or_default()
                 .osc_active = true;
-            self.save_best_effort(&map);
+            if let Some(ref map) = snapshot {
+                self.save_best_effort(map);
+            }
             true
         } else {
             lock(&self.explain_meta)
@@ -308,16 +312,25 @@ impl Statuses {
             if !was_active {
                 return false;
             }
-            if let Some(r) = map.get_mut(&session)
-                && r.status.source == Some(Source::Title)
-            {
-                r.status.state = AgentState::Unknown;
-                r.status.source = None;
-                r.status.confidence = Confidence::Low;
-                r.status.since_unix_ns = ns;
-                *lock(&self.map) = map.clone();
+            let snapshot = {
+                let mut map = lock(&self.map);
+                if let Some(r) = map.get_mut(&session)
+                    && r.status.source == Some(Source::Title)
+                {
+                    r.status.state = AgentState::Unknown;
+                    r.status.source = None;
+                    r.status.confidence = Confidence::Low;
+                    r.status.since_unix_ns = ns;
+                    Some(self.path.is_some().then(|| map.clone()))
+                } else {
+                    None
+                }
+            };
+            if let Some(maybe_map) = snapshot {
                 lock(&self.turn_errors).remove(&session);
-                self.save_best_effort(&map);
+                if let Some(ref map) = maybe_map {
+                    self.save_best_effort(map);
+                }
                 return true;
             }
             false
