@@ -67,6 +67,16 @@ PREBUILD_TEST = {"gui": "pane_e2e", "daemon": "rotation"}
 UNIFIED_WORKSPACE_BIN_SHARDS = frozenset({"gui"})
 SKIP_WINDOWS_HELPER_PREBUILD_SHARDS = frozenset({"gui", "daemon"})
 
+# Root Cargo.toml pins krilld at opt-level 2 for the budgets its integration tests measure
+# (attach and park p95, fault_ci memory). Shards that run none of them skip that optimization:
+# test executables link, so every harness that uses krilld waits for its codegen to finish.
+# - Windows: all of those tests are `#[cfg(unix)]`, so no shard runs one.
+# - macOS `daemon` runs unit tests only. `core` runs the budgets and `gui` drives real krilld
+#   binaries end to end, so both keep the pin.
+# Time limits in tests do not change; slower code only makes them stricter.
+UNOPTIMIZED_KRILLD_SHARDS = {"win32": frozenset(SHARDS), "darwin": frozenset({"daemon"})}
+UNOPTIMIZED_KRILLD = ("--config", "profile.test.package.krilld.opt-level=0")
+
 NAME_RE = re.compile(r'(?ms)^\[package\]\n(?:[^\[]*\n)*?^name\s*=\s*"([^"]+)"')
 
 
@@ -139,6 +149,9 @@ def build_commands(shard, timings=False, platform=None, no_run=False):
         raise ValueError(f"unknown CI shard: {shard!r}")
     target_platform = sys.platform if platform is None else platform
     packages = [arg for pkg in SHARDS[shard] for arg in ("-p", pkg)]
+    config = []
+    if shard in UNOPTIMIZED_KRILLD_SHARDS.get(target_platform, ()):
+        config = [*UNOPTIMIZED_KRILLD]
     commands = []
     helpers = HELPER_BINS.get(shard, ())
     if helpers and not (
@@ -149,7 +162,7 @@ def build_commands(shard, timings=False, platform=None, no_run=False):
         for name in helpers:
             build.extend(("--bin", name))
         build.extend(("--test", PREBUILD_TEST[shard]))
-        commands.append(build)
+        commands.append(build + config)
     nextest = [
         "cargo",
         "nextest",
@@ -166,7 +179,7 @@ def build_commands(shard, timings=False, platform=None, no_run=False):
         nextest.append("--timings")
     if no_run:
         nextest.append("--no-run")
-    commands.append(nextest + packages)
+    commands.append(nextest + packages + config)
     return commands
 
 
