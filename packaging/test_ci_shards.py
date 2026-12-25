@@ -2,6 +2,7 @@
 """Unit tests for CI test shard partitioning and command generation."""
 
 from pathlib import Path
+import re
 import tempfile
 import unittest
 
@@ -11,6 +12,7 @@ from ci_shards import (
     ROOT,
     SHARDS,
     TARGETS,
+    UNOPTIMIZED_KRILLD,
     build_commands,
     target_kinds,
     verify,
@@ -95,7 +97,7 @@ class ShardTests(unittest.TestCase):
                     for build in builds:
                         self.assertEqual(build[:5], ["cargo", "build", "--profile", "test", "--locked"])
                         # The test target turns on dev-dependency features, so nextest reuses the build.
-                        self.assertEqual(build[-2:], ["--test", PREBUILD_TEST[shard]])
+                        self.assertEqual(build[build.index("--test") + 1], PREBUILD_TEST[shard])
                         self.assertEqual([build[i + 1] for i, arg in enumerate(build) if arg == "--bin"],
                                          list(HELPER_BINS[shard]))
         self.assertTrue((ROOT / "crates/krill-app/tests" / f"{PREBUILD_TEST['gui']}.rs").is_file())
@@ -108,6 +110,37 @@ class ShardTests(unittest.TestCase):
         for package in ("krilld", "krill", "krill-holder", "krill-link"):
             tests = ROOT / "crates" / package / "tests"
             self.assertTrue(list(tests.glob("*.rs")) + list(tests.glob("*/main.rs")), package)
+
+    def test_only_shards_without_krilld_budgets_skip_its_optimization(self):
+        def unoptimized(platform):
+            found = set()
+            for shard in SHARDS:
+                commands = build_commands(shard, platform=platform)
+                states = {tuple(cmd[-2:]) == UNOPTIMIZED_KRILLD for cmd in commands}
+                self.assertEqual(len(states), 1, "prebuild and nextest must use one profile")
+                self.assertEqual(any("opt-level" in arg for cmd in commands for arg in cmd), states == {True})
+                if states == {True}:
+                    found.add(shard)
+            return found
+
+        self.assertEqual(unoptimized("win32"), set(SHARDS))
+        self.assertEqual(unoptimized("darwin"), {"daemon"})
+        # On macOS the budgets are integration tests, which only `core` runs for krilld.
+        self.assertNotIn("test", target_kinds(TARGETS["daemon"]))
+        cargo = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+        self.assertIn("[profile.test.package.krilld]\nopt-level = 2\n", cargo)
+
+    def test_krilld_budget_tests_stay_off_windows(self):
+        # Windows shards build krilld unoptimized. Before running one of these on Windows, restore the
+        # pin there: remove the shard from UNOPTIMIZED_KRILLD_SHARDS.
+        tests = ROOT / "crates/krilld/tests"
+        self.assertIn("\n#![cfg(unix)]\n", (tests / "fault_ci.rs").read_text(encoding="utf-8"))
+        modules = (tests / "integration/main.rs").read_text(encoding="utf-8")
+        budgets = [path.stem for path in sorted((tests / "integration").glob("*.rs"))
+                   if re.search(r"p95|footprint", path.read_text(encoding="utf-8"))]
+        self.assertIn("attach", budgets)
+        for name in budgets:
+            self.assertIn(f"#[cfg(unix)]\nmod {name};\n", modules)
 
     def test_no_run_compiles_without_running(self):
         self.assertIn("--no-run", build_commands("core", platform="darwin", no_run=True)[-1])
