@@ -47,7 +47,7 @@ class WorkflowTests(unittest.TestCase):
         windows = (ROOT / ".github/workflows/ci-windows.yml").read_text()
         release = (ROOT / ".github/workflows/release.yml").read_text()
 
-        # ci-macos: <= 4 peak concurrent macos-15 runners (clippy + max-parallel 2 shards + packaging),
+        # ci-macos: <= 4 peak concurrent macos-15 runners (3 shards + clippy, then packaging),
         # single cache writer shard (`gui`) plus dev-smoke, shard completeness & flaky checks.
         macos_test_job = macos.split("\n  test:\n", 1)[1].split("\n  prune-caches:\n", 1)[0]
         self.assertIn("branches: [dev, main, 'release/**']", macos)
@@ -56,7 +56,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertRegex(dev_smoke_job, r"(?m)^    if:.*needs\.reuse\.outputs\.reuse != 'true'")
         self.assertIn("name: clippy (macos-15)", macos)
         self.assertIn("name: nextest (macos-15, ${{ matrix.shard }})", macos)
-        self.assertRegex(macos_test_job, r"(?ms)^    strategy:\n(?:      [^\n]*\n)*?      max-parallel:\s*2\b")
+        packaging_job = macos.split("\n  packaging:\n", 1)[1].split("\n  clippy:\n", 1)[0]
+        self.assertRegex(packaging_job, r"(?m)^    needs: \[.*\bclippy\b.*\]$")
         self.assertIn("shard: [gui, daemon, core]", macos_test_job)
         self.assertIn("python3 packaging/ci_shards.py run ${{ matrix.shard }} --timings", macos)
         self.assertIn("python3 scripts/cold-boot-smoke.py --bin-dir target/debug", macos)

@@ -32,6 +32,8 @@ pty-heavy = { max-threads = 1 }
 filter = 'package(krill-holder) & binary(integration) & test(/^teardown::/)'
 test-group = 'pty-heavy'
 threads-required = "num-test-threads"
+# 혼자 도는 테스트를 먼저 끝낸다. 중간에 끼면 그때마다 다른 테스트가 모두 끝나길 기다리며 스레드가 논다.
+priority = 100
 
 # 지연(p95 ms)을 재는 생존 테스트는 부하에 민감하다. 2026-10-15 워커 9개 동시 빌드(load avg 44~50)에서
 # krilld_kill·exec_handoff·krilld_sigkill_is_detected_and_recovered가 기준을 넘겼다(단독 실행은 통과).
@@ -44,6 +46,7 @@ max-threads = 1
 filter = 'binary(survive) | (package(krill) & binary(integration) & test(/^(reconnect|wait)::/)) | (package(krilld) & binary(integration) & test(/^(attach|holder)::/)) | test(survive) | test(/_ms$/) | test(within_budget) | test(krilld_kill) | test(exec_handoff)'
 test-group = 'latency'
 threads-required = "num-test-threads"
+priority = 100
 retries = 2
 
 # CI 전용(`cargo nextest run --profile ci`). default의 재시도·그룹·타임아웃을 그대로 물려받고,
