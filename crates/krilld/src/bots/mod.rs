@@ -628,6 +628,20 @@ impl BotsManager {
         session_id: SessionId,
         now_ms: u64,
     ) -> io::Result<journal::JournalSessionRecord> {
+        self.ensure_journal_session_for_binding_seeded(registry, bot, None, session_id, now_ms)
+    }
+
+    /// Like [`Self::ensure_journal_session_for_binding`], while seeding the initial journal row's
+    /// provider/model/effort/permission fields from `seed_bot` (e.g. `prev_bot` during a provider
+    /// switch) without overwriting `bot.json` with stale config.
+    pub(crate) fn ensure_journal_session_for_binding_seeded(
+        &self,
+        registry: &Registry,
+        bot: &BotConfig,
+        seed_bot: Option<&BotConfig>,
+        session_id: SessionId,
+        now_ms: u64,
+    ) -> io::Result<journal::JournalSessionRecord> {
         if let Some(existing) = self.journal.get_session(session_id)? {
             return Ok(existing);
         }
@@ -663,7 +677,8 @@ impl BotsManager {
                     .to_string_lossy()
                     .into_owned()
             });
-        let provider = krill_proto::agent::canonical_id(&bot.agent_id).to_owned();
+        let seed = seed_bot.unwrap_or(bot);
+        let provider = krill_proto::agent::canonical_id(&seed.agent_id).to_owned();
         let is_live_pty = registry.is_bot_session_live(session_id);
         let engine_mode = if is_live_pty {
             BotEngineMode::Pty
@@ -682,9 +697,9 @@ impl BotsManager {
                 cwd,
                 engine_mode,
                 provider,
-                model: bot.model.clone(),
-                effort: bot.effort.clone(),
-                permission_mode: Some(bot.permission_mode),
+                model: seed.model.clone(),
+                effort: seed.effort.clone(),
+                permission_mode: Some(seed.permission_mode),
                 account_home,
                 label,
                 label_source,
@@ -903,6 +918,7 @@ impl BotsManager {
 
         let mut mcp_config_path: Option<PathBuf> = None;
         let mut codex_config_overrides: BTreeMap<String, Value> = BTreeMap::new();
+        let mut acp_mcp_servers: Vec<Value> = Vec::new();
         if canon == "claude"
             && (!mcp_cfg.http_servers.is_empty() || !mcp_cfg.stdio_servers.is_empty())
         {
@@ -989,6 +1005,40 @@ impl BotsManager {
             if !servers_map.is_empty() {
                 codex_config_overrides.insert("mcp_servers".to_owned(), Value::Object(servers_map));
             }
+        } else if structured::acp::acp_spec(&canon).is_some()
+            && (!mcp_cfg.http_servers.is_empty() || !mcp_cfg.stdio_servers.is_empty())
+        {
+            for srv in &mcp_cfg.http_servers {
+                let mut headers = Vec::new();
+                if !srv.bearer_token.is_empty() {
+                    headers.push(serde_json::json!({
+                        "name": "Authorization",
+                        "value": format!("Bearer {}", srv.bearer_token),
+                    }));
+                }
+                acp_mcp_servers.push(serde_json::json!({
+                    "type": "http",
+                    "name": srv.id,
+                    "url": srv.url,
+                    "headers": headers,
+                }));
+            }
+            for srv in &mcp_cfg.stdio_servers {
+                let Some((prog, cmd_args)) = srv.command.split_first() else {
+                    continue;
+                };
+                let env_arr: Vec<Value> = srv
+                    .env
+                    .iter()
+                    .map(|(k, v)| serde_json::json!({ "name": k, "value": v }))
+                    .collect();
+                acp_mcp_servers.push(serde_json::json!({
+                    "name": srv.id,
+                    "command": prog,
+                    "args": cmd_args,
+                    "env": env_arr,
+                }));
+            }
         }
 
         let account_home = session
@@ -1018,6 +1068,7 @@ impl BotsManager {
             append_system_prompt: Some(preamble),
             mcp_config_path,
             codex_config_overrides,
+            acp_mcp_servers,
             context_boundary_id: session.context_boundary_id.clone(),
             resume_native_id,
             extra_env,
@@ -3126,11 +3177,12 @@ impl BotsManager {
             None => {
                 if self.runtime.was_recently_reset_home(session_id, bot_id) {
                     let home_lock = self.runtime.home_launch_lock(bot_id);
-                    let _home_guard = lock(&home_lock);
+                    let home_guard = lock(&home_lock);
                     if let Some(live_home_sid) =
                         self.runtime
                             .live_session_for_bot_since(registry, bot_id, bot.created_at_ms)
                     {
+                        drop(home_guard);
                         if let Some(p) = prompt.map(str::trim).filter(|s| !s.is_empty()) {
                             if bot.paused {
                                 return Err(runtime::BotStartError::Refused(
@@ -3152,6 +3204,31 @@ impl BotsManager {
                         return Err(runtime::BotStartError::Refused(
                             krill_proto::bots::BotSessionRefusal::bot_paused(&bot.name),
                         ));
+                    }
+                    if structured::supports_structured_provider(&bot.agent_id) {
+                        let trimmed_prompt = prompt.map(str::trim).filter(|s| !s.is_empty());
+                        if trimmed_prompt.is_none()
+                            || self.structured_spawn_permitted(registry, &bot.agent_id)
+                        {
+                            let new_sid = self.create_at_rest_bot_session(
+                                registry,
+                                &bot,
+                                None,
+                                BotSessionKind::Home,
+                                None,
+                                None,
+                                now_ms(),
+                            )?;
+                            drop(home_guard);
+                            let pid = if let Some(p) = trimmed_prompt {
+                                self.deliver_prompt_structured(
+                                    registry, &bot, new_sid, p, false, None, 0,
+                                )?
+                            } else {
+                                0
+                            };
+                            return Ok((new_sid, pid));
+                        }
                     }
                     return self.runtime.start_bot_session_with_kind(
                         registry,
@@ -3175,8 +3252,9 @@ impl BotsManager {
         }
         let is_home_kind = self.runtime.session_kind(session_id) == Some(BotSessionKind::Home);
         let home_lock = is_home_kind.then(|| self.runtime.home_launch_lock(bot_id));
-        let _home_guard = home_lock.as_ref().map(|m| lock(m));
+        let home_guard = home_lock.as_ref().map(|m| lock(m));
         if registry.is_bot_session_live(session_id) {
+            drop(home_guard);
             if let Some(p) = prompt.map(str::trim).filter(|s| !s.is_empty()) {
                 if bot.paused {
                     return Err(runtime::BotStartError::Refused(
@@ -3195,6 +3273,41 @@ impl BotsManager {
         }
         if !registry.is_session_closed(session_id) && registry.is_bot_session_resumable(session_id)
         {
+            let trimmed_prompt = prompt.map(str::trim).filter(|s| !s.is_empty());
+            if structured::supports_structured_provider(&bot.agent_id)
+                && (trimmed_prompt.is_none()
+                    || self.structured_spawn_permitted(registry, &bot.agent_id))
+                && let Ok(rec) =
+                    self.ensure_journal_session_for_binding(registry, &bot, session_id, now_ms())
+            {
+                let canon = krill_proto::agent::canonical_id(&bot.agent_id);
+                self.journal
+                    .update_session_lifecycle(
+                        session_id,
+                        Some(BotEngineMode::Structured),
+                        BotSessionLifecycle::AtRest,
+                        FieldPatch::Unchanged,
+                        now_ms(),
+                    )
+                    .ok();
+                self.runtime.sync_binding_after_switch(
+                    session_id,
+                    if rec.provider.is_empty() {
+                        canon
+                    } else {
+                        &rec.provider
+                    },
+                    BotEngineMode::Structured,
+                    BotSessionLifecycle::AtRest,
+                );
+                drop(home_guard);
+                let pid = if let Some(p) = trimmed_prompt {
+                    self.deliver_prompt_structured(registry, &bot, session_id, p, false, None, 0)?
+                } else {
+                    0
+                };
+                return Ok((session_id, pid));
+            }
             match registry.resume_bot_session_with_prompt(session_id, prompt) {
                 Ok(res) => return Ok(res),
                 Err(err) if is_home_kind => {
@@ -3209,6 +3322,30 @@ impl BotsManager {
             }
         }
         if is_home_kind {
+            if structured::supports_structured_provider(&bot.agent_id) {
+                let trimmed_prompt = prompt.map(str::trim).filter(|s| !s.is_empty());
+                if trimmed_prompt.is_none()
+                    || self.structured_spawn_permitted(registry, &bot.agent_id)
+                {
+                    let new_sid = self.create_at_rest_bot_session(
+                        registry,
+                        &bot,
+                        None,
+                        BotSessionKind::Home,
+                        None,
+                        None,
+                        now_ms(),
+                    )?;
+                    self.runtime.demote_home_binding(session_id);
+                    drop(home_guard);
+                    let pid = if let Some(p) = trimmed_prompt {
+                        self.deliver_prompt_structured(registry, &bot, new_sid, p, false, None, 0)?
+                    } else {
+                        0
+                    };
+                    return Ok((new_sid, pid));
+                }
+            }
             let (new_sid, pid) = self.runtime.start_bot_session_with_kind(
                 registry,
                 &self.store,
@@ -4534,10 +4671,10 @@ impl BotsManager {
                         };
                     }
                 }
-                // v0.5.20 At-Rest Creation: when opening a chat without an initial prompt (and the
-                // caller understands reuse-home or structured bots), reserve a durable `SessionId`,
-                // persist an `AtRest` row in `bot-chats.db`, and return `pid: 0` with ZERO spawned
-                // child processes. First prompt lazily wakes the structured driver or PTY fallback.
+                // v0.5.23 Zero-PTY At-Rest Creation: when opening a chat without an initial prompt
+                // (and the caller understands reuse-home or structured bots), reserve a durable
+                // `SessionId`, persist an `AtRest` row in `bot-chats.db`, and return `pid: 0` with
+                // ZERO spawned child processes for all 8 structured providers.
                 if trimmed_prompt.is_none()
                     && (supports_structured || reuse_home)
                     && let Some(bot) = &bot_opt
@@ -4548,6 +4685,58 @@ impl BotsManager {
                         )
                         .into_rpc_response();
                     }
+                    let dormant_home = if cwd.is_none()
+                        && self
+                            .runtime
+                            .active_or_at_rest_home_session_for_bot_since(
+                                registry,
+                                &bot_id,
+                                bot_created_at_ms,
+                            )
+                            .is_none()
+                    {
+                        self.runtime.dormant_home_session_for_bot_since(
+                            registry,
+                            &bot_id,
+                            bot_created_at_ms,
+                        )
+                    } else {
+                        None
+                    };
+                    // Promote dormant legacy Home binding into `bot-chats.db` (`Structured`,
+                    // `AtRest`, `pid: 0`) when reusing Home instead of spawning a PTY.
+                    if reuse_home
+                        && let Some(dormant_sid) = dormant_home
+                        && structured::supports_structured_provider(&bot.agent_id)
+                        && let Ok(rec) =
+                            self.ensure_journal_session_for_binding(registry, bot, dormant_sid, ts)
+                    {
+                        let canon = krill_proto::agent::canonical_id(&bot.agent_id);
+                        self.journal
+                            .update_session_lifecycle(
+                                dormant_sid,
+                                Some(BotEngineMode::Structured),
+                                BotSessionLifecycle::AtRest,
+                                FieldPatch::Unchanged,
+                                ts,
+                            )
+                            .ok();
+                        self.runtime.sync_binding_after_switch(
+                            dormant_sid,
+                            if rec.provider.is_empty() {
+                                canon
+                            } else {
+                                &rec.provider
+                            },
+                            BotEngineMode::Structured,
+                            BotSessionLifecycle::AtRest,
+                        );
+                        return BotRpcResponse::SessionStarted {
+                            bot_id,
+                            session_id: dormant_sid,
+                            pid: 0,
+                        };
+                    }
                     let kind = if cwd.is_none()
                         && self
                             .runtime
@@ -4557,14 +4746,7 @@ impl BotsManager {
                                 bot_created_at_ms,
                             )
                             .is_none()
-                        && self
-                            .runtime
-                            .dormant_home_session_for_bot_since(
-                                registry,
-                                &bot_id,
-                                bot_created_at_ms,
-                            )
-                            .is_none()
+                        && dormant_home.is_none()
                     {
                         BotSessionKind::Home
                     } else if !reuse_home || cwd.is_some() {
@@ -4576,14 +4758,7 @@ impl BotsManager {
                     // let dormant resume below run ONLY if the bot is non-structured legacy PTY.
                     let prefer_at_rest = kind == BotSessionKind::Chat
                         || structured::supports_structured_provider(&bot.agent_id)
-                        || self
-                            .runtime
-                            .dormant_home_session_for_bot_since(
-                                registry,
-                                &bot_id,
-                                bot_created_at_ms,
-                            )
-                            .is_none();
+                        || dormant_home.is_none();
                     if prefer_at_rest {
                         return match self.create_at_rest_bot_session(
                             registry,
@@ -4604,11 +4779,12 @@ impl BotsManager {
                     }
                 }
                 // DAEMON-10 / DAEMON-5: When starting a bot's Home chat (no custom cwd) and no
-                // live Home session exists, resume a dormant resumable Home binding and deliver
-                // any initial prompt inside `bot-ready` before releasing `delivery_lock`.
+                // live Home session exists, resume a dormant resumable Home binding (promoting
+                // structured providers into `bot-chats.db` with ZERO PTY spawn).
                 let mut failed_dormant_home: Option<SessionId> = None;
                 if cwd.is_none()
-                    && bot_opt.as_ref().is_some_and(|b| !b.paused)
+                    && let Some(bot) = &bot_opt
+                    && !bot.paused
                     && self
                         .runtime
                         .active_or_at_rest_home_session_for_bot_since(
@@ -4623,6 +4799,59 @@ impl BotsManager {
                         bot_created_at_ms,
                     )
                 {
+                    if structured::supports_structured_provider(&bot.agent_id)
+                        && (trimmed_prompt.is_none()
+                            || self.structured_spawn_permitted(registry, &bot.agent_id))
+                        && let Ok(rec) =
+                            self.ensure_journal_session_for_binding(registry, bot, dormant_sid, ts)
+                    {
+                        let canon = krill_proto::agent::canonical_id(&bot.agent_id);
+                        self.journal
+                            .update_session_lifecycle(
+                                dormant_sid,
+                                Some(BotEngineMode::Structured),
+                                BotSessionLifecycle::AtRest,
+                                FieldPatch::Unchanged,
+                                ts,
+                            )
+                            .ok();
+                        self.runtime.sync_binding_after_switch(
+                            dormant_sid,
+                            if rec.provider.is_empty() {
+                                canon
+                            } else {
+                                &rec.provider
+                            },
+                            BotEngineMode::Structured,
+                            BotSessionLifecycle::AtRest,
+                        );
+                        drop(home_guard);
+                        if let Some(prompt_text) = trimmed_prompt {
+                            match self.deliver_prompt_structured(
+                                registry,
+                                bot,
+                                dormant_sid,
+                                prompt_text,
+                                false,
+                                None,
+                                0,
+                            ) {
+                                Ok(pid) => {
+                                    return BotRpcResponse::SessionStarted {
+                                        bot_id,
+                                        session_id: dormant_sid,
+                                        pid,
+                                    };
+                                }
+                                Err(err) => return err.into_rpc_response(),
+                            }
+                        }
+                        return BotRpcResponse::SessionStarted {
+                            bot_id,
+                            session_id: dormant_sid,
+                            pid: 0,
+                        };
+                    }
                     match registry.resume_bot_session_with_prompt(dormant_sid, prompt.as_deref()) {
                         Ok((session_id, pid)) => {
                             return BotRpcResponse::SessionStarted {
@@ -4945,6 +5174,23 @@ impl BotsManager {
                             pid,
                         },
                         Err(err) => BotRpcResponse::Error(err),
+                    }
+                } else if structured::supports_structured_provider(&bot.agent_id) {
+                    match self.create_at_rest_bot_session(
+                        registry,
+                        &bot,
+                        None,
+                        BotSessionKind::Home,
+                        None,
+                        None,
+                        ts,
+                    ) {
+                        Ok(new_sid) => BotRpcResponse::SessionStarted {
+                            bot_id,
+                            session_id: new_sid,
+                            pid: 0,
+                        },
+                        Err(err) => err.into_rpc_response(),
                     }
                 } else {
                     match self.runtime.start_bot_session_with_kind(
@@ -7172,35 +7418,78 @@ impl BotsManager {
         ts: u64,
     ) -> BotRpcResponse {
         match look_around::preview_start_suggestion(&self.store, &bot_id, suggestion_id) {
-            Ok((_sugg, prompt)) => match self.runtime.start_bot_session_with_kind(
-                registry,
-                &self.store,
-                &self.secrets,
-                &self.tool_relay,
-                &self.composio_base_url,
-                &bot_id,
-                None,
-                Some(&prompt),
-                None,
-                BotSessionKind::Suggestion,
-            ) {
-                Ok((session_id, pid)) => {
-                    look_around::dismiss_suggestion(
-                        &self.store,
-                        &self.scheduler_state,
-                        &bot_id,
-                        suggestion_id,
+            Ok((_sugg, prompt)) => {
+                if let Ok(Some(bot)) = self.store.get_bot(&bot_id)
+                    && !bot.paused
+                    && structured::supports_structured_provider(&bot.agent_id)
+                    && self.structured_spawn_permitted(registry, &bot.agent_id)
+                {
+                    let session_id = match self.create_at_rest_bot_session(
+                        registry,
+                        &bot,
+                        None,
+                        BotSessionKind::Suggestion,
+                        None,
+                        None,
                         ts,
-                    )
-                    .ok();
-                    BotRpcResponse::SessionStarted {
-                        bot_id,
-                        session_id,
-                        pid,
-                    }
+                    ) {
+                        Ok(sid) => sid,
+                        Err(err) => return err.into_rpc_response(),
+                    };
+                    return match self.deliver_prompt_structured(
+                        registry, &bot, session_id, &prompt, false, None, 0,
+                    ) {
+                        Ok(pid) => {
+                            look_around::dismiss_suggestion(
+                                &self.store,
+                                &self.scheduler_state,
+                                &bot_id,
+                                suggestion_id,
+                                ts,
+                            )
+                            .ok();
+                            BotRpcResponse::SessionStarted {
+                                bot_id,
+                                session_id,
+                                pid,
+                            }
+                        }
+                        Err(err) => {
+                            self.cleanup_removed_session(session_id, now_ms());
+                            err.into_rpc_response()
+                        }
+                    };
                 }
-                Err(err) => err.into_rpc_response(),
-            },
+                match self.runtime.start_bot_session_with_kind(
+                    registry,
+                    &self.store,
+                    &self.secrets,
+                    &self.tool_relay,
+                    &self.composio_base_url,
+                    &bot_id,
+                    None,
+                    Some(&prompt),
+                    None,
+                    BotSessionKind::Suggestion,
+                ) {
+                    Ok((session_id, pid)) => {
+                        look_around::dismiss_suggestion(
+                            &self.store,
+                            &self.scheduler_state,
+                            &bot_id,
+                            suggestion_id,
+                            ts,
+                        )
+                        .ok();
+                        BotRpcResponse::SessionStarted {
+                            bot_id,
+                            session_id,
+                            pid,
+                        }
+                    }
+                    Err(err) => err.into_rpc_response(),
+                }
+            }
             Err(err) => BotRpcResponse::Error(err.to_string()),
         }
     }
@@ -11447,9 +11736,17 @@ mod tests {
         assert_eq!(updated.model, None, "stale claude model must be cleared");
         assert_eq!(updated.effort, None, "stale claude effort must be cleared");
         assert!(
-            !mgr.runtime.is_bot_session(old_sid),
-            "old provider session binding must be cleared on provider switch"
+            mgr.runtime.is_bot_session(old_sid),
+            "v0.5.23: provider switch must promote and preserve existing session binding in place"
         );
+        let promoted = mgr
+            .journal()
+            .get_session(old_sid)
+            .unwrap()
+            .expect("legacy session must be promoted into bot-chats.db on provider switch");
+        assert_eq!(promoted.provider, "agy");
+        assert_eq!(promoted.engine_mode, BotEngineMode::Structured);
+        assert_eq!(promoted.lifecycle, BotSessionLifecycle::AtRest);
         assert!(
             lock(&mgr.active_cron_sessions).is_empty(),
             "old provider cron session binding must be cleared on provider switch"
@@ -11459,8 +11756,8 @@ mod tests {
                 .get_link(&link.id)
                 .unwrap()
                 .and_then(|l| l.session_id),
-            None,
-            "external link session binding must be cleared on provider switch"
+            Some(old_sid),
+            "external link session binding must stay attached to the in-place switched session"
         );
 
         // Verify persistence across a fresh BotsManager (simulated daemon restart) and bot.json.
@@ -18660,6 +18957,767 @@ for raw in sys.stdin:
 
         mgr.shutdown();
         drop(reg);
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn v0523_update_bot_legacy_pty_promotes_in_place_without_reset_chat_or_losing_session() {
+        use crate::holder::{Holder, link::Link};
+        use crate::os::{AsFd as _, OwnedFd};
+        use krill_proto::holder::{FromHolder, ToHolder, VERSION};
+        use std::os::unix::net::UnixStream;
+
+        let state = temp_state("v0523-legacy-pty-promote");
+        fs::create_dir_all(&state).unwrap();
+
+        let (daemon_sock, holder_sock) = UnixStream::pair().unwrap();
+        let mut holder_link = Link::new(OwnedFd::from(holder_sock));
+        for msg in [
+            FromHolder::Hello {
+                version: VERSION,
+                holder_pid: 1,
+                inbox: false,
+            },
+            FromHolder::Ready,
+        ] {
+            holder_link.send(&msg.encode().unwrap(), &[]).unwrap();
+        }
+        let (holder, link_for_reader, kept, _) =
+            Holder::connect(OwnedFd::from(daemon_sock)).unwrap();
+
+        let reg = Arc::new(Registry::new(Some((holder, kept)), Some(&state)));
+        reg.bind_self_arc();
+        let reg_reader = Arc::clone(&reg);
+        let reader_worker = std::thread::spawn(move || {
+            reg_reader.run_holder(link_for_reader);
+        });
+        let mgr = reg.bots().unwrap();
+
+        let BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "Legacy Switch Bot".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: "legacy PTY promotion".to_owned(),
+                emoji: None,
+                avatar: None,
+                model: Some("claude-sonnet-4-6".to_owned()),
+                effort: None,
+                permission_mode: Some(krill_proto::agent::Permission::Yolo),
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) else {
+            panic!("expected Bot");
+        };
+
+        // 1. Seed a journal-backed structured chat AND a legacy pre-v0.5.20 non-journal live PTY binding.
+        let structured_sid = mgr
+            .create_at_rest_bot_session(
+                &reg,
+                &bot,
+                None,
+                BotSessionKind::Chat,
+                None,
+                None,
+                now_ms(),
+            )
+            .unwrap();
+        mgr.journal()
+            .append_item(
+                structured_sid,
+                &journal::JournalItemInput {
+                    item_key: "u-struct-1".to_owned(),
+                    turn_id: "t-s1".to_owned(),
+                    fence: 1,
+                    kind: journal::JournalItemKind::User,
+                    text: "Structured history survives".to_owned(),
+                    title: String::new(),
+                    tool_name: String::new(),
+                    tool_id: String::new(),
+                    file_path: String::new(),
+                    is_error: false,
+                    multi_select: false,
+                    options: Vec::new(),
+                    meta_json: "{}".to_owned(),
+                },
+                now_ms(),
+            )
+            .unwrap();
+
+        let legacy_sid = SessionId(7741);
+        let _legacy_peer = reg
+            .insert_mock_live_session_for_test(legacy_sid, state.clone())
+            .unwrap();
+        lock(mgr.runtime.sessions_for_test()).insert(
+            legacy_sid,
+            runtime::BotSessionBinding {
+                bot_id: bot.id.clone(),
+                link_id: None,
+                kind: BotSessionKind::Home,
+                memory_snapshot: krill_proto::bots::MemorySnapshot::capture(""),
+                chat_offset: 0,
+                explicit_reply_posted: false,
+                launch_token: None,
+                pid: 7741,
+                label: "Legacy Home".to_owned(),
+                label_source: runtime::BotChatLabelSource::Default,
+                first_prompt: None,
+                created_at_ms: now_ms(),
+                owner_turn_pending: false,
+                last_prompt: None,
+                status_message_id: None,
+                rate_limit_pause: None,
+            },
+        );
+        assert!(
+            mgr.journal().get_session(legacy_sid).unwrap().is_none(),
+            "precondition: legacy_sid has no bot-chats.db row before UpdateBot"
+        );
+
+        let holder_events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let holder_events_srv = Arc::clone(&holder_events);
+        let holder_srv = std::thread::spawn(move || {
+            while let Some(pkt) = holder_link.recv().unwrap() {
+                let msg = ToHolder::decode(pkt.frame()).unwrap();
+                match msg {
+                    ToHolder::Terminate { req, id } => {
+                        holder_events_srv
+                            .lock()
+                            .unwrap()
+                            .push(format!("terminate:{}", id.0));
+                        holder_link
+                            .send(&FromHolder::Done { req }.encode().unwrap(), &[])
+                            .unwrap();
+                        holder_link
+                            .send(&FromHolder::Exited { id, status: 0 }.encode().unwrap(), &[])
+                            .unwrap();
+                        break;
+                    }
+                    ToHolder::Spawn { req, id, .. } => {
+                        holder_events_srv
+                            .lock()
+                            .unwrap()
+                            .push(format!("spawn:{}", id.0));
+                        let (master, _peer) = UnixStream::pair().unwrap();
+                        let fd = OwnedFd::from(master);
+                        holder_link
+                            .send(
+                                &FromHolder::Spawned { req, id, pid: 9999 }.encode().unwrap(),
+                                &[fd.as_fd()],
+                            )
+                            .unwrap();
+                    }
+                    ToHolder::Kill { req, .. } | ToHolder::Release { req, .. } => {
+                        holder_link
+                            .send(&FromHolder::Done { req }.encode().unwrap(), &[])
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        // 2. Switch bot provider from `claude` -> `agy` via UpdateBot!
+        let BotRpcResponse::Bot(updated_bot) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::UpdateBot(Box::new(UpdateBotParams {
+                bot_id: bot.id.clone(),
+                name: None,
+                description: None,
+                emoji: FieldPatch::Unchanged,
+                avatar: FieldPatch::Unchanged,
+                agent_id: Some("agy".to_owned()),
+                model: FieldPatch::Clear,
+                effort: FieldPatch::Clear,
+                permission_mode: None,
+                workspace: FieldPatch::Unchanged,
+                paused: None,
+                first_run_completed: None,
+                notifications: None,
+                schedules: None,
+                look_around: None,
+                memory_tidy: None,
+                mcp_tools: None,
+            })),
+        ) else {
+            panic!("expected Bot from UpdateBot");
+        };
+        assert_eq!(updated_bot.agent_id, "agy");
+        holder_srv.join().unwrap();
+
+        // 3. Assert ZERO `reset_chat`, legacy SessionId + binding 100% preserved, promoted into
+        //    `bot-chats.db` as Structured `AtRest`, and ZERO PTY spawns!
+        assert!(
+            !mgr.runtime().was_recently_reset_home(legacy_sid, &bot.id),
+            "UpdateBot(agent_id) must NEVER call reset_chat on legacy bindings"
+        );
+        assert!(
+            mgr.runtime().session_belongs_to_bot(legacy_sid, &bot.id),
+            "legacy SessionId binding must remain bound to bot"
+        );
+        assert!(
+            !reg.is_session_closed(legacy_sid),
+            "kill_bot_session_keep_id must NOT mark legacy SessionId closed"
+        );
+        let promoted = mgr
+            .journal()
+            .get_session(legacy_sid)
+            .unwrap()
+            .expect("legacy binding must be promoted into bot-chats.db");
+        assert_eq!(promoted.provider, "agy");
+        assert_eq!(promoted.engine_mode, BotEngineMode::Structured);
+        assert_eq!(promoted.lifecycle, BotSessionLifecycle::AtRest);
+        assert!(
+            promoted.runtime_fence >= 2,
+            "runtime_fence must advance after provider switch"
+        );
+        assert!(
+            promoted
+                .provider_handoff
+                .as_ref()
+                .is_some_and(|h| h.context_required
+                    && h.from_provider == "claude"
+                    && h.to_provider == "agy"),
+            "promoted legacy session must record handoff claude -> agy: {:?}",
+            promoted.provider_handoff
+        );
+
+        let struct_after = mgr.journal().get_session(structured_sid).unwrap().unwrap();
+        assert_eq!(struct_after.provider, "agy");
+        assert_eq!(struct_after.engine_mode, BotEngineMode::Structured);
+        assert!(
+            reg.chat_poll(structured_sid, 0)
+                .items
+                .iter()
+                .any(|i| i.text == "Structured history survives"),
+            "structured chat history must remain intact"
+        );
+
+        let evs = holder_events.lock().unwrap().clone();
+        assert!(
+            evs.iter().any(|e| e == "terminate:7741"),
+            "expected backend legacy PTY to stop cleanly: {evs:?}"
+        );
+        assert!(
+            !evs.iter().any(|e| e.starts_with("spawn:")),
+            "UpdateBot provider switch must NEVER spawn a replacement PTY: {evs:?}"
+        );
+
+        mgr.shutdown();
+        drop(reg);
+        reader_worker.join().ok();
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn v0523_cross_provider_in_place_switching_across_claude_codex_agy_opencode_pi() {
+        let state = temp_state("v0523-five-provider-switch");
+        fs::create_dir_all(&state).unwrap();
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        reg.bind_self_arc();
+        let mgr = reg.bots().unwrap();
+
+        let BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "Polyglot Bot".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: "5-provider switch continuity".to_owned(),
+                emoji: None,
+                avatar: None,
+                model: None,
+                effort: None,
+                permission_mode: Some(krill_proto::agent::Permission::Yolo),
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) else {
+            panic!("expected Bot");
+        };
+
+        let BotRpcResponse::SessionStarted {
+            session_id: sid,
+            pid,
+            ..
+        } = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::WithCapabilities {
+                capabilities: vec![
+                    krill_proto::bots::BOTS_STRUCTURED_CAPABILITY.into(),
+                    krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY.into(),
+                ],
+                request: Box::new(BotRpcRequest::StartBotSession {
+                    bot_id: bot.id.clone(),
+                    cwd: None,
+                    prompt: None,
+                }),
+            },
+        )
+        else {
+            panic!("expected SessionStarted");
+        };
+        assert_eq!(pid, 0);
+
+        let chain: [(&'static str, &str, &str); 5] = [
+            ("claude", "claude-handle-1", "Turn 1 on Claude"),
+            ("codex", "codex-thread-2", "Turn 2 on Codex"),
+            ("agy", "agy-acp-3", "Turn 3 on Antigravity"),
+            ("opencode", "opencode-acp-4", "Turn 4 on OpenCode"),
+            ("pi", "/tmp/pi-session-5.jsonl", "Turn 5 on Pi"),
+        ];
+
+        let mut last_fence = 0u64;
+        for (idx, (provider, native_id, prompt_text)) in chain.iter().enumerate() {
+            if idx > 0 {
+                let BotRpcResponse::BotChatState(switched) = mgr.handle_rpc(
+                    &reg,
+                    BotRpcRequest::SwitchBotSessionAgent {
+                        bot_id: bot.id.clone(),
+                        session_id: sid,
+                        target_agent_id: (*provider).to_owned(),
+                        model: None,
+                        effort: None,
+                        permission_mode: None,
+                    },
+                ) else {
+                    panic!("expected BotChatState switching to {provider}");
+                };
+                assert_eq!(switched.session_id, sid, "SessionId must NEVER change");
+                assert_eq!(switched.active_agent_id, *provider);
+                assert_eq!(switched.engine_mode, BotEngineMode::Structured);
+                assert_eq!(switched.lifecycle, BotSessionLifecycle::AtRest);
+                assert!(
+                    switched.runtime_fence > last_fence,
+                    "runtime_fence must advance on {provider}"
+                );
+                last_fence = switched.runtime_fence;
+                let (prev_provider, prev_native_id, _) = chain[idx - 1];
+                let after_switch = mgr.journal().get_session(sid).unwrap().unwrap();
+                assert!(
+                    after_switch.provider_handoff.as_ref().is_some_and(|h| {
+                        h.context_required
+                            && h.previous_handles.iter().any(|ph| {
+                                ph.provider == prev_provider && ph.native_id == prev_native_id
+                            })
+                    }),
+                    "switch {prev_provider} -> {provider} must preserve prior handle in handoff chain: {:?}",
+                    after_switch.provider_handoff
+                );
+            } else {
+                last_fence = mgr
+                    .journal()
+                    .get_session(sid)
+                    .unwrap()
+                    .unwrap()
+                    .runtime_fence;
+            }
+
+            let drv = MockStructuredDriver::new(
+                provider,
+                9500 + u32::try_from(idx).unwrap(),
+                Some(native_id),
+            );
+            mgr.structured().attach_driver(
+                sid,
+                provider,
+                None,
+                Arc::clone(&drv) as Arc<dyn structured::StructuredDriver>,
+            );
+            let sink = mgr
+                .structured()
+                .session_event_sink(sid, (*provider).to_owned(), None);
+            sink(structured::StructuredEvent::SessionInitialized {
+                session_id: sid,
+                provider: (*provider).to_owned(),
+                native_id: (*native_id).to_owned(),
+                account_home: None,
+                models: Vec::new(),
+                capabilities: Vec::new(),
+            });
+            let after_init = mgr.journal().get_session(sid).unwrap().unwrap();
+            assert!(
+                after_init
+                    .provider_handles
+                    .iter()
+                    .any(|h| h.provider == *provider && h.native_id == *native_id),
+                "SessionInitialized must persist active provider handle for {provider}"
+            );
+
+            let BotRpcResponse::Ok = mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::SendBotChatPrompt {
+                    bot_id: bot.id.clone(),
+                    session_id: sid,
+                    prompt: (*prompt_text).to_owned(),
+                },
+            ) else {
+                panic!("expected Ok sending prompt to {provider}");
+            };
+
+            let sent = drv.sent_prompts.lock().unwrap().clone();
+            assert_eq!(sent.len(), 1);
+            if idx > 0 {
+                let prev_prompt = chain[idx - 1].2;
+                assert!(
+                    sent[0].1.contains(prev_prompt) && sent[0].1.contains(prompt_text),
+                    "first turn on {provider} must carry 36K handoff including prior turn '{prev_prompt}': {}",
+                    sent[0].1
+                );
+                let rec = mgr.journal().get_session(sid).unwrap().unwrap();
+                assert!(
+                    rec.provider_handoff
+                        .as_ref()
+                        .is_none_or(|h| !h.context_required),
+                    "context_required must clear after first turn dispatch on {provider}"
+                );
+            }
+
+            sink(structured::StructuredEvent::ItemCommitted {
+                session_id: sid,
+                item_key: format!("asst:{provider}:{idx}"),
+                turn_id: format!("t-{idx}"),
+                item: krill_proto::agent_history::ChatItem {
+                    kind: krill_proto::agent_history::ChatItemKind::Assistant,
+                    text: format!("Reply from {provider}"),
+                    ..Default::default()
+                },
+            });
+            drv.idle.store(true, Ordering::Relaxed);
+            sink(structured::StructuredEvent::TurnFinished {
+                session_id: sid,
+                turn_id: format!("t-{idx}"),
+                is_error: false,
+                error_text: None,
+                leaf_uuid: None,
+            });
+        }
+
+        // Verify active Pi handle is persisted AND zero-loss switch-back `pi -> agy -> pi`
+        // (with 0 turns on agy) restores Pi's handle with `context_required == false`!
+        let final_rec = mgr.journal().get_session(sid).unwrap().unwrap();
+        assert!(
+            final_rec
+                .provider_handles
+                .iter()
+                .any(|h| h.provider == "pi" && h.native_id == "/tmp/pi-session-5.jsonl"),
+            "missing active pi handle: {:?}",
+            final_rec.provider_handles
+        );
+        assert!(matches!(
+            mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::SwitchBotSessionAgent {
+                    bot_id: bot.id.clone(),
+                    session_id: sid,
+                    target_agent_id: "agy".to_owned(),
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                },
+            ),
+            BotRpcResponse::BotChatState(_)
+        ));
+        assert!(matches!(
+            mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::SwitchBotSessionAgent {
+                    bot_id: bot.id.clone(),
+                    session_id: sid,
+                    target_agent_id: "pi".to_owned(),
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                },
+            ),
+            BotRpcResponse::BotChatState(_)
+        ));
+        let restored_pi = mgr.journal().get_session(sid).unwrap().unwrap();
+        assert!(
+            restored_pi
+                .provider_handles
+                .iter()
+                .any(|h| h.provider == "pi" && h.native_id == "/tmp/pi-session-5.jsonl"),
+            "zero-loss switch-back must restore pi handle: {:?}",
+            restored_pi.provider_handles
+        );
+        assert!(
+            restored_pi
+                .provider_handoff
+                .as_ref()
+                .is_none_or(|h| !h.context_required),
+            "zero-loss switch-back must not require redundant handoff"
+        );
+
+        mgr.shutdown();
+        drop(reg);
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn v0523_start_bot_session_at_rest_structured_for_all_six_new_providers() {
+        let state = temp_state("v0523-at-rest-six-providers");
+        fs::create_dir_all(&state).unwrap();
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        reg.bind_self_arc();
+        let mgr = reg.bots().unwrap();
+
+        for provider in ["agy", "opencode", "pi", "cursor", "omp", "grok"] {
+            let BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                    name: format!("ZeroPty {provider}"),
+                    agent_id: provider.to_owned(),
+                    description: "Zero-PTY structured check".to_owned(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: Some(krill_proto::agent::Permission::Yolo),
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                })),
+            ) else {
+                panic!("expected Bot for {provider}");
+            };
+
+            // StartBotSession with structured/reuse-home capabilities MUST start AtRest Structured with pid == 0!
+            let BotRpcResponse::SessionStarted {
+                session_id, pid, ..
+            } = mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::WithCapabilities {
+                    capabilities: vec![
+                        krill_proto::bots::BOTS_STRUCTURED_CAPABILITY.into(),
+                        krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY.into(),
+                    ],
+                    request: Box::new(BotRpcRequest::StartBotSession {
+                        bot_id: bot.id.clone(),
+                        cwd: None,
+                        prompt: None,
+                    }),
+                },
+            )
+            else {
+                panic!("expected SessionStarted for {provider}");
+            };
+            assert_eq!(pid, 0, "{provider} must start AtRest with zero child spawn");
+            let rec = mgr
+                .journal()
+                .get_session(session_id)
+                .unwrap()
+                .expect("journal session row");
+            assert_eq!(rec.provider, provider);
+            assert_eq!(rec.engine_mode, BotEngineMode::Structured);
+            assert_eq!(rec.lifecycle, BotSessionLifecycle::AtRest);
+        }
+
+        mgr.shutdown();
+        drop(reg);
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn v0523_start_bot_session_with_prompt_for_acp_and_pi_uses_zero_holder_pty() {
+        use crate::holder::{Holder, link::Link};
+        use crate::os::OwnedFd;
+        use krill_proto::holder::{FromHolder, ToHolder, VERSION};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixStream;
+
+        let state = temp_state("v0523-zero-pty-prompt-acp-pi");
+        fs::create_dir_all(&state).unwrap();
+
+        let fake_agy = state.join("fake-agy");
+        let agy_script = r#"#!/usr/bin/env python3
+import json, sys
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method", "")
+    rid = msg.get("id")
+    if m == "initialize":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":True,"_meta":{"antigravity":{"systemPrompt":{"append":True}}}}}}
+        print(json.dumps(resp), flush=True)
+    elif m == "session/new":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"sessionId":"fake-agy-ses-1"}}
+        print(json.dumps(resp), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-agy-ses-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello from Zero-PTY ACP agy!"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}), flush=True)
+    elif rid is not None:
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"error":{"code":-32601,"message":"method not found"}}), flush=True)
+"#;
+        fs::write(&fake_agy, agy_script).unwrap();
+        let mut p = fs::metadata(&fake_agy).unwrap().permissions();
+        p.set_mode(0o755);
+        fs::set_permissions(&fake_agy, p).unwrap();
+
+        let fake_pi = state.join("fake-pi");
+        let pi_script = r#"#!/usr/bin/env python3
+import json, sys
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    t = msg.get("type", "")
+    rid = msg.get("id", "")
+    if t == "get_state":
+        print(json.dumps({"id":rid,"type":"response","command":"get_state","success":True,"data":{"sessionId":"fake-pi-ses-1","thinkingLevel":"medium","isStreaming":False}}), flush=True)
+    elif t == "get_available_models":
+        print(json.dumps({"id":rid,"type":"response","command":"get_available_models","success":True,"data":{"models":[]}}), flush=True)
+    elif t == "prompt":
+        print(json.dumps({"id":rid,"type":"response","command":"prompt","success":True,"data":{"disposition":"started"}}), flush=True)
+        print(json.dumps({"type":"agent_start"}), flush=True)
+        print(json.dumps({"type":"message_end","message":{"role":"assistant","responseId":"m1","stopReason":"stop","content":[{"type":"text","text":"Hello from Zero-PTY Pi RPC!"}]}}), flush=True)
+        print(json.dumps({"type":"agent_settled","aborted":False}), flush=True)
+"#;
+        fs::write(&fake_pi, pi_script).unwrap();
+        let mut p2 = fs::metadata(&fake_pi).unwrap().permissions();
+        p2.set_mode(0o755);
+        fs::set_permissions(&fake_pi, p2).unwrap();
+
+        let (daemon_sock, holder_sock) = UnixStream::pair().unwrap();
+        holder_sock
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let mut holder_link = Link::new(OwnedFd::from(holder_sock));
+        for msg in [
+            FromHolder::Hello {
+                version: VERSION,
+                holder_pid: 1,
+                inbox: false,
+            },
+            FromHolder::Ready,
+        ] {
+            holder_link.send(&msg.encode().unwrap(), &[]).unwrap();
+        }
+        let (holder, link_for_reader, kept, _) =
+            Holder::connect(OwnedFd::from(daemon_sock)).unwrap();
+
+        let reg = Arc::new(Registry::new(Some((holder, kept)), Some(&state)));
+        reg.bind_self_arc();
+        let reg_reader = Arc::clone(&reg);
+        let reader_worker = std::thread::spawn(move || {
+            reg_reader.run_holder(link_for_reader);
+        });
+        let mgr = reg.bots().unwrap();
+        mgr.set_structured_binary_override_for_test("agy", Some(fake_agy));
+        mgr.set_structured_binary_override_for_test("pi", Some(fake_pi));
+
+        let holder_spawn_count = Arc::new(AtomicU64::new(0));
+        let spawn_cnt_srv = Arc::clone(&holder_spawn_count);
+        let stop_holder = Arc::new(AtomicBool::new(false));
+        let stop_holder_srv = Arc::clone(&stop_holder);
+        let holder_srv = std::thread::spawn(move || {
+            while !stop_holder_srv.load(Ordering::Relaxed) {
+                match holder_link.recv() {
+                    Ok(Some(pkt)) => {
+                        if let Ok(msg) = ToHolder::decode(pkt.frame()) {
+                            match msg {
+                                ToHolder::Spawn { .. } => {
+                                    spawn_cnt_srv.fetch_add(1, Ordering::Relaxed);
+                                }
+                                ToHolder::Terminate { req, .. }
+                                | ToHolder::Release { req, .. }
+                                | ToHolder::Kill { req, .. } => {
+                                    holder_link
+                                        .send(&FromHolder::Done { req }.encode().unwrap(), &[])
+                                        .ok();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) => {}
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        });
+
+        for (provider, expected_reply) in [
+            ("agy", "Hello from Zero-PTY ACP agy!"),
+            ("pi", "Hello from Zero-PTY Pi RPC!"),
+        ] {
+            let BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                    name: format!("Live {provider}"),
+                    agent_id: provider.to_owned(),
+                    description: "Zero-PTY live prompt".to_owned(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: Some(krill_proto::agent::Permission::Yolo),
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                })),
+            ) else {
+                panic!("expected Bot for {provider}");
+            };
+
+            let BotRpcResponse::SessionStarted {
+                session_id: sid,
+                pid,
+                ..
+            } = mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::StartBotSession {
+                    bot_id: bot.id.clone(),
+                    cwd: None,
+                    prompt: Some("Say hello".to_owned()),
+                },
+            )
+            else {
+                panic!("expected SessionStarted with prompt for {provider}");
+            };
+            assert!(pid > 0, "{provider} structured stdio driver must spawn");
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut saw = false;
+            while std::time::Instant::now() < deadline {
+                let snap = reg.chat_poll(sid, 0);
+                if snap.items.iter().any(|i| i.text.contains(expected_reply))
+                    && !mgr.runtime().turn_running(sid)
+                {
+                    saw = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            assert!(
+                saw,
+                "expected {provider} reply '{expected_reply}' in bot-chats.db"
+            );
+            let rec = mgr.journal().get_session(sid).unwrap().unwrap();
+            assert_eq!(rec.engine_mode, BotEngineMode::Structured);
+        }
+
+        assert_eq!(
+            holder_spawn_count.load(Ordering::Relaxed),
+            0,
+            "ZERO krill-holder PTY spawns must occur for ACP/Pi StartBotSession with prompt!"
+        );
+
+        stop_holder.store(true, Ordering::Relaxed);
+        holder_srv.join().ok();
+        mgr.shutdown();
+        drop(reg);
+        reader_worker.join().ok();
         fs::remove_dir_all(&state).ok();
     }
 }

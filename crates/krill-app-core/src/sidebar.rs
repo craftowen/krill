@@ -961,6 +961,13 @@ pub struct WorkspaceSelected {
     pub focus_terminal: bool,
 }
 
+/// 워크트리 삭제 또는 프로젝트 제거 시 셸에 알려 선택·고아 탭을 정리하게 한다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceRemoved {
+    pub host: HostId,
+    pub paths: Vec<PathBuf>,
+}
+
 /// 빈 상태의 '폴더 열기' 버튼. 셸이 기존 폴더 열기 경로(`choose_folder`)로 받는다(OWE-654).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenFolder;
@@ -1097,6 +1104,8 @@ pub struct Sidebar {
     manually_folded_cards: BTreeSet<PathBuf>,
     /// 마지막으로 선택·활성화된 워크트리/폴더 경로(`sidebar.bin`에 영속화, OWE-842).
     selected_worktree: Option<PathBuf>,
+    /// 마지막으로 명시 선택된 워크스페이스의 호스트(`None`이면 디스크 복원 등 경로 단독 선택).
+    selected_host: Option<HostId>,
     /// 목록에서 제거한 저장소·폴더 프로젝트(OWE-845). `projects.toml` 정리와 별개로 행을 숨긴다.
     removed_projects: BTreeSet<PathBuf>,
     /// 프로젝트 추가 직후 데몬 스냅샷과 주 저장소·워크트리 루트를 맞춰 줄 대기 목록.
@@ -1198,6 +1207,7 @@ pub struct Sidebar {
 
 impl EventEmitter<Selected> for Sidebar {}
 impl EventEmitter<WorkspaceSelected> for Sidebar {}
+impl EventEmitter<WorkspaceRemoved> for Sidebar {}
 impl EventEmitter<NewSession> for Sidebar {}
 impl EventEmitter<OpenWorkspace> for Sidebar {}
 impl EventEmitter<CloseSession> for Sidebar {}
@@ -1450,6 +1460,7 @@ impl Sidebar {
             expanded_cards: ui.expanded_cards,
             manually_folded_cards: BTreeSet::new(),
             selected_worktree: ui.selected_worktree,
+            selected_host: None,
             removed_projects: ui.removed_projects,
             pending_added_projects: BTreeSet::new(),
             project_visuals: BTreeMap::new(),
@@ -1762,12 +1773,23 @@ impl Sidebar {
     #[must_use]
     pub fn selected_workspace(&self) -> Option<(HostId, PathBuf)> {
         let path = self.selected_worktree.clone()?;
+        if let Some(host) = &self.selected_host {
+            if !self.host_connected(host) {
+                return None;
+            }
+            if host.is_local() && self.removed_projects.contains(&path) {
+                return None;
+            }
+            return Some((host.clone(), path));
+        }
         // 커서가 선택 경로를 가리키면 그 행의 호스트가 우선(로컬·원격 동명 경로 구분).
         if let Some(i) = self.cursor
             && self.cursor_folder().as_ref() == Some(&path)
         {
             let host = self.row_host(i).clone();
-            if self.host_connected(&host) {
+            if self.host_connected(&host)
+                && (!host.is_local() || !self.removed_projects.contains(&path))
+            {
                 return Some((host, path));
             }
             return None;
@@ -1794,10 +1816,55 @@ impl Sidebar {
             }
             return Some((host, path));
         }
-        if Self::snapshot_contains(&self.snapshot, &path) {
+        if Self::snapshot_contains(&self.snapshot, &path) && !self.removed_projects.contains(&path)
+        {
             return Some((HostId::Local, path));
         }
         None
+    }
+
+    /// 워크스페이스 표시 이름(커스텀 이름 → 프로젝트 표시명 → 폴더 basename).
+    #[must_use]
+    pub fn workspace_display_name(&self, host: &HostId, path: &Path) -> String {
+        if host.is_local()
+            && let Some(custom) = self.custom_worktree_name(path)
+        {
+            return custom.to_owned();
+        }
+        if self.snapshot_for(host).trees.contains_key(path) {
+            return self.project_header_name_on(host, path);
+        }
+        if let Some(repo) = self.repo_for_worktree_on(host, path)
+            && path_identity::same(&repo, path)
+        {
+            return self.project_header_name_on(host, &repo);
+        }
+        basename(path)
+    }
+
+    /// 워크스페이스 Git 브랜치명(있을 때만).
+    #[must_use]
+    pub fn workspace_branch(&self, host: &HostId, path: &Path) -> Option<&str> {
+        self.branch_on(host, path)
+    }
+
+    /// 원격 호스트 표시 이름.
+    #[must_use]
+    pub fn remote_host_label(&self, host: &HostId) -> Option<String> {
+        let id = host.remote_id()?;
+        self.remote_hosts
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| r.label.clone())
+            .or_else(|| Some(id.to_owned()))
+    }
+
+    /// 봇 소유 세션 여부.
+    #[must_use]
+    pub fn is_bot_session_on(&self, host: &HostId, id: SessionId) -> bool {
+        self.bot_sessions
+            .get(host)
+            .is_some_and(|m| m.contains_key(&id))
     }
 
     #[must_use]
@@ -1946,10 +2013,61 @@ impl Sidebar {
         if !self.disk.initialized {
             self.disk.startup.touch("selected");
         }
-        if self.selected_worktree != path || !self.disk.initialized {
+        if self.selected_worktree != path || self.selected_host.is_some() || !self.disk.initialized
+        {
             self.cursor_anchor = None;
             self.selected_worktree = path;
+            self.selected_host = None;
             self.persist(cx);
+        }
+    }
+
+    /// 호스트를 포함한 활성 워크스페이스 선택을 갱신한다(빈 워크스페이스·파일 탭·원격 호스트 포함).
+    pub fn select_workspace(
+        &mut self,
+        workspace: Option<(HostId, PathBuf)>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.disk.initialized {
+            self.disk.startup.touch("selected");
+        }
+        let (next_host, next_path) = match workspace {
+            Some((host, path)) => (Some(host), Some(path)),
+            None => (None, None),
+        };
+        let path_changed = self.selected_worktree != next_path;
+        let host_changed = self.selected_host != next_host;
+        if path_changed || host_changed || !self.disk.initialized {
+            self.cursor_anchor = None;
+            self.selected_host.clone_from(&next_host);
+            self.selected_worktree.clone_from(&next_path);
+            if let (Some(host), Some(path)) = (&next_host, &next_path) {
+                let matching_row = self.rows.iter().enumerate().find_map(|(i, row)| {
+                    (self.same_machine_host(self.row_host(i), host)
+                        && matches!(row, Row::Worktree(p) | Row::Folder(p) if path_identity::same(p, path)))
+                    .then_some(i)
+                });
+                if let Some(idx) = matching_row {
+                    self.cursor = Some(idx);
+                    self.sync_viewport();
+                } else if self.cursor.is_some_and(|c| {
+                    self.cursor_folder().is_some_and(|f| {
+                        !self.same_machine_host(self.row_host(c), host)
+                            || !path_identity::same(&f, path)
+                    })
+                }) {
+                    self.cursor = None;
+                }
+            } else {
+                self.cursor = None;
+            }
+            if self.options.filters.hide_sleeping {
+                self.rebuild(cx);
+            }
+            if path_changed {
+                self.write_state(cx);
+            }
+            cx.notify();
         }
     }
 
@@ -3051,10 +3169,30 @@ impl Sidebar {
             let cleared =
                 session.is_some_and(|id| self.remote_unread.remove(&(host_id.clone(), id)));
             self.focused_synced = None;
+            let mut selection_changed = false;
+            if let Some(id) = session
+                && let Some(wt) = self
+                    .folder_on(&self.focused_host, id)
+                    .map(Path::to_path_buf)
+            {
+                let host_changed = self.selected_host.as_ref() != Some(&self.focused_host);
+                let path_changed = self.selected_worktree.as_ref() != Some(&wt);
+                if host_changed || path_changed {
+                    self.selected_host = Some(self.focused_host.clone());
+                    self.selected_worktree = Some(wt);
+                    selection_changed = true;
+                    if path_changed {
+                        self.write_state(cx);
+                    }
+                }
+            }
             if changed {
                 self.reveal_focused(cx);
+                if self.options.filters.hide_sleeping {
+                    self.rebuild(cx);
+                }
             }
-            if changed || cleared {
+            if changed || cleared || selection_changed {
                 cx.notify();
             }
             return;
@@ -3063,10 +3201,15 @@ impl Sidebar {
         if let Some(id) = session {
             if changed || self.focused_synced != Some(id) {
                 if let Some(wt) = self.folder(id).map(Path::to_path_buf)
-                    && self.selected_worktree.as_ref() != Some(&wt)
+                    && (self.selected_worktree.as_ref() != Some(&wt)
+                        || self.selected_host.as_ref() != Some(&HostId::Local))
                 {
+                    let path_changed = self.selected_worktree.as_ref() != Some(&wt);
+                    self.selected_host = Some(HostId::Local);
                     self.selected_worktree = Some(wt);
-                    self.write_state(cx);
+                    if path_changed {
+                        self.write_state(cx);
+                    }
                 }
                 self.sync_focused_row(id, changed, cx);
                 if changed {
@@ -3144,7 +3287,8 @@ impl Sidebar {
             }
         }
         let selected_changed = self.selected_worktree.as_ref() != Some(&path);
-        if selected_changed {
+        if selected_changed || self.selected_host.as_ref() != Some(&HostId::Local) {
+            self.selected_host = Some(HostId::Local);
             self.selected_worktree = Some(path.clone());
         }
         if self.options.filters.hide_sleeping
@@ -3231,10 +3375,15 @@ impl Sidebar {
         } else {
             self.mark_session_read(&host, id, cx);
             if let Some(wt) = target_wt
-                && self.selected_worktree.as_ref() != Some(&wt)
+                && (self.selected_worktree.as_ref() != Some(&wt)
+                    || self.selected_host.as_ref() != Some(&host))
             {
+                let path_changed = self.selected_worktree.as_ref() != Some(&wt);
+                self.selected_host = Some(host.clone());
                 self.selected_worktree = Some(wt);
-                self.write_state(cx);
+                if path_changed {
+                    self.write_state(cx);
+                }
             }
             self.action_host = Some(host);
             cx.emit(Selected(id));
@@ -3422,9 +3571,14 @@ impl Sidebar {
             .folder_on(&focused_host, focused_id)
             .map(Path::to_path_buf);
         let uncollapsed = self.reveal_worktree_on(&focused_host, target_wt.as_deref());
-        let selected_changed = if target_wt.is_some() && self.selected_worktree != target_wt {
+        let selected_changed = if target_wt.is_some()
+            && (self.selected_worktree != target_wt
+                || self.selected_host.as_ref() != Some(&focused_host))
+        {
+            let path_changed = self.selected_worktree != target_wt;
+            self.selected_host = Some(focused_host.clone());
             self.selected_worktree.clone_from(&target_wt);
-            true
+            path_changed
         } else {
             false
         };
@@ -4072,9 +4226,14 @@ impl Sidebar {
             && let Some(sel) = &self.selected_worktree
         {
             self.cursor = self.rows.iter().enumerate().find_map(|(i, r)| {
-                (cursor_item
-                    .as_ref()
-                    .is_none_or(|(host, _)| self.same_machine_host(self.row_host(i), host))
+                let host_ok = if let Some((host, _)) = cursor_item.as_ref() {
+                    self.same_machine_host(self.row_host(i), host)
+                } else if let Some(sel_host) = self.selected_host.as_ref() {
+                    self.same_machine_host(self.row_host(i), sel_host)
+                } else {
+                    true
+                };
+                (host_ok
                     && matches!(r, Row::Worktree(p) | Row::Folder(p) | Row::Repository(p) if p == sel))
                 .then_some(i)
             });
@@ -4669,11 +4828,16 @@ impl Sidebar {
             .map_or(0, |i| i.saturating_add_signed(delta).min(last));
         self.cursor = Some(next);
         self.sync_viewport();
-        if let Some(folder) = self.cursor_folder()
-            && self.selected_worktree.as_ref() != Some(&folder)
-        {
-            self.selected_worktree = Some(folder);
-            self.write_state(cx);
+        if let Some(folder) = self.cursor_folder() {
+            let host = self.row_host(next).clone();
+            let path_changed = self.selected_worktree.as_ref() != Some(&folder);
+            if path_changed || self.selected_host.as_ref() != Some(&host) {
+                self.selected_host = Some(host);
+                self.selected_worktree = Some(folder);
+                if path_changed {
+                    self.write_state(cx);
+                }
+            }
         }
         self.scroll_row_into_view(next, ScrollStrategy::Nearest);
         cx.notify();
@@ -4715,10 +4879,15 @@ impl Sidebar {
         self.sync_viewport();
         self.mark_session_read(&host, id, cx);
         if let Some(wt) = self.folder_on(&host, id).map(Path::to_path_buf)
-            && self.selected_worktree.as_ref() != Some(&wt)
+            && (self.selected_worktree.as_ref() != Some(&wt)
+                || self.selected_host.as_ref() != Some(&host))
         {
+            let path_changed = self.selected_worktree.as_ref() != Some(&wt);
+            self.selected_host = Some(host.clone());
             self.selected_worktree = Some(wt);
-            self.write_state(cx);
+            if path_changed {
+                self.write_state(cx);
+            }
         }
         self.action_host = Some(host);
         cx.emit(Selected(id));
@@ -4776,9 +4945,17 @@ impl Sidebar {
             return;
         }
         self.cursor = Some(index);
-        if self.selected_worktree.as_ref() != Some(&path) {
+        let path_changed = self.selected_worktree.as_ref() != Some(&path);
+        let host_changed = self.selected_host.as_ref() != Some(&host);
+        if path_changed || host_changed {
+            self.selected_host = Some(host.clone());
             self.selected_worktree = Some(path.clone());
-            self.write_state(cx);
+            if self.options.filters.hide_sleeping {
+                self.rebuild(cx);
+            }
+            if path_changed {
+                self.write_state(cx);
+            }
         }
         cx.emit(WorkspaceSelected {
             host,
@@ -4789,15 +4966,19 @@ impl Sidebar {
     }
 
     /// 필터·접힘을 적용한 화면 순서. 호스트가 달라도 같은 경로를 구분한다.
+    /// 종료되었거나 닫힌 세션, 봇 소유 세션은 제외한다.
     pub fn session_for_workspace(&self, host: &HostId, folder: &Path) -> Option<SessionId> {
         self.snapshot_for(host)
             .sessions
             .iter()
             .find(|s| {
-                s.worktree
-                    .as_deref()
-                    .or(s.cwd.as_deref())
-                    .is_some_and(|p| path_identity::same(p, folder))
+                !s.is_exited()
+                    && !self.is_session_closed_on(host, s.id)
+                    && !self.is_bot_session_on(host, s.id)
+                    && s.worktree
+                        .as_deref()
+                        .or(s.cwd.as_deref())
+                        .is_some_and(|p| path_identity::same(p, folder))
             })
             .map(|s| s.id)
     }
@@ -4818,8 +4999,15 @@ impl Sidebar {
     pub fn activate_workspace_index(&mut self, position: usize, cx: &mut Context<Self>) {
         if let Some((index, host, path)) = self.visible_workspaces().get(position).cloned() {
             self.cursor = Some(index);
+            let path_changed = self.selected_worktree.as_ref() != Some(&path);
+            self.selected_host = Some(host.clone());
             self.selected_worktree = Some(path.clone());
-            self.write_state(cx);
+            if self.options.filters.hide_sleeping {
+                self.rebuild(cx);
+            }
+            if path_changed {
+                self.write_state(cx);
+            }
             cx.emit(WorkspaceSelected {
                 host,
                 path,
@@ -4884,6 +5072,20 @@ impl Sidebar {
             Some(Row::Session(session, _)) => {
                 let host = self.row_host(cursor).clone();
                 self.mark_session_read(&host, session.id, cx);
+                if let Some(wt) = self
+                    .folder_on(&host, session.id)
+                    .map(Path::to_path_buf)
+                    .or_else(|| session.worktree.clone().or_else(|| session.cwd.clone()))
+                {
+                    let path_changed = self.selected_worktree.as_ref() != Some(&wt);
+                    if path_changed || self.selected_host.as_ref() != Some(&host) {
+                        self.selected_host = Some(host.clone());
+                        self.selected_worktree = Some(wt);
+                        if path_changed {
+                            self.write_state(cx);
+                        }
+                    }
+                }
                 self.action_host = Some(host);
                 cx.emit(Selected(session.id));
                 self.leave(window, cx);
@@ -5512,6 +5714,7 @@ impl Sidebar {
             self.options.filters.hosts.insert(host.as_key().to_owned());
         }
         self.pending_reveal_worktree = Some(wt.to_path_buf());
+        self.selected_host = Some(host.clone());
         self.selected_worktree = Some(wt.to_path_buf());
         inserted_repo
     }
@@ -5660,6 +5863,21 @@ impl Sidebar {
     /// `projects.toml`에 기록된 이관 프로젝트는 파일에서도 지우고,
     /// 그 외에는 제거 집합에 넣어 행을 숨긴다(재시작 후에도 유지).
     pub fn remove_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let mut removed_paths = vec![path.clone()];
+        if let Some(trees) = self.snapshot.trees.get(&path) {
+            for t in trees {
+                if !removed_paths.iter().any(|p| path_identity::same(p, t)) {
+                    removed_paths.push(t.clone());
+                }
+            }
+        }
+        if let Some(trees) = self.disk.imported.trees.get(&path) {
+            for t in trees {
+                if !removed_paths.iter().any(|p| path_identity::same(p, t)) {
+                    removed_paths.push(t.clone());
+                }
+            }
+        }
         if let Some(dir) = self.state_dir().map(Path::to_path_buf) {
             let removed = path.clone();
             self.enqueue_disk_write(
@@ -5675,6 +5893,26 @@ impl Sidebar {
         self.expanded_cards.remove(&path);
         self.shown_external.remove(&path);
         self.removed_projects.insert(path.clone());
+        if self
+            .selected_host
+            .as_ref()
+            .is_none_or(|h| self.same_machine_host(h, &HostId::Local))
+            && self
+                .selected_worktree
+                .as_deref()
+                .is_some_and(|sel| removed_paths.iter().any(|p| path_identity::same(sel, p)))
+        {
+            self.selected_worktree = None;
+            self.selected_host = None;
+            if self.cursor.is_some_and(|c| {
+                self.same_machine_host(self.row_host(c), &HostId::Local)
+                    && self
+                        .cursor_folder()
+                        .is_some_and(|f| removed_paths.iter().any(|p| path_identity::same(&f, p)))
+            }) {
+                self.cursor = None;
+            }
+        }
         let key = basename(&path);
         let still_present = !key.is_empty()
             && self
@@ -5685,6 +5923,10 @@ impl Sidebar {
             self.options.filters.toggle_repo(path);
         }
         self.persist(cx);
+        cx.emit(WorkspaceRemoved {
+            host: HostId::Local,
+            paths: removed_paths,
+        });
     }
 
     /// 워크트리 삭제 확인 모달을 연다(OWE-847). 메뉴 클릭 시 즉시 삭제하지 않는다.

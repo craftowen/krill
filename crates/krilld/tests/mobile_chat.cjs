@@ -11450,6 +11450,77 @@ async function unboundEmptyAndVisibilityTransitions() {
       }
 
       console.log("PASS v0.5.22 mobile_chat scroll-teleport regressions (C1..C4): syncReadScope cwd/meta, same-gen recovery, shrink-clamp scroll, feed-relative readerAnchor, visibilityChanged, filling race");
+
+      // v0.5.23: All 8 BOT_RUNTIMES (claude, codex, agy, opencode, cursor, pi, omp, grok) recognized as structured in chat composer.
+      {
+        const ALL_8 = ["claude", "codex", "agy", "opencode", "cursor", "pi", "omp", "grok"];
+        let activeAgent = "claude";
+        const switchedEvents = [];
+        const chat8 = fixture({
+          botSession: true,
+          botId: "b-8chat",
+          session: { id: 7, agent: "claude", state: "Done", exited: false },
+          capabilities: { bots_structured: true, chat_composer: true, composer_models: true, chat_tail: true },
+          getBotSession: () => ({ session_id: 7, bot_id: "b-8chat", pid: 0, live: true, working: false, active_agent_id: activeAgent }),
+          onBotAgentSwitched: (ev) => switchedEvents.push(ev),
+          handler: async (req) => {
+            if (req.action === "chat_poll") return { bound: true, agent: activeAgent, generation: "g8", items: [], next_offset: 0 };
+            if (req.action === "bots.chat.state") return { bot_id: "b-8chat", session_id: 7, lifecycle: "at_rest", active_agent_id: activeAgent, working: false };
+            if (req.action === "chat_composer") return { agent: activeAgent, supported: false };
+            if (req.action === "bots.chat.switch_agent") {
+              activeAgent = req.target_agent_id;
+              return { ok: true, active_agent_id: activeAgent, lifecycle: "at_rest" };
+            }
+            return {};
+          },
+        });
+        await flush();
+        const agentPill = chat8.find("composer-agent-pill");
+        assert.equal(agentPill.hidden, false, "8-provider structured agent pill visible");
+        agentPill.action();
+        await flush();
+        const optLabels = chat8
+          .find("chat-composer-suggestions")
+          .descendants()
+          .filter((n) => n.attrs?.role === "option")
+          .map((n) => n.textContent);
+        for (const expectedLabel of ["Claude Code", "Codex", "Antigravity", "OpenCode", "Cursor CLI", "Pi", "OMP", "Grok"]) {
+          assert(optLabels.some((lbl) => lbl.includes(expectedLabel)), `chat composer agent picker includes ${expectedLabel}`);
+        }
+        // Switch across all remaining 7 providers -> every single one stays structured & controllable with zero bots.chat.open/restart!
+        for (const [id, label] of [
+          ["codex", "Codex"],
+          ["agy", "Antigravity"],
+          ["opencode", "OpenCode"],
+          ["cursor", "Cursor CLI"],
+          ["pi", "Pi"],
+          ["omp", "OMP"],
+          ["grok", "Grok"],
+        ]) {
+          if (chat8.find("chat-composer-suggestions").hidden) {
+            agentPill.action();
+            await flush();
+          }
+          const opt = chat8
+            .find("chat-composer-suggestions")
+            .descendants()
+            .find((n) => n.attrs?.role === "option" && n.textContent.includes(label));
+          assert(opt, `agent option present for ${id}`);
+          opt.action();
+          await flush();
+          assert(
+            chat8.calls.some((c) => c.action === "bots.chat.switch_agent" && c.target_agent_id === id),
+            `composer switched to ${id} via bots.chat.switch_agent`,
+          );
+          assert.equal(chat8.entry.botChatState.engine_mode, "structured", `${id} preserves structured engine_mode`);
+          assert.equal(chat8.find("composer-pill").hidden, false, `${id} remains controllable in chat composer`);
+        }
+        assert(!chat8.calls.some((c) => c.action === "bots.chat.open" || c.action === "bots.chat.restart"), "chat composer switch never calls bots.chat.open/restart");
+        assert.equal(switchedEvents.length, 7);
+        assert.equal(ALL_8.length, 8);
+        chat8.dispose();
+        console.log("PASS v0.5.23 8-provider structured chat composer regressions: claude/codex/agy/opencode/cursor/pi/omp/grok");
+      }
     }
   }
 }

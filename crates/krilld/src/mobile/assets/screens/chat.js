@@ -2341,7 +2341,7 @@ composer.append(box, photoPicker);
 for (const row of [attachment, leading, contextMeter])
 globalThis.MkKeyboard?.keepFocus(row, ctx.signal);
 // Read-only discovery is scoped to this mount, host cache and current provider/workspace.
-const CANONICAL_AGENTS = new Set(["claude", "codex", "agy", "cursor", "opencode", "pi"]);
+const CANONICAL_AGENTS = new Set(["claude", "codex", "agy", "opencode", "cursor", "pi", "omp", "grok"]);
 function normScopeAgent(a) {
 if (typeof M.agentKey === "function") {
 const k = M.agentKey(a);
@@ -2353,6 +2353,8 @@ if (raw === "antigravity" || raw === "agy") return "agy";
 if (raw === "claude code" || raw === "claude") return "claude";
 if (raw === "cursor cli" || raw === "cursor") return "cursor";
 if (raw === "open code" || raw === "opencode") return "opencode";
+if (raw === "oh my pi" || raw === "oh-my-pi" || raw === "omp") return "omp";
+if (raw === "grok cli" || raw === "grok-cli" || raw === "grok") return "grok";
 return raw;
 }
 function currentBotSummary() {
@@ -2379,7 +2381,14 @@ sess?.engine_mode,
 );
 }
 function isStructuredBot() {
-return Boolean(botSession && effectiveEngineMode() === "structured");
+if (!botSession) return false;
+const em = effectiveEngineMode();
+if (em) return em === "structured";
+return (
+effectiveLifecycle() !== "pty_takeover" &&
+(capability("bots_structured") || capability("bots.structured.v1")) &&
+CANONICAL_AGENTS.has(normScopeAgent(chatAgent()))
+);
 }
 function isAtRestBot() {
 if (!botSession) return false;
@@ -3199,6 +3208,8 @@ const base = [
 { id: "opencode", name: "OpenCode" },
 { id: "cursor", name: "Cursor CLI" },
 { id: "pi", name: "Pi" },
+{ id: "omp", name: "OMP" },
+{ id: "grok", name: "Grok" },
 ];
 const list = [],
 seen = new Set();
@@ -3291,7 +3302,9 @@ discovery.clear();
 if (entry.botChatState) {
 entry.botChatState.active_agent_id = nextAgent;
 entry.botChatState.staged_switch = null;
-if (res?.engine_mode) entry.botChatState.engine_mode = res.engine_mode;
+entry.botChatState.engine_mode =
+res?.engine_mode ||
+(CANONICAL_AGENTS.has(nextAgent) ? "structured" : entry.botChatState.engine_mode);
 if (res?.lifecycle) entry.botChatState.lifecycle = res.lifecycle;
 }
 const sess = state.sessions?.get(sessionId);
@@ -3419,6 +3432,13 @@ typeof snap.runtime_fence === "number",
 );
 if (!hasData) return false;
 const prevWorking = Boolean(entry.botChatState?.working);
+if (
+!snap.engine_mode &&
+normLifecycle(snap.lifecycle) !== "pty_takeover" &&
+CANONICAL_AGENTS.has(normScopeAgent(snap.active_agent_id || chatAgent()))
+) {
+snap.engine_mode = "structured";
+}
 entry.botChatState = snap;
 if (snap.active_agent_id) {
 const normA = normScopeAgent(snap.active_agent_id);
@@ -3439,6 +3459,7 @@ else if (!snap.working && prevWorking && sess.state === "Working") sess.state = 
 }
 }
 opts.onBotChatState?.(snap);
+syncAgent();
 syncStreamingPreview();
 syncStructuredPrompt();
 syncWorkingControls();
@@ -4084,7 +4105,7 @@ setContextRing(contextMeter, usage);
 } else {
 delete contextMeter.dataset.percent;
 }
-const controllable = ["claude", "codex", "agy", "pi"].includes(agent);
+const controllable = CANONICAL_AGENTS.has(normScopeAgent(agent));
 const canBotModelFallback = Boolean(
 (exitedBot || isAtRestBot() || isStructuredBot()) &&
 typeof opts.loadBotModels === "function" &&

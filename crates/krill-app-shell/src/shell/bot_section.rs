@@ -1414,33 +1414,38 @@ impl Shell {
     ) {
         if !self.layout.pane_exists(pane) {
             if let Some(target) = focus_after.filter(|p| self.layout.pane_exists(*p)) {
-                self.change_with_policy(true, super::close::Policy::Preserve, cx, |l| {
-                    if let Some(tab_idx) = l.tab_of_pane(target) {
-                        l.activate(tab_idx);
-                    }
-                    l.focus(target);
-                });
+                self.change_with_policy_options(
+                    true,
+                    super::close::Policy::Preserve,
+                    false,
+                    cx,
+                    |l| {
+                        if let Some(tab_idx) = l.tab_of_pane(target) {
+                            l.activate(tab_idx);
+                        }
+                        l.focus(target);
+                    },
+                );
             }
             return;
         }
-        let prev_focused = self.layout.focused().filter(|&p| p != pane);
         self.split_launchers.remove(&pane);
         self.live.remove(&pane);
         self.creations.remove(&pane);
         self.layout.set_zoomed_pane(None);
-        self.change_with_policy(true, super::close::Policy::Preserve, cx, |l| {
-            if let Some(tab_idx) = l.tab_of_pane(pane) {
-                l.activate(tab_idx);
-                l.focus(pane);
-                l.close_pane();
-            }
-            if let Some(target) = focus_after.or(prev_focused).filter(|p| l.pane_exists(*p)) {
-                if let Some(tab_idx) = l.tab_of_pane(target) {
+        self.close_with_policy_and_focus(
+            super::close::Policy::Preserve,
+            focus_after,
+            false,
+            cx,
+            |l| {
+                if let Some(tab_idx) = l.tab_of_pane(pane) {
                     l.activate(tab_idx);
+                    l.focus(pane);
+                    l.close_pane();
                 }
-                l.focus(target);
-            }
-        });
+            },
+        );
     }
 
     /// Ensures each bot's Home Chat session is displayed in at most one pane across `self.layout`,
@@ -1506,24 +1511,21 @@ impl Shell {
             self.creations.remove(&dup);
         }
         self.layout.set_zoomed_pane(None);
-        self.change_with_policy(true, super::close::Policy::Preserve, cx, |l| {
-            for &(dup, _) in &duplicates {
-                if let Some(tab_idx) = l.tab_of_pane(dup) {
-                    l.activate(tab_idx);
-                    l.focus(dup);
-                    l.close_pane();
+        self.close_with_policy_and_focus(
+            super::close::Policy::Preserve,
+            redirect_focus,
+            false,
+            cx,
+            |l| {
+                for &(dup, _) in &duplicates {
+                    if let Some(tab_idx) = l.tab_of_pane(dup) {
+                        l.activate(tab_idx);
+                        l.focus(dup);
+                        l.close_pane();
+                    }
                 }
-            }
-            if let Some(target_pane) = redirect_focus
-                .or(prev_focused)
-                .filter(|p| l.pane_exists(*p))
-            {
-                if let Some(tab_idx) = l.tab_of_pane(target_pane) {
-                    l.activate(tab_idx);
-                }
-                l.focus(target_pane);
-            }
-        });
+            },
+        );
     }
 
     /// Returns whether `old_sid` (`old_sid != new_sid`) belongs to `(host, bot_id)`'s Home Chat
@@ -2133,19 +2135,11 @@ impl Shell {
         if matching.is_empty() {
             return;
         }
-        self.change(true, cx, |l| {
-            let prior_focused = l.focused();
-            let prior_tab_survivor = l.visible().into_iter().find(|p| !matching.contains(p));
-            let mut target_active_idx = l.active();
+        self.close_with_policy_clearing_workspace(super::close::Policy::Preserve, false, cx, |l| {
             for pane in matching {
                 if let Some(tab_idx) = l.tab_of_pane(pane) {
                     if l.tab_panes(tab_idx).len() <= 1 {
                         l.close_tab(tab_idx);
-                        if tab_idx < target_active_idx {
-                            target_active_idx -= 1;
-                        } else if tab_idx == target_active_idx && !l.tabs().is_empty() {
-                            target_active_idx = target_active_idx.min(l.tabs().len() - 1);
-                        }
                     } else {
                         l.activate(tab_idx);
                         let tab_prior_focus = l.focused();
@@ -2159,18 +2153,6 @@ impl Shell {
                         }
                     }
                 }
-            }
-            if let Some(pane) = prior_focused
-                && let Some(tab_idx) = l.tab_of_pane(pane)
-            {
-                l.activate(tab_idx);
-                l.focus(pane);
-            } else if let Some(pane) = prior_tab_survivor
-                && let Some(tab_idx) = l.tab_of_pane(pane)
-            {
-                l.activate(tab_idx);
-            } else if !l.tabs().is_empty() {
-                l.activate(target_active_idx.min(l.tabs().len() - 1));
             }
         });
     }
@@ -2194,6 +2176,11 @@ impl Shell {
                 sessions.insert(*sid);
             }
         }
+        let deleted_folder = self
+            .sidebar_bots
+            .iter()
+            .find(|b| &b.host == host && &b.id == bot_id)
+            .and_then(|b| Self::bot_folder_on(host, b));
         let focused_deleted = self.layout.focused().is_some_and(|pane| {
             self.layout.host(pane) == host
                 && self
@@ -2280,6 +2267,13 @@ impl Shell {
             && self.bot_ui.panel.home_chrome.bot_id.as_ref() == Some(bot_id)
         {
             self.bot_ui.panel.home_chrome = super::bot_panel::HomeChrome::default();
+        }
+        if let Some(folder) = deleted_folder
+            && self.active_workspace.as_ref().is_some_and(|ws| {
+                &ws.host == host && krill_proto::path::equivalent(&ws.folder, &folder)
+            })
+        {
+            self.active_workspace = None;
         }
         self.clear_pending_draft_for(host, bot_id);
         self.bot_ui.panel.stale = true;

@@ -33,19 +33,9 @@ pub(super) const SCHEDULE_EDIT_HEADING: BotCopy = BotCopy {
     en: "Edit schedule",
 };
 
-pub(super) const RUNTIME_APPLY_RESTART_BTN: BotCopy = BotCopy {
-    ko: "세션 재시작 (대화 유지)",
-    en: "Restart session (keep chat)",
-};
-
 pub(super) const RUNTIME_RESTART_SESSION_BTN: BotCopy = BotCopy {
     ko: "세션 재시작",
     en: "Restart session",
-};
-
-pub(super) const RUNTIME_MODEL_RESTART_NOTICE: BotCopy = BotCopy {
-    ko: "현재 홈 채팅이 응답을 생성 중입니다. 턴을 끊지 않고 반영하려면 끝난 뒤 세션을 재시작하세요(대화는 유지됩니다).",
-    en: "Home chat is currently working. Restart the session after it finishes to apply the updated model/effort while keeping chat history.",
 };
 
 pub(super) const RUNTIME_SESSION_RESTARTED_NOTICE: BotCopy = BotCopy {

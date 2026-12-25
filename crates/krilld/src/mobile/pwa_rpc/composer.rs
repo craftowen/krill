@@ -945,7 +945,7 @@ impl Backend {
                         })
                     || matches!(
                         krill_proto::agent::canonical_id(&rec.provider),
-                        "agy" | "pi" | "codex" | "claude"
+                        "agy" | "pi" | "codex" | "claude" | "opencode" | "omp" | "cursor" | "grok"
                     );
                 set(&mut value, "effort_supported", effort_ok.into());
                 remove(&mut value, "reason");
@@ -1270,15 +1270,20 @@ impl Backend {
             })
             .unwrap_or_default();
         let home = krill_proto::os::home_dir().ok_or_else(invalid)?;
+        let effective_stored = stored.as_ref().filter(|_| {
+            journal_rec
+                .as_ref()
+                .is_none_or(|r| r.engine_mode != krill_proto::bots::BotEngineMode::Structured)
+        });
         let mut ctx = resolve(
             &home,
             &cwd,
             agent,
-            stored.as_ref(),
+            effective_stored,
             &control.agents()?,
             |key| std::env::var(key).ok(),
         );
-        if stored.is_none()
+        if effective_stored.is_none()
             && let Some(ref rec) = journal_rec
             && let Some(ref account_home) = rec.account_home
             && !account_home.trim().is_empty()
@@ -1633,7 +1638,7 @@ fn validate_effort(catalog: &Value, model: &str, effort: Option<&str>) -> io::Re
 fn is_known_provider(agent: &str) -> bool {
     matches!(
         agent,
-        "codex" | "claude" | "agy" | "cursor" | "opencode" | "pi" | "omp"
+        "codex" | "claude" | "agy" | "cursor" | "opencode" | "pi" | "omp" | "grok"
     )
 }
 

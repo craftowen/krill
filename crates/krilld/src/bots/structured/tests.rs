@@ -13,6 +13,7 @@ use krill_proto::agent::Permission;
 use krill_proto::agent_history::{ChatItem, ChatItemKind};
 use serde_json::{Value, json};
 
+use super::acp::{AcpDriver, acp_spec, build_acp_env, build_acp_launch_args};
 use super::claude::{
     ClaudeStreamDriver, build_claude_command, build_claude_launch_args,
     deterministic_claude_session_id, probe_claude_transcript,
@@ -22,6 +23,7 @@ use super::handoff::{
     DIVIDER_TOOL_PREFIX, HandoffInput, MAX_CONTEXT_CHARS, MAX_TOOL_CHARS, build_handoff_context,
     prepend_handoff_to_prompt, truncate_middle_chars,
 };
+use super::pi::{PiRpcDriver, build_pi_launch_args};
 use super::{
     ActiveTurnStream, BoundedLine, EventSink, LiveOptionApply, MAX_STREAM_PREVIEW_BYTES,
     PersistedStructuredPid, StructuredDriver, StructuredEngine, StructuredEvent,
@@ -96,17 +98,35 @@ fn write_json_line(writer: &mut io::PipeWriter, value: &Value) {
 }
 
 #[test]
-fn supports_structured_provider_matches_claude_and_codex_only() {
-    assert!(supports_structured_provider("claude"));
-    assert!(supports_structured_provider("CLAUDE"));
-    assert!(supports_structured_provider("claude-code"));
-    assert!(supports_structured_provider("codex"));
-    assert!(supports_structured_provider("Codex"));
-    assert!(!supports_structured_provider("agy"));
-    assert!(!supports_structured_provider("opencode"));
-    assert!(!supports_structured_provider("pi"));
-    assert!(!supports_structured_provider("openclaude"));
-    assert!(!supports_structured_provider("custom-bot"));
+fn supports_structured_provider_matches_all_eight_runtimes() {
+    for supported in [
+        "claude",
+        "CLAUDE",
+        "claude-code",
+        "codex",
+        "Codex",
+        "agy",
+        "antigravity",
+        "opencode",
+        "open-code",
+        "opencode2",
+        "cursor",
+        "cursor-agent",
+        "pi",
+        "omp",
+        "grok",
+    ] {
+        assert!(
+            supports_structured_provider(supported),
+            "expected {supported} to be a structured Zero-PTY provider"
+        );
+    }
+    for unsupported in ["openclaude", "custom-bot", "aider", "hermes"] {
+        assert!(
+            !supports_structured_provider(unsupported),
+            "expected {unsupported} to remain non-structured"
+        );
+    }
 }
 
 #[test]
@@ -2584,4 +2604,1228 @@ fn displaced_structured_driver_exited_does_not_remove_new_live_driver() {
     });
     assert!(!engine.has_live_session(sid));
     assert_eq!(forwarded.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn acp_spec_and_command_builders_cover_all_five_providers() {
+    let base_cfg = StructuredLaunchConfig {
+        session_id: SessionId(801),
+        cwd: PathBuf::from("/tmp/work"),
+        model: Some("gemini-4-neon".to_owned()),
+        permission: Permission::Yolo,
+        append_system_prompt: Some("You are Krill Bot.".to_owned()),
+        extra_env: vec![("KRILL_BOT_HOME".to_owned(), "/tmp/bot-home".to_owned())],
+        ..StructuredLaunchConfig::default()
+    };
+
+    // 1. agy (Yolo + --add-dir + AGY_CLI_DISABLE_AUTO_UPDATE)
+    let agy = acp_spec("antigravity").expect("agy spec");
+    assert_eq!(agy.provider, "agy");
+    assert_eq!(agy.default_binary, "agy");
+    let agy_args = build_acp_launch_args(agy, &base_cfg);
+    assert_eq!(
+        agy_args,
+        vec![
+            "acp",
+            "--stdio",
+            "--dangerously-skip-permissions",
+            "--add-dir",
+            "/tmp/bot-home",
+        ]
+    );
+    let agy_env = build_acp_env(agy, &base_cfg);
+    assert!(
+        agy_env
+            .iter()
+            .any(|(k, v)| k == "AGY_CLI_DISABLE_AUTO_UPDATE" && v == "true")
+    );
+    let agy_manual = StructuredLaunchConfig {
+        permission: Permission::Manual,
+        cwd: PathBuf::from("/tmp/bot-home"),
+        ..base_cfg.clone()
+    };
+    assert_eq!(
+        build_acp_launch_args(agy, &agy_manual),
+        vec!["acp", "--stdio"]
+    );
+
+    // 2. opencode (+ opencode2 alias)
+    let oc = acp_spec("opencode2").expect("opencode spec");
+    assert_eq!(oc.provider, "opencode");
+    assert_eq!(oc.default_binary, "opencode");
+    assert_eq!(build_acp_launch_args(oc, &base_cfg), vec!["acp"]);
+    let oc_env = build_acp_env(oc, &base_cfg);
+    assert!(
+        oc_env
+            .iter()
+            .any(|(k, v)| k == "OPENCODE_CLIENT" && v == "acp")
+    );
+    assert!(
+        oc_env
+            .iter()
+            .any(|(k, v)| k == "OPENCODE_ENABLE_QUESTION_TOOL" && v == "false")
+    );
+
+    // 3. cursor
+    let cur = acp_spec("cursor-agent").expect("cursor spec");
+    assert_eq!(cur.provider, "cursor");
+    assert_eq!(cur.default_binary, "cursor-agent");
+    assert_eq!(
+        build_acp_launch_args(cur, &base_cfg),
+        vec!["--disable-auto-update", "acp"]
+    );
+
+    // 4. omp
+    let omp = acp_spec("omp").expect("omp spec");
+    assert_eq!(omp.provider, "omp");
+    assert_eq!(omp.default_binary, "omp");
+    assert_eq!(
+        build_acp_launch_args(omp, &base_cfg),
+        vec![
+            "acp",
+            "--model=gemini-4-neon",
+            "--append-system-prompt=You are Krill Bot.",
+        ]
+    );
+    let omp_env = build_acp_env(omp, &base_cfg);
+    assert!(omp_env.iter().any(|(k, v)| k == "PI_NO_PTY" && v == "1"));
+
+    // 5. grok (Yolo vs Manual)
+    let grok = acp_spec("grok").expect("grok spec");
+    assert_eq!(grok.provider, "grok");
+    assert_eq!(grok.default_binary, "grok");
+    assert_eq!(
+        build_acp_launch_args(grok, &base_cfg),
+        vec!["agent", "--always-approve", "stdio"]
+    );
+    assert_eq!(
+        build_acp_launch_args(grok, &agy_manual),
+        vec!["agent", "stdio"]
+    );
+
+    assert!(acp_spec("claude").is_none());
+    assert!(acp_spec("pi").is_none());
+}
+
+#[test]
+fn acp_driver_handshake_streaming_tools_permissions_cancel_live_options_and_eof() {
+    let (to_mock_read, to_mock_write) = io::pipe().unwrap();
+    let (from_mock_read, mut from_mock_write) = io::pipe().unwrap();
+
+    let captured_new = Arc::new(Mutex::new(None::<Value>));
+    let captured_perm_replies = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
+    let captured_cancels = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let captured_set_opts = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+
+    let new_clone = Arc::clone(&captured_new);
+    let perm_clone = Arc::clone(&captured_perm_replies);
+    let cancel_clone = Arc::clone(&captured_cancels);
+    let opt_clone = Arc::clone(&captured_set_opts);
+
+    let peer = thread::spawn(move || {
+        let mut reader = BufReader::new(to_mock_read);
+        let mut prompt_count = 0u32;
+        while let Some(msg) = read_json_line(&mut reader) {
+            if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                let id = msg.get("id").cloned();
+                let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                match method {
+                    "initialize" => {
+                        write_json_line(
+                            &mut from_mock_write,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": 1,
+                                    "agentCapabilities": {
+                                        "loadSession": true,
+                                        "mcpCapabilities": { "http": true },
+                                        "sessionCapabilities": { "resume": {}, "load": {} },
+                                        "_meta": {
+                                            "antigravity": {
+                                                "systemPrompt": { "append": true },
+                                                "turnUsage": true
+                                            }
+                                        }
+                                    }
+                                }
+                            }),
+                        );
+                    }
+                    "session/new" => {
+                        *new_clone.lock().unwrap() = Some(params);
+                        write_json_line(
+                            &mut from_mock_write,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "sessionId": "acp-ses-101",
+                                    "configOptions": [
+                                        {
+                                            "id": "model",
+                                            "category": "model",
+                                            "type": "select",
+                                            "currentValue": "gemini-4-neon",
+                                            "options": [
+                                                { "value": "gemini-4-neon", "name": "Gemini Neon" },
+                                                { "value": "gemini-4-carbon", "name": "Gemini Carbon" }
+                                            ]
+                                        },
+                                        {
+                                            "id": "thought_level",
+                                            "category": "thought_level",
+                                            "type": "select",
+                                            "currentValue": "high",
+                                            "options": [
+                                                { "value": "low", "name": "Low" },
+                                                { "value": "medium", "name": "Medium" },
+                                                { "value": "high", "name": "High" }
+                                            ]
+                                        },
+                                        {
+                                            "id": "mode",
+                                            "category": "mode",
+                                            "type": "select",
+                                            "currentValue": "default",
+                                            "options": [
+                                                { "value": "default", "name": "Default" },
+                                                { "value": "auto", "name": "Auto" }
+                                            ]
+                                        }
+                                    ]
+                                }
+                            }),
+                        );
+                    }
+                    "session/set_config_option" => {
+                        opt_clone
+                            .lock()
+                            .unwrap()
+                            .push((method.to_owned(), params.clone()));
+                        let val = params["value"].as_str().unwrap_or("");
+                        if val == "legacy-level-model" {
+                            write_json_line(
+                                &mut from_mock_write,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": { "code": -32602, "message": "unknown config model" }
+                                }),
+                            );
+                        } else {
+                            write_json_line(
+                                &mut from_mock_write,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "configOptions": [] }
+                                }),
+                            );
+                        }
+                    }
+                    "session/set_model" => {
+                        opt_clone.lock().unwrap().push((method.to_owned(), params));
+                        write_json_line(
+                            &mut from_mock_write,
+                            &json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                        );
+                    }
+                    "session/cancel" => {
+                        cancel_clone.lock().unwrap().push(params);
+                    }
+                    "session/prompt" => {
+                        prompt_count += 1;
+                        if prompt_count == 1 {
+                            // 1. Thought + assistant chunks + tool call + tool update + permission request
+                            write_json_line(
+                                &mut from_mock_write,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "acp-ses-101",
+                                        "update": {
+                                            "sessionUpdate": "agent_thought_chunk",
+                                            "content": { "type": "text", "text": "Checking files..." }
+                                        }
+                                    }
+                                }),
+                            );
+                            write_json_line(
+                                &mut from_mock_write,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "acp-ses-101",
+                                        "update": {
+                                            "sessionUpdate": "tool_call",
+                                            "toolCallId": "tc-1",
+                                            "title": "Read file",
+                                            "kind": "read",
+                                            "status": "in_progress",
+                                            "rawInput": { "path": "Cargo.toml" },
+                                            "locations": [{ "path": "Cargo.toml" }]
+                                        }
+                                    }
+                                }),
+                            );
+                            // Request permission (Manual mode -> driver emits PermissionRequested).
+                            write_json_line(
+                                &mut from_mock_write,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": "perm-acp-1",
+                                    "method": "session/request_permission",
+                                    "params": {
+                                        "sessionId": "acp-ses-101",
+                                        "toolCall": {
+                                            "toolCallId": "tc-1",
+                                            "title": "Bash",
+                                            "rawInput": { "cmd": "ls -la" }
+                                        },
+                                        "options": [
+                                            { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+                                            { "optionId": "reject_once", "name": "Reject", "kind": "reject_once" }
+                                        ]
+                                    }
+                                }),
+                            );
+                            // Second permission to be denied.
+                            write_json_line(
+                                &mut from_mock_write,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": "perm-acp-2",
+                                    "method": "session/request_permission",
+                                    "params": {
+                                        "sessionId": "acp-ses-101",
+                                        "toolCall": {
+                                            "toolCallId": "tc-2",
+                                            "title": "Delete",
+                                            "rawInput": { "path": "/tmp/x" }
+                                        },
+                                        "options": [
+                                            { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+                                            { "optionId": "reject_once", "name": "Reject", "kind": "reject_once" }
+                                        ]
+                                    }
+                                }),
+                            );
+                            write_json_line(
+                                &mut from_mock_write,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "acp-ses-101",
+                                        "update": {
+                                            "sessionUpdate": "tool_call_update",
+                                            "toolCallId": "tc-1",
+                                            "status": "completed",
+                                            "content": [{ "type": "content", "content": { "type": "text", "text": "version = 0.5.23" } }]
+                                        }
+                                    }
+                                }),
+                            );
+                            write_json_line(
+                                &mut from_mock_write,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "acp-ses-101",
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": "All set!" }
+                                        }
+                                    }
+                                }),
+                            );
+                            write_json_line(
+                                &mut from_mock_write,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "acp-ses-101",
+                                        "update": {
+                                            "sessionUpdate": "usage_update",
+                                            "used": 1200,
+                                            "size": 100_000
+                                        }
+                                    }
+                                }),
+                            );
+                            write_json_line(
+                                &mut from_mock_write,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "stopReason": "end_turn" }
+                                }),
+                            );
+                        } else {
+                            // Turn 2 under Yolo: permission request must auto-approve without UI prompt.
+                            write_json_line(
+                                &mut from_mock_write,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": "perm-acp-yolo",
+                                    "method": "session/request_permission",
+                                    "params": {
+                                        "sessionId": "acp-ses-101",
+                                        "toolCall": { "toolCallId": "tc-3", "title": "Edit" },
+                                        "options": [
+                                            { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+                                            { "optionId": "reject_once", "name": "Reject", "kind": "reject_once" }
+                                        ]
+                                    }
+                                }),
+                            );
+                            write_json_line(
+                                &mut from_mock_write,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "stopReason": "end_turn" }
+                                }),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            } else if let Some(id_val) = msg.get("id") {
+                let key = id_val
+                    .as_str()
+                    .map_or_else(|| id_val.to_string(), str::to_owned);
+                perm_clone
+                    .lock()
+                    .unwrap()
+                    .insert(key, msg["result"].clone());
+            }
+        }
+    });
+
+    let (sink, rx) = collect_events_sink();
+    let cfg = StructuredLaunchConfig {
+        session_id: SessionId(802),
+        provider: "agy".to_owned(),
+        cwd: PathBuf::from("/tmp/ws"),
+        permission: Permission::Manual,
+        append_system_prompt: Some("Bot soul instructions".to_owned()),
+        acp_mcp_servers: vec![json!({
+            "type": "http",
+            "name": "krill",
+            "url": "http://127.0.0.1:9000/mcp",
+            "headers": []
+        })],
+        control_timeout: Some(Duration::from_secs(5)),
+        initialize_timeout: Some(Duration::from_secs(5)),
+        ..StructuredLaunchConfig::default()
+    };
+
+    let driver = AcpDriver::from_pipes(&cfg, from_mock_read, to_mock_write, 8002, sink).unwrap();
+    assert_eq!(driver.provider(), "agy");
+    assert_eq!(driver.native_session_id().as_deref(), Some("acp-ses-101"));
+
+    // Verify `_meta.antigravity.systemPrompt.append` and `mcpServers` were sent on `session/new`.
+    let new_params = captured_new.lock().unwrap().clone().expect("session/new");
+    assert_eq!(
+        new_params.pointer("/_meta/antigravity/systemPrompt/append"),
+        Some(&json!("Bot soul instructions"))
+    );
+    assert_eq!(new_params["mcpServers"].as_array().unwrap().len(), 1);
+
+    let init_ev = recv_matching(&rx, Duration::from_secs(2), |e| {
+        matches!(e, StructuredEvent::SessionInitialized { .. })
+    });
+    match init_ev {
+        StructuredEvent::SessionInitialized {
+            provider,
+            native_id,
+            models,
+            ..
+        } => {
+            assert_eq!(provider, "agy");
+            assert_eq!(native_id, "acp-ses-101");
+            assert_eq!(models.len(), 2);
+            assert_eq!(models[0].id, "gemini-4-neon");
+            assert_eq!(
+                models[0].supported_effort_levels,
+                vec!["low", "medium", "high"]
+            );
+        }
+        other => panic!("expected SessionInitialized, got {other:?}"),
+    }
+
+    // Turn 1: send prompt, collect streaming deltas, committed items, permissions, usage, finish.
+    let outcome = driver
+        .send_prompt("sub-acp-1", "Check Cargo.toml", false)
+        .unwrap();
+    assert!(matches!(outcome, StructuredSendOutcome::Accepted { .. }));
+
+    let mut saw_thought_delta = false;
+    let mut saw_text_delta = false;
+    let mut committed = Vec::new();
+    let mut saw_usage = false;
+    let mut saw_perm_1 = false;
+    let mut saw_perm_2 = false;
+    let mut saw_turn_done = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !saw_turn_done && Instant::now() < deadline {
+        if let Ok(ev) = rx.recv_timeout(Duration::from_millis(100)) {
+            match ev {
+                StructuredEvent::StreamDelta {
+                    is_reasoning,
+                    text_delta,
+                    ..
+                } => {
+                    if is_reasoning && text_delta.contains("Checking") {
+                        saw_thought_delta = true;
+                    } else if !is_reasoning && text_delta.contains("All set") {
+                        saw_text_delta = true;
+                    }
+                }
+                StructuredEvent::ItemCommitted { item, .. } => committed.push(item),
+                StructuredEvent::ContextUsage { usage, .. } => {
+                    if usage.input_tokens == 1200 && usage.context_window_tokens == 100_000 {
+                        saw_usage = true;
+                    }
+                }
+                StructuredEvent::PermissionRequested { req, .. } => {
+                    if req.request_id == "perm-acp-1" {
+                        saw_perm_1 = true;
+                        driver
+                            .respond_prompt("perm-acp-1", true, None, &[])
+                            .unwrap();
+                    } else if req.request_id == "perm-acp-2" {
+                        saw_perm_2 = true;
+                        driver
+                            .respond_prompt("perm-acp-2", false, None, &[])
+                            .unwrap();
+                    }
+                }
+                StructuredEvent::TurnFinished { is_error, .. } => {
+                    assert!(!is_error);
+                    saw_turn_done = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_thought_delta, "expected reasoning delta");
+    assert!(saw_text_delta, "expected assistant text delta");
+    assert!(saw_usage, "expected ContextUsage");
+    assert!(
+        saw_perm_1 && saw_perm_2,
+        "expected both permission requests"
+    );
+    assert!(saw_turn_done, "expected TurnFinished");
+    assert!(driver.is_idle());
+    assert!(committed.iter().any(|i| i.kind == ChatItemKind::Reasoning));
+    assert!(
+        committed
+            .iter()
+            .any(|i| i.kind == ChatItemKind::ToolCall && i.file_path == "Cargo.toml")
+    );
+    assert!(
+        committed
+            .iter()
+            .any(|i| i.kind == ChatItemKind::ToolResult && i.text.contains("0.5.23"))
+    );
+    assert!(
+        committed
+            .iter()
+            .any(|i| i.kind == ChatItemKind::Assistant && i.text == "All set!")
+    );
+
+    // Wait briefly for mock server to capture both permission replies.
+    let p_deadline = Instant::now() + Duration::from_secs(2);
+    while captured_perm_replies.lock().unwrap().len() < 2 && Instant::now() < p_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    {
+        let replies = captured_perm_replies.lock().unwrap();
+        assert_eq!(
+            replies["perm-acp-1"],
+            json!({ "outcome": { "outcome": "selected", "optionId": "allow_once" } })
+        );
+        assert_eq!(
+            replies["perm-acp-2"],
+            json!({ "outcome": { "outcome": "selected", "optionId": "reject_once" } })
+        );
+    }
+
+    // Live set_model (via session/set_config_option), fallback set_model (via session/set_model),
+    // live set_effort (using discovered `thought_level`), and `session/cancel`!
+    assert!(matches!(
+        driver.set_model("gemini-4-carbon").unwrap(),
+        LiveOptionApply::Applied { .. }
+    ));
+    assert!(matches!(
+        driver.set_model("legacy-level-model").unwrap(),
+        LiveOptionApply::Applied { .. }
+    ));
+    assert!(matches!(
+        driver.set_effort("medium").unwrap(),
+        LiveOptionApply::Applied { .. }
+    ));
+    driver.interrupt().unwrap();
+
+    // Switch to Yolo -> Turn 2 permission request auto-approves without emitting PermissionRequested.
+    driver.set_permission_mode(Permission::Yolo).unwrap();
+    driver.send_prompt("sub-acp-2", "Edit now", false).unwrap();
+    let mut saw_yolo_done = false;
+    let mut saw_unexpected_prompt = false;
+    let y_deadline = Instant::now() + Duration::from_secs(2);
+    while !saw_yolo_done && Instant::now() < y_deadline {
+        if let Ok(ev) = rx.recv_timeout(Duration::from_millis(100)) {
+            match ev {
+                StructuredEvent::PermissionRequested { .. } => saw_unexpected_prompt = true,
+                StructuredEvent::TurnFinished { .. } => saw_yolo_done = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_yolo_done);
+    assert!(
+        !saw_unexpected_prompt,
+        "Yolo mode must auto-approve session/request_permission silently"
+    );
+    let y2_deadline = Instant::now() + Duration::from_secs(2);
+    while !captured_perm_replies
+        .lock()
+        .unwrap()
+        .contains_key("perm-acp-yolo")
+        && Instant::now() < y2_deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        captured_perm_replies.lock().unwrap()["perm-acp-yolo"],
+        json!({ "outcome": { "outcome": "selected", "optionId": "allow_once" } })
+    );
+
+    let opts = captured_set_opts.lock().unwrap().clone();
+    assert!(opts.iter().any(|(m, p)| m == "session/set_config_option"
+        && p["configId"] == "model"
+        && p["value"] == "gemini-4-carbon"));
+    assert!(
+        opts.iter()
+            .any(|(m, p)| m == "session/set_model" && p["modelId"] == "legacy-level-model")
+    );
+    assert!(opts.iter().any(|(m, p)| m == "session/set_config_option"
+        && p["configId"] == "thought_level"
+        && p["value"] == "medium"));
+
+    let c_deadline = Instant::now() + Duration::from_secs(2);
+    while captured_cancels.lock().unwrap().is_empty() && Instant::now() < c_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        captured_cancels.lock().unwrap()[0],
+        json!({ "sessionId": "acp-ses-101" })
+    );
+
+    // Graceful shutdown + EOF -> Exited + ProvablyUnwritten on subsequent send.
+    driver.shutdown(Duration::from_secs(1));
+    peer.join().unwrap();
+    let _exited = recv_matching(&rx, Duration::from_secs(2), |e| {
+        matches!(
+            e,
+            StructuredEvent::Exited {
+                unexpected: false,
+                ..
+            }
+        )
+    });
+    assert!(matches!(
+        driver.send_prompt("after-eof", "nope", false).unwrap(),
+        StructuredSendOutcome::ProvablyUnwritten { .. }
+    ));
+}
+
+#[test]
+fn acp_driver_resume_load_replay_suppression_fallback_and_first_turn_system_prompt() {
+    // 1. Test `session/resume` error -> `session/load` with replayed chunk suppression!
+    let (to_mock_read, to_mock_write) = io::pipe().unwrap();
+    let (from_mock_read, mut from_mock_write) = io::pipe().unwrap();
+    let sent_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sent_clone = Arc::clone(&sent_prompts);
+
+    let peer = thread::spawn(move || {
+        let mut reader = BufReader::new(to_mock_read);
+        while let Some(msg) = read_json_line(&mut reader) {
+            let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+            let id = msg.get("id").cloned();
+            let params = msg.get("params").cloned().unwrap_or(Value::Null);
+            match method {
+                "initialize" => {
+                    write_json_line(
+                        &mut from_mock_write,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentCapabilities": {
+                                    "loadSession": true,
+                                    "sessionCapabilities": { "resume": {} }
+                                }
+                            }
+                        }),
+                    );
+                }
+                "session/resume" => {
+                    write_json_line(
+                        &mut from_mock_write,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32601, "message": "resume unsupported" }
+                        }),
+                    );
+                }
+                "session/load" => {
+                    // Emit historical replayed chunk BEFORE returning session/load result!
+                    write_json_line(
+                        &mut from_mock_write,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "ses-old-1",
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": "REPLAYED HISTORY MUST NOT DUPLICATE" }
+                                }
+                            }
+                        }),
+                    );
+                    write_json_line(
+                        &mut from_mock_write,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {}
+                        }),
+                    );
+                }
+                "session/prompt" => {
+                    let text = params
+                        .pointer("/prompt/0/text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    sent_clone.lock().unwrap().push(text);
+                    write_json_line(
+                        &mut from_mock_write,
+                        &json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                    );
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let (sink, rx) = collect_events_sink();
+    let cfg = StructuredLaunchConfig {
+        session_id: SessionId(803),
+        provider: "opencode".to_owned(),
+        cwd: PathBuf::from("/tmp/ws"),
+        resume_native_id: Some("ses-old-1".to_owned()),
+        append_system_prompt: Some("Should not inject on resumed session".to_owned()),
+        control_timeout: Some(Duration::from_secs(5)),
+        initialize_timeout: Some(Duration::from_secs(5)),
+        ..StructuredLaunchConfig::default()
+    };
+    let driver = AcpDriver::from_pipes(&cfg, from_mock_read, to_mock_write, 8003, sink).unwrap();
+    assert_eq!(driver.native_session_id().as_deref(), Some("ses-old-1"));
+
+    // Confirm no replayed StreamDelta or ItemCommitted leaked during `session/load`.
+    let mut leaked = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(
+            ev,
+            StructuredEvent::StreamDelta { .. } | StructuredEvent::ItemCommitted { .. }
+        ) {
+            leaked = true;
+        }
+    }
+    assert!(!leaked, "session/load historical replay must be suppressed");
+
+    driver
+        .send_prompt("sub-r1", "Fresh follow-up", false)
+        .unwrap();
+    let _ = recv_matching(&rx, Duration::from_secs(2), |e| {
+        matches!(e, StructuredEvent::TurnFinished { .. })
+    });
+    assert_eq!(
+        sent_prompts.lock().unwrap().as_slice(),
+        &["Fresh follow-up"],
+        "resumed opencode session must NOT re-inject system prompt"
+    );
+    driver.shutdown(Duration::from_secs(1));
+    peer.join().unwrap();
+
+    // 2. Fresh opencode session (`session/load` fails -> fallback `session/new`): FirstTurnContext
+    //    system prompt injected ONCE on turn 1 and NOT on turn 2!
+    let (to_mock_read2, to_mock_write2) = io::pipe().unwrap();
+    let (from_mock_read2, mut from_mock_write2) = io::pipe().unwrap();
+    let sent2 = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sent2_clone = Arc::clone(&sent2);
+    let peer2 = thread::spawn(move || {
+        let mut reader = BufReader::new(to_mock_read2);
+        while let Some(msg) = read_json_line(&mut reader) {
+            let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+            let id = msg.get("id").cloned();
+            let params = msg.get("params").cloned().unwrap_or(Value::Null);
+            match method {
+                "initialize" => write_json_line(
+                    &mut from_mock_write2,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "protocolVersion": 1, "agentCapabilities": { "loadSession": true } }
+                    }),
+                ),
+                "session/load" => write_json_line(
+                    &mut from_mock_write2,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32004, "message": "session not found" }
+                    }),
+                ),
+                "session/new" => write_json_line(
+                    &mut from_mock_write2,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "sessionId": "ses-fresh-2" }
+                    }),
+                ),
+                "session/prompt" => {
+                    sent2_clone.lock().unwrap().push(
+                        params
+                            .pointer("/prompt/0/text")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                    );
+                    write_json_line(
+                        &mut from_mock_write2,
+                        &json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                    );
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let (sink2, rx2) = collect_events_sink();
+    let cfg2 = StructuredLaunchConfig {
+        session_id: SessionId(804),
+        provider: "opencode".to_owned(),
+        cwd: PathBuf::from("/tmp/ws"),
+        resume_native_id: Some("missing-ses".to_owned()),
+        append_system_prompt: Some("OpenCode bot instructions".to_owned()),
+        control_timeout: Some(Duration::from_secs(5)),
+        initialize_timeout: Some(Duration::from_secs(5)),
+        ..StructuredLaunchConfig::default()
+    };
+    let driver2 =
+        AcpDriver::from_pipes(&cfg2, from_mock_read2, to_mock_write2, 8004, sink2).unwrap();
+    assert_eq!(driver2.native_session_id().as_deref(), Some("ses-fresh-2"));
+
+    driver2.send_prompt("t1", "Turn one", false).unwrap();
+    let _ = recv_matching(&rx2, Duration::from_secs(2), |e| {
+        matches!(e, StructuredEvent::TurnFinished { .. })
+    });
+    driver2.send_prompt("t2", "Turn two", false).unwrap();
+    let _ = recv_matching(&rx2, Duration::from_secs(2), |e| {
+        matches!(e, StructuredEvent::TurnFinished { .. })
+    });
+    let captured = sent2.lock().unwrap().clone();
+    assert_eq!(captured.len(), 2);
+    assert!(
+        captured[0].contains("OpenCode bot instructions") && captured[0].contains("Turn one"),
+        "first turn on fresh opencode session must include system prompt: {}",
+        captured[0]
+    );
+    assert_eq!(
+        captured[1], "Turn two",
+        "second turn must NOT repeat system prompt"
+    );
+    driver2.shutdown(Duration::from_secs(1));
+    peer2.join().unwrap();
+}
+
+#[test]
+fn pi_driver_launch_args_and_full_rpc_lifecycle() {
+    let args_cfg = StructuredLaunchConfig {
+        session_id: SessionId(805),
+        provider: "pi".to_owned(),
+        account_home: Some(PathBuf::from("/tmp/pi-agent")),
+        resume_native_id: Some("/tmp/pi-sessions/s1.jsonl".to_owned()),
+        model: Some("google-ai-ultra/gemini-4-neon".to_owned()),
+        effort: Some("high".to_owned()),
+        permission: Permission::Yolo,
+        append_system_prompt: Some("Pi bot instructions".to_owned()),
+        ..StructuredLaunchConfig::default()
+    };
+    assert_eq!(
+        build_pi_launch_args(&args_cfg),
+        vec![
+            "--mode",
+            "rpc",
+            "--approve",
+            "--agent-dir",
+            "/tmp/pi-agent",
+            "--session",
+            "/tmp/pi-sessions/s1.jsonl",
+            "--model",
+            "google-ai-ultra/gemini-4-neon",
+            "--thinking",
+            "high",
+            "--append-system-prompt",
+            "Pi bot instructions",
+        ]
+    );
+
+    let (to_mock_read, to_mock_write) = io::pipe().unwrap();
+    let (from_mock_read, mut from_mock_write) = io::pipe().unwrap();
+    let captured_cmds = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let cmds_clone = Arc::clone(&captured_cmds);
+
+    let peer = thread::spawn(move || {
+        let mut reader = BufReader::new(to_mock_read);
+        while let Some(msg) = read_json_line(&mut reader) {
+            cmds_clone.lock().unwrap().push(msg.clone());
+            let ctype = msg.get("type").and_then(Value::as_str).unwrap_or("");
+            let id = msg.get("id").and_then(Value::as_str).unwrap_or("");
+            match ctype {
+                "get_state" => {
+                    write_json_line(
+                        &mut from_mock_write,
+                        &json!({
+                            "id": id,
+                            "type": "response",
+                            "command": "get_state",
+                            "success": true,
+                            "data": {
+                                "model": {
+                                    "id": "gemini-4-neon",
+                                    "name": "Gemini 4 Neon",
+                                    "provider": "google-ai-ultra",
+                                    "reasoning": true,
+                                    "contextWindow": 1_048_576
+                                },
+                                "thinkingLevel": "medium",
+                                "isStreaming": false,
+                                "sessionId": "pi-sid-1",
+                                "sessionFile": "/tmp/pi/pi-sid-1.jsonl"
+                            }
+                        }),
+                    );
+                }
+                "get_available_models" => {
+                    write_json_line(
+                        &mut from_mock_write,
+                        &json!({
+                            "id": id,
+                            "type": "response",
+                            "command": "get_available_models",
+                            "success": true,
+                            "data": {
+                                "models": [
+                                    {
+                                        "id": "gemini-4-neon",
+                                        "name": "Gemini 4 Neon",
+                                        "provider": "google-ai-ultra",
+                                        "reasoning": true,
+                                        "contextWindow": 1_048_576
+                                    },
+                                    {
+                                        "id": "claude-sonnet-4-6",
+                                        "name": "Claude Sonnet 4.6",
+                                        "provider": "anthropic",
+                                        "reasoning": true,
+                                        "contextWindow": 200_000
+                                    }
+                                ]
+                            }
+                        }),
+                    );
+                }
+                "set_model" => {
+                    write_json_line(
+                        &mut from_mock_write,
+                        &json!({
+                            "id": id,
+                            "type": "response",
+                            "command": "set_model",
+                            "success": true,
+                            "data": {
+                                "provider": msg["provider"],
+                                "id": msg["modelId"],
+                                "contextWindow": 200_000
+                            }
+                        }),
+                    );
+                }
+                "set_thinking_level" => {
+                    write_json_line(
+                        &mut from_mock_write,
+                        &json!({
+                            "id": id,
+                            "type": "response",
+                            "command": "set_thinking_level",
+                            "success": true
+                        }),
+                    );
+                }
+                "prompt" => {
+                    write_json_line(
+                        &mut from_mock_write,
+                        &json!({
+                            "id": id,
+                            "type": "response",
+                            "command": "prompt",
+                            "success": true,
+                            "data": { "disposition": "started" }
+                        }),
+                    );
+                    write_json_line(&mut from_mock_write, &json!({ "type": "agent_start" }));
+                    write_json_line(
+                        &mut from_mock_write,
+                        &json!({
+                            "type": "message_update",
+                            "assistantMessageEvent": { "type": "thinking_delta", "delta": "Planning..." }
+                        }),
+                    );
+                    write_json_line(
+                        &mut from_mock_write,
+                        &json!({
+                            "type": "message_update",
+                            "assistantMessageEvent": { "type": "text_delta", "delta": "Pi reply!" }
+                        }),
+                    );
+                    write_json_line(
+                        &mut from_mock_write,
+                        &json!({
+                            "type": "tool_execution_start",
+                            "toolCallId": "pt-1",
+                            "toolName": "read",
+                            "args": { "path": "README.md" }
+                        }),
+                    );
+                    write_json_line(
+                        &mut from_mock_write,
+                        &json!({
+                            "type": "tool_execution_end",
+                            "toolCallId": "pt-1",
+                            "toolName": "read",
+                            "result": { "content": [{ "type": "text", "text": "# Krill" }] },
+                            "isError": false
+                        }),
+                    );
+                    write_json_line(
+                        &mut from_mock_write,
+                        &json!({
+                            "type": "message_end",
+                            "message": {
+                                "role": "assistant",
+                                "responseId": "resp-pi-1",
+                                "model": "claude-sonnet-4-6",
+                                "stopReason": "stop",
+                                "content": [
+                                    { "type": "thinking", "thinking": "Planning..." },
+                                    { "type": "text", "text": "Pi reply!" }
+                                ],
+                                "usage": {
+                                    "input": 500,
+                                    "output": 80,
+                                    "cacheRead": 100,
+                                    "cacheWrite": 0
+                                }
+                            }
+                        }),
+                    );
+                    write_json_line(
+                        &mut from_mock_write,
+                        &json!({ "type": "agent_settled", "aborted": false }),
+                    );
+                }
+                "steer" => {
+                    write_json_line(
+                        &mut from_mock_write,
+                        &json!({
+                            "id": id,
+                            "type": "response",
+                            "command": "steer",
+                            "success": true,
+                            "data": { "disposition": "queued" }
+                        }),
+                    );
+                }
+                "abort" => {
+                    write_json_line(
+                        &mut from_mock_write,
+                        &json!({
+                            "id": id,
+                            "type": "response",
+                            "command": "abort",
+                            "success": true
+                        }),
+                    );
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let (sink, rx) = collect_events_sink();
+    let cfg = StructuredLaunchConfig {
+        session_id: SessionId(805),
+        provider: "pi".to_owned(),
+        permission: Permission::Yolo,
+        control_timeout: Some(Duration::from_secs(5)),
+        initialize_timeout: Some(Duration::from_secs(5)),
+        ..StructuredLaunchConfig::default()
+    };
+    let driver = PiRpcDriver::from_pipes(&cfg, from_mock_read, to_mock_write, 8005, sink).unwrap();
+    assert_eq!(driver.provider(), "pi");
+    assert_eq!(
+        driver.native_session_id().as_deref(),
+        Some("/tmp/pi/pi-sid-1.jsonl")
+    );
+
+    let init = recv_matching(&rx, Duration::from_secs(2), |e| {
+        matches!(e, StructuredEvent::SessionInitialized { .. })
+    });
+    match init {
+        StructuredEvent::SessionInitialized {
+            provider,
+            native_id,
+            models,
+            ..
+        } => {
+            assert_eq!(provider, "pi");
+            assert_eq!(native_id, "/tmp/pi/pi-sid-1.jsonl");
+            assert_eq!(models.len(), 2);
+            assert_eq!(models[1].id, "anthropic/claude-sonnet-4-6");
+            assert!(models[1].supports_effort);
+        }
+        other => panic!("expected SessionInitialized, got {other:?}"),
+    }
+
+    // Live set_model (bare modelId resolved via catalog!) + set_effort (`set_thinking_level`).
+    assert!(matches!(
+        driver.set_model("claude-sonnet-4-6").unwrap(),
+        LiveOptionApply::Applied { model: Some(ref m), .. } if m == "anthropic/claude-sonnet-4-6"
+    ));
+    assert!(matches!(
+        driver.set_effort("xhigh").unwrap(),
+        LiveOptionApply::Applied { effort: Some(ref e), .. } if e == "xhigh"
+    ));
+
+    // Send prompt -> streaming + tools + usage + TurnFinished.
+    assert!(matches!(
+        driver
+            .send_prompt("sub-pi-1", "Read README", false)
+            .unwrap(),
+        StructuredSendOutcome::Accepted { .. }
+    ));
+
+    let mut saw_thinking = false;
+    let mut saw_text = false;
+    let mut saw_usage = false;
+    let mut committed = Vec::new();
+    let mut done = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !done && Instant::now() < deadline {
+        if let Ok(ev) = rx.recv_timeout(Duration::from_millis(100)) {
+            match ev {
+                StructuredEvent::StreamDelta {
+                    is_reasoning,
+                    text_delta,
+                    ..
+                } => {
+                    if is_reasoning && text_delta == "Planning..." {
+                        saw_thinking = true;
+                    } else if !is_reasoning && text_delta == "Pi reply!" {
+                        saw_text = true;
+                    }
+                }
+                StructuredEvent::ItemCommitted { item, .. } => committed.push(item),
+                StructuredEvent::ContextUsage { usage, .. } => {
+                    if usage.input_tokens == 500
+                        && usage.cache_read_input_tokens == 100
+                        && usage.context_window_tokens == 200_000
+                    {
+                        saw_usage = true;
+                    }
+                }
+                StructuredEvent::TurnFinished { is_error, .. } => {
+                    assert!(!is_error);
+                    done = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_thinking && saw_text && saw_usage && done);
+    assert!(driver.is_idle());
+    assert!(committed.iter().any(|i| i.kind == ChatItemKind::Reasoning));
+    assert!(
+        committed
+            .iter()
+            .any(|i| i.kind == ChatItemKind::Assistant && i.text == "Pi reply!")
+    );
+    assert!(
+        committed
+            .iter()
+            .any(|i| i.kind == ChatItemKind::ToolCall && i.file_path == "README.md")
+    );
+    assert!(
+        committed
+            .iter()
+            .any(|i| i.kind == ChatItemKind::ToolResult && i.text == "# Krill")
+    );
+
+    // Abort control command.
+    driver.interrupt().unwrap();
+
+    // Shutdown + EOF -> Exited + ProvablyUnwritten.
+    driver.shutdown(Duration::from_secs(1));
+    peer.join().unwrap();
+    let _exited = recv_matching(&rx, Duration::from_secs(2), |e| {
+        matches!(
+            e,
+            StructuredEvent::Exited {
+                unexpected: false,
+                ..
+            }
+        )
+    });
+    assert!(matches!(
+        driver.send_prompt("after-eof", "nope", false).unwrap(),
+        StructuredSendOutcome::ProvablyUnwritten { .. }
+    ));
+
+    let cmds = captured_cmds.lock().unwrap();
+    assert!(cmds.iter().any(|c| {
+        c["type"] == "set_model"
+            && c["provider"] == "anthropic"
+            && c["modelId"] == "claude-sonnet-4-6"
+    }));
+    assert!(
+        cmds.iter()
+            .any(|c| c["type"] == "set_thinking_level" && c["level"] == "xhigh")
+    );
+    assert!(cmds.iter().any(|c| c["type"] == "abort"));
 }
