@@ -2223,7 +2223,44 @@ fn package_export_symlink_rejection_avatar_clearing_secret_scan_and_memory_topic
             "missing secret finding {expected} in {findings:?}"
         );
     }
-    assert!(scan_export_secrets("ask-me about disk-clean and sk-SK locale").is_empty());
+    assert!(
+        scan_export_secrets("ask-me about disk-clean, sk-SK locale and sk-learn-guide").is_empty()
+    );
+
+    // 2b. export refuses to package a secret from any text file, naming the file but not the value
+    let export = |soul: &str, skill: &str, memory: Option<&str>, topic: &str, include_memory| {
+        export_bot_zip(
+            &sample_bot_config(),
+            soul,
+            &BTreeMap::from([("deploy/SKILL.md".to_owned(), skill.to_owned())]),
+            memory,
+            &BTreeMap::from([("team.md".to_owned(), topic.to_owned())]),
+            None,
+            BotPackageExportOptions {
+                include_memory,
+                include_avatar: false,
+            },
+        )
+    };
+    let secret = "token ghp_abcdef123456";
+    for (result, file) in [
+        (export(secret, "ok", Some("ok"), "ok", true), "SOUL.md"),
+        (
+            export("ok", secret, Some("ok"), "ok", true),
+            "skills/deploy/SKILL.md",
+        ),
+        (export("ok", "ok", Some(secret), "ok", true), "MEMORY.md"),
+        (
+            export("ok", "ok", Some("ok"), secret, true),
+            "memory/team.md",
+        ),
+    ] {
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains(file), "{message}");
+        assert!(!message.contains("abcdef123456"), "{message}");
+    }
+    // Memory that is not exported does not block the package.
+    assert!(export("ok", "ok", Some(secret), secret, false).is_ok());
 
     // 3. Memory topic round-trip with underscore, spaces, uppercase, UTF-8, and traversal rejection
     let mut topics = BTreeMap::new();
