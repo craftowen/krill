@@ -1484,8 +1484,8 @@ html.ios-home-indicator body:is([data-screen=session],[data-screen=bots]):has(.c
 .chat-streaming-body{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;color:var(--foreground)}
 .chat-structured-prompt-error{margin:4px 0 0;font-size:var(--font-meta);color:var(--status-blocked)}
 #mobile-app .chat-status-row .voice-btn{width:38px;height:38px;min-width:38px;min-height:38px;padding:0;border-radius:50%;background:var(--composer-control);color:var(--foreground)}
+.composer-trailing{display:flex;align-items:center;gap:6px;flex:none}
 #mobile-app .composer-pill,#mobile-app .composer-agent-pill{overflow:hidden}
-.composer-model-effort{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
 @media(max-width:430px){#mobile-app .composer-leading>.chat-search-toggle{display:none}#mobile-app .composer-pill{max-width:56%;min-width:0}#mobile-app .composer-agent-pill{max-width:44%;min-width:0;padding:0 8px}}
 @media(max-width:360px){.chat-composer{padding-inline:6px}.chat-status-row,.composer-leading,.composer-trailing{gap:4px}#mobile-app .composer-pill{padding:0 8px;gap:4px;height:34px;min-height:34px}#mobile-app .composer-agent-pill{padding:0 7px;gap:4px;height:34px;min-height:34px}#mobile-app .composer-leading>.composer-icon,#mobile-app .chat-status-row .voice-btn,#mobile-app .chat-status-row>.composer-send,#mobile-app .chat-status-row>.composer-stop{width:34px;height:34px;min-width:34px;min-height:34px}#mobile-app .composer-context{width:28px;height:28px;min-width:28px;min-height:28px}}
 @media(min-width:700px){#mobile-app .composer-agent-pill{max-width:none}}
