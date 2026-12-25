@@ -3345,13 +3345,45 @@ const groupManageBtn = button(t("Group settings"), openManageGroupSheet, "icon-b
 groupManageBtn.setAttribute("aria-label", t("Group settings"));
 groupPromotedHead.append(groupBackBtn, groupPromotedTitleWrap, groupManageBtn);
 const groupTop = el("div", undefined, "bot-group-toolbar");
-const threadBar = el("div", undefined, "bot-decision-options");
+const threadBar = el("div", undefined, "bot-decision-options bot-group-threads");
+const groupFeedWrap = el("div", undefined, "bot-group-feed-wrap");
 const groupMsgBox = el("div", undefined, `bot-group-messages promoted${ctx.route?.groupId ? " is-group-route" : ""}`);
+let groupJumpUnread = false;
+const groupJumpBtn = button(
+t("Jump to bottom"),
+() => {
+groupJumpUnread = false;
+delete groupJumpBtn.dataset.unread;
+groupJumpBtn.hidden = true;
+setGroupMsgScrollTop(groupMsgBox.scrollHeight);
+},
+"icon-button chat-jump-bottom bot-group-jump-bottom",
+"chevronDown",
+);
+groupJumpBtn.hidden = true;
+groupFeedWrap.append(groupMsgBox, groupJumpBtn);
+const groupMsgNodes = new Map();
+let optimisticGroupMsg = null;
 let lastGroupMsgTop = 0;
 let groupMsgTouchX = null, groupMsgTouchY = null, groupMsgTouchHistory = false, groupMsgWheelAt = -Infinity;
+function isGroupNearBottom() {
+return (groupMsgBox.scrollHeight || 0) - (groupMsgBox.scrollTop || 0) - (groupMsgBox.clientHeight || 0) <= 48;
+}
+function syncGroupJumpBtn() {
+const scrollable = (groupMsgBox.scrollHeight || 0) > (groupMsgBox.clientHeight || 0) + 24;
+const scrolledUp = scrollable && !isGroupNearBottom();
+if (!scrolledUp) {
+groupJumpUnread = false;
+delete groupJumpBtn.dataset.unread;
+} else if (groupJumpUnread) {
+groupJumpBtn.dataset.unread = "true";
+}
+groupJumpBtn.hidden = !scrolledUp;
+}
 function setGroupMsgScrollTop(next) {
 groupMsgBox.scrollTop = next;
 lastGroupMsgTop = groupMsgBox.scrollTop || 0;
+syncGroupJumpBtn();
 }
 function triggerGroupEarlier() {
 if (!ready() || !activeGroupId || !groupView?.has_earlier || loadingEarlierGroup) return;
@@ -3361,6 +3393,7 @@ groupMsgBox.addEventListener("scroll", () => {
 const top = groupMsgBox.scrollTop || 0;
 const upward = top < lastGroupMsgTop - 1;
 lastGroupMsgTop = top;
+syncGroupJumpBtn();
 if (upward && top <= 120) triggerGroupEarlier();
 });
 groupMsgBox.addEventListener("touchstart", (e) => {
@@ -3389,12 +3422,98 @@ if (e.deltaY < 0 && !continuing && (groupMsgBox.scrollTop || 0) <= 2) triggerGro
 }, { passive: true });
 const groupOutboxStrip = el("div", undefined, "bot-group-outbox-strip");
 groupOutboxStrip.hidden = true;
-const groupSendForm = el("form", undefined, "bot-item-form");
-const groupMentions = el("div", undefined, "bot-decision-options");
-const groupTextarea = el("textarea");
-groupTextarea.rows = 2;
+const groupSendForm = el("form", undefined, "bot-item-form bot-group-composer");
+const groupMentionPopup = el("div", undefined, "bot-group-mention-popup");
+groupMentionPopup.setAttribute("role", "listbox");
+groupMentionPopup.setAttribute("aria-label", t("Mention a bot"));
+groupMentionPopup.hidden = true;
+const groupMentions = el("div", undefined, "bot-decision-options bot-group-mentions");
+const groupComposerBox = el("div", undefined, "chat-composer-box bot-group-composer-box");
+const groupTextarea = el("textarea", undefined, "chat-input bot-group-input");
+groupTextarea.rows = 1;
 groupTextarea.placeholder = t("Message group (@mention bots)…");
 groupTextarea.setAttribute("aria-label", t("Group message"));
+let groupMentionMatches = [];
+let groupMentionIdx = 0;
+let groupMentionSpan = null;
+function sizeGroupInput() {
+if (!groupTextarea.style) return;
+const kbOpen = typeof document !== "undefined" && document.documentElement?.classList?.contains?.("keyboard-open");
+const vvH = globalThis.MkKeyboard?.vvHeight?.() || globalThis.visualViewport?.height || 0;
+const cap = kbOpen ? (vvH > 0 ? Math.min(80, Math.max(44, Math.floor(vvH * 0.18))) : 80) : 120;
+groupTextarea.style.height = "auto";
+const h = groupTextarea.scrollHeight || 0;
+groupTextarea.style.height = h > 0 ? `${Math.min(cap, Math.max(36, h))}px` : "";
+}
+function groupMemberHandle(bid) {
+const b = resolveGroupMember(bid);
+const rawName = String(b?.name || "").trim();
+const hasUnsafePunct = rawName && !/\s/.test(rawName) && /[^\p{L}\p{N}_-]/u.test(rawName);
+return {
+id: bid,
+name: rawName || b?.slug || bid,
+handle: hasUnsafePunct && b?.slug ? b.slug : rawName || b?.slug || bid,
+};
+}
+function closeGroupMentionPopup() {
+groupMentionMatches = [];
+groupMentionSpan = null;
+groupMentionIdx = 0;
+groupMentionPopup.hidden = true;
+groupMentionPopup.replaceChildren();
+}
+function applyGroupMention(entry) {
+if (!entry || !groupMentionSpan) return;
+const val = groupTextarea.value || "";
+const before = val.slice(0, groupMentionSpan.start);
+const after = val.slice(groupMentionSpan.end);
+const inserted = `@${entry.handle} `;
+groupTextarea.value = `${before}${inserted}${after}`;
+const caret = before.length + inserted.length;
+try { groupTextarea.selectionStart = groupTextarea.selectionEnd = caret; } catch {}
+const dk = currentGroupDraftKey();
+if (dk) setBotDraft(ctx, dk, groupTextarea.value);
+closeGroupMentionPopup();
+sizeGroupInput();
+groupTextarea.focus();
+}
+function updateGroupMentionPopup() {
+const val = groupTextarea.value || "";
+const pos = typeof groupTextarea.selectionStart === "number" ? groupTextarea.selectionStart : val.length;
+const prefix = val.slice(0, pos);
+const m = /(?:^|\s)@([^\s@]*)$/.exec(prefix);
+if (!m || !activeGroupId) {
+closeGroupMentionPopup();
+return;
+}
+const q = m[1].toLocaleLowerCase();
+const start = pos - m[1].length - 1;
+const members = (groupView?.group?.bot_ids || []).map((bid) => groupMemberHandle(bid));
+const pre = [], sub = [];
+for (const mem of members) {
+const h = mem.handle.toLocaleLowerCase();
+const n = mem.name.toLocaleLowerCase();
+if (!q || h.startsWith(q) || n.startsWith(q)) pre.push(mem);
+else if (h.includes(q) || n.includes(q)) sub.push(mem);
+}
+const hits = [...pre, ...sub];
+if (!hits.length) {
+closeGroupMentionPopup();
+return;
+}
+groupMentionMatches = hits;
+groupMentionSpan = { start, end: pos };
+groupMentionIdx = Math.min(groupMentionIdx, hits.length - 1);
+const items = hits.map((mem, idx) => {
+const btn = button(`@${mem.handle}`, () => applyGroupMention(mem), idx === groupMentionIdx ? "bot-group-mention-opt is-active" : "bot-group-mention-opt");
+btn.setAttribute("role", "option");
+btn.setAttribute("aria-selected", String(idx === groupMentionIdx));
+if (mem.name !== mem.handle) btn.append(el("small", mem.name, "muted"));
+return btn;
+});
+groupMentionPopup.replaceChildren(...items);
+groupMentionPopup.hidden = false;
+}
 const encodeReplyAudience = (aud) => {
 if (aud === "all") return "all";
 if (aud && typeof aud === "object" && aud.bot?.bot_id) return `bot:${aud.bot.bot_id}`;
@@ -3422,6 +3541,41 @@ const currentGroupDraftKey = () => (activeGroupId ? `bot-group:${activeGroupHost
 groupTextarea.addEventListener("input", () => {
 const k = currentGroupDraftKey();
 if (k) setBotDraft(ctx, k, groupTextarea.value);
+sizeGroupInput();
+updateGroupMentionPopup();
+});
+groupTextarea.addEventListener("focus", () => {
+globalThis.MkKeyboard?.sync?.();
+sizeGroupInput();
+});
+groupTextarea.addEventListener("click", () => {
+globalThis.MkKeyboard?.sync?.();
+updateGroupMentionPopup();
+});
+groupTextarea.addEventListener("compositionend", () => {
+const k = currentGroupDraftKey();
+if (k) setBotDraft(ctx, k, groupTextarea.value);
+sizeGroupInput();
+updateGroupMentionPopup();
+});
+groupTextarea.addEventListener("keydown", (e) => {
+if (groupMentionPopup.hidden || !groupMentionMatches.length) return;
+if (e.key === "ArrowDown") {
+e.preventDefault();
+groupMentionIdx = (groupMentionIdx + 1) % groupMentionMatches.length;
+updateGroupMentionPopup();
+} else if (e.key === "ArrowUp") {
+e.preventDefault();
+groupMentionIdx = (groupMentionIdx - 1 + groupMentionMatches.length) % groupMentionMatches.length;
+updateGroupMentionPopup();
+} else if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey && !e.isComposing) {
+e.preventDefault();
+e.stopImmediatePropagation?.();
+applyGroupMention(groupMentionMatches[groupMentionIdx]);
+} else if (e.key === "Escape") {
+e.preventDefault();
+closeGroupMentionPopup();
+}
 });
 const groupModeSelect = el("select");
 groupModeSelect.setAttribute("aria-label", t("Reply mode"));
@@ -3579,7 +3733,25 @@ text,
 ? {}
 : { reply_mode: usedMode }),
 };
-const sendRes = await rpcHost(ctx, hid, sendReq);
+closeGroupMentionPopup();
+optimisticGroupMsg = {
+message_id: `opt-${sendSeq}`,
+sender_id: "owner",
+sender_name: "owner",
+body: text,
+created_at_ms: Date.now(),
+_optimistic: true,
+};
+if (groupView) {
+renderGroupPanel();
+setGroupMsgScrollTop(groupMsgBox.scrollHeight);
+}
+let sendRes;
+try {
+sendRes = await rpcHost(ctx, hid, sendReq);
+} finally {
+if (optimisticGroupMsg?.message_id === `opt-${sendSeq}`) optimisticGroupMsg = null;
+}
 if (ctx.signal.aborted) return;
 if (Array.isArray(sendRes?.dispatched_bots) && sendRes.dispatched_bots.length === 0) {
 const hasMentions = Array.isArray(sendRes?.message?.mentions) && sendRes.message.mentions.length > 0;
@@ -3592,6 +3764,7 @@ ctx.toast?.(t("No bots were notified. Use @mention or switch to All bots."));
 if (dk) deleteBotDraft(ctx, dk);
 if (rGen !== groupRoomGen) return;
 groupTextarea.value = "";
+sizeGroupInput();
 await loadGroup(gid, tid, hid);
 setGroupMsgScrollTop(groupMsgBox.scrollHeight);
 } finally {
@@ -3601,16 +3774,22 @@ if (!ctx.signal.aborted) syncGroupControls();
 }
 }
 };
-const groupSendBtn = button(t("Send"), submitGroup, "primary small");
-const groupControls = el("div", undefined, "bot-item-controls");
-groupControls.append(groupModeSelect, groupSendBtn);
-const groupVoice = M.voice?.attach?.(groupTextarea, groupControls, {
+const groupSendBtn = button(t("Send"), submitGroup, "icon-button primary composer-send-btn bot-group-send-btn", "arrowUp");
+const groupControls = el("div", undefined, "chat-status-row bot-group-controls");
+const groupTrailing = el("div", undefined, "composer-trailing");
+groupTrailing.append(groupSendBtn);
+groupControls.append(groupModeSelect, groupTrailing);
+const groupVoice = M.voice?.attach?.(groupTextarea, groupTrailing, {
 ctx,
 targetKind: "group_chat",
 targetId: () => activeGroupId,
 rpc: (req) => rpcHost(ctx, activeGroupHost, req),
 beforeNode: groupSendBtn,
 });
+globalThis.MkKeyboard?.keepFocus?.(groupMentions, ctx.signal);
+globalThis.MkKeyboard?.keepFocus?.(groupMentionPopup, ctx.signal);
+const unsubGroupKb = globalThis.MkKeyboard?.subscribe?.(() => sizeGroupInput());
+ctx.signal.addEventListener?.("abort", () => unsubGroupKb?.(), { once: true });
 const syncGroupControls = () => {
 const busy = groupSending;
 groupTextarea.disabled = groupSendBtn.disabled = busy;
@@ -3624,8 +3803,9 @@ e.preventDefault();
 if (e.isComposing || isGroupComposing()) return;
 ctx.act(submitGroup);
 });
-groupSendForm.append(groupOutboxStrip, groupMentions, groupTextarea, groupControls);
-groupPanel.append(groupPromotedHead, groupTop, groupMsgBox, groupSendForm);
+groupComposerBox.append(groupTextarea, groupControls);
+groupSendForm.append(groupOutboxStrip, groupMentionPopup, groupMentions, groupComposerBox);
+groupPanel.append(groupPromotedHead, groupTop, groupFeedWrap, groupSendForm);
 let loading = false;
 let loaded = false;
 let failure = null;
@@ -3685,6 +3865,12 @@ groupReplyMode = "mentions";
 serverGroupAudience = null;
 groupReplyUserSet = false;
 lastGroupDraftKey = null;
+optimisticGroupMsg = null;
+groupMsgNodes.clear();
+groupJumpUnread = false;
+delete groupJumpBtn.dataset.unread;
+groupJumpBtn.hidden = true;
+closeGroupMentionPopup();
 };
 const hostSig = () => botHosts().map((h) => h.id ?? "local").sort().join(",");
 const botSnapSig = () => {
@@ -3907,8 +4093,11 @@ const nextMsgCount = groupView?.messages?.length || 0;
 const nextLastId = groupView?.messages?.at?.(-1)?.message_id || null;
 const changed = !opts.silent || nextLastId !== prevLastId || nextMsgCount !== prevMsgCount;
 draw();
-if (nearBottom && changed) setGroupMsgScrollTop(groupMsgBox.scrollHeight);
-else if (!nearBottom) {
+if (nearBottom && changed) {
+groupJumpUnread = false;
+setGroupMsgScrollTop(groupMsgBox.scrollHeight);
+} else if (!nearBottom) {
+if (changed) groupJumpUnread = true;
 const boxRect = groupMsgBox.getBoundingClientRect?.();
 const target = anchorId && Array.from(groupMsgBox.children || []).find((n) => n.dataset?.msgId === anchorId);
 if (target && boxRect && target.getBoundingClientRect) {
@@ -3917,6 +4106,7 @@ if (Math.abs(delta) >= 0.5) setGroupMsgScrollTop((groupMsgBox.scrollTop || 0) + 
 } else {
 setGroupMsgScrollTop(prevTop);
 }
+syncGroupJumpBtn();
 }
 } finally {
 if (!ctx.signal.aborted && activeGroupId) syncGroupPolling();
@@ -4360,62 +4550,147 @@ topNodes.push(stopBtn);
 }
 sync(groupTop, topNodes);
 const msgs = groupView.messages || [];
+const displayMsgs = optimisticGroupMsg ? [...msgs, optimisticGroupMsg] : msgs;
 const groupMsgSig = JSON.stringify([
 activeGroupId,
 activeThreadId,
-msgs.map((m) => [
+displayMsgs.map((m) => [
 m.message_id,
 m.sender_id,
 m.sender_name,
 Boolean(m.in_progress),
+Boolean(m._optimistic),
 m.created_at_ms,
 m.body,
 ]),
 ]);
 if (groupMsgBox._msgSig !== groupMsgSig || !groupMsgBox.children.length) {
 groupMsgBox._msgSig = groupMsgSig;
+const copyGroupText = (txt) => {
+if (typeof M.writeClipboardText === "function") return M.writeClipboardText(txt);
+if (globalThis.navigator?.clipboard?.writeText) return globalThis.navigator.clipboard.writeText(txt).then(() => true, () => false);
+return Promise.resolve(false);
+};
+const groupRichOpts = {
+t,
+preserveLineBreaks: true,
+renderCodeWrap: (_block, pre) => {
+let wrapped = false;
+const wrapBtn = button("", () => {
+wrapped = !wrapped;
+const lbl = t(wrapped ? "Disable line wrap" : "Wrap lines");
+wrapBtn.setAttribute("aria-pressed", String(wrapped));
+wrapBtn.setAttribute("aria-label", lbl);
+wrapBtn.title = lbl;
+if (pre) {
+if (wrapped) pre.dataset.wrapped = "true";
+else delete pre.dataset.wrapped;
+}
+}, "chat-code-wrap-btn");
+const g = ctx.icon?.("textWrap");
+if (g) wrapBtn.append(g);
+const initLbl = t("Wrap lines");
+wrapBtn.setAttribute("aria-pressed", "false");
+wrapBtn.setAttribute("aria-label", initLbl);
+wrapBtn.title = initLbl;
+return wrapBtn;
+},
+renderCodeCopy: (block) => {
+const copyBtn = button(t("Copy"), () => {
+copyGroupText(block.code || "").then((ok) => {
+if (!ok) return;
+copyBtn.dataset.copied = "true";
+copyBtn.textContent = t("Copied");
+setTimeout(() => {
+delete copyBtn.dataset.copied;
+copyBtn.textContent = t("Copy");
+}, 1500);
+});
+}, "chat-code-copy");
+return copyBtn;
+},
+onImageChip: (imgPath, imgName) => {
+if (typeof M.openImageViewer === "function") {
+M.openImageViewer({ path: imgPath, title: imgName || imgPath, ctx, hostId: activeGroupHost });
+} else {
+copyGroupText(imgPath || imgName || "");
+}
+},
+onFileChip: (label, filePath) => {
+const target = filePath || label || "";
+copyGroupText(target).then((ok) => { if (ok) ctx.toast?.(t("Copied")); });
+},
+};
 const msgNodes = [];
-if (!msgs.length) {
+const liveKeys = new Set();
+if (!displayMsgs.length) {
+groupMsgNodes.clear();
 msgNodes.push(el("p", t("No messages yet."), "muted"));
 } else {
-for (const msg of msgs) {
-const item = el("div", undefined, "bot-group-msg");
+for (const msg of displayMsgs) {
+const isOwner = msg.sender_id === "owner" || msg.sender_name === "owner";
+const msgKey = String(msg.message_id || `${msg.sender_id}:${msg.created_at_ms}`);
+const itemSig = JSON.stringify([msg.sender_id, msg.sender_name, Boolean(msg.in_progress), Boolean(msg._optimistic), msg.created_at_ms, msg.body]);
+liveKeys.add(msgKey);
+const cached = groupMsgNodes.get(msgKey);
+if (cached && cached.sig === itemSig) {
+msgNodes.push(cached.node);
+continue;
+}
+const cls = `bot-group-msg${isOwner ? " is-owner" : ""}${msg._optimistic ? " is-optimistic" : ""}`;
+const item = el("div", undefined, cls);
 if (msg.message_id) item.dataset.msgId = String(msg.message_id);
-const senderName =
-msg.sender_id === "owner" || msg.sender_name === "owner"
+if (msg.in_progress) item.dataset.inProgress = "true";
+const senderName = isOwner
 ? t("You")
 : msg.sender_name || resolveGroupMemberName(msg.sender_id);
 const head = el("div", undefined, "bot-group-msg-head");
-head.append(el("strong", `${senderName}${msg.in_progress ? ` · ${t("Working")}` : ""}`));
-if (Number(msg.created_at_ms) > 0) {
+head.append(el("strong", `${senderName}${msg.in_progress ? ` · ${t("Working")}` : msg._optimistic ? ` · ${t("Sending…")}` : ""}`));
+if (msg.in_progress) {
+const dots = el("span", undefined, "bot-group-working-dots");
+dots.setAttribute("aria-hidden", "true");
+dots.append(el("span"), el("span"), el("span"));
+head.append(dots);
+}
+if (Number(msg.created_at_ms) > 0 && !msg._optimistic) {
 head.append(el("span", formatTimestamp(msg.created_at_ms, t), "bot-group-msg-time muted"));
+}
+if (msg.body && !msg.in_progress && !msg._optimistic) {
+const cp = button(t("Copy"), () => {
+copyGroupText(msg.body || "").then((ok) => { if (ok) ctx.toast?.(t("Copied")); });
+}, "icon-button bot-group-msg-copy", "copy");
+head.append(cp);
 }
 const bodyNode =
 typeof M.chat?.renderRichText === "function"
-? M.chat.renderRichText(el, msg.body || "", { t })
+? M.chat.renderRichText(el, msg.body || "", groupRichOpts)
 : el("p", msg.body || "");
 item.append(head, bodyNode);
+groupMsgNodes.set(msgKey, { sig: itemSig, node: item });
 msgNodes.push(item);
+}
+for (const k of [...groupMsgNodes.keys()]) {
+if (!liveKeys.has(k)) groupMsgNodes.delete(k);
 }
 }
 sync(groupMsgBox, msgNodes);
+syncGroupJumpBtn();
 }
 syncGroupPolling();
 const draftKey = currentGroupDraftKey();
 if (draftKey !== lastGroupDraftKey) {
 lastGroupDraftKey = draftKey;
 groupTextarea.value = ctx.state.drafts?.get?.(draftKey) || "";
+sizeGroupInput();
 }
 const mentionNodes = [];
 for (const bid of groupView.group?.bot_ids || []) {
-const b = resolveGroupMember(bid);
-const rawName = String(b?.name || "").trim();
-const hasUnsafePunct = rawName && !/\s/.test(rawName) && /[^\p{L}\p{N}_-]/u.test(rawName);
-const handle = hasUnsafePunct && b?.slug ? b.slug : rawName || b?.slug || bid;
-const chip = button(`@${handle}`, () => {
-groupTextarea.value = `${groupTextarea.value ? `${groupTextarea.value.trimEnd()} ` : ""}@${handle} `;
+const mem = groupMemberHandle(bid);
+const chip = button(`@${mem.handle}`, () => {
+groupTextarea.value = `${groupTextarea.value ? `${groupTextarea.value.trimEnd()} ` : ""}@${mem.handle} `;
 const dk = currentGroupDraftKey();
 if (dk) setBotDraft(ctx, dk, groupTextarea.value);
+sizeGroupInput();
 groupTextarea.focus();
 }, "filter-chip");
 mentionNodes.push(chip);
@@ -4564,9 +4839,13 @@ const isLegacyOnly = hosts.length > 0 && !!M.legacyNoBots?.(hosts);
 newBtn.disabled = !ready();
 refreshBtn.disabled = loading || !ready();
 const nodes = [];
-if (!ready() && !isLegacyOnly) nodes.push(el("p", t("Reconnect to manage bots."), "muted bots-offline-hint"));
-if (failure) nodes.push(el("p", failure, "account-error"));
 const groupOpen = !!(activeGroupId && groupView);
+const isGroupView = groupOpen || Boolean(activeGroupId && !groupView && groupFailure) || Boolean(ctx.route?.groupId && activeGroupId);
+header.hidden = isGroupView;
+screen.classList.toggle("is-group-open", isGroupView);
+list.classList.toggle("is-group-open", isGroupView);
+if (!ready() && !isLegacyOnly && !isGroupView) nodes.push(el("p", t("Reconnect to manage bots."), "muted bots-offline-hint"));
+if (failure) nodes.push(el("p", failure, "account-error"));
 if (groupOpen) {
 nodes.push(renderGroupPanel());
 } else if (activeGroupId && !groupView && groupFailure) {
@@ -5651,8 +5930,9 @@ function syncFirstChatBusy() {
 if (!firstChatControls) return;
 const dis = !ready() || chatStarting;
 const lbl = t(chatStarting ? "Starting chat…" : "Start chat");
-firstChatControls.startBtn.textContent = lbl;
 firstChatControls.startBtn.setAttribute("aria-label", lbl);
+firstChatControls.startBtn.title = lbl;
+firstChatControls.startBtn.dataset.busy = chatStarting ? "true" : "false";
 firstChatControls.startBtn.disabled = dis;
 firstChatControls.input.disabled = dis;
 firstChatControls.voice?.setDisabled?.(dis);
@@ -6429,7 +6709,7 @@ if (!ctx.signal.aborted) draw();
 let lastEmptyKey = null;
 function renderChatEmptyState() {
 const notFound = loaded && !bot;
-const emptyKey = JSON.stringify([notFound, Boolean(bot?.paused), chatRefusal || "", Boolean(ready())]);
+const emptyKey = JSON.stringify([notFound, Boolean(bot?.paused), chatRefusal || "", Boolean(ready()), bot?.model || "", bot?.effort || "", bot?.agent_id || "", bot?.name || ""]);
 if (lastEmptyKey === emptyKey && chatStage.querySelector(".bot-chat-empty")) {
 syncFirstChatBusy();
 return;
@@ -6445,10 +6725,9 @@ button(t("Back to Bots"), () => ctx.go("/bots"), "primary small"),
 chatStage.replaceChildren(box);
 return;
 }
-if (chatRefusal) {
-box.append(el("p", chatRefusal, "account-error"));
-}
 if (bot?.paused) {
+const hero = el("div", undefined, "bot-chat-empty-hero");
+if (chatRefusal) hero.append(el("p", chatRefusal, "account-error"));
 const resumeBot = guardedAction(
 async () => {
 await ctx.rpc({ action: "bots.update", bot_id: botId, paused: false });
@@ -6461,20 +6740,47 @@ await load(true);
 );
 const resumeBtn = button(t("Resume"), resumeBot, "primary");
 resumeBtn.disabled = !ready();
-box.append(
+hero.append(
 el("p", t("This bot is paused. Resume it to start a chat."), "muted"),
 resumeBtn,
 );
+box.append(hero);
 } else {
-box.append(el("p", t("Send a message to start chatting with this bot."), "muted"));
+const hero = el("div", undefined, "bot-chat-empty-hero");
+if (bot?.name) hero.append(el("strong", bot.name, "bot-chat-empty-title"));
+if (bot?.description) hero.append(el("p", bot.description, "muted bot-chat-empty-desc"));
+hero.append(el("p", t("Send a message to start chatting with this bot."), "muted"));
+if (chatRefusal) hero.append(el("p", chatRefusal, "account-error"));
 const draftKey = `bot-first-chat:${detailHostDraftScope()}:${botId}`;
 const form = el("form", undefined, "bot-first-chat-form");
-const input = el("textarea");
-input.rows = 2;
+const composerBox = el("div", undefined, "chat-composer-box");
+const input = el("textarea", undefined, "chat-input");
+input.rows = 1;
 input.placeholder = t("Message this bot…");
 input.setAttribute("aria-label", t("Message this bot…"));
 input.value = ctx.state.drafts?.get?.(draftKey) || "";
-input.addEventListener("input", () => setBotDraft(ctx, draftKey, input.value));
+const sizeFirstInput = () => {
+if (!input.style) return;
+const kbOpen = typeof document !== "undefined" && document.documentElement?.classList?.contains?.("keyboard-open");
+const vvH = globalThis.MkKeyboard?.vvHeight?.() || globalThis.visualViewport?.height || 0;
+const cap = kbOpen ? (vvH > 0 ? Math.min(96, Math.max(56, Math.floor(vvH * 0.22))) : 96) : 140;
+input.style.height = "auto";
+const h = input.scrollHeight || 0;
+input.style.height = h > 0 ? `${Math.min(cap, Math.max(38, h))}px` : "";
+};
+input.addEventListener("input", () => {
+setBotDraft(ctx, draftKey, input.value);
+sizeFirstInput();
+});
+input.addEventListener("focus", () => {
+globalThis.MkKeyboard?.sync?.();
+sizeFirstInput();
+});
+input.addEventListener("click", () => globalThis.MkKeyboard?.sync?.());
+input.addEventListener("compositionend", () => {
+setBotDraft(ctx, draftKey, input.value);
+sizeFirstInput();
+});
 const sendPrompt = async () => {
 const text = input.value.trim();
 if (text) firstChatVoice?.onSend?.(text);
@@ -6482,6 +6788,7 @@ const nextSid = Number(await startOrOpenBotChat(text || undefined));
 if (!ctx.signal.aborted && Number.isSafeInteger(nextSid) && nextSid > 0) {
 input.value = "";
 deleteBotDraft(ctx, draftKey);
+sizeFirstInput();
 }
 };
 const isFirstComposing = bindTextareaImeSubmit(input, () => ctx.act(sendPrompt), ctx.signal);
@@ -6490,23 +6797,51 @@ e.preventDefault();
 if (e.isComposing || isFirstComposing()) return;
 ctx.act(sendPrompt);
 });
-const row = el("div", undefined, "bot-item-controls");
+const row = el("div", undefined, "chat-status-row");
+const leading = el("div", undefined, "composer-leading");
+const trailing = el("div", undefined, "composer-trailing");
+const meta = getBotModelMeta();
+const agentKey = M.agentKey?.(bot?.agent_id) || bot?.agent_id || "";
+const agentText = M.agentName?.(agentKey) || agentKey;
+const modelText = [meta?.label, meta?.effort].filter(Boolean).join(" · ");
+if (modelText) {
+const modelChip = el("span", modelText, "composer-pill bot-first-chat-pill");
+modelChip.setAttribute("role", "button");
+modelChip.tabIndex = 0;
+modelChip.addEventListener("click", () => { if (ready()) openEditAgentSheet(); });
+leading.append(modelChip);
+}
+if (agentText) {
+const agentChip = el("span", undefined, "composer-agent-pill bot-first-chat-pill");
+agentChip.setAttribute("role", "button");
+agentChip.tabIndex = 0;
+const iconNode = M.agentIcon?.(agentKey, ctx);
+if (iconNode) agentChip.append(iconNode);
+agentChip.append(el("span", agentText, "composer-agent-name"));
+agentChip.addEventListener("click", () => { if (ready()) openEditAgentSheet(); });
+leading.append(agentChip);
+}
 const startBtn = button(
 t(chatStarting ? "Starting chat…" : "Start chat"),
 sendPrompt,
-"primary small",
+"icon-button primary composer-send-btn bot-first-chat-send",
+"arrowUp",
 );
-row.append(startBtn);
-firstChatVoice = M.voice?.attach?.(input, row, {
+trailing.append(startBtn);
+firstChatVoice = M.voice?.attach?.(input, trailing, {
 ctx,
 targetKind: "bot_chat",
 targetId: () => botId,
 beforeNode: startBtn,
 });
+globalThis.MkKeyboard?.keepFocus?.(leading, ctx.signal);
+row.append(leading, trailing);
 firstChatControls = { input, startBtn, voice: firstChatVoice };
 syncFirstChatBusy();
-form.append(input, row);
-box.append(form);
+composerBox.append(input, row);
+form.append(composerBox);
+box.append(hero, form);
+sizeFirstInput();
 }
 chatStage.replaceChildren(box);
 }
@@ -7836,6 +8171,12 @@ action: () => openSessionsListSheet(),
 });
 }
 if (hasActiveSid) {
+if (typeof chatHandle?.openSearch === "function") {
+actions.push({
+label: t("Search messages"),
+action: () => chatHandle.openSearch(),
+});
+}
 actions.push({
 label: t("Open in terminal"),
 action: () =>
@@ -8559,13 +8900,6 @@ return nodes;
 }
 function renderSettingsNodes() {
 const nodes = [];
-const backBtn = button(`← ${t("Items")}`, () => {
-panelTab = "items";
-savedPanelScrollTop = 0;
-panelBody.scrollTop = 0;
-renderBotPanel();
-}, "ghost small bot-settings-back");
-nodes.push(backBtn);
 if (!ready()) nodes.push(el("p", t("Reconnect to manage bots."), "muted bots-offline-hint"));
 if (failure) nodes.push(el("p", failure, "account-error"));
 if (bot) {
@@ -9231,7 +9565,6 @@ otherAlert ? `${countLbl}, ${t("another chat is active")}` : countLbl,
 screenNodes.push(sessionTabBar);
 }
 const noticeNodes = [];
-if (!ready()) noticeNodes.push(el("p", t("Reconnect to manage bots."), "muted bots-offline-hint"));
 if (failure) noticeNodes.push(el("p", failure, "account-error"));
 if (chatRefusal && hasCurSid) noticeNodes.push(el("p", chatRefusal, "account-error"));
 if (noticeNodes.length) {

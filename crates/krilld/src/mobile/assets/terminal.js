@@ -9,6 +9,7 @@
       "width=device-width,initial-scale=1,minimum-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover,interactive-widget=resizes-visual",
     zoomed = () => (globalThis.visualViewport?.scale ?? 1) > 1.01,
     inTerminal = (target) => !!target?.closest?.(".terminal-scroll"),
+    inViewer = (target) => !!target?.closest?.(".image-viewer-dialog"),
     touchSpan = (touches) =>
       touches?.length >= 2 &&
       Number.isFinite(touches[0]?.clientX) &&
@@ -57,6 +58,7 @@
   doc?.addEventListener?.(
     "touchstart",
     (e) => {
+      if (inViewer(e.target)) return;
       activeTouches = e.touches?.length || 0;
       if (activeTouches > 1) {
         if (zoomed() && !inTerminal(e.target)) {
@@ -72,6 +74,7 @@
   doc?.addEventListener?.(
     "touchmove",
     (e) => {
+      if (inViewer(e.target)) return;
       const count = e.touches?.length || 0;
       if (count > 1) {
         if (zoomed() && !inTerminal(e.target) && count === 2) {
@@ -97,6 +100,7 @@
   doc?.addEventListener?.(
     "gesturestart",
     (e) => {
+      if (inViewer(e.target)) return;
       if (zoomed() && !inTerminal(e.target)) return;
       if (e.cancelable) e.preventDefault();
     },
@@ -105,6 +109,7 @@
   doc?.addEventListener?.(
     "gesturechange",
     (e) => {
+      if (inViewer(e.target)) return;
       if (
         zoomed() &&
         !inTerminal(e.target) &&
@@ -119,6 +124,7 @@
   doc?.addEventListener?.(
     "gestureend",
     (e) => {
+      if (inViewer(e.target)) return;
       if (!(zoomed() && !inTerminal(e.target)) && e.cancelable) e.preventDefault();
       scheduleReset();
     },
@@ -137,263 +143,16 @@
   globalThis.visualViewport?.addEventListener?.("resize", scheduleReset);
 })();
 
-globalThis.MkKeyboard = (() => {
-  const vv = globalThis.visualViewport,
-    doc = globalThis.document,
-    raf =
-      globalThis.requestAnimationFrame?.bind(globalThis) ||
-      ((fn) => setTimeout(fn, 16)),
-    listeners = new Set(),
-    field = (n) =>
-      !!n?.matches?.(
-        "input,textarea,[contenteditable]:not([contenteditable=false])",
-      ),
-    FOCUS_SETTLE_MS = [60, 180, 350, 550],
-    RESET_SETTLE_MS = [32, 120];
-  let inset = 0,
-    top = 0,
-    frame = 0,
-    resized = false,
-    windowResized = false,
-    appPinned = false,
-    unpinnedHeight = 0,
-    unpinnedWidth = 0,
-    lastResetKey = "",
-    settleTimers = [];
-
-  const appNode = () => doc?.querySelector?.("#mobile-app") || null,
-    viewportWidth = () =>
-      Math.round(vv?.width || globalThis.innerWidth || 0),
-    unpinApp = (app) => {
-      if (!app?.style || !appPinned) return;
-      app.style.top = "";
-      app.style.bottom = "";
-      app.style.height = "";
-      app.style.paddingBottom = "";
-      appPinned = false;
-    },
-    layoutHeight = () => {
-      const app = appNode(),
-        w = viewportWidth();
-      if (
-        windowResized ||
-        !app ||
-        (w && unpinnedWidth && Math.abs(w - unpinnedWidth) > 2)
-      ) {
-        windowResized = false;
-        unpinApp(app);
-        unpinnedHeight = 0;
-        unpinnedWidth = 0;
-      }
-      let appH = 0;
-      if (app) {
-        if (!appPinned) {
-          if (app.offsetHeight > 0) {
-            appH = Math.round(app.offsetHeight) + top;
-            unpinnedHeight = appH;
-            unpinnedWidth = w;
-          } else {
-            unpinnedHeight = 0;
-            unpinnedWidth = 0;
-          }
-        } else {
-          appH = unpinnedHeight;
-        }
-      }
-      return Math.max(
-        globalThis.innerHeight || 0,
-        doc?.documentElement?.clientHeight || 0,
-        appH,
-      );
-    },
-    unzoomed = () => !!vv && Math.abs((vv.scale ?? 1) - 1) <= 0.01,
-    shrunk = (base = layoutHeight()) =>
-      !unzoomed() ? 0 : Math.max(0, Math.round(base - vv.height)),
-    occlusion = (base = layoutHeight()) =>
-      !unzoomed()
-        ? 0
-        : Math.max(
-            0,
-            Math.round(base - vv.height - Math.max(0, vv.offsetTop || 0)),
-          );
-  const clearSettle = () => {
-    for (const id of settleTimers) clearTimeout(id);
-    settleTimers = [];
-  };
-  const settle = (delays) => {
-    if (typeof setTimeout !== "function") return;
-    clearSettle();
-    for (const ms of delays) {
-      settleTimers.push(
-        setTimeout(() => {
-          schedule();
-        }, ms),
-      );
-    }
-  };
-  const measure = () => {
-    frame = 0;
-    let base = layoutHeight(),
-      next = occlusion(base),
-      height = shrunk(base);
-    const pannedX =
-        (globalThis.scrollX || 0) !== 0 || (vv?.offsetLeft || 0) !== 0,
-      pannedY = (globalThis.scrollY || 0) > 0 || (vv?.offsetTop || 0) > 0,
-      resetKey = `${globalThis.scrollX || 0}:${globalThis.scrollY || 0}:${Math.round(vv?.offsetLeft || 0)}:${Math.round(vv?.offsetTop || 0)}`;
-
-    if (
-      unzoomed() &&
-      ((height > 0 &&
-        doc?.activeElement?.closest?.(
-          ".command-dock,.chat-composer,.sheet,.workspace-search,.agents-search-bar,.gate-card,.bot-group-panel,.bot-item-form,.bot-first-chat-form,.bots-redeem-form,.voice-add-row,.chat-search-bar",
-        ) &&
-        (pannedY || pannedX)) ||
-        (height === 0 && (pannedX || (globalThis.scrollY || 0) !== 0)))
-    ) {
-      if (resetKey !== lastResetKey) {
-        lastResetKey = resetKey;
-        globalThis.scrollTo?.(0, 0);
-        base = layoutHeight();
-        next = occlusion(base);
-        height = shrunk(base);
-        if ((vv?.offsetTop || 0) > 0 || (globalThis.scrollY || 0) > 0)
-          settle(RESET_SETTLE_MS);
-      }
-    } else if (!pannedY && !pannedX) {
-      lastResetKey = "";
-    }
-    // iOS can keep the page panned above the keyboard, so the app follows the visual viewport.
-    // Ignore <=80px viewport deltas (e.g. WebKit Bug 254868 standalone safe-area mismatch or Safari chrome)
-    // so non-keyboard deltas never poison --keyboard-inset or eat bottom safe-area padding.
-    const rawTop = height > 0 ? Math.max(0, Math.round(vv.offsetTop || 0)) : 0,
-      keyboardOpen = next + rawTop > 80,
-      effectiveNext = keyboardOpen ? next : 0,
-      nextTop = keyboardOpen ? rawTop : 0,
-      topChanged = nextTop !== top;
-    if (topChanged) {
-      top = nextTop;
-      doc?.documentElement?.style.setProperty("--viewport-top", `${top}px`);
-    }
-    const changed = effectiveNext !== inset,
-      notify = changed || topChanged || resized;
-    resized = false;
-    if (changed) {
-      inset = effectiveNext;
-      doc?.documentElement?.style.setProperty("--keyboard-inset", `${inset}px`);
-    }
-    if (changed || topChanged || height > 0)
-      doc?.documentElement?.classList?.toggle?.(
-        "keyboard-open",
-        inset + top > 80,
-      );
-    const app = appNode();
-    if (app?.style) {
-      if (keyboardOpen && height > 0 && unzoomed() && vv.height > 0) {
-        const vh = `${Math.max(120, Math.round(vv.height))}px`,
-          vt = `${nextTop}px`;
-        if (
-          !appPinned ||
-          app.style.height !== vh ||
-          app.style.top !== vt ||
-          app.style.bottom !== "auto" ||
-          app.style.paddingBottom !== "0px"
-        ) {
-          app.style.top = vt;
-          app.style.bottom = "auto";
-          app.style.height = vh;
-          app.style.paddingBottom = "0px";
-          appPinned = true;
-          void app.offsetHeight;
-        }
-      } else if (appPinned) {
-        unpinApp(app);
-        void app.offsetHeight;
-      } else if (changed || topChanged) {
-        void app.offsetHeight;
-      }
-    }
-
-    if (notify) for (const fn of listeners) fn(inset, inset + top);
-  };
-  const schedule = (e) => {
-    if (e?.type === "resize" || e?.type === "orientationchange") {
-      resized = true;
-      lastResetKey = "";
-    }
-    if (!frame) frame = raf(measure);
-  };
-  const sync = () => {
-    lastResetKey = "";
-    schedule();
-    settle(FOCUS_SETTLE_MS);
-  };
-  if (vv) {
-    vv.addEventListener("resize", schedule);
-    vv.addEventListener("scroll", schedule);
-  }
-  for (const type of ["resize", "orientationchange"])
-    globalThis.addEventListener?.(type, (e) => {
-      windowResized = true;
-      schedule(e);
-      if (type === "orientationchange") settle(FOCUS_SETTLE_MS);
-    });
-  globalThis.addEventListener?.("scroll", schedule, { passive: true });
-  for (const type of ["focusin", "focusout"])
-    doc?.addEventListener?.(type, (e) => {
-      lastResetKey = "";
-      schedule(e);
-      if (field(e?.target)) settle(FOCUS_SETTLE_MS);
-    });
-  for (const type of ["click", "touchend"])
-    doc?.addEventListener?.(
-      type,
-      (e) => {
-        if (
-          field(e?.target) ||
-          (field(doc?.activeElement) &&
-            e?.target?.closest?.(".chat-composer,.command-dock"))
-        )
-          sync();
-      },
-      { passive: true },
-    );
-  doc?.addEventListener?.("visibilitychange", () => {
-    if (doc.visibilityState === "visible") sync();
-  });
-  globalThis.addEventListener?.("pageshow", sync);
-  if (
-    shrunk() > 0 ||
-    (globalThis.scrollX || 0) !== 0 ||
-    (globalThis.scrollY || 0) !== 0
-  )
-    schedule();
-  return Object.freeze({
-    inset: () => inset,
-    height: () => inset + top,
-    sync,
-    subscribe(fn) {
-      listeners.add(fn);
-      return () => listeners.delete(fn);
-    },
-
-    keepFocus(container, signal) {
-      container?.addEventListener?.(
-        "mousedown",
-        (e) => {
-          const b = e.target?.closest?.("button");
-          if (
-            b &&
-            container.contains(b) &&
-            field(doc?.activeElement) &&
-            !field(e.target)
-          )
-            e.preventDefault();
-        },
-        { capture: true, signal },
-      );
-    },
-  });
-})();
+// MkKeyboard is initialized at boot in app.js; keep a safe no-op fallback if terminal.js runs standalone.
+globalThis.MkKeyboard ||= Object.freeze({
+  inset: () => 0,
+  height: () => 0,
+  offsetTop: () => 0,
+  vvHeight: () => Math.round(globalThis.visualViewport?.height || globalThis.innerHeight || 0),
+  sync() {},
+  subscribe: () => () => {},
+  keepFocus() {},
+});
 
 globalThis.MkTerminalCodec = (() => {
   const C = MkCrypto,

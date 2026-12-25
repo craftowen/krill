@@ -245,6 +245,8 @@ function fixture(options = {}) {
     openQuestion: () => view.openQuestion(),
     insertText: (text) => view.insertText(text),
     clearContext: () => view.clearContext?.(),
+    openSearch: () => view.openSearch?.(),
+    closeSearch: () => view.closeSearch?.(),
     switchToTerm: () => view.switchToTerm?.(),
     refreshBotChatState: (force) => view.refreshBotChatState?.(force),
     root,
@@ -3123,7 +3125,7 @@ async function workRunCoalescing() {
   assert.equal(promoted.open, false);
   assert.equal(
     promoted.children[0].textContent,
-    "Read 1 file · /work/cfg.toml",
+    "Read 1 file · Thought 1 time · /work/cfg.toml",
   );
   assert.deepEqual(
     promoted.children[1].children.map((n) => n.className),
@@ -9069,11 +9071,11 @@ async function unboundEmptyAndVisibilityTransitions() {
 
       // COMP-1 + COMP-3 + COMP-4 + COMP-5 + COMP-6 + COMP-7: composer vars mirroring, multi-image paste dedup/batch, signature-gated attachments, box tap focus, error clear on edit, CSS contracts.
       const appCss = fs.readFileSync(path.join(__dirname, "../src/mobile/assets/app.css"), "utf8");
-      assert(appCss.includes("body:has(.chat-composer) #notice{bottom:min(calc(100svh - 120px),calc(var(--chat-float-bottom,var(--chat-composer-h,110px)) + 8px + var(--keyboard-inset,0px)))}"), "COMP-1: #notice anchors above live composer height");
-      assert(appCss.includes("body:has(.chat-composer) .voice-pill{bottom:min(calc(100svh - 120px),calc(var(--chat-float-bottom,var(--chat-composer-h,110px)) + 8px + var(--keyboard-inset,0px)))}"), "COMP-1: .voice-pill anchors above live composer height");
+      assert(appCss.includes("body:has(.chat-composer) #notice{bottom:min(calc(var(--vv-height,100svh) - 120px),calc(var(--chat-float-bottom,var(--chat-composer-h,110px)) + 8px + var(--keyboard-inset,0px)))}"), "COMP-1: #notice anchors above live composer height");
+      assert(appCss.includes("body:has(.chat-composer) .voice-pill{bottom:min(calc(var(--vv-height,100svh) - 120px),calc(var(--chat-float-bottom,var(--chat-composer-h,110px)) + 8px + var(--keyboard-inset,0px)))}"), "COMP-1: .voice-pill anchors above live composer height");
       assert(appCss.includes(".chat-attachments-list{display:flex;flex-wrap:nowrap;") && appCss.includes("overflow-x:auto;") && appCss.includes("max-height:84px"), "COMP-2: compact single-row horizontal attachment strip CSS");
       assert(appCss.includes(".chat-attachments-list .small::after{inset:0}"), "COMP-5: no vertical .small::after bleed in attachment strip");
-      assert(appCss.includes("html.keyboard-open #mobile-app .chat-composer-box>.chat-input{max-height:min(96px,22svh)}"), "COMP-2: bounded composer input height when keyboard open");
+      assert(appCss.includes("html.keyboard-open #mobile-app .chat-composer-box>.chat-input{max-height:min(96px,calc(var(--vv-height,100svh) * .22))}"), "COMP-2: bounded composer input height when keyboard open");
       assert(appCss.includes(":not(:has(.chat-attachment-chip)) .composer-send"), "COMP-7: attachment lights up primary send button even with empty textarea");
 
       const fComp = fixture({
@@ -11520,6 +11522,324 @@ async function unboundEmptyAndVisibilityTransitions() {
         assert.equal(ALL_8.length, 8);
         chat8.dispose();
         console.log("PASS v0.5.23 8-provider structured chat composer regressions: claude/codex/agy/opencode/cursor/pi/omp/grok");
+      }
+
+      // Orca-parity Mobile Chat UI/UX Audit Regressions (#229-1..20 & #230-1..17)
+      {
+        // 1. #229-1 + #229-2 + #230-2 + #230-5 + #230-6 + #230-8 + #230-12 + #230-15 + #230-16 + #230-17
+        let botStateCalls = 0, botModelsLoaded = 0;
+        const fAudit = fixture({
+          lang: "ko",
+          botSession: true,
+          capabilities: { chat_tail: true, composer_models: true, command_catalog: true, bots_structured: true },
+          loadBotModels: async () => {
+            botModelsLoaded++;
+            return {
+              supported: true,
+              current: "claude-sonnet-4-6",
+              currentEffort: "high",
+              items: [
+                { id: "claude-sonnet-4-6", label: "Sonnet 4.6", efforts: ["low", "medium", "high"] },
+                { id: "claude-opus-4-6", label: "Opus 4.6", efforts: ["medium", "high", "max"] },
+              ],
+            };
+          },
+          getBotModel: () => ({ agent: "claude", model: "claude-sonnet-4-6", label: "Sonnet 4.6", effort: "high" }),
+          onPickBotModel: async () => ({ applied: true }),
+        });
+        fAudit.handler = async (req) => {
+          if (req.action === "bots.chat.state") {
+            botStateCalls++;
+            return { engine_mode: "structured", lifecycle: "at_rest", working: false };
+          }
+          if (req.action === "composer_models") {
+            return { supported: true, items: [], engine_mode: "structured", lifecycle: "at_rest" };
+          }
+          if (req.action === "command_catalog") {
+            return {
+              supported: true,
+              items: [
+                { name: "clear", text: "/clear", kind: "Command", scope: "Built-in", description: "Clear the conversation and start fresh" },
+                { name: "model", text: "/model", kind: "Command", scope: "Built-in", description: "Switch active model" },
+                { name: "doctor", text: "/doctor", kind: "Command", scope: "Built-in", description: "Check CLI installation" },
+                { name: "init", text: "/init", kind: "Command", scope: "Built-in", description: "Create a CLAUDE.md guide" },
+              ],
+            };
+          }
+          return { bound: true, agent: "claude", generation: "ga1", items: [], next_offset: 0 };
+        };
+        await flush();
+        // #229-1 & #229-2: parallel_turns does NOT throw ReferenceError; inline streaming_text + pending_prompt updates botChatState without redundant bots.chat.state RPC.
+        const prevStateCalls = botStateCalls;
+        await fAudit.poll({
+          generation: "ga1",
+          bound: true,
+          page_start: 0,
+          next_offset: 6,
+          engine_mode: "structured",
+          lifecycle: "at_rest",
+          working: true,
+          parallel_turns: [{ id: "pt1", text: "ignored legacy field" }],
+          streaming_text: "실시간 **볼드**와 `inline_code` 스트리밍",
+          streaming_reasoning: "구조 분석 중",
+          items: [
+            { id: "u1", kind: "user", text: "https://example.com/release/v0.5.23입니다. 그리고 https://example.com/docs/mobile에서 확인" },
+            { id: "r1", kind: "reasoning", text: "단일 도구 전 사고" },
+            { id: "tc1", kind: "tool_call", tool_id: "t1", tool_name: "Read", file_path: "src/app.rs", text: "src/app.rs" },
+            { id: "tr1", kind: "tool_result", tool_id: "t1", text: "fn main() {}" },
+            { id: "a_empty", kind: "assistant", text: "   " },
+            { id: "p_hist", kind: "permission", text: "과거 권한 `rm -rf /tmp/x` 요청" },
+          ],
+        });
+        await flush();
+        assert.equal(botStateCalls, prevStateCalls, "#229-2: inline poll streaming/state skips redundant bots.chat.state RPC");
+        const tagOf = (n) => String(n.tag || n.tagName || "").toUpperCase();
+        // #229-2: streaming preview renders markdown nodes via renderRichText
+        const streamCard = fAudit.root.descendants().find((n) => n.dataset?.chatStreaming === "true");
+        assert(streamCard, "#229-2: streaming preview card rendered");
+        assert(streamCard.descendants().some((n) => tagOf(n) === "STRONG" && n.textContent === "볼드"), "#229-2: streaming preview renders markdown bold");
+        assert(streamCard.descendants().some((n) => tagOf(n) === "CODE" && n.textContent === "inline_code"), "#229-2: streaming preview renders inline code");
+        // #230-7 & #229-5: Bare URL excludes trailing Hangul particles
+        const userLinks = fAudit.root.descendants().filter((n) => tagOf(n) === "A" && n.className === "chat-link");
+        assert.deepEqual(
+          userLinks.map((a) => a.attrs.href),
+          ["https://example.com/release/v0.5.23", "https://example.com/docs/mobile"],
+          "#230-7/#229-5: bare URL regex excludes Hangul particles from href",
+        );
+        // #229-13: empty assistant card skipped
+        assert(!fAudit.root.descendants().some((n) => n.className === "chat-card chat-assistant" && !n.dataset?.chatStreaming), "#229-13: empty assistant card skipped");
+        // #230-17: single tool + reasoning collapsed summary includes thinking count
+        const runEl = fAudit.root.descendants().find((n) => n.className === "chat-tool-run");
+        assert(runEl && runEl.children[0].textContent.includes("생각 1회"), "#230-17: single tool + thought run summary includes thinking count");
+        // #230-15: Read-only tool omits Current diff button when work run expands
+        runEl.open = true;
+        runEl.dispatchEvent(new Event("toggle"));
+        const readCard = runEl.descendants().find((n) => n.className === "chat-card chat-tool_call");
+        assert(readCard && !readCard.descendants().some((n) => tagOf(n) === "BUTTON" && n.textContent === "현재 변경"), "#230-15: Read tool omits Current diff button");
+        runEl.open = false;
+        runEl.dispatchEvent(new Event("toggle"));
+        // #230-6: Zero-PTY structured bot historical permission card omits Confirm in Term and renders markdown body
+        const histPerm = fAudit.root.descendants().find((n) => n.className === "chat-card chat-permission");
+        assert(histPerm, "#230-6: historical permission card rendered");
+        assert(!histPerm.descendants().some((n) => tagOf(n) === "BUTTON" && /터미널/.test(n.textContent || "")), "#230-6: zero-PTY structured bot historical permission card omits Confirm in Term");
+        assert(histPerm.descendants().some((n) => tagOf(n) === "CODE" && n.textContent === "rm -rf /tmp/x"), "#230-8: historical permission card renders inline code via renderRichText");
+
+        // #230-12: scrolled-up live streaming delta sets jumpBtn.dataset.unread = "true"
+        const feedEl = fAudit.find("chat-feed");
+        Object.defineProperty(feedEl, "scrollHeight", { configurable: true, get: () => 2000 });
+        Object.defineProperty(feedEl, "clientHeight", { configurable: true, get: () => 500 });
+        feedEl.scrollTop = 1500;
+        feedEl.dispatchEvent(new Event("scroll"));
+        feedEl.scrollTop = 200;
+        feedEl.dispatchEvent(new Event("scroll"));
+        await new Promise((r) => setTimeout(r, 70));
+        await fAudit.poll({
+          generation: "ga1",
+          bound: true,
+          page_start: 0,
+          next_offset: 6,
+          engine_mode: "structured",
+          lifecycle: "at_rest",
+          working: true,
+          streaming_text: "실시간 **볼드**와 `inline_code` 스트리밍 추가 델타",
+          items: [],
+        });
+        await flush();
+        assert.equal(fAudit.find("chat-jump-bottom").dataset.unread, "true", "#230-12: streaming delta while scrolled up marks jump-bottom unread");
+
+        // #230-8 + #230-5: pending_prompt renders separator, markdown, separated options/footer, option.description, hides streaming dots and hides process-toggle FAB
+        feedEl.scrollTop = 1500;
+        feedEl.dispatchEvent(new Event("scroll"));
+        await fAudit.poll({
+          generation: "ga1",
+          bound: true,
+          page_start: 0,
+          next_offset: 6,
+          engine_mode: "structured",
+          lifecycle: "at_rest",
+          working: true,
+          streaming_text: "",
+          pending_prompt: {
+            request_id: "req-1",
+            kind: "question",
+            title: "수정 범위",
+            text: "실행할 `cargo nextest` 범위를 고르세요",
+            multi_select: true,
+            options: [
+              { id: "o1", label: "모바일만", description: "JS 회귀 테스트만 빠르게 실행" },
+              { id: "o2", label: "전체", description: "워크스페이스 전체 검증" },
+            ],
+          },
+          items: [],
+        });
+        await flush();
+        const promptCard = fAudit.root.descendants().find((n) => n.dataset?.structuredPromptId === "req-1");
+        assert(promptCard, "#230-8: structured pending_prompt card rendered");
+        assert(promptCard.textContent.includes("·"), "#230-8: header includes separator");
+        assert(promptCard.descendants().some((n) => tagOf(n) === "CODE" && n.textContent === "cargo nextest"), "#230-8: prompt body renders markdown code");
+        assert(promptCard.descendants().some((n) => n.className === "chat-perm-options"), "#230-8: option buttons placed in dedicated .chat-perm-options container");
+        assert(promptCard.descendants().some((n) => n.className === "chat-perm-footer"), "#230-8: submit/cancel placed in separate .chat-perm-footer row");
+        assert(promptCard.textContent.includes("JS 회귀 테스트만 빠르게 실행"), "#230-8: renders option.description");
+        assert.equal(fAudit.find("chat-streaming-dots").hidden, true, "#230-8: hides typing dots while pending_prompt waits for user");
+        assert.equal(fAudit.find("chat-process-toggle").hidden, true, "#230-5: hides .chat-process-toggle while pending_prompt is visible");
+
+        // Clear pending_prompt and commit final assistant item -> streaming card clears atomically
+        await fAudit.poll({
+          generation: "ga1",
+          bound: true,
+          page_start: 6,
+          next_offset: 7,
+          engine_mode: "structured",
+          lifecycle: "at_rest",
+          working: false,
+          streaming_text: "",
+          pending_prompt: null,
+          items: [{ id: "a_final", kind: "assistant", text: "최종 응답 테이블 테스트" }],
+        });
+        await flush();
+        assert(!fAudit.root.descendants().some((n) => n.dataset?.chatStreaming === "true"), "#229-2: streaming preview cleared atomically on final assistant item");
+
+        // #230-2: Structured bot model picker falls back to loadBotModels() when composer_models returns empty items
+        fAudit.handler = async (req) => {
+          if (req.action === "bots.chat.state") {
+            botStateCalls++;
+            return { engine_mode: "structured", lifecycle: "at_rest", working: false };
+          }
+          if (req.action === "composer_models") {
+            return { supported: true, items: [], engine_mode: "structured", lifecycle: "at_rest" };
+          }
+          if (req.action === "command_catalog") {
+            return {
+              supported: true,
+              items: [
+                { name: "clear", text: "/clear", kind: "Command", scope: "Built-in", description: "Clear the conversation and start fresh" },
+                { name: "model", text: "/model", kind: "Command", scope: "Built-in", description: "Switch active model" },
+                { name: "doctor", text: "/doctor", kind: "Command", scope: "Built-in", description: "Check CLI installation" },
+                { name: "init", text: "/init", kind: "Command", scope: "Built-in", description: "Create a CLAUDE.md guide" },
+              ],
+            };
+          }
+          return { bound: true, agent: "claude", generation: "ga1", items: [], next_offset: 0 };
+        };
+        fAudit.find("composer-pill").action();
+        await flush();
+        assert(botModelsLoaded >= 1, "#230-2: empty composer_models falls back to loadBotModels()");
+        const modelRows = fAudit.find("chat-composer-suggestions").descendants().filter((n) => String(n.className).includes("chat-model-row"));
+        assert(modelRows.some((r) => r.textContent.includes("Sonnet 4.6")) && modelRows.some((r) => r.textContent.includes("Opus 4.6")), "#230-2: bot model picker displays fallback models");
+        // Close model sheet
+        fAudit.find("chat-model-done")?.action?.();
+        await flush();
+
+        // #230-10: Slash autocomplete includes /effort & /new, prioritizes command name over English desc (/cl excludes /doctor & /init), auto-closes on 0 matches, localizes Korean descriptions
+        fAudit.input("/eff");
+        await flush();
+        const effOpts = fAudit.find("chat-composer-options").children.map((c) => c.textContent);
+        assert(effOpts.some((s) => s.includes("/effort")), "#230-10: /effort present in slash catalog");
+        fAudit.input("/cl");
+        await flush();
+        const clOpts = fAudit.find("chat-composer-options").children.map((c) => c.textContent);
+        assert(clOpts.some((s) => s.includes("/clear")) && !clOpts.some((s) => s.includes("/doctor")) && !clOpts.some((s) => s.includes("/init")), "#230-10: /cl prioritizes command name over English description");
+        assert(clOpts.some((s) => s.includes("대화를 비우고 새로 시작합니다")), "#230-10: built-in slash description localized in Korean");
+        fAudit.input("/zzzz_no_match");
+        await flush();
+        assert.equal(fAudit.find("chat-composer-suggestions").hidden, true, "#230-10: 0 slash matches auto-closes popup");
+
+        // #230-11 & #229-18: In-chat search bar uses compact icon buttons and wraps matched terms in <mark>
+        assert.equal(typeof fAudit.openSearch, "function", "#230-1/#230-11: chat handle exposes openSearch()");
+        fAudit.openSearch();
+        const searchBar = fAudit.find("chat-search-bar");
+        assert.equal(searchBar.hidden, false, "#230-11: openSearch reveals search bar");
+        const navBtns = searchBar.descendants().filter((n) => String(n.className).includes("chat-search-nav"));
+        assert.equal(navBtns.length, 3, "#230-11/#229-18: search bar has 3 compact icon nav buttons");
+        const sInput = fAudit.find("chat-search-input");
+        sInput.value = "테이블";
+        sInput.dispatchEvent(new Event("input"));
+        await flush();
+        const sCount = searchBar.descendants().find((n) => String(n.className).includes("chat-search-count"));
+        assert.equal(sCount?.textContent, "1 / 1", "#230-11: search matches target card");
+        assert(fAudit.root.descendants().some((n) => String(n.className).includes("chat-search-active")), "#230-11: search marks matched card active");
+        fAudit.closeSearch();
+        assert.equal(searchBar.hidden, true, "#230-11: closeSearch hides search bar");
+
+        // #230-16: Composer error banner is tap-to-expand with dismiss button
+        const fErr = fixture({ lang: "ko", session: { id: 7, state: "Done", cwd: "/work" } });
+        fErr.handler = async (req) => {
+          if (req.action === "prompt") throw Object.assign(Error("Rate limit exceeded (HTTP 429) — please wait 60s before retrying"), { definitive: true });
+          return { bound: true, agent: "claude", generation: "ge1", items: [], next_offset: 0 };
+        };
+        await flush();
+        fErr.input("hi");
+        fErr.submit();
+        await flush();
+        const stLine = fErr.find("chat-status");
+        assert.equal(stLine.dataset.expandable, "true", "#230-16: error status banner is expandable");
+        stLine.dispatchEvent(new Event("click"));
+        assert.equal(stLine.dataset.expanded, "true", "#230-16: tapping error banner expands full message");
+        const dismissBtn = stLine.descendants().find((n) => String(n.className).includes("chat-status-dismiss"));
+        assert(dismissBtn && !dismissBtn.hidden, "#230-16: error banner exposes dismiss button");
+        dismissBtn.action();
+        assert.equal(stLine.hidden, true, "#230-16: dismiss clears error banner");
+        fErr.dispose();
+
+        // #229-11: All 7 markdown parser fixes
+        const fMd = fixture({ lang: "en" });
+        await flush();
+        await fMd.poll({
+          generation: "gmd1",
+          bound: true,
+          page_start: 0,
+          next_offset: 1,
+          items: [{
+            id: "md1",
+            kind: "assistant",
+            text: [
+              "***bold italic*** and a*b*c and [Krill](https://krill.dev)",
+              "",
+              "not | a | table",
+              "still | plain | text",
+              "",
+              "ColA | ColB",
+              "--- | ---",
+              "v1 | v2",
+              "",
+              "> outer",
+              "> > nested quote",
+              "",
+              "- item one",
+              "  continued line",
+            ].join("\n"),
+          }],
+        });
+        await flush();
+        const mdCard = fMd.root.descendants().find((n) => n.className === "chat-card chat-assistant");
+        assert(mdCard.descendants().some((n) => tagOf(n) === "STRONG" && n.descendants().some((c) => tagOf(c) === "EM" && c.textContent === "bold italic")), "#229-11: ***bold italic*** renders <strong><em>");
+        assert(!mdCard.descendants().some((n) => tagOf(n) === "EM" && n.textContent === "b"), "#229-11: a*b*c does not italicize mid-word asterisks");
+        assert(mdCard.descendants().some((n) => tagOf(n) === "A" && n.className === "chat-link" && n.attrs.href === "https://krill.dev"), "#229-11: markdown link carries .chat-link class");
+        const mdTables = mdCard.descendants().filter((n) => tagOf(n) === "TABLE");
+        assert.equal(mdTables.length, 1, "#229-11: only pipe block with separator row becomes table; outer-pipeless GFM table parses");
+        assert(mdTables[0].descendants().some((n) => tagOf(n) === "THEAD") && mdTables[0].descendants().some((n) => tagOf(n) === "TBODY"), "#229-11: table emits semantic <thead>/<tbody>");
+        const quotes = mdCard.descendants().filter((n) => tagOf(n) === "BLOCKQUOTE");
+        assert(quotes.length >= 2, "#229-11: recursive nested blockquote rendered");
+        const listItem = mdCard.descendants().find((n) => tagOf(n) === "LI");
+        assert(listItem && listItem.textContent.includes("continued line"), "#229-11: indented list continuation stays inside <li>");
+        fMd.dispose();
+
+        // #229-3, #229-4, #229-6, #229-8, #229-14, #229-17, #229-19, #229-20, #230-1, #230-14 CSS contracts
+        const cssAudit = fs.readFileSync(path.join(__dirname, "../src/mobile/assets/app.css"), "utf8");
+        assert(cssAudit.includes(".chat-composer-suggestions:is([data-kind=models],[data-kind=agents])"), "#229-3: Agent Switcher sheet selector matches data-kind=agents");
+        assert(cssAudit.includes("#mobile-app .chat-status-row .voice-btn{width:38px;height:38px;min-width:38px;min-height:38px;"), "#230-1/#229-4: voice-btn overridden to 38x38 in composer");
+        assert(cssAudit.includes("@media(max-width:430px){#mobile-app .composer-leading>.chat-search-toggle{display:none}"), "#230-1/#229-4: search toggle hidden on narrow viewports <=430px");
+        assert(cssAudit.includes("@media(min-width:700px){#mobile-app .composer-agent-pill{max-width:none}}"), "#230-1: wide screen lifts 112px cap on agent pill");
+        assert(!cssAudit.includes(".status-dot.waiting,.status-dot.blocked{"), "#230-14: .status-dot.blocked no longer inherits .waiting question-mark SVG mask");
+        assert(cssAudit.includes(".chat-task-li>span{min-width:0;flex:1;overflow-wrap:anywhere}"), "#229-6: task list span wraps without overflow");
+        assert(cssAudit.includes(".chat-table-wrap{width:100%;min-width:0;"), "#229-6: table wrap isolated with width:100%;min-width:0");
+        assert(cssAudit.includes(".chat-user-attachments{display:flex;"), "#229-14: user attachments strip styled");
+        assert(cssAudit.includes("body:is([data-screen=session],[data-screen=bots]):has(.chat-composer) #notice"), "#229-19: iOS home indicator #notice offset covers data-screen=bots");
+        assert(cssAudit.includes("html.keyboard-open .chat-feed{-webkit-mask-image:"), "#229-20: keyboard-open relaxes .chat-feed top fade mask");
+        assert(!cssAudit.includes("field-sizing:content"), "#230-13/#229-10: conflicting field-sizing:content removed from .chat-input");
+
+        fAudit.dispose();
+        console.log("PASS Orca-parity mobile chat audit regressions (#229-1..20 & #230-1..17)");
       }
     }
   }
