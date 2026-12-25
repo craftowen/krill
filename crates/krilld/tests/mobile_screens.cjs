@@ -8115,6 +8115,31 @@ async function orcaParityMobileBotsAuditRegressions(){
   assert(appSrc.includes('globalThis.MkKeyboard')&&appSrc.includes('--vv-height')&&appSrc.includes("'pointerdown'"),'#229-8/#229-9: MkKeyboard hoisted in app.js with --vv-height and pointerdown keepFocus');
   assert(appSrc.includes('openImageViewer,writeClipboardText,isImeEnter'),'#229-15: app.js shares writeClipboardText and isImeEnter for LAN HTTP copy and IME');
   assert(termSrc.includes('.image-viewer-dialog'),'#229-15: terminal.js excludes .image-viewer-dialog from document pinch capture');
+  // 4. #239/#240: MkKeyboard.keepFocus in bots.js passes real AbortSignal (never a DOM node), and app.js guards signal instanceof AbortSignal.
+  const kbStart=appSrc.indexOf('globalThis.MkKeyboard=');
+  const kbEnd=appSrc.indexOf('\n(()=>{',kbStart);
+  assert(kbStart>=0&&kbEnd>kbStart,'located hoisted MkKeyboard block in app.js');
+  const kbOptsSeen=[];
+  const kbBox={AbortSignal,document:{documentElement:{classList:{toggle(){}},style:{setProperty(){}}},addEventListener(){},activeElement:null,visibilityState:'visible'},addEventListener(){},requestAnimationFrame:fn=>fn(),setTimeout,clearTimeout};
+  vm.createContext(kbBox);
+  vm.runInContext(appSrc.slice(kbStart,kbEnd),kbBox);
+  const fakeEl={contains:()=>true,addEventListener:(_t,_fn,o)=>kbOptsSeen.push(o)};
+  kbBox.MkKeyboard.keepFocus(fakeEl,{tagName:'TEXTAREA'});
+  assert(kbOptsSeen.length===2&&kbOptsSeen.every(o=>o.capture===true&&!('signal' in o)),'#239: app.js keepFocus drops non-AbortSignal argument');
+  const realSig=new AbortController().signal;
+  kbOptsSeen.length=0;
+  kbBox.MkKeyboard.keepFocus(fakeEl,realSig);
+  assert(kbOptsSeen.length===2&&kbOptsSeen.every(o=>o.capture===true&&o.signal===realSig),'#239: app.js keepFocus forwards genuine AbortSignal');
+  const kfCalls=[];
+  const fKfHub=fixture('bots',{globals:{MkKeyboard:{keepFocus:(c,s)=>kfCalls.push([c,s]),sync(){},subscribe:()=>()=>{}}},state:{snapshot:{capabilities:{bots:true,bots_bundle:true}}}});
+  await fKfHub.flush();
+  assert(kfCalls.length>=1&&kfCalls.every(([,s])=>s===fKfHub.abort.signal&&s instanceof AbortSignal),'#239: bots.js hub/group keepFocus passes ctx.signal AbortSignal');
+  fKfHub.abort.abort();
+  kfCalls.length=0;
+  const fKfEmpty=fixture('bots',{route:{botId:'b-kf'},globals:{MkKeyboard:{keepFocus:(c,s)=>kfCalls.push([c,s]),sync(){},subscribe:()=>()=>{}}},state:{snapshot:{capabilities:{bots:true,bots_bundle:true}}},rpc:async req=>req.action==='bots.workspace'?{bot:{id:'b-kf',name:'KF Bot',agent_id:'claude',paused:false},bots:[],items:[],statuses:[],suggestions:[],requests:[],sessions:[]}:{}});
+  await fKfEmpty.flush();
+  assert(kfCalls.length>=1&&kfCalls.every(([,s])=>s===fKfEmpty.abort.signal&&s instanceof AbortSignal),'#239: bots.js empty bot composer keepFocus passes ctx.signal AbortSignal');
+  fKfEmpty.abort.abort();
  }
  console.log('PASS orcaParityMobileBotsAuditRegressions: Group Chat overhaul, Empty Bot composer, #connection-banner on subpages, More Search, no duplicate drawer back, hoisted MkKeyboard & lightbox pinch guard');
 }

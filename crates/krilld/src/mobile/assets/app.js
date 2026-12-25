@@ -39,7 +39,7 @@ globalThis.MkKeyboard=(()=>{
  return Object.freeze({
   inset:()=>inset,height:()=>inset+top,offsetTop:()=>top,vvHeight:()=>vvH||Math.round(vv?.height||globalThis.innerHeight||0),sync,
   subscribe(fn){listeners.add(fn);return ()=>listeners.delete(fn);},
-  keepFocus(container,signal){const onDown=e=>{const b=e.target?.closest?.('button');if(b&&container.contains(b)&&field(doc?.activeElement)&&!field(e.target))e.preventDefault();};container?.addEventListener?.('mousedown',onDown,{capture:true,signal});container?.addEventListener?.('pointerdown',onDown,{capture:true,signal});}
+  keepFocus(container,signal){const onDown=e=>{const b=e.target?.closest?.('button');if(b&&container.contains(b)&&field(doc?.activeElement)&&!field(e.target))e.preventDefault();};const opts=typeof AbortSignal!=='undefined'&&signal instanceof AbortSignal?{capture:true,signal}:{capture:true};container?.addEventListener?.('mousedown',onDown,opts);container?.addEventListener?.('pointerdown',onDown,opts);}
  });
 })();
 (()=>{

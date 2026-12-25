@@ -3786,7 +3786,8 @@ targetId: () => activeGroupId,
 rpc: (req) => rpcHost(ctx, activeGroupHost, req),
 beforeNode: groupSendBtn,
 });
-globalThis.MkKeyboard?.keepFocus?.(groupSendBtn, groupTextarea);
+globalThis.MkKeyboard?.keepFocus?.(groupMentions, ctx.signal);
+globalThis.MkKeyboard?.keepFocus?.(groupMentionPopup, ctx.signal);
 const unsubGroupKb = globalThis.MkKeyboard?.subscribe?.(() => sizeGroupInput());
 ctx.signal.addEventListener?.("abort", () => unsubGroupKb?.(), { once: true });
 const syncGroupControls = () => {
@@ -6833,7 +6834,7 @@ targetKind: "bot_chat",
 targetId: () => botId,
 beforeNode: startBtn,
 });
-globalThis.MkKeyboard?.keepFocus?.(startBtn, input);
+globalThis.MkKeyboard?.keepFocus?.(leading, ctx.signal);
 row.append(leading, trailing);
 firstChatControls = { input, startBtn, voice: firstChatVoice };
 syncFirstChatBusy();
