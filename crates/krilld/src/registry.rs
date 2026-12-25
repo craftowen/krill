@@ -6649,6 +6649,22 @@ impl Registry {
         submit: bool,
         expected_last_input_ns: Option<u64>,
     ) -> io::Result<bool> {
+        Self::deliver_input_to_tap_with_settle(
+            tap,
+            bytes,
+            submit,
+            expected_last_input_ns,
+            Self::wait_for_paste_submit_settle,
+        )
+    }
+
+    fn deliver_input_to_tap_with_settle(
+        tap: &Tap,
+        bytes: &[u8],
+        submit: bool,
+        expected_last_input_ns: Option<u64>,
+        settle: impl FnOnce(&Tap, u64),
+    ) -> io::Result<bool> {
         let (screen, _, _, modes) = tap.capture_shared_with_modes();
         if krill_proto::screen::agy::auth_login_screen(&screen) {
             tracing::warn!(
@@ -6725,7 +6741,7 @@ impl Registry {
             // paste tens or hundreds of ms after write_input returns. Always separate text and CR
             // until after echo settles so the TUI does not fold Enter into the paste burst.
             if !payload.is_empty() && !is_control_seq {
-                Self::wait_for_paste_submit_settle(tap, before_end);
+                settle(tap, before_end);
             }
             if !write_checked(b"\r")? {
                 return Ok(false);
@@ -6776,49 +6792,72 @@ impl Registry {
         const ECHO_WAIT_MAX: Duration = Duration::from_millis(500);
         const ECHO_DRAIN_MAX: Duration = Duration::from_millis(800);
 
-        let write_at = Instant::now();
-        let first = tap.wait_timeout(ECHO_WAIT_MAX, |p| p.closed || p.end > before_end);
+        Self::wait_for_paste_submit_settle_with(
+            before_end,
+            krill_proto::input::PASTE_SUBMIT_DELAY,
+            ECHO_WAIT_MAX,
+            ECHO_DRAIN_MAX,
+            Instant::now,
+            std::thread::sleep,
+            |timeout, ready| tap.wait_timeout(timeout, ready),
+        );
+    }
+
+    fn wait_for_paste_submit_settle_with(
+        before_end: u64,
+        paste_submit_delay: Duration,
+        echo_wait_max: Duration,
+        echo_drain_max: Duration,
+        now: impl Fn() -> Instant,
+        sleep: impl Fn(Duration),
+        wait_timeout: impl Fn(
+            Duration,
+            &dyn Fn(&crate::session::Pulse) -> bool,
+        ) -> crate::session::Pulse,
+    ) {
+        let write_at = now();
+        let first = wait_timeout(echo_wait_max, &|p| p.closed || p.end > before_end);
         if first.closed {
             return;
         }
         if first.end == before_end {
             let remaining =
-                krill_proto::input::PASTE_SUBMIT_DELAY.saturating_sub(write_at.elapsed());
+                paste_submit_delay.saturating_sub(now().saturating_duration_since(write_at));
             if !remaining.is_zero() {
-                std::thread::sleep(remaining);
+                sleep(remaining);
             }
             return;
         }
         let mut last_end = first.end;
-        let mut last_echo_at = Instant::now();
-        let drain_deadline = last_echo_at + ECHO_DRAIN_MAX;
+        let mut last_echo_at = now();
+        let drain_deadline = last_echo_at + echo_drain_max;
         loop {
             let quiet_remaining =
-                krill_proto::input::PASTE_SUBMIT_DELAY.saturating_sub(last_echo_at.elapsed());
+                paste_submit_delay.saturating_sub(now().saturating_duration_since(last_echo_at));
             if quiet_remaining.is_zero() {
                 break;
             }
             let budget = drain_deadline
-                .saturating_duration_since(Instant::now())
+                .saturating_duration_since(now())
                 .min(quiet_remaining);
             if budget.is_zero() {
                 break;
             }
-            let next = tap.wait_timeout(budget, |p| p.closed || p.end > last_end);
+            let next = wait_timeout(budget, &|p| p.closed || p.end > last_end);
             if next.closed {
                 return;
             }
             if next.end > last_end {
                 last_end = next.end;
-                last_echo_at = Instant::now();
+                last_echo_at = now();
             } else {
                 break;
             }
         }
         let remaining =
-            krill_proto::input::PASTE_SUBMIT_DELAY.saturating_sub(last_echo_at.elapsed());
+            paste_submit_delay.saturating_sub(now().saturating_duration_since(last_echo_at));
         if !remaining.is_zero() {
-            std::thread::sleep(remaining);
+            sleep(remaining);
         }
     }
 
@@ -11111,14 +11150,85 @@ mod orchestration_delivery_tests {
 
     #[test]
     fn deliver_input_to_tap_paces_unbracketed_and_delayed_echo_submit() -> io::Result<()> {
+        use std::cell::{Cell, RefCell};
+        use std::collections::VecDeque;
         use std::io::Write as _;
+        use std::sync::mpsc;
+
+        const ECHO_WAIT_MAX: Duration = Duration::from_millis(500);
+        const ECHO_DRAIN_MAX: Duration = Duration::from_millis(800);
+        const PASTE_DELAY: Duration = krill_proto::input::PASTE_SUBMIT_DELAY;
+        const SAFETY_WAIT: Duration = Duration::from_secs(5);
+
+        enum SettleStep {
+            Echo {
+                after: Duration,
+                signal: Option<mpsc::Sender<()>>,
+            },
+            Quiet,
+        }
+
+        fn run_scripted_settle(
+            tap: &Tap,
+            before_end: u64,
+            steps: Vec<SettleStep>,
+        ) -> (Duration, Vec<Duration>) {
+            let base = Instant::now();
+            let elapsed = Cell::new(Duration::ZERO);
+            let budgets = RefCell::new(Vec::new());
+            let steps = RefCell::new(VecDeque::from(steps));
+            Registry::wait_for_paste_submit_settle_with(
+                before_end,
+                PASTE_DELAY,
+                ECHO_WAIT_MAX,
+                ECHO_DRAIN_MAX,
+                || base + elapsed.get(),
+                |d| elapsed.set(elapsed.get() + d),
+                |budget, ready| {
+                    budgets.borrow_mut().push(budget);
+                    let step = steps
+                        .borrow_mut()
+                        .pop_front()
+                        .expect("unexpected extra wait_timeout call");
+                    match step {
+                        SettleStep::Echo { after, signal } => {
+                            assert!(
+                                after < budget,
+                                "scripted echo delay {after:?} must fit inside wait budget {budget:?}"
+                            );
+                            elapsed.set(elapsed.get() + after);
+                            if let Some(tx) = signal {
+                                tx.send(()).expect("tui thread exited before echo signal");
+                            }
+                            let pulse = tap.wait_timeout(SAFETY_WAIT, ready);
+                            assert!(
+                                !pulse.closed && ready(&pulse),
+                                "timed out waiting for scripted echo on tap (pulse={pulse:?})"
+                            );
+                            pulse
+                        }
+                        SettleStep::Quiet => {
+                            elapsed.set(elapsed.get() + budget);
+                            tap.pulse()
+                        }
+                    }
+                },
+            );
+            assert!(
+                steps.borrow().is_empty(),
+                "unconsumed scripted settle steps remained"
+            );
+            (elapsed.get(), budgets.into_inner())
+        }
 
         let look = Arc::new(Appearance::load(PathBuf::new()));
 
-        // 1. Unbracketed mode (ConPTY without VT passthrough / rejoined PTY): payload and CR must
-        //    not coalesce into one paste burst.
+        // 1. Unbracketed mode via the production default `deliver_input_to_tap` path:
+        //    payload and CR must not coalesce into one paste burst, and the call must block for
+        //    at least PASTE_SUBMIT_DELAY (whether the echo arrives promptly or misses
+        //    ECHO_WAIT_MAX under heavy scheduling load).
         let (master, mut terminal) = UnixStream::pair()?;
-        terminal.set_read_timeout(Some(Duration::from_secs(2)))?;
+        terminal.set_read_timeout(Some(SAFETY_WAIT))?;
         let session = Session::start(
             SessionId(412),
             OwnedFd::from(master),
@@ -11127,33 +11237,33 @@ mod orchestration_delivery_tests {
             None,
         )?;
         let tap = session.tap();
-        let tui = std::thread::spawn(move || -> io::Result<(Vec<u8>, Vec<u8>, Duration)> {
+        let tui = std::thread::spawn(move || -> io::Result<(Vec<u8>, Vec<u8>)> {
             let mut buf = [0_u8; 512];
             let n1 = terminal.read(&mut buf)?;
             let first = buf[..n1].to_vec();
             terminal.write_all(b"> [Krill orchestration] Unread mail.")?;
-            let echoed_at = Instant::now();
             let n2 = terminal.read(&mut buf)?;
-            let gap = echoed_at.elapsed();
             let second = buf[..n2].to_vec();
-            Ok((first, second, gap))
+            Ok((first, second))
         });
         let text = b"[Krill orchestration]\nUnread mail.\r\n\nCheck now.";
+        let started = Instant::now();
         Registry::deliver_input_to_tap(&tap, text, true)?;
-        let (first, second, gap) = tui.join().unwrap()?;
+        let elapsed = started.elapsed();
+        let (first, second) = tui.join().unwrap()?;
         assert_eq!(first, b"[Krill orchestration] | Unread mail. | Check now.");
         assert_eq!(second, b"\r");
         assert!(
-            gap >= Duration::from_millis(220),
-            "expected PASTE_SUBMIT_DELAY after unbracketed echo, got {gap:?}"
+            elapsed >= Duration::from_millis(220),
+            "expected default deliver_input_to_tap to wait PASTE_SUBMIT_DELAY, got {elapsed:?}"
         );
         drop(session);
 
         // 1b. Unbracketed mode where OpenConsole emits an immediate cursor-hide byte and the TUI
-        //     echoes the pasted text 120ms later (> 60ms): CR must wait PASTE_SUBMIT_DELAY after
-        //     the late echo chunk instead of firing right after a blind sleep.
+        //     echoes the pasted text 120ms later (> 60ms): CR must wait a full PASTE_SUBMIT_DELAY
+        //     after the late echo chunk instead of firing right after a shorter quiet window.
         let (master, mut terminal) = UnixStream::pair()?;
-        terminal.set_read_timeout(Some(Duration::from_secs(2)))?;
+        terminal.set_read_timeout(Some(SAFETY_WAIT))?;
         let session = Session::start(
             SessionId(415),
             OwnedFd::from(master),
@@ -11162,33 +11272,55 @@ mod orchestration_delivery_tests {
             None,
         )?;
         let tap = session.tap();
-        let tui = std::thread::spawn(move || -> io::Result<(Vec<u8>, Vec<u8>, Duration)> {
+        let (late_tx, late_rx) = mpsc::channel();
+        let tui = std::thread::spawn(move || -> io::Result<(Vec<u8>, Vec<u8>)> {
             let mut buf = [0_u8; 512];
             let n1 = terminal.read(&mut buf)?;
             let first = buf[..n1].to_vec();
             terminal.write_all(b"\x1b[?25l")?;
-            std::thread::sleep(Duration::from_millis(120));
+            late_rx
+                .recv_timeout(SAFETY_WAIT)
+                .map_err(|e| io::Error::new(io::ErrorKind::TimedOut, e))?;
             terminal.write_all(b"> [Krill orchestration] | Unread mail. | Check now.\x1b[?25h")?;
-            let late_echo_at = Instant::now();
             let n2 = terminal.read(&mut buf)?;
-            let gap = late_echo_at.elapsed();
             let second = buf[..n2].to_vec();
-            Ok((first, second, gap))
+            Ok((first, second))
         });
-        Registry::deliver_input_to_tap(&tap, text, true)?;
-        let (first, second, gap) = tui.join().unwrap()?;
+        let late_delay = Duration::from_millis(120);
+        let mut observed = None;
+        Registry::deliver_input_to_tap_with_settle(&tap, text, true, None, |tap, before_end| {
+            observed = Some(run_scripted_settle(
+                tap,
+                before_end,
+                vec![
+                    SettleStep::Echo {
+                        after: Duration::ZERO,
+                        signal: None,
+                    },
+                    SettleStep::Echo {
+                        after: late_delay,
+                        signal: Some(late_tx),
+                    },
+                    SettleStep::Quiet,
+                ],
+            ));
+        })?;
+        let (first, second) = tui.join().unwrap()?;
+        let (virtual_elapsed, budgets) = observed.expect("expected settle callback to run");
         assert_eq!(first, b"[Krill orchestration] | Unread mail. | Check now.");
         assert_eq!(second, b"\r");
-        assert!(
-            gap >= Duration::from_millis(220),
-            "expected PASTE_SUBMIT_DELAY after late ConPTY echo, got {gap:?}"
+        assert_eq!(budgets, vec![ECHO_WAIT_MAX, PASTE_DELAY, PASTE_DELAY]);
+        assert_eq!(
+            virtual_elapsed,
+            late_delay + PASTE_DELAY,
+            "expected full PASTE_SUBMIT_DELAY after late ConPTY echo"
         );
         drop(session);
 
         // 2. Bracketed mode with delayed multi-chunk echo: CR must wait PASTE_SUBMIT_DELAY after
         //    the final echoed chunk, not merely from write_input enqueue time.
         let (master, mut terminal) = UnixStream::pair()?;
-        terminal.set_read_timeout(Some(Duration::from_secs(2)))?;
+        terminal.set_read_timeout(Some(SAFETY_WAIT))?;
         let session = Session::start(
             SessionId(413),
             OwnedFd::from(master),
@@ -11198,33 +11330,59 @@ mod orchestration_delivery_tests {
         )?;
         let tap = session.tap();
         terminal.write_all(b"\x1b[?2004h")?;
-        tap.wait_timeout(Duration::from_secs(1), |p| p.end >= 8);
+        tap.wait_timeout(SAFETY_WAIT, |p| p.end >= 8);
         assert!(
             tap.capture_shared_with_modes()
                 .3
                 .contains(krill_proto::term_modes::Modes::BRACKETED_PASTE)
         );
-        let tui = std::thread::spawn(move || -> io::Result<(Vec<u8>, Vec<u8>, Duration)> {
+        let (chunk1_tx, chunk1_rx) = mpsc::channel();
+        let (chunk2_tx, chunk2_rx) = mpsc::channel();
+        let tui = std::thread::spawn(move || -> io::Result<(Vec<u8>, Vec<u8>)> {
             let mut buf = [0_u8; 512];
             let n1 = terminal.read(&mut buf)?;
             let first = buf[..n1].to_vec();
-            std::thread::sleep(Duration::from_millis(200));
+            chunk1_rx
+                .recv_timeout(SAFETY_WAIT)
+                .map_err(|e| io::Error::new(io::ErrorKind::TimedOut, e))?;
             terminal.write_all(b"> [Krill orchestration] ")?;
-            std::thread::sleep(Duration::from_millis(30));
+            chunk2_rx
+                .recv_timeout(SAFETY_WAIT)
+                .map_err(|e| io::Error::new(io::ErrorKind::TimedOut, e))?;
             terminal.write_all(b"Unread mail.")?;
-            let last_echo_at = Instant::now();
             let n2 = terminal.read(&mut buf)?;
-            let gap = last_echo_at.elapsed();
             let second = buf[..n2].to_vec();
-            Ok((first, second, gap))
+            Ok((first, second))
         });
-        Registry::deliver_input_to_tap(&tap, text, true)?;
-        let (first, second, gap) = tui.join().unwrap()?;
+        let chunk1_delay = Duration::from_millis(200);
+        let chunk2_delay = Duration::from_millis(30);
+        let mut observed = None;
+        Registry::deliver_input_to_tap_with_settle(&tap, text, true, None, |tap, before_end| {
+            observed = Some(run_scripted_settle(
+                tap,
+                before_end,
+                vec![
+                    SettleStep::Echo {
+                        after: chunk1_delay,
+                        signal: Some(chunk1_tx),
+                    },
+                    SettleStep::Echo {
+                        after: chunk2_delay,
+                        signal: Some(chunk2_tx),
+                    },
+                    SettleStep::Quiet,
+                ],
+            ));
+        })?;
+        let (first, second) = tui.join().unwrap()?;
+        let (virtual_elapsed, budgets) = observed.expect("expected settle callback to run");
         assert!(first.starts_with(b"\x1b[200~") && first.ends_with(b"\x1b[201~"));
         assert_eq!(second, b"\r");
-        assert!(
-            gap >= Duration::from_millis(220),
-            "expected PASTE_SUBMIT_DELAY after delayed echo, got {gap:?}"
+        assert_eq!(budgets, vec![ECHO_WAIT_MAX, PASTE_DELAY, PASTE_DELAY]);
+        assert_eq!(
+            virtual_elapsed,
+            chunk1_delay + chunk2_delay + PASTE_DELAY,
+            "expected full PASTE_SUBMIT_DELAY after delayed multi-chunk echo"
         );
         Ok(())
     }
