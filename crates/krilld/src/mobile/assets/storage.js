@@ -76,10 +76,9 @@
    if(!host)return Promise.resolve(false);
    for(const [k,r] of mem)if(r.host===host&&r.scope!==keepScope)mem.delete(k);
    for(const s of [...warmed.keys()])if(s!==keepScope){try{if(JSON.parse(s)[0]===host)warmed.delete(s);}catch{}}
-   if(!conn&&!warmed.size&&!mem.size)return Promise.resolve(false);
    return tx('readwrite',store=>{const cur=store.openCursor();cur.onsuccess=()=>{const c=cur.result;if(!c)return;const r=c.value;if(!isFresh(r)||(r.host===host&&r.scope!==keepScope))c.delete();c.continue();};}).then(Boolean);
   }
-  function clear(){const active=Boolean(conn||warmed.size||mem.size);mem.clear();warmed.clear();if(!active)return Promise.resolve(false);return tx('readwrite',store=>store.clear()).then(Boolean);}
+  function clear(){mem.clear();warmed.clear();return tx('readwrite',store=>store.clear()).then(Boolean);}
   return {warm,ready:(host,scope)=>warm(host,scope),get,set,del,purgeHost,clear,onWarm(fn){warmListeners.add(fn);return ()=>warmListeners.delete(fn);},close(){closed=true;conn?.close();warmListeners.clear();}};
  }
  const sharedLocalDb=createLocalDb();
@@ -188,7 +187,7 @@
   const purgeHost=(hostId,keepScopeKey=null)=>{let changed=false;for(const [k,arr] of [...map]){if(k===keepScopeKey)continue;let h=arr[0]?.hostId;if(!h){try{h=JSON.parse(k)[0];}catch{}}if(h===hostId){map.delete(k);changed=true;}}if(changed){persist();emit();}return changed;};
   const purgeScope=scopeKey=>{if(map.delete(scopeKey)){persist();emit();return true;}return false;};
   const hasSending=()=>{for(const arr of map.values())if(arr.some(e=>e.status==='sending'))return true;return false;};
-  const nextReady=scopeKey=>{const arr=map.get(scopeKey)||[],blocked=new Set();const ordered=arr.slice().sort((a,b)=>a.createdAt-b.createdAt);for(const e of ordered){if(e.status==='sending'||e.status==='failed'){blocked.add(e.targetKey);continue;}if(e.status==='queued'&&!blocked.has(e.targetKey))return {...e};}return null;};
+  const nextReady=(scopeKey,skip)=>{const arr=map.get(scopeKey)||[],blocked=new Set();const ordered=arr.slice().sort((a,b)=>a.createdAt-b.createdAt);for(const e of ordered){if(e.status==='sending'||e.status==='failed'||(skip&&skip(e))){blocked.add(e.targetKey);continue;}if(e.status==='queued'&&!blocked.has(e.targetKey))return {...e};}return null;};
   const hostScopes=hostId=>{const out=[];for(const [k,arr] of map){let h=arr[0]?.hostId;if(!h){try{h=JSON.parse(k)[0];}catch{}}if(h===hostId)out.push(k);}return out;};
   return {KEY:OUTBOX_KEY,createOutbox,list,listAll,hostScopes,enqueue,update,remove,retry,purgeHost,purgeScope,hasSending,nextReady,reload:load,onChange(fn){listeners.add(fn);return ()=>listeners.delete(fn);}};
  }

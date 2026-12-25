@@ -1362,10 +1362,7 @@ impl Shell {
                         .accessibility_label(text::CLOSE_PANE.get())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.change(true, cx, |l| {
-                                l.focus(id);
-                                l.close_pane();
-                            });
+                            this.do_close_pane(id, cx);
                         })),
                 )
             });

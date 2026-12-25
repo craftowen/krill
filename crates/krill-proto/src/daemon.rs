@@ -1858,6 +1858,48 @@ fn map_blocking_timeout(error: io::Error) -> io::Error {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn is_peer_closed_after_einval(stream: &mut UnixStream) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut fds = [PollFd::new(
+        &*stream,
+        PollFlags::IN | PollFlags::HUP | PollFlags::ERR,
+    )];
+    let zero = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let polled = loop {
+        match poll(&mut fds, Some(&zero)) {
+            Err(rustix::io::Errno::INTR) => {}
+            other => break other,
+        }
+    };
+    if polled.is_ok() && fds[0].revents().intersects(PollFlags::HUP | PollFlags::ERR) {
+        return true;
+    }
+    if stream.set_nonblocking(true).is_ok() {
+        use std::io::Read as _;
+        let mut byte = [0u8; 1];
+        loop {
+            match stream.read(&mut byte) {
+                Ok(0) => return true,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+    }
+    false
+}
+
 fn handshake_stream(
     mut stream: UnixStream,
     hello: &ClientHello,
@@ -1868,17 +1910,16 @@ fn handshake_stream(
         .and_then(|()| stream.set_write_timeout(Some(timeout)));
     #[cfg(target_os = "macos")]
     let configured = configured.map_err(|error| {
-        // macOS rejects setsockopt with EINVAL after a peer closes. Confirm EOF
-        // without blocking, before any hello or request was sent. Other invalid
-        // arguments (including a zero timeout) retain their original error.
+        // macOS rejects setsockopt with EINVAL after a peer closes, even when
+        // bytes (e.g., ServerHello) remain buffered for reading. Confirm closure
+        // with a nonblocking poll (POLLHUP/POLLERR) or read before any hello or
+        // request was sent. Other invalid arguments (including a zero timeout)
+        // retain their original error.
         if !timeout.is_zero()
             && error.raw_os_error() == Some(22)
-            && stream.set_nonblocking(true).is_ok()
+            && is_peer_closed_after_einval(&mut stream)
         {
-            use std::io::Read as _;
-            if matches!(stream.read(&mut [0]), Ok(0)) {
-                return io::ErrorKind::UnexpectedEof.into();
-            }
+            return io::ErrorKind::UnexpectedEof.into();
         }
         error
     });

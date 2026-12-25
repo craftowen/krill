@@ -179,6 +179,11 @@ pub(super) fn read(snapshot: &ChatPollSnapshot, context: &Context) -> io::Result
     );
     let mut state =
         json!({"agent":agent,"model":null,"effort":null,"context":null,"models":[],"efforts":[]});
+    // Bot chat journal sessions point `transcript_path` at the binary SQLite `bot-chats.db`;
+    // never scan it as text JSONL (journal metadata populates composer status in `composer.rs`).
+    if crate::bots::journal::is_bot_chat_journal_session_id(&snapshot.session_id) {
+        return Ok(state);
+    }
     if snapshot.bound
         && same_provider(&snapshot.agent, agent)
         && std::path::Path::new(&snapshot.transcript_path)

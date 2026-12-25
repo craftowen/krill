@@ -3634,10 +3634,13 @@ fn account_switch_closed_frame_keeps_bot_chat_tab_and_draft_in_place(cx: &mut Te
                     last_error: None,
                     last_message: None,
                     last_activity_at_ms: 0,
+                    engine_mode: krill_proto::bots::BotEngineMode::Pty,
+                    lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+                    active_agent_id: None,
+                    staged_agent_id: None,
                 }],
                 updated_at_ms: 1,
                 schedules: Vec::new(),
-                parallel_turns_enabled: true,
             });
 
             // Seed chat transcript and unsent composer draft.
@@ -7542,6 +7545,10 @@ fn live_chat(bot: &str, sid: u64, link: Option<&str>) -> krill_proto::bots::BotS
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     }
 }
 
@@ -7581,8 +7588,11 @@ fn sidebar_bots_section_lays_out_like_orca_and_opens_home_chat(cx: &mut TestAppC
     assert!(cx.debug_bounds("bots-empty-card").is_none());
     let row = cx.debug_bounds("bot-row-bot-a").unwrap();
     assert!(cx.debug_bounds("bot-row-bot-b").is_some());
-    assert!(cx.debug_bounds("bot-chat-77").is_none());
+    assert!(cx.debug_bounds("bot-chat-77").is_some());
     let fold = cx.debug_bounds("bot-fold-bot-a").unwrap();
+    cx.simulate_click(fold.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("bot-chat-77").is_none());
     cx.simulate_click(fold.center(), Modifiers::default());
     cx.run_until_parked();
     // Home Chat first, then the Slack thread, indented under the bot.
@@ -7618,7 +7628,11 @@ fn new_bot_dialog_creates_with_mascot_and_opens_home_chat_with_first_run(cx: &mu
     let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| {
         use krill_proto::bots::{BotConfig, BotId, BotRpcRequest, BotRpcResponse};
         seen.lock().unwrap().push(req.clone());
-        Ok(match req {
+        let inner = match req {
+            BotRpcRequest::WithCapabilities { request, .. } => request.as_ref(),
+            other => other,
+        };
+        Ok(match inner {
             BotRpcRequest::CreateBotV2(p) => {
                 let mut cfg = BotConfig::new(
                     BotId::new("bot-new").unwrap(),
@@ -7699,10 +7713,16 @@ fn new_bot_dialog_creates_with_mascot_and_opens_home_chat_with_first_run(cx: &mu
     );
     assert_eq!(created.avatar_color.as_deref(), Some("#1f2126"));
     // The chat opens empty: no kickoff turn, the bot first answers its owner's first message.
-    assert!(reqs.iter().any(|r| matches!(
-        r,
-        krill_proto::bots::BotRpcRequest::StartBotSession { prompt: None, .. }
-    )));
+    assert!(reqs.iter().any(|r| {
+        let inner = match r {
+            krill_proto::bots::BotRpcRequest::WithCapabilities { request, .. } => request.as_ref(),
+            other => other,
+        };
+        matches!(
+            inner,
+            krill_proto::bots::BotRpcRequest::StartBotSession { prompt: None, .. }
+        )
+    }));
     cx.update(|_, cx| {
         let s = view.read(cx);
         assert_eq!(s.focused_local_session(), Some(SessionId(501)));
@@ -7719,7 +7739,11 @@ fn a_bot_made_on_another_computer_runs_there(cx: &mut TestAppContext) {
             Arc::new(move |req| {
                 log.lock().unwrap().push(req.clone());
                 // Refuse the start: which daemon was asked is the point, not attaching a remote pane.
-                Ok(match req {
+                let inner = match req {
+                    BotRpcRequest::WithCapabilities { request, .. } => request.as_ref(),
+                    other => other,
+                };
+                Ok(match inner {
                     BotRpcRequest::StartBotSession { .. } => BotRpcResponse::Error("test".into()),
                     _ => BotRpcResponse::Ok,
                 })
@@ -7746,11 +7770,13 @@ fn a_bot_made_on_another_computer_runs_there(cx: &mut TestAppContext) {
         });
     });
     cx.run_until_parked();
-    let started_on_studio = studio_log
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|r| matches!(r, BotRpcRequest::StartBotSession { .. }));
+    let started_on_studio = studio_log.lock().unwrap().iter().any(|r| {
+        let inner = match r {
+            BotRpcRequest::WithCapabilities { request, .. } => request.as_ref(),
+            other => other,
+        };
+        matches!(inner, BotRpcRequest::StartBotSession { .. })
+    });
     assert!(
         started_on_studio,
         "its chat starts on the computer it was made on"
@@ -7773,7 +7799,11 @@ fn bot_rows_start_one_home_chat_and_explain_a_paused_bot(cx: &mut TestAppContext
     let seen = starts.clone();
     let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| {
         use krill_proto::bots::{BotRpcRequest, BotRpcResponse};
-        Ok(match req {
+        let inner = match req {
+            BotRpcRequest::WithCapabilities { request, .. } => request.as_ref(),
+            other => other,
+        };
+        Ok(match inner {
             BotRpcRequest::StartBotSession { bot_id, .. } => {
                 seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 BotRpcResponse::SessionStarted {
@@ -7809,8 +7839,8 @@ fn bot_rows_start_one_home_chat_and_explain_a_paused_bot(cx: &mut TestAppContext
         assert_eq!(view.read(cx).focused_local_session(), Some(SessionId(610)));
     });
     assert!(
-        cx.debug_bounds("bot-chat-610").is_none(),
-        "opening Home keeps a single sidebar row"
+        cx.debug_bounds("bot-chat-610").is_some(),
+        "Orca parity: bots expand by default so Home Chat shows under the bot"
     );
     let row = cx.debug_bounds("bot-row-bot-a").unwrap();
     cx.simulate_click(row.center(), Modifiers::default());
@@ -7870,7 +7900,11 @@ fn bot_page_right_sidebar_has_home_connectors_chats_and_files(cx: &mut TestAppCo
     let daemon_bots = known.clone();
     let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| {
         seen.lock().unwrap().push(req.clone());
-        Ok(match req {
+        let inner = match req {
+            BotRpcRequest::WithCapabilities { request, .. } => request.as_ref(),
+            other => other,
+        };
+        Ok(match inner {
             BotRpcRequest::ListBots => BotRpcResponse::Bots(daemon_bots.lock().unwrap().clone()),
             BotRpcRequest::ListItems { bot_id, .. } => {
                 BotRpcResponse::Items(bot_id.iter().map(needs_you_item).collect())
@@ -7937,24 +7971,30 @@ fn bot_page_right_sidebar_has_home_connectors_chats_and_files(cx: &mut TestAppCo
     click(cx, "bot-panel-tab-connectors");
     assert!(cx.debug_bounds("bots-tab-connectors-body").is_some());
 
-    // Chats lists the Home Chat and the thread, and Home always returns to the existing conversation.
+    // Chats lists the Home Chat and the thread, and + New chat starts a structured side chat (no BOTS_REUSE_HOME_CAPABILITY).
     click(cx, "bot-panel-tab-chats");
     let home = cx.debug_bounds("bot-panel-chat-77").unwrap();
     let thread = cx.debug_bounds("bot-panel-chat-78").unwrap();
     assert!(home.top() < thread.top());
-    click(cx, "bot-chats-home");
-    assert!(
-        !requests
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|r| matches!(r, BotRpcRequest::StartBotSession { .. }))
-    );
-    cx.update(|_, cx| {
-        assert_eq!(view.read(cx).focused_local_session(), Some(SessionId(77)));
-    });
+    click(cx, "bot-chats-new");
+    assert!(requests.lock().unwrap().iter().any(|r| matches!(
+        r,
+        BotRpcRequest::WithCapabilities {
+            capabilities,
+            request,
+        } if capabilities.iter().any(|c| c == krill_proto::bots::BOTS_STRUCTURED_CAPABILITY)
+            && !capabilities.iter().any(|c| c == krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY)
+            && matches!(
+                request.as_ref(),
+                BotRpcRequest::StartBotSession {
+                    cwd: None,
+                    prompt: None,
+                    ..
+                }
+            )
+    )));
     assert!(cx.debug_bounds("bot-panel").is_some());
-    assert!(cx.debug_bounds("bot-panel-chat-811").is_none());
+    assert!(cx.debug_bounds("bot-panel-chat-811").is_some());
 
     // Files is the usual explorer without its own tab bar.
     click(cx, "bot-panel-tab-files");
@@ -9834,7 +9874,9 @@ fn command_palette_digit_runs_settings_action(cx: &mut TestAppContext) {
     assert_eq!(layout_of(&view, cx).tabs().len(), tabs_before);
 }
 
-/// OWE-865: ⌘J 팔레트에서 세션 없는 워크트리를 Enter로 열면 새 탭에 새 세션을 만든다.
+/// OWE-865 / Focus-UX: ⌘J 팔레트에서 세션 없는 워크트리를 Enter로 열면
+/// 원치 않는 셸 PTY를 자동 스폰하지 않고 해당 워크스페이스의 빈 화면으로 진입하며,
+/// 이어서 ⌘T를 누르면 그 워크스페이스에 새 탭을 만든다.
 #[gpui::test]
 fn jump_palette_opens_sessionless_worktree_in_new_tab(cx: &mut TestAppContext) {
     use krill_proto::SessionId;
@@ -9906,6 +9948,19 @@ fn jump_palette_opens_sessionless_worktree_in_new_tab(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     assert!(cx.update(|_, cx| view.read(cx).jump.is_none()));
+    let layout = layout_of(&view, cx);
+    assert_eq!(layout.tabs().len(), 1);
+    assert_eq!(layout.focused(), None);
+    view.read_with(cx, |s, cx| {
+        assert_eq!(
+            s.active_project_workspace_opt(cx).map(|w| w.folder),
+            Some(PathBuf::from("/repo/empty"))
+        );
+    });
+
+    cx.simulate_keystrokes("cmd-t");
+    cx.run_until_parked();
+
     let layout = layout_of(&view, cx);
     assert_eq!(layout.tabs().len(), 2);
     let pane = layout.active_tab().focused;
@@ -10729,7 +10784,7 @@ fn explicit_close_reports_daemon_failure(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(
         view.read_with(cx, |s, _| s.notice.clone()),
-        Some(krill_proto::control::Failure::NoHolder.to_string())
+        Some(text::SESSION_CLOSE_FAILED.get().to_owned())
     );
 }
 
@@ -12412,6 +12467,18 @@ fn jump_sessionless_remote_worktree_uses_its_host(cx: &mut TestAppContext) {
                 .find(|t| t.host == remote)
                 .unwrap();
             s.open_palette_worktree(&entry, cx);
+            // Opening a 0-tab remote worktree enters its project-scoped empty workspace cleanly
+            // without spawning an unwanted shell PTY; explicit Cmd+T spawns on that remote host.
+            assert_eq!(s.layout.focused(), None);
+            assert_eq!(s.launch_host, remote);
+            assert_eq!(
+                s.active_project_workspace_opt(cx),
+                Some(workspaces::Workspace {
+                    host: remote.clone(),
+                    folder: PathBuf::from("/srv/repo/empty"),
+                })
+            );
+            s.new_tab_on_launch_host(cx);
             let pane = s.layout.focused().unwrap();
             assert_eq!(s.layout.host(pane), &remote);
             assert_eq!(s.launch_for(pane).cwd, b"/srv/repo/empty");
@@ -14780,6 +14847,10 @@ fn bots_link_up_refreshes_attention_badge_and_sidebar_sessions(cx: &mut TestAppC
                     last_error: None,
                     last_message: None,
                     last_activity_at_ms: 0,
+                    engine_mode: krill_proto::bots::BotEngineMode::Pty,
+                    lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+                    active_agent_id: None,
+                    staged_agent_id: None,
                 }]))
             }
             _ => Ok(BotRpcResponse::Ok),
@@ -14800,8 +14871,8 @@ fn bots_link_up_refreshes_attention_badge_and_sidebar_sessions(cx: &mut TestAppC
     );
     assert!(cx.debug_bounds("bot-row-bot-badge").is_some());
     assert!(
-        cx.debug_bounds("bot-chat-909").is_none(),
-        "refresh keeps the private conversation folded"
+        cx.debug_bounds("bot-chat-909").is_some(),
+        "Orca parity: bots expand their private conversation by default"
     );
     cx.update(|_, cx| {
         let shell = view.read(cx);

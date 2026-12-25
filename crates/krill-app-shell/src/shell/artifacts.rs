@@ -393,7 +393,17 @@ impl Shell {
                         sb.register_bot_session(host.clone(), ev.session_id, meta, cx);
                     });
                 }
-                this.open_bot_session_on(&host, &ev.bot_id, ev.session_id, cx);
+                if let Some(old_sid) = ev.replaced_session_id {
+                    this.rebind_bot_session_in_place_on(
+                        &host,
+                        &ev.bot_id,
+                        old_sid,
+                        ev.session_id,
+                        cx,
+                    );
+                } else {
+                    this.open_bot_session_on(&host, &ev.bot_id, ev.session_id, cx);
+                }
             },
         )
         .detach();
@@ -423,6 +433,13 @@ impl Shell {
             },
         )
         .detach();
+        cx.subscribe(
+            view,
+            |this, _, ev: &krill_bots_ui::bots::BotProviderSwitching, cx| {
+                this.detach_live_bot_panes_for_provider_switch(&ev.host, &ev.bot_id, cx);
+            },
+        )
+        .detach();
         if feed_sidebar {
             cx.subscribe(
                 view,
@@ -433,6 +450,48 @@ impl Shell {
                 },
             )
             .detach();
+        }
+    }
+
+    /// Proactively detaches any legacy `Shell::live` PTY handles on open panes of `(host, bot_id)`
+    /// before/during a provider switch without touching `self.layout` via `change_with_policy`, so
+    /// neither open bot tabs nor the Settings modal can close.
+    pub(super) fn detach_live_bot_panes_for_provider_switch(
+        &mut self,
+        host: &krill_app_core::hosts::HostId,
+        bot_id: &krill_proto::bots::BotId,
+        cx: &mut Context<Self>,
+    ) {
+        let matching_panes: Vec<PaneId> = (0..self.layout.tabs().len())
+            .flat_map(|idx| self.layout.tab_panes(idx))
+            .filter(|&pane| {
+                if self.layout.host(pane) != host {
+                    return false;
+                }
+                if self.bot_for_pane(pane).is_some_and(|b| &b.id == bot_id) {
+                    return true;
+                }
+                let Some(sid) = self.layout.session(pane) else {
+                    return false;
+                };
+                self.bound_bot_id_for_chat(&(host.clone(), sid), cx)
+                    .as_ref()
+                    == Some(bot_id)
+            })
+            .collect();
+        let mut changed = false;
+        for pane in matching_panes {
+            if self.live.remove(&pane).is_some() {
+                changed = true;
+            }
+            if !self.is_pane_chat_view(pane, cx) {
+                self.layout.set_chat_view(pane, true);
+                changed = true;
+            }
+        }
+        if changed {
+            self.save();
+            cx.notify();
         }
     }
 
@@ -845,6 +904,7 @@ impl Shell {
             self.sync_diff_workspace(cx);
             cx.notify();
         }
+        self.reconcile_restored_bot_panes_after_probe(cx);
         // S-13: Close orphaned open group chat panes once a healthy daemon refresh confirms the
         // group no longer exists, stopping endless `"group not found"` room polling.
         let mut orphaned_groups: Vec<(krill_app_core::hosts::HostId, String)> = Vec::new();
@@ -947,6 +1007,7 @@ impl Shell {
                     this.bot_ui.loaded_fallback_task = None;
                     if !this.bot_ui.loaded {
                         this.bot_ui.loaded = true;
+                        this.reconcile_restored_bot_panes_after_probe(cx);
                         cx.notify();
                     }
                 })

@@ -248,8 +248,14 @@ function fixture(
       dot: (status) =>
         el("span", undefined, `status-dot ${String(status).toLowerCase()}`),
       longPress: sandbox.longPress,
-      groupRoute: (g, id) =>
-        `/host/local/group/${g.key}/s/${id ?? g.sessions[0]?.id}`,
+      groupRoute: (g, id) => {
+        if (!g) return "/host/local";
+        const s =
+          id ?? g.sessions?.find((x) => !x.exited && x.state !== "Exited")?.id;
+        return s
+          ? `/host/local/group/${g.key}/s/${s}`
+          : `/host/local/group/${g.key}`;
+      },
       go(r) {
         routes.push(r);
       },
@@ -2104,8 +2110,8 @@ async function main() {
     f.view.update();
     assert.equal(
       f.routes.at(-1),
-      "/host/local",
-      "missing selected session leaves the terminal screen",
+      "/host/local/group/g",
+      "missing last session stays in the workspace empty group view",
     );
     f.view.cleanup();
   }
@@ -2125,7 +2131,11 @@ async function main() {
     const f = fixture();
     f.state.sessions.get(7).state = "Exited";
     f.view.update();
-    assert.equal(f.routes.at(-1), "/host/local");
+    assert.equal(
+      f.routes.at(-1),
+      "/host/local/group/g",
+      "exited last session stays in the workspace empty group view",
+    );
     f.view.cleanup();
   }
   {
@@ -3119,6 +3129,7 @@ async function main() {
   await testInstantCreate();
   await testSplitChatTabSwitchVisibility();
   await testSplitPickerProjectScopeIconsAndNewTerminal();
+  await testEmptyWorkspaceGroupAndSplitClosePromotion();
   await require("./mobile_quick_commands.cjs").main(fixture);
   console.log(
     "PASS Hybrid Chat visibility, chat_poll cards, historical answers remain notes until Terminal review, and current diff modal",
@@ -3572,8 +3583,14 @@ async function testHybridChatToggleAndQuestionCards() {
     dot: (status) =>
       el("span", undefined, `status-dot ${String(status).toLowerCase()}`),
     longPress: sandbox.longPress,
-    groupRoute: (g, id) =>
-      `/host/local/group/${g.key}/s/${id ?? g.sessions[0]?.id}`,
+    groupRoute: (g, id) => {
+      if (!g) return "/host/local";
+      const s =
+        id ?? g.sessions?.find((x) => !x.exited && x.state !== "Exited")?.id;
+      return s
+        ? `/host/local/group/${g.key}/s/${s}`
+        : `/host/local/group/${g.key}`;
+    },
     go() {},
     rerender() {},
     savePreferences(p) {
@@ -4366,6 +4383,235 @@ async function testSplitPickerProjectScopeIconsAndNewTerminal() {
 
   console.log(
     "PASS split picker: project-scoped sessions, Agents-tab provider icon/status metadata, and New terminal side-pane launch",
+  );
+}
+
+async function testEmptyWorkspaceGroupAndSplitClosePromotion() {
+  // 1) Dedicated Empty Workspace Group view renders when route.sessionId is undefined and 0 live sessions exist,
+  //    with header + /projects back, empty tab bar + '+', centered message, and working '+ New session' picker.
+  {
+    const f = fixture([], {
+      capabilities: { workspace_create: true, session_create: true },
+      agents: [
+        { id: "claude", name: "Claude Code" },
+        { id: "codex", name: "Codex" },
+      ],
+    });
+    f.view.cleanup?.();
+    const emptyRoot = new Element("main");
+    const backs = [];
+    const emptyCtx = {
+      ...f.ctx,
+      route: { groupKey: "g", sessionId: undefined },
+      backTo: (p) => backs.push(p),
+      header(title, fallback, onBack) {
+        const h = new Element("header");
+        h.append(
+          f.ctx.button("Back", onBack, "icon-button"),
+          (() => {
+            const c = new Element("div");
+            c.append(new Element("h1", title));
+            return c;
+          })(),
+        );
+        return h;
+      },
+    };
+    const emptyView = f.sandbox.KrillMobile.screens.session(emptyRoot, emptyCtx);
+    assert.equal(f.routes.length, 0, "empty group mounts in place without redirect");
+    assert(
+      emptyRoot.descendants().some((n) => n.classList.contains("session-empty-screen")),
+      "empty workspace screen mounted",
+    );
+    assert.equal(emptyRoot.querySelector("h1").textContent, "Workspace");
+    assert(
+      emptyRoot
+        .descendants()
+        .some((n) => String(n.textContent || "").includes("No open terminals in Workspace")),
+      "centered empty state names the workspace",
+    );
+    const tabBar = emptyRoot
+      .descendants()
+      .find((n) => n.classList.contains("session-tabs"));
+    assert(
+      tabBar && tabBar.descendants().some((n) => n.classList.contains("tab-add")),
+      "empty tab bar includes + button",
+    );
+    const newBtn = emptyRoot
+      .descendants()
+      .find((n) => n.tag === "button" && n.textContent === "New session");
+    assert(newBtn && newBtn.className.includes("primary"), "primary New session CTA present");
+    emptyRoot
+      .descendants()
+      .find((n) => n.tag === "button" && n.textContent === "Back")
+      .action();
+    assert.deepEqual(backs, ["/projects"], "empty workspace header back returns to /projects");
+    newBtn.action();
+    assert.equal(f.sheets.at(-1).title, "New session");
+    const sheetBody = new Element("div");
+    f.sheets.at(-1).render(sheetBody);
+    await sheetBody
+      .descendants()
+      .find((n) => n.dataset.agent === "codex")
+      .action();
+    assert.deepEqual(JSON.parse(JSON.stringify(f.calls.at(-1))), {
+      action: "create_terminal",
+      workspace: "g",
+      agent: "codex",
+    });
+    // Live session arriving on update transitions from empty view into that session.
+    const arrived = { id: 55, state: "Working", exited: false, groupKey: "g" };
+    f.state.sessions.set(55, arrived);
+    f.state.groups.get("g").sessions.push(arrived);
+    emptyView.update();
+    assert.equal(f.routes.at(-1), "/host/local/group/g/s/55");
+    // Removing the workspace itself redirects to hostRoute (/host/local).
+    f.state.groups.clear();
+    f.state.sessions.clear();
+    emptyView.update();
+    assert.equal(f.routes.at(-1), "/host/local");
+    f.abort.abort();
+  }
+
+  // 2) Closing the LAST session in Group A via confirmCloseSession stays on /host/local/group/g (never /host/local).
+  {
+    const f = fixture([{ id: 7, state: "Working" }], {
+      capabilities: { session_close: true, workspace_create: true },
+    });
+    f.buttons.find((b) => b.textContent === "Terminal actions").action();
+    f.sheets.at(-1).find((e) => e.label === "Close terminal").action();
+    const confirmSheet = f.sheets.at(-1);
+    assert.equal(confirmSheet.title, "Close terminal?");
+    f.ctx.refresh = async () => {
+      f.state.sessions.delete(7);
+      f.state.groups.get("g").sessions = [];
+    };
+    await confirmSheet.find((e) => e.label === "Close terminal").action();
+    assert.equal(
+      f.routes.at(-1),
+      "/host/local/group/g",
+      "confirmCloseSession on last session stays in group empty view",
+    );
+    f.view.cleanup();
+  }
+
+  // 3) Daemon exit (ended) on the LAST session in Group A stays on /host/local/group/g (never /host/local).
+  {
+    const f = fixture([{ id: 7, state: "Working" }]);
+    f.mounts[0].options.onStatus({ phase: "ended" });
+    await Promise.resolve();
+    assert.equal(
+      f.routes.at(-1),
+      "/host/local/group/g",
+      "last session daemon exit stays in group empty view",
+    );
+    f.view.cleanup();
+  }
+
+  // 4) Tablet Split View close promotion:
+  //    (a) Closing active secondary pane promotes surviving primary pane (stays on 7, never jumps to unrelated 6).
+  {
+    const f = fixture(
+      [
+        { id: 6, state: "Done" },
+        { id: 7, state: "Working" },
+        { id: 8, state: "Working" },
+      ],
+      { capabilities: { session_close: true } },
+      true,
+    );
+    f.buttons.find((b) => b.textContent === "Split terminal").action();
+    f.sheets.at(-1).find((e) => e.label.includes("#8")).action();
+    // Active pane is now secondary (8). Close secondary via Terminal actions -> Close terminal.
+    f.buttons.find((b) => b.textContent === "Terminal actions").action();
+    f.sheets.at(-1).find((e) => e.label === "Close terminal").action();
+    const confirmSheet = f.sheets.at(-1);
+    assert(confirmSheet.description.includes("#8"));
+    f.ctx.refresh = async () => {
+      f.state.sessions.delete(8);
+      f.state.groups.get("g").sessions = f.state.groups
+        .get("g")
+        .sessions.filter((s) => s.id !== 8);
+      // Simulate real snapshot update triggering draw()->syncSplit()->closeSplit() before .then() runs!
+      f.view.update();
+    };
+    await confirmSheet.find((e) => e.label === "Close terminal").action();
+    assert.equal(
+      f.routes.length,
+      0,
+      "closing secondary split pane keeps primary session 7 without jumping to session 6",
+    );
+    assert.equal(f.state.preferences.tabletSplits.tabletSplit, null);
+    assert.equal(f.sandbox.KrillMobile.activeTerminal.options.sessionId, 7);
+    f.view.cleanup();
+  }
+
+  //    (b) Closing active primary pane promotes surviving split pane 8 (never jumps to unrelated 6 or /host/local).
+  {
+    const f = fixture(
+      [
+        { id: 6, state: "Done" },
+        { id: 7, state: "Working" },
+        { id: 8, state: "Working" },
+      ],
+      { capabilities: { session_close: true } },
+      true,
+    );
+    f.buttons.find((b) => b.textContent === "Split terminal").action();
+    f.sheets.at(-1).find((e) => e.label.includes("#8")).action();
+    // Switch active focus back to primary pane 7.
+    f.root
+      .descendants()
+      .find((n) => n.className === "terminal-pane primary-pane")
+      .descendants()
+      .find((n) => n.className === "ghost pane-title")
+      .action();
+    f.buttons.find((b) => b.textContent === "Terminal actions").action();
+    f.sheets.at(-1).find((e) => e.label === "Close terminal").action();
+    const confirmSheet = f.sheets.at(-1);
+    assert(confirmSheet.description.includes("#7"));
+    f.ctx.refresh = async () => {
+      f.state.sessions.delete(7);
+      f.state.groups.get("g").sessions = f.state.groups
+        .get("g")
+        .sessions.filter((s) => s.id !== 7);
+    };
+    await confirmSheet.find((e) => e.label === "Close terminal").action();
+    assert.equal(
+      f.routes.at(-1),
+      "/host/local/group/g/s/8",
+      "closing primary split pane promotes surviving split pane 8",
+    );
+    assert.equal(f.state.preferences.tabletSplits.tabletSplit, null);
+    f.view.cleanup();
+  }
+
+  //    (c) Daemon exit on primary pane while split pane 8 is live promotes surviving split pane 8 (not unrelated 6).
+  {
+    const f = fixture(
+      [
+        { id: 6, state: "Done" },
+        { id: 7, state: "Working" },
+        { id: 8, state: "Working" },
+      ],
+      undefined,
+      true,
+    );
+    f.buttons.find((b) => b.textContent === "Split terminal").action();
+    f.sheets.at(-1).find((e) => e.label.includes("#8")).action();
+    f.state.sessions.get(7).exited = true;
+    f.view.update();
+    assert.equal(
+      f.routes.at(-1),
+      "/host/local/group/g/s/8",
+      "daemon exit on primary split pane promotes surviving split pane 8",
+    );
+    assert.equal(f.state.preferences.tabletSplits.tabletSplit, null);
+    f.view.cleanup();
+  }
+
+  console.log(
+    "PASS v0.5.23 focus-UX: empty workspace group view, safe last-session close/exit, and Tablet Split View close promotion",
   );
 }
 module.exports = { fixture, main };

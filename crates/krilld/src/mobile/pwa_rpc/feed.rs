@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,7 @@ pub(crate) struct ChatFeedPoll {
     pub(crate) delta: Option<Value>,
     pub(crate) next_offset: u64,
     pub(crate) watch_path: Option<PathBuf>,
+    pub(crate) live_state_fp: Option<u64>,
 }
 
 struct ChatSub {
@@ -38,6 +39,7 @@ struct ChatSub {
     next_tick: Instant,
     watcher: Option<RecommendedWatcher>,
     stale_notified_offset: Option<u64>,
+    live_state_fp: Option<u64>,
 }
 
 /// 연결 하나의 피드. 스레드는 첫 구독 때만 만들고 연결이 끝나면 `stop`이 멈추고 회수한다.
@@ -63,6 +65,12 @@ struct State {
 
 thread_local! {
     static CURRENT: RefCell<Option<Arc<Feed>>> = const { RefCell::new(None) };
+}
+
+static ACTIVE_FEEDS: OnceLock<Mutex<Vec<Weak<Feed>>>> = OnceLock::new();
+
+fn active_feeds() -> &'static Mutex<Vec<Weak<Feed>>> {
+    ACTIVE_FEEDS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 impl std::fmt::Debug for Feed {
@@ -111,14 +119,18 @@ impl Feed {
         registry: Weak<Registry>,
         sink: impl Fn(&[u8]) -> io::Result<()> + Send + Sync + 'static,
     ) -> Arc<Self> {
-        Arc::new_cyclic(|me| Self {
+        let feed = Arc::new_cyclic(|me| Self {
             me: me.clone(),
             state: Mutex::default(),
             changed: Condvar::new(),
             sink: Box::new(sink),
             registry,
             thread: Mutex::default(),
-        })
+        });
+        let mut feeds = lock(active_feeds());
+        feeds.retain(|w| w.strong_count() > 0);
+        feeds.push(Arc::downgrade(&feed));
+        feed
     }
 
     /// 이 연결의 요청을 처리하는 스레드에 묶는다. 다른 스레드(데스크톱 IPC)의 스냅샷은 피드를 모른다.
@@ -157,6 +169,19 @@ impl Feed {
         }
     }
 
+    fn note_chat_fs_event_for_session(&self, session: u64) {
+        let mut state = lock(&self.state);
+        if state.stopped {
+            return;
+        }
+        if let Some(sub) = state.chat_sub.as_mut()
+            && sub.session == session
+        {
+            sub.last_notify.get_or_insert_with(Instant::now);
+            self.changed.notify_all();
+        }
+    }
+
     fn subscribe_chat(
         self: &Arc<Self>,
         session: u64,
@@ -179,6 +204,7 @@ impl Feed {
                     next_tick: now + CHAT_FALLBACK_TICK,
                     watcher,
                     stale_notified_offset: None,
+                    live_state_fp: None,
                 });
                 self.changed.notify_all();
                 if self.spawn() {
@@ -349,13 +375,20 @@ impl Feed {
                 let session = sub.session;
                 let offset = sub.offset;
                 let prev_path = sub.watch_path.clone();
+                let prev_live_state_fp = sub.live_state_fp;
                 drop(state);
 
                 let poll = self
                     .registry
                     .upgrade()
                     .and_then(|registry| registry.mobile_gateway().map(Arc::clone))
-                    .map(|gateway| gateway.backend().poll_chat_for_feed(session, offset));
+                    .map(|gateway| {
+                        gateway.backend().poll_chat_for_feed_with_state(
+                            session,
+                            offset,
+                            prev_live_state_fp,
+                        )
+                    });
                 let mut new_watcher = None;
                 let mut path_changed = false;
                 if let Some(Ok(ref res)) = poll
@@ -397,6 +430,7 @@ impl Feed {
                         match (self.sink)(&frame) {
                             Ok(()) => {
                                 if let Some(s) = state.chat_sub.as_mut() {
+                                    s.live_state_fp = res.live_state_fp;
                                     if stale {
                                         s.stale_notified_offset = Some(offset);
                                     } else {
@@ -496,6 +530,30 @@ pub(super) fn unsubscribe_chat(session: u64) {
 pub(super) fn note_chat_poll(session: u64, next_offset: u64) {
     if let Some(feed) = CURRENT.with(|current| current.borrow().clone()) {
         feed.note_chat_poll(session, next_offset);
+    }
+}
+
+/// Wakes any active mobile feed subscribed to `session` so newly committed bot journal items,
+/// dividers, or turn completions push promptly without waiting for filesystem watcher cadence.
+pub(crate) fn notify_chat_session(session: u64) {
+    let Some(slot) = ACTIVE_FEEDS.get() else {
+        return;
+    };
+    let feeds: Vec<Arc<Feed>> = {
+        let mut guard = lock(slot);
+        let mut live = Vec::new();
+        guard.retain(|w| {
+            if let Some(feed) = w.upgrade() {
+                live.push(feed);
+                true
+            } else {
+                false
+            }
+        });
+        live
+    };
+    for feed in feeds {
+        feed.note_chat_fs_event_for_session(session);
     }
 }
 

@@ -79,6 +79,16 @@ const SIGHUP: i32 = libc::SIGHUP;
 /// holder 프로토콜 값(POSIX 번호). Windows holder는 아직 없다(Phase 3).
 #[cfg(windows)]
 const SIGHUP: i32 = 1;
+/// Graceful bot-restart fallback kill signal when `Terminate` does not exit within budget.
+#[cfg(unix)]
+const SIGKILL: i32 = libc::SIGKILL;
+/// holder 프로토콜 값(POSIX 번호). Windows holder는 아직 없다(Phase 3).
+#[cfg(windows)]
+const SIGKILL: i32 = 9;
+/// Time to wait for a live bot session to flush its transcript and exit on restart.
+const BOT_RESTART_TERMINATE_WAIT: Duration = Duration::from_secs(3);
+/// Additional time to wait after escalating to `SIGKILL` on a stuck bot session.
+const BOT_RESTART_FORCE_KILL_WAIT: Duration = Duration::from_millis(500);
 /// Operation-not-supported errno translated identically across macOS/Linux/Windows by `control::wire_errno`.
 #[cfg(unix)]
 const UNSUPPORTED_ERRNO: i32 = libc::EOPNOTSUPP;
@@ -199,6 +209,8 @@ struct State {
     exited: HashMap<SessionId, i32>,
     /// 닫기를 요청받은 세션. `Exited`가 오면 바로 지운다.
     closing: HashSet<SessionId>,
+    /// 대화 보존 재시작 중인 봇 세션. `Exited`가 와도 메타데이터와 봇 바인딩을 보존한다.
+    restarting: HashSet<SessionId>,
     /// 명시적 `Close`로 닫힌 세션. 재부팅 소실 세션과 구분해 `Cold`·`Resume` 부활을 막는다.
     closed: HashSet<SessionId>,
     /// 이미 `Resume`으로 새 세션에 인계된 옛 세션. 중복 `Resume`이 빈 로그인 셸을 또 띄우지 않게 한다.
@@ -333,6 +345,9 @@ pub struct Registry {
     bots_boot_started: OnceLock<()>,
     worker_boot_started: OnceLock<()>,
     voice: OnceLock<Arc<crate::voice::VoiceService>>,
+    web_push: OnceLock<Arc<crate::mobile::push::WebPushService>>,
+    web_push_maybe_persisted: std::sync::atomic::AtomicBool,
+    last_push_state: Mutex<HashMap<SessionId, control::AgentState>>,
     orch_signal: (Mutex<u64>, std::sync::Condvar),
     orch_cache: Mutex<orch_cache::Cache>,
     orch_mail_notified_done: Mutex<BTreeMap<IdleMailScope, MailEpochState>>,
@@ -445,6 +460,11 @@ impl Registry {
             bots_boot_started: OnceLock::new(),
             worker_boot_started: OnceLock::new(),
             voice: OnceLock::new(),
+            web_push: OnceLock::new(),
+            web_push_maybe_persisted: std::sync::atomic::AtomicBool::new(
+                dir.is_some_and(crate::mobile::push::WebPushService::has_persisted_subscriptions),
+            ),
+            last_push_state: Mutex::default(),
             orch_signal: (Mutex::new(0), std::sync::Condvar::new()),
             orch_cache: Mutex::default(),
             orch_mail_notified_done: Mutex::default(),
@@ -618,19 +638,24 @@ impl Registry {
                     .collect()
             };
             for (id, cwd, tap, e) in found {
+                let prev = self.status.get(id).state;
                 if self.apply_agent_hook(id, e, Some(&cwd), Some(&tap))? {
-                    hooked.push((id, e.clone()));
+                    let next = self.status.get(id).state;
+                    hooked.push((id, e.clone(), prev, next));
                 }
             }
             Ok(())
         })
         .ok();
         drop(commit);
-        for (id, e) in &hooked {
+        for (id, e, prev, next) in &hooked {
             self.discover_hook_identity(*id, e);
             self.maybe_rename_from_hook(*id, &e.payload, e.id);
             if let Some(bots) = self.bots_if_configured() {
                 bots.on_hook_event(self, *id, e);
+            }
+            if prev != next {
+                self.maybe_notify_session_state_push(*id, *prev, *next, true);
             }
             if status::is_turn_stop(&e.payload)
                 && let Some(dir) = self.state_dir()
@@ -676,6 +701,13 @@ impl Registry {
 
     /// Returns the last observed [`control::AgentState`] for `id` (`DAEMON-8`).
     pub(crate) fn session_agent_state(&self, id: SessionId) -> control::AgentState {
+        let has_pty = lock(&self.state).sessions.contains_key(&id);
+        if !has_pty
+            && let Some(bots) = self.bots_if_configured()
+            && let Some(st) = bots.structured_or_at_rest_agent_status(id)
+        {
+            return st.state;
+        }
         self.status.get(id).state
     }
 
@@ -684,12 +716,186 @@ impl Registry {
         id: SessionId,
         f: impl FnOnce(&Statuses) -> T,
     ) -> Option<T> {
-        let _commit = lock(&self.hook_commit);
-        let allowed = {
-            let st = lock(&self.state);
-            st.sessions.contains_key(&id) && !st.exited.contains_key(&id)
+        let (prev, res, next) = {
+            let _commit = lock(&self.hook_commit);
+            let allowed = {
+                let st = lock(&self.state);
+                st.sessions.contains_key(&id) && !st.exited.contains_key(&id)
+            };
+            if !allowed {
+                return None;
+            }
+            let prev = self.status.get(id).state;
+            let res = f(&self.status);
+            let next = self.status.get(id).state;
+            (prev, res, next)
         };
-        allowed.then(|| f(&self.status))
+        if prev != next {
+            self.maybe_notify_session_state_push(id, prev, next, false);
+        }
+        Some(res)
+    }
+
+    /// Returns the lazily-initialized daemon [`crate::mobile::push::WebPushService`].
+    pub fn web_push(&self) -> Arc<crate::mobile::push::WebPushService> {
+        Arc::clone(self.web_push.get_or_init(|| {
+            Arc::new(crate::mobile::push::WebPushService::new(
+                self.dir.as_deref(),
+            ))
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn init_web_push_for_test(&self, svc: Arc<crate::mobile::push::WebPushService>) {
+        self.web_push.set(svc).ok();
+    }
+
+    /// Ultra-fast lock-free check for whether any Web Push subscription exists or may exist on disk.
+    pub(crate) fn has_web_push_subscriptions(&self) -> bool {
+        if let Some(svc) = self.web_push.get() {
+            svc.has_subscriptions()
+        } else {
+            self.web_push_maybe_persisted
+                .load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
+
+    /// Enqueues a background Web Push notification without blocking caller locks.
+    pub(crate) fn notify_web_push(&self, notification: crate::mobile::push::PushNotification) {
+        if !self.has_web_push_subscriptions() {
+            return;
+        }
+        let svc = self.web_push();
+        if !svc.has_subscriptions() {
+            self.web_push_maybe_persisted
+                .store(false, std::sync::atomic::Ordering::Release);
+            return;
+        }
+        svc.notify(notification);
+    }
+
+    fn maybe_notify_session_state_push(
+        &self,
+        id: SessionId,
+        prev: control::AgentState,
+        next: control::AgentState,
+        from_hook: bool,
+    ) {
+        if !self.has_web_push_subscriptions() {
+            return;
+        }
+        {
+            let mut seen = lock(&self.last_push_state);
+            if seen.get(&id).copied() == Some(next) {
+                return;
+            }
+            seen.insert(id, next);
+        }
+
+        let bot_id = self
+            .bots_if_configured()
+            .and_then(|bots| bots.bot_id_for_session_in(self, id));
+
+        let ts = crate::mobile::gateway::now_ms();
+        if let Some(bot_id) = bot_id {
+            // Bot turns emit dedicated `bot_reply` pushes on completion; only forward hybrid PTY
+            // `Waiting`/`Blocked` prompts here as `bot_permission`.
+            if matches!(
+                next,
+                control::AgentState::Waiting | control::AgentState::Blocked
+            ) {
+                let bot_name = self
+                    .bots_if_configured()
+                    .and_then(|bots| bots.store().get_bot(&bot_id).ok().flatten())
+                    .map_or_else(|| bot_id.as_str().to_owned(), |b| b.name);
+                let detail = self
+                    .status
+                    .get(id)
+                    .title
+                    .as_deref()
+                    .map(|t| crate::mobile::push::preview_text(t, 120))
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| "Waiting for approval or input".to_owned());
+                self.notify_web_push(crate::mobile::push::PushNotification {
+                    title: bot_name,
+                    body: detail,
+                    tag: format!("bot-permission:{}", id.0),
+                    hash: format!("#/bots/{}/chat/{}", bot_id.as_str(), id.0),
+                    category: crate::mobile::push::PushCategory::BotPermission,
+                    bot_id: Some(bot_id.as_str().to_owned()),
+                    session_id: Some(id.0),
+                    item_uid: None,
+                    ts,
+                });
+            }
+            return;
+        }
+
+        let status = self.status.get(id);
+        let session_label = status
+            .title
+            .as_deref()
+            .map(|t| crate::mobile::push::preview_text(t, 80))
+            .filter(|t| !t.is_empty())
+            .or_else(|| {
+                let agent = status.agent.trim();
+                (!agent.is_empty()).then(|| agent.to_owned())
+            })
+            .or_else(|| {
+                self.session_cwd(id)
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| format!("Session {}", id.0));
+
+        match next {
+            control::AgentState::Waiting | control::AgentState::Blocked => {
+                self.notify_web_push(crate::mobile::push::PushNotification {
+                    title: session_label,
+                    body: "Waiting for your input".to_owned(),
+                    tag: format!("session-waiting:{}", id.0),
+                    hash: format!("#/session/{}", id.0),
+                    category: crate::mobile::push::PushCategory::SessionWaiting,
+                    bot_id: None,
+                    session_id: Some(id.0),
+                    item_uid: None,
+                    ts,
+                });
+            }
+            control::AgentState::Done
+                if from_hook
+                    || matches!(
+                        prev,
+                        control::AgentState::Working | control::AgentState::Waiting
+                    ) =>
+            {
+                self.notify_web_push(crate::mobile::push::PushNotification {
+                    title: session_label,
+                    body: "Turn finished".to_owned(),
+                    tag: format!("session-done:{}", id.0),
+                    hash: format!("#/session/{}", id.0),
+                    category: crate::mobile::push::PushCategory::SessionDone,
+                    bot_id: None,
+                    session_id: Some(id.0),
+                    item_uid: None,
+                    ts,
+                });
+            }
+            control::AgentState::Exited if prev != control::AgentState::Exited => {
+                self.notify_web_push(crate::mobile::push::PushNotification {
+                    title: session_label,
+                    body: "Session exited".to_owned(),
+                    tag: format!("session-done:{}", id.0),
+                    hash: format!("#/session/{}", id.0),
+                    category: crate::mobile::push::PushCategory::SessionDone,
+                    bot_id: None,
+                    session_id: Some(id.0),
+                    item_uid: None,
+                    ts,
+                });
+            }
+            _ => {}
+        }
     }
 
     pub fn monitor_status(&self) {
@@ -1459,11 +1665,14 @@ impl Registry {
             // OWE-737: hook 클라이언트의 30ms 소켓 예산을 막지 않도록 ACK를 먼저 보낸 뒤 브랜치·제목 개명을 수행한다.
             let ack = s.write_all(&hook::ack());
             drop(s);
-            if let Some(id) = session {
+            if let Some((id, prev, next)) = session {
                 self.discover_hook_identity(id, &e);
                 self.maybe_rename_from_hook(id, &e.payload, e.id);
                 if let Some(bots) = self.bots_if_configured() {
                     bots.on_hook_event(self, id, &e);
+                }
+                if prev != next {
+                    self.maybe_notify_session_state_push(id, prev, next, true);
                 }
                 if status::is_turn_stop(&e.payload)
                     && let Some(dir) = self.state_dir()
@@ -2274,16 +2483,22 @@ impl Registry {
     }
 
     fn session_cwd(&self, id: SessionId) -> Option<PathBuf> {
-        let (pid, live, initial, tap) = {
+        let entry = {
             let st = lock(&self.state);
-            let e = st.sessions.get(&id)?;
-            let live =
-                !st.exited.contains_key(&id) && scope::session_of(e.pid, &st.roots) == Some(id);
-            (e.pid, live, e.cwd.clone(), e.session.tap())
+            st.sessions.get(&id).map(|e| {
+                let live =
+                    !st.exited.contains_key(&id) && scope::session_of(e.pid, &st.roots) == Some(id);
+                (e.pid, live, e.cwd.clone(), e.session.tap())
+            })
         };
-        self.resolve_session_cwd(id, pid, live, initial, &tap, |dir| {
-            krill_proto::os::canonicalize(&dir).unwrap_or(dir)
-        })
+        if let Some((pid, live, initial, tap)) = entry {
+            return self.resolve_session_cwd(id, pid, live, initial, &tap, |dir| {
+                krill_proto::os::canonicalize(&dir).unwrap_or(dir)
+            });
+        }
+        self.bots_if_configured()
+            .and_then(|bots| bots.session_cwd(id))
+            .map(PathBuf::from)
     }
 
     fn resolve_session_cwd(
@@ -3461,9 +3676,21 @@ impl Registry {
         &self,
         peer: &Peer,
         old: SessionId,
+        c: Create,
+        allow_exited_agent_pty: bool,
+        initial_prompt: Option<&str>,
+    ) -> Result<Reply, Failure> {
+        self.resume_inner_with_claim(peer, old, c, allow_exited_agent_pty, initial_prompt, None)
+    }
+
+    fn resume_inner_with_claim(
+        &self,
+        peer: &Peer,
+        old: SessionId,
         mut c: Create,
         allow_exited_agent_pty: bool,
         initial_prompt: Option<&str>,
+        existing_claim: Option<ResumeClaim<'_>>,
     ) -> Result<Reply, Failure> {
         if !peer.authorize("resume", old, &self.audit) {
             return Err(Failure::Denied);
@@ -3496,7 +3723,10 @@ impl Registry {
         }
         // 같은 세션의 동시 재개는 먼저 잡은 쪽만 진행한다. 두 창이 동시에 눌러도
         // `claude --resume`이 두 번 뜨지 않는다(K-25).
-        let _claim = self.claim_resume(old).ok_or(Failure::BadRequest)?;
+        let _claim = match existing_claim {
+            Some(claim) => claim,
+            None => self.claim_resume(old).ok_or(Failure::BadRequest)?,
+        };
         if lock(&self.state).unregistered_kept.contains(&old) {
             return Err(Failure::BadRequest);
         }
@@ -3507,9 +3737,53 @@ impl Registry {
         if replacing_exited_agent_pty && !self.is_agent_exited(old) {
             return Err(Failure::BadRequest);
         }
-        let holder = self.holder.as_ref().ok_or(Failure::NoHolder)?;
         let stored = self.agents.stored(old).map_err(|e| os(&e))?;
         let state = self.state_dir();
+        let bots_mgr = if let Some(existing) = self.bots_if_initialized() {
+            Some(Arc::clone(existing))
+        } else if stored
+            .as_ref()
+            .is_some_and(|s| s.bot_instructions.is_some())
+            || state.as_deref().is_some_and(|d| {
+                let bots_dir = d.join("bots");
+                bots_dir.join("runtime-bindings.json").is_file()
+                    || bots_dir.join("bot-chats.db").is_file()
+            })
+        {
+            self.bots().ok().cloned()
+        } else {
+            None
+        };
+        // Guard against cold desktop startup (or stale clients) calling raw `Request::Resume`
+        // with `Program::Login` on a journal-owned `AtRest`/`Structured` bot session ID, which
+        // would otherwise spawn a bare login shell and overwrite the bot tab's `SessionId`.
+        if let Some(ref bots) = bots_mgr {
+            if bots.is_journal_or_structured_session(old) {
+                tracing::warn!(
+                    session = old.0,
+                    "refusing Request::Resume for active journal-owned AtRest/Structured bot session"
+                );
+                return Err(Failure::BadRequest);
+            }
+            if stored.is_none()
+                && matches!(c.program, Program::Login)
+                && bots
+                    .journal()
+                    .get_session(old)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|rec| {
+                        rec.lifecycle != krill_proto::bots::BotSessionLifecycle::Closed
+                    })
+            {
+                tracing::warn!(
+                    session = old.0,
+                    "refusing bare Login Request::Resume for active journal-owned bot session"
+                );
+                return Err(Failure::BadRequest);
+            }
+        }
+        let holder = self.holder.as_ref().ok_or(Failure::NoHolder)?;
         let fallback_sid = state
             .as_deref()
             .and_then(|d| crate::agent::claude::session_id(d, old));
@@ -3526,19 +3800,6 @@ impl Registry {
         let cwd_path = {
             use krill_proto::os::ffi::OsStrExt as _;
             PathBuf::from(std::ffi::OsStr::from_bytes(&c.cwd))
-        };
-        let bots_mgr = if let Some(existing) = self.bots_if_initialized() {
-            Some(Arc::clone(existing))
-        } else if stored
-            .as_ref()
-            .is_some_and(|s| s.bot_instructions.is_some())
-            || state
-                .as_deref()
-                .is_some_and(|d| d.join("bots").join("runtime-bindings.json").is_file())
-        {
-            self.bots().ok().cloned()
-        } else {
-            None
         };
         let mut bot_launch = if let Some(ref bots) = bots_mgr {
             bots.ensure_runtime_rehydrated(self);
@@ -4647,7 +4908,11 @@ impl Registry {
     }
 
     /// 소켓으로 온 hook 이벤트. 세션 후손이 보냈으면 그 세션만, 외부에서 왔으면 `ppid` 계보의 세션.
-    fn on_hook(&self, peer: &Peer, e: &HookEvent) -> io::Result<Option<SessionId>> {
+    fn on_hook(
+        &self,
+        peer: &Peer,
+        e: &HookEvent,
+    ) -> io::Result<Option<(SessionId, control::AgentState, control::AgentState)>> {
         let _commit = lock(&self.hook_commit);
         let target = {
             let st = lock(&self.state);
@@ -4663,8 +4928,10 @@ impl Registry {
             })
         };
         if let Some((id, cwd, tap)) = target {
+            let prev = self.status.get(id).state;
             if self.apply_agent_hook(id, e, Some(&cwd), Some(&tap))? {
-                Ok(Some(id))
+                let next = self.status.get(id).state;
+                Ok(Some((id, prev, next)))
             } else {
                 Ok(None)
             }
@@ -5082,14 +5349,20 @@ impl Registry {
     /// holder를 잃은 뒤에는 [`crate::rejoin`]의 종료 감시가 부른다.
     pub(crate) fn on_exited(&self, id: SessionId, status: i32) {
         let commit = lock(&self.hook_commit);
-        let closing = {
+        let (closing, restarting) = {
             let mut st = lock(&self.state);
             st.exited.insert(id, status);
-            st.closing.contains(&id)
+            (st.closing.contains(&id), st.restarting.contains(&id))
         };
+        let prev_state = self.status.get(id).state;
         self.status.exited(id);
         drop(commit);
         self.codex_servers.unregister_session(id);
+        if restarting {
+            // Keep `old`'s stored agent metadata, bot runtime binding, scrollback, and chat log
+            // intact until `restart_live_bot_session` runs `resume_inner_with_claim` and rebinds.
+            return;
+        }
         self.cascade_parent_end(id);
         if !closing {
             self.prune_ended_pending_account_handoff(id);
@@ -5098,6 +5371,14 @@ impl Registry {
             // finalize/fail any in-flight bot turn so group/connector/cron state never hangs.
             if let Some(bots) = self.bots_if_configured() {
                 bots.on_session_exited(self, id, Some(status));
+            }
+            if prev_state != control::AgentState::Exited {
+                self.maybe_notify_session_state_push(
+                    id,
+                    prev_state,
+                    control::AgentState::Exited,
+                    false,
+                );
             }
             return;
         }
@@ -5149,6 +5430,7 @@ impl Registry {
         lock(&self.lineage).forget_session(id);
         lock(&self.orch_mail_notified_done).retain(|(sid, _, _), _| *sid != id.0);
         lock(&self.orch_mail_held_sessions).remove(&id);
+        lock(&self.last_push_state).remove(&id);
         self.clear_sleeping(id);
         self.forget_failed_account_handoff(id, ids_durable);
         // D-15: Release global `hook_commit` before bot cleanup runs disk writes and bot mutexes,
@@ -5585,7 +5867,17 @@ impl Registry {
     }
 
     pub(crate) fn mobile_session_cwd(&self, id: SessionId) -> io::Result<PathBuf> {
-        if !lock(&self.state).sessions.contains_key(&id) {
+        let has_pty = lock(&self.state).sessions.contains_key(&id);
+        if !has_pty {
+            if let Some(dir) = self
+                .bots_if_configured()
+                .and_then(|bots| bots.session_cwd(id))
+                .filter(|p| !p.trim().is_empty())
+            {
+                let path = PathBuf::from(dir);
+                lock(&self.sidebar).record_directory(id, path.clone());
+                return Ok(path);
+            }
             return Err(io::Error::new(io::ErrorKind::NotFound, "Session not found"));
         }
         let path = self
@@ -5597,35 +5889,45 @@ impl Registry {
     }
 
     pub(crate) fn mobile_session_status(&self, id: SessionId) -> Option<control::AgentStatus> {
-        let (tap, exited, root, wrapped) = {
+        let entry = {
             let st = lock(&self.state);
-            let e = st.sessions.get(&id)?;
-            let tap = e.session.tap();
-            let exited = st.exited.contains_key(&id) || tap.pulse().closed;
-            (tap, exited, e.pid, e.wrapped)
+            st.sessions.get(&id).map(|e| {
+                let tap = e.session.tap();
+                let exited = st.exited.contains_key(&id) || tap.pulse().closed;
+                (tap, exited, e.pid, e.wrapped)
+            })
         };
-        Some(self.resolve_session_status(id, root, exited, &tap, wrapped))
+        if let Some((tap, exited, root, wrapped)) = entry {
+            return Some(self.resolve_session_status(id, root, exited, &tap, wrapped));
+        }
+        self.bots_if_configured()
+            .and_then(|bots| bots.structured_or_at_rest_agent_status(id))
     }
 
     pub(crate) fn mobile_session_status_nonblocking(
         &self,
         id: SessionId,
     ) -> Option<control::AgentStatus> {
-        let (tap, exited, root, wrapped) = {
+        let entry = {
             let st = lock(&self.state);
-            let e = st.sessions.get(&id)?;
-            let tap = e.session.tap();
-            let exited = st.exited.contains_key(&id) || tap.pulse().closed;
-            (tap, exited, e.pid, e.wrapped)
+            st.sessions.get(&id).map(|e| {
+                let tap = e.session.tap();
+                let exited = st.exited.contains_key(&id) || tap.pulse().closed;
+                (tap, exited, e.pid, e.wrapped)
+            })
         };
-        Some(self.resolve_session_status_inner(
-            id,
-            root,
-            exited,
-            &tap,
-            wrapped,
-            AgyLookup::Nonblocking(None),
-        ))
+        if let Some((tap, exited, root, wrapped)) = entry {
+            return Some(self.resolve_session_status_inner(
+                id,
+                root,
+                exited,
+                &tap,
+                wrapped,
+                AgyLookup::Nonblocking(None),
+            ));
+        }
+        self.bots_if_configured()
+            .and_then(|bots| bots.structured_or_at_rest_agent_status(id))
     }
 
     /// An existing live tap only; mobile model control must never spawn/resume a replacement.
@@ -5647,7 +5949,11 @@ impl Registry {
     }
 
     pub(crate) fn agent_working(&self, id: SessionId) -> bool {
-        self.status.get(id).state == control::AgentState::Working
+        if self.status.get(id).state == control::AgentState::Working {
+            return true;
+        }
+        self.bots_if_configured()
+            .is_some_and(|bots| bots.is_structured_session_working(id))
     }
 
     pub(crate) fn is_agent_exited(&self, id: SessionId) -> bool {
@@ -5691,6 +5997,16 @@ impl Registry {
     /// 에이전트별 인터럽트 시퀀스(TUI 코딩 에이전트는 단일 `Esc` `\x1b`, 일반 셸은 `Ctrl+C` `\x03`)를
     /// 기록한다(OWE-1349). 이미 턴이 끝났으면 PTY에 아무것도 쓰지 않는다.
     pub(crate) fn mobile_interrupt(&self, id: SessionId) -> io::Result<bool> {
+        if let Some(bots) = self.bots_if_configured()
+            && let Some(driver) = bots.structured().driver(id)
+        {
+            if !bots.is_structured_session_working(id) {
+                return Ok(false);
+            }
+            driver.interrupt()?;
+            crate::mobile::pwa_rpc::notify_chat_session(id.0);
+            return Ok(true);
+        }
         let (tap, root, wrapped) = {
             let st = lock(&self.state);
             let Some(entry) = st.sessions.get(&id) else {
@@ -5783,6 +6099,12 @@ impl Registry {
                             if reg.status.inferred(id, evidence, now_ns) {
                                 tap_watch.agent_done(now_ns);
                                 reg.on_inferred_turn_done(id);
+                                reg.maybe_notify_session_state_push(
+                                    id,
+                                    control::AgentState::Working,
+                                    control::AgentState::Done,
+                                    false,
+                                );
                             }
                             return;
                         }
@@ -5824,7 +6146,23 @@ impl Registry {
 
     /// Returns the stored agent profile name for `id` (fallback when live status has no agent yet).
     pub(crate) fn session_agent_profile(&self, id: SessionId) -> Option<String> {
-        self.agents.stored(id).ok().flatten().map(|s| s.profile)
+        self.agents
+            .stored(id)
+            .ok()
+            .flatten()
+            .map(|s| s.profile)
+            .or_else(|| {
+                self.bots_if_configured()
+                    .and_then(|bots| bots.journal().get_session(id).ok().flatten())
+                    .map(|rec| rec.provider)
+                    .filter(|p| !p.trim().is_empty())
+            })
+    }
+
+    /// Records a bot `/clear` boundary timestamp for `id` without discarding its journal history.
+    pub(crate) fn record_bot_chat_cleared(&self, id: SessionId) {
+        self.agents.clear_chat_binding(id, &[], &[]).ok();
+        crate::agent_history::vault::clear_live_agy_cache(id);
     }
 
     /// Clears a session's bound conversation identity so `/clear` resets the chat view
@@ -5886,6 +6224,52 @@ impl Registry {
         self.chat_poll_inner(id, offset, false)
     }
 
+    /// Serves a bounded replay range from `bot-chats.db` when `id` is a journal-backed structured
+    /// or at-rest bot session; returns `None` for non-journal sessions so callers use JSONL replay.
+    pub(crate) fn chat_poll_bounded_journal(
+        &self,
+        id: SessionId,
+        offset: u64,
+        end_offset: Option<u64>,
+    ) -> Option<krill_proto::agent_history::ChatPollSnapshot> {
+        let bots = self.bots_if_configured()?;
+        let rec = bots.journal().get_session(id).ok().flatten()?;
+        let has_journal_cursor = crate::bots::journal::is_journal_cursor(offset)
+            || end_offset.is_some_and(crate::bots::journal::is_journal_cursor);
+        if rec.engine_mode != krill_proto::bots::BotEngineMode::Structured
+            && rec.lifecycle != krill_proto::bots::BotSessionLifecycle::AtRest
+            && !has_journal_cursor
+        {
+            return None;
+        }
+        bots.journal()
+            .poll_items_bounded(id, offset, end_offset)
+            .ok()
+            .flatten()
+    }
+
+    /// Serves a reverse tail page from `bot-chats.db` when `id` is a journal-backed structured or
+    /// at-rest bot session; returns `None` for non-journal sessions so callers use JSONL paging.
+    pub(crate) fn chat_latest_page_journal(
+        &self,
+        id: SessionId,
+        before_seq: Option<u64>,
+    ) -> Option<(krill_proto::agent_history::ChatPollSnapshot, u64)> {
+        let bots = self.bots_if_configured()?;
+        let rec = bots.journal().get_session(id).ok().flatten()?;
+        let has_journal_cursor = before_seq.is_some_and(crate::bots::journal::is_journal_cursor);
+        if rec.engine_mode != krill_proto::bots::BotEngineMode::Structured
+            && rec.lifecycle != krill_proto::bots::BotSessionLifecycle::AtRest
+            && !has_journal_cursor
+        {
+            return None;
+        }
+        bots.journal()
+            .latest_items_page(id, before_seq)
+            .ok()
+            .flatten()
+    }
+
     fn chat_poll_inner(
         &self,
         id: SessionId,
@@ -5893,6 +6277,31 @@ impl Registry {
         resolve_only: bool,
     ) -> krill_proto::agent_history::ChatPollSnapshot {
         use krill_proto::os::ffi::OsStrExt as _;
+        let journal_rec = self
+            .bots_if_configured()
+            .and_then(|bots| bots.journal().get_session(id).ok().flatten());
+        if let Some(ref rec) = journal_rec
+            && (rec.engine_mode == krill_proto::bots::BotEngineMode::Structured
+                || rec.lifecycle == krill_proto::bots::BotSessionLifecycle::AtRest)
+            && let Some(bots) = self.bots_if_configured()
+        {
+            if resolve_only {
+                let db_path = bots.journal().db_path().to_string_lossy().into_owned();
+                return krill_proto::agent_history::ChatPollSnapshot {
+                    agent: rec.provider.clone(),
+                    session_id: crate::bots::journal::synthetic_journal_session_id(id),
+                    transcript_path: db_path,
+                    next_offset: 0,
+                    reset: false,
+                    bound: true,
+                    items: Vec::new(),
+                    context_usage: rec.context_usage.clone(),
+                };
+            }
+            if let Ok(Some(snap)) = bots.journal().poll_items(id, offset) {
+                return snap;
+            }
+        }
         let (root_pid, raw_fg, exited) = {
             let st = lock(&self.state);
             if let Some(e) = st.sessions.get(&id) {
@@ -5941,7 +6350,8 @@ impl Registry {
         let stored_is_fallback = stored
             .as_ref()
             .is_some_and(|s| self.agents.is_fallback_binding(id, s.session_id.as_deref()));
-        let mut effective_offset = offset;
+        let from_journal_cursor = crate::bots::journal::is_journal_cursor(offset);
+        let mut effective_offset = if from_journal_cursor { 0 } else { offset };
         let mut repaired_agy_hijack = false;
         if provider == Some(krill_proto::usage::ProviderKind::Antigravity)
             && !exited
@@ -6046,12 +6456,18 @@ impl Registry {
                     .is_some_and(|s| s.session_id.is_none() && s.transcript_path.is_none())
                 && !crate::sys::open_vnode_paths(root_pid).is_empty()
             {
+                let explicit_clear =
+                    !resolve_only && offset > 0 && cleared.effective_cleared_at_ms().is_some();
                 return krill_proto::agent_history::ChatPollSnapshot {
                     agent: "agy".to_owned(),
                     session_id: String::new(),
                     transcript_path: String::new(),
-                    next_offset: 0,
-                    reset: !resolve_only && offset > 0,
+                    next_offset: if resolve_only || explicit_clear {
+                        0
+                    } else {
+                        offset
+                    },
+                    reset: explicit_clear,
                     bound: false,
                     items: Vec::new(),
                     context_usage: None,
@@ -6095,8 +6511,23 @@ impl Registry {
                 &claimed,
             )
         };
-        if repaired_agy_hijack && !resolve_only && offset > 0 {
+        if (repaired_agy_hijack || (from_journal_cursor && snapshot.bound))
+            && !resolve_only
+            && offset > 0
+        {
             snapshot.reset = true;
+        }
+        if !snapshot.bound
+            && !resolve_only
+            && offset > 0
+            && !from_journal_cursor
+            && cleared.effective_cleared_at_ms().is_some()
+            && stored
+                .as_ref()
+                .is_none_or(|s| s.session_id.is_none() && s.transcript_path.is_none())
+        {
+            snapshot.reset = true;
+            snapshot.next_offset = 0;
         }
         if let Some((path, sid)) = resolved {
             let stored_is_fallback = self
@@ -6153,6 +6584,34 @@ impl Registry {
                 );
             }
         }
+        if !snapshot.bound
+            && snapshot.items.is_empty()
+            && journal_rec.is_some()
+            && let Some(bots) = self.bots_if_configured()
+        {
+            if resolve_only && let Some(ref rec) = journal_rec {
+                let db_path = bots.journal().db_path().to_string_lossy().into_owned();
+                return krill_proto::agent_history::ChatPollSnapshot {
+                    agent: rec.provider.clone(),
+                    session_id: crate::bots::journal::synthetic_journal_session_id(id),
+                    transcript_path: db_path,
+                    next_offset: 0,
+                    reset: false,
+                    bound: true,
+                    items: Vec::new(),
+                    context_usage: rec.context_usage.clone(),
+                };
+            }
+            // Only fall back to the SQLite journal when the caller has not already switched to
+            // a native file byte offset; otherwise a transient native file miss would feed a byte
+            // offset into `bot-chats.db` and spuriously trigger a journal reset.
+            if !resolve_only
+                && (offset == 0 || from_journal_cursor)
+                && let Ok(Some(journal_snap)) = bots.journal().poll_items(id, offset)
+            {
+                return journal_snap;
+            }
+        }
         snapshot
     }
 
@@ -6173,6 +6632,18 @@ impl Registry {
     }
 
     fn deliver_input_to_tap_inner(
+        tap: &Tap,
+        bytes: &[u8],
+        submit: bool,
+        expected_last_input_ns: Option<u64>,
+    ) -> io::Result<bool> {
+        let _composer_turn = submit.then(|| tap.lock_composer_turn());
+        Self::deliver_input_to_tap_under_turn(tap, bytes, submit, expected_last_input_ns)
+    }
+
+    /// Inner delivery helper for callers (such as [`prompt_delivery::deliver_and_confirm_submit`])
+    /// that already hold [`Tap::lock_composer_turn`] across pre-paste checks and post-submit confirm.
+    pub(crate) fn deliver_input_to_tap_under_turn(
         tap: &Tap,
         bytes: &[u8],
         submit: bool,
@@ -6401,7 +6872,45 @@ impl Registry {
         if bytes.len() > 256 * 1024 {
             return Err(Failure::BadRequest);
         }
-        let tap = self.tap(peer, session).ok_or(Failure::NoSession)?;
+        let Some(tap) = self.tap(peer, session) else {
+            // v0.5.20: At-rest and Structured bot sessions have no PTY tap; route submitted
+            // prompts directly into `BotsManager`'s lazy-wake + structured dispatch pipeline.
+            if peer.scope.full()
+                && submit
+                && let Ok(text) = std::str::from_utf8(bytes)
+                && !text.trim().is_empty()
+                && let Some(bots) = self.bots_if_configured()
+                && let Some(bot_id) = bots.bot_id_for_session_in(self, session)
+                && bots.is_journal_or_structured_session(session)
+            {
+                bots.deliver_or_resume_owner_prompt_in(self, &bot_id, session, text)
+                    .map_err(|err| {
+                        tracing::warn!(
+                            session = session.0,
+                            bot_id = %bot_id,
+                            refusal = ?err.refusal().map(|r| r.code),
+                            "structured bot prompt delivery failed in SendInput"
+                        );
+                        match err {
+                            crate::bots::runtime::BotStartError::Refused(_) => Failure::Denied,
+                            crate::bots::runtime::BotStartError::Other(_) => Failure::Os(libc::EIO),
+                        }
+                    })?;
+                self.acknowledge_retained_handoff(session);
+                self.voice().observe_prompt(
+                    krill_proto::voice::VoiceTargetKind::Session,
+                    &session.0.to_string(),
+                    text,
+                    self.session_cwd(session),
+                );
+                if let Some(dir) = self.state_dir() {
+                    krill_proto::git::record_session_prompt(&dir, session, text, status::now_ns())
+                        .ok();
+                }
+                return Ok(Reply::InputSent);
+            }
+            return Err(Failure::NoSession);
+        };
         if wait_submit {
             let idle_deadline = Instant::now() + Duration::from_millis(2500);
             while Instant::now() < idle_deadline {
@@ -6915,9 +7424,204 @@ impl Registry {
         lock(&self.state).sessions.get(&id).map(|e| e.session.tap())
     }
 
-    /// Returns the OS root PID for `id`, if registered in `Registry`.
+    /// Returns the OS root PID for `id`, if registered in `Registry` or running a structured driver.
     pub(crate) fn session_pid(&self, id: SessionId) -> Option<u32> {
-        lock(&self.state).sessions.get(&id).map(|e| e.pid)
+        lock(&self.state)
+            .sessions
+            .get(&id)
+            .map(|e| e.pid)
+            .or_else(|| {
+                self.bots_if_configured()
+                    .and_then(|bots| bots.structured().driver(id))
+                    .map(|drv| drv.pid())
+            })
+    }
+
+    /// Reserves a durable [`SessionId`] for a new `AtRest` or `Structured` bot session without
+    /// spawning a PTY yet (falling back to a process-local monotonic ID when no `state_dir` is set).
+    pub(crate) fn reserve_bot_session_id(&self) -> io::Result<SessionId> {
+        static EPHEMERAL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        match self.reserve_session_id(None) {
+            Ok(id) => Ok(id),
+            Err(_) if self.dir.is_none() => {
+                let live_floor = lock(&self.state)
+                    .sessions
+                    .keys()
+                    .map(|id| id.0)
+                    .max()
+                    .unwrap_or(0);
+                let next = EPHEMERAL_ID
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    .max(live_floor.saturating_add(1));
+                Ok(SessionId(next))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Resolves the active isolated account home directory (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`)
+    /// for `agent_id`, matching [`crate::agent::launch_selected_in_with_bot_mcp`].
+    pub(crate) fn resolve_bot_account_home(&self, agent_id: &str) -> Option<PathBuf> {
+        let canon = krill_proto::agent::canonical_id(agent_id);
+        let state = self.state_dir();
+        let home = crate::usage::accounts::default_home();
+        if let Some((_, active)) =
+            crate::usage::accounts::active_account_info(&home, state.as_deref(), canon)
+            && !active.profile_dir.trim().is_empty()
+        {
+            return Some(PathBuf::from(active.profile_dir));
+        }
+        let env_key = match canon {
+            "claude" => "CLAUDE_CONFIG_DIR",
+            "codex" => "CODEX_HOME",
+            "agy" => "ANTIGRAVITY_CLI_HOME",
+            "opencode" | "opencode2" => "OPENCODE_CONFIG_DIR",
+            "pi" | "omp" => "PI_CODING_AGENT_DIR",
+            _ => return None,
+        };
+        let agents = self.agents.agents().ok()?;
+        let (_, profile) = agents.resolve(agent_id)?;
+        profile
+            .env
+            .get(env_key)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    }
+
+    /// Validates `agent_id` and resolves its executable path for structured driver launch.
+    pub(crate) fn resolve_bot_cli_for_structured(
+        &self,
+        agent_id: &str,
+    ) -> Result<Option<PathBuf>, crate::bots::runtime::BotStartError> {
+        use crate::bots::runtime::BotStartError;
+        use krill_proto::bots::BotSessionRefusal;
+        let agents = self
+            .agents
+            .agents()
+            .map_err(|_| BotStartError::Other("failed to load agent profiles".to_owned()))?;
+        let (canonical, profile) = agents
+            .resolve(agent_id)
+            .ok_or_else(|| BotStartError::Refused(BotSessionRefusal::unknown_agent(agent_id)))?;
+        if let Some(program) = profile.program() {
+            let exe = resolve_bot_cli_executable(program, &profile.env).ok_or_else(|| {
+                BotStartError::Refused(BotSessionRefusal::cli_not_installed(canonical))
+            })?;
+            return Ok(Some(exe));
+        }
+        Ok(None)
+    }
+
+    /// Gracefully terminates a live bot PTY session WITHOUT marking `id` closed so the exact
+    /// same `SessionId` can transition to `AtRest` (e.g. `/clear` or in-place provider switch).
+    pub(crate) fn kill_bot_session_keep_id(&self, id: SessionId) {
+        const HOLDER_EBUSY_ERRNO: i32 = 16;
+        let (had_session, is_live) = {
+            let st = lock(&self.state);
+            let had = st.sessions.contains_key(&id);
+            let live = had && !st.exited.contains_key(&id);
+            (had, live)
+        };
+        if let Some(holder) = self.holder.as_ref() {
+            if is_live {
+                {
+                    let mut st = lock(&self.state);
+                    st.restarting.insert(id);
+                    st.closing.insert(id);
+                }
+                self.cancel_queued_account_switch(id);
+                let end = |req| {
+                    if holder.version() >= TERMINATE_SINCE {
+                        ToHolder::Terminate { req, id }
+                    } else {
+                        ToHolder::Kill {
+                            req,
+                            id,
+                            signal: SIGHUP,
+                        }
+                    }
+                };
+                holder.request(end).ok();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < deadline {
+                    let done = {
+                        let st = lock(&self.state);
+                        !st.sessions.contains_key(&id) || st.exited.contains_key(&id)
+                    };
+                    if done {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let still_alive = {
+                    let st = lock(&self.state);
+                    st.sessions.contains_key(&id) && !st.exited.contains_key(&id)
+                };
+                if still_alive {
+                    holder
+                        .request(|req| ToHolder::Kill {
+                            req,
+                            id,
+                            signal: SIGKILL,
+                        })
+                        .ok();
+                    let kill_deadline = Instant::now() + Duration::from_secs(1);
+                    while Instant::now() < kill_deadline {
+                        let done = {
+                            let st = lock(&self.state);
+                            !st.sessions.contains_key(&id) || st.exited.contains_key(&id)
+                        };
+                        if done {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }
+            // Because `st.restarting` (or natural non-closing exit) suppressed `on_exited`'s
+            // `ToHolder::Release`, we MUST explicitly release the `krill-holder` slot after exit
+            // confirmation and BEFORE clearing `st.restarting` / `st.sessions`, otherwise any
+            // later `ToHolder::Spawn { id }` on this kept `SessionId` fails with `EEXIST (17)`.
+            if had_session {
+                let release_deadline = Instant::now() + Duration::from_millis(500);
+                loop {
+                    match holder.request(|req| ToHolder::Release { req, id }) {
+                        Ok((FromHolder::Failed { errno, .. }, _))
+                            if errno == HOLDER_EBUSY_ERRNO && Instant::now() < release_deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        Ok((FromHolder::Failed { errno, .. }, _)) if errno != libc::ESRCH => {
+                            tracing::warn!(
+                                session = id.0,
+                                errno,
+                                "failed to release krill-holder slot after kill_bot_session_keep_id"
+                            );
+                            break;
+                        }
+                        Ok(_) => break,
+                        Err(err) => {
+                            tracing::warn!(
+                                session = id.0,
+                                kind = ?err.kind(),
+                                "holder unavailable releasing slot after kill_bot_session_keep_id"
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let mut st = lock(&self.state);
+        if st.sessions.remove(&id).is_some() {
+            st.roots.remove(id);
+        }
+        st.exited.remove(&id);
+        st.closing.remove(&id);
+        st.restarting.remove(&id);
+        drop(st);
+        self.status.remove(id);
     }
 
     /// Resumes a dormant bot session through the full [`Self::resume`] path (`DAEMON-10`).
@@ -6948,6 +7652,166 @@ impl Registry {
             Ok(Reply::Resumed { session, pid }) => Ok((session, pid)),
             Ok(other) => Err(format!("unexpected resume reply: {other:?}")),
             Err(fail) => Err(format!("failed to resume bot session {}: {fail:?}", old.0)),
+        }
+    }
+
+    /// Gracefully terminates a live bot session (waiting for it to flush its JSONL transcript and
+    /// release writer locks while preserving stored agent metadata and bot bindings), then
+    /// relaunches via `resume_inner_with_claim` so the bot picks up its latest config (`model`,
+    /// `effort`, `permission_mode`, `SOUL.md`, `MEMORY.md`, MCP config, fresh grant token) while
+    /// preserving conversation history (`--resume`), scrollback, chat log, and external bindings.
+    pub(crate) fn restart_live_bot_session(
+        &self,
+        old: SessionId,
+    ) -> Result<(SessionId, u32), String> {
+        struct RestartGuard<'a> {
+            state: &'a Mutex<State>,
+            id: SessionId,
+            inserted_closing: bool,
+        }
+        impl Drop for RestartGuard<'_> {
+            fn drop(&mut self) {
+                let mut st = lock(self.state);
+                st.restarting.remove(&self.id);
+                if self.inserted_closing && st.sessions.contains_key(&self.id) {
+                    st.closing.remove(&self.id);
+                }
+            }
+        }
+
+        let peer = Peer {
+            pid: None,
+            scope: Scope::Full,
+        };
+        let size = self
+            .session_tap(old)
+            .and_then(|tap| tap.size().ok())
+            .unwrap_or(WinSize {
+                cols: 120,
+                rows: 40,
+            });
+        let create = Create {
+            program: Program::Login,
+            cwd: Vec::new(),
+            cols: size.cols,
+            rows: size.rows,
+            account: None,
+        };
+        if self.is_closed(old) {
+            return Err(format!("bot session {} is already closed", old.0));
+        }
+        {
+            let st = lock(&self.state);
+            if st.resumed.contains(&old) {
+                return Err(format!("bot session {} was already restarted", old.0));
+            }
+            if st.unregistered_kept.contains(&old) {
+                return Err(format!("bot session {} is unavailable for restart", old.0));
+            }
+        }
+        let claim = self
+            .claim_resume(old)
+            .ok_or_else(|| format!("bot session {} is already restarting", old.0))?;
+        if self.is_closed(old) || lock(&self.state).resumed.contains(&old) {
+            return Err(format!("bot session {} is no longer restartable", old.0));
+        }
+
+        let is_live = {
+            let st = lock(&self.state);
+            st.sessions.contains_key(&old) && !st.exited.contains_key(&old)
+        };
+        let _restart_guard = if is_live {
+            let holder = self
+                .holder
+                .as_ref()
+                .ok_or_else(|| "no holder available".to_owned())?;
+            let inserted_closing = {
+                let mut st = lock(&self.state);
+                st.restarting.insert(old);
+                st.closing.insert(old)
+            };
+            let guard = RestartGuard {
+                state: &self.state,
+                id: old,
+                inserted_closing,
+            };
+            self.cancel_queued_account_switch(old);
+            let end = |req| {
+                if holder.version() >= TERMINATE_SINCE {
+                    ToHolder::Terminate { req, id: old }
+                } else {
+                    ToHolder::Kill {
+                        req,
+                        id: old,
+                        signal: SIGHUP,
+                    }
+                }
+            };
+            let mut already_exited = false;
+            match holder.request(end) {
+                Ok((FromHolder::Done { .. }, _)) => {}
+                Ok((FromHolder::Failed { errno, .. }, _)) if errno == libc::ESRCH => {
+                    already_exited = true;
+                }
+                Ok((FromHolder::Failed { errno, .. }, _)) => {
+                    return Err(format!(
+                        "failed to terminate bot session {} (errno {errno})",
+                        old.0
+                    ));
+                }
+                Ok(_) => {
+                    return Err(format!(
+                        "unexpected holder reply terminating bot session {}",
+                        old.0
+                    ));
+                }
+                Err(_) => return Err("no holder available".to_owned()),
+            }
+            if !already_exited {
+                let wait_until = |budget: Duration| {
+                    let deadline = Instant::now() + budget;
+                    while Instant::now() < deadline {
+                        let exited = {
+                            let st = lock(&self.state);
+                            !st.sessions.contains_key(&old) || st.exited.contains_key(&old)
+                        };
+                        if exited {
+                            return true;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    let st = lock(&self.state);
+                    !st.sessions.contains_key(&old) || st.exited.contains_key(&old)
+                };
+                if !wait_until(BOT_RESTART_TERMINATE_WAIT) {
+                    tracing::warn!(
+                        session = old.0,
+                        "bot session did not exit after graceful terminate; escalating to SIGKILL"
+                    );
+                    holder
+                        .request(|req| ToHolder::Kill {
+                            req,
+                            id: old,
+                            signal: SIGKILL,
+                        })
+                        .ok();
+                    if !wait_until(BOT_RESTART_FORCE_KILL_WAIT) {
+                        return Err(format!(
+                            "timed out waiting for bot session {} to exit before restart",
+                            old.0
+                        ));
+                    }
+                }
+            }
+            Some(guard)
+        } else {
+            None
+        };
+
+        match self.resume_inner_with_claim(&peer, old, create, true, None, Some(claim)) {
+            Ok(Reply::Resumed { session, pid }) => Ok((session, pid)),
+            Ok(other) => Err(format!("unexpected restart reply: {other:?}")),
+            Err(fail) => Err(format!("failed to restart bot session {}: {fail:?}", old.0)),
         }
     }
 
@@ -7075,6 +7939,24 @@ impl Registry {
     /// fallback shell (`AgentState::Exited`).
     pub(crate) fn is_bot_session_live(&self, id: SessionId) -> bool {
         self.is_session_live(id) && !self.is_agent_exited(id)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn remember_agent_for_test(
+        &self,
+        id: SessionId,
+        launch: &control::AgentLaunch,
+        agent_session_id: Option<String>,
+        cwd: &Path,
+    ) -> io::Result<()> {
+        use krill_proto::os::ffi::OsStrExt as _;
+        self.agents.remember_session(
+            id,
+            launch,
+            agent_session_id,
+            cwd.as_os_str().as_bytes().to_vec(),
+            None,
+        )
     }
 
     #[cfg(all(test, unix))]
@@ -7316,6 +8198,28 @@ impl Registry {
         extra_env: Vec<(Vec<u8>, Vec<u8>)>,
         bot_mcp: Option<&crate::agent::BotMcpLaunchConfig>,
     ) -> Result<(SessionId, u32, bool), crate::bots::runtime::BotStartError> {
+        self.spawn_bot_agent_session_with_id(
+            None, agent_id, model, effort, permission, cwd, extra_env, bot_mcp, None, None,
+        )
+    }
+
+    /// Launches (or resumes via `--resume` / `codex resume`) a bot agent PTY session via
+    /// `holder::Spawn`, optionally reusing an already-reserved `SessionId` (for `TakeoverBotTerminal`
+    /// and lazy-wake of `AtRest` PTY-fallback bot sessions).
+    #[expect(clippy::too_many_arguments, reason = "bot agent spawn configuration")]
+    pub(crate) fn spawn_bot_agent_session_with_id(
+        &self,
+        reserved_session: Option<SessionId>,
+        agent_id: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+        permission: krill_proto::agent::Permission,
+        cwd: &Path,
+        extra_env: Vec<(Vec<u8>, Vec<u8>)>,
+        bot_mcp: Option<&crate::agent::BotMcpLaunchConfig>,
+        resume_native_id: Option<&str>,
+        account_home_override: Option<&Path>,
+    ) -> Result<(SessionId, u32, bool), crate::bots::runtime::BotStartError> {
         use crate::bots::runtime::BotStartError;
         use krill_proto::bots::BotSessionRefusal;
         use krill_proto::os::ffi::OsStrExt as _;
@@ -7366,26 +8270,74 @@ impl Registry {
                 )));
             }
         }
-        let session = self
-            .reserve_session_id(None)
-            .map_err(|err| BotStartError::Other(format!("failed to reserve session id: {err}")))?;
+        let session = match reserved_session {
+            Some(id) => id,
+            None => self.reserve_session_id(None).map_err(|err| {
+                BotStartError::Other(format!("failed to reserve session id: {err}"))
+            })?,
+        };
         let state = self.state_dir();
         let mut cwd_bytes = cwd.as_os_str().as_bytes().to_vec();
         sanitize_spawn_cwd(&mut cwd_bytes);
 
-        let (mut launch, session_id, account) = crate::agent::launch_selected_in_with_bot_mcp(
-            &profile,
-            permission,
-            session,
-            state.as_deref(),
-            None,
-            Some(cwd),
-            bot_mcp,
-        )
-        .map_err(|err| {
-            self.discard_settings(session);
-            BotStartError::Refused(BotSessionRefusal::spawn_failed(canonical, err.to_string()))
-        })?;
+        let trimmed_resume = resume_native_id.map(str::trim).filter(|s| !s.is_empty());
+        let can_resume_native = match (canonical, trimmed_resume) {
+            ("claude", Some(uuid)) => {
+                let cfg_dir = crate::bots::structured::claude::resolve_claude_config_dir(
+                    account_home_override,
+                );
+                cfg_dir.is_some_and(|dir| {
+                    crate::bots::structured::claude::probe_claude_transcript(&dir, cwd, uuid)
+                        .is_some()
+                })
+            }
+            (_, Some(_)) => true,
+            (_, None) => false,
+        };
+        let pinned_account = account_home_override
+            .filter(|p| !p.as_os_str().is_empty())
+            .and_then(|dir| {
+                let provider = krill_proto::usage::ProviderKind::parse(canonical)?;
+                Some(crate::agent::control::LaunchAccount {
+                    id: String::new(),
+                    env_key: provider.env_var().to_owned(),
+                    dir: dir.to_string_lossy().into_owned(),
+                })
+            });
+
+        let (mut launch, session_id, account) = if can_resume_native
+            && let Some(native_id) = trimmed_resume
+        {
+            crate::agent::resume_in_with_bot_mcp(
+                &profile,
+                permission,
+                session,
+                state.as_deref(),
+                Some(native_id),
+                pinned_account.as_ref(),
+                Some(cwd),
+                bot_mcp,
+                bot_mcp.and_then(|m| m.instructions.as_deref()),
+            )
+            .map_err(|err| {
+                self.discard_settings(session);
+                BotStartError::Refused(BotSessionRefusal::spawn_failed(canonical, err.to_string()))
+            })?
+        } else {
+            crate::agent::launch_selected_in_with_bot_mcp(
+                &profile,
+                permission,
+                session,
+                state.as_deref(),
+                None,
+                Some(cwd),
+                bot_mcp,
+            )
+            .map_err(|err| {
+                self.discard_settings(session);
+                BotStartError::Refused(BotSessionRefusal::spawn_failed(canonical, err.to_string()))
+            })?
+        };
         launch.env.extend(extra_env);
         if canonical == "agy"
             && account.as_ref().is_none_or(|a| a.dir.is_empty())
@@ -8301,327 +9253,6 @@ impl Registry {
         }
     }
 
-    fn current_unix_ms() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .and_then(|d| u64::try_from(d.as_millis()).ok())
-            .unwrap_or(0)
-    }
-
-    fn cap_inline_text(text: &str, max_chars: usize) -> String {
-        let mut out = String::new();
-        let mut prev_ws = false;
-        for ch in text.trim().chars() {
-            let ws = ch.is_whitespace();
-            if ws {
-                if !prev_ws && !out.is_empty() {
-                    out.push(' ');
-                }
-                prev_ws = true;
-                continue;
-            }
-            prev_ws = false;
-            if out.chars().count() >= max_chars {
-                out.push('…');
-                break;
-            }
-            out.push(ch);
-        }
-        out
-    }
-
-    fn worker_item_title(
-        task_title: Option<&str>,
-        dispatch: &krill_proto::orchestration::Dispatch,
-    ) -> String {
-        use crate::bots::title_sanitize::{
-            is_worker_role_preamble, strip_paths_and_worktree_tokens,
-        };
-        if let Some(title) = task_title.map(str::trim).filter(|t| !t.is_empty()) {
-            let clean = strip_paths_and_worktree_tokens(title);
-            let candidate = if clean.is_empty() {
-                title
-            } else {
-                clean.as_str()
-            };
-            return Self::cap_inline_text(candidate, 72);
-        }
-        let mut fallback_line: Option<String> = None;
-        for raw_line in dispatch.prompt.lines() {
-            let trimmed = raw_line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("```") {
-                continue;
-            }
-            // Split sentence clauses separated by ". " so role/path prefixes like
-            // "해솔 ERP 작업자. worktree /Users/... 실제 작업 내용" yield the actual task.
-            for clause in trimmed.split(". ") {
-                let cleaned = strip_paths_and_worktree_tokens(clause);
-                if cleaned.is_empty() {
-                    continue;
-                }
-                if is_worker_role_preamble(&cleaned) {
-                    if fallback_line.is_none() {
-                        fallback_line = Some(cleaned);
-                    }
-                    continue;
-                }
-                return Self::cap_inline_text(&cleaned, 72);
-            }
-        }
-        let worker = dispatch.worker_name.trim();
-        if !worker.is_empty() {
-            let humanized = worker.replace(['-', '_'], " ");
-            return Self::cap_inline_text(&humanized, 72);
-        }
-        if let Some(line) = fallback_line {
-            return Self::cap_inline_text(&line, 72);
-        }
-        format!("Worker {}", dispatch.id)
-    }
-
-    /// Keeps a bot's tracked `BotItem` in sync whenever a bot coordinator session dispatches a
-    /// background worker: reuses an already-linked or freshly created unlinked open item, or
-    /// auto-creates a `Working` item linked to `dispatch:<id>` so it shows live in chat.
-    fn sync_bot_item_on_worker_start(
-        &self,
-        coord_sid: Option<u64>,
-        dispatch: &krill_proto::orchestration::Dispatch,
-        task_title: Option<&str>,
-    ) {
-        use krill_proto::bots::{
-            BotItemActor, BotItemLink, BotItemStatus, CreateBotItemParams, FieldPatch,
-            UpdateBotItemParams,
-        };
-        let Some(coord_sid) = coord_sid else {
-            return;
-        };
-        let Some(bots) = self.bots_if_configured() else {
-            return;
-        };
-        let session_id = SessionId(coord_sid);
-        let Some(bot_id) = bots.bot_id_for_session_in(self, session_id) else {
-            return;
-        };
-        let now_ms = Self::current_unix_ms();
-        let actor = BotItemActor::Bot {
-            bot_id: bot_id.clone(),
-            session_id: Some(session_id),
-        };
-        let dispatch_link = BotItemLink::Dispatch(dispatch.id.clone());
-        if let Ok(Some(_)) = bots.items().find_item_by_link(&bot_id, &dispatch_link) {
-            return;
-        }
-        if let Some(retry_of) = dispatch.retry_of.as_deref()
-            && let Ok(Some(existing)) = bots
-                .items()
-                .find_item_by_link(&bot_id, &BotItemLink::Dispatch(retry_of.to_owned()))
-        {
-            if let Err(err) = bots
-                .items()
-                .add_link(&existing.uid, &dispatch_link, &actor, now_ms)
-            {
-                tracing::warn!(error = %err, "auto-link retry dispatch to bot item failed");
-            }
-            if existing.status != BotItemStatus::Working
-                && let Err(err) = bots.items().update_item(
-                    &UpdateBotItemParams {
-                        item_id: existing.uid,
-                        title: None,
-                        description: None,
-                        done_means: None,
-                        status: Some(BotItemStatus::Working),
-                        comment: None,
-                        decisions: Vec::new(),
-                        close_note: None,
-                        snoozed_until_ms: FieldPatch::Unchanged,
-                        waiting_reason: None,
-                    },
-                    &actor,
-                    now_ms,
-                )
-            {
-                tracing::warn!(error = %err, "auto-mark retried bot item working failed");
-            }
-            return;
-        }
-        // If the coordinator created an open unlinked item just seconds before calling
-        // `worker-start`, attach this dispatch to it instead of duplicating the deliverable.
-        if let Ok(open_items) = bots
-            .items()
-            .list_items(Some(&bot_id), None, false, true, now_ms)
-            && let Some(recent) = open_items.into_iter().find(|item| {
-                matches!(item.status, BotItemStatus::Planned | BotItemStatus::Working)
-                    && now_ms.saturating_sub(item.created_at_ms) <= 30_000
-                    && !item
-                        .links
-                        .iter()
-                        .any(|link| matches!(link, BotItemLink::Dispatch(_)))
-            })
-        {
-            if let Err(err) = bots
-                .items()
-                .add_link(&recent.uid, &dispatch_link, &actor, now_ms)
-            {
-                tracing::warn!(error = %err, "auto-link recent bot item to dispatch failed");
-            }
-            if recent.status != BotItemStatus::Working
-                && let Err(err) = bots.items().update_item(
-                    &UpdateBotItemParams {
-                        item_id: recent.uid,
-                        title: None,
-                        description: None,
-                        done_means: None,
-                        status: Some(BotItemStatus::Working),
-                        comment: None,
-                        decisions: Vec::new(),
-                        close_note: None,
-                        snoozed_until_ms: FieldPatch::Unchanged,
-                        waiting_reason: None,
-                    },
-                    &actor,
-                    now_ms,
-                )
-            {
-                tracing::warn!(error = %err, "auto-mark recent bot item working failed");
-            }
-            return;
-        }
-        let params = CreateBotItemParams {
-            bot_id: bot_id.clone(),
-            title: Self::worker_item_title(task_title, dispatch),
-            description: None,
-            done_means: None,
-            status: Some(BotItemStatus::Working),
-            links: vec![dispatch_link],
-            waiting_reason: None,
-        };
-        match bots.items().create_item(&params, &actor, now_ms) {
-            Ok(item) => {
-                if let Err(err) = bots
-                    .items()
-                    .record_session_and_group_provenance(&item.uid, session_id, None)
-                {
-                    tracing::warn!(error = %err, "record provenance for auto-created bot item failed");
-                }
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "auto-create bot item for worker dispatch failed");
-            }
-        }
-    }
-
-    /// Records a worker completion or launch failure as an activity comment on its linked
-    /// `BotItem` without auto-escalating to `NeedsYou`. The coordinator bot receives the
-    /// `worker_done` mail, verifies the outcome, summarizes it in the owner's language, and
-    /// either marks the item `Done` or opens a structured `--ask`/`--option` decision gate.
-    fn sync_bot_item_on_worker_outcome(
-        &self,
-        coord_sid: Option<u64>,
-        dispatch_id: &str,
-        worker_name: &str,
-        failed: bool,
-        summary: &str,
-    ) {
-        use krill_proto::bots::{
-            BotItemActor, BotItemLink, BotItemStatus, FieldPatch, UpdateBotItemParams,
-        };
-        let Some(coord_sid) = coord_sid else {
-            return;
-        };
-        let Some(bots) = self.bots_if_configured() else {
-            return;
-        };
-        let session_id = SessionId(coord_sid);
-        let Some(bot_id) = bots.bot_id_for_session_in(self, session_id) else {
-            return;
-        };
-        let link = BotItemLink::Dispatch(dispatch_id.to_owned());
-        let Ok(Some(item)) = bots.items().find_item_by_link(&bot_id, &link) else {
-            return;
-        };
-        if !matches!(
-            item.status,
-            BotItemStatus::Planned | BotItemStatus::Working | BotItemStatus::Waiting
-        ) {
-            return;
-        }
-        let clean_summary = Self::cap_inline_text(summary, 480);
-        let comment = if clean_summary.is_empty() {
-            let label = if failed { "failed" } else { "finished" };
-            format!("Worker '{worker_name}' {label}.")
-        } else if failed {
-            format!("Failed ({worker_name}): {clean_summary}")
-        } else {
-            clean_summary
-        };
-        let actor = BotItemActor::Bot {
-            bot_id,
-            session_id: Some(session_id),
-        };
-        let now_ms = Self::current_unix_ms();
-        if let Err(err) = bots.items().update_item(
-            &UpdateBotItemParams {
-                item_id: item.uid,
-                title: None,
-                description: None,
-                done_means: None,
-                status: None,
-                comment: Some(comment),
-                decisions: Vec::new(),
-                close_note: None,
-                snoozed_until_ms: FieldPatch::Unchanged,
-                waiting_reason: None,
-            },
-            &actor,
-            now_ms,
-        ) {
-            tracing::warn!(kind = ?err.kind(), "auto-update bot item on worker outcome failed");
-        }
-    }
-
-    fn sync_bot_item_on_worker_done_message(
-        &self,
-        params: &krill_proto::orchestration::SendParams,
-    ) {
-        use krill_proto::orchestration::MessageType;
-        if params.msg_type != MessageType::WorkerDone {
-            return;
-        }
-        let Some(dispatch_id) = params.dispatch_id.as_deref() else {
-            return;
-        };
-        let Ok(store) = self.orchestration_snapshot() else {
-            return;
-        };
-        let dispatch = store.dispatches.iter().find(|d| d.id == dispatch_id);
-        let run_id = params
-            .run_id
-            .as_deref()
-            .or_else(|| dispatch.map(|d| d.run_id.as_str()));
-        let coord_sid = run_id.and_then(|rid| {
-            store
-                .runs
-                .iter()
-                .find(|r| r.id == rid)
-                .and_then(|r| r.coordinator_session_id)
-        });
-        let worker_name = dispatch
-            .map(|d| d.worker_name.as_str())
-            .filter(|w| !w.is_empty())
-            .unwrap_or(params.from.as_str());
-        let failed = params
-            .outcome
-            .as_deref()
-            .is_some_and(|o| o.eq_ignore_ascii_case("failed"));
-        let summary = if params.summary.trim().is_empty() {
-            params.body.as_str()
-        } else {
-            params.summary.as_str()
-        };
-        self.sync_bot_item_on_worker_outcome(coord_sid, dispatch_id, worker_name, failed, summary);
-    }
-
     fn orchestration(
         &self,
         peer: &Peer,
@@ -8746,8 +9377,7 @@ impl Registry {
                     });
                     Ok((dispatch, coord_sid, task_title))
                 })
-                .map(|(d, coord_sid, task_title)| {
-                    self.sync_bot_item_on_worker_start(coord_sid, &d, task_title.as_deref());
+                .map(|(d, _coord_sid, _task_title)| {
                     self.notify_orch();
                     OrchResponse::Dispatch(Box::new(d))
                 })
@@ -8782,8 +9412,7 @@ impl Registry {
                     });
                     Ok((dispatch, coord_sid, task_title))
                 })
-                .map(|(dispatch, coord_sid, task_title)| {
-                    self.sync_bot_item_on_worker_start(coord_sid, &dispatch, task_title.as_deref());
+                .map(|(dispatch, _coord_sid, _task_title)| {
                     self.notify_orch();
                     OrchResponse::DispatchV2(Box::new(dispatch))
                 })
@@ -8822,7 +9451,7 @@ impl Registry {
                     .map(SessionId);
                 Ok((dispatch, orphan_session, coord_sid))
             })
-            .map(|(dispatch, orphan_session, coord_sid)| {
+            .map(|(dispatch, orphan_session, _coord_sid)| {
                 if let Some(orphan) = orphan_session {
                     self.close(
                         &Peer {
@@ -8833,13 +9462,6 @@ impl Registry {
                     )
                     .ok();
                 }
-                self.sync_bot_item_on_worker_outcome(
-                    coord_sid,
-                    &dispatch.id,
-                    &dispatch.worker_name,
-                    true,
-                    &reason,
-                );
                 self.notify_orch();
                 OrchResponse::DispatchV2(Box::new(dispatch))
             }),
@@ -8886,7 +9508,6 @@ impl Registry {
                     ))
                 } else {
                     OrchestrationStore::mutate(&dir, |s| s.send_message(&params)).map(|msgs| {
-                        self.sync_bot_item_on_worker_done_message(&params);
                         self.notify_orch();
                         // Mail is committed even when a best-effort PTY pointer cannot be sent.
                         if let Err(error) = self.notify_idle_orchestration_mail(&dir) {
@@ -9159,7 +9780,6 @@ impl Registry {
                     ))
                 } else {
                     OrchestrationStore::mutate(&dir, |s| s.send_message(&params)).map(|msgs| {
-                        self.sync_bot_item_on_worker_done_message(&params);
                         self.notify_orch();
                         let quiet = notes_quiet_ms.unwrap_or(DEFAULT_ORCH_MAIL_QUIET_MS);
                         let map =
@@ -13271,9 +13891,7 @@ mod spawn_observability_tests {
     #[cfg(unix)]
     #[test]
     fn bot_worker_dispatch_auto_tracks_and_transitions_bot_item() -> io::Result<()> {
-        use krill_proto::bots::{
-            BotItemActor, BotItemLink, BotItemStatus, BotSessionKind, CreateBotItemParams,
-        };
+        use krill_proto::bots::BotSessionKind;
         use krill_proto::orchestration::{MessageType, OrchAction, OrchResponse, SendParams};
 
         let dir =
@@ -13348,30 +13966,19 @@ mod spawn_observability_tests {
             other => panic!("expected Dispatch, got {other:?}"),
         };
 
-        let items_after_start = bots.items().list_items(
-            Some(&bot_id),
-            None,
-            false,
-            true,
-            Registry::current_unix_ms(),
-        )?;
-        assert_eq!(items_after_start.len(), 1);
-        let auto_item = &items_after_start[0];
-        assert_eq!(auto_item.status, BotItemStatus::Working);
-        assert_eq!(auto_item.title, "Fix login token refresh bug");
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+            .unwrap_or(0);
+        let items_after_start =
+            bots.items()
+                .list_items(Some(&bot_id), None, false, true, now_ms)?;
         assert!(
-            !auto_item.title.contains("fix-login:"),
-            "auto-created title must not leak raw worker slug prefix"
-        );
-        assert!(
-            auto_item
-                .links
-                .contains(&BotItemLink::Dispatch(dispatch1.id.clone()))
+            items_after_start.is_empty(),
+            "Orca parity: StartWorker must NOT auto-create BotItem rows from raw worker prompts"
         );
 
-        // 2) Worker reports WorkerDone -> records clean summary comment while keeping status
-        // Working so the coordinator bot reviews, reports in owner language, and decides whether
-        // to mark Done or ask a structured NeedsYou question (never auto-creating bare NeedsYou).
         let _ = reg
             .orchestration(
                 &peer,
@@ -13390,87 +13997,570 @@ mod spawn_observability_tests {
             )
             .unwrap();
 
-        let refreshed = bots.items().get_item(&auto_item.uid)?.unwrap();
-        assert_eq!(
-            refreshed.status,
-            BotItemStatus::Working,
-            "worker_done must not auto-escalate raw worker output into bare NeedsYou"
-        );
+        let items_after_done = bots
+            .items()
+            .list_items(Some(&bot_id), None, false, true, now_ms)?;
         assert!(
-            refreshed
-                .events
-                .iter()
-                .any(|e| e.text == "Login refresh fixed and unit tests pass")
+            items_after_done.is_empty(),
+            "Orca parity: WorkerDone must NOT auto-create or mutate BotItem rows"
         );
 
-        // 2b) Path-heavy role-preamble prompts sanitize cleanly without leaking worktree paths.
-        let mut path_dispatch = dispatch1.clone();
-        path_dispatch.worker_name = "haesol-gcal-fix".to_owned();
-        path_dispatch.prompt = "해솔 ERP 작업자. worktree /Users/owen/Documents/wProject/haesol-tax-system\n구글 캘린더 종일 교육 일정 수정".to_owned();
-        let sanitized = Registry::worker_item_title(None, &path_dispatch);
-        assert_eq!(sanitized, "구글 캘린더 종일 교육 일정 수정");
-        assert!(!sanitized.contains("/Users/"));
-        assert!(!sanitized.contains("worktree"));
+        std::fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
 
-        // 3) If coordinator created a Planned item just before worker-start, reuse and link it (no duplicate).
-        let now_ms = Registry::current_unix_ms();
-        let manual = bots.items().create_item(
-            &CreateBotItemParams {
-                bot_id: bot_id.clone(),
-                title: "Refactor cache".to_owned(),
-                description: None,
-                done_means: None,
-                status: Some(BotItemStatus::Planned),
-                links: Vec::new(),
-                waiting_reason: None,
-            },
-            &BotItemActor::Bot {
-                bot_id: bot_id.clone(),
-                session_id: Some(coord_sid),
-            },
-            now_ms,
-        )?;
-        let dispatch2 = match reg
-            .orchestration(
-                &peer,
-                OrchAction::StartWorker {
-                    run_id: run.id.clone(),
-                    task_id: None,
-                    worker_name: "refactor-cache".to_owned(),
-                    agent: "claude".to_owned(),
-                    session_id: None,
-                    cwd: dir.to_string_lossy().into_owned(),
-                    prompt: "Refactor cache layer".to_owned(),
-                    depth: 1,
-                    max_depth: 2,
-                },
-            )
-            .unwrap()
-        {
-            Reply::Orchestration(OrchResponse::Dispatch(d)) => *d,
-            other => panic!("expected Dispatch, got {other:?}"),
+    #[test]
+    fn web_push_triggers_for_session_waiting_done_and_deduplicates() {
+        use crate::mobile::push::test_support::{
+            decrypt_aes128gcm_for_test, generate_test_subscriber_keys, spawn_mock_push_server,
         };
+        use crate::mobile::push::{PushCategory, PushNotification, WebPushService};
 
-        let all_open = bots.items().list_items(
-            Some(&bot_id),
-            None,
-            false,
+        let dir = std::env::temp_dir().join(format!(
+            "krill-reg-push-{}-{}",
+            std::process::id(),
+            crate::mobile::gateway::now_ms()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let reg = Arc::new(Registry::new(None, Some(&dir)));
+        reg.bind_self_arc();
+        let push_svc = Arc::new(WebPushService::new_for_test(Some(&dir), true));
+        reg.init_web_push_for_test(Arc::clone(&push_svc));
+
+        let sid = SessionId(77);
+        // 1. Working -> Waiting triggers `session_waiting` (Urgency: high, `#/session/77`).
+        let (w_priv, w_pub, w_auth, w_keys) = generate_test_subscriber_keys();
+        let (w_base, w_cap, w_srv) = spawn_mock_push_server(vec![201]);
+        push_svc
+            .subscribe("dev-w", &format!("{w_base}/push/w"), &w_keys, None)
+            .unwrap();
+        reg.maybe_notify_session_state_push(
+            sid,
+            control::AgentState::Working,
+            control::AgentState::Waiting,
             true,
-            Registry::current_unix_ms(),
-        )?;
-        assert_eq!(
-            all_open.len(),
-            2,
-            "must reuse recent unlinked item instead of duplicating"
         );
-        let linked_manual = bots.items().get_item(&manual.uid)?.unwrap();
-        assert_eq!(linked_manual.status, BotItemStatus::Working);
-        assert!(
-            linked_manual
-                .links
-                .contains(&BotItemLink::Dispatch(dispatch2.id))
+        // Duplicate Waiting transition must be deduplicated cleanly.
+        reg.maybe_notify_session_state_push(
+            sid,
+            control::AgentState::Working,
+            control::AgentState::Waiting,
+            true,
+        );
+        w_srv.join().unwrap();
+        push_svc.unsubscribe("dev-w", None).unwrap();
+
+        let w_reqs = w_cap.lock().unwrap().clone();
+        assert_eq!(w_reqs.len(), 1);
+        assert_eq!(
+            w_reqs[0].headers.get("urgency").map(String::as_str),
+            Some("high")
+        );
+        let w_plain = decrypt_aes128gcm_for_test(&w_reqs[0].body, w_priv, &w_pub, &w_auth);
+        let w_notif: PushNotification = serde_json::from_slice(&w_plain).unwrap();
+        assert_eq!(w_notif.category, PushCategory::SessionWaiting);
+        assert_eq!(w_notif.hash, "#/session/77");
+        assert_eq!(w_notif.session_id, Some(77));
+
+        // 2. Waiting -> Done triggers `session_done` (Urgency: normal, `#/session/77`).
+        let (d_priv, d_pub, d_auth, d_keys) = generate_test_subscriber_keys();
+        let (d_base, d_cap, d_srv) = spawn_mock_push_server(vec![201]);
+        push_svc
+            .subscribe("dev-d", &format!("{d_base}/push/d"), &d_keys, None)
+            .unwrap();
+        reg.maybe_notify_session_state_push(
+            sid,
+            control::AgentState::Waiting,
+            control::AgentState::Done,
+            true,
+        );
+        d_srv.join().unwrap();
+        push_svc.unsubscribe("dev-d", None).unwrap();
+
+        let d_reqs = d_cap.lock().unwrap().clone();
+        assert_eq!(d_reqs.len(), 1);
+        assert_eq!(
+            d_reqs[0].headers.get("urgency").map(String::as_str),
+            Some("normal")
+        );
+        let d_plain = decrypt_aes128gcm_for_test(&d_reqs[0].body, d_priv, &d_pub, &d_auth);
+        let d_notif: PushNotification = serde_json::from_slice(&d_plain).unwrap();
+        assert_eq!(d_notif.category, PushCategory::SessionDone);
+        assert_eq!(d_notif.hash, "#/session/77");
+        assert_eq!(d_notif.session_id, Some(77));
+
+        push_svc.shutdown();
+        drop(reg);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_bot_session_keep_id_releases_holder_slot_and_allows_respawn_same_id() -> io::Result<()>
+    {
+        use krill_proto::holder::VERSION;
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = std::env::temp_dir().join(format!(
+            "krill-keep-id-release-{}-{}",
+            std::process::id(),
+            crate::mobile::gateway::now_ms()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir)?;
+        let fake_agy = dir.join("fake-agy.sh");
+        std::fs::write(
+            &fake_agy,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"9.9.9\"; exit 0; fi\nexit 0\n",
+        )?;
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::write(
+            dir.join("agents.toml"),
+            format!(
+                "[agent.agy]\nname = \"Antigravity\"\nlaunch = [\"{}\"]\n",
+                fake_agy.display()
+            ),
+        )?;
+
+        let (daemon_end, holder_end) = UnixStream::pair()?;
+        let mut holder_link = Link::new(OwnedFd::from(holder_end));
+        for m in [
+            FromHolder::Hello {
+                version: VERSION,
+                holder_pid: std::process::id(),
+                inbox: false,
+            },
+            FromHolder::Ready,
+        ] {
+            holder_link.send(&m.encode().unwrap(), &[])?;
+        }
+        let (holder, link, _, _) = Holder::connect(OwnedFd::from(daemon_end))?;
+        let reg = Arc::new(Registry::new(Some((holder, Vec::new())), Some(&dir)));
+        let reader_reg = Arc::clone(&reg);
+        let reader = std::thread::spawn(move || reader_reg.run_holder(link));
+
+        let released_ids = Arc::new(Mutex::new(Vec::<SessionId>::new()));
+        let released_sink = Arc::clone(&released_ids);
+        let stop_holder = Arc::new(AtomicBool::new(false));
+        let stop_holder_worker = Arc::clone(&stop_holder);
+        let holder_worker = std::thread::spawn(move || {
+            let mut slots: HashSet<SessionId> = HashSet::new();
+            let mut peers: HashMap<SessionId, UnixStream> = HashMap::new();
+            let mut next_pid = 90_000_u32;
+            while let Ok(Some(pkt)) = holder_link.recv() {
+                let Ok(msg) = ToHolder::decode(pkt.frame()) else {
+                    break;
+                };
+                match msg {
+                    ToHolder::Spawn { req, id, .. } => {
+                        if slots.contains(&id) {
+                            holder_link
+                                .send(
+                                    &FromHolder::Failed {
+                                        req,
+                                        errno: libc::EEXIST,
+                                    }
+                                    .encode()
+                                    .unwrap(),
+                                    &[],
+                                )
+                                .ok();
+                            continue;
+                        }
+                        let Ok((master, peer)) = UnixStream::pair() else {
+                            break;
+                        };
+                        slots.insert(id);
+                        peers.insert(id, peer);
+                        next_pid += 1;
+                        let fd = OwnedFd::from(master);
+                        holder_link
+                            .send(
+                                &FromHolder::Spawned {
+                                    req,
+                                    id,
+                                    pid: next_pid,
+                                }
+                                .encode()
+                                .unwrap(),
+                                &[fd.as_fd()],
+                            )
+                            .ok();
+                    }
+                    ToHolder::Terminate { req, id } | ToHolder::Kill { req, id, .. } => {
+                        peers.remove(&id);
+                        holder_link
+                            .send(&FromHolder::Done { req }.encode().unwrap(), &[])
+                            .ok();
+                        holder_link
+                            .send(&FromHolder::Exited { id, status: 0 }.encode().unwrap(), &[])
+                            .ok();
+                    }
+                    ToHolder::Release { req, id } => {
+                        let existed = slots.remove(&id);
+                        peers.remove(&id);
+                        if existed {
+                            lock(&released_sink).push(id);
+                            holder_link
+                                .send(&FromHolder::Done { req }.encode().unwrap(), &[])
+                                .ok();
+                        } else {
+                            holder_link
+                                .send(
+                                    &FromHolder::Failed {
+                                        req,
+                                        errno: libc::ESRCH,
+                                    }
+                                    .encode()
+                                    .unwrap(),
+                                    &[],
+                                )
+                                .ok();
+                        }
+                        if stop_holder_worker.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
+                    ToHolder::Adopt { req, .. }
+                    | ToHolder::Resize { req, .. }
+                    | ToHolder::HoldListener { req, .. }
+                    | ToHolder::UpgradeKrilld { req, .. }
+                    | ToHolder::UpgradeHolder { req, .. } => {
+                        holder_link
+                            .send(&FromHolder::Done { req }.encode().unwrap(), &[])
+                            .ok();
+                    }
+                }
+            }
+        });
+
+        let sid = SessionId(43075);
+        let (spawned_id, pid1, _) = reg
+            .spawn_bot_agent_session_with_id(
+                Some(sid),
+                "agy",
+                None,
+                None,
+                krill_proto::agent::Permission::Yolo,
+                &dir,
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+            .expect("first spawn with explicit id must succeed");
+        assert_eq!(spawned_id, sid);
+        assert!(pid1 > 0);
+        assert!(reg.is_session_live(sid));
+
+        // `/clear` calls `kill_bot_session_keep_id(sid)`: must release holder slot without
+        // closing `sid` so a subsequent wake/takeover on the exact same `SessionId` never hits EEXIST.
+        reg.kill_bot_session_keep_id(sid);
+        assert!(!reg.is_session_live(sid));
+        assert!(!reg.is_session_closed(sid));
+        assert_eq!(lock(&released_ids).as_slice(), &[sid]);
+
+        let (respawned_id, pid2, _) = reg
+            .spawn_bot_agent_session_with_id(
+                Some(sid),
+                "agy",
+                None,
+                None,
+                krill_proto::agent::Permission::Yolo,
+                &dir,
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+            .expect("respawn with exact same SessionId must succeed without EEXIST");
+        assert_eq!(respawned_id, sid);
+        assert_ne!(pid2, pid1);
+        assert!(reg.is_session_live(sid));
+
+        // `#103-#20`: `TakeOverWorkspace` on a live journal-backed bot session marks its
+        // `bot-chats.db` row `Closed` so it never ghost-rehydrates on next daemon restart.
+        let mgr = reg.bots().unwrap();
+        let krill_proto::bots::BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+            &reg,
+            krill_proto::bots::BotRpcRequest::CreateBot(Box::new(
+                krill_proto::bots::CreateBotParams {
+                    name: "Takeover Test".to_owned(),
+                    agent_id: "agy".to_owned(),
+                    description: "Verify takeover marks journal closed".to_owned(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: Some(krill_proto::agent::Permission::Yolo),
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+            )),
+        ) else {
+            panic!("expected Bot");
+        };
+        mgr.journal()
+            .upsert_at_rest_session(
+                &crate::bots::journal::UpsertAtRestSessionParams {
+                    session_id: sid,
+                    bot_id: bot.id.clone(),
+                    kind: krill_proto::bots::BotSessionKind::Home,
+                    link_id: None,
+                    cwd: dir.to_string_lossy().into_owned(),
+                    engine_mode: krill_proto::bots::BotEngineMode::Pty,
+                    provider: "agy".to_owned(),
+                    model: None,
+                    effort: None,
+                    permission_mode: Some(krill_proto::agent::Permission::Yolo),
+                    account_home: None,
+                    label: String::new(),
+                    label_source: String::new(),
+                },
+                1_000,
+            )
+            .unwrap();
+        let cwd_str = dir.to_string_lossy().into_owned();
+        mgr.runtime().register_at_rest_session(
+            sid,
+            &bot,
+            krill_proto::bots::BotSessionKind::Home,
+            None,
+            None,
+            &cwd_str,
+            krill_proto::bots::BotEngineMode::Pty,
+            "agy",
+            "",
+            1_000,
+        );
+        assert!(matches!(
+            mgr.handle_rpc(
+                &reg,
+                krill_proto::bots::BotRpcRequest::TakeOverWorkspace {
+                    bot_id: bot.id.clone(),
+                    session_id: sid,
+                },
+            ),
+            krill_proto::bots::BotRpcResponse::Ok
+        ));
+        assert_eq!(
+            mgr.journal().get_session(sid).unwrap().unwrap().lifecycle,
+            krill_proto::bots::BotSessionLifecycle::Closed,
+            "TakeOverWorkspace must mark journal session Closed"
         );
 
+        stop_holder.store(true, Ordering::Release);
+        reg.kill_bot_session_keep_id(sid);
+        mgr.shutdown();
+        drop(reg);
+        holder_worker.join().ok();
+        reader.join().ok();
+        std::fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn resume_inner_refuses_morphing_journal_owned_at_rest_bot_session_into_login_shell()
+    -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "krill-resume-journal-guard-{}-{}",
+            std::process::id(),
+            crate::mobile::gateway::now_ms()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir)?;
+
+        let bot_id = krill_proto::bots::BotId::new("bot-resume-guard").unwrap();
+        let sid = SessionId(7742);
+        let db_path = dir.join("bots").join("bot-chats.db");
+        let journal = crate::bots::journal::BotChatJournal::new(db_path);
+        journal.upsert_at_rest_session(
+            &crate::bots::journal::UpsertAtRestSessionParams {
+                session_id: sid,
+                bot_id,
+                kind: krill_proto::bots::BotSessionKind::Home,
+                link_id: None,
+                cwd: dir.to_string_lossy().into_owned(),
+                engine_mode: krill_proto::bots::BotEngineMode::Structured,
+                provider: "claude".to_owned(),
+                model: None,
+                effort: None,
+                permission_mode: Some(krill_proto::agent::Permission::Yolo),
+                account_home: None,
+                label: String::new(),
+                label_source: String::new(),
+            },
+            1_000,
+        )?;
+        drop(journal);
+
+        // Cold `Registry` with uninitialized `bots` OnceLock: must still detect `bot-chats.db`
+        // and refuse raw `Request::Resume(Program::Login)` instead of morphing `sid` into a bare shell.
+        let reg = Arc::new(Registry::new(None, Some(&dir)));
+        let peer = Peer {
+            pid: None,
+            scope: Scope::Full,
+        };
+        let res = reg.resume(
+            &peer,
+            sid,
+            Create {
+                program: Program::Login,
+                cwd: Vec::new(),
+                cols: 120,
+                rows: 40,
+                account: None,
+            },
+        );
+        assert_eq!(res, Err(Failure::BadRequest));
+        assert!(!lock(&reg.state).resumed.contains(&sid));
+
+        drop(reg);
+        std::fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn journal_to_pty_takeover_separates_journal_seq_from_native_jsonl_byte_offsets()
+    -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "krill-a3-takeover-cursor-{}-{}",
+            std::process::id(),
+            crate::mobile::gateway::now_ms()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir)?;
+
+        let reg = Arc::new(Registry::new(None, Some(&dir)));
+        let mgr = reg.bots().unwrap();
+        let bot_id = krill_proto::bots::BotId::new("bot-a3-takeover").unwrap();
+        let sid = SessionId(43099);
+        mgr.journal().upsert_at_rest_session(
+            &crate::bots::journal::UpsertAtRestSessionParams {
+                session_id: sid,
+                bot_id: bot_id.clone(),
+                kind: krill_proto::bots::BotSessionKind::Home,
+                link_id: None,
+                cwd: dir.to_string_lossy().into_owned(),
+                engine_mode: krill_proto::bots::BotEngineMode::Structured,
+                provider: "claude".to_owned(),
+                model: None,
+                effort: None,
+                permission_mode: Some(krill_proto::agent::Permission::Yolo),
+                account_home: None,
+                label: String::new(),
+                label_source: String::new(),
+            },
+            1_000,
+        )?;
+        for idx in 1..=14_u64 {
+            mgr.journal().append_item(
+                sid,
+                &crate::bots::journal::JournalItemInput {
+                    item_key: format!("k-{idx}"),
+                    turn_id: format!("t-{idx}"),
+                    fence: 1,
+                    kind: crate::bots::journal::JournalItemKind::Assistant,
+                    text: format!("journal msg {idx}"),
+                    title: String::new(),
+                    tool_name: String::new(),
+                    tool_id: String::new(),
+                    file_path: String::new(),
+                    is_error: false,
+                    multi_select: false,
+                    options: Vec::new(),
+                    meta_json: String::new(),
+                },
+                1_000 + idx,
+            )?;
+        }
+
+        // 1. Poll in Structured mode -> returns tagged journal cursor (seq 14).
+        let j_snap = reg.chat_poll(sid, 0);
+        assert!(j_snap.bound && !j_snap.reset);
+        assert_eq!(j_snap.items.len(), 14);
+        assert!(
+            crate::bots::journal::is_journal_cursor(j_snap.next_offset),
+            "journal poll must emit tagged cursor: {}",
+            j_snap.next_offset
+        );
+        let prior_journal_cursor = j_snap.next_offset;
+
+        // 2. Simulate TakeoverBotTerminal transition to `Pty` / `PtyTakeover`.
+        mgr.journal().update_session_lifecycle(
+            sid,
+            Some(krill_proto::bots::BotEngineMode::Pty),
+            krill_proto::bots::BotSessionLifecycle::PtyTakeover,
+            krill_proto::bots::FieldPatch::Clear,
+            2_000,
+        )?;
+
+        // Before the PTY creates its native JSONL file, polling with `prior_journal_cursor` stays
+        // cleanly on journal without resetting or jumping.
+        let pre_file = reg.chat_poll(sid, prior_journal_cursor);
+        assert!(pre_file.bound && !pre_file.reset);
+        assert!(pre_file.items.is_empty());
+        assert_eq!(pre_file.next_offset, prior_journal_cursor);
+
+        // 3. PTY writes a native Claude JSONL transcript whose line 1 is > 80 bytes (so treating
+        // seq 14 as byte offset 14 would seek mid-line and corrupt line 1).
+        let native_path = dir.join("native-claude-takeover.jsonl");
+        let line1 = r#"{"type":"user","message":{"role":"user","content":"hello from taken-over pty line one"}}"#;
+        std::fs::write(&native_path, format!("{line1}\n"))?;
+        reg.agents.remember_session(
+            sid,
+            &krill_proto::control::AgentLaunch {
+                profile: "claude".to_owned(),
+                permission: krill_proto::agent::Permission::Yolo,
+            },
+            Some("claude-native-takeover-1".to_owned()),
+            dir.to_string_lossy().as_bytes().to_vec(),
+            None,
+        )?;
+        reg.agents
+            .bind_discovered_session(sid, "claude-native-takeover-1", Some(&native_path));
+
+        let after_takeover = reg.chat_poll(sid, prior_journal_cursor);
+        assert!(
+            after_takeover.bound && after_takeover.reset,
+            "switching from journal cursor to native file must perform a clean one-time reset from byte 0: {after_takeover:?}"
+        );
+        assert_eq!(after_takeover.session_id, "claude-native-takeover-1");
+        assert_eq!(after_takeover.items.len(), 1);
+        assert_eq!(
+            after_takeover.items[0].text,
+            "hello from taken-over pty line one"
+        );
+        assert!(
+            !crate::bots::journal::is_journal_cursor(after_takeover.next_offset),
+            "native file poll must return raw byte offset"
+        );
+        let native_offset = after_takeover.next_offset;
+
+        // 4. Subsequent native append resumes incrementally with zero reset.
+        let line2 = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"native reply two"}]}}"#;
+        std::fs::write(&native_path, format!("{line1}\n{line2}\n"))?;
+        let native_delta = reg.chat_poll(sid, native_offset);
+        assert!(native_delta.bound && !native_delta.reset);
+        assert_eq!(native_delta.items.len(), 1);
+        assert_eq!(native_delta.items[0].text, "native reply two");
+        let native_offset_2 = native_delta.next_offset;
+
+        // 5. Transient missing native file after takeover MUST NOT reset OR fall back to journal.
+        std::fs::remove_file(&native_path)?;
+        let transient_miss = reg.chat_poll(sid, native_offset_2);
+        assert!(!transient_miss.bound);
+        assert!(!transient_miss.reset);
+        assert_eq!(transient_miss.next_offset, native_offset_2);
+        assert!(transient_miss.items.is_empty());
+
+        mgr.shutdown();
+        drop(reg);
         std::fs::remove_dir_all(&dir).ok();
         Ok(())
     }

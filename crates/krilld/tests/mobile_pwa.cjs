@@ -3,7 +3,7 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),os=require('node:os'),vm=require('node:vm'),crypto=require('node:crypto'),zlib=require('node:zlib');
 const net=require('node:net');
 const {spawn,execFileSync}=require('node:child_process'),{once}=require('node:events');
-const daemonBin=path.resolve(process.argv[2]),bin=path.dirname(daemonBin),mk=path.join(bin,'krill'),assets=path.join(__dirname,'../src/mobile/assets');
+const unitOnly=process.argv.includes('--unit-only')||!process.argv[2],daemonBin=unitOnly?'':path.resolve(process.argv[2]),bin=unitOnly?'':path.dirname(daemonBin),mk=unitOnly?'':path.join(bin,'krill'),assets=path.join(__dirname,'../src/mobile/assets');
 const keep=process.argv.includes('--keep'),metadata=process.env.M9_BROWSER_METADATA||'/tmp/m9-browser-fixture.json';
 const sandbox={TextEncoder,TextDecoder,Uint8Array,Uint32Array,DataView,BigInt,atob,crypto:{getRandomValues:bytes=>crypto.randomFillSync(bytes)},setTimeout,clearTimeout};
 vm.createContext(sandbox);for(const name of ['crypto.js','terminal.js'])vm.runInContext(fs.readFileSync(path.join(assets,name),'utf8'),sandbox);const C=sandbox.MkCrypto;
@@ -43,40 +43,43 @@ for(const name of ['screens/details.js','screens/home.js','screens/settings.js']
 console.log('PASS mobile screens: account usage/reset/status, Needs You, toast auto-hide and same-tab pairing link detection');
 for(const name of ['index.html','app.js','app.css','i18n.js','manifest.json','icon.svg','icon-192.png','icon-512.png','icon-maskable-512.png','apple-touch-icon.png','crypto.js','storage.js','client.js','terminal.js','qr.js','sw.js','screens/bots.js','screens/chat.js','screens/home.js','screens/workspaces.js','screens/session.js','screens/details.js','screens/settings.js'])assert.deepEqual(zlib.gunzipSync(fs.readFileSync(path.join(assets,name+'.gz'))),fs.readFileSync(path.join(assets,name)));
 const html=fs.readFileSync(path.join(assets,'index.html'),'utf8');let scriptAt=-1;for(const name of ['diagnostics.js','crypto.js','i18n.js','storage.js','client.js','updates.js','screens/home.js','screens/bots.js','app.js']){const at=html.indexOf('src="'+name+'" defer');assert(at>scriptAt,name);scriptAt=at;}for(const name of ['crypto.js','i18n.js','storage.js','client.js','terminal.js','screens/home.js','screens/workspaces.js','screens/session.js','app.js'])assert(!fs.readFileSync(path.join(assets,name),'utf8').includes('innerHTML'),name);
-// Direct-origin offline shell service worker: v6 icon inventory, 5xx fallback and fetch timeout.
+// Direct-origin offline shell service worker: v7 icon inventory, 5xx fallback, fetch timeout, push and notificationclick.
 async function serviceWorkerTests(){
  const swSource=fs.readFileSync(path.join(assets,'sw.js'),'utf8');
  function swFixture(){
-  const listeners=new Map(),stores=new Map(),signals=[];let skipped=0,claimed=0;
+  const listeners=new Map(),stores=new Map(),signals=[],shown=[],opened=[],posted=[];let skipped=0,claimed=0,windows=[];
   const openStore=name=>{let map=stores.get(name);if(!map){map=new Map();stores.set(name,map);}return {async addAll(urls){for(const u of urls)map.set('https://desktop.tail123.ts.net:18449'+u,{status:200,ok:true,body:'precached:'+u,clone(){return {...this};}});},async match(key){return map.get(key)||undefined;},async put(key,res){map.set(key,res);}};};
   let responder=async url=>({status:200,ok:true,redirected:false,body:'live:'+url,clone(){return {...this};}});
+  const loc=new URL('https://desktop.tail123.ts.net:18449/');
   const context=vm.createContext({
    URL,
-   location:new URL('https://desktop.tail123.ts.net:18449/'),
+   location:loc,
    AbortSignal:{timeout(ms){const s={timeoutMs:ms};signals.push(s);return s;}},
    caches:{async open(name){return openStore(name);},async keys(){return [...stores.keys()];},async delete(name){return stores.delete(name);}},
    fetch:(req,init)=>{signals.push({url:req.url,init});return responder(req.url,init);},
-   self:{addEventListener:(type,fn)=>listeners.set(type,fn),skipWaiting:async()=>{skipped++;},clients:{claim:async()=>{claimed++;}}}
+   self:{location:loc,addEventListener:(type,fn)=>listeners.set(type,fn),skipWaiting:async()=>{skipped++;},registration:{showNotification:async(title,opts)=>{shown.push({title,opts});}},clients:{claim:async()=>{claimed++;},matchAll:async()=>windows,openWindow:async url=>{opened.push(url);}}}
   });
   context.globalThis=context;
   vm.runInContext(swSource,context);
-  return {stores,signals,get skipped(){return skipped;},get claimed(){return claimed;},setResponder(fn){responder=fn;},
+  return {stores,signals,shown,opened,posted,get skipped(){return skipped;},get claimed(){return claimed;},setResponder(fn){responder=fn;},setWindows(w){windows=w;},
    async install(){let p;listeners.get('install')({waitUntil:v=>{p=v;}});await p;},
    async activate(){let p;listeners.get('activate')({waitUntil:v=>{p=v;}});await p;},
-   async get(pathname,method='GET',origin='https://desktop.tail123.ts.net:18449'){let p,bg;listeners.get('fetch')({request:{url:origin+pathname,method},respondWith:v=>{p=v;},waitUntil:v=>{bg=v;}});const res=p?await p:null;if(bg)await bg;return res;}
+   async get(pathname,method='GET',origin='https://desktop.tail123.ts.net:18449'){let p,bg;listeners.get('fetch')({request:{url:origin+pathname,method},respondWith:v=>{p=v;},waitUntil:v=>{bg=v;}});const res=p?await p:null;if(bg)await bg;return res;},
+   async push(data){let p;listeners.get('push')({data,waitUntil:v=>{p=v;}});await p;},
+   async click(notification){let p;listeners.get('notificationclick')({notification,waitUntil:v=>{p=v;}});await p;}
   };
  }
  const sw=swFixture();
- sw.stores.set('krill-direct-shell-v5',new Map([['https://desktop.tail123.ts.net:18449/',{status:200,body:'old'}]]));
+ sw.stores.set('krill-direct-shell-v6',new Map([['https://desktop.tail123.ts.net:18449/',{status:200,body:'old'}]]));
  sw.stores.set('unrelated-cache',new Map([['k','v']]));
  await sw.install();
- assert(sw.stores.has('krill-direct-shell-v6'));
+ assert(sw.stores.has('krill-direct-shell-v7'));
  assert.equal(sw.skipped,1);
- const cachedKeys=[...sw.stores.get('krill-direct-shell-v6').keys()];
+ const cachedKeys=[...sw.stores.get('krill-direct-shell-v7').keys()];
  for(const icon of ['/icon.svg','/apple-touch-icon.png','/icon-192.png','/icon-512.png','/icon-maskable-512.png','/manifest.json','/'])assert(cachedKeys.includes('https://desktop.tail123.ts.net:18449'+icon),icon);
  await sw.activate();
- assert(!sw.stores.has('krill-direct-shell-v5'),'activate deletes prior shell cache');
- assert(sw.stores.has('krill-direct-shell-v6'));
+ assert(!sw.stores.has('krill-direct-shell-v6'),'activate deletes prior v6 shell cache');
+ assert(sw.stores.has('krill-direct-shell-v7'));
  assert(sw.stores.has('unrelated-cache'));
  assert.equal(sw.claimed,1);
  // SWR: first request returns cached shell immediately while background revalidation updates the cache.
@@ -94,7 +97,7 @@ async function serviceWorkerTests(){
   assert.equal((await sw.get('/apple-touch-icon.png')).body,'precached:/apple-touch-icon.png');
  }
  // If a shell entry is not yet cached, a 502 still returns the upstream response cleanly.
- sw.stores.get('krill-direct-shell-v6').delete('https://desktop.tail123.ts.net:18449/qr.js');
+ sw.stores.get('krill-direct-shell-v7').delete('https://desktop.tail123.ts.net:18449/qr.js');
  assert.equal((await sw.get('/qr.js')).status,503);
  // Stalled fetch aborting via AbortSignal.timeout(3500) serves cached /app.js.
  sw.setResponder(async(_url,init)=>{assert.equal(init.signal.timeoutMs,3500);const err=new Error('The operation was aborted due to timeout');err.name='TimeoutError';throw err;});
@@ -102,8 +105,49 @@ async function serviceWorkerTests(){
  // Auth URLs remain network-only on 200/502 and never overwrite SHELL cache.
  sw.setResponder(async()=>({status:200,ok:true,redirected:false,body:'auth-page'}));
  assert.equal((await sw.get('/?pair=abc&key=def')).body,'auth-page');
- assert.equal(sw.stores.get('krill-direct-shell-v6').get('https://desktop.tail123.ts.net:18449/').body,'live:https://desktop.tail123.ts.net:18449/');
- console.log('PASS service worker v6: SWR cached hit + background 3500ms refresh, 5xx/timeout cache preservation, auth bypass');
+ assert.equal(sw.stores.get('krill-direct-shell-v7').get('https://desktop.tail123.ts.net:18449/').body,'live:https://desktop.tail123.ts.net:18449/');
+ // Web Push event: JSON payload, missing/invalid payload fallbacks, and notificationclick deep-link routing.
+ await sw.push({json:()=>({title:'Alpha Bot',body:'Deploy complete',tag:'bot_reply:b1:7',hash:'#/bots/b1/chat/7',category:'bot_reply',bot_id:'b1',session_id:7,ts:1700000000})});
+ assert.deepEqual(JSON.parse(JSON.stringify(sw.shown.at(-1))),{title:'Alpha Bot',opts:{body:'Deploy complete',tag:'bot_reply:b1:7',renotify:true,icon:'/icon-192.png',badge:'/icon-192.png',data:{hash:'#/bots/b1/chat/7'}}});
+ await sw.push(null);
+ assert.equal(sw.shown.at(-1).title,'Krill');assert.equal(sw.shown.at(-1).opts.body,'');assert.equal(sw.shown.at(-1).opts.renotify,true);assert.equal(sw.shown.at(-1).opts.data.hash,'#/');assert(sw.shown.at(-1).opts.tag.length>0);
+ await sw.push({json(){throw SyntaxError('bad json');},text:()=>'Plain alert text'});
+ assert.equal(sw.shown.at(-1).title,'Krill');assert.equal(sw.shown.at(-1).opts.body,'Plain alert text');assert.equal(sw.shown.at(-1).opts.data.hash,'#/');
+ await sw.push({json:()=>({title:'',body:'Needs you',hash:'/bots/b2/item/it-9',category:'bot_needs'})});
+ assert.equal(sw.shown.at(-1).title,'Krill');assert.equal(sw.shown.at(-1).opts.tag,'krill:bot_needs');assert.equal(sw.shown.at(-1).opts.data.hash,'#/bots/b2/item/it-9');
+ // notificationclick: focuses existing window and posts krill-navigate; focus() rejection still delivers krill-navigate; otherwise opens origin URL cleanly.
+ let closed=0,focused=0;const msgs=[];
+ sw.setWindows([{url:'https://desktop.tail123.ts.net:18449/',focused:false,async focus(){focused++;},postMessage:m=>msgs.push(m)}]);
+ await sw.click({close(){closed++;},data:{hash:'#/bots/b1/chat/7'}});
+ assert.equal(closed,1);assert.equal(focused,1);assert.deepEqual(JSON.parse(JSON.stringify(msgs)),[{type:'krill-navigate',hash:'#/bots/b1/chat/7'}]);assert.equal(sw.opened.length,0);
+ sw.setWindows([{url:'https://desktop.tail123.ts.net:18449/',focused:false,async focus(){throw Error('NotAllowedError');},postMessage:m=>msgs.push(m)}]);
+ await sw.click({close(){closed++;},data:{hash:'#/bots/b1/item/it-3'}});
+ assert.deepEqual(JSON.parse(JSON.stringify(msgs.at(-1))),{type:'krill-navigate',hash:'#/bots/b1/item/it-3'},'focus() rejection must still deliver krill-navigate');
+ sw.setWindows([]);
+ await sw.click({close(){closed++;},data:{hash:'#/bots/b2/item/it-9'}});
+ await sw.click({close(){closed++;},data:{hash:'#/session/42'}});
+ await sw.click({close(){closed++;},data:{hash:'https://evil.test/phish'}});
+ await sw.click({close(){closed++;},data:{}});
+ assert.deepEqual(sw.opened,['https://desktop.tail123.ts.net:18449/#/bots/b2/item/it-9','https://desktop.tail123.ts.net:18449/#/session/42','https://desktop.tail123.ts.net:18449/#/https://evil.test/phish','https://desktop.tail123.ts.net:18449/#/']);
+ // Production Cloudflare Pages /sw.js (when present in local checkout) must also handle push & notificationclick.
+ const cloudSwPath=path.resolve(__dirname,'../../../cloud/mobile/public/sw.js');
+ if(fs.existsSync(cloudSwPath)){
+  const cloudSource=fs.readFileSync(cloudSwPath,'utf8'),cListeners=new Map(),cShown=[],cOpened=[],cMsgs=[];let cWindows=[];
+  const cLoc=new URL('https://krill-mobile.pages.dev/');
+  const cCtx=vm.createContext({URL,location:cLoc,caches:{async open(){return {async match(){},async put(){}};},async keys(){return [];},async delete(){return true;}},fetch:async()=>({ok:true,redirected:false,clone(){return this;}}),self:{location:cLoc,addEventListener:(t,fn)=>cListeners.set(t,fn),skipWaiting:async()=>{},registration:{showNotification:async(title,opts)=>cShown.push({title,opts})},clients:{claim:async()=>{},matchAll:async()=>cWindows,openWindow:async u=>cOpened.push(u)}}});
+  cCtx.globalThis=cCtx;vm.runInContext(cloudSource,cCtx);
+  assert(cListeners.has('push'),'cloud/mobile/public/sw.js missing push listener');
+  assert(cListeners.has('notificationclick'),'cloud/mobile/public/sw.js missing notificationclick listener');
+  let p;cListeners.get('push')({data:{json:()=>({title:'Pages Bot',body:'Ready',tag:'bot_reply:b1:9',hash:'#/bots/b1/chat/9'})},waitUntil:v=>{p=v;}});await p;
+  assert.deepEqual(JSON.parse(JSON.stringify(cShown.at(-1))),{title:'Pages Bot',opts:{body:'Ready',tag:'bot_reply:b1:9',renotify:true,icon:'/icon-192.png',badge:'/icon-192.png',data:{hash:'#/bots/b1/chat/9'}}});
+  cWindows=[{url:'https://krill-mobile.pages.dev/m/0123456789abcdef/',focused:false,async focus(){throw Error('blocked');},postMessage:m=>cMsgs.push(m)}];
+  cListeners.get('notificationclick')({notification:{close(){},data:{hash:'#/bots/b1/chat/9'}},waitUntil:v=>{p=v;}});await p;
+  assert.deepEqual(JSON.parse(JSON.stringify(cMsgs)),[{type:'krill-navigate',hash:'#/bots/b1/chat/9'}]);
+  cWindows=[];
+  cListeners.get('notificationclick')({notification:{close(){},data:{hash:'/bots/b2/item/it-4'}},waitUntil:v=>{p=v;}});await p;
+  assert.deepEqual(cOpened,['https://krill-mobile.pages.dev/#/bots/b2/item/it-4']);
+ }
+ console.log('PASS service worker v7: SWR cached hit + background 3500ms refresh, 5xx/timeout cache preservation, auth bypass, push fallback and notificationclick routing');
 }
 // Fixed-origin bootstrap and transport, with real crypto and deterministic sockets.
 async function fixedOriginTests(){
@@ -185,7 +229,7 @@ const historyFixture=T.history(Buffer.from('100000002609e807030a0201017800000000
 const before=model.rows[3];T.update(Buffer.concat([v(301),v(70000),v(1),v(1),v(1),v(2)]),model);assert.equal(model.rows[2],before);
 for(let n=0;n<128;n++){const bytes=crypto.randomBytes(n);try{T.update(bytes,{cols:80,lines:24,rows:Array.from({length:24},()=>[])});}catch{}try{T.history(bytes);}catch{}}
 assert.equal(sandbox.KrillMobile.terminal.keys.length,24);
-if(process.argv.includes('--unit-only')){(async()=>{await serviceWorkerTests();await fixedOriginTests();console.log('PASS mobile_pwa unit-only suite');})().catch(error=>{console.error(error.stack);process.exitCode=1;});return;}
+if(unitOnly){(async()=>{await serviceWorkerTests();await fixedOriginTests();console.log('PASS mobile_pwa unit-only suite');})().catch(error=>{console.error(error.stack);process.exitCode=1;});return;}
 const dir=fs.mkdtempSync('/tmp/m9pwa-'),repo=path.join(dir,'repo'),home=path.join(dir,'home'),profile=path.join(dir,'account');
 fs.mkdirSync(repo);fs.mkdirSync(home);fs.mkdirSync(profile);fs.mkdirSync(path.join(dir,'paste'),{mode:0o700});
 const env={...process.env,KRILL_TEST_OFFLINE:'1',KRILL_TELEMETRY_DISABLED:'1',KRILL_ERROR_REPORTING_DISABLED:'1',KRILL_STATE_DIR:dir,HOME:home,CLAUDE_CONFIG_DIR:path.join(home,'.claude'),CODEX_HOME:path.join(home,'.codex'),TMPDIR:path.join(dir,'paste')};

@@ -151,6 +151,10 @@ pub(super) struct ChatFacts {
     pub needs_you: bool,
     pub unread: bool,
     pub active: bool,
+    /// True when the bot session is parked `AtRest` (`pid == 0`, ready to wake on first message).
+    pub at_rest: bool,
+    /// Queued target agent display label when an in-place switch is staged mid-turn.
+    pub staged_agent: Option<String>,
     /// When it last moved, ms.
     pub at_ms: u64,
     pub status: Option<String>,
@@ -340,19 +344,32 @@ impl Shell {
             .map(|s| {
                 let session = sidebar.session_on(host, s.session_id);
                 let state = session.map(|x| x.status.state);
-                // A-08: Prefer live daemon session state over cached `s.working` so the sidebar
-                // orange spinner clears immediately once the turn transitions to Done/Waiting/etc.
-                let working = match state {
-                    Some(AgentState::Working) => true,
-                    Some(
-                        AgentState::Done
-                        | AgentState::Waiting
-                        | AgentState::Blocked
-                        | AgentState::Exited,
-                    ) => false,
-                    _ => s.working,
+                let chat_key = (host.clone(), s.session_id);
+                let live_chat_state = self.chat.bot_chat_states.get(&chat_key);
+                // A-08 / v0.5.20: Prefer live structured `BotChatState` or daemon PTY state over
+                // cached `s.working` so the sidebar spinner stays accurate for both engines.
+                let working = if let Some(st) = live_chat_state {
+                    st.working
+                } else {
+                    match state {
+                        Some(AgentState::Working) => true,
+                        Some(
+                            AgentState::Done
+                            | AgentState::Waiting
+                            | AgentState::Blocked
+                            | AgentState::Exited,
+                        ) => false,
+                        _ => s.working,
+                    }
                 };
-                let needs_you = matches!(state, Some(AgentState::Waiting | AgentState::Blocked));
+                let needs_you = live_chat_state.is_some_and(|st| st.pending_prompt.is_some())
+                    || matches!(state, Some(AgentState::Waiting | AgentState::Blocked));
+                let at_rest = krill_bots_ui::bots::is_at_rest_bot_session(s, live_chat_state);
+                let staged_agent = krill_bots_ui::bots::sidebar_view::staged_switch_agent_label(
+                    live_chat_state
+                        .and_then(|st| st.staged_switch.as_ref().map(|sw| sw.agent_id.as_str()))
+                        .or(s.staged_agent_id.as_deref()),
+                );
                 let home = super::is_bot_home_session_record(bot, s.session_id);
                 ChatFacts {
                     session: s.session_id,
@@ -365,6 +382,8 @@ impl Shell {
                     needs_you,
                     unread: sidebar.is_unread_on(host, s.session_id),
                     active: focused == Some(s.session_id),
+                    at_rest,
+                    staged_agent,
                     at_ms: session
                         .map(|x| ms_of_ns(x.status.since_unix_ns))
                         .filter(|&at| at > 0)
@@ -773,9 +792,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let has_children = !facts.chats.is_empty() || !facts.stray.is_empty();
-        let folded = !self
+        let folded = self
             .bot_ui
-            .expanded_bots
+            .folded_bots
             .contains(&(bot.host.clone(), bot.id.clone()));
         div()
             .w_full()
@@ -1279,8 +1298,8 @@ impl Shell {
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                if !this.bot_ui.expanded_bots.remove(&fold_key) {
-                    this.bot_ui.expanded_bots.insert(fold_key.clone());
+                if !this.bot_ui.folded_bots.remove(&fold_key) {
+                    this.bot_ui.folded_bots.insert(fold_key.clone());
                 }
                 cx.notify();
             }))
@@ -1365,6 +1384,11 @@ impl Shell {
             let pause = act(Box::new(move |s, _, cx| {
                 s.set_bot_paused_on(&pause_host, id.clone(), !paused, cx);
             }));
+            let restart_host = host.clone();
+            let restart_bot_id = bot.id.clone();
+            let restart = act(Box::new(move |s, _, cx| {
+                s.restart_bot_session_on(&restart_host, &restart_bot_id, None, cx);
+            }));
             let read_host = host.clone();
             let ids = sessions.clone();
             let read = act(Box::new(move |s, _, cx| {
@@ -1408,6 +1432,12 @@ impl Shell {
                         IconName::Pause
                     })
                     .on_click(pause),
+                )
+                .item(
+                    PopupMenuItem::new(text::SB_RESTART_SESSION.get())
+                        .icon(gpui_component::Icon::default().data(ui::icons::ROTATE_CCW_SVG))
+                        .disabled(paused)
+                        .on_click(restart),
                 );
             if let Some(path) = folder.clone() {
                 menu = menu.separator().item(

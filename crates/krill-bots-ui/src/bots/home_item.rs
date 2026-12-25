@@ -5,8 +5,8 @@
 //! quick replies), and the comment box at the bottom. A reply to the question is a comment.
 
 use gpui::{
-    AnyElement, Context, FontWeight, HighlightStyle, SharedString, StyledText, Window, div,
-    prelude::*, px,
+    AnyElement, Context, Focusable as _, FontWeight, HighlightStyle, SharedString, StyledText,
+    Window, div, prelude::*, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Textarea, TextareaState};
@@ -788,6 +788,7 @@ impl View {
                                     cx.emit(OpenSession {
                                         bot_id: open_bot.clone(),
                                         session_id,
+                                        replaced_session_id: None,
                                     });
                                 } else if !bot_paused {
                                     this.start_bot_chat(open_bot.clone(), cx);
@@ -2429,6 +2430,8 @@ impl View {
             && mentions.is_empty()
             && !value.contains('\n')
             && value.chars().count() < 48;
+        let paste_uid = uid.clone();
+        let paste_input = input.clone();
         let mut boxed = div()
             .debug_selector(|| "bot-item-comment-box".into())
             .flex_none()
@@ -2441,7 +2444,19 @@ impl View {
             .when(!pill, |d| d.rounded(ui::RADIUS_XL).p(px(6.)))
             .border_1()
             .border_color(p.chat_composer_border())
-            .bg(p.chat_composer_surface());
+            .bg(p.chat_composer_surface())
+            .capture_action(cx.listener(
+                move |this, _: &gpui_component::input::Paste, window, cx| {
+                    if paste_input
+                        .as_ref()
+                        .is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window))
+                        && this.handle_item_comment_paste(&paste_uid, cx)
+                    {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                },
+            ));
         if !mentions.is_empty() {
             let mut list = div()
                 .debug_selector(|| "bot-item-mentions".into())
@@ -2633,6 +2648,16 @@ impl View {
                     |n| n.to_string_lossy().into_owned(),
                 );
                 let remove_uid = uid.clone();
+                let icon = if krill_ui::clipboard::is_image_path(path) {
+                    Icon::default()
+                        .data(ui::icons::IMAGE_SVG)
+                        .size(px(ui::ICON_XS))
+                        .text_color(p.muted_foreground)
+                } else {
+                    Icon::new(IconName::File)
+                        .size(px(ui::ICON_XS))
+                        .text_color(p.muted_foreground)
+                };
                 row = row.child(
                     div()
                         .debug_selector(move || format!("bot-item-attachment-{i}"))
@@ -2648,14 +2673,11 @@ impl View {
                         .border_1()
                         .border_color(p.border)
                         .text_size(ui::TEXT_XS)
-                        .child(
-                            Icon::new(IconName::File)
-                                .size(px(12.))
-                                .text_color(p.muted_foreground),
-                        )
+                        .child(icon)
                         .child(div().min_w_0().truncate().child(name.clone()))
                         .child(
                             Button::new(("bot-item-attachment-remove", i))
+                                .debug_selector(move || format!("bot-item-attachment-remove-{i}"))
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::X).size(px(10.)))
@@ -2667,6 +2689,9 @@ impl View {
                                         && i < list.len()
                                     {
                                         list.remove(i);
+                                        if list.is_empty() {
+                                            this.items.attachments.remove(&remove_uid);
+                                        }
                                     }
                                     cx.notify();
                                 })),
@@ -2778,6 +2803,94 @@ impl View {
         boxed.child(tools)
     }
 
+    /// Returns the open item's comment-box focus handle while it owns focus so the host Shell can
+    /// route OS menu `Edit -> Paste` into the comment box instead of the main chat pane.
+    #[must_use]
+    pub fn focused_item_comment_handle(
+        &self,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> Option<gpui::FocusHandle> {
+        let uid = self.items.open_uid.as_ref()?;
+        let input = self.items.comment_inputs.get(uid)?;
+        let handle = input.read(cx).focus_handle(cx);
+        handle.is_focused(window).then_some(handle)
+    }
+
+    /// Appends attachment paths to `uid`'s draft attachment list without duplicates.
+    pub(super) fn attach_item_paths(
+        &mut self,
+        uid: &str,
+        paths: Vec<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let list = self.items.attachments.entry(uid.to_owned()).or_default();
+        let mut added = false;
+        for path in paths {
+            if !list.contains(&path) {
+                list.push(path);
+                added = true;
+            }
+        }
+        if list.is_empty() {
+            self.items.attachments.remove(uid);
+        }
+        if added {
+            cx.notify();
+        }
+    }
+
+    /// Intercepts `Cmd+V` / `Ctrl+V` paste in `BotItemCommentBox` when the clipboard carries an
+    /// image or copied file path(s), leaving normal plain-text paste to the underlying `Textarea`.
+    fn handle_item_comment_paste(&mut self, uid: &str, cx: &mut Context<Self>) -> bool {
+        if !self.host.is_local() {
+            return false;
+        }
+        let item = cx.read_from_clipboard();
+        #[cfg(not(test))]
+        let item = krill_ui::clipboard::augment_clipboard_item_from_pasteboard(item);
+        let Some(item) = item else {
+            return false;
+        };
+        match krill_ui::clipboard::classify_clipboard_attachment(&item) {
+            krill_ui::clipboard::ClipboardAttachment::NotAttachment => false,
+            krill_ui::clipboard::ClipboardAttachment::Ignored => true,
+            krill_ui::clipboard::ClipboardAttachment::Paths(paths) => {
+                self.attach_item_paths(uid, paths, cx);
+                true
+            }
+            krill_ui::clipboard::ClipboardAttachment::Image(img) => {
+                let uid_owned = uid.to_owned();
+                let req_host = self.host.clone();
+                let req_gen = self.items.rpc_gen;
+                cx.spawn(async move |this, cx| {
+                    let saved = cx
+                        .background_executor()
+                        .spawn(async move { krill_ui::clipboard::save_clipboard_image(&img) })
+                        .await;
+                    this.update(cx, |this, cx| {
+                        if this.host != req_host
+                            || !this.host.is_local()
+                            || this.items.rpc_gen != req_gen
+                        {
+                            return;
+                        }
+                        if let Ok(path) = saved {
+                            this.attach_item_paths(&uid_owned, vec![path], cx);
+                        } else {
+                            this.error =
+                                Some(SharedString::from(hm::CLIPBOARD_IMAGE_SAVE_FAILED.get()));
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                })
+                .detach();
+                true
+            }
+        }
+    }
+
     /// Picks files to attach to the comment (paths the bot reads on this computer).
     fn pick_attachments(uid: String, cx: &mut Context<Self>) {
         let chosen = cx.prompt_for_paths(gpui::PathPromptOptions {
@@ -2789,8 +2902,7 @@ impl View {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = chosen.await {
                 this.update(cx, |this, cx| {
-                    this.items.attachments.entry(uid).or_default().extend(paths);
-                    cx.notify();
+                    this.attach_item_paths(&uid, paths, cx);
                 })
                 .ok();
             }

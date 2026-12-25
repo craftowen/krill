@@ -632,6 +632,39 @@ pub fn select_line(
     newest(&|c| c.status.is_some()).map(say)
 }
 
+/// Visual status classification for a bot session row in sidebar & Bots modal (`v0.5.20`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BotSessionStatusBadge {
+    Working,
+    Ready,
+    Live,
+    Stopped,
+}
+
+/// Classifies a [`krill_proto::bots::BotSessionSummary`] for sidebar/panel display, treating
+/// `AtRest` (`pid == 0`) sessions as [`BotSessionStatusBadge::Ready`] rather than stopped.
+#[must_use]
+pub fn classify_bot_session_status(
+    session: &krill_proto::bots::BotSessionSummary,
+) -> BotSessionStatusBadge {
+    if !super::rpc::is_ready_bot_session(session, None) {
+        BotSessionStatusBadge::Stopped
+    } else if session.working {
+        BotSessionStatusBadge::Working
+    } else if super::rpc::is_at_rest_bot_session(session, None) {
+        BotSessionStatusBadge::Ready
+    } else {
+        BotSessionStatusBadge::Live
+    }
+}
+
+/// Returns a display-ready target agent label when a mid-turn provider switch is staged.
+#[must_use]
+pub fn staged_switch_agent_label(staged_agent_id: Option<&str>) -> Option<String> {
+    let trimmed = staged_agent_id?.trim();
+    (!trimmed.is_empty()).then(|| super::rpc::runtime_display_label(trimmed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -945,5 +978,68 @@ mod tests {
         assert_eq!(arranged.folders[0].working_count, 1);
         assert!(arranged.folders[1].entries.is_empty());
         assert!(arranged.unfoldered.is_empty());
+    }
+
+    #[test]
+    fn bot_session_status_badge_and_staged_switch_label() {
+        use krill_proto::SessionId;
+        use krill_proto::bots::{
+            BotEngineMode, BotId, BotSessionKind, BotSessionLifecycle, BotSessionSummary,
+        };
+
+        let mut sess = BotSessionSummary {
+            session_id: SessionId(1),
+            bot_id: BotId::new("bot-status").unwrap(),
+            link_id: None,
+            pid: 0,
+            live: false,
+            working: false,
+            label: "Home".to_owned(),
+            created_at_ms: 100,
+            kind: BotSessionKind::Home,
+            last_error: None,
+            last_message: None,
+            last_activity_at_ms: 0,
+            engine_mode: BotEngineMode::Structured,
+            lifecycle: BotSessionLifecycle::AtRest,
+            active_agent_id: Some("claude".to_owned()),
+            staged_agent_id: Some("codex".to_owned()),
+        };
+
+        assert_eq!(
+            classify_bot_session_status(&sess),
+            BotSessionStatusBadge::Ready
+        );
+        assert_eq!(
+            staged_switch_agent_label(sess.staged_agent_id.as_deref()).as_deref(),
+            Some("Codex")
+        );
+
+        sess.working = true;
+        assert_eq!(
+            classify_bot_session_status(&sess),
+            BotSessionStatusBadge::Working
+        );
+
+        sess.working = false;
+        sess.live = true;
+        sess.pid = 4321;
+        sess.lifecycle = BotSessionLifecycle::Live;
+        sess.staged_agent_id = None;
+        assert_eq!(
+            classify_bot_session_status(&sess),
+            BotSessionStatusBadge::Live
+        );
+        assert_eq!(
+            staged_switch_agent_label(sess.staged_agent_id.as_deref()),
+            None
+        );
+
+        sess.live = false;
+        sess.lifecycle = BotSessionLifecycle::Closed;
+        assert_eq!(
+            classify_bot_session_status(&sess),
+            BotSessionStatusBadge::Stopped
+        );
     }
 }

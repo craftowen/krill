@@ -143,7 +143,11 @@ fn make_mock_rpc(state: Arc<Mutex<MockState>>) -> BotRpcCall {
     Arc::new(move |req: &BotRpcRequest| {
         let mut st = state.lock().unwrap();
         st.requests.push(req.clone());
-        match req {
+        let inner = match req {
+            BotRpcRequest::WithCapabilities { request, .. } => request.as_ref(),
+            other => other,
+        };
+        match inner {
             BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(st.bots.clone())),
             BotRpcRequest::CreateBot(params) => {
                 let id = format!("bot-{}", st.bots.len() + 1);
@@ -257,6 +261,10 @@ fn make_mock_rpc(state: Arc<Mutex<MockState>>) -> BotRpcCall {
                     last_error: None,
                     last_message: None,
                     last_activity_at_ms: 0,
+                    engine_mode: krill_proto::bots::BotEngineMode::Pty,
+                    lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+                    active_agent_id: None,
+                    staged_agent_id: None,
                 });
                 Ok(BotRpcResponse::SessionStarted {
                     bot_id: bot_id.clone(),
@@ -1412,6 +1420,10 @@ fn v2_groups_settings_memory_undo_decisions_and_connectors(cx: &mut TestAppConte
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     });
 
     let state = Arc::new(Mutex::new(mock));
@@ -1439,14 +1451,13 @@ fn v2_groups_settings_memory_undo_decisions_and_connectors(cx: &mut TestAppConte
         BotItemStatus::Working
     );
     assert_eq!(*opened.lock().unwrap(), vec![SessionId(55)]);
-    assert!(
-        !state
-            .lock()
-            .unwrap()
-            .requests
-            .iter()
-            .any(|r| matches!(r, BotRpcRequest::StartBotSession { bot_id, .. } if *bot_id == bot2))
-    );
+    assert!(!state.lock().unwrap().requests.iter().any(|r| {
+        let inner = match r {
+            BotRpcRequest::WithCapabilities { request, .. } => request.as_ref(),
+            other => other,
+        };
+        matches!(inner, BotRpcRequest::StartBotSession { bot_id, .. } if *bot_id == bot2)
+    }));
     vcx.update(|_, cx| {
         view.update(cx, |v, cx| v.start_bot_chat(bot1.clone(), cx));
     });
@@ -1783,6 +1794,44 @@ fn new_bot_dialog_lists_the_agents_own_models_and_launches_the_pick(cx: &mut Tes
     vcx.run_until_parked();
     let claude = ids(vcx);
     assert!(claude.contains(&"fable".to_owned()) && !claude.contains(&"opus[1m]".to_owned()));
+    assert!(
+        vcx.update(|_, cx| {
+            dialog
+                .read(cx)
+                .model_choices()
+                .iter()
+                .any(|m| m.id == "opus" && m.label == "Opus 5.6")
+        }),
+        "custom-only discovered list retains builtin Opus 5.6 native alias"
+    );
+
+    // An updated krilld reporting native Claude aliases drives dynamic labels (Opus 5.6 / future Opus 5.7).
+    state.lock().unwrap().agent_models.insert(
+        "claude".to_owned(),
+        BotAgentModels {
+            models: vec![
+                model("opus", "Opus 5.7"),
+                model("fable", "Fable 5.2"),
+                model("sonnet", "Sonnet 5.7"),
+                model("haiku", "Haiku 5.5"),
+            ],
+            reason: None,
+        },
+    );
+    vcx.update(|_, cx| dialog.update(cx, |d, cx| d.set_runtime("codex", cx)));
+    vcx.run_until_parked();
+    vcx.update(|_, cx| dialog.update(cx, |d, cx| d.set_runtime("claude", cx)));
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(|_, cx| {
+            dialog
+                .read(cx)
+                .model_choices()
+                .iter()
+                .any(|m| m.id == "opus" && m.label == "Opus 5.7")
+        }),
+        "dynamic Claude catalog with native aliases overrides static fallback"
+    );
 
     // A daemon that predates the request keeps the built-in list, without a notice.
     vcx.update(|_, cx| dialog.update(cx, |d, cx| d.set_runtime("codex", cx)));
@@ -2283,6 +2332,10 @@ fn home_panel_selects_rows_steps_items_and_lists_asks(cx: &mut TestAppContext) {
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     });
     mock.upcoming = Some(krill_proto::bots::BotUpcoming {
         look_around_next_ms: Some(now + 3_600_000),
@@ -3040,6 +3093,10 @@ fn switching_bot_provider_in_settings_refreshes_models_and_clears_old_sessions(
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     });
     mock.agent_models.insert(
         "agy".to_owned(),
@@ -4795,6 +4852,10 @@ fn start_bot_chat_prefers_live_home_chat_over_earlier_linked_session(cx: &mut Te
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     };
     let older_home_session = BotSessionSummary {
         session_id: SessionId(202),
@@ -4809,6 +4870,10 @@ fn start_bot_chat_prefers_live_home_chat_over_earlier_linked_session(cx: &mut Te
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     };
     let newest_home_session = BotSessionSummary {
         session_id: SessionId(303),
@@ -4823,6 +4888,10 @@ fn start_bot_chat_prefers_live_home_chat_over_earlier_linked_session(cx: &mut Te
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     };
     let state = Arc::new(Mutex::new(MockState {
         bots: vec![bot.clone()],
@@ -5159,13 +5228,23 @@ fn bots_4_and_23_korean_template_identity_long_template_edit_and_model_effort_al
     use crate::hosts::HostId;
     use crate::i18n::Language;
 
-    // BOTS-23: effort_options_for_model aligns protocol validation (Claude excludes xhigh),
-    // per-model caps (Haiku & GPT-5.4 Mini cap at high), and agy suffix handling.
+    // BOTS-23: effort_options_for_model aligns protocol validation (Claude Opus/Sonnet/Fable support xhigh),
+    // per-model caps (Haiku & GPT-5.4 Mini cap at high, including versioned `claude-haiku-5-5`), and agy suffix handling.
     let claude_opus = super::rpc::effort_options_for_model("claude", Some("opus"));
-    assert_eq!(claude_opus, vec!["", "low", "medium", "high", "max"]);
-    assert!(!claude_opus.contains(&"xhigh"));
+    assert_eq!(
+        claude_opus,
+        vec!["", "low", "medium", "high", "xhigh", "max"]
+    );
+    assert_eq!(
+        super::rpc::effort_options_for_model("claude", Some("claude-opus-5-6")),
+        vec!["", "low", "medium", "high", "xhigh", "max"]
+    );
     let claude_haiku = super::rpc::effort_options_for_model("claude", Some("haiku"));
     assert_eq!(claude_haiku, vec!["", "low", "medium", "high"]);
+    assert_eq!(
+        super::rpc::effort_options_for_model("claude", Some("claude-haiku-5-5")),
+        vec!["", "low", "medium", "high"]
+    );
     let codex_mini = super::rpc::effort_options_for_model("codex", Some("gpt-5.4-mini"));
     assert_eq!(codex_mini, vec!["", "low", "medium", "high"]);
     assert!(super::rpc::effort_options_for_model("agy", Some("gemini-4-neon")).len() > 1);
@@ -5317,6 +5396,10 @@ fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppCo
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     });
     // 2. Worker / linked session -> must skip
     mock.sessions.push(BotSessionSummary {
@@ -5332,6 +5415,10 @@ fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppCo
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     });
     // 3. Group session (typed Group kind and/or legacy "(group:" label) -> must skip
     mock.sessions.push(BotSessionSummary {
@@ -5347,6 +5434,10 @@ fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppCo
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     });
     // 3b. Secondary chat session (typed Chat kind) -> must skip
     mock.sessions.push(BotSessionSummary {
@@ -5362,6 +5453,10 @@ fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppCo
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     });
     // 4. Stale pre-creation session (created_at_ms < bot.created_at_ms) -> must skip
     mock.sessions.push(BotSessionSummary {
@@ -5377,6 +5472,10 @@ fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppCo
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     });
     // 5. Real live Home Chat session -> MUST select!
     mock.sessions.push(BotSessionSummary {
@@ -5392,6 +5491,10 @@ fn bots_21_start_bot_chat_skips_group_dead_and_stale_sessions(cx: &mut TestAppCo
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     });
 
     let state = Arc::new(Mutex::new(mock));
@@ -6098,6 +6201,10 @@ fn u09_u16_group_panel_walk_order_uses_sessions_and_multi_picks_preserved_on_fai
         last_error: None,
         last_message: None,
         last_activity_at_ms: 0,
+        engine_mode: krill_proto::bots::BotEngineMode::Pty,
+        lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
     });
 
     // Custom RPC that fails AnswerBotItem to verify U-16 preserves multi_picks on Err.
@@ -6495,4 +6602,801 @@ fn u20_new_bot_try_submit_commits_korean_ime_preedit(cx: &mut TestAppContext) {
         })
         .expect("NewBot try_submit with Korean IME preedit must submit CreateBotV2 (U-20)");
     assert_eq!(created_name, "한글봇");
+}
+
+#[gpui::test]
+fn structured_bot_settings_updates_preserve_sessions_in_place_while_legacy_pty_restarts(
+    cx: &mut TestAppContext,
+) {
+    use krill_proto::bots::{
+        BotAgentModel, BotAgentModels, BotEngineMode, BotSessionKind, BotSessionLifecycle,
+        FieldPatch, UpdateBotParams,
+    };
+
+    let mut mock = MockState::default();
+    let mut s_bot = sample_bot("struct-bot", "Struct Bot");
+    s_bot.agent_id = "claude".to_owned();
+    s_bot.model = Some("sonnet".to_owned());
+    s_bot.effort = Some("medium".to_owned());
+    let s_id = s_bot.id.clone();
+    let s_created = s_bot.created_at_ms;
+    mock.bots.push(s_bot);
+    mock.sessions.push(BotSessionSummary {
+        session_id: SessionId(71),
+        bot_id: s_id.clone(),
+        link_id: None,
+        pid: 0,
+        live: false,
+        working: false,
+        label: "Home".to_owned(),
+        created_at_ms: s_created + 100,
+        kind: BotSessionKind::Home,
+        last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
+        engine_mode: BotEngineMode::Structured,
+        lifecycle: BotSessionLifecycle::AtRest,
+        active_agent_id: Some("claude".to_owned()),
+        staged_agent_id: None,
+    });
+
+    let mut p_bot = sample_bot("pty-bot", "PTY Bot");
+    p_bot.agent_id = "claude".to_owned();
+    p_bot.model = Some("sonnet".to_owned());
+    let p_id = p_bot.id.clone();
+    let p_created = p_bot.created_at_ms;
+    mock.bots.push(p_bot);
+    mock.sessions.push(BotSessionSummary {
+        session_id: SessionId(72),
+        bot_id: p_id.clone(),
+        link_id: None,
+        pid: 2222,
+        live: true,
+        working: false,
+        label: "Home".to_owned(),
+        created_at_ms: p_created + 100,
+        kind: BotSessionKind::Home,
+        last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
+        engine_mode: BotEngineMode::Pty,
+        lifecycle: BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
+    });
+
+    mock.agent_models.insert(
+        "codex".to_owned(),
+        BotAgentModels {
+            models: vec![BotAgentModel {
+                id: "gpt-5.4".to_owned(),
+                label: "GPT-5.4".to_owned(),
+            }],
+            reason: None,
+        },
+    );
+
+    let state = Arc::new(Mutex::new(mock));
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+    });
+    let rpc = make_mock_rpc(state.clone());
+    let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.show_in_panel(&s_id, DetailTab::Settings, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    // 1. Model/effort change on Structured/AtRest bot applies live with ZERO RestartBotSession.
+    let model_params = UpdateBotParams {
+        model: FieldPatch::Set("opus".to_owned()),
+        effort: FieldPatch::Set("high".to_owned()),
+        ..super::settings_root::patch(&state.lock().unwrap().bots[0])
+    };
+    vcx.update(|_, cx| view.update(cx, |v, cx| v.patch_bot(model_params, cx)));
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(
+            v.sessions_for_bot(&s_id).len(),
+            1,
+            "structured model update must preserve session in place"
+        );
+        assert_eq!(
+            v.settings.runtime_change_notice,
+            Some((
+                s_id.clone(),
+                super::settings::RuntimeChangeNotice::LiveUpdated
+            ))
+        );
+    });
+    assert!(
+        !state.lock().unwrap().requests.iter().any(
+            |r| matches!(r, BotRpcRequest::RestartBotSession { bot_id, .. } if bot_id == &s_id)
+        ),
+        "structured/at-rest model update must not restart session"
+    );
+
+    // 2. Switching provider (claude -> codex) preserves session in place and updates active_agent_id.
+    let switch_params = UpdateBotParams {
+        agent_id: Some("codex".to_owned()),
+        model: FieldPatch::Clear,
+        effort: FieldPatch::Clear,
+        ..super::settings_root::patch(&state.lock().unwrap().bots[0])
+    };
+    vcx.update(|_, cx| view.update(cx, |v, cx| v.patch_bot(switch_params, cx)));
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        let v = view.read(cx);
+        let sessions = v.sessions_for_bot(&s_id);
+        assert_eq!(
+            sessions.len(),
+            1,
+            "in-place provider switch must preserve existing chat sessions"
+        );
+        assert_eq!(sessions[0].active_agent_id.as_deref(), Some("codex"));
+        assert_eq!(
+            v.settings.runtime_change_notice,
+            Some((
+                s_id.clone(),
+                super::settings::RuntimeChangeNotice::AgentSwitchedInPlace
+            ))
+        );
+    });
+
+    // 3. Switching provider while working stages the switch without dropping history.
+    vcx.update(|_, cx| {
+        view.update(cx, |v, _| {
+            if let Some(sess) = v.bot_sessions.iter_mut().find(|s| s.bot_id == s_id) {
+                sess.working = true;
+            }
+        });
+    });
+    let staged_params = UpdateBotParams {
+        agent_id: Some("claude".to_owned()),
+        ..super::settings_root::patch(&state.lock().unwrap().bots[0])
+    };
+    vcx.update(|_, cx| view.update(cx, |v, cx| v.patch_bot(staged_params, cx)));
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        let v = view.read(cx);
+        let sessions = v.sessions_for_bot(&s_id);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].staged_agent_id.as_deref(), Some("claude"));
+        assert_eq!(
+            v.settings.runtime_change_notice,
+            Some((
+                s_id.clone(),
+                super::settings::RuntimeChangeNotice::SwitchStaged
+            ))
+        );
+    });
+
+    // 4. Changing workspace still resets sessions with SessionReset.
+    let ws_params = UpdateBotParams {
+        workspace: FieldPatch::Set("/tmp/new-workspace".to_owned()),
+        ..super::settings_root::patch(&state.lock().unwrap().bots[0])
+    };
+    vcx.update(|_, cx| view.update(cx, |v, cx| v.patch_bot(ws_params, cx)));
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(
+            v.sessions_for_bot(&s_id).is_empty(),
+            "workspace change must still reset existing sessions"
+        );
+        assert_eq!(
+            v.settings.runtime_change_notice,
+            Some((
+                s_id.clone(),
+                super::settings::RuntimeChangeNotice::SessionReset
+            ))
+        );
+    });
+
+    // 5. Legacy live PTY bot changing model now applies in-place with ZERO RestartBotSession.
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.show_in_panel(&p_id, DetailTab::Settings, cx);
+        });
+    });
+    vcx.run_until_parked();
+    let pty_model_params = UpdateBotParams {
+        model: FieldPatch::Set("opus".to_owned()),
+        ..super::settings_root::patch(&state.lock().unwrap().bots[1])
+    };
+    vcx.update(|_, cx| view.update(cx, |v, cx| v.patch_bot(pty_model_params, cx)));
+    vcx.run_until_parked();
+
+    assert!(
+        !state.lock().unwrap().requests.iter().any(
+            |r| matches!(r, BotRpcRequest::RestartBotSession { bot_id, .. } if bot_id == &p_id)
+        ),
+        "UpdateBot must never auto-restart sessions; all 8 providers apply updates in-place"
+    );
+    vcx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(
+            v.settings.runtime_change_notice,
+            Some((
+                p_id.clone(),
+                super::settings::RuntimeChangeNotice::LiveUpdated
+            ))
+        );
+    });
+}
+
+#[gpui::test]
+fn bot_item_comment_box_cmd_v_pastes_clipboard_images_and_submits_with_empty_text(
+    cx: &mut TestAppContext,
+) {
+    let now = super::now_unix_ms();
+    let mut mock = MockState::default();
+    mock.bots.push(sample_bot("bot-1", "PR Bot"));
+    let mut work = sample_item("bot-1", "work", 10, BotItemStatus::Working);
+    work.last_activity_at_ms = now;
+    mock.items.push(work);
+
+    let mut ask = sample_item("bot-1", "ask", 11, BotItemStatus::NeedsYou);
+    ask.last_activity_at_ms = now;
+    ask.events.push(BotItemEvent {
+        id: 2,
+        item_uid: "ask".to_owned(),
+        kind: BotItemEventKind::Commented,
+        actor: BotItemActor::Bot {
+            bot_id: BotId::new("bot-1").unwrap(),
+            session_id: None,
+        },
+        text: "Need decisions".to_owned(),
+        decisions: vec![
+            BotItemDecision {
+                question: "Ship tonight?".to_owned(),
+                options: vec!["Yes".to_owned(), "No".to_owned()],
+                recommended: Some(0),
+                multi: false,
+            },
+            BotItemDecision {
+                question: "Notify team?".to_owned(),
+                options: vec!["Slack".to_owned(), "Skip".to_owned()],
+                recommended: None,
+                multi: false,
+            },
+        ],
+        created_at_ms: now,
+    });
+    mock.items.push(ask);
+
+    let state = Arc::new(Mutex::new(mock));
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+    });
+    let rpc = make_mock_rpc(state.clone());
+    let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+    vcx.simulate_resize(gpui::size(px(340.), px(900.)));
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.show_in_panel(&BotId::new("bot-1").unwrap(), DetailTab::Items, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    let click = |vcx: &mut VisualTestContext, sel: &'static str| {
+        let at = vcx.debug_bounds(sel).unwrap_or_else(|| panic!("{sel}"));
+        vcx.simulate_click(at.center(), Modifiers::default());
+        vcx.run_until_parked();
+    };
+
+    // 1. Open regular Working item, focus its comment box, paste a PNG clipboard image, and send with empty text.
+    click(vcx, "bot-home-item-work");
+    assert!(vcx.debug_bounds("bot-item-comment-box").is_some());
+
+    let png_bytes = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let png = gpui::Image::from_bytes(gpui::ImageFormat::Png, png_bytes.clone());
+    vcx.write_to_clipboard(gpui::ClipboardItem::new_image(&png));
+    vcx.update(|window, cx| {
+        let inp = view
+            .read(cx)
+            .items
+            .comment_inputs
+            .get("work")
+            .unwrap()
+            .clone();
+        inp.update(cx, |s, cx| s.focus(window, cx));
+        window.dispatch_action(Box::new(gpui_component::input::Paste), cx);
+    });
+    vcx.run_until_parked();
+
+    let saved_png = vcx.update(|_, cx| {
+        let v = view.read(cx);
+        let atts = v
+            .items
+            .attachments
+            .get("work")
+            .expect("clipboard PNG must be attached");
+        assert_eq!(atts.len(), 1);
+        let inp = v.items.comment_inputs.get("work").unwrap();
+        assert_eq!(
+            inp.read(cx).value().as_ref(),
+            "",
+            "image paste must stop propagation and leave textarea empty"
+        );
+        atts[0].clone()
+    });
+    assert_eq!(saved_png.extension().and_then(|e| e.to_str()), Some("png"));
+    assert_eq!(std::fs::read(&saved_png).unwrap(), png_bytes);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&saved_png).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    assert!(vcx.debug_bounds("bot-item-attachment-0").is_some());
+    assert!(vcx.debug_bounds("bot-item-attachment-remove-0").is_some());
+
+    // Clicking Send with empty text submits the pasted image attachment and clears draft attachments.
+    click(vcx, "bot-item-comment-send");
+    let expected_png_bullet = format!("- {}", saved_png.display());
+    assert!(
+        state.lock().unwrap().requests.iter().any(|r| matches!(
+            r,
+            BotRpcRequest::AddItemComment { item_id, text, .. }
+                if item_id == "work" && text.contains(&expected_png_bullet)
+        )),
+        "expected AddItemComment carrying pasted image path"
+    );
+    vcx.update(|_, cx| assert!(!view.read(cx).items.attachments.contains_key("work")));
+    assert!(vcx.debug_bounds("bot-item-attachment-0").is_none());
+
+    // 2. Open NeedsYou question item, paste JPEG bytes declared as PNG (magic-byte sniffed as .jpg),
+    //    and submit via question reply flow with empty text.
+    click(vcx, "bot-item-back");
+    click(vcx, "bot-home-item-ask");
+    let fake_jpg_bytes = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+    let fake_jpg = gpui::Image::from_bytes(gpui::ImageFormat::Png, fake_jpg_bytes.clone());
+    vcx.write_to_clipboard(gpui::ClipboardItem::new_image(&fake_jpg));
+    vcx.update(|window, cx| {
+        let inp = view
+            .read(cx)
+            .items
+            .comment_inputs
+            .get("ask")
+            .unwrap()
+            .clone();
+        inp.update(cx, |s, cx| s.focus(window, cx));
+        // Exercise the OS menu `Edit -> Paste` forwarding path as well.
+        let handle = view
+            .read(cx)
+            .focused_item_comment_handle(window, cx)
+            .expect("focused comment input handle");
+        handle.dispatch_action(&gpui_component::input::Paste, window, cx);
+    });
+    vcx.run_until_parked();
+
+    let saved_jpg = vcx.update(|_, cx| {
+        let atts = view
+            .read(cx)
+            .items
+            .attachments
+            .get("ask")
+            .expect("sniffed JPEG must be attached");
+        assert_eq!(atts.len(), 1);
+        atts[0].clone()
+    });
+    assert_eq!(saved_jpg.extension().and_then(|e| e.to_str()), Some("jpg"));
+    assert_eq!(std::fs::read(&saved_jpg).unwrap(), fake_jpg_bytes);
+
+    click(vcx, "bot-item-comment-send");
+    let expected_jpg_bullet = format!("- {}", saved_jpg.display());
+    assert!(
+        state.lock().unwrap().requests.iter().any(|r| matches!(
+            r,
+            BotRpcRequest::AnswerBotItem {
+                item_id,
+                answer_text: Some(text),
+                ..
+            } if item_id == "ask" && text.contains(&expected_jpg_bullet)
+        )),
+        "expected AnswerBotItem carrying pasted image path"
+    );
+    vcx.update(|_, cx| assert!(!view.read(cx).items.attachments.contains_key("ask")));
+
+    std::fs::remove_file(saved_png).ok();
+    std::fs::remove_file(saved_jpg).ok();
+}
+
+#[gpui::test]
+fn bot_item_comment_box_cmd_v_plain_text_passes_through_without_attaching(cx: &mut TestAppContext) {
+    let now = super::now_unix_ms();
+    let mut mock = MockState::default();
+    mock.bots.push(sample_bot("bot-1", "PR Bot"));
+    let mut work = sample_item("bot-1", "work", 12, BotItemStatus::Working);
+    work.last_activity_at_ms = now;
+    mock.items.push(work);
+
+    let state = Arc::new(Mutex::new(mock));
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+    });
+    let rpc = make_mock_rpc(state);
+    let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+    vcx.simulate_resize(gpui::size(px(340.), px(900.)));
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.show_in_panel(&BotId::new("bot-1").unwrap(), DetailTab::Items, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    let row = vcx.debug_bounds("bot-home-item-work").unwrap();
+    vcx.simulate_click(row.center(), Modifiers::default());
+    vcx.run_until_parked();
+
+    // Plain text paste must NOT stop propagation and must insert into Textarea normally.
+    vcx.write_to_clipboard(gpui::ClipboardItem::new_string("plain reply text".into()));
+    vcx.update(|window, cx| {
+        let inp = view
+            .read(cx)
+            .items
+            .comment_inputs
+            .get("work")
+            .unwrap()
+            .clone();
+        inp.update(cx, |s, cx| s.focus(window, cx));
+        window.dispatch_action(Box::new(gpui_component::input::Paste), cx);
+    });
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(!v.items.attachments.contains_key("work"));
+        let inp = v.items.comment_inputs.get("work").unwrap();
+        assert_eq!(inp.read(cx).value().as_ref(), "plain reply text");
+    });
+    assert!(vcx.debug_bounds("bot-item-attachment-0").is_none());
+
+    // Rich text accompanied by an image representation (e.g. Word/Slack) must paste text, not attach.
+    let icon = gpui::Image::from_bytes(
+        gpui::ImageFormat::Tiff,
+        vec![b'I', b'I', b'*', 0x00, 0x08, 0x00, 0x00, 0x00],
+    );
+    vcx.write_to_clipboard(gpui::ClipboardItem {
+        entries: vec![
+            gpui::ClipboardEntry::String(gpui::ClipboardString::new(" + more".into())),
+            gpui::ClipboardEntry::Image(icon),
+        ],
+    });
+    vcx.update(|window, cx| {
+        let inp = view
+            .read(cx)
+            .items
+            .comment_inputs
+            .get("work")
+            .unwrap()
+            .clone();
+        inp.update(cx, |s, cx| s.focus(window, cx));
+        window.dispatch_action(Box::new(gpui_component::input::Paste), cx);
+    });
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(!v.items.attachments.contains_key("work"));
+        let inp = v.items.comment_inputs.get("work").unwrap();
+        assert_eq!(inp.read(cx).value().as_ref(), "plain reply text + more");
+    });
+}
+
+#[gpui::test]
+fn bot_item_comment_box_cmd_v_dedup_multi_external_paths_and_remove(cx: &mut TestAppContext) {
+    let now = super::now_unix_ms();
+    let mut mock = MockState::default();
+    mock.bots.push(sample_bot("bot-1", "PR Bot"));
+    let mut work = sample_item("bot-1", "work", 13, BotItemStatus::Working);
+    work.last_activity_at_ms = now;
+    mock.items.push(work);
+
+    let state = Arc::new(Mutex::new(mock));
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+    });
+    let rpc = make_mock_rpc(state);
+    let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+    vcx.simulate_resize(gpui::size(px(340.), px(900.)));
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.show_in_panel(&BotId::new("bot-1").unwrap(), DetailTab::Items, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    let click = |vcx: &mut VisualTestContext, sel: &'static str| {
+        let at = vcx.debug_bounds(sel).unwrap_or_else(|| panic!("{sel}"));
+        vcx.simulate_click(at.center(), Modifiers::default());
+        vcx.run_until_parked();
+    };
+    click(vcx, "bot-home-item-work");
+
+    let paste = |vcx: &mut VisualTestContext, item: gpui::ClipboardItem| {
+        vcx.write_to_clipboard(item);
+        vcx.update(|window, cx| {
+            let inp = view
+                .read(cx)
+                .items
+                .comment_inputs
+                .get("work")
+                .unwrap()
+                .clone();
+            inp.update(cx, |s, cx| s.focus(window, cx));
+            window.dispatch_action(Box::new(gpui_component::input::Paste), cx);
+        });
+        vcx.run_until_parked();
+    };
+
+    let img_a = gpui::Image::from_bytes(
+        gpui::ImageFormat::Png,
+        vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0xAA],
+    );
+    let img_b = gpui::Image::from_bytes(
+        gpui::ImageFormat::Gif,
+        b"GIF89a\x01\x00\x01\x00\x00".to_vec(),
+    );
+    let img_c = gpui::Image::from_bytes(
+        gpui::ImageFormat::Webp,
+        b"RIFF\x0c\x00\x00\x00WEBPVP8 ".to_vec(),
+    );
+
+    // 1. Duplicate paste of image A deduplicates.
+    paste(vcx, gpui::ClipboardItem::new_image(&img_a));
+    paste(vcx, gpui::ClipboardItem::new_image(&img_a));
+    vcx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).items.attachments.get("work").map(Vec::len),
+            Some(1)
+        );
+    });
+
+    // 2. Second distinct image B appends cleanly.
+    paste(vcx, gpui::ClipboardItem::new_image(&img_b));
+    vcx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).items.attachments.get("work").map(Vec::len),
+            Some(2)
+        );
+    });
+    assert!(vcx.debug_bounds("bot-item-attachment-0").is_some());
+    assert!(vcx.debug_bounds("bot-item-attachment-1").is_some());
+
+    // 3. Copied existing image file via ExternalPaths attaches original path (not Finder icon TIFF).
+    let tmp_dir = std::env::temp_dir().join(format!("krill-bot-paste-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let external_img = tmp_dir.join("copied-shot.png");
+    std::fs::write(&external_img, b"png").unwrap();
+    paste(
+        vcx,
+        gpui::ClipboardItem {
+            entries: vec![
+                gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                    vec![external_img.clone()].into(),
+                )),
+                gpui::ClipboardEntry::String(gpui::ClipboardString::new("copied-shot.png".into())),
+                gpui::ClipboardEntry::Image(img_c.clone()),
+            ],
+        },
+    );
+    vcx.update(|_, cx| {
+        let atts = view.read(cx).items.attachments.get("work").unwrap();
+        assert_eq!(atts.len(), 3);
+        assert_eq!(atts[2], external_img);
+    });
+
+    // 4. Dead screenshot temp path + filename String + real image C falls back to saving image C.
+    paste(
+        vcx,
+        gpui::ClipboardItem {
+            entries: vec![
+                gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                    vec![tmp_dir.join("deleted-shot.png")].into(),
+                )),
+                gpui::ClipboardEntry::String(gpui::ClipboardString::new("deleted-shot.png".into())),
+                gpui::ClipboardEntry::Image(img_c),
+            ],
+        },
+    );
+    let all_paths = vcx.update(|_, cx| {
+        let atts = view.read(cx).items.attachments.get("work").unwrap().clone();
+        assert_eq!(atts.len(), 4);
+        assert_eq!(atts[3].extension().and_then(|e| e.to_str()), Some("webp"));
+        atts
+    });
+
+    // 5. Removing pasted attachments via the `x` button updates state and cleans up the map entry.
+    click(vcx, "bot-item-attachment-remove-0");
+    vcx.update(|_, cx| {
+        let atts = view.read(cx).items.attachments.get("work").unwrap();
+        assert_eq!(atts.len(), 3);
+        assert_eq!(atts[0], all_paths[1]);
+    });
+    for _ in 0..3 {
+        click(vcx, "bot-item-attachment-remove-0");
+    }
+    vcx.update(|_, cx| assert!(!view.read(cx).items.attachments.contains_key("work")));
+    assert!(vcx.debug_bounds("bot-item-attachment-0").is_none());
+
+    // 6. Remote host never attaches unreachable local temp files.
+    vcx.update(|_, cx| {
+        view.update(cx, |v, _| {
+            v.host = crate::hosts::HostId::Remote("mac-mini".into());
+        });
+    });
+    paste(vcx, gpui::ClipboardItem::new_image(&img_a));
+    vcx.update(|_, cx| assert!(!view.read(cx).items.attachments.contains_key("work")));
+
+    for p in all_paths {
+        if p != external_img {
+            std::fs::remove_file(p).ok();
+        }
+    }
+    std::fs::remove_dir_all(tmp_dir).ok();
+}
+
+#[gpui::test]
+fn all_eight_bot_runtimes_are_structured_zero_pty_and_switch_in_place_emitting_detach_event(
+    cx: &mut TestAppContext,
+) {
+    use krill_proto::bots::{
+        BotEngineMode, BotSessionKind, BotSessionLifecycle, FieldPatch, UpdateBotParams,
+    };
+
+    // 1. All 8 BOT_RUNTIMES report structured support and infer (Structured, AtRest) at pid=0.
+    assert_eq!(super::rpc::BOT_RUNTIMES.len(), 8);
+    for rt in super::rpc::BOT_RUNTIMES {
+        assert!(
+            super::rpc::supports_structured_engine_for_agent(rt.id),
+            "runtime {} must be structured zero-PTY",
+            rt.id
+        );
+        assert_eq!(
+            super::rpc::inferred_started_session_mode(rt.id, 0),
+            (BotEngineMode::Structured, BotSessionLifecycle::AtRest),
+            "runtime {} pid=0 must infer (Structured, AtRest)",
+            rt.id
+        );
+        let summary = BotSessionSummary {
+            session_id: SessionId(1),
+            bot_id: BotId::new("b-all").unwrap(),
+            link_id: None,
+            pid: 0,
+            live: false,
+            working: false,
+            label: "Home".into(),
+            created_at_ms: 1,
+            kind: BotSessionKind::Home,
+            last_error: None,
+            last_message: None,
+            last_activity_at_ms: 0,
+            engine_mode: BotEngineMode::Pty,
+            lifecycle: BotSessionLifecycle::AtRest,
+            active_agent_id: Some(rt.id.to_owned()),
+            staged_agent_id: None,
+        };
+        assert!(
+            super::rpc::is_structured_bot_session(Some(&summary), None),
+            "AtRest session on {} must be recognized as structured",
+            rt.id
+        );
+    }
+
+    // 2. Switching across all 8 providers via patch_bot emits BotProviderSwitching proactively,
+    //    never invokes RestartBotSession, preserves sessions, and transitions to (Structured, AtRest).
+    let mut mock = MockState::default();
+    let mut bot = sample_bot("zero-pty-bot", "Zero PTY Bot");
+    bot.agent_id = "claude".to_owned();
+    let bid = bot.id.clone();
+    let created = bot.created_at_ms;
+    mock.bots.push(bot);
+    mock.sessions.push(BotSessionSummary {
+        session_id: SessionId(901),
+        bot_id: bid.clone(),
+        link_id: None,
+        pid: 4444,
+        live: true,
+        working: false,
+        label: "Home".to_owned(),
+        created_at_ms: created + 10,
+        kind: BotSessionKind::Home,
+        last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
+        engine_mode: BotEngineMode::Pty,
+        lifecycle: BotSessionLifecycle::Live,
+        active_agent_id: Some("claude".to_owned()),
+        staged_agent_id: None,
+    });
+
+    let state = Arc::new(Mutex::new(mock));
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+    });
+    let rpc = make_mock_rpc(state.clone());
+    let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+    let switching_events: Arc<Mutex<Vec<super::BotProviderSwitching>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let switching_sink = switching_events.clone();
+    vcx.update(|_, cx| {
+        cx.subscribe(&view, move |_, ev: &super::BotProviderSwitching, _| {
+            switching_sink.lock().unwrap().push(ev.clone());
+        })
+        .detach();
+    });
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.show_in_panel(&bid, DetailTab::Settings, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    for target in [
+        "agy", "opencode", "cursor", "pi", "omp", "grok", "codex", "claude",
+    ] {
+        let params = UpdateBotParams {
+            agent_id: Some(target.to_owned()),
+            model: FieldPatch::Clear,
+            effort: FieldPatch::Clear,
+            ..super::settings_root::patch(&state.lock().unwrap().bots[0])
+        };
+        vcx.update(|_, cx| view.update(cx, |v, cx| v.patch_bot(params, cx)));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let v = view.read(cx);
+            let sessions = v.sessions_for_bot(&bid);
+            assert_eq!(
+                sessions.len(),
+                1,
+                "provider {target} switch must preserve session"
+            );
+            assert_eq!(sessions[0].session_id, SessionId(901));
+            assert_eq!(sessions[0].active_agent_id.as_deref(), Some(target));
+            assert_eq!(sessions[0].engine_mode, BotEngineMode::Structured);
+            assert_eq!(sessions[0].lifecycle, BotSessionLifecycle::AtRest);
+        });
+    }
+
+    assert_eq!(
+        switching_events.lock().unwrap().len(),
+        8,
+        "each provider switch must proactively emit BotProviderSwitching"
+    );
+    assert!(
+        !state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|r| matches!(r, BotRpcRequest::RestartBotSession { .. })),
+        "zero-PTY provider switches must never send RestartBotSession"
+    );
 }

@@ -3937,3 +3937,133 @@ fn simple_live_activity_does_not_echo_commands_or_paths() {
     assert_eq!(run.plain_activity(), ctext::WORK_TOOL.get());
     assert!(run.running_tool_label().unwrap().contains("/private/work"));
 }
+
+#[test]
+fn structured_hairline_dividers_classify_and_stay_out_of_work_runs() {
+    let clear_item = ChatItem {
+        kind: ChatItemKind::Assistant,
+        tool_name: work_run::DIVIDER_TOOL_CONTEXT_CLEAR.into(),
+        title: String::new(),
+        text: String::new(),
+        ..Default::default()
+    };
+    let switch_item = ChatItem {
+        kind: ChatItemKind::Assistant,
+        tool_name: work_run::DIVIDER_TOOL_HARNESS_SWITCH.into(),
+        title: "Switched to Codex".into(),
+        text: "ignored fallback".into(),
+        ..Default::default()
+    };
+    let switch_fallback_item = ChatItem {
+        kind: ChatItemKind::ToolResult,
+        tool_name: work_run::DIVIDER_TOOL_HARNESS_SWITCH.into(),
+        title: String::new(),
+        text: "Claude to Codex".into(),
+        ..Default::default()
+    };
+    let normal_tool = ChatItem {
+        kind: ChatItemKind::ToolCall,
+        tool_name: "Bash".into(),
+        tool_id: "t-1".into(),
+        text: "ls".into(),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        work_run::divider_kind(&clear_item),
+        Some(work_run::DividerKind::ContextClear)
+    );
+    assert_eq!(
+        work_run::divider_kind(&switch_item),
+        Some(work_run::DividerKind::HarnessSwitch)
+    );
+    assert_eq!(work_run::divider_kind(&normal_tool), None);
+    assert!(work_run::is_divider_item(&clear_item));
+    assert!(work_run::is_divider_item(&switch_item));
+    assert!(!work_run::is_divider_item(&normal_tool));
+    assert_eq!(
+        work_run::divider_label(&clear_item, work_run::DividerKind::ContextClear).as_ref(),
+        ctext::CONTEXT_CLEARED.get()
+    );
+    assert_eq!(
+        work_run::divider_label(&switch_item, work_run::DividerKind::HarnessSwitch).as_ref(),
+        "Switched to Codex"
+    );
+    assert_eq!(
+        work_run::divider_label(&switch_fallback_item, work_run::DividerKind::HarnessSwitch)
+            .as_ref(),
+        "Claude to Codex"
+    );
+
+    // Dividers must split adjacent tool calls so they NEVER fold into a WorkRun or render as assistant bubbles.
+    let items: Vec<Arc<ChatItem>> = vec![
+        Arc::new(ChatItem {
+            kind: ChatItemKind::User,
+            text: "Start task".into(),
+            ..Default::default()
+        }),
+        Arc::new(normal_tool),
+        Arc::new(ChatItem {
+            kind: ChatItemKind::ToolResult,
+            tool_id: "t-1".into(),
+            text: "ok".into(),
+            ..Default::default()
+        }),
+        Arc::new(clear_item),
+        Arc::new(ChatItem {
+            kind: ChatItemKind::ToolCall,
+            tool_name: "Read".into(),
+            tool_id: "t-2".into(),
+            text: "README.md".into(),
+            ..Default::default()
+        }),
+        Arc::new(switch_item),
+        Arc::new(ChatItem {
+            kind: ChatItemKind::Assistant,
+            text: "Continued seamlessly".into(),
+            ..Default::default()
+        }),
+    ];
+    let feed = work_run::DisplayFeed::project(0, &items);
+    let rows = feed.rows();
+    assert!(
+        rows.iter()
+            .any(|r| matches!(r, work_run::DisplayRow::ContextCleared { abs_idx: 3 })),
+        "context clear divider must be projected as DisplayRow::ContextCleared: {rows:?}"
+    );
+    let harness_row = rows
+        .iter()
+        .find(|r| {
+            matches!(
+                r,
+                work_run::DisplayRow::HarnessSwitch { abs_idx: 5, label }
+                    if label.as_ref() == "Switched to Codex"
+            )
+        })
+        .expect("harness switch divider must be projected as DisplayRow::HarnessSwitch");
+    assert!(
+        !display_row_matches_query(harness_row, "codex"),
+        "hairline dividers must not pollute Ctrl+F turn search hits"
+    );
+
+    // Neither divider index (3 or 5) may appear inside any WorkRun or normal Item bubble.
+    for row in rows {
+        match row {
+            work_run::DisplayRow::WorkRun(run) => {
+                assert!(
+                    !run.span.range().contains(&3) && !run.span.range().contains(&5),
+                    "divider must never fold into WorkRun span {:?}",
+                    run.span
+                );
+            }
+            work_run::DisplayRow::Item { abs_idx, .. } => {
+                assert_ne!(*abs_idx, 3, "context clear divider must not render as Item");
+                assert_ne!(
+                    *abs_idx, 5,
+                    "harness switch divider must not render as Item"
+                );
+            }
+            _ => {}
+        }
+    }
+}

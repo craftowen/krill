@@ -32,6 +32,35 @@ fn closed_prehello_peer_is_a_handshake_transition() {
     assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn peer_closed_after_buffered_hello_is_a_handshake_transition() {
+    let (stream, mut peer) = UnixStream::pair().unwrap();
+    let server = ServerHello {
+        proto_min: ipc::PROTO_MIN,
+        proto_max: ipc::PROTO_MAX,
+        features: ipc::FEATURES,
+        build: "retiring".into(),
+        instance_id: 1,
+    };
+    peer.write_all(&server.encode().unwrap()).unwrap();
+    drop(peer);
+    let error = handshake_stream(stream, &hello(), HELLO_TIMEOUT).unwrap_err();
+    assert!(
+        is_transition(&error),
+        "closed peer with buffered ServerHello: {error:?}"
+    );
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn einval_probe_keeps_error_when_peer_is_open_with_buffered_bytes() {
+    let (mut stream, mut peer) = UnixStream::pair().unwrap();
+    peer.write_all(b"still-open").unwrap();
+    assert!(!is_peer_closed_after_einval(&mut stream));
+}
+
 #[test]
 fn zero_handshake_timeout_remains_invalid_with_open_or_closed_peer() {
     for closed in [false, true] {
@@ -188,6 +217,62 @@ fn transient_close_before_hello_waits_for_successor_without_launch() {
             drop(stream);
         }
         // 감시 handshake 한 번 + 실제 handshake 한 번.
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let server = ServerHello {
+                proto_min: ipc::PROTO_MIN,
+                proto_max: ipc::PROTO_MAX,
+                features: ipc::FEATURES,
+                build: "successor".into(),
+                instance_id: 2,
+            };
+            stream.write_all(&server.encode().unwrap()).unwrap();
+            let (kind, body) = ipc::read_frame(&mut stream).unwrap().unwrap();
+            let client = ClientHello::decode(kind, &body).unwrap();
+            if is_watch(client.features) {
+                stream
+                    .write_all(&HolderStatus::Linked.encode().unwrap())
+                    .unwrap();
+            }
+        }
+    });
+    let paths = Paths {
+        socket,
+        holder: holder.clone(),
+        krilld: holder,
+    };
+    let connected = connect(&paths, &hello()).unwrap_or_else(|e| panic!("{e}"));
+    assert!(!connected.launched);
+    assert_eq!(connected.server.instance_id, 2);
+    worker.join().unwrap();
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+/// 전환 중인 krilld가 `ServerHello` 바이트를 커널 수신 버퍼에 쓴 직후 소켓을 닫아도
+/// macOS의 `setsockopt` EINVAL을 `UnexpectedEof` 전환으로 인식해 holder를 띄우지 않고 다음 krilld에 붙는다.
+#[test]
+fn transient_close_after_buffered_hello_waits_for_successor_without_launch() {
+    let d = dir("buf-hello");
+    std::fs::create_dir_all(d.join("run")).unwrap();
+    let socket = d.join("run/krilld.sock");
+    let holder = d.join("krill-holder");
+    std::fs::write(&holder, b"not an executable").unwrap();
+    let listener = crate::os::net::UnixListener::bind(&socket).unwrap();
+    let retiring = ServerHello {
+        proto_min: ipc::PROTO_MIN,
+        proto_max: ipc::PROTO_MAX,
+        features: ipc::FEATURES,
+        build: "retiring".into(),
+        instance_id: 1,
+    }
+    .encode()
+    .unwrap();
+    let worker = thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.write_all(&retiring).ok();
+            drop(stream);
+        }
         for _ in 0..2 {
             let (mut stream, _) = listener.accept().unwrap();
             let server = ServerHello {

@@ -12,17 +12,18 @@ pub mod google;
 pub mod groups;
 pub mod http_client;
 pub mod items;
+pub mod journal;
 pub mod look_around;
 pub mod mcp_oauth;
 pub mod memory_history;
 pub mod memory_tidy;
-pub mod parallel_turns;
 pub mod recent_chats;
 pub mod runtime;
 pub mod secrets;
 pub mod store;
+pub mod structured;
+pub mod sync;
 pub mod title_gen;
-pub mod title_sanitize;
 pub mod tool_relay;
 pub mod trackers;
 
@@ -30,16 +31,18 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use krill_proto::SessionId;
 use krill_proto::bots::{
-    ActsFor, BotAccessRequestStatus, BotConfig, BotConnectorStatus, BotId, BotItemActor,
-    BotItemDecision, BotItemStatus, BotParallelTurn, BotRpcRequest, BotRpcResponse, BotSessionKind,
-    BotSlug, ConnectorHealthState, CreateBotItemParams, ExternalConversationLink, ExternalSource,
-    FieldPatch, UpdateBotItemParams, UpdateBotParams, client_supports_item_waiting,
+    ActsFor, BotAccessRequestStatus, BotChatStateSnapshot, BotConfig, BotConnectorStatus,
+    BotEngineMode, BotId, BotItemActor, BotItemDecision, BotItemStatus, BotPendingPromptRequest,
+    BotRpcRequest, BotRpcResponse, BotSessionKind, BotSessionLifecycle, BotSlug,
+    ConnectorHealthState, CreateBotItemParams, ExternalConversationLink, ExternalSource,
+    FieldPatch, StagedBotSwitch, UpdateBotItemParams, UpdateBotParams,
+    client_supports_item_waiting, client_supports_structured_bots,
     downgrade_response_for_legacy_client,
 };
 use krill_proto::hook::HookEvent;
@@ -57,10 +60,6 @@ use crate::bots::groups::GroupCoordinator;
 use crate::bots::items::BotItemsStore;
 use crate::bots::look_around::{LookAroundTracker, SchedulerStateStore};
 use crate::bots::memory_tidy::MemoryTidyTracker;
-use crate::bots::parallel_turns::{
-    BotParallelTurnsStore, FollowUpPlan, WarmStandbySlot, build_parallel_worker_prompt,
-    can_prewarm_agent_id,
-};
 use crate::bots::runtime::{BotRuntime, RestartCutTurn};
 use crate::bots::secrets::SecretVault;
 use crate::bots::store::{BotStore, MemoryUpdateError};
@@ -77,11 +76,13 @@ pub struct BotsManager {
     state_dir: PathBuf,
     store: Arc<BotStore>,
     items: Arc<BotItemsStore>,
+    journal: Arc<journal::BotChatJournal>,
+    structured: Arc<structured::StructuredEngine>,
+    sync_locks: Arc<sync::BotSyncLocks>,
     secrets: Arc<SecretVault>,
     tool_relay: Arc<BotToolRelay>,
     pub(crate) runtime: Arc<BotRuntime>,
     groups: Arc<GroupCoordinator>,
-    parallel_turns: Arc<BotParallelTurnsStore>,
     scheduler_state: Arc<SchedulerStateStore>,
     connectors: OnceLock<Arc<ConnectorManager>>,
     google_poller: OnceLock<Arc<GoogleTriggerChecker>>,
@@ -99,11 +100,25 @@ pub struct BotsManager {
     runtime_rehydrated: OnceLock<()>,
     boot_reconciled: OnceLock<()>,
     connectors_boot_reconciled: AtomicBool,
+    submission_seq: AtomicU64,
+    idle_evict_last_tick_ms: AtomicU64,
     google_endpoints: GoogleEndpoints,
     tracker_endpoints: TrackerEndpoints,
     composio_base_url: String,
     registry: Mutex<Weak<Registry>>,
     self_weak: OnceLock<Weak<Self>>,
+    #[cfg(test)]
+    idle_stop_override: Mutex<IdleStopTestOverride>,
+    #[cfg(test)]
+    structured_bin_overrides: Mutex<HashMap<String, PathBuf>>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum IdleStopTestOverride {
+    Unset,
+    Never,
+    After(Duration),
 }
 
 impl fmt::Debug for BotsManager {
@@ -143,22 +158,30 @@ impl BotsManager {
         let bots_root = state_dir.join("bots");
         let store = Arc::new(BotStore::new(bots_root.clone()));
         let items = Arc::new(BotItemsStore::new(bots_root.join("bot-items.db")));
+        let journal = Arc::new(journal::BotChatJournal::new(bots_root.join("bot-chats.db")));
+        let structured = structured::StructuredEngine::new(Some(state_dir.clone()));
+        let sync_locks = Arc::new(sync::BotSyncLocks::default());
         let secrets = Arc::new(SecretVault::new(bots_root.clone()));
         let tool_relay = Arc::new(BotToolRelay::new(Arc::clone(&secrets)));
-        let runtime = Arc::new(BotRuntime::with_root(bots_root.clone()));
+        let runtime = Arc::new(BotRuntime::with_root_and_structured(
+            bots_root.clone(),
+            Arc::clone(&journal),
+            Arc::clone(&structured),
+        ));
         let groups = Arc::new(GroupCoordinator::new(bots_root.clone()));
-        let parallel_turns = Arc::new(BotParallelTurnsStore::new(bots_root.clone()));
         let scheduler_state = Arc::new(SchedulerStateStore::new(bots_root));
 
         let manager = Arc::new(Self {
             state_dir,
             store,
             items,
+            journal,
+            structured,
+            sync_locks,
             secrets,
             tool_relay,
             runtime,
             groups,
-            parallel_turns,
             scheduler_state,
             connectors: OnceLock::new(),
             google_poller: OnceLock::new(),
@@ -176,21 +199,35 @@ impl BotsManager {
             runtime_rehydrated: OnceLock::new(),
             boot_reconciled: OnceLock::new(),
             connectors_boot_reconciled: AtomicBool::new(false),
+            submission_seq: AtomicU64::new(1),
+            idle_evict_last_tick_ms: AtomicU64::new(0),
             google_endpoints,
             tracker_endpoints,
             composio_base_url,
             registry: Mutex::new(registry.clone()),
             self_weak: OnceLock::new(),
+            #[cfg(test)]
+            idle_stop_override: Mutex::new(IdleStopTestOverride::Unset),
+            #[cfg(test)]
+            structured_bin_overrides: Mutex::new(HashMap::new()),
         });
         manager.self_weak.set(Arc::downgrade(&manager)).ok();
+        let mgr_weak_events = Arc::downgrade(&manager);
+        manager.structured.set_event_sink(Arc::new(move |event| {
+            if let Some(mgr) = mgr_weak_events.upgrade()
+                && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    mgr.on_structured_event(event);
+                }))
+                .is_err()
+            {
+                tracing::error!("structured bot event handler panicked; isolated");
+            }
+        }));
         manager.runtime.attach_callbacks(
             registry.clone(),
             Arc::downgrade(&manager.store),
             Arc::downgrade(&manager.groups),
         );
-        manager
-            .runtime
-            .attach_parallel_turns(Arc::downgrade(&manager.parallel_turns));
         manager
             .tool_relay
             .set_builtin_handler(Arc::new(DaemonBuiltinMcpHandler {
@@ -234,10 +271,59 @@ impl BotsManager {
         if self.boot_reconciled.set(()).is_err() {
             return;
         }
+        let boot_ts = now_ms();
+        // v0.5.20 boot recovery: mark ambiguous `dispatching` submissions failed (never blindly
+        // double-send) and reap stale orphan structured child processes before rehydrating.
+        let ambiguous_subs = self
+            .journal
+            .fail_ambiguous_dispatching_on_boot(
+                "daemon restarted before provider confirmed receipt",
+                boot_ts,
+            )
+            .unwrap_or_default();
+        let orphaned_queued = self
+            .journal
+            .fail_orphaned_queued_on_boot(
+                "daemon restarted before queued submission was dispatched",
+                boot_ts,
+            )
+            .unwrap_or_default();
+        let reaped_orphans = self.structured.reap_orphans_on_boot();
+        for orphan in &reaped_orphans {
+            let sid = SessionId(orphan.session_id);
+            self.journal
+                .fail_all_active_for_session(
+                    sid,
+                    None,
+                    "orphan structured process reaped on boot",
+                    boot_ts,
+                )
+                .ok();
+            self.journal
+                .update_session_lifecycle(
+                    sid,
+                    None,
+                    BotSessionLifecycle::AtRest,
+                    FieldPatch::Unchanged,
+                    boot_ts,
+                )
+                .ok();
+        }
+        if !ambiguous_subs.is_empty() {
+            tracing::warn!(
+                count = ambiguous_subs.len(),
+                "marked ambiguous in-flight bot submissions as failed on boot"
+            );
+        }
+        if !orphaned_queued.is_empty() {
+            tracing::warn!(
+                count = orphaned_queued.len(),
+                "marked orphaned queued bot submissions as failed on boot"
+            );
+        }
         self.ensure_runtime_rehydrated(registry);
         // D-08: Reconcile persisted active group turns against active/queued runtime turns,
         // recovering any final reply written while `krilld` was restarting before pruning orphans.
-        let boot_ts = now_ms();
         self.groups.reconcile_active_turns(
             |sid, seq| {
                 registry.is_bot_session_live(sid) && self.runtime.is_turn_active_or_queued(sid, seq)
@@ -248,8 +334,6 @@ impl BotsManager {
             },
             boot_ts,
         );
-        self.parallel_turns
-            .reconcile_on_boot(|sid| registry.is_bot_session_live(sid), boot_ts);
         self.reconcile_enabled_workers();
         // D-10: Re-register surviving live `owner_turn_pending` external-linked turns in
         // `ConversationRouter::active_turns` so their replies route back to the originating
@@ -356,551 +440,2155 @@ impl BotsManager {
         &self.groups
     }
 
-    /// Access to the inline parallel turns & warm standby pool store.
-    #[must_use]
-    pub fn parallel_turns(&self) -> &Arc<BotParallelTurnsStore> {
-        &self.parallel_turns
-    }
-
-    /// Returns whether `session_id` is an internal parallel worker or warm standby session.
-    #[must_use]
-    pub fn is_internal_parallel_session(&self, session_id: SessionId) -> bool {
-        self.parallel_turns.is_internal_session(session_id)
-    }
-
-    /// Returns whether `session_id` is a bot's primary personal `Home` session.
-    #[must_use]
-    pub fn is_bot_home_session(&self, session_id: SessionId) -> bool {
-        self.runtime.session_kind(session_id) == Some(BotSessionKind::Home)
-            && !self.parallel_turns.is_internal_session(session_id)
-    }
-
-    /// Launches an immediate non-blocking parallel turn for a busy personal `Home` chat.
-    /// Reuses a matching live warm standby worker if available, otherwise spawns an isolated
-    /// parallel worker session using `worker_model`/`worker_effort` (falling back to `model`/`effort`).
-    pub(crate) fn send_bot_parallel_turn(
-        &self,
-        registry: &Registry,
-        bot_id: &BotId,
-        home_session_id: SessionId,
-        prompt: &str,
-    ) -> Result<BotParallelTurn, runtime::BotStartError> {
-        self.send_bot_parallel_turn_with_context(registry, bot_id, home_session_id, prompt, None)
-    }
-
-    fn send_bot_parallel_turn_with_context(
-        &self,
-        registry: &Registry,
-        bot_id: &BotId,
-        home_session_id: SessionId,
-        prompt: &str,
-        prior_parallel_exchange: Option<(&str, Option<&str>)>,
-    ) -> Result<BotParallelTurn, runtime::BotStartError> {
-        self.ensure_runtime_rehydrated(registry);
-        let trimmed = prompt.trim();
-        if trimmed.is_empty() {
-            return Err(runtime::BotStartError::Other(
-                "parallel prompt must not be empty".to_owned(),
-            ));
-        }
-        let bot = self
-            .store
-            .get_bot(bot_id)
-            .map_err(|err| runtime::BotStartError::Other(err.to_string()))?
-            .ok_or_else(|| {
-                runtime::BotStartError::Other(format!("bot not found: {}", bot_id.as_str()))
-            })?;
-        if bot.paused {
-            return Err(runtime::BotStartError::Refused(
-                krill_proto::bots::BotSessionRefusal::bot_paused(&bot.name),
-            ));
-        }
-        if !bot.parallel_turns_enabled {
-            return Err(runtime::BotStartError::Other(
-                "parallel turns are disabled for this bot".to_owned(),
-            ));
-        }
-        let eff_model = bot
-            .worker_model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                bot.model
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            });
-        let eff_effort = bot
-            .worker_effort
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                bot.effort
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            });
-        let ts = now_ms();
-        let reserved = self
-            .parallel_turns
-            .reserve_turn(
-                bot_id,
-                home_session_id,
-                trimmed,
-                eff_model.map(ToOwned::to_owned),
-                ts,
-            )
-            .map_err(runtime::BotStartError::Other)?;
-
-        let (home_prompt, home_reply) = self.runtime.home_context_snapshot(home_session_id);
-        let worker_prompt = build_parallel_worker_prompt(
-            trimmed,
-            home_prompt.as_deref(),
-            home_reply.as_deref(),
-            prior_parallel_exchange,
-        );
-
-        let (claimed_standby, stale_sids) = self.parallel_turns.claim_standby(
-            bot_id,
-            &bot.agent_id,
-            eff_model,
-            eff_effort,
-            |sid| registry.is_bot_session_live(sid) && !registry.agent_working(sid),
-        );
-        for sid in stale_sids {
-            registry.kill_bot_session(sid).ok();
-            self.runtime.on_session_removed(&self.tool_relay, sid);
-        }
-
-        let mut warm_start = false;
-        let worker_sid = if let Some(standby_sid) = claimed_standby {
-            if self
-                .runtime
-                .deliver_owner_prompt(registry, &self.store, bot_id, standby_sid, &worker_prompt)
-                .is_ok()
-            {
-                warm_start = true;
-                standby_sid
-            } else {
-                registry.kill_bot_session(standby_sid).ok();
-                self.runtime
-                    .on_session_removed(&self.tool_relay, standby_sid);
-                match self.runtime.start_parallel_worker_session(
-                    registry,
-                    &self.store,
-                    &self.secrets,
-                    &self.tool_relay,
-                    &self.composio_base_url,
-                    bot_id,
-                    Some(&worker_prompt),
-                    eff_model,
-                    eff_effort,
-                ) {
-                    Ok((sid, _pid)) => sid,
-                    Err(err) => {
-                        self.parallel_turns.rollback_reservation(&reserved.turn_id);
-                        return Err(err);
-                    }
-                }
-            }
-        } else {
-            match self.runtime.start_parallel_worker_session(
-                registry,
-                &self.store,
-                &self.secrets,
-                &self.tool_relay,
-                &self.composio_base_url,
-                bot_id,
-                Some(&worker_prompt),
-                eff_model,
-                eff_effort,
-            ) {
-                Ok((sid, _pid)) => sid,
-                Err(err) => {
-                    self.parallel_turns.rollback_reservation(&reserved.turn_id);
-                    return Err(err);
-                }
-            }
-        };
-
-        let bound = self
-            .parallel_turns
-            .bind_worker(
-                &reserved.turn_id,
-                worker_sid,
-                eff_model.map(ToOwned::to_owned),
-                warm_start,
-                now_ms(),
-            )
-            .unwrap_or(reserved);
-
-        // Proactively refill the 1-slot warm standby in the background for the next parallel turn.
-        self.maybe_prewarm_standby(registry, &bot);
-        Ok(bound)
-    }
-
-    /// Lists parallel turns for `bot_id`, enriching active turns with live assistant reply
-    /// previews and reconciling any hookless workers that already settled to `Done` or exited.
-    pub(crate) fn list_bot_parallel_turns(
-        &self,
-        registry: &Registry,
-        bot_id: &BotId,
-        home_session_id: Option<SessionId>,
-        include_finished: bool,
-    ) -> Vec<BotParallelTurn> {
-        self.ensure_runtime_rehydrated(registry);
-        let mut turns = self
-            .parallel_turns
-            .list_turns(bot_id, home_session_id, include_finished);
-        let ts = now_ms();
-        let mut needs_refresh = false;
-        for turn in &mut turns {
-            if !turn.status.is_active() {
-                continue;
-            }
-            let Some(worker_sid) = turn.worker_session_id else {
-                continue;
-            };
-            if !registry.is_bot_session_live(worker_sid) {
-                if let Some(failed) = self.parallel_turns.fail_worker_session(
-                    worker_sid,
-                    "parallel worker exited before completing",
-                    ts,
-                ) {
-                    *turn = failed;
-                }
-                continue;
-            }
-            let settled_done = !registry.agent_working(worker_sid)
-                && registry
-                    .mobile_session_status_nonblocking(worker_sid)
-                    .is_some_and(|st| {
-                        st.state == krill_proto::control::AgentState::Done
-                            && st.source.is_some()
-                            && (st.since_unix_ns / 1_000_000) > turn.started_at_ms
-                    });
-            if settled_done {
-                self.runtime.on_inferred_turn_done(
-                    registry,
-                    &self.store,
-                    self.connectors.get().map(Arc::as_ref),
-                    Some(self.groups.as_ref()),
-                    worker_sid,
-                );
-                needs_refresh = true;
-                continue;
-            }
-            if let Some(preview) = self
-                .runtime
-                .live_parallel_reply_preview(registry, worker_sid)
-            {
-                self.parallel_turns
-                    .update_live_preview(&turn.turn_id, &preview, ts);
-                turn.reply_text = Some(preview);
-                turn.updated_at_ms = ts;
-            }
-        }
-        if needs_refresh {
-            return self
-                .parallel_turns
-                .list_turns(bot_id, home_session_id, include_finished);
-        }
-        turns
-    }
-
-    /// Cancels an active parallel turn and terminates its dedicated worker PTY.
-    pub(crate) fn cancel_bot_parallel_turn(
-        &self,
-        registry: &Registry,
-        bot_id: &BotId,
-        turn_id: &str,
-    ) -> Result<BotParallelTurn, String> {
-        self.ensure_runtime_rehydrated(registry);
-        let (updated, worker_sid) = self.parallel_turns.cancel_turn(bot_id, turn_id, now_ms())?;
-        if let Some(sid) = worker_sid {
-            registry.kill_bot_session(sid).ok();
-            self.runtime.on_session_removed(&self.tool_relay, sid);
-        }
-        Ok(updated)
-    }
-
-    /// Sends a follow-up prompt directly to an existing parallel turn (reusing its live idle
-    /// worker session when available, or starting a fresh parallel turn carrying prior context).
-    pub(crate) fn send_bot_parallel_turn_followup(
-        &self,
-        registry: &Registry,
-        bot_id: &BotId,
-        turn_id: &str,
-        prompt: &str,
-    ) -> Result<BotParallelTurn, runtime::BotStartError> {
-        self.ensure_runtime_rehydrated(registry);
-        let trimmed = prompt.trim();
-        if trimmed.is_empty() {
-            return Err(runtime::BotStartError::Other(
-                "follow-up prompt must not be empty".to_owned(),
-            ));
-        }
-        let bot = self
-            .store
-            .get_bot(bot_id)
-            .map_err(|err| runtime::BotStartError::Other(err.to_string()))?
-            .ok_or_else(|| {
-                runtime::BotStartError::Other(format!("bot not found: {}", bot_id.as_str()))
-            })?;
-        if bot.paused {
-            return Err(runtime::BotStartError::Refused(
-                krill_proto::bots::BotSessionRefusal::bot_paused(&bot.name),
-            ));
-        }
-        let plan = self
-            .parallel_turns
-            .plan_followup(bot_id, turn_id, |sid| {
-                registry.is_bot_session_live(sid) && !registry.agent_working(sid)
-            })
-            .map_err(runtime::BotStartError::Other)?;
-        match plan {
-            FollowUpPlan::ReuseWorker {
-                turn_id: existing_tid,
-                worker_session_id,
-                ..
-            } => {
-                let ts = now_ms();
-                let reopened = self
-                    .parallel_turns
-                    .reopen_for_followup(bot_id, &existing_tid, trimmed, ts)
-                    .map_err(runtime::BotStartError::Other)?;
-                if let Err(err) = self.runtime.deliver_owner_prompt(
-                    registry,
-                    &self.store,
-                    bot_id,
-                    worker_session_id,
-                    trimmed,
-                ) {
-                    self.parallel_turns.fail_worker_session(
-                        worker_session_id,
-                        &err.message(),
-                        now_ms(),
-                    );
-                    return Err(err);
-                }
-                Ok(reopened)
-            }
-            FollowUpPlan::SpawnWithContext {
-                home_session_id,
-                prior_prompt,
-                prior_reply,
-            } => self.send_bot_parallel_turn_with_context(
-                registry,
-                bot_id,
-                home_session_id,
-                trimmed,
-                Some((prior_prompt.as_str(), prior_reply.as_deref())),
-            ),
-        }
-    }
-
-    /// Updates 2-tier worker model/effort overrides and parallel-turns toggle with full validation
-    /// and immediate warm-standby invalidation when worker config changes.
-    #[expect(clippy::too_many_arguments, reason = "worker config RPC parameters")]
-    pub(crate) fn update_bot_worker_config(
-        &self,
-        registry: &Registry,
-        bot_id: &BotId,
-        mut worker_model: Option<String>,
-        clear_worker_model: bool,
-        mut worker_effort: Option<String>,
-        clear_worker_effort: bool,
-        parallel_turns_enabled: Option<bool>,
-        ts: u64,
-    ) -> Result<BotConfig, String> {
-        let prev = self
-            .store
-            .get_bot(bot_id)
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| format!("bot not found: {}", bot_id.as_str()))?;
-        let mut model_patch = if clear_worker_model {
-            FieldPatch::Clear
-        } else if let Some(m) = worker_model.take() {
-            let trimmed = m.trim().to_owned();
-            if trimmed.is_empty() {
-                FieldPatch::Clear
-            } else {
-                FieldPatch::Set(trimmed)
-            }
-        } else {
-            FieldPatch::Unchanged
-        };
-        let mut effort_patch = if clear_worker_effort {
-            FieldPatch::Clear
-        } else if let Some(e) = worker_effort.take() {
-            let trimmed = e.trim().to_owned();
-            if trimmed.is_empty() {
-                FieldPatch::Clear
-            } else {
-                FieldPatch::Set(trimmed)
-            }
-        } else {
-            FieldPatch::Unchanged
-        };
-        if krill_proto::agent::canonical_id(&prev.agent_id) == "agy"
-            && let FieldPatch::Set(ref m) = model_patch
-        {
-            let req_eff = match &effort_patch {
-                FieldPatch::Set(e) => Some(e.as_str()),
-                FieldPatch::Clear => None,
-                FieldPatch::Unchanged => {
-                    if krill_proto::agent::strip_agy_effort_suffix(m).1.is_some() {
-                        None
-                    } else {
-                        prev.worker_effort.as_deref()
-                    }
-                }
-            };
-            if let Some((family, eff)) = crate::mobile::fold_agy_model_selection(None, m, req_eff) {
-                model_patch = FieldPatch::Set(family);
-                effort_patch = FieldPatch::Set(eff);
-            }
-        }
-        let next_model = match &model_patch {
-            FieldPatch::Set(m) => Some(m.as_str()),
-            FieldPatch::Clear => None,
-            FieldPatch::Unchanged => prev.worker_model.as_deref(),
-        };
-        let next_effort = match &effort_patch {
-            FieldPatch::Set(e) => Some(e.as_str()),
-            FieldPatch::Clear => None,
-            FieldPatch::Unchanged => prev.worker_effort.as_deref(),
-        };
-        if next_model.is_some() || next_effort.is_some() {
-            validate_bot_launch_overrides(
-                registry,
-                &prev.agent_id,
-                next_model.or(prev.model.as_deref()),
-                next_effort,
-            )?;
-        }
-        let updated = self
-            .store
-            .update_bot_worker_config(
-                bot_id,
-                model_patch,
-                effort_patch,
-                parallel_turns_enabled,
-                ts,
-            )
-            .map_err(|err| err.to_string())?;
-        if (prev.worker_model != updated.worker_model
-            || prev.worker_effort != updated.worker_effort
-            || !updated.parallel_turns_enabled)
-            && let Some(standby_sid) = self.parallel_turns.drain_standby_for_bot(bot_id)
-        {
-            registry.kill_bot_session(standby_sid).ok();
-            self.runtime
-                .on_session_removed(&self.tool_relay, standby_sid);
-        }
-        Ok(updated)
-    }
-
-    /// Spawns a single zero-token warm standby worker in the background when a bot's `Home`
-    /// session becomes active, so the next parallel prompt starts sub-second.
-    pub(crate) fn maybe_prewarm_standby(&self, registry: &Registry, bot: &BotConfig) {
-        if !bot.parallel_turns_enabled
-            || bot.paused
-            || !can_prewarm_agent_id(&bot.agent_id)
-            || !registry.is_holder_connected()
-        {
-            return;
-        }
-        let eff_model = bot
-            .worker_model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                bot.model
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-            .map(ToOwned::to_owned);
-        let eff_effort = bot
-            .worker_effort
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                bot.effort
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-            .map(ToOwned::to_owned);
-        let (should_prewarm, dead_slot) = self.parallel_turns.begin_prewarm(
-            &bot.id,
-            &bot.agent_id,
-            eff_model.as_deref(),
-            eff_effort.as_deref(),
-            |sid| registry.is_bot_session_live(sid),
-        );
-        if let Some(dead_sid) = dead_slot {
-            registry.kill_bot_session(dead_sid).ok();
-            self.runtime.on_session_removed(&self.tool_relay, dead_sid);
-        }
-        if !should_prewarm {
-            return;
-        }
-        let Some(mgr_weak) = self.self_weak.get().cloned() else {
-            self.parallel_turns.finish_prewarm(&bot.id, None);
-            return;
-        };
-        let reg_weak = lock(&self.registry).clone();
-        let bot_id = bot.id.clone();
-        let agent_id = bot.agent_id.clone();
-        let slug = bot.slug.as_str().to_owned();
-        let spawn_res = std::thread::Builder::new()
-            .name(format!("bot-standby-{slug}"))
-            .stack_size(512 * 1024)
-            .spawn(move || {
-                let (Some(mgr), Some(reg)) = (mgr_weak.upgrade(), reg_weak.upgrade()) else {
-                    return;
-                };
-                let launch = mgr.runtime.start_parallel_worker_session(
-                    &reg,
-                    &mgr.store,
-                    &mgr.secrets,
-                    &mgr.tool_relay,
-                    &mgr.composio_base_url,
-                    &bot_id,
-                    None,
-                    eff_model.as_deref(),
-                    eff_effort.as_deref(),
-                );
-                let ts = now_ms();
-                let slot = launch.ok().map(|(sid, _pid)| WarmStandbySlot {
-                    session_id: sid,
-                    agent_id,
-                    model: eff_model,
-                    effort: eff_effort,
-                    created_at_ms: ts,
-                    last_used_at_ms: ts,
-                });
-                if let Some(replaced_sid) = mgr.parallel_turns.finish_prewarm(&bot_id, slot) {
-                    reg.kill_bot_session(replaced_sid).ok();
-                    mgr.runtime
-                        .on_session_removed(&mgr.tool_relay, replaced_sid);
-                }
-            });
-        if spawn_res.is_err() {
-            self.parallel_turns.finish_prewarm(&bot.id, None);
-        }
-    }
-
     /// Access to the bot runtime session tracker.
     #[must_use]
     pub(crate) fn runtime(&self) -> &Arc<BotRuntime> {
         &self.runtime
+    }
+
+    /// Access to the lazily-opened SQLite conversation journal (`bot-chats.db`).
+    #[must_use]
+    pub fn journal(&self) -> &Arc<journal::BotChatJournal> {
+        &self.journal
+    }
+
+    /// Access to the strictly-lazy structured bot driver coordinator.
+    #[must_use]
+    pub fn structured(&self) -> &Arc<structured::StructuredEngine> {
+        &self.structured
+    }
+
+    /// Access to per-bot configuration sync locks and loop guards.
+    #[must_use]
+    pub(crate) fn sync_locks(&self) -> &Arc<sync::BotSyncLocks> {
+        &self.sync_locks
+    }
+
+    pub(crate) fn clear_active_cron_sessions_for_bot(&self, bot_id: &BotId) {
+        lock(&self.active_cron_sessions).retain(|(bid, _), _| bid != bot_id);
+    }
+
+    /// Overrides the idle eviction window in unit tests.
+    #[cfg(test)]
+    pub(crate) fn set_idle_stop_override_for_test(&self, setting: IdleStopTestOverride) {
+        *lock(&self.idle_stop_override) = setting;
+    }
+
+    /// Overrides the executable path for a structured provider (`"claude"` / `"codex"`) in tests.
+    #[cfg(test)]
+    pub(crate) fn set_structured_binary_override_for_test(
+        &self,
+        provider: &str,
+        binary: Option<PathBuf>,
+    ) {
+        let canon = krill_proto::agent::canonical_id(provider).to_owned();
+        let mut map = lock(&self.structured_bin_overrides);
+        if let Some(bin) = binary {
+            map.insert(canon, bin);
+        } else {
+            map.remove(&canon);
+        }
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unused_self, reason = "uses test override map under cfg(test)")
+    )]
+    fn structured_binary_override(&self, provider: &str) -> Option<PathBuf> {
+        #[cfg(test)]
+        {
+            let canon = krill_proto::agent::canonical_id(provider);
+            lock(&self.structured_bin_overrides).get(canon).cloned()
+        }
+        #[cfg(not(test))]
+        {
+            let _ = provider;
+            None
+        }
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::unused_self,
+            reason = "checks test binary override under cfg(test)"
+        )
+    )]
+    fn structured_spawn_permitted(&self, registry: &Registry, agent_id: &str) -> bool {
+        #[cfg(test)]
+        {
+            registry.is_holder_connected() || self.structured_binary_override(agent_id).is_some()
+        }
+        #[cfg(not(test))]
+        {
+            let _ = (registry, agent_id);
+            true
+        }
+    }
+
+    /// Returns the working directory of an `AtRest` or `Structured` bot session, if known.
+    #[must_use]
+    pub(crate) fn session_cwd(&self, session_id: SessionId) -> Option<String> {
+        if let Ok(Some(rec)) = self.journal.get_session(session_id)
+            && !rec.cwd.trim().is_empty()
+        {
+            return Some(rec.cwd);
+        }
+        self.runtime.session_cwd(session_id)
+    }
+
+    /// Returns `true` when `session_id` has a non-closed journal row in `Structured` or `AtRest` state.
+    #[must_use]
+    pub(crate) fn is_journal_or_structured_session(&self, session_id: SessionId) -> bool {
+        if self.structured.has_live_session(session_id) {
+            return true;
+        }
+        self.journal
+            .get_session(session_id)
+            .ok()
+            .flatten()
+            .is_some_and(|rec| {
+                rec.lifecycle != BotSessionLifecycle::Closed
+                    && (rec.engine_mode == BotEngineMode::Structured
+                        || rec.lifecycle == BotSessionLifecycle::AtRest)
+            })
+    }
+
+    /// Returns `true` when `session_id` is backed by a live structured driver that is actively
+    /// processing a turn or awaiting a pending interactive prompt.
+    #[must_use]
+    pub(crate) fn is_structured_session_working(&self, session_id: SessionId) -> bool {
+        if !self.structured.has_live_session(session_id) {
+            return false;
+        }
+        self.runtime.turn_running(session_id)
+            || !self.structured.is_idle(session_id)
+            || self.structured.pending_prompt(session_id).is_some()
+    }
+
+    /// Returns `true` when `session_id` is currently busy with an active turn or pending prompt.
+    #[must_use]
+    pub(crate) fn is_session_busy_for_control(
+        &self,
+        registry: &Registry,
+        session_id: SessionId,
+    ) -> bool {
+        self.runtime.turn_running(session_id)
+            || self.is_structured_session_working(session_id)
+            || (registry.is_bot_session_live(session_id) && registry.agent_working(session_id))
+    }
+
+    /// Synthesizes a non-blocking [`krill_proto::control::AgentStatus`] for `AtRest` and
+    /// `Structured` bot sessions that have no PTY entry in `Registry::state`.
+    #[must_use]
+    pub(crate) fn structured_or_at_rest_agent_status(
+        &self,
+        session_id: SessionId,
+    ) -> Option<krill_proto::control::AgentStatus> {
+        let rec = self.journal.get_session(session_id).ok().flatten()?;
+        if rec.lifecycle == BotSessionLifecycle::Closed {
+            return None;
+        }
+        let working = self.is_structured_session_working(session_id);
+        let state = if self.structured.pending_prompt(session_id).is_some() {
+            krill_proto::control::AgentState::Waiting
+        } else if working {
+            krill_proto::control::AgentState::Working
+        } else {
+            krill_proto::control::AgentState::Done
+        };
+        Some(krill_proto::control::AgentStatus {
+            state,
+            source: Some(krill_proto::control::Source::Hook),
+            confidence: krill_proto::control::Confidence::High,
+            agent: rec.provider,
+            foreground: None,
+            title: (!rec.label.is_empty()).then_some(rec.label),
+            since_unix_ns: rec.last_activity_at_ms.saturating_mul(1_000_000),
+            subagents: Vec::new(),
+            root_shell: None,
+            startup_stall: None,
+            turn_error: rec.last_error,
+        })
+    }
+
+    fn effective_session_pid(&self, registry: &Registry, session_id: SessionId) -> u32 {
+        if let Some(driver) = self.structured.driver(session_id) {
+            return driver.pid();
+        }
+        registry.session_pid(session_id).unwrap_or(0)
+    }
+
+    /// Ensures `session_id` has a durable row in `bot-chats.db`, upgrading any legacy PTY binding
+    /// idempotently on demand.
+    pub(crate) fn ensure_journal_session_for_binding(
+        &self,
+        registry: &Registry,
+        bot: &BotConfig,
+        session_id: SessionId,
+        now_ms: u64,
+    ) -> io::Result<journal::JournalSessionRecord> {
+        self.ensure_journal_session_for_binding_seeded(registry, bot, None, session_id, now_ms)
+    }
+
+    /// Like [`Self::ensure_journal_session_for_binding`], while seeding the initial journal row's
+    /// provider/model/effort/permission fields from `seed_bot` (e.g. `prev_bot` during a provider
+    /// switch) without overwriting `bot.json` with stale config.
+    pub(crate) fn ensure_journal_session_for_binding_seeded(
+        &self,
+        registry: &Registry,
+        bot: &BotConfig,
+        seed_bot: Option<&BotConfig>,
+        session_id: SessionId,
+        now_ms: u64,
+    ) -> io::Result<journal::JournalSessionRecord> {
+        if let Some(existing) = self.journal.get_session(session_id)? {
+            return Ok(existing);
+        }
+        let Some((owner, kind, link_id, label, label_source, _created_at_ms)) =
+            self.runtime.binding_snapshot_for_journal(session_id)
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "session {} is not bound to bot {}",
+                    session_id.0,
+                    bot.id.as_str()
+                ),
+            ));
+        };
+        if owner != bot.id {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("session {} belongs to another bot", session_id.0),
+            ));
+        }
+        let home = krill_proto::bots::init_bot_home(self.store.root(), bot, None)?;
+        let cwd = self
+            .session_cwd(session_id)
+            .or_else(|| {
+                registry
+                    .mobile_session_cwd(session_id)
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| {
+                runtime::resolve_launch_cwd(bot, &home, None)
+                    .to_string_lossy()
+                    .into_owned()
+            });
+        let seed = seed_bot.unwrap_or(bot);
+        let provider = krill_proto::agent::canonical_id(&seed.agent_id).to_owned();
+        let is_live_pty = registry.is_bot_session_live(session_id);
+        let engine_mode = if is_live_pty {
+            BotEngineMode::Pty
+        } else {
+            sync::engine_mode_for_provider(&provider)
+        };
+        let account_home = registry
+            .resolve_bot_account_home(&provider)
+            .map(|p| p.to_string_lossy().into_owned());
+        let rec = self.journal.upsert_at_rest_session(
+            &journal::UpsertAtRestSessionParams {
+                session_id,
+                bot_id: bot.id.clone(),
+                kind,
+                link_id,
+                cwd,
+                engine_mode,
+                provider,
+                model: seed.model.clone(),
+                effort: seed.effort.clone(),
+                permission_mode: Some(seed.permission_mode),
+                account_home,
+                label,
+                label_source,
+            },
+            now_ms,
+        )?;
+        if is_live_pty
+            && let Some(updated) = self.journal.update_session_lifecycle(
+                session_id,
+                Some(BotEngineMode::Pty),
+                BotSessionLifecycle::Live,
+                FieldPatch::Unchanged,
+                now_ms,
+            )?
+        {
+            return Ok(updated);
+        }
+        Ok(rec)
+    }
+
+    /// Reserves a durable `SessionId`, inserts an `AtRest` row in `bot-chats.db`, and binds it in
+    /// `BotRuntime` with ZERO child processes spawned (`pid = 0`).
+    #[expect(clippy::too_many_arguments, reason = "at-rest session creation inputs")]
+    pub(crate) fn create_at_rest_bot_session(
+        &self,
+        registry: &Registry,
+        bot: &BotConfig,
+        cwd_override: Option<&str>,
+        kind: BotSessionKind,
+        link_id: Option<String>,
+        group_key: Option<(String, String)>,
+        now_ms: u64,
+    ) -> Result<SessionId, runtime::BotStartError> {
+        let home = krill_proto::bots::init_bot_home(self.store.root(), bot, None)
+            .map_err(|err| runtime::BotStartError::Other(err.to_string()))?;
+        let launch_cwd = runtime::resolve_launch_cwd(bot, &home, cwd_override);
+        let cwd_str = launch_cwd.to_string_lossy().into_owned();
+        let session_id = registry.reserve_bot_session_id().map_err(|err| {
+            runtime::BotStartError::Other(format!("failed to reserve session id: {err}"))
+        })?;
+        let provider = krill_proto::agent::canonical_id(&bot.agent_id).to_owned();
+        let engine_mode = sync::engine_mode_for_provider(&provider);
+        let account_home = registry
+            .resolve_bot_account_home(&provider)
+            .map(|p| p.to_string_lossy().into_owned());
+        let label = if let Some(ref l) = link_id {
+            format!("{} ({l})", bot.name)
+        } else if let Some((ref gid, ref tid)) = group_key {
+            format!("{} (group:{gid}:{tid})", bot.name)
+        } else {
+            bot.name.clone()
+        };
+        let memory = self.store.get_memory(&bot.id).unwrap_or_default();
+        self.journal
+            .upsert_at_rest_session(
+                &journal::UpsertAtRestSessionParams {
+                    session_id,
+                    bot_id: bot.id.clone(),
+                    kind,
+                    link_id: link_id.clone(),
+                    cwd: cwd_str.clone(),
+                    engine_mode,
+                    provider: provider.clone(),
+                    model: bot.model.clone(),
+                    effort: bot.effort.clone(),
+                    permission_mode: Some(bot.permission_mode),
+                    account_home,
+                    label,
+                    label_source: "default".to_owned(),
+                },
+                now_ms,
+            )
+            .map_err(|err| runtime::BotStartError::Other(err.to_string()))?;
+        self.runtime.register_at_rest_session(
+            session_id,
+            bot,
+            kind,
+            link_id,
+            group_key,
+            &cwd_str,
+            engine_mode,
+            &provider,
+            &memory,
+            now_ms,
+        );
+        Ok(session_id)
+    }
+
+    fn next_submission_id(&self, session_id: SessionId, fence: u64, ts: u64) -> String {
+        let seq = self.submission_seq.fetch_add(1, Ordering::Relaxed);
+        format!("sub-{}-{fence}-{ts}-{seq}", session_id.0)
+    }
+
+    /// Lazily wakes a structured driver (`ClaudeStreamDriver` or `CodexAppServerDriver`) for
+    /// `session_id` if none is currently running. Never holds `BotRuntime` or `Registry` locks
+    /// across child spawning or handshakes.
+    fn ensure_structured_driver_awake(
+        &self,
+        registry: &Registry,
+        bot: &BotConfig,
+        session: &journal::JournalSessionRecord,
+        ts: u64,
+    ) -> Result<Arc<dyn structured::StructuredDriver>, runtime::BotStartError> {
+        let sid = session.session_id;
+        if let Some(existing) = self.structured.driver(sid) {
+            return Ok(existing);
+        }
+        let canon = krill_proto::agent::canonical_id(&session.provider).to_owned();
+        if !structured::supports_structured_provider(&canon) {
+            return Err(runtime::BotStartError::Other(format!(
+                "provider {canon} does not support structured engine"
+            )));
+        }
+        let binary = if let Some(override_bin) = self.structured_binary_override(&canon) {
+            Some(override_bin)
+        } else {
+            if !self.structured_spawn_permitted(registry, &canon) {
+                return Err(runtime::BotStartError::Refused(
+                    krill_proto::bots::BotSessionRefusal::host_unsupported(
+                        "Daemon session holder is unavailable.",
+                    ),
+                ));
+            }
+            registry.resolve_bot_cli_for_structured(&canon)?
+        };
+
+        let home = krill_proto::bots::init_bot_home(self.store.root(), bot, None)
+            .map_err(|err| runtime::BotStartError::Other(err.to_string()))?;
+        let soul = self.store.get_soul(&bot.id).unwrap_or_default();
+        let memory = self.store.get_memory(&bot.id).unwrap_or_default();
+        let launch_cwd = if !session.cwd.trim().is_empty() && Path::new(&session.cwd).is_dir() {
+            PathBuf::from(&session.cwd)
+        } else {
+            runtime::resolve_launch_cwd(bot, &home, None)
+        };
+        let personal_home = session.kind == BotSessionKind::Home && session.link_id.is_none();
+        let mut preamble = krill_proto::bots::build_session_preamble(
+            bot,
+            Some(&soul),
+            Some(&memory),
+            Some(&home),
+            Some(&launch_cwd),
+            personal_home,
+        );
+        if personal_home {
+            let chats =
+                self.runtime
+                    .list_recent_chats(&self.store, registry, &bot.id, Some(sid), ts);
+            if let Some(recent) = recent_chats::format_recent_chats_context(&bot.name, &chats, ts) {
+                preamble.push_str("\n\n");
+                preamble.push_str(&recent.text);
+            }
+        }
+
+        if bot.connectors.composio.enabled {
+            composio::resolve_and_register_composio_with_root(
+                bot,
+                &self.secrets,
+                &self.tool_relay,
+                Some(self.store.root()),
+                &self.composio_base_url,
+                ts,
+            )
+            .ok();
+        }
+        let grant = match self.tool_relay.prepare_launch_for_bot(bot) {
+            Ok(Some(g)) => Some(g),
+            Ok(None) => Some(
+                self.tool_relay
+                    .mint_grant_for_creds(&bot.id, vec!["krill".to_owned()])
+                    .map_err(|err| {
+                        runtime::BotStartError::Other(format!(
+                            "failed to prepare bot tool relay: {err}"
+                        ))
+                    })?,
+            ),
+            Err(err) => {
+                return Err(runtime::BotStartError::Other(format!(
+                    "failed to prepare bot tool relay: {err}"
+                )));
+            }
+        };
+        let mcp_cfg =
+            runtime::build_bot_mcp_launch_config(bot, &home, grant.as_ref(), &self.secrets);
+
+        let mut extra_env: Vec<(String, String)> = vec![
+            ("KRILL_BOT_ID".to_owned(), bot.id.as_str().to_owned()),
+            (
+                "KRILL_BOT_HOME".to_owned(),
+                home.to_string_lossy().into_owned(),
+            ),
+        ];
+        // Ensure loopback MCP calls bypass corporate HTTP proxies.
+        let no_proxy_base = std::env::var("NO_PROXY")
+            .or_else(|_| std::env::var("no_proxy"))
+            .unwrap_or_default();
+        let mut loopback_parts: Vec<String> = no_proxy_base
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        for host in ["127.0.0.1", "localhost", "::1"] {
+            if !loopback_parts.iter().any(|p| p.eq_ignore_ascii_case(host)) {
+                loopback_parts.push(host.to_owned());
+            }
+        }
+        let joined_no_proxy = loopback_parts.join(",");
+        extra_env.push(("NO_PROXY".to_owned(), joined_no_proxy.clone()));
+        extra_env.push(("no_proxy".to_owned(), joined_no_proxy));
+
+        if let Some(ref g) = grant {
+            extra_env.push(("KRILL_BOT_TOOLS_URL".to_owned(), g.base_url.clone()));
+            extra_env.push(("KRILL_BOT_TOOLS_TOKEN".to_owned(), (*g.token).clone()));
+        }
+
+        let mut mcp_config_path: Option<PathBuf> = None;
+        let mut codex_config_overrides: BTreeMap<String, Value> = BTreeMap::new();
+        let mut acp_mcp_servers: Vec<Value> = Vec::new();
+        if canon == "claude"
+            && (!mcp_cfg.http_servers.is_empty() || !mcp_cfg.stdio_servers.is_empty())
+        {
+            if let Ok(path) = crate::agent::claude::create_mcp_config(
+                &self.state_dir,
+                sid,
+                &mcp_cfg.http_servers,
+                &mcp_cfg.stdio_servers,
+            ) {
+                mcp_config_path = Some(path);
+            }
+        } else if canon == "codex"
+            && (!mcp_cfg.http_servers.is_empty() || !mcp_cfg.stdio_servers.is_empty())
+        {
+            let mut servers_map = serde_json::Map::new();
+            for (idx, srv) in mcp_cfg.http_servers.iter().enumerate() {
+                let key: String = srv
+                    .id
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let key = if key.is_empty() {
+                    format!("server_{idx}")
+                } else {
+                    key
+                };
+                let mut entry = serde_json::Map::new();
+                entry.insert("url".to_owned(), Value::String(srv.url.clone()));
+                if !srv.bearer_token.is_empty() {
+                    let env_name = format!(
+                        "KRILL_BOT_MCP_TOKEN_{}_{}",
+                        idx,
+                        key.to_ascii_uppercase().replace('-', "_")
+                    );
+                    extra_env.push((env_name.clone(), srv.bearer_token.clone()));
+                    entry.insert("bearer_token_env_var".to_owned(), Value::String(env_name));
+                }
+                servers_map.insert(key, Value::Object(entry));
+            }
+            for srv in &mcp_cfg.stdio_servers {
+                let Some((prog, cmd_args)) = srv.command.split_first() else {
+                    continue;
+                };
+                let key: String = srv
+                    .id
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let key = if key.is_empty() {
+                    "server".to_owned()
+                } else {
+                    key
+                };
+                let mut entry = serde_json::Map::new();
+                entry.insert("command".to_owned(), Value::String(prog.clone()));
+                if !cmd_args.is_empty() {
+                    entry.insert(
+                        "args".to_owned(),
+                        Value::Array(cmd_args.iter().cloned().map(Value::String).collect()),
+                    );
+                }
+                if !srv.env.is_empty() {
+                    let mut names = Vec::with_capacity(srv.env.len());
+                    for (k, v) in &srv.env {
+                        extra_env.push((k.clone(), v.clone()));
+                        names.push(Value::String(k.clone()));
+                    }
+                    entry.insert("env_vars".to_owned(), Value::Array(names));
+                }
+                servers_map.insert(key, Value::Object(entry));
+            }
+            if !servers_map.is_empty() {
+                codex_config_overrides.insert("mcp_servers".to_owned(), Value::Object(servers_map));
+            }
+        } else if structured::acp::acp_spec(&canon).is_some()
+            && (!mcp_cfg.http_servers.is_empty() || !mcp_cfg.stdio_servers.is_empty())
+        {
+            for srv in &mcp_cfg.http_servers {
+                let mut headers = Vec::new();
+                if !srv.bearer_token.is_empty() {
+                    headers.push(serde_json::json!({
+                        "name": "Authorization",
+                        "value": format!("Bearer {}", srv.bearer_token),
+                    }));
+                }
+                acp_mcp_servers.push(serde_json::json!({
+                    "type": "http",
+                    "name": srv.id,
+                    "url": srv.url,
+                    "headers": headers,
+                }));
+            }
+            for srv in &mcp_cfg.stdio_servers {
+                let Some((prog, cmd_args)) = srv.command.split_first() else {
+                    continue;
+                };
+                let env_arr: Vec<Value> = srv
+                    .env
+                    .iter()
+                    .map(|(k, v)| serde_json::json!({ "name": k, "value": v }))
+                    .collect();
+                acp_mcp_servers.push(serde_json::json!({
+                    "name": srv.id,
+                    "command": prog,
+                    "args": cmd_args,
+                    "env": env_arr,
+                }));
+            }
+        }
+
+        let account_home = session
+            .account_home
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| registry.resolve_bot_account_home(&canon));
+        let resume_native_id = session
+            .provider_handles
+            .iter()
+            .rev()
+            .find(|h| krill_proto::agent::canonical_id(&h.provider) == canon.as_str())
+            .map(|h| h.native_id.clone());
+
+        let cfg = structured::StructuredLaunchConfig {
+            session_id: sid,
+            provider: canon.clone(),
+            binary,
+            cwd: launch_cwd,
+            account_home,
+            model: session.model.clone().or_else(|| bot.model.clone()),
+            effort: session.effort.clone().or_else(|| bot.effort.clone()),
+            permission: session.permission_mode.unwrap_or(bot.permission_mode),
+            permission_mode_override: None,
+            append_system_prompt: Some(preamble),
+            mcp_config_path,
+            codex_config_overrides,
+            acp_mcp_servers,
+            context_boundary_id: session.context_boundary_id.clone(),
+            resume_native_id,
+            extra_env,
+            extra_args: Vec::new(),
+            search_path: None,
+            control_timeout: None,
+            initialize_timeout: None,
+        };
+
+        let driver = match self.structured.start_session(&cfg) {
+            Ok(driver) => driver,
+            Err(err) => {
+                if let Some(ref g) = grant {
+                    self.tool_relay.revoke_token(&g.token);
+                }
+                if err.kind() == io::ErrorKind::NotFound {
+                    return Err(runtime::BotStartError::Refused(
+                        krill_proto::bots::BotSessionRefusal::cli_not_installed(&canon),
+                    ));
+                }
+                return Err(runtime::BotStartError::Refused(
+                    krill_proto::bots::BotSessionRefusal::spawn_failed(&canon, err.to_string()),
+                ));
+            }
+        };
+
+        if let Some(ref g) = grant {
+            self.tool_relay
+                .bind_grant_session(&g.token, sid, session.link_id.as_deref());
+        }
+        self.journal
+            .update_session_lifecycle(
+                sid,
+                Some(BotEngineMode::Structured),
+                BotSessionLifecycle::Live,
+                FieldPatch::Clear,
+                ts,
+            )
+            .ok();
+        self.runtime.set_structured_live_state(
+            sid,
+            driver.pid(),
+            grant.map(|g| g.token),
+            &self.tool_relay,
+        );
+        Ok(driver)
+    }
+
+    /// Lazily wakes an `AtRest` structured bot session (or uses its live driver), commits the
+    /// prompt submission to `bot_chat_submissions` BEFORE writing stdin, attaches a prioritized
+    /// bounded cross-provider handoff when `provider_handoff.context_required == true`, and clears
+    /// `context_required` ONLY after dispatch succeeds.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "structured prompt dispatch context"
+    )]
+    fn deliver_prompt_structured(
+        &self,
+        registry: &Registry,
+        bot: &BotConfig,
+        session_id: SessionId,
+        prompt: &str,
+        steer: bool,
+        link_id: Option<String>,
+        mail_hop: u32,
+    ) -> Result<u32, runtime::BotStartError> {
+        self.deliver_prompt_structured_with_hooks(
+            registry, bot, session_id, prompt, steer, link_id, mail_hop, None, None,
+        )
+        .map(|(pid, _seq)| pid)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "structured prompt dispatch with turn_seq bind/rollback hooks"
+    )]
+    fn deliver_prompt_structured_with_hooks(
+        &self,
+        registry: &Registry,
+        bot: &BotConfig,
+        session_id: SessionId,
+        prompt: &str,
+        steer: bool,
+        link_id: Option<String>,
+        mail_hop: u32,
+        mut on_bound: Option<&mut dyn FnMut(SessionId, u64)>,
+        mut on_rollback: Option<&mut dyn FnMut(SessionId, u64)>,
+    ) -> Result<(u32, u64), runtime::BotStartError> {
+        let trimmed = prompt.trim();
+        if trimmed.is_empty() {
+            return Err(runtime::BotStartError::Other(
+                "prompt must not be empty".to_owned(),
+            ));
+        }
+        let ts = now_ms();
+
+        // If an idle session has a pending staged switch, commit it before waking!
+        if !self.is_session_busy_for_control(registry, session_id) {
+            sync::apply_staged_switch_if_idle(self, registry, &bot.id, session_id, ts).ok();
+        }
+
+        let session = self
+            .journal
+            .get_session(session_id)
+            .map_err(|err| runtime::BotStartError::Other(err.to_string()))?
+            .ok_or_else(|| {
+                runtime::BotStartError::Other(format!(
+                    "bot chat session {} not found",
+                    session_id.0
+                ))
+            })?;
+
+        // If the staged switch moved this session onto a PTY-only provider, wake via PTY fallback!
+        if session.engine_mode != BotEngineMode::Structured {
+            let pid =
+                self.wake_at_rest_pty_session(registry, bot, session_id, Some(trimmed), ts)?;
+            if mail_hop > 0 {
+                self.runtime.set_active_mail_hop(session_id, mail_hop);
+            }
+            let seq = self.runtime.active_turn_seq(session_id).unwrap_or(1);
+            if let Some(cb) = on_bound.as_mut() {
+                cb(session_id, seq);
+            }
+            return Ok((pid, seq));
+        }
+
+        // If a turn is already active and caller did not request steering, enqueue cleanly.
+        if !steer && !trimmed.starts_with('/') && self.runtime.turn_running(session_id) {
+            let seq = self.runtime.enqueue_structured_turn(
+                session_id,
+                trimmed.to_owned(),
+                link_id,
+                mail_hop,
+            );
+            if let Some(cb) = on_bound.as_mut() {
+                cb(session_id, seq);
+            }
+            return Ok((self.effective_session_pid(registry, session_id), seq));
+        }
+
+        let driver = self.ensure_structured_driver_awake(registry, bot, &session, ts)?;
+        let fresh_session = self
+            .journal
+            .get_session(session_id)
+            .ok()
+            .flatten()
+            .unwrap_or(session);
+
+        // Build bounded 128 KiB / 36K prioritized handoff BEFORE appending the new user item
+        // (and ONLY for non-command user prompts when `context_required == true`).
+        let mut attached_handoff = false;
+        let wire_prompt = if !trimmed.starts_with('/')
+            && let Some(ref handoff) = fresh_session.provider_handoff
+            && handoff.context_required
+        {
+            let rows = self
+                .journal
+                .continuation_context(
+                    session_id,
+                    fresh_session.context_boundary_seq,
+                    journal::DEFAULT_CONTINUATION_MAX_BYTES,
+                    journal::DEFAULT_CONTINUATION_MAX_ROWS,
+                )
+                .unwrap_or_default();
+            let items: Vec<krill_proto::agent_history::ChatItem> = rows
+                .iter()
+                .map(journal::JournalItemRecord::to_chat_item)
+                .collect();
+            let input = structured::handoff::HandoffInput {
+                from_provider: &handoff.from_provider,
+                to_provider: &handoff.to_provider,
+                items: &items,
+                cwd: (!fresh_session.cwd.trim().is_empty()).then_some(fresh_session.cwd.as_str()),
+            };
+            if let Some(built) = structured::handoff::build_handoff_context(&input) {
+                attached_handoff = true;
+                structured::handoff::prepend_handoff_to_prompt(&built.text, trimmed)
+            } else {
+                // Nothing prior to hand off; still mark satisfied once dispatch succeeds.
+                attached_handoff = true;
+                trimmed.to_owned()
+            }
+        } else {
+            trimmed.to_owned()
+        };
+
+        let submission_id = self.next_submission_id(session_id, fresh_session.runtime_fence, ts);
+        // 1. Commit submission BEFORE stdin write (crash-safe ledger).
+        self.journal
+            .create_submission(
+                &submission_id,
+                session_id,
+                fresh_session.runtime_fence,
+                trimmed,
+                ts,
+            )
+            .map_err(|err| runtime::BotStartError::Other(err.to_string()))?;
+
+        // 2. Append clean user bubble (NEVER showing raw handoff preamble in UI!).
+        let user_item = journal::JournalItemInput {
+            item_key: format!("user:{submission_id}"),
+            turn_id: submission_id.clone(),
+            fence: fresh_session.runtime_fence,
+            kind: journal::JournalItemKind::User,
+            text: trimmed.to_owned(),
+            title: String::new(),
+            tool_name: String::new(),
+            tool_id: String::new(),
+            file_path: String::new(),
+            is_error: false,
+            multi_select: false,
+            options: Vec::new(),
+            meta_json: "{}".to_owned(),
+        };
+        self.journal.append_item(session_id, &user_item, ts).ok();
+        crate::mobile::pwa_rpc::notify_chat_session(session_id.0);
+
+        let fresh_memory = self.store.get_memory(&bot.id).ok();
+        let (rollback, turn_seq) = match self.runtime.mark_structured_turn_started(
+            session_id,
+            &bot.id,
+            fresh_memory.as_deref(),
+            trimmed,
+            &submission_id,
+            link_id,
+            mail_hop,
+            ts,
+        ) {
+            Ok(started) => started,
+            Err(err) => {
+                // Fail the newly created `'queued'` submission immediately so it is never
+                // orphaned and cannot wedge idle eviction.
+                self.journal
+                    .mark_failed(&submission_id, &err.message(), now_ms())
+                    .ok();
+                return Err(err);
+            }
+        };
+
+        // Invoke `on_bound` BEFORE writing stdin so a fast `TurnFinished` on the child's stdout
+        // reader thread never races ahead of group/external turn registration.
+        if let Some(cb) = on_bound.as_mut() {
+            cb(session_id, turn_seq);
+        }
+
+        self.journal.mark_dispatching(&submission_id, ts).ok();
+
+        let send_res = self
+            .structured
+            .send_prompt(session_id, &submission_id, &wire_prompt, steer);
+        match send_res {
+            Ok(structured::StructuredSendOutcome::Accepted { .. }) => {
+                if attached_handoff {
+                    // Clear `context_required` ONLY AFTER dispatch succeeded!
+                    self.journal
+                        .clear_handoff_required(session_id, now_ms())
+                        .ok();
+                }
+                self.runtime
+                    .maybe_title_chat_from_prompt(&self.store, session_id, trimmed, false);
+                Ok((driver.pid(), turn_seq))
+            }
+            Ok(structured::StructuredSendOutcome::ProvablyUnwritten { reason }) => {
+                // Provably unwritten: stop dead child and retry once cleanly.
+                self.structured
+                    .stop_session(session_id, structured::DEFAULT_SHUTDOWN_TIMEOUT);
+                match self.ensure_structured_driver_awake(registry, bot, &fresh_session, now_ms()) {
+                    Ok(retry_driver) => match self.structured.send_prompt(
+                        session_id,
+                        &submission_id,
+                        &wire_prompt,
+                        steer,
+                    ) {
+                        Ok(structured::StructuredSendOutcome::Accepted { .. }) => {
+                            if attached_handoff {
+                                self.journal
+                                    .clear_handoff_required(session_id, now_ms())
+                                    .ok();
+                            }
+                            self.runtime.maybe_title_chat_from_prompt(
+                                &self.store,
+                                session_id,
+                                trimmed,
+                                false,
+                            );
+                            Ok((retry_driver.pid(), turn_seq))
+                        }
+                        Ok(structured::StructuredSendOutcome::ProvablyUnwritten { reason: r2 }) => {
+                            self.journal.mark_failed(&submission_id, &r2, now_ms()).ok();
+                            self.runtime
+                                .rollback_structured_turn_start(session_id, rollback);
+                            if let Some(rb) = on_rollback.as_mut() {
+                                rb(session_id, turn_seq);
+                            }
+                            Err(runtime::BotStartError::Other(r2))
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            self.journal
+                                .mark_failed(&submission_id, &msg, now_ms())
+                                .ok();
+                            self.runtime
+                                .rollback_structured_turn_start(session_id, rollback);
+                            if let Some(rb) = on_rollback.as_mut() {
+                                rb(session_id, turn_seq);
+                            }
+                            Err(runtime::BotStartError::Other(msg))
+                        }
+                    },
+                    Err(err) => {
+                        self.journal
+                            .mark_failed(&submission_id, &reason, now_ms())
+                            .ok();
+                        self.runtime
+                            .rollback_structured_turn_start(session_id, rollback);
+                        if let Some(rb) = on_rollback.as_mut() {
+                            rb(session_id, turn_seq);
+                        }
+                        Err(err)
+                    }
+                }
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.journal
+                    .mark_failed(&submission_id, &msg, now_ms())
+                    .ok();
+                self.runtime
+                    .rollback_structured_turn_start(session_id, rollback);
+                if let Some(rb) = on_rollback.as_mut() {
+                    rb(session_id, turn_seq);
+                }
+                Err(runtime::BotStartError::Other(msg))
+            }
+        }
+    }
+
+    /// Lazily wakes an `AtRest` PTY-fallback bot session (`agy`/`pi`/`opencode`/custom) by
+    /// spawning a real `krill-holder` PTY under the exact same reserved `SessionId`.
+    fn wake_at_rest_pty_session(
+        &self,
+        registry: &Registry,
+        bot: &BotConfig,
+        session_id: SessionId,
+        prompt: Option<&str>,
+        ts: u64,
+    ) -> Result<u32, runtime::BotStartError> {
+        let session = self
+            .journal
+            .get_session(session_id)
+            .map_err(|err| runtime::BotStartError::Other(err.to_string()))?
+            .ok_or_else(|| {
+                runtime::BotStartError::Other(format!(
+                    "bot chat session {} not found",
+                    session_id.0
+                ))
+            })?;
+        let home = krill_proto::bots::init_bot_home(self.store.root(), bot, None)
+            .map_err(|err| runtime::BotStartError::Other(err.to_string()))?;
+        let soul = self.store.get_soul(&bot.id).unwrap_or_default();
+        let memory = self.store.get_memory(&bot.id).unwrap_or_default();
+        let launch_cwd = if !session.cwd.trim().is_empty() && Path::new(&session.cwd).is_dir() {
+            PathBuf::from(&session.cwd)
+        } else {
+            runtime::resolve_launch_cwd(bot, &home, None)
+        };
+        let personal_home = session.kind == BotSessionKind::Home && session.link_id.is_none();
+        let preamble = krill_proto::bots::build_session_preamble(
+            bot,
+            Some(&soul),
+            Some(&memory),
+            Some(&home),
+            Some(&launch_cwd),
+            personal_home,
+        );
+        let grant = match self.tool_relay.prepare_launch_for_bot(bot) {
+            Ok(Some(g)) => Some(g),
+            Ok(None) => Some(
+                self.tool_relay
+                    .mint_grant_for_creds(&bot.id, vec!["krill".to_owned()])
+                    .map_err(|err| {
+                        runtime::BotStartError::Other(format!(
+                            "failed to prepare bot tool relay: {err}"
+                        ))
+                    })?,
+            ),
+            Err(err) => {
+                return Err(runtime::BotStartError::Other(format!(
+                    "failed to prepare bot tool relay: {err}"
+                )));
+            }
+        };
+        let mut extra_env: Vec<(Vec<u8>, Vec<u8>)> = vec![
+            (
+                b"KRILL_BOT_ID".to_vec(),
+                bot.id.as_str().as_bytes().to_vec(),
+            ),
+            (
+                b"KRILL_BOT_HOME".to_vec(),
+                home.to_string_lossy().as_bytes().to_vec(),
+            ),
+        ];
+        if let Some(ref g) = grant {
+            extra_env.push((
+                b"KRILL_BOT_TOOLS_URL".to_vec(),
+                g.base_url.as_bytes().to_vec(),
+            ));
+            extra_env.push((
+                b"KRILL_BOT_TOOLS_TOKEN".to_vec(),
+                g.token.as_bytes().to_vec(),
+            ));
+        }
+        let mut mcp_cfg =
+            runtime::build_bot_mcp_launch_config(bot, &home, grant.as_ref(), &self.secrets);
+        mcp_cfg.instructions = Some(preamble);
+
+        let canon = krill_proto::agent::canonical_id(&session.provider).to_owned();
+        let resume_native_id = session
+            .provider_handles
+            .iter()
+            .rev()
+            .find(|h| krill_proto::agent::canonical_id(&h.provider) == canon.as_str())
+            .map(|h| h.native_id.clone());
+        let account_home = session
+            .account_home
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+
+        let (_sid, pid, _instructions_given) = registry
+            .spawn_bot_agent_session_with_id(
+                Some(session_id),
+                &session.provider,
+                session.model.as_deref().or(bot.model.as_deref()),
+                session.effort.as_deref().or(bot.effort.as_deref()),
+                session.permission_mode.unwrap_or(bot.permission_mode),
+                &launch_cwd,
+                extra_env,
+                Some(&mcp_cfg),
+                resume_native_id.as_deref(),
+                account_home.as_deref(),
+            )
+            .inspect_err(|_| {
+                if let Some(ref g) = grant {
+                    self.tool_relay.revoke_token(&g.token);
+                }
+            })?;
+        if let Some(ref g) = grant {
+            self.tool_relay
+                .bind_grant_session(&g.token, session_id, session.link_id.as_deref());
+        }
+        self.journal
+            .update_session_lifecycle(
+                session_id,
+                Some(BotEngineMode::Pty),
+                BotSessionLifecycle::Live,
+                FieldPatch::Clear,
+                ts,
+            )
+            .ok();
+        self.runtime.takeover_binding_to_pty(
+            session_id,
+            pid,
+            grant.map(|g| g.token),
+            &self.tool_relay,
+        );
+        if let Some(text) = prompt.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut outbound = text.to_owned();
+            let mut attached_handoff = false;
+            if !text.starts_with('/')
+                && let Some(ref handoff) = session.provider_handoff
+                && handoff.context_required
+            {
+                let rows = self
+                    .journal
+                    .continuation_context(
+                        session_id,
+                        session.context_boundary_seq,
+                        journal::DEFAULT_CONTINUATION_MAX_BYTES,
+                        journal::DEFAULT_CONTINUATION_MAX_ROWS,
+                    )
+                    .unwrap_or_default();
+                let items: Vec<krill_proto::agent_history::ChatItem> = rows
+                    .iter()
+                    .map(journal::JournalItemRecord::to_chat_item)
+                    .collect();
+                if let Some(built) =
+                    structured::handoff::build_handoff_context(&structured::handoff::HandoffInput {
+                        from_provider: &handoff.from_provider,
+                        to_provider: &handoff.to_provider,
+                        items: &items,
+                        cwd: (!session.cwd.trim().is_empty()).then_some(session.cwd.as_str()),
+                    })
+                {
+                    outbound = structured::handoff::prepend_handoff_to_prompt(&built.text, text);
+                }
+                attached_handoff = true;
+            }
+            self.runtime.deliver_owner_prompt(
+                registry,
+                &self.store,
+                &bot.id,
+                session_id,
+                &outbound,
+            )?;
+            if attached_handoff {
+                self.journal
+                    .clear_handoff_required(session_id, now_ms())
+                    .ok();
+            }
+        }
+        Ok(pid)
+    }
+
+    /// Central downstream sink handling all [`structured::StructuredEvent`]s emitted by live
+    /// `ClaudeStreamDriver` and `CodexAppServerDriver` instances.
+    ///
+    /// Runs on the driver's stdout reader thread; NEVER calls `stop_session` or waits on control
+    /// RPCs inline (post-turn staged switches & queued drains are handed off to a tiny thread).
+    fn on_structured_event(&self, event: structured::StructuredEvent) {
+        let ts = now_ms();
+        match event {
+            structured::StructuredEvent::SessionInitialized {
+                session_id,
+                provider,
+                native_id,
+                account_home,
+                ..
+            } => {
+                if !native_id.trim().is_empty() {
+                    let account_home = account_home
+                        .or_else(|| self.structured.session_account_home(session_id))
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .or_else(|| {
+                            self.journal
+                                .get_session(session_id)
+                                .ok()
+                                .flatten()
+                                .and_then(|rec| rec.account_home)
+                        });
+                    self.journal
+                        .upsert_provider_handle(
+                            session_id,
+                            journal::ProviderHandle {
+                                provider,
+                                native_id,
+                                leaf_uuid: None,
+                                account_home,
+                                updated_at_ms: ts,
+                            },
+                            ts,
+                        )
+                        .ok();
+                }
+                self.journal
+                    .update_session_lifecycle(
+                        session_id,
+                        Some(BotEngineMode::Structured),
+                        BotSessionLifecycle::Live,
+                        FieldPatch::Unchanged,
+                        ts,
+                    )
+                    .ok();
+            }
+            structured::StructuredEvent::StreamDelta { session_id, .. } => {
+                // Streaming preview is already buffered in memory (64 KiB cap) by `StructuredEngine`;
+                // wake subscribed mobile feeds (80ms debounce inside `feed.rs`) with 0 SQLite I/O.
+                crate::mobile::pwa_rpc::notify_chat_session(session_id.0);
+            }
+            structured::StructuredEvent::ItemCommitted {
+                session_id,
+                item_key,
+                turn_id,
+                item,
+            } => {
+                let fence = self
+                    .journal
+                    .get_session(session_id)
+                    .ok()
+                    .flatten()
+                    .map_or(1, |s| s.runtime_fence);
+                let input =
+                    journal::JournalItemInput::from_chat_item(item_key, turn_id, fence, &item);
+                self.journal.append_item(session_id, &input, ts).ok();
+                crate::mobile::pwa_rpc::notify_chat_session(session_id.0);
+            }
+            structured::StructuredEvent::PromptEchoObserved { submission_id, .. } => {
+                self.journal.mark_echo_observed(&submission_id, ts).ok();
+            }
+            structured::StructuredEvent::PermissionRequested { session_id, req } => {
+                let session_rec = self.journal.get_session(session_id).ok().flatten();
+                let fence = session_rec.as_ref().map_or(1, |s| s.runtime_fence);
+                let pending_push = self.registry_weak().upgrade().and_then(|reg| {
+                    if !reg.has_web_push_subscriptions() {
+                        return None;
+                    }
+                    let bid = session_rec
+                        .as_ref()
+                        .map(|s| s.bot_id.clone())
+                        .or_else(|| self.runtime.bot_for_session(session_id))?;
+                    Some((
+                        reg,
+                        self.build_bot_permission_push(&bid, session_id, &req, ts),
+                    ))
+                });
+                let kind = if req.kind.eq_ignore_ascii_case("question") {
+                    journal::JournalItemKind::Question
+                } else {
+                    journal::JournalItemKind::Permission
+                };
+                let input = journal::JournalItemInput {
+                    item_key: format!("prompt:{}", req.request_id),
+                    turn_id: String::new(),
+                    fence,
+                    kind,
+                    text: req.text,
+                    title: req.title,
+                    tool_name: req.tool_name,
+                    tool_id: req.request_id,
+                    file_path: String::new(),
+                    is_error: false,
+                    multi_select: req.multi_select,
+                    options: req.options,
+                    meta_json: "{}".to_owned(),
+                };
+                self.journal.append_item(session_id, &input, ts).ok();
+                crate::mobile::pwa_rpc::notify_chat_session(session_id.0);
+                if let Some((reg, notif)) = pending_push {
+                    reg.notify_web_push(notif);
+                }
+            }
+            structured::StructuredEvent::ContextUsage { session_id, usage } => {
+                let proto_usage = usage.to_proto();
+                self.journal
+                    .set_context_usage(session_id, Some(&proto_usage), ts)
+                    .ok();
+            }
+            structured::StructuredEvent::RateLimited {
+                session_id,
+                reset_at_secs,
+                message,
+            } => {
+                let now_secs = ts / 1_000;
+                self.runtime
+                    .set_rate_limit_pause(session_id, reset_at_secs, now_secs);
+                self.journal
+                    .update_session_lifecycle(
+                        session_id,
+                        None,
+                        BotSessionLifecycle::Live,
+                        FieldPatch::Set(message),
+                        ts,
+                    )
+                    .ok();
+                crate::mobile::pwa_rpc::notify_chat_session(session_id.0);
+            }
+            structured::StructuredEvent::TurnFinished {
+                session_id,
+                turn_id,
+                is_error,
+                error_text,
+                leaf_uuid,
+            } => {
+                if let Some(ref leaf) = leaf_uuid
+                    && !leaf.trim().is_empty()
+                    && let Ok(Some(rec)) = self.journal.get_session(session_id)
+                {
+                    let mut handles = rec.provider_handles;
+                    let canon = krill_proto::agent::canonical_id(&rec.provider);
+                    if let Some(last) = handles
+                        .iter_mut()
+                        .rev()
+                        .find(|h| krill_proto::agent::canonical_id(&h.provider) == canon)
+                    {
+                        last.leaf_uuid = Some(leaf.clone());
+                        last.updated_at_ms = ts;
+                        self.journal
+                            .set_provider_handles(session_id, &handles, ts)
+                            .ok();
+                    }
+                }
+                if let Some(sub_id) = self.runtime.active_submission_id(session_id) {
+                    if is_error {
+                        let err_str = error_text.as_deref().unwrap_or("turn failed");
+                        self.journal.mark_failed(&sub_id, err_str, ts).ok();
+                    } else {
+                        self.journal.mark_completed(&sub_id, ts).ok();
+                    }
+                } else if is_error && !turn_id.trim().is_empty() {
+                    let err_str = error_text.as_deref().unwrap_or("turn failed");
+                    self.journal
+                        .mark_late_turn_error(&turn_id, err_str, ts)
+                        .ok();
+                }
+                if is_error {
+                    let err_msg = error_text
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("turn failed")
+                        .to_owned();
+                    self.journal
+                        .update_session_lifecycle(
+                            session_id,
+                            None,
+                            BotSessionLifecycle::Live,
+                            FieldPatch::Set(err_msg),
+                            ts,
+                        )
+                        .ok();
+                } else {
+                    self.journal
+                        .update_session_lifecycle(
+                            session_id,
+                            None,
+                            BotSessionLifecycle::Live,
+                            FieldPatch::Clear,
+                            ts,
+                        )
+                        .ok();
+                }
+                let completed_bot = if let Some(reg) = self.registry_weak().upgrade() {
+                    self.runtime.on_structured_turn_finished(
+                        &reg,
+                        &self.store,
+                        self.connectors.get().map(Arc::as_ref),
+                        Some(self.groups.as_ref()),
+                        session_id,
+                        is_error,
+                        error_text.as_deref(),
+                        ts,
+                    )
+                } else {
+                    None
+                };
+                crate::mobile::pwa_rpc::notify_chat_session(session_id.0);
+
+                // Hand off staged-switch auto-commit and queued-turn drain OFF the driver's stdout
+                // reader thread so we never deadlock joining or awaiting the current driver.
+                if let Some(bot_id) = completed_bot {
+                    let has_staged = self
+                        .journal
+                        .get_session(session_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|s| s.staged_switch.is_some());
+                    let has_queued = self.runtime.has_queued_turns(session_id);
+                    if (has_staged || has_queued)
+                        && let Some(mgr_w) = self.self_weak.get().cloned()
+                    {
+                        let reg_w = self.registry_weak();
+                        std::thread::Builder::new()
+                            .name(format!("bot-post-turn-{}", session_id.0))
+                            .stack_size(256 * 1024)
+                            .spawn(move || {
+                                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    let (Some(mgr), Some(reg)) = (mgr_w.upgrade(), reg_w.upgrade())
+                                    else {
+                                        return;
+                                    };
+                                    let post_ts = now_ms();
+                                    sync::apply_staged_switch_if_idle(
+                                        &mgr, &reg, &bot_id, session_id, post_ts,
+                                    )
+                                    .ok();
+                                    if let Some((bid, next_prompt, _seq, link_id, hop)) =
+                                        mgr.runtime.pop_next_queued_turn(session_id)
+                                        && let Ok(Some(bot)) = mgr.store.get_bot(&bid)
+                                    {
+                                        mgr.deliver_prompt_structured(
+                                            &reg,
+                                            &bot,
+                                            session_id,
+                                            &next_prompt,
+                                            false,
+                                            link_id,
+                                            hop,
+                                        )
+                                        .ok();
+                                    }
+                                }))
+                                .is_err()
+                                {
+                                    tracing::error!(
+                                        session = session_id.0,
+                                        "bot post-turn continuation thread panicked; isolated"
+                                    );
+                                }
+                            })
+                            .ok();
+                    }
+                }
+            }
+            structured::StructuredEvent::Exited {
+                session_id,
+                exit_code,
+                unexpected,
+            } => {
+                let fence = self
+                    .journal
+                    .get_session(session_id)
+                    .ok()
+                    .flatten()
+                    .map(|s| (s.runtime_fence, s.lifecycle));
+                self.journal
+                    .fail_all_active_for_session(
+                        session_id,
+                        fence.map(|(f, _)| f),
+                        if unexpected {
+                            "structured bot process exited unexpectedly"
+                        } else {
+                            "structured bot process stopped"
+                        },
+                        ts,
+                    )
+                    .ok();
+                if unexpected && let Some(reg) = self.registry_weak().upgrade() {
+                    let err = self.runtime.on_session_exited(
+                        &reg,
+                        &self.store,
+                        self.connectors.get().map(Arc::as_ref),
+                        Some(self.groups.as_ref()),
+                        session_id,
+                        exit_code,
+                    );
+                    if !matches!(
+                        fence.map(|(_, lc)| lc),
+                        Some(BotSessionLifecycle::Closed | BotSessionLifecycle::PtyTakeover)
+                    ) {
+                        self.journal
+                            .update_session_lifecycle(
+                                session_id,
+                                None,
+                                BotSessionLifecycle::AtRest,
+                                err.map_or(FieldPatch::Unchanged, FieldPatch::Set),
+                                ts,
+                            )
+                            .ok();
+                        self.runtime.set_binding_at_rest(session_id);
+                    }
+                } else if !matches!(
+                    fence.map(|(_, lc)| lc),
+                    Some(BotSessionLifecycle::Closed | BotSessionLifecycle::PtyTakeover)
+                ) {
+                    self.journal
+                        .update_session_lifecycle(
+                            session_id,
+                            None,
+                            BotSessionLifecycle::AtRest,
+                            FieldPatch::Unchanged,
+                            ts,
+                        )
+                        .ok();
+                    self.runtime.set_binding_at_rest(session_id);
+                }
+                crate::mobile::pwa_rpc::notify_chat_session(session_id.0);
+            }
+        }
+    }
+
+    /// Piggybacked 60s idle eviction pass for live structured drivers (zero extra threads).
+    pub(crate) fn maybe_evict_idle_structured_sessions(&self, ts_ms: u64) -> Vec<SessionId> {
+        #[cfg(test)]
+        let idle_after = match *lock(&self.idle_stop_override) {
+            IdleStopTestOverride::Never => return Vec::new(),
+            IdleStopTestOverride::After(d) => Some(d),
+            IdleStopTestOverride::Unset => {
+                let last = self.idle_evict_last_tick_ms.load(Ordering::Relaxed);
+                if last != 0 && ts_ms.saturating_sub(last) < 60_000 {
+                    return Vec::new();
+                }
+                self.idle_evict_last_tick_ms.store(ts_ms, Ordering::Relaxed);
+                sync::read_structured_idle_stop_duration(&self.state_dir, self.store.root())
+            }
+        };
+        #[cfg(not(test))]
+        let idle_after = {
+            let last = self.idle_evict_last_tick_ms.load(Ordering::Relaxed);
+            if last != 0 && ts_ms.saturating_sub(last) < 60_000 {
+                return Vec::new();
+            }
+            self.idle_evict_last_tick_ms.store(ts_ms, Ordering::Relaxed);
+            sync::read_structured_idle_stop_duration(&self.state_dir, self.store.root())
+        };
+        let Some(idle_after) = idle_after else {
+            return Vec::new();
+        };
+
+        let evicted = self.structured.evict_idle_if(idle_after, |sid| {
+            !self.runtime.turn_running(sid)
+                && !self.runtime.has_queued_turns(sid)
+                && !self.runtime.has_active_external_or_group_turn(sid)
+                && !self.journal.has_active_submissions(sid).unwrap_or(false)
+        });
+        for &sid in &evicted {
+            self.journal
+                .update_session_lifecycle(
+                    sid,
+                    None,
+                    BotSessionLifecycle::AtRest,
+                    FieldPatch::Unchanged,
+                    ts_ms,
+                )
+                .ok();
+            self.runtime.set_binding_at_rest(sid);
+            crate::mobile::pwa_rpc::notify_chat_session(sid.0);
+        }
+        evicted
+    }
+
+    /// Builds a [`BotChatStateSnapshot`] combining `BotChatJournal`, `StructuredEngine`, and
+    /// `BotRuntime` state for `GetBotChatState` (118) and Mobile `bots.chat.state`.
+    pub(crate) fn build_bot_chat_state_snapshot(
+        &self,
+        registry: &Registry,
+        bot_id: &BotId,
+        session_id: SessionId,
+    ) -> io::Result<BotChatStateSnapshot> {
+        let bot = self.store.get_bot(bot_id)?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("bot not found: {bot_id}"))
+        })?;
+        let jrec = self.journal.get_session(session_id)?;
+        if let Some(ref rec) = jrec {
+            if &rec.bot_id != bot_id {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("session {} belongs to another bot", session_id.0),
+                ));
+            }
+        } else if !self.runtime.session_belongs_to_bot(session_id, bot_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "session {} is not bound to bot {}",
+                    session_id.0,
+                    bot_id.as_str()
+                ),
+            ));
+        }
+
+        let live_driver = self.structured.driver(session_id);
+        let live_pty = registry.is_bot_session_live(session_id);
+        let stream = self.structured.active_stream(session_id);
+        let pending_prompt =
+            self.structured
+                .pending_prompt(session_id)
+                .map(|p| BotPendingPromptRequest {
+                    request_id: p.request_id,
+                    kind: p.kind,
+                    title: p.title,
+                    text: p.text,
+                    tool_name: p.tool_name,
+                    options: p.options,
+                    multi_select: p.multi_select,
+                });
+
+        let (engine_mode, lifecycle, active_agent_id, model, effort, perm, staged_switch, fence) =
+            if let Some(rec) = jrec {
+                let lc = if live_driver.is_some() {
+                    BotSessionLifecycle::Live
+                } else if live_pty {
+                    if rec.lifecycle == BotSessionLifecycle::PtyTakeover {
+                        BotSessionLifecycle::PtyTakeover
+                    } else {
+                        BotSessionLifecycle::Live
+                    }
+                } else {
+                    rec.lifecycle
+                };
+                (
+                    rec.engine_mode,
+                    lc,
+                    rec.provider,
+                    rec.model,
+                    rec.effort,
+                    rec.permission_mode.unwrap_or(bot.permission_mode),
+                    rec.staged_switch,
+                    rec.runtime_fence,
+                )
+            } else {
+                (
+                    BotEngineMode::Pty,
+                    if registry.is_session_closed(session_id) {
+                        BotSessionLifecycle::Closed
+                    } else {
+                        BotSessionLifecycle::Live
+                    },
+                    krill_proto::agent::canonical_id(&bot.agent_id).to_owned(),
+                    bot.model.clone(),
+                    bot.effort.clone(),
+                    bot.permission_mode,
+                    None,
+                    1,
+                )
+            };
+
+        let working = if live_driver.is_some() {
+            self.is_structured_session_working(session_id)
+        } else if lifecycle == BotSessionLifecycle::AtRest {
+            false
+        } else {
+            self.runtime.turn_running(session_id)
+                || (live_pty && registry.agent_working(session_id))
+        };
+
+        Ok(BotChatStateSnapshot {
+            bot_id: bot_id.clone(),
+            session_id,
+            engine_mode,
+            lifecycle,
+            active_agent_id,
+            model,
+            effort,
+            permission_mode: perm,
+            working,
+            staged_switch,
+            pending_prompt,
+            streaming_text: stream.as_ref().map_or_else(String::new, |s| s.text.clone()),
+            streaming_reasoning: stream
+                .as_ref()
+                .map_or_else(String::new, |s| s.reasoning.clone()),
+            runtime_fence: fence,
+        })
+    }
+
+    /// Handles `BotRpcRequest::SwitchBotSessionAgent` (tag 115).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "in-place agent switch parameters"
+    )]
+    fn handle_switch_bot_session_agent(
+        &self,
+        registry: &Registry,
+        bot_id: &BotId,
+        session_id: SessionId,
+        target_agent_id: &str,
+        model: Option<String>,
+        effort: Option<String>,
+        permission_mode: Option<krill_proto::agent::Permission>,
+        ts: u64,
+    ) -> BotRpcResponse {
+        if let Err(err) = validate_agent_profile(registry, target_agent_id) {
+            return BotRpcResponse::Error(err);
+        }
+        let target_canon = krill_proto::agent::canonical_id(target_agent_id).to_owned();
+        if let Err(err) = validate_bot_launch_overrides(
+            registry,
+            &target_canon,
+            model.as_deref(),
+            effort.as_deref(),
+        ) {
+            return BotRpcResponse::Error(err);
+        }
+        let bot = match self.store.get_bot(bot_id) {
+            Ok(Some(b)) => b,
+            Ok(None) => return BotRpcResponse::Error(format!("bot not found: {bot_id}")),
+            Err(err) => return BotRpcResponse::Error(err.to_string()),
+        };
+        let session = match self.ensure_journal_session_for_binding(registry, &bot, session_id, ts)
+        {
+            Ok(rec) => rec,
+            Err(err) => return BotRpcResponse::Error(err.to_string()),
+        };
+        let effective_perm = permission_mode
+            .or(session.permission_mode)
+            .unwrap_or(bot.permission_mode);
+        if let Err(err) = sync::validate_provider_switch_approval(&target_canon, effective_perm) {
+            return BotRpcResponse::Error(err);
+        }
+
+        let sync_lock = self.sync_locks.launch_sync_lock(bot_id);
+        let sync_guard = lock(&sync_lock);
+        let is_home = session.kind == BotSessionKind::Home;
+        let home_lock = is_home.then(|| self.runtime.home_launch_lock(bot_id));
+        let home_guard = home_lock.as_ref().map(|m| lock(m));
+
+        if self.is_session_busy_for_control(registry, session_id) {
+            let staged = StagedBotSwitch {
+                agent_id: target_canon,
+                model,
+                effort,
+                permission_mode: Some(effective_perm),
+                model_label: None,
+            };
+            if let Err(err) = self
+                .journal
+                .set_staged_switch(session_id, Some(&staged), ts)
+            {
+                return BotRpcResponse::Error(err.to_string());
+            }
+            crate::mobile::pwa_rpc::notify_chat_session(session_id.0);
+            return match self.build_bot_chat_state_snapshot(registry, bot_id, session_id) {
+                Ok(snap) => BotRpcResponse::BotChatState(Box::new(snap)),
+                Err(err) => BotRpcResponse::Error(err.to_string()),
+            };
+        }
+
+        let same_provider =
+            krill_proto::agent::canonical_id(&session.provider) == target_canon.as_str();
+        let model_patch = match model {
+            Some(m) if !m.trim().is_empty() => FieldPatch::Set(m),
+            _ if same_provider => FieldPatch::Unchanged,
+            _ => FieldPatch::Clear,
+        };
+        let effort_patch = match effort {
+            Some(e) if !e.trim().is_empty() => FieldPatch::Set(e),
+            _ if same_provider => FieldPatch::Unchanged,
+            _ => FieldPatch::Clear,
+        };
+        let outcome = match sync::commit_in_place_session_switch(
+            self,
+            registry,
+            &sync::InPlaceSwitchRequest {
+                bot_id: bot_id.clone(),
+                session_id,
+                target_agent_id: target_canon,
+                model: model_patch.clone(),
+                effort: effort_patch.clone(),
+                permission_mode: Some(effective_perm),
+            },
+            ts,
+        ) {
+            Ok(out) => out,
+            Err(err) => return BotRpcResponse::Error(err.to_string()),
+        };
+        drop(home_guard);
+        drop(sync_guard);
+
+        if is_home {
+            sync::keep_home_agent_switch_on_bot(
+                self,
+                bot_id,
+                &outcome.session.provider,
+                outcome
+                    .session
+                    .model
+                    .clone()
+                    .map_or(FieldPatch::Clear, FieldPatch::Set),
+                outcome
+                    .session
+                    .effort
+                    .clone()
+                    .map_or(FieldPatch::Clear, FieldPatch::Set),
+                outcome.session.permission_mode,
+                ts,
+            );
+        }
+
+        match self.build_bot_chat_state_snapshot(registry, bot_id, session_id) {
+            Ok(snap) => BotRpcResponse::BotChatState(Box::new(snap)),
+            Err(err) => BotRpcResponse::Error(err.to_string()),
+        }
+    }
+
+    /// Handles `BotRpcRequest::ClearBotChat` (tag 116) and structured `/clear`.
+    ///
+    /// Stops any live child/PTY while keeping `session_id`, appends a `context_clear` hairline
+    /// divider in `bot-chats.db`, bumps `runtime_fence`, stays `AtRest` (zero respawn), and bumps
+    /// the bot's chat timestamp.
+    pub(crate) fn clear_bot_chat_session(
+        &self,
+        registry: &Registry,
+        bot_id: &BotId,
+        session_id: SessionId,
+        ts: u64,
+    ) -> io::Result<BotChatStateSnapshot> {
+        let bot = self.store.get_bot(bot_id)?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("bot not found: {bot_id}"))
+        })?;
+        let _rec = self.ensure_journal_session_for_binding(registry, &bot, session_id, ts)?;
+
+        self.structured
+            .stop_session(session_id, structured::DEFAULT_SHUTDOWN_TIMEOUT);
+        if registry.is_session_live(session_id) {
+            registry.kill_bot_session_keep_id(session_id);
+        }
+        self.journal
+            .fail_all_active_for_session(session_id, None, "chat context cleared", ts)
+            .ok();
+        self.runtime.clear_session_turn_state_for_clear(session_id);
+
+        let _outcome = self
+            .journal
+            .clear_chat(session_id, Some("Context cleared"), ts)?;
+        registry.record_bot_chat_cleared(session_id);
+        // Touch bot's `updated_at_ms` so caches/UI notice the fresh chat boundary.
+        self.store
+            .update_bot(
+                UpdateBotParams {
+                    bot_id: bot_id.clone(),
+                    name: None,
+                    description: None,
+                    emoji: FieldPatch::Unchanged,
+                    avatar: FieldPatch::Unchanged,
+                    agent_id: None,
+                    model: FieldPatch::Unchanged,
+                    effort: FieldPatch::Unchanged,
+                    permission_mode: None,
+                    workspace: FieldPatch::Unchanged,
+                    paused: None,
+                    first_run_completed: None,
+                    notifications: None,
+                    schedules: None,
+                    look_around: None,
+                    memory_tidy: None,
+                    mcp_tools: None,
+                },
+                ts,
+            )
+            .ok();
+
+        crate::mobile::pwa_rpc::notify_chat_session(session_id.0);
+        self.build_bot_chat_state_snapshot(registry, bot_id, session_id)
+    }
+
+    /// Handles `BotRpcRequest::TakeoverBotTerminal` (tag 117): stops any live structured child and
+    /// spawns a real `krill-holder` PTY under the **EXACT SAME `SessionId`** with `--resume <uuid>`
+    /// / `codex resume <thread_id>`.
+    fn handle_takeover_bot_terminal(
+        &self,
+        registry: &Registry,
+        bot_id: &BotId,
+        session_id: SessionId,
+        force: bool,
+        ts: u64,
+    ) -> BotRpcResponse {
+        let bot = match self.store.get_bot(bot_id) {
+            Ok(Some(b)) => b,
+            Ok(None) => return BotRpcResponse::Error(format!("bot not found: {bot_id}")),
+            Err(err) => return BotRpcResponse::Error(err.to_string()),
+        };
+        if bot.paused {
+            return runtime::BotStartError::Refused(
+                krill_proto::bots::BotSessionRefusal::bot_paused(&bot.name),
+            )
+            .into_rpc_response();
+        }
+        let session = match self.ensure_journal_session_for_binding(registry, &bot, session_id, ts)
+        {
+            Ok(rec) => rec,
+            Err(err) => return BotRpcResponse::Error(err.to_string()),
+        };
+        if session.lifecycle == BotSessionLifecycle::Closed
+            || registry.is_session_closed(session_id)
+        {
+            return BotRpcResponse::Error(format!("session {} is already closed", session_id.0));
+        }
+
+        // Idempotent: if a live PTY already runs under this exact SessionId, mark PtyTakeover and return it.
+        if registry.is_bot_session_live(session_id) {
+            self.journal
+                .update_session_lifecycle(
+                    session_id,
+                    Some(BotEngineMode::Pty),
+                    BotSessionLifecycle::PtyTakeover,
+                    FieldPatch::Clear,
+                    ts,
+                )
+                .ok();
+            let pid = registry.session_pid(session_id).unwrap_or(0);
+            return BotRpcResponse::SessionStarted {
+                bot_id: bot_id.clone(),
+                session_id,
+                pid,
+            };
+        }
+
+        if self.is_session_busy_for_control(registry, session_id) {
+            if !force {
+                return BotRpcResponse::Error(
+                    "Cannot switch to terminal while a turn is active (busy); pass force=true to interrupt first."
+                        .to_owned(),
+                );
+            }
+            if let Some(driver) = self.structured.driver(session_id) {
+                driver.interrupt().ok();
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        }
+
+        // Flush latest native handle from the live structured driver before stopping it.
+        if let Some(driver) = self.structured.driver(session_id)
+            && let Some(native_id) = driver.native_session_id()
+            && !native_id.trim().is_empty()
+        {
+            self.journal
+                .upsert_provider_handle(
+                    session_id,
+                    journal::ProviderHandle {
+                        provider: session.provider.clone(),
+                        native_id,
+                        leaf_uuid: None,
+                        account_home: session.account_home.clone(),
+                        updated_at_ms: ts,
+                    },
+                    ts,
+                )
+                .ok();
+        }
+        self.structured
+            .stop_session(session_id, structured::DEFAULT_SHUTDOWN_TIMEOUT);
+
+        // Reload fresh session (including flushed `provider_handles`) and spawn PTY under SAME SessionId.
+        let fresh = self
+            .journal
+            .get_session(session_id)
+            .ok()
+            .flatten()
+            .unwrap_or(session);
+        let home = match krill_proto::bots::init_bot_home(self.store.root(), &bot, None) {
+            Ok(h) => h,
+            Err(err) => return BotRpcResponse::Error(err.to_string()),
+        };
+        let soul = self.store.get_soul(&bot.id).unwrap_or_default();
+        let memory = self.store.get_memory(&bot.id).unwrap_or_default();
+        let launch_cwd = if !fresh.cwd.trim().is_empty() && Path::new(&fresh.cwd).is_dir() {
+            PathBuf::from(&fresh.cwd)
+        } else {
+            runtime::resolve_launch_cwd(&bot, &home, None)
+        };
+        let personal_home = fresh.kind == BotSessionKind::Home && fresh.link_id.is_none();
+        let preamble = krill_proto::bots::build_session_preamble(
+            &bot,
+            Some(&soul),
+            Some(&memory),
+            Some(&home),
+            Some(&launch_cwd),
+            personal_home,
+        );
+        if bot.connectors.composio.enabled {
+            composio::resolve_and_register_composio_with_root(
+                &bot,
+                &self.secrets,
+                &self.tool_relay,
+                Some(self.store.root()),
+                &self.composio_base_url,
+                ts,
+            )
+            .ok();
+        }
+        let grant = match self.tool_relay.prepare_launch_for_bot(&bot) {
+            Ok(Some(g)) => Some(g),
+            Ok(None) => match self
+                .tool_relay
+                .mint_grant_for_creds(&bot.id, vec!["krill".to_owned()])
+            {
+                Ok(g) => Some(g),
+                Err(err) => {
+                    return BotRpcResponse::Error(format!(
+                        "failed to prepare bot tool relay: {err}"
+                    ));
+                }
+            },
+            Err(err) => {
+                return BotRpcResponse::Error(format!("failed to prepare bot tool relay: {err}"));
+            }
+        };
+        let mut extra_env: Vec<(Vec<u8>, Vec<u8>)> = vec![
+            (
+                b"KRILL_BOT_ID".to_vec(),
+                bot.id.as_str().as_bytes().to_vec(),
+            ),
+            (
+                b"KRILL_BOT_HOME".to_vec(),
+                home.to_string_lossy().as_bytes().to_vec(),
+            ),
+        ];
+        if let Some(ref g) = grant {
+            extra_env.push((
+                b"KRILL_BOT_TOOLS_URL".to_vec(),
+                g.base_url.as_bytes().to_vec(),
+            ));
+            extra_env.push((
+                b"KRILL_BOT_TOOLS_TOKEN".to_vec(),
+                g.token.as_bytes().to_vec(),
+            ));
+        }
+        let mut mcp_cfg =
+            runtime::build_bot_mcp_launch_config(&bot, &home, grant.as_ref(), &self.secrets);
+        mcp_cfg.instructions = Some(preamble);
+
+        let canon = krill_proto::agent::canonical_id(&fresh.provider).to_owned();
+        let resume_native_id = fresh
+            .provider_handles
+            .iter()
+            .rev()
+            .find(|h| krill_proto::agent::canonical_id(&h.provider) == canon.as_str())
+            .map(|h| h.native_id.clone());
+        let account_home = fresh
+            .account_home
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+
+        let spawn_res = registry.spawn_bot_agent_session_with_id(
+            Some(session_id),
+            &fresh.provider,
+            fresh.model.as_deref().or(bot.model.as_deref()),
+            fresh.effort.as_deref().or(bot.effort.as_deref()),
+            fresh.permission_mode.unwrap_or(bot.permission_mode),
+            &launch_cwd,
+            extra_env,
+            Some(&mcp_cfg),
+            resume_native_id.as_deref(),
+            account_home.as_deref(),
+        );
+        let (spawned_sid, pid, _instructions_given) = match spawn_res {
+            Ok(ok) => ok,
+            Err(err) => {
+                if let Some(ref g) = grant {
+                    self.tool_relay.revoke_token(&g.token);
+                }
+                return err.into_rpc_response();
+            }
+        };
+        if let Some(ref g) = grant {
+            self.tool_relay
+                .bind_grant_session(&g.token, spawned_sid, fresh.link_id.as_deref());
+        }
+        self.journal
+            .update_session_lifecycle(
+                spawned_sid,
+                Some(BotEngineMode::Pty),
+                BotSessionLifecycle::PtyTakeover,
+                FieldPatch::Clear,
+                ts,
+            )
+            .ok();
+        self.runtime.takeover_binding_to_pty(
+            spawned_sid,
+            pid,
+            grant.map(|g| g.token),
+            &self.tool_relay,
+        );
+        crate::mobile::pwa_rpc::notify_chat_session(spawned_sid.0);
+        BotRpcResponse::SessionStarted {
+            bot_id: bot_id.clone(),
+            session_id: spawned_sid,
+            pid,
+        }
+    }
+
+    /// Handles `BotRpcRequest::RespondBotStructuredPrompt` (tag 119).
+    fn handle_respond_bot_structured_prompt(
+        &self,
+        bot_id: &BotId,
+        session_id: SessionId,
+        request_id: &str,
+        approved: bool,
+        answer_text: Option<&str>,
+        selected_options: &[String],
+    ) -> BotRpcResponse {
+        let belongs = self.runtime.session_belongs_to_bot(session_id, bot_id)
+            || self
+                .journal
+                .get_session(session_id)
+                .ok()
+                .flatten()
+                .is_some_and(|s| &s.bot_id == bot_id);
+        if !belongs {
+            return BotRpcResponse::Error(format!(
+                "session {} is not bound to bot {}",
+                session_id.0,
+                bot_id.as_str()
+            ));
+        }
+        match self.structured.respond_prompt(
+            session_id,
+            request_id,
+            approved,
+            answer_text,
+            selected_options,
+        ) {
+            Ok(()) => {
+                crate::mobile::pwa_rpc::notify_chat_session(session_id.0);
+                BotRpcResponse::Ok
+            }
+            Err(err) => BotRpcResponse::Error(err.to_string()),
+        }
+    }
+
+    /// Handles `BotRpcRequest::InterruptBotTurn` (tag 120).
+    fn handle_interrupt_bot_turn(
+        &self,
+        registry: &Registry,
+        bot_id: &BotId,
+        session_id: SessionId,
+    ) -> BotRpcResponse {
+        let belongs = self.runtime.session_belongs_to_bot(session_id, bot_id)
+            || self
+                .journal
+                .get_session(session_id)
+                .ok()
+                .flatten()
+                .is_some_and(|s| &s.bot_id == bot_id);
+        if !belongs {
+            return BotRpcResponse::Error(format!(
+                "session {} is not bound to bot {}",
+                session_id.0,
+                bot_id.as_str()
+            ));
+        }
+        if let Some(driver) = self.structured.driver(session_id) {
+            match driver.interrupt() {
+                Ok(()) => {
+                    crate::mobile::pwa_rpc::notify_chat_session(session_id.0);
+                    return BotRpcResponse::Ok;
+                }
+                Err(err) => return BotRpcResponse::Error(err.to_string()),
+            }
+        }
+        match registry.mobile_interrupt(session_id) {
+            Ok(_) => {
+                crate::mobile::pwa_rpc::notify_chat_session(session_id.0);
+                BotRpcResponse::Ok
+            }
+            Err(err) => BotRpcResponse::Error(err.to_string()),
+        }
     }
 
     /// Computes upcoming schedule / Look Around metadata for `bot` without re-reading `bots.json`.
@@ -980,17 +2668,7 @@ impl BotsManager {
                     let prompt = format!(
                         "[{count} new Google Workspace item(s) detected. Inspect `items_list` and act or summarize if important.]"
                     );
-                    mgr.runtime
-                        .deliver_or_wake_bot(
-                            &reg,
-                            &mgr.store,
-                            &mgr.secrets,
-                            &mgr.tool_relay,
-                            &mgr.composio_base_url,
-                            &bot.id,
-                            &prompt,
-                            now_ms(),
-                        )
+                    mgr.deliver_or_wake_bot_in(&reg, &bot.id, &prompt, now_ms())
                         .ok();
                 }
             }));
@@ -1025,17 +2703,7 @@ impl BotsManager {
                         "[{count} new {} tracker item(s) synced. Review `items_list` for NeedsYou or open tasks.]",
                         source.as_str()
                     );
-                    mgr.runtime
-                        .deliver_or_wake_bot(
-                            &reg,
-                            &mgr.store,
-                            &mgr.secrets,
-                            &mgr.tool_relay,
-                            &mgr.composio_base_url,
-                            &bot.id,
-                            &prompt,
-                            now_ms(),
-                        )
+                    mgr.deliver_or_wake_bot_in(&reg, &bot.id, &prompt, now_ms())
                         .ok();
                 }
             }));
@@ -1085,7 +2753,16 @@ impl BotsManager {
                         .iter()
                         .any(|token| token == krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY)
                 });
-                self.dispatch_rpc(registry, peer_session, is_observer, current, reuse_home)
+                let supports_structured =
+                    caps.as_deref().is_some_and(client_supports_structured_bots);
+                self.dispatch_rpc(
+                    registry,
+                    peer_session,
+                    is_observer,
+                    current,
+                    reuse_home,
+                    supports_structured,
+                )
             })) {
             resp
         } else {
@@ -1186,8 +2863,8 @@ impl BotsManager {
         self.runtime.try_session_quiescent(session_id)
     }
 
-    /// Routes an owner prompt through [`BotRuntime::deliver_owner_prompt`] after ensuring runtime
-    /// bindings are rehydrated (`DAEMON-2`).
+    /// Routes an owner prompt through [`BotRuntime::deliver_owner_prompt`] (or lazy-wakes an
+    /// `AtRest` / `Structured` bot session) after ensuring runtime bindings are rehydrated (`DAEMON-2`).
     pub(crate) fn deliver_owner_prompt_in(
         &self,
         registry: &Registry,
@@ -1195,16 +2872,15 @@ impl BotsManager {
         session_id: SessionId,
         prompt: &str,
     ) -> Result<(), runtime::BotStartError> {
-        self.ensure_runtime_rehydrated(registry);
-        self.runtime
-            .deliver_owner_prompt(registry, &self.store, bot_id, session_id, prompt)
+        self.deliver_or_resume_owner_prompt_with_pid_in(registry, bot_id, session_id, prompt)
+            .map(|_| ())
     }
 
-    /// Delivers an owner prompt to a live bot session, or transparently resumes a dormant /
-    /// agent-exited resumable bot session with the prompt (`BOT-2`).
+    /// Delivers an owner prompt to a live bot session, or transparently wakes/resumes an `AtRest`,
+    /// `Structured`, or dormant PTY bot session with the prompt (`BOT-2`, `v0.5.20`).
     ///
     /// Returns `Ok(Some(new_sid))` when the session was transparently auto-resumed and rebound to
-    /// `new_sid`, or `Ok(None)` when delivered to the already-live `session_id`.
+    /// `new_sid`, or `Ok(None)` when delivered to the same `session_id`.
     pub(crate) fn deliver_or_resume_owner_prompt_in(
         &self,
         registry: &Registry,
@@ -1216,6 +2892,20 @@ impl BotsManager {
             .map(|resumed| resumed.map(|(sid, _pid)| sid))
     }
 
+    pub(crate) fn deliver_or_resume_owner_prompt_with_steer_in(
+        &self,
+        registry: &Registry,
+        bot_id: &BotId,
+        session_id: SessionId,
+        prompt: &str,
+        steer: bool,
+    ) -> Result<Option<SessionId>, runtime::BotStartError> {
+        self.deliver_or_resume_owner_prompt_with_pid_and_steer_in(
+            registry, bot_id, session_id, prompt, steer,
+        )
+        .map(|resumed| resumed.map(|(sid, _pid)| sid))
+    }
+
     /// Same as [`Self::deliver_or_resume_owner_prompt_in`], but also returns the resumed
     /// session's pid so RPC callers can report the rebind (`FLOW-4`).
     pub(crate) fn deliver_or_resume_owner_prompt_with_pid_in(
@@ -1224,6 +2914,19 @@ impl BotsManager {
         bot_id: &BotId,
         session_id: SessionId,
         prompt: &str,
+    ) -> Result<Option<(SessionId, u32)>, runtime::BotStartError> {
+        self.deliver_or_resume_owner_prompt_with_pid_and_steer_in(
+            registry, bot_id, session_id, prompt, false,
+        )
+    }
+
+    fn deliver_or_resume_owner_prompt_with_pid_and_steer_in(
+        &self,
+        registry: &Registry,
+        bot_id: &BotId,
+        session_id: SessionId,
+        prompt: &str,
+        steer: bool,
     ) -> Result<Option<(SessionId, u32)>, runtime::BotStartError> {
         self.ensure_runtime_rehydrated(registry);
         let trimmed = prompt.trim();
@@ -1240,39 +2943,42 @@ impl BotsManager {
                 runtime::BotStartError::Other(format!("bot not found: {}", bot_id.as_str()))
             })?;
         // D-19: Always enforce `bot.paused` BEFORE delivering to a live session so paused bots
-        // with still-live PTYs reject prompts consistently.
+        // with still-live PTYs or structured drivers reject prompts consistently.
         if bot.paused {
             return Err(runtime::BotStartError::Refused(
                 krill_proto::bots::BotSessionRefusal::bot_paused(&bot.name),
             ));
         }
-        let is_home_live = self.is_bot_home_session(session_id);
-        let unsynced_bridge = is_home_live
-            .then(|| {
-                self.parallel_turns
-                    .format_unsynced_home_context(bot_id, session_id)
-            })
-            .flatten();
-        let bridged_prompt: std::borrow::Cow<'_, str> = if let Some((_, ref ctx)) = unsynced_bridge
+        // v0.5.20: Journal-backed `Structured` or `AtRest` sessions wake/dispatch in place on the
+        // exact same `SessionId` without requiring a `krill-holder` PTY unless falling back to PTY.
+        if let Ok(Some(jrec)) = self.journal.get_session(session_id)
+            && jrec.lifecycle != BotSessionLifecycle::Closed
         {
-            std::borrow::Cow::Owned(format!("{ctx}\n\n{trimmed}"))
-        } else {
-            std::borrow::Cow::Borrowed(prompt)
-        };
+            if &jrec.bot_id != bot_id {
+                return Err(runtime::BotStartError::Other(format!(
+                    "session {} belongs to another bot",
+                    session_id.0
+                )));
+            }
+            if trimmed.eq_ignore_ascii_case("/clear") || trimmed.eq_ignore_ascii_case("/new") {
+                self.clear_bot_chat_session(registry, bot_id, session_id, now_ms())
+                    .map_err(|err| runtime::BotStartError::Other(err.to_string()))?;
+                return Ok(None);
+            }
+            if jrec.engine_mode == BotEngineMode::Structured {
+                let _pid = self.deliver_prompt_structured(
+                    registry, &bot, session_id, trimmed, steer, None, 0,
+                )?;
+                return Ok(None);
+            }
+            if jrec.lifecycle == BotSessionLifecycle::AtRest {
+                self.wake_at_rest_pty_session(registry, &bot, session_id, Some(trimmed), now_ms())?;
+                return Ok(None);
+            }
+        }
         if registry.is_bot_session_live(session_id) {
-            self.runtime.deliver_owner_prompt(
-                registry,
-                &self.store,
-                bot_id,
-                session_id,
-                bridged_prompt.as_ref(),
-            )?;
-            if let Some((turn_ids, _)) = unsynced_bridge {
-                self.parallel_turns.mark_synced_to_home(&turn_ids);
-            }
-            if is_home_live {
-                self.maybe_prewarm_standby(registry, &bot);
-            }
+            self.runtime
+                .deliver_owner_prompt(registry, &self.store, bot_id, session_id, prompt)?;
             return Ok(None);
         }
         match self.runtime.bot_for_session(session_id) {
@@ -1330,33 +3036,9 @@ impl BotsManager {
         let is_home_kind = self.runtime.session_kind(session_id) == Some(BotSessionKind::Home);
         let home_lock = is_home_kind.then(|| self.runtime.home_launch_lock(bot_id));
         let _home_guard = home_lock.as_ref().map(|m| lock(m));
-        let is_home_live = self.is_bot_home_session(session_id);
-        let unsynced_bridge = is_home_live
-            .then(|| {
-                self.parallel_turns
-                    .format_unsynced_home_context(bot_id, session_id)
-            })
-            .flatten();
-        let bridged_prompt: std::borrow::Cow<'_, str> = if let Some((_, ref ctx)) = unsynced_bridge
-        {
-            std::borrow::Cow::Owned(format!("{ctx}\n\n{trimmed}"))
-        } else {
-            std::borrow::Cow::Borrowed(prompt)
-        };
         if registry.is_bot_session_live(session_id) {
-            self.runtime.deliver_owner_prompt(
-                registry,
-                &self.store,
-                bot_id,
-                session_id,
-                bridged_prompt.as_ref(),
-            )?;
-            if let Some((turn_ids, _)) = unsynced_bridge {
-                self.parallel_turns.mark_synced_to_home(&turn_ids);
-            }
-            if is_home_live {
-                self.maybe_prewarm_standby(registry, &bot);
-            }
+            self.runtime
+                .deliver_owner_prompt(registry, &self.store, bot_id, session_id, prompt)?;
             return Ok(None);
         }
         // D-01 / D-07: Only resume dormant sessions that still have persisted agent launch metadata
@@ -1398,7 +3080,7 @@ impl BotsManager {
         ))
     }
 
-    /// Serializes `/clear` (or `/new`) delivery on a live bot session (`MODEL-2` / `MOB-5`).
+    /// Serializes `/clear` (or `/new`) delivery on a live or journal-backed bot session (`MODEL-2` / `MOB-5` / `v0.5.20`).
     pub(crate) fn clear_owner_chat_in(
         &self,
         registry: &Registry,
@@ -1407,6 +3089,11 @@ impl BotsManager {
         clear_cmd: &str,
     ) -> Result<(), runtime::BotStartError> {
         self.ensure_runtime_rehydrated(registry);
+        if self.is_journal_or_structured_session(session_id) {
+            self.clear_bot_chat_session(registry, bot_id, session_id, now_ms())
+                .map_err(|err| runtime::BotStartError::Other(err.to_string()))?;
+            return Ok(());
+        }
         self.runtime
             .clear_owner_chat(registry, &self.store, bot_id, session_id, clear_cmd)
     }
@@ -1428,6 +3115,57 @@ impl BotsManager {
             .ok_or_else(|| {
                 runtime::BotStartError::Other(format!("bot not found: {}", bot_id.as_str()))
             })?;
+        // Handle non-closed journal/structured/`AtRest` sessions first so mobile/desktop opens
+        // never spawn duplicate PTY Home sessions or reject `AtRest` secondary chats as
+        // "not resumable".
+        if let Ok(Some(rec)) = self.journal.get_session(session_id)
+            && rec.lifecycle != BotSessionLifecycle::Closed
+        {
+            if &rec.bot_id != bot_id {
+                return Err(runtime::BotStartError::Other(format!(
+                    "session {} belongs to another bot",
+                    session_id.0
+                )));
+            }
+            if rec.engine_mode == BotEngineMode::Structured
+                || rec.lifecycle == BotSessionLifecycle::AtRest
+            {
+                let trimmed_prompt = prompt.map(str::trim).filter(|s| !s.is_empty());
+                if let Some(p) = trimmed_prompt {
+                    if bot.paused {
+                        return Err(runtime::BotStartError::Refused(
+                            krill_proto::bots::BotSessionRefusal::bot_paused(&bot.name),
+                        ));
+                    }
+                    if p.eq_ignore_ascii_case("/clear") || p.eq_ignore_ascii_case("/new") {
+                        self.clear_bot_chat_session(registry, bot_id, session_id, now_ms())
+                            .map_err(|err| runtime::BotStartError::Other(err.to_string()))?;
+                        return Ok((session_id, 0));
+                    }
+                    let pid = if rec.engine_mode == BotEngineMode::Structured {
+                        self.deliver_prompt_structured(
+                            registry,
+                            &bot,
+                            session_id,
+                            p,
+                            false,
+                            rec.link_id.clone(),
+                            0,
+                        )?
+                    } else {
+                        self.wake_at_rest_pty_session(
+                            registry,
+                            &bot,
+                            session_id,
+                            Some(p),
+                            now_ms(),
+                        )?
+                    };
+                    return Ok((session_id, pid));
+                }
+                return Ok((session_id, self.effective_session_pid(registry, session_id)));
+            }
+        }
         match self.runtime.bot_for_session(session_id) {
             Some(ref owner) if owner == bot_id => {}
             Some(_) => {
@@ -1439,11 +3177,12 @@ impl BotsManager {
             None => {
                 if self.runtime.was_recently_reset_home(session_id, bot_id) {
                     let home_lock = self.runtime.home_launch_lock(bot_id);
-                    let _home_guard = lock(&home_lock);
+                    let home_guard = lock(&home_lock);
                     if let Some(live_home_sid) =
                         self.runtime
                             .live_session_for_bot_since(registry, bot_id, bot.created_at_ms)
                     {
+                        drop(home_guard);
                         if let Some(p) = prompt.map(str::trim).filter(|s| !s.is_empty()) {
                             if bot.paused {
                                 return Err(runtime::BotStartError::Refused(
@@ -1465,6 +3204,31 @@ impl BotsManager {
                         return Err(runtime::BotStartError::Refused(
                             krill_proto::bots::BotSessionRefusal::bot_paused(&bot.name),
                         ));
+                    }
+                    if structured::supports_structured_provider(&bot.agent_id) {
+                        let trimmed_prompt = prompt.map(str::trim).filter(|s| !s.is_empty());
+                        if trimmed_prompt.is_none()
+                            || self.structured_spawn_permitted(registry, &bot.agent_id)
+                        {
+                            let new_sid = self.create_at_rest_bot_session(
+                                registry,
+                                &bot,
+                                None,
+                                BotSessionKind::Home,
+                                None,
+                                None,
+                                now_ms(),
+                            )?;
+                            drop(home_guard);
+                            let pid = if let Some(p) = trimmed_prompt {
+                                self.deliver_prompt_structured(
+                                    registry, &bot, new_sid, p, false, None, 0,
+                                )?
+                            } else {
+                                0
+                            };
+                            return Ok((new_sid, pid));
+                        }
                     }
                     return self.runtime.start_bot_session_with_kind(
                         registry,
@@ -1488,8 +3252,9 @@ impl BotsManager {
         }
         let is_home_kind = self.runtime.session_kind(session_id) == Some(BotSessionKind::Home);
         let home_lock = is_home_kind.then(|| self.runtime.home_launch_lock(bot_id));
-        let _home_guard = home_lock.as_ref().map(|m| lock(m));
+        let home_guard = home_lock.as_ref().map(|m| lock(m));
         if registry.is_bot_session_live(session_id) {
+            drop(home_guard);
             if let Some(p) = prompt.map(str::trim).filter(|s| !s.is_empty()) {
                 if bot.paused {
                     return Err(runtime::BotStartError::Refused(
@@ -1508,6 +3273,41 @@ impl BotsManager {
         }
         if !registry.is_session_closed(session_id) && registry.is_bot_session_resumable(session_id)
         {
+            let trimmed_prompt = prompt.map(str::trim).filter(|s| !s.is_empty());
+            if structured::supports_structured_provider(&bot.agent_id)
+                && (trimmed_prompt.is_none()
+                    || self.structured_spawn_permitted(registry, &bot.agent_id))
+                && let Ok(rec) =
+                    self.ensure_journal_session_for_binding(registry, &bot, session_id, now_ms())
+            {
+                let canon = krill_proto::agent::canonical_id(&bot.agent_id);
+                self.journal
+                    .update_session_lifecycle(
+                        session_id,
+                        Some(BotEngineMode::Structured),
+                        BotSessionLifecycle::AtRest,
+                        FieldPatch::Unchanged,
+                        now_ms(),
+                    )
+                    .ok();
+                self.runtime.sync_binding_after_switch(
+                    session_id,
+                    if rec.provider.is_empty() {
+                        canon
+                    } else {
+                        &rec.provider
+                    },
+                    BotEngineMode::Structured,
+                    BotSessionLifecycle::AtRest,
+                );
+                drop(home_guard);
+                let pid = if let Some(p) = trimmed_prompt {
+                    self.deliver_prompt_structured(registry, &bot, session_id, p, false, None, 0)?
+                } else {
+                    0
+                };
+                return Ok((session_id, pid));
+            }
             match registry.resume_bot_session_with_prompt(session_id, prompt) {
                 Ok(res) => return Ok(res),
                 Err(err) if is_home_kind => {
@@ -1522,6 +3322,30 @@ impl BotsManager {
             }
         }
         if is_home_kind {
+            if structured::supports_structured_provider(&bot.agent_id) {
+                let trimmed_prompt = prompt.map(str::trim).filter(|s| !s.is_empty());
+                if trimmed_prompt.is_none()
+                    || self.structured_spawn_permitted(registry, &bot.agent_id)
+                {
+                    let new_sid = self.create_at_rest_bot_session(
+                        registry,
+                        &bot,
+                        None,
+                        BotSessionKind::Home,
+                        None,
+                        None,
+                        now_ms(),
+                    )?;
+                    self.runtime.demote_home_binding(session_id);
+                    drop(home_guard);
+                    let pid = if let Some(p) = trimmed_prompt {
+                        self.deliver_prompt_structured(registry, &bot, new_sid, p, false, None, 0)?
+                    } else {
+                        0
+                    };
+                    return Ok((new_sid, pid));
+                }
+            }
             let (new_sid, pid) = self.runtime.start_bot_session_with_kind(
                 registry,
                 &self.store,
@@ -1819,6 +3643,9 @@ impl BotsManager {
             }
 
             self.reconcile_enabled_workers_for(&bots);
+            // v0.5.20: Piggyback 60s idle eviction for live structured drivers onto the existing
+            // bot scheduler tick (zero extra threads).
+            self.maybe_evict_idle_structured_sessions(ts_ms);
             // D-05: Reconcile any hookless bot session whose `AgentState::Done` settled without
             // emitting a `Working -> Done` monitor edge so `owner_turn_pending` & queues unstick.
             self.runtime.reconcile_settled_hookless_turns(
@@ -1827,12 +3654,6 @@ impl BotsManager {
                 self.connectors.get().map(Arc::as_ref),
                 Some(self.groups.as_ref()),
             );
-            // Reap unused warm standby worker slots after 180s idle to stay within memory budget.
-            for expired_sid in self.parallel_turns.take_expired_standby(ts_ms) {
-                registry.kill_bot_session(expired_sid).ok();
-                self.runtime
-                    .on_session_removed(&self.tool_relay, expired_sid);
-            }
             let pending_cuts = self.runtime.pending_unnotified_restart_cuts();
             if !pending_cuts.is_empty() {
                 self.report_pending_restart_cuts(&pending_cuts);
@@ -1844,10 +3665,8 @@ impl BotsManager {
                     let home = crate::usage::accounts::default_home();
                     let accounts_snap =
                         crate::usage::accounts::refresh_accounts(&home, Some(&self.state_dir));
-                    self.runtime.poll_rate_limit_auto_continues_with_connectors(
+                    self.poll_rate_limit_auto_continues_in(
                         registry,
-                        &self.store,
-                        self.connectors.get().map(Arc::as_ref),
                         auto_continue_enabled,
                         &accounts_snap,
                         secs,
@@ -2049,17 +3868,7 @@ impl BotsManager {
                             let prompt = format!(
                                 "[{remaining} new Composio trigger item(s) arrived. Review `items_list` and take action if needed.]"
                             );
-                            mgr.runtime
-                                .deliver_or_wake_bot(
-                                    &reg,
-                                    &mgr.store,
-                                    &mgr.secrets,
-                                    &mgr.tool_relay,
-                                    &mgr.composio_base_url,
-                                    &bot.id,
-                                    &prompt,
-                                    ts_ms,
-                                )
+                            mgr.deliver_or_wake_bot_in(&reg, &bot.id, &prompt, ts_ms)
                                 .ok();
                         }
                     }
@@ -2134,17 +3943,7 @@ impl BotsManager {
                 continue;
             }
             let prompt = events::build_event_trigger_prompt(&rule, &batch);
-            self.runtime
-                .deliver_or_wake_bot(
-                    registry,
-                    &self.store,
-                    &self.secrets,
-                    &self.tool_relay,
-                    &self.composio_base_url,
-                    &bot.id,
-                    &prompt,
-                    now_ms,
-                )
+            self.deliver_or_wake_bot_in(registry, &bot.id, &prompt, now_ms)
                 .ok();
         }
         matched_event_keys.len()
@@ -2456,7 +4255,10 @@ impl BotsManager {
         if let Some(t) = self.tracker_poller.get() {
             t.stop();
         }
+        self.structured
+            .shutdown_all(structured::DEFAULT_SHUTDOWN_TIMEOUT);
         self.tool_relay.shutdown();
+        self.journal.shutdown();
         self.items.shutdown();
     }
 
@@ -2467,6 +4269,7 @@ impl BotsManager {
         is_observer: bool,
         req: BotRpcRequest,
         reuse_home: bool,
+        supports_structured: bool,
     ) -> BotRpcResponse {
         if is_observer && !req.is_read_only() {
             return BotRpcResponse::Error("permission denied".to_owned());
@@ -2626,12 +4429,6 @@ impl BotsManager {
                 let prev_agent = prev_bot
                     .as_ref()
                     .map(|b| krill_proto::agent::canonical_id(&b.agent_id).to_owned());
-                let prev_workspace = prev_bot
-                    .as_ref()
-                    .and_then(|b| b.workspace.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned);
                 if let krill_proto::bots::FieldPatch::Set(ref raw_ws) = params.workspace
                     && let Err(err) = store::validate_workspace_path(raw_ws)
                 {
@@ -2717,34 +4514,8 @@ impl BotsManager {
                 }
                 match self.store.update_bot(*params, ts) {
                     Ok(bot) => {
-                        let next_agent = krill_proto::agent::canonical_id(&bot.agent_id);
-                        let next_workspace = bot
-                            .workspace
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty());
-                        let agent_switched =
-                            prev_agent.as_deref().is_some_and(|prev| prev != next_agent);
-                        let workspace_switched = prev_workspace.as_deref() != next_workspace;
-                        if agent_switched || workspace_switched {
-                            // Main provider or linked project changed: retire old live sessions,
-                            // cron sessions, and external link session bindings via unified
-                            // cleanup (`DAEMON-11`) so the next turn launches cleanly on the new
-                            // runtime / working directory.
-                            if let Ok(stopped) = self.runtime.reset_chat(
-                                registry,
-                                &self.store,
-                                &self.tool_relay,
-                                &bot.id,
-                                None,
-                                ts,
-                            ) {
-                                for sid in stopped {
-                                    self.cleanup_removed_session(sid, ts);
-                                }
-                            }
-                            lock(&self.active_cron_sessions).retain(|(bid, _), _| bid != &bot.id);
-                            self.store.unbind_bot_links(&bot.id, ts).ok();
+                        if let Some(ref prev) = prev_bot {
+                            sync::sync_bot_launch_options(self, registry, prev, &bot, ts);
                         }
                         if bot.memory_tidy.enabled {
                             self.scheduler_state.reset_tidy_auto_disabled(&bot.id).ok();
@@ -2765,18 +4536,6 @@ impl BotsManager {
                                         "failed to revoke removed MCP tool OAuth credentials"
                                     );
                                 }
-                            }
-                            if (prev.agent_id != bot.agent_id
-                                || prev.model != bot.model
-                                || prev.effort != bot.effort
-                                || prev.workspace != bot.workspace
-                                || bot.paused)
-                                && let Some(standby_sid) =
-                                    self.parallel_turns.drain_standby_for_bot(&bot.id)
-                            {
-                                registry.kill_bot_session(standby_sid).ok();
-                                self.runtime
-                                    .on_session_removed(&self.tool_relay, standby_sid);
                             }
                         }
                         self.reconcile_for_bot(&bot);
@@ -2817,10 +4576,6 @@ impl BotsManager {
                 for sid in stopped {
                     self.cleanup_removed_session(sid, ts);
                 }
-                for sid in self.parallel_turns.delete_bot_turns(&bot_id) {
-                    registry.kill_bot_session(sid).ok();
-                    self.runtime.on_session_removed(&self.tool_relay, sid);
-                }
                 google::cancel_google_oauth(&bot_id);
                 if let Some(oauth) = self.mcp_oauth.get() {
                     oauth.cancel_bot(&bot_id);
@@ -2829,6 +4584,8 @@ impl BotsManager {
                 match self.store.delete_bot_with_cleanup(&bot_id, delete_home) {
                     Ok((removed, removed_group_ids, home_err)) => {
                         self.groups.on_bot_deleted(&bot_id, &removed_group_ids);
+                        self.journal.delete_bot_sessions(&bot_id).ok();
+                        self.sync_locks.forget_bot(&bot_id);
                         self.items.delete_bot_items(&bot_id).ok();
                         let mut extra_refs = collect_bot_secret_refs(&removed);
                         if let Ok(remaining_bots) = self.store.list_bots() {
@@ -2874,10 +4631,11 @@ impl BotsManager {
                     Err(err) => return BotRpcResponse::Error(err.to_string()),
                 };
                 let bot_created_at_ms = bot_opt.as_ref().map_or(0, |b| b.created_at_ms);
+                let trimmed_prompt = prompt.as_deref().map(str::trim).filter(|s| !s.is_empty());
                 // DAEMON-2: Serialize Home lookup/resume/spawn per bot so concurrent
                 // `StartBotSession` / `deliver_or_wake_bot` callers never spawn duplicate Home PTYs.
                 let home_lock = (cwd.is_none()).then(|| self.runtime.home_launch_lock(&bot_id));
-                let _home_guard = home_lock.as_ref().map(|m| lock(m));
+                let home_guard = home_lock.as_ref().map(|m| lock(m));
                 // A different device may have opened Home since the client's last snapshot.
                 // Resolve under the same launch lock as resume/spawn, never by label or PID.
                 if reuse_home
@@ -2890,18 +4648,18 @@ impl BotsManager {
                         )
                         .into_rpc_response();
                     }
-                    if let Some(session_id) = self.runtime.live_session_for_bot_since(
-                        registry,
-                        &bot_id,
-                        bot_created_at_ms,
-                    ) {
-                        if let Some(text) = prompt.as_deref().filter(|s| !s.trim().is_empty())
-                            && let Err(err) = self.runtime.deliver_owner_prompt(
-                                registry,
-                                &self.store,
-                                &bot_id,
-                                session_id,
-                                text,
+                    if let Some(session_id) =
+                        self.runtime.active_or_at_rest_home_session_for_bot_since(
+                            registry,
+                            &bot_id,
+                            bot_created_at_ms,
+                        )
+                    {
+                        // Lock ordering invariant: release `home_launch_lock` before I/O / spawn.
+                        drop(home_guard);
+                        if let Some(text) = trimmed_prompt
+                            && let Err(err) = self.deliver_or_resume_owner_prompt_with_pid_in(
+                                registry, &bot_id, session_id, text,
                             )
                         {
                             return err.into_rpc_response();
@@ -2909,19 +4667,131 @@ impl BotsManager {
                         return BotRpcResponse::SessionStarted {
                             bot_id,
                             session_id,
-                            pid: registry.session_pid(session_id).unwrap_or(0),
+                            pid: self.effective_session_pid(registry, session_id),
+                        };
+                    }
+                }
+                // v0.5.23 Zero-PTY At-Rest Creation: when opening a chat without an initial prompt
+                // (and the caller understands reuse-home or structured bots), reserve a durable
+                // `SessionId`, persist an `AtRest` row in `bot-chats.db`, and return `pid: 0` with
+                // ZERO spawned child processes for all 8 structured providers.
+                if trimmed_prompt.is_none()
+                    && (supports_structured || reuse_home)
+                    && let Some(bot) = &bot_opt
+                {
+                    if bot.paused {
+                        return runtime::BotStartError::Refused(
+                            krill_proto::bots::BotSessionRefusal::bot_paused(&bot.name),
+                        )
+                        .into_rpc_response();
+                    }
+                    let dormant_home = if cwd.is_none()
+                        && self
+                            .runtime
+                            .active_or_at_rest_home_session_for_bot_since(
+                                registry,
+                                &bot_id,
+                                bot_created_at_ms,
+                            )
+                            .is_none()
+                    {
+                        self.runtime.dormant_home_session_for_bot_since(
+                            registry,
+                            &bot_id,
+                            bot_created_at_ms,
+                        )
+                    } else {
+                        None
+                    };
+                    // Promote dormant legacy Home binding into `bot-chats.db` (`Structured`,
+                    // `AtRest`, `pid: 0`) when reusing Home instead of spawning a PTY.
+                    if reuse_home
+                        && let Some(dormant_sid) = dormant_home
+                        && structured::supports_structured_provider(&bot.agent_id)
+                        && let Ok(rec) =
+                            self.ensure_journal_session_for_binding(registry, bot, dormant_sid, ts)
+                    {
+                        let canon = krill_proto::agent::canonical_id(&bot.agent_id);
+                        self.journal
+                            .update_session_lifecycle(
+                                dormant_sid,
+                                Some(BotEngineMode::Structured),
+                                BotSessionLifecycle::AtRest,
+                                FieldPatch::Unchanged,
+                                ts,
+                            )
+                            .ok();
+                        self.runtime.sync_binding_after_switch(
+                            dormant_sid,
+                            if rec.provider.is_empty() {
+                                canon
+                            } else {
+                                &rec.provider
+                            },
+                            BotEngineMode::Structured,
+                            BotSessionLifecycle::AtRest,
+                        );
+                        return BotRpcResponse::SessionStarted {
+                            bot_id,
+                            session_id: dormant_sid,
+                            pid: 0,
+                        };
+                    }
+                    let kind = if cwd.is_none()
+                        && self
+                            .runtime
+                            .active_or_at_rest_home_session_for_bot_since(
+                                registry,
+                                &bot_id,
+                                bot_created_at_ms,
+                            )
+                            .is_none()
+                        && dormant_home.is_none()
+                    {
+                        BotSessionKind::Home
+                    } else if !reuse_home || cwd.is_some() {
+                        BotSessionKind::Chat
+                    } else {
+                        BotSessionKind::Home
+                    };
+                    // If there is a resumable dormant PTY Home session and this is a Home open,
+                    // let dormant resume below run ONLY if the bot is non-structured legacy PTY.
+                    let prefer_at_rest = kind == BotSessionKind::Chat
+                        || structured::supports_structured_provider(&bot.agent_id)
+                        || dormant_home.is_none();
+                    if prefer_at_rest {
+                        return match self.create_at_rest_bot_session(
+                            registry,
+                            bot,
+                            cwd.as_deref(),
+                            kind,
+                            None,
+                            None,
+                            ts,
+                        ) {
+                            Ok(session_id) => BotRpcResponse::SessionStarted {
+                                bot_id,
+                                session_id,
+                                pid: 0,
+                            },
+                            Err(err) => err.into_rpc_response(),
                         };
                     }
                 }
                 // DAEMON-10 / DAEMON-5: When starting a bot's Home chat (no custom cwd) and no
-                // live Home session exists, resume a dormant resumable Home binding and deliver
-                // any initial prompt inside `bot-ready` before releasing `delivery_lock`.
+                // live Home session exists, resume a dormant resumable Home binding (promoting
+                // structured providers into `bot-chats.db` with ZERO PTY spawn).
                 let mut failed_dormant_home: Option<SessionId> = None;
                 if cwd.is_none()
-                    && bot_opt.as_ref().is_some_and(|b| !b.paused)
+                    && let Some(bot) = &bot_opt
+                    && !bot.paused
                     && self
                         .runtime
-                        .live_session_for_bot_since(registry, &bot_id, bot_created_at_ms)
+                        .active_or_at_rest_home_session_for_bot_since(
+                            registry,
+                            &bot_id,
+                            bot_created_at_ms,
+                        )
                         .is_none()
                     && let Some(dormant_sid) = self.runtime.dormant_home_session_for_bot_since(
                         registry,
@@ -2929,6 +4799,59 @@ impl BotsManager {
                         bot_created_at_ms,
                     )
                 {
+                    if structured::supports_structured_provider(&bot.agent_id)
+                        && (trimmed_prompt.is_none()
+                            || self.structured_spawn_permitted(registry, &bot.agent_id))
+                        && let Ok(rec) =
+                            self.ensure_journal_session_for_binding(registry, bot, dormant_sid, ts)
+                    {
+                        let canon = krill_proto::agent::canonical_id(&bot.agent_id);
+                        self.journal
+                            .update_session_lifecycle(
+                                dormant_sid,
+                                Some(BotEngineMode::Structured),
+                                BotSessionLifecycle::AtRest,
+                                FieldPatch::Unchanged,
+                                ts,
+                            )
+                            .ok();
+                        self.runtime.sync_binding_after_switch(
+                            dormant_sid,
+                            if rec.provider.is_empty() {
+                                canon
+                            } else {
+                                &rec.provider
+                            },
+                            BotEngineMode::Structured,
+                            BotSessionLifecycle::AtRest,
+                        );
+                        drop(home_guard);
+                        if let Some(prompt_text) = trimmed_prompt {
+                            match self.deliver_prompt_structured(
+                                registry,
+                                bot,
+                                dormant_sid,
+                                prompt_text,
+                                false,
+                                None,
+                                0,
+                            ) {
+                                Ok(pid) => {
+                                    return BotRpcResponse::SessionStarted {
+                                        bot_id,
+                                        session_id: dormant_sid,
+                                        pid,
+                                    };
+                                }
+                                Err(err) => return err.into_rpc_response(),
+                            }
+                        }
+                        return BotRpcResponse::SessionStarted {
+                            bot_id,
+                            session_id: dormant_sid,
+                            pid: 0,
+                        };
+                    }
                     match registry.resume_bot_session_with_prompt(dormant_sid, prompt.as_deref()) {
                         Ok((session_id, pid)) => {
                             return BotRpcResponse::SessionStarted {
@@ -2948,20 +4871,76 @@ impl BotsManager {
                         }
                     }
                 }
-                // DAEMON-6 / DAEMON-10: Tag secondary chats cleanly as `Chat` when a live Home
-                // session already exists or a custom cwd was requested; when dormant resume fell
-                // through on error (no live Home session), tag the fresh replacement as `Home` so
-                // the broken dormant binding does not shadow the bot permanently.
+                // DAEMON-6 / DAEMON-10: Tag secondary chats cleanly as `Chat` when a live/at-rest
+                // Home session already exists or a custom cwd was requested.
                 let kind = if cwd.is_none()
                     && self
                         .runtime
-                        .live_session_for_bot_since(registry, &bot_id, bot_created_at_ms)
+                        .active_or_at_rest_home_session_for_bot_since(
+                            registry,
+                            &bot_id,
+                            bot_created_at_ms,
+                        )
                         .is_none()
                 {
                     BotSessionKind::Home
                 } else {
                     BotSessionKind::Chat
                 };
+                // v0.5.20: When starting a structured-capable bot with an initial prompt, create
+                // the journal session and lazily wake the structured driver directly.
+                if let Some(prompt_text) = trimmed_prompt
+                    && let Some(bot) = &bot_opt
+                    && structured::supports_structured_provider(&bot.agent_id)
+                    && self.structured_spawn_permitted(registry, &bot.agent_id)
+                {
+                    if bot.paused {
+                        return runtime::BotStartError::Refused(
+                            krill_proto::bots::BotSessionRefusal::bot_paused(&bot.name),
+                        )
+                        .into_rpc_response();
+                    }
+                    let session_id = match self.create_at_rest_bot_session(
+                        registry,
+                        bot,
+                        cwd.as_deref(),
+                        kind,
+                        None,
+                        None,
+                        ts,
+                    ) {
+                        Ok(sid) => sid,
+                        Err(err) => return err.into_rpc_response(),
+                    };
+                    // Lock ordering invariant: session is registered; release `home_launch_lock` before spawn/I/O.
+                    drop(home_guard);
+                    match self.deliver_prompt_structured(
+                        registry,
+                        bot,
+                        session_id,
+                        prompt_text,
+                        false,
+                        None,
+                        0,
+                    ) {
+                        Ok(pid) => {
+                            if kind == BotSessionKind::Home
+                                && let Some(old_home_sid) = failed_dormant_home
+                            {
+                                self.runtime.demote_home_binding(old_home_sid);
+                            }
+                            return BotRpcResponse::SessionStarted {
+                                bot_id,
+                                session_id,
+                                pid,
+                            };
+                        }
+                        Err(err) => {
+                            self.cleanup_removed_session(session_id, now_ms());
+                            return err.into_rpc_response();
+                        }
+                    }
+                }
                 match self.runtime.start_bot_session_with_kind(
                     registry,
                     &self.store,
@@ -2994,14 +4973,15 @@ impl BotsManager {
                 session_id,
                 prompt,
             } => {
-                // D-06: Route `/clear` and `/new` through `clear_owner_chat_in` +
-                // `clear_chat_session` so they reset the bot conversation without wedging
-                // `owner_turn_pending = true`.
+                // D-06 / v0.5.20: Route `/clear` and `/new` cleanly on both journal-backed and
+                // live PTY bot sessions without wedging `owner_turn_pending = true`.
                 let trimmed_cmd = prompt.trim();
                 if (trimmed_cmd.eq_ignore_ascii_case("/clear")
                     || trimmed_cmd.eq_ignore_ascii_case("/new"))
-                    && registry.is_bot_session_live(session_id)
+                    && (self.is_journal_or_structured_session(session_id)
+                        || registry.is_bot_session_live(session_id))
                 {
+                    let is_journal = self.is_journal_or_structured_session(session_id);
                     return match self.clear_owner_chat_in(
                         registry,
                         &bot_id,
@@ -3009,7 +4989,9 @@ impl BotsManager {
                         trimmed_cmd,
                     ) {
                         Ok(()) => {
-                            registry.clear_chat_session(session_id).ok();
+                            if !is_journal {
+                                registry.clear_chat_session(session_id).ok();
+                            }
                             BotRpcResponse::Ok
                         }
                         Err(err) => err.into_rpc_response(),
@@ -3100,6 +5082,190 @@ impl BotsManager {
                     Err(err) => BotRpcResponse::Error(err.to_string()),
                 }
             }
+            BotRpcRequest::RestartBotSession { bot_id, session_id } => {
+                let bot = match self.store.get_bot(&bot_id) {
+                    Ok(Some(b)) => b,
+                    Ok(None) => return BotRpcResponse::Error(format!("bot not found: {bot_id}")),
+                    Err(err) => return BotRpcResponse::Error(err.to_string()),
+                };
+                if bot.paused {
+                    return runtime::BotStartError::Refused(
+                        krill_proto::bots::BotSessionRefusal::bot_paused(&bot.name),
+                    )
+                    .into_rpc_response();
+                }
+                let is_home_lock = match session_id {
+                    None => true,
+                    Some(sid) => {
+                        self.runtime.session_kind(sid) == Some(BotSessionKind::Home)
+                            || self
+                                .journal
+                                .get_session(sid)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|rec| rec.kind == BotSessionKind::Home)
+                    }
+                };
+                let home_lock = is_home_lock.then(|| self.runtime.home_launch_lock(&bot_id));
+                let _home_guard = home_lock.as_ref().map(|m| lock(m));
+                let target_sid = if let Some(req_sid) = session_id {
+                    match self.journal.get_session(req_sid) {
+                        Ok(Some(rec)) if rec.lifecycle != BotSessionLifecycle::Closed => {
+                            if rec.bot_id != bot_id {
+                                return BotRpcResponse::Error(format!(
+                                    "session {} is not bound to bot {}",
+                                    req_sid.0,
+                                    bot_id.as_str()
+                                ));
+                            }
+                            Some(req_sid)
+                        }
+                        _ => {
+                            match self
+                                .runtime
+                                .resolve_restart_target(registry, &bot, Some(req_sid))
+                            {
+                                Ok((sid, _)) => sid,
+                                Err(err) => return BotRpcResponse::Error(err),
+                            }
+                        }
+                    }
+                } else {
+                    match self.runtime.resolve_restart_target(registry, &bot, None) {
+                        Ok((sid, _)) => sid,
+                        Err(err) => return BotRpcResponse::Error(err),
+                    }
+                };
+                if let Some(old_sid) = target_sid {
+                    if let Ok(Some(rec)) = self.journal.get_session(old_sid)
+                        && rec.lifecycle != BotSessionLifecycle::Closed
+                    {
+                        self.structured
+                            .stop_session(old_sid, structured::DEFAULT_SHUTDOWN_TIMEOUT);
+                        if registry.is_session_live(old_sid) {
+                            registry.kill_bot_session_keep_id(old_sid);
+                        }
+                        self.journal
+                            .fail_all_active_for_session(old_sid, None, "bot session restarted", ts)
+                            .ok();
+                        self.runtime.clear_session_turn_state_for_clear(old_sid);
+                        let target_mode = sync::engine_mode_for_provider(&rec.provider);
+                        self.journal
+                            .update_session_lifecycle(
+                                old_sid,
+                                Some(target_mode),
+                                BotSessionLifecycle::AtRest,
+                                FieldPatch::Clear,
+                                ts,
+                            )
+                            .ok();
+                        self.runtime.set_binding_at_rest(old_sid);
+                        crate::mobile::pwa_rpc::notify_chat_session(old_sid.0);
+                        return BotRpcResponse::SessionStarted {
+                            bot_id,
+                            session_id: old_sid,
+                            pid: 0,
+                        };
+                    }
+                    match registry.restart_live_bot_session(old_sid) {
+                        Ok((new_sid, pid)) => BotRpcResponse::SessionStarted {
+                            bot_id,
+                            session_id: new_sid,
+                            pid,
+                        },
+                        Err(err) => BotRpcResponse::Error(err),
+                    }
+                } else if structured::supports_structured_provider(&bot.agent_id) {
+                    match self.create_at_rest_bot_session(
+                        registry,
+                        &bot,
+                        None,
+                        BotSessionKind::Home,
+                        None,
+                        None,
+                        ts,
+                    ) {
+                        Ok(new_sid) => BotRpcResponse::SessionStarted {
+                            bot_id,
+                            session_id: new_sid,
+                            pid: 0,
+                        },
+                        Err(err) => err.into_rpc_response(),
+                    }
+                } else {
+                    match self.runtime.start_bot_session_with_kind(
+                        registry,
+                        &self.store,
+                        &self.secrets,
+                        &self.tool_relay,
+                        &self.composio_base_url,
+                        &bot_id,
+                        None,
+                        None,
+                        None,
+                        BotSessionKind::Home,
+                    ) {
+                        Ok((new_sid, pid)) => BotRpcResponse::SessionStarted {
+                            bot_id,
+                            session_id: new_sid,
+                            pid,
+                        },
+                        Err(err) => err.into_rpc_response(),
+                    }
+                }
+            }
+            BotRpcRequest::SwitchBotSessionAgent {
+                bot_id,
+                session_id,
+                target_agent_id,
+                model,
+                effort,
+                permission_mode,
+            } => self.handle_switch_bot_session_agent(
+                registry,
+                &bot_id,
+                session_id,
+                &target_agent_id,
+                model,
+                effort,
+                permission_mode,
+                ts,
+            ),
+            BotRpcRequest::ClearBotChat { bot_id, session_id } => {
+                match self.clear_bot_chat_session(registry, &bot_id, session_id, ts) {
+                    Ok(snap) => BotRpcResponse::BotChatState(Box::new(snap)),
+                    Err(err) => BotRpcResponse::Error(err.to_string()),
+                }
+            }
+            BotRpcRequest::TakeoverBotTerminal {
+                bot_id,
+                session_id,
+                force,
+            } => self.handle_takeover_bot_terminal(registry, &bot_id, session_id, force, ts),
+            BotRpcRequest::GetBotChatState { bot_id, session_id } => {
+                match self.build_bot_chat_state_snapshot(registry, &bot_id, session_id) {
+                    Ok(snap) => BotRpcResponse::BotChatState(Box::new(snap)),
+                    Err(err) => BotRpcResponse::Error(err.to_string()),
+                }
+            }
+            BotRpcRequest::RespondBotStructuredPrompt {
+                bot_id,
+                session_id,
+                request_id,
+                approved,
+                answer_text,
+                selected_options,
+            } => self.handle_respond_bot_structured_prompt(
+                &bot_id,
+                session_id,
+                &request_id,
+                approved,
+                answer_text.as_deref(),
+                &selected_options,
+            ),
+            BotRpcRequest::InterruptBotTurn { bot_id, session_id } => {
+                self.handle_interrupt_bot_turn(registry, &bot_id, session_id)
+            }
             BotRpcRequest::StopBotSession { bot_id, session_id } => {
                 let owned = self.runtime.session_belongs_to_bot(session_id, &bot_id);
                 match self
@@ -3148,6 +5314,9 @@ impl BotsManager {
                     session_id,
                 ) {
                     Ok(()) => {
+                        self.structured
+                            .stop_session(session_id, structured::DEFAULT_SHUTDOWN_TIMEOUT);
+                        self.journal.mark_closed(session_id, ts).ok();
                         self.store.unbind_session_links(session_id, ts).ok();
                         lock(&self.active_cron_sessions).retain(|_, &mut sid| sid != session_id);
                         self.groups.on_session_removed(session_id);
@@ -3553,6 +5722,9 @@ impl BotsManager {
                             item
                         };
                         self.maybe_post_slack_question_card(&item);
+                        if item.status == krill_proto::bots::BotItemStatus::NeedsYou {
+                            self.notify_bot_item_needs_you_push(registry, &item, ts);
+                        }
                         registry.notify_orch();
                         BotRpcResponse::Item(Box::new(item))
                     }
@@ -3563,6 +5735,14 @@ impl BotsManager {
                 if let Some((ref bot_id, _)) = caller_bot {
                     params.item_id = qualify_bot_item_id(bot_id, &params.item_id);
                 }
+                let had_decisions = !params.decisions.is_empty();
+                let was_needs_you = registry.has_web_push_subscriptions()
+                    && self
+                        .items
+                        .get_item(&params.item_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|i| i.status == krill_proto::bots::BotItemStatus::NeedsYou);
                 let allow_wake = !self.item_bot_paused(&params.item_id);
                 match self
                     .items
@@ -3593,6 +5773,11 @@ impl BotsManager {
                             && outcome.item.status == krill_proto::bots::BotItemStatus::NeedsYou
                         {
                             self.maybe_post_slack_question_card(&outcome.item);
+                        }
+                        if outcome.item.status == krill_proto::bots::BotItemStatus::NeedsYou
+                            && (!was_needs_you || had_decisions)
+                        {
+                            self.notify_bot_item_needs_you_push(registry, &outcome.item, ts);
                         }
                         self.finish_owner_reply_on_item(registry, outcome, ts)
                     }
@@ -3928,12 +6113,8 @@ impl BotsManager {
                 subject,
                 body,
                 thread_id,
-            } => match self.runtime.send_bot_mail_from_session(
+            } => match self.send_bot_mail_from_session(
                 registry,
-                &self.store,
-                &self.secrets,
-                &self.tool_relay,
-                &self.composio_base_url,
                 peer_session,
                 &from,
                 &to_bot,
@@ -4303,64 +6484,13 @@ impl BotsManager {
                     Err(err) => BotRpcResponse::Error(err.to_string()),
                 }
             }
-            BotRpcRequest::SendBotParallelTurn {
-                bot_id,
-                home_session_id,
-                prompt,
-            } => match self.send_bot_parallel_turn(registry, &bot_id, home_session_id, &prompt) {
-                Ok(turn) => BotRpcResponse::ParallelTurn(Box::new(turn)),
-                Err(runtime::BotStartError::Refused(refusal)) => {
-                    BotRpcResponse::SessionRefused(Box::new(refusal))
-                }
-                Err(runtime::BotStartError::Other(err)) => BotRpcResponse::Error(err),
-            },
-            BotRpcRequest::ListBotParallelTurns {
-                bot_id,
-                home_session_id,
-                include_finished,
-            } => BotRpcResponse::ParallelTurns(self.list_bot_parallel_turns(
-                registry,
-                &bot_id,
-                home_session_id,
-                include_finished,
-            )),
-            BotRpcRequest::CancelBotParallelTurn { bot_id, turn_id } => {
-                match self.cancel_bot_parallel_turn(registry, &bot_id, &turn_id) {
-                    Ok(turn) => BotRpcResponse::ParallelTurn(Box::new(turn)),
-                    Err(err) => BotRpcResponse::Error(err),
-                }
-            }
-            BotRpcRequest::SendBotParallelTurnFollowUp {
-                bot_id,
-                turn_id,
-                prompt,
-            } => match self.send_bot_parallel_turn_followup(registry, &bot_id, &turn_id, &prompt) {
-                Ok(turn) => BotRpcResponse::ParallelTurn(Box::new(turn)),
-                Err(runtime::BotStartError::Refused(refusal)) => {
-                    BotRpcResponse::SessionRefused(Box::new(refusal))
-                }
-                Err(runtime::BotStartError::Other(err)) => BotRpcResponse::Error(err),
-            },
-            BotRpcRequest::UpdateBotWorkerConfig {
-                bot_id,
-                worker_model,
-                clear_worker_model,
-                worker_effort,
-                clear_worker_effort,
-                parallel_turns_enabled,
-            } => match self.update_bot_worker_config(
-                registry,
-                &bot_id,
-                worker_model,
-                clear_worker_model,
-                worker_effort,
-                clear_worker_effort,
-                parallel_turns_enabled,
-                ts,
-            ) {
-                Ok(bot) => BotRpcResponse::Bot(Box::new(bot)),
-                Err(err) => BotRpcResponse::Error(err),
-            },
+            BotRpcRequest::SendBotParallelTurn { .. }
+            | BotRpcRequest::CancelBotParallelTurn { .. }
+            | BotRpcRequest::SendBotParallelTurnFollowUp { .. }
+            | BotRpcRequest::UpdateBotWorkerConfig { .. } => BotRpcResponse::Error(
+                "parallel turns removed; use standard chat steer/queue or side chats".to_owned(),
+            ),
+            BotRpcRequest::ListBotParallelTurns { .. } => BotRpcResponse::ParallelTurns(Vec::new()),
             BotRpcRequest::GetBotEvents { bot_id } => match self.store.get_events(&bot_id) {
                 Ok(events) => BotRpcResponse::BotEvents(events),
                 Err(err) => BotRpcResponse::Error(err.to_string()),
@@ -4929,12 +7059,8 @@ impl BotsManager {
                     .ok();
             }
         };
-        match self.runtime.deliver_group_turn_with_hooks(
+        match self.deliver_group_turn_in(
             registry,
-            &self.store,
-            &self.secrets,
-            &self.tool_relay,
-            &self.composio_base_url,
             &target.id,
             group_id,
             thread_id,
@@ -5292,35 +7418,78 @@ impl BotsManager {
         ts: u64,
     ) -> BotRpcResponse {
         match look_around::preview_start_suggestion(&self.store, &bot_id, suggestion_id) {
-            Ok((_sugg, prompt)) => match self.runtime.start_bot_session_with_kind(
-                registry,
-                &self.store,
-                &self.secrets,
-                &self.tool_relay,
-                &self.composio_base_url,
-                &bot_id,
-                None,
-                Some(&prompt),
-                None,
-                BotSessionKind::Suggestion,
-            ) {
-                Ok((session_id, pid)) => {
-                    look_around::dismiss_suggestion(
-                        &self.store,
-                        &self.scheduler_state,
-                        &bot_id,
-                        suggestion_id,
+            Ok((_sugg, prompt)) => {
+                if let Ok(Some(bot)) = self.store.get_bot(&bot_id)
+                    && !bot.paused
+                    && structured::supports_structured_provider(&bot.agent_id)
+                    && self.structured_spawn_permitted(registry, &bot.agent_id)
+                {
+                    let session_id = match self.create_at_rest_bot_session(
+                        registry,
+                        &bot,
+                        None,
+                        BotSessionKind::Suggestion,
+                        None,
+                        None,
                         ts,
-                    )
-                    .ok();
-                    BotRpcResponse::SessionStarted {
-                        bot_id,
-                        session_id,
-                        pid,
-                    }
+                    ) {
+                        Ok(sid) => sid,
+                        Err(err) => return err.into_rpc_response(),
+                    };
+                    return match self.deliver_prompt_structured(
+                        registry, &bot, session_id, &prompt, false, None, 0,
+                    ) {
+                        Ok(pid) => {
+                            look_around::dismiss_suggestion(
+                                &self.store,
+                                &self.scheduler_state,
+                                &bot_id,
+                                suggestion_id,
+                                ts,
+                            )
+                            .ok();
+                            BotRpcResponse::SessionStarted {
+                                bot_id,
+                                session_id,
+                                pid,
+                            }
+                        }
+                        Err(err) => {
+                            self.cleanup_removed_session(session_id, now_ms());
+                            err.into_rpc_response()
+                        }
+                    };
                 }
-                Err(err) => err.into_rpc_response(),
-            },
+                match self.runtime.start_bot_session_with_kind(
+                    registry,
+                    &self.store,
+                    &self.secrets,
+                    &self.tool_relay,
+                    &self.composio_base_url,
+                    &bot_id,
+                    None,
+                    Some(&prompt),
+                    None,
+                    BotSessionKind::Suggestion,
+                ) {
+                    Ok((session_id, pid)) => {
+                        look_around::dismiss_suggestion(
+                            &self.store,
+                            &self.scheduler_state,
+                            &bot_id,
+                            suggestion_id,
+                            ts,
+                        )
+                        .ok();
+                        BotRpcResponse::SessionStarted {
+                            bot_id,
+                            session_id,
+                            pid,
+                        }
+                    }
+                    Err(err) => err.into_rpc_response(),
+                }
+            }
             Err(err) => BotRpcResponse::Error(err.to_string()),
         }
     }
@@ -5469,6 +7638,165 @@ impl BotsManager {
             .ok();
     }
 
+    fn bot_display_name(&self, bot_id: &BotId) -> String {
+        self.store
+            .get_bot(bot_id)
+            .ok()
+            .flatten()
+            .map(|b| b.name)
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| bot_id.as_str().to_owned())
+    }
+
+    fn notify_bot_item_needs_you_push(
+        &self,
+        registry: &Registry,
+        item: &krill_proto::bots::BotItem,
+        ts: u64,
+    ) {
+        if !registry.has_web_push_subscriptions() {
+            return;
+        }
+        let bot_name = self.bot_display_name(&item.owner_bot_id);
+        let question_preview = item
+            .events
+            .iter()
+            .rev()
+            .find_map(|ev| {
+                ev.decisions
+                    .iter()
+                    .find(|d| !d.question.trim().is_empty())
+                    .map(|d| d.question.as_str())
+                    .or_else(|| {
+                        let t = ev.text.trim();
+                        (!t.is_empty()).then_some(t)
+                    })
+            })
+            .or_else(|| {
+                item.waiting_reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                item.description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        let title_clean = crate::mobile::push::preview_text(&item.title, 80);
+        let body = match question_preview
+            .map(|q| crate::mobile::push::preview_text(q, 120))
+            .filter(|q| !q.is_empty() && q != &title_clean)
+        {
+            Some(q) if !title_clean.is_empty() => {
+                crate::mobile::push::preview_text(&format!("{title_clean}: {q}"), 160)
+            }
+            Some(q) => q,
+            None if !title_clean.is_empty() => title_clean,
+            None => "Needs your input".to_owned(),
+        };
+        registry.notify_web_push(crate::mobile::push::PushNotification {
+            title: bot_name,
+            body,
+            tag: format!("bot-needs:{}", item.uid),
+            hash: format!("#/bots/{}/item/{}", item.owner_bot_id.as_str(), item.uid),
+            category: crate::mobile::push::PushCategory::BotNeeds,
+            bot_id: Some(item.owner_bot_id.as_str().to_owned()),
+            session_id: None,
+            item_uid: Some(item.uid.clone()),
+            ts,
+        });
+    }
+
+    fn build_bot_permission_push(
+        &self,
+        bot_id: &BotId,
+        session_id: SessionId,
+        req: &structured::StructuredPendingPrompt,
+        ts: u64,
+    ) -> crate::mobile::push::PushNotification {
+        let bot_name = self.bot_display_name(bot_id);
+        let title_part = crate::mobile::push::preview_text(&req.title, 80);
+        let tool_part = crate::mobile::push::preview_text(&req.tool_name, 60);
+        let text_part = crate::mobile::push::preview_text(&req.text, 120);
+        let lead = if title_part.is_empty() {
+            tool_part
+        } else {
+            title_part
+        };
+        let body = if !lead.is_empty() && !text_part.is_empty() && lead != text_part {
+            crate::mobile::push::preview_text(&format!("{lead}: {text_part}"), 140)
+        } else if !lead.is_empty() {
+            lead
+        } else if !text_part.is_empty() {
+            text_part
+        } else if req.kind.eq_ignore_ascii_case("question") {
+            "Question awaiting your answer".to_owned()
+        } else {
+            "Permission approval requested".to_owned()
+        };
+        crate::mobile::push::PushNotification {
+            title: bot_name,
+            body,
+            tag: format!("bot-permission:{}:{}", session_id.0, req.request_id),
+            hash: format!("#/bots/{}/chat/{}", bot_id.as_str(), session_id.0),
+            category: crate::mobile::push::PushCategory::BotPermission,
+            bot_id: Some(bot_id.as_str().to_owned()),
+            session_id: Some(session_id.0),
+            item_uid: None,
+            ts,
+        }
+    }
+
+    fn notify_bot_access_request_push(
+        &self,
+        registry: &Registry,
+        req: &krill_proto::bots::BotAccessRequest,
+        ts: u64,
+    ) {
+        if !registry.has_web_push_subscriptions() {
+            return;
+        }
+        let bot_name = self.bot_display_name(&req.bot_id);
+        let sender = {
+            let trimmed = req.sender_name.trim();
+            if trimmed.is_empty() {
+                req.sender_id.trim()
+            } else {
+                trimmed
+            }
+        };
+        let source_label = match req.source {
+            ExternalSource::Telegram => "Telegram",
+            ExternalSource::Slack => "Slack",
+            ExternalSource::Discord => "Discord",
+            ExternalSource::Google => "Google",
+            ExternalSource::GitHub => "GitHub",
+            ExternalSource::Linear => "Linear",
+            ExternalSource::Composio => "Composio",
+        };
+        let body = if sender.is_empty() {
+            format!("New {source_label} access request")
+        } else {
+            crate::mobile::push::preview_text(
+                &format!("{sender} requested {source_label} access"),
+                120,
+            )
+        };
+        registry.notify_web_push(crate::mobile::push::PushNotification {
+            title: bot_name,
+            body,
+            tag: format!("bot-access:{}:{}", req.bot_id.as_str(), req.token),
+            hash: format!("#/bots/{}", req.bot_id.as_str()),
+            category: crate::mobile::push::PushCategory::BotAccess,
+            bot_id: Some(req.bot_id.as_str().to_owned()),
+            session_id: None,
+            item_uid: None,
+            ts,
+        });
+    }
+
     /// Asynchronously updates an existing Slack Block Kit question card (e.g. clearing buttons
     /// after the owner answers from desktop or mobile).
     fn maybe_update_slack_question_card(&self, item: &krill_proto::bots::BotItem) {
@@ -5523,41 +7851,64 @@ impl BotsManager {
         if let Some(origin) = outcome.origin_session_id
             && self.runtime.session_belongs_to_bot(origin, &bot.id)
         {
-            let delivered =
-                if let Some((group_id, thread_id)) = self.runtime.group_key_for_session(origin) {
-                    // D-18: Validate that the group still exists and `bot` is still a member before
-                    // dispatching into the group room; otherwise fall back cleanly to Home.
-                    let group_still_valid = self
-                        .store
-                        .get_group(&group_id)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|g| g.bot_ids.contains(&bot.id));
-                    if group_still_valid {
-                        self.deliver_group_target(
-                            registry,
-                            &group_id,
-                            &thread_id,
-                            &bot,
-                            &wake_prompt,
-                            ts,
-                        )
-                    } else {
-                        Err("originating group was deleted or bot was removed".to_owned())
-                    }
-                } else if registry.is_bot_session_live(origin) {
-                    self.runtime
-                        .deliver_turn(registry, &self.store, origin, &bot.id, &wake_prompt)
-                } else if self.runtime.session_kind(origin) != Some(BotSessionKind::Home)
-                    && !registry.is_session_closed(origin)
-                    && registry.is_bot_session_resumable(origin)
-                {
-                    registry
-                        .resume_bot_session_with_prompt(origin, Some(&wake_prompt))
-                        .map(|_| ())
+            let delivered = if let Some((group_id, thread_id)) =
+                self.runtime.group_key_for_session(origin)
+            {
+                // D-18: Validate that the group still exists and `bot` is still a member before
+                // dispatching into the group room; otherwise fall back cleanly to Home.
+                let group_still_valid = self
+                    .store
+                    .get_group(&group_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|g| g.bot_ids.contains(&bot.id));
+                if group_still_valid {
+                    self.deliver_group_target(
+                        registry,
+                        &group_id,
+                        &thread_id,
+                        &bot,
+                        &wake_prompt,
+                        ts,
+                    )
                 } else {
-                    Err("originating session is gone".to_owned())
-                };
+                    Err("originating group was deleted or bot was removed".to_owned())
+                }
+            } else if let Ok(Some(rec)) = self.journal.get_session(origin)
+                && rec.lifecycle != BotSessionLifecycle::Closed
+                && (rec.engine_mode == BotEngineMode::Structured
+                    || rec.lifecycle == BotSessionLifecycle::AtRest)
+            {
+                if rec.engine_mode == BotEngineMode::Structured {
+                    self.deliver_prompt_structured(
+                        registry,
+                        &bot,
+                        origin,
+                        &wake_prompt,
+                        false,
+                        rec.link_id.clone(),
+                        0,
+                    )
+                    .map(|_| ())
+                    .map_err(|err| err.message())
+                } else {
+                    self.wake_at_rest_pty_session(registry, &bot, origin, Some(&wake_prompt), ts)
+                        .map(|_| ())
+                        .map_err(|err| err.message())
+                }
+            } else if registry.is_bot_session_live(origin) {
+                self.runtime
+                    .deliver_turn(registry, &self.store, origin, &bot.id, &wake_prompt)
+            } else if self.runtime.session_kind(origin) != Some(BotSessionKind::Home)
+                && !registry.is_session_closed(origin)
+                && registry.is_bot_session_resumable(origin)
+            {
+                registry
+                    .resume_bot_session_with_prompt(origin, Some(&wake_prompt))
+                    .map(|_| ())
+            } else {
+                Err("originating session is gone".to_owned())
+            };
             if delivered.is_ok() {
                 return Ok(());
             }
@@ -5568,18 +7919,425 @@ impl BotsManager {
                 "item answer could not reach the originating session; waking Home"
             );
         }
-        self.runtime
-            .deliver_or_wake_bot(
+        self.deliver_or_wake_bot_in(registry, &bot.id, &wake_prompt, ts)
+            .map(|_| ())
+    }
+
+    /// Evaluates rate-limit auto-continues across both live PTY and `Structured`/`AtRest`
+    /// bot sessions.
+    pub(crate) fn poll_rate_limit_auto_continues_in(
+        &self,
+        registry: &Registry,
+        auto_continue_enabled: bool,
+        accounts: &krill_proto::usage::AccountsSnapshot,
+        now_secs: u64,
+    ) -> Vec<SessionId> {
+        self.runtime.poll_rate_limit_auto_continues_with_structured(
+            registry,
+            &self.store,
+            self.connectors.get().map(Arc::as_ref),
+            auto_continue_enabled,
+            accounts,
+            now_secs,
+            |sid, bot_id| {
+                let rec = self.journal.get_session(sid).ok().flatten()?;
+                if &rec.bot_id != bot_id
+                    || rec.lifecycle == BotSessionLifecycle::Closed
+                    || rec.engine_mode != BotEngineMode::Structured
+                {
+                    return None;
+                }
+                if self.is_session_busy_for_control(registry, sid) {
+                    return None;
+                }
+                let acct_id = rec.account_home.as_deref().and_then(|home| {
+                    accounts
+                        .accounts
+                        .iter()
+                        .find(|a| a.profile_dir == home)
+                        .map(|a| a.id.clone())
+                });
+                Some(acct_id)
+            },
+            |bot, sid, prompt, link_id| {
+                self.deliver_prompt_structured_with_hooks(
+                    registry, bot, sid, prompt, false, link_id, 0, None, None,
+                )
+                .map(|(_pid, seq)| seq)
+                .map_err(|err| err.message())
+            },
+        )
+    }
+
+    /// Sends inter-bot mail and wakes target bots through structured/`AtRest`-aware routing.
+    #[expect(clippy::too_many_arguments, reason = "inter-bot mail routing context")]
+    pub(crate) fn send_bot_mail_from_session(
+        &self,
+        registry: &Registry,
+        caller_session: Option<SessionId>,
+        from: &str,
+        to_bot: &str,
+        subject: &str,
+        body: &str,
+        thread_id: Option<&str>,
+    ) -> Result<String, String> {
+        self.runtime.send_bot_mail_from_session_with_wake(
+            registry,
+            &self.store,
+            caller_session,
+            from,
+            to_bot,
+            subject,
+            body,
+            thread_id,
+            |target, notice, next_hop, ts| {
+                self.deliver_or_wake_bot_with_mail_hop_in(
+                    registry, &target.id, notice, next_hop, ts,
+                )
+                .ok();
+            },
+        )
+    }
+
+    /// Wakes or delivers a prompt into a bot's Home session, supporting both `AtRest`/structured
+    /// sessions (lazy wake) and legacy PTY sessions cleanly.
+    pub(crate) fn deliver_or_wake_bot_in(
+        &self,
+        registry: &Registry,
+        bot_id: &BotId,
+        prompt: &str,
+        ts: u64,
+    ) -> Result<(SessionId, bool), String> {
+        self.deliver_or_wake_bot_with_mail_hop_in(registry, bot_id, prompt, 0, ts)
+    }
+
+    /// Wakes or delivers a prompt into a bot's Home session with explicit `mail_hop` propagation.
+    pub(crate) fn deliver_or_wake_bot_with_mail_hop_in(
+        &self,
+        registry: &Registry,
+        bot_id: &BotId,
+        prompt: &str,
+        mail_hop: u32,
+        ts: u64,
+    ) -> Result<(SessionId, bool), String> {
+        let bot = self.store.get_bot(bot_id).ok().flatten();
+        if let Some(ref b) = bot
+            && b.paused
+        {
+            return Err(format!("bot {} is paused", b.name));
+        }
+        let bot_created_at_ms = bot.as_ref().map_or(0, |b| b.created_at_ms);
+        let home_lock = self.runtime.home_launch_lock(bot_id);
+        let home_guard = lock(&home_lock);
+        if let Some(sid) = self.runtime.active_or_at_rest_home_session_for_bot_since(
+            registry,
+            bot_id,
+            bot_created_at_ms,
+        ) && let Ok(Some(rec)) = self.journal.get_session(sid)
+            && rec.lifecycle != BotSessionLifecycle::Closed
+            && (rec.engine_mode == BotEngineMode::Structured
+                || rec.lifecycle == BotSessionLifecycle::AtRest)
+            && let Some(ref b) = bot
+        {
+            drop(home_guard);
+            if rec.engine_mode == BotEngineMode::Structured {
+                self.deliver_prompt_structured(registry, b, sid, prompt, false, None, mail_hop)
+                    .map_err(|err| err.message())?;
+                return Ok((sid, rec.lifecycle == BotSessionLifecycle::AtRest));
+            }
+            self.wake_at_rest_pty_session(registry, b, sid, Some(prompt), ts)
+                .map_err(|err| err.message())?;
+            if mail_hop > 0 {
+                self.runtime.set_active_mail_hop(sid, mail_hop);
+            }
+            return Ok((sid, true));
+        }
+        if let Some(ref b) = bot
+            && self
+                .runtime
+                .live_session_for_bot_since(registry, bot_id, bot_created_at_ms)
+                .is_none()
+            && sync::engine_mode_for_provider(&b.agent_id) == BotEngineMode::Structured
+            && self.structured_spawn_permitted(registry, &b.agent_id)
+        {
+            let sid = self
+                .create_at_rest_bot_session(registry, b, None, BotSessionKind::Home, None, None, ts)
+                .map_err(|err| err.message())?;
+            drop(home_guard);
+            self.deliver_prompt_structured(registry, b, sid, prompt, false, None, mail_hop)
+                .map_err(|err| err.message())?;
+            return Ok((sid, true));
+        }
+        drop(home_guard);
+        self.runtime.deliver_or_wake_bot_with_mail_hop(
+            registry,
+            &self.store,
+            &self.secrets,
+            &self.tool_relay,
+            &self.composio_base_url,
+            bot_id,
+            prompt,
+            mail_hop,
+            ts,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "group bot turn dispatch context")]
+    fn deliver_group_turn_in(
+        &self,
+        registry: &Registry,
+        bot_id: &BotId,
+        group_id: &str,
+        thread_id: &str,
+        prompt: &str,
+        ts: u64,
+        on_bound: Option<&mut dyn FnMut(SessionId, u64)>,
+        on_rollback: Option<&mut dyn FnMut(SessionId, u64)>,
+    ) -> Result<(SessionId, u64, bool), String> {
+        let bot = self.store.get_bot(bot_id).ok().flatten();
+        let group_lock = self.runtime.group_launch_lock(bot_id, group_id, thread_id);
+        let group_guard = lock(&group_lock);
+        if let Some(sid) = self
+            .runtime
+            .active_or_at_rest_group_session_for_bot(registry, bot_id, group_id, thread_id)
+            && let Ok(Some(rec)) = self.journal.get_session(sid)
+            && rec.lifecycle != BotSessionLifecycle::Closed
+            && (rec.engine_mode == BotEngineMode::Structured
+                || rec.lifecycle == BotSessionLifecycle::AtRest)
+            && let Some(ref b) = bot
+        {
+            drop(group_guard);
+            let started = rec.lifecycle == BotSessionLifecycle::AtRest;
+            if rec.engine_mode == BotEngineMode::Structured {
+                let (_pid, seq) = self
+                    .deliver_prompt_structured_with_hooks(
+                        registry,
+                        b,
+                        sid,
+                        prompt,
+                        false,
+                        None,
+                        0,
+                        on_bound,
+                        on_rollback,
+                    )
+                    .map_err(|err| err.message())?;
+                return Ok((sid, seq, started));
+            }
+            self.wake_at_rest_pty_session(registry, b, sid, Some(prompt), ts)
+                .map_err(|err| err.message())?;
+            let seq = self.runtime.active_turn_seq(sid).unwrap_or(1);
+            if let Some(cb) = on_bound {
+                cb(sid, seq);
+            }
+            return Ok((sid, seq, started));
+        }
+        if let Some(ref b) = bot
+            && self
+                .runtime
+                .active_or_at_rest_group_session_for_bot(registry, bot_id, group_id, thread_id)
+                .is_none()
+            && sync::engine_mode_for_provider(&b.agent_id) == BotEngineMode::Structured
+            && self.structured_spawn_permitted(registry, &b.agent_id)
+        {
+            let sid = self
+                .create_at_rest_bot_session(
+                    registry,
+                    b,
+                    None,
+                    BotSessionKind::Group,
+                    None,
+                    Some((group_id.to_owned(), thread_id.to_owned())),
+                    ts,
+                )
+                .map_err(|err| err.message())?;
+            drop(group_guard);
+            let (_pid, seq) = self
+                .deliver_prompt_structured_with_hooks(
+                    registry,
+                    b,
+                    sid,
+                    prompt,
+                    false,
+                    None,
+                    0,
+                    on_bound,
+                    on_rollback,
+                )
+                .map_err(|err| err.message())?;
+            return Ok((sid, seq, true));
+        }
+        drop(group_guard);
+        self.runtime.deliver_group_turn_with_hooks(
+            registry,
+            &self.store,
+            &self.secrets,
+            &self.tool_relay,
+            &self.composio_base_url,
+            bot_id,
+            group_id,
+            thread_id,
+            prompt,
+            ts,
+            on_bound,
+            on_rollback,
+        )
+    }
+
+    fn dispatch_external_message_in(
+        &self,
+        registry: &Registry,
+        msg: &InboundExternalMessage,
+        ts: u64,
+        mut on_bound: Option<&mut dyn FnMut(SessionId, Option<u64>)>,
+        mut on_rollback: Option<&mut dyn FnMut(SessionId, Option<u64>)>,
+    ) -> io::Result<DispatchOutcome> {
+        let bot = self.store.get_bot(&msg.bot_id).ok().flatten();
+        let has_existing_journal_external = self
+            .journal
+            .list_bot_sessions(Some(&msg.bot_id), false)
+            .unwrap_or_default()
+            .iter()
+            .any(|s| {
+                s.kind == BotSessionKind::External
+                    && s.lifecycle != BotSessionLifecycle::Closed
+                    && (s.engine_mode == BotEngineMode::Structured
+                        || s.lifecycle == BotSessionLifecycle::AtRest)
+            });
+        let prefer_structured = bot.as_ref().is_some_and(|b| {
+            sync::engine_mode_for_provider(&b.agent_id) == BotEngineMode::Structured
+                && self.structured_spawn_permitted(registry, &b.agent_id)
+        });
+        if (prefer_structured || has_existing_journal_external)
+            && let Some(ref b) = bot
+        {
+            let initial_link = self.store.lookup_or_create_link(
+                &msg.bot_id,
+                msg.source,
+                msg.workspace_id.as_deref(),
+                &msg.channel_id,
+                msg.thread_id.as_deref(),
+                msg.acts_for.clone(),
+                ts,
+            )?;
+            // Hold a per-link lock across re-read + `create_at_rest_bot_session` + `bind_link_session`
+            // so concurrent inbound messages on an unbound external link never create duplicate sessions.
+            let link_lock = self.runtime.external_link_lock(&initial_link.id);
+            let link_guard = lock(&link_lock);
+            let mut link = self
+                .store
+                .get_link(&initial_link.id)?
+                .unwrap_or(initial_link);
+            let existing_structured = link.session_id.and_then(|sid| {
+                if self.runtime.is_taken_over(sid) {
+                    return None;
+                }
+                let rec = self.journal.get_session(sid).ok().flatten()?;
+                (rec.lifecycle != BotSessionLifecycle::Closed
+                    && (rec.engine_mode == BotEngineMode::Structured
+                        || rec.lifecycle == BotSessionLifecycle::AtRest))
+                    .then_some((sid, rec))
+            });
+            if existing_structured.is_some()
+                || (prefer_structured
+                    && link
+                        .session_id
+                        .is_none_or(|sid| !registry.is_bot_session_live(sid)))
+            {
+                let formatted = runtime::format_external_prompt(msg);
+                self.runtime.reset_mail_hops_for_bot(&msg.bot_id);
+                self.runtime
+                    .clear_restart_cuts_for_link(&msg.bot_id, &link.id);
+                let (sid, rec, started_new) = if let Some((sid, rec)) = existing_structured {
+                    (sid, rec, false)
+                } else {
+                    let sid = self
+                        .create_at_rest_bot_session(
+                            registry,
+                            b,
+                            None,
+                            BotSessionKind::External,
+                            Some(link.id.clone()),
+                            None,
+                            ts,
+                        )
+                        .map_err(|err| io::Error::other(err.message()))?;
+                    if let Some(updated) = self.store.bind_link_session(&link.id, sid, ts)? {
+                        link = updated;
+                    }
+                    let rec = self
+                        .journal
+                        .get_session(sid)
+                        .map_err(io::Error::other)?
+                        .ok_or_else(|| {
+                            io::Error::other("external bot session missing in journal")
+                        })?;
+                    (sid, rec, true)
+                };
+                self.tool_relay
+                    .update_session_link(&msg.bot_id, sid, &link.id);
+                drop(link_guard);
+
+                if rec.engine_mode == BotEngineMode::Structured {
+                    let mut bound_adapt = |s: SessionId, seq: u64| {
+                        if let Some(cb) = on_bound.as_deref_mut() {
+                            cb(s, Some(seq));
+                        }
+                    };
+                    let mut rollback_adapt = |s: SessionId, seq: u64| {
+                        if let Some(rb) = on_rollback.as_deref_mut() {
+                            rb(s, Some(seq));
+                        }
+                    };
+                    self.deliver_prompt_structured_with_hooks(
+                        registry,
+                        b,
+                        sid,
+                        &formatted,
+                        false,
+                        Some(link.id.clone()),
+                        0,
+                        Some(&mut bound_adapt),
+                        Some(&mut rollback_adapt),
+                    )
+                    .map_err(|err| io::Error::other(err.message()))?;
+                    return Ok(DispatchOutcome {
+                        link,
+                        session_id: sid,
+                        started_new_session: started_new,
+                    });
+                }
+                self.wake_at_rest_pty_session(registry, b, sid, Some(&formatted), ts)
+                    .map_err(|err| io::Error::other(err.message()))?;
+                let seq = self.runtime.active_turn_seq(sid);
+                if let Some(cb) = on_bound {
+                    cb(sid, seq);
+                }
+                return Ok(DispatchOutcome {
+                    link,
+                    session_id: sid,
+                    started_new_session: started_new,
+                });
+            }
+            drop(link_guard);
+        }
+        let (link, session_id, started_new_session) =
+            self.runtime.dispatch_external_message_with_hooks(
                 registry,
                 &self.store,
                 &self.secrets,
                 &self.tool_relay,
                 &self.composio_base_url,
-                &bot.id,
-                &wake_prompt,
+                msg,
                 ts,
-            )
-            .map(|_| ())
+                on_bound,
+                on_rollback,
+            )?;
+        Ok(DispatchOutcome {
+            link,
+            session_id,
+            started_new_session,
+        })
     }
 }
 
@@ -5762,6 +8520,13 @@ fn authorize_bot_session_rpc(
         | BotRpcRequest::RegenerateBotChatTitle { .. }
         | BotRpcRequest::StartSuggestion { .. }
         | BotRpcRequest::ResetBotChat { .. }
+        | BotRpcRequest::RestartBotSession { .. }
+        | BotRpcRequest::SwitchBotSessionAgent { .. }
+        | BotRpcRequest::ClearBotChat { .. }
+        | BotRpcRequest::TakeoverBotTerminal { .. }
+        | BotRpcRequest::GetBotChatState { .. }
+        | BotRpcRequest::RespondBotStructuredPrompt { .. }
+        | BotRpcRequest::InterruptBotTurn { .. }
         | BotRpcRequest::StopBotSession { .. }
         | BotRpcRequest::RetryBotKickoff { .. }
         | BotRpcRequest::TakeOverWorkspace { .. }
@@ -5926,6 +8691,13 @@ const fn bot_rpc_variant_name(req: &BotRpcRequest) -> &'static str {
         BotRpcRequest::ReorderBotFolders { .. } => "ReorderBotFolders",
         BotRpcRequest::StopBotSession { .. } => "StopBotSession",
         BotRpcRequest::ResetBotChat { .. } => "ResetBotChat",
+        BotRpcRequest::RestartBotSession { .. } => "RestartBotSession",
+        BotRpcRequest::SwitchBotSessionAgent { .. } => "SwitchBotSessionAgent",
+        BotRpcRequest::ClearBotChat { .. } => "ClearBotChat",
+        BotRpcRequest::TakeoverBotTerminal { .. } => "TakeoverBotTerminal",
+        BotRpcRequest::GetBotChatState { .. } => "GetBotChatState",
+        BotRpcRequest::RespondBotStructuredPrompt { .. } => "RespondBotStructuredPrompt",
+        BotRpcRequest::InterruptBotTurn { .. } => "InterruptBotTurn",
         BotRpcRequest::RetryBotKickoff { .. } => "RetryBotKickoff",
         BotRpcRequest::SendBotRunAgain { .. } => "SendBotRunAgain",
         BotRpcRequest::SendBotMail { .. } => "SendBotMail",
@@ -6111,20 +8883,7 @@ impl ConnectorBridge for DaemonConnectorBridge {
             .registry
             .upgrade()
             .ok_or_else(|| io::Error::other("daemon registry unavailable"))?;
-        let (link, session_id, started_new_session) = mgr.runtime.dispatch_external_message(
-            &reg,
-            &mgr.store,
-            &mgr.secrets,
-            &mgr.tool_relay,
-            &mgr.composio_base_url,
-            &msg,
-            now_ms(),
-        )?;
-        Ok(DispatchOutcome {
-            link,
-            session_id,
-            started_new_session,
-        })
+        mgr.dispatch_external_message_in(&reg, &msg, now_ms(), None, None)
     }
 
     fn dispatch_external_message_with_hooks(
@@ -6149,23 +8908,7 @@ impl ConnectorBridge for DaemonConnectorBridge {
         {
             msg.text = format!("{rule_block}\n\n{}", msg.text);
         }
-        let (link, session_id, started_new_session) =
-            mgr.runtime.dispatch_external_message_with_hooks(
-                &reg,
-                &mgr.store,
-                &mgr.secrets,
-                &mgr.tool_relay,
-                &mgr.composio_base_url,
-                &msg,
-                now_ms(),
-                Some(on_bound),
-                Some(on_rollback),
-            )?;
-        Ok(DispatchOutcome {
-            link,
-            session_id,
-            started_new_session,
-        })
+        mgr.dispatch_external_message_in(&reg, &msg, now_ms(), Some(on_bound), Some(on_rollback))
     }
 
     fn check_or_request_access(
@@ -6199,15 +8942,23 @@ impl ConnectorBridge for DaemonConnectorBridge {
             .manager
             .upgrade()
             .ok_or_else(|| io::Error::other("bots manager shut down"))?;
-        mgr.store.check_or_request_access_with_workspace(
+        let ts = now_ms();
+        let decision = mgr.store.check_or_request_access_with_workspace(
             bot_id,
             source,
             workspace_id,
             sender_id,
             sender_name,
             channel_id,
-            now_ms(),
-        )
+            ts,
+        )?;
+        if let AccessDecision::Pending(ref req) = decision
+            && req.created_at == ts
+            && let Some(reg) = mgr.registry_weak().upgrade()
+        {
+            mgr.notify_bot_access_request_push(&reg, req, ts);
+        }
+        Ok(decision)
     }
 
     fn bot_home_dir(&self, bot_id: &BotId) -> Option<PathBuf> {
@@ -6560,6 +9311,9 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                     item
                 };
                 mgr.maybe_post_slack_question_card(&item);
+                if item.status == krill_proto::bots::BotItemStatus::NeedsYou {
+                    mgr.notify_bot_item_needs_you_push(&reg, &item, ts);
+                }
                 reg.notify_orch();
                 let raw = serde_json::to_string(&item).map_err(|e| e.to_string())?;
                 Ok(tool_relay::attach_ask_advice_to_mcp_result(
@@ -6587,6 +9341,14 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                     .or_else(|| arguments.get("note"))
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned);
+                let had_decision = ask_decision.is_some();
+                let was_needs_you = reg.has_web_push_subscriptions()
+                    && mgr
+                        .items
+                        .get_item(&item_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|i| i.status == krill_proto::bots::BotItemStatus::NeedsYou);
                 let decisions = ask_decision.into_iter().collect();
                 let item = mgr
                     .items
@@ -6641,6 +9403,9 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                 };
                 if item.status == krill_proto::bots::BotItemStatus::NeedsYou {
                     mgr.maybe_post_slack_question_card(&item);
+                    if !was_needs_you || had_decision {
+                        mgr.notify_bot_item_needs_you_push(&reg, &item, ts);
+                    }
                 }
                 reg.notify_orch();
                 let raw = serde_json::to_string(&item).map_err(|e| e.to_string())?;
@@ -6745,12 +9510,8 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                     .unwrap_or("Bot mail");
                 let body = arguments.get("body").and_then(Value::as_str).unwrap_or("");
                 let thread_id = arguments.get("thread_id").and_then(Value::as_str);
-                let msg_id = mgr.runtime.send_bot_mail_from_session(
+                let msg_id = mgr.send_bot_mail_from_session(
                     &reg,
-                    &mgr.store,
-                    &mgr.secrets,
-                    &mgr.tool_relay,
-                    &mgr.composio_base_url,
                     ctx.session_id,
                     ctx.bot_id.as_str(),
                     to_raw,
@@ -6827,12 +9588,8 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                                 .ok();
                         }
                     };
-                    match mgr.runtime.deliver_group_turn_with_hooks(
+                    match mgr.deliver_group_turn_in(
                         &reg,
-                        &mgr.store,
-                        &mgr.secrets,
-                        &mgr.tool_relay,
-                        &mgr.composio_base_url,
                         &target.id,
                         &plan.group.id,
                         &plan.thread.thread_id,
@@ -7018,6 +9775,9 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                     asked
                 };
                 mgr.maybe_post_slack_question_card(&asked);
+                if asked.status == krill_proto::bots::BotItemStatus::NeedsYou {
+                    mgr.notify_bot_item_needs_you_push(&reg, &asked, ts);
+                }
                 reg.notify_orch();
                 let raw = serde_json::to_string(&asked).map_err(|e| e.to_string())?;
                 Ok(tool_relay::attach_ask_advice_to_mcp_result(
@@ -8976,9 +11736,17 @@ mod tests {
         assert_eq!(updated.model, None, "stale claude model must be cleared");
         assert_eq!(updated.effort, None, "stale claude effort must be cleared");
         assert!(
-            !mgr.runtime.is_bot_session(old_sid),
-            "old provider session binding must be cleared on provider switch"
+            mgr.runtime.is_bot_session(old_sid),
+            "v0.5.23: provider switch must promote and preserve existing session binding in place"
         );
+        let promoted = mgr
+            .journal()
+            .get_session(old_sid)
+            .unwrap()
+            .expect("legacy session must be promoted into bot-chats.db on provider switch");
+        assert_eq!(promoted.provider, "agy");
+        assert_eq!(promoted.engine_mode, BotEngineMode::Structured);
+        assert_eq!(promoted.lifecycle, BotSessionLifecycle::AtRest);
         assert!(
             lock(&mgr.active_cron_sessions).is_empty(),
             "old provider cron session binding must be cleared on provider switch"
@@ -8988,8 +11756,8 @@ mod tests {
                 .get_link(&link.id)
                 .unwrap()
                 .and_then(|l| l.session_id),
-            None,
-            "external link session binding must be cleared on provider switch"
+            Some(old_sid),
+            "external link session binding must stay attached to the in-place switched session"
         );
 
         // Verify persistence across a fresh BotsManager (simulated daemon restart) and bot.json.
@@ -13766,14 +16534,14 @@ mod tests {
     }
 
     #[test]
-    fn parallel_turns_and_worker_config_rpc_handlers_and_rbac() {
-        let state = temp_state("parallel-rpc");
+    fn deprecated_parallel_turns_rpcs_return_empty_or_removed_error() {
+        let state = temp_state("parallel-removed");
         let reg = Arc::new(Registry::new(None, Some(&state)));
         let mgr = BotsManager::new(state.clone(), Arc::downgrade(&reg));
         let bot = match mgr.handle_rpc(
             &reg,
             BotRpcRequest::CreateBot(Box::new(krill_proto::bots::CreateBotParams {
-                name: "ParallelBot".to_owned(),
+                name: "OrcaParityBot".to_owned(),
                 agent_id: "claude".to_owned(),
                 description: String::new(),
                 emoji: None,
@@ -13789,159 +16557,3167 @@ mod tests {
             BotRpcResponse::Bot(b) => *b,
             other => panic!("expected Bot, got {other:?}"),
         };
-        assert!(bot.parallel_turns_enabled);
-        assert_eq!(bot.worker_model, None);
-        assert_eq!(bot.worker_effort, None);
 
-        // Toggle parallel_turns_enabled off and back on via UpdateBotWorkerConfig.
-        let updated = match mgr.handle_rpc(
+        match mgr.handle_rpc(
             &reg,
-            BotRpcRequest::UpdateBotWorkerConfig {
+            BotRpcRequest::ListBotParallelTurns {
                 bot_id: bot.id.clone(),
-                worker_model: None,
+                home_session_id: None,
+                include_finished: true,
+            },
+        ) {
+            BotRpcResponse::ParallelTurns(turns) => assert!(turns.is_empty()),
+            other => panic!("expected empty ParallelTurns, got {other:?}"),
+        }
+
+        for req in [
+            BotRpcRequest::SendBotParallelTurn {
+                bot_id: bot.id.clone(),
+                home_session_id: SessionId(1),
+                prompt: "hi".to_owned(),
+            },
+            BotRpcRequest::CancelBotParallelTurn {
+                bot_id: bot.id.clone(),
+                turn_id: "pt-1".to_owned(),
+            },
+            BotRpcRequest::SendBotParallelTurnFollowUp {
+                bot_id: bot.id.clone(),
+                turn_id: "pt-1".to_owned(),
+                prompt: "more".to_owned(),
+            },
+            BotRpcRequest::UpdateBotWorkerConfig {
+                bot_id: bot.id,
+                worker_model: Some("o3".to_owned()),
                 clear_worker_model: false,
                 worker_effort: None,
                 clear_worker_effort: false,
                 parallel_turns_enabled: Some(false),
             },
+        ] {
+            match mgr.handle_rpc(&reg, req) {
+                BotRpcResponse::Error(msg) => assert!(msg.contains("parallel turns removed")),
+                other => panic!("expected removed error, got {other:?}"),
+            }
+        }
+
+        mgr.shutdown();
+        drop(reg);
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn restart_bot_session_terminates_live_preserves_binding_and_applies_latest_model() {
+        use crate::holder::Holder;
+        use crate::holder::link::Link;
+        use crate::os::{AsFd as _, OwnedFd};
+        use krill_proto::holder::{FromHolder, ToHolder, VERSION};
+        use krill_proto::os::net::UnixStream;
+
+        let state = temp_state("restart-bot-session");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(
+            state.join("agents.toml"),
+            "[agent.claude]\nname = \"Claude Code\"\nlaunch = [\"/bin/sh\"]\n",
+        )
+        .unwrap();
+        let (daemon_end, holder_end) = UnixStream::pair().unwrap();
+        let mut holder_link = Link::new(OwnedFd::from(holder_end));
+        for msg in [
+            FromHolder::Hello {
+                version: VERSION,
+                holder_pid: 1,
+                inbox: false,
+            },
+            FromHolder::Ready,
+        ] {
+            holder_link.send(&msg.encode().unwrap(), &[]).unwrap();
+        }
+        let (holder, link_for_reader, kept, _) =
+            Holder::connect(OwnedFd::from(daemon_end)).unwrap();
+        let reg = Arc::new(Registry::new(Some((holder, kept)), Some(&state)));
+        let reg_reader = Arc::clone(&reg);
+        let reader_worker = std::thread::spawn(move || reg_reader.run_holder(link_for_reader));
+
+        let mgr = reg.bots().unwrap().clone();
+        let bot = match mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "Restart Test".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: "Restart flow".to_owned(),
+                emoji: None,
+                avatar: None,
+                model: Some("sonnet".to_owned()),
+                effort: Some("medium".to_owned()),
+                permission_mode: Some(krill_proto::agent::Permission::Manual),
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
         ) {
-            BotRpcResponse::Bot(b) => *b,
+            BotRpcResponse::Bot(b) => b,
             other => panic!("expected Bot, got {other:?}"),
         };
-        assert!(!updated.parallel_turns_enabled);
 
-        // SendBotParallelTurn while disabled fails with a clear error.
-        let err = mgr.handle_rpc(
+        // Paused bot refuses RestartBotSession with BotRefused.
+        assert!(matches!(
+            mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::UpdateBot(Box::new(UpdateBotParams {
+                    bot_id: bot.id.clone(),
+                    name: None,
+                    description: None,
+                    emoji: FieldPatch::Unchanged,
+                    avatar: FieldPatch::Unchanged,
+                    agent_id: None,
+                    model: FieldPatch::Unchanged,
+                    effort: FieldPatch::Unchanged,
+                    permission_mode: None,
+                    workspace: FieldPatch::Unchanged,
+                    paused: Some(true),
+                    first_run_completed: None,
+                    notifications: None,
+                    schedules: None,
+                    look_around: None,
+                    memory_tidy: None,
+                    mcp_tools: None,
+                })),
+            ),
+            BotRpcResponse::Bot(_)
+        ));
+        match mgr.handle_rpc(
             &reg,
-            BotRpcRequest::SendBotParallelTurn {
+            BotRpcRequest::RestartBotSession {
                 bot_id: bot.id.clone(),
-                home_session_id: SessionId(1),
-                prompt: "disabled test".to_owned(),
-            },
-        );
-        assert!(
-            matches!(err, BotRpcResponse::Error(ref msg) if msg.contains("disabled")),
-            "expected disabled error, got {err:?}"
-        );
-
-        // Re-enable parallel turns.
-        let reenabled = match mgr.handle_rpc(
-            &reg,
-            BotRpcRequest::UpdateBotWorkerConfig {
-                bot_id: bot.id.clone(),
-                worker_model: None,
-                clear_worker_model: false,
-                worker_effort: None,
-                clear_worker_effort: false,
-                parallel_turns_enabled: Some(true),
+                session_id: None,
             },
         ) {
-            BotRpcResponse::Bot(b) => *b,
-            other => panic!("expected Bot, got {other:?}"),
-        };
-        assert!(reenabled.parallel_turns_enabled);
-
-        // Seed a live parallel turn in the store (Unix mock PTY), verify ListBotParallelTurns +
-        // CancelBotParallelTurn, and verify internal parallel worker session is hidden.
-        #[cfg(unix)]
-        let cancel_target_id = {
-            let _keep_worker_live = reg
-                .insert_mock_live_session_for_test(SessionId(901), state.clone())
-                .unwrap();
-            let reserved = mgr
-                .parallel_turns
-                .reserve_turn(&bot.id, SessionId(10), "음악 틀어줘", None, now_ms())
-                .unwrap();
-            mgr.parallel_turns
-                .bind_worker(&reserved.turn_id, SessionId(901), None, true, now_ms());
-            let listed = match mgr.handle_rpc(
+            BotRpcResponse::SessionRefused(r) => {
+                assert_eq!(r.code, krill_proto::bots::BotRefusalCode::BotPaused);
+            }
+            other => panic!("expected bot_paused refusal, got {other:?}"),
+        }
+        assert!(matches!(
+            mgr.handle_rpc(
                 &reg,
-                BotRpcRequest::ListBotParallelTurns {
+                BotRpcRequest::UpdateBot(Box::new(UpdateBotParams {
                     bot_id: bot.id.clone(),
-                    home_session_id: Some(SessionId(10)),
-                    include_finished: true,
-                },
-            ) {
-                BotRpcResponse::ParallelTurns(list) => list,
-                other => panic!("expected ParallelTurns, got {other:?}"),
-            };
-            assert_eq!(listed.len(), 1);
-            assert_eq!(listed[0].turn_id, reserved.turn_id);
-            assert_eq!(
-                listed[0].status,
-                krill_proto::bots::BotParallelTurnStatus::Running
-            );
-            assert!(mgr.is_internal_parallel_session(SessionId(901)));
+                    name: None,
+                    description: None,
+                    emoji: FieldPatch::Unchanged,
+                    avatar: FieldPatch::Unchanged,
+                    agent_id: None,
+                    model: FieldPatch::Unchanged,
+                    effort: FieldPatch::Unchanged,
+                    permission_mode: None,
+                    workspace: FieldPatch::Unchanged,
+                    paused: Some(false),
+                    first_run_completed: None,
+                    notifications: None,
+                    schedules: None,
+                    look_around: None,
+                    memory_tidy: None,
+                    mcp_tools: None,
+                })),
+            ),
+            BotRpcResponse::Bot(_)
+        ));
 
-            let canceled = match mgr.handle_rpc(
-                &reg,
-                BotRpcRequest::CancelBotParallelTurn {
-                    bot_id: bot.id.clone(),
-                    turn_id: reserved.turn_id.clone(),
-                },
-            ) {
-                BotRpcResponse::ParallelTurn(t) => *t,
-                other => panic!("expected ParallelTurn, got {other:?}"),
-            };
-            assert_eq!(
-                canceled.status,
-                krill_proto::bots::BotParallelTurnStatus::Canceled
-            );
-            reserved.turn_id
-        };
-        #[cfg(not(unix))]
-        let cancel_target_id = "pt-win-rbac".to_owned();
-
-        // Unbacked dead worker session is automatically reconciled to Failed on ListBotParallelTurns.
-        let dead_reserved = mgr
-            .parallel_turns
-            .reserve_turn(&bot.id, SessionId(10), "dead worker", None, now_ms())
+        let old_sid = SessionId(410);
+        let _old_peer = reg
+            .insert_mock_live_session_for_test(old_sid, state.clone())
             .unwrap();
-        mgr.parallel_turns.bind_worker(
-            &dead_reserved.turn_id,
-            SessionId(999),
-            None,
-            false,
+        reg.remember_agent_for_test(
+            old_sid,
+            &krill_proto::control::AgentLaunch {
+                profile: "claude".to_owned(),
+                permission: krill_proto::agent::Permission::Manual,
+            },
+            Some("conv-restart-1".to_owned()),
+            &state,
+        )
+        .unwrap();
+        lock(mgr.runtime.sessions_for_test()).insert(
+            old_sid,
+            runtime::BotSessionBinding {
+                bot_id: bot.id.clone(),
+                link_id: None,
+                kind: BotSessionKind::Home,
+                memory_snapshot: krill_proto::bots::MemorySnapshot::capture(""),
+                chat_offset: 0,
+                explicit_reply_posted: false,
+                launch_token: None,
+                pid: 4100,
+                label: "Home".to_owned(),
+                label_source: runtime::BotChatLabelSource::Default,
+                first_prompt: None,
+                created_at_ms: now_ms(),
+                owner_turn_pending: false,
+                last_prompt: None,
+                status_message_id: None,
+                rate_limit_pause: None,
+            },
+        );
+        // Seed a daemon chat log line to verify `inherit_log` carries history across restart.
+        chat_log::record_turn_if_non_vault(
+            Some(mgr.store().root()),
+            "grok",
+            old_sid,
+            "user",
+            "hello before restart",
             now_ms(),
         );
-        let reconciled = match mgr.handle_rpc(
+
+        // Foreign session_id is rejected without touching old_sid.
+        match mgr.handle_rpc(
             &reg,
-            BotRpcRequest::ListBotParallelTurns {
+            BotRpcRequest::RestartBotSession {
                 bot_id: bot.id.clone(),
-                home_session_id: Some(SessionId(10)),
-                include_finished: true,
+                session_id: Some(SessionId(999_999)),
             },
         ) {
-            BotRpcResponse::ParallelTurns(list) => list,
-            other => panic!("expected ParallelTurns, got {other:?}"),
-        };
-        let dead_after = reconciled
-            .iter()
-            .find(|t| t.turn_id == dead_reserved.turn_id)
-            .expect("dead turn present");
-        assert_eq!(
-            dead_after.status,
-            krill_proto::bots::BotParallelTurnStatus::Failed
-        );
+            BotRpcResponse::Error(msg) => assert!(msg.contains("not bound")),
+            other => panic!("expected foreign session error, got {other:?}"),
+        }
 
-        // Bot session peers are strictly denied owner-only parallel/worker RPCs.
-        let denied = authorize_bot_session_rpc(
-            &mgr.store,
-            &mgr.items,
-            &bot.id,
-            true,
-            &BotRpcRequest::CancelBotParallelTurn {
+        // Update model & effort BEFORE restarting.
+        assert!(matches!(
+            mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::UpdateBot(Box::new(UpdateBotParams {
+                    bot_id: bot.id.clone(),
+                    name: None,
+                    description: None,
+                    emoji: FieldPatch::Unchanged,
+                    avatar: FieldPatch::Unchanged,
+                    agent_id: None,
+                    model: FieldPatch::Set("opus".to_owned()),
+                    effort: FieldPatch::Set("xhigh".to_owned()),
+                    permission_mode: None,
+                    workspace: FieldPatch::Unchanged,
+                    paused: None,
+                    first_run_completed: None,
+                    notifications: None,
+                    schedules: None,
+                    look_around: None,
+                    memory_tidy: None,
+                    mcp_tools: None,
+                })),
+            ),
+            BotRpcResponse::Bot(_)
+        ));
+
+        let spawned_argv = Arc::new(Mutex::new(Vec::<String>::new()));
+        let spawned_argv_srv = Arc::clone(&spawned_argv);
+        let holder_srv = std::thread::spawn(move || {
+            let mut seen_terminate = false;
+            let mut seen_spawn = false;
+            let mut released_old = false;
+            while let Some(pkt) = holder_link.recv().unwrap() {
+                let msg = ToHolder::decode(pkt.frame()).unwrap();
+                match msg {
+                    ToHolder::Terminate { req, id } => {
+                        assert_eq!(id, old_sid);
+                        seen_terminate = true;
+                        holder_link
+                            .send(&FromHolder::Done { req }.encode().unwrap(), &[])
+                            .unwrap();
+                        holder_link
+                            .send(&FromHolder::Exited { id, status: 0 }.encode().unwrap(), &[])
+                            .unwrap();
+                    }
+                    ToHolder::Spawn { req, id, argv, .. } => {
+                        assert!(
+                            seen_terminate,
+                            "old live session must be terminated BEFORE new session spawns"
+                        );
+                        seen_spawn = true;
+                        *spawned_argv_srv.lock().unwrap() = argv
+                            .into_iter()
+                            .map(|a| String::from_utf8_lossy(&a).into_owned())
+                            .collect();
+                        let (master, _peer) = UnixStream::pair().unwrap();
+                        let master_fd = OwnedFd::from(master);
+                        holder_link
+                            .send(
+                                &FromHolder::Spawned { req, id, pid: 4200 }.encode().unwrap(),
+                                &[master_fd.as_fd()],
+                            )
+                            .unwrap();
+                    }
+                    ToHolder::Release { req, id } => {
+                        if id == old_sid {
+                            released_old = true;
+                        }
+                        holder_link
+                            .send(&FromHolder::Done { req }.encode().unwrap(), &[])
+                            .unwrap();
+                        if seen_spawn && released_old {
+                            break;
+                        }
+                    }
+                    ToHolder::Kill { req, .. } => {
+                        holder_link
+                            .send(&FromHolder::Done { req }.encode().unwrap(), &[])
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let new_sid = match mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::RestartBotSession {
                 bot_id: bot.id.clone(),
-                turn_id: cancel_target_id,
+                session_id: Some(old_sid),
             },
+        ) {
+            BotRpcResponse::SessionStarted {
+                bot_id,
+                session_id,
+                pid,
+            } => {
+                assert_eq!(bot_id, bot.id);
+                assert_ne!(session_id, old_sid);
+                assert_eq!(pid, 4200);
+                session_id
+            }
+            other => panic!("expected SessionStarted, got {other:?}"),
+        };
+        holder_srv.join().unwrap();
+
+        let argv_joined = spawned_argv.lock().unwrap().join(" ");
+        assert!(
+            argv_joined.contains("opus"),
+            "restarted session must carry updated model: {argv_joined}"
         );
         assert!(
-            denied.is_err(),
-            "bot peer must be denied owner-only parallel RPC"
+            argv_joined.contains("xhigh"),
+            "restarted session must carry updated effort: {argv_joined}"
+        );
+        assert!(
+            mgr.runtime().session_belongs_to_bot(new_sid, &bot.id),
+            "new session must be bound to bot"
+        );
+        assert!(
+            !mgr.runtime().session_belongs_to_bot(old_sid, &bot.id),
+            "old session binding must be moved to new_sid"
+        );
+        let new_log_path = chat_log::log_path(&state, new_sid);
+        let new_log = fs::read_to_string(&new_log_path).expect("inherited chat log must exist");
+        assert!(
+            new_log.contains("hello before restart"),
+            "chat log must be inherited across restart: {new_log}"
         );
 
         mgr.shutdown();
         drop(reg);
+        reader_worker.join().ok();
+        fs::remove_dir_all(&state).ok();
+    }
+
+    type RecordedPromptResponse = (String, bool, Option<String>, Vec<String>);
+
+    struct MockStructuredDriver {
+        provider: &'static str,
+        pid: u32,
+        native_id: Mutex<Option<String>>,
+        idle: AtomicBool,
+        sent_prompts: Mutex<Vec<(String, String, bool)>>,
+        set_models: Mutex<Vec<String>>,
+        set_efforts: Mutex<Vec<String>>,
+        set_perms: Mutex<Vec<krill_proto::agent::Permission>>,
+        prompt_responses: Mutex<Vec<RecordedPromptResponse>>,
+        interrupted: AtomicBool,
+        shutdown_called: AtomicBool,
+        fail_permission: AtomicBool,
+        fail_send: AtomicBool,
+        on_send: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    }
+
+    impl MockStructuredDriver {
+        fn new(provider: &'static str, pid: u32, native_id: Option<&str>) -> Arc<Self> {
+            Arc::new(Self {
+                provider,
+                pid,
+                native_id: Mutex::new(native_id.map(str::to_owned)),
+                idle: AtomicBool::new(true),
+                sent_prompts: Mutex::new(Vec::new()),
+                set_models: Mutex::new(Vec::new()),
+                set_efforts: Mutex::new(Vec::new()),
+                set_perms: Mutex::new(Vec::new()),
+                prompt_responses: Mutex::new(Vec::new()),
+                interrupted: AtomicBool::new(false),
+                shutdown_called: AtomicBool::new(false),
+                fail_permission: AtomicBool::new(false),
+                fail_send: AtomicBool::new(false),
+                on_send: Mutex::new(None),
+            })
+        }
+    }
+
+    impl structured::StructuredDriver for MockStructuredDriver {
+        fn provider(&self) -> &'static str {
+            self.provider
+        }
+
+        fn pid(&self) -> u32 {
+            self.pid
+        }
+
+        fn native_session_id(&self) -> Option<String> {
+            self.native_id.lock().unwrap().clone()
+        }
+
+        fn is_idle(&self) -> bool {
+            self.idle.load(Ordering::Relaxed)
+        }
+
+        fn send_prompt(
+            &self,
+            submission_id: &str,
+            prompt: &str,
+            steer: bool,
+        ) -> io::Result<structured::StructuredSendOutcome> {
+            if let Some(cb) = self.on_send.lock().unwrap().as_ref() {
+                cb();
+            }
+            if self.fail_send.load(Ordering::Relaxed) {
+                return Err(io::Error::other("mock stdin write failure"));
+            }
+            self.idle.store(false, Ordering::Relaxed);
+            self.sent_prompts.lock().unwrap().push((
+                submission_id.to_owned(),
+                prompt.to_owned(),
+                steer,
+            ));
+            Ok(structured::StructuredSendOutcome::Accepted {
+                turn_id: Some(format!("turn-{submission_id}")),
+                steered: steer,
+            })
+        }
+
+        fn set_model(&self, model: &str) -> io::Result<structured::LiveOptionApply> {
+            self.set_models.lock().unwrap().push(model.to_owned());
+            Ok(structured::LiveOptionApply::Applied {
+                model: Some(model.to_owned()),
+                effort: None,
+            })
+        }
+
+        fn set_effort(&self, effort: &str) -> io::Result<structured::LiveOptionApply> {
+            self.set_efforts.lock().unwrap().push(effort.to_owned());
+            Ok(structured::LiveOptionApply::Applied {
+                model: None,
+                effort: Some(effort.to_owned()),
+            })
+        }
+
+        fn set_permission_mode(&self, mode: krill_proto::agent::Permission) -> io::Result<()> {
+            self.set_perms.lock().unwrap().push(mode);
+            if self.fail_permission.load(Ordering::Relaxed) {
+                return Err(io::Error::other("bypass_not_launched"));
+            }
+            Ok(())
+        }
+
+        fn respond_prompt(
+            &self,
+            request_id: &str,
+            approved: bool,
+            answer: Option<&str>,
+            options: &[String],
+        ) -> io::Result<()> {
+            self.prompt_responses.lock().unwrap().push((
+                request_id.to_owned(),
+                approved,
+                answer.map(str::to_owned),
+                options.to_vec(),
+            ));
+            Ok(())
+        }
+
+        fn interrupt(&self) -> io::Result<()> {
+            self.interrupted.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn shutdown(&self, _timeout: Duration) {
+            self.shutdown_called.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn v0520_at_rest_start_structured_events_chat_poll_and_instant_turn_completion() {
+        let state = std::env::temp_dir().join(format!(
+            "krilld-v0520-at-rest-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::remove_dir_all(&state).ok();
+        fs::create_dir_all(&state).unwrap();
+
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        reg.bind_self_arc();
+        let mgr = reg.bots().unwrap();
+
+        let BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "AtRest Bot".to_owned(),
+                description: "structured bot".to_owned(),
+                emoji: None,
+                avatar: None,
+                agent_id: "claude".to_owned(),
+                model: Some("claude-sonnet-4-6".to_owned()),
+                effort: Some("medium".to_owned()),
+                permission_mode: Some(krill_proto::agent::Permission::Yolo),
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) else {
+            panic!("expected Bot");
+        };
+        // Seed MEMORY.md so we can verify instant turn completion heals unauthorized deletion.
+        mgr.store()
+            .update_memory(&bot.id, "- [2026-12-23] Always keep this fact\n", true)
+            .unwrap();
+
+        // 1. At-Rest open: pid == 0, ZERO spawned child processes, idempotent Home reuse.
+        let home_sid = match mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::WithCapabilities {
+                capabilities: vec![
+                    krill_proto::bots::BOTS_STRUCTURED_CAPABILITY.into(),
+                    krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY.into(),
+                ],
+                request: Box::new(BotRpcRequest::StartBotSession {
+                    bot_id: bot.id.clone(),
+                    cwd: None,
+                    prompt: None,
+                }),
+            },
+        ) {
+            BotRpcResponse::SessionStarted {
+                bot_id,
+                session_id,
+                pid,
+            } => {
+                assert_eq!(bot_id, bot.id);
+                assert_eq!(pid, 0, "AtRest start must not spawn any child process");
+                session_id
+            }
+            other => panic!("expected SessionStarted, got {other:?}"),
+        };
+        assert!(!mgr.structured().has_live_session(home_sid));
+
+        // Second Home open with reuse_home returns the exact same SessionId.
+        match mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::WithCapabilities {
+                capabilities: vec![
+                    krill_proto::bots::BOTS_STRUCTURED_CAPABILITY.into(),
+                    krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY.into(),
+                ],
+                request: Box::new(BotRpcRequest::StartBotSession {
+                    bot_id: bot.id.clone(),
+                    cwd: None,
+                    prompt: None,
+                }),
+            },
+        ) {
+            BotRpcResponse::SessionStarted {
+                session_id, pid, ..
+            } => {
+                assert_eq!(session_id, home_sid);
+                assert_eq!(pid, 0);
+            }
+            other => panic!("expected idempotent SessionStarted, got {other:?}"),
+        }
+
+        // ListBotSessions populates v0.5.20 fields accurately.
+        let BotRpcResponse::BotSessions(list) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::ListBotSessions {
+                bot_id: Some(bot.id.clone()),
+            },
+        ) else {
+            panic!("expected Sessions");
+        };
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].session_id, home_sid);
+        assert_eq!(list[0].engine_mode, BotEngineMode::Structured);
+        assert_eq!(list[0].lifecycle, BotSessionLifecycle::AtRest);
+        assert_eq!(list[0].active_agent_id.as_deref(), Some("claude"));
+        assert_eq!(list[0].staged_agent_id, None);
+        assert!(
+            !list[0].live,
+            "AtRest bot sessions have no live OS child process until woken"
+        );
+
+        // 2. Attach mock structured driver + real production event sink and deliver a prompt.
+        let driver = MockStructuredDriver::new("claude", 7701, Some("claude-uuid-1"));
+        mgr.structured().attach_driver(
+            home_sid,
+            "claude",
+            None,
+            Arc::clone(&driver) as Arc<dyn structured::StructuredDriver>,
+        );
+        let sink = mgr
+            .structured()
+            .session_event_sink(home_sid, "claude".to_owned(), None);
+        sink(structured::StructuredEvent::SessionInitialized {
+            session_id: home_sid,
+            provider: "claude".to_owned(),
+            native_id: "claude-uuid-1".to_owned(),
+            account_home: None,
+            models: Vec::new(),
+            capabilities: Vec::new(),
+        });
+
+        let BotRpcResponse::Ok = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::SendBotChatPrompt {
+                bot_id: bot.id.clone(),
+                session_id: home_sid,
+                prompt: "summarize status".to_owned(),
+            },
+        ) else {
+            panic!("expected Ok from SendBotChatPrompt");
+        };
+        assert_eq!(driver.sent_prompts.lock().unwrap().len(), 1);
+        assert_eq!(driver.sent_prompts.lock().unwrap()[0].1, "summarize status");
+
+        // StreamDelta + PermissionRequested + ContextUsage reflect immediately in GetBotChatState.
+        sink(structured::StructuredEvent::StreamDelta {
+            session_id: home_sid,
+            turn_id: "t1".to_owned(),
+            is_reasoning: true,
+            text_delta: "checking logs".to_owned(),
+        });
+        sink(structured::StructuredEvent::StreamDelta {
+            session_id: home_sid,
+            turn_id: "t1".to_owned(),
+            is_reasoning: false,
+            text_delta: "All systems ".to_owned(),
+        });
+        sink(structured::StructuredEvent::PermissionRequested {
+            session_id: home_sid,
+            req: structured::StructuredPendingPrompt {
+                request_id: "perm-1".to_owned(),
+                kind: "permission".to_owned(),
+                title: "Approve command".to_owned(),
+                text: "Run cargo test?".to_owned(),
+                tool_name: "Bash".to_owned(),
+                options: Vec::new(),
+                multi_select: false,
+            },
+        });
+        sink(structured::StructuredEvent::ContextUsage {
+            session_id: home_sid,
+            usage: structured::StructuredContextUsage {
+                input_tokens: 1000,
+                cache_creation_input_tokens: 200,
+                cache_read_input_tokens: 300,
+                output_tokens: 150,
+                context_window_tokens: 10_000,
+                model: "claude-sonnet-4-6".to_owned(),
+                captured_at_ms: now_ms(),
+            },
+        });
+
+        let BotRpcResponse::BotChatState(snap) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::GetBotChatState {
+                bot_id: bot.id.clone(),
+                session_id: home_sid,
+            },
+        ) else {
+            panic!("expected BotChatState");
+        };
+        assert_eq!(snap.engine_mode, BotEngineMode::Structured);
+        assert_eq!(snap.lifecycle, BotSessionLifecycle::Live);
+        assert!(snap.working);
+        assert_eq!(snap.streaming_reasoning, "checking logs");
+        assert_eq!(snap.streaming_text, "All systems ");
+        assert_eq!(
+            snap.pending_prompt.as_ref().map(|p| p.request_id.as_str()),
+            Some("perm-1")
+        );
+
+        // RespondBotStructuredPrompt resolves waiter & clears pending prompt.
+        let BotRpcResponse::Ok = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::RespondBotStructuredPrompt {
+                bot_id: bot.id.clone(),
+                session_id: home_sid,
+                request_id: "perm-1".to_owned(),
+                approved: true,
+                answer_text: Some("go ahead".to_owned()),
+                selected_options: vec!["allow".to_owned()],
+            },
+        ) else {
+            panic!("expected Ok from RespondBotStructuredPrompt");
+        };
+        assert_eq!(driver.prompt_responses.lock().unwrap().len(), 1);
+        assert!(mgr.structured().pending_prompt(home_sid).is_none());
+
+        // InterruptBotTurn calls driver.interrupt().
+        let BotRpcResponse::Ok = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::InterruptBotTurn {
+                bot_id: bot.id.clone(),
+                session_id: home_sid,
+            },
+        ) else {
+            panic!("expected Ok from InterruptBotTurn");
+        };
+        assert!(driver.interrupted.load(Ordering::Relaxed));
+
+        // Simulate unauthorized MEMORY.md erasure during the turn, then commit assistant item & TurnFinished.
+        fs::write(mgr.store().bot_home(&bot).join("MEMORY.md"), "").unwrap();
+        sink(structured::StructuredEvent::ItemCommitted {
+            session_id: home_sid,
+            item_key: "asst:t1".to_owned(),
+            turn_id: "t1".to_owned(),
+            item: krill_proto::agent_history::ChatItem {
+                kind: krill_proto::agent_history::ChatItemKind::Assistant,
+                text: "All systems green.".to_owned(),
+                ..krill_proto::agent_history::ChatItem::default()
+            },
+        });
+        driver.idle.store(true, Ordering::Relaxed);
+        sink(structured::StructuredEvent::TurnFinished {
+            session_id: home_sid,
+            turn_id: "t1".to_owned(),
+            is_error: false,
+            error_text: None,
+            leaf_uuid: Some("leaf-1".to_owned()),
+        });
+
+        // Instant MEMORY.md healing verified with 0 polling delay.
+        let healed_mem = mgr.store().get_memory(&bot.id).unwrap();
+        assert!(
+            healed_mem.contains("Always keep this fact"),
+            "unauthorized MEMORY.md deletion must heal immediately on structured TurnFinished: {healed_mem}"
+        );
+
+        // ChatPoll reads incrementally directly from bot-chats.db!
+        let page1 = reg.chat_poll(home_sid, 0);
+        assert!(page1.bound);
+        assert!(!page1.reset);
+        assert!(
+            page1.transcript_path.ends_with("bot-chats.db"),
+            "watch_path must point at bot-chats.db: {}",
+            page1.transcript_path
+        );
+        assert!(
+            page1.items.iter().any(|i| i.text == "summarize status"),
+            "user item must appear in SQLite ChatPoll: {:?}",
+            page1.items
+        );
+        assert!(
+            page1.items.iter().any(|i| i.text == "All systems green."),
+            "assistant item must appear in SQLite ChatPoll: {:?}",
+            page1.items
+        );
+        let page2 = reg.chat_poll(home_sid, page1.next_offset);
+        assert!(page2.items.is_empty());
+        assert_eq!(page2.next_offset, page1.next_offset);
+        assert!(!page2.reset);
+
+        mgr.shutdown();
+        drop(reg);
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn v0520_in_place_switch_handoff_zero_loss_switch_back_staged_and_clear_divider() {
+        let state = std::env::temp_dir().join(format!(
+            "krilld-v0520-switch-clear-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::remove_dir_all(&state).ok();
+        fs::create_dir_all(&state).unwrap();
+
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        reg.bind_self_arc();
+        let mgr = reg.bots().unwrap();
+
+        let BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "SwitchFlow Bot".to_owned(),
+                description: "switch & clear".to_owned(),
+                emoji: None,
+                avatar: None,
+                agent_id: "claude".to_owned(),
+                model: Some("claude-sonnet-4-6".to_owned()),
+                effort: Some("high".to_owned()),
+                permission_mode: Some(krill_proto::agent::Permission::Manual),
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) else {
+            panic!("expected Bot");
+        };
+
+        let BotRpcResponse::SessionStarted {
+            session_id: sid, ..
+        } = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::WithCapabilities {
+                capabilities: vec![
+                    krill_proto::bots::BOTS_STRUCTURED_CAPABILITY.into(),
+                    krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY.into(),
+                ],
+                request: Box::new(BotRpcRequest::StartBotSession {
+                    bot_id: bot.id.clone(),
+                    cwd: None,
+                    prompt: None,
+                }),
+            },
+        )
+        else {
+            panic!("expected SessionStarted");
+        };
+
+        // 1. Approval guard: full-access-only `pi` MUST be refused under `Permission::Manual`.
+        match mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::SwitchBotSessionAgent {
+                bot_id: bot.id.clone(),
+                session_id: sid,
+                target_agent_id: "pi".to_owned(),
+                model: None,
+                effort: None,
+                permission_mode: None,
+            },
+        ) {
+            BotRpcResponse::Error(msg) => {
+                assert!(
+                    msg.to_ascii_lowercase().contains("full access")
+                        || msg.to_ascii_lowercase().contains("pi"),
+                    "expected actionable pi approval guard message: {msg}"
+                );
+            }
+            other => panic!("expected Error refusing pi under Manual, got {other:?}"),
+        }
+
+        // Seed a Claude handle + completed Claude turn in journal.
+        let claude_drv = MockStructuredDriver::new("claude", 8101, Some("claude-orig-uuid"));
+        mgr.structured().attach_driver(
+            sid,
+            "claude",
+            None,
+            Arc::clone(&claude_drv) as Arc<dyn structured::StructuredDriver>,
+        );
+        let sink = mgr
+            .structured()
+            .session_event_sink(sid, "claude".to_owned(), None);
+        sink(structured::StructuredEvent::SessionInitialized {
+            session_id: sid,
+            provider: "claude".to_owned(),
+            native_id: "claude-orig-uuid".to_owned(),
+            account_home: None,
+            models: Vec::new(),
+            capabilities: Vec::new(),
+        });
+        let BotRpcResponse::Ok = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::SendBotChatPrompt {
+                bot_id: bot.id.clone(),
+                session_id: sid,
+                prompt: "Design the migration plan".to_owned(),
+            },
+        ) else {
+            panic!("expected Ok");
+        };
+        sink(structured::StructuredEvent::ItemCommitted {
+            session_id: sid,
+            item_key: "asst:m1".to_owned(),
+            turn_id: "m1".to_owned(),
+            item: krill_proto::agent_history::ChatItem {
+                kind: krill_proto::agent_history::ChatItemKind::Assistant,
+                text: "Step 1: create bot-chats.db".to_owned(),
+                ..krill_proto::agent_history::ChatItem::default()
+            },
+        });
+        claude_drv.idle.store(true, Ordering::Relaxed);
+        sink(structured::StructuredEvent::TurnFinished {
+            session_id: sid,
+            turn_id: "m1".to_owned(),
+            is_error: false,
+            error_text: None,
+            leaf_uuid: None,
+        });
+
+        // 2. Forward switch claude -> codex on idle Home session.
+        let BotRpcResponse::BotChatState(switched) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::SwitchBotSessionAgent {
+                bot_id: bot.id.clone(),
+                session_id: sid,
+                target_agent_id: "codex".to_owned(),
+                model: Some("gpt-5.4".to_owned()),
+                effort: Some("medium".to_owned()),
+                permission_mode: None,
+            },
+        ) else {
+            panic!("expected BotChatState");
+        };
+        assert_eq!(switched.active_agent_id, "codex");
+        assert_eq!(switched.engine_mode, BotEngineMode::Structured);
+        assert_eq!(switched.lifecycle, BotSessionLifecycle::AtRest);
+        assert!(claude_drv.shutdown_called.load(Ordering::Relaxed));
+        // Home chat switch updates BotStore.agent_id too!
+        assert_eq!(
+            mgr.store().get_bot(&bot.id).unwrap().unwrap().agent_id,
+            "codex"
+        );
+        let rec_after_fwd = mgr.journal().get_session(sid).unwrap().unwrap();
+        assert!(
+            rec_after_fwd
+                .provider_handoff
+                .as_ref()
+                .is_some_and(|h| h.context_required),
+            "forward switch must require handoff context"
+        );
+        // harness_switch divider persisted in journal.
+        let after_fwd_poll = reg.chat_poll(sid, 0);
+        assert!(
+            after_fwd_poll
+                .items
+                .iter()
+                .any(|i| i.tool_name == "krill:divider:harness_switch"),
+            "harness_switch divider missing: {:?}",
+            after_fwd_poll.items
+        );
+
+        // 3. Zero-loss switch-back claude -> codex -> claude with 0 new turns on codex restores
+        //    original Claude handle chain with `context_required == false`!
+        let BotRpcResponse::BotChatState(restored) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::SwitchBotSessionAgent {
+                bot_id: bot.id.clone(),
+                session_id: sid,
+                target_agent_id: "claude".to_owned(),
+                model: None,
+                effort: None,
+                permission_mode: None,
+            },
+        ) else {
+            panic!("expected BotChatState");
+        };
+        assert_eq!(restored.active_agent_id, "claude");
+        let rec_restored = mgr.journal().get_session(sid).unwrap().unwrap();
+        assert!(
+            rec_restored
+                .provider_handoff
+                .as_ref()
+                .is_none_or(|h| !h.context_required),
+            "zero-loss switch-back must NOT require redundant handoff: {:?}",
+            rec_restored.provider_handoff
+        );
+
+        // 4. Forward switch to codex again and dispatch a real prompt: verify handoff is prepended
+        //    ONLY to outbound wire prompt, UI shows clean user bubble, and context_required clears.
+        assert!(matches!(
+            mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::SwitchBotSessionAgent {
+                    bot_id: bot.id.clone(),
+                    session_id: sid,
+                    target_agent_id: "codex".to_owned(),
+                    model: Some("gpt-5.4".to_owned()),
+                    effort: None,
+                    permission_mode: None,
+                },
+            ),
+            BotRpcResponse::BotChatState(_)
+        ));
+        let codex_drv = MockStructuredDriver::new("codex", 8102, Some("thread-codex-1"));
+        mgr.structured().attach_driver(
+            sid,
+            "codex",
+            None,
+            Arc::clone(&codex_drv) as Arc<dyn structured::StructuredDriver>,
+        );
+        let codex_sink = mgr
+            .structured()
+            .session_event_sink(sid, "codex".to_owned(), None);
+        assert!(matches!(
+            mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::SendBotChatPrompt {
+                    bot_id: bot.id.clone(),
+                    session_id: sid,
+                    prompt: "Continue with step 2".to_owned(),
+                },
+            ),
+            BotRpcResponse::Ok
+        ));
+        let sent_to_codex = codex_drv.sent_prompts.lock().unwrap();
+        assert_eq!(sent_to_codex.len(), 1);
+        assert!(
+            sent_to_codex[0].1.contains("Design the migration plan")
+                && sent_to_codex[0].1.contains("Continue with step 2"),
+            "outbound provider prompt must prepend cross-provider handoff: {}",
+            sent_to_codex[0].1
+        );
+        drop(sent_to_codex);
+        let poll_clean = reg.chat_poll(sid, 0);
+        let last_user = poll_clean
+            .items
+            .iter()
+            .rev()
+            .find(|i| i.kind == krill_proto::agent_history::ChatItemKind::User)
+            .unwrap();
+        assert_eq!(
+            last_user.text, "Continue with step 2",
+            "UI journal must show clean user bubble without raw handoff preamble"
+        );
+        assert!(
+            mgr.journal()
+                .get_session(sid)
+                .unwrap()
+                .unwrap()
+                .provider_handoff
+                .as_ref()
+                .is_none_or(|h| !h.context_required),
+            "context_required must clear after dispatch succeeds"
+        );
+
+        // 5. Busy switch stages `StagedBotSwitch` and auto-commits on TurnFinished!
+        let BotRpcResponse::BotChatState(staged_snap) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::SwitchBotSessionAgent {
+                bot_id: bot.id.clone(),
+                session_id: sid,
+                target_agent_id: "claude".to_owned(),
+                model: Some("claude-opus-4-6".to_owned()),
+                effort: Some("high".to_owned()),
+                permission_mode: None,
+            },
+        ) else {
+            panic!("expected BotChatState");
+        };
+        assert_eq!(staged_snap.active_agent_id, "codex");
+        assert_eq!(
+            staged_snap
+                .staged_switch
+                .as_ref()
+                .map(|s| s.agent_id.as_str()),
+            Some("claude")
+        );
+        let BotRpcResponse::BotSessions(list_staged) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::ListBotSessions {
+                bot_id: Some(bot.id.clone()),
+            },
+        ) else {
+            panic!("expected Sessions");
+        };
+        assert_eq!(list_staged[0].staged_agent_id.as_deref(), Some("claude"));
+
+        codex_drv.idle.store(true, Ordering::Relaxed);
+        codex_sink(structured::StructuredEvent::TurnFinished {
+            session_id: sid,
+            turn_id: "c1".to_owned(),
+            is_error: false,
+            error_text: None,
+            leaf_uuid: None,
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if let Ok(Some(rec)) = mgr.journal().get_session(sid)
+                && rec.provider == "claude"
+                && rec.staged_switch.is_none()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let committed = mgr.journal().get_session(sid).unwrap().unwrap();
+        assert_eq!(
+            committed.provider, "claude",
+            "staged switch must auto-commit after turn ends"
+        );
+        assert_eq!(committed.model.as_deref(), Some("claude-opus-4-6"));
+        assert!(committed.staged_switch.is_none());
+
+        // 6. ClearBotChat: bumps runtime_fence, appends context_clear divider, keeps history, stays AtRest.
+        let fence_before = committed.runtime_fence;
+        let BotRpcResponse::BotChatState(cleared) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::ClearBotChat {
+                bot_id: bot.id.clone(),
+                session_id: sid,
+            },
+        ) else {
+            panic!("expected BotChatState");
+        };
+        assert_eq!(cleared.lifecycle, BotSessionLifecycle::AtRest);
+        assert!(cleared.runtime_fence > fence_before);
+        let after_clear = reg.chat_poll(sid, 0);
+        assert!(
+            after_clear
+                .items
+                .iter()
+                .any(|i| i.tool_name == "krill:divider:context_clear"),
+            "context_clear divider missing: {:?}",
+            after_clear.items
+        );
+        assert!(
+            after_clear
+                .items
+                .iter()
+                .any(|i| i.text == "Design the migration plan"),
+            "prior history must remain visible above context_clear divider"
+        );
+
+        mgr.shutdown();
+        drop(reg);
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn v0520_bidirectional_sync_update_bot_idle_eviction_and_boot_recovery() {
+        let state = std::env::temp_dir().join(format!(
+            "krilld-v0520-sync-evict-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::remove_dir_all(&state).ok();
+        fs::create_dir_all(&state).unwrap();
+
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        reg.bind_self_arc();
+        let mgr = reg.bots().unwrap();
+
+        // Exercise binary override setter/clearer on all platforms.
+        mgr.set_structured_binary_override_for_test("claude", Some(PathBuf::from("/nonexistent")));
+        mgr.set_structured_binary_override_for_test("claude", None);
+
+        let BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "Sync Bot".to_owned(),
+                description: "sync test".to_owned(),
+                emoji: None,
+                avatar: None,
+                agent_id: "claude".to_owned(),
+                model: Some("claude-sonnet-4-6".to_owned()),
+                effort: Some("medium".to_owned()),
+                permission_mode: Some(krill_proto::agent::Permission::Yolo),
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) else {
+            panic!("expected Bot");
+        };
+
+        // Open Home + 1 sibling side chat, both AtRest.
+        let BotRpcResponse::SessionStarted {
+            session_id: home_sid,
+            ..
+        } = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::WithCapabilities {
+                capabilities: vec![
+                    krill_proto::bots::BOTS_STRUCTURED_CAPABILITY.into(),
+                    krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY.into(),
+                ],
+                request: Box::new(BotRpcRequest::StartBotSession {
+                    bot_id: bot.id.clone(),
+                    cwd: None,
+                    prompt: None,
+                }),
+            },
+        )
+        else {
+            panic!("expected Home SessionStarted");
+        };
+        let BotRpcResponse::SessionStarted {
+            session_id: side_sid,
+            ..
+        } = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::WithCapabilities {
+                capabilities: vec![krill_proto::bots::BOTS_STRUCTURED_CAPABILITY.into()],
+                request: Box::new(BotRpcRequest::StartBotSession {
+                    bot_id: bot.id.clone(),
+                    cwd: None,
+                    prompt: None,
+                }),
+            },
+        )
+        else {
+            panic!("expected Side SessionStarted");
+        };
+        assert_ne!(home_sid, side_sid);
+
+        // Attach live idle driver on home_sid while side_sid stays AtRest.
+        let drv = MockStructuredDriver::new("claude", 9201, Some("claude-sync-1"));
+        mgr.structured().attach_driver(
+            home_sid,
+            "claude",
+            None,
+            Arc::clone(&drv) as Arc<dyn structured::StructuredDriver>,
+        );
+        mgr.journal()
+            .update_session_lifecycle(
+                home_sid,
+                Some(BotEngineMode::Structured),
+                BotSessionLifecycle::Live,
+                FieldPatch::Unchanged,
+                now_ms(),
+            )
+            .unwrap();
+
+        // 1. UpdateBot(model, effort, permission_mode) pushes live RPC to idle home_sid AND bulk-updates AtRest side_sid!
+        let BotRpcResponse::Bot(_) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::UpdateBot(Box::new(UpdateBotParams {
+                bot_id: bot.id.clone(),
+                name: None,
+                description: None,
+                emoji: FieldPatch::Unchanged,
+                avatar: FieldPatch::Unchanged,
+                agent_id: None,
+                model: FieldPatch::Set("claude-opus-4-6".to_owned()),
+                effort: FieldPatch::Set("high".to_owned()),
+                permission_mode: Some(krill_proto::agent::Permission::Manual),
+                workspace: FieldPatch::Unchanged,
+                paused: None,
+                first_run_completed: None,
+                notifications: None,
+                schedules: None,
+                look_around: None,
+                memory_tidy: None,
+                mcp_tools: None,
+            })),
+        ) else {
+            panic!("expected Bot");
+        };
+        assert_eq!(
+            drv.set_models.lock().unwrap().as_slice(),
+            &["claude-opus-4-6"]
+        );
+        assert_eq!(drv.set_efforts.lock().unwrap().as_slice(), &["high"]);
+        assert_eq!(
+            drv.set_perms.lock().unwrap().as_slice(),
+            &[krill_proto::agent::Permission::Manual]
+        );
+        assert!(
+            !drv.shutdown_called.load(Ordering::Relaxed),
+            "model/effort/permission sync must NOT restart live structured driver"
+        );
+        let side_rec = mgr.journal().get_session(side_sid).unwrap().unwrap();
+        assert_eq!(side_rec.model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(side_rec.effort.as_deref(), Some("high"));
+        assert_eq!(
+            side_rec.permission_mode,
+            Some(krill_proto::agent::Permission::Manual)
+        );
+
+        // 2. keep_session_picks_on_bot updates BotStore + sibling AtRest when provider matches,
+        //    and does NOT clobber BotStore when provider differs.
+        sync::keep_session_picks_on_bot(
+            mgr,
+            &bot.id,
+            home_sid,
+            "claude",
+            &FieldPatch::Set("claude-haiku-4-5".to_owned()),
+            &FieldPatch::Set("low".to_owned()),
+            None,
+            now_ms(),
+        );
+        let updated_bot = mgr.store().get_bot(&bot.id).unwrap().unwrap();
+        assert_eq!(updated_bot.model.as_deref(), Some("claude-haiku-4-5"));
+        assert_eq!(updated_bot.effort.as_deref(), Some("low"));
+        assert_eq!(
+            mgr.journal()
+                .get_session(side_sid)
+                .unwrap()
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("claude-haiku-4-5")
+        );
+        sync::keep_session_picks_on_bot(
+            mgr,
+            &bot.id,
+            side_sid,
+            "codex",
+            &FieldPatch::Set("gpt-5.4".to_owned()),
+            &FieldPatch::Set("high".to_owned()),
+            None,
+            now_ms(),
+        );
+        assert_eq!(
+            mgr.store()
+                .get_bot(&bot.id)
+                .unwrap()
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("claude-haiku-4-5"),
+            "different-provider session pick must NEVER clobber BotStore"
+        );
+
+        // 3. Idle eviction: Never skips; busy skips; idle (`Duration::ZERO`) evicts back to AtRest retaining journal!
+        mgr.set_idle_stop_override_for_test(IdleStopTestOverride::Never);
+        assert!(
+            mgr.maybe_evict_idle_structured_sessions(now_ms())
+                .is_empty()
+        );
+        drv.idle.store(false, Ordering::Relaxed);
+        mgr.set_idle_stop_override_for_test(IdleStopTestOverride::After(Duration::ZERO));
+        assert!(
+            mgr.maybe_evict_idle_structured_sessions(now_ms())
+                .is_empty()
+        );
+        drv.idle.store(true, Ordering::Relaxed);
+        let evicted = mgr.maybe_evict_idle_structured_sessions(now_ms());
+        assert_eq!(evicted, vec![home_sid]);
+        assert!(drv.shutdown_called.load(Ordering::Relaxed));
+        assert_eq!(
+            mgr.journal()
+                .get_session(home_sid)
+                .unwrap()
+                .unwrap()
+                .lifecycle,
+            BotSessionLifecycle::AtRest
+        );
+
+        // 4. UpdateBot(agent_id) on journal-backed sessions NEVER nukes history!
+        mgr.journal()
+            .append_item(
+                home_sid,
+                &journal::JournalItemInput {
+                    item_key: "hist:1".to_owned(),
+                    turn_id: "h1".to_owned(),
+                    fence: 1,
+                    kind: journal::JournalItemKind::User,
+                    text: "keep this history".to_owned(),
+                    title: String::new(),
+                    tool_name: String::new(),
+                    tool_id: String::new(),
+                    file_path: String::new(),
+                    is_error: false,
+                    multi_select: false,
+                    options: Vec::new(),
+                    meta_json: "{}".to_owned(),
+                },
+                now_ms(),
+            )
+            .unwrap();
+        let BotRpcResponse::Bot(switched_bot) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::UpdateBot(Box::new(UpdateBotParams {
+                bot_id: bot.id.clone(),
+                name: None,
+                description: None,
+                emoji: FieldPatch::Unchanged,
+                avatar: FieldPatch::Unchanged,
+                agent_id: Some("codex".to_owned()),
+                model: FieldPatch::Unchanged,
+                effort: FieldPatch::Unchanged,
+                permission_mode: None,
+                workspace: FieldPatch::Unchanged,
+                paused: None,
+                first_run_completed: None,
+                notifications: None,
+                schedules: None,
+                look_around: None,
+                memory_tidy: None,
+                mcp_tools: None,
+            })),
+        ) else {
+            panic!("expected Bot");
+        };
+        assert_eq!(switched_bot.agent_id, "codex");
+        let after_agent_update = mgr.journal().get_session(home_sid).unwrap().unwrap();
+        assert_eq!(after_agent_update.provider, "codex");
+        assert!(
+            reg.chat_poll(home_sid, 0)
+                .items
+                .iter()
+                .any(|i| i.text == "keep this history"),
+            "UpdateBot(agent_id) must NEVER nuke journal chat history"
+        );
+
+        // 5. Boot recovery: mark ambiguous `dispatching` submissions failed on boot.
+        mgr.journal()
+            .create_submission(
+                "boot-ambig-1",
+                home_sid,
+                after_agent_update.runtime_fence,
+                "in-flight before crash",
+                now_ms(),
+            )
+            .unwrap();
+        mgr.journal()
+            .mark_dispatching("boot-ambig-1", now_ms())
+            .unwrap();
+        assert!(mgr.journal().has_active_submissions(home_sid).unwrap());
+        let recovered = mgr
+            .journal()
+            .fail_ambiguous_dispatching_on_boot("daemon restarted", now_ms())
+            .unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert!(!mgr.journal().has_active_submissions(home_sid).unwrap());
+
+        mgr.shutdown();
+        drop(reg);
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v0520_real_fake_claude_stdio_lazy_wake_and_holder_pty_takeover_same_session_id() {
+        use crate::holder::{Holder, link::Link};
+        use crate::os::{AsFd as _, OwnedFd};
+        use krill_proto::holder::{FromHolder, ToHolder, VERSION};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixStream;
+
+        let state = std::env::temp_dir().join(format!(
+            "krilld-v0520-stdio-takeover-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::remove_dir_all(&state).ok();
+        fs::create_dir_all(&state).unwrap();
+
+        // Create a real executable fake `claude` binary speaking stream-json NDJSON over stdio
+        // (named `claude` so `executable_id` matches `"claude"` for PTY takeover `--resume`).
+        let fake_claude = state.join("claude");
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+
+if "--version" in sys.argv[1:]:
+    sys.stdout.write("2.1.299 (Claude Code)\n")
+    sys.stdout.flush()
+    sys.exit(0)
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mtype = msg.get("type")
+    if mtype == "control_request":
+        req_id = msg.get("request_id", "r1")
+        subtype = msg.get("request", {}).get("subtype", "")
+        if subtype == "initialize":
+            resp = {
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": req_id,
+                    "response": {
+                        "session_id": "11111111-2222-4333-8444-555555555555",
+                        "capabilities": ["set_model", "apply_flag_settings", "interrupt"],
+                        "models": [{"value": "claude-sonnet-4-6", "displayName": "Claude Sonnet 4.6", "supportsEffort": True, "supportedEffortLevels": ["low", "medium", "high"]}]
+                    }
+                }
+            }
+        else:
+            resp = {
+                "type": "control_response",
+                "response": {"subtype": "success", "request_id": req_id, "response": {"ok": True}}
+            }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif mtype == "user":
+        sys.stdout.write(json.dumps({
+            "type": "assistant",
+            "message": {"id": "msg-real-1", "content": [{"type": "text", "text": "Hello from real fake-claude stdio!"}]}
+        }) + "\n")
+        sys.stdout.write(json.dumps({
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "session_id": "11111111-2222-4333-8444-555555555555"
+        }) + "\n")
+        sys.stdout.flush()
+"#;
+        fs::write(&fake_claude, script).unwrap();
+        let mut perms = fs::metadata(&fake_claude).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_claude, perms).unwrap();
+
+        let escaped_claude = fake_claude
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        fs::write(
+            state.join("agents.toml"),
+            format!("[agent.claude]\nname = \"Claude Code\"\nlaunch = [\"{escaped_claude}\"]\n"),
+        )
+        .unwrap();
+
+        let (daemon_sock, holder_sock) = UnixStream::pair().unwrap();
+        let mut holder_link = Link::new(OwnedFd::from(holder_sock));
+        for msg in [
+            FromHolder::Hello {
+                version: VERSION,
+                holder_pid: 1,
+                inbox: false,
+            },
+            FromHolder::Ready,
+        ] {
+            holder_link.send(&msg.encode().unwrap(), &[]).unwrap();
+        }
+        let (holder, link_for_reader, kept, _) =
+            Holder::connect(OwnedFd::from(daemon_sock)).unwrap();
+
+        let reg = Arc::new(Registry::new(Some((holder, kept)), Some(&state)));
+        reg.bind_self_arc();
+        let reg_reader = Arc::clone(&reg);
+        let reader_worker = std::thread::spawn(move || {
+            reg_reader.run_holder(link_for_reader);
+        });
+        let mgr = reg.bots().unwrap();
+        mgr.set_structured_binary_override_for_test("claude", Some(fake_claude.clone()));
+
+        let BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "Stdio Bot".to_owned(),
+                description: "real fake claude".to_owned(),
+                emoji: None,
+                avatar: None,
+                agent_id: "claude".to_owned(),
+                model: Some("claude-sonnet-4-6".to_owned()),
+                effort: None,
+                permission_mode: Some(krill_proto::agent::Permission::Yolo),
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) else {
+            panic!("expected Bot");
+        };
+
+        // 1. Open AtRest (pid == 0), then lazily wake real fake-claude child via prompt.
+        let BotRpcResponse::SessionStarted {
+            session_id: sid,
+            pid: start_pid,
+            ..
+        } = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::WithCapabilities {
+                capabilities: vec![
+                    krill_proto::bots::BOTS_STRUCTURED_CAPABILITY.into(),
+                    krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY.into(),
+                ],
+                request: Box::new(BotRpcRequest::StartBotSession {
+                    bot_id: bot.id.clone(),
+                    cwd: None,
+                    prompt: None,
+                }),
+            },
+        )
+        else {
+            panic!("expected SessionStarted");
+        };
+        assert_eq!(start_pid, 0);
+
+        let BotRpcResponse::Ok = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::SendBotChatPrompt {
+                bot_id: bot.id.clone(),
+                session_id: sid,
+                prompt: "ping fake claude".to_owned(),
+            },
+        ) else {
+            panic!("expected Ok from SendBotChatPrompt");
+        };
+
+        // Wait for real stdio reply to land in bot-chats.db and serve through ChatPoll.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_reply = false;
+        while std::time::Instant::now() < deadline {
+            let snap = reg.chat_poll(sid, 0);
+            if snap
+                .items
+                .iter()
+                .any(|i| i.text.contains("Hello from real fake-claude stdio!"))
+                && !mgr.runtime().turn_running(sid)
+            {
+                saw_reply = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            saw_reply,
+            "expected real fake-claude stdio reply in bot-chats.db"
+        );
+
+        // Seed the Claude JSONL transcript in an isolated test `account_home` so
+        // `probe_claude_transcript` confirms the native session exists on disk and selects
+        // `--resume <uuid>` without writing into the real user `$HOME/.claude/projects/`.
+        let fake_claude_home = state.join("claude-home");
+        let claude_proj = fake_claude_home.join("projects").join("fake-bot-proj");
+        fs::create_dir_all(&claude_proj).unwrap();
+        fs::write(
+            claude_proj.join("11111111-2222-4333-8444-555555555555.jsonl"),
+            "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Hello\"}]}}\n",
+        )
+        .unwrap();
+        mgr.journal()
+            .update_session_options(
+                sid,
+                FieldPatch::Unchanged,
+                FieldPatch::Unchanged,
+                None,
+                FieldPatch::Set(fake_claude_home.to_string_lossy().into_owned()),
+                now_ms(),
+            )
+            .unwrap();
+
+        // 2. TakeoverBotTerminal reuses the EXACT SAME SessionId and passes `--resume <uuid>`.
+        let spawned = Arc::new(Mutex::new(None::<(SessionId, Vec<String>)>));
+        let spawned_srv = Arc::clone(&spawned);
+        let holder_srv = std::thread::spawn(move || {
+            while let Some(pkt) = holder_link.recv().unwrap() {
+                let msg = ToHolder::decode(pkt.frame()).unwrap();
+                match msg {
+                    ToHolder::Spawn { req, id, argv, .. } => {
+                        let args: Vec<String> = argv
+                            .into_iter()
+                            .map(|a| String::from_utf8_lossy(&a).into_owned())
+                            .collect();
+                        *spawned_srv.lock().unwrap() = Some((id, args));
+                        let (master, _peer) = UnixStream::pair().unwrap();
+                        let master_fd = OwnedFd::from(master);
+                        holder_link
+                            .send(
+                                &FromHolder::Spawned { req, id, pid: 6123 }.encode().unwrap(),
+                                &[master_fd.as_fd()],
+                            )
+                            .unwrap();
+                        break;
+                    }
+                    ToHolder::Terminate { req, .. }
+                    | ToHolder::Release { req, .. }
+                    | ToHolder::Kill { req, .. } => {
+                        holder_link
+                            .send(&FromHolder::Done { req }.encode().unwrap(), &[])
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let takeover_resp = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::TakeoverBotTerminal {
+                bot_id: bot.id.clone(),
+                session_id: sid,
+                force: false,
+            },
+        );
+        let BotRpcResponse::SessionStarted {
+            session_id: takeover_sid,
+            pid: takeover_pid,
+            ..
+        } = takeover_resp
+        else {
+            panic!("expected SessionStarted from TakeoverBotTerminal, got {takeover_resp:?}");
+        };
+        holder_srv.join().unwrap();
+
+        assert_eq!(
+            takeover_sid, sid,
+            "TakeoverBotTerminal MUST reuse the exact same SessionId"
+        );
+        assert_eq!(takeover_pid, 6123);
+        let (spawned_id, spawned_argv) = spawned.lock().unwrap().clone().expect("holder Spawn");
+        assert_eq!(spawned_id, sid);
+        let joined = spawned_argv.join(" ");
+        assert!(
+            joined.contains("--resume") && joined.contains("11111111-2222-4333-8444-555555555555"),
+            "takeover PTY spawn must pass --resume <native_uuid>: {joined}"
+        );
+        let after_takeover = mgr.journal().get_session(sid).unwrap().unwrap();
+        assert_eq!(after_takeover.lifecycle, BotSessionLifecycle::PtyTakeover);
+        assert_eq!(after_takeover.engine_mode, BotEngineMode::Pty);
+        assert!(!mgr.structured().has_live_session(sid));
+
+        mgr.shutdown();
+        drop(reg);
+        reader_worker.join().ok();
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn web_push_triggers_for_bot_needs_reply_permission_and_access() {
+        use crate::mobile::push::test_support::{
+            decrypt_aes128gcm_for_test, generate_test_subscriber_keys, spawn_mock_push_server,
+        };
+        use crate::mobile::push::{PushCategory, PushNotification, WebPushService};
+
+        let state = std::env::temp_dir().join(format!(
+            "krilld-bot-web-push-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::remove_dir_all(&state).ok();
+        fs::create_dir_all(&state).unwrap();
+
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        reg.bind_self_arc();
+        let push_svc = Arc::new(WebPushService::new_for_test(Some(&state), true));
+        reg.init_web_push_for_test(Arc::clone(&push_svc));
+        let mgr = reg.bots().unwrap();
+
+        let BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "Deploy Bot".to_owned(),
+                description: "push test bot".to_owned(),
+                emoji: None,
+                avatar: None,
+                agent_id: "claude".to_owned(),
+                model: Some("claude-sonnet-4-6".to_owned()),
+                effort: None,
+                permission_mode: Some(krill_proto::agent::Permission::Manual),
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) else {
+            panic!("CreateBot failed");
+        };
+
+        // Helper to subscribe a fresh single-shot subscriber keypair to a 1-request mock server
+        // and verify full RFC 8291 decryption + Urgency header.
+        let run_one_trigger = |dev: &str, trigger: &dyn Fn()| -> (PushNotification, String) {
+            let (ua_priv, ua_pub, auth_secret, sub_keys) = generate_test_subscriber_keys();
+            let (base_url, captured, server) = spawn_mock_push_server(vec![201]);
+            push_svc
+                .subscribe(dev, &format!("{base_url}/push/{dev}"), &sub_keys, None)
+                .unwrap();
+            trigger();
+            server.join().unwrap();
+            push_svc.unsubscribe(dev, None).unwrap();
+            let reqs = captured.lock().unwrap().clone();
+            assert_eq!(reqs.len(), 1, "expected 1 push for {dev}");
+            let urgency = reqs[0].headers.get("urgency").cloned().unwrap_or_default();
+            let plain = decrypt_aes128gcm_for_test(&reqs[0].body, ua_priv, &ua_pub, &auth_secret);
+            let parsed: PushNotification = serde_json::from_slice(&plain).unwrap();
+            (parsed, urgency)
+        };
+
+        // 1. Bot Item entering `NeedsYou` -> `bot_needs` (Urgency: high) with `#/bots/<bot>/item/<uid>`.
+        let created_uid = Mutex::new(String::new());
+        let (needs_push, needs_urgency) = run_one_trigger("dev-needs", &|| {
+            let BotRpcResponse::Item(item) = mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::CreateItem(Box::new(CreateBotItemParams {
+                    bot_id: bot.id.clone(),
+                    title: "Production rollout".to_owned(),
+                    description: Some("Approve v0.5.21 tag?".to_owned()),
+                    done_means: None,
+                    status: Some(BotItemStatus::NeedsYou),
+                    links: Vec::new(),
+                    waiting_reason: Some("Need sign-off before deploy".to_owned()),
+                })),
+            ) else {
+                panic!("CreateItem failed");
+            };
+            *created_uid.lock().unwrap() = item.uid;
+        });
+        let item_uid = created_uid.lock().unwrap().clone();
+        assert_eq!(needs_urgency, "high");
+        assert_eq!(needs_push.category, PushCategory::BotNeeds);
+        assert_eq!(needs_push.title, "Deploy Bot");
+        assert!(needs_push.body.contains("Production rollout"));
+        assert_eq!(
+            needs_push.hash,
+            format!("#/bots/{}/item/{item_uid}", bot.id.as_str())
+        );
+        assert_eq!(needs_push.bot_id.as_deref(), Some(bot.id.as_str()));
+        assert_eq!(needs_push.item_uid.as_deref(), Some(item_uid.as_str()));
+
+        // Start an AtRest structured bot chat session so we can drive PermissionRequested & TurnFinished.
+        let BotRpcResponse::SessionStarted {
+            session_id: sid, ..
+        } = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::WithCapabilities {
+                capabilities: vec![
+                    krill_proto::bots::BOTS_STRUCTURED_CAPABILITY.into(),
+                    krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY.into(),
+                ],
+                request: Box::new(BotRpcRequest::StartBotSession {
+                    bot_id: bot.id.clone(),
+                    cwd: None,
+                    prompt: None,
+                }),
+            },
+        )
+        else {
+            panic!("StartBotSession failed");
+        };
+        let sink = mgr
+            .structured()
+            .session_event_sink(sid, "claude".to_owned(), None);
+
+        // 2. Bot Structured PermissionRequested -> `bot_permission` (Urgency: high).
+        let (perm_push, perm_urgency) = run_one_trigger("dev-perm", &|| {
+            sink(structured::StructuredEvent::PermissionRequested {
+                session_id: sid,
+                req: structured::StructuredPendingPrompt {
+                    request_id: "perm-push-1".to_owned(),
+                    kind: "permission".to_owned(),
+                    title: "Run deploy script".to_owned(),
+                    text: "cargo release --execute".to_owned(),
+                    tool_name: "Bash".to_owned(),
+                    options: Vec::new(),
+                    multi_select: false,
+                },
+            });
+        });
+        assert_eq!(perm_urgency, "high");
+        assert_eq!(perm_push.category, PushCategory::BotPermission);
+        assert_eq!(perm_push.title, "Deploy Bot");
+        assert!(perm_push.body.contains("Run deploy script"));
+        assert_eq!(
+            perm_push.hash,
+            format!("#/bots/{}/chat/{}", bot.id.as_str(), sid.0)
+        );
+        assert_eq!(perm_push.session_id, Some(sid.0));
+
+        // 3. Quiet turn (`[[KRILL_QUIET]]`) and synthetic divider (`krill:divider:*`) must NOT push;
+        //    real long UTF-8 assistant reply pushes `bot_reply` with 120-char UTF-8-safe preview!
+        let (reply_push, reply_urgency) = run_one_trigger("dev-reply", &|| {
+            // Divider + quiet reply turn -> must be skipped.
+            sink(structured::StructuredEvent::ItemCommitted {
+                session_id: sid,
+                item_key: "div-1".to_owned(),
+                turn_id: "t0".to_owned(),
+                item: krill_proto::agent_history::ChatItem {
+                    kind: krill_proto::agent_history::ChatItemKind::Assistant,
+                    text: "krill:divider:context_clear".to_owned(),
+                    tool_name: "krill:divider:context_clear".to_owned(),
+                    ..Default::default()
+                },
+            });
+            sink(structured::StructuredEvent::ItemCommitted {
+                session_id: sid,
+                item_key: "quiet-1".to_owned(),
+                turn_id: "t0".to_owned(),
+                item: krill_proto::agent_history::ChatItem {
+                    kind: krill_proto::agent_history::ChatItemKind::Assistant,
+                    text: "All quiet.\n[[KRILL_QUIET]]".to_owned(),
+                    ..Default::default()
+                },
+            });
+            sink(structured::StructuredEvent::TurnFinished {
+                session_id: sid,
+                turn_id: "t0".to_owned(),
+                is_error: false,
+                error_text: None,
+                leaf_uuid: None,
+            });
+
+            // Real multi-byte UTF-8 reply (> 120 chars) -> triggers `bot_reply`.
+            let long_korean = format!("배포 점검 완료: {}", "안전하게 통과했습니다 ".repeat(15));
+            sink(structured::StructuredEvent::ItemCommitted {
+                session_id: sid,
+                item_key: "reply-1".to_owned(),
+                turn_id: "t1".to_owned(),
+                item: krill_proto::agent_history::ChatItem {
+                    kind: krill_proto::agent_history::ChatItemKind::Assistant,
+                    text: long_korean,
+                    ..Default::default()
+                },
+            });
+            sink(structured::StructuredEvent::TurnFinished {
+                session_id: sid,
+                turn_id: "t1".to_owned(),
+                is_error: false,
+                error_text: None,
+                leaf_uuid: None,
+            });
+        });
+        assert_eq!(reply_urgency, "normal");
+        assert_eq!(reply_push.category, PushCategory::BotReply);
+        assert_eq!(reply_push.title, "Deploy Bot");
+        assert!(reply_push.body.starts_with("배포 점검 완료:"));
+        assert!(reply_push.body.ends_with('…'));
+        assert!(reply_push.body.chars().count() <= 121);
+        assert_eq!(
+            reply_push.hash,
+            format!("#/bots/{}/chat/{}", bot.id.as_str(), sid.0)
+        );
+        assert_eq!(reply_push.session_id, Some(sid.0));
+
+        // 4. New pending Bot Access Request triggers `bot_access` with `#/bots/<bot_id>`.
+        let bridge = DaemonConnectorBridge {
+            registry: Arc::downgrade(&reg),
+            manager: Arc::downgrade(mgr),
+        };
+        let (access_push, access_urgency) = run_one_trigger("dev-access", &|| {
+            let decision = bridge
+                .check_or_request_access_with_workspace(
+                    &bot.id,
+                    ExternalSource::Telegram,
+                    None,
+                    "tg-999",
+                    "Alice",
+                    "chat-42",
+                )
+                .unwrap();
+            assert!(matches!(decision, AccessDecision::Pending(_)));
+        });
+        assert_eq!(access_urgency, "normal");
+        assert_eq!(access_push.category, PushCategory::BotAccess);
+        assert_eq!(access_push.title, "Deploy Bot");
+        assert!(access_push.body.contains("Alice"));
+        assert!(access_push.body.contains("Telegram"));
+        assert_eq!(access_push.hash, format!("#/bots/{}", bot.id.as_str()));
+
+        push_svc.shutdown();
+        mgr.shutdown();
+        drop(reg);
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn v0522_daemon_core_structured_lifecycle_routing_and_recovery_regressions() {
+        let state = temp_state("v0522-daemon-core");
+        fs::create_dir_all(&state).unwrap();
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        reg.bind_self_arc();
+        let mgr = reg.bots().unwrap();
+
+        let BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "Alpha Bot".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: "Structured bot".to_owned(),
+                emoji: None,
+                avatar: None,
+                model: Some("claude-sonnet-4-6".to_owned()),
+                effort: Some("high".to_owned()),
+                permission_mode: Some(krill_proto::agent::Permission::Manual),
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) else {
+            panic!("expected Bot");
+        };
+
+        // 1. Create AtRest Home + secondary Chat sessions.
+        let home_sid = mgr
+            .create_at_rest_bot_session(
+                &reg,
+                &bot,
+                None,
+                BotSessionKind::Home,
+                None,
+                None,
+                now_ms(),
+            )
+            .unwrap();
+        let side_sid = mgr
+            .create_at_rest_bot_session(
+                &reg,
+                &bot,
+                None,
+                BotSessionKind::Chat,
+                None,
+                None,
+                now_ms(),
+            )
+            .unwrap();
+
+        // 2. `#103-#11`: `SessionInitialized` emitted BEFORE `attach_driver` preserves isolated
+        //    `account_home` so zero-loss switch-back succeeds!
+        let acct_dir = state.join("claude-acct-iso");
+        fs::create_dir_all(&acct_dir).unwrap();
+        let acct_str = acct_dir.to_string_lossy().into_owned();
+        mgr.journal()
+            .update_session_options(
+                home_sid,
+                FieldPatch::Unchanged,
+                FieldPatch::Unchanged,
+                None,
+                FieldPatch::Set(acct_str.clone()),
+                now_ms(),
+            )
+            .unwrap();
+        let pre_attach_sink = mgr.structured().session_event_sink(
+            home_sid,
+            "claude".to_owned(),
+            Some(acct_dir.clone()),
+        );
+        pre_attach_sink(structured::StructuredEvent::SessionInitialized {
+            session_id: home_sid,
+            provider: "claude".to_owned(),
+            native_id: "claude-iso-1".to_owned(),
+            account_home: Some(acct_dir.clone()),
+            models: Vec::new(),
+            capabilities: Vec::new(),
+        });
+        let rec_iso = mgr.journal().get_session(home_sid).unwrap().unwrap();
+        assert_eq!(
+            rec_iso
+                .provider_handles
+                .last()
+                .and_then(|h| h.account_home.as_deref()),
+            Some(acct_str.as_str()),
+            "SessionInitialized before attach_driver must persist account_home"
+        );
+
+        // Attach mock drivers for Home and Side chat.
+        let home_drv = MockStructuredDriver::new("claude", 9101, Some("claude-iso-1"));
+        mgr.structured().attach_driver(
+            home_sid,
+            "claude",
+            Some(acct_dir),
+            Arc::clone(&home_drv) as _,
+        );
+        let side_drv = MockStructuredDriver::new("claude", 9102, Some("claude-side-1"));
+        mgr.structured()
+            .attach_driver(side_sid, "claude", None, Arc::clone(&side_drv) as _);
+
+        // 3. `#103-#5`: `open_specific_bot_session_in` handles AtRest/Structured Home & secondary Chat.
+        assert_eq!(
+            mgr.open_specific_bot_session_in(&reg, &bot.id, home_sid, None)
+                .unwrap(),
+            (home_sid, 9101)
+        );
+        assert_eq!(
+            mgr.open_specific_bot_session_in(&reg, &bot.id, side_sid, None)
+                .unwrap(),
+            (side_sid, 9102)
+        );
+        let (opened_side, opened_pid) = mgr
+            .open_specific_bot_session_in(&reg, &bot.id, side_sid, Some("hello secondary"))
+            .unwrap();
+        assert_eq!((opened_side, opened_pid), (side_sid, 9102));
+        assert_eq!(side_drv.sent_prompts.lock().unwrap().len(), 1);
+        side_drv.idle.store(true, Ordering::Relaxed);
+        mgr.structured()
+            .session_event_sink(side_sid, "claude".to_owned(), None)(
+            structured::StructuredEvent::TurnFinished {
+                session_id: side_sid,
+                turn_id: "t-side-1".to_owned(),
+                is_error: false,
+                error_text: None,
+                leaf_uuid: None,
+            },
+        );
+
+        // 4. `#103-#14`: `send_bot_mail_from_session` wakes structured Home (no duplicate PTY)
+        //    and `wake_bot_for_item_answer` delivers directly into structured secondary Chat!
+        mgr.send_bot_mail_from_session(
+            &reg,
+            None,
+            "owner",
+            bot.slug.as_str(),
+            "Deploy check",
+            "Please verify",
+            None,
+        )
+        .unwrap();
+        assert_eq!(home_drv.sent_prompts.lock().unwrap().len(), 1);
+        assert!(
+            home_drv.sent_prompts.lock().unwrap()[0]
+                .1
+                .contains("Deploy check")
+        );
+        home_drv.idle.store(true, Ordering::Relaxed);
+        mgr.structured()
+            .session_event_sink(home_sid, "claude".to_owned(), None)(
+            structured::StructuredEvent::TurnFinished {
+                session_id: home_sid,
+                turn_id: "t-mail-1".to_owned(),
+                is_error: false,
+                error_text: None,
+                leaf_uuid: None,
+            },
+        );
+
+        let BotRpcResponse::Item(created_item) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateItem(Box::new(CreateBotItemParams {
+                bot_id: bot.id.clone(),
+                title: "Approve release".to_owned(),
+                description: Some("Ship v0.5.22?".to_owned()),
+                done_means: None,
+                status: Some(BotItemStatus::NeedsYou),
+                links: Vec::new(),
+                waiting_reason: None,
+            })),
+        ) else {
+            panic!("expected Item");
+        };
+        let item_outcome = items::AnswerItemOutcome {
+            item: *created_item,
+            origin_session_id: Some(side_sid),
+            answer_summary: "Ship it".to_owned(),
+            should_wake_bot: true,
+        };
+        mgr.wake_bot_for_item_answer(&reg, &item_outcome, now_ms())
+            .unwrap();
+        assert_eq!(
+            side_drv.sent_prompts.lock().unwrap().len(),
+            2,
+            "item answer must route directly to structured secondary Chat, not Home"
+        );
+        assert!(
+            side_drv.sent_prompts.lock().unwrap()[1]
+                .1
+                .contains("Ship it")
+        );
+        side_drv.idle.store(true, Ordering::Relaxed);
+        mgr.structured()
+            .session_event_sink(side_sid, "claude".to_owned(), None)(
+            structured::StructuredEvent::TurnFinished {
+                session_id: side_sid,
+                turn_id: "t-side-2".to_owned(),
+                is_error: false,
+                error_text: None,
+                leaf_uuid: None,
+            },
+        );
+
+        // 5. `#103-#4`: Structured rate-limit auto-continue wakes paused structured session and
+        //    clears `has_pending_rate_limit_pauses()`.
+        mgr.runtime()
+            .set_rate_limit_pause(home_sid, Some(1_000), 900);
+        assert!(mgr.runtime().has_pending_rate_limit_pauses());
+        let empty_accounts = krill_proto::usage::AccountsSnapshot::default();
+        let continued = mgr.poll_rate_limit_auto_continues_in(&reg, true, &empty_accounts, 1_500);
+        assert_eq!(continued, vec![home_sid]);
+        assert!(!mgr.runtime().has_pending_rate_limit_pauses());
+        assert_eq!(home_drv.sent_prompts.lock().unwrap().len(), 2);
+        home_drv.idle.store(true, Ordering::Relaxed);
+        mgr.structured()
+            .session_event_sink(home_sid, "claude".to_owned(), None)(
+            structured::StructuredEvent::TurnFinished {
+                session_id: home_sid,
+                turn_id: "t-rl-1".to_owned(),
+                is_error: false,
+                error_text: None,
+                leaf_uuid: None,
+            },
+        );
+
+        // 6. `#103-#7` & `#103-#18`: failed `set_permission_mode` does NOT overwrite journal
+        //    permission_mode; `FieldPatch::Clear` on model/effort clears journal and recycles idle driver!
+        home_drv.fail_permission.store(true, Ordering::Relaxed);
+        let BotRpcResponse::Bot(_) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::UpdateBot(Box::new(UpdateBotParams {
+                bot_id: bot.id.clone(),
+                name: None,
+                description: None,
+                emoji: FieldPatch::Unchanged,
+                avatar: FieldPatch::Unchanged,
+                agent_id: None,
+                model: FieldPatch::Unchanged,
+                effort: FieldPatch::Unchanged,
+                permission_mode: Some(krill_proto::agent::Permission::Yolo),
+                workspace: FieldPatch::Unchanged,
+                paused: None,
+                first_run_completed: None,
+                notifications: None,
+                schedules: None,
+                look_around: None,
+                memory_tidy: None,
+                mcp_tools: None,
+            })),
+        ) else {
+            panic!("expected Bot");
+        };
+        let rec_perm = mgr.journal().get_session(home_sid).unwrap().unwrap();
+        assert_eq!(
+            rec_perm.permission_mode,
+            Some(krill_proto::agent::Permission::Manual),
+            "failed set_permission_mode must NOT silently persist Yolo in journal"
+        );
+        home_drv.fail_permission.store(false, Ordering::Relaxed);
+
+        let BotRpcResponse::Bot(_) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::UpdateBot(Box::new(UpdateBotParams {
+                bot_id: bot.id.clone(),
+                name: None,
+                description: None,
+                emoji: FieldPatch::Unchanged,
+                avatar: FieldPatch::Unchanged,
+                agent_id: None,
+                model: FieldPatch::Clear,
+                effort: FieldPatch::Clear,
+                permission_mode: None,
+                workspace: FieldPatch::Unchanged,
+                paused: None,
+                first_run_completed: None,
+                notifications: None,
+                schedules: None,
+                look_around: None,
+                memory_tidy: None,
+                mcp_tools: None,
+            })),
+        ) else {
+            panic!("expected Bot");
+        };
+        let rec_cleared = mgr.journal().get_session(home_sid).unwrap().unwrap();
+        assert_eq!(rec_cleared.model, None);
+        assert_eq!(rec_cleared.effort, None);
+        assert_eq!(rec_cleared.lifecycle, BotSessionLifecycle::AtRest);
+        assert!(
+            home_drv.shutdown_called.load(Ordering::Relaxed),
+            "FieldPatch::Clear must recycle idle live driver so stale model/effort cannot linger"
+        );
+
+        // 7. `#103-#12`: `RestartBotSession` works for BOTH explicit `session_id` (live structured)
+        //    and `session_id: None` (AtRest Home), parking `AtRest` and preserving `provider_handles`.
+        match mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::RestartBotSession {
+                bot_id: bot.id.clone(),
+                session_id: Some(side_sid),
+            },
+        ) {
+            BotRpcResponse::SessionStarted {
+                session_id, pid, ..
+            } => {
+                assert_eq!(session_id, side_sid);
+                assert_eq!(pid, 0);
+            }
+            other => panic!("expected SessionStarted for RestartBotSession(Some), got {other:?}"),
+        }
+        assert!(side_drv.shutdown_called.load(Ordering::Relaxed));
+        assert_eq!(
+            mgr.journal()
+                .get_session(side_sid)
+                .unwrap()
+                .unwrap()
+                .lifecycle,
+            BotSessionLifecycle::AtRest
+        );
+
+        match mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::RestartBotSession {
+                bot_id: bot.id.clone(),
+                session_id: None,
+            },
+        ) {
+            BotRpcResponse::SessionStarted {
+                session_id, pid, ..
+            } => {
+                assert_eq!(session_id, home_sid);
+                assert_eq!(pid, 0);
+            }
+            other => panic!("expected SessionStarted for RestartBotSession(None), got {other:?}"),
+        }
+        assert!(
+            !mgr.journal()
+                .get_session(home_sid)
+                .unwrap()
+                .unwrap()
+                .provider_handles
+                .is_empty(),
+            "RestartBotSession must preserve provider_handles"
+        );
+
+        // 8. `#103-#15`: Group structured turn runs `on_bound` BEFORE stdin write, binds exact
+        //    queued `turn_seq` when busy, and runs `on_rollback` on write failure!
+        let grp_sid = mgr
+            .create_at_rest_bot_session(
+                &reg,
+                &bot,
+                None,
+                BotSessionKind::Group,
+                None,
+                Some(("grp-1".to_owned(), "thr-1".to_owned())),
+                now_ms(),
+            )
+            .unwrap();
+        let grp_drv = MockStructuredDriver::new("claude", 9103, Some("claude-grp-1"));
+        let events_order = Arc::new(Mutex::new(Vec::<String>::new()));
+        let order_for_send = Arc::clone(&events_order);
+        *grp_drv.on_send.lock().unwrap() = Some(Box::new(move || {
+            order_for_send
+                .lock()
+                .unwrap()
+                .push("send_prompt".to_owned());
+        }));
+        mgr.structured()
+            .attach_driver(grp_sid, "claude", None, Arc::clone(&grp_drv) as _);
+        let order_for_bound = Arc::clone(&events_order);
+        let mut bound_cb = |s: SessionId, seq: u64| {
+            order_for_bound
+                .lock()
+                .unwrap()
+                .push(format!("on_bound:{}:{seq}", s.0));
+        };
+        let (sid1, seq1, _) = mgr
+            .deliver_group_turn_in(
+                &reg,
+                &bot.id,
+                "grp-1",
+                "thr-1",
+                "turn one",
+                now_ms(),
+                Some(&mut bound_cb),
+                None,
+            )
+            .unwrap();
+        assert_eq!(sid1, grp_sid);
+        assert_eq!(
+            events_order.lock().unwrap().as_slice(),
+            &[
+                format!("on_bound:{}:{seq1}", grp_sid.0),
+                "send_prompt".to_owned()
+            ],
+            "on_bound must execute BEFORE send_prompt writes to stdin"
+        );
+
+        // Second group turn while turn 1 is still running: must enqueue and bind `seq2 > seq1`!
+        let mut queued_bound = None;
+        let mut bound_cb2 = |s: SessionId, seq: u64| {
+            queued_bound = Some((s, seq));
+        };
+        let (sid2, seq2, _) = mgr
+            .deliver_group_turn_in(
+                &reg,
+                &bot.id,
+                "grp-1",
+                "thr-1",
+                "turn two queued",
+                now_ms(),
+                Some(&mut bound_cb2),
+                None,
+            )
+            .unwrap();
+        assert_eq!(sid2, grp_sid);
+        assert!(
+            seq2 > seq1,
+            "queued seq ({seq2}) must be > active seq ({seq1})"
+        );
+        assert_eq!(queued_bound, Some((grp_sid, seq2)));
+
+        // Rollback test: clear active turn, fail stdin write -> `on_rollback` must fire!
+        mgr.runtime().clear_session_turn_state_for_clear(grp_sid);
+        grp_drv.fail_send.store(true, Ordering::Relaxed);
+        let mut rolled_back = None;
+        let mut bound_cb3 = |_s: SessionId, _seq: u64| {};
+        let mut rollback_cb3 = |s: SessionId, seq: u64| {
+            rolled_back = Some((s, seq));
+        };
+        let fail_res = mgr.deliver_group_turn_in(
+            &reg,
+            &bot.id,
+            "grp-1",
+            "thr-1",
+            "turn three fail",
+            now_ms(),
+            Some(&mut bound_cb3),
+            Some(&mut rollback_cb3),
+        );
+        assert!(fail_res.is_err());
+        assert!(
+            rolled_back.is_some(),
+            "on_rollback must run when send_prompt fails after on_bound"
+        );
+
+        // 9. `#103-#17`: Orphaned `'queued'` submission reconciled cleanly on boot.
+        mgr.journal()
+            .create_submission("orphan-q-1", home_sid, 1, "orphan prompt", now_ms())
+            .unwrap();
+        assert!(mgr.journal().has_active_submissions(home_sid).unwrap());
+        let reconciled = mgr
+            .journal()
+            .fail_orphaned_queued_on_boot("boot reconcile", now_ms())
+            .unwrap();
+        assert_eq!(reconciled.len(), 1);
+        assert!(!mgr.journal().has_active_submissions(home_sid).unwrap());
+
+        mgr.shutdown();
+        drop(reg);
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn v0523_update_bot_legacy_pty_promotes_in_place_without_reset_chat_or_losing_session() {
+        use crate::holder::{Holder, link::Link};
+        use crate::os::{AsFd as _, OwnedFd};
+        use krill_proto::holder::{FromHolder, ToHolder, VERSION};
+        use std::os::unix::net::UnixStream;
+
+        let state = temp_state("v0523-legacy-pty-promote");
+        fs::create_dir_all(&state).unwrap();
+
+        let (daemon_sock, holder_sock) = UnixStream::pair().unwrap();
+        let mut holder_link = Link::new(OwnedFd::from(holder_sock));
+        for msg in [
+            FromHolder::Hello {
+                version: VERSION,
+                holder_pid: 1,
+                inbox: false,
+            },
+            FromHolder::Ready,
+        ] {
+            holder_link.send(&msg.encode().unwrap(), &[]).unwrap();
+        }
+        let (holder, link_for_reader, kept, _) =
+            Holder::connect(OwnedFd::from(daemon_sock)).unwrap();
+
+        let reg = Arc::new(Registry::new(Some((holder, kept)), Some(&state)));
+        reg.bind_self_arc();
+        let reg_reader = Arc::clone(&reg);
+        let reader_worker = std::thread::spawn(move || {
+            reg_reader.run_holder(link_for_reader);
+        });
+        let mgr = reg.bots().unwrap();
+
+        let BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "Legacy Switch Bot".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: "legacy PTY promotion".to_owned(),
+                emoji: None,
+                avatar: None,
+                model: Some("claude-sonnet-4-6".to_owned()),
+                effort: None,
+                permission_mode: Some(krill_proto::agent::Permission::Yolo),
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) else {
+            panic!("expected Bot");
+        };
+
+        // 1. Seed a journal-backed structured chat AND a legacy pre-v0.5.20 non-journal live PTY binding.
+        let structured_sid = mgr
+            .create_at_rest_bot_session(
+                &reg,
+                &bot,
+                None,
+                BotSessionKind::Chat,
+                None,
+                None,
+                now_ms(),
+            )
+            .unwrap();
+        mgr.journal()
+            .append_item(
+                structured_sid,
+                &journal::JournalItemInput {
+                    item_key: "u-struct-1".to_owned(),
+                    turn_id: "t-s1".to_owned(),
+                    fence: 1,
+                    kind: journal::JournalItemKind::User,
+                    text: "Structured history survives".to_owned(),
+                    title: String::new(),
+                    tool_name: String::new(),
+                    tool_id: String::new(),
+                    file_path: String::new(),
+                    is_error: false,
+                    multi_select: false,
+                    options: Vec::new(),
+                    meta_json: "{}".to_owned(),
+                },
+                now_ms(),
+            )
+            .unwrap();
+
+        let legacy_sid = SessionId(7741);
+        let _legacy_peer = reg
+            .insert_mock_live_session_for_test(legacy_sid, state.clone())
+            .unwrap();
+        lock(mgr.runtime.sessions_for_test()).insert(
+            legacy_sid,
+            runtime::BotSessionBinding {
+                bot_id: bot.id.clone(),
+                link_id: None,
+                kind: BotSessionKind::Home,
+                memory_snapshot: krill_proto::bots::MemorySnapshot::capture(""),
+                chat_offset: 0,
+                explicit_reply_posted: false,
+                launch_token: None,
+                pid: 7741,
+                label: "Legacy Home".to_owned(),
+                label_source: runtime::BotChatLabelSource::Default,
+                first_prompt: None,
+                created_at_ms: now_ms(),
+                owner_turn_pending: false,
+                last_prompt: None,
+                status_message_id: None,
+                rate_limit_pause: None,
+            },
+        );
+        assert!(
+            mgr.journal().get_session(legacy_sid).unwrap().is_none(),
+            "precondition: legacy_sid has no bot-chats.db row before UpdateBot"
+        );
+
+        let holder_events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let holder_events_srv = Arc::clone(&holder_events);
+        let holder_srv = std::thread::spawn(move || {
+            while let Some(pkt) = holder_link.recv().unwrap() {
+                let msg = ToHolder::decode(pkt.frame()).unwrap();
+                match msg {
+                    ToHolder::Terminate { req, id } => {
+                        holder_events_srv
+                            .lock()
+                            .unwrap()
+                            .push(format!("terminate:{}", id.0));
+                        holder_link
+                            .send(&FromHolder::Done { req }.encode().unwrap(), &[])
+                            .unwrap();
+                        holder_link
+                            .send(&FromHolder::Exited { id, status: 0 }.encode().unwrap(), &[])
+                            .unwrap();
+                        break;
+                    }
+                    ToHolder::Spawn { req, id, .. } => {
+                        holder_events_srv
+                            .lock()
+                            .unwrap()
+                            .push(format!("spawn:{}", id.0));
+                        let (master, _peer) = UnixStream::pair().unwrap();
+                        let fd = OwnedFd::from(master);
+                        holder_link
+                            .send(
+                                &FromHolder::Spawned { req, id, pid: 9999 }.encode().unwrap(),
+                                &[fd.as_fd()],
+                            )
+                            .unwrap();
+                    }
+                    ToHolder::Kill { req, .. } | ToHolder::Release { req, .. } => {
+                        holder_link
+                            .send(&FromHolder::Done { req }.encode().unwrap(), &[])
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        // 2. Switch bot provider from `claude` -> `agy` via UpdateBot!
+        let BotRpcResponse::Bot(updated_bot) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::UpdateBot(Box::new(UpdateBotParams {
+                bot_id: bot.id.clone(),
+                name: None,
+                description: None,
+                emoji: FieldPatch::Unchanged,
+                avatar: FieldPatch::Unchanged,
+                agent_id: Some("agy".to_owned()),
+                model: FieldPatch::Clear,
+                effort: FieldPatch::Clear,
+                permission_mode: None,
+                workspace: FieldPatch::Unchanged,
+                paused: None,
+                first_run_completed: None,
+                notifications: None,
+                schedules: None,
+                look_around: None,
+                memory_tidy: None,
+                mcp_tools: None,
+            })),
+        ) else {
+            panic!("expected Bot from UpdateBot");
+        };
+        assert_eq!(updated_bot.agent_id, "agy");
+        holder_srv.join().unwrap();
+
+        // 3. Assert ZERO `reset_chat`, legacy SessionId + binding 100% preserved, promoted into
+        //    `bot-chats.db` as Structured `AtRest`, and ZERO PTY spawns!
+        assert!(
+            !mgr.runtime().was_recently_reset_home(legacy_sid, &bot.id),
+            "UpdateBot(agent_id) must NEVER call reset_chat on legacy bindings"
+        );
+        assert!(
+            mgr.runtime().session_belongs_to_bot(legacy_sid, &bot.id),
+            "legacy SessionId binding must remain bound to bot"
+        );
+        assert!(
+            !reg.is_session_closed(legacy_sid),
+            "kill_bot_session_keep_id must NOT mark legacy SessionId closed"
+        );
+        let promoted = mgr
+            .journal()
+            .get_session(legacy_sid)
+            .unwrap()
+            .expect("legacy binding must be promoted into bot-chats.db");
+        assert_eq!(promoted.provider, "agy");
+        assert_eq!(promoted.engine_mode, BotEngineMode::Structured);
+        assert_eq!(promoted.lifecycle, BotSessionLifecycle::AtRest);
+        assert!(
+            promoted.runtime_fence >= 2,
+            "runtime_fence must advance after provider switch"
+        );
+        assert!(
+            promoted
+                .provider_handoff
+                .as_ref()
+                .is_some_and(|h| h.context_required
+                    && h.from_provider == "claude"
+                    && h.to_provider == "agy"),
+            "promoted legacy session must record handoff claude -> agy: {:?}",
+            promoted.provider_handoff
+        );
+
+        let struct_after = mgr.journal().get_session(structured_sid).unwrap().unwrap();
+        assert_eq!(struct_after.provider, "agy");
+        assert_eq!(struct_after.engine_mode, BotEngineMode::Structured);
+        assert!(
+            reg.chat_poll(structured_sid, 0)
+                .items
+                .iter()
+                .any(|i| i.text == "Structured history survives"),
+            "structured chat history must remain intact"
+        );
+
+        let evs = holder_events.lock().unwrap().clone();
+        assert!(
+            evs.iter().any(|e| e == "terminate:7741"),
+            "expected backend legacy PTY to stop cleanly: {evs:?}"
+        );
+        assert!(
+            !evs.iter().any(|e| e.starts_with("spawn:")),
+            "UpdateBot provider switch must NEVER spawn a replacement PTY: {evs:?}"
+        );
+
+        mgr.shutdown();
+        drop(reg);
+        reader_worker.join().ok();
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn v0523_cross_provider_in_place_switching_across_claude_codex_agy_opencode_pi() {
+        let state = temp_state("v0523-five-provider-switch");
+        fs::create_dir_all(&state).unwrap();
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        reg.bind_self_arc();
+        let mgr = reg.bots().unwrap();
+
+        let BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "Polyglot Bot".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: "5-provider switch continuity".to_owned(),
+                emoji: None,
+                avatar: None,
+                model: None,
+                effort: None,
+                permission_mode: Some(krill_proto::agent::Permission::Yolo),
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) else {
+            panic!("expected Bot");
+        };
+
+        let BotRpcResponse::SessionStarted {
+            session_id: sid,
+            pid,
+            ..
+        } = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::WithCapabilities {
+                capabilities: vec![
+                    krill_proto::bots::BOTS_STRUCTURED_CAPABILITY.into(),
+                    krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY.into(),
+                ],
+                request: Box::new(BotRpcRequest::StartBotSession {
+                    bot_id: bot.id.clone(),
+                    cwd: None,
+                    prompt: None,
+                }),
+            },
+        )
+        else {
+            panic!("expected SessionStarted");
+        };
+        assert_eq!(pid, 0);
+
+        let chain: [(&'static str, &str, &str); 5] = [
+            ("claude", "claude-handle-1", "Turn 1 on Claude"),
+            ("codex", "codex-thread-2", "Turn 2 on Codex"),
+            ("agy", "agy-acp-3", "Turn 3 on Antigravity"),
+            ("opencode", "opencode-acp-4", "Turn 4 on OpenCode"),
+            ("pi", "/tmp/pi-session-5.jsonl", "Turn 5 on Pi"),
+        ];
+
+        let mut last_fence = 0u64;
+        for (idx, (provider, native_id, prompt_text)) in chain.iter().enumerate() {
+            if idx > 0 {
+                let BotRpcResponse::BotChatState(switched) = mgr.handle_rpc(
+                    &reg,
+                    BotRpcRequest::SwitchBotSessionAgent {
+                        bot_id: bot.id.clone(),
+                        session_id: sid,
+                        target_agent_id: (*provider).to_owned(),
+                        model: None,
+                        effort: None,
+                        permission_mode: None,
+                    },
+                ) else {
+                    panic!("expected BotChatState switching to {provider}");
+                };
+                assert_eq!(switched.session_id, sid, "SessionId must NEVER change");
+                assert_eq!(switched.active_agent_id, *provider);
+                assert_eq!(switched.engine_mode, BotEngineMode::Structured);
+                assert_eq!(switched.lifecycle, BotSessionLifecycle::AtRest);
+                assert!(
+                    switched.runtime_fence > last_fence,
+                    "runtime_fence must advance on {provider}"
+                );
+                last_fence = switched.runtime_fence;
+                let (prev_provider, prev_native_id, _) = chain[idx - 1];
+                let after_switch = mgr.journal().get_session(sid).unwrap().unwrap();
+                assert!(
+                    after_switch.provider_handoff.as_ref().is_some_and(|h| {
+                        h.context_required
+                            && h.previous_handles.iter().any(|ph| {
+                                ph.provider == prev_provider && ph.native_id == prev_native_id
+                            })
+                    }),
+                    "switch {prev_provider} -> {provider} must preserve prior handle in handoff chain: {:?}",
+                    after_switch.provider_handoff
+                );
+            } else {
+                last_fence = mgr
+                    .journal()
+                    .get_session(sid)
+                    .unwrap()
+                    .unwrap()
+                    .runtime_fence;
+            }
+
+            let drv = MockStructuredDriver::new(
+                provider,
+                9500 + u32::try_from(idx).unwrap(),
+                Some(native_id),
+            );
+            mgr.structured().attach_driver(
+                sid,
+                provider,
+                None,
+                Arc::clone(&drv) as Arc<dyn structured::StructuredDriver>,
+            );
+            let sink = mgr
+                .structured()
+                .session_event_sink(sid, (*provider).to_owned(), None);
+            sink(structured::StructuredEvent::SessionInitialized {
+                session_id: sid,
+                provider: (*provider).to_owned(),
+                native_id: (*native_id).to_owned(),
+                account_home: None,
+                models: Vec::new(),
+                capabilities: Vec::new(),
+            });
+            let after_init = mgr.journal().get_session(sid).unwrap().unwrap();
+            assert!(
+                after_init
+                    .provider_handles
+                    .iter()
+                    .any(|h| h.provider == *provider && h.native_id == *native_id),
+                "SessionInitialized must persist active provider handle for {provider}"
+            );
+
+            let BotRpcResponse::Ok = mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::SendBotChatPrompt {
+                    bot_id: bot.id.clone(),
+                    session_id: sid,
+                    prompt: (*prompt_text).to_owned(),
+                },
+            ) else {
+                panic!("expected Ok sending prompt to {provider}");
+            };
+
+            let sent = drv.sent_prompts.lock().unwrap().clone();
+            assert_eq!(sent.len(), 1);
+            if idx > 0 {
+                let prev_prompt = chain[idx - 1].2;
+                assert!(
+                    sent[0].1.contains(prev_prompt) && sent[0].1.contains(prompt_text),
+                    "first turn on {provider} must carry 36K handoff including prior turn '{prev_prompt}': {}",
+                    sent[0].1
+                );
+                let rec = mgr.journal().get_session(sid).unwrap().unwrap();
+                assert!(
+                    rec.provider_handoff
+                        .as_ref()
+                        .is_none_or(|h| !h.context_required),
+                    "context_required must clear after first turn dispatch on {provider}"
+                );
+            }
+
+            sink(structured::StructuredEvent::ItemCommitted {
+                session_id: sid,
+                item_key: format!("asst:{provider}:{idx}"),
+                turn_id: format!("t-{idx}"),
+                item: krill_proto::agent_history::ChatItem {
+                    kind: krill_proto::agent_history::ChatItemKind::Assistant,
+                    text: format!("Reply from {provider}"),
+                    ..Default::default()
+                },
+            });
+            drv.idle.store(true, Ordering::Relaxed);
+            sink(structured::StructuredEvent::TurnFinished {
+                session_id: sid,
+                turn_id: format!("t-{idx}"),
+                is_error: false,
+                error_text: None,
+                leaf_uuid: None,
+            });
+        }
+
+        // Verify active Pi handle is persisted AND zero-loss switch-back `pi -> agy -> pi`
+        // (with 0 turns on agy) restores Pi's handle with `context_required == false`!
+        let final_rec = mgr.journal().get_session(sid).unwrap().unwrap();
+        assert!(
+            final_rec
+                .provider_handles
+                .iter()
+                .any(|h| h.provider == "pi" && h.native_id == "/tmp/pi-session-5.jsonl"),
+            "missing active pi handle: {:?}",
+            final_rec.provider_handles
+        );
+        assert!(matches!(
+            mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::SwitchBotSessionAgent {
+                    bot_id: bot.id.clone(),
+                    session_id: sid,
+                    target_agent_id: "agy".to_owned(),
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                },
+            ),
+            BotRpcResponse::BotChatState(_)
+        ));
+        assert!(matches!(
+            mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::SwitchBotSessionAgent {
+                    bot_id: bot.id.clone(),
+                    session_id: sid,
+                    target_agent_id: "pi".to_owned(),
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                },
+            ),
+            BotRpcResponse::BotChatState(_)
+        ));
+        let restored_pi = mgr.journal().get_session(sid).unwrap().unwrap();
+        assert!(
+            restored_pi
+                .provider_handles
+                .iter()
+                .any(|h| h.provider == "pi" && h.native_id == "/tmp/pi-session-5.jsonl"),
+            "zero-loss switch-back must restore pi handle: {:?}",
+            restored_pi.provider_handles
+        );
+        assert!(
+            restored_pi
+                .provider_handoff
+                .as_ref()
+                .is_none_or(|h| !h.context_required),
+            "zero-loss switch-back must not require redundant handoff"
+        );
+
+        mgr.shutdown();
+        drop(reg);
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn v0523_start_bot_session_at_rest_structured_for_all_six_new_providers() {
+        let state = temp_state("v0523-at-rest-six-providers");
+        fs::create_dir_all(&state).unwrap();
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        reg.bind_self_arc();
+        let mgr = reg.bots().unwrap();
+
+        for provider in ["agy", "opencode", "pi", "cursor", "omp", "grok"] {
+            let BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                    name: format!("ZeroPty {provider}"),
+                    agent_id: provider.to_owned(),
+                    description: "Zero-PTY structured check".to_owned(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: Some(krill_proto::agent::Permission::Yolo),
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                })),
+            ) else {
+                panic!("expected Bot for {provider}");
+            };
+
+            // StartBotSession with structured/reuse-home capabilities MUST start AtRest Structured with pid == 0!
+            let BotRpcResponse::SessionStarted {
+                session_id, pid, ..
+            } = mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::WithCapabilities {
+                    capabilities: vec![
+                        krill_proto::bots::BOTS_STRUCTURED_CAPABILITY.into(),
+                        krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY.into(),
+                    ],
+                    request: Box::new(BotRpcRequest::StartBotSession {
+                        bot_id: bot.id.clone(),
+                        cwd: None,
+                        prompt: None,
+                    }),
+                },
+            )
+            else {
+                panic!("expected SessionStarted for {provider}");
+            };
+            assert_eq!(pid, 0, "{provider} must start AtRest with zero child spawn");
+            let rec = mgr
+                .journal()
+                .get_session(session_id)
+                .unwrap()
+                .expect("journal session row");
+            assert_eq!(rec.provider, provider);
+            assert_eq!(rec.engine_mode, BotEngineMode::Structured);
+            assert_eq!(rec.lifecycle, BotSessionLifecycle::AtRest);
+        }
+
+        mgr.shutdown();
+        drop(reg);
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn v0523_start_bot_session_with_prompt_for_acp_and_pi_uses_zero_holder_pty() {
+        use crate::holder::{Holder, link::Link};
+        use crate::os::OwnedFd;
+        use krill_proto::holder::{FromHolder, ToHolder, VERSION};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixStream;
+
+        let state = temp_state("v0523-zero-pty-prompt-acp-pi");
+        fs::create_dir_all(&state).unwrap();
+
+        let fake_agy = state.join("fake-agy");
+        let agy_script = r#"#!/usr/bin/env python3
+import json, sys
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method", "")
+    rid = msg.get("id")
+    if m == "initialize":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":True,"_meta":{"antigravity":{"systemPrompt":{"append":True}}}}}}
+        print(json.dumps(resp), flush=True)
+    elif m == "session/new":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"sessionId":"fake-agy-ses-1"}}
+        print(json.dumps(resp), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-agy-ses-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello from Zero-PTY ACP agy!"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}), flush=True)
+    elif rid is not None:
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"error":{"code":-32601,"message":"method not found"}}), flush=True)
+"#;
+        fs::write(&fake_agy, agy_script).unwrap();
+        let mut p = fs::metadata(&fake_agy).unwrap().permissions();
+        p.set_mode(0o755);
+        fs::set_permissions(&fake_agy, p).unwrap();
+
+        let fake_pi = state.join("fake-pi");
+        let pi_script = r#"#!/usr/bin/env python3
+import json, sys
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    t = msg.get("type", "")
+    rid = msg.get("id", "")
+    if t == "get_state":
+        print(json.dumps({"id":rid,"type":"response","command":"get_state","success":True,"data":{"sessionId":"fake-pi-ses-1","thinkingLevel":"medium","isStreaming":False}}), flush=True)
+    elif t == "get_available_models":
+        print(json.dumps({"id":rid,"type":"response","command":"get_available_models","success":True,"data":{"models":[]}}), flush=True)
+    elif t == "prompt":
+        print(json.dumps({"id":rid,"type":"response","command":"prompt","success":True,"data":{"disposition":"started"}}), flush=True)
+        print(json.dumps({"type":"agent_start"}), flush=True)
+        print(json.dumps({"type":"message_end","message":{"role":"assistant","responseId":"m1","stopReason":"stop","content":[{"type":"text","text":"Hello from Zero-PTY Pi RPC!"}]}}), flush=True)
+        print(json.dumps({"type":"agent_settled","aborted":False}), flush=True)
+"#;
+        fs::write(&fake_pi, pi_script).unwrap();
+        let mut p2 = fs::metadata(&fake_pi).unwrap().permissions();
+        p2.set_mode(0o755);
+        fs::set_permissions(&fake_pi, p2).unwrap();
+
+        let (daemon_sock, holder_sock) = UnixStream::pair().unwrap();
+        holder_sock
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let mut holder_link = Link::new(OwnedFd::from(holder_sock));
+        for msg in [
+            FromHolder::Hello {
+                version: VERSION,
+                holder_pid: 1,
+                inbox: false,
+            },
+            FromHolder::Ready,
+        ] {
+            holder_link.send(&msg.encode().unwrap(), &[]).unwrap();
+        }
+        let (holder, link_for_reader, kept, _) =
+            Holder::connect(OwnedFd::from(daemon_sock)).unwrap();
+
+        let reg = Arc::new(Registry::new(Some((holder, kept)), Some(&state)));
+        reg.bind_self_arc();
+        let reg_reader = Arc::clone(&reg);
+        let reader_worker = std::thread::spawn(move || {
+            reg_reader.run_holder(link_for_reader);
+        });
+        let mgr = reg.bots().unwrap();
+        mgr.set_structured_binary_override_for_test("agy", Some(fake_agy));
+        mgr.set_structured_binary_override_for_test("pi", Some(fake_pi));
+
+        let holder_spawn_count = Arc::new(AtomicU64::new(0));
+        let spawn_cnt_srv = Arc::clone(&holder_spawn_count);
+        let stop_holder = Arc::new(AtomicBool::new(false));
+        let stop_holder_srv = Arc::clone(&stop_holder);
+        let holder_srv = std::thread::spawn(move || {
+            while !stop_holder_srv.load(Ordering::Relaxed) {
+                match holder_link.recv() {
+                    Ok(Some(pkt)) => {
+                        if let Ok(msg) = ToHolder::decode(pkt.frame()) {
+                            match msg {
+                                ToHolder::Spawn { .. } => {
+                                    spawn_cnt_srv.fetch_add(1, Ordering::Relaxed);
+                                }
+                                ToHolder::Terminate { req, .. }
+                                | ToHolder::Release { req, .. }
+                                | ToHolder::Kill { req, .. } => {
+                                    holder_link
+                                        .send(&FromHolder::Done { req }.encode().unwrap(), &[])
+                                        .ok();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) => {}
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        });
+
+        for (provider, expected_reply) in [
+            ("agy", "Hello from Zero-PTY ACP agy!"),
+            ("pi", "Hello from Zero-PTY Pi RPC!"),
+        ] {
+            let BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                    name: format!("Live {provider}"),
+                    agent_id: provider.to_owned(),
+                    description: "Zero-PTY live prompt".to_owned(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: Some(krill_proto::agent::Permission::Yolo),
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                })),
+            ) else {
+                panic!("expected Bot for {provider}");
+            };
+
+            let BotRpcResponse::SessionStarted {
+                session_id: sid,
+                pid,
+                ..
+            } = mgr.handle_rpc(
+                &reg,
+                BotRpcRequest::StartBotSession {
+                    bot_id: bot.id.clone(),
+                    cwd: None,
+                    prompt: Some("Say hello".to_owned()),
+                },
+            )
+            else {
+                panic!("expected SessionStarted with prompt for {provider}");
+            };
+            assert!(pid > 0, "{provider} structured stdio driver must spawn");
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut saw = false;
+            while std::time::Instant::now() < deadline {
+                let snap = reg.chat_poll(sid, 0);
+                if snap.items.iter().any(|i| i.text.contains(expected_reply))
+                    && !mgr.runtime().turn_running(sid)
+                {
+                    saw = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            assert!(
+                saw,
+                "expected {provider} reply '{expected_reply}' in bot-chats.db"
+            );
+            let rec = mgr.journal().get_session(sid).unwrap().unwrap();
+            assert_eq!(rec.engine_mode, BotEngineMode::Structured);
+        }
+
+        assert_eq!(
+            holder_spawn_count.load(Ordering::Relaxed),
+            0,
+            "ZERO krill-holder PTY spawns must occur for ACP/Pi StartBotSession with prompt!"
+        );
+
+        stop_holder.store(true, Ordering::Relaxed);
+        holder_srv.join().ok();
+        mgr.shutdown();
+        drop(reg);
+        reader_worker.join().ok();
         fs::remove_dir_all(&state).ok();
     }
 }

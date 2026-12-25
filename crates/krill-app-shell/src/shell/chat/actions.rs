@@ -251,7 +251,7 @@ impl Shell {
             && log.epoch == request.epoch
         {
             log.submissions.insert(request.key.clone(), state);
-            log.revision = log.revision.wrapping_add(1);
+            log.bump_layout_revision();
         }
     }
 
@@ -987,6 +987,112 @@ impl Shell {
             .ok();
         });
         self.chat.fork_rewind_tasks.insert(key, task);
+        cx.notify();
+    }
+
+    /// Toggles an option index on an active multi-select structured `BotPendingPromptRequest`.
+    pub(super) fn toggle_bot_structured_prompt_option(
+        &mut self,
+        key: &ChatKey,
+        request_id: &str,
+        option_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let entry = self
+            .chat
+            .bot_structured_prompt_selected
+            .entry((key.clone(), request_id.to_owned()))
+            .or_default();
+        if !entry.remove(&option_idx) {
+            entry.insert(option_idx);
+        }
+        cx.notify();
+    }
+
+    /// Answers an active structured `BotPendingPromptRequest` via `RespondBotStructuredPrompt` (`v0.5.20`).
+    pub(super) fn respond_bot_structured_prompt(
+        &mut self,
+        key: &ChatKey,
+        request_id: String,
+        approved: bool,
+        answer_text: Option<String>,
+        selected_options: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bot_id) = self.bound_bot_id_for_chat(key, cx) else {
+            return;
+        };
+        let Some(rpc) = self.bot_rpc_on(&key.0) else {
+            self.notice = Some(
+                krill_app_core::i18n::catalog::bots::DAEMON_UNAVAILABLE
+                    .get()
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        };
+        if self.chat.bot_structured_prompt_pending.get(key) == Some(&request_id) {
+            return;
+        }
+        self.chat
+            .bot_structured_prompt_pending
+            .insert(key.clone(), request_id.clone());
+        let task_key = key.clone();
+        let session = key.1;
+        let req_id_bg = request_id.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    krill_bots_ui::bots::respond_bot_structured_prompt(
+                        &rpc,
+                        bot_id,
+                        session,
+                        req_id_bg,
+                        approved,
+                        answer_text,
+                        selected_options,
+                    )
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.chat.bot_structured_prompt_tasks.remove(&task_key);
+                this.chat.bot_structured_prompt_pending.remove(&task_key);
+                match res {
+                    Ok(maybe_snap) => {
+                        this.chat
+                            .bot_structured_prompt_selected
+                            .remove(&(task_key.clone(), request_id.clone()));
+                        this.chat
+                            .bot_structured_prompt_inputs
+                            .remove(&(task_key.clone(), request_id.clone()));
+                        this.chat
+                            .bot_structured_prompt_input_subs
+                            .remove(&(task_key.clone(), request_id.clone()));
+                        if let Some(snap) = maybe_snap {
+                            this.apply_bot_chat_state(&task_key, snap, cx);
+                        } else if let Some(st) = this.chat.bot_chat_states.get_mut(&task_key)
+                            && st
+                                .pending_prompt
+                                .as_ref()
+                                .is_some_and(|p| p.request_id == request_id)
+                        {
+                            st.pending_prompt = None;
+                        }
+                        this.refresh_bot_chat_state(&task_key, cx);
+                        this.poll_visible_chats(cx);
+                    }
+                    Err(err) => {
+                        this.notice = Some(err);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.chat
+            .bot_structured_prompt_tasks
+            .insert(key.clone(), task);
         cx.notify();
     }
 }

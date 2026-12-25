@@ -1516,10 +1516,11 @@ fn serve_mux_client(
             conn.device = Some(device_id.clone());
             authenticated_reply(&s, device_id, credential)
         };
+        let device_id = authenticated.device_id.clone();
         let payload =
             channel.seal(&serde_json::to_vec(&authenticated).map_err(io::Error::other)?)?;
         outbox.send_mux(MUX_BINARY, conn_id, &payload)?;
-        Ok(channel)
+        Ok((channel, device_id))
     })();
     if result
         .as_ref()
@@ -1530,7 +1531,7 @@ fn serve_mux_client(
             .attempt(now_ms(), principal.as_deref())
             .ok();
     }
-    let channel = result?;
+    let (channel, device_id) = result?;
     shared.wake();
 
     let registry = registry.upgrade().ok_or_else(invalid)?;
@@ -1583,6 +1584,7 @@ fn serve_mux_client(
         .spawn(move || {
             crate::alloc::mobile_thread().ok();
             let _done = RelayUnixShutdownGuard(server.try_clone().ok());
+            let _device_guard = super::push::install_current_device(device_id);
             installed.install();
             if let Ok(result) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 registry.serve_mobile(server, &hello_owned)

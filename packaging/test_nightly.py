@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """야간 배포의 실패 차단·커밋 고정·자산 출처 검증. 실제 빌드·원격 쓰기는 하지 않는다."""
 
+import contextlib
 import fcntl
 import hashlib
 import io
@@ -355,7 +356,33 @@ class PublicationTests(unittest.TestCase):
         ])
         release.settle_checks(SHA)
         self.assertEqual([call for call in self.calls if call[:3] == ("gh", "run", "rerun")],
-                         [("gh", "run", "rerun", "2", "--repo", "o/r")])
+                         [("gh", "run", "rerun", "2", "--failed", "--repo", "o/r")])
+
+    def test_settle_checks_reruns_ci_with_failed_filter_and_release_in_full(self):
+        def page(*runs):
+            return [{"workflow_runs": [
+                {"id": run_id, "status": status, "conclusion": conclusion, "run_attempt": attempt,
+                 **({"path": path} if path is not None else {})}
+                for run_id, status, conclusion, attempt, path in runs
+            ]}]
+        release = self.settle_release([
+            page(
+                (1, "completed", "failure", 1, ".github/workflows/ci-macos.yml"),
+                (2, "completed", "cancelled", 1, ".github/workflows/release.yml"),
+                (3, "completed", "failure", 1, None),
+            ),
+            page(
+                (1, "completed", "success", 2, ".github/workflows/ci-macos.yml"),
+                (2, "completed", "success", 2, ".github/workflows/release.yml"),
+                (3, "completed", "success", 2, None),
+            ),
+        ])
+        release.settle_checks(SHA)
+        self.assertEqual([call for call in self.calls if call[:3] == ("gh", "run", "rerun")], [
+            ("gh", "run", "rerun", "1", "--failed", "--repo", "o/r"),
+            ("gh", "run", "rerun", "2", "--repo", "o/r"),
+            ("gh", "run", "rerun", "3", "--failed", "--repo", "o/r"),
+        ])
 
     def test_moved_dev_gets_a_merge_and_a_failed_sync_does_not_block_publication(self):
         self.dev = "d" * 40
@@ -370,16 +397,21 @@ class PublicationTests(unittest.TestCase):
         self.assertNotIn(("git", "push", "origin", "HEAD:refs/heads/dev"), self.calls)
         self.assertTrue(self.release.state["dev_sync"].startswith("failed:"))
 
-    def test_resumed_failed_ci_is_restarted_once_without_failed_job_filter(self):
+    def test_resumed_failed_ci_uses_failed_filter_while_release_reruns_in_full(self):
         original = self.release.git
         self.release.git = lambda *args: (SHA + "\trefs/heads/release/nightly-test" if args[:1] == ("ls-remote",) else original(*args))
-        failed = nightly.FailedRun({"id": 12, "conclusion": "failure"})
+        failed_ci = nightly.FailedRun({"id": 12, "conclusion": "failure"})
+        failed_release = nightly.FailedRun({"id": 34, "conclusion": "failure"})
         with patch.object(nightly, "Evidence") as evidence:
-            evidence.return_value.proof.side_effect = [failed, nightly.Pending("running"), nightly.Pending("running"), {"run_id": 123, "attempt": 2}]
+            evidence.return_value.proof.side_effect = [
+                failed_ci, nightly.Pending("running"), nightly.Pending("running"), failed_release,
+            ]
             self.release.publish()
         reruns = [call for call in self.calls if call[:3] == ("gh", "run", "rerun")]
-        self.assertEqual(len(reruns), 1)
-        self.assertNotIn("--failed", reruns[0])
+        self.assertEqual(reruns, [
+            ("gh", "run", "rerun", "12", "--failed", "--repo", "o/r"),
+            ("gh", "run", "rerun", "34", "--repo", "o/r"),
+        ])
         self.assertFalse(any(call[:3] == ("gh", "workflow", "run") for call in self.calls))
 
     def quiet_lock_free(self):
@@ -422,7 +454,31 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(release.wait_ci(SHA, "release/nightly", {"ci-macos.yml"}),
                          {"ci-macos.yml": {"run_id": 7, "attempt": 2}})
         reruns = [call for call in self.calls if call[:3] == ("gh", "run", "rerun")]
-        self.assertEqual(reruns, [("gh", "run", "rerun", "7", "--repo", "o/r")])
+        self.assertEqual(reruns, [("gh", "run", "rerun", "7", "--failed", "--repo", "o/r")])
+        self.assertEqual(release.state["ci_reruns"], [7])
+
+    def test_failed_release_workflow_reruns_all_jobs_without_failed_filter(self):
+        first = {"id": 9, "run_attempt": 1, "conclusion": "failure", "html_url": "https://example.invalid/9"}
+        release = self.ci_release([nightly.FailedRun(first), nightly.Pending("rerun queued"),
+                                   {"run_id": 9, "attempt": 2}])
+        self.assertEqual(release.wait_ci(SHA, "release/nightly", {"release.yml"}),
+                         {"release.yml": {"run_id": 9, "attempt": 2}})
+        reruns = [call for call in self.calls if call[:3] == ("gh", "run", "rerun")]
+        self.assertEqual(reruns, [("gh", "run", "rerun", "9", "--repo", "o/r")])
+        self.assertEqual(release.state["ci_reruns"], [9])
+
+    def test_ci_rerun_falls_back_to_full_rerun_when_failed_filter_errors(self):
+        first = {"id": 7, "run_attempt": 1, "conclusion": "failure", "html_url": "https://example.invalid/7"}
+        release = self.ci_release([nightly.FailedRun(first), nightly.Pending("rerun queued"),
+                                   {"run_id": 7, "attempt": 2}])
+        self.failure = "--failed"
+        self.assertEqual(release.wait_ci(SHA, "release/nightly", {"ci-macos.yml"}),
+                         {"ci-macos.yml": {"run_id": 7, "attempt": 2}})
+        reruns = [call for call in self.calls if call[:3] == ("gh", "run", "rerun")]
+        self.assertEqual(reruns, [
+            ("gh", "run", "rerun", "7", "--failed", "--repo", "o/r"),
+            ("gh", "run", "rerun", "7", "--repo", "o/r"),
+        ])
         self.assertEqual(release.state["ci_reruns"], [7])
 
     def test_several_failed_workflows_are_rerun_in_the_same_poll(self):
@@ -1027,6 +1083,166 @@ class VolumeProbeTests(unittest.TestCase):
                 root / "targets/nightly",
                 timeout=5,
                 probe_script=script,
+            )
+
+    def test_probe_volume_access_retries_after_transient_timeout_and_succeeds(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            counter = Path(temporary) / "count"
+            script = (
+                "import sys, time; from pathlib import Path; "
+                f"p = Path({str(counter)!r}); "
+                "n = int(p.read_text()) + 1 if p.exists() else 1; "
+                "p.write_text(str(n)); "
+                "sys.stdout.write('write\\n'); sys.stdout.flush(); "
+                "time.sleep(10) if n == 1 else sys.exit(0)"
+            )
+            nightly.probe_volume_access(
+                Path("/Volumes/krill-build"),
+                Path("/Volumes/krill-build/nightly"),
+                Path("/Volumes/krill-build/targets/nightly"),
+                timeout=1.0,
+                probe_script=script,
+                attempts=2,
+                retry_delay=0,
+            )
+            self.assertEqual(int(counter.read_text()), 2)
+
+    def test_probe_volume_access_exhausts_retries_and_reports_last_stage(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            counter = Path(temporary) / "write_count"
+            write_script = (
+                "import sys, time; from pathlib import Path; "
+                f"p = Path({str(counter)!r}); "
+                "n = int(p.read_text()) + 1 if p.exists() else 1; "
+                "p.write_text(str(n)); "
+                "sys.stdout.write('resolve-volume\\nwrite\\n'); sys.stdout.flush(); "
+                "time.sleep(10)"
+            )
+            started = time.monotonic()
+            with self.assertRaisesRegex(
+                nightly.NightlyError,
+                r"timed out after 1\.0s \(2 attempt\(s\), last stage: write\): /Volumes/krill-build",
+            ):
+                nightly.probe_volume_access(
+                    Path("/Volumes/krill-build"),
+                    Path("/Volumes/krill-build/nightly"),
+                    Path("/Volumes/krill-build/targets/nightly"),
+                    timeout=1.0,
+                    probe_script=write_script,
+                    attempts=2,
+                    retry_delay=0,
+                )
+            self.assertLess(time.monotonic() - started, 5.0)
+            self.assertEqual(int(counter.read_text()), 2)
+
+            startup_counter = Path(temporary) / "startup_count"
+            startup_script = (
+                "import time; from pathlib import Path; "
+                f"p = Path({str(startup_counter)!r}); "
+                "n = int(p.read_text()) + 1 if p.exists() else 1; "
+                "p.write_text(str(n)); "
+                "time.sleep(10)"
+            )
+            started = time.monotonic()
+            with self.assertRaisesRegex(
+                nightly.NightlyError,
+                r"timed out after 0\.6s \(2 attempt\(s\), last stage: startup\): /Volumes/krill-build",
+            ):
+                nightly.probe_volume_access(
+                    Path("/Volumes/krill-build"),
+                    Path("/Volumes/krill-build/nightly"),
+                    Path("/Volumes/krill-build/targets/nightly"),
+                    timeout=0.6,
+                    probe_script=startup_script,
+                    attempts=2,
+                    retry_delay=None,
+                )
+            self.assertLess(time.monotonic() - started, 5.0)
+            self.assertEqual(int(startup_counter.read_text()), 2)
+
+    def test_probe_volume_access_does_not_retry_on_nonzero_exit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            counter = Path(temporary) / "count"
+            script = (
+                "import sys; from pathlib import Path; "
+                f"p = Path({str(counter)!r}); "
+                "n = int(p.read_text()) + 1 if p.exists() else 1; "
+                "p.write_text(str(n)); "
+                "sys.stderr.write('external build volume is not mounted: fake\\n'); "
+                "sys.exit(10)"
+            )
+            with self.assertRaisesRegex(nightly.NightlyError, "not mounted"):
+                nightly.probe_volume_access(
+                    Path("/Volumes/krill-build"),
+                    Path("/Volumes/krill-build/nightly"),
+                    Path("/Volumes/krill-build/targets/nightly"),
+                    timeout=5,
+                    probe_script=script,
+                    attempts=3,
+                    retry_delay=0,
+                )
+            self.assertEqual(int(counter.read_text()), 1)
+
+    def test_probe_volume_access_timeout_with_stdout_held_open_does_not_block(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            pid_file = Path(temporary) / "grandchild.pid"
+
+            def cleanup_grandchild():
+                if pid_file.exists():
+                    with contextlib.suppress(OSError, ValueError):
+                        os.kill(int(pid_file.read_text().strip()), signal.SIGKILL)
+
+            self.addCleanup(cleanup_grandchild)
+            script = (
+                "import subprocess, sys, time; from pathlib import Path; "
+                "child = subprocess.Popen(['/bin/sleep', '30'], "
+                "stdin=subprocess.DEVNULL, stdout=None, stderr=subprocess.DEVNULL, start_new_session=True); "
+                f"Path({str(pid_file)!r}).write_text(str(child.pid)); "
+                "sys.stdout.write('mkdir\\n'); sys.stdout.flush(); "
+                "time.sleep(30)"
+            )
+            started = time.monotonic()
+            with self.assertRaisesRegex(
+                nightly.NightlyError,
+                r"timed out after 1\.0s \(1 attempt\(s\), last stage: mkdir\): /Volumes/krill-build",
+            ):
+                nightly.probe_volume_access(
+                    Path("/Volumes/krill-build"),
+                    Path("/Volumes/krill-build/nightly"),
+                    Path("/Volumes/krill-build/targets/nightly"),
+                    timeout=1.0,
+                    probe_script=script,
+                    attempts=1,
+                    retry_delay=0,
+                )
+            self.assertLess(time.monotonic() - started, 5.0)
+            grandchild_pid = int(pid_file.read_text().strip())
+            os.kill(grandchild_pid, 0)
+
+    def test_volume_probe_script_emits_flushed_stage_markers_in_order(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            script = "import os\nos.path.ismount = lambda _p: True\n" + nightly._VOLUME_PROBE_SCRIPT
+            result = subprocess.run(
+                [sys.executable, "-c", script, str(root), str(root / "nightly"), str(root / "targets/nightly")],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stderr, "")
+            self.assertEqual(
+                result.stdout.splitlines(),
+                ["resolve-volume", "ismount", "resolve-paths", "mkdir", "write", "done"],
+            )
+
+    def test_probe_volume_access_rejects_invalid_attempts(self):
+        with self.assertRaises(ValueError):
+            nightly.probe_volume_access(
+                Path("/Volumes/krill-build"),
+                Path("/Volumes/krill-build/nightly"),
+                Path("/Volumes/krill-build/targets/nightly"),
+                attempts=0,
             )
 
 

@@ -95,6 +95,9 @@ test('all embedded mobile JS assets pass classic V8 parse, node --check, and .gz
   assert.equal(typeof manifest.scope, 'string');
 
   const sw = fs.readFileSync(path.join(assetsDir, 'sw.js'), 'utf8');
+  assert(sw.includes("krill-direct-shell-v7"), 'sw.js must bump shell cache to v7 for Web Push');
+  assert(sw.includes("addEventListener('push'"), 'sw.js missing push listener');
+  assert(sw.includes("addEventListener('notificationclick'"), 'sw.js missing notificationclick listener');
   const shellMatch = /const\s+SHELL\s*=\s*\[([^\]]+)\]/.exec(sw);
   assert(shellMatch, 'sw.js missing SHELL array');
   for (const raw of shellMatch[1].split(',')) {

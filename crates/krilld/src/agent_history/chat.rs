@@ -296,15 +296,27 @@ pub(crate) fn poll_session_in_bounded(
         claimed_ids: &claimed.0,
         claimed_paths: &claimed.1,
     };
-    let resolved = resolve_transcript(roots, agent, stored, &cwd_str, &filter);
+    let (resolved, budget_exhausted) =
+        resolve_transcript_with_status(roots, agent, stored, &cwd_str, &filter);
     let Some((path, session_id)) = resolved else {
+        // Reserve `reset: true` for an authoritative rebind to a new `session_id` whose file
+        // has not been written yet (`transcript_path: None` and clean scan). Transient misses
+        // (existing `transcript_path` mid-rename, `ScanBudget` timeout, or CWD-only miss)
+        // preserve the caller's offset with `reset: false`.
+        let rebound_without_file = !budget_exhausted
+            && offset > 0
+            && stored.transcript_path.is_none()
+            && stored
+                .session_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
         return (
             ChatPollSnapshot {
                 agent: bounded(agent.profile(), MAX_TEXT),
                 session_id: bounded(stored.session_id.as_deref().unwrap_or(""), MAX_TEXT),
                 transcript_path: bounded(stored.transcript_path.as_deref().unwrap_or(""), MAX_TEXT),
-                next_offset: 0,
-                reset: offset > 0,
+                next_offset: if rebound_without_file { 0 } else { offset },
+                reset: rebound_without_file,
                 bound: false,
                 items: Vec::new(),
                 context_usage: None,
@@ -866,8 +878,8 @@ fn poll_transcript_file_until(
             agent: agent_str,
             session_id: sid_str,
             transcript_path: path_str,
-            next_offset: 0,
-            reset: offset > 0,
+            next_offset: offset,
+            reset: false,
             bound: false,
             items: Vec::new(),
             context_usage: None,
@@ -1149,8 +1161,20 @@ fn poll_opencode_session(
         return page;
     }
     let stale = offset >= OPENCODE_END;
+    let json_append_start = if stale && limit.is_none() {
+        opencode_json_proof(path, sid, offset).and_then(|(prev_count, prev_digest)| {
+            let prefix = page.items.get(..prev_count)?;
+            (items_prefix_digest(prefix) == prev_digest).then_some(prev_count)
+        })
+    } else {
+        None
+    };
     let requested = usize::try_from(offset).unwrap_or(usize::MAX);
-    let reset = stale || requested > total;
+    let reset = if json_append_start.is_some() {
+        false
+    } else {
+        stale || requested > total
+    };
     if reset && limit.is_some() {
         page.items.clear();
         page.next_offset = 0;
@@ -1158,7 +1182,13 @@ fn poll_opencode_session(
         page.bound = false;
         return page;
     }
-    let start = if reset { 0 } else { requested };
+    let start = if let Some(prev_count) = json_append_start {
+        prev_count
+    } else if reset {
+        0
+    } else {
+        requested
+    };
     let slice_limit = limit
         .filter(|n| *n < OPENCODE_END)
         .map_or(total, |n| {
@@ -1178,35 +1208,174 @@ fn poll_opencode_session(
         used_bytes = used_bytes.saturating_add(item_bytes);
         end += 1;
     }
+    let reached_end = end >= total && limit.is_none_or(|n| n >= OPENCODE_END);
+    if reached_end && limit.is_none() {
+        let full_digest = items_prefix_digest(&page.items);
+        store_opencode_json_proof(path, sid, end_cursor, total, full_digest);
+    }
     page.items = page.items.get(start..end).unwrap_or_default().to_vec();
-    page.next_offset = if end < total || limit.is_some_and(|n| n < OPENCODE_END) {
-        u64::try_from(end).unwrap_or(0)
-    } else {
+    page.next_offset = if reached_end {
         end_cursor
+    } else {
+        u64::try_from(end).unwrap_or(0)
     };
     page.reset = reset;
     page
+}
+
+const MAX_PROOF_SESSIONS: usize = 128;
+const MAX_PROOFS_PER_SESSION: usize = 16;
+const MAX_JSON_PROOFS_PER_SESSION: usize = 8;
+
+fn items_prefix_digest(items: &[ChatItem]) -> [u8; 32] {
+    use sha2::{Digest as _, Sha256};
+
+    let mut hasher = Sha256::new();
+    let hash_str = |h: &mut Sha256, s: &str| {
+        let len = u64::try_from(s.len()).unwrap_or(u64::MAX);
+        h.update(len.to_le_bytes());
+        h.update(s.as_bytes());
+    };
+    let count = u64::try_from(items.len()).unwrap_or(u64::MAX);
+    hasher.update(count.to_le_bytes());
+    for item in items {
+        let kind_tag: u8 = match item.kind {
+            ChatItemKind::User => 1,
+            ChatItemKind::Assistant => 2,
+            ChatItemKind::Reasoning => 3,
+            ChatItemKind::ToolCall => 4,
+            ChatItemKind::ToolResult => 5,
+            ChatItemKind::Question => 6,
+            ChatItemKind::Permission => 7,
+        };
+        hasher.update([
+            kind_tag,
+            u8::from(item.is_error),
+            u8::from(item.multi_select),
+        ]);
+        hash_str(&mut hasher, &item.text);
+        hash_str(&mut hasher, &item.title);
+        hash_str(&mut hasher, &item.tool_name);
+        hash_str(&mut hasher, &item.tool_id);
+        hash_str(&mut hasher, &item.file_path);
+        hash_str(&mut hasher, &item.at);
+        let opt_len = u64::try_from(item.options.len()).unwrap_or(u64::MAX);
+        hasher.update(opt_len.to_le_bytes());
+        for opt in &item.options {
+            hash_str(&mut hasher, &opt.label);
+            hash_str(&mut hasher, &opt.description);
+        }
+    }
+    hasher.finalize().into()
+}
+
+struct JsonSessionProof {
+    cursor: u64,
+    item_count: usize,
+    digest: [u8; 32],
+}
+
+struct JsonSessionBucket {
+    path: PathBuf,
+    sid: String,
+    entries: std::collections::VecDeque<JsonSessionProof>,
+}
+
+#[derive(Default)]
+struct OpenCodeJsonProofs {
+    sessions: std::collections::VecDeque<JsonSessionBucket>,
+}
+
+fn opencode_json_proofs() -> &'static Mutex<OpenCodeJsonProofs> {
+    static CACHE: OnceLock<Mutex<OpenCodeJsonProofs>> = OnceLock::new();
+    CACHE.get_or_init(Mutex::default)
+}
+
+fn opencode_json_proof(path: &Path, sid: &str, cursor: u64) -> Option<(usize, [u8; 32])> {
+    let mut cache = opencode_json_proofs().lock().ok()?;
+    let idx = cache
+        .sessions
+        .iter()
+        .position(|bucket| bucket.path == path && bucket.sid == sid)?;
+    let bucket = cache.sessions.remove(idx)?;
+    let found = bucket
+        .entries
+        .iter()
+        .find(|entry| entry.cursor == cursor)
+        .map(|entry| (entry.item_count, entry.digest));
+    cache.sessions.push_back(bucket);
+    found
+}
+
+fn store_opencode_json_proof(
+    path: &Path,
+    sid: &str,
+    cursor: u64,
+    item_count: usize,
+    digest: [u8; 32],
+) {
+    let Ok(mut cache) = opencode_json_proofs().lock() else {
+        return;
+    };
+    let mut bucket = if let Some(idx) = cache
+        .sessions
+        .iter()
+        .position(|bucket| bucket.path == path && bucket.sid == sid)
+        && let Some(existing) = cache.sessions.remove(idx)
+    {
+        existing
+    } else {
+        if cache.sessions.len() >= MAX_PROOF_SESSIONS {
+            cache.sessions.pop_front();
+        }
+        JsonSessionBucket {
+            path: path.into(),
+            sid: sid.into(),
+            entries: std::collections::VecDeque::new(),
+        }
+    };
+    if let Some(existing) = bucket.entries.iter_mut().find(|e| e.cursor == cursor) {
+        existing.item_count = item_count;
+        existing.digest = digest;
+    } else {
+        if bucket.entries.len() >= MAX_JSON_PROOFS_PER_SESSION {
+            bucket.entries.pop_front();
+        }
+        bucket.entries.push_back(JsonSessionProof {
+            cursor,
+            item_count,
+            digest,
+        });
+    }
+    cache.sessions.push_back(bucket);
 }
 
 // Live database cursors reference bounded, process-local SHA-256 prefix proofs.
 // Historical boundaries remain raw row indexes. Eviction/restart fails closed with a
 // reset; no open connection or transcript content is retained. Each proof is checked
 // against content AND ordering in the same SQLite read transaction as the next page.
+// Proofs are bucketed per `(path, sid)` with LRU session eviction so one busy session
+// streaming hundreds of updates cannot evict another idle session's live cursor.
 const DB_PARTIAL: u64 = 1 << 51;
 const DB_TOKEN_MASK: u64 = DB_PARTIAL - 1;
 
 struct DatabaseProof {
     token: u64,
-    path: PathBuf,
-    sid: String,
     rows: u64,
     digest: [u8; 32],
+}
+
+struct DatabaseSessionBucket {
+    path: PathBuf,
+    sid: String,
+    entries: std::collections::VecDeque<DatabaseProof>,
 }
 
 #[derive(Default)]
 struct DatabaseProofs {
     next: u64,
-    entries: std::collections::VecDeque<DatabaseProof>,
+    /// Ordered oldest-to-most-recently-used by `(path, sid)`.
+    sessions: std::collections::VecDeque<DatabaseSessionBucket>,
 }
 
 fn database_proofs() -> &'static Mutex<DatabaseProofs> {
@@ -1215,49 +1384,80 @@ fn database_proofs() -> &'static Mutex<DatabaseProofs> {
 }
 
 fn database_proof(path: &Path, sid: &str, token: u64) -> Option<(u64, [u8; 32])> {
-    let cache = database_proofs().lock().ok()?;
-    cache
+    let mut cache = database_proofs().lock().ok()?;
+    let idx = cache
+        .sessions
+        .iter()
+        .position(|bucket| bucket.path == path && bucket.sid == sid)?;
+    let bucket = cache.sessions.remove(idx)?;
+    let found = bucket
         .entries
         .iter()
-        .find(|entry| entry.token == token && entry.path == path && entry.sid == sid)
-        .map(|entry| (entry.rows, entry.digest))
+        .find(|entry| entry.token == token)
+        .map(|entry| (entry.rows, entry.digest));
+    cache.sessions.push_back(bucket);
+    found
 }
 
 fn database_cursor(path: &Path, sid: &str, rows: u64, digest: [u8; 32], end: bool) -> Option<u64> {
     let mut cache = database_proofs().lock().ok()?;
     let tag = if end { OPENCODE_END } else { DB_PARTIAL };
-    if let Some(entry) = cache.entries.iter().find(|entry| {
-        entry.path == path
-            && entry.sid == sid
-            && entry.rows == rows
+    let mut bucket = if let Some(idx) = cache
+        .sessions
+        .iter()
+        .position(|bucket| bucket.path == path && bucket.sid == sid)
+        && let Some(existing) = cache.sessions.remove(idx)
+    {
+        existing
+    } else {
+        if cache.sessions.len() >= MAX_PROOF_SESSIONS {
+            cache.sessions.pop_front();
+        }
+        DatabaseSessionBucket {
+            path: path.into(),
+            sid: sid.into(),
+            entries: std::collections::VecDeque::new(),
+        }
+    };
+    if let Some(entry) = bucket.entries.iter().find(|entry| {
+        entry.rows == rows
             && entry.digest == digest
             && entry.token & OPENCODE_END == tag & OPENCODE_END
     }) {
-        return Some(entry.token);
+        let token = entry.token;
+        cache.sessions.push_back(bucket);
+        return Some(token);
     }
     if cache.next == 0 {
         // Process restarts invalidate old proofs. A random starting nonce also prevents
         // old client cursors from aliasing freshly issued entries after a daemon restart.
         use ring::rand::SecureRandom as _;
         let mut seed = [0; 8];
-        ring::rand::SystemRandom::new().fill(&mut seed).ok()?;
+        if ring::rand::SystemRandom::new().fill(&mut seed).is_err() {
+            cache.sessions.push_back(bucket);
+            return None;
+        }
         cache.next = u64::from_le_bytes(seed) & (DB_TOKEN_MASK >> 1);
     }
-    cache.next = cache.next.checked_add(1)?;
-    if cache.next > DB_TOKEN_MASK {
+    let Some(next) = cache.next.checked_add(1) else {
+        cache.sessions.push_back(bucket);
+        return None;
+    };
+    if next > DB_TOKEN_MASK {
+        cache.sessions.push_back(bucket);
         return None;
     }
+    cache.next = next;
     let token = tag | cache.next;
-    if cache.entries.len() >= 512 {
-        cache.entries.pop_front();
+    if bucket.entries.len() >= MAX_PROOFS_PER_SESSION {
+        bucket.entries.pop_front();
     }
-    cache.entries.push_back(DatabaseProof {
+    bucket.entries.push_back(DatabaseProof {
         token,
-        path: path.into(),
-        sid: sid.into(),
         rows,
         digest,
     });
+    cache.sessions.push_back(bucket);
     Some(token)
 }
 
@@ -1302,7 +1502,12 @@ fn poll_opencode_database(
         start,
         end_proof.map(|(rows, _)| rows),
     ) else {
-        page.reset = offset > 0;
+        if limit.is_some() {
+            page.reset = offset > 0;
+        } else {
+            page.reset = false;
+            page.next_offset = offset;
+        }
         return page;
     };
     if batch.truncated || batch.skipped {
@@ -1679,30 +1884,54 @@ fn resolve_transcript(
     cwd: &str,
     filter: &CwdFallbackFilter<'_>,
 ) -> Option<(PathBuf, String)> {
+    resolve_transcript_with_status(roots, agent, stored, cwd, filter).0
+}
+
+fn resolve_transcript_with_status(
+    roots: &VaultRoots,
+    agent: VaultAgent,
+    stored: &StoredLaunch,
+    cwd: &str,
+    filter: &CwdFallbackFilter<'_>,
+) -> (Option<(PathBuf, String)>, bool) {
     let key = format!(
         "{agent:?}|{roots:?}|{stored:?}|{cwd}|{:?}|{:?}|{:?}",
         filter.min_birth_secs, filter.claimed_ids, filter.claimed_paths
     );
     let cache = transcript_path_cache();
-    if let Some((at, result)) = lock(cache).get(&key) {
-        let ttl = if result.is_some() {
-            Duration::from_secs(3)
+    let prev_positive = {
+        let guard = lock(cache);
+        if let Some((at, result)) = guard.get(&key) {
+            let ttl = if result.is_some() {
+                Duration::from_secs(3)
+            } else {
+                Duration::from_millis(500)
+            };
+            if at.elapsed() < ttl && result.as_ref().is_none_or(|(path, _)| path.is_file()) {
+                return (result.clone(), false);
+            }
+            result.clone().filter(|(path, _)| path.is_file())
         } else {
-            Duration::from_millis(500)
-        };
-        if at.elapsed() < ttl && result.as_ref().is_none_or(|(path, _)| path.is_file()) {
-            return result.clone();
+            None
         }
+    };
+    let mut budget = ScanBudget::new();
+    let result = resolve_transcript_uncached(roots, agent, stored, cwd, filter, &mut budget);
+    if result.is_none() && budget.exhausted {
+        if let Some(prev) = prev_positive {
+            let mut cached = lock(cache);
+            cached.insert(key, (Instant::now(), Some(prev.clone())));
+            return (Some(prev), false);
+        }
+        return (None, true);
     }
-    let result =
-        resolve_transcript_uncached(roots, agent, stored, cwd, filter, &mut ScanBudget::new());
     let mut cached = lock(cache);
     cached.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(3));
     if cached.len() >= 256 {
         cached.clear();
     }
     cached.insert(key, (Instant::now(), result.clone()));
-    result
+    (result, false)
 }
 
 fn resolve_transcript_uncached(
@@ -2957,6 +3186,12 @@ pub(crate) fn model_context_window_tokens(model: &str) -> u64 {
         || lower.contains("opus 4.7")
         || lower.contains("opus-5")
         || lower.contains("opus 5")
+        || lower.contains("sonnet-5")
+        || lower.contains("sonnet 5")
+        || lower.contains("fable-5")
+        || lower.contains("fable 5")
+        || lower.contains("haiku-5")
+        || lower.contains("haiku 5")
     {
         return 1_000_000;
     }
@@ -7967,10 +8202,16 @@ mod performance_tests {
             1_000_000
         );
         assert_eq!(model_context_window_tokens("claude-opus-5-5"), 1_000_000);
+        assert_eq!(model_context_window_tokens("claude-opus-5-6"), 1_000_000);
+        assert_eq!(model_context_window_tokens("claude-sonnet-5-6"), 1_000_000);
+        assert_eq!(model_context_window_tokens("claude-fable-5-2"), 1_000_000);
+        assert_eq!(model_context_window_tokens("claude-haiku-5-5"), 1_000_000);
+        assert_eq!(model_context_window_tokens("Sonnet 5.6"), 1_000_000);
         assert_eq!(model_context_window_tokens("claude-opus-4-7"), 1_000_000);
         assert_eq!(model_context_window_tokens("opus-5"), 1_000_000);
         assert_eq!(model_context_window_tokens("Opus 5"), 1_000_000);
         assert_eq!(model_context_window_tokens("claude-opus-4-5"), 200_000);
+        assert_eq!(model_context_window_tokens("claude-sonnet-4-5"), 200_000);
         assert_eq!(model_context_window_tokens("claude-haiku-4-5"), 200_000);
         // Opus 5.5 below 200k usage reports a 1M context window immediately (e.g. 52k/1M = 5%).
         let opus55 = extract_context_usage_from_record(
@@ -8336,6 +8577,193 @@ mod performance_tests {
         assert_eq!(agy_usage.output_tokens, 340);
         assert_eq!(agy_usage.used_tokens(), 20_460);
         assert_eq!(agy_usage.context_window_tokens, 1_000_000);
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn model_context_window_claude_5_family_is_one_million() {
+        for one_million in [
+            "claude-opus-5-6",
+            "claude-opus-5-5",
+            "Opus 5.6",
+            "claude-sonnet-5-6",
+            "claude-sonnet-5-5",
+            "Sonnet 5.6",
+            "claude-fable-5-2",
+            "Fable 5.2",
+            "claude-haiku-5-5",
+            "Haiku 5.5",
+        ] {
+            assert_eq!(
+                model_context_window_tokens(one_million),
+                1_000_000,
+                "{one_million} should report 1M context window"
+            );
+        }
+        for two_hundred_k in [
+            "claude-opus-4-5",
+            "claude-sonnet-4-5",
+            "claude-sonnet-4-5-20250929",
+            "claude-haiku-4-5",
+        ] {
+            assert_eq!(
+                model_context_window_tokens(two_hundred_k),
+                200_000,
+                "{two_hundred_k} should stay at 200k context window"
+            );
+        }
+    }
+
+    #[test]
+    fn transient_transcript_miss_preserves_offset_without_reset_while_truncation_resets() {
+        let dir = std::env::temp_dir().join(format!(
+            "krill-a1-transient-miss-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let proj = dir.join("projects/-tmp-a1");
+        fs::create_dir_all(&proj).unwrap();
+        let path = proj.join("sid-a1-live.jsonl");
+        let line1 = r#"{"type":"user","message":{"role":"user","content":"first turn"}}"#;
+        let line2 = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"first reply"}]}}"#;
+        fs::write(&path, format!("{line1}\n{line2}\n")).unwrap();
+
+        let snap1 = poll_transcript_file(VaultAgent::Claude, "sid-a1-live", &path, 0);
+        assert!(snap1.bound && !snap1.reset);
+        assert_eq!(snap1.items.len(), 2);
+        let prior_offset = snap1.next_offset;
+        assert!(prior_offset > 0);
+
+        // Simulate transient atomic rename / missing file: `File::open` misses MUST NOT reset
+        // and MUST preserve the caller's offset.
+        let moved = proj.join("sid-a1-live.jsonl.tmp");
+        fs::rename(&path, &moved).unwrap();
+        let missing_direct =
+            poll_transcript_file(VaultAgent::Claude, "sid-a1-live", &path, prior_offset);
+        assert!(!missing_direct.bound);
+        assert!(
+            !missing_direct.reset,
+            "transient File::open miss must not emit reset=true"
+        );
+        assert_eq!(missing_direct.next_offset, prior_offset);
+        assert!(missing_direct.items.is_empty());
+
+        // Same through `poll_session_in_bounded` when `resolve_transcript` returns `None`.
+        let roots = VaultRoots {
+            claude: vec![dir.clone()],
+            ..Default::default()
+        };
+        let stored = StoredLaunch {
+            profile: "claude".into(),
+            permission: krill_proto::agent::Permission::Manual,
+            session_id: Some("sid-a1-live".into()),
+            transcript_path: Some(path.to_string_lossy().into_owned()),
+            cwd: b"/tmp/a1".to_vec(),
+            hibernation_blocked: false,
+            account: None,
+            bot_instructions: None,
+            launched_at: None,
+        };
+        let empty_claimed = (BTreeSet::new(), BTreeSet::new());
+        let (missing_resolved, resolved) = poll_session_in_bounded(
+            &roots,
+            Some(&stored),
+            b"/tmp/a1",
+            prior_offset,
+            None,
+            &empty_claimed,
+        );
+        assert!(resolved.is_none());
+        assert!(!missing_resolved.bound);
+        assert!(
+            !missing_resolved.reset,
+            "transient resolve_transcript miss must not emit reset=true"
+        );
+        assert_eq!(missing_resolved.next_offset, prior_offset);
+
+        // Restoring the file resumes incrementally with zero reset.
+        fs::rename(&moved, &path).unwrap();
+        let resumed = poll_transcript_file(VaultAgent::Claude, "sid-a1-live", &path, prior_offset);
+        assert!(resumed.bound && !resumed.reset);
+        assert_eq!(resumed.next_offset, prior_offset);
+        assert!(resumed.items.is_empty());
+
+        // Proven truncation (`offset > file_len`) MUST still emit `reset: true`.
+        fs::write(&path, format!("{line1}\n")).unwrap();
+        let truncated =
+            poll_transcript_file(VaultAgent::Claude, "sid-a1-live", &path, prior_offset);
+        assert!(truncated.bound && truncated.reset);
+        assert_eq!(truncated.items.len(), 1);
+        assert_eq!(truncated.items[0].text, "first turn");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn opencode_json_pure_append_does_not_reset_while_in_place_edit_resets() {
+        let dir = std::env::temp_dir().join(format!(
+            "krill-a2-opencode-json-append-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sess_dir = dir.join("session/proj");
+        let msg_dir = dir.join("message/ses-json-a2");
+        fs::create_dir_all(&sess_dir).unwrap();
+        fs::create_dir_all(&msg_dir).unwrap();
+        let sess_path = sess_dir.join("ses-json-a2.json");
+        fs::write(&sess_path, r#"{"id":"ses-json-a2","directory":"/tmp/a2"}"#).unwrap();
+        fs::write(
+            msg_dir.join("001.json"),
+            r#"{"id":"m1","role":"user","content":"first msg"}"#,
+        )
+        .unwrap();
+
+        let snap1 = poll_transcript_file(VaultAgent::OpenCode, "ses-json-a2", &sess_path, 0);
+        assert!(snap1.bound && !snap1.reset);
+        assert_eq!(snap1.items.len(), 1);
+        assert_eq!(snap1.items[0].text, "first msg");
+
+        // Appending a second message without editing m1 must NOT reset history.
+        fs::write(
+            msg_dir.join("002.json"),
+            r#"{"id":"m2","role":"assistant","content":"second msg"}"#,
+        )
+        .unwrap();
+        let snap2 = poll_transcript_file(
+            VaultAgent::OpenCode,
+            "ses-json-a2",
+            &sess_path,
+            snap1.next_offset,
+        );
+        assert!(
+            snap2.bound && !snap2.reset,
+            "pure append on OpenCode JSON must not trigger full reset: {snap2:?}"
+        );
+        assert_eq!(snap2.items.len(), 1);
+        assert_eq!(snap2.items[0].text, "second msg");
+
+        // Editing an already-emitted message in-place must still trigger reset=true to refresh it.
+        fs::write(
+            msg_dir.join("001.json"),
+            r#"{"id":"m1","role":"user","content":"first msg edited"}"#,
+        )
+        .unwrap();
+        let snap3 = poll_transcript_file(
+            VaultAgent::OpenCode,
+            "ses-json-a2",
+            &sess_path,
+            snap2.next_offset,
+        );
+        assert!(snap3.bound && snap3.reset);
+        assert_eq!(snap3.items.len(), 2);
+        assert_eq!(snap3.items[0].text, "first msg edited");
 
         fs::remove_dir_all(&dir).ok();
     }

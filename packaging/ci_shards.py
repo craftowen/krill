@@ -39,10 +39,11 @@ SHARDS = {
 
 # Sibling binaries looked up in target/debug/ by integration tests outside the
 # binary's own package.
-# - Unix `gui` builds `--workspace --bins` so helper binaries (`krilld`, `krill`,
-#   `krill-holder`, `krill-link`) and `krill-app` share one unified Cargo feature
-#   graph with `nextest -p krill-app ...` (avoiding compiling shared deps twice)
-#   without compiling `krilld`'s opt-level=2 unit/integration tests or `core` tests.
+# - Unix `gui` builds the helper binaries plus one krill-app test target over
+#   `--workspace`. The test target pulls in dev-dependency features (gpui
+#   `test-support`, ...), so this step and `nextest -p krill-app ...` share one Cargo
+#   feature graph and shared deps compile once. `krilld`'s opt-level=2 unit/integration
+#   tests and `core` tests are still not compiled.
 # - Windows `gui` skips helper-bin prebuild because all helper-spawning integration
 #   tests are `#[cfg(unix)]` or `#[ignore]` (`crash_e2e` uses `CARGO_BIN_EXE_krill-app`,
 #   which `nextest --bins -p krill-app` builds directly).
@@ -55,6 +56,8 @@ HELPER_BINS = {
 }
 
 UNIFIED_WORKSPACE_BIN_SHARDS = frozenset({"gui"})
+# Any krill-app test target works; it only has to enable the dev-dependency features.
+UNIFIED_FEATURE_TEST = "pane_e2e"
 SKIP_WINDOWS_HELPER_PREBUILD_SHARDS = frozenset({"gui"})
 
 NAME_RE = re.compile(r'(?ms)^\[package\]\n(?:[^\[]*\n)*?^name\s*=\s*"([^"]+)"')
@@ -115,9 +118,11 @@ def build_commands(shard, timings=False, platform=None):
         target_platform == "win32" and shard in SKIP_WINDOWS_HELPER_PREBUILD_SHARDS
     ):
         if shard in UNIFIED_WORKSPACE_BIN_SHARDS:
-            commands.append(
-                ["cargo", "build", "--profile", "test", "--locked", "--workspace", "--bins"]
-            )
+            build = ["cargo", "build", "--profile", "test", "--locked", "--workspace"]
+            for name in helpers:
+                build.extend(("--bin", name))
+            build.extend(("--test", UNIFIED_FEATURE_TEST))
+            commands.append(build)
         else:
             build = ["cargo", "build", "--profile", "test", "--locked", "--bins"]
             for pkg in helpers:

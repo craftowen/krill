@@ -1774,6 +1774,10 @@ fn parses_and_executes_v2_items_memory_schedules_tools_groups_sessions_avatar_co
             last_error: None,
             last_message: None,
             last_activity_at_ms: 0,
+            engine_mode: krill_proto::bots::BotEngineMode::Pty,
+            lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+            active_agent_id: None,
+            staged_agent_id: None,
         }]),
         BotRpcResponse::Bot(Box::new(bot.clone())),
         BotRpcResponse::Ok,
@@ -3804,6 +3808,10 @@ fn l05_cli_read_timeout_and_would_block_normalization() {
         BotRpcRequest::ResetBotChat {
             bot_id: bot_id.clone(),
             session_id: None,
+        },
+        BotRpcRequest::RestartBotSession {
+            bot_id: bot_id.clone(),
+            session_id: Some(SessionId(42)),
         },
         BotRpcRequest::AnswerBotItemWithOptions {
             item_id: "bot-1#1".into(),

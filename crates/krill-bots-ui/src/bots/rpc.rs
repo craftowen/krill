@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 
 use krill_proto::SessionId;
 use krill_proto::bots::{
-    BotAccessRequest, BotAccessRequestStatus, BotAgentModel, BotConfig, BotFolder, BotId, BotItem,
-    BotItemStatus, BotRpcRequest, BotRpcResponse, BotSessionSummary, FieldPatch,
-    MAX_RPC_AVATAR_PNG_BYTES,
+    BOTS_ITEM_WAITING_CAPABILITY, BOTS_STRUCTURED_CAPABILITY, BotAccessRequest,
+    BotAccessRequestStatus, BotAgentModel, BotChatStateSnapshot, BotConfig, BotEngineMode,
+    BotFolder, BotId, BotItem, BotItemStatus, BotRpcRequest, BotRpcResponse, BotSessionLifecycle,
+    BotSessionSummary, FieldPatch, MAX_RPC_AVATAR_PNG_BYTES,
 };
 use krill_proto::control::{FEAT_CONTROL, Reply, Request};
 use krill_proto::daemon;
@@ -77,9 +78,19 @@ pub fn runtime_display_label(agent_id: &str) -> String {
 /// Supported reasoning effort choices (empty string = runtime default).
 pub const BOT_EFFORT_OPTIONS: [&str; 6] = ["", "low", "medium", "high", "xhigh", "max"];
 
-const CLAUDE_EFFORT_OPTIONS: [&str; 5] = ["", "low", "medium", "high", "max"];
+const CLAUDE_EFFORT_OPTIONS: [&str; 6] = ["", "low", "medium", "high", "xhigh", "max"];
 const CODEX_EFFORT_OPTIONS: [&str; 5] = ["", "low", "medium", "high", "xhigh"];
 const NO_EFFORT_OPTIONS: [&str; 1] = [""];
+
+fn normalize_claude_model_family(model_id: &str) -> Option<&str> {
+    let prefix = model_id.get(..7)?;
+    if !prefix.eq_ignore_ascii_case("claude-") {
+        return None;
+    }
+    let rest = model_id.get(7..)?;
+    let (family, after) = rest.split_once('-')?;
+    (!family.is_empty() && !after.is_empty()).then_some(family)
+}
 
 /// Reasoning effort choices accepted by `runtime_id` (empty string = runtime default).
 #[must_use]
@@ -105,17 +116,23 @@ pub fn effort_options_for_model(runtime_id: &str, model: Option<&str>) -> Vec<&'
         return vec![""];
     }
     let runtime_opts = effort_options_for_runtime(canon);
-    if let Some(model_id) = model.map(str::trim).filter(|m| !m.is_empty())
-        && let Some(bm) = crate::agent_models::builtin(canon)
+    if let Some(model_id) = model.map(str::trim).filter(|m| !m.is_empty()) {
+        let lookup_id = if canon == "claude" {
+            normalize_claude_model_family(model_id).unwrap_or(model_id)
+        } else {
+            model_id
+        };
+        if let Some(bm) = crate::agent_models::builtin(canon)
             .0
             .iter()
-            .find(|m| m.id.eq_ignore_ascii_case(model_id))
-    {
-        return runtime_opts
-            .iter()
-            .copied()
-            .filter(|e| e.is_empty() || bm.efforts.contains(e))
-            .collect();
+            .find(|m| m.id.eq_ignore_ascii_case(lookup_id))
+        {
+            return runtime_opts
+                .iter()
+                .copied()
+                .filter(|e| e.is_empty() || bm.efforts.contains(e))
+                .collect();
+        }
     }
     runtime_opts.to_vec()
 }
@@ -130,6 +147,149 @@ pub fn unexpected_response_error() -> String {
 #[must_use]
 pub fn is_group_session(session: &BotSessionSummary) -> bool {
     session.kind == krill_proto::bots::BotSessionKind::Group || session.label.contains(" (group:")
+}
+
+/// Whether `agent_id` runs on the structured zero-PTY stdio engine (all 8 `BOT_RUNTIMES`).
+#[must_use]
+pub fn supports_structured_engine_for_agent(agent_id: &str) -> bool {
+    matches!(
+        krill_proto::agent::canonical_id(agent_id),
+        "claude" | "codex" | "agy" | "opencode" | "cursor" | "pi" | "omp" | "grok"
+    )
+}
+
+/// Optimistically infers `(engine_mode, lifecycle)` from `SessionStarted { pid, .. }` before the
+/// first `ListBotSessions` / `GetBotChatState` refresh arrives.
+#[must_use]
+pub fn inferred_started_session_mode(
+    agent_id: &str,
+    pid: u32,
+) -> (BotEngineMode, BotSessionLifecycle) {
+    if pid == 0 {
+        let engine = if supports_structured_engine_for_agent(agent_id) {
+            BotEngineMode::Structured
+        } else {
+            BotEngineMode::Pty
+        };
+        (engine, BotSessionLifecycle::AtRest)
+    } else {
+        (BotEngineMode::Pty, BotSessionLifecycle::Live)
+    }
+}
+
+/// Whether `session` is openable without spawning a fresh PTY (live or parked `AtRest`, not `Closed`).
+#[must_use]
+pub fn is_active_or_at_rest(session: &BotSessionSummary) -> bool {
+    session.lifecycle != BotSessionLifecycle::Closed
+        && (session.live || session.lifecycle == BotSessionLifecycle::AtRest)
+}
+
+/// Whether `session` (optionally enriched by `state`) is currently parked `AtRest` (`pid == 0`).
+#[must_use]
+pub fn is_at_rest_bot_session(
+    session: &BotSessionSummary,
+    state: Option<&BotChatStateSnapshot>,
+) -> bool {
+    let lifecycle = state.map_or(session.lifecycle, |s| s.lifecycle);
+    if lifecycle == BotSessionLifecycle::AtRest {
+        return true;
+    }
+    if lifecycle == BotSessionLifecycle::Closed || lifecycle == BotSessionLifecycle::PtyTakeover {
+        return false;
+    }
+    let engine = state.map_or(session.engine_mode, |s| s.engine_mode);
+    session.pid == 0
+        && (engine == BotEngineMode::Structured || (session.live && session.last_error.is_none()))
+}
+
+/// Whether the bot session is backed by the structured engine (and not yet handed over to a PTY).
+#[must_use]
+pub fn is_structured_bot_session(
+    session: Option<&BotSessionSummary>,
+    state: Option<&BotChatStateSnapshot>,
+) -> bool {
+    let lifecycle = state
+        .map(|s| s.lifecycle)
+        .or_else(|| session.map(|s| s.lifecycle));
+    if matches!(
+        lifecycle,
+        Some(BotSessionLifecycle::PtyTakeover | BotSessionLifecycle::Closed)
+    ) {
+        return false;
+    }
+    let engine = state
+        .map(|s| s.engine_mode)
+        .or_else(|| session.map(|s| s.engine_mode))
+        .unwrap_or(BotEngineMode::Pty);
+    if engine == BotEngineMode::Structured {
+        return true;
+    }
+    if lifecycle == Some(BotSessionLifecycle::AtRest)
+        || session.is_some_and(|s| s.pid == 0 && s.last_error.is_none())
+    {
+        let active_agent = state
+            .map(|s| s.active_agent_id.as_str())
+            .filter(|a| !a.trim().is_empty())
+            .or_else(|| {
+                session
+                    .and_then(|s| s.active_agent_id.as_deref())
+                    .filter(|a| !a.trim().is_empty())
+            });
+        if active_agent.is_some_and(supports_structured_engine_for_agent) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `session` is ready to receive prompts (never shown as exited/dead).
+#[must_use]
+pub fn is_ready_bot_session(
+    session: &BotSessionSummary,
+    state: Option<&BotChatStateSnapshot>,
+) -> bool {
+    let lifecycle = state.map_or(session.lifecycle, |s| s.lifecycle);
+    if lifecycle == BotSessionLifecycle::Closed {
+        return false;
+    }
+    if lifecycle == BotSessionLifecycle::AtRest || is_at_rest_bot_session(session, state) {
+        return true;
+    }
+    if is_structured_bot_session(Some(session), state) {
+        return true;
+    }
+    session.live
+}
+
+/// Returns `true` when a `TakeoverBotTerminal { force: false }` error indicates an active turn.
+#[must_use]
+pub fn is_takeover_busy_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("busy")
+        || lower.contains("force=true")
+        || lower.contains("force: true")
+        || lower.contains("turn is active")
+        || lower.contains("active turn")
+        || lower.contains("active-turn")
+        || lower.contains("mid-flight")
+        || lower.contains("in progress")
+}
+
+/// Returns `true` when an older daemon rejects a v0.5.20 structured bot RPC at decode/dispatch time.
+#[must_use]
+pub fn is_unsupported_structured_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    let bad_req = krill_proto::control::Failure::BadRequest
+        .to_string()
+        .to_ascii_lowercase();
+    lower == bad_req
+        || lower.contains(&bad_req)
+        || lower.contains("unknown variant")
+        || lower.contains("unknown action")
+        || lower.contains("unsupported")
+        || lower.contains("not implemented")
+        || lower.contains("not yet implemented")
+        || lower.contains("invalid request")
 }
 
 /// Whether a [`BotSessionSummary`] is a 1:1 Home Chat session (excluding group, worker,
@@ -322,6 +482,9 @@ fn wakes_session(req: &BotRpcRequest) -> bool {
             | BotRpcRequest::SendBotRunAgain { .. }
             | BotRpcRequest::SendBotMail { .. }
             | BotRpcRequest::ResetBotChat { .. }
+            | BotRpcRequest::RestartBotSession { .. }
+            | BotRpcRequest::SwitchBotSessionAgent { .. }
+            | BotRpcRequest::TakeoverBotTerminal { .. }
             | BotRpcRequest::SendBotParallelTurn { .. }
             | BotRpcRequest::SendBotParallelTurnFollowUp { .. }
     )
@@ -450,27 +613,22 @@ fn exchange_batch_on_stream(
     Ok(replies)
 }
 
-/// Capabilities advertised by the Krill Desktop client on bot item reads so `Waiting` items
-/// are never downgraded to `Working` (Orca `#47429`).
-pub const DESKTOP_BOT_CAPABILITIES: &[&str] = krill_proto::bots::DESKTOP_BOT_CAPABILITIES;
+/// Capabilities advertised by the Krill Desktop client so `Waiting` items are never downgraded
+/// (`#47429`) and `v0.5.20` structured-first bot sessions are negotiated with compatible daemons.
+pub const DESKTOP_BOT_CAPABILITIES: &[&str] =
+    &[BOTS_ITEM_WAITING_CAPABILITY, BOTS_STRUCTURED_CAPABILITY];
 
 fn needs_desktop_capabilities(req: &BotRpcRequest) -> bool {
     matches!(
         req,
-        BotRpcRequest::StartBotSession { cwd: None, .. }
-            | BotRpcRequest::ListItems { .. }
+        BotRpcRequest::ListItems { .. }
             | BotRpcRequest::ListItemsPage { .. }
             | BotRpcRequest::GetBotItem { .. }
     )
 }
 
 fn wrap_with_desktop_capabilities(req: &BotRpcRequest) -> BotRpcRequest {
-    if matches!(req, BotRpcRequest::StartBotSession { cwd: None, .. }) {
-        BotRpcRequest::WithCapabilities {
-            capabilities: vec![krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY.into()],
-            request: Box::new(req.clone()),
-        }
-    } else if needs_desktop_capabilities(req) {
+    if needs_desktop_capabilities(req) {
         BotRpcRequest::WithCapabilities {
             capabilities: DESKTOP_BOT_CAPABILITIES
                 .iter()
@@ -750,6 +908,26 @@ pub fn call_checked_on(
     }
 }
 
+/// Sends `req` wrapped with `capabilities`, transparently falling back once to raw `req` when an
+/// older N-1 daemon rejects `WithCapabilities` unexecuted with `Failure::BadRequest`.
+pub fn call_checked_with_capabilities_on(
+    call: &BotRpcCall,
+    capabilities: &[&str],
+    req: &BotRpcRequest,
+    host_name: Option<&str>,
+) -> Result<BotRpcResponse, String> {
+    let wrapped = BotRpcRequest::WithCapabilities {
+        capabilities: capabilities.iter().map(|cap| (*cap).to_owned()).collect(),
+        request: Box::new(req.clone()),
+    };
+    match call_checked_on(call, &wrapped, host_name) {
+        Err(err) if err == krill_proto::control::Failure::BadRequest.to_string() => {
+            call_checked_on(call, req, host_name)
+        }
+        other => other,
+    }
+}
+
 /// Invokes a bot RPC call and promotes [`BotRpcResponse::Error`] and
 /// [`BotRpcResponse::SessionRefused`] into `Err(msg)`.
 pub fn call_checked(call: &BotRpcCall, req: &BotRpcRequest) -> Result<BotRpcResponse, String> {
@@ -823,18 +1001,16 @@ pub struct SidebarBot {
     pub updated_at_ms: u64,
     /// Its schedules' names and prompts: a turn one started reads as Orca's "Scheduled · name".
     pub schedules: Vec<(String, String)>,
-    /// Whether personal `Home` chats immediately dispatch new prompts to parallel workers when busy.
-    pub parallel_turns_enabled: bool,
 }
 
 impl SidebarBot {
-    /// The bot's live Home Chat (`CHAT-1`): its live session (`s.live`) that no external thread
-    /// or group chat owns (`s.link_id.is_none() && s.kind == BotSessionKind::Home`).
+    /// The bot's active or at-rest Home Chat (`CHAT-1`): its openable session (`is_active_or_at_rest`)
+    /// that no external thread or group chat owns (`s.link_id.is_none() && s.kind == BotSessionKind::Home`).
     #[must_use]
     pub fn home_session(&self) -> Option<&BotSessionSummary> {
         self.sessions
             .iter()
-            .find(|s| s.live && is_home_chat_session(s))
+            .find(|s| is_active_or_at_rest(s) && is_home_chat_session(s))
     }
 
     #[must_use]
@@ -911,7 +1087,7 @@ pub fn sidebar_snapshot_on(
                 chats.sort_by_key(|s| {
                     (
                         !is_home_chat_session(s),
-                        !s.live,
+                        !is_active_or_at_rest(s),
                         std::cmp::Reverse(s.created_at_ms),
                     )
                 });
@@ -962,7 +1138,6 @@ pub fn sidebar_snapshot_on(
                         .iter()
                         .map(|s| (s.name.clone(), s.prompt.clone()))
                         .collect(),
-                    parallel_turns_enabled: bot.parallel_turns_enabled,
                 }
             })
             .collect(),
@@ -1323,6 +1498,143 @@ pub fn reorder_bot_folders(
     )
 }
 
+/// Outcome of [`takeover_bot_terminal`], accepting `SessionStarted`, `BotChatState`, or `Ok`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TakeoverTerminalOutcome {
+    Started {
+        bot_id: BotId,
+        session_id: SessionId,
+        pid: u32,
+    },
+    State(Box<BotChatStateSnapshot>),
+    Ok,
+}
+
+/// Switches a bot session's agent/provider in place (or stages the switch if a turn is running).
+pub fn switch_bot_session_agent(
+    call: &BotRpcCall,
+    bot_id: BotId,
+    session_id: SessionId,
+    target_agent_id: String,
+    model: Option<String>,
+    effort: Option<String>,
+    permission_mode: Option<krill_proto::agent::Permission>,
+) -> Result<Option<BotChatStateSnapshot>, String> {
+    let req = BotRpcRequest::SwitchBotSessionAgent {
+        bot_id,
+        session_id,
+        target_agent_id,
+        model,
+        effort,
+        permission_mode,
+    };
+    match call_checked(call, &req)? {
+        BotRpcResponse::BotChatState(snap) => Ok(Some(*snap)),
+        BotRpcResponse::Ok => Ok(None),
+        _ => Err(unexpected_response_error()),
+    }
+}
+
+/// Clears a bot session's context by inserting a `/clear` divider and parking it `AtRest`.
+pub fn clear_bot_chat(
+    call: &BotRpcCall,
+    bot_id: BotId,
+    session_id: SessionId,
+) -> Result<Option<BotChatStateSnapshot>, String> {
+    let req = BotRpcRequest::ClearBotChat { bot_id, session_id };
+    match call_checked(call, &req)? {
+        BotRpcResponse::BotChatState(snap) => Ok(Some(*snap)),
+        BotRpcResponse::Ok => Ok(None),
+        _ => Err(unexpected_response_error()),
+    }
+}
+
+/// Transitions an `AtRest` or `Structured` bot session to a live `krill-holder` PTY under the
+/// exact same `SessionId`.
+pub fn takeover_bot_terminal(
+    call: &BotRpcCall,
+    bot_id: BotId,
+    session_id: SessionId,
+    force: bool,
+) -> Result<TakeoverTerminalOutcome, String> {
+    let req = BotRpcRequest::TakeoverBotTerminal {
+        bot_id,
+        session_id,
+        force,
+    };
+    match call_checked(call, &req)? {
+        BotRpcResponse::SessionStarted {
+            bot_id,
+            session_id,
+            pid,
+        } => Ok(TakeoverTerminalOutcome::Started {
+            bot_id,
+            session_id,
+            pid,
+        }),
+        BotRpcResponse::BotChatState(snap) => Ok(TakeoverTerminalOutcome::State(snap)),
+        BotRpcResponse::Ok => Ok(TakeoverTerminalOutcome::Ok),
+        _ => Err(unexpected_response_error()),
+    }
+}
+
+/// Fetches the live structured runtime, streaming preview, staged switch, and pending prompt state
+/// for a bot chat session.
+pub fn get_bot_chat_state(
+    call: &BotRpcCall,
+    bot_id: BotId,
+    session_id: SessionId,
+) -> Result<BotChatStateSnapshot, String> {
+    expect_variant(
+        call,
+        &BotRpcRequest::GetBotChatState { bot_id, session_id },
+        |resp| match resp {
+            BotRpcResponse::BotChatState(snap) => Some(*snap),
+            _ => None,
+        },
+        "BotChatState",
+    )
+}
+
+/// Answers an active structured permission or question prompt on a bot chat session.
+pub fn respond_bot_structured_prompt(
+    call: &BotRpcCall,
+    bot_id: BotId,
+    session_id: SessionId,
+    request_id: String,
+    approved: bool,
+    answer_text: Option<String>,
+    selected_options: Vec<String>,
+) -> Result<Option<BotChatStateSnapshot>, String> {
+    let req = BotRpcRequest::RespondBotStructuredPrompt {
+        bot_id,
+        session_id,
+        request_id,
+        approved,
+        answer_text,
+        selected_options,
+    };
+    match call_checked(call, &req)? {
+        BotRpcResponse::BotChatState(snap) => Ok(Some(*snap)),
+        BotRpcResponse::Ok => Ok(None),
+        _ => Err(unexpected_response_error()),
+    }
+}
+
+/// Interrupts an in-flight structured turn on a bot chat session.
+pub fn interrupt_bot_turn(
+    call: &BotRpcCall,
+    bot_id: BotId,
+    session_id: SessionId,
+) -> Result<Option<BotChatStateSnapshot>, String> {
+    let req = BotRpcRequest::InterruptBotTurn { bot_id, session_id };
+    match call_checked(call, &req)? {
+        BotRpcResponse::BotChatState(snap) => Ok(Some(*snap)),
+        BotRpcResponse::Ok => Ok(None),
+        _ => Err(unexpected_response_error()),
+    }
+}
+
 /// Reads bots, open items, access requests and bot sessions for the sidebar, listing bots once.
 /// Uploaded pictures are read only for bots whose config time isn't in `known_avatars`.
 /// `None` when the bot list is unavailable, so the caller keeps what it last showed instead of
@@ -1544,6 +1856,10 @@ mod tests {
             last_error: None,
             last_message: None,
             last_activity_at_ms: 0,
+            engine_mode: krill_proto::bots::BotEngineMode::Pty,
+            lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+            active_agent_id: None,
+            staged_agent_id: None,
         };
         let sessions = vec![session];
 
@@ -1860,13 +2176,10 @@ mod tests {
             prompt: None,
         };
         assert_eq!(read_timeout_for(&start), BOT_RPC_PROMPT_TIMEOUT);
-        let home = wrap_with_desktop_capabilities(&start);
-        assert!(
-            matches!(&home, BotRpcRequest::WithCapabilities { capabilities, .. }
-            if capabilities == &[krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY])
-        );
-        assert!(!is_idempotent_read(&home));
-        assert_eq!(read_timeout_for(&home), BOT_RPC_PROMPT_TIMEOUT);
+        let unwrapped = wrap_with_desktop_capabilities(&start);
+        assert_eq!(unwrapped, start);
+        assert!(!is_idempotent_read(&unwrapped));
+        assert_eq!(read_timeout_for(&unwrapped), BOT_RPC_PROMPT_TIMEOUT);
         let wrapped = BotRpcRequest::WithCapabilities {
             capabilities: vec!["items.waiting".into()],
             request: Box::new(answer),
@@ -1955,6 +2268,10 @@ mod tests {
             last_error: None,
             last_message: None,
             last_activity_at_ms: 0,
+            engine_mode: krill_proto::bots::BotEngineMode::Pty,
+            lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+            active_agent_id: None,
+            staged_agent_id: None,
         };
         let live_other = BotSessionSummary {
             session_id: SessionId(41_900),
@@ -1969,6 +2286,10 @@ mod tests {
             last_error: None,
             last_message: None,
             last_activity_at_ms: 0,
+            engine_mode: krill_proto::bots::BotEngineMode::Pty,
+            lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+            active_agent_id: None,
+            staged_agent_id: None,
         };
 
         let snap = sidebar_snapshot(&[bot], &[], &[], &[live_other, dormant_home]);
@@ -2020,6 +2341,10 @@ mod tests {
                 last_error: None,
                 last_message: None,
                 last_activity_at_ms: 0,
+                engine_mode: krill_proto::bots::BotEngineMode::Pty,
+                lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+                active_agent_id: None,
+                staged_agent_id: None,
             };
 
         let non_home_sessions = vec![
@@ -2317,8 +2642,8 @@ mod tests {
         );
         assert_eq!(
             legacy_start_calls.load(Ordering::Acquire),
-            2,
-            "wrapped StartBotSession rejected with BadRequest must retry raw once"
+            1,
+            "Orca parity: bare StartBotSession is NOT auto-wrapped with BOTS_REUSE_HOME_CAPABILITY"
         );
 
         legacy_start_calls.store(0, Ordering::Release);
@@ -2489,5 +2814,245 @@ mod tests {
         let reordered =
             reorder_bot_folders(&rpc, vec!["fld-1".into()]).expect("reorder_bot_folders");
         assert_eq!(reordered.len(), 1);
+    }
+
+    #[test]
+    fn v0520_structured_rpc_helpers_capabilities_and_at_rest_home_session() {
+        use krill_proto::agent::Permission;
+        use krill_proto::bots::{
+            BotChatStateSnapshot, BotEngineMode, BotSessionKind, BotSessionLifecycle,
+            StagedBotSwitch,
+        };
+
+        assert!(
+            DESKTOP_BOT_CAPABILITIES.contains(&BOTS_ITEM_WAITING_CAPABILITY),
+            "desktop capabilities must advertise waiting capability"
+        );
+        assert!(
+            DESKTOP_BOT_CAPABILITIES.contains(&BOTS_STRUCTURED_CAPABILITY),
+            "desktop capabilities must advertise structured capability"
+        );
+        let bot_id = BotId::new("structured-bot").unwrap();
+        let sid = SessionId(901);
+        assert!(wakes_session(&BotRpcRequest::SwitchBotSessionAgent {
+            bot_id: bot_id.clone(),
+            session_id: sid,
+            target_agent_id: "codex".to_owned(),
+            model: None,
+            effort: None,
+            permission_mode: None,
+        }));
+        assert!(wakes_session(&BotRpcRequest::TakeoverBotTerminal {
+            bot_id: bot_id.clone(),
+            session_id: sid,
+            force: false,
+        }));
+
+        let snap = BotChatStateSnapshot {
+            bot_id: bot_id.clone(),
+            session_id: sid,
+            engine_mode: BotEngineMode::Structured,
+            lifecycle: BotSessionLifecycle::AtRest,
+            active_agent_id: "codex".to_owned(),
+            model: Some("gpt-5.4".to_owned()),
+            effort: Some("high".to_owned()),
+            permission_mode: Permission::Yolo,
+            working: false,
+            staged_switch: Some(StagedBotSwitch {
+                agent_id: "claude".to_owned(),
+                model: Some("opus".to_owned()),
+                effort: None,
+                permission_mode: None,
+                model_label: Some("Opus".to_owned()),
+            }),
+            pending_prompt: None,
+            streaming_text: String::new(),
+            streaming_reasoning: String::new(),
+            runtime_fence: 3,
+        };
+
+        let snap_rpc = snap.clone();
+        let rpc: BotRpcCall = Arc::new(move |req| match req {
+            BotRpcRequest::SwitchBotSessionAgent { .. }
+            | BotRpcRequest::ClearBotChat { .. }
+            | BotRpcRequest::GetBotChatState { .. } => {
+                Ok(BotRpcResponse::BotChatState(Box::new(snap_rpc.clone())))
+            }
+            BotRpcRequest::TakeoverBotTerminal {
+                bot_id,
+                session_id,
+                force,
+            } => {
+                if *force {
+                    Ok(BotRpcResponse::SessionStarted {
+                        bot_id: bot_id.clone(),
+                        session_id: *session_id,
+                        pid: 4242,
+                    })
+                } else {
+                    Err(
+                        "Cannot switch to terminal while a turn is active (busy); pass force=true to interrupt first."
+                            .to_owned(),
+                    )
+                }
+            }
+            BotRpcRequest::RespondBotStructuredPrompt { .. }
+            | BotRpcRequest::InterruptBotTurn { .. } => Ok(BotRpcResponse::Ok),
+            other => Err(format!("unexpected: {other:?}")),
+        });
+
+        let switched = switch_bot_session_agent(
+            &rpc,
+            bot_id.clone(),
+            sid,
+            "codex".to_owned(),
+            Some("gpt-5.4".to_owned()),
+            Some("high".to_owned()),
+            None,
+        )
+        .expect("switch_bot_session_agent");
+        assert_eq!(
+            switched.as_ref().map(|s| s.active_agent_id.as_str()),
+            Some("codex")
+        );
+
+        let cleared = clear_bot_chat(&rpc, bot_id.clone(), sid).expect("clear_bot_chat");
+        assert_eq!(cleared.as_ref().map(|s| s.runtime_fence), Some(3));
+
+        let fetched = get_bot_chat_state(&rpc, bot_id.clone(), sid).expect("get_bot_chat_state");
+        assert_eq!(fetched.lifecycle, BotSessionLifecycle::AtRest);
+
+        let busy_err = takeover_bot_terminal(&rpc, bot_id.clone(), sid, false)
+            .expect_err("force=false on busy turn must return busy error");
+        assert!(
+            is_takeover_busy_error(&busy_err),
+            "expected busy error classification: {busy_err}"
+        );
+        let forced = takeover_bot_terminal(&rpc, bot_id.clone(), sid, true)
+            .expect("force=true takeover must succeed");
+        assert!(matches!(
+            forced,
+            TakeoverTerminalOutcome::Started {
+                session_id,
+                pid: 4242,
+                ..
+            } if session_id == sid
+        ));
+
+        respond_bot_structured_prompt(
+            &rpc,
+            bot_id.clone(),
+            sid,
+            "req-1".to_owned(),
+            true,
+            None,
+            vec!["Approve".to_owned()],
+        )
+        .expect("respond_bot_structured_prompt");
+        interrupt_bot_turn(&rpc, bot_id.clone(), sid).expect("interrupt_bot_turn");
+
+        // SidebarBot::home_session() reuses AtRest (pid=0) sessions while still treating
+        // legacy exited PTY sessions (live=false, lifecycle=Live) as exited (CHAT-1).
+        let cfg = BotConfig::new(bot_id.clone(), "Struct", "claude", 1_700_000_000_000).unwrap();
+        let make_sess =
+            |id: u64, pid: u32, live: bool, mode: BotEngineMode, lc: BotSessionLifecycle| {
+                BotSessionSummary {
+                    session_id: SessionId(id),
+                    bot_id: bot_id.clone(),
+                    link_id: None,
+                    pid,
+                    live,
+                    working: false,
+                    label: "Home".to_owned(),
+                    created_at_ms: 1_700_000_000_100,
+                    kind: BotSessionKind::Home,
+                    last_error: None,
+                    last_message: None,
+                    last_activity_at_ms: 0,
+                    engine_mode: mode,
+                    lifecycle: lc,
+                    active_agent_id: Some("claude".to_owned()),
+                    staged_agent_id: None,
+                }
+            };
+
+        let at_rest = make_sess(
+            10,
+            0,
+            false,
+            BotEngineMode::Structured,
+            BotSessionLifecycle::AtRest,
+        );
+        let row_at_rest = sidebar_snapshot(std::slice::from_ref(&cfg), &[], &[], &[at_rest])
+            .bots
+            .remove(0);
+        assert_eq!(
+            row_at_rest.home_session().map(|s| s.session_id),
+            Some(SessionId(10))
+        );
+
+        let legacy_dead = make_sess(11, 0, false, BotEngineMode::Pty, BotSessionLifecycle::Live);
+        let row_dead = sidebar_snapshot(std::slice::from_ref(&cfg), &[], &[], &[legacy_dead])
+            .bots
+            .remove(0);
+        assert_eq!(row_dead.home_session(), None);
+
+        let closed = make_sess(
+            12,
+            0,
+            false,
+            BotEngineMode::Structured,
+            BotSessionLifecycle::Closed,
+        );
+        let row_closed = sidebar_snapshot(std::slice::from_ref(&cfg), &[], &[], &[closed])
+            .bots
+            .remove(0);
+        assert_eq!(row_closed.home_session(), None);
+    }
+
+    #[test]
+    fn call_checked_with_capabilities_falls_back_once_on_bad_request() {
+        let seen = Arc::new(Mutex::new(Vec::<BotRpcRequest>::new()));
+        let seen_bg = Arc::clone(&seen);
+        let bot_id = BotId::new("bot-cap-fallback").unwrap();
+        let rpc: BotRpcCall = Arc::new(move |req| {
+            seen_bg.lock().unwrap().push(req.clone());
+            match req {
+                BotRpcRequest::WithCapabilities { .. } => {
+                    Err(krill_proto::control::Failure::BadRequest.to_string())
+                }
+                BotRpcRequest::StartBotSession { bot_id, .. } => {
+                    Ok(BotRpcResponse::SessionStarted {
+                        bot_id: bot_id.clone(),
+                        session_id: SessionId(321),
+                        pid: 42,
+                    })
+                }
+                _ => Ok(BotRpcResponse::Ok),
+            }
+        });
+        let req = BotRpcRequest::StartBotSession {
+            bot_id: bot_id.clone(),
+            cwd: None,
+            prompt: None,
+        };
+        let resp = call_checked_with_capabilities_on(
+            &rpc,
+            &[BOTS_STRUCTURED_CAPABILITY],
+            &req,
+            Some("Local"),
+        )
+        .expect("N-1 BadRequest must fall back once to raw StartBotSession");
+        assert!(matches!(
+            resp,
+            BotRpcResponse::SessionStarted {
+                session_id: SessionId(321),
+                ..
+            }
+        ));
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(matches!(calls[0], BotRpcRequest::WithCapabilities { .. }));
+        assert!(matches!(calls[1], BotRpcRequest::StartBotSession { .. }));
     }
 }

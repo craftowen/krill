@@ -1875,6 +1875,10 @@ fn v2_rpc_roundtrip_read_only_and_debug_redaction() {
             last_error: None,
             last_message: None,
             last_activity_at_ms: 0,
+            engine_mode: BotEngineMode::Pty,
+            lifecycle: BotSessionLifecycle::Live,
+            active_agent_id: None,
+            staged_agent_id: None,
         }]),
         BotRpcResponse::GroupView(BotGroupView {
             group,
@@ -2219,7 +2223,44 @@ fn package_export_symlink_rejection_avatar_clearing_secret_scan_and_memory_topic
             "missing secret finding {expected} in {findings:?}"
         );
     }
-    assert!(scan_export_secrets("ask-me about disk-clean and sk-SK locale").is_empty());
+    assert!(
+        scan_export_secrets("ask-me about disk-clean, sk-SK locale and sk-learn-guide").is_empty()
+    );
+
+    // 2b. export refuses to package a secret from any text file, naming the file but not the value
+    let export = |soul: &str, skill: &str, memory: Option<&str>, topic: &str, include_memory| {
+        export_bot_zip(
+            &sample_bot_config(),
+            soul,
+            &BTreeMap::from([("deploy/SKILL.md".to_owned(), skill.to_owned())]),
+            memory,
+            &BTreeMap::from([("team.md".to_owned(), topic.to_owned())]),
+            None,
+            BotPackageExportOptions {
+                include_memory,
+                include_avatar: false,
+            },
+        )
+    };
+    let secret = "token ghp_abcdef123456";
+    for (result, file) in [
+        (export(secret, "ok", Some("ok"), "ok", true), "SOUL.md"),
+        (
+            export("ok", secret, Some("ok"), "ok", true),
+            "skills/deploy/SKILL.md",
+        ),
+        (export("ok", "ok", Some(secret), "ok", true), "MEMORY.md"),
+        (
+            export("ok", "ok", Some("ok"), secret, true),
+            "memory/team.md",
+        ),
+    ] {
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains(file), "{message}");
+        assert!(!message.contains("abcdef123456"), "{message}");
+    }
+    // Memory that is not exported does not block the package.
+    assert!(export("ok", "ok", Some(secret), secret, false).is_ok());
 
     // 3. Memory topic round-trip with underscore, spaces, uppercase, UTF-8, and traversal rejection
     let mut topics = BTreeMap::new();
@@ -3567,6 +3608,10 @@ fn v045_send_bot_chat_prompt_and_session_tool_wire_compat() {
             last_error: None,
             last_message: None,
             last_activity_at_ms: 0,
+            engine_mode: BotEngineMode::Pty,
+            lifecycle: BotSessionLifecycle::Live,
+            active_agent_id: None,
+            staged_agent_id: None,
         },
         BotSessionSummary {
             session_id: crate::SessionId(2),
@@ -3581,6 +3626,10 @@ fn v045_send_bot_chat_prompt_and_session_tool_wire_compat() {
             last_error: None,
             last_message: None,
             last_activity_at_ms: 0,
+            engine_mode: BotEngineMode::Pty,
+            lifecycle: BotSessionLifecycle::Live,
+            active_agent_id: None,
+            staged_agent_id: None,
         },
     ]);
     assert_eq!(decoded_legacy_sessions, expected_default_sessions);
@@ -3607,6 +3656,10 @@ fn v045_send_bot_chat_prompt_and_session_tool_wire_compat() {
             last_error: Some("Sign-in required".to_owned()),
             last_message: None,
             last_activity_at_ms: 0,
+            engine_mode: BotEngineMode::Pty,
+            lifecycle: BotSessionLifecycle::Live,
+            active_agent_id: None,
+            staged_agent_id: None,
         },
         BotSessionSummary {
             session_id: crate::SessionId(11),
@@ -3621,6 +3674,10 @@ fn v045_send_bot_chat_prompt_and_session_tool_wire_compat() {
             last_error: None,
             last_message: None,
             last_activity_at_ms: 0,
+            engine_mode: BotEngineMode::Pty,
+            lifecycle: BotSessionLifecycle::Live,
+            active_agent_id: None,
+            staged_agent_id: None,
         },
     ]);
     let ext_frame = extended_sessions.encode().unwrap();
@@ -4032,6 +4089,10 @@ fn bot_session_summary_v058_last_message_roundtrip_and_n_minus_1_compat() {
             last_error: None,
             last_message: Some("Krill v0.5.7 배포 완료했습니다.".to_owned()),
             last_activity_at_ms: 5_000,
+            engine_mode: BotEngineMode::Pty,
+            lifecycle: BotSessionLifecycle::Live,
+            active_agent_id: None,
+            staged_agent_id: None,
         },
         BotSessionSummary {
             session_id: crate::SessionId(2),
@@ -4046,6 +4107,10 @@ fn bot_session_summary_v058_last_message_roundtrip_and_n_minus_1_compat() {
             last_error: Some("Disconnected".to_owned()),
             last_message: None,
             last_activity_at_ms: 0,
+            engine_mode: BotEngineMode::Pty,
+            lifecycle: BotSessionLifecycle::Live,
+            active_agent_id: None,
+            staged_agent_id: None,
         },
     ]);
     // Binary postcard frame roundtrip preserves v0.5.8 fields.
@@ -4082,13 +4147,10 @@ fn bot_session_summary_v058_last_message_roundtrip_and_n_minus_1_compat() {
 }
 
 #[test]
-fn bot_config_v0510_worker_meta_roundtrip_and_n_minus_1_compat() {
-    let mut bot_default = sample_bot_config();
-    assert_eq!(bot_default.worker_model, None);
-    assert_eq!(bot_default.worker_effort, None);
-    assert!(bot_default.parallel_turns_enabled);
+fn bot_config_v0510_trailer_slot_and_legacy_json_compat() {
+    let bot_default = sample_bot_config();
 
-    // Default v0.5.10 fields emit zero extra wire bytes so N-1 golden bytes stay identical.
+    // Default bot config emits zero extra wire bytes so N-1 golden bytes stay identical.
     let raw_default =
         postcard::to_stdvec(&BotRpcResponse::Bot(Box::new(bot_default.clone()))).unwrap();
     let frame_default = BotRpcResponse::Bot(Box::new(bot_default.clone()))
@@ -4099,17 +4161,26 @@ fn bot_config_v0510_worker_meta_roundtrip_and_n_minus_1_compat() {
         .unwrap();
     assert_eq!(body_default, raw_default);
 
-    // Non-default worker config roundtrips via trailing wire meta on Bot and Bots.
-    let mut bot_custom = sample_bot_config();
-    bot_custom.worker_model = Some("claude-opus-4-6".to_owned());
-    bot_custom.worker_effort = Some("high".to_owned());
-    bot_custom.parallel_turns_enabled = false;
+    // Bots with v0.5.14 schedule metadata must emit the v0.5.10 3-tuple compat slot immediately
+    // before v0.5.14 schedule metadata so N-1 peers never misalign schedule fields.
+    let mut bot_sched = sample_bot_config();
+    bot_sched.schedules.push(BotScheduleConfig {
+        id: "once-compat".to_owned(),
+        name: "Once compat".to_owned(),
+        cron: String::new(),
+        prompt: "Ping".to_owned(),
+        enabled: true,
+        timezone: Some("UTC".to_owned()),
+        once: true,
+        run_at_ms: Some(1_800_000_000_000),
+        last_fired_ms: None,
+    });
 
     for resp in [
-        BotRpcResponse::Bot(Box::new(bot_custom.clone())),
-        BotRpcResponse::Bots(vec![bot_default.clone(), bot_custom.clone()]),
+        BotRpcResponse::Bot(Box::new(bot_sched.clone())),
+        BotRpcResponse::Bots(vec![bot_default.clone(), bot_sched.clone()]),
         BotRpcResponse::ImportedExternalBots {
-            imported: vec![bot_custom.clone()],
+            imported: vec![bot_sched.clone()],
             candidates: Vec::new(),
         },
     ] {
@@ -4121,42 +4192,54 @@ fn bot_config_v0510_worker_meta_roundtrip_and_n_minus_1_compat() {
         let decoded = BotRpcResponse::decode(kind, &body).unwrap();
         assert_eq!(decoded, resp);
 
-        // N-1 decoder reads only the frozen WireV044 prefix and gets default worker config.
-        let (legacy, _tail) = postcard::take_from_bytes::<BotRpcResponse>(&body).unwrap();
-        match legacy {
-            BotRpcResponse::Bot(b) => {
-                assert_eq!(b.id, bot_custom.id);
-                assert_eq!(b.worker_model, None);
-                assert!(b.parallel_turns_enabled);
-            }
-            BotRpcResponse::Bots(list) => {
-                assert_eq!(list.len(), 2);
-                assert_eq!(list[1].worker_model, None);
-                assert!(list[1].parallel_turns_enabled);
-            }
-            BotRpcResponse::ImportedExternalBots { imported, .. } => {
-                assert_eq!(imported.len(), 1);
-                assert_eq!(imported[0].worker_model, None);
-            }
+        // Verify the v0.5.10 3-tuple slot sits directly after the base postcard body.
+        let (legacy, tail) = postcard::take_from_bytes::<BotRpcResponse>(&body).unwrap();
+        let count = match legacy {
+            BotRpcResponse::Bot(_) | BotRpcResponse::ImportedExternalBots { .. } => 1,
+            BotRpcResponse::Bots(list) => list.len(),
             other => panic!("unexpected legacy variant: {other:?}"),
+        };
+        let mut cursor = tail;
+        for _ in 0..count {
+            let (slot, next) =
+                postcard::take_from_bytes::<(Option<String>, Option<String>, bool)>(cursor)
+                    .unwrap();
+            assert_eq!(slot, (None, None, false));
+            cursor = next;
         }
+        assert!(!cursor.is_empty(), "v0.5.14 schedule meta must follow slot");
     }
 
-    // Legacy JSON without v0.5.10 keys deserializes with parallel_turns_enabled = true.
-    let legacy_json = serde_json::to_string(&bot_default).unwrap();
-    assert!(!legacy_json.contains("worker_model"));
-    assert!(!legacy_json.contains("parallel_turns_enabled"));
-    let from_legacy: BotConfig = serde_json::from_str(&legacy_json).unwrap();
-    assert!(from_legacy.parallel_turns_enabled);
-    assert_eq!(from_legacy.worker_model, None);
+    // Serialized JSON omits removed legacy fields, and legacy persisted JSON containing them
+    // continues deserializing cleanly without error.
+    let serialized_json = serde_json::to_string(&bot_default).unwrap();
+    assert!(!serialized_json.contains("worker_model"));
+    assert!(!serialized_json.contains("worker_effort"));
+    assert!(!serialized_json.contains("parallel_turns_enabled"));
 
-    // Custom JSON roundtrip preserves all three fields.
-    bot_default.worker_model = Some("o3".to_owned());
-    bot_default.worker_effort = Some("max".to_owned());
-    bot_default.parallel_turns_enabled = false;
-    let custom_json = serde_json::to_string(&bot_default).unwrap();
-    let decoded_json: BotConfig = serde_json::from_str(&custom_json).unwrap();
-    assert_eq!(decoded_json, bot_default);
+    let mut legacy_val: serde_json::Value = serde_json::from_str(&serialized_json).unwrap();
+    legacy_val["worker_model"] = serde_json::json!("o3");
+    legacy_val["worker_effort"] = serde_json::json!("high");
+    legacy_val["parallel_turns_enabled"] = serde_json::json!(false);
+    let from_legacy: BotConfig = serde_json::from_value(legacy_val).unwrap();
+    assert_eq!(from_legacy, bot_default);
+}
+
+#[test]
+fn bot_preamble_conditional_wake_connector_rules_and_no_suggestion_chips() {
+    let mut bot = sample_bot_config();
+    bot.connectors = BotConnectorConfig::default();
+    let without_connectors = build_session_preamble(&bot, None, None, None, None, true);
+    assert!(!without_connectors.contains("krill bot reply"));
+    assert!(!without_connectors.contains("<!-- suggestion:"));
+    assert!(!without_connectors.contains("active-jobs strip"));
+    assert_eq!(strip_launch_preamble(&without_connectors), Some(""));
+
+    bot.connectors.slack.enabled = true;
+    let with_slack = build_session_preamble(&bot, None, None, None, None, true);
+    assert!(with_slack.contains("krill bot reply"));
+    assert!(!with_slack.contains("<!-- suggestion:"));
+    assert_eq!(strip_launch_preamble(&with_slack), Some(""));
 }
 
 #[test]
@@ -4236,6 +4319,540 @@ fn bot_parallel_turns_rpc_roundtrip() {
         let decoded = BotRpcResponse::decode(kind, &body).unwrap();
         assert_eq!(decoded, resp);
     }
+}
+
+#[test]
+fn v0520_structured_rpc_tags_redaction_and_bot_sessions_trailer_n_minus_1_compat() {
+    assert_eq!(BOTS_STRUCTURED_CAPABILITY, "bots.structured.v1");
+    assert!(client_supports_structured_bots(&[
+        BOTS_STRUCTURED_CAPABILITY.to_owned()
+    ]));
+    assert!(!client_supports_structured_bots(&[
+        BOTS_ITEM_WAITING_CAPABILITY.to_owned()
+    ]));
+
+    assert_eq!(BotEngineMode::default(), BotEngineMode::Pty);
+    assert_eq!(
+        BotEngineMode::parse("structured"),
+        Some(BotEngineMode::Structured)
+    );
+    assert_eq!(BotEngineMode::parse("pty"), Some(BotEngineMode::Pty));
+    assert_eq!(BotEngineMode::parse("unknown"), None);
+    assert_eq!(BotEngineMode::Structured.as_str(), "structured");
+
+    assert_eq!(BotSessionLifecycle::default(), BotSessionLifecycle::Live);
+    for lc in [
+        BotSessionLifecycle::AtRest,
+        BotSessionLifecycle::Live,
+        BotSessionLifecycle::PtyTakeover,
+        BotSessionLifecycle::Closed,
+    ] {
+        assert_eq!(BotSessionLifecycle::parse(lc.as_str()), Some(lc));
+    }
+    assert_eq!(
+        BotSessionLifecycle::parse("at-rest"),
+        Some(BotSessionLifecycle::AtRest)
+    );
+    assert_eq!(
+        BotSessionLifecycle::parse("pty-takeover"),
+        Some(BotSessionLifecycle::PtyTakeover)
+    );
+    for kind in [
+        BotSessionKind::Home,
+        BotSessionKind::Chat,
+        BotSessionKind::Group,
+        BotSessionKind::Schedule,
+        BotSessionKind::Suggestion,
+        BotSessionKind::External,
+    ] {
+        assert_eq!(BotSessionKind::parse(kind.as_str()), Some(kind));
+    }
+
+    let bot_id = BotId::new("bot-v0520").unwrap();
+    let sid = crate::SessionId(520);
+
+    // 1. Exact postcard discriminants 115..=120 for new BotRpcRequest variants.
+    let req_cases: Vec<(u8, bool, BotRpcRequest)> = vec![
+        (
+            115,
+            false,
+            BotRpcRequest::SwitchBotSessionAgent {
+                bot_id: bot_id.clone(),
+                session_id: sid,
+                target_agent_id: "codex".to_owned(),
+                model: Some("gpt-5.4".to_owned()),
+                effort: Some("high".to_owned()),
+                permission_mode: Some(crate::agent::Permission::Yolo),
+            },
+        ),
+        (
+            116,
+            false,
+            BotRpcRequest::ClearBotChat {
+                bot_id: bot_id.clone(),
+                session_id: sid,
+            },
+        ),
+        (
+            117,
+            false,
+            BotRpcRequest::TakeoverBotTerminal {
+                bot_id: bot_id.clone(),
+                session_id: sid,
+                force: true,
+            },
+        ),
+        (
+            118,
+            true,
+            BotRpcRequest::GetBotChatState {
+                bot_id: bot_id.clone(),
+                session_id: sid,
+            },
+        ),
+        (
+            119,
+            false,
+            BotRpcRequest::RespondBotStructuredPrompt {
+                bot_id: bot_id.clone(),
+                session_id: sid,
+                request_id: "perm-req-7".to_owned(),
+                approved: true,
+                answer_text: Some("TOP_SECRET_USER_ANSWER".to_owned()),
+                selected_options: vec!["Allow once".to_owned()],
+            },
+        ),
+        (
+            120,
+            false,
+            BotRpcRequest::InterruptBotTurn {
+                bot_id: bot_id.clone(),
+                session_id: sid,
+            },
+        ),
+    ];
+
+    for (expected_tag, expect_ro, req) in &req_cases {
+        assert_eq!(req.is_read_only(), *expect_ro);
+        let debug_repr = format!("{req:?}");
+        assert!(!debug_repr.contains("TOP_SECRET_USER_ANSWER"));
+
+        let wire = req.encode_wire_body().unwrap();
+        assert_eq!(wire.first().copied(), Some(*expected_tag));
+
+        // Direct frame roundtrip.
+        let frame = req.encode().unwrap();
+        let (kind, body) = read_frame(&mut frame.as_slice()).unwrap().unwrap();
+        assert_eq!(kind, BOT_REQ);
+        assert_eq!(body.first().copied(), Some(*expected_tag));
+        assert_eq!(BotRpcRequest::decode(kind, &body).unwrap(), *req);
+
+        // WithCapabilities wrapper roundtrip.
+        let wrapped = BotRpcRequest::WithCapabilities {
+            capabilities: vec![
+                BOTS_ITEM_WAITING_CAPABILITY.to_owned(),
+                BOTS_STRUCTURED_CAPABILITY.to_owned(),
+            ],
+            request: Box::new(req.clone()),
+        };
+        assert_eq!(wrapped.is_read_only(), *expect_ro);
+        let wframe = wrapped.encode().unwrap();
+        let (wk, wb) = read_frame(&mut wframe.as_slice()).unwrap().unwrap();
+        assert_eq!(BotRpcRequest::decode(wk, &wb).unwrap(), wrapped);
+
+        // control::Request::Bot multiplexed roundtrip.
+        let ctrl = Request::Bot(req.clone());
+        let cframe = ctrl.encode().unwrap();
+        let (ck, cb) = read_frame(&mut cframe.as_slice()).unwrap().unwrap();
+        assert_eq!(Request::decode(ck, &cb).unwrap(), ctrl);
+    }
+
+    // 2. Exact postcard discriminant 53 for BotRpcResponse::BotChatState + Debug redaction.
+    let snapshot = BotChatStateSnapshot {
+        bot_id: bot_id.clone(),
+        session_id: sid,
+        engine_mode: BotEngineMode::Structured,
+        lifecycle: BotSessionLifecycle::Live,
+        active_agent_id: "claude".to_owned(),
+        model: Some("claude-opus-4-6".to_owned()),
+        effort: Some("high".to_owned()),
+        permission_mode: crate::agent::Permission::Manual,
+        working: true,
+        staged_switch: Some(StagedBotSwitch {
+            agent_id: "codex".to_owned(),
+            model: Some("gpt-5.4".to_owned()),
+            effort: Some("medium".to_owned()),
+            permission_mode: Some(crate::agent::Permission::Yolo),
+            model_label: Some("GPT-5.4".to_owned()),
+        }),
+        pending_prompt: Some(BotPendingPromptRequest {
+            request_id: "req-42".to_owned(),
+            kind: "permission".to_owned(),
+            title: "Run shell command".to_owned(),
+            text: "cargo test".to_owned(),
+            tool_name: "Bash".to_owned(),
+            options: vec![crate::agent_history::ChatQuestionOption {
+                label: "Allow".to_owned(),
+                description: "Run once".to_owned(),
+            }],
+            multi_select: false,
+        }),
+        streaming_text: "SECRET_STREAMING_REPLY".to_owned(),
+        streaming_reasoning: "SECRET_CHAIN_OF_THOUGHT".to_owned(),
+        runtime_fence: 7,
+    };
+    let state_resp = BotRpcResponse::BotChatState(Box::new(snapshot));
+    let state_dbg = format!("{state_resp:?}");
+    assert!(!state_dbg.contains("SECRET_STREAMING_REPLY"));
+    assert!(!state_dbg.contains("SECRET_CHAIN_OF_THOUGHT"));
+
+    let state_wire = state_resp.encode_wire_body().unwrap();
+    assert_eq!(state_wire.first().copied(), Some(53));
+    let state_frame = state_resp.encode().unwrap();
+    let (sk, sb) = read_frame(&mut state_frame.as_slice()).unwrap().unwrap();
+    assert_eq!(sk, BOT_REPLY);
+    assert_eq!(sb.first().copied(), Some(53));
+    assert_eq!(BotRpcResponse::decode(sk, &sb).unwrap(), state_resp);
+
+    let ctrl_reply = Reply::Bot(state_resp.clone());
+    let cr_frame = ctrl_reply.encode().unwrap();
+    let (crk, crb) = read_frame(&mut cr_frame.as_slice()).unwrap().unwrap();
+    assert_eq!(Reply::decode(crk, &crb).unwrap(), ctrl_reply);
+
+    let state_json = serde_json::to_string(&state_resp).unwrap();
+    assert_eq!(
+        serde_json::from_str::<BotRpcResponse>(&state_json).unwrap(),
+        state_resp
+    );
+
+    // 2b. Binary postcard + JSON roundtrip with ALL-None and MIXED Some/None optional fields
+    //     across tags 115..=120, StagedBotSwitch, and BotChatStateSnapshot (guards against
+    //     `skip_serializing_if` breaking positional postcard decoding).
+    let none_and_mixed_reqs = [
+        (
+            115u8,
+            BotRpcRequest::SwitchBotSessionAgent {
+                bot_id: bot_id.clone(),
+                session_id: sid,
+                target_agent_id: "codex".to_owned(),
+                model: None,
+                effort: None,
+                permission_mode: None,
+            },
+        ),
+        (
+            115u8,
+            BotRpcRequest::SwitchBotSessionAgent {
+                bot_id: bot_id.clone(),
+                session_id: sid,
+                target_agent_id: "claude".to_owned(),
+                model: Some("claude-sonnet-4-6".to_owned()),
+                effort: None,
+                permission_mode: Some(crate::agent::Permission::Manual),
+            },
+        ),
+        (
+            116u8,
+            BotRpcRequest::ClearBotChat {
+                bot_id: bot_id.clone(),
+                session_id: sid,
+            },
+        ),
+        (
+            117u8,
+            BotRpcRequest::TakeoverBotTerminal {
+                bot_id: bot_id.clone(),
+                session_id: sid,
+                force: false,
+            },
+        ),
+        (
+            118u8,
+            BotRpcRequest::GetBotChatState {
+                bot_id: bot_id.clone(),
+                session_id: sid,
+            },
+        ),
+        (
+            119u8,
+            BotRpcRequest::RespondBotStructuredPrompt {
+                bot_id: bot_id.clone(),
+                session_id: sid,
+                request_id: "perm-none".to_owned(),
+                approved: false,
+                answer_text: None,
+                selected_options: Vec::new(),
+            },
+        ),
+        (
+            120u8,
+            BotRpcRequest::InterruptBotTurn {
+                bot_id: bot_id.clone(),
+                session_id: sid,
+            },
+        ),
+    ];
+    for (expected_tag, req) in &none_and_mixed_reqs {
+        let frame = req.encode().unwrap();
+        let (k, b) = read_frame(&mut frame.as_slice()).unwrap().unwrap();
+        assert_eq!(k, BOT_REQ);
+        assert_eq!(b.first().copied(), Some(*expected_tag));
+        assert_eq!(BotRpcRequest::decode(k, &b).unwrap(), *req);
+
+        let ctrl = Request::Bot(req.clone());
+        let cframe = ctrl.encode().unwrap();
+        let (ck, cb) = read_frame(&mut cframe.as_slice()).unwrap().unwrap();
+        assert_eq!(Request::decode(ck, &cb).unwrap(), ctrl);
+    }
+
+    let staged_cases = [
+        StagedBotSwitch {
+            agent_id: "codex".to_owned(),
+            model: None,
+            effort: None,
+            permission_mode: None,
+            model_label: None,
+        },
+        StagedBotSwitch {
+            agent_id: "claude".to_owned(),
+            model: Some("claude-opus-4-6".to_owned()),
+            effort: None,
+            permission_mode: Some(crate::agent::Permission::Yolo),
+            model_label: None,
+        },
+        StagedBotSwitch {
+            agent_id: "codex".to_owned(),
+            model: None,
+            effort: Some("high".to_owned()),
+            permission_mode: None,
+            model_label: Some("Codex High".to_owned()),
+        },
+    ];
+    for staged in &staged_cases {
+        let bytes = postcard::to_stdvec(staged).unwrap();
+        let decoded: StagedBotSwitch = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded, *staged);
+    }
+
+    let snapshot_cases = [
+        // All optional fields None / strings empty (standard AtRest desktop call).
+        BotChatStateSnapshot {
+            bot_id: bot_id.clone(),
+            session_id: sid,
+            engine_mode: BotEngineMode::Structured,
+            lifecycle: BotSessionLifecycle::AtRest,
+            active_agent_id: "claude".to_owned(),
+            model: None,
+            effort: None,
+            permission_mode: crate::agent::Permission::Manual,
+            working: false,
+            staged_switch: None,
+            pending_prompt: None,
+            streaming_text: String::new(),
+            streaming_reasoning: String::new(),
+            runtime_fence: 1,
+        },
+        // Mixed: model Some, effort None, staged_switch Some(all None), pending_prompt None.
+        BotChatStateSnapshot {
+            bot_id: bot_id.clone(),
+            session_id: sid,
+            engine_mode: BotEngineMode::Structured,
+            lifecycle: BotSessionLifecycle::Live,
+            active_agent_id: "claude".to_owned(),
+            model: Some("claude-sonnet-4-6".to_owned()),
+            effort: None,
+            permission_mode: crate::agent::Permission::Yolo,
+            working: true,
+            staged_switch: Some(staged_cases[0].clone()),
+            pending_prompt: None,
+            streaming_text: "hello".to_owned(),
+            streaming_reasoning: String::new(),
+            runtime_fence: 2,
+        },
+        // Mixed: model None, effort Some, staged_switch None, pending_prompt Some(empty options).
+        BotChatStateSnapshot {
+            bot_id: bot_id.clone(),
+            session_id: sid,
+            engine_mode: BotEngineMode::Pty,
+            lifecycle: BotSessionLifecycle::PtyTakeover,
+            active_agent_id: "codex".to_owned(),
+            model: None,
+            effort: Some("medium".to_owned()),
+            permission_mode: crate::agent::Permission::Manual,
+            working: true,
+            staged_switch: None,
+            pending_prompt: Some(BotPendingPromptRequest {
+                request_id: "q-1".to_owned(),
+                kind: "question".to_owned(),
+                title: String::new(),
+                text: "Proceed?".to_owned(),
+                tool_name: String::new(),
+                options: Vec::new(),
+                multi_select: true,
+            }),
+            streaming_text: String::new(),
+            streaming_reasoning: "thinking".to_owned(),
+            runtime_fence: 3,
+        },
+        // Mixed: staged_switch with partial Some/None fields.
+        BotChatStateSnapshot {
+            bot_id: bot_id.clone(),
+            session_id: sid,
+            engine_mode: BotEngineMode::Structured,
+            lifecycle: BotSessionLifecycle::Live,
+            active_agent_id: "claude".to_owned(),
+            model: None,
+            effort: None,
+            permission_mode: crate::agent::Permission::Manual,
+            working: false,
+            staged_switch: Some(staged_cases[1].clone()),
+            pending_prompt: None,
+            streaming_text: String::new(),
+            streaming_reasoning: String::new(),
+            runtime_fence: 4,
+        },
+    ];
+    for snap in &snapshot_cases {
+        let resp = BotRpcResponse::BotChatState(Box::new(snap.clone()));
+        let frame = resp.encode().unwrap();
+        let (k, b) = read_frame(&mut frame.as_slice()).unwrap().unwrap();
+        assert_eq!(k, BOT_REPLY);
+        assert_eq!(b.first().copied(), Some(53));
+        assert_eq!(BotRpcResponse::decode(k, &b).unwrap(), resp);
+
+        let reply = Reply::Bot(resp.clone());
+        let rframe = reply.encode().unwrap();
+        let (rk, rb) = read_frame(&mut rframe.as_slice()).unwrap().unwrap();
+        assert_eq!(Reply::decode(rk, &rb).unwrap(), reply);
+
+        let json_str = serde_json::to_string(&resp).unwrap();
+        assert_eq!(
+            serde_json::from_str::<BotRpcResponse>(&json_str).unwrap(),
+            resp
+        );
+    }
+
+    // 3. BotSessions (tag 30) 3rd sequential trailer slot (v0520) backward & forward compat:
+    //    Case A: ONLY v0.5.20 fields non-default (v045 and v058 fields default) -> emits
+    //            WireV044 + v045 + v058 + v0520 so v0.4.4 / v0.4.5 / v0.5.19 decoders stay aligned.
+    let v0520_sessions = BotRpcResponse::BotSessions(vec![
+        BotSessionSummary {
+            session_id: crate::SessionId(100),
+            bot_id: bot_id.clone(),
+            link_id: None,
+            pid: 0,
+            live: false,
+            working: false,
+            label: "Home".to_owned(),
+            created_at_ms: 10_000,
+            kind: BotSessionKind::Home,
+            last_error: None,
+            last_message: None,
+            last_activity_at_ms: 0,
+            engine_mode: BotEngineMode::Structured,
+            lifecycle: BotSessionLifecycle::AtRest,
+            active_agent_id: Some("claude".to_owned()),
+            staged_agent_id: Some("codex".to_owned()),
+        },
+        BotSessionSummary {
+            session_id: crate::SessionId(101),
+            bot_id: bot_id.clone(),
+            link_id: Some("slack:C9:T9".to_owned()),
+            pid: 4321,
+            live: true,
+            working: true,
+            label: "Slack".to_owned(),
+            created_at_ms: 20_000,
+            kind: BotSessionKind::External,
+            last_error: None,
+            last_message: None,
+            last_activity_at_ms: 0,
+            engine_mode: BotEngineMode::Pty,
+            lifecycle: BotSessionLifecycle::PtyTakeover,
+            active_agent_id: Some("codex".to_owned()),
+            staged_agent_id: None,
+        },
+    ]);
+    let frame = v0520_sessions.encode().unwrap();
+    let (rk, rb) = read_frame(&mut frame.as_slice()).unwrap().unwrap();
+    assert_eq!(rk, BOT_REPLY);
+    assert_eq!(rb.first().copied(), Some(30));
+    assert_eq!(BotRpcResponse::decode(rk, &rb).unwrap(), v0520_sessions);
+
+    // Simulate a v0.5.19 decoder: reads base WireV044 + v045 + v058, ignores trailing v0520.
+    let (mut v0519_decoded, mut tail) = postcard::take_from_bytes::<BotRpcResponse>(&rb).unwrap();
+    let BotRpcResponse::BotSessions(ref mut v0519_list) = v0519_decoded else {
+        panic!("expected BotSessions");
+    };
+    for s in v0519_list.iter_mut() {
+        let ((k, err), next) =
+            postcard::take_from_bytes::<(BotSessionKind, Option<String>)>(tail).unwrap();
+        s.kind = k;
+        s.last_error = err;
+        tail = next;
+    }
+    assert!(!tail.is_empty(), "v058 slot must precede v0520 slot");
+    for s in v0519_list.iter_mut() {
+        let ((msg, ts), next) = postcard::take_from_bytes::<(Option<String>, u64)>(tail).unwrap();
+        s.last_message = msg;
+        s.last_activity_at_ms = ts;
+        tail = next;
+    }
+    assert!(
+        !tail.is_empty(),
+        "v0520 trailer must remain after v058 slot"
+    );
+    assert_eq!(
+        v0519_list.first().map(|s| s.session_id),
+        Some(crate::SessionId(100))
+    );
+    assert_eq!(
+        v0519_list.first().map(|s| s.kind),
+        Some(BotSessionKind::Home)
+    );
+    assert_eq!(
+        v0519_list.first().map(|s| s.engine_mode),
+        Some(BotEngineMode::Pty)
+    );
+    assert_eq!(
+        v0519_list.first().map(|s| s.lifecycle),
+        Some(BotSessionLifecycle::Live)
+    );
+    assert_eq!(
+        v0519_list.get(1).map(|s| s.kind),
+        Some(BotSessionKind::External)
+    );
+
+    // Case B: A v0.5.19 payload (WireV044 + v045 + v058, NO v0520 trailer) decodes on v0.5.20
+    //         cleanly with default v0.5.20 fields.
+    let v0519_only_len = rb.len().saturating_sub(tail.len());
+    let v0519_body = rb.get(..v0519_only_len).unwrap();
+    let decoded_from_v0519 = BotRpcResponse::decode(BOT_REPLY, v0519_body).unwrap();
+    let BotRpcResponse::BotSessions(from_v0519_list) = decoded_from_v0519 else {
+        panic!("expected BotSessions");
+    };
+    assert_eq!(from_v0519_list.len(), 2);
+    for s in &from_v0519_list {
+        assert_eq!(s.engine_mode, BotEngineMode::Pty);
+        assert_eq!(s.lifecycle, BotSessionLifecycle::Live);
+        assert_eq!(s.active_agent_id, None);
+        assert_eq!(s.staged_agent_id, None);
+    }
+
+    // Case C: JSON roundtrip preserves all v0.5.20 fields and legacy JSON defaults cleanly.
+    let v0520_json = serde_json::to_string(&v0520_sessions).unwrap();
+    assert_eq!(
+        serde_json::from_str::<BotRpcResponse>(&v0520_json).unwrap(),
+        v0520_sessions
+    );
+    let legacy_json: BotSessionSummary = serde_json::from_str(
+        r#"{"session_id":77,"bot_id":"bot-v0520","link_id":null,"pid":12,"live":true,"working":false,"label":"Home","created_at_ms":10}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy_json.engine_mode, BotEngineMode::Pty);
+    assert_eq!(legacy_json.lifecycle, BotSessionLifecycle::Live);
+    assert_eq!(legacy_json.active_agent_id, None);
+    assert_eq!(legacy_json.staged_agent_id, None);
 }
 
 #[test]
@@ -4366,7 +4983,28 @@ fn v0514_oneshot_schedule_events_and_folder_rpc_roundtrip() {
             },
             false,
         ),
+        (
+            BotRpcRequest::RestartBotSession {
+                bot_id: BotId::new("bot-restart").unwrap(),
+                session_id: Some(crate::SessionId(42)),
+            },
+            false,
+        ),
+        (
+            BotRpcRequest::RestartBotSession {
+                bot_id: BotId::new("bot-restart").unwrap(),
+                session_id: None,
+            },
+            false,
+        ),
     ];
+    let restart_bytes = BotRpcRequest::RestartBotSession {
+        bot_id: BotId::new("bot-restart").unwrap(),
+        session_id: None,
+    }
+    .encode_wire_body()
+    .unwrap();
+    assert_eq!(restart_bytes.first().copied(), Some(114));
     for (req, expect_ro) in reqs {
         assert_eq!(req.is_read_only(), expect_ro);
         let frame = req.encode().unwrap();

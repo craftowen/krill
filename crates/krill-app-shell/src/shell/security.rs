@@ -1463,32 +1463,9 @@ impl Drop for PreparationPermit<'_> {
 }
 
 /// 클립보드 이미지 최대 허용 크기(64 MiB). 비정상 대용량 버퍼로 인한 UI 지연을 막는다.
-const MAX_CLIPBOARD_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CLIPBOARD_IMAGE_BYTES: usize = krill_ui::clipboard::MAX_CLIPBOARD_IMAGE_BYTES;
 
-/// 클립보드 이미지 바이트의 매직 넘버를 먼저 검사해 실제 포맷 확장자를 판정한다(#27345, #26739).
-/// `CleanShot` X 등이 `public.png` 타입으로 JPEG 바이트를 올릴 때 잘못된 `.png` 확장자로 저장되어
-/// Claude Code API가 MIME 불일치로 거부하는 문제를 막는다.
-#[must_use]
-pub(crate) fn sniff_clipboard_image_extension(
-    bytes: &[u8],
-    declared: gpui::ImageFormat,
-) -> &'static str {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        "png"
-    } else if bytes.starts_with(b"\xff\xd8\xff") {
-        "jpg"
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        "gif"
-    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        "webp"
-    } else if bytes.starts_with(b"BM") {
-        "bmp"
-    } else if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
-        "tiff"
-    } else {
-        declared.extension()
-    }
-}
+pub(crate) use krill_ui::clipboard::{save_clipboard_image, sniff_clipboard_image_extension};
 
 /// 클립보드 항목에서 붙여넣을 바이트열을 추출한다(MK-111, OWE-927).
 /// - Finder 등에서 복사한 파일(`ExternalPaths`)이 있으면(함께 들어오는 단순 파일명 문자열보다 우선)
@@ -1586,43 +1563,7 @@ fn clipboard_paste_payload_with_policy(
 }
 
 #[cfg(not(test))]
-pub(super) fn augment_clipboard_item_from_pasteboard(
-    item: Option<gpui::ClipboardItem>,
-) -> Option<gpui::ClipboardItem> {
-    if let Some(ref existing) = item {
-        let has_image = existing
-            .entries()
-            .iter()
-            .any(|e| matches!(e, gpui::ClipboardEntry::Image(img) if !img.bytes.is_empty()));
-        if has_image {
-            return item;
-        }
-        let has_dead_paths = existing.entries().iter().any(|e| {
-            matches!(
-                e,
-                gpui::ClipboardEntry::ExternalPaths(p)
-                    if !p.paths().is_empty() && p.paths().iter().all(|path| !path.exists())
-            )
-        });
-        let has_only_blank_text = existing.text().is_some_and(|t| t.trim().is_empty());
-        let prefer_over_text = has_dead_paths || has_only_blank_text;
-        if let Some((fmt, bytes)) =
-            krill_app_core::platform::read_pasteboard_image(prefer_over_text)
-        {
-            let img = gpui::Image::from_bytes(fmt, bytes);
-            if has_dead_paths {
-                let mut entries = existing.entries().to_vec();
-                entries.push(gpui::ClipboardEntry::Image(img));
-                return Some(gpui::ClipboardItem { entries });
-            }
-            return Some(gpui::ClipboardItem::new_image(&img));
-        }
-        return item;
-    }
-    let (fmt, bytes) = krill_app_core::platform::read_pasteboard_image(true)?;
-    let img = gpui::Image::from_bytes(fmt, bytes);
-    Some(gpui::ClipboardItem::new_image(&img))
-}
+pub(super) use krill_ui::clipboard::augment_clipboard_item_from_pasteboard;
 
 // A disconnected remote without an upload target cannot read files saved on this computer.
 fn remote_text_without_upload(item: &gpui::ClipboardItem) -> Option<Vec<u8>> {
@@ -2442,54 +2383,6 @@ impl Shell {
     ) {
         self.complete_attachment_paste(id, payload, attachment, window, cx);
     }
-}
-
-pub(crate) fn save_clipboard_image(img: &gpui::Image) -> std::io::Result<std::path::PathBuf> {
-    use std::borrow::Cow;
-    use std::io::{self, Write as _};
-
-    if img.bytes.is_empty() || img.bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "clipboard image size out of bounds",
-        ));
-    }
-    let dir = std::env::temp_dir().join("krill-paste");
-    std::fs::create_dir_all(&dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok();
-    }
-    let sniffed_ext = sniff_clipboard_image_extension(&img.bytes, img.format);
-    let (ext, payload): (&str, Cow<'_, [u8]>) =
-        if sniffed_ext == "tiff" || img.format == gpui::ImageFormat::Tiff {
-            if let Some(png) = krill_app_core::platform::tiff_to_png(&img.bytes) {
-                ("png", Cow::Owned(png))
-            } else {
-                (sniffed_ext, Cow::Borrowed(img.bytes.as_slice()))
-            }
-        } else {
-            (sniffed_ext, Cow::Borrowed(img.bytes.as_slice()))
-        };
-    let filename = format!("clipboard-{:016x}.{ext}", img.id);
-    let path = dir.join(filename);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use krill_proto::os::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    file.write_all(&payload)?;
-    file.sync_all()?;
-    Ok(path)
 }
 
 pub(crate) fn save_clipboard_text(text: &str) -> std::io::Result<std::path::PathBuf> {

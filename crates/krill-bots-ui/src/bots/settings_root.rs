@@ -519,97 +519,6 @@ impl View {
         self.start_patch_update(req_host, params, prev_bot, cx);
     }
 
-    /// Updates 2-tier worker model/effort overrides and parallel-turns toggle on `bot_id` via
-    /// [`BotRpcRequest::UpdateBotWorkerConfig`] with optimistic UI state and rollback on error.
-    #[expect(clippy::too_many_arguments, reason = "worker config update fields")]
-    pub(super) fn patch_bot_worker_config(
-        &mut self,
-        bot_id: BotId,
-        worker_model: Option<String>,
-        clear_worker_model: bool,
-        worker_effort: Option<String>,
-        clear_worker_effort: bool,
-        parallel_turns_enabled: Option<bool>,
-        cx: &mut Context<Self>,
-    ) {
-        let req_host = self.host.clone();
-        let origin_host_gen = self.host_gen;
-        let host_name = self.refusal_host_name();
-        let prev_bot = self.bots.iter().find(|b| b.id == bot_id).cloned();
-        if let Some(bot) = self.bots.iter_mut().find(|b| b.id == bot_id) {
-            if clear_worker_model {
-                bot.worker_model = None;
-            } else if let Some(ref m) = worker_model {
-                let t = m.trim();
-                bot.worker_model = (!t.is_empty()).then(|| t.to_owned());
-            }
-            if clear_worker_effort {
-                bot.worker_effort = None;
-            } else if let Some(ref e) = worker_effort {
-                let t = e.trim();
-                bot.worker_effort = (!t.is_empty()).then(|| t.to_owned());
-            }
-            if let Some(enabled) = parallel_turns_enabled {
-                bot.parallel_turns_enabled = enabled;
-            }
-        }
-        self.error = None;
-        self.notice = None;
-        let rpc = self.rpc.clone();
-        let req_bot = bot_id.clone();
-        let req = BotRpcRequest::UpdateBotWorkerConfig {
-            bot_id,
-            worker_model,
-            clear_worker_model,
-            worker_effort,
-            clear_worker_effort,
-            parallel_turns_enabled,
-        };
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { call_checked_on(&rpc, &req, host_name.as_deref()) })
-                .await;
-            this.update(cx, |this, cx| {
-                if this.host_gen != origin_host_gen || this.host != req_host {
-                    return;
-                }
-                match res {
-                    Ok(BotRpcResponse::Bot(updated)) => {
-                        let confirmed = *updated;
-                        if this.selected_bot_id.as_ref() == Some(&req_bot) {
-                            this.settings.sync_from_bot(&confirmed);
-                        }
-                        if this.update_existing_bot_config(confirmed) {
-                            this.emit_badge(cx);
-                        }
-                        this.error = None;
-                    }
-                    Ok(_) => {
-                        if let Some(prev) = prev_bot
-                            && let Some(slot) = this.bots.iter_mut().find(|b| b.id == req_bot)
-                        {
-                            *slot = prev;
-                        }
-                        this.error = Some(super::rpc::unexpected_response_error().into());
-                    }
-                    Err(err) => {
-                        if let Some(prev) = prev_bot
-                            && let Some(slot) = this.bots.iter_mut().find(|b| b.id == req_bot)
-                        {
-                            *slot = prev;
-                        }
-                        this.error = Some(err.into());
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-        cx.notify();
-    }
-
     fn start_patch_update(
         &mut self,
         req_host: crate::hosts::HostId,
@@ -645,6 +554,16 @@ impl View {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
+        let switching_provider = params.agent_id.as_deref().is_some_and(|next| {
+            let next_canon = krill_proto::agent::canonical_id(next);
+            prev_agent.as_deref().is_some_and(|prev| prev != next_canon)
+        });
+        if switching_provider {
+            cx.emit(super::BotProviderSwitching {
+                host: req_host.clone(),
+                bot_id: req_bot.clone(),
+            });
+        }
         self.patch_task = Some(cx.spawn(async move |this, cx| {
             let up_bot = req_bot.clone();
             let (res, upcoming) = cx
@@ -702,10 +621,19 @@ impl View {
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty());
                             let effort_changed = prev_effort.as_deref() != next_effort;
-                            let had_live_home_session = this.bot_sessions.iter().any(|s| {
+                            let home_session_info = this
+                                .bot_sessions
+                                .iter()
+                                .find(|s| {
+                                    s.bot_id == confirmed.id
+                                        && super::rpc::is_active_or_at_rest(s)
+                                        && super::rpc::is_home_chat_session(s)
+                                })
+                                .map(|s| s.working);
+                            let any_bot_working = this.bot_sessions.iter().any(|s| {
                                 s.bot_id == confirmed.id
-                                    && s.live
-                                    && s.kind == krill_proto::bots::BotSessionKind::Home
+                                    && super::rpc::is_active_or_at_rest(s)
+                                    && s.working
                             });
                             if let Some(next_for_bot) =
                                 this.settings.patch_queue.iter_mut().find(|p| {
@@ -723,27 +651,67 @@ impl View {
                             if same_bot {
                                 this.settings.sync_from_bot(&merged);
                                 this.soul_memory.sync_config_from_bot(&merged);
-                                if provider_changed || workspace_changed {
+                                if workspace_changed {
                                     this.settings.runtime_change_notice = Some((
                                         merged.id.clone(),
                                         super::settings::RuntimeChangeNotice::SessionReset,
                                     ));
-                                } else if (model_changed || effort_changed) && had_live_home_session
-                                {
+                                } else if provider_changed {
                                     this.settings.runtime_change_notice = Some((
                                         merged.id.clone(),
-                                        super::settings::RuntimeChangeNotice::ModelOrEffortPendingRestart,
+                                        if any_bot_working {
+                                            super::settings::RuntimeChangeNotice::SwitchStaged
+                                        } else {
+                                            super::settings::RuntimeChangeNotice::AgentSwitchedInPlace
+                                        },
+                                    ));
+                                } else if (model_changed || effort_changed)
+                                    && !merged.paused
+                                    && let Some(is_working) = home_session_info
+                                {
+                                    // All 8 providers run on the structured zero-PTY engine and
+                                    // apply model/effort updates in-place with zero restart.
+                                    this.settings.runtime_change_notice = Some((
+                                        merged.id.clone(),
+                                        if is_working {
+                                            super::settings::RuntimeChangeNotice::SwitchStaged
+                                        } else {
+                                            super::settings::RuntimeChangeNotice::LiveUpdated
+                                        },
                                     ));
                                 }
                             }
-                            if provider_changed || workspace_changed {
-                                if provider_changed && same_bot {
-                                    this.settings.agent_models = None;
-                                    this.settings.models_error = None;
-                                    this.settings.models_loading_for = None;
-                                    this.settings.models_task = None;
-                                }
+                            if provider_changed && same_bot {
+                                this.settings.agent_models = None;
+                                this.settings.models_error = None;
+                                this.settings.models_loading_for = None;
+                                this.settings.models_task = None;
+                            }
+                            if workspace_changed {
                                 this.bot_sessions.retain(|s| s.bot_id != merged.id);
+                            } else if provider_changed {
+                                let structured =
+                                    super::rpc::supports_structured_engine_for_agent(&next_agent);
+                                for sess in &mut this.bot_sessions {
+                                    if sess.bot_id == merged.id {
+                                        if sess.working {
+                                            sess.staged_agent_id = Some(next_agent.clone());
+                                        } else {
+                                            sess.active_agent_id = Some(next_agent.clone());
+                                            sess.staged_agent_id = None;
+                                            if structured
+                                                && sess.lifecycle
+                                                    != krill_proto::bots::BotSessionLifecycle::Closed
+                                            {
+                                                sess.engine_mode =
+                                                    krill_proto::bots::BotEngineMode::Structured;
+                                                sess.lifecycle =
+                                                    krill_proto::bots::BotSessionLifecycle::AtRest;
+                                                sess.pid = 0;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             if this.update_existing_bot_config(merged) {
                                 if let Some(up) = upcoming {
@@ -754,7 +722,11 @@ impl View {
                                         this.items.upcoming = Some(up);
                                     }
                                 }
-                                if provider_changed || workspace_changed {
+                                if provider_changed
+                                    || workspace_changed
+                                    || model_changed
+                                    || effort_changed
+                                {
                                     if provider_changed && same_bot {
                                         this.ensure_agent_models(&next_agent, cx);
                                     }
@@ -1593,38 +1565,26 @@ impl View {
         if target_bot != &bot.id {
             return None;
         }
-        let (selector, message, restart_btn) = match kind {
-            RuntimeChangeNotice::ModelOrEffortPendingRestart => {
-                let bot_id = bot.id.clone();
-                let live_home_sid = self
-                    .bot_sessions
-                    .iter()
-                    .find(|s| {
-                        s.bot_id == bot.id
-                            && s.live
-                            && s.kind == krill_proto::bots::BotSessionKind::Home
-                    })
-                    .map(|s| s.session_id);
-                let btn = ui::secondary(
-                    "bot-settings-apply-restart",
-                    super::i18n::RUNTIME_APPLY_RESTART_BTN.get(),
-                )
-                .debug_selector(|| "bot-settings-apply-restart".into())
-                .xsmall()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.settings.runtime_change_notice = None;
-                    this.reset_bot_chat(bot_id.clone(), live_home_sid, cx);
-                }));
-                (
-                    "bot-settings-model-restart-notice",
-                    super::i18n::RUNTIME_MODEL_RESTART_NOTICE.get(),
-                    Some(btn),
-                )
-            }
+        let (selector, message) = match kind {
+            RuntimeChangeNotice::LiveUpdated => (
+                "bot-settings-live-updated-notice",
+                super::i18n::RUNTIME_LIVE_UPDATED_NOTICE.get(),
+            ),
+            RuntimeChangeNotice::AgentSwitchedInPlace => (
+                "bot-settings-agent-switched-notice",
+                super::i18n::RUNTIME_AGENT_SWITCHED_NOTICE.get(),
+            ),
+            RuntimeChangeNotice::SwitchStaged => (
+                "bot-settings-switch-staged-notice",
+                super::i18n::RUNTIME_SWITCH_STAGED_NOTICE.get(),
+            ),
+            RuntimeChangeNotice::SessionRestarted => (
+                "bot-settings-session-restarted-notice",
+                super::i18n::RUNTIME_SESSION_RESTARTED_NOTICE.get(),
+            ),
             RuntimeChangeNotice::SessionReset => (
                 "bot-settings-session-reset-notice",
                 super::i18n::RUNTIME_SESSION_RESET_NOTICE.get(),
-                None,
             ),
         };
         Some(
@@ -1673,10 +1633,7 @@ impl View {
                                     cx.notify();
                                 })),
                         ),
-                )
-                .when_some(restart_btn, |d, btn| {
-                    d.child(div().pl(px(22.)).flex().child(btn))
-                }),
+                ),
         )
     }
 

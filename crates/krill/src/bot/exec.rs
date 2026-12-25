@@ -168,6 +168,26 @@ where
             };
             format::format_session_started(&bot_id, session_id, pid, json)
         }
+        BotCommand::Restart {
+            bot,
+            session_id,
+            json,
+        } => {
+            let bot_id = resolve_bot_id(client, &bot)?;
+            let resp = client.call(BotRpcRequest::RestartBotSession {
+                bot_id,
+                session_id: session_id.map(SessionId),
+            })?;
+            let BotRpcResponse::SessionStarted {
+                bot_id,
+                session_id,
+                pid,
+            } = resp
+            else {
+                return Err(CliError::fail("unexpected reply for RestartBotSession"));
+            };
+            format::format_session_started(&bot_id, session_id, pid, json)
+        }
         BotCommand::SoulGet { bot, json } => {
             let bot_id = resolve_bot_id(client, &bot)?;
             let resp = client.call(BotRpcRequest::GetSoul {

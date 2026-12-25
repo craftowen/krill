@@ -133,22 +133,21 @@ impl Shell {
     /// Orca `useBotCollapseAll`: offered while some listed bot has something to fold.
     fn bots_all_folded(&self) -> bool {
         self.sidebar_bots.iter().all(|b| {
-            !self
-                .bot_ui
-                .expanded_bots
+            self.bot_ui
+                .folded_bots
                 .contains(&(b.host.clone(), b.id.clone()))
         })
     }
 
     pub(super) fn toggle_fold_all_bots(&mut self, cx: &mut Context<Self>) {
         if self.bots_all_folded() {
-            self.bot_ui.expanded_bots = self
+            self.bot_ui.folded_bots.clear();
+        } else {
+            self.bot_ui.folded_bots = self
                 .sidebar_bots
                 .iter()
                 .map(|b| (b.host.clone(), b.id.clone()))
                 .collect();
-        } else {
-            self.bot_ui.expanded_bots.clear();
         }
         cx.notify();
     }

@@ -242,6 +242,66 @@ fn ensure_model_change_platform(is_windows: bool) -> io::Result<()> {
 }
 
 impl Backend {
+    fn journal_bot_session(
+        &self,
+        session: u64,
+    ) -> Option<(
+        Arc<Registry>,
+        Arc<crate::bots::BotsManager>,
+        krill_proto::bots::BotId,
+        crate::bots::journal::JournalSessionRecord,
+    )> {
+        let registry = self.registry.upgrade()?;
+        let mgr = Arc::clone(registry.bots_if_configured()?);
+        let rec = mgr
+            .journal()
+            .get_session(SessionId(session))
+            .ok()
+            .flatten()?;
+        if rec.lifecycle == krill_proto::bots::BotSessionLifecycle::Closed {
+            return None;
+        }
+        Some((registry, mgr, rec.bot_id.clone(), rec))
+    }
+
+    fn structured_bot_session(
+        &self,
+        session: u64,
+    ) -> Option<(
+        Arc<Registry>,
+        Arc<crate::bots::BotsManager>,
+        krill_proto::bots::BotId,
+        crate::bots::journal::JournalSessionRecord,
+    )> {
+        let (registry, mgr, bot_id, rec) = self.journal_bot_session(session)?;
+        if rec.engine_mode != krill_proto::bots::BotEngineMode::Structured {
+            return None;
+        }
+        Some((registry, mgr, bot_id, rec))
+    }
+
+    /// Returns journal-backed bot sessions whose model/effort picks should be updated directly
+    /// through the journal + bot config (and live structured driver when awake): all `Structured`
+    /// sessions AND all `AtRest` PTY-fallback sessions (`agy`, `pi`, `opencode`, `cursor`) that
+    /// have no live PTY (`pid == 0`).
+    fn journal_model_control_session(
+        &self,
+        session: u64,
+    ) -> Option<(
+        Arc<Registry>,
+        Arc<crate::bots::BotsManager>,
+        krill_proto::bots::BotId,
+        crate::bots::journal::JournalSessionRecord,
+    )> {
+        let (registry, mgr, bot_id, rec) = self.journal_bot_session(session)?;
+        if rec.engine_mode != krill_proto::bots::BotEngineMode::Structured
+            && rec.lifecycle != krill_proto::bots::BotSessionLifecycle::AtRest
+        {
+            return None;
+        }
+        Some((registry, mgr, bot_id, rec))
+    }
+
     pub(super) fn composer_models(&self, session: u64) -> io::Result<Value> {
         let context = self.composer_context(session)?;
         if let Some(adapter) = adapter(&context.agent) {
@@ -262,6 +322,61 @@ impl Backend {
         live: &Live<'_>,
     ) -> Value {
         let mut models = context.models();
+        if let Some((_, mgr, _, rec)) = self.structured_bot_session(session) {
+            let account_home = rec.account_home.as_deref().map(Path::new);
+            if let Some(cached) = mgr.structured().cached_models(&rec.provider, account_home)
+                && !cached.is_empty()
+            {
+                let mut seen: HashSet<String> = models
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_owned))
+                    .collect();
+                if let Some(items) = models.get_mut("items").and_then(Value::as_array_mut) {
+                    for opt in cached {
+                        if opt.disabled || !valid_id(&opt.id) || !seen.insert(opt.id.clone()) {
+                            continue;
+                        }
+                        let label = if opt.display_name.trim().is_empty() {
+                            opt.id.clone()
+                        } else {
+                            opt.display_name
+                        };
+                        let efforts: Vec<String> = opt
+                            .supported_effort_levels
+                            .into_iter()
+                            .filter(|e| valid_effort(e))
+                            .take(16)
+                            .collect();
+                        let default_effort = efforts.first().cloned();
+                        items.push(json!({
+                            "id": opt.id,
+                            "label": label,
+                            "efforts": efforts,
+                            "default_effort": default_effort,
+                        }));
+                    }
+                }
+            }
+            set(&mut models, "supported", true.into());
+            remove(&mut models, "reason");
+            let active_model = rec
+                .staged_switch
+                .as_ref()
+                .and_then(|s| s.model.as_deref())
+                .or(rec.model.as_deref());
+            if let Some(current) = active_model {
+                set(&mut models, "current", current.into());
+            }
+            set(&mut models, "engine_mode", rec.engine_mode.as_str().into());
+            set(&mut models, "lifecycle", rec.lifecycle.as_str().into());
+            if rec.staged_switch.is_some() {
+                set(&mut models, "model_queued", true.into());
+            }
+            return models;
+        }
         if cfg!(windows) {
             set(&mut models, "reason", WINDOWS_UNAVAILABLE.into());
         } else if let Some(adapter) = adapter(&context.agent) {
@@ -285,6 +400,131 @@ impl Backend {
 
     pub(super) fn clear_pending_model(&self, id: SessionId) {
         lock(&self.pending_models).remove(&id);
+    }
+
+    /// Waits briefly (bounded up to ~3.5s) for an active queued model/effort change on `session`
+    /// to finish (or applies it directly if idle and no worker holds the slot) before a prompt
+    /// enters the PTY, preventing stale-model execution or PTY races with `run_pending_model_worker`.
+    pub(super) fn flush_pending_model_before_prompt(&self, session: u64) {
+        const FLUSH_TIMEOUT: Duration = Duration::from_millis(3_500);
+        const POLL_STEP: Duration = Duration::from_millis(40);
+
+        let id = SessionId(session);
+        if !lock(&self.pending_models).contains_key(&id) {
+            return;
+        }
+        let Some(reg) = self.registry.upgrade() else {
+            return;
+        };
+        if reg.agent_working(id) || reg.mobile_composer_tap(id).is_err() {
+            return;
+        }
+        let deadline = Instant::now() + FLUSH_TIMEOUT;
+        loop {
+            let (pending_opt, worker_active) = {
+                // Strictly preserve lock order: `pending_models` -> `pending_model_workers`.
+                let map = lock(&self.pending_models);
+                let entry = map.get(&id).cloned();
+                let active = lock(&self.pending_model_workers).contains(&id);
+                (entry, active)
+            };
+            let Some(pending) = pending_opt else {
+                return;
+            };
+            if reg.agent_working(id) || reg.mobile_composer_tap(id).is_err() {
+                return;
+            }
+            if worker_active {
+                if Instant::now() >= deadline {
+                    return;
+                }
+                std::thread::sleep(POLL_STEP);
+                continue;
+            }
+            let claimed = {
+                let map = lock(&self.pending_models);
+                if map
+                    .get(&id)
+                    .is_none_or(|cur| cur.generation != pending.generation)
+                {
+                    continue;
+                }
+                lock(&self.pending_model_workers).insert(id)
+            };
+            if !claimed {
+                if Instant::now() >= deadline {
+                    return;
+                }
+                std::thread::sleep(POLL_STEP);
+                continue;
+            }
+            let mut slot =
+                PendingWorkerSlot::new(id, &self.pending_models, &self.pending_model_workers);
+            loop {
+                let Some(current) = slot.next_pending() else {
+                    return;
+                };
+                if reg.agent_working(id) || reg.mobile_composer_tap(id).is_err() {
+                    let needs_worker = slot.release_slot_keeping_pending();
+                    if needs_worker {
+                        let should_spawn = {
+                            let map = lock(&self.pending_models);
+                            map.contains_key(&id) && lock(&self.pending_model_workers).insert(id)
+                        };
+                        if should_spawn {
+                            self.spawn_pending_model_worker(id);
+                        }
+                    }
+                    return;
+                }
+                let outcome = apply_pending_model_once(
+                    &self.registry,
+                    self.dir.as_deref(),
+                    &self.pending_models,
+                    id,
+                    &current,
+                );
+                match outcome {
+                    Err(err) if is_queueable_wait_error(&err) => {
+                        if Instant::now() >= deadline {
+                            let needs_worker = slot.release_slot_keeping_pending();
+                            if needs_worker {
+                                let should_spawn = {
+                                    let map = lock(&self.pending_models);
+                                    map.contains_key(&id)
+                                        && lock(&self.pending_model_workers).insert(id)
+                                };
+                                if should_spawn {
+                                    self.spawn_pending_model_worker(id);
+                                }
+                            }
+                            return;
+                        }
+                        std::thread::sleep(POLL_STEP);
+                    }
+                    Ok(_) | Err(_) => {
+                        super::composer_status::invalidate_all();
+                        if slot.release_if_empty(Some(current.generation), false) {
+                            return;
+                        }
+                        if Instant::now() >= deadline {
+                            let needs_worker = slot.release_slot_keeping_pending();
+                            if needs_worker {
+                                let should_spawn = {
+                                    let map = lock(&self.pending_models);
+                                    map.contains_key(&id)
+                                        && lock(&self.pending_model_workers).insert(id)
+                                };
+                                if should_spawn {
+                                    self.spawn_pending_model_worker(id);
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn session_accepts_queued_model(
@@ -402,6 +642,10 @@ impl Backend {
         model: &str,
         effort: Option<&str>,
     ) -> io::Result<Value> {
+        if let Some((registry, mgr, bot_id, rec)) = self.journal_model_control_session(session) {
+            return self
+                .set_structured_bot_model(&registry, &mgr, &bot_id, &rec, session, model, effort);
+        }
         ensure_model_change_platform(cfg!(windows))?;
         let context = self.composer_context(session)?;
         let Some(adapter) = adapter(&context.agent) else {
@@ -426,6 +670,202 @@ impl Backend {
             }
             Err(err) => Err(err),
         }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "structured composer model update"
+    )]
+    fn set_structured_bot_model(
+        &self,
+        registry: &Registry,
+        mgr: &crate::bots::BotsManager,
+        bot_id: &krill_proto::bots::BotId,
+        rec: &crate::bots::journal::JournalSessionRecord,
+        session: u64,
+        model: &str,
+        effort: Option<&str>,
+    ) -> io::Result<Value> {
+        let model_trimmed = model.trim();
+        if !valid_id(model_trimmed) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid model identifier",
+            ));
+        }
+        let effort_clean = match effort.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let lower = raw.to_ascii_lowercase();
+                if !valid_effort(&lower) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Invalid reasoning effort level",
+                    ));
+                }
+                Some(lower)
+            }
+            None => None,
+        };
+        let label =
+            self.composer_context(session)
+                .ok()
+                .and_then(|ctx| {
+                    let catalog = self.composer_catalog(&ctx, session);
+                    catalog
+                        .get("items")
+                        .and_then(Value::as_array)
+                        .and_then(|items| {
+                            items.iter().find_map(|item| {
+                                (item.get("id").and_then(Value::as_str) == Some(model_trimmed))
+                                    .then(|| {
+                                        item.get("label")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or(model_trimmed)
+                                            .to_owned()
+                                    })
+                            })
+                        })
+                })
+                .unwrap_or_else(|| model_trimmed.to_owned());
+
+        let sid = SessionId(session);
+        let ts = super::unix_ms();
+        let live_driver = mgr.structured().driver(sid);
+        let busy =
+            mgr.runtime().turn_running(sid) || live_driver.as_ref().is_some_and(|d| !d.is_idle());
+        let model_changed = rec.model.as_deref() != Some(model_trimmed);
+        if busy {
+            let base = rec.staged_switch.clone();
+            let same_provider_base = base.as_ref().filter(|s| {
+                krill_proto::agent::canonical_id(&s.agent_id)
+                    == krill_proto::agent::canonical_id(&rec.provider)
+            });
+            let staged_effort = effort_clean.clone().or_else(|| {
+                if model_changed {
+                    None
+                } else {
+                    same_provider_base
+                        .and_then(|s| s.effort.clone())
+                        .or_else(|| rec.effort.clone())
+                }
+            });
+            let staged = krill_proto::bots::StagedBotSwitch {
+                agent_id: rec.provider.clone(),
+                model: Some(model_trimmed.to_owned()),
+                effort: staged_effort,
+                permission_mode: base
+                    .as_ref()
+                    .and_then(|s| s.permission_mode)
+                    .or(rec.permission_mode),
+                model_label: Some(label.clone()),
+            };
+            mgr.journal()
+                .set_staged_switch(sid, Some(&staged), ts)
+                .map_err(io::Error::other)?;
+            let effort_patch = match effort_clean.as_ref() {
+                Some(eff) => krill_proto::bots::FieldPatch::Set(eff.clone()),
+                None if model_changed => krill_proto::bots::FieldPatch::Clear,
+                None => krill_proto::bots::FieldPatch::Unchanged,
+            };
+            crate::bots::sync::keep_session_picks_on_bot(
+                mgr,
+                bot_id,
+                sid,
+                &rec.provider,
+                &krill_proto::bots::FieldPatch::Set(model_trimmed.to_owned()),
+                &effort_patch,
+                None,
+                ts,
+            );
+            let _ = registry;
+            self.clear_pending_model(sid);
+            super::composer_status::invalidate_all();
+            super::feed::notify_chat_session(session);
+            return Ok(json!({
+                "applied": true,
+                "staged": true,
+                "supported": true,
+                "model": model_trimmed,
+                "label": label,
+                "effort": staged.effort,
+                "staged_switch": staged,
+            }));
+        }
+
+        let mut deferred = false;
+        if let Some(driver) = live_driver {
+            match driver.set_model(model_trimmed).map_err(io::Error::other)? {
+                crate::bots::structured::LiveOptionApply::Applied { .. } => {}
+                crate::bots::structured::LiveOptionApply::DeferredToNextTurn { .. } => {
+                    deferred = true;
+                }
+                crate::bots::structured::LiveOptionApply::Unsupported { reason } => {
+                    return Err(io::Error::other(reason));
+                }
+            }
+            if let Some(ref eff) = effort_clean {
+                match driver.set_effort(eff).map_err(io::Error::other)? {
+                    crate::bots::structured::LiveOptionApply::Applied { .. } => {}
+                    crate::bots::structured::LiveOptionApply::DeferredToNextTurn { .. } => {
+                        deferred = true;
+                    }
+                    crate::bots::structured::LiveOptionApply::Unsupported { reason } => {
+                        return Err(io::Error::other(reason));
+                    }
+                }
+            } else if model_changed && rec.effort.is_some() {
+                driver.clear_effort().ok();
+            }
+        }
+        let effort_patch = match effort_clean.as_ref() {
+            Some(eff) => krill_proto::bots::FieldPatch::Set(eff.clone()),
+            None if model_changed => krill_proto::bots::FieldPatch::Clear,
+            None => krill_proto::bots::FieldPatch::Unchanged,
+        };
+        let effective_effort = match effort_patch {
+            krill_proto::bots::FieldPatch::Set(ref eff) => Some(eff.clone()),
+            krill_proto::bots::FieldPatch::Clear => None,
+            krill_proto::bots::FieldPatch::Unchanged => rec.effort.clone(),
+        };
+        mgr.journal()
+            .update_session_options(
+                sid,
+                krill_proto::bots::FieldPatch::Set(model_trimmed.to_owned()),
+                effort_patch.clone(),
+                None,
+                krill_proto::bots::FieldPatch::Unchanged,
+                ts,
+            )
+            .map_err(io::Error::other)?;
+        if rec.staged_switch.as_ref().is_some_and(|s| {
+            krill_proto::agent::canonical_id(&s.agent_id)
+                == krill_proto::agent::canonical_id(&rec.provider)
+        }) {
+            mgr.journal().set_staged_switch(sid, None, ts).ok();
+        }
+        crate::bots::sync::keep_session_picks_on_bot(
+            mgr,
+            bot_id,
+            sid,
+            &rec.provider,
+            &krill_proto::bots::FieldPatch::Set(model_trimmed.to_owned()),
+            &effort_patch,
+            None,
+            ts,
+        );
+        let _ = registry;
+        self.clear_pending_model(sid);
+        super::composer_status::invalidate_all();
+        super::feed::notify_chat_session(session);
+        Ok(json!({
+            "applied": true,
+            "staged": false,
+            "deferred": deferred,
+            "supported": true,
+            "model": model_trimmed,
+            "label": label,
+            "effort": effective_effort,
+        }))
     }
 
     pub(super) fn composer_status(&self, session: u64) -> io::Result<Value> {
@@ -454,7 +894,97 @@ impl Backend {
             set(&mut value, "reason", reason.into());
         }
         set(&mut value, "effort_supported", false.into());
-        if let Some(adapter) = adapter(&context.agent) {
+        if let Some((_, mgr, _, rec)) = self.journal_bot_session(session) {
+            let sid = SessionId(session);
+            let live_driver = mgr.structured().driver(sid);
+            let working = mgr.runtime().turn_running(sid)
+                || live_driver.as_ref().is_some_and(|d| !d.is_idle())
+                || registry.agent_working(sid);
+            let active_model = rec
+                .staged_switch
+                .as_ref()
+                .and_then(|s| s.model.as_deref())
+                .or(rec.model.as_deref());
+            if let Some(model_id) = active_model {
+                set(&mut value, "model", model_id.into());
+                let label = catalog
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .and_then(|items| {
+                        items.iter().find_map(|item| {
+                            (item.get("id").and_then(Value::as_str) == Some(model_id))
+                                .then(|| item.get("label").and_then(Value::as_str))
+                                .flatten()
+                        })
+                    })
+                    .unwrap_or(model_id);
+                set(&mut value, "model_label", label.into());
+            }
+            let active_effort = rec
+                .staged_switch
+                .as_ref()
+                .and_then(|s| s.effort.as_deref())
+                .or(rec.effort.as_deref());
+            if let Some(effort_id) = active_effort {
+                set(&mut value, "effort", effort_id.into());
+            }
+            if rec.engine_mode == krill_proto::bots::BotEngineMode::Structured
+                || rec.lifecycle == krill_proto::bots::BotSessionLifecycle::AtRest
+            {
+                set(&mut value, "supported", true.into());
+                let effort_ok = rec.engine_mode == krill_proto::bots::BotEngineMode::Structured
+                    || catalog
+                        .get("items")
+                        .and_then(Value::as_array)
+                        .is_some_and(|items| {
+                            items.iter().any(|item| {
+                                item.get("efforts")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|arr| !arr.is_empty())
+                            })
+                        })
+                    || matches!(
+                        krill_proto::agent::canonical_id(&rec.provider),
+                        "agy" | "pi" | "codex" | "claude" | "opencode" | "omp" | "cursor" | "grok"
+                    );
+                set(&mut value, "effort_supported", effort_ok.into());
+                remove(&mut value, "reason");
+            }
+            set(&mut value, "engine_mode", rec.engine_mode.as_str().into());
+            set(&mut value, "lifecycle", rec.lifecycle.as_str().into());
+            set(&mut value, "working", working.into());
+            if let Some(ref staged) = rec.staged_switch
+                && let Ok(staged_val) = serde_json::to_value(staged)
+            {
+                set(&mut value, "staged_switch", staged_val);
+                set(&mut value, "model_queued", true.into());
+            }
+            let usage = mgr
+                .structured()
+                .last_context_usage(sid)
+                .map(|u| u.to_proto())
+                .or(rec.context_usage);
+            if let Some(usage) = usage {
+                let used = usage
+                    .input_tokens
+                    .saturating_add(usage.cache_creation_input_tokens)
+                    .saturating_add(usage.cache_read_input_tokens);
+                let limit = usage.context_window_tokens;
+                if limit > 0
+                    && let (Ok(num), Ok(den)) = (u32::try_from(used), u32::try_from(limit))
+                {
+                    set(
+                        &mut value,
+                        "context",
+                        json!({
+                            "used": used,
+                            "limit": limit,
+                            "percent": (f64::from(num) / f64::from(den) * 100.0).clamp(0.0, 100.0),
+                        }),
+                    );
+                }
+            }
+        } else if let Some(adapter) = adapter(&context.agent) {
             adapter.observe(&context, &live, &catalog, &snapshot, &mut value);
         }
         if let Some(pending) = self.pending_model_for(SessionId(session), &context.agent) {
@@ -484,6 +1014,11 @@ impl Backend {
         effort: &str,
         model_hint: Option<&str>,
     ) -> io::Result<Value> {
+        if let Some((registry, mgr, bot_id, rec)) = self.journal_model_control_session(session) {
+            return self.set_structured_bot_effort(
+                &registry, &mgr, &bot_id, &rec, session, effort, model_hint,
+            );
+        }
         ensure_model_change_platform(cfg!(windows))?;
         let context = self.composer_context(session)?;
         let Some(adapter) = adapter(&context.agent) else {
@@ -569,6 +1104,127 @@ impl Backend {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "structured composer effort update"
+    )]
+    fn set_structured_bot_effort(
+        &self,
+        registry: &Registry,
+        mgr: &crate::bots::BotsManager,
+        bot_id: &krill_proto::bots::BotId,
+        rec: &crate::bots::journal::JournalSessionRecord,
+        session: u64,
+        effort: &str,
+        model_hint: Option<&str>,
+    ) -> io::Result<Value> {
+        let effort_clean = effort.trim().to_ascii_lowercase();
+        if !valid_effort(&effort_clean) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid reasoning effort level",
+            ));
+        }
+        let effective_model = model_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(rec.model.as_deref());
+        let sid = SessionId(session);
+        let ts = super::unix_ms();
+        let live_driver = mgr.structured().driver(sid);
+        let busy =
+            mgr.runtime().turn_running(sid) || live_driver.as_ref().is_some_and(|d| !d.is_idle());
+        if busy {
+            let base = rec.staged_switch.clone();
+            let same_provider_base = base.as_ref().filter(|s| {
+                krill_proto::agent::canonical_id(&s.agent_id)
+                    == krill_proto::agent::canonical_id(&rec.provider)
+            });
+            let staged = krill_proto::bots::StagedBotSwitch {
+                agent_id: rec.provider.clone(),
+                model: same_provider_base
+                    .and_then(|s| s.model.clone())
+                    .or_else(|| effective_model.map(str::to_owned)),
+                effort: Some(effort_clean.clone()),
+                permission_mode: base
+                    .as_ref()
+                    .and_then(|s| s.permission_mode)
+                    .or(rec.permission_mode),
+                model_label: same_provider_base.and_then(|s| s.model_label.clone()),
+            };
+            mgr.journal()
+                .set_staged_switch(sid, Some(&staged), ts)
+                .map_err(io::Error::other)?;
+            crate::bots::sync::keep_session_picks_on_bot(
+                mgr,
+                bot_id,
+                sid,
+                &rec.provider,
+                &krill_proto::bots::FieldPatch::Unchanged,
+                &krill_proto::bots::FieldPatch::Set(effort_clean.clone()),
+                None,
+                ts,
+            );
+            let _ = registry;
+            self.clear_pending_model(sid);
+            super::composer_status::invalidate_all();
+            super::feed::notify_chat_session(session);
+            return Ok(json!({
+                "applied": true,
+                "staged": true,
+                "supported": true,
+                "model": effective_model,
+                "effort": effort_clean,
+                "staged_switch": staged,
+            }));
+        }
+
+        let mut deferred = false;
+        if let Some(driver) = live_driver {
+            match driver.set_effort(&effort_clean).map_err(io::Error::other)? {
+                crate::bots::structured::LiveOptionApply::Applied { .. } => {}
+                crate::bots::structured::LiveOptionApply::DeferredToNextTurn { .. } => {
+                    deferred = true;
+                }
+                crate::bots::structured::LiveOptionApply::Unsupported { reason } => {
+                    return Err(io::Error::other(reason));
+                }
+            }
+        }
+        mgr.journal()
+            .update_session_options(
+                sid,
+                krill_proto::bots::FieldPatch::Unchanged,
+                krill_proto::bots::FieldPatch::Set(effort_clean.clone()),
+                None,
+                krill_proto::bots::FieldPatch::Unchanged,
+                ts,
+            )
+            .map_err(io::Error::other)?;
+        crate::bots::sync::keep_session_picks_on_bot(
+            mgr,
+            bot_id,
+            sid,
+            &rec.provider,
+            &krill_proto::bots::FieldPatch::Unchanged,
+            &krill_proto::bots::FieldPatch::Set(effort_clean.clone()),
+            None,
+            ts,
+        );
+        let _ = registry;
+        self.clear_pending_model(sid);
+        super::composer_status::invalidate_all();
+        super::feed::notify_chat_session(session);
+        Ok(json!({
+            "applied": true,
+            "staged": false,
+            "deferred": deferred,
+            "supported": true,
+            "model": effective_model,
+            "effort": effort_clean,
+        }))
+    }
+
     fn live(&self, session: u64) -> Live<'_> {
         Live {
             registry: &self.registry,
@@ -597,21 +1253,44 @@ impl Backend {
         let control = registry.agent_control();
         let stored = control.stored(SessionId(session))?;
         let status = registry.mobile_session_status_nonblocking(SessionId(session));
+        let journal_rec = registry
+            .bots_if_configured()
+            .and_then(|mgr| mgr.journal().get_session(SessionId(session)).ok().flatten())
+            .filter(|rec| rec.lifecycle != krill_proto::bots::BotSessionLifecycle::Closed);
         let agent = status
             .as_ref()
             .map(|s| s.agent.as_str())
             .filter(|s| !s.is_empty())
             .or_else(|| status.as_ref().and_then(|s| s.foreground.as_deref()))
+            .or_else(|| {
+                journal_rec
+                    .as_ref()
+                    .map(|r| r.provider.as_str())
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or_default();
         let home = krill_proto::os::home_dir().ok_or_else(invalid)?;
-        Ok(resolve(
+        let effective_stored = stored.as_ref().filter(|_| {
+            journal_rec
+                .as_ref()
+                .is_none_or(|r| r.engine_mode != krill_proto::bots::BotEngineMode::Structured)
+        });
+        let mut ctx = resolve(
             &home,
             &cwd,
             agent,
-            stored.as_ref(),
+            effective_stored,
             &control.agents()?,
             |key| std::env::var(key).ok(),
-        ))
+        );
+        if effective_stored.is_none()
+            && let Some(ref rec) = journal_rec
+            && let Some(ref account_home) = rec.account_home
+            && !account_home.trim().is_empty()
+        {
+            ctx.config = Some(PathBuf::from(account_home));
+        }
+        Ok(ctx)
     }
 }
 
@@ -699,6 +1378,65 @@ impl<'a> PendingWorkerSlot<'a> {
         self.active = false;
         true
     }
+
+    fn release_slot_keeping_pending(&mut self) -> bool {
+        let map = lock(self.models);
+        let still_pending = map.contains_key(&self.id);
+        lock(self.workers).remove(&self.id);
+        self.active = false;
+        still_pending
+    }
+}
+
+fn apply_pending_model_once(
+    registry: &Weak<Registry>,
+    dir: Option<&Path>,
+    pending_models: &Mutex<HashMap<SessionId, PendingModelChange>>,
+    id: SessionId,
+    pending: &PendingModelChange,
+) -> io::Result<Value> {
+    let Some(adapter) = adapter(&pending.context.agent) else {
+        return Ok(json!({"applied":false}));
+    };
+    let live = Live {
+        registry,
+        dir,
+        session: id,
+        screen_cache: std::sync::OnceLock::new(),
+    };
+    if matches!(pending.context.agent.as_str(), "claude" | "pi") {
+        if let Some(ref model) = pending.model {
+            match adapter.set_model(&pending.context, &live, model, None) {
+                Ok(_) => {
+                    if let Some(ref effort) = pending.effort {
+                        // Model applied; narrow pending entry to effort-only so a retry never re-sends `/model`.
+                        {
+                            let mut map = lock(pending_models);
+                            if let Some(cur) = map.get_mut(&id)
+                                && cur.generation == pending.generation
+                            {
+                                cur.model = None;
+                            }
+                        }
+                        adapter.set_effort(&pending.context, &live, effort)
+                    } else {
+                        Ok(json!({"applied":true}))
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        } else if let Some(ref effort) = pending.effort {
+            adapter.set_effort(&pending.context, &live, effort)
+        } else {
+            Ok(json!({"applied":true}))
+        }
+    } else if let Some(ref model) = pending.model {
+        adapter.set_model(&pending.context, &live, model, pending.effort.as_deref())
+    } else if let Some(ref effort) = pending.effort {
+        adapter.set_effort(&pending.context, &live, effort)
+    } else {
+        Ok(json!({"applied":true}))
+    }
 }
 
 impl Drop for PendingWorkerSlot<'_> {
@@ -743,51 +1481,13 @@ fn run_pending_model_worker(
             let _ = slot.release_if_empty(None, true);
             return;
         }
-        let Some(adapter) = adapter(&pending.context.agent) else {
+        if adapter(&pending.context.agent).is_none() {
             if slot.release_if_empty(Some(pending.generation), false) {
                 return;
             }
             continue;
-        };
-        let live = Live {
-            registry,
-            dir,
-            session: id,
-            screen_cache: std::sync::OnceLock::new(),
-        };
-        let outcome = if matches!(pending.context.agent.as_str(), "claude" | "pi") {
-            if let Some(ref model) = pending.model {
-                match adapter.set_model(&pending.context, &live, model, None) {
-                    Ok(_) => {
-                        if let Some(ref effort) = pending.effort {
-                            // Model applied; narrow pending entry to effort-only so a retry never re-sends `/model`.
-                            {
-                                let mut map = lock(pending_models);
-                                if let Some(cur) = map.get_mut(&id)
-                                    && cur.generation == pending.generation
-                                {
-                                    cur.model = None;
-                                }
-                            }
-                            adapter.set_effort(&pending.context, &live, effort)
-                        } else {
-                            Ok(json!({"applied":true}))
-                        }
-                    }
-                    Err(err) => Err(err),
-                }
-            } else if let Some(ref effort) = pending.effort {
-                adapter.set_effort(&pending.context, &live, effort)
-            } else {
-                Ok(json!({"applied":true}))
-            }
-        } else if let Some(ref model) = pending.model {
-            adapter.set_model(&pending.context, &live, model, pending.effort.as_deref())
-        } else if let Some(ref effort) = pending.effort {
-            adapter.set_effort(&pending.context, &live, effort)
-        } else {
-            Ok(json!({"applied":true}))
-        };
+        }
+        let outcome = apply_pending_model_once(registry, dir, pending_models, id, &pending);
         match outcome {
             Err(err) if is_queueable_wait_error(&err) => {
                 std::thread::sleep(PENDING_POLL_INTERVAL);
@@ -832,6 +1532,9 @@ pub(crate) fn launch_models(home: &Path, agents: &Agents, agent: &str) -> BotAge
     let context = resolve(home, home, agent, None, agents, |key| {
         std::env::var(key).ok()
     });
+    if context.agent == "claude" {
+        return claude::launch_models(&context);
+    }
     if context.agent == "agy" {
         agy::Agy.settle(&context);
         return agy::launch_models(&context);
@@ -935,7 +1638,7 @@ fn validate_effort(catalog: &Value, model: &str, effort: Option<&str>) -> io::Re
 fn is_known_provider(agent: &str) -> bool {
     matches!(
         agent,
-        "codex" | "claude" | "agy" | "cursor" | "opencode" | "pi" | "omp"
+        "codex" | "claude" | "agy" | "cursor" | "opencode" | "pi" | "omp" | "grok"
     )
 }
 

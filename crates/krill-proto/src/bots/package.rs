@@ -59,6 +59,8 @@ pub enum PackageError {
     MissingRequiredFile(&'static str),
     InvalidUtf8(String),
     InvalidPng(String),
+    /// `파일 (종류)` 목록. 비밀값 자체는 담지 않는다.
+    SecretDetected(String),
     Io(String),
 }
 
@@ -92,6 +94,10 @@ impl fmt::Display for PackageError {
             Self::MissingRequiredFile(name) => write!(f, "missing required package file: {name}"),
             Self::InvalidUtf8(path) => write!(f, "file '{path}' is not valid UTF-8"),
             Self::InvalidPng(msg) => write!(f, "invalid PNG image: {msg}"),
+            Self::SecretDetected(found) => write!(
+                f,
+                "export blocked, possible secrets found in: {found}. Remove them and export again"
+            ),
             Self::Io(msg) => write!(f, "I/O error: {msg}"),
         }
     }
@@ -745,6 +751,18 @@ pub fn export_bot_zip(
         }
     }
 
+    // 패키지는 남에게 건네는 파일이다. 비밀값으로 보이는 글이 하나라도 있으면 만들지 않는다.
+    let leaks: Vec<String> = entries
+        .iter()
+        .filter_map(|(path, bytes)| {
+            let found = scan_export_secrets(std::str::from_utf8(bytes).ok()?);
+            (!found.is_empty()).then(|| format!("{path} ({})", found.join(", ")))
+        })
+        .collect();
+    if !leaks.is_empty() {
+        return Err(PackageError::SecretDetected(leaks.join("; ")));
+    }
+
     if let Some(png) = clean_avatar {
         entries.insert("avatar.png".to_owned(), png);
     }
@@ -1063,7 +1081,8 @@ pub fn scan_export_secrets(text: &str) -> Vec<&'static str> {
         [
             (
                 "sk-",
-                Regex::new(r"(?:^|[^A-Za-z0-9_])sk-[A-Za-z0-9_-]{6,}").ok(),
+                // 숫자를 요구해 `sk-learn-guide` 같은 일반 단어로 내보내기가 막히지 않게 한다.
+                Regex::new(r"(?:^|[^A-Za-z0-9_])sk-[A-Za-z_-]*[0-9][A-Za-z0-9_-]{5,}").ok(),
             ),
             (
                 "xoxb-",

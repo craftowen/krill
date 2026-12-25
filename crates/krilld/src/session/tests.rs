@@ -260,6 +260,7 @@ fn guarded_rebuilds_engine_after_panic() {
     let shared = Shared {
         id: SessionId(1),
         clients: Mutex::default(),
+        composer_turn: Mutex::default(),
         input: Mutex::default(),
         capture: Mutex::default(),
         history_access: Mutex::default(),
@@ -1236,6 +1237,7 @@ fn rebuild_preserves_concurrent_resize_park_and_clear() {
         let shared = Shared {
             id,
             clients: Mutex::default(),
+            composer_turn: Mutex::default(),
             input: Mutex::default(),
             capture: Mutex::default(),
             history_access: Mutex::default(),

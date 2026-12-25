@@ -253,15 +253,16 @@ fn prepended_rows_keep_the_rows_on_screen_in_place(cx: &mut gpui::TestAppContext
     let mut list = ChatList {
         host: local_key(SessionId(1)).0,
         feed: initial,
-        revision: 0,
+        layout_revision: 0,
         epoch: 1,
+        binding_epoch: 0,
         pending_len: 0,
         pending_rev: 0,
         state: state.clone(),
     };
     let prepended = Arc::new(work_run::DisplayFeed::project(990, &make_items(110)));
     cx.update(|_| {
-        list.sync(&prepended, 0, 0, 1, 1);
+        list.sync(&prepended, 0, 0, 0, 1, 0);
     });
     assert_eq!(state.logical_scroll_top().item_ix, 50);
     assert_eq!(state.item_count(), 110);
@@ -390,8 +391,9 @@ fn work_run_list_sync_preserves_anchor_across_boundary_prepend_head_drain_and_ta
     let mut list = ChatList {
         host: local_key(SessionId(1)).0,
         feed,
-        revision: log.revision,
+        layout_revision: log.layout_revision,
         epoch: log.epoch,
+        binding_epoch: log.binding_epoch,
         pending_len: 0,
         pending_rev: 0,
         state: state.clone(),
@@ -411,7 +413,14 @@ fn work_run_list_sync_preserves_anchor_across_boundary_prepend_head_drain_and_ta
     let tail_grown = log.display_feed();
     assert_eq!(tail_grown.len(), 5);
     cx.update(|_| {
-        list.sync(&tail_grown, 0, 0, log.revision, log.epoch);
+        list.sync(
+            &tail_grown,
+            0,
+            0,
+            log.layout_revision,
+            log.epoch,
+            log.binding_epoch,
+        );
     });
     assert_eq!(state.item_count(), 5);
     assert_eq!(state.logical_scroll_top().item_ix, 2);
@@ -428,7 +437,14 @@ fn work_run_list_sync_preserves_anchor_across_boundary_prepend_head_drain_and_ta
     assert_eq!(merged.rows()[1].span().range(), 999..1_002);
     assert!(log.is_run_expanded(merged.rows()[1].span()));
     cx.update(|_| {
-        list.sync(&merged, 0, 0, log.revision, log.epoch);
+        list.sync(
+            &merged,
+            0,
+            0,
+            log.layout_revision,
+            log.epoch,
+            log.binding_epoch,
+        );
     });
     assert_eq!(state.item_count(), 6);
     assert_eq!(state.logical_scroll_top().item_ix, 3);
@@ -443,7 +459,14 @@ fn work_run_list_sync_preserves_anchor_across_boundary_prepend_head_drain_and_ta
         "partially drained front WorkRun must keep its expanded state"
     );
     cx.update(|_| {
-        list.sync(&drained, 0, 0, log.revision, log.epoch);
+        list.sync(
+            &drained,
+            0,
+            0,
+            log.layout_revision,
+            log.epoch,
+            log.binding_epoch,
+        );
     });
     assert_eq!(state.logical_scroll_top().item_ix, 2);
     let Some(work_run::DisplayRow::Item {
@@ -1039,8 +1062,9 @@ fn apply_chat_poll_does_not_set_unread_from_for_quiet_only_assistant_items(
             ChatList {
                 host: key.0.clone(),
                 feed,
-                revision: 0,
+                layout_revision: 0,
                 epoch: 1,
+                binding_epoch: 0,
                 pending_len: 0,
                 pending_rev: 0,
                 state,
@@ -1107,4 +1131,691 @@ fn apply_chat_poll_does_not_set_unread_from_for_quiet_only_assistant_items(
         assert_eq!(item.text, "Visible update.");
         cx.notify();
     });
+}
+
+#[gpui::test]
+fn b2_chat_list_sync_keeps_reader_anchor_across_straddling_fold_notes_and_turn_collapse(
+    cx: &mut gpui::TestAppContext,
+) {
+    let item = |kind: ChatItemKind, text: &str| ChatItem {
+        kind,
+        text: text.to_owned(),
+        ..Default::default()
+    };
+    let mut log = SessionChatLog {
+        base_index: 1_000,
+        epoch: 1,
+        items: vec![
+            Arc::new(item(ChatItemKind::ToolCall, "read a.rs")),
+            Arc::new(item(ChatItemKind::ToolResult, "contents a")),
+            Arc::new(item(ChatItemKind::Assistant, "straddling answer")),
+            Arc::new(item(ChatItemKind::User, "second user prompt")),
+            Arc::new(item(ChatItemKind::Assistant, "anchor reply")),
+        ],
+        ..Default::default()
+    };
+    log.set_turn_fold(Some((false, true)));
+    let initial = log.display_feed();
+    let anchor_ix = initial
+        .rows()
+        .iter()
+        .position(|r| matches!(r, work_run::DisplayRow::Item { abs_idx: 1_004, .. }))
+        .expect("anchor reply must be in initial feed");
+    let state = gpui::ListState::new(initial.len(), gpui::ListAlignment::Bottom, gpui::px(320.));
+    state.set_follow_mode(gpui::FollowMode::Tail);
+    state.scroll_to(gpui::ListOffset {
+        item_ix: anchor_ix,
+        offset_in_item: gpui::px(12.),
+    });
+    assert!(!state.is_following_tail());
+
+    let mut list = ChatList {
+        host: local_key(SessionId(1)).0,
+        feed: initial,
+        layout_revision: log.layout_revision,
+        epoch: log.epoch,
+        binding_epoch: log.binding_epoch,
+        pending_len: 0,
+        pending_rev: 0,
+        state: state.clone(),
+    };
+
+    // (a) Prepending the older User prompt causes `fold_turns` to fold the straddling
+    // work run (1000..1002) behind a TurnBar; reader must stay anchored on abs_idx 1004.
+    log.prepend_earlier(vec![item(ChatItemKind::User, "first user prompt")], None);
+    let after_prepend = log.display_feed();
+    cx.update(|_| {
+        list.sync(
+            &after_prepend,
+            0,
+            0,
+            log.layout_revision,
+            log.epoch,
+            log.binding_epoch,
+        );
+    });
+    assert!(!state.is_following_tail());
+    let top = state.logical_scroll_top();
+    assert!(
+        matches!(
+            after_prepend.get(top.item_ix),
+            Some(work_run::DisplayRow::Item { abs_idx: 1_004, .. })
+        ),
+        "straddling prepend fold must keep reader anchored on abs_idx 1004, got {:?} at ix {}",
+        after_prepend.get(top.item_ix),
+        top.item_ix
+    );
+    assert_eq!(top.offset_in_item, gpui::px(12.));
+
+    // (b) Inserting bot ItemNotes above the anchored row shifts its index without jumping viewport.
+    let note = |at_ms: u64, title: &str| {
+        Arc::new(work_run::ItemNote {
+            at_ms,
+            actor: work_run::NoteActor::Bot,
+            action: work_run::NoteAction::Added,
+            item_uid: Some(format!("uid-{at_ms}")),
+            title: title.to_owned(),
+            status: krill_proto::bots::BotItemStatus::Planned,
+            detail: String::new(),
+        })
+    };
+    assert!(log.set_item_notes(
+        vec![note(1_000, "note 1"), note(1_500, "note 2")],
+        vec![
+            work_run::TurnStamp::time_only(3_000),
+            work_run::TurnStamp::time_only(2_000),
+        ],
+    ));
+    let after_notes = log.display_feed();
+    let expected_notes_ix = after_notes
+        .rows()
+        .iter()
+        .position(|r| matches!(r, work_run::DisplayRow::Item { abs_idx: 1_004, .. }))
+        .unwrap();
+    assert!(expected_notes_ix > top.item_ix);
+    cx.update(|_| {
+        list.sync(
+            &after_notes,
+            0,
+            0,
+            log.layout_revision,
+            log.epoch,
+            log.binding_epoch,
+        );
+    });
+    assert!(!state.is_following_tail());
+    let top_after_notes = state.logical_scroll_top();
+    assert_eq!(top_after_notes.item_ix, expected_notes_ix);
+    assert_eq!(top_after_notes.offset_in_item, gpui::px(12.));
+
+    // (c) Expanding and then collapsing an earlier turn above the viewport preserves anchor.
+    assert!(log.toggle_turn(999));
+    let after_expand = log.display_feed();
+    cx.update(|_| {
+        list.sync(
+            &after_expand,
+            0,
+            0,
+            log.layout_revision,
+            log.epoch,
+            log.binding_epoch,
+        );
+    });
+    let top_expanded = state.logical_scroll_top();
+    assert!(matches!(
+        after_expand.get(top_expanded.item_ix),
+        Some(work_run::DisplayRow::Item { abs_idx: 1_004, .. })
+    ));
+    assert_eq!(top_expanded.offset_in_item, gpui::px(12.));
+
+    assert!(log.toggle_turn(999));
+    let after_collapse = log.display_feed();
+    cx.update(|_| {
+        list.sync(
+            &after_collapse,
+            0,
+            0,
+            log.layout_revision,
+            log.epoch,
+            log.binding_epoch,
+        );
+    });
+    let top_collapsed = state.logical_scroll_top();
+    assert!(!state.is_following_tail());
+    assert!(matches!(
+        after_collapse.get(top_collapsed.item_ix),
+        Some(work_run::DisplayRow::Item { abs_idx: 1_004, .. })
+    ));
+    assert_eq!(top_collapsed.offset_in_item, gpui::px(12.));
+}
+
+struct FixedHeightListHarness(gpui::ListState);
+
+impl gpui::Render for FixedHeightListHarness {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        _: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        gpui::list(self.0.clone(), |_, _, _| {
+            gpui::div().h(gpui::px(50.)).w_full().into_any_element()
+        })
+        .w_full()
+        .h_full()
+    }
+}
+
+#[gpui::test]
+fn b3_tail_rev_tick_and_tail_append_do_not_remeasure_existing_rows_or_shift_scroll(
+    cx: &mut gpui::TestAppContext,
+) {
+    let win = cx.add_empty_window();
+    let mut log = SessionChatLog {
+        base_index: 1_000,
+        epoch: 1,
+        items: (0..20)
+            .map(|i| {
+                Arc::new(ChatItem {
+                    kind: ChatItemKind::Assistant,
+                    text: format!("msg {i}"),
+                    ..Default::default()
+                })
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let feed = log.display_feed();
+    let state = gpui::ListState::new(feed.len() + 1, gpui::ListAlignment::Bottom, gpui::px(320.));
+    state.set_follow_mode(gpui::FollowMode::Tail);
+    state.scroll_to(gpui::ListOffset {
+        item_ix: 5,
+        offset_in_item: gpui::px(17.),
+    });
+
+    let view = win.update(|_, cx| cx.new(|_| FixedHeightListHarness(state.clone())));
+    win.draw(
+        gpui::point(gpui::px(0.), gpui::px(0.)),
+        gpui::size(gpui::px(400.), gpui::px(200.)),
+        |_, _| view.clone().into_any_element(),
+    );
+    assert!(
+        state.bounds_for_item(5).is_some(),
+        "item 5 must be measured after initial paint"
+    );
+
+    let mut list = ChatList {
+        host: local_key(SessionId(1)).0,
+        feed: Arc::clone(&feed),
+        layout_revision: log.layout_revision,
+        epoch: log.epoch,
+        binding_epoch: log.binding_epoch,
+        pending_len: 1,
+        pending_rev: 1,
+        state: state.clone(),
+    };
+
+    // (a) 1s elapsed-time tick / streaming token changes `pending_rev` only.
+    // Must remeasure ONLY the tail row (20..21), leaving item 5 measured & unshifted.
+    win.update(|_, _| {
+        list.sync(
+            &feed,
+            1,
+            2,
+            log.layout_revision,
+            log.epoch,
+            log.binding_epoch,
+        );
+    });
+    assert!(
+        state.bounds_for_item(5).is_some(),
+        "pending_rev tick must not invalidate measured height of existing feed row 5"
+    );
+    assert_eq!(state.logical_scroll_top().item_ix, 5);
+    assert_eq!(state.logical_scroll_top().offset_in_item, gpui::px(17.));
+    assert!(!state.is_following_tail());
+
+    // (b) Pure tail append adds a new feed row without bumping `layout_revision`.
+    // Must splice only at the tail, keeping row 5 measured & unshifted.
+    log.append_and_trim(
+        vec![ChatItem {
+            kind: ChatItemKind::Assistant,
+            text: "new tail message".into(),
+            ..Default::default()
+        }],
+        MAX_CHAT_KEPT,
+    );
+    log.revision = log.revision.wrapping_add(1);
+    let next_feed = log.display_feed();
+    win.update(|_, _| {
+        list.sync(
+            &next_feed,
+            1,
+            3,
+            log.layout_revision,
+            log.epoch,
+            log.binding_epoch,
+        );
+    });
+    assert!(
+        state.bounds_for_item(5).is_some(),
+        "pure tail append must not invalidate measured height of existing feed row 5"
+    );
+    assert_eq!(state.logical_scroll_top().item_ix, 5);
+    assert_eq!(state.logical_scroll_top().offset_in_item, gpui::px(17.));
+    assert!(!state.is_following_tail());
+    assert_eq!(state.item_count(), next_feed.len() + 1);
+}
+
+#[gpui::test]
+fn b4_same_binding_reset_preserves_scrolled_up_anchor_and_avoids_double_reset(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (view, cx) = open(cx, state_path("b4-same-binding-reset"));
+    let sid = SessionId(994);
+    let key = local_key(sid);
+    let make_items = || -> Vec<ChatItem> {
+        (0..12)
+            .map(|i| ChatItem {
+                kind: ChatItemKind::Assistant,
+                text: format!("anchor-msg-{i}"),
+                ..Default::default()
+            })
+            .collect()
+    };
+
+    view.update(cx, |shell, _| {
+        let pane = shell.layout.focused().unwrap();
+        shell.layout.set_session(pane, sid);
+
+        // Seed via tail page at CHAT_BASE_ORIGIN.
+        shell.apply_chat_tail(
+            sid,
+            key.0.clone(),
+            ChatPage {
+                start: 0,
+                has_earlier: false,
+                cleared_at_ms: None,
+                snapshot: ChatPollSnapshot {
+                    agent: "claude".into(),
+                    session_id: "sid-same".into(),
+                    transcript_path: "/tmp/sid-same.jsonl".into(),
+                    bound: true,
+                    reset: false,
+                    next_offset: 500,
+                    items: make_items(),
+                    context_usage: None,
+                },
+            },
+            None,
+            krill_proto::control::AgentState::Done,
+            std::time::Instant::now(),
+        );
+        let log = shell.chat.logs.get_mut(&key).unwrap();
+        assert!(log.seeded);
+        assert_eq!(log.base_index, CHAT_BASE_ORIGIN);
+        let initial_binding_epoch = log.binding_epoch;
+        let initial_epoch = log.epoch;
+        let initial_feed = log.display_feed();
+
+        let state = gpui::ListState::new(
+            initial_feed.len(),
+            gpui::ListAlignment::Bottom,
+            CHAT_LIST_OVERDRAW,
+        );
+        state.set_follow_mode(gpui::FollowMode::Tail);
+        state.scroll_to(gpui::ListOffset {
+            item_ix: 4,
+            offset_in_item: gpui::px(9.),
+        });
+        assert!(!state.is_following_tail());
+        let mut list = ChatList {
+            host: key.0.clone(),
+            feed: initial_feed,
+            layout_revision: log.layout_revision,
+            epoch: log.epoch,
+            binding_epoch: log.binding_epoch,
+            pending_len: 0,
+            pending_rev: 0,
+            state: state.clone(),
+        };
+
+        // Deliver a same-binding `reset: true` snapshot (e.g., OpenCode in-place update or
+        // daemon transcript re-read) returning items at base_index 0.
+        shell.apply_chat_poll_for_host_with_state(
+            sid,
+            key.0.clone(),
+            ChatPollSnapshot {
+                agent: "claude".into(),
+                session_id: "sid-same".into(),
+                transcript_path: "/tmp/sid-same.jsonl".into(),
+                bound: true,
+                reset: true,
+                next_offset: 520,
+                items: make_items(),
+                context_usage: None,
+            },
+            None,
+            krill_proto::control::AgentState::Done,
+            std::time::Instant::now(),
+        );
+        let log = shell.chat.logs.get_mut(&key).unwrap();
+        assert!(
+            log.seeded,
+            "bound same-binding reset with items must keep seeded = true so next poll avoids double-reset"
+        );
+        assert_ne!(log.epoch, initial_epoch);
+        assert_eq!(
+            log.binding_epoch, initial_binding_epoch,
+            "same-binding reset must preserve binding_epoch"
+        );
+        let reset_feed = log.display_feed();
+        list.sync(
+            &reset_feed,
+            0,
+            0,
+            log.layout_revision,
+            log.epoch,
+            log.binding_epoch,
+        );
+        assert!(
+            !state.is_following_tail(),
+            "same-binding reset must not force FollowMode::Tail while scrolled up"
+        );
+        let top = state.logical_scroll_top();
+        assert_eq!(top.offset_in_item, gpui::px(9.));
+        let Some(work_run::DisplayRow::Item { item, .. }) = reset_feed.get(top.item_ix) else {
+            panic!("expected anchored DisplayRow::Item after same-binding reset");
+        };
+        assert_eq!(item.text, "anchor-msg-4");
+
+        // Cross-binding reset (e.g., new transcript after /clear) MUST bump binding_epoch
+        // and re-engage FollowMode::Tail.
+        shell.apply_chat_poll_for_host_with_state(
+            sid,
+            key.0.clone(),
+            ChatPollSnapshot {
+                agent: "claude".into(),
+                session_id: "sid-new".into(),
+                transcript_path: "/tmp/sid-new.jsonl".into(),
+                bound: true,
+                reset: true,
+                next_offset: 64,
+                items: vec![ChatItem {
+                    kind: ChatItemKind::Assistant,
+                    text: "brand new session".into(),
+                    ..Default::default()
+                }],
+                context_usage: None,
+            },
+            None,
+            krill_proto::control::AgentState::Done,
+            std::time::Instant::now(),
+        );
+        let log = shell.chat.logs.get_mut(&key).unwrap();
+        assert_ne!(log.binding_epoch, initial_binding_epoch);
+        let new_feed = log.display_feed();
+        list.sync(
+            &new_feed,
+            0,
+            0,
+            log.layout_revision,
+            log.epoch,
+            log.binding_epoch,
+        );
+        assert!(
+            state.is_following_tail(),
+            "cross-binding reset must re-engage FollowMode::Tail"
+        );
+    });
+}
+
+#[gpui::test]
+fn b5_background_flush_queued_prompt_preserves_scrolled_up_state(cx: &mut gpui::TestAppContext) {
+    let (view, cx) = open(cx, state_path("b5-queued-flush-scroll"));
+    let sid = SessionId(995);
+    let key = local_key(sid);
+
+    view.update(cx, |shell, cx| {
+        let pane = shell.layout.focused().unwrap();
+        shell.layout.set_session(pane, sid);
+        shell.layout.set_chat_view(pane, true);
+        shell.paths = Some(krill_proto::daemon::Paths {
+            socket: "/unused".into(),
+            holder: "/unused".into(),
+            krilld: "/unused".into(),
+        });
+        shell.chat.bot_chat_states.insert(
+            key.clone(),
+            krill_proto::bots::BotChatStateSnapshot {
+                bot_id: krill_proto::bots::BotId::new("bot-b5").unwrap(),
+                session_id: sid,
+                lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+                engine_mode: krill_proto::bots::BotEngineMode::Structured,
+                working: false,
+                active_agent_id: "claude".into(),
+                model: None,
+                effort: None,
+                permission_mode: krill_proto::agent::Permission::default(),
+                staged_switch: None,
+                streaming_text: String::new(),
+                streaming_reasoning: String::new(),
+                pending_prompt: None,
+                runtime_fence: 0,
+            },
+        );
+        shell.chat.workflow_call = Some(Arc::new(|_| Ok(r#"{"ok":true}"#.to_owned())));
+        let log = shell.chat.logs.entry(key.clone()).or_default();
+        log.bound = true;
+        log.seeded = true;
+        log.items = (0..40)
+            .map(|i| {
+                Arc::new(ChatItem {
+                    kind: ChatItemKind::Assistant,
+                    text: format!("history {i}\nline 2\nline 3\nline 4"),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        log.queued_prompts.push_back(QueuedChatPrompt {
+            id: 42,
+            display_text: "queued follow-up".into(),
+            submitted_payload: "queued follow-up".into(),
+            attachments: Vec::new(),
+        });
+        let feed = log.display_feed();
+        let state =
+            gpui::ListState::new(feed.len(), gpui::ListAlignment::Bottom, CHAT_LIST_OVERDRAW);
+        state.set_follow_mode(gpui::FollowMode::Tail);
+        state.scroll_to(gpui::ListOffset {
+            item_ix: 2,
+            offset_in_item: gpui::px(6.),
+        });
+        assert!(!state.is_following_tail());
+        shell.chat.lists.insert(
+            (pane, sid),
+            ChatList {
+                host: key.0.clone(),
+                feed,
+                layout_revision: log.layout_revision,
+                epoch: log.epoch,
+                binding_epoch: log.binding_epoch,
+                pending_len: 0,
+                pending_rev: 0,
+                state,
+            },
+        );
+
+        shell.flush_queued_chat_prompt_if_ready(&key, cx);
+    });
+
+    view.read_with(cx, |shell, _| {
+        let pane = shell.layout.focused().unwrap();
+        let log = &shell.chat.logs[&key];
+        assert!(
+            log.queued_prompts.is_empty(),
+            "idle session must flush queued prompt into pending_prompts"
+        );
+        assert!(
+            shell
+                .chat
+                .pending_prompts
+                .get(&key)
+                .is_some_and(|p| p.iter().any(|entry| entry.id == 42)),
+            "flushed prompt must be recorded in pending_prompts"
+        );
+        let list = &shell.chat.lists[&(pane, sid)];
+        assert!(
+            !list.state.is_following_tail(),
+            "background queued-prompt auto-flush must NOT force FollowMode::Tail while scrolled up"
+        );
+        assert_eq!(list.state.logical_scroll_top().item_ix, 2);
+        assert_eq!(list.state.logical_scroll_top().offset_in_item, gpui::px(6.));
+    });
+}
+
+#[gpui::test]
+fn b1_gpui_list_width_change_and_unmeasured_trailing_scroll_down_does_not_teleport(
+    cx: &mut gpui::TestAppContext,
+) {
+    let win = cx.add_empty_window();
+
+    // 50 items × 50px = 2500px total, 200px viewport, small 16px overdraw.
+    let state = gpui::ListState::new(50, gpui::ListAlignment::Bottom, gpui::px(16.));
+
+    let view = win.update(|_, cx| cx.new(|_| FixedHeightListHarness(state.clone())));
+    state.set_follow_mode(gpui::FollowMode::Tail);
+
+    // Initial paint at bottom measures only the tail; middle items remain unmeasured.
+    win.draw(
+        gpui::point(gpui::px(0.), gpui::px(0.)),
+        gpui::size(gpui::px(200.), gpui::px(200.)),
+        |_, _| view.clone().into_any_element(),
+    );
+    assert!(state.is_following_tail());
+
+    // Jump to item 10 (simulating minimap/find/PageUp jump) and paint.
+    state.scroll_to(gpui::ListOffset {
+        item_ix: 10,
+        offset_in_item: gpui::px(0.),
+    });
+    win.draw(
+        gpui::point(gpui::px(0.), gpui::px(0.)),
+        gpui::size(gpui::px(200.), gpui::px(200.)),
+        |_, _| view.clone().into_any_element(),
+    );
+    assert!(!state.is_following_tail());
+    assert_eq!(state.logical_scroll_top().item_ix, 10);
+
+    // Resize list width (e.g. toggling minimap/sidebar or resizing split pane).
+    win.draw(
+        gpui::point(gpui::px(0.), gpui::px(0.)),
+        gpui::size(gpui::px(236.), gpui::px(200.)),
+        |_, _| view.clone().into_any_element(),
+    );
+    assert!(!state.is_following_tail());
+    assert_eq!(state.logical_scroll_top().item_ix, 10);
+
+    // Single downward wheel tick (-120px) must advance incrementally, never jump to item 50.
+    win.simulate_event(gpui::ScrollWheelEvent {
+        position: gpui::point(gpui::px(100.), gpui::px(100.)),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-120.))),
+        ..Default::default()
+    });
+    assert!(
+        !state.is_following_tail(),
+        "downward scroll with unmeasured trailing items must not re-engage follow_tail"
+    );
+    let after_tick = state.logical_scroll_top();
+    assert_eq!(
+        after_tick.item_ix, 12,
+        "120px downward scroll across 50px items should advance from 10 to 12, got {after_tick:?}"
+    );
+    assert_eq!(after_tick.offset_in_item, gpui::px(20.));
+
+    // Even a large downward flick while trailing items remain unmeasured must stop
+    // at the first unmeasured item rather than teleporting to the bottom.
+    win.simulate_event(gpui::ScrollWheelEvent {
+        position: gpui::point(gpui::px(100.), gpui::px(100.)),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-1000.))),
+        ..Default::default()
+    });
+    assert!(!state.is_following_tail());
+    let after_flick = state.logical_scroll_top();
+    assert!(
+        after_flick.item_ix < 20,
+        "large downward scroll must stop at the measured boundary, got {after_flick:?}"
+    );
+
+    // Next paint measures incrementally and stays paused (not following tail).
+    win.draw(
+        gpui::point(gpui::px(0.), gpui::px(0.)),
+        gpui::size(gpui::px(236.), gpui::px(200.)),
+        |_, _| view.into_any_element(),
+    );
+    assert!(!state.is_following_tail());
+    assert!(state.logical_scroll_top().item_ix < 25);
+}
+
+#[gpui::test]
+fn b1_gpui_list_layout_items_does_not_reengage_follow_tail_with_unmeasured_trailing_items(
+    cx: &mut gpui::TestAppContext,
+) {
+    let win = cx.add_empty_window();
+
+    let state = gpui::ListState::new(50, gpui::ListAlignment::Bottom, gpui::px(0.));
+
+    let view = win.update(|_, cx| cx.new(|_| FixedHeightListHarness(state.clone())));
+    state.set_follow_mode(gpui::FollowMode::Tail);
+
+    // Paint at bottom, then jump to item 10 leaving items 14..46 unmeasured (size_hint: None).
+    win.draw(
+        gpui::point(gpui::px(0.), gpui::px(0.)),
+        gpui::size(gpui::px(200.), gpui::px(200.)),
+        |_, _| view.clone().into_any_element(),
+    );
+    state.scroll_to(gpui::ListOffset {
+        item_ix: 10,
+        offset_in_item: gpui::px(0.),
+    });
+    win.draw(
+        gpui::point(gpui::px(0.), gpui::px(0.)),
+        gpui::size(gpui::px(200.), gpui::px(200.)),
+        |_, _| view.clone().into_any_element(),
+    );
+    assert!(!state.is_following_tail());
+
+    // Growing viewport height (e.g. composer shrink / turn status line hiding) must NOT
+    // falsely re-engage follow_tail while unmeasured trailing items exist below.
+    win.draw(
+        gpui::point(gpui::px(0.), gpui::px(0.)),
+        gpui::size(gpui::px(200.), gpui::px(260.)),
+        |_, _| view.clone().into_any_element(),
+    );
+    assert!(
+        !state.is_following_tail(),
+        "layout_items must not re-engage follow_tail while trailing items remain unmeasured"
+    );
+    assert_eq!(state.logical_scroll_top().item_ix, 10);
+
+    // Also verify when scrolled near bottom and new unmeasured items are appended at tail.
+    state.scroll_to(gpui::ListOffset {
+        item_ix: 45,
+        offset_in_item: gpui::px(0.),
+    });
+    win.draw(
+        gpui::point(gpui::px(0.), gpui::px(0.)),
+        gpui::size(gpui::px(200.), gpui::px(200.)),
+        |_, _| view.clone().into_any_element(),
+    );
+    assert!(!state.is_following_tail());
+    state.splice(50..50, 10);
+    win.draw(
+        gpui::point(gpui::px(0.), gpui::px(0.)),
+        gpui::size(gpui::px(200.), gpui::px(240.)),
+        |_, _| view.into_any_element(),
+    );
+    assert!(
+        !state.is_following_tail(),
+        "appending unmeasured tail items must not cause layout_items to re-engage follow_tail"
+    );
 }

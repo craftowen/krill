@@ -29,7 +29,7 @@ function fixture(screen='orchestration',options={}){
  }
  doc.body=new Element('body');doc.activeElement=doc.body;doc.createElementNS=(_,tag)=>new Element(tag);const root=new Element('main');doc.body.append(root);
  let timerId=0;const timers=new Map(),calls=[],errors=[],routes=[],headers=[],sheets=[],saved=[],buttons=[],abort=new AbortController();const state={snapshot:{host:{display_name:'Test desktop'},orchestration:{gates:[],questions:[],runs:[],tasks:[]},repositories:[]},connection:{phase:'ready'},groups:new Map(),sessions:new Map(),drafts:new Map(),preferences:{},logs:[],ui:{search:'',filter:'all'},...options.state};
- const el=(...args)=>new Element(...args),ctx={el,state,signal:abort.signal,route:options.route||{},t:(s,...values)=>{copyKeys.add(s);return options.t?.(s,...values)??s;},go:r=>routes.push(r),backTo:r=>routes.push(r),longPress:(node,action)=>{node._longPress=action;return ()=>{};},groupRoute:(g,id)=>`/host/local/group/${g?.key}/s/${id}`,rollup:s=>['Waiting','Blocked','Working','Done','Exited','Unknown'].find(v=>s.some(x=>(x.exited?'Exited':x.state)===v))||'Unknown',icon:name=>{const s=el('svg');if(name)s.dataset.iconName=name;return s;},dot:v=>el('span',undefined,`status-dot ${String(v).toLowerCase()}`),button(label,action,cls=''){const b=el('button',ctx.t(label),cls);b.setAttribute('aria-label',ctx.t(label));b.action=action;buttons.push(b);return b;},header(title,fallback,onBack){headers.push({title,fallback,onBack});const h=el('header'),copy=el('div',undefined,'header-copy');copy.append(el('h1',ctx.t(title)));h.append(copy);return h;},linkRow(title,description,route){const b=ctx.button('',()=>ctx.go(route),'setting-link'),copy=el('span',undefined,'link-copy');copy.append(el('strong',ctx.t(title)));if(description)copy.append(el('small',ctx.t(description)));b.append(copy);return b;},sheet:(...v)=>sheets.push(v),act:fn=>Promise.resolve().then(fn).catch(e=>errors.push(e)),rpc:async req=>{calls.push(req);return options.rpc?.(req)??{};},createSession:(group,agent,req)=>{calls.push(req);routes.push(`/host/local/group/${group.key}/s/new`);},refresh:async()=>options.refresh?.(),error:e=>errors.push(e),savePreferences:patch=>{saved.push(patch);Object.assign(state.preferences,patch);},rerender(){ctx.rerenders++;},rerenders:0,scanQr(){ctx.scans++;},scans:0,pasteLink(){},install:{show(){ctx.installShown++;}},installShown:0,transport:{reconnect(){},resume(){}}};
+ const el=(...args)=>new Element(...args),ctx={el,state,signal:abort.signal,route:options.route||{},t:(s,...values)=>{copyKeys.add(s);return options.t?.(s,...values)??s;},go:r=>routes.push(r),backTo:r=>routes.push(r),longPress:(node,action)=>{node._longPress=action;return ()=>{};},groupRoute:(g,id)=>{if(!g)return '/host/local';const s=id||g.sessions?.find(x=>!x.exited&&x.state!=='Exited')?.id;return `/host/local/group/${encodeURIComponent(g.key)}`+(s?`/s/${s}`:'');},rollup:s=>['Waiting','Blocked','Working','Done','Exited','Unknown'].find(v=>s.some(x=>(x.exited?'Exited':x.state)===v))||'Unknown',icon:name=>{const s=el('svg');if(name)s.dataset.iconName=name;return s;},dot:v=>el('span',undefined,`status-dot ${String(v).toLowerCase()}`),button(label,action,cls=''){const b=el('button',ctx.t(label),cls);b.setAttribute('aria-label',ctx.t(label));b.action=action;buttons.push(b);return b;},header(title,fallback,onBack){headers.push({title,fallback,onBack});const h=el('header'),copy=el('div',undefined,'header-copy');copy.append(el('h1',ctx.t(title)));h.append(copy);return h;},linkRow(title,description,route){const b=ctx.button('',()=>ctx.go(route),'setting-link'),copy=el('span',undefined,'link-copy');copy.append(el('strong',ctx.t(title)));if(description)copy.append(el('small',ctx.t(description)));b.append(copy);return b;},sheet:(...v)=>sheets.push(v),act:fn=>Promise.resolve().then(fn).catch(e=>errors.push(e)),rpc:async req=>{calls.push(req);return options.rpc?.(req)??{};},createSession:(group,agent,req)=>{calls.push(req);routes.push(`/host/local/group/${group.key}/s/new`);},refresh:async()=>options.refresh?.(),error:e=>errors.push(e),savePreferences:patch=>{saved.push(patch);Object.assign(state.preferences,patch);},rerender(){ctx.rerenders++;},rerenders:0,scanQr(){ctx.scans++;},scans:0,pasteLink(){},install:{show(){ctx.installShown++;}},installShown:0,transport:{reconnect(){},resume(){}}};
  ctx.getConnections=()=>ctx.connections||[];ctx.selectHost=(id,after,targetRoute)=>{ctx.selected=id;if(targetRoute)ctx.go(targetRoute,true);after?.();};ctx.openRecent=(id,locator)=>{ctx.opened={id,locator};};ctx.reconnectHost=id=>{ctx.reconnected=id;};ctx.renameHost=id=>{ctx.renamed=id;};ctx.forgetHost=id=>{ctx.forgot=id;};
  const sandbox={document:doc,AbortController,Date,console,setTimeout:(fn,ms)=>{timers.set(++timerId,{fn,ms});return timerId;},clearTimeout:id=>timers.delete(id),setInterval:(fn,ms)=>{timers.set(++timerId,{fn,ms,interval:true});return timerId;},clearInterval:id=>timers.delete(id),KrillMobile:{terminal:{fontScales:[1,1.25],keys:[{id:'esc',label:'Esc'},{id:'tab',label:'Tab'}]},install:options.install||{offer:null}},navigator:{},...options.globals};vm.createContext(sandbox);for(const file of ['details','home','workspaces','session','settings','bots'])vm.runInContext(fs.readFileSync(path.join(options.assetRoot||path.join(__dirname,'../src/mobile/assets/screens'),`${file}.js`),'utf8'),sandbox);
  const view=sandbox.KrillMobile.screens[screen](root,ctx),all=()=>root.descendants(),find=(selector)=>root.querySelector(selector),byText=(label)=>all().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')===label),flush=async()=>{for(let i=0;i<40;i++)await Promise.resolve();};
@@ -87,10 +87,10 @@ async function workspaceTree(){
  console.log('PASS workspace tree: project and worktree folds stay on the phone and non-default, keyed session rows route, search opens projects');
 }
 async function emptyWorkspace(){
- const f=fixture('workspaces',{rpc:()=>({session:99})}),g={key:'empty',label:'PC 이름',path:'/repo/empty',repoKey:'repo',pinned:true,sessions:[]};groups(f);f.state.groups.set(g.key,g);f.state.snapshot.capabilities={workspace_create:true};f.state.snapshot.agents=[{id:'codex',name:'Codex'}];f.view.update();const row=f.all().find(n=>n.dataset.group===g.key);assert(row);assert.equal(row.querySelector('.terminal-count').textContent,'0');await row.action();assert.equal(f.routes.length,0);assert.equal(f.sheets.at(-1)[0],'New session');const sheetBody=new f.root.constructor('div');f.sheets.at(-1)[3](sheetBody);await sheetBody.querySelector('.new-tab-tile').action();assert.deepEqual(JSON.parse(JSON.stringify(f.calls)),[{action:'create_terminal',workspace:g.key,agent:'codex'}]);assert(f.routes.at(-1).endsWith('/s/new'));f.abort.abort();
- // Execute the app's actual grouping function: empty catalog entries survive and attach sessions by key.
- const source=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/app.js'),'utf8'),line=source.split('\n').find(l=>l.includes('function group(data)')),sandbox={state:{},M:f.M};vm.createContext(sandbox);vm.runInContext(line+'globalThis.groupSnapshot=group;',sandbox);sandbox.groupSnapshot({workspaces:[{key:'a',label:'PC 이름',path:'/repo/a',repo_key:'r',pinned:true,primary:true,depth:2,icon:{kind:'emoji',value:'🚀'}},{key:'empty',label:'빈 작업 공간',path:'/repo/empty',repo_key:'r'}],sessions:[{id:1,worktree_key:'a',group_label:'폴더명',cwd:'/repo/a'}]});assert.equal(sandbox.state.groups.size,2);assert.equal(sandbox.state.groups.get('empty').sessions.length,0);assert.equal(sandbox.state.groups.get('a').label,'PC 이름');assert.equal(sandbox.state.groups.get('a').depth,2);assert.equal(sandbox.state.groups.get('a').primary,true);assert.equal(sandbox.state.groups.get('a').icon.value,'🚀');assert.equal(sandbox.state.groups.get('a').sessions[0].id,1);sandbox.hostRoute=()=>'/host/desktop';vm.runInContext(source.split('\n').find(l=>l.includes('const groupRoute='))+'globalThis.routeFor=groupRoute;',sandbox);assert.equal(sandbox.routeFor(sandbox.state.groups.get('empty')),'/host/desktop');assert(sandbox.routeFor(sandbox.state.groups.get('empty'),99).endsWith('/s/99'));sandbox.groupSnapshot({sessions:[{id:2,worktree_key:'old',group_label:'구버전'}]});assert.equal(sandbox.state.groups.size,1);assert.equal(sandbox.state.groups.get('old').label,'구버전');
- console.log('PASS workspace catalog: sessionless rows, PC names, session grouping, legacy snapshot and scoped session creation');
+ const f=fixture('workspaces',{rpc:()=>({session:99})}),g={key:'empty',label:'PC 이름',path:'/repo/empty',repoKey:'repo',pinned:true,sessions:[]};groups(f);f.state.groups.set(g.key,g);f.state.snapshot.capabilities={workspace_create:true};f.state.snapshot.agents=[{id:'codex',name:'Codex'}];f.view.update();const row=f.all().find(n=>n.dataset.group===g.key);assert(row);assert.equal(row.querySelector('.terminal-count').textContent,'0');await row.action();assert.equal(f.sheets.length,0,'tapping empty workspace navigates to empty group view instead of opening bottom sheet');assert.equal(f.routes.at(-1),'/host/local/group/empty');f.abort.abort();
+ // Execute the app's actual grouping function & groupRoute: empty catalog entries survive and route to empty group view while skipping exited sessions.
+ const source=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/app.js'),'utf8'),line=source.split('\n').find(l=>l.includes('function group(data)')),sandbox={state:{},M:f.M};vm.createContext(sandbox);vm.runInContext(line+'globalThis.groupSnapshot=group;',sandbox);sandbox.groupSnapshot({workspaces:[{key:'a',label:'PC 이름',path:'/repo/a',repo_key:'r',pinned:true,primary:true,depth:2,icon:{kind:'emoji',value:'🚀'}},{key:'empty',label:'빈 작업 공간',path:'/repo/empty',repo_key:'r'}],sessions:[{id:1,worktree_key:'a',group_label:'폴더명',cwd:'/repo/a'}]});assert.equal(sandbox.state.groups.size,2);assert.equal(sandbox.state.groups.get('empty').sessions.length,0);assert.equal(sandbox.state.groups.get('a').label,'PC 이름');assert.equal(sandbox.state.groups.get('a').depth,2);assert.equal(sandbox.state.groups.get('a').primary,true);assert.equal(sandbox.state.groups.get('a').icon.value,'🚀');assert.equal(sandbox.state.groups.get('a').sessions[0].id,1);sandbox.hostRoute=()=>'/host/desktop';vm.runInContext(source.split('\n').find(l=>l.includes('const groupRoute='))+'globalThis.routeFor=groupRoute;',sandbox);assert.equal(sandbox.routeFor(sandbox.state.groups.get('empty')),'/host/desktop/group/empty');assert.equal(sandbox.routeFor(null),'/host/desktop');assert.equal(sandbox.routeFor({key:'ex',sessions:[{id:5,state:'Exited'},{id:6,exited:true}]}),'/host/desktop/group/ex');assert.equal(sandbox.routeFor({key:'mix',sessions:[{id:5,state:'Exited'},{id:8,state:'Done'}]}),'/host/desktop/group/mix/s/8');assert(sandbox.routeFor(sandbox.state.groups.get('empty'),99).endsWith('/s/99'));sandbox.groupSnapshot({sessions:[{id:2,worktree_key:'old',group_label:'구버전'}]});assert.equal(sandbox.state.groups.size,1);assert.equal(sandbox.state.groups.get('old').label,'구버전');
+ console.log('PASS workspace catalog: sessionless rows, PC names, session grouping, legacy snapshot and empty group routing');
 }
 // Orca 작업 공간 옵션: PC와 같은 기능으로 프로젝트·작업 공간을 숨기고 묶고 정렬한다. 바꾸면 바로 다시 그리고 이 폰에만 저장한다. 숨은 항목도 검색하면 보인다.
 async function desktopVisibility(){
@@ -1195,11 +1195,11 @@ async function botsScreens(){
  const panelAbort=new AbortController();
  panelSheet[3](panelHost,panelAbort.signal);
  const panelTabs=panelHost.descendants().filter(n=>n.dataset?.botTab);
- assert.deepEqual(panelTabs.map(n=>n.dataset.botTab),['work','automations','settings'],'Bot Panel sheet has 3 segment tabs');
+ assert.deepEqual(panelTabs.map(n=>n.dataset.botTab),['items','chats','settings'],'Bot Panel sheet has Items, Chats, and Settings gear button (Orca MobileBotPanel)');
  const findInPanel=(lbl)=>panelHost.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')===lbl);
- // Work tab inside Bot Panel: collapsible item cards + Look Around + External reply + background refresh preserves focus/draft
+ // Items tab inside Bot Panel: collapsible item cards + inline Automations + Look Around + External reply
  const itemDetails=panelHost.querySelector('.bot-item-details');
- assert(itemDetails&&itemDetails.hidden,'item details start collapsed in Work tab');
+ assert(itemDetails&&itemDetails.hidden,'item details start collapsed in Items tab');
  await findInPanel('Details').action();
  assert(!panelHost.querySelector('.bot-item-details').hidden,'tapping Details expands item details inside open panel');
  await findInPanel('Look Around').action();
@@ -1213,9 +1213,8 @@ async function botsScreens(){
  await findInPanel('Send reply').action();
  assert(df.calls.some(c=>c.action==='bots.reply'&&c.bot_id==='b1'&&c.text==='Ack'));
 
- // Automations tab inside Bot Panel: lists all schedules (active + paused) and supports Run now + Pause/Enable toggle
- await panelTabs.find(n=>n.dataset.botTab==='automations').action();
- assert(panelHost.textContent.includes('Nightly triage')&&panelHost.textContent.includes('Weekly digest'),'Automations tab shows all schedules');
+ // Inline Automations live right below Items (matching Orca MobileBotItemsTab)
+ assert(panelHost.textContent.includes('Nightly triage')&&panelHost.textContent.includes('Weekly digest'),'Items tab shows inline automations');
  const autoRunBtns=panelHost.descendants().filter(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Run now');
  assert(autoRunBtns.length>=2,'Look Around + schedules have Run now buttons');
  await autoRunBtns[1].action();
@@ -1223,7 +1222,11 @@ async function botsScreens(){
  await findInPanel('Pause').action();
  assert(df.calls.some(c=>c.action==='bots.schedule.toggle'&&c.bot_id==='b1'&&c.schedule_id==='nightly'&&c.enabled===false));
 
- // Settings tab inside Bot Panel: Pause/Resume, agy provider switch, SOUL & MEMORY auto-loaded
+ // Chats tab inside Bot Panel: Home + Side chats + New chat action
+ await panelTabs.find(n=>n.dataset.botTab==='chats').action();
+ assert(panelHost.textContent.includes('New chat'),'Chats tab exposes + New chat');
+
+ // Settings gear button in Bot Panel header opens Settings view (SOUL & MEMORY auto-loaded)
  await panelTabs.find(n=>n.dataset.botTab==='settings').action();
  await df.flush();
  assert(panelHost.textContent.includes('SOUL.md'),'Settings tab loads SOUL.md');
@@ -1235,7 +1238,7 @@ async function botsScreens(){
  df.sheets.at(-1)[3](agentBody);
  await df.flush();
  const selects=agentBody.querySelectorAll('select');
- assert.equal(selects.length,5,'Agent sheet renders provider, model, effort, worker model, and worker effort selects');
+ assert.equal(selects.length,3,'Agent sheet renders only provider, model, and effort selects (no parallel/worker tier 2)');
  selects[0].value='agy';
  emit(selects[0],'change');
  await df.flush();
@@ -1245,7 +1248,7 @@ async function botsScreens(){
  await saveBtn.action();
  await df.flush();
  assert(df.calls.some(c=>c.action==='bots.update'&&c.bot_id==='b1'&&c.agent_id==='agy'&&c.model==='gemini-3.8-flash-low'));
- assert(df.calls.some(c=>c.action==='bots.worker_config.update'&&c.bot_id==='b1'&&c.parallel_turns_enabled===true),'Agent save persists 2-tier worker config & parallel turns toggle');
+ assert(!df.calls.some(c=>c.action==='bots.worker_config.update'),'Agent save does not call removed bots.worker_config.update');
  assert(df.find('.bot-session-header').textContent.includes('Antigravity'),'header displays Antigravity for agy bot');
  panelAbort.abort();
  panelHost.remove();
@@ -1333,7 +1336,7 @@ async function botsScreens(){
   const dlBody=dl.ctx.el('div');
   dl.sheets.at(-1)[3](dlBody);
   const settingsBtn=dlBody.descendants().find(n=>n.dataset?.botTab==='settings');
-  assert.equal(settingsBtn.getAttribute('aria-selected'),'true','deep-link opens Bot Panel on Settings tab');
+  assert.equal(settingsBtn.getAttribute('aria-pressed'),'true','deep-link opens Bot Panel on Settings view');
   dl.abort.abort();
  }
 
@@ -1370,17 +1373,20 @@ async function botsScreens(){
  await rf.find('.bot-panel-btn').action();
  const rfPanel=rf.ctx.el('div');
  rf.sheets.at(-1)[3](rfPanel);
- await rfPanel.descendants().find(n=>n.dataset?.botTab==='automations').action();
+ await rfPanel.descendants().find(n=>n.dataset?.botTab==='items').action();
  const runRow=rfPanel.querySelector('.bot-automation-run-row');
- assert(runRow,'failed automation run card must render in Bot Panel Automations tab');
+ assert(runRow,'failed automation run card must render inline in Bot Panel Items tab');
  assert(runRow.textContent.includes('Hermes')&&runRow.textContent.includes('0.20.5')&&runRow.textContent.includes('0.23.0'),runRow.textContent);
  assert(!runRow.textContent.includes('this computer'),runRow.textContent);
- // Switching agent in Bot Panel Settings -> Agent sheet ensures Home Chat and toasts why it was refused (#46862).
+ // Switching agent in Bot Panel Settings -> Agent sheet performs zero-PTY in-place switch (no forced sheet close or bots.chat.open restart).
+ let rfCloses=0;
+ rf.ctx.closeSheet=()=>{rfCloses++;};
  await rfPanel.descendants().find(n=>n.dataset?.botTab==='settings').action();
  await rfPanel.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='Agent').action();
  const switchBody=rf.ctx.el('div');
  rf.sheets.at(-1)[3](switchBody);
  await rf.flush();
+ const openBefore=rf.calls.filter(c=>c.action==='bots.chat.open').length;
  const swSelects=switchBody.querySelectorAll('select');
  swSelects[0].value='agy';
  emit(swSelects[0],'change');
@@ -1388,9 +1394,9 @@ async function botsScreens(){
  const swSave=switchBody.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='Save');
  await swSave.action();
  await rf.flush();
- const lastToast=toasts.at(-1)||'';
- assert(lastToast.includes('Hermes')&&lastToast.includes('0.20.5')&&lastToast.includes('0.23.0'),lastToast);
- assert(!lastToast.includes('this computer'),lastToast);
+ assert.equal(rfCloses,0,'switching provider in Agent sheet does NOT force closeSheet');
+ assert.equal(rf.calls.filter(c=>c.action==='bots.chat.open').length,openBefore,'switching provider does NOT force ensureBotHomeChat/bots.chat.open');
+ assert.equal(toasts.at(-1),'Saved');
  rf.abort.abort();
 
  // 7. Korean i18n coverage for all Bot UX & Orca 1.4.274 copy
@@ -1544,23 +1550,18 @@ async function mobileAuditWave2Regressions(){
   box.setDeviceFilter('all');
   assert.equal(renders,1,'all filter preserves current transport without full remount');assert.equal(updates,2);
 
-  // workspaces.js passes hostId to ctx.createSessionForHost when starting a session on a sessionless workspace.
+  // workspaces.js navigates to the empty group view on sessionless workspaces (switching host first if inactive).
   const wf=fixture('workspaces');
-  const createdForHost=[];
-  wf.ctx.createSessionForHost=(hostId,group,agent,req)=>{createdForHost.push({hostId,workspace:group.key,agent,req});return Promise.resolve();};
-  const hB={id:'host-b',name:'MacBook',active:true,connection:{phase:'ready'},cached:false,snapshot:{capabilities:{workspace_create:true},agents:[{id:'claude',name:'Claude'}],repositories:[{key:'r1',label:'Repo'}],workspaces:[{key:'w-empty',repo_key:'r1',label:'Empty',path:'/tmp/e'}],sessions:[]}};
+  const hB={id:'host-b',name:'MacBook',active:false,connection:{phase:'ready'},cached:false,snapshot:{capabilities:{workspace_create:true},agents:[{id:'claude',name:'Claude'}],repositories:[{key:'r1',label:'Repo'}],workspaces:[{key:'w-empty',repo_key:'r1',label:'Empty',path:'/tmp/e'}],sessions:[]}};
   wf.ctx.connections=[hB];
   wf.state.groups=new Map([['w-empty',{key:'w-empty',label:'Empty',path:'/tmp/e',repoKey:'r1',sessions:[]}]]);
   wf.view.update();
   const row=wf.all().find(n=>n.dataset.group==='w-empty');
   assert(row,'sessionless workspace row rendered');
   await row.action();
-  const sheetBody=wf.ctx.el('div');
-  wf.sheets.at(-1)[3](sheetBody);
-  await sheetBody.querySelector('.new-tab-tile').action();
-  assert.equal(createdForHost.length,1);
-  assert.equal(createdForHost[0].hostId,'host-b');
-  assert.equal(createdForHost[0].workspace,'w-empty');
+  assert.equal(wf.ctx.selected,'host-b','inactive host is selected before entering empty workspace group');
+  assert.equal(wf.routes.at(-1),'/host/local/group/w-empty','tapping sessionless workspace navigates to empty group route');
+  assert.equal(wf.sheets.length,0,'no bottom sheet opened on empty workspace tap');
   wf.abort.abort();
  }
 
@@ -1840,7 +1841,7 @@ async function mobileAuditWave2Regressions(){
   df.doc.body.append(panelHost);
   const panelAbort=new AbortController();
   df.sheets.at(-1)[3](panelHost,panelAbort.signal);
-  await panelHost.descendants().find(n=>n.dataset?.botTab==='work').action();
+  await panelHost.descendants().find(n=>n.dataset?.botTab==='items').action();
   const replyArea=panelHost.querySelector('.bot-reply-card').querySelector('textarea');
   replyArea.focus();replyArea.value='draft reply';emit(replyArea,'input');
   df.view.update();
@@ -2463,8 +2464,8 @@ async function sweepW2MobileRegressions(){
   assert.equal(df.sheets.at(-1)[4]?.side,'right','MB-52: Bot Panel opens as right slide-over drawer');
   const pBody=df.ctx.el('div');
   df.sheets.at(-1)[3](pBody);
-  const workTab=pBody.descendants().find(n=>n.dataset?.botTab==='work');
-  assert(workTab.textContent.includes('1')&&!workTab.textContent.includes('2'),'MB-52: Work tab badge excludes actively snoozed needs_you items');
+  const itemsTab=pBody.descendants().find(n=>n.dataset?.botTab==='items');
+  assert(itemsTab.textContent.includes('1')&&!itemsTab.textContent.includes('2'),'MB-52: Items tab badge excludes actively snoozed needs_you items');
   df.abort.abort();
  }
 
@@ -2597,7 +2598,7 @@ async function sweepW2MobileRegressions(){
   await df.find('.bot-panel-btn').action();
   const autoRoot=df.ctx.el('div');
   df.sheets.at(-1)[3](autoRoot);
-  await autoRoot.descendants().find(n=>n.dataset?.botTab==='automations').action();
+  await autoRoot.descendants().find(n=>n.dataset?.botTab==='items').action();
   const runBtn=autoRoot.querySelector('.bot-automation-row').querySelectorAll('button').find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Run now');
   await assert.doesNotReject(()=>runBtn.action(),'MB-51: Run now catches refusal error');
   assert(toasts.some(m=>m.includes("Bot 'B1' is paused")),'MB-51: localized mobileBotRefusalText shown in toast');
@@ -3194,9 +3195,9 @@ async function mobileI18nAuditRegressions(){
   const settingsTab=koPanel.descendants().find(n=>n.dataset?.botTab==='settings');
   await settingsTab.action();
   assert(koPanel.textContent.includes('매우 높음')&&!koPanel.textContent.includes('xhigh'),'bot.effort localized in Settings');
-  // Switch to Automations tab and verify last_error passes through safeMsg/t
-  const autoTab=koPanel.descendants().find(n=>n.dataset?.botTab==='automations');
-  await autoTab.action();
+  // Verify inline Automations last_error passes through safeMsg/t inside Items tab
+  const itemsTab=koPanel.descendants().find(n=>n.dataset?.botTab==='items');
+  await itemsTab.action();
   assert(koPanel.textContent.includes('커넥터 워커에서 오류가 발생했습니다'),'run.last_error localized via safeMsg');
   bf.abort.abort();
 
@@ -4489,7 +4490,7 @@ async function uiMobileAuditRegressions(){
   pBody.scrollTop=280;
   f.view.update();
   assert.equal(pBody.scrollTop,280,'Bug 2b: same-tab background update preserves panelBody.scrollTop');
-  await sheetBody.descendants().find(n=>n.dataset?.botTab==='automations').action();
+  await sheetBody.descendants().find(n=>n.dataset?.botTab==='chats').action();
   assert.equal(pBody.scrollTop,0,'Bug 2b: switching Bot Panel tab resets panelBody.scrollTop to 0');
   pBody.scrollTop=190;
   await f.find('.bot-panel-btn').action();
@@ -5146,10 +5147,10 @@ async function botsSheetUxAuditRegressions(){
  f.sheets.at(-1)[3](pBody,panelAc.signal);
  const scrollBody=pBody.descendants().find(n=>n.className==='bot-panel-body');
  scrollBody.scrollLeft=18;
- const autoTab=pBody.descendants().find(n=>n.dataset?.botTab==='automations');
- await autoTab.action();
+ const chatsTab=pBody.descendants().find(n=>n.dataset?.botTab==='chats');
+ await chatsTab.action();
  assert.equal(scrollBody.scrollLeft,0,'BC-02: tab switch resets panelBody.scrollLeft to 0');
- await pBody.descendants().find(n=>n.dataset?.botTab==='work').action();
+ await pBody.descendants().find(n=>n.dataset?.botTab==='items').action();
  const closedChip=pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Include closed');
  assert.equal(closedChip.getAttribute('aria-pressed'),'false','BC-06: Include closed sets aria-pressed');
  const linkEl=pBody.descendants().find(n=>n.tagName==='A'&&n.className==='bot-link-chip');
@@ -6888,9 +6889,9 @@ async function wave2bRegressions(){
   if(typeof lastSheet?.[3]==='function')lastSheet[3](panelHost);
   else if(lastSheet?.body)panelHost.append(lastSheet.body);
   await f.flush();
-  const autoTab=panelHost.descendants().find(n=>n.dataset?.botTab==='automations');
-  assert(autoTab,'Automations tab present');
-  await autoTab.action();await f.flush();
+  const itemsTab=panelHost.descendants().find(n=>n.dataset?.botTab==='items');
+  assert(itemsTab,'Items tab present (with inline automations)');
+  await itemsTab.action();await f.flush();
   assert(panelHost.textContent.includes('One-shot'),'one-shot badge missing');
   assert(panelHost.textContent.includes('Event Rules'),'Event Rules section missing');
   assert(panelHost.descendants().some(b=>b.tagName==='BUTTON'&&b.textContent==='+ New schedule'),'Add schedule button missing');
@@ -6915,7 +6916,7 @@ async function wave2bRegressions(){
   const chatSrc=fs.readFileSync(path.join(assets,'screens/chat.js'),'utf8');
   const appCss=fs.readFileSync(path.join(assets,'app.css'),'utf8');
   assert(appCss.includes('.chat-md a{color:var(--accent-text);text-decoration:underline;text-underline-offset:.2em;overflow-wrap:anywhere;cursor:pointer;touch-action:manipulation}'),'tappable .chat-md a styling missing');
-  assert(chatSrc.includes('renderRichText(el, replyText, richOptsFor(`parallel:${turn.id}`))'),'parallel turn reply must use renderRichText');
+  assert(!chatSrc.includes('chat-parallel-turns'),'parallel turns chrome must stay removed');
   const fakeDoc=()=>({
    createElement(tag){
     const kids=[],attrs=new Map();
@@ -6948,6 +6949,1043 @@ async function wave2bRegressions(){
   assert.equal(linksOf(r6).length,0,'non-http schemes must not be linkified');
   console.log('PASS autolinkRegressions: bare URLs, Korean parens comma, balanced parens, angle autolink, inline code exclusion, scheme safety, parallel turn');
  }
+ // 8. Claude Opus 5.6 & xhigh effort support in mobile Bot Agent sheet + loadBotModels.
+ {
+  let mountedChatOpts=null;
+  const claudeBot={id:'b-c56',name:'Claude 5.6 Bot',emoji:'🤖',agent_id:'claude',model:'opus',effort:'xhigh',paused:false,schedules:[],look_around:{enabled:false},memory_tidy:{enabled:false}};
+  const f=fixture('bots',{
+   route:{botId:'b-c56'},
+   state:{
+    connection:{phase:'ready'},
+    snapshot:{capabilities:{bots:true,bots_bundle:true,bots_item_waiting:true},truncated:false,agents:[{id:'claude',name:'Claude Code'}],sessions:[{id:601,agent:'claude',state:'Done',exited:true}]},
+    sessions:new Map([[601,{id:601,agent:'claude',state:'Done',exited:true}]]),
+    chatCache:new Map(),
+   },
+   rpc:async req=>{
+    if(req.action==='bots.workspace')return {bot:claudeBot,bots:[claudeBot],items:[],statuses:[],suggestions:[],requests:[],sessions:[{session_id:601,bot_id:'b-c56',live:false,working:false,kind:'chat',label:'Home'}],etag:'e-c56'};
+    if(req.action==='bots.models')return {models:[{id:'opus',label:'Opus 5.6'},{id:'sonnet',label:'Sonnet 5.6'},{id:'haiku',label:'Haiku 5.5'}]};
+    return {};
+   },
+  });
+  f.M.chat={mount:(node,opts)=>{mountedChatOpts=opts;node.append(f.ctx.el('div','chat','chat-view'));return {setVisible(){},update(){},setQuestion(){},unmount(){}};}};
+  await f.flush();
+  assert(mountedChatOpts,'Claude bot detail mounts embedded chat');
+  const loaded=await mountedChatOpts.loadBotModels();
+  assert.equal(loaded.supported,true);
+  const opusItem=loaded.items.find(m=>m.id==='opus');
+  assert.equal(opusItem?.label,'Opus 5.6');
+  assert(opusItem?.efforts?.includes('xhigh'),'loadBotModels defaultEfforts for claude includes xhigh');
+  await f.find('.bot-panel-btn').action();
+  const pBody=f.ctx.el('div');
+  f.sheets.at(-1)[3](pBody,new AbortController().signal);
+  await pBody.descendants().find(n=>n.dataset?.botTab==='settings').action();
+  await f.flush();
+  await pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Agent').action();
+  const eaBody=f.ctx.el('div');
+  f.sheets.at(-1)[3](eaBody,new AbortController().signal);
+  await f.flush();
+  const selects=eaBody.descendants().filter(n=>n.tagName==='SELECT');
+  assert(selects[1].children.some(o=>o.value==='opus'&&o.textContent.includes('Opus 5.6')),'Mobile Agent sheet lists Opus 5.6');
+  assert(selects[2].children.some(o=>o.value==='xhigh'),'Mobile Agent sheet effort select includes xhigh for claude');
+  assert.equal(selects.length,3,'Mobile Agent sheet has no Tier 2 worker selects');
+  f.abort.abort();
+ }
+ // 9. Live Bot Session Restart (`bots.chat.restart`) in Agent sheet, More menu, and Session actions.
+ {
+  const rpcCalls=[];
+  let botState={id:'b-rst',name:'Restart Bot',emoji:'🤖',agent_id:'claude',model:'sonnet',effort:'medium',paused:false,schedules:[],look_around:{enabled:false},memory_tidy:{enabled:false}};
+  let sessions=[{session_id:701,bot_id:'b-rst',live:true,working:false,kind:'home',label:'Home'}];
+  const f=fixture('bots',{
+   route:{botId:'b-rst'},
+   state:{
+    connection:{phase:'ready'},
+    snapshot:{capabilities:{bots:true,bots_bundle:true,bots_item_waiting:true,bots_session_restart:true},truncated:false,agents:[{id:'claude',name:'Claude Code'}],sessions:[{id:701,agent:'claude',state:'Idle',exited:false}]},
+    sessions:new Map([[701,{id:701,agent:'claude',state:'Idle',exited:false}]]),
+    chatCache:new Map(),
+   },
+   rpc:async req=>{
+    rpcCalls.push(req);
+    if(req.action==='bots.workspace')return {bot:botState,bots:[botState],items:[],statuses:[],suggestions:[],requests:[],sessions,etag:'e-rst-'+sessions[0].session_id};
+    if(req.action==='bots.models')return {models:[{id:'opus',label:'Opus 5.6'},{id:'sonnet',label:'Sonnet 5.6'}]};
+    if(req.action==='bots.update'){botState={...botState,model:req.model||botState.model,effort:req.effort||botState.effort};return {bot:botState};}
+    if(req.action==='bots.chat.restart'){sessions=[{session_id:702,bot_id:'b-rst',live:true,working:false,kind:'home',label:'Home'}];return {bot_id:'b-rst',session_id:702,pid:4242};}
+    return {};
+   },
+  });
+  await f.flush();
+  await f.find('.bot-more-btn').action();
+  const moreActions=f.sheets.at(-1)[1];
+  assert(moreActions.some(a=>a.label==='Restart session'),'Bot More menu includes Restart session');
+  await f.find('.bot-panel-btn').action();
+  const pBody=f.ctx.el('div');
+  f.sheets.at(-1)[3](pBody,new AbortController().signal);
+  await pBody.descendants().find(n=>n.dataset?.botTab==='settings').action();
+  await f.flush();
+  await pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Agent').action();
+  const eaBody=f.ctx.el('div');
+  f.sheets.at(-1)[3](eaBody,new AbortController().signal);
+  await f.flush();
+  const buttons=eaBody.descendants().filter(n=>n.tagName==='BUTTON');
+  assert(buttons.some(b=>b.textContent==='Restart session'),'Agent sheet shows Restart session button for live session');
+  const selects=eaBody.descendants().filter(n=>n.tagName==='SELECT');
+  selects[1].value='opus';
+  await buttons.find(b=>b.textContent==='Save').action();
+  await f.flush();
+  assert(rpcCalls.some(c=>c.action==='bots.chat.restart'&&c.bot_id==='b-rst'&&c.session_id===701),'Saving model change on idle live Home session calls bots.chat.restart');
+  // Working Home session does NOT auto-restart on model save.
+  f.abort.abort();
+  const workingCalls=[];
+  const fWork=fixture('bots',{
+   route:{botId:'b-rst-w'},
+   state:{
+    connection:{phase:'ready'},
+    snapshot:{capabilities:{bots:true,bots_bundle:true,bots_item_waiting:true,bots_session_restart:true},truncated:false,agents:[{id:'claude',name:'Claude Code'}],sessions:[{id:703,agent:'claude',state:'Working',exited:false}]},
+    sessions:new Map([[703,{id:703,agent:'claude',state:'Working',exited:false}]]),
+    chatCache:new Map(),
+   },
+   rpc:async req=>{
+    workingCalls.push(req);
+    if(req.action==='bots.workspace')return {bot:{...botState,id:'b-rst-w',model:'opus'},bots:[{...botState,id:'b-rst-w',model:'opus'}],items:[],statuses:[],suggestions:[],requests:[],sessions:[{session_id:703,bot_id:'b-rst-w',live:true,working:true,kind:'home',label:'Home'}],etag:'e-rst-w'};
+    if(req.action==='bots.models')return {models:[{id:'opus',label:'Opus 5.6'},{id:'sonnet',label:'Sonnet 5.6'}]};
+    if(req.action==='bots.update')return {bot:{...botState,id:'b-rst-w',model:req.model||'sonnet'}};
+    return {};
+   },
+  });
+  await fWork.flush();
+  await fWork.find('.bot-panel-btn').action();
+  const pBody2=fWork.ctx.el('div');
+  fWork.sheets.at(-1)[3](pBody2,new AbortController().signal);
+  await pBody2.descendants().find(n=>n.dataset?.botTab==='settings').action();
+  await fWork.flush();
+  await pBody2.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Agent').action();
+  const eaBody2=fWork.ctx.el('div');
+  fWork.sheets.at(-1)[3](eaBody2,new AbortController().signal);
+  await fWork.flush();
+  const selects2=eaBody2.descendants().filter(n=>n.tagName==='SELECT');
+  selects2[1].value='sonnet';
+  await eaBody2.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Save').action();
+  await fWork.flush();
+  assert(!workingCalls.some(c=>c.action==='bots.chat.restart'),'Saving model change while working does NOT interrupt with bots.chat.restart');
+  fWork.abort.abort();
+ }
 }
-async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();await imageViewerRegressions();await wave2bRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
+async function structuredBotsV0520Regressions(){
+ // 1. At-rest (pid===0 / lifecycle==='at_rest') bot session stays ready (NOT exited/dormant), shows Ready, exposes Clear context & zero-restart settings.
+ {
+  const rpcCalls=[];
+  const mountedOpts=[];
+  let botState={id:'b-atrest',name:'AtRest Bot',emoji:'🤖',agent_id:'claude',model:'sonnet',effort:'medium',paused:false,schedules:[],look_around:{enabled:false},memory_tidy:{enabled:false}};
+  const atRestSess={session_id:801,bot_id:'b-atrest',pid:0,live:false,working:false,kind:'home',label:'Home',engine_mode:'structured',lifecycle:'at_rest',active_agent_id:'claude',staged_agent_id:'codex'};
+  const f=fixture('bots',{
+   route:{botId:'b-atrest'},
+   state:{
+    connection:{phase:'ready'},
+    snapshot:{capabilities:{bots:true,bots_bundle:true,bots_structured:true},truncated:false,agents:[{id:'claude',name:'Claude Code'},{id:'codex',name:'Codex'}],sessions:[]},
+    sessions:new Map(),
+    chatCache:new Map(),
+   },
+   rpc:async req=>{
+    rpcCalls.push(req);
+    if(req.action==='bots.workspace')return {bot:botState,bots:[botState],items:[],statuses:[],suggestions:[],requests:[],sessions:[atRestSess],etag:'e-atrest'};
+    if(req.action==='bots.models')return {models:[{id:'opus',label:'Opus'},{id:'sonnet',label:'Sonnet'}]};
+    if(req.action==='bots.update'){botState={...botState,model:req.model||botState.model};return {bot:botState};}
+    if(req.action==='bots.chat.clear')return {ok:true};
+    if(req.action==='bots.chat.takeover_terminal'){
+     if(!req.force)return {busy:true};
+     f.state.sessions.set(801,{id:801,agent:'claude',state:'Done',exited:false,groupKey:'bot:b-atrest'});
+     f.state.groups.set('bot:b-atrest',{key:'bot:b-atrest',sessions:[f.state.sessions.get(801)]});
+     return {ok:true,session_id:801,pid:9001};
+    }
+    return {};
+   },
+  });
+  f.M.chat={mount:(node,opts)=>{mountedOpts.push(opts);node.append(f.ctx.el('div','chat','chat-view'));return {setVisible(){},update(){},setQuestion(){},pollNow:async()=>{},refreshBotChatState:async()=>{},unmount(){}};}};
+  await f.flush();
+  assert.equal(mountedOpts.length,1,'at-rest session mounts embedded chat');
+  assert.equal(mountedOpts[0].sessionId,801);
+  assert.equal(mountedOpts[0].isSessionExited(),false,'at-rest pid=0 session is NOT marked exited');
+  assert.equal(f.state.sessions.get(801)?.exited,false,'synthetic session entry for at-rest session has exited=false');
+  assert(f.find('.header-sub').textContent.includes('Ready'),'header shows Ready for at-rest bot session');
+
+  // More sheet includes Clear context quick action calling bots.chat.clear
+  await f.find('.bot-more-btn').action();
+  const moreActions=f.sheets.at(-1)[1];
+  const clearAction=moreActions.find(a=>a.label==='Clear context');
+  assert(clearAction,'More sheet includes Clear context action for structured/at-rest bot');
+  await clearAction.action();
+  await f.flush();
+  assert(rpcCalls.some(c=>c.action==='bots.chat.clear'&&c.bot_id==='b-atrest'&&c.session_id===801),'Clear context calls bots.chat.clear');
+
+  // Saving model change in Bot Settings -> Agent sheet on structured/at-rest session does NOT call bots.chat.restart
+  await f.find('.bot-panel-btn').action();
+  const pBody=f.ctx.el('div');
+  f.sheets.at(-1)[3](pBody,new AbortController().signal);
+  await pBody.descendants().find(n=>n.dataset?.botTab==='settings').action();
+  await f.flush();
+  await pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Agent').action();
+  const eaBody=f.ctx.el('div');
+  f.sheets.at(-1)[3](eaBody,new AbortController().signal);
+  await f.flush();
+  const selects=eaBody.descendants().filter(n=>n.tagName==='SELECT');
+  selects[1].value='opus';
+  await eaBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Save').action();
+  await f.flush();
+  assert(!rpcCalls.some(c=>c.action==='bots.chat.restart'),'structured/at-rest model save NEVER calls bots.chat.restart');
+
+  // Hybrid PTY takeover on Chat -> Term: busy prompts confirm -> force:true opens Term on SAME session_id 801
+  await mountedOpts[0].onSwitchTerm();
+  await f.flush();
+  assert(rpcCalls.some(c=>c.action==='bots.chat.takeover_terminal'&&c.bot_id==='b-atrest'&&c.session_id===801&&c.force===false),'Chat->Term first calls bots.chat.takeover_terminal(force:false)');
+  assert.equal(f.routes.length,0,'busy takeover does not navigate before confirmation');
+  const confirmSheet=f.sheets.at(-1);
+  const forceAction=confirmSheet[1].find(a=>a.label==='Interrupt and open terminal');
+  assert(forceAction,'busy takeover sheet offers Interrupt and open terminal');
+  await forceAction.action();
+  await f.flush();
+  assert(rpcCalls.some(c=>c.action==='bots.chat.takeover_terminal'&&c.bot_id==='b-atrest'&&c.session_id===801&&c.force===true),'confirmed takeover calls bots.chat.takeover_terminal(force:true)');
+  assert(f.routes.some(r=>String(r).includes('/s/801')),'takeover opens terminal view on exact same session_id 801');
+  f.abort.abort();
+ }
+
+ // 2. N-1 fallback when takeover_terminal & bots.chat.clear return unknown action
+ {
+  const calls=[];
+  const botObj={id:'b-n1',name:'Legacy Bot',emoji:'🤖',agent_id:'claude',paused:false,schedules:[],look_around:{enabled:false},memory_tidy:{enabled:false}};
+  const sessObj={session_id:802,bot_id:'b-n1',pid:0,live:true,working:false,kind:'home',label:'Home',engine_mode:'structured',lifecycle:'at_rest'};
+  const f=fixture('bots',{
+   route:{botId:'b-n1'},
+   state:{
+    connection:{phase:'ready'},
+    snapshot:{capabilities:{bots:true,bots_bundle:true,bots_structured:true},truncated:false,sessions:[{id:802,agent:'claude',state:'Done',exited:false}]},
+    sessions:new Map([[802,{id:802,agent:'claude',state:'Done',exited:false,groupKey:'bot:b-n1'}]]),
+    groups:new Map([['bot:b-n1',{key:'bot:b-n1',sessions:[{id:802}]}]]),
+    chatCache:new Map(),
+   },
+   rpc:async req=>{
+    calls.push(req);
+    if(req.action==='bots.workspace')return {bot:botObj,bots:[botObj],items:[],statuses:[],suggestions:[],requests:[],sessions:[sessObj],etag:'e-n1'};
+    if(req.action==='bots.chat.takeover_terminal'||req.action==='bots.chat.clear')throw new Error('invalid mobile authentication or frame');
+    if(req.action==='prompt')return {sent:true,cleared:true};
+    return {};
+   },
+  });
+  let mounted=null;
+  f.M.chat={mount:(node,opts)=>{mounted=opts;node.append(f.ctx.el('div','chat','chat-view'));return {setVisible(){},update(){},setQuestion(){},pollNow:async()=>{},refreshBotChatState:async()=>{},unmount(){}};}};
+  await f.flush();
+  await f.find('.bot-more-btn').action();
+  await f.sheets.at(-1)[1].find(a=>a.label==='Clear context').action();
+  await f.flush();
+  assert(calls.some(c=>c.action==='prompt'&&c.session===802&&c.text==='/clear'),'N-1 Clear context falls back to legacy /clear prompt');
+  await mounted.onSwitchTerm();
+  await f.flush();
+  assert(f.routes.some(r=>String(r).includes('/s/802')),'N-1 unsupported takeover_terminal still opens terminal cleanly');
+  f.abort.abort();
+ }
+
+ // 3. New v0.5.20 i18n keys contain zero middle dots, long dashes, or emoji bullets.
+ {
+  const i18nSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/i18n.js'),'utf8');
+  const box=vm.createContext({navigator:{language:'ko-KR'},document:{documentElement:{lang:''}}});
+  vm.runInContext(i18nSrc,box);
+  const K=box.KrillMobile.i18n;
+  for(const key of ['Ready','Context cleared','Clear context','Agent switched','Switch agent','Switched to {0}','Switch staged for next turn','Applied on next turn','Next turn','Next turn: {0}','Agent is still working','Interrupt the active turn and switch to terminal?','Interrupt and open terminal']){
+   const val=K.t(key,'Codex');
+   assert.notEqual(val,key.replace('{0}','Codex'),`ko translation present for ${key}`);
+   assert(!/[·—–•]/.test(val),`ko translation for ${key} must not contain middle dot or long dash: ${val}`);
+  }
+ }
+ console.log('PASS structuredBotsV0520Regressions: at-rest Ready UX, zero-restart settings, Clear context, hybrid PTY takeover busy->force, N-1 fallback, ko i18n hygiene');
+}
+async function webPushV0521Regressions(){
+ const assetsDir=path.join(__dirname,'../src/mobile/assets');
+ const appSrc=fs.readFileSync(path.join(assetsDir,'app.js'),'utf8');
+ const pushStart=appSrc.indexOf(' const notifyBaselines=new Map()');
+ const pushEnd=appSrc.indexOf('\n const extractNotifyState=',pushStart);
+ assert(pushStart>=0&&pushEnd>pushStart,'app.js M.push block present');
+ const pushBlock=appSrc.slice(pushStart,pushEnd);
+ const makeKeyBytes=(first,fill,len)=>{const b=new Uint8Array(len).fill(fill);b[0]=first;return b;};
+ const toB64Url=bytes=>Buffer.from(bytes).toString('base64url');
+ const vapidBytes=makeKeyBytes(4,0x2a,65),vapidKey=toB64Url(vapidBytes);
+ const vapid2Bytes=makeKeyBytes(4,0x7b,65),vapid2Key=toB64Url(vapid2Bytes);
+ const p256Bytes=makeKeyBytes(4,0x55,65),authBytes=new Uint8Array(16).fill(0x99);
+ const makeFakeSub=(endpoint,appKeyBytes,{useJsonOnly=false}={})=>{
+  let unsubbed=0;
+  return {
+   endpoint,
+   options:{applicationServerKey:appKeyBytes.buffer.slice(appKeyBytes.byteOffset,appKeyBytes.byteOffset+appKeyBytes.byteLength)},
+   getKey:useJsonOnly?()=>null:name=>name==='p256dh'?p256Bytes.buffer.slice(0):name==='auth'?authBytes.buffer.slice(0):null,
+   toJSON:()=>({endpoint,keys:{p256dh:toB64Url(p256Bytes),auth:toB64Url(authBytes)}}),
+   async unsubscribe(){unsubbed++;return true;},
+   get unsubbed(){return unsubbed;}
+  };
+ };
+ const loadPushRuntime=({state,Notification,navigator,document,localStorage,location,go,render,URL:URLCtor=URL}={})=>{
+  const lsMap=new Map(),ls=localStorage||{getItem:k=>lsMap.has(k)?lsMap.get(k):null,setItem:(k,v)=>lsMap.set(k,String(v)),removeItem:k=>lsMap.delete(k)};
+  const box={M:{},state:state||{preferences:{},ui:{}},Notification,navigator:navigator||{},document:document||{hidden:false},localStorage:ls,location:location||{hash:'#/'},go:go||(()=>{}),render:render||(()=>{}),atob,btoa,Uint8Array,Map,Object,JSON,Error,Promise,Boolean,String,URL:URLCtor};
+  vm.createContext(box);
+  vm.runInContext(pushBlock,box);
+  return {push:box.M.push,box,lsMap};
+ };
+
+ // 1. Settings Web Push full lifecycle: push.config -> requestPermission -> pushManager.subscribe -> push.subscribe -> push.update_prefs -> push.test -> push.unsubscribe + sub.unsubscribe.
+ {
+  const perms={permission:'default',requested:0};
+  class FakeNotification{static get permission(){return perms.permission;}static async requestPermission(){perms.requested++;perms.permission='granted';return 'granted';}}
+  let activeSub=null,subCalls=0;
+  const pushManager={
+   async getSubscription(){return activeSub;},
+   async subscribe(opts){subCalls++;assert.equal(opts.userVisibleOnly,true);assert.deepEqual(Buffer.from(opts.applicationServerKey),Buffer.from(vapidBytes));activeSub=makeFakeSub('https://web.push.apple.com/sub-1',opts.applicationServerKey);return activeSub;}
+  };
+  const fakeNav={userAgent:'Mozilla/5.0 (Macintosh)',serviceWorker:{ready:Promise.resolve({pushManager})}};
+  const rpcCalls=[];let daemonSub=false,daemonPrefs={bot_reply:true,bot_needs:true,bot_permission:true,bot_access:true,session_waiting:true,session_done:true},failNextUpdate=false,testReply={ok:true,delivered:1,failed:0};
+  const {push}=loadPushRuntime({Notification:FakeNotification,navigator:fakeNav});
+  const toasts=[];
+  const f=fixture('settings',{
+   route:{subpage:null},
+   globals:{Notification:FakeNotification,navigator:fakeNav,KrillMobile:{push,terminal:{fontScales:[1],keys:[]},install:{offer:null}}},
+   rpc:async req=>{
+    rpcCalls.push(req);
+    if(req.action==='push.config')return {ok:true,supported:true,vapid_public_key:vapidKey,subscribed:daemonSub,endpoint_host:daemonSub?'web.push.apple.com':null,prefs:daemonPrefs,subscription_count:daemonSub?1:0};
+    if(req.action==='push.subscribe'){daemonSub=true;daemonPrefs={...daemonPrefs,...(req.prefs||{})};return {ok:true,subscribed:true,endpoint_host:'web.push.apple.com',prefs:daemonPrefs};}
+    if(req.action==='push.update_prefs'){if(failNextUpdate){failNextUpdate=false;throw Error('update failed');}daemonPrefs={...req.prefs};return {ok:true,prefs:daemonPrefs};}
+    if(req.action==='push.test')return testReply;
+    if(req.action==='push.unsubscribe'){daemonSub=false;return {ok:true,subscribed:false};}
+    return {};
+   }
+  });
+  f.ctx.toast=m=>toasts.push(m);
+  f.ctx.connections=[{id:'pc1',name:'Mac',active:true,connection:{phase:'ready'},snapshot:{capabilities:{web_push:true},sessions:[]}}];
+  f.ctx.rpcForHost=(_hid,req)=>f.ctx.rpc(req);
+  f.view.update();await f.flush();
+  assert(rpcCalls.some(c=>c.action==='push.config'),'Settings fetches push.config on mount when web_push is supported');
+  assert(f.root.textContent.includes('Not subscribed'),'Shows Not subscribed before enabling');
+  assert(!f.root.textContent.includes('Locked-screen push when the app is closed is not supported.'),'Replaces legacy unsupported copy when web_push is supported');
+  assert.equal(f.find('.notify-test-row').hidden,true,'Send test push hidden before subscribing');
+  const enBtn=f.all().find(n=>n.tagName==='BUTTON'&&n.className.includes('primary')&&n.textContent==='Enable');
+  assert(enBtn,'Enable button visible');
+  await enBtn.action();await f.flush();
+  assert.equal(perms.requested,1);assert.equal(subCalls,1);
+  const subReq=rpcCalls.find(c=>c.action==='push.subscribe');
+  assert(subReq,'push.subscribe RPC sent');
+  assert.equal(subReq.endpoint,'https://web.push.apple.com/sub-1');
+  assert.equal(subReq.keys.p256dh,toB64Url(p256Bytes));
+  assert.equal(subReq.keys.auth,toB64Url(authBytes));
+  assert.deepEqual(subReq.prefs,{bot_reply:true,bot_needs:true,bot_permission:true,bot_access:true,session_waiting:true,session_done:true});
+  assert(f.root.textContent.includes('Background push active (web.push.apple.com)'),'Displays live active push status with host');
+  assert.equal(enBtn.hidden,true,'Enable button hides once subscribed');
+  assert.equal(f.find('.notify-test-row').hidden,false,'Send test push visible once subscribed');
+  assert.equal(push.isSubscribed('pc1'),true,'M.push tracks subscribed state for dedup');
+
+  // Category switch -> local prefs + push.update_prefs; whenVisible -> local only; failed update rolls back.
+  const chkOf=k=>f.all().find(n=>n.tagName==='INPUT'&&n.dataset.notifKey===k);
+  for(const k of ['enabled','botReply','botNeeds','botPermission','botAccess','sessionWaiting','sessionDone','whenVisible'])assert(chkOf(k),`switch ${k} present`);
+  chkOf('botReply').checked=false;emit(chkOf('botReply'),'change');await f.flush();
+  assert.equal(f.state.preferences.notifications.botReply,false);
+  assert.equal(rpcCalls.filter(c=>c.action==='push.update_prefs').at(-1).prefs.bot_reply,false);
+  const updCount=rpcCalls.filter(c=>c.action==='push.update_prefs').length;
+  chkOf('whenVisible').checked=true;emit(chkOf('whenVisible'),'change');await f.flush();
+  assert.equal(f.state.preferences.notifications.whenVisible,true);
+  assert.equal(rpcCalls.filter(c=>c.action==='push.update_prefs').length,updCount,'whenVisible is local-only and does not call push.update_prefs');
+  failNextUpdate=true;
+  chkOf('botPermission').checked=false;emit(chkOf('botPermission'),'change');await f.flush();
+  assert.equal(f.state.preferences.notifications.botPermission,true,'failed push.update_prefs rolls back local pref');
+  assert.equal(chkOf('botPermission').checked,true,'failed push.update_prefs rolls back switch');
+
+  // Send test push: success + failure feedback.
+  const testBtn=f.find('.notify-test-btn');
+  await testBtn.action();await f.flush();
+  assert(f.find('.notify-test-status').textContent.includes('Test notification sent'));
+  assert(!f.find('.notify-test-status').classList.contains('is-error'));
+  testReply={ok:false,delivered:0,failed:1,status_code:410,error:'Subscription expired'};
+  await testBtn.action();await f.flush();
+  assert(f.find('.notify-test-status').textContent.includes('Subscription expired'));
+  assert(f.find('.notify-test-status').classList.contains('is-error'));
+
+  // Master toggle OFF -> push.unsubscribe + browser sub.unsubscribe().
+  const prevSub=activeSub;
+  chkOf('enabled').checked=false;emit(chkOf('enabled'),'change');await f.flush();
+  const unsubReq=rpcCalls.find(c=>c.action==='push.unsubscribe');
+  assert(unsubReq,'push.unsubscribe RPC sent');
+  assert.equal(unsubReq.endpoint,undefined,'push.unsubscribe omits endpoint so rotated/stale endpoints are purged for this device');
+  assert.equal(prevSub.unsubbed,1,'browser PushSubscription.unsubscribe() called');
+  assert.equal(f.state.preferences.notifications.enabled,false);
+  assert.equal(push.isSubscribed('pc1'),false);
+  assert.equal(f.find('.notify-test-row').hidden,true);
+  f.abort.abort();
+ }
+
+ // 2. Subscription reuse on matching VAPID key vs unsubscribe+resubscribe on VAPID key rotation + toJSON fallback.
+ {
+  const existingMatching=makeFakeSub('https://fcm.googleapis.com/same',vapidBytes,{useJsonOnly:true});
+  let currentSub=existingMatching,newSubCalls=0;
+  const pm={
+   async getSubscription(){return currentSub;},
+   async subscribe(opts){newSubCalls++;currentSub=makeFakeSub('https://fcm.googleapis.com/rotated',opts.applicationServerKey);return currentSub;}
+  };
+  const {push}=loadPushRuntime({navigator:{serviceWorker:{ready:Promise.resolve({pushManager:pm})}}});
+  const reused=await push.subscribeBrowser(vapidKey);
+  assert.equal(reused.matched,true);assert.equal(newSubCalls,0);assert.equal(existingMatching.unsubbed,0);
+  assert.equal(reused.info.keys.p256dh,toB64Url(p256Bytes));assert.equal(reused.info.keys.auth,toB64Url(authBytes));
+  const rotated=await push.subscribeBrowser(vapid2Key);
+  assert.equal(rotated.matched,false);assert.equal(existingMatching.unsubbed,1);assert.equal(newSubCalls,1);
+  assert.equal(rotated.info.endpoint,'https://fcm.googleapis.com/rotated');
+ }
+
+ // 3. iOS Home Screen non-standalone guide vs iOS standalone & N-1 older daemon fallback.
+ {
+  class GrantedNotif{static get permission(){return 'granted';}}
+  const iosNonStandalone=fixture('settings',{
+   route:{subpage:null},
+   globals:{Notification:GrantedNotif,navigator:{userAgent:'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)',standalone:false},matchMedia:()=>({matches:false})}
+  });
+  iosNonStandalone.ctx.connections=[{id:'pc1',name:'Mac',active:true,connection:{phase:'ready'},snapshot:{capabilities:{web_push:true},sessions:[]}}];
+  iosNonStandalone.ctx.rpcForHost=async()=>({ok:true,supported:true,vapid_public_key:vapidKey,subscribed:false,endpoint_host:null,prefs:{},subscription_count:0});
+  iosNonStandalone.view.update();await iosNonStandalone.flush();
+  assert.equal(iosNonStandalone.find('.notify-ios-guide').hidden,false,'iOS non-standalone displays Home Screen install guidance');
+  assert(iosNonStandalone.root.textContent.includes('Home Screen app required'));
+  iosNonStandalone.abort.abort();
+
+  const iosStandalone=fixture('settings',{
+   route:{subpage:null},
+   globals:{Notification:GrantedNotif,navigator:{userAgent:'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)',standalone:true},matchMedia:()=>({matches:true})}
+  });
+  iosStandalone.ctx.connections=[{id:'pc1',name:'Mac',active:true,connection:{phase:'ready'},snapshot:{capabilities:{web_push:true},sessions:[]}}];
+  iosStandalone.ctx.rpcForHost=async()=>({ok:true,supported:true,vapid_public_key:vapidKey,subscribed:false,endpoint_host:null,prefs:{},subscription_count:0});
+  iosStandalone.view.update();await iosStandalone.flush();
+  assert.equal(iosStandalone.find('.notify-ios-guide').hidden,true,'iOS standalone hides Home Screen guidance');
+  iosStandalone.abort.abort();
+
+  // N-1 daemon without capabilities.web_push: zero push.* RPCs, honest legacy copy, push-only rows hidden.
+  const legacyCalls=[];
+  const n1=fixture('settings',{route:{subpage:null},globals:{Notification:GrantedNotif}});
+  n1.ctx.connections=[{id:'old',name:'Old Mac',active:true,connection:{phase:'ready'},snapshot:{capabilities:{bots:true},sessions:[]}}];
+  n1.ctx.rpcForHost=async(_id,req)=>{legacyCalls.push(req);return {};};
+  n1.view.update();await n1.flush();
+  assert(!legacyCalls.some(c=>String(c.action).startsWith('push.')),'N-1 daemon without web_push makes zero push.* RPCs');
+  assert(n1.root.textContent.includes('Locked-screen push when the app is closed is not supported.'),'N-1 fallback retains honest foreground-only note');
+  assert.equal(n1.all().find(n=>n.tagName==='INPUT'&&n.dataset.notifKey==='botReply').parentElement.hidden,true,'push-only botReply row hidden on N-1 daemon');
+  assert.equal(n1.all().find(n=>n.tagName==='INPUT'&&n.dataset.notifKey==='botPermission').parentElement.hidden,true,'push-only botPermission row hidden on N-1 daemon');
+  n1.abort.abort();
+ }
+
+ // 4. Auto-sync once per host connection (re-syncs on daemon loss / endpoint rotation, never spams) + dedup while hidden.
+ {
+  let sub=makeFakeSub('https://web.push.apple.com/ep-1',vapidBytes);
+  const pm={async getSubscription(){return sub;},async subscribe(o){sub=makeFakeSub('https://web.push.apple.com/ep-new',o.applicationServerKey);return sub;}};
+  const doc={hidden:true},st={preferences:{notifications:{enabled:true,botReply:true,botNeeds:true,whenVisible:false}},ui:{}};
+  const {push}=loadPushRuntime({state:st,document:doc,Notification:{permission:'granted'},navigator:{serviceWorker:{ready:Promise.resolve({pushManager:pm})}}});
+  const calls=[];let daemonSubscribed=false;
+  const rpc=async req=>{
+   calls.push(req);
+   if(req.action==='push.config')return {ok:true,supported:true,vapid_public_key:vapidKey,subscribed:daemonSubscribed,endpoint_host:daemonSubscribed?'web.push.apple.com':null,prefs:{},subscription_count:daemonSubscribed?1:0};
+   if(req.action==='push.subscribe'){daemonSubscribed=true;return {ok:true,subscribed:true,endpoint_host:'web.push.apple.com',prefs:req.prefs};}
+   return {};
+  };
+  assert.equal(await push.syncHost('h1',rpc,{web_push:true}),true);
+  assert.deepEqual(calls.map(c=>c.action),['push.config','push.subscribe'],'syncs missing daemon subscription once');
+  // Second tick on same connection does zero RPCs.
+  assert.equal(await push.syncHost('h1',rpc,{web_push:true}),true);
+  assert.equal(calls.length,2,'never spams repeated push.config on same connection');
+  // Reconnect with unchanged endpoint: checks push.config once, skips redundant push.subscribe.
+  push.resetHost('h1');
+  assert.equal(await push.syncHost('h1',rpc,{web_push:true}),true);
+  assert.deepEqual(calls.map(c=>c.action),['push.config','push.subscribe','push.config']);
+  // Reconnect after browser endpoint rotation: re-subscribes with new endpoint!
+  sub=makeFakeSub('https://web.push.apple.com/ep-2',vapidBytes);
+  push.resetHost('h1');
+  assert.equal(await push.syncHost('h1',rpc,{web_push:true}),true);
+  assert.deepEqual(calls.map(c=>c.action),['push.config','push.subscribe','push.config','push.config','push.subscribe']);
+  assert.equal(calls.at(-1).endpoint,'https://web.push.apple.com/ep-2');
+
+  // Dedup while hidden vs foreground whenVisible vs unsubscribed host.
+  doc.hidden=true;
+  assert.equal(push.shouldFireLocal('h1',{pref:'botNeeds'}),false,'suppresses local notification while hidden when Web Push is subscribed');
+  assert.equal(push.shouldFireLocal('h-unsub',{pref:'botNeeds'}),true,'allows local notification while hidden when Web Push is NOT subscribed');
+  doc.hidden=false;st.preferences.notifications.whenVisible=false;
+  assert.equal(push.shouldFireLocal('h1',{pref:'botNeeds'}),false,'suppresses foreground notification when whenVisible is off');
+  st.preferences.notifications.whenVisible=true;
+  assert.equal(push.shouldFireLocal('h1',{pref:'botNeeds'}),true,'fires foreground notification when whenVisible is on');
+ }
+
+ // 5. Deep-link routing: parseRoute + navigateHash for #/bots/<id>/chat/<sid>, #/bots/<id>/item/<uid>, #/bots/<id>, #/session/<sid>.
+ {
+  const parseLine=appSrc.split('\n').find(l=>l.includes('function parseRoute('));
+  const sessions=new Map([[42,{id:42,groupKey:'wt-main'}]]);
+  const rBox={location:{hash:'#/bots/b1/chat/42'},hostRoute:()=>'/host/local',installRestoreHash:null,state:{sessions,snapshot:{sessions:[]},cached:false},deepLink:null};
+  vm.createContext(rBox);vm.runInContext(parseLine+'\nglobalThis.parseRoute=parseRoute;globalThis.getDeepLink=()=>deepLink;',rBox);
+  assert.deepEqual({...rBox.parseRoute()},{screen:'bots',botId:'b1',sessionId:42,subpage:'b1/chat/42'});
+  rBox.location.hash='#/bots/b1/item/item-9';
+  assert.deepEqual({...rBox.parseRoute()},{screen:'bots',botId:'b1',itemUid:'item-9',subpage:'b1/item/item-9'});
+  rBox.location.hash='#/bots/b1';
+  assert.deepEqual({...rBox.parseRoute()},{screen:'bots',botId:'b1',subpage:'b1'});
+  rBox.location.hash='#/session/42';
+  assert.deepEqual({...rBox.parseRoute()},{screen:'session',groupKey:'wt-main',sessionId:42});
+  rBox.state.snapshot=null;rBox.location.hash='#/session/99';
+  assert.deepEqual({...rBox.parseRoute()},{screen:'session',sessionId:99});
+  assert.equal(rBox.getDeepLink(),'99','cold-boot #/session/<sid> queues deepLink until live snapshot');
+  rBox.location.hash='#/session/bad';
+  assert.throws(()=>rBox.parseRoute(),/Invalid session link/);
+
+  const went=[];const navState={preferences:{},ui:{}};
+  const {push}=loadPushRuntime({state:navState,location:{hash:'#/'},go:p=>went.push(p)});
+  push.navigateHash('#/bots/b1/item/u7');
+  assert.equal(navState.ui.botPendingTab,'work','item deep link queues Work/Items panel');
+  assert.equal(went.at(-1),'/bots/b1/item/u7');
+  push.navigateHash('#/bots/b1/chat/42');
+  assert.equal(went.at(-1),'/bots/b1/chat/42');
+  push.navigateHash('#/session/42');
+  assert.equal(went.at(-1),'/session/42');
+ }
+
+ // 6. v0.5.21 Web Push i18n hygiene: ko translations present, zero middle dots / long dashes / emoji bullets.
+ {
+  const i18nSrc=fs.readFileSync(path.join(assetsDir,'i18n.js'),'utf8');
+  const box=vm.createContext({navigator:{language:'ko-KR'},document:{documentElement:{lang:''}}});
+  vm.runInContext(i18nSrc,box);
+  const K=box.KrillMobile.i18n;
+  for(const key of ['Background push','Background push active','Not subscribed','Permission blocked','Home Screen app required','Subscribe','Subscribing…','Background push enabled','Background push disabled','Send test push','Sending test…','Test notification sent','Test push failed','Test push failed: {0}','Test push failed (HTTP {0})','Bot replies','Bot needs you','Bot permission requests','Bot access requests','Session waiting','Session done','Notify while app is open','Background push delivers bot and session alerts even when the app is closed or locked.','Add Krill to your Home Screen from Safari Share to receive lock-screen push alerts on iOS.','Could not enable background push.']){
+   const val=K.t(key,'err');
+   assert.notEqual(val,key.replace('{0}','err'),`ko translation present for ${key}`);
+   assert(!/[·—–•]/.test(val),`ko translation for ${key} must not contain middle dot, long dash, or bullet: ${val}`);
+   assert(!/[·—–•]/.test(key),`en copy for ${key} must not contain middle dot, long dash, or bullet`);
+  }
+ }
+ console.log('PASS webPushV0521Regressions: push.config/subscribe/update_prefs/test/unsubscribe, VAPID key rotation, iOS guide, N-1 fallback, auto-sync, hidden dedup, deep-link routing, ko i18n hygiene');
+}
+async function v0522MobileSweepRegressions(){
+ const assetsDir=path.join(__dirname,'../src/mobile/assets');
+ const appSrc=fs.readFileSync(path.join(assetsDir,'app.js'),'utf8');
+ const clientSrc=fs.readFileSync(path.join(assetsDir,'client.js'),'utf8');
+ const botsSrc=fs.readFileSync(path.join(assetsDir,'screens/bots.js'),'utf8');
+
+ // 1. Bug #3: Deep-links #/bots/<id>/chat/<sid>, #/bots/<id>/item/<uid>, cold-launch Items drawer, and multi-host lookup (bots + session).
+ {
+  // 1a. Cold-launch deferred script load preserves routeChanged -> sets botPendingTab='work' on 2nd render().
+  const renderIdx=appSrc.indexOf(' function render(){');
+  const imeIdx=appSrc.indexOf(' // IME(',renderIdx);
+  assert(renderIdx>0&&imeIdx>renderIdx,'located render() in app.js');
+  const renderSrc=appSrc.slice(renderIdx,imeIdx);
+  let loadedChat=false,resolveLoad;
+  const navState={snapshot:{capabilities:{bots:true}},cached:false,connection:{phase:'ready',message:'Connected'},preferences:{},ui:{},sessions:new Map(),groups:new Map()};
+  const dummyEl=()=>{const n={className:'',hidden:false,children:[],dataset:{},style:{},attrs:{},classList:{add(){},toggle(){},remove(){},contains:()=>false},setAttribute(k,v){this.attrs[k]=v;},getAttribute(k){return this.attrs[k];},append(...xs){this.children.push(...xs);},prepend(...xs){this.children.unshift(...xs);},replaceChildren(...xs){this.children=[...xs];},querySelector:()=>null,querySelectorAll:()=>[],addEventListener(){}};return n;};
+  let botsMounted=0;
+  const rBox={
+   M:{screens:{bots:()=>{botsMounted++;return {};},home:()=>({})}},
+   state:navState,endpoint:{profiles:()=>[{id:'h1',active:true}]},transport:{ready:true},hostGeneration:1,activeRouteScreen:'home',routeKey:undefined,screen:null,abort:null,tabletShell:null,tabletList:null,tabletAbort:null,tabletContext:null,
+   location:{hash:'#/bots/b1/item/it-9',pathname:'/',search:''},document:{activeElement:null,body:{dataset:{}},title:'',hidden:false},
+   root:dummyEl(),banner:dummyEl(),el:dummyEl,button:dummyEl,icon:dummyEl,header:dummyEl,dot:dummyEl,rollup:()=>{},groupRoute:()=>'/',linkRow:dummyEl,sheet:()=>{},closeSheet:()=>{},longPress:()=>{},savePreferences:()=>{},rememberSession:()=>{},resumeLastSession:()=>{},scanQr:()=>{},pasteLink:()=>{},newWorkspace:()=>{},sessionKey:()=>'',selectHost:()=>{},forgetHost:()=>{},renameHost:()=>{},hostRoute:()=>'/host/h1',getConnections:()=>[],openRecent:()=>{},reconnectHost:()=>{},toast:()=>{},error:()=>{},act:fn=>fn(),go:()=>{},setRoute:()=>{},back:()=>{},backTo:()=>{},t:s=>s,install:{},creating:()=>null,AbortController,Map,Set,Array,Promise,
+   parseRoute:()=>({screen:'bots',botId:'b1',itemUid:'it-9',subpage:'b1/item/it-9'}),
+   neededScripts:()=>loadedChat?[]:['screens/chat.js'],
+   loadScreen:()=>new Promise(r=>{resolveLoad=()=>{loadedChat=true;r();};}),
+  };
+  vm.createContext(rBox);
+  vm.runInContext(renderSrc+'\nglobalThis.render=render;',rBox);
+  rBox.render();
+  assert.equal(botsMounted,0,'first cold render defers while chat.js loads');
+  assert.equal(navState.ui.botPendingTab,undefined,'botPendingTab not prematurely consumed on fallback');
+  resolveLoad();
+  await Promise.resolve();await Promise.resolve();
+  assert.equal(botsMounted,1,'second render mounts bots after lazy script resolves');
+  assert.equal(navState.ui.botPendingTab,'work','cold-launch deferred render still triggers botPendingTab=work');
+
+  // 1b. bots.js #/bots/b1/chat/42 selects secondary session 42 (not Home 10) even when cache initially only has Home!
+  const mountedSids=[];
+  const botObj={id:'b1',name:'Alpha',emoji:'🤖',agent_id:'claude',paused:false,schedules:[],look_around:{enabled:false},memory_tidy:{enabled:false}};
+  const fChat=fixture('bots',{
+   route:{botId:'b1',sessionId:42},
+   state:{connection:{phase:'ready'},snapshot:{capabilities:{bots:true,bots_bundle:true},sessions:[]},sessions:new Map(),chatCache:new Map()},
+   rpc:async req=>{
+    if(req.action==='bots.workspace')return {bot:botObj,bots:[botObj],items:[],statuses:[],suggestions:[],requests:[],sessions:[{session_id:10,bot_id:'b1',pid:10,live:true,kind:'home',label:'Home'},{session_id:42,bot_id:'b1',pid:42,live:true,kind:'chat',label:'Deploy'}],etag:'e-dl'};
+    return {};
+   }
+  });
+  fChat.M.chat={mount:(node,opts)=>{mountedSids.push(opts.sessionId);node.append(fChat.ctx.el('div','c','chat-view'));return {setVisible(){},update(){},setQuestion(){},unmount(){}};}};
+  await fChat.flush();
+  assert.equal(mountedSids.at(-1),42,'#/bots/b1/chat/42 selects secondary session 42 instead of Home 10');
+  fChat.abort.abort();
+
+  // 1c. bots.js #/bots/b1/item/it-9 opens Items drawer directly, expands it-9, and scrolls to it!
+  let scrolledItem=0;
+  const fItem=fixture('bots',{
+   route:{botId:'b1',itemUid:'it-9'},
+   state:{connection:{phase:'ready'},snapshot:{capabilities:{bots:true,bots_bundle:true},sessions:[]},sessions:new Map(),chatCache:new Map(),ui:{}},
+   rpc:async req=>{
+    if(req.action==='bots.workspace')return {bot:botObj,bots:[botObj],items:[{uid:'it-1',owner_bot_id:'b1',status:'working',title:'First'},{uid:'it-9',owner_bot_id:'b1',status:'working',title:'Target Item'}],statuses:[],suggestions:[],requests:[],sessions:[],etag:'e-it'};
+    return {};
+   }
+  });
+  const origEl=fItem.ctx.el;
+  fItem.ctx.el=(...a)=>{const n=origEl(...a);n.scrollIntoView=()=>{if(n.dataset?.item==='it-9')scrolledItem++;};return n;};
+  fItem.view.update();
+  await fItem.flush();
+  assert(fItem.sheets.length>0,'#/bots/b1/item/it-9 opens Items drawer automatically');
+  const panelBody=fItem.ctx.el('div');
+  fItem.sheets.at(-1)[3](panelBody,new AbortController().signal);
+  await fItem.flush();
+  const targetCard=panelBody.descendants().find(n=>n.dataset?.item==='it-9');
+  assert(targetCard,'target item card rendered in drawer');
+  assert(targetCard.className.includes('is-expanded'),'deep-linked item is expanded');
+  assert(scrolledItem>=1,'deep-linked item scrolled into view');
+  fItem.abort.abort();
+
+  // 1d. Multi-host #/bots/b2/chat/77 switches from active Host A to owning Host B!
+  const activatedHosts=[];
+  const fMulti=fixture('bots',{
+   route:{botId:'b2',sessionId:77},
+   state:{connection:{phase:'ready'},snapshot:{capabilities:{bots:true,bots_bundle:true},sessions:[]},sessions:new Map(),chatCache:new Map()},
+   rpc:async req=>{
+    if(req.action==='bots.workspace')return {bot:null,bots:[],items:[],statuses:[],suggestions:[],requests:[],sessions:[]};
+    if(req.action==='bots.list')return {bots:[]};
+    return {};
+   },
+  });
+  fMulti.ctx.activateHost=id=>activatedHosts.push(id);
+  fMulti.ctx.rpcForHost=async(hid,req)=>{
+   if(hid==='host-b'&&req.action==='bots.list')return {bots:[{id:'b2',name:'Beta',agent_id:'claude'}]};
+   return {};
+  };
+  fMulti.ctx.connections=[
+   {id:'host-a',name:'Host A',active:true,connection:{phase:'ready'},snapshot:{capabilities:{bots:true,bots_bundle:true},sessions:[]},cached:false},
+   {id:'host-b',name:'Host B',active:false,connection:{phase:'ready'},snapshot:{capabilities:{bots:true,bots_bundle:true},sessions:[]},cached:false},
+  ];
+  fMulti.view.update();
+  await fMulti.flush();
+  assert.deepEqual(activatedHosts,['host-b'],'switches to owning host when bot is missing on active host');
+  assert.equal(fMulti.routes.at(-1),'/host/host-b/bots/b2/chat/77','redirects to owning host while preserving /chat/<sid>');
+  fMulti.abort.abort();
+
+  // 1e. Multi-host cold-boot #/session/99 waits for connecting Host B instead of failing Session not found.
+  const snapLine=appSrc.split('\n').slice(169,173).join('\n');
+  const rxLine=appSrc.split('\n').find(l=>l.includes('function receiveEntry()'));
+  const went=[],errs=[],actLog=[];
+  const entryA={id:'hA',transport:{},snapshot:{sessions:[]},cached:false,connection:{phase:'ready'}};
+  const entryB={id:'hB',transport:{},snapshot:null,cached:true,connection:{phase:'connecting'}};
+  const sBox={
+   deepLink:'99',parameters:{size:0,delete(){}},location:{pathname:'/',hash:'#/session/99'},history:{replaceState(){}},
+   activeView:{id:'hA'},transport:entryA.transport,entryDrawPending:false,document:{hidden:false},
+   requestAnimationFrame:fn=>fn(),
+   pool:{entries:()=>[entryA,entryB]},
+   state:{snapshot:null,cached:false,sessions:new Map(),groups:new Map(),connection:{phase:'ready'}},
+   endpoint:{describeHost(){},profiles:()=>[{id:'hA',name:'A'},{id:'hB',name:'B'}]},
+   group(d){sBox.state.snapshot=d;sBox.state.sessions=new Map((d.sessions||[]).map(s=>[s.id,{...s,groupKey:s.worktree_key}]));sBox.state.groups=new Map((d.sessions||[]).map(s=>[s.worktree_key,{key:s.worktree_key,sessions:[s]}]));},
+   activateEntrySilent(e){actLog.push(e.id);sBox.activeView={id:e.id};sBox.transport=e.transport;sBox.group(e.snapshot);},
+   groupRoute:(g,id)=>`/host/${sBox.activeView.id}/group/${g.key}/s/${id}`,
+   go:p=>went.push(p),error:e=>errs.push(e.message),showConnection(){},update(){},render(){},
+   root:{querySelector:()=>null},pendingRecent:null,Number,Error,
+  };
+  vm.createContext(sBox);
+  vm.runInContext(snapLine+'\n'+rxLine+'\nglobalThis.snapshot=snapshot;globalThis.receiveEntry=receiveEntry;',sBox);
+  sBox.snapshot({sessions:[]},false);
+  assert.equal(errs.length,0,'does not error Session not found while Host B is still connecting');
+  assert.equal(sBox.deepLink,'99','preserves deepLink while Host B is connecting');
+  entryB.cached=false;entryB.connection={phase:'ready'};entryB.snapshot={sessions:[{id:99,state:'Waiting',worktree_key:'wt-b'}]};
+  sBox.receiveEntry();
+  assert.deepEqual(actLog,['hB'],'switches to Host B when session 99 arrives');
+  assert.equal(went.at(-1),'/host/hB/group/wt-b/s/99','navigates directly to Host B session 99');
+
+  // 1f. Single-host /?session=<id> on first receiveEntry() MUST apply snapshot + showConnection (not hang on Connecting…).
+  {
+   const makeBox=(entries,activeId,initialDeepLink,initialState={})=>{
+    const went=[],errs=[],actLog=[],conns=[],replaced=[];
+    const params=new URLSearchParams(initialDeepLink?`session=${initialDeepLink}`:'');
+    const active=entries.find(e=>e.id===activeId)||entries[0];
+    const box={
+     deepLink:initialDeepLink,parameters:params,location:{pathname:'/',hash:''},
+     history:{replaceState(_s,_t,u){replaced.push(u);}},
+     activeView:{id:active.id},transport:active.transport,entryDrawPending:false,document:{hidden:false},
+     requestAnimationFrame:fn=>fn(),
+     pool:{entries:()=>entries},
+     state:{snapshot:null,cached:false,sessions:new Map(),groups:new Map(),connection:{phase:'connecting',message:'Connecting…'},...initialState},
+     endpoint:{describeHost(){},profiles:()=>entries.map(e=>({id:e.id,name:e.id}))},
+     group(d){box.state.snapshot=d;box.state.sessions=new Map((d.sessions||[]).map(s=>[s.id,{...s,groupKey:s.worktree_key}]));box.state.groups=new Map((d.sessions||[]).map(s=>[s.worktree_key,{key:s.worktree_key,sessions:[s]}]));},
+     // Mirrors app.js activateEntrySilent(entry) early return when entry is already active.
+     activateEntrySilent(e){if(!e||e.transport===box.transport&&box.activeView?.id===e.id)return;actLog.push(e.id);box.activeView={id:e.id};box.transport=e.transport;box.state.connection=e.connection;box.state.cached=e.cached;if(e.snapshot)box.group(e.snapshot);},
+     groupRoute:(g,id)=>`/host/${box.activeView.id}/group/${g.key}/s/${id}`,
+     go:p=>went.push(p),error:e=>errs.push(e.message),
+     showConnection(c){box.state.connection=c;conns.push(c.phase);},
+     M:{},update(){},render(){},root:{querySelector:()=>null},pendingRecent:null,Number,Error,
+    };
+    vm.createContext(box);
+    vm.runInContext(snapLine+'\n'+rxLine+'\nglobalThis.snapshot=snapshot;globalThis.receiveEntry=receiveEntry;',box);
+    return {box,went,errs,actLog,conns,replaced,params};
+   };
+
+   // Cold single-host /?session=42: hit IS active host -> activateEntrySilent is a no-op, yet snapshot & showConnection MUST run!
+   const liveSnap={sessions:[{id:42,state:'Waiting',worktree_key:'wt-local'}]};
+   const eSingle={id:'local',transport:{},snapshot:liveSnap,cached:false,connection:{phase:'ready',message:'Connected'}};
+   const single=makeBox([eSingle],'local','42');
+   single.box.receiveEntry();
+   assert.equal(single.box.state.snapshot,liveSnap,'single-host /?session=<id> applies initial live snapshot');
+   assert.equal(single.box.state.sessions.has(42),true,'single-host /?session=<id> populates state.sessions');
+   assert.equal(single.box.state.connection.phase,'ready','single-host /?session=<id> runs showConnection -> ready');
+   assert.equal(single.box.deepLink,null,'single-host /?session=<id> clears deepLink');
+   assert.equal(single.params.get('session'),null,'single-host /?session=<id> removes ?session query param');
+   assert.equal(single.went.at(-1),'/host/local/group/wt-local/s/42','single-host /?session=<id> navigates to session');
+   assert.equal(single.errs.length,0,'single-host /?session=<id> reports no error');
+
+   // Single-host /?session=42 transitioning cached -> live: cached frame waits, live frame clears cached & navigates!
+   const cachedSnap={sessions:[{id:42,state:'Waiting',worktree_key:'wt-local'}]};
+   const eCached={id:'local',transport:{},snapshot:cachedSnap,cached:true,connection:{phase:'connecting',message:'Connecting…'}};
+   const cachedFlow=makeBox([eCached],'local','42',{snapshot:cachedSnap,cached:true});
+   cachedFlow.box.receiveEntry();
+   assert.equal(cachedFlow.box.deepLink,'42','cached snapshot does not prematurely consume deepLink');
+   assert.equal(cachedFlow.went.length,0,'cached snapshot does not navigate prematurely');
+   eCached.snapshot=liveSnap;eCached.cached=false;eCached.connection={phase:'ready',message:'Connected'};
+   cachedFlow.box.receiveEntry();
+   assert.equal(cachedFlow.box.state.cached,false,'live snapshot clears state.cached');
+   assert.equal(cachedFlow.box.state.connection.phase,'ready','live snapshot transitions connection to ready');
+   assert.equal(cachedFlow.went.at(-1),'/host/local/group/wt-local/s/42','navigates after live snapshot arrives');
+
+   // Multi-host /?session=99: active Host A lacks 99, Host B arrives with 99 -> switches host, calls showConnection, navigates!
+   const snapA={sessions:[{id:1,state:'Working',worktree_key:'wt-a'}]};
+   const snapB={sessions:[{id:99,state:'Waiting',worktree_key:'wt-b'}]};
+   const eA={id:'hA',transport:{},snapshot:snapA,cached:false,connection:{phase:'ready',message:'Connected'}};
+   const eB={id:'hB',transport:{},snapshot:snapB,cached:false,connection:{phase:'ready',message:'Connected'}};
+   const multi=makeBox([eA,eB],'hA','99',{snapshot:snapA});
+   multi.box.receiveEntry();
+   assert.deepEqual(multi.actLog,['hB'],'multi-host /?session=99 switches from active Host A to Host B');
+   assert.equal(multi.box.state.connection.phase,'ready','multi-host switch calls showConnection on Host B');
+   assert.equal(multi.conns.at(-1),'ready','multi-host switch logs Host B ready connection');
+   assert.equal(multi.params.get('session'),null,'multi-host switch strips ?session query param');
+   assert.equal(multi.went.at(-1),'/host/hB/group/wt-b/s/99','multi-host switch navigates to Host B session');
+
+   // Multi-host equal numeric session ID: active Host A is preferred over earlier Host B in entries list!
+   const sameA={id:'hA',transport:{},snapshot:{sessions:[{id:7,state:'Waiting',worktree_key:'wt-a'}]},cached:false,connection:{phase:'ready',message:'Connected'}};
+   const sameB={id:'hB',transport:{},snapshot:{sessions:[{id:7,state:'Waiting',worktree_key:'wt-b'}]},cached:false,connection:{phase:'ready',message:'Connected'}};
+   const sameId=makeBox([sameB,sameA],'hA','7');
+   sameId.box.receiveEntry();
+   assert.deepEqual(sameId.actLog,[],'active host with matching session ID stays active without hijacking to Host B');
+   assert.equal(sameId.box.state.connection.phase,'ready','active host connection reaches ready');
+   assert.equal(sameId.went.at(-1),'/host/hA/group/wt-a/s/7','navigates on active host');
+
+   // Not-found branch when active host fails (blocked/error) MUST still call showConnection(entry.connection)!
+   const eErr={id:'local',transport:{},snapshot:null,cached:false,connection:{phase:'error',blocked:true,message:'Pairing required'}};
+   const failed=makeBox([eErr],'local','999');
+   failed.box.receiveEntry();
+   assert.equal(failed.box.state.connection.phase,'error','not-found branch never skips showConnection for active host');
+   assert.equal(failed.box.state.connection.blocked,true,'blocked connection status propagates to state.connection');
+   assert.equal(failed.box.deepLink,null,'not-found branch clears deepLink');
+   assert.equal(failed.errs.at(-1),'Session not found','not-found branch surfaces Session not found error');
+   assert.equal(failed.went.at(-1),'/projects','not-found branch redirects to /projects');
+  }
+ }
+
+ // 2. Bug #4 & #10: Multi-host VAPID ping-pong prevention, swReady timeout, disableHost endpoint omission & extras cleanup, settings loadPushCfg & 410 sync.
+ {
+  const pushStart=appSrc.indexOf(' const notifyBaselines=new Map()');
+  const pushEnd=appSrc.indexOf('\n const extractNotifyState=',pushStart);
+  const pushBlock=appSrc.slice(pushStart,pushEnd);
+  const mkKey=(f,fill,len)=>{const b=new Uint8Array(len).fill(fill);b[0]=f;return b;};
+  const b64u=bytes=>Buffer.from(bytes).toString('base64url');
+  const v1=mkKey(4,0x11,65),v1k=b64u(v1),v2=mkKey(4,0x22,65),v2k=b64u(v2),p256=mkKey(4,0x33,65),authB=new Uint8Array(16).fill(0x44);
+  const mkSub=(ep,k)=>{let unsub=0;return {endpoint:ep,options:{applicationServerKey:k.buffer.slice(0)},getKey:n=>n==='p256dh'?p256.buffer.slice(0):n==='auth'?authB.buffer.slice(0):null,toJSON:()=>({endpoint:ep,keys:{p256dh:b64u(p256),auth:b64u(authB)}}),async unsubscribe(){unsub++;return true;},get unsubbed(){return unsub;}};};
+  let curSub=null;
+  const pm={async getSubscription(){return curSub;},async subscribe(o){curSub=mkSub('https://push.test/'+o.applicationServerKey[1],o.applicationServerKey);return curSub;}};
+  const lsMap=new Map();
+  const box={M:{},state:{preferences:{notifications:{enabled:true}},ui:{}},Notification:{permission:'granted'},navigator:{serviceWorker:{ready:Promise.resolve({pushManager:pm})}},document:{hidden:false},localStorage:{getItem:k=>lsMap.get(k)??null,setItem:(k,v)=>lsMap.set(k,String(v)),removeItem:k=>lsMap.delete(k)},location:{hash:'#/'},go(){},render(){},atob,btoa,Uint8Array,Map,Object,JSON,Error,Promise,Boolean,String,URL,setTimeout,clearTimeout};
+  vm.createContext(box);vm.runInContext(pushBlock,box);
+  const P=box.M.push;
+  const rpcFor=(vk,calls)=>async req=>{calls.push(req);if(req.action==='push.config')return {ok:true,supported:true,vapid_public_key:vk,subscribed:false,prefs:{}};if(req.action==='push.subscribe')return {ok:true,subscribed:true,prefs:req.prefs};return {ok:true};};
+  const c1=[],c2=[];
+  // Concurrent syncHost on h1 and h2 with distinct VAPID keys must NOT ping-pong unsubscribe h1's subscription!
+  const [r1,r2]=await Promise.all([P.syncHost('h1',rpcFor(v1k,c1),{web_push:true}),P.syncHost('h2',rpcFor(v2k,c2),{web_push:true})]);
+  assert.equal(r1,true,'owner host h1 subscribes');
+  assert.equal(r2,false,'secondary host h2 does not hijack browser push slot');
+  assert.equal(curSub.unsubbed,0,'h2 syncHost NEVER calls unsubscribe() on h1 active subscription');
+  assert.equal(P.owner(),'h1','h1 stays designated push owner');
+  // disableHost omits endpoint and clears extras host state too.
+  P.setSubscribed('h2',true,'https://push.test/old',false);
+  const exCalls=[];
+  await P.disableHost('h1',async r=>c1.push(r),[{id:'h2',rpc:async r=>exCalls.push(r)}]);
+  assert.equal(c1.at(-1).action,'push.unsubscribe');
+  assert.equal(c1.at(-1).endpoint,undefined,'disableHost omits endpoint on primary host');
+  assert.equal(exCalls[0].action,'push.unsubscribe');
+  assert.equal(exCalls[0].endpoint,undefined,'disableHost omits endpoint on extras host');
+  assert.equal(P.isSubscribed('h2'),false,'disableHost marks extras host unsubscribed');
+
+  // swReady never hangs forever when serviceWorker.ready is pending!
+  const hangBox={M:{},state:{preferences:{}},navigator:{serviceWorker:{ready:new Promise(()=>{})}},document:{hidden:false},localStorage:{getItem:()=>null,setItem(){},removeItem(){}},location:{hash:'#/'},go(){},render(){},atob,btoa,Uint8Array,Map,Object,JSON,Error,Promise,Boolean,String,URL,setTimeout,clearTimeout};
+  vm.createContext(hangBox);vm.runInContext(pushBlock,hangBox);
+  assert.equal(await hangBox.M.push.swReady(30),null,'swReady times out cleanly instead of hanging forever');
+  const unregBox={M:{},state:{preferences:{}},navigator:{serviceWorker:{ready:new Promise(()=>{}),getRegistration:async()=>undefined,controller:null}},document:{hidden:false},localStorage:{getItem:()=>null,setItem(){},removeItem(){}},location:{hash:'#/'},go(){},render(){},atob,btoa,Uint8Array,Map,Object,JSON,Error,Promise,Boolean,String,URL,setTimeout,clearTimeout};
+  vm.createContext(unregBox);vm.runInContext(pushBlock,unregBox);
+  assert.equal(await unregBox.M.push.swReady(5000),null,'swReady returns null immediately when no SW is registered');
+
+  // Settings loadPushCfg does not force st.synced=true, and push.test HTTP 410 flips subscribed=false!
+  curSub=mkSub('https://push.test/rotated',v1);
+  const sBox={M:{},state:{preferences:{notifications:{enabled:true}},ui:{}},Notification:{permission:'granted'},navigator:{serviceWorker:{ready:Promise.resolve({pushManager:pm})}},document:{hidden:false},localStorage:{getItem:()=>null,setItem(){},removeItem(){}},location:{hash:'#/'},go(){},render(){},atob,btoa,Uint8Array,Map,Object,JSON,Error,Promise,Boolean,String,URL,setTimeout,clearTimeout};
+  vm.createContext(sBox);vm.runInContext(pushBlock,sBox);
+  const sCalls=[];
+  const fSet=fixture('settings',{
+   route:{subpage:null},
+   globals:{Notification:{permission:'granted'},navigator:{userAgent:'Mozilla/5.0',serviceWorker:{ready:Promise.resolve({pushManager:pm})}},KrillMobile:{push:sBox.M.push,terminal:{fontScales:[1],keys:[]},install:{offer:null}}},
+   rpc:async req=>{
+    sCalls.push(req);
+    if(req.action==='push.config')return {ok:true,supported:true,vapid_public_key:v1k,subscribed:true,endpoint_host:'push.test',prefs:{}};
+    if(req.action==='push.subscribe')return {ok:true,subscribed:true,endpoint_host:'push.test',prefs:req.prefs};
+    if(req.action==='push.test')return {ok:false,delivered:0,failed:1,status_code:410,error:'Subscription expired'};
+    return {ok:true};
+   }
+  });
+  fSet.ctx.connections=[{id:'pc1',name:'Mac',active:true,connection:{phase:'ready'},snapshot:{capabilities:{web_push:true},sessions:[]}}];
+  fSet.ctx.rpcForHost=(_h,r)=>fSet.ctx.rpc(r);
+  fSet.view.update();await fSet.flush();
+  // Because loadPushCfg passed synced=false, syncHost MUST still run and re-register rotated endpoint!
+  assert.equal(await sBox.M.push.syncHost('pc1',r=>fSet.ctx.rpc(r),{web_push:true}),true,'syncHost still runs after loadPushCfg');
+  assert(sCalls.some(c=>c.action==='push.subscribe'),'loadPushCfg does not block syncHost recovery');
+  // Trigger push.test returning 410 -> flips subscribed=false and reveals Subscribe button while keeping error message!
+  await fSet.find('.notify-test-btn').action();await fSet.flush();
+  assert.equal(sBox.M.push.isSubscribed('pc1'),false,'push.test 410 marks host unsubscribed in M.push');
+  assert.equal(fSet.find('.notify-test-status').hidden,false,'410 error status stays visible');
+  assert(fSet.root.textContent.includes('Not subscribed'),'410 updates status copy to Not subscribed');
+  fSet.abort.abort();
+ }
+
+ // 3. Bug #5: client.js isRead includes bots.chat.state, push.config, plugins.list; LONG_RPC_ACTIONS includes bots.chat.{restart,takeover_terminal,switch_agent,clear}.
+ {
+  const isReadStart=clientSrc.indexOf('isRead = (request) =>');
+  const longStart=clientSrc.indexOf('LONG_RPC_ACTIONS = new Set([');
+  const extraStart=clientSrc.indexOf('EXTRA_LONG_RPC_ACTIONS = new Set([');
+  const isReadBlock=clientSrc.slice(isReadStart,longStart);
+  const longBlock=clientSrc.slice(longStart,extraStart);
+  for(const act of ['bots.chat.state','push.config','plugins.list'])assert(isReadBlock.includes(`"${act}"`),`client.js isRead missing ${act}`);
+  for(const act of ['bots.chat.restart','bots.chat.takeover_terminal','bots.chat.switch_agent','bots.chat.clear'])assert(longBlock.includes(`"${act}"`),`client.js LONG_RPC_ACTIONS missing ${act}`);
+ }
+
+ // 4. Bug #7: Offline outbox flush preserves session_id for secondary AtRest/Structured bot chats instead of routing to Home!
+ {
+  const flushLine=appSrc.split('\n').find(l=>l.includes('async function flushOutboxEntry('));
+  assert(flushLine,'located flushOutboxEntry in app.js');
+  const sent=[],items=[{id:'ob1',kind:'chat_prompt',botId:'b1',sessionId:42,text:'secondary follow-up',status:'queued'}];
+  const obBox={
+   outboxFlushing:new Set(),
+   viewKey:(h,d)=>JSON.stringify([h,d]),
+   isOutboxSessionModelPending:()=>false,
+   M:{outbox:{nextReady:()=>items[0]||null,update(){},remove:id=>{const i=items.findIndex(x=>x.id===id);if(i>=0)items.splice(i,1);}}},
+   Number,String,
+  };
+  vm.createContext(obBox);
+  vm.runInContext(flushLine+'\nglobalThis.flushOutboxEntry=flushOutboxEntry;',obBox);
+  await obBox.flushOutboxEntry({id:'h1',cached:false,connection:{phase:'ready'},endpoint:{credentials:{device_id:'d1'}},snapshot:{sessions:[]},transport:{rpc:async r=>{sent.push(r);return {ok:true};}}});
+  assert.equal(sent.length,1);
+  assert.deepEqual(JSON.parse(JSON.stringify(sent[0])),{action:'bots.chat.open',bot_id:'b1',session_id:42,prompt:'secondary follow-up'},'offline outbox preserves secondary session_id');
+ }
+
+ // 5. Bug #8: savePrefetchedChatToDb stores {start, next} objects (never array tuples), uses prevOff, and never merges pre-clear items!
+ {
+  const fnStart=botsSrc.indexOf('function savePrefetchedChatToDb(');
+  const fnEnd=botsSrc.indexOf('function scheduleBotsPrefetch(',fnStart);
+  assert(fnStart>0&&fnEnd>fnStart,'located savePrefetchedChatToDb in bots.js');
+  const store=new Map();
+  const dbBox={
+   M:{localDb:{get:(_h,_s,_k,id)=>store.get(id)||null,set:(_h,_s,_k,id,v)=>store.set(id,v)}},
+   Array,Set,Map,Date,Number,JSON,
+  };
+  vm.createContext(dbBox);
+  vm.runInContext(botsSrc.slice(fnStart,fnEnd)+'\nglobalThis.save=savePrefetchedChatToDb;',dbBox);
+  const bucket={hostId:'h1',scope:'sc1',persistable:true};
+  const ctx={getConnections:()=>[{id:'h1',active:true}],state:{chatCache:new Map()}};
+  dbBox.save(ctx,bucket,55,{bound:true,generation:'g1',cleared_at_ms:100,page_start:0,next_offset:50,items:[{id:'0:0',kind:'assistant',text:'before clear'}]},0);
+  const first=store.get('55');
+  assert.deepEqual(JSON.parse(JSON.stringify(first.pages)),[{start:0,next:50}],'prefetch stores {start,next} objects, not tuples');
+  // Incremental prefetch without page_start uses reqOffset=50!
+  dbBox.save(ctx,bucket,55,{bound:true,generation:'g1',cleared_at_ms:100,next_offset:90,items:[{id:'50:0',kind:'assistant',text:'more'}]},50);
+  assert.deepEqual(JSON.parse(JSON.stringify(store.get('55').pages)),[{start:0,next:50},{start:50,next:90}],'incremental prefetch uses reqOffset');
+  // Cross-client clear (cleared_at_ms increased) must NOT merge pre-clear prev.items or prev.pages!
+  dbBox.save(ctx,bucket,55,{bound:true,generation:'g1',cleared_at_ms:200,next_offset:10,items:[{id:'0:0',kind:'assistant',text:'after clear'}]},90);
+  const after=store.get('55');
+  assert.deepEqual(after.items.map(i=>i.text),['after clear'],'prefetch after clear never resurrects pre-clear messages');
+  assert.deepEqual(JSON.parse(JSON.stringify(after.pages)),[{start:0,next:10}],'prefetch after clear resets pages chain');
+ }
+
+ // 6. Bug #11: openImageViewer double-click/double-tap zooms to 200% and STAYS zoomed (no duplicate dblclick toggle!).
+ {
+  const startIdx=appSrc.indexOf(' const stripFileUri=');
+  const endIdx=appSrc.indexOf(' async function readQr(');
+  const viewerBlock=appSrc.slice(startIdx,endIdx);
+  const mkEl=(tag,text='',cls='')=>{
+   const ev=new EventTarget();
+   return Object.assign(ev,{tagName:String(tag).toUpperCase(),children:[],parentElement:null,attrs:{},style:{},className:cls,_text:text===undefined?'':String(text),hidden:false,disabled:false,open:false,value:0,max:1,naturalWidth:640,naturalHeight:480,offsetWidth:320,offsetHeight:240,clientWidth:320,clientHeight:240,isConnected:true,
+    classList:{toggle(){}},append(...xs){for(const x of xs){x.parentElement=this;this.children.push(x);}},remove(){},setAttribute(k,v){this.attrs[k]=String(v);},getAttribute(k){return this.attrs[k]??null;},removeAttribute(k){delete this.attrs[k];},closest(){return null;},showModal(){this.open=true;},close(){this.open=false;},focus(){},descendants(){return this.children.flatMap(c=>[c,...c.descendants()]);},
+   });
+  };
+  const body=mkEl('body'),appRoot=mkEl('div');appRoot.id='mobile-app';body.append(appRoot);
+  const sb={M:{},document:{body,activeElement:null,getElementById:id=>id==='mobile-app'?appRoot:null},state:{cached:false},transport:null,pool:null,imageViewer:null,el:mkEl,button:(l,fn,c='')=>Object.assign(mkEl('button',l,c),{action:fn}),t:s=>s,toast(){},URL:{createObjectURL:()=>'blob:1',revokeObjectURL(){}},Blob:class{constructor(){this.size=3;this.type='image/png';}},File:class{},Uint8Array,atob:s=>s,navigator:{},setTimeout,clearTimeout,Event};
+  vm.createContext(sb);vm.runInContext(viewerBlock,sb);
+  const close=sb.M.openImageViewer({blob:new sb.Blob(),name:'pic.png'});
+  const dlg=appRoot.descendants().find(n=>n.tagName==='DIALOG'),img=dlg.descendants().find(n=>n.tagName==='IMG'),st=dlg.descendants().find(n=>n.className==='iv-stage'),zl=dlg.descendants().find(n=>n.className==='iv-zl');
+  img.onload();
+  assert.equal(zl.textContent,'Fit');
+  const fire=(type,ts)=>{const e=new Event(type,{bubbles:true});Object.defineProperty(e,'target',{value:img});Object.defineProperty(e,'timeStamp',{value:ts});Object.assign(e,{pointerId:1,clientX:100,clientY:100});st.dispatchEvent(e);};
+  fire('pointerdown',100);fire('pointerup',120);
+  fire('pointerdown',180);fire('pointerup',200);
+  fire('dblclick',205);
+  assert.equal(zl.textContent,'200%','double-click/tap stays zoomed at 200% instead of bouncing back to Fit');
+  close();
+ }
+
+ // 7. Bug #13: finalizeTakeover removes _synthetic session before refreshHost, and navigateToTerm refuses stale _synthetic groupKey!
+ {
+  const botObj={id:'b-syn',name:'Synth Bot',emoji:'🤖',agent_id:'claude',paused:false,schedules:[],look_around:{enabled:false},memory_tidy:{enabled:false}};
+  const sessObj={session_id:888,bot_id:'b-syn',pid:0,live:false,working:false,kind:'home',label:'Home',engine_mode:'structured',lifecycle:'at_rest'};
+  let refreshCount=0;
+  const fSyn=fixture('bots',{
+   route:{botId:'b-syn'},
+   state:{connection:{phase:'ready'},snapshot:{capabilities:{bots:true,bots_bundle:true,bots_structured:true},truncated:false,sessions:[]},sessions:new Map(),chatCache:new Map()},
+   refresh:async()=>{refreshCount++;throw Error('transient snapshot error');},
+   rpc:async req=>{
+    if(req.action==='bots.workspace')return {bot:botObj,bots:[botObj],items:[],statuses:[],suggestions:[],requests:[],sessions:[sessObj],etag:'e-syn'};
+    if(req.action==='bots.chat.takeover_terminal')return {ok:true,session_id:888,pid:9002};
+    return {};
+   }
+  });
+  let mounted=null;
+  fSyn.M.chat={mount:(node,opts)=>{mounted=opts;node.append(fSyn.ctx.el('div','c','chat-view'));return {setVisible(){},update(){},setQuestion(){},unmount(){}};}};
+  await fSyn.flush();
+  assert.equal(fSyn.state.sessions.get(888)?._synthetic,true,'at-rest session starts with synthetic entry');
+  await mounted.onSwitchTerm();
+  await fSyn.flush();
+  assert(refreshCount>=2,'finalizeTakeover + navigateToTerm retry refreshHost after clearing synthetic session');
+  assert(!fSyn.routes.some(r=>String(r).includes('bot%3Ab-syn')||String(r).includes('bot:b-syn')),'never navigates to synthetic bot:<id> groupKey when refreshHost fails');
+  assert.equal(fSyn.routes.at(-1),'/projects','falls back cleanly to /projects instead of broken synthetic groupKey');
+  fSyn.abort.abort();
+ }
+
+ // 8. Bug C5: Mobile Group Chat 2s silent loadGroup poll merges new messages onto loaded earlier prefix and preserves scrolled-up position!
+ {
+  const mkMsg=(i)=>({message_id:'gm-'+i,sender_id:'b1',sender_name:'Alpha',body:'Group msg '+i,created_at_ms:1000+i,in_progress:i===120});
+  const latest60=Array.from({length:60},(_,i)=>mkMsg(61+i));
+  const older60=Array.from({length:60},(_,i)=>mkMsg(1+i));
+  const nextLatest60=[...latest60.slice(1),{message_id:'gm-121',sender_id:'b1',sender_name:'Alpha',body:'Group msg 121',created_at_ms:1121,in_progress:false}];
+  let pollPhase=0,holdEarlier=null;
+  const grpMeta={id:'g-scroll',name:'Ops Room',bot_ids:['b1'],reply_mode:'mentions'};
+  const fGrp=fixture('bots',{
+   route:{groupId:'g-scroll'},
+   state:{connection:{phase:'ready'},snapshot:{capabilities:{bots:true,bots_bundle:true},sessions:[]},sessions:new Map(),chatCache:new Map()},
+   rpc:async req=>{
+    if(req.action==='bots.hub')return {bots:[{id:'b1',name:'Alpha',agent_id:'claude',paused:false}],items:[],requests:[],statuses:[],groups:[grpMeta],sessions:[],etag:'e-g'};
+    if(req.action==='bots.groups.read'){
+     if(req.before_message_id){
+      if(holdEarlier)return new Promise(r=>{holdEarlier=r;});
+      return {group:{group:grpMeta,active_thread_id:'t1',threads:[{thread_id:'t1'}],messages:older60,has_earlier:false,active_run:true}};
+     }
+     const msgs=pollPhase===0?latest60:nextLatest60;
+     return {group:{group:grpMeta,active_thread_id:'t1',threads:[{thread_id:'t1'}],messages:msgs,has_earlier:true,active_run:pollPhase===0}};
+    }
+    return {};
+   }
+  });
+  await fGrp.flush();
+  const msgBox=fGrp.find('.bot-group-messages');
+  assert(msgBox,'C5 setup: group message box rendered');
+  assert.equal(msgBox.children.length,60,'C5 setup: initial 60 messages loaded');
+  // Load earlier 60 messages -> total 120 messages (gm-1..gm-120), has_earlier=false.
+  const earlierBtn=fGrp.all().find(n=>n.tagName==='BUTTON'&&/earlier/i.test(n.textContent||''));
+  assert(earlierBtn,'C5 setup: load earlier button present');
+  msgBox.scrollHeight=1200;msgBox.clientHeight=400;msgBox.scrollTop=0;
+  await earlierBtn.action();await fGrp.flush();
+  assert.equal(msgBox.children.length,120,'C5: earlier 60 messages prepended');
+  assert.equal(msgBox.children[0].dataset.msgId,'gm-1');
+  // Scroll up mid-history (!nearBottom) and fire 2s silent poll returning only latest 60 (gm-62..gm-121)!
+  msgBox.scrollHeight=2400;msgBox.clientHeight=400;msgBox.scrollTop=180;
+  pollPhase=1;
+  const pollTimer=[...fGrp.timers.entries()].find(([,t])=>t.ms===2000);
+  assert(pollTimer,'C5 setup: 2s group poll timer scheduled while active_run');
+  fGrp.timers.delete(pollTimer[0]);
+  pollTimer[1].fn();
+  await fGrp.flush();
+  assert.equal(msgBox.children.length,121,'C5: 2s silent poll merges new tail onto earlier prefix instead of truncating to 60');
+  assert.equal(msgBox.children[0].dataset.msgId,'gm-1','C5: oldest loaded earlier message preserved');
+  assert.equal(msgBox.children.at(-1).dataset.msgId,'gm-121','C5: newly arrived message appended at tail');
+  assert.equal(msgBox.scrollTop,180,'C5: scrolled-up reading position does not teleport to bottom on 2s poll');
+  fGrp.abort.abort();
+ }
+
+ console.log('PASS v0522MobileSweepRegressions: deep-links (#/bots/chat, #/bots/item, cold drawer, multi-host), VAPID owner lock, swReady timeout, disableHost/410 sync, client.js isRead/LONG, outbox secondary sid, prefetch pages/clear, image viewer dblclick, takeover synthetic guard, C5 group chat poll merge');
+}
+async function v0523MobileUxAnd8ProviderRegressions(){
+ // 1. iPad split-sidebar tapping an empty workspace navigates to its empty group route (clearing previous project in right pane).
+ {
+  const sf=fixture('workspaces',{state:{snapshot:{capabilities:{workspace_create:true},repositories:[{key:'r1',label:'Proj'}],workspaces:[{key:'empty-a',repo_key:'r1',label:'Alpha',path:'/tmp/a'}],sessions:[]}}});
+  sf.view.cleanup?.();
+  const sbRoot=sf.ctx.el('aside');
+  sf.state.groups=new Map([['empty-a',{key:'empty-a',label:'Alpha',path:'/tmp/a',repoKey:'r1',sessions:[]}]]);
+  sf.M.screens.workspaces(sbRoot,{...sf.ctx,sidebar:true});
+  const row=sbRoot.descendants().find(n=>n.dataset?.group==='empty-a');
+  assert(row,'sidebar renders empty project group');
+  await row.action();
+  assert.equal(sf.routes.at(-1),'/host/local/group/empty-a','iPad sidebar tap enters empty workspace view');
+  assert.equal(sf.sheets.length,0,'iPad sidebar tap does not open modal sheet');
+  sf.abort.abort();
+ }
+
+ // 2. Switching bot provider across all 8 BOT_RUNTIMES in Bot Settings -> Agent sheet stays open cleanly,
+ //    NEVER calls closeSheet / bots.chat.open / bots.chat.restart, and triggers refreshBotChatState(true).
+ {
+  const ALL_8=['claude','codex','agy','opencode','pi','cursor','omp','grok'];
+  let botState={id:'b-8p',name:'EightBot',emoji:'🤖',agent_id:'claude',model:null,effort:null,paused:false,schedules:[],look_around:{enabled:false},memory_tidy:{enabled:false}};
+  let working=false;
+  const calls=[],toasts=[];
+  let closeCalls=0,refreshStateCalls=0;
+  const f=fixture('bots',{
+   route:{botId:'b-8p'},
+   state:{
+    connection:{phase:'ready'},
+    snapshot:{capabilities:{bots:true,bots_bundle:true,bots_structured:true},truncated:false,agents:ALL_8.map(id=>({id,name:id})),sessions:[]},
+    sessions:new Map(),
+    chatCache:new Map(),
+   },
+   rpc:async req=>{
+    calls.push(req);
+    if(req.action==='bots.workspace')return {bot:botState,bots:[botState],items:[],statuses:[],suggestions:[],requests:[],sessions:[{session_id:901,bot_id:'b-8p',pid:0,live:true,working,kind:'home',label:'Home',engine_mode:'structured',lifecycle:working?'live':'at_rest',active_agent_id:botState.agent_id}],etag:'e-8p-'+botState.agent_id};
+    if(req.action==='bots.models')return {models:[]};
+    if(req.action==='bots.update'){botState={...botState,agent_id:req.agent_id};return {bot:botState};}
+    return {};
+   },
+  });
+  f.ctx.closeSheet=()=>{closeCalls++;};
+  f.ctx.toast=m=>toasts.push(m);
+  f.M.chat={mount:(node)=>{node.append(f.ctx.el('div','chat','chat-view'));return {setVisible(){},update(){},setQuestion(){},setBotItems(){},pollNow:async()=>{},refreshBotChatState:async()=>{refreshStateCalls++;},unmount(){}};}};
+  await f.flush();
+  await f.find('.bot-panel-btn').action();
+  const pBody=f.ctx.el('div');
+  f.sheets.at(-1)[3](pBody,new AbortController().signal);
+  await pBody.descendants().find(n=>n.dataset?.botTab==='settings').action();
+  await f.flush();
+  await pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Agent').action();
+  const eaBody=f.ctx.el('div');
+  f.sheets.at(-1)[3](eaBody,new AbortController().signal);
+  await f.flush();
+  const selects=eaBody.descendants().filter(n=>n.tagName==='SELECT');
+  const saveBtn=eaBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Save');
+  for(const target of ['codex','agy','opencode','pi','cursor','omp','grok','claude']){
+   working=(target==='grok');
+   selects[0].value=target;
+   emit(selects[0],'change');
+   await f.flush();
+   await saveBtn.action();
+   await f.flush();
+   assert.equal(toasts.at(-1),working?'Applied on next turn':'Saved',`provider switch to ${target} shows expected toast`);
+  }
+  assert.equal(closeCalls,0,'switching across all 8 providers NEVER closes Agent sheet');
+  assert(!calls.some(c=>c.action==='bots.chat.open'),'switching across all 8 providers NEVER forces ensureBotHomeChat/bots.chat.open');
+  assert(!calls.some(c=>c.action==='bots.chat.restart'),'switching across all 8 providers NEVER forces bots.chat.restart');
+  assert.equal(calls.filter(c=>c.action==='bots.update').length,8,'all 8 provider switches sent bots.update');
+  assert.equal(refreshStateCalls,8,'each provider switch called chatHandle.refreshBotChatState(true)');
+  f.abort.abort();
+ }
+
+ // 3. New ko i18n key for empty workspace view is present and clean.
+ {
+  const i18nSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/i18n.js'),'utf8');
+  const box=vm.createContext({navigator:{language:'ko-KR'},document:{documentElement:{lang:''}}});
+  vm.runInContext(i18nSrc,box);
+  const val=box.KrillMobile.i18n.t('No open terminals in {0}','Krill');
+  assert.notEqual(val,'No open terminals in Krill');
+  assert(val.includes('Krill'));
+  assert(!/[·—–•]/.test(val),`ko translation hygiene: ${val}`);
+ }
+ console.log('PASS v0523MobileUxAnd8ProviderRegressions: iPad sidebar empty workspace nav, 8-provider zero-PTY Bot Settings switch without sheet close/restart, ko i18n');
+}
+async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();await imageViewerRegressions();await wave2bRegressions();await structuredBotsV0520Regressions();await webPushV0521Regressions();await v0522MobileSweepRegressions();await v0523MobileUxAnd8ProviderRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};

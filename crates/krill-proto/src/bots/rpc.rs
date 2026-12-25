@@ -17,16 +17,16 @@ use crate::screen::Msg;
 
 use super::package::BotPackageExportOptions;
 use super::types::{
-    BotAccessRequest, BotAvatarData, BotConfig, BotConnectorConfig, BotConnectorStatus,
-    BotConnectorTestResult, BotEventRuleConfig, BotFolder, BotGroupChat, BotGroupMessage,
-    BotGroupReplyAudience, BotGroupReplyMode, BotGroupRoomView, BotGroupSummary, BotGroupView,
-    BotId, BotItem, BotItemDecision, BotItemLink, BotItemStatus, BotItemsPage, BotItemsStale,
-    BotLookAroundConfig, BotMcpOAuthState, BotMcpToolConfig, BotMember, BotMemoryHistoryEntry,
-    BotMemoryTidyConfig, BotMemoryTidyStatus, BotMemoryTopicInfo, BotNotifications, BotOffer,
-    BotParallelTurn, BotRecentChat, BotScheduleConfig, BotSessionKind, BotSessionSummary,
-    BotSettingsExtras, BotSlug, BotSuggestion, BotToolRelayStatus, BotToolServerStatus,
-    ComposioConnectionInfo, DefaultTrackerBots, ExternalBotCandidate, ExternalBotSourceApp,
-    ExternalSource, LookAroundEvery, TidyEvery,
+    BotAccessRequest, BotAvatarData, BotChatStateSnapshot, BotConfig, BotConnectorConfig,
+    BotConnectorStatus, BotConnectorTestResult, BotEngineMode, BotEventRuleConfig, BotFolder,
+    BotGroupChat, BotGroupMessage, BotGroupReplyAudience, BotGroupReplyMode, BotGroupRoomView,
+    BotGroupSummary, BotGroupView, BotId, BotItem, BotItemDecision, BotItemLink, BotItemStatus,
+    BotItemsPage, BotItemsStale, BotLookAroundConfig, BotMcpOAuthState, BotMcpToolConfig,
+    BotMember, BotMemoryHistoryEntry, BotMemoryTidyConfig, BotMemoryTidyStatus, BotMemoryTopicInfo,
+    BotNotifications, BotOffer, BotParallelTurn, BotRecentChat, BotScheduleConfig, BotSessionKind,
+    BotSessionLifecycle, BotSessionSummary, BotSettingsExtras, BotSlug, BotSuggestion,
+    BotToolRelayStatus, BotToolServerStatus, ComposioConnectionInfo, DefaultTrackerBots,
+    ExternalBotCandidate, ExternalBotSourceApp, ExternalSource, LookAroundEvery, TidyEvery,
 };
 
 /// Dedicated client-to-daemon frame kind for Krill Bots RPC.
@@ -964,14 +964,13 @@ pub enum BotRpcRequest {
         #[serde(default)]
         link: Option<String>,
     },
-    /// Launches an immediate non-blocking parallel turn for a busy personal `Home` chat.
-    /// Appended at end for N-1 postcard safety (tag 103).
+    /// Deprecated/removed in Orca parity: kept solely to preserve N-1 postcard enum tags (tag 103).
     SendBotParallelTurn {
         bot_id: BotId,
         home_session_id: SessionId,
         prompt: String,
     },
-    /// Lists active and recent parallel turns for a bot's personal `Home` chat (tag 104).
+    /// Deprecated/removed in Orca parity: kept solely to preserve N-1 postcard enum tags (tag 104).
     ListBotParallelTurns {
         bot_id: BotId,
         #[serde(default)]
@@ -979,19 +978,18 @@ pub enum BotRpcRequest {
         #[serde(default)]
         include_finished: bool,
     },
-    /// Cancels an active parallel turn and stops its worker session (tag 105).
+    /// Deprecated/removed in Orca parity: kept solely to preserve N-1 postcard enum tags (tag 105).
     CancelBotParallelTurn {
         bot_id: BotId,
         turn_id: String,
     },
-    /// Sends a follow-up prompt directly to an existing parallel turn (reusing its live worker if
-    /// still warm, or continuing with prior turn context) (tag 106).
+    /// Deprecated/removed in Orca parity: kept solely to preserve N-1 postcard enum tags (tag 106).
     SendBotParallelTurnFollowUp {
         bot_id: BotId,
         turn_id: String,
         prompt: String,
     },
-    /// Updates 2-tier worker model/effort overrides and parallel-turns toggle on a bot (tag 107).
+    /// Deprecated/removed in Orca parity: kept solely to preserve N-1 postcard enum tags (tag 107).
     UpdateBotWorkerConfig {
         bot_id: BotId,
         #[serde(default)]
@@ -1043,6 +1041,64 @@ pub enum BotRpcRequest {
     ReorderBotFolders {
         folder_ids: Vec<String>,
     },
+    /// Gracefully restarts a bot session (or Home session when `session_id` is `None`),
+    /// preserving conversation history via `--resume` and applying the bot's latest config
+    /// (tag 114, owner-only).
+    RestartBotSession {
+        bot_id: BotId,
+        #[serde(default)]
+        session_id: Option<SessionId>,
+    },
+    /// Switches the agent/provider (and optional model/effort/permission) of a bot session in
+    /// place, staging the switch while a turn is running (tag 115, owner-only).
+    SwitchBotSessionAgent {
+        bot_id: BotId,
+        session_id: SessionId,
+        target_agent_id: String,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        effort: Option<String>,
+        #[serde(default)]
+        permission_mode: Option<crate::agent::Permission>,
+    },
+    /// Inserts a `/clear` context boundary divider into a bot chat session without deleting
+    /// visible history and parks the session at rest (tag 116, owner-only).
+    ClearBotChat {
+        bot_id: BotId,
+        session_id: SessionId,
+    },
+    /// Transitions a structured/at-rest bot session into a live `krill-holder` PTY under the
+    /// exact same `SessionId` (tag 117, owner-only).
+    TakeoverBotTerminal {
+        bot_id: BotId,
+        session_id: SessionId,
+        #[serde(default)]
+        force: bool,
+    },
+    /// Reads the live runtime/streaming/staged-switch/pending-prompt state of a bot chat session
+    /// (tag 118, read-only).
+    GetBotChatState {
+        bot_id: BotId,
+        session_id: SessionId,
+    },
+    /// Responds to an active structured permission or question prompt request on a bot session
+    /// (tag 119, owner-only).
+    RespondBotStructuredPrompt {
+        bot_id: BotId,
+        session_id: SessionId,
+        request_id: String,
+        approved: bool,
+        #[serde(default)]
+        answer_text: Option<String>,
+        #[serde(default)]
+        selected_options: Vec<String>,
+    },
+    /// Interrupts an in-flight structured turn on a bot session (tag 120, owner-only).
+    InterruptBotTurn {
+        bot_id: BotId,
+        session_id: SessionId,
+    },
 }
 
 impl BotRpcRequest {
@@ -1088,6 +1144,7 @@ impl BotRpcRequest {
                 | Self::ListBotParallelTurns { .. }
                 | Self::GetBotEvents { .. }
                 | Self::ListBotFolders
+                | Self::GetBotChatState { .. }
         )
     }
 }
@@ -1803,6 +1860,68 @@ impl fmt::Debug for BotRpcRequest {
                 .debug_struct("ReorderBotFolders")
                 .field("folder_ids", folder_ids)
                 .finish(),
+            Self::RestartBotSession { bot_id, session_id } => f
+                .debug_struct("RestartBotSession")
+                .field("bot_id", bot_id)
+                .field("session_id", session_id)
+                .finish(),
+            Self::SwitchBotSessionAgent {
+                bot_id,
+                session_id,
+                target_agent_id,
+                model,
+                effort,
+                permission_mode,
+            } => f
+                .debug_struct("SwitchBotSessionAgent")
+                .field("bot_id", bot_id)
+                .field("session_id", session_id)
+                .field("target_agent_id", target_agent_id)
+                .field("model", model)
+                .field("effort", effort)
+                .field("permission_mode", permission_mode)
+                .finish(),
+            Self::ClearBotChat { bot_id, session_id } => f
+                .debug_struct("ClearBotChat")
+                .field("bot_id", bot_id)
+                .field("session_id", session_id)
+                .finish(),
+            Self::TakeoverBotTerminal {
+                bot_id,
+                session_id,
+                force,
+            } => f
+                .debug_struct("TakeoverBotTerminal")
+                .field("bot_id", bot_id)
+                .field("session_id", session_id)
+                .field("force", force)
+                .finish(),
+            Self::GetBotChatState { bot_id, session_id } => f
+                .debug_struct("GetBotChatState")
+                .field("bot_id", bot_id)
+                .field("session_id", session_id)
+                .finish(),
+            // Never print user-supplied answer text in Debug logs.
+            Self::RespondBotStructuredPrompt {
+                bot_id,
+                session_id,
+                request_id,
+                approved,
+                selected_options,
+                ..
+            } => f
+                .debug_struct("RespondBotStructuredPrompt")
+                .field("bot_id", bot_id)
+                .field("session_id", session_id)
+                .field("request_id", request_id)
+                .field("approved", approved)
+                .field("selected_options", &selected_options.len())
+                .finish_non_exhaustive(),
+            Self::InterruptBotTurn { bot_id, session_id } => f
+                .debug_struct("InterruptBotTurn")
+                .field("bot_id", bot_id)
+                .field("session_id", session_id)
+                .finish(),
         }
     }
 }
@@ -1964,8 +2083,9 @@ pub enum BotRpcResponse {
     /// Reply to [`BotRpcRequest::ListBotRecentChats`]. Appended at end for N-1 postcard safety.
     BotRecentChats(Vec<BotRecentChat>),
     /// Single parallel turn returned by send/cancel/follow-up RPCs (tag 48).
+    /// Deprecated/removed in Orca parity: kept solely to preserve N-1 postcard enum tags (tag 48).
     ParallelTurn(Box<BotParallelTurn>),
-    /// Active and recent parallel turns returned by [`BotRpcRequest::ListBotParallelTurns`] (tag 49).
+    /// Deprecated/removed in Orca parity: kept solely to preserve N-1 postcard enum tags (tag 49).
     ParallelTurns(Vec<BotParallelTurn>),
     /// Event trigger rules returned by [`BotRpcRequest::GetBotEvents`] (tag 50).
     BotEvents(Vec<BotEventRuleConfig>),
@@ -1973,6 +2093,9 @@ pub enum BotRpcResponse {
     BotFolders(Vec<BotFolder>),
     /// Single sidebar bot folder returned by create/update RPCs (tag 52).
     BotFolder(BotFolder),
+    /// Live runtime/streaming/staged-switch state snapshot returned by
+    /// [`BotRpcRequest::GetBotChatState`] (tag 53).
+    BotChatState(Box<BotChatStateSnapshot>),
 }
 
 impl fmt::Debug for BotRpcResponse {
@@ -2174,6 +2297,23 @@ impl fmt::Debug for BotRpcResponse {
             Self::BotEvents(events) => f.debug_tuple("BotEvents").field(&events.len()).finish(),
             Self::BotFolders(folders) => f.debug_tuple("BotFolders").field(&folders.len()).finish(),
             Self::BotFolder(folder) => f.debug_tuple("BotFolder").field(&folder.id).finish(),
+            Self::BotChatState(state) => f
+                .debug_struct("BotChatState")
+                .field("bot_id", &state.bot_id)
+                .field("session_id", &state.session_id)
+                .field("engine_mode", &state.engine_mode)
+                .field("lifecycle", &state.lifecycle)
+                .field("active_agent_id", &state.active_agent_id)
+                .field("working", &state.working)
+                .field("has_staged_switch", &state.staged_switch.is_some())
+                .field("has_pending_prompt", &state.pending_prompt.is_some())
+                .field("streaming_text_bytes", &state.streaming_text.len())
+                .field(
+                    "streaming_reasoning_bytes",
+                    &state.streaming_reasoning.len(),
+                )
+                .field("runtime_fence", &state.runtime_fence)
+                .finish(),
         }
     }
 }
@@ -2299,6 +2439,13 @@ fn session_has_v058_meta(session: &BotSessionSummary) -> bool {
     session.last_message.is_some() || session.last_activity_at_ms > 0
 }
 
+fn session_has_v0520_meta(session: &BotSessionSummary) -> bool {
+    session.engine_mode != BotEngineMode::Pty
+        || session.lifecycle != BotSessionLifecycle::Live
+        || session.active_agent_id.is_some()
+        || session.staged_agent_id.is_some()
+}
+
 fn append_session_v045_meta(
     body: &mut Vec<u8>,
     session: &BotSessionSummary,
@@ -2345,6 +2492,41 @@ fn decode_session_v058_meta<'a>(
     Ok(next)
 }
 
+fn append_session_v0520_meta(
+    body: &mut Vec<u8>,
+    session: &BotSessionSummary,
+) -> Result<(), crate::ipc::Error> {
+    body.extend(
+        postcard::to_stdvec(&(
+            session.engine_mode,
+            session.lifecycle,
+            &session.active_agent_id,
+            &session.staged_agent_id,
+        ))
+        .map_err(crate::ipc::Error::Codec)?,
+    );
+    Ok(())
+}
+
+fn decode_session_v0520_meta<'a>(
+    tail: &'a [u8],
+    session: &mut BotSessionSummary,
+) -> Result<&'a [u8], crate::ipc::Error> {
+    let ((engine_mode, lifecycle, active_agent_id, staged_agent_id), next) =
+        postcard::take_from_bytes::<(
+            BotEngineMode,
+            BotSessionLifecycle,
+            Option<String>,
+            Option<String>,
+        )>(tail)
+        .map_err(crate::ipc::Error::Codec)?;
+    session.engine_mode = engine_mode;
+    session.lifecycle = lifecycle;
+    session.active_agent_id = active_agent_id;
+    session.staged_agent_id = staged_agent_id;
+    Ok(next)
+}
+
 fn tool_server_has_v045_meta(tool: &BotToolServerStatus) -> bool {
     tool.bot_id.is_some() || tool.tool_id.is_some()
 }
@@ -2369,10 +2551,6 @@ fn decode_tool_server_v045_meta<'a>(
     tool.bot_id = bot_id;
     tool.tool_id = tool_id;
     Ok(next)
-}
-
-fn bot_has_v0510_worker_meta(bot: &BotConfig) -> bool {
-    bot.worker_model.is_some() || bot.worker_effort.is_some() || !bot.parallel_turns_enabled
 }
 
 fn schedule_has_v0514_meta(sched: &BotScheduleConfig) -> bool {
@@ -2419,31 +2597,20 @@ fn decode_bot_v0514_schedule_meta<'a>(
     Ok(next)
 }
 
-fn append_bot_v0510_worker_meta(
-    body: &mut Vec<u8>,
-    bot: &BotConfig,
-) -> Result<(), crate::ipc::Error> {
+/// Preserves the N-1 v0.5.10 3-tuple trailer slot immediately before v0.5.14 schedule metadata.
+fn append_bot_v0510_compat_slot(body: &mut Vec<u8>) -> Result<(), crate::ipc::Error> {
     body.extend(
-        postcard::to_stdvec(&(
-            &bot.worker_model,
-            &bot.worker_effort,
-            bot.parallel_turns_enabled,
-        ))
-        .map_err(crate::ipc::Error::Codec)?,
+        postcard::to_stdvec(&(None::<String>, None::<String>, false))
+            .map_err(crate::ipc::Error::Codec)?,
     );
     Ok(())
 }
 
-fn decode_bot_v0510_worker_meta<'a>(
-    tail: &'a [u8],
-    bot: &mut BotConfig,
-) -> Result<&'a [u8], crate::ipc::Error> {
-    let ((worker_model, worker_effort, parallel_turns_enabled), next) =
+/// Skips the deprecated v0.5.10 3-tuple trailer slot so v0.5.14 schedule metadata stays aligned.
+fn skip_bot_v0510_compat_slot(tail: &[u8]) -> Result<&[u8], crate::ipc::Error> {
+    let (_ignored, next) =
         postcard::take_from_bytes::<(Option<String>, Option<String>, bool)>(tail)
             .map_err(crate::ipc::Error::Codec)?;
-    bot.worker_model = worker_model;
-    bot.worker_effort = worker_effort;
-    bot.parallel_turns_enabled = parallel_turns_enabled;
     Ok(next)
 }
 
@@ -2455,40 +2622,26 @@ impl BotRpcResponse {
     pub(crate) fn encode_wire_body(&self) -> Result<Vec<u8>, crate::ipc::Error> {
         let mut body = postcard::to_stdvec(self).map_err(crate::ipc::Error::Codec)?;
         match self {
-            Self::Bot(bot)
-                if bot_has_v0510_worker_meta(bot) || bot_has_v0514_schedule_meta(bot) =>
-            {
-                append_bot_v0510_worker_meta(&mut body, bot)?;
-                if bot_has_v0514_schedule_meta(bot) {
+            Self::Bot(bot) if bot_has_v0514_schedule_meta(bot) => {
+                append_bot_v0510_compat_slot(&mut body)?;
+                append_bot_v0514_schedule_meta(&mut body, bot)?;
+            }
+            Self::Bots(bots) if bots.iter().any(bot_has_v0514_schedule_meta) => {
+                for _ in bots {
+                    append_bot_v0510_compat_slot(&mut body)?;
+                }
+                for bot in bots {
                     append_bot_v0514_schedule_meta(&mut body, bot)?;
                 }
             }
-            Self::Bots(bots)
-                if bots
-                    .iter()
-                    .any(|b| bot_has_v0510_worker_meta(b) || bot_has_v0514_schedule_meta(b)) =>
-            {
-                for bot in bots {
-                    append_bot_v0510_worker_meta(&mut body, bot)?;
-                }
-                if bots.iter().any(bot_has_v0514_schedule_meta) {
-                    for bot in bots {
-                        append_bot_v0514_schedule_meta(&mut body, bot)?;
-                    }
-                }
-            }
             Self::ImportedExternalBots { imported, .. }
-                if imported
-                    .iter()
-                    .any(|b| bot_has_v0510_worker_meta(b) || bot_has_v0514_schedule_meta(b)) =>
+                if imported.iter().any(bot_has_v0514_schedule_meta) =>
             {
-                for bot in imported {
-                    append_bot_v0510_worker_meta(&mut body, bot)?;
+                for _ in imported {
+                    append_bot_v0510_compat_slot(&mut body)?;
                 }
-                if imported.iter().any(bot_has_v0514_schedule_meta) {
-                    for bot in imported {
-                        append_bot_v0514_schedule_meta(&mut body, bot)?;
-                    }
+                for bot in imported {
+                    append_bot_v0514_schedule_meta(&mut body, bot)?;
                 }
             }
             Self::Item(item) if item_has_waiting_meta(item) || item_has_multi_meta(item) => {
@@ -2527,16 +2680,24 @@ impl BotRpcResponse {
                 }
             }
             Self::BotSessions(sessions)
-                if sessions
-                    .iter()
-                    .any(|s| session_has_v045_meta(s) || session_has_v058_meta(s)) =>
+                if sessions.iter().any(|s| {
+                    session_has_v045_meta(s)
+                        || session_has_v058_meta(s)
+                        || session_has_v0520_meta(s)
+                }) =>
             {
                 for session in sessions {
                     append_session_v045_meta(&mut body, session)?;
                 }
-                if sessions.iter().any(session_has_v058_meta) {
+                let has_v0520 = sessions.iter().any(session_has_v0520_meta);
+                if has_v0520 || sessions.iter().any(session_has_v058_meta) {
                     for session in sessions {
                         append_session_v058_meta(&mut body, session)?;
+                    }
+                }
+                if has_v0520 {
+                    for session in sessions {
+                        append_session_v0520_meta(&mut body, session)?;
                     }
                 }
             }
@@ -2572,14 +2733,14 @@ impl BotRpcResponse {
             if !tail.is_empty() {
                 match &mut resp {
                     Self::Bot(bot) => {
-                        let rest = decode_bot_v0510_worker_meta(tail, bot)?;
+                        let rest = skip_bot_v0510_compat_slot(tail)?;
                         if !rest.is_empty() {
                             let _ = decode_bot_v0514_schedule_meta(rest, bot)?;
                         }
                     }
                     Self::Bots(bots) => {
-                        for bot in bots.iter_mut() {
-                            tail = decode_bot_v0510_worker_meta(tail, bot)?;
+                        for _ in bots.iter() {
+                            tail = skip_bot_v0510_compat_slot(tail)?;
                         }
                         if !tail.is_empty() {
                             for bot in bots.iter_mut() {
@@ -2588,8 +2749,8 @@ impl BotRpcResponse {
                         }
                     }
                     Self::ImportedExternalBots { imported, .. } => {
-                        for bot in imported.iter_mut() {
-                            tail = decode_bot_v0510_worker_meta(tail, bot)?;
+                        for _ in imported.iter() {
+                            tail = skip_bot_v0510_compat_slot(tail)?;
                         }
                         if !tail.is_empty() {
                             for bot in imported.iter_mut() {
@@ -2630,6 +2791,11 @@ impl BotRpcResponse {
                         if !tail.is_empty() {
                             for session in sessions.iter_mut() {
                                 tail = decode_session_v058_meta(tail, session)?;
+                            }
+                        }
+                        if !tail.is_empty() {
+                            for session in sessions.iter_mut() {
+                                tail = decode_session_v0520_meta(tail, session)?;
                             }
                         }
                     }

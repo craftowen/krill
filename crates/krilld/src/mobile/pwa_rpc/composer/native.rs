@@ -79,6 +79,40 @@ pub(super) fn words(rows: &[String]) -> String {
         .join(" ")
 }
 
+/// Exact matcher for a command wrapped across 1..=4 narrow composer interior rows (with prompt
+/// prefix already stripped from row 0). Accepts word wraps (line break at a space) AND mid-word
+/// soft/TUI wraps (line break inside a long token such as `/model gemini-pro-orchestrator-neon`
+/// on a 36-col screen) while rejecting any forged prefix, suffix, or missing separator.
+pub(super) fn wrapped_command_matches(lines: &[String], command: &str) -> bool {
+    let expected = command.trim();
+    if expected.is_empty() {
+        return false;
+    }
+    if words(lines) == expected {
+        return true;
+    }
+    if lines.len() <= 1 {
+        return false;
+    }
+    let mut rest = expected;
+    let mut matched_any = false;
+    for raw in lines {
+        let seg = raw.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        if matched_any {
+            rest = rest.strip_prefix(' ').unwrap_or(rest);
+        }
+        let Some(next) = rest.strip_prefix(seg) else {
+            return false;
+        };
+        rest = next;
+        matched_any = true;
+    }
+    matched_any && rest.is_empty()
+}
+
 impl Adapter for Codex {
     fn catalog(&self, context: &Context) -> Value {
         let root = context
@@ -257,64 +291,23 @@ impl Adapter for Codex {
         validate_model(&catalog, model)?;
         validate_effort(&catalog, model, effort)?;
         let tap = live.tap()?;
-        let (before, revision, seq) = tap.capture();
-        if !idle(&before) {
-            return Err(io::Error::other(
-                "Wait for an idle Codex 0.164.0 or later chat with an empty native composer",
-            ));
-        }
-        if observed_model(&catalog, &before).as_deref() == Some(model)
-            && effort.is_none_or(|effort| self::effort(&before).as_deref() == Some(effort))
-        {
-            return Ok(
-                json!({"applied":true,"supported":true,"model":model,"effort":effort,"already_selected":true}),
-            );
-        }
-        let command = effort.map_or_else(
-            || format!("/model {model}"),
-            |effort| format!("/model {model} --reasoning={effort}"),
-        );
-        let working = live.working();
-        let (revision, seq) = super::command_waiting(
-            &tap,
-            working,
-            revision.0,
-            seq.0,
-            command.as_bytes(),
-            idle,
-            |screen, pasted| {
-                verified(screen) && composer(screen, pasted.then_some(command.as_str()))
-            },
-        )?;
-        let started = Instant::now();
-        while started.elapsed() < Duration::from_secs(2) {
-            std::thread::sleep(Duration::from_millis(25));
-            let (screen, observed, _) = tap.capture();
-            let settled = composer(&screen, None)
-                && observed_model(&catalog, &screen).as_deref() == Some(model)
-                && latest_confirmation(&screen, model)
-                && fresh_confirmation(&tap, seq, model)
-                && effort.is_none_or(|effort| self::effort(&screen).as_deref() == Some(effort));
-            // Codex hides its cursor while it streams, so only fresh output can confirm mid-turn.
-            if observed.0 > revision
-                && (settled || working && streamed_confirmation(&tap, seq, model, effort))
-            {
-                return Ok(json!({"applied":true,"supported":true,"model":model,"effort":effort}));
-            }
-        }
-        Ok(
-            json!({"applied":false,"supported":true,"reason":"Codex received the model command, but its session-only change was not confirmed. Check the chat; the command will not be resent."}),
-        )
+        let _composer_turn = tap.lock_composer_turn();
+        Self::set_model_locked(&catalog, live, &tap, model, effort)
     }
 
     fn set_effort(&self, context: &Context, live: &Live<'_>, effort: &str) -> io::Result<Value> {
+        let tap = live.tap()?;
+        let _composer_turn = tap.lock_composer_turn();
         let mut catalog = context.models();
         self.control(context, live, &mut catalog);
         let model = catalog
             .get("current")
             .and_then(Value::as_str)
-            .ok_or_else(no_current_model)?;
-        self.set_model(context, live, model, Some(effort))
+            .ok_or_else(no_current_model)?
+            .to_owned();
+        validate_model(&catalog, &model)?;
+        validate_effort(&catalog, &model, Some(effort))?;
+        Self::set_model_locked(&catalog, live, &tap, &model, Some(effort))
     }
 
     fn observe(
@@ -354,6 +347,65 @@ impl Adapter for Codex {
             "effort_supported",
             (supported && active_model_has_efforts).into(),
         );
+    }
+}
+
+impl Codex {
+    fn set_model_locked(
+        catalog: &Value,
+        live: &Live<'_>,
+        tap: &crate::session::Tap,
+        model: &str,
+        effort: Option<&str>,
+    ) -> io::Result<Value> {
+        let (before, revision, seq) = tap.capture();
+        if !idle(&before) {
+            return Err(io::Error::other(
+                "Wait for an idle Codex 0.164.0 or later chat with an empty native composer",
+            ));
+        }
+        if observed_model(catalog, &before).as_deref() == Some(model)
+            && effort.is_none_or(|effort| self::effort(&before).as_deref() == Some(effort))
+        {
+            return Ok(
+                json!({"applied":true,"supported":true,"model":model,"effort":effort,"already_selected":true}),
+            );
+        }
+        let command = effort.map_or_else(
+            || format!("/model {model}"),
+            |effort| format!("/model {model} --reasoning={effort}"),
+        );
+        let working = live.working();
+        let (revision, seq) = super::command_waiting(
+            tap,
+            working,
+            revision.0,
+            seq.0,
+            command.as_bytes(),
+            idle,
+            |screen, pasted| {
+                verified(screen) && composer(screen, pasted.then_some(command.as_str()))
+            },
+        )?;
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(25));
+            let (screen, observed, _) = tap.capture();
+            let settled = composer(&screen, None)
+                && observed_model(catalog, &screen).as_deref() == Some(model)
+                && latest_confirmation(&screen, model)
+                && fresh_confirmation(tap, seq, model)
+                && effort.is_none_or(|effort| self::effort(&screen).as_deref() == Some(effort));
+            // Codex hides its cursor while it streams, so only fresh output can confirm mid-turn.
+            if observed.0 > revision
+                && (settled || working && streamed_confirmation(tap, seq, model, effort))
+            {
+                return Ok(json!({"applied":true,"supported":true,"model":model,"effort":effort}));
+            }
+        }
+        Ok(
+            json!({"applied":false,"supported":true,"reason":"Codex received the model command, but its session-only change was not confirmed. Check the chat; the command will not be resent."}),
+        )
     }
 }
 
@@ -445,8 +497,11 @@ fn match_model_prefix(models: &Value, text: &str) -> Option<(String, usize)> {
 }
 
 fn observed_model(models: &Value, screen: &Screen) -> Option<String> {
-    let base = composer_line(screen, None).unwrap_or_else(|| usize::from(screen.cursor.line));
-    let footer = wrapped_row(screen, base + 2);
+    let footer_y = composer_bounds(screen, None).map_or_else(
+        || usize::from(screen.cursor.line) + 2,
+        |(_, blank_y)| blank_y + 1,
+    );
+    let footer = wrapped_row(screen, footer_y);
     match_model_prefix(models, &footer).map(|(id, _)| id)
 }
 
@@ -526,8 +581,11 @@ fn has_native_ui(catalog: &Value, screen: &Screen) -> bool {
 }
 
 fn effort(screen: &Screen) -> Option<String> {
-    let base = composer_line(screen, None).unwrap_or_else(|| usize::from(screen.cursor.line));
-    let footer = wrapped_row(screen, base + 2);
+    let footer_y = composer_bounds(screen, None).map_or_else(
+        || usize::from(screen.cursor.line) + 2,
+        |(_, blank_y)| blank_y + 1,
+    );
+    let footer = wrapped_row(screen, footer_y);
     let (model, _) = footer.split_once(" · ")?;
     let mut words = model.split_whitespace();
     words.next()?;
@@ -537,63 +595,131 @@ fn effort(screen: &Screen) -> Option<String> {
         .find(|effort| super::valid_effort(effort))
 }
 
+fn codex_span_end(screen: &Screen, y: usize) -> Option<usize> {
+    let rows = screen.rows.len();
+    if y == 0 || !row(screen, y - 1).trim().is_empty() {
+        return None;
+    }
+    let max_end = y.saturating_add(4).min(rows.saturating_sub(2));
+    for end_y in (y + 1)..=max_end {
+        if row(screen, end_y).trim().is_empty() {
+            if wrapped_row(screen, end_y + 1).contains(" · ") {
+                return Some(end_y);
+            }
+            return None;
+        }
+    }
+    None
+}
+
 fn codex_row_matches(
     screen: &Screen,
     y: usize,
     command: Option<&str>,
     check_cursor_col: bool,
-) -> bool {
-    let Some(cells) = screen.rows.get(y) else {
-        return false;
-    };
+) -> Option<usize> {
+    let cells = screen.rows.get(y)?;
     if cells
         .first()
         .is_none_or(|c| c.ch != '›' || !c.flags.contains(Flags::BOLD))
         || cells.get(1).is_none_or(|c| c.ch != ' ')
-        || !cells.iter().all(|c| c.zerowidth.is_empty())
-        || y == 0
-        || !row(screen, y - 1).trim().is_empty()
-        || !row(screen, y + 1).trim().is_empty()
-        || !row(screen, y + 2).contains(" · ")
     {
-        return false;
+        return None;
     }
-    match command {
-        Some(command) => {
-            row(screen, y) == format!("› {command}")
-                && (!check_cursor_col || usize::from(screen.cursor.column) == command.len() + 2)
-                && cells.iter().skip(2).all(|c| !c.flags.contains(Flags::DIM))
+    let end_y = codex_span_end(screen, y)?;
+    for r in y..end_y {
+        let r_cells = screen.rows.get(r)?;
+        if !r_cells.iter().all(|c| c.zerowidth.is_empty()) {
+            return None;
         }
-        None => {
-            (!check_cursor_col || screen.cursor.column == 2)
-                && cells
-                    .iter()
-                    .skip(2)
-                    .all(|c| c.ch.is_whitespace() || c.flags.contains(Flags::DIM))
+    }
+    let single_line = end_y == y + 1;
+    let cursor_y = usize::from(screen.cursor.line);
+    if let Some(command) = command {
+        if !cells.iter().skip(2).all(|c| !c.flags.contains(Flags::DIM)) {
+            return None;
         }
+        for r in (y + 1)..end_y {
+            let r_cells = screen.rows.get(r)?;
+            if r_cells.iter().any(|c| c.flags.contains(Flags::DIM)) {
+                return None;
+            }
+        }
+        if single_line {
+            let matched = row(screen, y) == format!("› {command}")
+                && (!check_cursor_col || usize::from(screen.cursor.column) == command.len() + 2);
+            return matched.then_some(end_y);
+        }
+        if check_cursor_col && !(y..end_y).contains(&cursor_y) {
+            return None;
+        }
+        let mut lines = Vec::with_capacity(end_y - y);
+        let first_row = row(screen, y);
+        let first = first_row
+            .strip_prefix("› ")
+            .or_else(|| first_row.strip_prefix('›'))?;
+        lines.push(first.to_owned());
+        for r in (y + 1)..end_y {
+            lines.push(row(screen, r));
+        }
+        wrapped_command_matches(&lines, command).then_some(end_y)
+    } else {
+        if check_cursor_col && (cursor_y != y || screen.cursor.column != 2) {
+            return None;
+        }
+        if !cells
+            .iter()
+            .skip(2)
+            .all(|c| c.ch.is_whitespace() || c.flags.contains(Flags::DIM))
+        {
+            return None;
+        }
+        for r in (y + 1)..end_y {
+            let r_cells = screen.rows.get(r)?;
+            if !r_cells
+                .iter()
+                .all(|c| c.ch.is_whitespace() || c.flags.contains(Flags::DIM))
+            {
+                return None;
+            }
+        }
+        Some(end_y)
     }
 }
 
-fn composer_line(screen: &Screen, command: Option<&str>) -> Option<usize> {
+fn composer_bounds(screen: &Screen, command: Option<&str>) -> Option<(usize, usize)> {
     if krill_proto::screen::prompt::detect(&screen.rows).is_some() {
         return None;
     }
     let cursor_y = usize::from(screen.cursor.line);
-    if screen.cursor.visible
-        && screen
-            .rows
-            .get(cursor_y)
-            .and_then(|cells| cells.first())
-            .is_some_and(|c| c.ch == '›' && c.flags.contains(Flags::BOLD))
-    {
-        return codex_row_matches(screen, cursor_y, command, true).then_some(cursor_y);
+    if screen.cursor.visible && cursor_y < screen.rows.len() {
+        let min_y = cursor_y.saturating_sub(3);
+        for y in (min_y..=cursor_y).rev() {
+            if screen
+                .rows
+                .get(y)
+                .and_then(|cells| cells.first())
+                .is_some_and(|c| c.ch == '›' && c.flags.contains(Flags::BOLD))
+            {
+                if codex_span_end(screen, y).is_some_and(|end_y| cursor_y < end_y) {
+                    return codex_row_matches(screen, y, command, true).map(|end_y| (y, end_y));
+                }
+                if y == cursor_y {
+                    return None;
+                }
+            }
+        }
     }
     // Codex hides its hardware cursor while streaming a turn; scan the bottom viewport for the
     // bordered `› ` composer above the ` · ` footer so mid-turn `/model` works without waiting.
     let start = screen.rows.len().saturating_sub(14);
     (start..screen.rows.len())
         .rev()
-        .find(|&y| codex_row_matches(screen, y, command, false))
+        .find_map(|y| codex_row_matches(screen, y, command, false).map(|end_y| (y, end_y)))
+}
+
+fn composer_line(screen: &Screen, command: Option<&str>) -> Option<usize> {
+    composer_bounds(screen, command).map(|(y, _)| y)
 }
 
 fn composer(screen: &Screen, command: Option<&str>) -> bool {
@@ -1121,5 +1247,80 @@ mod tests {
             !has_native_ui(&empty_catalog, &Screen::default()),
             "blank/mock shell screen must not authorize Codex model control"
         );
+    }
+
+    #[test]
+    fn narrow_mobile_wrapped_codex_command_matches_up_to_four_lines() {
+        let make_wrapped = |rows_in: &[&str], cursor: (u16, u16), visible: bool| -> Screen {
+            let mut s = Screen {
+                cols: 36,
+                lines: u16::try_from(rows_in.len()).unwrap(),
+                rows: rows_in
+                    .iter()
+                    .map(|line| {
+                        line.chars()
+                            .map(|ch| Cell {
+                                ch,
+                                ..Cell::default()
+                            })
+                            .collect()
+                    })
+                    .collect(),
+                cursor: Cursor {
+                    line: cursor.0,
+                    column: cursor.1,
+                    visible,
+                },
+                ..Screen::default()
+            };
+            if let Some(first_cell) = s.rows.get_mut(2).and_then(|r| r.first_mut()) {
+                first_cell.flags = Flags::BOLD;
+            }
+            s
+        };
+
+        let cmd = "/model gpt-5.4 --reasoning=xhigh";
+        // Word-wrapped across 2 interior rows with visible cursor on row 3.
+        let word_wrap = make_wrapped(
+            &[
+                ">_ OpenAI Codex (v0.164.0)",
+                "",
+                "› /model gpt-5.4",
+                "  --reasoning=xhigh",
+                "",
+                "  gpt-5.4 high · /workspace",
+            ],
+            (3, 19),
+            true,
+        );
+        assert!(composer(&word_wrap, Some(cmd)));
+        assert!(!composer(
+            &word_wrap,
+            Some("/model gpt-5.4 --reasoning=low")
+        ));
+        assert!(!composer(&word_wrap, None));
+
+        // Mid-word wrapped across 3 interior rows while streaming (hidden cursor).
+        let mid_wrap = make_wrapped(
+            &[
+                ">_ OpenAI Codex (v0.164.0)",
+                "",
+                "› /model gpt-5.4",
+                "  --reason",
+                "  ing=xhigh",
+                "",
+                "  gpt-5.4 high · /workspace",
+            ],
+            (0, 0),
+            false,
+        );
+        assert!(composer(&mid_wrap, Some(cmd)));
+
+        // Dimmed continuation row must fail closed.
+        let mut dim_cont = word_wrap.clone();
+        for c in &mut dim_cont.rows[3] {
+            c.flags = Flags::DIM;
+        }
+        assert!(!composer(&dim_cont, Some(cmd)));
     }
 }

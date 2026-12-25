@@ -765,13 +765,18 @@ pub struct Shell {
     layout_loading: bool,
     restore_session: Option<(krill_app_core::hosts::HostId, krill_proto::SessionId)>,
     pub(super) restore_session_chat: bool,
+    pub(super) restore_session_bot: bool,
     restore_workspace: Option<(krill_app_core::hosts::HostId, PathBuf)>,
+    /// Restored Chat View / bot panes whose PTY attach is deferred until initial `ListBots` settles
+    /// so cold app startup never overwrites `AtRest`/`Structured` bot tabs with `Program::Login`.
+    pub(super) restored_chat_panes_awaiting_bot_probe: std::collections::BTreeSet<PaneId>,
     local_generation: u64,
     ssh_generation: u64,
     orch_snapshot: Arc<krill_proto::orchestration::OrchestrationStore>,
     remote_orch_snapshots:
         HashMap<krill_app_core::hosts::HostId, Arc<krill_proto::orchestration::OrchestrationStore>>,
-    remote_orch_generations: HashMap<krill_app_core::hosts::HostId, u64>,
+    /// 마지막으로 받은 페이지 스냅샷의 (세대, 전체 바이트).
+    remote_orch_generations: HashMap<krill_app_core::hosts::HostId, (u64, u32)>,
     remote_orch_in_flight: HashSet<krill_app_core::hosts::HostId>,
     orch_poll: Option<Task<()>>,
     fits: fit::Pending,
@@ -933,6 +938,8 @@ pub struct Shell {
     link_hosts: Option<Arc<krill_app_core::hosts::link::LinkHosts>>,
     link_poll: Option<Task<()>>,
     pub(super) launch_host: krill_app_core::hosts::HostId,
+    /// 명시적 활성 워크스페이스(탭/칸 활성화, 사이드바 선택, 기동 복원 시 갱신; 탭을 닫아도 유지).
+    active_workspace: Option<workspaces::Workspace>,
     /// 마지막으로 실행 위치에 반영한 워크스페이스 선택(Orca `activeWorktreeId` 패리티).
     /// 메뉴에서 고른 실행 위치는 다음 선택 변경까지 유지한다.
     last_synced_selection: Option<(krill_app_core::hosts::HostId, PathBuf)>,
@@ -1276,6 +1283,10 @@ impl Shell {
             this.open_saved_workspace(e.host.clone(), &e.cwd, cx);
         })
         .detach();
+        cx.subscribe(&sidebar, |this, _, e: &sidebar::WorkspaceRemoved, cx| {
+            this.handle_removed_workspaces(&e.host, &e.paths, cx);
+        })
+        .detach();
         let new_session = cx.subscribe(&sidebar, |this, sidebar, e: &sidebar::NewSession, cx| {
             let host = sidebar
                 .update(cx, |s, _| s.take_action_host())
@@ -1602,7 +1613,9 @@ impl Shell {
             layout_loading: path.is_some(),
             restore_session: None,
             restore_session_chat: false,
+            restore_session_bot: false,
             restore_workspace: None,
+            restored_chat_panes_awaiting_bot_probe: std::collections::BTreeSet::new(),
             path,
             saver: persist::Saver::new(cx),
             layout_save_requests,
@@ -1723,6 +1736,7 @@ impl Shell {
             link_hosts: None,
             link_poll: None,
             launch_host: krill_app_core::hosts::HostId::Local,
+            active_workspace: None,
             last_synced_selection: None,
             workspace_closing: std::collections::HashSet::new(),
             ports_cache: std::cell::RefCell::default(),
@@ -1922,6 +1936,14 @@ impl Shell {
                         });
                         this.sync_focused_session(cx);
                         this.sync_sidebar_tab_state(cx);
+                        if this.layout.focused().is_some() {
+                            this.active_workspace =
+                                this.explicit_tab_workspace(this.layout.active(), cx);
+                        } else if let Some((host, folder)) =
+                            this.sidebar.read(cx).selected_workspace()
+                        {
+                            this.active_workspace = Some(workspaces::Workspace { host, folder });
+                        }
                         this.record_workspace_nav(cx);
                     }
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -1934,17 +1956,17 @@ impl Shell {
                     }
                     _ => {}
                 }
+                this.mark_restored_chat_panes_for_bot_probe();
                 this.sync(cx);
                 this.reconcile_workspace_sessions(cx);
                 this.deduplicate_bot_home_panes(cx);
                 this.sync_diff_workspace(cx);
                 let restore_chat = this.restore_session_chat;
+                let restore_bot = this.restore_session_bot;
                 this.restore_session_chat = false;
+                this.restore_session_bot = false;
                 if let Some((host, session)) = this.restore_session.take() {
-                    this.open_session_on(host, session, cx);
-                    if restore_chat && let Some(pane) = this.layout.focused() {
-                        this.set_pane_chat_view(pane, true, cx);
-                    }
+                    this.open_session_on_inner(host, session, restore_chat, restore_bot, None, cx);
                 }
                 if let Some((host, folder)) = this.restore_workspace.take() {
                     this.open_saved_workspace(host, &folder, cx);
@@ -3821,6 +3843,8 @@ impl Shell {
         self.expecting_account_replacement(pane, host, session, cx)
             || self.is_bot_bound_session(host, session, cx)
             || self.is_bot_home_pane(pane)
+            || self.layout.is_bot_pane(pane)
+            || self.bot_for_pane(pane).is_some()
     }
 
     /// 상태바·새 세션·설정 진입 시 우선할 계정 대상 호스트.
@@ -4004,27 +4028,31 @@ impl Shell {
 
     pub(super) fn sync_diff_workspace(&mut self, cx: &mut Context<Self>) {
         let _ = self.sync_history_host(cx);
-        if self.layout.focused().is_none() {
+        let (host, folder) = if self.layout.focused().is_some() {
+            let ws = self.active_workspace(cx);
+            // Orca's bot page: the bot folder is the workspace, whatever the chat's cwd says yet.
+            let bot_home = self.focused_bot().and_then(|b| self.bot_folder(b));
+            let folder = bot_home.unwrap_or_else(|| {
+                let focused_folder = self.folder();
+                if focused_folder.as_os_str().is_empty() {
+                    ws.folder
+                } else {
+                    focused_folder
+                }
+            });
+            (ws.host, folder)
+        } else if let Some(ws) = self.active_project_workspace_opt(cx) {
+            (ws.host, ws.folder)
+        } else {
             return;
-        }
-        let ws = self.active_workspace(cx);
-        // Orca's bot page: the bot folder is the workspace, whatever the chat's cwd says yet.
-        let bot_home = self.focused_bot().and_then(|b| self.bot_folder(b));
-        let folder = bot_home.unwrap_or_else(|| {
-            let focused_folder = self.folder();
-            if focused_folder.as_os_str().is_empty() {
-                ws.folder
-            } else {
-                focused_folder
-            }
-        });
-        let target = self.target_for_host(&ws.host);
+        };
+        let target = self.target_for_host(&host);
         self.diff.update(cx, |d, cx| {
             match target {
                 Some(target) => d.connect(target, cx),
                 // 원격 호스트인데 전송이 아직(시작 중) 없거나 더는(호스트 제거) 없다: 로컬 저장소에 붙은
                 // 채로 두지 않고 원격 모드로 닫아 둔다(APP-F01·F05). 로컬 호스트는 그대로 둔다.
-                None => d.disconnect_remote(&ws.host, cx),
+                None => d.disconnect_remote(&host, cx),
             }
             if !folder.as_os_str().is_empty() {
                 d.set_repo(folder, cx);
@@ -4034,6 +4062,14 @@ impl Shell {
 
     pub(super) fn new_tab_on_launch_host(&mut self, cx: &mut Context<Self>) {
         let host = self.launch_host.clone();
+        // 명시적 활성 워크스페이스가 실행 위치와 같은 호스트면(빈 워크스페이스·비-git 폴더·원격 포함)
+        // 그 경로에서 새 세션을 시작한다.
+        if let Some(ws) = self.active_project_workspace_opt(cx)
+            && ws.host == host
+        {
+            self.new_folder_tab_on(host, &ws.folder, Program::Login, cx);
+            return;
+        }
         // Orca `createNewTerminalTab(activeWorktreeId)` 패리티: 선택된 워크스페이스가
         // 실행 위치와 같은 호스트면 그 경로에서 새 세션을 시작한다.
         if let Some((sel_host, folder)) = self.sidebar.read(cx).selected_workspace()
@@ -5483,11 +5519,11 @@ impl Shell {
         if workspaces.is_empty() {
             return;
         }
-        let current = self.tab_workspace(self.layout.active(), cx);
+        let current = self.active_project_workspace_opt(cx);
         let pos = workspaces.iter().position(|(_, host, folder)| {
-            current
-                .as_ref()
-                .is_some_and(|w| &w.host == host && &w.folder == folder)
+            current.as_ref().is_some_and(|w| {
+                &w.host == host && krill_proto::path::equivalent(&w.folder, folder)
+            })
         });
         let next = pos.map_or(if delta < 0 { workspaces.len() - 1 } else { 0 }, |i| {
             (i.cast_signed() + delta)
@@ -5564,11 +5600,16 @@ impl Shell {
     ) {
         let host = self.launch_host.clone();
         let selected = self
-            .sidebar
-            .read(cx)
-            .selected_workspace()
-            .filter(|(sel_host, _)| sel_host == &host)
-            .map(|(_, folder)| folder);
+            .active_project_workspace_opt(cx)
+            .filter(|ws| ws.host == host)
+            .map(|ws| ws.folder)
+            .or_else(|| {
+                self.sidebar
+                    .read(cx)
+                    .selected_workspace()
+                    .filter(|(sel_host, _)| sel_host == &host)
+                    .map(|(_, folder)| folder)
+            });
         let cwd = if let Some(folder) = selected {
             folder
         } else if host.is_remote()
@@ -5622,9 +5663,16 @@ impl Shell {
         let split_launchers = &self.split_launchers;
         let chat_prompt_tasks = &self.chat.prompt_tasks;
         let chat_launch_prompt_tasks = &self.chat.launch_prompt_tasks;
+        let skip_pty_panes: std::collections::BTreeSet<PaneId> = visible
+            .iter()
+            .copied()
+            .chain(self.live.keys().copied())
+            .filter(|&p| self.should_skip_pty_attach_for_pane(p, cx))
+            .collect();
         self.live.retain(|p, live| {
             layout.file(*p).is_none()
                 && !split_launchers.contains_key(p)
+                && !skip_pty_panes.contains(p)
                 && (visible.contains(p)
                     || layout.pane_exists(*p)
                         && (live.pane.keep_account_input()
@@ -5695,6 +5743,11 @@ impl Shell {
             }
             if self.is_group_pane(p) {
                 continue; // 멀티 봇 그룹 페이지 칸은 PTY를 만들지 않는다
+            }
+            if self.should_skip_pty_attach_for_pane(p, cx)
+                || self.should_defer_cold_bot_attach_for_pane(p, cx)
+            {
+                continue; // AtRest / Structured 봇 채팅 또는 초기 ListBots 대기 중 봇·채팅 탭은 PTY에 붙지 않는다
             }
             // 업데이트 health는 로컬 칸 연결로 판정한다. 원격 칸만 보이면 호스트가 꺼졌거나 SSH가 느릴 때
             // 30초 안에 붙지 못해 업데이트가 매번 롤백됐다(설 실기, v0.1.10→0.1.11).
@@ -5817,7 +5870,9 @@ impl Shell {
                     // CHAT-1: Never cold-resume a bot session with `Program::Login` (which would
                     // replace a dead bot agent CLI with a bare login shell). Exited bot Home Chats
                     // resume through `StartBotSession` (`DAEMON-10`) instead.
-                    let is_bot_pane = t.bot_for_pane(pane).is_some()
+                    let is_bot_pane = t.layout.is_bot_pane(pane)
+                        || t.restored_chat_panes_awaiting_bot_probe.contains(&pane)
+                        || t.bot_for_pane(pane).is_some()
                         || want.is_some_and(|w| t.is_bot_bound_session(host, w, cx));
                     let allow_cold_resume = !is_bot_pane
                         && want.is_some_and(|w| {
@@ -6218,6 +6273,7 @@ impl Shell {
                     let bot_ui_rebound = self.rebind_bot_session_ui(&host, old, session);
                     if bot_sidebar_rebound || bot_ui_rebound {
                         self.rebind_chat_session(&host, old, session, &[pane]);
+                        self.on_chat_session_rebound(&host, old, session, cx);
                         self.refresh_bots_for_host(&host, true, cx);
                     }
                 }
@@ -6281,6 +6337,24 @@ impl Shell {
                         krill_proto::usage::UsageRequest::ListAccounts,
                         cx,
                     );
+                    cx.notify();
+                    return Next::Gone;
+                }
+                // 봇 패인은 백엔드 PTY `NoSession`에서도 절대 프룬하거나 콜드 터미널 오류로
+                // 바꾸지 않는다. 라이브 연결만 떼고 Chat View + 구조화 상태를 갱신한다.
+                let is_bot_pane = self.layout.is_bot_pane(pane)
+                    || self.bot_for_pane(pane).is_some()
+                    || self.is_bot_home_pane(pane)
+                    || old.is_some_and(|sid| self.is_bot_bound_session(&host, sid, cx));
+                if pane::is_session_gone(&e) && is_bot_pane {
+                    self.live.remove(&pane);
+                    if !self.is_pane_chat_view(pane, cx) {
+                        self.set_pane_chat_view(pane, true, cx);
+                    }
+                    if let Some(session) = old {
+                        self.refresh_bot_chat_state(&(host.clone(), session), cx);
+                    }
+                    self.refresh_bots_for_host(&host, true, cx);
                     cx.notify();
                     return Next::Gone;
                 }
@@ -6647,11 +6721,46 @@ impl Shell {
                 .or_else(|| self.live.get(&pane).and_then(|live| live.pane.session()))
             {
                 let host = self.layout.host(pane).clone();
-                self.sidebar.update(cx, |sidebar, cx| {
-                    sidebar.mark_session_exited_on(&host, session, cx);
-                });
-                self.workspace_closing.insert((host.clone(), session));
-                self.close_session_panes(&host, session, close::Policy::Preserve, cx);
+                let is_bot = self.is_bot_bound_session(&host, session, cx)
+                    || self.is_bot_home_pane(pane)
+                    || self.layout.is_bot_pane(pane)
+                    || self.bot_for_pane(pane).is_some();
+                let protected = is_bot || self.blocks_session_prune(pane, &host, session, cx);
+                if protected {
+                    let key = (host.clone(), session);
+                    self.live.remove(&pane);
+                    if is_bot {
+                        // 봇 패인은 백엔드 PTY 종료(`Frame::Closed`)에도 Exited 마킹·탭 닫기 금지.
+                        // 항상 Chat View를 유지/복귀하고 구조화 상태와 봇 목록을 갱신한다.
+                        if !self.is_pane_chat_view(pane, cx) {
+                            self.set_pane_chat_view(pane, true, cx);
+                        }
+                        self.refresh_bot_chat_state(&key, cx);
+                        self.poll_visible_chats(cx);
+                        self.refresh_bots_for_host(&host, true, cx);
+                    } else {
+                        let keep_non_exited =
+                            self.expecting_account_replacement(pane, &host, session, cx);
+                        if !keep_non_exited {
+                            self.sidebar.update(cx, |sidebar, cx| {
+                                sidebar.mark_session_exited_on(&host, session, cx);
+                            });
+                        }
+                    }
+                    cx.notify();
+                } else {
+                    self.sidebar.update(cx, |sidebar, cx| {
+                        sidebar.mark_session_exited_on(&host, session, cx);
+                    });
+                    self.workspace_closing.insert((host.clone(), session));
+                    self.close_session_panes_with_overlays(
+                        &host,
+                        session,
+                        close::Policy::Preserve,
+                        false,
+                        cx,
+                    );
+                }
             }
             return false;
         }
@@ -6995,7 +7104,7 @@ impl Shell {
             } else if self.chat.finds.contains_key(&key) {
                 self.close_chat_find(&key, window, cx);
                 cx.stop_propagation();
-            } else if self.session_agent_state(&key.0, key.1, cx)
+            } else if self.effective_chat_agent_state(&key, cx)
                 == krill_proto::control::AgentState::Working
                 && self.interrupt_chat_turn(&key, cx)
             {
@@ -7523,6 +7632,17 @@ impl Shell {
         if self.has_blocking_overlay() || self.dashboard.is_some() {
             return;
         }
+        if !self.panel_collapsed
+            && let Some(handle) = self
+                .bot_ui
+                .panel
+                .view
+                .as_ref()
+                .and_then(|view| view.read(cx).focused_item_comment_handle(window, cx))
+        {
+            handle.dispatch_action(&gpui_component::input::Paste, window, cx);
+            return;
+        }
         if self.is_active_chat_view_in(cx)
             && let Some(pane) = self.layout.focused()
             && let Some(key) = self.chat_key(pane)
@@ -7593,9 +7713,10 @@ impl Shell {
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut Layout) -> Option<PaneId>,
     ) {
-        self.change_with_policy_and_hook(
+        self.change_with_policy_and_hook_options(
             true,
             close::Policy::Preserve,
+            true,
             cx,
             f,
             |this, created_pane| {
@@ -7613,13 +7734,36 @@ impl Shell {
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut Layout),
     ) {
-        self.change_with_policy_and_hook(save, policy, cx, f, |_, ()| {});
+        self.change_with_policy_and_hook_options(save, policy, true, cx, f, |_, ()| {});
+    }
+
+    fn change_with_policy_options(
+        &mut self,
+        save: bool,
+        policy: close::Policy,
+        close_overlays: bool,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Layout),
+    ) {
+        self.change_with_policy_and_hook_options(save, policy, close_overlays, cx, f, |_, ()| {});
     }
 
     fn change_with_policy_and_hook<R>(
         &mut self,
         save: bool,
         policy: close::Policy,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Layout) -> R,
+        after_layout: impl FnOnce(&mut Self, R),
+    ) {
+        self.change_with_policy_and_hook_options(save, policy, true, cx, f, after_layout);
+    }
+
+    fn change_with_policy_and_hook_options<R>(
+        &mut self,
+        save: bool,
+        policy: close::Policy,
+        close_overlays: bool,
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut Layout) -> R,
         after_layout: impl FnOnce(&mut Self, R),
@@ -7672,12 +7816,39 @@ impl Shell {
             // 비활성 탭 닫기 버튼(close-tab-{i}) 등 레이아웃 변경 시 버튼으로 빠져나간 포커스를 활성 칸으로 되돌린다.
             self.files.refocus = true;
         }
+        if let Some(focused_pane) = now_focused {
+            if let Some(ws) = self.explicit_tab_workspace(self.layout.active(), cx) {
+                let ws_changed = self.active_workspace.as_ref() != Some(&ws);
+                self.active_workspace = Some(ws.clone());
+                if ws_changed
+                    && !Self::is_synthetic_workspace(&ws)
+                    && !self.is_bot_home_workspace(&ws)
+                {
+                    self.launch_host.clone_from(&ws.host);
+                    self.last_synced_selection = Some((ws.host.clone(), ws.folder.clone()));
+                    if self.focused_session().is_none()
+                        && self.layout.file(focused_pane).is_none()
+                        && self
+                            .sidebar
+                            .read(cx)
+                            .workspace_for_path_on(&ws.host, &ws.folder)
+                            .is_some()
+                    {
+                        self.sidebar.update(cx, |s, cx| {
+                            s.select_workspace(Some((ws.host, ws.folder)), cx);
+                        });
+                    }
+                }
+            } else {
+                self.active_workspace = None;
+            }
+        }
         if save || now_focused != focused {
             self.sync_focused_session(cx);
         }
         self.sync_sidebar_tab_state(cx);
-        // 빈 워크스페이스 화면은 보던 저장소를 유지한다(홈 폴더로 바꾸지 않는다).
-        if now_focused.is_some() {
+        // 빈 워크스페이스 화면에서도 활성 프로젝트 워크스페이스가 있으면 우측 파일/Diff 패널을 동기화한다.
+        if now_focused.is_some() || self.active_project_workspace_opt(cx).is_some() {
             self.sync_diff_workspace(cx);
         }
         self.sync(cx);
@@ -7685,8 +7856,10 @@ impl Shell {
             self.poll_active_chat(cx);
         }
         if save && self.layout != before {
-            self.close_dashboard(None, cx);
-            self.close_settings(None, cx);
+            if close_overlays {
+                self.close_dashboard(None, cx);
+                self.close_settings(None, cx);
+            }
             self.record_workspace_nav(cx);
             self.save();
             self.refresh_detached(cx);
@@ -7736,9 +7909,22 @@ impl Shell {
         session: krill_proto::SessionId,
         cx: &mut Context<Self>,
     ) {
+        self.open_session_on_inner(host, session, false, false, None, cx);
+    }
+
+    pub(super) fn open_session_on_inner(
+        &mut self,
+        host: krill_app_core::hosts::HostId,
+        session: krill_proto::SessionId,
+        prefer_chat_view: bool,
+        mark_bot_pane: bool,
+        fallback_folder: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         if self.layout_loading {
             self.restore_session = Some((host, session));
-            self.restore_session_chat = false;
+            self.restore_session_chat = prefer_chat_view;
+            self.restore_session_bot = mark_bot_pane;
             return;
         }
         self.dashboard = None;
@@ -7750,7 +7936,9 @@ impl Shell {
             .sidebar
             .read(cx)
             .folder_on(&host, session)
-            .map(std::path::Path::to_path_buf);
+            .map(std::path::Path::to_path_buf)
+            .or(fallback_folder);
+        let used_fallback_folder = folder.is_some();
         if let Some(old) = self.layout.focused() {
             self.commit_ime(old, None, cx);
         }
@@ -7765,25 +7953,50 @@ impl Shell {
                     if l.host(pane) != &host {
                         l.clear_launch(pane);
                     }
-                    l.set_host(pane, host);
+                    l.set_host(pane, host.clone());
                     l.set_session(pane, session);
                 }
             }
-            if let Some(folder) = folder
-                && let Some(pane) = l.focused()
-                && (target.is_none() || l.launch(pane).is_none_or(|launch| launch.cwd.is_empty()))
-            {
-                let mut launch = l.launch(pane).cloned().unwrap_or(Create {
-                    account: None,
-                    program: Program::Login,
-                    cwd: Vec::new(),
-                    cols: pane::SIZE.0,
-                    rows: pane::SIZE.1,
-                });
-                launch.cwd = folder.as_os_str().as_bytes().to_vec();
-                l.set_launch(pane, launch);
+            if let Some(pane) = l.focused() {
+                if prefer_chat_view {
+                    l.set_chat_view(pane, true);
+                }
+                if mark_bot_pane {
+                    l.set_bot_pane(pane, true);
+                }
+                if let Some(folder) = folder
+                    && (target.is_none()
+                        || l.launch(pane).is_none_or(|launch| launch.cwd.is_empty()))
+                {
+                    let mut launch = l.launch(pane).cloned().unwrap_or(Create {
+                        account: None,
+                        program: Program::Login,
+                        cwd: Vec::new(),
+                        cols: pane::SIZE.0,
+                        rows: pane::SIZE.1,
+                    });
+                    launch.cwd = folder.as_os_str().as_bytes().to_vec();
+                    l.set_launch(pane, launch);
+                }
             }
         });
+        if prefer_chat_view && let Some(pane) = self.layout.focused() {
+            self.pane_views.remove(&pane);
+            if self.pane_rename.as_ref().is_some_and(|r| r.pane == pane) {
+                self.pane_rename = None;
+                self.files.refocus = true;
+            }
+            if self.should_skip_pty_attach_for_pane(pane, cx) {
+                self.live.remove(&pane);
+            }
+            let key = (self.layout.host(pane).clone(), session);
+            if self.bound_bot_id_for_chat(&key, cx).is_some() {
+                self.refresh_bot_chat_state(&key, cx);
+            }
+        }
+        if used_fallback_folder {
+            self.sync_diff_workspace(cx);
+        }
         self.sidebar.update(cx, sidebar::Sidebar::reveal_focused);
         // CHAT-7: Do not steal keyboard focus to the hidden terminal (`self.focus`) when opening
         // or re-entering a session whose pane is in Chat view; queue Composer focus instead.
@@ -7801,6 +8014,104 @@ impl Shell {
                 cx.update_window(handle, |_, window, cx| window.focus(&focus, cx))
                     .ok();
             });
+        }
+    }
+
+    pub(super) fn host_bots_probed(&self, host: &krill_app_core::hosts::HostId) -> bool {
+        self.bot_ui.hosts.get(host).is_some_and(|h| h.probed)
+    }
+
+    pub(super) fn should_defer_cold_bot_attach_for_pane(&self, pane: PaneId, cx: &App) -> bool {
+        if self.layout.session(pane).is_none() {
+            return false;
+        }
+        let host = self.layout.host(pane);
+        if self.bot_ui.loaded || self.host_bots_probed(host) {
+            return false;
+        }
+        if self.layout.is_bot_pane(pane) && self.is_pane_chat_view(pane, cx) {
+            return true;
+        }
+        self.restored_chat_panes_awaiting_bot_probe.contains(&pane)
+    }
+
+    pub(super) fn mark_restored_chat_panes_for_bot_probe(&mut self) {
+        self.restored_chat_panes_awaiting_bot_probe.clear();
+        if self.bot_ui.loaded {
+            return;
+        }
+        for tab_idx in 0..self.layout.tabs().len() {
+            for pane in self.layout.tab_panes(tab_idx) {
+                if self.layout.session(pane).is_none()
+                    || self.layout.file(pane).is_some()
+                    || self.is_group_pane(pane)
+                {
+                    continue;
+                }
+                let host = self.layout.host(pane);
+                if self.host_bots_probed(host) {
+                    continue;
+                }
+                if self.layout.is_bot_pane(pane) || self.layout.chat_view(pane) == Some(true) {
+                    self.restored_chat_panes_awaiting_bot_probe.insert(pane);
+                }
+            }
+        }
+    }
+
+    pub(super) fn reconcile_restored_bot_panes_after_probe(&mut self, cx: &mut Context<Self>) {
+        // Persist bot-pane markers for any open layout panes now identified as belonging to a bot
+        // so future cold startups protect them immediately even before ListBots returns.
+        let mut marked_any = false;
+        let all_panes: Vec<PaneId> = (0..self.layout.tabs().len())
+            .flat_map(|idx| self.layout.tab_panes(idx))
+            .collect();
+        for pane in &all_panes {
+            let Some(session) = self.layout.session(*pane) else {
+                continue;
+            };
+            let host = self.layout.host(*pane);
+            if !self.layout.is_bot_pane(*pane) && self.is_bot_bound_session(host, session, cx) {
+                self.layout.set_bot_pane(*pane, true);
+                marked_any = true;
+            }
+        }
+        let mut released_any = false;
+        if !self.restored_chat_panes_awaiting_bot_probe.is_empty() {
+            let before = self.restored_chat_panes_awaiting_bot_probe.len();
+            let loaded = self.bot_ui.loaded;
+            let layout = &self.layout;
+            let hosts = &self.bot_ui.hosts;
+            self.restored_chat_panes_awaiting_bot_probe.retain(|pane| {
+                if !layout.pane_exists(*pane) {
+                    return false;
+                }
+                let host = layout.host(*pane);
+                let probed = hosts.get(host).is_some_and(|h| h.probed);
+                !loaded && !probed
+            });
+            released_any = self.restored_chat_panes_awaiting_bot_probe.len() != before;
+        }
+        let mut detached_any = false;
+        for pane in &all_panes {
+            if self.should_skip_pty_attach_for_pane(*pane, cx) && self.live.remove(pane).is_some() {
+                detached_any = true;
+            }
+        }
+        if marked_any {
+            self.save();
+        }
+        if released_any || detached_any {
+            self.sync(cx);
+            self.poll_visible_chats(cx);
+            let visible = self.layout.visible();
+            for pane in visible {
+                if let Some(key) = self.chat_key(pane)
+                    && self.bound_bot_id_for_chat(&key, cx).is_some()
+                {
+                    self.refresh_bot_chat_state(&key, cx);
+                }
+            }
         }
     }
 
@@ -9221,16 +9532,27 @@ impl Shell {
                                                 .xsmall()
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
-                                                    // OWE-871: 끝난 칸을 닫을 때도 기록·줌 해제는 패인 헤더 ×와 같다.
+                                                    // OWE-871: 끝난 칸을 닫을 때도 기록·줌 해제·워크스페이스 보호를 통일한다.
                                                     this.layout.set_zoomed_pane(None);
+                                                    if let Some(tab_idx) =
+                                                        this.layout.tab_of_pane(id)
+                                                        && this.layout.tab_panes(tab_idx).len() == 1
+                                                    {
+                                                        this.remember_closed_tab(tab_idx, cx);
+                                                    }
                                                     #[cfg(test)]
                                                     this.record_closed_pane(id, cx);
                                                     this.close_with_policy(
                                                         close::Policy::Preserve,
                                                         cx,
                                                         |layout| {
-                                                            layout.focus(id);
-                                                            layout.close_pane();
+                                                            if let Some(tab_idx) =
+                                                                layout.tab_of_pane(id)
+                                                            {
+                                                                layout.activate(tab_idx);
+                                                                layout.focus(id);
+                                                                layout.close_pane();
+                                                            }
                                                         },
                                                     );
                                                 })),
@@ -10048,17 +10370,34 @@ fn divider(
 }
 
 impl Shell {
-    /// OWE-855: 메인 창 제목. 포커스 칸 세션의 워크트리가 있으면 "Krill — <워크트리>".
+    /// OWE-855: 메인 창 제목. 포커스 칸 세션의 워크트리(또는 빈 활성 워크스페이스)가 있으면 "Krill — <워크트리>".
     fn main_window_title(&self, cx: &App) -> String {
-        let tree = self.layout.focused().and_then(|pane| {
-            let id = self.layout.session(pane)?;
-            let session = self
-                .sidebar
-                .read(cx)
-                .session_on(self.layout.host(pane), id)?;
-            let name = session.worktree.as_ref()?.file_name()?.to_string_lossy();
-            Some(krill_app_core::security::sanitize_title(&name))
-        });
+        let tree = self
+            .layout
+            .focused()
+            .and_then(|pane| {
+                let id = self.layout.session(pane)?;
+                let session = self
+                    .sidebar
+                    .read(cx)
+                    .session_on(self.layout.host(pane), id)?;
+                let name = session.worktree.as_ref()?.file_name()?.to_string_lossy();
+                Some(krill_app_core::security::sanitize_title(&name))
+            })
+            .or_else(|| {
+                let ws = self.active_project_workspace_opt(cx)?;
+                let raw = ws
+                    .folder
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        self.sidebar
+                            .read(cx)
+                            .workspace_display_name(&ws.host, &ws.folder)
+                    });
+                Some(krill_app_core::security::sanitize_title(&raw))
+            });
         match tree {
             Some(name) if !name.is_empty() => format!("{} — {name}", text::APP_TITLE.get()),
             _ => text::APP_TITLE.get().to_owned(),
@@ -10533,9 +10872,11 @@ impl Render for Shell {
                 // OWE-872: 실행 중이면 확인 대화상자를 먼저 띄운다(줌 해제·기록은 확정 뒤에).
                 if let Some(pane) = this.layout.focused() {
                     this.maybe_close_pane(pane, cx);
-                } else {
-                    // Empty workspaces still flush delayed geometry/layout
-                    // state before closing, through the same durable barrier.
+                } else if this.layout.tabs().is_empty()
+                    && this.active_project_workspace_opt(cx).is_none()
+                {
+                    // Empty workspaces with no active project and no hidden tabs still flush
+                    // delayed geometry/layout state before closing, through the same durable barrier.
                     this.request_close(window, cx);
                 }
             }))
@@ -11687,8 +12028,6 @@ impl Shell {
 
     fn render_empty_workspace(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         krill_app_core::star_nag::ensure_checked(cx);
-        let has_projects = self.sidebar.read(cx).has_projects();
-        let welcome = self.render_welcome_panel(window, cx);
         let p = krill_app_core::ui::palette(cx);
         let action_row = |id: &'static str, label: &'static str, shortcut: &'static str| {
             div()
@@ -11708,6 +12047,161 @@ impl Shell {
                 .child(div().text_color(p.foreground).child(label))
                 .child(krill_app_core::ui::keycap(p, shortcut))
         };
+        if let Some(ws) = self.active_project_workspace_opt(cx) {
+            let sb = self.sidebar.read(cx);
+            let display_name = sb.workspace_display_name(&ws.host, &ws.folder);
+            let branch = sb.workspace_branch(&ws.host, &ws.folder).map(str::to_owned);
+            let remote_label = ws.host.is_remote().then(|| {
+                sb.remote_host_label(&ws.host)
+                    .unwrap_or_else(|| ws.host.as_key().to_owned())
+            });
+            let display_path = if ws.host.is_local() {
+                krill_proto::os::home_dir()
+                    .and_then(|home| {
+                        ws.folder
+                            .strip_prefix(&home)
+                            .ok()
+                            .map(|rel| format!("~/{}", rel.display()))
+                    })
+                    .unwrap_or_else(|| ws.folder.display().to_string())
+            } else {
+                ws.folder.display().to_string()
+            };
+            let meta_line = match branch.as_deref().filter(|b| !b.trim().is_empty()) {
+                Some(b) => format!("{b} · {display_path}"),
+                None => display_path,
+            };
+            let has_closed_tab = self.closed_tabs.iter().any(|t| t.workspace == ws);
+            return div()
+                .id("empty-workspace")
+                .debug_selector(|| "empty-workspace".into())
+                .relative()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_6()
+                .child(
+                    div()
+                        .debug_selector(|| "empty-project-header".into())
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_1p5()
+                        .max_w(px(480.))
+                        .px_4()
+                        .when_some(remote_label, |d, host_label| {
+                            d.child(
+                                div()
+                                    .debug_selector(|| "empty-project-remote-badge".into())
+                                    .flex()
+                                    .items_center()
+                                    .gap(krill_app_core::ui::SPACE_1)
+                                    .px(krill_app_core::ui::SPACE_2)
+                                    .py(px(2.))
+                                    .rounded(krill_app_core::ui::RADIUS_XS)
+                                    .bg(p.secondary)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .text_size(krill_app_core::ui::TEXT_XS)
+                                    .text_color(p.muted_foreground)
+                                    .child(krill_app_core::ui::icons::svg_icon(
+                                        krill_app_core::ui::icons::SERVER_SVG,
+                                        krill_app_core::ui::ICON_XS,
+                                        p.muted_foreground,
+                                    ))
+                                    .child(host_label),
+                            )
+                        })
+                        .child(
+                            div()
+                                .debug_selector(|| "empty-project-name".into())
+                                .text_size(krill_app_core::ui::TEXT_LG)
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(p.foreground)
+                                .child(display_name),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "empty-project-path".into())
+                                .max_w_full()
+                                .truncate()
+                                .font_family(krill_app_core::ui::FONT_MONO)
+                                .text_size(krill_app_core::ui::TEXT_SM)
+                                .text_color(p.muted_foreground)
+                                .child(meta_line),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "empty-workspace-caption".into())
+                                .pt_1()
+                                .text_size(krill_app_core::ui::TEXT_SM)
+                                .text_color(p.muted_foreground)
+                                .child(text::EMPTY_WORKSPACE_CAPTION.get()),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(240.))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            action_row(
+                                "empty-new-terminal",
+                                text::NEW_TERMINAL.get(),
+                                text::SHORTCUT_NEW_TAB.get(),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.new_tab_on_launch_host(cx);
+                            })),
+                        )
+                        .child(
+                            action_row(
+                                "empty-new-agent",
+                                text::EMPTY_NEW_AGENT.get(),
+                                text::SHORTCUT_NEW_AGENT_TAB.get(),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.link == Link::Up && this.agents.is_some() {
+                                    this.new_default_agent(cx);
+                                } else {
+                                    this.new_tab_on_launch_host(cx);
+                                }
+                            })),
+                        )
+                        .child(
+                            action_row(
+                                "empty-open-file",
+                                text::EMPTY_OPEN_FILE.get(),
+                                text::SHORTCUT_QUICK_OPEN.get(),
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.toggle_quick_open(window, cx);
+                                },
+                            )),
+                        )
+                        .when(has_closed_tab, |d| {
+                            d.child(
+                                action_row(
+                                    "empty-reopen-closed-tab",
+                                    text::EMPTY_REOPEN_CLOSED_TAB.get(),
+                                    text::SHORTCUT_REOPEN_CLOSED_TAB.get(),
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.reopen_closed_tab(cx);
+                                    },
+                                )),
+                            )
+                        }),
+                )
+                .into_any_element();
+        }
+        let has_projects = self.sidebar.read(cx).has_projects();
+        let welcome = self.render_welcome_panel(window, cx);
         div()
             .id("empty-workspace")
             .debug_selector(|| "empty-workspace".into())
@@ -12273,23 +12767,68 @@ fn start_error_text(err: &std::io::Error) -> String {
     }
 }
 
+#[derive(Debug)]
 enum RemoteOrchFetch {
     Unchanged,
     Updated {
         store: Arc<krill_proto::orchestration::OrchestrationStore>,
-        generation: Option<u64>,
+        generation: Option<(u64, u32)>,
     },
+}
+
+/// 페이지 스냅샷을 읽는다. `prev`(직전 세대, 전체 바이트)가 있으면 그 끝 offset을 먼저 물어, 바뀐 것이
+/// 없을 때 첫 페이지(최대 512 KiB) 대신 빈 페이지만 받는다.
+fn fetch_orch_pages(
+    prev: Option<(u64, u32)>,
+    mut request: impl FnMut(
+        &krill_proto::orchestration::OrchAction,
+    ) -> std::io::Result<krill_proto::orchestration::OrchResponse>,
+) -> std::io::Result<RemoteOrchFetch> {
+    use krill_proto::orchestration::{
+        OrchAction, OrchResponse, OrchestrationStore, SNAPSHOT_CHANGED_ERROR,
+    };
+
+    if let Some((generation, total)) = prev {
+        match request(&OrchAction::SnapshotPage {
+            generation: Some(generation),
+            offset: total,
+        })? {
+            OrchResponse::SnapshotPage { .. } => return Ok(RemoteOrchFetch::Unchanged),
+            OrchResponse::Error(msg) if msg.contains(SNAPSHOT_CHANGED_ERROR) => {}
+            OrchResponse::Error(msg) => {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, msg));
+            }
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "unexpected snapshot page reply",
+                ));
+            }
+        }
+    }
+    let mut fetched = None;
+    let store = OrchestrationStore::fetch_paged(|generation, offset| {
+        let resp = request(&OrchAction::SnapshotPage { generation, offset })?;
+        if let OrchResponse::SnapshotPage {
+            generation, total, ..
+        } = &resp
+        {
+            fetched = Some((*generation, *total));
+        }
+        Ok(resp)
+    })?;
+    Ok(RemoteOrchFetch::Updated {
+        store: Arc::new(store),
+        generation: fetched,
+    })
 }
 
 fn fetch_remote_orchestration_snapshot(
     target: &krill_app_core::hosts::HostTarget,
-    prev_generation: Option<u64>,
+    prev_generation: Option<(u64, u32)>,
 ) -> std::io::Result<RemoteOrchFetch> {
     use krill_proto::control::{FEAT_CONTROL, Reply, Request};
-    use krill_proto::orchestration::{
-        FEAT_ORCH_SNAPSHOT_PAGE, OrchAction, OrchResponse, OrchestrationStore,
-        SNAPSHOT_CHANGED_ERROR,
-    };
+    use krill_proto::orchestration::{FEAT_ORCH_SNAPSHOT_PAGE, OrchAction, OrchResponse};
     use krill_proto::screen::Msg as _;
     use std::io::Write as _;
 
@@ -12325,49 +12864,7 @@ fn fetch_remote_orchestration_snapshot(
     };
 
     if conn.negotiated.features & FEAT_ORCH_SNAPSHOT_PAGE != 0 {
-        let first = request(&OrchAction::SnapshotPage {
-            generation: None,
-            offset: 0,
-        })?;
-        let (mut cached_first, mut fetched_generation) = match first {
-            OrchResponse::SnapshotPage { generation, .. }
-                if prev_generation == Some(generation) =>
-            {
-                return Ok(RemoteOrchFetch::Unchanged);
-            }
-            page @ OrchResponse::SnapshotPage { generation, .. } => (Some(page), Some(generation)),
-            OrchResponse::Error(msg) if msg.contains(SNAPSHOT_CHANGED_ERROR) => (None, None),
-            OrchResponse::Error(msg) => {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, msg));
-            }
-            _ => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "unexpected snapshot page reply",
-                ));
-            }
-        };
-        let store = OrchestrationStore::fetch_paged(|generation, offset| {
-            if generation.is_none()
-                && offset == 0
-                && let Some(page) = cached_first.take()
-            {
-                return Ok(page);
-            }
-            let resp = request(&OrchAction::SnapshotPage { generation, offset })?;
-            if let OrchResponse::SnapshotPage {
-                generation: page_gen,
-                ..
-            } = &resp
-            {
-                fetched_generation = Some(*page_gen);
-            }
-            Ok(resp)
-        })?;
-        return Ok(RemoteOrchFetch::Updated {
-            store: Arc::new(store),
-            generation: fetched_generation,
-        });
+        return fetch_orch_pages(prev_generation, request);
     }
 
     match request(&OrchAction::SnapshotV2)? {
@@ -12382,6 +12879,77 @@ fn fetch_remote_orchestration_snapshot(
             std::io::ErrorKind::InvalidData,
             "unexpected orchestration snapshot reply",
         )),
+    }
+}
+
+#[cfg(test)]
+mod orch_poll_tests {
+    use super::{RemoteOrchFetch, fetch_orch_pages};
+    use krill_proto::orchestration::{
+        OrchAction, OrchResponse, OrchestrationStore, SNAPSHOT_PAGE_BYTES, snapshot_page,
+    };
+
+    /// 데몬과 같은 `snapshot_page`로 답하고 (요청 수, 받은 페이지 바이트)를 센다.
+    fn poll(
+        store: &OrchestrationStore,
+        prev: Option<(u64, u32)>,
+    ) -> (std::io::Result<RemoteOrchFetch>, usize, usize) {
+        let wire = postcard::to_stdvec(&OrchResponse::SnapshotV2(store.clone())).unwrap();
+        let (mut calls, mut received) = (0, 0);
+        let result = fetch_orch_pages(prev, |action| {
+            let OrchAction::SnapshotPage { generation, offset } = action else {
+                panic!("unexpected action {action:?}");
+            };
+            let resp = snapshot_page(&wire, *generation, *offset);
+            calls += 1;
+            if let OrchResponse::SnapshotPage { bytes, .. } = &resp {
+                received += bytes.len();
+            }
+            Ok(resp)
+        });
+        (result, calls, received)
+    }
+
+    #[test]
+    fn unchanged_remote_store_is_confirmed_without_downloading_a_page() {
+        let mut store = OrchestrationStore::default();
+        let run = store.create_run("run", None).unwrap().id;
+        for n in 0..6 {
+            store
+                .create_task(&run, &format!("t{n}"), &"x".repeat(100_000), vec![])
+                .unwrap();
+        }
+
+        let (first, _, received) = poll(&store, None);
+        let Ok(RemoteOrchFetch::Updated {
+            store: fetched,
+            generation: Some(revision),
+        }) = first
+        else {
+            panic!("{first:?}");
+        };
+        assert_eq!(*fetched, store);
+        assert!(received > SNAPSHOT_PAGE_BYTES);
+
+        let (same, calls, received) = poll(&store, Some(revision));
+        assert!(matches!(same, Ok(RemoteOrchFetch::Unchanged)), "{same:?}");
+        assert_eq!((calls, received), (1, 0));
+
+        // 커지든 작아지든 바뀐 저장소는 처음부터 다시 받는다.
+        let mut grown = store.clone();
+        grown.create_task(&run, "new", "", vec![]).unwrap();
+        for changed in [grown, OrchestrationStore::default()] {
+            let (result, _, _) = poll(&changed, Some(revision));
+            let Ok(RemoteOrchFetch::Updated {
+                store: fetched,
+                generation: Some(next),
+            }) = result
+            else {
+                panic!("{result:?}");
+            };
+            assert_eq!(*fetched, changed);
+            assert_ne!(next, revision);
+        }
     }
 }
 

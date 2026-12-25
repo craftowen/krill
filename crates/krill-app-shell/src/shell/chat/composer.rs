@@ -12,6 +12,7 @@ struct DismissedComposerPopovers {
     effort_picker: Option<ChatKey>,
     permission_picker: Option<ChatKey>,
     agy_picker: Option<ChatKey>,
+    bot_agent_picker: Option<ChatKey>,
 }
 
 impl gpui::Global for DismissedComposerPopovers {}
@@ -201,6 +202,22 @@ pub(crate) fn format_prompt_cache_countdown(remaining_ms: u64) -> String {
 
 pub(super) fn model_is_selected(active: Option<&str>, id: &str) -> bool {
     active.is_some_and(|active| active == id || active.starts_with(&format!("claude-{id}-")))
+}
+
+pub(super) fn has_exact_model_match(active: Option<&str>, models: &[ComposerModelItem]) -> bool {
+    active.is_some_and(|active| models.iter().any(|item| item.id == active))
+}
+
+pub(super) fn model_choice_is_selected(
+    active: Option<&str>,
+    id: &str,
+    has_exact_match: bool,
+) -> bool {
+    if has_exact_match {
+        active == Some(id)
+    } else {
+        model_is_selected(active, id)
+    }
 }
 
 /// Maps backend English composer status reasons and apply errors to concise localized 1-line
@@ -409,6 +426,7 @@ struct ComposerPopovers {
     quick_menu: Option<AnyElement>,
     model_picker: Option<AnyElement>,
     provider_picker: Option<AnyElement>,
+    bot_agent_picker: Option<AnyElement>,
     effort_picker: Option<AnyElement>,
     permission_popover: Option<AnyElement>,
     agy_auth_popover: Option<AnyElement>,
@@ -435,6 +453,7 @@ struct ComposerPopoverParams<'a> {
     quick_menu_open: bool,
     model_picker_open: bool,
     provider_picker_open: bool,
+    bot_agent_picker_open: bool,
     effort_picker_open: bool,
     permission_picker_open: bool,
     agy_auth_open: bool,
@@ -451,6 +470,9 @@ struct ComposerToolbarParams {
     input_state: gpui::Entity<TextareaState>,
     no_agent: bool,
     selected_provider_id: Option<String>,
+    bot_agent_chip: Option<(String, bool)>,
+    bot_agent_picker_open: bool,
+    staged_switch_label: Option<String>,
     model_label: String,
     effort_label: String,
     is_pending: bool,
@@ -465,6 +487,7 @@ struct ComposerToolbarParams {
     cache_timer_pill: Option<AnyElement>,
     primary_action: super::ComposerPrimaryAction,
     blocked_reason: Option<super::ChatSubmitBlock>,
+    narrow_toolbar: bool,
     ultra_narrow_toolbar: bool,
 }
 
@@ -503,8 +526,41 @@ impl Shell {
                     },
                 );
             let active_model = effective_model.map(str::to_owned);
+            let picker_agent = self.chat_agent_id(key, cx);
+            let (all_picker_models, _) = resolved_composer_choices(&picker_agent, meta);
+            let has_exact_match =
+                has_exact_model_match(active_model.as_deref(), &all_picker_models)
+                    || has_exact_model_match(active_model.as_deref(), &filtered_models);
             let active_effort = effective_effort.map(str::to_owned);
             let has_apply_error = meta.is_some_and(|m| m.apply_error.is_some());
+            let zero_restart_bot =
+                self.is_bot_session_structured(key) || self.is_bot_session_at_rest(key);
+            let restart_action = (!zero_restart_bot)
+                .then(|| {
+                    meta.filter(|m| m.restart_required).and_then(|m| {
+                        let (host, sid) = key;
+                        let unpaused_bot = self
+                            .sidebar_bots
+                            .iter()
+                            .find(|b| {
+                                b.host == *host && b.sessions.iter().any(|s| s.session_id == *sid)
+                            })
+                            .map(|b| !b.paused)
+                            .or_else(|| {
+                                let bid = self.bound_bot_id_for_chat(key, cx)?;
+                                Some(
+                                    !self
+                                        .sidebar_bots
+                                        .iter()
+                                        .find(|b| b.host == *host && b.id == bid)
+                                        .is_some_and(|b| b.paused),
+                                )
+                            })
+                            .unwrap_or(false);
+                        unpaused_bot.then(|| (key.clone(), m.requested_model.clone()))
+                    })
+                })
+                .flatten();
             // Plan A Pillar 1: render `chat-model-picker-reason` ONLY on apply error or unsupported.
             let notice = if let Some(err) = meta.and_then(|m| m.apply_error.as_deref()) {
                 localize_composer_notice(Some(err), true)
@@ -630,7 +686,8 @@ impl Shell {
             } else {
                 list_el.children(filtered_models.into_iter().enumerate().map(|(idx, item)| {
                     let id = item.id;
-                    let is_selected = model_is_selected(active_model.as_deref(), &id);
+                    let is_selected =
+                        model_choice_is_selected(active_model.as_deref(), &id, has_exact_match);
                     let is_kbd = kbd_selected_idx == idx;
                     let key = key.clone();
                     let option_id = id.clone();
@@ -708,13 +765,44 @@ impl Shell {
                         .debug_selector(|| "chat-model-picker-reason".into())
                         .px_2()
                         .pt_1()
-                        .text_size(ui::TEXT_XS)
-                        .text_color(if has_apply_error {
-                            palette.destructive
-                        } else {
-                            muted_fg
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_size(ui::TEXT_XS)
+                                .text_color(if has_apply_error {
+                                    palette.destructive
+                                } else {
+                                    muted_fg
+                                })
+                                .child(notice),
+                        )
+                        .when_some(restart_action, |d, (restart_key, requested_model)| {
+                            d.child(
+                                div().flex().child(
+                                    ui::secondary(
+                                        SharedString::from(format!(
+                                            "chat-model-picker-apply-restart-{}",
+                                            pane.get()
+                                        )),
+                                        krill_app_core::i18n::catalog::bots::CHAT_APPLY_RESTART_BTN
+                                            .get(),
+                                    )
+                                    .debug_selector(|| "chat-model-picker-apply-restart".into())
+                                    .xsmall()
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.apply_model_and_restart_bot_session(
+                                                &restart_key,
+                                                requested_model.clone(),
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                ),
+                            )
                         })
-                        .child(notice)
                 }))
                 .into_any_element()
         });
@@ -786,6 +874,7 @@ impl Shell {
         if !(params.quick_menu_open
             || params.model_picker_open
             || params.provider_picker_open
+            || params.bot_agent_picker_open
             || params.permission_picker_open
             || params.agy_auth_open
             || params.autocomplete_open
@@ -898,12 +987,29 @@ impl Shell {
                                         if state.value().trim().is_empty()
                                             && state.tokens().is_empty()
                                         {
-                                            state.set_value(cmd_str.clone(), window, cx);
+                                            let len_u16 = state.value().encode_utf16().count();
+                                            gpui::EntityInputHandler::replace_text_in_range(
+                                                state,
+                                                Some(0..len_u16),
+                                                &format!("{cmd_str} "),
+                                                window,
+                                                cx,
+                                            );
                                         } else {
+                                            let prefix = if state
+                                                .value()
+                                                .chars()
+                                                .next()
+                                                .is_some_and(|ch| ch == ' ' || ch == '\t')
+                                            {
+                                                cmd_str.clone()
+                                            } else {
+                                                format!("{cmd_str} ")
+                                            };
                                             gpui::EntityInputHandler::replace_text_in_range(
                                                 state,
                                                 Some(0..0),
-                                                &format!("{cmd_str} "),
+                                                &prefix,
                                                 window,
                                                 cx,
                                             );
@@ -1514,10 +1620,92 @@ impl Shell {
                 .into_any_element()
         });
 
+        let bot_agent_picker = params.bot_agent_picker_open.then(|| {
+            let agents = self.available_bot_switch_agents(key, cx);
+            let active_agent =
+                krill_proto::agent::canonical_id(&self.chat_agent_id(key, cx)).to_owned();
+            let pending = self.chat.bot_agent_switch_pending.contains(key);
+            let list_scroll = self
+                .chat
+                .composer_popover
+                .get(key)
+                .map_or_else(gpui::ScrollHandle::new, |p| p.list_scroll.clone());
+            let close_key = key.clone();
+            let list_el = div()
+                .id(SharedString::from(format!(
+                    "chat-bot-agent-list-{}",
+                    pane.get()
+                )))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .track_scroll(&list_scroll)
+                .max_h(px(220.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .children(agents.into_iter().map(|(id, label)| {
+                    let is_selected = id.eq_ignore_ascii_case(&active_agent);
+                    let click_key = key.clone();
+                    let option_id = id.clone();
+                    let selector_id = id.clone();
+                    let focus_input = input_state.clone();
+                    popup_row(
+                        palette,
+                        SharedString::from(format!("chat-bot-agent-option-{id}-{}", pane.get())),
+                        !pending,
+                    )
+                    .debug_selector(move || format!("chat-bot-agent-option-{selector_id}"))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(ui::icons::agent_brand_icon(
+                                &id,
+                                ui::ICON_SM,
+                                palette.foreground,
+                            ))
+                            .child(div().min_w_0().truncate().child(label)),
+                    )
+                    .when(is_selected, |row| {
+                        row.child(Icon::new(IconName::Check).size(px(ui::ICON_SM)))
+                    })
+                    .when(!pending, |row| {
+                        row.on_click(cx.listener(move |this, _, window, cx| {
+                            this.switch_bot_session_agent(&click_key, &option_id, cx);
+                            if !focus_input.read(cx).focus_handle(cx).is_focused(window) {
+                                focus_input.update(cx, |state, cx| state.focus(window, cx));
+                            }
+                        }))
+                    })
+                }));
+            composer_popup_at(palette, true)
+                .w(px(220.))
+                .id(SharedString::from(format!(
+                    "chat-bot-agent-picker-{}",
+                    pane.get()
+                )))
+                .debug_selector(|| "chat-bot-agent-picker".into())
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                    this.chat.composer_popover.remove(&close_key);
+                    cx.notify();
+                }))
+                .child(popup_heading(
+                    palette,
+                    ctext::AGENT_SWITCH_PICKER_TITLE.get(),
+                ))
+                .child(list_el)
+                .into_any_element()
+        });
+
         ComposerPopovers {
             quick_menu,
             model_picker,
             provider_picker,
+            bot_agent_picker,
             effort_picker,
             permission_popover,
             agy_auth_popover,
@@ -1916,7 +2104,10 @@ impl Shell {
                                     })
                                     .xsmall()
                                     .ghost()
-                                    .disabled(submission != super::ComposerSubmissionState::Ready)
+                                    .disabled(
+                                        submission != super::ComposerSubmissionState::Ready
+                                            || self.chat_composer_apply_in_flight(key),
+                                    )
                                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
@@ -1943,6 +2134,9 @@ impl Shell {
             input_state,
             no_agent,
             selected_provider_id,
+            bot_agent_chip,
+            bot_agent_picker_open,
+            staged_switch_label,
             model_label,
             effort_label,
             is_pending,
@@ -1957,6 +2151,7 @@ impl Shell {
             cache_timer_pill,
             primary_action,
             blocked_reason,
+            narrow_toolbar,
             ultra_narrow_toolbar,
         } = params;
         let palette = ui::palette(cx);
@@ -2042,12 +2237,15 @@ impl Shell {
             .w_full()
             .min_w_0()
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
-            .gap_2()
+            .gap_x_2()
+            .gap_y_1()
             .child(
                 div()
                     .min_w_0()
+                    .flex_shrink(1.)
                     .flex()
                     .items_center()
                     .gap_1()
@@ -2111,15 +2309,109 @@ impl Shell {
                         "chat-composer-plus",
                         krill_app_core::i18n::catalog::settings::TAB_QUICK_COMMANDS.get(),
                     ))
-                    .children(permission_chip),
+                    .children(permission_chip)
+                    .children(staged_switch_label.map(|staged_text| {
+                        let tip = staged_text.clone();
+                        div()
+                            .id(SharedString::from(format!(
+                                "chat-staged-switch-badge-{}",
+                                pane.get()
+                            )))
+                            .debug_selector(|| "chat-staged-switch-badge".into())
+                            .min_w_0()
+                            .max_w(px(120.))
+                            .h(px(20.))
+                            .px_1p5()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(palette.preserve.opacity(0.3))
+                            .bg(palette.preserve.opacity(0.12))
+                            .flex()
+                            .items_center()
+                            .text_size(ui::TEXT_2XS)
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(palette.preserve)
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .child(div().min_w_0().truncate().child(staged_text))
+                    })),
             )
             .child(
                 div()
                     .min_w_0()
                     .flex_shrink(1.)
                     .flex()
+                    .flex_wrap()
                     .items_center()
+                    .justify_end()
                     .gap_1p5()
+                    .children(bot_agent_chip.map(|(agent_id, switch_pending)| {
+                        let agent_label = agent_display_name(&agent_id);
+                        let agent_aria = ctext::AGENT_SWITCH_CHIP_LABEL
+                            .format(&[("agent", agent_label.as_str())]);
+                        let down_key = key.clone();
+                        let click_key = key.clone();
+                        div()
+                            .id(SharedString::from(format!(
+                                "chat-composer-agent-{}",
+                                pane.get()
+                            )))
+                            .debug_selector(|| "chat-composer-agent".into())
+                            .role(gpui::Role::Button)
+                            .aria_label(agent_aria)
+                            .tab_index(0)
+                            .flex_none()
+                            .h(px(24.))
+                            .px_1p5()
+                            .rounded(ui::RADIUS_SM)
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette.secondary))
+                            .when(switch_pending, |d| d.opacity(0.65))
+                            .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
+                                cx.stop_propagation();
+                                cx.default_global::<DismissedComposerPopovers>()
+                                    .bot_agent_picker =
+                                    bot_agent_picker_open.then(|| down_key.clone());
+                            })
+                            .on_click(cx.listener(move |this, event, _, cx| {
+                                let dismissed = matches!(event, gpui::ClickEvent::Mouse(_))
+                                    && cx
+                                        .default_global::<DismissedComposerPopovers>()
+                                        .bot_agent_picker
+                                        .take()
+                                        .as_ref()
+                                        == Some(&click_key);
+                                if dismissed {
+                                    this.chat.composer_popover.remove(&click_key);
+                                    cx.notify();
+                                    return;
+                                }
+                                this.toggle_bot_agent_picker(&click_key, cx);
+                            }))
+                            .child(ui::icons::agent_brand_icon(
+                                &agent_id,
+                                ui::ICON_XS,
+                                palette.foreground,
+                            ))
+                            .when(!narrow_toolbar, |d| {
+                                d.child(
+                                    div()
+                                        .max_w(px(88.))
+                                        .truncate()
+                                        .text_size(ui::TEXT_XS)
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(palette.foreground)
+                                        .child(agent_label),
+                                )
+                            })
+                            .child(
+                                Icon::new(IconName::ChevronDown)
+                                    .size(px(10.))
+                                    .text_color(muted_fg),
+                            )
+                    }))
                     .child({
                         let chip_picker_open = model_picker_open || provider_picker_open;
                         let chip_aria = if no_agent {
@@ -2263,7 +2555,12 @@ impl Shell {
                             )
                     }))
                     .children(context_ring.map(|ring| div().flex_none().child(ring)))
-                    .children(cache_timer_pill.map(|pill| div().flex_none().child(pill)))
+                    .children(
+                        (!narrow_toolbar)
+                            .then_some(cache_timer_pill)
+                            .flatten()
+                            .map(|pill| div().flex_none().child(pill)),
+                    )
                     .children(
                         matches!(
                             primary_action,
@@ -2598,13 +2895,20 @@ impl Shell {
             .map(str::to_owned);
         let effort_choices =
             resolved_efforts_for_model(&agent_id, meta, effective_model.as_deref());
-        let is_pending =
-            meta.is_some_and(|m| m.pending) || apply.is_some_and(|a| a.in_flight.is_some());
+        let is_pending = meta.is_some_and(|m| m.pending || m.model_queued)
+            || apply.is_some_and(|a| a.in_flight.is_some());
 
-        let supported = meta.is_some_and(|m| m.supported);
-        let effort_supported = meta.is_some_and(|m| m.supported && m.effort_supported);
-        let show_effort =
-            !no_agent && effort_choices.len() > 1 && meta.is_some_and(|m| m.effort_supported);
+        let is_structured_or_at_rest_bot =
+            self.is_bot_session_structured(&key) || self.is_bot_session_at_rest(&key);
+        let supported = is_structured_or_at_rest_bot || meta.is_some_and(|m| m.supported);
+        let effort_supported = if is_structured_or_at_rest_bot {
+            effort_choices.len() > 1
+        } else {
+            meta.is_some_and(|m| m.supported && m.effort_supported)
+        };
+        let show_effort = !no_agent
+            && effort_choices.len() > 1
+            && (is_structured_or_at_rest_bot || meta.is_some_and(|m| m.effort_supported));
         let model_label = if no_agent {
             selected_provider.as_ref().map_or_else(
                 || ctext::AGENT_FALLBACK.get().to_string(),
@@ -2613,16 +2917,18 @@ impl Shell {
         } else if let Some(label) = optimistic_label {
             short_model_name(label)
         } else if let Some(m) = optimistic_model {
+            let exact = has_exact_model_match(Some(m), &model_choices);
             model_choices
                 .iter()
-                .find(|item| model_is_selected(Some(m), &item.id))
+                .find(|item| model_choice_is_selected(Some(m), &item.id, exact))
                 .map_or_else(|| short_model_name(m), |item| item.label.clone())
         } else if let Some(label) = meta.and_then(|m| m.model_label.as_deref()) {
             short_model_name(label)
         } else if let Some(m) = effective_model.as_deref() {
+            let exact = has_exact_model_match(Some(m), &model_choices);
             model_choices
                 .iter()
-                .find(|item| model_is_selected(Some(m), &item.id))
+                .find(|item| model_choice_is_selected(Some(m), &item.id, exact))
                 .map_or_else(|| short_model_name(m), |item| item.label.clone())
         } else if !agent_id.is_empty() {
             agent_display_name(&agent_id)
@@ -2692,8 +2998,8 @@ impl Shell {
                     .into_any_element()
             });
 
-        let agent_is_working = self.session_agent_state(&key.0, key.1, cx)
-            == krill_proto::control::AgentState::Working;
+        let agent_is_working =
+            self.effective_chat_agent_state(&key, cx) == krill_proto::control::AgentState::Working;
         let cache_timer_pill = (!agent_is_working
             && krill_app_core::settings::prompt_cache_timer_enabled(cx))
         .then(|| {
@@ -2762,7 +3068,36 @@ impl Shell {
         let quick_menu_open = self.chat.quick_menu.contains(&key);
         let model_picker_open = self.is_model_picker_open(&key);
         let provider_picker_open = self.is_provider_picker_open(&key);
+        let bot_agent_picker_open = self.is_bot_agent_picker_open(&key);
         let effort_picker_open = self.is_effort_picker_open(&key);
+        let bot_agent_chip = (!no_agent
+            && self.bot_supports_structured_controls(&key, cx)
+            && !agent_id.trim().is_empty())
+        .then(|| {
+            (
+                krill_proto::agent::canonical_id(&agent_id).to_owned(),
+                self.chat.bot_agent_switch_pending.contains(&key),
+            )
+        });
+        let staged_switch_label = self.active_bot_staged_switch(&key).map(|sw| {
+            let mut parts = Vec::new();
+            if !sw.agent_id.trim().is_empty() {
+                parts.push(agent_display_name(krill_proto::agent::canonical_id(
+                    &sw.agent_id,
+                )));
+            }
+            if let Some(lbl) = sw
+                .model_label
+                .as_deref()
+                .or(sw.model.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(short_model_name(lbl));
+            }
+            let target = parts.join(" ");
+            ctext::AGENT_SWITCH_STAGED.format(&[("target", target.as_str())])
+        });
         let has_attachments = self
             .chat
             .draft_attachments
@@ -2825,6 +3160,7 @@ impl Shell {
                     quick_menu_open,
                     model_picker_open,
                     provider_picker_open,
+                    bot_agent_picker_open,
                     effort_picker_open,
                     permission_picker_open,
                     agy_auth_open,
@@ -2840,7 +3176,7 @@ impl Shell {
             self.render_chat_composer_attachments(pane, &key, cx);
 
         let blocked_reason = self.chat_submit_blocked_reason(&key, cx);
-        let agent_state = self.session_agent_state(&key.0, key.1, cx);
+        let agent_state = self.effective_chat_agent_state(&key, cx);
         let cancel_account_key = key.clone();
         // S-09: For bound bot chats, `prompt_tasks` awaits daemon `SendBotChatPrompt` (not raw PTY
         // paste). Once the bot is `Working`, allow Stop instead of showing an unclickable spinner.
@@ -3050,11 +3386,13 @@ impl Shell {
             .get(&key)
             .cloned()
             .map(|prefix| super::side_chat::render_side_chat_pill(pane, &key, &prefix, cx));
-        let parallel_followup_pill = self.render_parallel_followup_pill(pane, &key, cx);
-
-        let inline_action_card = self.render_bot_inline_action_card(pane, &key, cx);
-        let home_work = self.render_active_jobs_strip(pane, &key, cx);
         let worker_dock = self.render_chat_worker_dock(pane, &key, cx);
+        let narrow_toolbar = window.viewport_size().width <= px(460.)
+            || self
+                .chat
+                .pane_widths
+                .get(&pane)
+                .is_some_and(|w| *w <= px(460.));
         let ultra_narrow_toolbar = window.viewport_size().width <= px(360.)
             || self
                 .chat
@@ -3068,6 +3406,9 @@ impl Shell {
                 input_state: input_state.clone(),
                 no_agent,
                 selected_provider_id,
+                bot_agent_chip,
+                bot_agent_picker_open,
+                staged_switch_label,
                 model_label,
                 effort_label,
                 is_pending,
@@ -3082,6 +3423,7 @@ impl Shell {
                 cache_timer_pill,
                 primary_action,
                 blocked_reason,
+                narrow_toolbar,
                 ultra_narrow_toolbar,
             },
             cx,
@@ -3243,12 +3585,8 @@ impl Shell {
                         this.close_chat_find(&escape_key, window, cx);
                         window.prevent_default();
                         cx.stop_propagation();
-                    } else if this.dismiss_parallel_followup_target(&escape_key) {
-                        window.prevent_default();
-                        cx.stop_propagation();
-                        cx.notify();
                     } else if this.dismiss_chat_selection_quote(&escape_key, window, cx)
-                        || ((this.session_agent_state(&escape_key.0, escape_key.1, cx)
+                        || ((this.effective_chat_agent_state(&escape_key, cx)
                             == krill_proto::control::AgentState::Working
                             || (this.bound_bot_id_for_chat(&escape_key, cx).is_some()
                                 && this.chat.prompt_tasks.contains_key(&escape_key)))
@@ -3283,12 +3621,8 @@ impl Shell {
                     } else if this.chat.finds.contains_key(&escape_key) {
                         this.close_chat_find(&escape_key, window, cx);
                         cx.stop_propagation();
-                    } else if this.dismiss_parallel_followup_target(&escape_key) {
-                        window.prevent_default();
-                        cx.stop_propagation();
-                        cx.notify();
                     } else if this.dismiss_chat_selection_quote(&escape_key, window, cx)
-                        || ((this.session_agent_state(&escape_key.0, escape_key.1, cx)
+                        || ((this.effective_chat_agent_state(&escape_key, cx)
                             == krill_proto::control::AgentState::Working
                             || (this.bound_bot_id_for_chat(&escape_key, cx).is_some()
                                 && this.chat.prompt_tasks.contains_key(&escape_key)))
@@ -3306,7 +3640,7 @@ impl Shell {
                         return;
                     }
                     if action.secondary && !action.shift {
-                        this.steer_chat_prompt(&submit_key, window, cx);
+                        this.submit_alternate_chat_prompt(&submit_key, window, cx);
                     } else if action.shift {
                         cx.propagate();
                     } else {
@@ -3380,13 +3714,13 @@ impl Shell {
             .children(popovers.quick_menu)
             .children(popovers.model_picker)
             .children(popovers.provider_picker)
+            .children(popovers.bot_agent_picker)
             .children(popovers.effort_picker)
             .children(popovers.permission_popover)
             .children(popovers.agy_auth_popover)
             .children(popovers.resume_search_popover)
             .children(popovers.autocomplete_popover)
             .children(side_chat_pill)
-            .children(parallel_followup_pill)
             .children(image_thumbs)
             .children(attachment_chips)
             .child({
@@ -3616,8 +3950,6 @@ impl Shell {
             .flex()
             .flex_col()
             .items_center()
-            .children(inline_action_card)
-            .children(home_work)
             .children(worker_dock)
             .children(queued_strip)
             .children(account_switch_block_strip)
@@ -3755,6 +4087,109 @@ impl Shell {
             .is_some_and(|log| log.meta.rate_limited)
         {
             notices.push(self.render_rate_limit_banner(pane, key, cx));
+        }
+        if let Some((busy_pane, busy_bot_id)) = self.chat.bot_takeover_busy.get(key).cloned() {
+            let force_key = key.clone();
+            let cancel_key = key.clone();
+            notices.push(
+                div()
+                    .id(SharedString::from(format!(
+                        "chat-takeover-busy-banner-{pid}"
+                    )))
+                    .debug_selector(|| "chat-takeover-busy-banner".into())
+                    .role(gpui::Role::Alert)
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .px_3()
+                    .pb_1()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
+                            .rounded(ui::RADIUS_MD)
+                            .border_1()
+                            .border_color(palette.warning.opacity(0.35))
+                            .bg(palette.warning.opacity(0.1))
+                            .px_3()
+                            .py_2()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(180.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_size(ui::TEXT_SM)
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(palette.foreground)
+                                            .child(ctext::TAKEOVER_BUSY_TITLE.get()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(ui::TEXT_XS)
+                                            .text_color(palette.muted_foreground)
+                                            .child(ctext::TAKEOVER_BUSY_DESC.get()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "chat-takeover-cancel-{pid}"
+                                        )))
+                                        .debug_selector(|| "chat-takeover-cancel-btn".into())
+                                        .label(ctext::QUESTION_CANCEL.get())
+                                        .ghost()
+                                        .xsmall()
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.dismiss_bot_takeover_busy(&cancel_key, cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "chat-takeover-force-{pid}"
+                                        )))
+                                        .debug_selector(|| "chat-takeover-force-btn".into())
+                                        .label(ctext::TAKEOVER_FORCE_BTN.get())
+                                        .danger()
+                                        .xsmall()
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.takeover_bot_terminal_for_pane(
+                                                    busy_pane,
+                                                    force_key.clone(),
+                                                    busy_bot_id.clone(),
+                                                    true,
+                                                    Some(window.window_handle()),
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if let Some(prompt) = self
+            .bot_chat_state(key)
+            .and_then(|st| st.pending_prompt.clone())
+        {
+            notices.push(self.render_structured_pending_prompt_card(pane, key, &prompt, cx));
         }
         if self.chat.prompt_review.contains(key) {
             notices.push(
@@ -4069,6 +4504,8 @@ mod name_tests {
     fn model_ids_read_like_the_phone() {
         for (raw, short) in [
             ("claude-opus-5-5", "opus 5.5"),
+            ("claude-opus-5-6", "opus 5.6"),
+            ("claude-sonnet-5-6", "sonnet 5.6"),
             ("claude-fable-5-1", "fable 5.1"),
             ("claude-sonnet-4-5-20251101", "sonnet 4.5"),
             ("claude-opus-5-5[1m]", "opus 5.5"),
@@ -4085,6 +4522,42 @@ mod name_tests {
         assert!(model_is_selected(Some("claude-opus-5-5"), "opus"));
         assert!(model_is_selected(Some("opus"), "opus"));
         assert!(!model_is_selected(Some("claude-opus-5-5"), "sonnet"));
+
+        let both_versions = vec![
+            ComposerModelItem {
+                id: "opus".into(),
+                label: "Opus 5.6".into(),
+                efforts: vec![],
+                default_effort: None,
+            },
+            ComposerModelItem {
+                id: "claude-opus-5-5".into(),
+                label: "Opus 5.5".into(),
+                efforts: vec![],
+                default_effort: None,
+            },
+        ];
+        let exact = has_exact_model_match(Some("claude-opus-5-5"), &both_versions);
+        assert!(exact);
+        assert!(!model_choice_is_selected(
+            Some("claude-opus-5-5"),
+            "opus",
+            exact
+        ));
+        assert!(model_choice_is_selected(
+            Some("claude-opus-5-5"),
+            "claude-opus-5-5",
+            exact
+        ));
+
+        let alias_only = vec![both_versions[0].clone()];
+        let no_exact = has_exact_model_match(Some("claude-opus-5-6"), &alias_only);
+        assert!(!no_exact);
+        assert!(model_choice_is_selected(
+            Some("claude-opus-5-6"),
+            "opus",
+            no_exact
+        ));
         assert_eq!(effort_bars("high"), Some(3));
         assert_eq!(effort_bars("very_high"), Some(4));
         assert_eq!(effort_rank("very_high"), effort_rank("xhigh"));

@@ -264,6 +264,57 @@ pub(crate) fn wait_for_agent_ready(
     ReadyWaitOutcome::TimedOut
 }
 
+#[must_use]
+pub(crate) fn is_orphaned_composer_control_command(draft: &str) -> bool {
+    let trimmed = draft.trim_start();
+    for prefix in ["/model", "/effort", "/thinking"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix)
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Clears a leftover `/model`, `/effort`, or `/thinking` command sitting unsubmitted in a
+/// structured agent's composer before pasting a new prompt, so the prompt can never glue onto
+/// an abandoned slash command.
+pub(crate) fn clear_orphaned_control_command_if_present(
+    tap: &Tap,
+    canonical_agent: Option<&str>,
+) -> io::Result<bool> {
+    let canonical = canonical_agent.unwrap_or("");
+    if !matches!(canonical, "agy" | "claude" | "codex" | "pi") {
+        return Ok(false);
+    }
+    let screen = tap.capture().0;
+    let ComposerState::HasDraft(draft) = composer_state(canonical, &screen) else {
+        return Ok(false);
+    };
+    if !is_orphaned_composer_control_command(&draft) {
+        return Ok(false);
+    }
+    tracing::warn!(
+        agent = canonical,
+        "clearing orphaned composer control command before prompt paste"
+    );
+    tap.write_input(b"\x1b", None)?;
+    std::thread::sleep(Duration::from_millis(60));
+    tap.write_input(b"\x15\x0b", None)?;
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(400) {
+        if tap.pulse().closed {
+            break;
+        }
+        if composer_state(canonical, &tap.capture().0) == ComposerState::Empty {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Ok(true)
+}
+
 /// Delivers `bytes` with submit (`\r`) and then verifies submission on structured TUI agents,
 /// safely nudging `\r` if the prompt remains stuck in the composer input box.
 pub(crate) fn deliver_and_confirm_submit(
@@ -272,6 +323,9 @@ pub(crate) fn deliver_and_confirm_submit(
     bytes: &[u8],
     is_working: &dyn Fn() -> bool,
 ) -> io::Result<()> {
+    let _composer_turn = tap.lock_composer_turn();
+    clear_orphaned_control_command_if_present(tap, canonical_agent)?;
+
     let canonical = canonical_agent.unwrap_or("");
     let prompt_str = std::str::from_utf8(bytes).ok();
     let was_already_working = is_working();
@@ -283,7 +337,7 @@ pub(crate) fn deliver_and_confirm_submit(
         0
     };
 
-    Registry::deliver_input_to_tap(tap, bytes, true)?;
+    let _ = Registry::deliver_input_to_tap_under_turn(tap, bytes, true, None)?;
     let after_ns = tap.last_input_ns();
 
     if let Some(prompt) = prompt_str {
@@ -324,7 +378,7 @@ pub(crate) fn confirm_submit_or_nudge(
     )
 }
 
-fn confirm_submit_or_nudge_with_working(
+pub(crate) fn confirm_submit_or_nudge_with_working(
     tap: &Tap,
     canonical_agent: Option<&str>,
     prompt: &str,
@@ -1234,6 +1288,108 @@ mod tests {
 
         deliver_and_confirm_submit(&tap, Some("claude"), b"steer now", &|| true)?;
         assert!(tui.join().unwrap()?);
+        Ok(())
+    }
+
+    #[test]
+    fn is_orphaned_composer_control_command_matches_only_model_effort_thinking() {
+        assert!(is_orphaned_composer_control_command("/model"));
+        assert!(is_orphaned_composer_control_command(
+            "  /model gemini-4-neon-high"
+        ));
+        assert!(is_orphaned_composer_control_command(
+            "/model\ngemini-4-neon-high"
+        ));
+        assert!(is_orphaned_composer_control_command("/effort high"));
+        assert!(is_orphaned_composer_control_command("/thinking medium"));
+        assert!(!is_orphaned_composer_control_command("hello world"));
+        assert!(!is_orphaned_composer_control_command("/clear"));
+        assert!(!is_orphaned_composer_control_command("/help"));
+        assert!(!is_orphaned_composer_control_command("/models-guide"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deliver_and_confirm_submit_clears_orphaned_model_command_before_pasting_prompt()
+    -> io::Result<()> {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::OwnedFd;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        use krill_proto::SessionId;
+        use krill_proto::holder::WinSize;
+        use krill_proto::os::net::UnixStream;
+
+        use crate::{Appearance, Session};
+
+        let look = Arc::new(Appearance::load(PathBuf::new()));
+        let (master, mut terminal) = UnixStream::pair()?;
+        terminal.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let session = Session::start(
+            SessionId(9105),
+            OwnedFd::from(master),
+            WinSize { cols: 44, rows: 24 },
+            look,
+            None,
+        )?;
+        let tap = session.tap();
+
+        // Simulate an abandoned `/model gemini-4-neon-high` left sitting in Agy's composer.
+        let stranded = format!(
+            "\x1b[2J\x1b[HAntigravity CLI 1.6.1\r\n{BORDER}\r\n> /model gemini-4-neon-high\r\n{BORDER}\r\nGemini 4 Argon (High) │ 0/1.0M\r\n"
+        );
+        terminal.write_all(stranded.as_bytes())?;
+        tap.wait_timeout(Duration::from_secs(1), |p| p.end > 0);
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(matches!(
+            composer_state("agy", &tap.capture().0),
+            ComposerState::HasDraft(ref d) if is_orphaned_composer_control_command(d)
+        ));
+
+        let tui = std::thread::spawn(move || -> io::Result<Vec<u8>> {
+            let mut received = Vec::new();
+            let mut buf = [0_u8; 512];
+            let mut cleared = false;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                let n = terminal.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buf[..n]);
+                if !cleared && received.windows(2).any(|w| w == b"\x15\x0b") {
+                    cleared = true;
+                    let empty_box = format!(
+                        "\x1b[2J\x1b[HAntigravity CLI 1.6.1\r\n{BORDER}\r\n> \r\n{BORDER}\r\nGemini 4 Argon (High) │ 0/1.0M\r\n"
+                    );
+                    terminal.write_all(empty_box.as_bytes())?;
+                }
+                if cleared
+                    && received.ends_with(b"\r")
+                    && received.windows(5).any(|w| w == b"hello")
+                {
+                    break;
+                }
+            }
+            Ok(received)
+        });
+
+        deliver_and_confirm_submit(&tap, Some("agy"), b"hello", &|| false)?;
+        let received = tui.join().unwrap()?;
+        let esc_pos = received
+            .iter()
+            .position(|&b| b == 0x1b)
+            .expect("must send Esc to dismiss picker");
+        let kill_pos = received
+            .windows(2)
+            .position(|w| w == b"\x15\x0b")
+            .expect("must send Ctrl+U + Ctrl+K to clear stranded /model");
+        let prompt_pos = received
+            .windows(5)
+            .position(|w| w == b"hello")
+            .expect("must deliver user prompt");
+        assert!(esc_pos < kill_pos && kill_pos < prompt_pos);
         Ok(())
     }
 }

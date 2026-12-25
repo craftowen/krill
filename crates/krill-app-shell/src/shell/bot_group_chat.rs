@@ -961,6 +961,12 @@ impl Shell {
                         .is_some_and(|g| g.group_id == group_id)
             })
             .collect();
+        let group_folder = std::path::PathBuf::from(format!("/.krill-group/{group_id}"));
+        if self.active_workspace.as_ref().is_some_and(|ws| {
+            &ws.host == host && krill_proto::path::equivalent(&ws.folder, &group_folder)
+        }) {
+            self.active_workspace = None;
+        }
         if matching.is_empty() {
             return;
         }
@@ -5247,7 +5253,6 @@ mod tests {
             sessions: Vec::new(),
             schedules: Vec::new(),
             updated_at_ms: 0,
-            parallel_turns_enabled: true,
         }
     }
 

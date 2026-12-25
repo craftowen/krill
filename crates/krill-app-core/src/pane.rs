@@ -170,6 +170,12 @@ pub fn is_session_gone(e: &io::Error) -> bool {
     matches!(e.get_ref(), Some(inner) if inner.is::<SessionGone>())
 }
 
+#[doc(hidden)]
+#[must_use]
+pub fn session_gone_error() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, SessionGone)
+}
+
 /// 세션을 만드는 요청이 krilld에 닿았는지 알 수 없는 실패다. 같은 요청을 자동으로 다시 보내면 PTY가 둘이 될 수 있다.
 #[must_use]
 pub fn is_unknown_outcome(e: &io::Error) -> bool {

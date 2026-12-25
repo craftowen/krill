@@ -199,7 +199,7 @@ impl DisplayFeed {
         let mut rel_idx = 0;
         while rel_idx < items.len() {
             let item = &items[rel_idx];
-            if !is_work_or_foldable(item.kind, foldable[rel_idx]) {
+            if is_divider_item(item) || !is_work_or_foldable(item.kind, foldable[rel_idx]) {
                 let abs_idx = base_index + rel_idx;
                 // A bot's launch preamble is its instructions, not something its owner said;
                 // its trailing `[[KRILL_QUIET]]` marker is internal silence, never shown to users.
@@ -239,6 +239,21 @@ impl DisplayFeed {
                     }
                     _ => Arc::clone(item),
                 };
+                if let Some(kind) = divider_kind(&item) {
+                    match kind {
+                        DividerKind::ContextClear => {
+                            rows.push(DisplayRow::ContextCleared { abs_idx });
+                        }
+                        DividerKind::HarnessSwitch => {
+                            rows.push(DisplayRow::HarnessSwitch {
+                                abs_idx,
+                                label: divider_label(&item, kind),
+                            });
+                        }
+                    }
+                    rel_idx += 1;
+                    continue;
+                }
                 if item.kind == ChatItemKind::User && is_context_cleared_marker(&item.text) {
                     rows.push(DisplayRow::ContextCleared { abs_idx });
                     rel_idx += 1;
@@ -414,6 +429,11 @@ pub(super) enum DisplayRow {
     ContextCleared {
         abs_idx: usize,
     },
+    /// In-place provider/agent switch boundary (`krill:divider:harness_switch`).
+    HarnessSwitch {
+        abs_idx: usize,
+        label: gpui::SharedString,
+    },
     /// Structured bot offer / setup / event card (`NativeChatCardFrame` family).
     BotCard {
         abs_idx: usize,
@@ -448,6 +468,7 @@ impl DisplayRow {
             Self::Item { abs_idx, .. }
             | Self::Notice { abs_idx, .. }
             | Self::ContextCleared { abs_idx }
+            | Self::HarnessSwitch { abs_idx, .. }
             | Self::BotCard { abs_idx, .. } => RawSpan::single(*abs_idx),
             Self::QuestionBatch { items } => {
                 let start = items.first().map_or(0, |(idx, _)| *idx);
@@ -479,9 +500,44 @@ impl DisplayRow {
             | Self::WorkRun(_)
             | Self::UnreadDivider { .. }
             | Self::ContextCleared { .. }
+            | Self::HarnessSwitch { .. }
             | Self::TurnBar { .. } => (false, false),
         }
     }
+}
+
+pub(super) const DIVIDER_TOOL_PREFIX: &str = "krill:divider:";
+pub(super) const DIVIDER_TOOL_CONTEXT_CLEAR: &str = "krill:divider:context_clear";
+pub(super) const DIVIDER_TOOL_HARNESS_SWITCH: &str = "krill:divider:harness_switch";
+
+/// Structured journal hairline divider kinds encoded on `ChatItem.tool_name` (`v0.5.20`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DividerKind {
+    ContextClear,
+    HarnessSwitch,
+}
+
+/// Classifies a `ChatItem` carrying a `krill:divider:*` tool tag.
+pub(super) fn divider_kind(item: &ChatItem) -> Option<DividerKind> {
+    match item.tool_name.trim() {
+        DIVIDER_TOOL_CONTEXT_CLEAR => Some(DividerKind::ContextClear),
+        DIVIDER_TOOL_HARNESS_SWITCH => Some(DividerKind::HarnessSwitch),
+        _ => None,
+    }
+}
+
+/// Returns `true` when `item` is a structured divider row that must never fold into a `WorkRun`
+/// or render as an assistant bubble.
+pub(super) fn is_divider_item(item: &ChatItem) -> bool {
+    item.tool_name.trim().starts_with(DIVIDER_TOOL_PREFIX)
+}
+
+pub(super) fn divider_label(item: &ChatItem, kind: DividerKind) -> gpui::SharedString {
+    let fallback = match kind {
+        DividerKind::ContextClear => ctext::CONTEXT_CLEARED.get(),
+        DividerKind::HarnessSwitch => ctext::HARNESS_SWITCH_DEFAULT.get(),
+    };
+    super::body::divider_display_text(&item.title, &item.text, fallback)
 }
 
 /// Returns true when a user turn represents a `/clear` context-reset boundary.
@@ -1219,7 +1275,9 @@ fn fold_turns(
             if !hit_boundary
                 && matches!(
                     row,
-                    DisplayRow::Notice { .. } | DisplayRow::ContextCleared { .. }
+                    DisplayRow::Notice { .. }
+                        | DisplayRow::ContextCleared { .. }
+                        | DisplayRow::HarnessSwitch { .. }
                 )
             {
                 hit_boundary = true;
@@ -1289,6 +1347,7 @@ fn fold_turns(
             }
             DisplayRow::UnreadDivider { .. }
             | DisplayRow::ContextCleared { .. }
+            | DisplayRow::HarnessSwitch { .. }
             | DisplayRow::BotCard { .. }
             | DisplayRow::QuestionBatch { .. }
             | DisplayRow::ItemNote { .. }
@@ -1715,7 +1774,9 @@ fn interleave_notes(
                     });
                 }
             }
-            DisplayRow::Notice { abs_idx, .. } | DisplayRow::ContextCleared { abs_idx } => {
+            DisplayRow::Notice { abs_idx, .. }
+            | DisplayRow::ContextCleared { abs_idx }
+            | DisplayRow::HarnessSwitch { abs_idx, .. } => {
                 last_work_run_end_ms = None;
                 if let Some(at_ms) = abs_idx
                     .checked_sub(base_index)
@@ -2818,12 +2879,13 @@ fn is_turn_boundary(kind: ChatItemKind) -> bool {
 }
 
 fn is_pure_quiet_assistant(item: &ChatItem) -> bool {
-    item.kind == ChatItemKind::Assistant
+    !is_divider_item(item)
+        && item.kind == ChatItemKind::Assistant
         && krill_proto::bots::strip_quiet_marker(&item.text) == Some("")
 }
 
 pub(super) fn is_foldable_preamble(item: &ChatItem) -> bool {
-    if item.kind != ChatItemKind::Assistant || item.is_error {
+    if item.kind != ChatItemKind::Assistant || item.is_error || is_divider_item(item) {
         return false;
     }
     let text = krill_proto::bots::strip_quiet_marker(&item.text).unwrap_or(&item.text);
@@ -2839,7 +2901,7 @@ pub(super) fn compute_foldable_notes(items: &[Arc<ChatItem>]) -> Vec<bool> {
     let mut foldable = vec![false; items.len()];
     let mut seen_tool_ahead = false;
     for (idx, item) in items.iter().enumerate().rev() {
-        if is_turn_boundary(item.kind) {
+        if is_turn_boundary(item.kind) || is_divider_item(item) {
             seen_tool_ahead = false;
             continue;
         }
@@ -2868,7 +2930,10 @@ fn is_work_or_foldable(kind: ChatItemKind, folded: bool) -> bool {
 fn work_run_end(items: &[Arc<ChatItem>], foldable: &[bool], start: usize) -> usize {
     let mut rel_end = start + 1;
     loop {
-        while rel_end < items.len() && is_work_or_foldable(items[rel_end].kind, foldable[rel_end]) {
+        while rel_end < items.len()
+            && !is_divider_item(&items[rel_end])
+            && is_work_or_foldable(items[rel_end].kind, foldable[rel_end])
+        {
             rel_end += 1;
         }
         let mut probe = rel_end;

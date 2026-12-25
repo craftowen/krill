@@ -263,77 +263,90 @@ async function main(){
     const feedEl=root.querySelector(".chat-feed");
     const rootTop=root.getBoundingClientRect().top;
     const feedTop=feedEl.getBoundingClientRect().top;
-    const tab=strip?.querySelector(".chat-jobs-tab");
-    const tabRect=tab?.getBoundingClientRect();
-    const beforeExpandedOverflow=document.documentElement.scrollWidth;
-    tab?.click();
-    await new Promise(r=>setTimeout(r,240));
-    const drawerEl=strip?.querySelector(".chat-jobs-drawer");
-    const drawerRect=drawerEl?.getBoundingClientRect();
-    const drawerVisible=Boolean(drawerEl && drawerRect.width > 180 && drawerRect.right <= window.innerWidth + 1);
-    const afterExpandedOverflow=document.documentElement.scrollWidth;
-    strip?.querySelector(".chat-jobs-backdrop")?.click();
-    await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
-    const drawerClosed=!strip?.querySelector(".chat-jobs-drawer");
-    const card=root.querySelector(".chat-action-card.is-completion");
+    const tab=root.querySelector(".chat-jobs-tab");
+    const card=root.querySelector(".chat-action-card");
     const chips=[...root.querySelectorAll(".chat-next-chip")];
-    const doneBtn=[...(card?.querySelectorAll("button")||[])].find(b=>b.textContent==="Mark done");
-    doneBtn?.click();
-    await new Promise(r=>setTimeout(r,40));
-    const cardAfterDone=root.querySelector(".chat-action-card.is-completion");
-    handle.unmount();
-    return {vw:window.innerWidth,zeroTopClutter:Math.abs(feedTop-rootTop)<=1,tabPinnedRight:Boolean(tabRect && Math.abs(tabRect.right-window.innerWidth)<=1),beforeExpandedOverflow,afterExpandedOverflow,drawerVisible,drawerClosed,hasCard:Boolean(card),chipCount:chips.length,doneRemovedCard:!cardAfterDone,doneSent:calls.some(c=>c.action==="bots.item.update"&&c.status==="done")};
-   `);
-   assert(inlineCheck.zeroTopClutter, `chat feed must start right at top with 0px jobs banner overhead at ${vw}px`);
-   assert(inlineCheck.tabPinnedRight, `right-edge slide tab must hug right edge at ${vw}px`);
-   assert.equal(inlineCheck.beforeExpandedOverflow, vw, `no horizontal overflow collapsed at ${vw}px (got ${inlineCheck.beforeExpandedOverflow})`);
-   assert.equal(inlineCheck.afterExpandedOverflow, vw, `no horizontal overflow expanded at ${vw}px (got ${inlineCheck.afterExpandedOverflow})`);
-   assert(inlineCheck.drawerVisible && inlineCheck.drawerClosed, `Right slide-over jobs drawer must open and close cleanly at ${vw}px`);
-   assert(inlineCheck.hasCard, `Inline Completion Confirm Card must render in Chromium at ${vw}px`);
-   assert.equal(inlineCheck.chipCount, 2, `Next action chips must render in Chromium at ${vw}px`);
-   assert(inlineCheck.doneSent && inlineCheck.doneRemovedCard, `1-tap Mark done must send bots.item.update and dismiss card at ${vw}px`);
-
-   // Real Chromium 390x844 & 320x844 verification of Inline Parallel Turn Cards + Follow-up Pill
-   const parallelCheck = await evaluate(`
-    const app=document.getElementById("mobile-app");
-    app.innerHTML='<div class="session screen"><main class="terminal-mount"></main></div>';
-    const root=app.querySelector("main");
-    const calls=[];
-    const el=(tag,text,cls)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;};
-    const button=(label,fn,cls)=>{const b=el("button",label,cls);b.type="button";b.addEventListener("click",fn);return b;};
-    const state={sessions:new Map([[21,{id:21,state:"Working",cwd:"/repo"}]]),connection:{phase:"ready"},drafts:new Map(),chatCache:new Map(),snapshot:{capabilities:{chat_tail:true}}};
-    const ctx={el,button,t:s=>s,icon:()=>el("span"),state,signal:new AbortController().signal,toast:()=>{},rpc:async req=>{
-     calls.push(req);
-     if(req.action==="chat_poll")return {generation:"gp",agent:"claude",bound:true,page_start:0,next_offset:1,session_state:"Working",bot_id:"krill",is_bot_home:true,parallel_turns_enabled:true,parallel_turns:[{turn_id:"pt-1",bot_id:"krill",home_session_id:21,worker_session_id:88,prompt:"음악 틀어주고 오늘 일정도 같이 요약해서 보여줘",reply_to_preview:"음악 틀어주고 오늘 일정도 같이 요약해서 보여줘",status:"done",reply_text:"재즈 플레이리스트를 시작했고 오후 3시 디자인 리뷰가 예정되어 있습니다.",warm_start:true,started_at_ms:1000,updated_at_ms:2000}],items:[{id:"0:0",kind:"user",text:"긴 코드 리팩토링 진행해줘"}]};
-     if(req.action==="prompt"&&req.mode==="parallel")return {sent:true,parallel_turn:{turn_id:"pt-2",bot_id:"krill",home_session_id:21,worker_session_id:89,prompt:req.text,reply_to_preview:req.text,status:"running",reply_text:"날씨 정보를 확인 중입니다.",warm_start:true,started_at_ms:3000,updated_at_ms:3100}};
-     return {ok:true};
-    }};
-    const handle=window.KrillMobile.chat.mount(root,{ctx,sessionId:21,botId:"krill",botSession:true,visible:true,isHomeSession:()=>true,parallelTurnsEnabled:()=>true});
-    await new Promise(r=>setTimeout(r,80));
-    await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
-    const ta=root.querySelector("textarea");
-    ta.value="오늘 서울 날씨도 알려줘";
-    ta.dispatchEvent(new Event("input",{bubbles:true}));
-    root.querySelector("form").dispatchEvent(new Event("submit",{bubbles:true,cancelable:true}));
-    await new Promise(r=>setTimeout(r,80));
-    await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
-    const cards=[...root.querySelectorAll(".chat-parallel-card")];
-    const fuBtn=[...(cards[0]?.querySelectorAll("button")||[])].find(b=>b.textContent==="Follow up");
-    fuBtn?.click();
-    await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+    const parallelBox=root.querySelector(".chat-parallel-turns");
     const fuPill=root.querySelector(".chat-parallel-followup-pill");
     const overflow=document.documentElement.scrollWidth;
     const composerRect=root.querySelector(".chat-composer").getBoundingClientRect();
     handle.unmount();
-    return {vw:window.innerWidth,cardCount:cards.length,fuVisible:Boolean(fuPill&&!fuPill.hidden),overflow,composerBottom:Math.round(composerRect.bottom),parallelSent:calls.some(c=>c.action==="prompt"&&c.mode==="parallel")};
+    return {vw:window.innerWidth,zeroTopClutter:Math.abs(feedTop-rootTop)<=1,noLegacyChrome:!strip&&!tab&&!card&&chips.length===0&&!parallelBox&&!fuPill,overflow,composerBottom:Math.round(composerRect.bottom)};
    `);
-   assert.equal(parallelCheck.overflow, vw, `parallel turn cards must have zero horizontal overflow at ${vw}px (got ${parallelCheck.overflow})`);
-   assert.equal(parallelCheck.cardCount, 2, `both completed and newly-sent parallel turn cards must render at ${vw}px`);
-   assert(parallelCheck.parallelSent, `submitting on busy Home must send mode:"parallel" in Chromium at ${vw}px`);
-   assert(parallelCheck.fuVisible, `clicking Follow up must reveal follow-up pill above composer at ${vw}px`);
-   assert(parallelCheck.composerBottom <= 845, `composer must stay pinned within 844px viewport at ${vw}px (got ${parallelCheck.composerBottom})`);
+   assert(inlineCheck.zeroTopClutter, `chat feed must start right at top with 0px jobs banner overhead at ${vw}px`);
+   assert(inlineCheck.noLegacyChrome, `Orca parity: removed jobs strip/action card/next chips/parallel turns must not render at ${vw}px`);
+   assert.equal(inlineCheck.overflow, vw, `no horizontal overflow at ${vw}px (got ${inlineCheck.overflow})`);
+   assert(inlineCheck.composerBottom <= 845, `composer must stay pinned within 844px viewport at ${vw}px (got ${inlineCheck.composerBottom})`);
   }
-  console.log('PASS Chromium 390x844 & 320x844 chat prefetch, automatic pagination, no manual earlier button, bots/agents 64px scroll layout, Active Jobs Strip + Inline Action Cards + Next Action Chips, stable reader anchor, trusted touch, dictation stability, immediate scroll-to-bottom on submit and bulk work-process toggle');
+
+  // Real Chromium 390x844 scroll-teleport regressions (C1 cwd, C2 same-gen recovery, C3 streamingCard shrink-clamp, C4 header-shift relative readerAnchor).
+  await browser('set','viewport','390','844');
+  const teleportCheck = await evaluate(`
+   const app=document.getElementById("mobile-app");
+   app.innerHTML='<div class="session screen"><main class="terminal-mount"></main></div>';
+   const root=app.querySelector("main");
+   const el=(tag,text,cls)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;};
+   const button=(label,fn,cls)=>{const b=el("button",label,cls);b.type="button";b.addEventListener("click",fn);return b;};
+   const sess={id:11,state:"Working",agent:"claude",cwd:"/work",groupKey:"cwd:/work"};
+   const state={sessions:new Map([[11,sess]]),connection:{phase:"ready"},drafts:new Map(),chatCache:new Map(),snapshot:{capabilities:{chat_tail:true,bots_structured:true}}};
+   const items=Array.from({length:24},(_,i)=>({id:"tp-"+i,kind:"assistant",text:"Teleport guard message "+i+" "+("Reading stable context ".repeat(14))}));
+   let mode="normal";
+   let chatState={bot_id:"b-tp",session_id:11,engine_mode:"structured",lifecycle:"live",active_agent_id:"claude",working:true,streaming_text:"Streaming block\\n".repeat(16)};
+   const ctx={el,button,t:s=>s,icon:()=>el("span"),state,signal:new AbortController().signal,toast:()=>{},rpc:async req=>{
+    if(req.action==="bots.chat.state")return structuredClone(chatState);
+    if(req.action==="chat_poll"){
+     if(mode==="recover"&&!req.latest)return {generation:"g-tp",agent:"claude",bound:false,reset:true,items:[],next_offset:0};
+     return {generation:"g-tp",agent:"claude",bound:true,page_start:0,next_offset:items.length,items:items.slice()};
+    }
+    return {};
+   }};
+   const handle=window.KrillMobile.chat.mount(root,{ctx,sessionId:11,botId:"b-tp",botSession:true,visible:true,getBotSession:()=>({session_id:11,bot_id:"b-tp",live:true,working:chatState.working,engine_mode:"structured",lifecycle:chatState.lifecycle})});
+   const waitFrames=()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+   await new Promise(r=>setTimeout(r,80));await waitFrames();
+   const feedEl=root.querySelector(".chat-feed"),jumpBtn=root.querySelector(".chat-jump-bottom");
+   // Scroll up to mid-history
+   feedEl.scrollTop=Math.max(100,Math.floor((feedEl.scrollHeight-feedEl.clientHeight)/2));
+   feedEl.dispatchEvent(new Event("scroll"));await waitFrames();
+   const midTop=feedEl.scrollTop;
+   // C1: mid-session cwd + cwd: groupKey + empty agent flicker must NOT wipe or move scrollTop
+   sess.cwd="/work/nested";sess.groupKey="cwd:/work/nested";sess.agent="";
+   handle.update();await new Promise(r=>setTimeout(r,40));await waitFrames();
+   const c1Top=feedEl.scrollTop,c1JumpHidden=jumpBtn.hidden;
+   // C2: transient !bound + same-gen latest:true recovery with appended reply must NOT jump to bottom
+   mode="recover";items.push({id:"tp-24",kind:"assistant",text:"Recovered tail reply ".repeat(10)});
+   handle.update();await new Promise(r=>setTimeout(r,60));await waitFrames();
+   const c2Top=feedEl.scrollTop,c2JumpHidden=jumpBtn.hidden;
+   // C3: scroll near bottom (gap=30px) while streamingCard is tall, then remove streamingCard -> real Chromium clamps scrollTop & fires scroll at gap=0!
+   mode="normal";
+   const maxBefore=feedEl.scrollHeight-feedEl.clientHeight;
+   feedEl.scrollTop=Math.max(0,maxBefore-30);
+   feedEl.dispatchEvent(new Event("scroll"));await waitFrames();
+   chatState={...chatState,working:false,streaming_text:""};
+   await handle.refreshBotChatState(true);
+   await new Promise(r=>setTimeout(r,80));await waitFrames();
+   const afterShrinkJumpHidden=jumpBtn.hidden,afterShrinkTop=feedEl.scrollTop;
+   // Now land the final committed reply -> must stay scrolled up, NOT teleport to bottom!
+   items.push({id:"tp-25",kind:"assistant",text:"Final committed reply after streaming finished. ".repeat(20)});
+   handle.update();await new Promise(r=>setTimeout(r,80));await waitFrames();
+   const c3JumpHidden=jumpBtn.hidden,c3Gap=feedEl.scrollHeight-feedEl.scrollTop-feedEl.clientHeight,c3Top=feedEl.scrollTop;
+   // C4: shift feed viewport top down by inserting a banner above feed during a poll -> anchor relative to feed stays within 1px!
+   const anchorCard=feedEl.children[4];
+   feedEl.scrollTop=anchorCard.offsetTop-60;
+   feedEl.dispatchEvent(new Event("scroll"));await waitFrames();
+   const relBefore=anchorCard.getBoundingClientRect().top-feedEl.getBoundingClientRect().top;
+   const banner=el("div","Header shift","chat-test-shift");banner.style.height="48px";banner.style.flex="none";
+   root.firstElementChild.prepend(banner);
+   items.push({id:"tp-26",kind:"assistant",text:"Tail during header shift"});
+   handle.update();await new Promise(r=>setTimeout(r,60));await waitFrames();
+   const relAfter=anchorCard.getBoundingClientRect().top-feedEl.getBoundingClientRect().top;
+   handle.unmount();
+   return {midTop,c1Top,c1JumpHidden,c2Top,c2JumpHidden,afterShrinkJumpHidden,afterShrinkTop,c3JumpHidden,c3Gap,c3Top,relDelta:Math.abs(relAfter-relBefore)};
+  `);
+  assert(Math.abs(teleportCheck.c1Top-teleportCheck.midTop)<=1&&!teleportCheck.c1JumpHidden,`Chromium C1 failed: ${JSON.stringify(teleportCheck)}`);
+  assert(Math.abs(teleportCheck.c2Top-teleportCheck.midTop)<=1&&!teleportCheck.c2JumpHidden,`Chromium C2 failed: ${JSON.stringify(teleportCheck)}`);
+  assert(!teleportCheck.afterShrinkJumpHidden&&!teleportCheck.c3JumpHidden&&teleportCheck.c3Gap>10,`Chromium C3 shrink-clamp failed: ${JSON.stringify(teleportCheck)}`);
+  assert(teleportCheck.relDelta<=1,`Chromium C4 feed-relative readerAnchor failed: delta=${teleportCheck.relDelta}`);
+  console.log('PASS Chromium 390x844 & 320x844 chat prefetch, automatic pagination, no manual earlier button, bots/agents 64px scroll layout, Orca parity (no jobs strip / action cards / next chips / parallel turns), stable reader anchor, trusted touch, dictation stability, immediate scroll-to-bottom on submit, bulk work-process toggle, and C1-C4 scroll-teleport guards');
  }finally{for(const p of pending.values()){clearTimeout(p.timer);p.reject(Error('CDP closed'));}socket?.close();await browser('close').catch(()=>{});await new Promise(resolve=>server.close(resolve));}
 }
 main().catch(error=>{console.error(error);process.exitCode=1;});

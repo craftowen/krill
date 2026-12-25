@@ -897,7 +897,142 @@
       },
     };
   }
-  const live = (s) => !!s && !s.exited && s.state !== "Exited";
+  const live = (s) => !!s && !s.exited && s.state !== "Exited",
+    groupTarget = (g, ctx, state) => {
+      if (!g) return "/host/local";
+      const next = g.sessions.find((s) => live(state.sessions.get(s.id)));
+      return ctx.groupRoute(next ? g : { ...g, sessions: [] }, next?.id);
+    };
+  function openNewSessionSheet(ctx, t, onCreate, description) {
+    const { el, button, state } = ctx,
+      mark = (agent) =>
+        M.agentIcon ? M.agentIcon(agent, ctx) : ctx.icon("terminal");
+    // 고르는 동안 터미널 소켓 핸드셰이크를 끝내 둔다. 안 쓰면 다음 터미널이 가져간다.
+    ctx.transport?.prewarmTerminal?.();
+    const agents =
+      state.snapshot?.agents ||
+      ["claude", "codex"].map((id) => ({ id, name: agentName(id) }));
+    let pickedMode =
+      state.preferences?.defaultSessionView === "chat" ? "chat" : "term";
+    ctx.sheet(t("New session"), [], description, (body) => {
+      const modeBar = el("div", undefined, "segmented new-tab-mode");
+      modeBar.setAttribute("role", "group");
+      modeBar.setAttribute("aria-label", t("Mode"));
+      const modeButtons = [
+          ["chat", "Chat"],
+          ["term", "CLI"],
+        ].map(([mode, label]) => {
+          const b = button(
+            t(label),
+            () => {
+              pickedMode = mode;
+              syncModes();
+            },
+            "segment",
+          );
+          b.dataset.mode = mode;
+          return b;
+        }),
+        syncModes = () => {
+          for (const b of modeButtons)
+            b.setAttribute("aria-pressed", String(b.dataset.mode === pickedMode));
+        };
+      syncModes();
+      modeBar.append(...modeButtons);
+      body.append(modeBar);
+      if (agents.length) {
+        const grid = el("div", undefined, "new-tab-grid");
+        for (const a of agents) {
+          const label = a.name || agentName(a.id),
+            b = button(
+              "",
+              async () => {
+                (state.ui ||= {}).newTabMode = pickedMode;
+                ctx.closeSheet();
+                await onCreate(a.id);
+              },
+              "new-tab-tile",
+            );
+          b.dataset.agent = a.id;
+          b.setAttribute("aria-label", label);
+          b.append(mark(a.id), el("span", label, "new-tab-tile-label"));
+          grid.append(b);
+        }
+        body.append(grid);
+      }
+      const termGroup = el("div", undefined, "sheet-group new-tab-terminal-group"),
+        termBtn = button(
+          t("Terminal"),
+          async () => {
+            (state.ui ||= {}).newTabMode = "term";
+            ctx.closeSheet();
+            await onCreate("");
+          },
+          "sheet-action provider new-tab-terminal",
+        );
+      termBtn.prepend(mark(""));
+      termGroup.append(termBtn);
+      body.append(termGroup);
+    });
+  }
+  function emptyGroup(root, ctx, initialGroup) {
+    const { el, button, go, state, route } = ctx,
+      t = (s, ...v) =>
+        v.reduce(
+          (out, value, i) => out.replaceAll(`{${i}}`, String(value)),
+          ctx.t?.(s, ...v) ?? s,
+        );
+    let group = initialGroup;
+    const screen = el("section", undefined, "session screen session-empty-screen"),
+      header = ctx.header(group.label, "/projects", () =>
+        ctx.backTo ? ctx.backTo("/projects") : go("/projects"),
+      ),
+      title = header.querySelector("h1"),
+      tabs = el("nav", undefined, "session-tabs"),
+      scroll = el("div", undefined, "tab-scroll"),
+      openPicker = () =>
+        openNewSessionSheet(
+          ctx,
+          t,
+          (agent) =>
+            ctx.createSession(group, agent, {
+              action: "create_terminal",
+              workspace: group.key,
+              ...(agent ? { agent } : {}),
+            }),
+          group.label,
+        ),
+      add = button(t("Create Tab"), openPicker, "tab-add", "plus"),
+      body = el("div", undefined, "screen-fallback session-empty"),
+      copy = el("p", "", "muted"),
+      cta = button(t("New session"), openPicker, "primary");
+    tabs.setAttribute("aria-label", t("Terminals"));
+    scroll.setAttribute("role", "tablist");
+    tabs.append(scroll, add);
+    body.append(copy, cta);
+    screen.append(header, tabs, body);
+    root.append(screen);
+    function draw() {
+      group = state.groups.get(route.groupKey);
+      if (!group) {
+        go("/host/local", true);
+        return;
+      }
+      const next = group.sessions.find((s) => live(state.sessions.get(s.id)));
+      if (next) {
+        go(ctx.groupRoute(group, next.id), true);
+        return;
+      }
+      title.textContent = group.label;
+      copy.textContent = t("No open terminals in {0}", group.label);
+      const hasCap = Boolean(state.snapshot?.capabilities?.workspace_create),
+        disabled = state.connection.phase !== "ready" || !!state.cached;
+      add.hidden = cta.hidden = !hasCap;
+      add.disabled = cta.disabled = disabled;
+    }
+    draw();
+    return { update: draw };
+  }
   M.screens.session = (root, ctx) => {
     if (ctx.route.sessionId === "new") return pendingSession(root, ctx);
     const { el, button, go, state, route } = ctx,
@@ -910,20 +1045,20 @@
       group =
         state.groups.get(route.groupKey) ||
         (session && state.groups.get(session.groupKey));
-    if (!group || !live(session)) {
-      const next = group?.sessions.find((s) => live(state.sessions.get(s.id))),
-        path = next ? ctx.groupRoute(group, next.id) : "/host/local";
+    if (!group) {
       Promise.resolve().then(() => {
-        if (!ctx.signal.aborted) go(path, true);
+        if (!ctx.signal.aborted) go("/host/local", true);
       });
       return {};
     }
-    if (!group || !session) {
-      root.append(
-        ctx.header(t("Workspace"), "/host/local"),
-        el("p", t("Session not found"), "empty"),
-        button(t("Open workspaces"), () => go("/host/local"), "primary"),
-      );
+    if (!live(session)) {
+      const next = group.sessions.find((s) => live(state.sessions.get(s.id)));
+      if (!next && route.sessionId === undefined)
+        return emptyGroup(root, ctx, group);
+      const path = groupTarget(group, ctx, state);
+      Promise.resolve().then(() => {
+        if (!ctx.signal.aborted) go(path, true);
+      });
       return {};
     }
 
@@ -1284,6 +1419,10 @@
             label: t("Close terminal"),
             danger: true,
             action: async () => {
+              const closingSplit = splitSession?.id === target.id,
+                closingPrimaryWithSplit = Boolean(
+                  splitSession && target.id === selectedId,
+                );
               await ctx.rpc({
                 action: "close_terminal",
                 session: target.id,
@@ -1291,14 +1430,25 @@
               ctx
                 .refresh()
                 .then(() => {
-                  if (ctx.signal.aborted) return;
+                  if (disposed || ctx.signal.aborted) return;
+                  if (closingSplit) {
+                    if (splitSession?.id === target.id) closeSplit();
+                    if (live(state.sessions.get(selectedId))) return;
+                  }
+                  if (closingPrimaryWithSplit) {
+                    const surviving =
+                      splitSession && state.sessions.get(splitSession.id);
+                    if (live(surviving)) {
+                      closePrimary(true);
+                      return;
+                    }
+                  }
                   if (
                     target.id !== currentActiveId &&
-                    state.sessions.has(currentActiveId)
+                    live(state.sessions.get(currentActiveId))
                   )
                     return;
-                  const next = state.groups.get(group.key);
-                  go(next ? ctx.groupRoute(next) : "/host/local");
+                  go(groupTarget(state.groups.get(group.key), ctx, state), true);
                 })
                 .catch(ctx.error);
             },
@@ -1386,73 +1536,7 @@
     }
 
     function newSession() {
-      // 고르는 동안 터미널 소켓 핸드셰이크를 끝내 둔다. 안 쓰면 다음 터미널이 가져간다.
-      ctx.transport?.prewarmTerminal?.();
-      const agents =
-        state.snapshot?.agents ||
-        ["claude", "codex"].map((id) => ({ id, name: agentName(id) }));
-      let pickedMode =
-        state.preferences?.defaultSessionView === "chat" ? "chat" : "term";
-      ctx.sheet(t("New session"), [], undefined, (body) => {
-        const modeBar = el("div", undefined, "segmented new-tab-mode");
-        modeBar.setAttribute("role", "group");
-        modeBar.setAttribute("aria-label", t("Mode"));
-        const modeButtons = [
-            ["chat", "Chat"],
-            ["term", "CLI"],
-          ].map(([mode, label]) => {
-            const b = button(
-              t(label),
-              () => {
-                pickedMode = mode;
-                syncModes();
-              },
-              "segment",
-            );
-            b.dataset.mode = mode;
-            return b;
-          }),
-          syncModes = () => {
-            for (const b of modeButtons)
-              b.setAttribute("aria-pressed", String(b.dataset.mode === pickedMode));
-          };
-        syncModes();
-        modeBar.append(...modeButtons);
-        body.append(modeBar);
-        if (agents.length) {
-          const grid = el("div", undefined, "new-tab-grid");
-          for (const a of agents) {
-            const label = a.name || agentName(a.id),
-              b = button(
-                "",
-                async () => {
-                  (state.ui ||= {}).newTabMode = pickedMode;
-                  ctx.closeSheet();
-                  await create(a.id);
-                },
-                "new-tab-tile",
-              );
-            b.dataset.agent = a.id;
-            b.setAttribute("aria-label", label);
-            b.append(agentIcon(a.id), el("span", label, "new-tab-tile-label"));
-            grid.append(b);
-          }
-          body.append(grid);
-        }
-        const termGroup = el("div", undefined, "sheet-group new-tab-terminal-group"),
-          termBtn = button(
-            t("Terminal"),
-            async () => {
-              (state.ui ||= {}).newTabMode = "term";
-              ctx.closeSheet();
-              await create("");
-            },
-            "sheet-action provider new-tab-terminal",
-          );
-        termBtn.prepend(agentIcon(""));
-        termGroup.append(termBtn);
-        body.append(termGroup);
-      });
+      openNewSessionSheet(ctx, t, create);
     }
     function create(agent) {
       const target = activeSession();
@@ -1791,7 +1875,7 @@
     primaryHeader.hidden = true;
     primaryHeader.append(
       primaryTitle,
-      button(t("Close pane"), closePrimary, "icon-button pane-close", "close"),
+      button(t("Close pane"), () => closePrimary(), "icon-button pane-close", "close"),
     );
     primaryPane.insertBefore(primaryHeader, mount);
     primaryPane.dataset.session = selectedId;
@@ -1894,12 +1978,13 @@
       draw();
       syncSummary();
     }
-    function closePrimary() {
+    function closePrimary(replace = false) {
       if (!splitSession) return;
       const target = splitSession,
         targetGroup = state.groups.get(target.groupKey) || group;
-      closeSplit();
-      go(ctx.groupRoute(targetGroup, target.id));
+      closeSplit(false);
+      teardown();
+      go(ctx.groupRoute(targetGroup, target.id), replace === true);
     }
     function persistSplit() {
       const value = splitSession
@@ -2249,7 +2334,7 @@
         },
       );
     }
-    function closeSplit() {
+    function closeSplit(redraw = true) {
       stopSecondary();
       splitSession = null;
       secondary?.remove();
@@ -2259,11 +2344,12 @@
       panels.classList.remove("is-split");
       splitControls.hidden = true;
       primaryHeader.hidden = true;
-      if (!handle && viewMode === "term") attach();
-      activate(0);
-      persistSplit();
-      placeTabs();
-      draw();
+      if (redraw) {
+        if (!handle && viewMode === "term") attach();
+        activate(0);
+        placeTabs();
+        draw();
+      } else persistSplit();
     }
     function syncSplit() {
       if (disposed) return;
@@ -2400,11 +2486,14 @@
         state.groups.get(group.key) ||
         (session && state.groups.get(session.groupKey));
       if (!group || !live(session)) {
-        const next = group?.sessions.find((s) =>
-          live(state.sessions.get(s.id)),
-        );
+        const survivingSplit =
+          splitSession && state.sessions.get(splitSession.id);
+        if (live(survivingSplit)) {
+          closePrimary(true);
+          return;
+        }
         teardown();
-        go(next ? ctx.groupRoute(group, next.id) : "/host/local", true);
+        go(groupTarget(group, ctx, state), true);
         return;
       }
       const active = activeSession(),
