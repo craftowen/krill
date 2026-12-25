@@ -501,11 +501,14 @@ def main():
                 pane_ready()
                 click('.secondary-pane .pane-title')
                 layouts = []
-                for width, height in [(1032, 1376), (1080, 790), (1180, 820), (1376, 1032), (1040, 820), (1042, 820)]:
+                for width, height in [(1032, 1376), (1024, 768), (1080, 790), (1180, 820), (1376, 1032), (1040, 820), (1042, 820)]:
                     browser('set', 'viewport', str(width), str(height))
+                    landscape_wide = width >= 900 and width > height
+                    min_auto = 640 if landscape_wide else 800
+                    min_cols = 600 if landscape_wide else 721
                     for value in ['auto', 'columns', 'rows']:
                         direction(value)
-                        expected = 'columns' if (value == 'auto' and width - 320 >= 800) or (value == 'columns' and width - 320 >= 721) else 'rows'
+                        expected = 'columns' if (value == 'auto' and width - 320 >= min_auto) or (value == 'columns' and width - 320 >= min_cols) else 'rows'
                         assert evaluate('document.querySelector(".session-panels").dataset.layout') == expected
                         assert evaluate('document.querySelector(".split-direction").dataset.fallback') == str(value == 'columns' and expected == 'rows').lower()
                         sizes = pane_sizes()
