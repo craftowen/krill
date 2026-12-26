@@ -14989,7 +14989,7 @@ mod tests {
             else {
                 panic!("expected Spawn for auto-resumed bot session");
             };
-            let (master, _peer) = UnixStream::pair().unwrap();
+            let (master, peer) = UnixStream::pair().unwrap();
             holder_link
                 .send(
                     &FromHolder::Spawned {
@@ -15012,7 +15012,7 @@ mod tests {
             holder_link
                 .send(&FromHolder::Done { req: req_term }.encode().unwrap(), &[])
                 .unwrap();
-            new_id
+            (new_id, master, peer)
         });
 
         let resp = mgr.handle_rpc(
@@ -15023,7 +15023,7 @@ mod tests {
                 prompt: "Hello after agent exit".to_owned(),
             },
         );
-        let spawned_new_id = holder_worker.join().unwrap();
+        let (spawned_new_id, _master, _peer) = holder_worker.join().unwrap();
         match resp {
             BotRpcResponse::SessionStarted {
                 bot_id: got_bot,
@@ -16854,12 +16854,14 @@ mod tests {
             let mut seen_terminate = false;
             let mut seen_spawn = false;
             let mut released_old = false;
+            let mut sessions: HashMap<SessionId, (UnixStream, UnixStream)> = HashMap::new();
             while let Some(pkt) = holder_link.recv().unwrap() {
                 let msg = ToHolder::decode(pkt.frame()).unwrap();
                 match msg {
                     ToHolder::Terminate { req, id } => {
                         assert_eq!(id, old_sid);
                         seen_terminate = true;
+                        sessions.remove(&id);
                         holder_link
                             .send(&FromHolder::Done { req }.encode().unwrap(), &[])
                             .unwrap();
@@ -16877,19 +16879,20 @@ mod tests {
                             .into_iter()
                             .map(|a| String::from_utf8_lossy(&a).into_owned())
                             .collect();
-                        let (master, _peer) = UnixStream::pair().unwrap();
-                        let master_fd = OwnedFd::from(master);
+                        let (master, peer) = UnixStream::pair().unwrap();
                         holder_link
                             .send(
                                 &FromHolder::Spawned { req, id, pid: 4200 }.encode().unwrap(),
-                                &[master_fd.as_fd()],
+                                &[master.as_fd()],
                             )
                             .unwrap();
+                        sessions.insert(id, (master, peer));
                     }
                     ToHolder::Release { req, id } => {
                         if id == old_sid {
                             released_old = true;
                         }
+                        sessions.remove(&id);
                         holder_link
                             .send(&FromHolder::Done { req }.encode().unwrap(), &[])
                             .unwrap();
@@ -16897,7 +16900,8 @@ mod tests {
                             break;
                         }
                     }
-                    ToHolder::Kill { req, .. } => {
+                    ToHolder::Kill { req, id, .. } => {
+                        sessions.remove(&id);
                         holder_link
                             .send(&FromHolder::Done { req }.encode().unwrap(), &[])
                             .unwrap();
@@ -16905,6 +16909,7 @@ mod tests {
                     _ => {}
                 }
             }
+            sessions
         });
 
         let new_sid = match mgr.handle_rpc(
@@ -16926,7 +16931,7 @@ mod tests {
             }
             other => panic!("expected SessionStarted, got {other:?}"),
         };
-        holder_srv.join().unwrap();
+        let _held_sessions = holder_srv.join().unwrap();
 
         let argv_joined = spawned_argv.lock().unwrap().join(" ");
         assert!(
@@ -18230,6 +18235,7 @@ for raw in sys.stdin:
         let spawned = Arc::new(Mutex::new(None::<(SessionId, Vec<String>)>));
         let spawned_srv = Arc::clone(&spawned);
         let holder_srv = std::thread::spawn(move || {
+            let mut sessions: HashMap<SessionId, (UnixStream, UnixStream)> = HashMap::new();
             while let Some(pkt) = holder_link.recv().unwrap() {
                 let msg = ToHolder::decode(pkt.frame()).unwrap();
                 match msg {
@@ -18239,19 +18245,20 @@ for raw in sys.stdin:
                             .map(|a| String::from_utf8_lossy(&a).into_owned())
                             .collect();
                         *spawned_srv.lock().unwrap() = Some((id, args));
-                        let (master, _peer) = UnixStream::pair().unwrap();
-                        let master_fd = OwnedFd::from(master);
+                        let (master, peer) = UnixStream::pair().unwrap();
                         holder_link
                             .send(
                                 &FromHolder::Spawned { req, id, pid: 6123 }.encode().unwrap(),
-                                &[master_fd.as_fd()],
+                                &[master.as_fd()],
                             )
                             .unwrap();
+                        sessions.insert(id, (master, peer));
                         break;
                     }
-                    ToHolder::Terminate { req, .. }
-                    | ToHolder::Release { req, .. }
-                    | ToHolder::Kill { req, .. } => {
+                    ToHolder::Terminate { req, id }
+                    | ToHolder::Release { req, id }
+                    | ToHolder::Kill { req, id, .. } => {
+                        sessions.remove(&id);
                         holder_link
                             .send(&FromHolder::Done { req }.encode().unwrap(), &[])
                             .unwrap();
@@ -18259,6 +18266,7 @@ for raw in sys.stdin:
                     _ => {}
                 }
             }
+            sessions
         });
 
         let takeover_resp = mgr.handle_rpc(
@@ -18277,7 +18285,7 @@ for raw in sys.stdin:
         else {
             panic!("expected SessionStarted from TakeoverBotTerminal, got {takeover_resp:?}");
         };
-        holder_srv.join().unwrap();
+        let _held_sessions = holder_srv.join().unwrap();
 
         assert_eq!(
             takeover_sid, sid,
@@ -19120,10 +19128,12 @@ for raw in sys.stdin:
         let holder_events = Arc::new(Mutex::new(Vec::<String>::new()));
         let holder_events_srv = Arc::clone(&holder_events);
         let holder_srv = std::thread::spawn(move || {
+            let mut sessions: HashMap<SessionId, (UnixStream, UnixStream)> = HashMap::new();
             while let Some(pkt) = holder_link.recv().unwrap() {
                 let msg = ToHolder::decode(pkt.frame()).unwrap();
                 match msg {
                     ToHolder::Terminate { req, id } => {
+                        sessions.remove(&id);
                         holder_events_srv
                             .lock()
                             .unwrap()
@@ -19141,16 +19151,17 @@ for raw in sys.stdin:
                             .lock()
                             .unwrap()
                             .push(format!("spawn:{}", id.0));
-                        let (master, _peer) = UnixStream::pair().unwrap();
-                        let fd = OwnedFd::from(master);
+                        let (master, peer) = UnixStream::pair().unwrap();
                         holder_link
                             .send(
                                 &FromHolder::Spawned { req, id, pid: 9999 }.encode().unwrap(),
-                                &[fd.as_fd()],
+                                &[master.as_fd()],
                             )
                             .unwrap();
+                        sessions.insert(id, (master, peer));
                     }
-                    ToHolder::Kill { req, .. } | ToHolder::Release { req, .. } => {
+                    ToHolder::Kill { req, id, .. } | ToHolder::Release { req, id } => {
+                        sessions.remove(&id);
                         holder_link
                             .send(&FromHolder::Done { req }.encode().unwrap(), &[])
                             .unwrap();
@@ -19158,6 +19169,7 @@ for raw in sys.stdin:
                     _ => {}
                 }
             }
+            sessions
         });
 
         // 2. Switch bot provider from `claude` -> `agy` via UpdateBot!
@@ -19186,7 +19198,7 @@ for raw in sys.stdin:
             panic!("expected Bot from UpdateBot");
         };
         assert_eq!(updated_bot.agent_id, "agy");
-        holder_srv.join().unwrap();
+        let _held_sessions = holder_srv.join().unwrap();
 
         // 3. Assert ZERO `reset_chat`, legacy SessionId + binding 100% preserved, promoted into
         //    `bot-chats.db` as Structured `AtRest`, and ZERO PTY spawns!

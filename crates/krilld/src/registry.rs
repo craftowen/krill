@@ -12598,14 +12598,16 @@ mod orchestration_delivery_tests {
                     &[new_master.as_fd()],
                 )
                 .unwrap();
-            (holder_link, new_id, new_peer)
+            // Retain `new_master` alongside `new_peer` until after daemon `recvmsg` so macOS XNU
+            // `unp_gc()` cannot reap the in-flight `SCM_RIGHTS` FD and trigger spurious EOF.
+            (holder_link, new_id, new_master, new_peer)
         });
 
         let reply = std::thread::scope(|scope| {
             let holder = reg.holder.as_ref().unwrap();
             let pump = scope.spawn(move || holder.run(link, |_, _| {}));
             let reply = reg.rewind_chat_session(&peer, claude_sid, 0, None).unwrap();
-            let (holder_link, new_id, _new_peer) = holder_thread.join().unwrap();
+            let (holder_link, new_id, _new_master, _new_peer) = holder_thread.join().unwrap();
             drop(holder_link);
             pump.join().unwrap();
             (reply, new_id)
@@ -12713,37 +12715,39 @@ mod orchestration_delivery_tests {
             4_000,
         )?;
 
-        let holder_thread = std::thread::spawn(move || -> Option<(Link, UnixStream)> {
-            let pkt = holder_link.recv().ok()??;
-            let ToHolder::Spawn { req, id, .. } = ToHolder::decode(pkt.frame()).ok()? else {
-                return None;
-            };
-            let (master, mut pty_peer) = UnixStream::pair().ok()?;
-            holder_link
-                .send(
-                    &FromHolder::Spawned { req, id, pid: 902 }.encode().ok()?,
-                    &[master.as_fd()],
-                )
-                .ok()?;
-            // Emit initial prompt bytes so `wait_for_agent_ready` sees non-empty ready PTY.
-            pty_peer.write_all(b"ready> ").ok()?;
-            Some((holder_link, pty_peer))
-        });
+        let holder_thread =
+            std::thread::spawn(move || -> Option<(Link, UnixStream, UnixStream)> {
+                let pkt = holder_link.recv().ok()??;
+                let ToHolder::Spawn { req, id, .. } = ToHolder::decode(pkt.frame()).ok()? else {
+                    return None;
+                };
+                let (master, mut pty_peer) = UnixStream::pair().ok()?;
+                holder_link
+                    .send(
+                        &FromHolder::Spawned { req, id, pid: 902 }.encode().ok()?,
+                        &[master.as_fd()],
+                    )
+                    .ok()?;
+                // Emit initial prompt bytes so `wait_for_agent_ready` sees non-empty ready PTY.
+                pty_peer.write_all(b"ready> ").ok()?;
+                // Retain `master` alongside `pty_peer` across `SCM_RIGHTS` send (macOS XNU `unp_gc`).
+                Some((holder_link, master, pty_peer))
+            });
 
-        let (reply_res, pty_peer) = std::thread::scope(|scope| {
+        let (reply_res, pty_ends) = std::thread::scope(|scope| {
             let holder = reg.holder.as_ref().unwrap();
             let pump = scope.spawn(move || holder.run(link, |_, _| {}));
             let reply_res = reg.fork_chat_session(&peer, old_sid, 0, None);
             let joined = holder_thread.join().unwrap();
-            let pty_peer = joined.map(|(holder_link, pty_peer)| {
+            let pty_ends = joined.map(|(holder_link, master, pty_peer)| {
                 drop(holder_link);
-                pty_peer
+                (master, pty_peer)
             });
             pump.join().unwrap();
-            (reply_res, pty_peer)
+            (reply_res, pty_ends)
         });
         let reply = reply_res.unwrap();
-        let mut pty_peer = pty_peer.expect("holder should have received Spawn");
+        let (_master, mut pty_peer) = pty_ends.expect("holder should have received Spawn");
         assert!(matches!(reply, Reply::ChatSessionForked { .. }));
 
         // Read the delivered handoff prompt written to the newly spawned PTY.
@@ -13068,17 +13072,18 @@ mod orchestration_delivery_tests {
                     &[new_master.as_fd()],
                 )
                 .unwrap();
-            (holder_link, new_id, env, new_peer)
+            // Retain `new_master` alongside `new_peer` across `SCM_RIGHTS` send (macOS XNU `unp_gc`).
+            (holder_link, new_id, env, new_master, new_peer)
         });
 
-        let (reply, new_id, spawned_env) = std::thread::scope(|scope| {
+        let (reply, new_id, spawned_env, _new_master, _new_peer) = std::thread::scope(|scope| {
             let holder = reg.holder.as_ref().unwrap();
             let pump = scope.spawn(move || holder.run(link, |_, _| {}));
             let reply = reg.rewind_chat_session(&peer, claude_sid, 0, None).unwrap();
-            let (holder_link, new_id, env, _new_peer) = holder_thread.join().unwrap();
+            let (holder_link, new_id, env, new_master, new_peer) = holder_thread.join().unwrap();
             drop(holder_link);
             pump.join().unwrap();
-            (reply, new_id, env)
+            (reply, new_id, env, new_master, new_peer)
         });
 
         assert_eq!(
@@ -14299,7 +14304,7 @@ mod spawn_observability_tests {
         let stop_holder_worker = Arc::clone(&stop_holder);
         let holder_worker = std::thread::spawn(move || {
             let mut slots: HashSet<SessionId> = HashSet::new();
-            let mut peers: HashMap<SessionId, UnixStream> = HashMap::new();
+            let mut sessions: HashMap<SessionId, (UnixStream, UnixStream)> = HashMap::new();
             let mut next_pid = 90_000_u32;
             while let Ok(Some(pkt)) = holder_link.recv() {
                 let Ok(msg) = ToHolder::decode(pkt.frame()) else {
@@ -14325,9 +14330,7 @@ mod spawn_observability_tests {
                             break;
                         };
                         slots.insert(id);
-                        peers.insert(id, peer);
                         next_pid += 1;
-                        let fd = OwnedFd::from(master);
                         holder_link
                             .send(
                                 &FromHolder::Spawned {
@@ -14337,12 +14340,17 @@ mod spawn_observability_tests {
                                 }
                                 .encode()
                                 .unwrap(),
-                                &[fd.as_fd()],
+                                &[master.as_fd()],
                             )
                             .ok();
+                        // Keep `master` alongside `peer` until Terminate/Kill/Release (mirroring
+                        // real `krill-holder`): on macOS XNU, closing an `AF_UNIX` socket while it
+                        // is still in flight in `SCM_RIGHTS` lets `unp_gc()` disconnect it
+                        // (`POLLIN | POLLHUP` EOF) even while `peer` stays open.
+                        sessions.insert(id, (master, peer));
                     }
                     ToHolder::Terminate { req, id } | ToHolder::Kill { req, id, .. } => {
-                        peers.remove(&id);
+                        sessions.remove(&id);
                         holder_link
                             .send(&FromHolder::Done { req }.encode().unwrap(), &[])
                             .ok();
@@ -14352,7 +14360,7 @@ mod spawn_observability_tests {
                     }
                     ToHolder::Release { req, id } => {
                         let existed = slots.remove(&id);
-                        peers.remove(&id);
+                        sessions.remove(&id);
                         if existed {
                             lock(&released_sink).push(id);
                             holder_link

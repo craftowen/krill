@@ -1599,3 +1599,54 @@ fn quick_version_matches_prefixed_krill_and_bare_krilld_outputs() {
     assert_eq!(fail.status, Status::Fail);
     fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn quick_version_short_circuits_without_spawning_when_helper_missing_or_non_executable() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = std::env::temp_dir().join(format!("mk-quick-version-skip-{}", std::process::id()));
+    fs::remove_dir_all(&root).ok();
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let marker = root.join("spawned.marker");
+    // If `quick_version` spawned `krill --version` when `krilld` is missing or non-executable,
+    // this script would create `marker` and stall.
+    script(
+        &bin.join("krill"),
+        &format!("touch '{}'\nsleep 30\n", marker.display()),
+    );
+
+    let env = Env {
+        shell: "/bin/sh".into(),
+        krill: bin.join("krill"),
+        state: root.join("state"),
+        default_state: Some(krill_proto::daemon::state_dir_in(&root.join("home"))),
+        home: root.join("home"),
+        state_overridden: true,
+    };
+
+    // 1) Missing `krilld` must short-circuit with zero forks.
+    let started = std::time::Instant::now();
+    let skip_missing = super::quick_version(&env);
+    assert_eq!(skip_missing.status, Status::Skip);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(
+        !marker.exists(),
+        "krill must not spawn when krilld is missing"
+    );
+
+    // 2) Present but non-executable `krilld` must also short-circuit with zero forks.
+    let krilld = bin.join("krilld");
+    fs::write(&krilld, "#!/bin/sh\necho 0.2.6\n").unwrap();
+    fs::set_permissions(&krilld, fs::Permissions::from_mode(0o644)).unwrap();
+    let started = std::time::Instant::now();
+    let skip_non_exec = super::quick_version(&env);
+    assert_eq!(skip_non_exec.status, Status::Skip);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(
+        !marker.exists(),
+        "krill must not spawn when krilld is non-executable"
+    );
+
+    fs::remove_dir_all(&root).ok();
+}

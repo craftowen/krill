@@ -1675,7 +1675,7 @@ fn fork_creates_new_session_and_keeps_original_session_alive() {
         );
         assert_eq!(args.last().map(String::as_str), Some("--fork-session"));
         assert_eq!(cwd, b"/tmp/owe736-cwd");
-        let (master_new, _pty_new) = UnixStream::pair().unwrap();
+        let (master_new, pty_new) = UnixStream::pair().unwrap();
         holder_link
             .send(
                 &FromHolder::Spawned { req, id, pid: 800 }.encode().unwrap(),
@@ -1706,7 +1706,7 @@ fn fork_creates_new_session_and_keeps_original_session_alive() {
             "re-fork before hook must not pass uninjected UUID: {args2:?}"
         );
         assert_eq!(args2.last().map(String::as_str), Some("--fork-session"));
-        let (master2, _pty2) = UnixStream::pair().unwrap();
+        let (master2, pty2) = UnixStream::pair().unwrap();
         holder_link
             .send(
                 &FromHolder::Spawned {
@@ -1744,7 +1744,7 @@ fn fork_creates_new_session_and_keeps_original_session_alive() {
             !args3.iter().any(|a| a.starts_with("--resume=")),
             "resume before hook must not pass uninjected UUID: {args3:?}"
         );
-        let (master3, _pty3) = UnixStream::pair().unwrap();
+        let (master3, pty3) = UnixStream::pair().unwrap();
         holder_link
             .send(
                 &FromHolder::Spawned {
@@ -1757,7 +1757,12 @@ fn fork_creates_new_session_and_keeps_original_session_alive() {
                 &[master3.as_fd()],
             )
             .unwrap();
-        (id, id2, id3)
+        (
+            id,
+            id2,
+            id3,
+            [(master_new, pty_new), (master2, pty2), (master3, pty3)],
+        )
     });
 
     let full = Peer {
@@ -1819,7 +1824,7 @@ fn fork_creates_new_session_and_keeps_original_session_alive() {
     );
     assert!(matches!(resume_reply, Reply::Resumed { pid: 802, .. }));
 
-    let (joined_id, _, _) = holder_worker.join().unwrap();
+    let (joined_id, _, _, _held_ptys) = holder_worker.join().unwrap();
     reader_worker.join().unwrap();
     assert_eq!(joined_id, spawned_id);
     // 원 세션(7)과 포크된 세션(spawned_id) 모두 살아 있어야 한다(세션 불멸).
@@ -2745,7 +2750,7 @@ fn spawn_strips_workspace_suffix_and_falls_back_when_cwd_is_missing() {
             panic!("expected first Spawn");
         };
         assert_eq!(cwd1, expected_parent);
-        let (m1, _p1) = UnixStream::pair().unwrap();
+        let (m1, p1) = UnixStream::pair().unwrap();
         holder_link
             .send(
                 &FromHolder::Spawned {
@@ -2793,7 +2798,7 @@ fn spawn_strips_workspace_suffix_and_falls_back_when_cwd_is_missing() {
             panic!("expected retry Spawn");
         };
         assert_eq!(cwd3, expected_parent);
-        let (m3, _p3) = UnixStream::pair().unwrap();
+        let (m3, p3) = UnixStream::pair().unwrap();
         holder_link
             .send(
                 &FromHolder::Spawned {
@@ -2806,6 +2811,7 @@ fn spawn_strips_workspace_suffix_and_falls_back_when_cwd_is_missing() {
                 &[m3.as_fd()],
             )
             .unwrap();
+        [(m1, p1), (m3, p3)]
     });
 
     let full = Peer {
@@ -5586,7 +5592,7 @@ fn resume_bot_session_replaces_live_pty_when_agent_exited_and_refuses_when_agent
             panic!("expected Spawn for resumed bot session");
         };
         assert_ne!(new_id, old);
-        let (master, _peer) = UnixStream::pair().unwrap();
+        let (master, peer) = UnixStream::pair().unwrap();
         holder_link
             .send(
                 &FromHolder::Spawned {
@@ -5613,14 +5619,14 @@ fn resume_bot_session_replaces_live_pty_when_agent_exited_and_refuses_when_agent
             .send(&FromHolder::Done { req: req_term }.encode().unwrap(), &[])
             .unwrap();
         drop(holder_link);
-        new_id
+        (new_id, master, peer)
     });
 
     let (resumed_id, pid) = reg
         .resume_bot_session(old)
         .expect("resume_bot_session must succeed when agent exited inside live PTY");
     assert_eq!(pid, u32::MAX - 2);
-    let expected_new = holder_worker.join().unwrap();
+    let (expected_new, _master, _peer) = holder_worker.join().unwrap();
     assert_eq!(resumed_id, expected_new);
     assert!(
         lock(&reg.state).resumed.contains(&old),
@@ -5741,7 +5747,7 @@ fn exit_with_does_not_deadlock_before_holder_reader_and_start_boot_recovery_resu
         let ToHolder::Spawn { req, id, .. } = ToHolder::decode(pkt.frame()).unwrap() else {
             panic!("expected ToHolder::Spawn for resumed worker");
         };
-        let (master, _peer) = UnixStream::pair().unwrap();
+        let (master, peer) = UnixStream::pair().unwrap();
         holder_link
             .send(
                 &FromHolder::Spawned {
@@ -5755,7 +5761,7 @@ fn exit_with_does_not_deadlock_before_holder_reader_and_start_boot_recovery_resu
             )
             .unwrap();
         drop(holder_link);
-        id
+        (id, master, peer)
     });
 
     let reg_reader = std::sync::Arc::clone(&reg);
@@ -5764,7 +5770,7 @@ fn exit_with_does_not_deadlock_before_holder_reader_and_start_boot_recovery_resu
     });
 
     reg.start_boot_recovery();
-    let resumed_sid = holder_worker.join().unwrap();
+    let (resumed_sid, _master, _peer) = holder_worker.join().unwrap();
     assert_ne!(resumed_sid, lost_sid);
 
     let deadline = Instant::now() + Duration::from_secs(5);

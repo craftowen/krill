@@ -753,13 +753,20 @@ fn quick_helpers(env: &Env) -> Check {
     }
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file() && access(path, Access::EXEC_OK).is_ok()
+}
+
 fn command_version(binary: &Path) -> Option<String> {
+    if !is_executable_file(binary) {
+        return None;
+    }
     let out = crate::settings::child::output(
         crate::platform::background_command(binary)
             .arg("--version")
             .stdin(Stdio::null())
             .stderr(Stdio::null()),
-        Duration::from_secs(10),
+        Duration::from_secs(3),
         65536,
     )
     .ok()?;
@@ -788,7 +795,12 @@ fn version_prefix(build: &str) -> &str {
 fn quick_version(env: &Env) -> Check {
     let krilld =
         krill_proto::daemon::exe_near(env.krill.parent().unwrap_or(Path::new("")), "krilld");
-    match (command_version(&env.krill), command_version(&krilld)) {
+    let versions = if is_executable_file(&env.krill) && is_executable_file(&krilld) {
+        (command_version(&env.krill), command_version(&krilld))
+    } else {
+        (None, None)
+    };
+    match versions {
         (Some(a), Some(b)) if version_prefix(&a) == version_prefix(&b) => Check {
             id: "bin.version".to_owned(),
             level: Level::Required,
