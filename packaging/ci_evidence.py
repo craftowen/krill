@@ -20,11 +20,7 @@ CHECKS = {
     "ci-macos.yml": {
         "changes",
         "ci-macos",
-        "clippy (macos-15)",
-        "nextest (macos-15, gui)",
-        "nextest (macos-15, daemon)",
-        "nextest (macos-15, core)",
-        "packaging regressions (macos-15)",
+        "macos-release (macos-15)",
     },
     "ci-windows.yml": {
         "check (MSVC)",
@@ -176,23 +172,53 @@ class Evidence:
         return proof
 
 
+def _junit_files(junit):
+    raw = [junit] if isinstance(junit, (str, os.PathLike)) else list(junit)
+    files = []
+    for item in raw:
+        path = Path(item)
+        if path.is_dir():
+            xml_files = sorted(path.glob("*.xml"))
+            if not xml_files:
+                raise FileNotFoundError(f"no JUnit XML files found in {path}")
+            files.extend(xml_files)
+        else:
+            files.append(path)
+    if not files:
+        raise FileNotFoundError("no JUnit XML files specified")
+    return files
+
+
 def flaky(junit, known):
     """Tests that passed only on retry (nextest JUnit flakyFailure), and those not in the known list."""
-    found = sorted({f"{case.get('classname')} {case.get('name')}" for case in ET.parse(junit).iter("testcase")
-                    if case.find("flakyFailure") is not None})
+    found_set = set()
+    for path in _junit_files(junit):
+        for case in ET.parse(path).iter("testcase"):
+            if case.find("flakyFailure") is not None:
+                found_set.add(f"{case.get('classname')} {case.get('name')}")
+    found = sorted(found_set)
     allowed = {line.split("#", 1)[0].strip() for line in Path(known).read_text().splitlines()}
     return found, [test for test in found if test not in allowed]
 
 
-def report_flaky(junit, known):
+def report_flaky(junit, known, warn_only=False):
     found, new = flaky(junit, known)
     for test in found:
-        print(f"::{'error' if test in new else 'warning'} title=FLAKY::{test}")
+        level = "warning" if warn_only or test not in new else "error"
+        print(f"::{level} title=FLAKY::{test}")
     if os.environ.get("GITHUB_STEP_SUMMARY"):
+        mode = " (warn-only)" if warn_only else ""
         with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as stream:
-            stream.write(f"### FLAKY (passed only on retry): {len(found)}, new: {len(new)}\n")
+            stream.write(f"### FLAKY (passed only on retry){mode}: {len(found)}, new: {len(new)}\n")
             stream.writelines(f"- {'**new** ' if test in new else ''}`{test}`\n" for test in found)
     if new:
+        if warn_only:
+            print(
+                f"warning: {len(new)} new FLAKY test(s) (warn-only); "
+                f"fix them or add them to {known} with a reason",
+                file=sys.stderr,
+            )
+            return 0
         print(f"{len(new)} new FLAKY test(s); fix them or add them to {known} with a reason", file=sys.stderr)
     return int(bool(new))
 
@@ -204,11 +230,14 @@ def main():
     parser.add_argument("--sha", default=os.environ.get("GITHUB_SHA"), required=False)
     parser.add_argument("--branch", default="main")
     parser.add_argument("--workflow", choices=tuple(REUSE_JOBS))
-    parser.add_argument("--junit", type=Path, default=Path("target/nextest/ci/junit.xml"))
+    parser.add_argument("--junit", type=Path, action="append", default=None)
     parser.add_argument("--known", type=Path, default=Path(".config/known-flaky.txt"))
+    parser.add_argument("--warn-only", action="store_true")
     args = parser.parse_args()
     if args.action == "flaky":
-        sys.exit(report_flaky(args.junit, args.known))
+        junits = args.junit or [Path("target/nextest/ci/junit.xml")]
+        target = junits[0] if len(junits) == 1 else junits
+        sys.exit(report_flaky(target, args.known, warn_only=args.warn_only))
     evidence = Evidence(args.repo or "")
     if args.action == "reuse":
         proof = None

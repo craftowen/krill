@@ -20,10 +20,34 @@ HERE = Path(__file__).resolve().parent
 
 FAKE_GH = """#!/bin/bash
 # FAKE_RELEASE=1이면 릴리스가 있다. FAKE_CHECKS는 "conclusion<TAB>name" 줄들.
+# FAKE_API_FAIL_COUNT / FAKE_RELEASE_VIEW_FAIL_COUNT로 일시적 API 오류를 흉내 낼 수 있다.
 case "$1 $2" in
   "auth status") exit 0 ;;
-  "release view") [[ "${FAKE_RELEASE:-0}" == 1 ]] && exit 0; echo "release not found" >&2; exit 1 ;;
-  "api "*) printf '%b\\n' "${FAKE_CHECKS-success\\tci}"; exit 0 ;;
+  "release view")
+    if [[ -n "${FAKE_RELEASE_VIEW_LOG:-}" ]]; then
+      echo "call" >> "$FAKE_RELEASE_VIEW_LOG"
+      calls=$(wc -l < "$FAKE_RELEASE_VIEW_LOG" | tr -d ' ')
+      if [[ "$calls" -le "${FAKE_RELEASE_VIEW_FAIL_COUNT:-0}" ]]; then
+        echo "HTTP 502 Bad Gateway" >&2
+        exit 1
+      fi
+    fi
+    [[ "${FAKE_RELEASE:-0}" == 1 ]] && exit 0
+    echo "release not found" >&2
+    exit 1
+    ;;
+  "api "*)
+    if [[ -n "${FAKE_API_LOG:-}" ]]; then
+      echo "call" >> "$FAKE_API_LOG"
+      calls=$(wc -l < "$FAKE_API_LOG" | tr -d ' ')
+      if [[ "$calls" -le "${FAKE_API_FAIL_COUNT:-0}" ]]; then
+        echo "HTTP 503 Service Unavailable" >&2
+        exit 1
+      fi
+    fi
+    printf '%b\\n' "${FAKE_CHECKS-success\\tci}"
+    exit 0
+    ;;
 esac
 echo "fake gh: unexpected $*" >&2; exit 99
 """
@@ -332,6 +356,147 @@ class PublishGuardTests(unittest.TestCase):
     def test_script_never_uploads_into_existing_release(self):
         script = (HERE / "publish-github.sh").read_text()
         self.assertNotIn("gh release upload", script)
+        self.assertNotIn('deploy.sh" --repo "$PWD" || true', script)
+
+    def test_gh_api_check_runs_retries_three_times_with_backoff(self):
+        api_log = self.work.parent / "api-calls.log"
+        # Succeeds on 3rd attempt after 2 transient failures.
+        result = self.publish(
+            "--preflight",
+            FAKE_API_LOG=str(api_log),
+            FAKE_API_FAIL_COUNT="2",
+            KRILL_PUBLISH_RETRY_BASE_SLEEP="0",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("All publish guards passed", result.stdout)
+        self.assertIn("gh api failed (attempt 1/3", result.stderr)
+        self.assertIn("gh api failed (attempt 2/3", result.stderr)
+        self.assertEqual(len(api_log.read_text().splitlines()), 3)
+
+        # Fails cleanly after exhausting all 3 attempts.
+        api_log.unlink()
+        result = self.publish(
+            "--preflight",
+            FAKE_API_LOG=str(api_log),
+            FAKE_API_FAIL_COUNT="5",
+            KRILL_PUBLISH_RETRY_BASE_SLEEP="0",
+        )
+        self.assert_blocked(result, "cannot read CI check-runs")
+        self.assertIn("HTTP 503 Service Unavailable", result.stderr)
+        self.assertEqual(len(api_log.read_text().splitlines()), 3)
+
+    def test_gh_release_view_retries_transient_errors_without_retrying_not_found(self):
+        rv_log = self.work.parent / "rv-calls.log"
+        # Normal "release not found" returns on attempt 1 without retrying.
+        result = self.publish("--preflight", FAKE_RELEASE_VIEW_LOG=str(rv_log), KRILL_PUBLISH_RETRY_BASE_SLEEP="0")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(rv_log.read_text().splitlines()), 1)
+
+        # Transient error on attempts 1-2 recovers on attempt 3.
+        rv_log.unlink()
+        result = self.publish(
+            "--preflight",
+            FAKE_RELEASE_VIEW_LOG=str(rv_log),
+            FAKE_RELEASE_VIEW_FAIL_COUNT="2",
+            KRILL_PUBLISH_RETRY_BASE_SLEEP="0",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("gh release view v0.1.0 failed (attempt 1/3", result.stderr)
+        self.assertEqual(len(rv_log.read_text().splitlines()), 3)
+
+        # Persistent transient error fails hard after 3 attempts.
+        rv_log.unlink()
+        result = self.publish(
+            "--preflight",
+            FAKE_RELEASE_VIEW_LOG=str(rv_log),
+            FAKE_RELEASE_VIEW_FAIL_COUNT="5",
+            KRILL_PUBLISH_RETRY_BASE_SLEEP="0",
+        )
+        self.assert_blocked(result, "cannot verify that release v0.1.0 is absent")
+        self.assertEqual(len(rv_log.read_text().splitlines()), 3)
+
+    def test_mobile_deploy_retries_and_polls_propagation_before_passing(self):
+        cloud_dir = Path(self.env["KRILL_MOBILE_CLOUD_DIR"])
+        cloud_dir.mkdir(parents=True, exist_ok=True)
+        deploy_log = self.work.parent / "deploy-calls.log"
+        poll_log = self.work.parent / "curl-calls.log"
+        deployed_flag = self.work.parent / "deployed.flag"
+        # deploy.sh fails once (exit 17), succeeds on attempt 2 and touches deployed_flag.
+        deploy = cloud_dir / "deploy.sh"
+        deploy.write_text(
+            "#!/bin/bash\n"
+            f'echo call >> "{deploy_log}"\n'
+            f'n=$(wc -l < "{deploy_log}" | tr -d " ")\n'
+            'if [[ "$n" -eq 1 ]]; then echo "transient cf error" >&2; exit 17; fi\n'
+            f'touch "{deployed_flag}"\n'
+            "exit 0\n"
+        )
+        deploy.chmod(0o755)
+        # curl returns 404 before deploy, 404 on first post-deploy poll, then 200 on second poll.
+        fake_curl = Path(self.env["PATH"].split(":")[0]) / "curl"
+        fake_curl.write_text(
+            "#!/bin/bash\n"
+            f'if [[ ! -f "{deployed_flag}" ]]; then printf 404; exit 0; fi\n'
+            f'echo poll >> "{poll_log}"\n'
+            f'p=$(wc -l < "{poll_log}" | tr -d " ")\n'
+            'if [[ "$p" -lt 2 ]]; then printf 404; else printf 200; fi\n'
+        )
+        fake_curl.chmod(0o755)
+        result = self.publish(
+            "--verified-release", "/receipt",
+            KRILL_PUBLISH_RETRY_BASE_SLEEP="0",
+            KRILL_MOBILE_PROPAGATION_TIMEOUT="5",
+            KRILL_MOBILE_PROPAGATION_INTERVAL="0",
+        )
+        # Stub bundle.sh exits 1 after guards pass; assert guards passed after retry + propagation.
+        self.assertIn("All publish guards passed", result.stdout, result.stdout + result.stderr)
+        self.assertIn("mobile PWA deploy failed (attempt 1/2, exit 17)", result.stderr)
+        self.assertEqual(len(deploy_log.read_text().splitlines()), 2)
+        self.assertEqual(len(poll_log.read_text().splitlines()), 2)
+
+    def test_mobile_deploy_failure_aborts_without_masking_and_dry_run_skips_deploy(self):
+        cloud_dir = Path(self.env["KRILL_MOBILE_CLOUD_DIR"])
+        cloud_dir.mkdir(parents=True, exist_ok=True)
+        deploy_log = self.work.parent / "deploy-fail.log"
+        deploy = cloud_dir / "deploy.sh"
+        deploy.write_text(f'#!/bin/bash\necho call >> "{deploy_log}"\nexit 42\n')
+        deploy.chmod(0o755)
+
+        # Real publish retries deploy.sh twice and fails explicitly with exit code 42.
+        result = self.publish(
+            "--verified-release", "/receipt",
+            FAKE_MOBILE="404",
+            KRILL_PUBLISH_RETRY_BASE_SLEEP="0",
+            KRILL_MOBILE_PROPAGATION_TIMEOUT="2",
+            KRILL_MOBILE_PROPAGATION_INTERVAL="0",
+        )
+        self.assert_blocked(result, "mobile PWA deploy failed after 2 attempts (exit 42)")
+        self.assertEqual(len(deploy_log.read_text().splitlines()), 2)
+
+        # Dry-run never invokes deploy.sh even when executable and origin returns 404.
+        deploy_log.unlink()
+        key = self.prepare_fake_bundle()
+        dry = self.publish("--dry-run", FAKE_MOBILE="404", KRILL_UPDATE_KEY_FILE=str(key))
+        self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+        self.assertFalse(deploy_log.exists())
+
+    def test_mobile_propagation_timeout_blocks_publish(self):
+        cloud_dir = Path(self.env["KRILL_MOBILE_CLOUD_DIR"])
+        cloud_dir.mkdir(parents=True, exist_ok=True)
+        deploy_log = self.work.parent / "deploy-ok.log"
+        deploy = cloud_dir / "deploy.sh"
+        deploy.write_text(f'#!/bin/bash\necho call >> "{deploy_log}"\nexit 0\n')
+        deploy.chmod(0o755)
+
+        result = self.publish(
+            "--verified-release", "/receipt",
+            FAKE_MOBILE="404",
+            KRILL_PUBLISH_RETRY_BASE_SLEEP="0",
+            KRILL_MOBILE_PROPAGATION_TIMEOUT="1",
+            KRILL_MOBILE_PROPAGATION_INTERVAL="0",
+        )
+        self.assert_blocked(result, "within 1s")
+        self.assertEqual(len(deploy_log.read_text().splitlines()), 1)
 
 
 if __name__ == "__main__":

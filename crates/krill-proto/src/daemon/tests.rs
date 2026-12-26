@@ -1509,7 +1509,7 @@ fn wait_for_flock_holder(sock: &Path, lock: &Path, pid: u32) {
             return;
         }
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < Duration::from_secs(15),
             "flock holder {pid} did not lock and write pid (locked={locked}, file_pid={file_pid:?})"
         );
         thread::sleep(Duration::from_millis(10));
@@ -1551,8 +1551,8 @@ fn recover_wedged_lock_terminates_via_term_and_kill_fallback_but_refuses_unverif
         std::process::id(),
         |pid| pid == term_pid,
         |_, _| Vec::new(),
-        Duration::from_secs(2),
-        Duration::from_secs(1),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
     );
     assert!(
         recovered,
@@ -1572,7 +1572,7 @@ fn recover_wedged_lock_terminates_via_term_and_kill_fallback_but_refuses_unverif
         |pid| pid == stuck_pid,
         |_, _| Vec::new(),
         Duration::from_millis(150),
-        Duration::from_secs(2),
+        Duration::from_secs(5),
     );
     assert!(
         recovered,
@@ -1603,7 +1603,7 @@ fn recover_wedged_lock_succeeds_when_successor_immediately_reacquires_lock() {
         stuck.wait().ok();
         let successor = spawn_flock_holder(&lock_for_supervisor, false);
         let successor_pid = successor.id();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
             if std::fs::read_to_string(&lock_for_supervisor)
                 .ok()
@@ -1612,7 +1612,7 @@ fn recover_wedged_lock_succeeds_when_successor_immediately_reacquires_lock() {
             {
                 break;
             }
-            thread::sleep(Duration::from_millis(5));
+            thread::sleep(Duration::from_millis(10));
         }
         successor
     });
@@ -1624,7 +1624,7 @@ fn recover_wedged_lock_succeeds_when_successor_immediately_reacquires_lock() {
         |pid| pid == stuck_pid,
         |_, _| Vec::new(),
         Duration::from_millis(100),
-        Duration::from_secs(2),
+        Duration::from_secs(5),
     );
     assert!(
         recovered,

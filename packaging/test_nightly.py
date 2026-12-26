@@ -129,6 +129,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse(job.get("RunAtLoad", False))
         self.assertFalse(job.get("KeepAlive", False))
         self.assertEqual(job["ProgramArguments"][2], "dispatch")
+        path_entries = job["EnvironmentVariables"]["PATH"].split(":")
+        self.assertIn(str(Path.home() / ".local/bin"), path_entries)
 
     def test_dispatch_uses_orca_shell_and_safe_quoting_without_starting_an_agent(self):
         with tempfile.TemporaryDirectory(prefix="nightly space ") as temporary:
@@ -204,6 +206,16 @@ class WorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, session):
             release = nightly.Release({"run_root": root, "target_dir": "/t", "key_file": "/k"}, Path(root))
         self.assertEqual(set(session) & set(release.env), set())
+
+    def test_release_env_omits_cargo_env_vars_to_preserve_sccache(self):
+        poison = {"CARGO_BUILD_JOBS": "8", "CARGO_TARGET_DIR": "/tmp/poison", "CARGO_BUILD_TARGET_DIR": "/tmp/poison2"}
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, poison):
+            release = nightly.Release({"run_root": root, "target_dir": "/Volumes/krill-build/targets/krill-publish",
+                                       "key_file": "/k"}, Path(root))
+        self.assertNotIn("CARGO_BUILD_JOBS", release.env)
+        self.assertNotIn("CARGO_TARGET_DIR", release.env)
+        self.assertNotIn("CARGO_BUILD_TARGET_DIR", release.env)
+        self.assertEqual(release.env["RUSTC_WRAPPER"], "sccache")
 
     def test_manual_release_pushes_with_the_user_instruction_without_leaking_it_to_checks(self):
         reason = "사용자 지시: 지금 릴리스 배포"
@@ -312,6 +324,9 @@ class PublicationTests(unittest.TestCase):
         validate = next(i for i, call in enumerate(self.calls) if "validate" in call)
         self.assertLess(dispatch, validate)
         self.assertLess(validate, self.calls.index(("wait-ci", "release/nightly-test")))
+        validate_call = self.calls[validate]
+        self.assertIn("--target-dir", validate_call)
+        self.assertEqual(validate_call[validate_call.index("--target-dir") + 1], self.config["target_dir"])
         self.assertTrue(any(any(arg.startswith("--force-with-lease=") for arg in call) for call in self.calls if call[:1] == ("git",) and len(call) > 1))
         self.assertEqual(self.downloader.call_count, 1)
         self.assertTrue(all(call.args[3].endswith("-attempt-2") for call in self.downloader.call_args_list))
@@ -333,15 +348,32 @@ class PublicationTests(unittest.TestCase):
         self.assertIn(("git", "push", "origin", f"{SHA}:refs/heads/dev"), self.calls)
         self.assertNotEqual(self.release.state["status"], "published")
 
-    def settle_release(self, pages):
-        release = nightly.Release(self.config, self.release.state_dir)
+    def _default_failed_jobs(self):
+        return [{"jobs": [{"id": 901, "name": "test-job", "runner_name": "GitHub Actions 1",
+                           "conclusion": "failure", "steps": [{"name": "nextest", "conclusion": "failure"}]}]}]
+
+    def settle_release(self, pages, jobs_fn=None, sleep=None, jitter=None):
+        release = nightly.Release(self.config, self.release.state_dir, sleep=sleep, jitter=jitter)
         release.run = self.fake_run
-        reads = patch.object(nightly, "gh_json", side_effect=pages)
+        page_iter = iter(pages)
+        def fake_gh(endpoint, paginate=False):
+            if "/actions/runs?" in endpoint:
+                item = next(page_iter)
+                if isinstance(item, BaseException):
+                    raise item
+                return item
+            if "/jobs?" in endpoint:
+                return jobs_fn(endpoint) if jobs_fn else self._default_failed_jobs()
+            if "/annotations" in endpoint:
+                return []
+            raise AssertionError(f"unexpected gh_json endpoint: {endpoint}")
+        reads = patch.object(nightly, "gh_json", side_effect=fake_gh)
         reads.start()
         self.addCleanup(reads.stop)
-        sleep = patch.object(nightly.time, "sleep")
-        sleep.start()
-        self.addCleanup(sleep.stop)
+        if sleep is None:
+            sleeper = patch.object(nightly.time, "sleep")
+            sleeper.start()
+            self.addCleanup(sleeper.stop)
         return release
 
     def test_publication_waits_for_every_run_on_the_sha_and_reruns_a_cancelled_one_once(self):
@@ -402,7 +434,8 @@ class PublicationTests(unittest.TestCase):
         self.release.git = lambda *args: (SHA + "\trefs/heads/release/nightly-test" if args[:1] == ("ls-remote",) else original(*args))
         failed_ci = nightly.FailedRun({"id": 12, "conclusion": "failure"})
         failed_release = nightly.FailedRun({"id": 34, "conclusion": "failure"})
-        with patch.object(nightly, "Evidence") as evidence:
+        with patch.object(nightly, "Evidence") as evidence, \
+                patch.object(nightly, "gh_json", return_value=self._default_failed_jobs()):
             evidence.return_value.proof.side_effect = [
                 failed_ci, nightly.Pending("running"), nightly.Pending("running"), failed_release,
             ]
@@ -436,15 +469,23 @@ class PublicationTests(unittest.TestCase):
         self.assertTrue(self.quiet_lock_free())
         self.assertEqual(self.release.env["KRILL_RELEASE_BUILD"], "1")
 
-    def ci_release(self, outcomes):
-        release = nightly.Release(self.config, self.release.state_dir)
+    def ci_release(self, outcomes, gh_read=None, sleep=None, jitter=None):
+        def default_gh(endpoint, paginate=False):
+            if "/jobs?" in endpoint:
+                return self._default_failed_jobs()
+            if "/annotations" in endpoint:
+                return []
+            raise AssertionError(f"unexpected gh_json endpoint: {endpoint}")
+        release = nightly.Release(self.config, self.release.state_dir,
+                                  sleep=sleep, jitter=jitter, gh_read=gh_read or default_gh)
         release.run = self.fake_run
         evidence = patch.object(nightly, "Evidence")
         evidence.start().return_value.proof.side_effect = outcomes
         self.addCleanup(evidence.stop)
-        sleep = patch.object(nightly.time, "sleep")
-        sleep.start()
-        self.addCleanup(sleep.stop)
+        if sleep is None:
+            sleeper = patch.object(nightly.time, "sleep")
+            sleeper.start()
+            self.addCleanup(sleeper.stop)
         return release
 
     def test_failed_candidate_ci_is_rerun_once_in_place_instead_of_restarting_the_cycle(self):
@@ -1041,16 +1082,19 @@ class NotifyTests(unittest.TestCase):
 
 class VolumeProbeTests(unittest.TestCase):
     def test_probe_volume_access_times_out_without_blocking_parent(self):
+        sleeps = []
         started = time.monotonic()
-        with self.assertRaisesRegex(nightly.NightlyError, r"timed out after 0\.2s"):
+        with self.assertRaisesRegex(nightly.NightlyError, r"timed out after 0\.2s \(4 attempt\(s\), last stage: startup\)"):
             nightly.probe_volume_access(
                 Path("/Volumes/krill-build"),
                 Path("/Volumes/krill-build/nightly"),
                 Path("/Volumes/krill-build/targets/nightly"),
                 timeout=0.2,
                 probe_script="import time; time.sleep(10)",
+                sleep=sleeps.append,
             )
         self.assertLess(time.monotonic() - started, 3.0)
+        self.assertEqual(sleeps, [5, 15, 30])
 
     def test_probe_volume_access_rejects_unmounted_and_out_of_volume_paths(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1144,6 +1188,7 @@ class VolumeProbeTests(unittest.TestCase):
                 "time.sleep(10)"
             )
             started = time.monotonic()
+            sleeps = []
             with self.assertRaisesRegex(
                 nightly.NightlyError,
                 r"timed out after 0\.6s \(2 attempt\(s\), last stage: startup\): /Volumes/krill-build",
@@ -1156,9 +1201,11 @@ class VolumeProbeTests(unittest.TestCase):
                     probe_script=startup_script,
                     attempts=2,
                     retry_delay=None,
+                    sleep=sleeps.append,
                 )
             self.assertLess(time.monotonic() - started, 5.0)
             self.assertEqual(int(startup_counter.read_text()), 2)
+            self.assertEqual(sleeps, [5])
 
     def test_probe_volume_access_does_not_retry_on_nonzero_exit(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1231,10 +1278,74 @@ class VolumeProbeTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stderr, "")
+            lines = result.stdout.splitlines()
             self.assertEqual(
-                result.stdout.splitlines(),
+                lines[:6],
                 ["resolve-volume", "ismount", "resolve-paths", "mkdir", "write", "done"],
             )
+            self.assertEqual(lines[6], f"resolved-target:{(root / 'targets/nightly').resolve()}")
+
+    def test_probe_volume_access_retries_four_times_with_progressive_backoff_and_resolves_inside_probe(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            counter = root / "count"
+            sleeps = []
+            expected_target = (root / "targets/nightly").resolve()
+            script = (
+                "import sys, time; from pathlib import Path; "
+                f"p = Path({str(counter)!r}); "
+                "n = int(p.read_text()) + 1 if p.exists() else 1; "
+                "p.write_text(str(n)); "
+                "sys.stdout.write('resolve-paths\\n'); sys.stdout.flush(); "
+                f"time.sleep(10) if n < 4 else (sys.stdout.write('done\\nresolved-target:{expected_target}\\n'), sys.exit(0))"
+            )
+            resolved = nightly.probe_volume_access(
+                root,
+                root / "nightly",
+                root / "targets/../targets/nightly",
+                timeout=0.4,
+                probe_script=script,
+                sleep=sleeps.append,
+            )
+            self.assertEqual(int(counter.read_text()), 4)
+            self.assertEqual(sleeps, [5, 15, 30])
+            self.assertEqual(resolved, expected_target)
+
+    def test_preflight_does_not_call_resolve_on_target_dir_outside_probe(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            key = root / "key"
+            key.write_text("dummy")
+            target_str = "/Volumes/krill-build/targets/krill-publish"
+            config = {
+                "repo": "o/r",
+                "branch": "dev",
+                "run_root": "/Volumes/krill-build/nightly",
+                "target_dir": target_str,
+                "key_file": str(key),
+                "key_tool": "/fake/key_tool.py",
+            }
+            real_resolve = Path.resolve
+
+            def guarded_resolve(self_path, *args, **kwargs):
+                if str(self_path) == target_str:
+                    raise AssertionError("preflight must not call target_dir.resolve() outside probe_volume_access")
+                return real_resolve(self_path, *args, **kwargs)
+
+            def fake_cmd(args, **_kwargs):
+                if args[:2] == ["/usr/bin/python3", "/fake/key_tool.py"]:
+                    return PUB
+                return "ok"
+
+            with patch.object(nightly.sys, "platform", "darwin"), \
+                    patch.object(nightly, "probe_volume_access", return_value=Path(target_str)) as probed, \
+                    patch.object(nightly.shutil, "which", return_value="/usr/bin/tool"), \
+                    patch.object(nightly, "command", side_effect=fake_cmd), \
+                    patch.object(Path, "resolve", guarded_resolve), \
+                    patch.object(nightly, "datetime") as dt:
+                dt.now.return_value.astimezone.return_value.utcoffset.return_value = nightly.timedelta(hours=9)
+                self.assertEqual(nightly.preflight(config), PUB)
+            probed.assert_called_once_with(nightly.VOLUME, config["run_root"], target_str)
 
     def test_probe_volume_access_rejects_invalid_attempts(self):
         with self.assertRaises(ValueError):
@@ -1244,6 +1355,348 @@ class VolumeProbeTests(unittest.TestCase):
                 Path("/Volumes/krill-build/targets/nightly"),
                 attempts=0,
             )
+
+
+class ClassifierAndRetryTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.config = {
+            "run_root": str(self.root),
+            "target_dir": "/Volumes/krill-build/targets/krill-publish",
+            "key_file": "/unused",
+            "repo": "o/r",
+            "branch": "dev",
+        }
+        self.calls = []
+
+    def fake_run(self, *args, **_kwargs):
+        args = tuple(map(str, args))
+        self.calls.append(args)
+        return ""
+
+    def test_pure_runner_unacquired_with_failed_aggregator_retries_up_to_8x_with_backoff_and_succeeds(self):
+        unacquired_jobs = [
+            {"jobs": [
+                {"id": 10, "name": "changes", "runner_name": "ubuntu-1", "conclusion": "success",
+                 "steps": [{"name": "detect", "conclusion": "success"}]},
+                {"id": 11, "name": "macos-release (macos-15)", "runner_name": None, "conclusion": "cancelled",
+                 "steps": []},
+                {"id": 12, "name": "ci-macos", "runner_name": "ubuntu-2", "conclusion": "failure",
+                 "steps": [{"name": "결과 집계", "conclusion": "failure"}]},
+            ]}
+        ]
+        # Verify classifier directly first.
+        classified = nightly.classify_run_failure(
+            "o/r", {"id": 500, "run_attempt": 1}, read=lambda _ep, paginate=False: unacquired_jobs
+        )
+        self.assertEqual(classified["kind"], "runner_unacquired")
+        self.assertEqual(classified["unacquired_jobs"], ["macos-release (macos-15)"])
+        self.assertEqual(classified["code_failure_jobs"], [])
+        self.assertEqual(classified["ignored_aggregators"], ["ci-macos"])
+
+        # Simulate 8 consecutive runner_unacquired failures -> 8 retries -> attempt 9 succeeds!
+        outcomes = [
+            nightly.FailedRun({"id": 500, "run_attempt": attempt, "conclusion": "failure",
+                               "html_url": "https://example.invalid/500"})
+            for attempt in range(1, 9)
+        ] + [{"run_id": 500, "attempt": 9}]
+        sleeps = []
+        release = nightly.Release(
+            self.config,
+            self.root / "state",
+            sleep=sleeps.append,
+            jitter=lambda _lo, _hi: 1.0,
+            gh_read=lambda ep, paginate=False: unacquired_jobs if "/jobs?" in ep else [],
+        )
+        release.run = self.fake_run
+        logs = io.StringIO()
+        with patch.object(nightly, "Evidence") as evidence, contextlib.redirect_stdout(logs):
+            evidence.return_value.proof.side_effect = outcomes
+            result = release.wait_ci(SHA, "release/nightly", {"ci-macos.yml"})
+        self.assertEqual(result, {"ci-macos.yml": {"run_id": 500, "attempt": 9}})
+        reruns = [call for call in self.calls if call[:3] == ("gh", "run", "rerun")]
+        self.assertEqual(len(reruns), 8)
+        # Expect backoff sleeps interleaved with 30s poll sleeps: [60, 30, 90, 30, 120, 30, 180, 30, 240, 30, 300, 30, 300, 30, 300, 30]
+        backoff_sleeps = sleeps[0::2]
+        self.assertEqual(backoff_sleeps, [60.0, 90.0, 120.0, 180.0, 240.0, 300.0, 300.0, 300.0])
+        output = logs.getvalue()
+        self.assertIn("classification=runner_unacquired", output)
+        self.assertIn("attempt 1/8", output)
+        self.assertIn("attempt 8/8", output)
+        self.assertIn("backoff=60.0s", output)
+        self.assertIn("backoff=300.0s", output)
+
+        # A 9th runner_unacquired failure (exhausting 8/8 budget) must abort.
+        with self.assertRaisesRegex(nightly.NightlyError, r"failed again after 8/8 runner_unacquired"):
+            release.rerun_once({"id": 500, "run_attempt": 9, "conclusion": "failure"}, workflow="ci-macos.yml")
+
+    def test_jittered_backoff_stays_within_fifteen_percent_bounds(self):
+        self.assertEqual(nightly.jittered_backoff(60, jitter=lambda lo, _hi: lo), 51.0)
+        self.assertEqual(nightly.jittered_backoff(60, jitter=lambda _lo, hi: hi), 69.0)
+        self.assertEqual(nightly.jittered_backoff(300, jitter=lambda lo, _hi: lo), 255.0)
+        self.assertEqual(nightly.jittered_backoff(300, jitter=lambda _lo, hi: hi), 345.0)
+        for _ in range(50):
+            sample = nightly.jittered_backoff(120)
+            self.assertGreaterEqual(sample, 102.0)
+            self.assertLessEqual(sample, 138.0)
+
+    def test_mixed_failure_is_classified_as_code_failure_and_capped_at_one_rerun(self):
+        mixed_jobs = [
+            {"jobs": [
+                {"id": 20, "name": "macos-gui (macos-15)", "runner_name": None, "conclusion": "cancelled",
+                 "steps": []},
+                {"id": 21, "name": "macos-non-gui (macos-15)", "runner_name": "GitHub Actions 9",
+                 "conclusion": "failure",
+                 "steps": [{"name": "nextest", "conclusion": "failure"}]},
+                {"id": 22, "name": "ci-macos", "runner_name": "ubuntu-1", "conclusion": "failure",
+                 "steps": [{"name": "결과 집계", "conclusion": "failure"}]},
+            ]}
+        ]
+        # Even if GitHub attached a queue capacity-constraints warning to job 21, real step failure MUST win!
+        def fake_gh(endpoint, paginate=False):
+            if "/jobs?" in endpoint:
+                return mixed_jobs
+            if "/annotations" in endpoint:
+                return [{"message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."}]
+            raise AssertionError(endpoint)
+
+        classified = nightly.classify_run_failure("o/r", {"id": 600, "run_attempt": 1}, read=fake_gh)
+        self.assertEqual(classified["kind"], "code_failure")
+        self.assertEqual(classified["code_failure_jobs"], ["macos-non-gui (macos-15)"])
+        self.assertEqual(classified["unacquired_jobs"], ["macos-gui (macos-15)"])
+
+        sleeps = []
+        release = nightly.Release(self.config, self.root / "state", sleep=sleeps.append, gh_read=fake_gh)
+        release.run = self.fake_run
+        outcomes = [
+            nightly.FailedRun({"id": 600, "run_attempt": 1, "conclusion": "failure"}),
+            nightly.FailedRun({"id": 600, "run_attempt": 2, "conclusion": "failure"}),
+        ]
+        logs = io.StringIO()
+        with patch.object(nightly, "Evidence") as evidence, contextlib.redirect_stdout(logs):
+            evidence.return_value.proof.side_effect = outcomes
+            with self.assertRaisesRegex(nightly.NightlyError, r"failed again after 1/1 code_failure"):
+                release.wait_ci(SHA, "release/nightly", {"ci-macos.yml"})
+        reruns = [call for call in self.calls if call[:3] == ("gh", "run", "rerun")]
+        self.assertEqual(len(reruns), 1)
+        # Only one 30s poll sleep, zero backoff sleep before code_failure rerun.
+        self.assertEqual(sleeps, [30])
+        self.assertIn("classification=code_failure", logs.getvalue())
+        self.assertIn("attempt 1/1", logs.getvalue())
+
+    def test_classifier_annotation_fallback_and_aggregator_only_failure_guard(self):
+        # Annotation indicates unacquired even when runner_name is populated and steps is empty.
+        def ann_gh(endpoint, paginate=False):
+            if "/jobs?" in endpoint:
+                return [{"jobs": [
+                    {"id": 31, "name": "macos-release (macos-15)", "runner_name": "hosted-1",
+                     "conclusion": "cancelled", "steps": []},
+                ]}]
+            if "/check-runs/31/annotations" in endpoint:
+                return [{"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}]
+            return []
+        self.assertEqual(
+            nightly.classify_run_failure("o/r", {"id": 700, "run_attempt": 1}, read=ann_gh)["kind"],
+            "runner_unacquired",
+        )
+
+        # Aggregator failed with zero unacquired sibling jobs -> MUST be code_failure.
+        agg_only = [{"jobs": [
+            {"id": 40, "name": "macos-release (macos-15)", "runner_name": "m1", "conclusion": "success",
+             "steps": [{"name": "nextest", "conclusion": "success"}]},
+            {"id": 41, "name": "ci-macos", "runner_name": "u1", "conclusion": "failure",
+             "steps": [{"name": "결과 집계", "conclusion": "failure"}]},
+        ]}]
+        agg_res = nightly.classify_run_failure("o/r", {"id": 701, "run_attempt": 1},
+                                               read=lambda _ep, paginate=False: agg_only)
+        self.assertEqual(agg_res["kind"], "code_failure")
+        self.assertEqual(agg_res["code_failure_jobs"], ["ci-macos"])
+
+    def test_separate_budgets_allow_runner_unacquired_after_code_failure(self):
+        # Exact v0.5.25 regression: attempt 1 fails flaky test (code_failure), attempt 2 hits runner_unacquired, attempt 3 passes.
+        def jobs_by_attempt(endpoint, paginate=False):
+            if "/attempts/1/jobs" in endpoint:
+                return [{"jobs": [{"id": 1, "name": "macos-release (macos-15)", "runner_name": "m1",
+                                   "conclusion": "failure", "steps": [{"name": "FLAKY", "conclusion": "failure"}]}]}]
+            if "/attempts/2/jobs" in endpoint:
+                return [{"jobs": [{"id": 2, "name": "macos-release (macos-15)", "runner_name": None,
+                                   "conclusion": "cancelled", "steps": []},
+                                  {"id": 3, "name": "ci-macos", "runner_name": "u1",
+                                   "conclusion": "failure", "steps": [{"name": "결과 집계", "conclusion": "failure"}]}]}]
+            return []
+
+        sleeps = []
+        release = nightly.Release(self.config, self.root / "state",
+                                  sleep=sleeps.append, jitter=lambda _lo, _hi: 1.0, gh_read=jobs_by_attempt)
+        release.run = self.fake_run
+        outcomes = [
+            nightly.FailedRun({"id": 800, "run_attempt": 1, "conclusion": "failure"}),
+            nightly.FailedRun({"id": 800, "run_attempt": 2, "conclusion": "failure"}),
+            {"run_id": 800, "attempt": 3},
+        ]
+        with patch.object(nightly, "Evidence") as evidence:
+            evidence.return_value.proof.side_effect = outcomes
+            res = release.wait_ci(SHA, "release/nightly", {"ci-macos.yml"})
+        self.assertEqual(res, {"ci-macos.yml": {"run_id": 800, "attempt": 3}})
+        # Attempt 1: 0s backoff + 30s poll; Attempt 2: 60s backoff + 30s poll.
+        self.assertEqual(sleeps, [30, 60.0, 30])
+        self.assertEqual(release.reruns[800], {"last_attempt": 2, "runner_unacquired": 1, "code_failure": 1})
+
+    def test_wait_ci_and_settle_checks_survive_five_transient_evidence_errors_and_fail_on_sixth(self):
+        self.assertEqual(nightly.WAIT_CI_DEADLINE, 14400)
+        self.assertEqual(nightly.SETTLE_CHECKS_DEADLINE, 7200)
+
+        # wait_ci: survives 5 consecutive EvidenceErrors, resets on Pending, survives 5 more, then passes.
+        sleeps = []
+        release = nightly.Release(self.config, self.root / "state", sleep=sleeps.append)
+        outcomes = (
+            [nightly.EvidenceError("502 Bad Gateway")] * 5
+            + [nightly.Pending("still running")]
+            + [nightly.EvidenceError("timeout")] * 5
+            + [{"run_id": 1, "attempt": 1}]
+        )
+        with patch.object(nightly, "Evidence") as evidence:
+            evidence.return_value.proof.side_effect = outcomes
+            self.assertEqual(release.wait_ci(SHA, "release/nightly", {"ci-macos.yml"}),
+                             {"ci-macos.yml": {"run_id": 1, "attempt": 1}})
+        self.assertEqual(sleeps, [5, 10, 20, 30, 60, 30, 5, 10, 20, 30, 60])
+
+        # wait_ci: fails on 6th consecutive EvidenceError.
+        sleeps.clear()
+        with patch.object(nightly, "Evidence") as evidence:
+            evidence.return_value.proof.side_effect = [nightly.EvidenceError("503 down")] * 6
+            with self.assertRaisesRegex(nightly.EvidenceError, "503 down"):
+                release.wait_ci(SHA, "release/nightly", {"ci-macos.yml"})
+        self.assertEqual(sleeps, [5, 10, 20, 30, 60])
+
+        # settle_checks: survives 5 consecutive EvidenceErrors and succeeds.
+        sleeps.clear()
+        seq = iter([nightly.EvidenceError("502")] * 5 + [[{"workflow_runs": [{"id": 1, "status": "completed", "conclusion": "success"}]}]])
+        def settle_gh(_ep, paginate=False):
+            item = next(seq)
+            if isinstance(item, BaseException):
+                raise item
+            return item
+        release = nightly.Release(self.config, self.root / "state", sleep=sleeps.append, gh_read=settle_gh)
+        release.settle_checks(SHA)
+        self.assertEqual(sleeps, [5, 10, 20, 30, 60])
+
+        # settle_checks: fails on 6th consecutive EvidenceError.
+        sleeps.clear()
+        def always_fail(_ep, paginate=False):
+            raise nightly.EvidenceError("api down")
+        release = nightly.Release(self.config, self.root / "state", sleep=sleeps.append, gh_read=always_fail)
+        with self.assertRaisesRegex(nightly.EvidenceError, "api down"):
+            release.settle_checks(SHA)
+        self.assertEqual(sleeps, [5, 10, 20, 30, 60])
+
+    def test_main_checks_run_lock_before_publish_lock_for_clean_skip(self):
+        config = self.root / "config.json"
+        config.write_text("{}")
+        publish_lock = self.root / "publish.lock"
+        run_lock = self.root / "run.lock"
+
+        # Case 1: Both run.lock AND PUBLISH_LOCK are held (00:00 KST overlap with active manual release) -> exit 0 skip!
+        with run_lock.open("a") as rl, publish_lock.open("a") as pl:
+            fcntl.flock(rl, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(pl, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            stdout = io.StringIO()
+            with patch.object(nightly, "PUBLISH_LOCK", publish_lock), \
+                    patch.object(nightly, "run_release") as runner, \
+                    patch.object(sys, "argv", ["nightly.py", "run", "--config", str(config)]), \
+                    contextlib.redirect_stdout(stdout):
+                nightly.main()
+            runner.assert_not_called()
+            self.assertIn("Another nightly release is running; skipped.", stdout.getvalue())
+
+        # Case 2: Only PUBLISH_LOCK is held (external manual publish-github.sh) -> still raises NightlyError!
+        with publish_lock.open("a") as pl:
+            fcntl.flock(pl, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with patch.object(nightly, "PUBLISH_LOCK", publish_lock), \
+                    patch.object(nightly, "run_release") as runner, \
+                    patch.object(sys, "argv", ["nightly.py", "run", "--config", str(config)]):
+                with self.assertRaisesRegex(nightly.NightlyError, "another publisher holds the shared release lock"):
+                    nightly.main()
+            runner.assert_not_called()
+
+        # Case 3: Neither lock is held -> main() hands off to real run_release without self-blocking on run.lock!
+        published = []
+
+        class StubRelease:
+            def __init__(self, _cfg, _state_dir):
+                self.state = {"status": "running"}
+
+            def update(self, **values):
+                self.state.update(values)
+
+            def publish(self):
+                published.append(True)
+                self.update(status="skipped", reason="no changes")
+
+        with patch.object(nightly, "PUBLISH_LOCK", publish_lock), \
+                patch.object(nightly, "LOGS", self.root / "logs"), \
+                patch.object(nightly, "Release", StubRelease), \
+                patch.object(sys, "argv", ["nightly.py", "run", "--config", str(config)]):
+            nightly.main()
+        self.assertEqual(published, [True])
+        self.assertEqual(nightly._HELD_RUN_LOCKS, set())
+
+    def test_idempotent_read_retries_transient_errors_and_download_artifact_retries_cleanly(self):
+        # 1. nightly.run_idempotent_read retries 3x with [2, 4]s backoff.
+        attempts = {"n": 0}
+        sleeps = []
+        def flaky_read():
+            attempts["n"] += 1
+            if attempts["n"] < 3:
+                raise nightly.NightlyError("transient network error")
+            return "ok"
+        self.assertEqual(nightly.run_idempotent_read(flaky_read, sleep=sleeps.append, label="git fetch"), "ok")
+        self.assertEqual(attempts["n"], 3)
+        self.assertEqual(sleeps, [2, 4])
+
+        # Fails after 3 attempts.
+        sleeps.clear()
+        with self.assertRaises(nightly.NightlyError):
+            nightly.run_idempotent_read(
+                lambda: (_ for _ in ()).throw(nightly.NightlyError("still broken")),
+                sleep=sleeps.append,
+                label="gh api",
+            )
+        self.assertEqual(sleeps, [2, 4])
+
+        # 2. nightly_assets.download_artifact retries transient read & download errors (truncating partial bytes).
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("source-commit-windows.txt", SHA)
+        raw = buffer.getvalue()
+        artifact = {"id": 99, "name": "windows-attempt-1", "expired": False,
+                    "digest": "sha256:" + hashlib.sha256(raw).hexdigest(),
+                    "workflow_run": {"id": 321, "head_sha": SHA}}
+        read_calls = {"n": 0}
+        def flaky_list(*_args, **_kwargs):
+            read_calls["n"] += 1
+            if read_calls["n"] == 1:
+                raise nightly.EvidenceError("502 on artifact list")
+            return [{"artifacts": [artifact]}]
+        fetch_calls = {"n": 0}
+        def flaky_fetch(_artifact_id, stream):
+            fetch_calls["n"] += 1
+            if fetch_calls["n"] < 3:
+                stream.write(b"partial corrupt bytes")
+                raise subprocess.CalledProcessError(1, ["gh", "api"])
+            stream.write(raw)
+        asset_sleeps = []
+        proof = download_artifact(
+            "o/r", 321, 1, artifact["name"], self.root / "downloaded", SHA,
+            read=flaky_list, fetch=flaky_fetch, sleep=asset_sleeps.append,
+        )
+        self.assertEqual(proof["id"], 99)
+        self.assertEqual(read_calls["n"], 2)
+        self.assertEqual(fetch_calls["n"], 3)
+        self.assertEqual(asset_sleeps, [2, 2, 4])
+        self.assertEqual((self.root / "downloaded/source-commit-windows.txt").read_text(), SHA)
 
 
 if __name__ == "__main__":

@@ -130,14 +130,19 @@ fn holder(dir: &Path, sock: &Path) -> Child {
 
 fn connect(sock: &Path) -> Option<(UnixStream, ServerHello)> {
     let mut s = UnixStream::connect(sock).ok()?;
-    s.set_read_timeout(Some(WAIT)).unwrap();
+    // On macOS XNU, `setsockopt(SO_RCVTIMEO/SO_SNDTIMEO)` returns `EINVAL` when the peer
+    // closes mid-transition (e.g. dying `krilld#1` / `kill -9 krilld#2`), and `write_all`
+    // can hit `BrokenPipe`/`ConnectionReset`. Treat all transition I/O errors as retryable
+    // `None` so `wait_daemon` cleanly polls until the successor publishes.
+    s.set_read_timeout(Some(WAIT)).ok()?;
+    s.set_write_timeout(Some(WAIT)).ok()?;
     let (k, b) = ipc::read_frame(&mut s).ok()??;
-    let hello = ServerHello::decode(k, &b).unwrap();
+    let hello = ServerHello::decode(k, &b).ok()?;
     std::io::Write::write_all(
         &mut s,
         &client_hello(ClientRole::Cli, "it").encode().unwrap(),
     )
-    .unwrap();
+    .ok()?;
     Some((s, hello))
 }
 
@@ -211,8 +216,12 @@ fn raw_until(sock: &Path, id: SessionId, from: Seq, done: impl Fn(&str) -> bool)
 }
 
 fn ticks(text: &str) -> Vec<u64> {
-    text.split("tick ")
-        .filter_map(|t| t.split_whitespace().next()?.parse().ok())
+    // Only parse complete newline-terminated lines so a frame boundary splitting
+    // `"tick 1234\r\n"` into `"tick 12"` never misparses a truncated prefix as tick 12.
+    let complete = text.rsplit_once('\n').map_or("", |(head, _)| head);
+    complete
+        .lines()
+        .filter_map(|line| line.strip_prefix("tick ")?.trim().parse().ok())
         .collect()
 }
 

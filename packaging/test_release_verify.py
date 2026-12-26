@@ -5,11 +5,13 @@ import json
 from pathlib import Path
 import plistlib
 import shutil
+import subprocess
 import tarfile
 import tempfile
 import unittest
 import zipfile
 
+from ci_evidence import EvidenceError
 import release_verify as rv
 from macos import ed25519_manifest as ed
 
@@ -123,6 +125,77 @@ class PublicationTests(unittest.TestCase):
         path.unlink()
         with self.assertRaisesRegex(ValueError, 'inventory'):
             self.plan_for_assets()
+
+    def test_verify_public_retries_transient_api_and_download_errors_with_clean_dir(self):
+        read_counts = {}
+        real_read = self.read
+
+        def flaky_read(endpoint):
+            read_counts[endpoint] = read_counts.get(endpoint, 0) + 1
+            if '/releases/tags/' in endpoint and read_counts[endpoint] < 3:
+                raise EvidenceError('502 Bad Gateway')
+            if '/git/ref/' in endpoint and read_counts[endpoint] == 1:
+                raise EvidenceError('temporary timeout')
+            return real_read(endpoint)
+
+        download_attempts = []
+
+        def flaky_download(dest):
+            download_attempts.append(dest)
+            # Every retry must receive a fresh empty directory.
+            self.assertEqual(list(dest.iterdir()), [])
+            if len(download_attempts) < 3:
+                (dest / 'partial.tmp').write_bytes(b'partial garbage')
+                raise subprocess.CalledProcessError(1, ['gh', 'release', 'download'])
+            shutil.copytree(self.assets, dest, dirs_exist_ok=True)
+
+        sleeps = []
+        result = rv.verify_public(
+            self.plan, HEAD, REPO, self.pub,
+            read=flaky_read, download=flaky_download,
+            temporary_root=self.root / 'tmp', sleep=sleeps.append,
+        )
+        self.assertEqual(result['head'], HEAD)
+        self.assertEqual(len(result['verified_assets']), 11)
+        self.assertEqual(len(download_attempts), 3)
+        self.assertEqual(len(set(download_attempts)), 3)
+        # Backoffs: 1 retry on /git/ref/ (2s) + 2 retries on /releases/tags/ (2s, 4s) + 2 retries on download (2s, 4s).
+        self.assertEqual(sleeps, [2, 2, 4, 2, 4])
+
+    def test_verify_public_exhausts_download_retries_and_never_retries_corrupt_bytes(self):
+        sleeps = []
+        download_calls = {'n': 0}
+
+        def always_fail(_dest):
+            download_calls['n'] += 1
+            raise subprocess.TimeoutExpired(['gh', 'release', 'download'], 900)
+
+        with self.assertRaises(subprocess.TimeoutExpired):
+            rv.verify_public(
+                self.plan, HEAD, REPO, self.pub,
+                read=self.read, download=always_fail,
+                temporary_root=self.root / 'tmp', sleep=sleeps.append,
+            )
+        self.assertEqual(download_calls['n'], 3)
+        self.assertEqual(sleeps, [2, 4])
+
+        # Corrupt bytes (ValueError from verify_files) MUST fail immediately without retry.
+        (self.assets / 'install.sh').write_bytes(b'tampered')
+        sleeps.clear()
+        download_calls['n'] = 0
+
+        def copy_corrupt(dest):
+            download_calls['n'] += 1
+            shutil.copytree(self.assets, dest, dirs_exist_ok=True)
+
+        with self.assertRaisesRegex(ValueError, 'asset bytes'):
+            rv.verify_public(
+                self.plan, HEAD, REPO, self.pub,
+                read=self.read, download=copy_corrupt,
+                temporary_root=self.root / 'tmp', sleep=sleeps.append,
+            )
+        self.assertEqual(download_calls['n'], 1)
+        self.assertEqual(sleeps, [])
 
 if __name__ == '__main__':
     unittest.main()

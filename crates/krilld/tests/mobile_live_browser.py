@@ -90,7 +90,11 @@ def verify_touch_scroll_ux(config, cli, evidence):
 
             cdp = context.new_cdp_session(page)
 
+            def wait_rafs(count=2):
+                page.evaluate(f'() => new Promise(r => {{ const step = k => k <= 0 ? r() : requestAnimationFrame(() => step(k - 1)); step({count}); }})')
+
             def touch_drag(y0, y1, steps=12, step_ms=14, settle=0.4):
+                wait_rafs(1)
                 cdp.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': 195, 'y': y0, 'id': 1}]})
                 for i in range(1, steps + 1):
                     time.sleep(step_ms / 1000.0)
@@ -99,10 +103,11 @@ def verify_touch_scroll_ux(config, cli, evidence):
                 time.sleep(0.02)
                 cdp.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
                 time.sleep(settle)
+                wait_rafs(2)
                 # Wait for native momentum to settle completely
                 prev_top = snap()['top']
-                for _ in range(15):
-                    time.sleep(0.08)
+                for _ in range(20):
+                    time.sleep(0.06)
                     cur_top = snap()['top']
                     if abs(cur_top - prev_top) < 1:
                         break
@@ -112,7 +117,8 @@ def verify_touch_scroll_ux(config, cli, evidence):
             # 1. Streaming session: initial live bottom -> monotonic upward drags -> pinned during live output & resize -> return to live.
             open_session(stream_sid)
             page.wait_for_function('() => document.querySelectorAll(".terminal-history-row").length >= 300', timeout=15000)
-            time.sleep(0.5)
+            wait_rafs(3)
+            time.sleep(0.3)
             s0 = snap()
             assert s0['phase'] == 'ready' and s0['liveBottom'] == 'true' and s0['latestHidden'], s0
             page.screenshot(path=str(evidence / 'scroll-initial-bottom.png'))
@@ -141,17 +147,20 @@ def verify_touch_scroll_ux(config, cli, evidence):
             assert abs(after_live['top'] - pinned['top']) <= 2, f'live output moved pinned scrollTop: {pinned} -> {after_live}'
             assert after_live['firstLine'] == pinned['firstLine'], f'live output changed visible line: {pinned} -> {after_live}'
             page.set_viewport_size({'width': 390, 'height': 540})
-            time.sleep(0.4)
+            wait_rafs(3)
+            time.sleep(0.25)
             after_shrink = snap()
             page.set_viewport_size({'width': 390, 'height': 844})
-            time.sleep(0.4)
+            wait_rafs(3)
+            time.sleep(0.25)
             after_grow = snap()
             assert abs(after_shrink['top'] - pinned['top']) <= 2 and abs(after_grow['top'] - pinned['top']) <= 2, (pinned, after_shrink, after_grow)
             assert after_grow['firstLine'] == pinned['firstLine'], (pinned, after_grow)
 
             # Tap Latest output -> resumes live follow-tail automatically.
             page.click('.terminal-latest')
-            time.sleep(0.4)
+            page.wait_for_function('() => document.querySelector(".terminal-mount")?.dataset.liveBottom === "true" && !!document.querySelector(".terminal-latest")?.hidden', timeout=5000)
+            wait_rafs(2)
             live_back = snap()
             assert live_back['liveBottom'] == 'true' and live_back['latestHidden'] and live_back['gap'] <= 2, live_back
             before_screen = live_back['screenText']
@@ -164,25 +173,37 @@ def verify_touch_scroll_ux(config, cli, evidence):
             # 2. 20k-line session: cross Hot -> Cold boundary without duplicate/forward teleportation, then smoothly scroll back down.
             open_session(config['terminalSession'])
             page.wait_for_function('() => document.querySelectorAll(".terminal-history-row").length >= 900', timeout=15000)
-            time.sleep(0.4)
+            wait_rafs(3)
+            time.sleep(0.25)
             s20 = snap()
-            first_up = touch_drag(y_top, y_bot)
+            span_20k = s20['rect']['bottom'] - s20['rect']['top']
+            margin_20k = min(48, max(20, span_20k // 8))
+            y_top_20k = s20['rect']['top'] + margin_20k
+            y_bot_20k = s20['rect']['bottom'] - margin_20k
+            first_up = touch_drag(y_top_20k, y_bot_20k)
             assert first_up['top'] < s20['top'], f'first drag on 20k session jumped backwards: {s20["top"]} -> {first_up["top"]}'
             cold_lines = []
             reached_windowed = False
-            # Allow up to 40 drags (stopping immediately once windowed and < 19600) so the
-            # shorter scroll viewport after the Rex bottom dock (#358) and occasional missed
-            # touch-fling velocity under 4-way parallel release Chromium gates still cross 19600
-            # monotonically without weakening any < 19600 or non-teleportation assertion.
-            for _ in range(40):
-                sk = touch_drag(y_top, y_bot, steps=8, step_ms=10, settle=0.25)
+            stalled_drags = 0
+            # Adaptive drag budget (up to 80 drags, stopping immediately once windowed and
+            # < 19600, or early if 6 consecutive windowed drags stall): under 4-way parallel
+            # Chromium CPU contention, touch-fling velocity can drop to 0 so each drag only
+            # moves its raw viewport span (~7-10 lines). Never weakens < 19600 or monotonicity.
+            for _ in range(80):
+                sk = touch_drag(y_top_20k, y_bot_20k, steps=8, step_ms=10, settle=0.25)
                 if sk['firstLine'] is not None:
                     if cold_lines:
                         assert sk['firstLine'] <= cold_lines[-1], f'cold scroll teleported forward: {cold_lines[-1]} -> {sk["firstLine"]}'
+                        if reached_windowed and sk['firstLine'] == cold_lines[-1]:
+                            stalled_drags += 1
+                        else:
+                            stalled_drags = 0
                     cold_lines.append(sk['firstLine'])
                 if sk['canvasHidden']:
                     reached_windowed = True
                 if reached_windowed and cold_lines and cold_lines[-1] < 19600:
+                    break
+                if reached_windowed and stalled_drags >= 6:
                     break
             assert reached_windowed, f'expected to cross into windowed cold history: {cold_lines}'
             assert cold_lines and cold_lines[-1] < 19600, f'expected deduplicated cold lines below 19600: {cold_lines}'

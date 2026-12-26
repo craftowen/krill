@@ -216,20 +216,59 @@ if [[ -n "$VERIFIED_RELEASE" ]]; then
   fi
 fi
 
+RETRY_BASE_SLEEP=${KRILL_PUBLISH_RETRY_BASE_SLEEP:-1}
+MOBILE_PROPAGATION_TIMEOUT=${KRILL_MOBILE_PROPAGATION_TIMEOUT:-60}
+MOBILE_PROPAGATION_INTERVAL=${KRILL_MOBILE_PROPAGATION_INTERVAL:-5}
+
+retry_backoff_sleep() {
+  local attempt="$1"
+  local delay=$(( RETRY_BASE_SLEEP * (1 << (attempt - 1)) ))
+  if [[ "$delay" -gt 0 ]]; then
+    sleep "$delay"
+  fi
+}
+
+gh_api_retry() {
+  local attempt out status
+  for attempt in 1 2 3; do
+    status=0
+    out=$(gh api "$@" 2>&1) || status=$?
+    if [[ "$status" -eq 0 ]]; then
+      printf '%s' "$out"
+      return 0
+    fi
+    if [[ "$attempt" -lt 3 ]]; then
+      echo "publish: gh api failed (attempt ${attempt}/3, exit ${status}); retrying..." >&2
+      retry_backoff_sleep "$attempt"
+    fi
+  done
+  printf '%s' "$out"
+  return "$status"
+}
+
 # 같은 버전을 두 번 게시하지 않는다. 빌드 뒤 태그 직전에 한 번 더 확인한다.
 check_unpublished() {
-  local remote_tag release_out
+  local remote_tag release_out release_status attempt
   if ! remote_tag=$(git ls-remote --tags origin "refs/tags/${TAG}"); then
     hard_fail "cannot list tags on origin"
   elif [[ -n "$remote_tag" ]]; then
     hard_fail "tag ${TAG} already exists on origin; bump the version instead of re-publishing"
   fi
   [[ "$HAVE_GH" -eq 1 ]] || return 0
-  if release_out=$(gh release view "$TAG" --repo "$REPO" --json tagName 2>&1); then
-    hard_fail "GitHub release ${TAG} already exists in ${REPO}; assets are never overwritten"
-  elif ! grep -qi 'not found' <<<"$release_out"; then
-    hard_fail "cannot verify that release ${TAG} is absent: ${release_out}"
-  fi
+  for attempt in 1 2 3; do
+    release_status=0
+    release_out=$(gh release view "$TAG" --repo "$REPO" --json tagName 2>&1) || release_status=$?
+    if [[ "$release_status" -eq 0 ]]; then
+      hard_fail "GitHub release ${TAG} already exists in ${REPO}; assets are never overwritten"
+      return 0
+    elif grep -qi 'not found' <<<"$release_out"; then
+      return 0
+    elif [[ "$attempt" -lt 3 ]]; then
+      echo "publish: gh release view ${TAG} failed (attempt ${attempt}/3, exit ${release_status}); retrying..." >&2
+      retry_backoff_sleep "$attempt"
+    fi
+  done
+  hard_fail "cannot verify that release ${TAG} is absent: ${release_out}"
 }
 
 echo "==> Publish guards for ${TAG} at ${HEAD_SHA:0:12} (${REPO})"
@@ -242,8 +281,8 @@ else
 fi
 check_unpublished
 if [[ "$HAVE_GH" -eq 1 ]]; then
-  if CHECK_RUNS=$(gh api "repos/${REPO}/commits/${HEAD_SHA}/check-runs?per_page=100" --paginate \
-      --jq '.check_runs[] | "\(.conclusion // .status)\t\(.name)"' 2>&1); then
+  if CHECK_RUNS=$(gh_api_retry "repos/${REPO}/commits/${HEAD_SHA}/check-runs?per_page=100" --paginate \
+      --jq '.check_runs[] | "\(.conclusion // .status)\t\(.name)"'); then
     NOT_GREEN=$(grep -vE $'^(success|skipped)\t' <<<"$CHECK_RUNS" | grep . || true)
     if [[ -z "$CHECK_RUNS" ]]; then
       soft_fail "no CI check-runs on ${HEAD_SHA:0:12}; wait for CI"
@@ -270,23 +309,68 @@ if [[ -z "$BUMP" ]] && ! python3 docs/licensing/generate_notices.py --check >/de
 fi
 # 모바일 PWA: 이 커밋의 에셋 해시가 고정 출처에 없으면 새 데몬의 QR이 404가 되고 PWA가 새 UI로 못 넘어간다
 # (v0.1.30 사고). 루트 /launcher.js(ESM)·/sw.js·/m/<hash>/*.js 구문 오류도 node --check로 차단한다(v0.4.15 사고).
-# 실제 게시면 cloud/mobile/deploy.sh(저장소 밖 Cloudflare 배포 도구)로 올린 뒤 다시 확인한다.
+# 실제 게시면 cloud/mobile/deploy.sh(저장소 밖 Cloudflare 배포 도구)로 최대 2회 시도 후 최대 60초 전파를 검증한다.
 MOBILE_ORIGIN=${KRILL_MOBILE_ORIGIN:-https://krill-mobile.pages.dev}
 MOBILE_CLOUD=${KRILL_MOBILE_CLOUD_DIR:-cloud/mobile}
 mobile_deployed() {
-  [[ $(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "${MOBILE_ORIGIN}/m/$1/manifest.json" 2>/dev/null) == 200 ]] &&
+  local http_code
+  http_code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "${MOBILE_ORIGIN}/m/$1/manifest.json" 2>/dev/null) || return 1
+  [[ "$http_code" == 200 ]] &&
     python3 packaging/verify_mobile_js.py origin --origin "${MOBILE_ORIGIN}" --hash "$1" >/dev/null
+}
+poll_mobile_deployed() {
+  local hash="$1"
+  local started=$SECONDS
+  local deadline=$(( started + MOBILE_PROPAGATION_TIMEOUT ))
+  local step=$(( MOBILE_PROPAGATION_INTERVAL > 0 ? MOBILE_PROPAGATION_INTERVAL : 1 ))
+  local max_polls=$(( MOBILE_PROPAGATION_TIMEOUT / step + 2 ))
+  local poll=0
+  while true; do
+    poll=$(( poll + 1 ))
+    if mobile_deployed "$hash"; then
+      return 0
+    fi
+    if [[ "$SECONDS" -ge "$deadline" || "$poll" -ge "$max_polls" ]]; then
+      return 1
+    fi
+    local remaining=$(( deadline - SECONDS ))
+    local wait_s="$MOBILE_PROPAGATION_INTERVAL"
+    if [[ "$wait_s" -gt "$remaining" ]]; then
+      wait_s="$remaining"
+    fi
+    if [[ "$wait_s" -gt 0 ]]; then
+      sleep "$wait_s"
+    fi
+  done
 }
 if ! MOBILE_HASH=$(python3 packaging/release_check.py mobile-hash) || [[ ! "$MOBILE_HASH" =~ ^[0-9a-f]{16}$ ]]; then
   hard_fail "cannot compute the mobile PWA asset hash"
 elif ! mobile_deployed "$MOBILE_HASH"; then
   if [[ "$PREFLIGHT" -eq 0 && "$DRY_RUN" -eq 0 && -x "$MOBILE_CLOUD/deploy.sh" ]]; then
     echo "==> Deploying mobile PWA ${MOBILE_HASH} to ${MOBILE_ORIGIN}"
-    "$MOBILE_CLOUD/deploy.sh" --repo "$PWD" || true
-    for _ in 1 2 3 4 5 6; do mobile_deployed "$MOBILE_HASH" && break; sleep 5; done
-  fi
-  mobile_deployed "$MOBILE_HASH" ||
+    MOBILE_DEPLOY_OK=0
+    MOBILE_DEPLOY_STATUS=0
+    for attempt in 1 2; do
+      MOBILE_DEPLOY_STATUS=0
+      if "$MOBILE_CLOUD/deploy.sh" --repo "$PWD"; then
+        MOBILE_DEPLOY_OK=1
+        break
+      else
+        MOBILE_DEPLOY_STATUS=$?
+      fi
+      if [[ "$attempt" -lt 2 ]]; then
+        echo "publish: mobile PWA deploy failed (attempt ${attempt}/2, exit ${MOBILE_DEPLOY_STATUS}); retrying..." >&2
+        retry_backoff_sleep "$attempt"
+      fi
+    done
+    if [[ "$MOBILE_DEPLOY_OK" -ne 1 ]]; then
+      soft_fail "mobile PWA deploy failed after 2 attempts (exit ${MOBILE_DEPLOY_STATUS}): ${MOBILE_CLOUD}/deploy.sh --repo $PWD"
+    elif ! poll_mobile_deployed "$MOBILE_HASH"; then
+      soft_fail "mobile PWA ${MOBILE_HASH} is not deployed or failed live JS verification at ${MOBILE_ORIGIN} within ${MOBILE_PROPAGATION_TIMEOUT}s; run ${MOBILE_CLOUD}/deploy.sh --repo $PWD (or set KRILL_MOBILE_CLOUD_DIR)"
+    fi
+  else
     soft_fail "mobile PWA ${MOBILE_HASH} is not deployed or failed live JS verification at ${MOBILE_ORIGIN}; run ${MOBILE_CLOUD}/deploy.sh --repo $PWD (or set KRILL_MOBILE_CLOUD_DIR)"
+  fi
 fi
 # 모바일 연결(페어링·E2EE·터미널) 검증은 --verified-release receipt의 mobile-real-browser 범위가 출고 바이너리로 한다.
 # 공개 표면: 소스 tarball(git archive HEAD)과 같은 내용에 내부 문서·비밀이 없어야 한다.

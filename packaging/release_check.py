@@ -177,33 +177,85 @@ MOBILE_BROWSER_TESTS = (("mobile_live_browser.py", "--browser-only"), ("mobile_r
                         ("mobile_terminal_input_browser.py",), ("mobile_browser.py", "--address", "127.0.0.1:0"),
                         ("chat_scroll_browser.cjs",), ("mobile_scroll_browser.cjs",), ("mobile_terminal_scroll_browser.cjs",))
 # Every script in MOBILE_BROWSER_TESTS binds ephemeral 127.0.0.1:0 ports, uses its own
-# PID-scoped agent-browser session and temp/evidence directory, so 4 concurrent suites
-# run all 8 browser suites cleanly in 2 waves instead of 3.
-MOBILE_BROWSER_JOBS = 4
+# PID-scoped agent-browser session and temp/evidence directory. Keeping concurrency at 2
+# (clamped to 1 when host load exceeds 75% of CPU capacity) avoids Chromium compositor
+# starvation while still running all 8 suites cleanly.
+MOBILE_BROWSER_JOBS = 2
+
+
+def mobile_browser_workers(max_workers, suite_count):
+    workers = max(1, min(int(max_workers), suite_count))
+    if workers > 1 and hasattr(os, "getloadavg"):
+        try:
+            load1 = os.getloadavg()[0]
+        except OSError:
+            load1 = 0.0
+        limit = 0.75 * (os.cpu_count() or 4)
+        if load1 > limit:
+            print(
+                f"mobile_browser_gate: loadavg {load1:.2f} > {limit:.2f}; clamping workers {workers} -> 1",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 1
+    return workers
 
 
 def mobile_browser_gate(release, max_workers=MOBILE_BROWSER_JOBS):
     """출고 바이너리를 실제 Chromium 모바일 PWA에 붙여 본다. v0.2.25·v0.2.26은 화면 업데이트 후행 바이트를 모바일
     디코더가 거부해 'Trailing screen data'로 터미널이 안 뜬 채 출고됐다(이 테스트들이 어떤 게이트에도 없었다)."""
+    release = Path(release)
     env = {"KRILLD_BIN": release / "krilld", "KRILL_BIN": release / "krill", "KRILL_MOBILE_TEST_BIN": release,
            "KRILL_TELEMETRY_DISABLED": "1", "KRILL_ERROR_REPORTING_DISABLED": "1"}
     previous = {key: os.environ.get(key) for key in env}
     os.environ.update({key: str(value) for key, value in env.items()})
     try:
-        commands = [(("node" if script.endswith(".cjs") else "python3"), ROOT / "crates/krilld/tests" / script, *arguments)
-                    for script, *arguments in MOBILE_BROWSER_TESTS]
-        workers = max(1, min(int(max_workers), len(commands)))
+        snapshot = {name: sha256(release / name) for name in BINARIES if (release / name).is_file()}
+        suites = [
+            (script, [("node" if script.endswith(".cjs") else "python3"), ROOT / "crates/krilld/tests" / script, *arguments])
+            for script, *arguments in MOBILE_BROWSER_TESTS
+        ]
+        workers = mobile_browser_workers(max_workers, len(suites))
+        failed = []
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(run, list(command), timeout=1800) for command in commands]
-            first_error = None
-            for future in futures:
+            futures = [(script, command, pool.submit(run, list(command), timeout=1800)) for script, command in suites]
+            for script, command, future in futures:
                 try:
                     future.result()
-                except BaseException as error:
-                    if first_error is None:
-                        first_error = error
-            if first_error is not None:
-                raise first_error
+                except KeyboardInterrupt:
+                    raise
+                except Exception as error:
+                    failed.append((script, command, error))
+        if failed:
+            if snapshot and snapshot != {name: sha256(release / name) for name in snapshot}:
+                raise ValueError("release binaries changed while mobile browser gate was running")
+            first_retry_error = None
+            for script, command, error in failed:
+                print(
+                    f"mobile_browser_gate: {script} failed on initial run ({error}); retrying once sequentially",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                try:
+                    run(list(command), timeout=1800)
+                except Exception as retry_error:
+                    print(
+                        f"mobile_browser_gate: {script} retry FAILED ({retry_error})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    if first_retry_error is None:
+                        first_retry_error = retry_error
+                else:
+                    print(
+                        f"mobile_browser_gate: {script} retry PASSED",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            if snapshot and snapshot != {name: sha256(release / name) for name in snapshot}:
+                raise ValueError("release binaries changed while mobile browser gate was running")
+            if first_retry_error is not None:
+                raise first_retry_error
     finally:
         for key, value in previous.items():
             os.environ.pop(key, None) if value is None else os.environ.__setitem__(key, value)

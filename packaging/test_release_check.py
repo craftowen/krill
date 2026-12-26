@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """전체 검사 증거·바이너리 변조·0개 테스트·재개·외장 디스크 제한 회귀."""
 
+import io
 import json
 import os
 from pathlib import Path
@@ -199,6 +200,7 @@ class ValidationTests(unittest.TestCase):
 
 class MobileBrowserGateTests(unittest.TestCase):
     def test_gate_runs_every_real_browser_suite_against_release_binaries_and_restores_env(self):
+        self.assertEqual(rc.MOBILE_BROWSER_JOBS, 2)
         release = Path("/tmp/release-bin")
         seen = []
         lock = threading.Lock()
@@ -220,7 +222,9 @@ class MobileBrowserGateTests(unittest.TestCase):
                 with lock:
                     active -= 1
 
-        with patch.object(rc, "run", side_effect=fake_run):
+        with patch.object(rc, "run", side_effect=fake_run), \
+                patch.object(rc.os, "getloadavg", return_value=(0.5, 0.5, 0.5)), \
+                patch.object(rc.os, "cpu_count", return_value=8):
             os.environ.pop("KRILLD_BIN", None)
             rc.mobile_browser_gate(release)
         self.assertEqual(sorted(Path(args[1]).name for args, _ in seen),
@@ -231,18 +235,131 @@ class MobileBrowserGateTests(unittest.TestCase):
         self.assertNotIn("KRILLD_BIN", os.environ)
         self.assertIn("mobile-real-browser", rc.SCOPE)
 
-    def test_gate_propagates_failure_and_restores_env(self):
+    def test_gate_clamps_concurrency_to_one_under_high_host_load(self):
+        with patch.object(rc.os, "cpu_count", return_value=8):
+            with patch.object(rc.os, "getloadavg", return_value=(6.0, 5.0, 4.0)):
+                self.assertEqual(rc.mobile_browser_workers(2, 8), 2)
+            with patch.object(rc.os, "getloadavg", return_value=(6.01, 5.0, 4.0)), \
+                    patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.assertEqual(rc.mobile_browser_workers(2, 8), 1)
+                self.assertIn("clamping workers 2 -> 1", err.getvalue())
+        with patch.object(rc.os, "cpu_count", return_value=None):
+            with patch.object(rc.os, "getloadavg", return_value=(3.1, 2.0, 1.0)), \
+                    patch("sys.stderr", new_callable=io.StringIO):
+                self.assertEqual(rc.mobile_browser_workers(2, 8), 1)
+            with patch.object(rc.os, "getloadavg", return_value=(2.9, 2.0, 1.0)):
+                self.assertEqual(rc.mobile_browser_workers(2, 8), 2)
+
         release = Path("/tmp/release-bin")
+        lock = threading.Lock()
+        active = 0
+        peak = 0
+
+        def fake_run(args, **kwargs):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                rc.time.sleep(0.01)
+            finally:
+                with lock:
+                    active -= 1
+
+        with patch.object(rc, "run", side_effect=fake_run), \
+                patch.object(rc.os, "cpu_count", return_value=8), \
+                patch.object(rc.os, "getloadavg", return_value=(9.0, 8.0, 7.0)), \
+                patch("sys.stderr", new_callable=io.StringIO) as err:
+            rc.mobile_browser_gate(release)
+        self.assertEqual(peak, 1)
+        self.assertIn("clamping workers 2 -> 1", err.getvalue())
+
+    def test_gate_retries_failed_suites_once_sequentially_and_passes_on_retry(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            release = Path(temporary)
+            for name in rc.BINARIES:
+                (release / name).write_bytes(b"frozen-" + name.encode())
+            attempts = {}
+            lock = threading.Lock()
+            active = 0
+            retry_peaks = []
+            flaky_suites = {"mobile_hosts_browser.py", "mobile_scroll_browser.cjs"}
+
+            def flake_once(args, **kwargs):
+                nonlocal active
+                script = Path(args[1]).name
+                with lock:
+                    active += 1
+                    count = attempts.get(script, 0) + 1
+                    attempts[script] = count
+                    if count > 1:
+                        retry_peaks.append(active)
+                try:
+                    if script in flaky_suites and count == 1:
+                        raise subprocess.CalledProcessError(1, args)
+                finally:
+                    with lock:
+                        active -= 1
+
+            os.environ.pop("KRILLD_BIN", None)
+            with patch.object(rc, "run", side_effect=flake_once), \
+                    patch.object(rc.os, "getloadavg", return_value=(0.5, 0.5, 0.5)), \
+                    patch.object(rc.os, "cpu_count", return_value=8), \
+                    patch("sys.stderr", new_callable=io.StringIO) as err:
+                rc.mobile_browser_gate(release)
+            for script, *_ in rc.MOBILE_BROWSER_TESTS:
+                self.assertEqual(attempts[script], 2 if script in flaky_suites else 1)
+            self.assertEqual(retry_peaks, [1, 1])
+            stderr = err.getvalue()
+            for script in flaky_suites:
+                self.assertIn(f"{script} failed on initial run", stderr)
+                self.assertIn(f"{script} retry PASSED", stderr)
+            self.assertNotIn("KRILLD_BIN", os.environ)
+
+    def test_gate_propagates_failure_after_single_retry_and_restores_env(self):
+        release = Path("/tmp/release-bin")
+        attempts = {}
+        lock = threading.Lock()
 
         def fail_one(args, **kwargs):
-            if Path(args[1]).name == "mobile_browser.py":
+            script = Path(args[1]).name
+            with lock:
+                attempts[script] = attempts.get(script, 0) + 1
+            if script == "mobile_browser.py":
                 raise subprocess.CalledProcessError(1, args)
 
         os.environ.pop("KRILLD_BIN", None)
-        with patch.object(rc, "run", side_effect=fail_one):
+        with patch.object(rc, "run", side_effect=fail_one), \
+                patch.object(rc.os, "getloadavg", return_value=(0.5, 0.5, 0.5)), \
+                patch.object(rc.os, "cpu_count", return_value=8), \
+                patch("sys.stderr", new_callable=io.StringIO) as err:
             with self.assertRaises(subprocess.CalledProcessError):
                 rc.mobile_browser_gate(release)
+        self.assertEqual(attempts["mobile_browser.py"], 2)
+        self.assertIn("mobile_browser.py failed on initial run", err.getvalue())
+        self.assertIn("mobile_browser.py retry FAILED", err.getvalue())
         self.assertNotIn("KRILLD_BIN", os.environ)
+
+    def test_gate_refuses_retry_if_release_binary_changed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            release = Path(temporary)
+            for name in rc.BINARIES:
+                (release / name).write_bytes(b"frozen-" + name.encode())
+            attempts = {}
+
+            def mutate_and_fail(args, **kwargs):
+                script = Path(args[1]).name
+                attempts[script] = attempts.get(script, 0) + 1
+                if script == "mobile_browser.py":
+                    (release / "krilld").write_bytes(b"mutated")
+                    raise subprocess.CalledProcessError(1, args)
+
+            with patch.object(rc, "run", side_effect=mutate_and_fail), \
+                    patch.object(rc.os, "getloadavg", return_value=(0.5, 0.5, 0.5)), \
+                    patch.object(rc.os, "cpu_count", return_value=8):
+                with self.assertRaisesRegex(ValueError, "binaries changed"):
+                    rc.mobile_browser_gate(release)
+            self.assertEqual(attempts["mobile_browser.py"], 1)
 
 
 class PreflightTests(unittest.TestCase):

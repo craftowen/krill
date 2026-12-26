@@ -92,10 +92,40 @@ server.listen(0,'127.0.0.1',()=>fs.writeFileSync(ready,String(server.address().p
             def wait(script):
                 browser('wait', '--fn', script)
 
+            def wait_settled(rafs=2):
+                evaluate(f'new Promise(r=>{{const step=k=>k<=0?r(true):requestAnimationFrame(()=>step(k-1));step({rafs});}})')
+
+            def wait_button_stable(name, timeout=10.0):
+                script = (
+                    f'new Promise(r=>{{'
+                    f'const find=()=>[...document.querySelectorAll("button")].find(b=>!b.hidden&&!b.disabled&&(b.getAttribute("aria-label")==={json.dumps(name)}||b.textContent.trim()==={json.dumps(name)}));'
+                    f'const b=find();if(!b){{r(false);return;}}'
+                    f'const q=()=>{{const x=b.getBoundingClientRect();return [Math.round(x.left),Math.round(x.top),Math.round(x.width),Math.round(x.height)];}};'
+                    f'const a=q();if(a[2]<=0||a[3]<=0){{r(false);return;}}'
+                    f'requestAnimationFrame(()=>requestAnimationFrame(()=>{{'
+                    f'if(!b.isConnected||b.hidden||b.disabled){{r(false);return;}}'
+                    f'const c=q();r(a[0]===c[0]&&a[1]===c[1]&&a[2]===c[2]&&a[3]===c[3]);'
+                    f'}}));}})'
+                )
+                until(lambda: bool(evaluate(script)), seconds=timeout)
+
             def click(name):
+                wait_button_stable(name)
                 browser('find', 'role', 'button', 'click', '--name', name, '--exact')
 
+            def click_until(name, predicate, attempts=3, per_attempt=8.0):
+                for attempt in range(attempts):
+                    click(name)
+                    deadline = time.monotonic() + per_attempt
+                    while time.monotonic() < deadline:
+                        if evaluate(f'Boolean({predicate})'):
+                            return
+                        time.sleep(0.15)
+                    if attempt + 1 == attempts:
+                        wait(predicate)
+
             def click_tab(name):
+                wait_settled()
                 browser('find', 'role', 'tab', 'click', '--name', name, '--exact')
 
             def home():
@@ -113,11 +143,13 @@ server.listen(0,'127.0.0.1',()=>fs.writeFileSync(ready,String(server.address().p
             def pair(index):
                 if index:
                     me()
-                    click('Pair a desktop')
-                    click('Paste link instead')
+                    click_until('Pair a desktop', '!!document.querySelector("dialog.scanner")?.open')
+                    # Headless Chromium rejects getUserMedia asynchronously and collapses the
+                    # scanner dialog via `.photo-only`; wait for that layout transition before clicking.
+                    wait('(()=>{const d=document.querySelector("dialog.scanner");if(!d?.open)return false;const v=d.querySelector("video");return d.classList.contains("photo-only")||!!v?.srcObject;})()')
+                    click_until('Paste link instead', "document.querySelector('input[type=url]')!==null && document.querySelector('#action-sheet').open")
                 else:
-                    click('Paste pairing link')
-                wait("document.querySelector('input[type=url]')!==null && document.querySelector('#action-sheet').open")
+                    click_until('Paste pairing link', "document.querySelector('input[type=url]')!==null && document.querySelector('#action-sheet').open")
                 # Fresh ticket, since a previous scan may already have consumed one.
                 offer = json.loads(subprocess.check_output(
                     [str(krill), 'mobile', 'pair', '--address', configs[index]['base'].split('://')[1], '--json'],
@@ -200,10 +232,9 @@ server.listen(0,'127.0.0.1',()=>fs.writeFileSync(ready,String(server.address().p
             wait('!!document.querySelector(".host-card")')
             assert evaluate('document.querySelector(".tab-bar [aria-selected=true]")?.dataset.tab==="settings"')
             evaluate("KrillMobile.app.navigate('/accounts');true")
-            wait('!!document.querySelector(".account-row")')
+            wait('!!document.querySelector(".account-row") && document.querySelector(".usage-panel-body")?.getAttribute("aria-busy")==="false"')
             assert evaluate('document.querySelector(".tab-bar [aria-selected=true]")?.dataset.tab==="usage"')
-            click('Choose desktop')
-            wait('document.querySelector("#action-sheet").open')
+            click_until('Choose desktop', 'document.querySelector("#action-sheet")?.open===true')
             evaluate("document.querySelector('.sheet-action').click();true")
             wait('!!document.querySelector(".account-row")')
             assert evaluate('JSON.parse(localStorage.getItem("krill-mobile-hosts-v1")).active') == hosts[0]['id']

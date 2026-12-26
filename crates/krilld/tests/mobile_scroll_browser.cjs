@@ -13,17 +13,20 @@ async function main(){
   await run('node',[path.join(__dirname,'mobile_terminal.cjs'),'--harness'],{env:{...process.env,MOBILE_TERMINAL_HARNESS_DIR:scratch}});
   // Share the real adapter and wire fixture with the standard Cargo regression.
   const fixture=fs.readFileSync(path.join(scratch,'fixture.js'),'utf8').split(' globalThis.handle=')[0]+`
+globalThis.waitRafs=(n=2)=>new Promise(r=>{const step=k=>k<=0?r():requestAnimationFrame(()=>step(k-1));step(n);});
 globalThis.setup=async(flags,fit,history,height)=>{
  globalThis.handle?.unmount();globalThis.handle=mountFixture(document.querySelector('main'),7,{preferences:{fitToPhone:false}});await Promise.resolve();
- globalThis.socket=sockets.at(-1);socket.handshake();socket.screen();await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+ globalThis.socket=sockets.at(-1);socket.handshake();socket.screen();await waitRafs(2);
  globalThis.port=document.querySelector('.terminal-scroll');globalThis.canvas=document.querySelector('.terminal-grid');
  const req=socket.sent.filter(a=>a[4]===0x12).at(-1),T=MkTerminalCodec,C=MkCrypto,r=T.reader(req.slice(5));
  const row=C.concat(T.v(1),T.text('x'),T.v(0),T.v(0),T.v(0),T.v(0),T.v(0));
  socket.frame(0x26,T.v(r.n()),T.v(history),T.v(0),T.v(0),T.v(history),...Array(history).fill(row));
  if(fit){const p=handle.fitToPhone(true);socket.frame(0x2c,T.v(0));await p;}
  socket.frame(0x2b,Uint8Array.of(0),T.v(flags));if(height)port.style.maxHeight=height+'px';
- await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));port.scrollTop=port.scrollHeight;await new Promise(r=>setTimeout(r,40));
+ await waitRafs(2);port.scrollTop=port.scrollHeight;
  globalThis.trace=[];for(const type of ['touchstart','touchmove','touchend','touchcancel','pointercancel'])port.addEventListener(type,e=>trace.push({type,trusted:e.isTrusted,cancelable:e.cancelable,prevented:e.defaultPrevented}),{passive:true});
+ // Commit updated scrollTop and non-passive touch hit-test regions to Blink's compositor before touching.
+ await waitRafs(3);
 };
 globalThis.snapshot=()=>({top:port.scrollTop,height:port.scrollHeight,client:port.clientHeight,action:getComputedStyle(port).touchAction,trace,
  inputs:socket.sent.filter(a=>a[4]===0x13).map(a=>{const r=MkTerminalCodec.reader(a.slice(5));r.n();return r.text();})});`;
@@ -41,13 +44,14 @@ globalThis.snapshot=()=>({top:port.scrollTop,height:port.scrollHeight,client:por
   const evaluate=async expression=>{const result=await call('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true});assert(!result.exceptionDetails,JSON.stringify(result.exceptionDetails));return result.result.value;};
   await call('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:5});
   async function drag(point,delta){
+   await evaluate('waitRafs(1)');
    await call('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
    const steps=Math.ceil(Math.abs(delta)/8),sign=Math.sign(delta);
    // Begin below the JS axis threshold, then cross it with real browser input.
    for(const distance of [2,4,...Array.from({length:steps},(_,i)=>Math.min(Math.abs(delta),(i+1)*8))]){
     await pause(20);await call('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{x:point.x,y:point.y+sign*distance}]});
    }
-   await pause(120);await call('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});await pause(80);
+   await pause(120);await call('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});await evaluate('waitRafs(2)');await pause(40);
   }
   const point=async area=>evaluate(`(()=>{const p=port.getBoundingClientRect(),c=canvas.getBoundingClientRect();return {x:p.x+p.width/2,y:${area==='history'?'p.y+60':'Math.max(p.y,c.y)+40'}}})()`);
   async function record(name,before,at){const after=await evaluate('snapshot()');assert(after.trace.some(t=>t.type==='touchmove'&&t.trusted),'requires trusted browser input');results.push({name,before,point:at,after});return after;}
@@ -59,10 +63,11 @@ globalThis.snapshot=()=>({top:port.scrollTop,height:port.scrollHeight,client:por
   }
   for(const fit of [false,true])for(const flags of [20,84,192,193])for(const gap of [1,8,320]){
    await evaluate(`setup(${flags},${fit},${flags===20?100:0},${432+gap})`);const before=await evaluate('snapshot()'),at=await point('live');
-   await drag(at,96);const up=await evaluate('snapshot()');await drag(at,-96);const after=await record(`short-${flags}-${fit}-${gap}`,before,at),bytes=after.inputs.join('');
+   await drag(at,96);const up=await evaluate('snapshot()');await evaluate('waitRafs(2)');await drag(at,-96);const after=await record(`short-${flags}-${fit}-${gap}`,before,at),bytes=after.inputs.join('');
    assert.equal(after.top,before.top,'remote scroll leaves local offset fixed');assert(up.inputs.length>0,'short canvas sends upward scroll');
    if(flags&16){assert.match(bytes,/\x1b\[<64;/);assert.match(bytes,/\x1b\[<65;/);}else{assert(bytes.includes(flags&1?'\x1bOA':'\x1b[A'));assert(bytes.includes(flags&1?'\x1bOB':'\x1b[B'));}
-   assert(after.trace.filter(t=>t.type==='touchmove').every(t=>t.cancelable&&t.prevented),'TUI owns the gesture from the first tiny move');
+   const moves=after.trace.filter(t=>t.type==='touchmove');
+   assert(moves.every(t=>t.cancelable&&t.prevented),`TUI owns the gesture from the first tiny move (short-${flags}-${fit}-${gap}): ${JSON.stringify(moves)}`);
   }
   for(const fit of [false,true])for(const flags of [20,84]){
    await evaluate(`setup(${flags},${fit},${flags===20?100:0},200)`);const before=await evaluate('snapshot()'),at=await point('live');

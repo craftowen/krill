@@ -5,6 +5,7 @@ import argparse
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 
@@ -183,14 +184,27 @@ def build_commands(shard, timings=False, platform=None, no_run=False):
     return commands
 
 
-def run_shard(shard, timings=False, root=ROOT, no_run=False):
+def run_shard(shard, timings=False, root=ROOT, no_run=False, junit_out=None):
     verify(root)
+    root = Path(root)
+    junit_src = root / "target/nextest/ci/junit.xml"
+    dest = None
+    if junit_out is not None and not no_run:
+        dest = Path(junit_out)
+        if not dest.is_absolute():
+            dest = root / dest
+        junit_src.unlink(missing_ok=True)
+    returncode = 0
     for cmd in build_commands(shard, timings=timings, no_run=no_run):
         print("$ " + shlex.join(cmd), flush=True)
         result = subprocess.run(cmd, cwd=root)
         if result.returncode != 0:
-            return result.returncode
-    return 0
+            returncode = result.returncode
+            break
+    if dest is not None and junit_src.is_file():
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(junit_src, dest)
+    return returncode
 
 
 def main():
@@ -201,12 +215,13 @@ def main():
     run_parser.add_argument("shard", choices=tuple(SHARDS))
     run_parser.add_argument("--timings", action="store_true")
     run_parser.add_argument("--no-run", action="store_true", help="Compile only, to warm the dependency cache")
+    run_parser.add_argument("--junit-out", type=Path, help="Copy nextest JUnit XML here after running the shard")
     args = parser.parse_args()
     if args.action == "verify":
         packages = verify()
         print(f"Verified {len(SHARDS)} shards covering {len(packages)} workspace crates.")
         return 0
-    return run_shard(args.shard, timings=args.timings, no_run=args.no_run)
+    return run_shard(args.shard, timings=args.timings, no_run=args.no_run, junit_out=args.junit_out)
 
 
 if __name__ == "__main__":
