@@ -11,11 +11,41 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import zipfile
 
+import ci_evidence
 from ci_evidence import gh_json
+
+
+class _NoEvidenceError(Exception):
+    pass
+
+
+EvidenceError = getattr(ci_evidence, "EvidenceError", _NoEvidenceError)
 from macos import ed25519_manifest as ed
 from release_check import sha256
+
+READ_RETRY_ATTEMPTS = 3
+READ_RETRY_BACKOFFS = (2, 4)
+
+
+def _retry_read(fn, *args, attempts=READ_RETRY_ATTEMPTS, backoffs=READ_RETRY_BACKOFFS,
+                sleep=None, label="read", **kwargs):
+    if attempts < 1:
+        raise ValueError("attempts must be >= 1")
+    sleeper = sleep or time.sleep
+    for attempt in range(1, attempts + 1):
+        try:
+            return fn(*args, **kwargs)
+        except (EvidenceError, subprocess.SubprocessError, OSError) as error:
+            if attempt >= attempts:
+                raise
+            delay = backoffs[min(attempt - 1, len(backoffs) - 1)] if backoffs else 0
+            print(f"Transient failure during {label} (attempt {attempt}/{attempts}); "
+                  f"retrying in {delay}s: {error}", file=sys.stderr, flush=True)
+            if delay > 0:
+                sleeper(delay)
 
 
 def signed_payload(plan):
@@ -107,7 +137,7 @@ def verify_files(plan, directory, public_key):
                 raise ValueError("published Windows bundle version or update key does not match")
 
 
-def verify_public(plan, head, repository, public_key, read=gh_json, download=None, temporary_root=None):
+def verify_public(plan, head, repository, public_key, read=gh_json, download=None, temporary_root=None, sleep=None):
     if plan["head"] != head or plan["repository"] != repository:
         raise ValueError("publication plan does not match the requested source and repository")
     # 원격 메타데이터를 신뢰하기 전에 로컬 서명부터 확인한다.
@@ -115,14 +145,17 @@ def verify_public(plan, head, repository, public_key, read=gh_json, download=Non
             bytes.fromhex(public_key), signed_payload(plan), bytes.fromhex(plan.get("signature", ""))):
         raise ValueError("publication plan signature is invalid")
     version = plan["version"]
-    tag = read(f"repos/{repository}/git/ref/tags/v{version}")["object"]
+    tag = _retry_read(read, f"repos/{repository}/git/ref/tags/v{version}",
+                      sleep=sleep, label=f"git tag ref v{version}")["object"]
     for _ in range(4):
         if tag["type"] != "tag":
             break
-        tag = read(f"repos/{repository}/git/tags/{tag['sha']}")["object"]
+        tag = _retry_read(read, f"repos/{repository}/git/tags/{tag['sha']}",
+                          sleep=sleep, label=f"git tag object {tag['sha']}")["object"]
     if tag.get("type") != "commit" or tag.get("sha") != head:
         raise ValueError("published tag does not identify the verified commit")
-    release = read(f"repos/{repository}/releases/tags/v{version}")
+    release = _retry_read(read, f"repos/{repository}/releases/tags/v{version}",
+                          sleep=sleep, label=f"release v{version}")
     expected = {asset["name"] for asset in plan["assets"]}
     if release.get("draft") or release.get("prerelease") or release.get("tag_name") != f"v{version}":
         raise ValueError("release is not the expected published stable version")
@@ -130,14 +163,26 @@ def verify_public(plan, head, repository, public_key, read=gh_json, download=Non
         raise ValueError("published release asset inventory does not match")
     parent = temporary_root or Path("/Volumes/krill-build/nightly/verification")
     parent.mkdir(parents=True, exist_ok=True)
+
     with tempfile.TemporaryDirectory(prefix="public-", dir=parent) as temporary:
-        directory = Path(temporary)
-        if download:
-            download(directory)
-        else:
-            subprocess.run(["gh", "release", "download", f"v{version}", "--repo", repository,
-                            "--dir", str(directory), "--pattern", "*"], stdout=sys.stderr, check=True, timeout=900)
-        verify_files(plan, directory, public_key)
+        staging = Path(temporary)
+        downloaded = {"dir": staging}
+        attempt_no = 0
+
+        def fetch_release():
+            nonlocal attempt_no
+            attempt_no += 1
+            target = staging / f"attempt-{attempt_no}"
+            target.mkdir()
+            downloaded["dir"] = target
+            if download:
+                download(target)
+            else:
+                subprocess.run(["gh", "release", "download", f"v{version}", "--repo", repository,
+                                "--dir", str(target), "--pattern", "*"], stdout=sys.stderr, check=True, timeout=900)
+
+        _retry_read(fetch_release, sleep=sleep, label=f"release download v{version}")
+        verify_files(plan, downloaded["dir"], public_key)
     return {"head": head, "tag": f"v{version}", "verified_assets": sorted(expected),
             "verified_at": datetime.now(timezone.utc).isoformat()}
 

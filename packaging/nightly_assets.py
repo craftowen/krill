@@ -9,10 +9,41 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
+import time
 import zipfile
 
+import ci_evidence
 from ci_evidence import gh_json
+
+
+class _NoEvidenceError(Exception):
+    pass
+
+
+EvidenceError = getattr(ci_evidence, "EvidenceError", _NoEvidenceError)
+
+READ_RETRY_ATTEMPTS = 3
+READ_RETRY_BACKOFFS = (2, 4)
+
+
+def _retry_read(fn, *args, attempts=READ_RETRY_ATTEMPTS, backoffs=READ_RETRY_BACKOFFS,
+                sleep=None, label="read", **kwargs):
+    if attempts < 1:
+        raise ValueError("attempts must be >= 1")
+    sleeper = sleep or time.sleep
+    for attempt in range(1, attempts + 1):
+        try:
+            return fn(*args, **kwargs)
+        except (EvidenceError, subprocess.SubprocessError, OSError) as error:
+            if attempt >= attempts:
+                raise
+            delay = backoffs[min(attempt - 1, len(backoffs) - 1)] if backoffs else 0
+            print(f"Transient failure during {label} (attempt {attempt}/{attempts}); "
+                  f"retrying in {delay}s: {error}", file=sys.stderr, flush=True)
+            if delay > 0:
+                sleeper(delay)
 
 
 def sha256(path):
@@ -23,8 +54,14 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def download_artifact(repository, run_id, attempt, name, directory, head, read=gh_json, fetch=None):
-    pages = read(f"repos/{repository}/actions/runs/{run_id}/artifacts?per_page=100", paginate=True)
+def download_artifact(repository, run_id, attempt, name, directory, head, read=gh_json, fetch=None, sleep=None):
+    pages = _retry_read(
+        read,
+        f"repos/{repository}/actions/runs/{run_id}/artifacts?per_page=100",
+        paginate=True,
+        sleep=sleep,
+        label=f"artifact list for run {run_id}",
+    )
     matches = [artifact for page in pages for artifact in page["artifacts"] if artifact["name"] == name]
     if len(matches) != 1:
         raise ValueError("expected one native artifact for the verified attempt")
@@ -36,11 +73,16 @@ def download_artifact(repository, run_id, attempt, name, directory, head, read=g
         raise ValueError("native artifact identity or digest does not match the verified attempt")
     directory.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryFile(dir=directory) as stream:
-        if fetch:
-            fetch(artifact["id"], stream)
-        else:
-            subprocess.run(["gh", "api", f"repos/{repository}/actions/artifacts/{artifact['id']}/zip"],
-                           stdout=stream, check=True, timeout=900)
+        def fetch_zip():
+            stream.seek(0)
+            stream.truncate(0)
+            if fetch:
+                fetch(artifact["id"], stream)
+            else:
+                subprocess.run(["gh", "api", f"repos/{repository}/actions/artifacts/{artifact['id']}/zip"],
+                               stdout=stream, check=True, timeout=900)
+
+        _retry_read(fetch_zip, sleep=sleep, label=f"artifact download {artifact['id']}")
         stream.seek(0)
         digest = hashlib.sha256()
         for block in iter(lambda: stream.read(1024 * 1024), b""):

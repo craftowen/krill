@@ -3,7 +3,7 @@
 
 import argparse
 import contextlib
-from ci_evidence import CANDIDATE_BRANCH, Evidence, FailedRun, Pending, gh_json
+from ci_evidence import CANDIDATE_BRANCH, Evidence, EvidenceError, FailedRun, Pending, gh_json
 from macos.identity_paths import keychain_path
 from datetime import datetime, timedelta
 import fcntl
@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import random
 import re
 import select
 import shlex
@@ -38,8 +39,29 @@ DISPATCH_RETRY_DELAY = 15
 START_GRACE = 5
 # 외장 빌드 볼륨(/Volumes/krill-build) I/O·TCC 블로킹 시 잠금을 오래 점유하지 않도록 제한하는 프로브 타임아웃(초).
 VOLUME_PROBE_TIMEOUT = 15
-VOLUME_PROBE_ATTEMPTS = 2
-VOLUME_PROBE_RETRY_DELAY = 3
+VOLUME_PROBE_ATTEMPTS = 4
+VOLUME_PROBE_RETRY_DELAYS = (5, 15, 30)
+VOLUME_PROBE_RETRY_DELAY = VOLUME_PROBE_RETRY_DELAYS[0]
+# 멱등 원격 읽기(git fetch/ls-remote, gh api/release view) 일시 오류 재시도 설정.
+READ_RETRY_ATTEMPTS = 3
+READ_RETRY_BACKOFFS = (2, 4)
+# 워크플로 실패 분류별 재시도 예산과 대기 시간.
+MAX_RUNNER_UNACQUIRED_RERUNS = 8
+RUNNER_UNACQUIRED_BACKOFFS = (60, 90, 120, 180, 240, 300, 300, 300)
+RUNNER_UNACQUIRED_JITTER = 0.15
+MAX_CODE_RERUNS = 1
+WAIT_CI_DEADLINE = 14400
+SETTLE_CHECKS_DEADLINE = 7200
+MAX_TRANSIENT_EVIDENCE_ERRORS = 5
+TRANSIENT_EVIDENCE_BACKOFFS = (5, 10, 20, 30, 60)
+AGGREGATOR_JOBS = frozenset({"ci-macos", "ci-windows", "ci"})
+UNACQUIRED_CONCLUSIONS = frozenset({"cancelled", "failure", "timed_out"})
+UNACQUIRED_ANNOTATION_MARKERS = (
+    "not acquired by runner of type hosted",
+    "capacity constraints",
+)
+# 같은 프로세스 안에서 main()이 이미 잡은 run.lock 경로(BSD flock은 fd별이라 중복 잠금을 피한다).
+_HELD_RUN_LOCKS = set()
 AUTHORIZATION = "사용자 지시: 매일 한국시간 자정 dev 전체 검증 후 main·태그·릴리스 자동 배포"
 # `start`가 사용자 출고 지시를 실행기에 넘기는 환경 변수. 보호 ref push 사유로 쓴다.
 REASON_ENV = "KRILL_RELEASE_REASON"
@@ -188,6 +210,7 @@ def workflow_results(runs, sha, branch, expected):
 
 
 def launch_agent(runner, config, logs):
+    local_bin = str(Path.home() / ".local/bin")
     return {
         "Label": LABEL,
         "ProgramArguments": ["/usr/bin/python3", str(runner), "dispatch", "--config", str(config)],
@@ -195,10 +218,144 @@ def launch_agent(runner, config, logs):
         "ProcessType": "Background",
         "LowPriorityIO": True,
         "Nice": 10,
-        "EnvironmentVariables": {"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-                                 "PYTHONUNBUFFERED": "1"},
+        "EnvironmentVariables": {
+            "PATH": f"{local_bin}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "PYTHONUNBUFFERED": "1",
+        },
         "StandardOutPath": str(logs / "launchd.log"),
         "StandardErrorPath": str(logs / "launchd-error.log"),
+    }
+
+
+def jittered_backoff(base_seconds, jitter_ratio=RUNNER_UNACQUIRED_JITTER, jitter=None):
+    """Return base_seconds with symmetric ±jitter_ratio jitter.
+
+    `jitter` may be injected for deterministic tests as a callable `(low, high) -> multiplier`
+    (default: `random.uniform`).
+    """
+    if base_seconds <= 0:
+        return 0.0
+    if jitter_ratio <= 0:
+        return float(base_seconds)
+    sampler = jitter or random.uniform
+    multiplier = sampler(1.0 - jitter_ratio, 1.0 + jitter_ratio)
+    return max(0.0, round(float(base_seconds) * float(multiplier), 3))
+
+
+def run_idempotent_read(fn, *args, attempts=READ_RETRY_ATTEMPTS, backoffs=READ_RETRY_BACKOFFS,
+                        sleep=None, label=None, **kwargs):
+    """Retry a read-only command up to `attempts` times with exponential backoff."""
+    if attempts < 1:
+        raise ValueError("attempts must be >= 1")
+    sleeper = sleep or time.sleep
+    for attempt in range(1, attempts + 1):
+        try:
+            return fn(*args, **kwargs)
+        except (NightlyError, subprocess.TimeoutExpired) as error:
+            if attempt >= attempts:
+                raise
+            delay = backoffs[min(attempt - 1, len(backoffs) - 1)] if backoffs else 0
+            desc = label or "read"
+            print(f"Transient failure during {desc} (attempt {attempt}/{attempts}); "
+                  f"retrying in {delay}s: {error}", flush=True)
+            if delay > 0:
+                sleeper(delay)
+
+
+def _annotation_indicates_unacquired(repository, job_id, read, markers=UNACQUIRED_ANNOTATION_MARKERS):
+    if type(job_id) is not int:
+        return False
+    try:
+        annotations = read(f"repos/{repository}/check-runs/{job_id}/annotations")
+    except (EvidenceError, OSError, ValueError, KeyError, TypeError):
+        return False
+    if isinstance(annotations, dict):
+        annotations = annotations.get("annotations") or []
+    if not isinstance(annotations, list):
+        return False
+    for item in annotations:
+        if not isinstance(item, dict):
+            continue
+        text = f"{item.get('title') or ''} {item.get('message') or ''}".lower()
+        if any(marker in text for marker in markers):
+            return True
+    return False
+
+
+def classify_run_failure(repository, run, read=gh_json):
+    """Classify a failed workflow run as pure `runner_unacquired` or real `code_failure`.
+
+    A run is `runner_unacquired` ONLY when at least one job failed/cancelled due to runner
+    unacquisition AND zero non-aggregator jobs had a real code/test failure. Pure aggregator
+    jobs (`ci-macos`, `ci-windows`, `ci`) failing only on downstream result checks are ignored
+    when all non-aggregator failed jobs are `runner_unacquired`.
+    """
+    run_id = run["id"]
+    attempt = run.get("run_attempt", 1)
+    endpoint = f"repos/{repository}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"
+    pages = read(endpoint, paginate=True)
+    jobs = [job for page in pages for job in page.get("jobs", [])]
+
+    unacquired_jobs = []
+    code_failure_jobs = []
+    ignored_aggregators = []
+
+    for job in jobs:
+        conclusion = job.get("conclusion")
+        if conclusion in ("success", "skipped", "neutral", None):
+            continue
+        name = job.get("name") or f"job-{job.get('id', '?')}"
+        runner_name = (job.get("runner_name") or "").strip()
+        steps = job.get("steps") or []
+        has_failed_step = any(
+            isinstance(step, dict) and step.get("conclusion") in ("failure", "timed_out")
+            for step in steps
+        )
+
+        # 1. Zero-runner, zero-step failure/cancellation/timeout -> runner_unacquired.
+        if not runner_name and not steps and conclusion in UNACQUIRED_CONCLUSIONS:
+            unacquired_jobs.append(name)
+            continue
+
+        # 2. Pure aggregator job (ci-macos / ci-windows / ci) failing/cancelled on result check.
+        if name in AGGREGATOR_JOBS and conclusion in ("failure", "cancelled"):
+            ignored_aggregators.append(name)
+            continue
+
+        # 3. Any job that executed steps and failed/timed out is a real code/test failure
+        #    (even if GitHub also attached a queue capacity-constraints warning earlier).
+        if has_failed_step or (bool(steps) and conclusion in ("failure", "timed_out")):
+            code_failure_jobs.append(name)
+            continue
+
+        # 4. Remaining candidates (no steps, no runner, or cancelled without failed steps):
+        #    consult check-run annotations when available.
+        if not steps or not runner_name or conclusion == "cancelled":
+            markers = (
+                UNACQUIRED_ANNOTATION_MARKERS
+                if (not steps or not runner_name)
+                else ("not acquired by runner of type hosted",)
+            )
+            if _annotation_indicates_unacquired(repository, job.get("id"), read, markers=markers):
+                unacquired_jobs.append(name)
+                continue
+
+        # 5. Any remaining non-cancelled failure/timeout is a real code failure.
+        if conclusion != "cancelled":
+            code_failure_jobs.append(name)
+
+    if unacquired_jobs and not code_failure_jobs:
+        return {
+            "kind": "runner_unacquired",
+            "unacquired_jobs": unacquired_jobs,
+            "code_failure_jobs": [],
+            "ignored_aggregators": ignored_aggregators,
+        }
+    return {
+        "kind": "code_failure",
+        "unacquired_jobs": unacquired_jobs,
+        "code_failure_jobs": code_failure_jobs or ignored_aggregators,
+        "ignored_aggregators": [],
     }
 
 
@@ -227,6 +384,8 @@ stage("write")
 with tempfile.TemporaryFile(dir=root) as probe:
     probe.write(b"nightly volume access check")
 stage("done")
+sys.stdout.write(f"resolved-target:{target}\\n")
+sys.stdout.flush()
 """
 
 
@@ -260,18 +419,29 @@ def _drain_nonblocking(stream, max_bytes=65536):
     return b"".join(chunks)
 
 
+def _probe_retry_delay(attempt, retry_delay):
+    if retry_delay is None:
+        delays = VOLUME_PROBE_RETRY_DELAYS
+        return max(0, delays[min(attempt - 1, len(delays) - 1)])
+    if isinstance(retry_delay, (tuple, list)):
+        if not retry_delay:
+            return 0
+        return max(0, retry_delay[min(attempt - 1, len(retry_delay) - 1)])
+    return max(0, retry_delay)
+
+
 def probe_volume_access(volume, run_root, target_dir, timeout=VOLUME_PROBE_TIMEOUT,
                         probe_script=_VOLUME_PROBE_SCRIPT, attempts=VOLUME_PROBE_ATTEMPTS,
-                        retry_delay=None):
-    """외장 볼륨 마운트·경로 경계·쓰기 접근을 자식 프로세스로 타임아웃 제한해 확인한다.
+                        retry_delay=None, sleep=None):
+    """외장 볼륨 마운트·경로 경계·쓰기 접근을 자식 프로세스로 타임아웃 제한해 확인하고, 해석된 target 경로를 반환한다.
 
     macOS 이동식 볼륨 TCC 대기나 APFS I/O 멈춤은 부모 프로세스의 동기 syscall을 영구 블로킹할 수 있어
     별도 자식 프로세스에서 검사하고, 초과 시 kill만 보낸 뒤 비차단으로 진행 단계를 회수한다.
-    일시적 콜드스타트 지연에 대비해 제한된 횟수만큼 재시도한 뒤 실패해 run.lock/publish.lock을 놓는다.
+    일시적 콜드스타트 지연에 대비해 점진적 백오프(5, 15, 30초)로 최대 4회 재시도한 뒤 실패해 잠금을 놓는다.
     """
     if attempts < 1:
         raise ValueError("attempts must be >= 1")
-    delay = max(0, min(VOLUME_PROBE_RETRY_DELAY, timeout) if retry_delay is None else retry_delay)
+    sleeper = sleep or time.sleep
     last_stage = "startup"
     for attempt in range(1, attempts + 1):
         proc = subprocess.Popen(
@@ -287,18 +457,23 @@ def probe_volume_access(volume, run_root, target_dir, timeout=VOLUME_PROBE_TIMEO
                 proc.kill()
             output = _drain_nonblocking(proc.stdout).decode("utf-8", errors="replace")
             _close_pipes(proc)
-            lines = [line.strip() for line in output.splitlines() if line.strip()]
+            lines = [line.strip() for line in output.splitlines()
+                     if line.strip() and not line.startswith("resolved-target:")]
             last_stage = lines[-1] if lines else "startup"
             if attempt < attempts:
+                delay = _probe_retry_delay(attempt, retry_delay)
                 if delay:
-                    time.sleep(delay)
+                    sleeper(delay)
                 continue
             raise NightlyError(
                 f"external build volume access timed out after {timeout}s "
                 f"({attempts} attempt(s), last stage: {last_stage}): {volume}"
             ) from None
+        stdout = ""
         stderr = ""
         try:
+            if rc == 0 and proc.stdout is not None:
+                stdout = proc.stdout.read().decode("utf-8", errors="replace")
             if rc != 0 and proc.stderr is not None:
                 stderr = proc.stderr.read().decode("utf-8", errors="replace").strip()
         finally:
@@ -307,7 +482,12 @@ def probe_volume_access(volume, run_root, target_dir, timeout=VOLUME_PROBE_TIMEO
             raise NightlyError(
                 stderr or f"external build volume access check failed (exit {rc}): {volume}"
             )
-        return
+        for line in stdout.splitlines():
+            if line.startswith("resolved-target:"):
+                resolved = line.split(":", 1)[1].strip()
+                if resolved:
+                    return Path(resolved)
+        return Path(target_dir)
 
 
 def preflight(config):
@@ -318,16 +498,19 @@ def preflight(config):
     # launchd는 Documents 접근 권한을 상속하지 않는다. 런타임 입력은 원격 dev뿐이다.
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", config["repo"]):
         raise NightlyError("invalid GitHub repository")
+    # target_dir 해석(resolve)까지 타임아웃이 걸린 자식 프로브 안에서 완료해 부모 블로킹을 막는다.
     probe_volume_access(VOLUME, config["run_root"], config["target_dir"])
-    target = Path(config["target_dir"]).resolve()
     for name in ("git", "gh", "cargo", "cargo-nextest", "cargo-deny", "zsh", "lockf", "codesign", "sccache"):
         if not shutil.which(name):
             raise NightlyError(f"required tool is missing: {name}")
-    env = dict(os.environ, CARGO_TARGET_DIR=str(target))
-    command(["gh", "api", "user", "--jq", ".login"], env=env)
+    env = dict(os.environ)
+    for key in ("CARGO_TARGET_DIR", "CARGO_BUILD_JOBS", "CARGO_BUILD_TARGET_DIR"):
+        env.pop(key, None)
+    run_idempotent_read(command, ["gh", "api", "user", "--jq", ".login"], env=env, label="gh api user")
     command(["git", "check-ref-format", "--branch", config["branch"]])
-    command(["gh", "api", f"repos/{config['repo']}/git/ref/heads/{config['branch']}",
-             "--jq", ".object.sha"], env=env)
+    ref_endpoint = f"repos/{config['repo']}/git/ref/heads/{config['branch']}"
+    run_idempotent_read(command, ["gh", "api", ref_endpoint, "--jq", ".object.sha"],
+                        env=env, label=f"gh api {ref_endpoint}")
     key = Path(config["key_file"])
     if not key.is_file():
         raise NightlyError(f"existing update signing key is missing: {key}")
@@ -344,17 +527,23 @@ SESSION_ENV = ("KRILL_STATE_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "KRILL_CLI"
 
 
 class Release:
-    def __init__(self, config, state_dir):
+    def __init__(self, config, state_dir, sleep=None, jitter=None, gh_read=None):
         self.config = config
         self.state_dir = state_dir
+        self._sleep = sleep
+        self._jitter = jitter
+        self._gh_read = gh_read
         self.root = Path(config["run_root"])
         self.work = self.root / "repository"
         reason = os.environ.get(REASON_ENV, "").strip()
         raw_target = os.environ.get(VERSION_ENV, "").strip()
         self.target_version = normalize_target_version(raw_target) if raw_target else None
-        self.env = dict(os.environ, CARGO_TARGET_DIR=config["target_dir"],
+        # CARGO_* 환경변수는 sccache 캐시 키를 오염시키므로 내보내지 않고 상속도 제거한다.
+        self.env = dict(os.environ,
                         KRILL_ALLOW_PROTECTED_PUSH=reason or AUTHORIZATION, KRILL_RELEASE_BUILD="1",
-                        KRILL_UPDATE_KEY_FILE=config["key_file"], RUSTC_WRAPPER="sccache", CARGO_BUILD_JOBS="4")
+                        KRILL_UPDATE_KEY_FILE=config["key_file"], RUSTC_WRAPPER="sccache")
+        for key in ("CARGO_TARGET_DIR", "CARGO_BUILD_JOBS", "CARGO_BUILD_TARGET_DIR"):
+            self.env.pop(key, None)
         # 예약 실행은 유료 VM이나 사람 전용 가드 탈출구를 상속하지 않는다.
         for key in ("KRILL_GCP_PROJECT", "KRILL_WIN_VM_DIR", "KRILL_PUBLISH_FORCE",
                     "KRILL_RELEASE_SIGNING_KEY", "KRILL_RELEASE_ASSET_DIR", "KRILL_PUBLISH_LOCKED",
@@ -369,8 +558,16 @@ class Release:
             self.env["KRILL_MOBILE_CLOUD_DIR"] = config["mobile_cloud"]
         self.state = {"started_at": datetime.now().astimezone().isoformat(), "status": "running",
                       "trigger": f"manual: {reason}" if reason else "schedule"}
-        # 실행 id → 다시 돌리기 직전 attempt. 한 실행기 안에서 같은 workflow 실행은 한 번만 다시 돌린다.
+        # 실행 id → {"last_attempt": int, "runner_unacquired": int, "code_failure": int}.
         self.reruns = {}
+
+    def _sleep_for(self, seconds):
+        if seconds <= 0:
+            return
+        (self._sleep or time.sleep)(seconds)
+
+    def _read_gh(self, endpoint, paginate=False):
+        return (self._gh_read or gh_json)(endpoint, paginate=paginate)
 
     def update(self, **values):
         self.state.update(values)
@@ -389,8 +586,23 @@ class Release:
                 "seconds": round(time.monotonic() - started, 3), "outcome": outcome})
             self.update()
 
+    def run_read(self, *args, timeout=300):
+        return run_idempotent_read(
+            self.run, *args,
+            sleep=self._sleep,
+            label=shlex.join(map(str, args)),
+            timeout=timeout,
+        )
+
     def git(self, *args):
         return self.run("git", *args)
+
+    def git_read(self, *args):
+        return run_idempotent_read(
+            self.git, *args,
+            sleep=self._sleep,
+            label=shlex.join(("git", *map(str, args))),
+        )
 
     def ancestor(self, older, newer):
         result = subprocess.run(["git", "merge-base", "--is-ancestor", older, newer],
@@ -400,68 +612,150 @@ class Release:
         return result.returncode == 0
 
     def wait_ci(self, sha, branch, workflows):
-        deadline = time.monotonic() + 7200
-        evidence = Evidence(self.config["repo"])
+        deadline = time.monotonic() + WAIT_CI_DEADLINE
+        evidence = Evidence(self.config["repo"], read=self._read_gh)
+        consecutive_errors = 0
         while time.monotonic() < deadline:
             # 매번 모든 workflow를 본다. 여러 개가 실패해도 재실행을 한꺼번에 시작한다.
             results, waiting = {}, []
+            poll_error = None
             for workflow in sorted(workflows):
                 try:
-                    results[workflow] = evidence.proof(workflow, sha, branch, allow_reuse=branch == "main")
-                except Pending as pending:
-                    waiting.append(str(pending))
-                except FailedRun as failed:
-                    self.rerun_once(failed.run, workflow=workflow)
-                    waiting.append(f"rerunning {workflow} run {failed.run['id']}")
+                    try:
+                        results[workflow] = evidence.proof(workflow, sha, branch, allow_reuse=branch == "main")
+                    except Pending as pending:
+                        waiting.append(str(pending))
+                    except FailedRun as failed:
+                        self.rerun_once(failed.run, workflow=workflow)
+                        waiting.append(f"rerunning {workflow} run {failed.run['id']}")
+                except EvidenceError as error:
+                    poll_error = (workflow, error)
+                    break
+            if poll_error is not None:
+                workflow, error = poll_error
+                consecutive_errors += 1
+                if consecutive_errors > MAX_TRANSIENT_EVIDENCE_ERRORS:
+                    raise error
+                delay = TRANSIENT_EVIDENCE_BACKOFFS[
+                    min(consecutive_errors - 1, len(TRANSIENT_EVIDENCE_BACKOFFS) - 1)
+                ]
+                print(
+                    f"Transient CI API error during wait_ci ({workflow}, "
+                    f"attempt {consecutive_errors}/{MAX_TRANSIENT_EVIDENCE_ERRORS}); "
+                    f"retrying in {delay}s: {error}",
+                    flush=True,
+                )
+                self._sleep_for(delay)
+                continue
+            consecutive_errors = 0
             if not waiting:
                 self.update(ci={**self.state.get("ci", {}), branch: results})
                 return results
             print("; ".join(waiting), flush=True)
-            time.sleep(30)
+            self._sleep_for(30)
         raise NightlyError(f"CI timed out at {sha} ({branch})")
 
     def rerun_once(self, run, workflow=None):
-        """실패한 workflow 실행을 한 번만 다시 돌린다. 불안정 테스트나 러너 큐 취소 때문에 후보를 버리고
-        사이클을 처음부터 다시 돌지 않게 한다. 다시 돌린 실행이 또 실패하면 실제 실패로 보고 멈춘다.
+        """실패한 workflow 실행을 원인별로 분류해 예산 안에서 다시 돌린다.
 
-        CI 검증 워크플로(release.yml 외)는 --failed를 우선 사용해 이미 통과한 잡이 러너를 다시 점유하지
-        않게 한다. GitHub Actions /attempts/<n>/jobs 응답은 이전 attempt에서 성공한 잡도 원래
-        started_at/completed_at을 유지한 채 run_attempt=<n>, conclusion=success로 포함하므로
-        ci_evidence의 단일 attempt 신뢰 경계와 호환된다. --failed가 실패하면 전체 재실행으로 1회 폴백한다.
-        release.yml은 build-windows가 krill-windows-{version}-attempt-{attempt} 아티팩트를 올리므로
-        attempt 정합성을 위해 항상 전체 재실행을 유지한다."""
+        - 순수 러너 미할당(`runner_unacquired`): 지터 지수 백오프(60~300s ±15%)로 최대 8회 재시도.
+        - 실제/혼합 코드·테스트 실패(`code_failure`): 보수적으로 1회만 재시도해 진짜 회귀를 빠르게 중단.
+        - CI 검증 워크플로(release.yml 외)는 --failed를 우선 사용해 통과한 잡의 러너 점유를 피하고,
+          --failed가 실패하면 전체 재실행으로 폴백한다. release.yml은 attempt 정합성을 위해 전체 재실행한다."""
         run_id, attempt = run["id"], run.get("run_attempt", 1)
-        if run_id in self.reruns:
-            if attempt <= self.reruns[run_id]:
-                return  # 재실행 요청이 아직 API에 반영되지 않았다.
-            raise NightlyError(f"run {run_id} failed again after one rerun: {run.get('html_url', '')}")
-        if workflow_filename(run, workflow) == "release.yml":
+        wf = workflow_filename(run, workflow) or workflow or "unknown"
+        tracker = self.reruns.get(run_id)
+        if tracker is not None and attempt <= tracker["last_attempt"]:
+            return None  # 재실행 요청이 아직 API에 반영되지 않았다.
+
+        classification = classify_run_failure(self.config["repo"], run, read=self._read_gh)
+        kind = classification["kind"]
+        budget = MAX_RUNNER_UNACQUIRED_RERUNS if kind == "runner_unacquired" else MAX_CODE_RERUNS
+        used = tracker[kind] if tracker is not None else 0
+
+        if used >= budget:
+            raise NightlyError(
+                f"run {run_id} ({wf}) failed again after {used}/{budget} {kind} rerun(s) "
+                f"(unacquired={classification['unacquired_jobs']}, "
+                f"failed={classification['code_failure_jobs']}): {run.get('html_url', '')}"
+            )
+
+        attempt_num = used + 1
+        if kind == "runner_unacquired":
+            base_delay = RUNNER_UNACQUIRED_BACKOFFS[min(used, len(RUNNER_UNACQUIRED_BACKOFFS) - 1)]
+            backoff = jittered_backoff(base_delay, jitter=self._jitter)
+        else:
+            backoff = 0.0
+
+        print(
+            f"CI rerun: workflow={wf} run={run_id} run_attempt={attempt} "
+            f"classification={kind} attempt {attempt_num}/{budget} backoff={backoff:.1f}s "
+            f"unacquired={classification['unacquired_jobs']} "
+            f"failed={classification['code_failure_jobs']} "
+            f"ignored_aggregators={classification['ignored_aggregators']}",
+            flush=True,
+        )
+
+        if backoff > 0:
+            self._sleep_for(backoff)
+
+        if wf == "release.yml":
             self.run("gh", "run", "rerun", str(run_id), "--repo", self.config["repo"])
         else:
             try:
                 self.run("gh", "run", "rerun", str(run_id), "--failed", "--repo", self.config["repo"])
             except NightlyError:
                 self.run("gh", "run", "rerun", str(run_id), "--repo", self.config["repo"])
-        self.reruns[run_id] = attempt
-        self.update(ci_reruns=sorted(self.reruns))
-        notify(f"Krill 릴리스 CI 실패, 한 번 다시 실행합니다: {run.get('html_url') or run_id}")
+
+        if tracker is None:
+            tracker = {"last_attempt": attempt, "runner_unacquired": 0, "code_failure": 0}
+            self.reruns[run_id] = tracker
+        tracker["last_attempt"] = attempt
+        tracker[kind] = attempt_num
+        self.update(
+            ci_reruns=sorted(self.reruns),
+            ci_rerun_details={str(rid): dict(info) for rid, info in sorted(self.reruns.items())},
+        )
+        notify(
+            f"Krill 릴리스 CI 실패 ({wf}, {kind}, 재시도 {attempt_num}/{budget}, 대기 {backoff:.0f}s): "
+            f"{run.get('html_url') or run_id}"
+        )
+        return classification
 
     def settle_checks(self, sha):
         """게시 가드는 이 SHA의 모든 check-run이 성공이어야 통과한다. 진행 중인 workflow 실행은 끝날 때까지 기다리고,
-        실패·취소된 실행은 한 번 다시 돌린다(예: 게시 실패 뒤 재개할 때 이미 dev로 올라간 출고 커밋의 dev push CI)."""
-        deadline = time.monotonic() + 3600
+        실패·취소된 실행은 원인별 예산 안에서 다시 돌린다(예: 게시 실패 뒤 재개할 때 이미 dev로 올라간 출고 커밋의 dev push CI)."""
+        deadline = time.monotonic() + SETTLE_CHECKS_DEADLINE
         endpoint = f"repos/{self.config['repo']}/actions/runs?head_sha={sha}&per_page=100"
+        consecutive_errors = 0
         while time.monotonic() < deadline:
-            runs = [run for page in gh_json(endpoint, paginate=True) for run in page["workflow_runs"]]
-            waiting = [run for run in runs if run["status"] != "completed"]
-            for run in runs:
-                if run["status"] == "completed" and run["conclusion"] not in ("success", "skipped"):
-                    self.rerun_once(run, workflow=workflow_filename(run) or None)
-                    waiting.append(run)
+            try:
+                runs = [run for page in self._read_gh(endpoint, paginate=True) for run in page["workflow_runs"]]
+                waiting = [run for run in runs if run["status"] != "completed"]
+                for run in runs:
+                    if run["status"] == "completed" and run["conclusion"] not in ("success", "skipped"):
+                        self.rerun_once(run, workflow=workflow_filename(run) or None)
+                        waiting.append(run)
+            except EvidenceError as error:
+                consecutive_errors += 1
+                if consecutive_errors > MAX_TRANSIENT_EVIDENCE_ERRORS:
+                    raise
+                delay = TRANSIENT_EVIDENCE_BACKOFFS[
+                    min(consecutive_errors - 1, len(TRANSIENT_EVIDENCE_BACKOFFS) - 1)
+                ]
+                print(
+                    f"Transient CI API error during settle_checks "
+                    f"(attempt {consecutive_errors}/{MAX_TRANSIENT_EVIDENCE_ERRORS}); "
+                    f"retrying in {delay}s: {error}",
+                    flush=True,
+                )
+                self._sleep_for(delay)
+                continue
+            consecutive_errors = 0
             if not waiting:
                 return
             print(f"waiting for {len(waiting)} workflow run(s) on {sha[:12]} before publishing", flush=True)
-            time.sleep(30)
+            self._sleep_for(30)
         raise NightlyError(f"workflow runs on {sha} did not finish before publishing")
 
     def write_korean_notes(self, version, published):
@@ -502,11 +796,11 @@ class Release:
         # 개발 체크아웃은 읽기만 하고 reset/clean은 전용 clone에만 실행한다.
         self.git("reset", "--hard")
         self.git("clean", "-fdx")
-        self.git("fetch", "--prune", "--tags", "origin")
+        self.git_read("fetch", "--prune", "--tags", "origin")
         main = self.git("rev-parse", "origin/main")
         remote = self.git("rev-parse", f"origin/{self.config['branch']}")
-        published_release = json.loads(self.run("gh", "release", "view", "--repo", self.config["repo"],
-                                               "--json", "tagName,assets"))
+        published_release = json.loads(self.run_read("gh", "release", "view", "--repo", self.config["repo"],
+                                                     "--json", "tagName,assets"))
         latest = published_release["tagName"]
         published = self.git("rev-parse", f"refs/tags/{latest}^{{commit}}")
         self.update(source_head=remote, base_main=main, previous_release=latest)
@@ -603,7 +897,7 @@ class Release:
         """
         branch = self.config["branch"]
         try:
-            self.git("fetch", "origin", branch)
+            self.git_read("fetch", "origin", branch)
             dev = self.git("rev-parse", f"origin/{branch}")
             if self.ancestor(sha, dev):
                 result = "already contained"
@@ -640,30 +934,40 @@ class Release:
             self.run("/usr/bin/python3", "packaging/" + test)
         self.run("/bin/bash", "scripts/public-surface.sh")
         # 안정된 후보 브랜치의 캐시를 다음 날에도 사용한다. main/tag에는 강제 push하지 않는다.
-        remote_ref = self.git("ls-remote", "origin", "refs/heads/" + branch)
+        remote_ref = self.git_read("ls-remote", "origin", "refs/heads/" + branch)
         previous = remote_ref.split()[0] if remote_ref else ""
         if previous != sha:
             self.git("push", f"--force-with-lease=refs/heads/{branch}:{previous}", "origin", f"HEAD:refs/heads/{branch}")
         if previous == sha:
             # 재개할 때 이미 실패한 workflow는 로컬 검사와 겹치게 지금 다시 돌린다.
-            evidence = Evidence(self.config["repo"])
+            evidence = Evidence(self.config["repo"], read=self._read_gh)
             for workflow in ("ci.yml", "ci-macos.yml", "ci-windows.yml"):
                 try:
                     evidence.proof(workflow, sha, branch)
                 except FailedRun as failed:
-                    self.rerun_once(failed.run, workflow=workflow)
+                    try:
+                        self.rerun_once(failed.run, workflow=workflow)
+                    except EvidenceError as error:
+                        print(f"Deferring rerun check for {workflow} to wait_ci after transient API error: {error}", flush=True)
                 except Pending:
                     pass
+                except EvidenceError as error:
+                    print(f"Deferring resume probe for {workflow} to wait_ci after transient API error: {error}", flush=True)
         native_exists = False
         if previous == sha:
             try:
-                Evidence(self.config["repo"]).proof("release.yml", sha, branch)
+                Evidence(self.config["repo"], read=self._read_gh).proof("release.yml", sha, branch)
                 native_exists = True
             except Pending as waiting:
                 native_exists = waiting.run is not None
             except FailedRun as failed:
-                self.rerun_once(failed.run, workflow="release.yml")
+                try:
+                    self.rerun_once(failed.run, workflow="release.yml")
+                except EvidenceError as error:
+                    print(f"Deferring rerun check for release.yml to wait_ci after transient API error: {error}", flush=True)
                 native_exists = True
+            except EvidenceError as error:
+                print(f"Deferring resume probe for release.yml to wait_ci after transient API error: {error}", flush=True)
         if not native_exists:
             self.run("gh", "workflow", "run", "release.yml", "--repo", self.config["repo"], "--ref", branch,
                      "-f", f"tag=v{version}", "-f", "build_only=true", "-f", f"public_key={public_key}")
@@ -678,7 +982,8 @@ class Release:
                 shutil.rmtree(receipt.parent)
             with quiet_builds():
                 self.run("/usr/bin/python3", "packaging/release_check.py", "validate", "--head", sha,
-                         "--directory", receipt.parent, "--key-file", self.config["key_file"], timeout=21600)
+                         "--directory", receipt.parent, "--key-file", self.config["key_file"],
+                         "--target-dir", self.config["target_dir"], timeout=21600)
         self.update(step="wait-native-builds-and-ci", validation_receipt=str(receipt))
         results = self.wait_ci(sha, branch, {"ci.yml", "ci-macos.yml", "ci-windows.yml", "release.yml"})
         build_id = results["release.yml"]["run_id"]
@@ -697,7 +1002,7 @@ class Release:
             shutil.rmtree(verified)
         import_assets(assets, verified, version, sha, public_key)
         self.update(step="promote-main", native_build_run=build_id)
-        self.git("fetch", "origin", "main")
+        self.git_read("fetch", "origin", "main")
         current_main = self.git("rev-parse", "origin/main")
         if current_main not in (main, sha):
             raise NightlyError("main changed during validation; candidate retained, retry next night")
@@ -795,27 +1100,34 @@ def start(config_path, reason, version=""):
     raise NightlyError(f"release runner exited early ({code}); see {launch_log}")
 
 
+def _run_release_locked(config, state_dir):
+    LOGS.mkdir(parents=True, exist_ok=True)
+    log = LOGS / (datetime.now().strftime("%Y%m%d-%H%M%S") + ".log")
+    with log.open("a", buffering=1) as stream, contextlib.redirect_stdout(stream), contextlib.redirect_stderr(stream):
+        release = Release(config, state_dir)
+        release.update(log=str(log))
+        try:
+            release.publish()
+        except BaseException as error:
+            release.update(status="failed", error=str(error), finished_at=datetime.now().astimezone().isoformat())
+            print(f"Nightly stopped: {error}", flush=True)
+            raise
+        finally:
+            notify(outcome(release.state))
+
+
 def run_release(config, state_dir):
     state_dir.mkdir(parents=True, exist_ok=True)
-    with (state_dir / "run.lock").open("w") as lock:
+    if state_dir.resolve() in _HELD_RUN_LOCKS:
+        _run_release_locked(config, state_dir)
+        return
+    with (state_dir / "run.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            print("Another nightly release is running; skipped.")
+            print("Another nightly release is running; skipped.", flush=True)
             return
-        LOGS.mkdir(parents=True, exist_ok=True)
-        log = LOGS / (datetime.now().strftime("%Y%m%d-%H%M%S") + ".log")
-        with log.open("a", buffering=1) as stream, contextlib.redirect_stdout(stream), contextlib.redirect_stderr(stream):
-            release = Release(config, state_dir)
-            release.update(log=str(log))
-            try:
-                release.publish()
-            except BaseException as error:
-                release.update(status="failed", error=str(error), finished_at=datetime.now().astimezone().isoformat())
-                print(f"Nightly stopped: {error}", flush=True)
-                raise
-            finally:
-                notify(outcome(release.state))
+        _run_release_locked(config, state_dir)
 
 
 def run_lock_held(state_dir):
@@ -969,13 +1281,28 @@ def main():
                 notify(f"Krill nightly 시작 실패: {error}")
                 raise
         else:
-            # BSD lockf와 같은 flock 잠금을 실행기 자신이 보유한다. 취소 시 자식 정리 뒤 해제한다.
-            with PUBLISH_LOCK.open("a") as lock:
+            # run.lock을 먼저 확인·획득해 다른 nightly/수동 실행과 겹친 예약 실행이 PUBLISH_LOCK 오류로
+            # 실패하지 않고 정상 건너뜀(exit 0)으로 끝나게 한다.
+            state_dir = args.config.parent
+            state_dir.mkdir(parents=True, exist_ok=True)
+            with (state_dir / "run.lock").open("a") as run_lock:
                 try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError as error:
-                    raise NightlyError("another publisher holds the shared release lock") from error
-                run_release(config, args.config.parent)
+                    fcntl.flock(run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    print("Another nightly release is running; skipped.", flush=True)
+                    return
+                lock_key = state_dir.resolve()
+                _HELD_RUN_LOCKS.add(lock_key)
+                try:
+                    # BSD lockf와 같은 flock 잠금을 실행기 자신이 보유한다. 취소 시 자식 정리 뒤 해제한다.
+                    with PUBLISH_LOCK.open("a") as lock:
+                        try:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError as error:
+                            raise NightlyError("another publisher holds the shared release lock") from error
+                        run_release(config, state_dir)
+                finally:
+                    _HELD_RUN_LOCKS.discard(lock_key)
 
 
 if __name__ == "__main__":
