@@ -1341,16 +1341,10 @@ class VolumeProbeTests(unittest.TestCase):
                     patch.object(nightly, "probe_volume_access", return_value=Path(target_str)) as probed, \
                     patch.object(nightly.shutil, "which", return_value="/usr/bin/tool"), \
                     patch.object(nightly, "command", side_effect=fake_cmd), \
-                    patch.object(Path, "resolve", guarded_resolve):
-                # If machine timezone isn't KST, mock datetime offset cleanly.
-                if nightly.datetime.now().astimezone().utcoffset() == nightly.timedelta(hours=9):
-                    self.assertEqual(nightly.preflight(config), PUB)
-                else:
-                    from datetime import timezone
-                    kst = timezone(nightly.timedelta(hours=9))
-                    with patch.object(nightly, "datetime") as dt:
-                        dt.now.return_value = nightly.datetime(2026, 12, 26, 0, 0, tzinfo=kst)
-                        self.assertEqual(nightly.preflight(config), PUB)
+                    patch.object(Path, "resolve", guarded_resolve), \
+                    patch.object(nightly, "datetime") as dt:
+                dt.now.return_value.astimezone.return_value.utcoffset.return_value = nightly.timedelta(hours=9)
+                self.assertEqual(nightly.preflight(config), PUB)
             probed.assert_called_once_with(nightly.VOLUME, config["run_root"], target_str)
 
     def test_probe_volume_access_rejects_invalid_attempts(self):
