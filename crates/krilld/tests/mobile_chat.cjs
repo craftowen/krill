@@ -213,6 +213,7 @@ function fixture(options = {}) {
     ctx,
     sessionId: 7,
     botId: options.botId,
+    agentIcon: options.agentIcon,
     isHomeSession: options.isHomeSession,
     parallelTurnsEnabled: options.parallelTurnsEnabled,
     getBotItems: options.getBotItems,
@@ -10855,9 +10856,16 @@ async function unboundEmptyAndVisibilityTransitions() {
         });
         await flush();
 
-        // Zero-restart live model pick with staged response shows compact staged badge, no restart prompt
+        // Zero-restart live model pick via unified pill -> Chat options -> Model drill-down
+        assert(!strView.find("composer-agent-pill"), "structured bot uses single unified pill without separate composer-agent-pill");
         strView.find("composer-pill").action();
         await flush();
+        assert.equal(strView.find("chat-composer-suggestions").dataset.kind, "options", "unified pill opens Chat options home on structured bot");
+        const modelRow = strView.find("chat-composer-suggestions").descendants().find((n) => n.dataset?.optionRow === "model");
+        assert(modelRow, "Chat options lists Model drill-down row");
+        modelRow.click();
+        await flush();
+        assert.equal(strView.find("chat-composer-suggestions").dataset.kind, "models", "tapping Model drills into model picker");
         const opusOpt = strView.find("chat-composer-suggestions").descendants().find((n) => n.attrs?.role === "option" && n.descendants().some((c) => c.textContent === "Opus"));
         assert(opusOpt, "Opus option listed");
         opusOpt.click();
@@ -10867,12 +10875,17 @@ async function unboundEmptyAndVisibilityTransitions() {
         assert.equal(stagedBadge.hidden, false, "staged switch badge shown when staged_switch active");
         assert(stagedBadge.textContent.includes("Next turn:"), "staged badge shows Next turn copy");
 
-        // In-place agent switch preserves history and calls bots.chat.switch_agent
-        const agentBtn = strView.find("composer-agent-pill");
-        assert.equal(agentBtn.hidden, false, "agent switcher pill visible on structured bot session");
-        agentBtn.action();
+        // In-place agent switch via Back -> Chat options -> Agent preserves history and calls bots.chat.switch_agent
+        const backBtn = strView.find("chat-composer-suggestions").descendants().find((n) => n.dataset?.sheetBack === "true");
+        assert(backBtn, "Model drill-down renders Back button to Chat options");
+        backBtn.action();
         await flush();
-        assert.equal(strView.find("chat-composer-suggestions").dataset.kind, "agents", "agent picker sheet opens");
+        assert.equal(strView.find("chat-composer-suggestions").dataset.kind, "options", "Back returns in-place to Chat options home");
+        const agentRow = strView.find("chat-composer-suggestions").descendants().find((n) => n.dataset?.optionRow === "agent");
+        assert(agentRow, "Chat options lists Agent drill-down row");
+        agentRow.click();
+        await flush();
+        assert.equal(strView.find("chat-composer-suggestions").dataset.kind, "agents", "agent picker sheet opens via drill-down");
         const codexOpt = strView.find("chat-composer-suggestions").descendants().find((n) => n.attrs?.role === "option" && n.descendants().some((c) => c.textContent === "Codex"));
         assert(codexOpt, "Codex option present in agent picker");
         codexOpt.click();
@@ -11051,13 +11064,15 @@ async function unboundEmptyAndVisibilityTransitions() {
         await flush();
         assert(n1View.calls.some((c) => c.action === "interrupt" && c.session === 7), "N-1 interrupt falls back to legacy interrupt");
 
-        // Switch agent degrades cleanly and hides agent pill
-        n1View.find("composer-agent-pill").action();
+        // Switch agent degrades cleanly and hides unified pill when model picking is also unavailable
+        n1View.find("composer-pill").action();
+        await flush();
+        n1View.find("chat-composer-suggestions").descendants().find((n) => n.dataset?.optionRow === "agent").click();
         await flush();
         const codexOpt = n1View.find("chat-composer-suggestions").descendants().find((n) => n.attrs?.role === "option" && n.descendants().some((c) => c.textContent === "Codex"));
         codexOpt.click();
         await flush();
-        assert.equal(n1View.find("composer-agent-pill").hidden, true, "N-1 unsupported switch_agent hides agent pill cleanly");
+        assert.equal(n1View.find("composer-pill").hidden, true, "N-1 unsupported switch_agent hides unified pill cleanly when no model picker available");
 
         // Takeover degrades cleanly and still opens Term
         n1View.switchToTerm();
@@ -11479,10 +11494,18 @@ async function unboundEmptyAndVisibilityTransitions() {
           },
         });
         await flush();
-        const agentPill = chat8.find("composer-agent-pill");
-        assert.equal(agentPill.hidden, false, "8-provider structured agent pill visible");
-        agentPill.action();
-        await flush();
+        const unifiedPill = chat8.find("composer-pill");
+        assert.equal(unifiedPill.hidden, false, "8-provider structured unified pill visible");
+        assert(!chat8.find("composer-agent-pill"), "8-provider structured chat renders no separate composer-agent-pill");
+        const openAgentsFromUnified = async () => {
+          unifiedPill.action();
+          await flush();
+          const row = chat8.find("chat-composer-suggestions").descendants().find((n) => n.dataset?.optionRow === "agent");
+          assert(row, "Chat options includes Agent row");
+          row.click();
+          await flush();
+        };
+        await openAgentsFromUnified();
         const optLabels = chat8
           .find("chat-composer-suggestions")
           .descendants()
@@ -11502,8 +11525,7 @@ async function unboundEmptyAndVisibilityTransitions() {
           ["grok", "Grok"],
         ]) {
           if (chat8.find("chat-composer-suggestions").hidden) {
-            agentPill.action();
-            await flush();
+            await openAgentsFromUnified();
           }
           const opt = chat8
             .find("chat-composer-suggestions")
@@ -11828,10 +11850,10 @@ async function unboundEmptyAndVisibilityTransitions() {
 
         // #229-3, #229-4, #229-6, #229-8, #229-14, #229-17, #229-19, #229-20, #230-1, #230-14 CSS contracts
         const cssAudit = fs.readFileSync(path.join(__dirname, "../src/mobile/assets/app.css"), "utf8");
-        assert(cssAudit.includes(".chat-composer-suggestions:is([data-kind=models],[data-kind=agents])"), "#229-3: Agent Switcher sheet selector matches data-kind=agents");
+        assert(cssAudit.includes(".chat-composer-suggestions:is([data-kind=models],[data-kind=agents],[data-kind=options])"), "#229-3/v0.5.28: sheet selector matches models, agents, and options");
         assert(cssAudit.includes("#mobile-app .chat-status-row .voice-btn{width:38px;height:38px;min-width:38px;min-height:38px;"), "#230-1/#229-4: voice-btn overridden to 38x38 in composer");
-        assert(cssAudit.includes("@media(max-width:430px){#mobile-app .composer-leading>.chat-search-toggle{display:none}"), "#230-1/#229-4: search toggle hidden on narrow viewports <=430px");
-        assert(cssAudit.includes("@media(min-width:700px){#mobile-app .composer-agent-pill{max-width:none}}"), "#230-1: wide screen lifts 112px cap on agent pill");
+        assert(cssAudit.includes("@media(max-width:430px){#mobile-app .composer-leading>.chat-search-toggle{display:none}#mobile-app .composer-pill{max-width:100%;min-width:0}"), "#230-1/v0.5.28: search toggle hidden <=430px and single unified pill uses full available width");
+        assert(cssAudit.includes(".voice-ctl[hidden]{display:none}"), "v0.5.28: hidden voice-ctl collapses completely");
         assert(!cssAudit.includes(".status-dot.waiting,.status-dot.blocked{"), "#230-14: .status-dot.blocked no longer inherits .waiting question-mark SVG mask");
         assert(cssAudit.includes(".chat-task-li>span{min-width:0;flex:1;overflow-wrap:anywhere}"), "#229-6: task list span wraps without overflow");
         assert(cssAudit.includes(".chat-table-wrap{width:100%;min-width:0;"), "#229-6: table wrap isolated with width:100%;min-width:0");
@@ -12155,6 +12177,225 @@ async function unboundEmptyAndVisibilityTransitions() {
           fx.dispose();
         }
         console.log("PASS v0.5.27 Bot Item #57 mobile chat regressions: linear markdown (<20ms), table/depth/64KB caps, single-paragraph stream split, per-line code/diff caps, backdrop selection pinning");
+      }
+
+      // v0.5.28 Bot Item #58: Orca-style single unified composer pill + Chat options drill-down sheet
+      {
+        // (1) Structured bot: single unified pill (no separate agentBtn), Chat options home (ko i18n), in-place Agent/Model drill-down + Back, inline Effort, staged switch on pill
+        let activeAgent = "claude",
+          activeModel = "sonnet",
+          activeEffort = "medium",
+          stagedSwitch = null;
+        const makeAgentIcon = (id, helpers) => {
+          const iconEl = helpers.el("span", "", `agent-icon ${id || ""}`.trim());
+          iconEl.dataset.agent = id || "";
+          return iconEl;
+        };
+        const fxBot = fixture({
+          lang: "ko",
+          botSession: true,
+          botId: "b-unified",
+          agentIcon: makeAgentIcon,
+          capabilities: { bots_structured: true, chat_composer: true, composer_models: true, chat_tail: true },
+          getBotSession: () => ({
+            session_id: 7,
+            bot_id: "b-unified",
+            live: true,
+            working: false,
+            engine_mode: "structured",
+            lifecycle: "live",
+            active_agent_id: activeAgent,
+          }),
+          getBotAgents: () => [
+            { id: "claude", name: "Claude Code" },
+            { id: "codex", name: "Codex" },
+            { id: "agy", name: "Antigravity" },
+          ],
+          handler: async (req) => {
+            if (req.action === "bots.chat.state") {
+              return {
+                bot_id: "b-unified",
+                session_id: 7,
+                engine_mode: "structured",
+                lifecycle: "live",
+                active_agent_id: activeAgent,
+                working: false,
+                staged_switch: stagedSwitch,
+              };
+            }
+            if (req.action === "chat_composer") {
+              return {
+                agent: activeAgent,
+                supported: true,
+                model: activeModel,
+                model_label: activeModel === "opus" ? "Opus 4.6" : "Sonnet 4.6",
+                effort: activeEffort,
+                effort_supported: true,
+                efforts: ["low", "medium", "high"],
+                models: [
+                  { id: "sonnet", label: "Sonnet 4.6", efforts: ["low", "medium", "high"] },
+                  { id: "opus", label: "Opus 4.6", efforts: ["low", "medium", "high"] },
+                ],
+              };
+            }
+            if (req.action === "composer_models") {
+              return {
+                supported: true,
+                current: activeModel,
+                items: [
+                  { id: "sonnet", label: "Sonnet 4.6", efforts: ["low", "medium", "high"] },
+                  { id: "opus", label: "Opus 4.6", efforts: ["low", "medium", "high"] },
+                ],
+              };
+            }
+            if (req.action === "set_model") {
+              activeModel = req.model;
+              if (req.effort) activeEffort = req.effort;
+              return { applied: true, model: activeModel, label: activeModel === "opus" ? "Opus 4.6" : "Sonnet 4.6", effort: activeEffort };
+            }
+            if (req.action === "set_effort") {
+              activeEffort = req.effort;
+              return { applied: true, effort: activeEffort };
+            }
+            if (req.action === "bots.chat.switch_agent") {
+              if (req.target_agent_id === "agy") {
+                stagedSwitch = { agent_id: "agy", model: null, effort: null };
+                return { ok: true, staged: true, staged_switch: stagedSwitch };
+              }
+              activeAgent = req.target_agent_id;
+              stagedSwitch = null;
+              return { ok: true, active_agent_id: activeAgent, engine_mode: "structured", lifecycle: "at_rest" };
+            }
+            if (req.action === "chat_poll") {
+              return { generation: "g-u", agent: activeAgent, bound: true, page_start: 0, next_offset: 0, items: [] };
+            }
+            return {};
+          },
+        });
+        await flush();
+
+        // Only ONE visible model/provider pill in .composer-leading; no separate composer-agent-pill
+        const leading = fxBot.find("composer-leading");
+        assert(leading, "composer-leading present");
+        const visiblePills = leading.children.filter((c) => !c.hidden && String(c.className || "").includes("composer-pill"));
+        assert.equal(visiblePills.length, 1, "structured bot leading bar shows ONLY 1 unified pill");
+        assert(!fxBot.find("composer-agent-pill"), "separate composer-agent-pill removed from composer bar");
+        const pill = visiblePills[0];
+        assert.equal(pill.hidden, false);
+        assert.equal(fxBot.find("composer-pill-agent-icon").hidden, false, "unified pill renders provider icon for structured bot");
+        assert.equal(fxBot.find("composer-pill-agent-icon").children[0]?.dataset?.agent, "claude", "unified pill shows current provider icon");
+        assert.equal(fxBot.find("composer-model-name").textContent, "Sonnet 4.6");
+        assert.equal(fxBot.find("composer-model-effort").hidden, false);
+
+        // Tapping unified pill opens Chat options home ("채팅 옵션") with Agent, Model, and inline Effort
+        pill.action();
+        await flush();
+        const suggestions = fxBot.find("chat-composer-suggestions");
+        const modelDialog = fxBot.find("chat-model-sheet");
+        assert.equal(suggestions.hidden, false);
+        assert.equal(suggestions.dataset.kind, "options", "structured bot pill opens Chat options home");
+        assert(modelDialog && modelDialog.parentElement === suggestions, "modelDialog mounts inside suggestions for Chat options");
+        let dialogCloses = 0;
+        modelDialog.open = true;
+        modelDialog.showModal = () => { modelDialog.open = true; };
+        modelDialog.close = () => { dialogCloses++; modelDialog.open = false; };
+        assert.equal(fxBot.find("chat-model-title").textContent, "채팅 옵션", "Chat options title localized in Korean");
+        const agentNavRow = suggestions.descendants().find((n) => n.dataset?.optionRow === "agent");
+        const modelNavRow = suggestions.descendants().find((n) => n.dataset?.optionRow === "model");
+        assert(agentNavRow && agentNavRow.textContent.includes("에이전트") && agentNavRow.textContent.includes("Claude Code"), "Agent row displays label + current provider");
+        assert(modelNavRow && modelNavRow.textContent.includes("모델") && modelNavRow.textContent.includes("Sonnet 4.6"), "Model row displays label + current model");
+        const inlineEffortOpts = suggestions.descendants().filter((n) => String(n.className || "").includes("chat-effort-option"));
+        assert.equal(inlineEffortOpts.length, 3, "Chat options home renders inline Effort options when available");
+
+        // Drill down to Agent picker in-place -> verify Back button returns in-place to Chat options without closing dialog
+        agentNavRow.click();
+        await flush();
+        assert.equal(suggestions.dataset.kind, "agents", "tapping Agent row drills down to agents page");
+        assert.equal(modelDialog.open, true, "dialog stays open during in-place drill-down");
+        assert.equal(dialogCloses, 0, "in-place drill-down does not close/reopen dialog");
+        const backFromAgents = suggestions.descendants().find((n) => n.dataset?.sheetBack === "true");
+        assert(backFromAgents && backFromAgents.textContent.includes("뒤로"), "agents drill-down shows Back button");
+        backFromAgents.action();
+        await flush();
+        assert.equal(suggestions.dataset.kind, "options", "Back returns in-place to Chat options home");
+        assert.equal(modelDialog.open, true, "dialog stays open on Back");
+        assert.equal(dialogCloses, 0, "Back returns in-place without closing dialog");
+
+        // Drill down to Model picker in-place -> switch model -> Back returns to Chat options showing updated model
+        suggestions.descendants().find((n) => n.dataset?.optionRow === "model").click();
+        await flush();
+        assert.equal(suggestions.dataset.kind, "models", "tapping Model row drills down to models page");
+        assert(suggestions.descendants().some((n) => n.dataset?.sheetBack === "true"), "models drill-down shows Back button");
+        const opusRow = suggestions.descendants().find((n) => n.attrs?.role === "option" && n.textContent.includes("Opus 4.6"));
+        assert(opusRow, "Opus 4.6 listed in Model drill-down");
+        opusRow.click();
+        await flush();
+        assert(fxBot.calls.some((c) => c.action === "set_model" && c.model === "opus"), "selecting model invokes set_model");
+        assert.equal(fxBot.find("composer-model-name").textContent, "Opus 4.6", "unified pill updates to Opus 4.6");
+        const backFromModels = suggestions.descendants().find((n) => n.dataset?.sheetBack === "true");
+        assert(backFromModels, "Back button stays present after picking model");
+        backFromModels.action();
+        await flush();
+        assert.equal(suggestions.dataset.kind, "options");
+        assert(suggestions.descendants().find((n) => n.dataset?.optionRow === "model").textContent.includes("Opus 4.6"), "Chat options home reflects updated model");
+
+        // Change Effort directly inline from Chat options home (ko i18n: "High" -> "높음")
+        const highEffortOpt = suggestions.descendants().find((n) => String(n.className || "").includes("chat-effort-option") && n.textContent.includes("높음"));
+        assert(highEffortOpt, "High (높음) effort option available inline in Chat options");
+        highEffortOpt.click();
+        await flush();
+        assert(fxBot.calls.some((c) => c.action === "set_effort" && c.effort === "high"), "inline effort selection invokes set_effort");
+        assert.equal(suggestions.hidden, true, "inline effort selection closes Chat options sheet");
+        assert.equal(fxBot.find("composer-model-effort").dataset.effort, "high", "unified pill reflects high effort");
+
+        // Staged agent switch reflects target agent on unified pill with data-staged="true"
+        pill.action();
+        await flush();
+        suggestions.descendants().find((n) => n.dataset?.optionRow === "agent").click();
+        await flush();
+        suggestions.descendants().find((n) => n.attrs?.role === "option" && n.textContent.includes("Antigravity")).click();
+        await flush();
+        assert.equal(pill.dataset.staged, "true", "staged agent switch marks unified pill data-staged=true");
+        assert.equal(fxBot.find("composer-pill-agent-icon").children[0]?.dataset?.agent, "agy", "staged agent switch updates unified pill provider icon to target agent");
+        assert.equal(fxBot.find("composer-model-name").textContent, "Antigravity", "staged agent switch displays target agent on unified pill");
+        assert.equal(fxBot.find("chat-staged-badge").hidden, false, "staged badge also shown for next turn");
+
+        // Immediate agent switch clears staged state and switches cleanly
+        pill.action();
+        await flush();
+        suggestions.descendants().find((n) => n.dataset?.optionRow === "agent").click();
+        await flush();
+        suggestions.descendants().find((n) => n.attrs?.role === "option" && n.textContent.includes("Codex")).click();
+        await flush();
+        assert(fxBot.calls.some((c) => c.action === "bots.chat.switch_agent" && c.target_agent_id === "codex"), "agent switch calls bots.chat.switch_agent");
+        assert.equal(pill.dataset.staged, undefined, "committed agent switch clears data-staged");
+        assert.equal(fxBot.find("composer-pill-agent-icon").children[0]?.dataset?.agent, "codex", "committed agent switch updates unified pill icon to Codex");
+        fxBot.dispose();
+
+        // (2) Non-bot ordinary session: unified pill has no provider icon and opens Model sheet directly (zero extra tap, no Back button)
+        const fxPlain = fixture({
+          agentIcon: makeAgentIcon,
+          capabilities: { chat_composer: true, composer_models: true, chat_tail: true },
+          handler: async (req) => {
+            if (req.action === "chat_composer") {
+              return { agent: "claude", supported: true, model: "sonnet", model_label: "Sonnet 4.6", effort: "high", effort_supported: true, efforts: ["low", "high"] };
+            }
+            if (req.action === "composer_models") {
+              return { supported: true, current: "sonnet", items: [{ id: "sonnet", label: "Sonnet 4.6", efforts: ["low", "high"] }] };
+            }
+            return { generation: "g-p", agent: "claude", bound: true, page_start: 0, next_offset: 0, items: [] };
+          },
+        });
+        await flush();
+        assert.equal(fxPlain.find("composer-pill-agent-icon").hidden, true, "non-bot session hides agent icon on composer pill");
+        assert(!fxPlain.find("composer-agent-pill"), "non-bot session has no separate composer-agent-pill");
+        fxPlain.find("composer-pill").action();
+        await flush();
+        assert.equal(fxPlain.find("chat-composer-suggestions").dataset.kind, "models", "non-bot session opens Model sheet directly without Chat options hop");
+        assert(!fxPlain.find("chat-composer-suggestions").descendants().some((n) => n.dataset?.sheetBack === "true"), "direct Model sheet renders no Back button");
+        fxPlain.dispose();
+
+        console.log("PASS v0.5.28 Bot Item #58 mobile chat regressions: single unified pill, Chat options drill-down (Agent/Model/Effort + Back + ko i18n), staged pill state, direct Model sheet for non-bot");
       }
     }
   }

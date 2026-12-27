@@ -1969,6 +1969,7 @@ const sheetVoice = M.voice?.attach?.(input, form, {
 ctx,
 targetKind: "item",
 targetId: () => curItem.uid,
+hostId: () => curItem?._hostId || ctx.activeHostId?.(),
 rpc: (req) => rpcHost(ctx, curItem._hostId, req),
 signal: sheetSignal,
 });
@@ -2388,6 +2389,7 @@ const cardVoice = M.voice?.attach?.(input, controls, {
 ctx,
 targetKind: "item",
 targetId: () => entry.current?.uid,
+hostId: () => entry.current?._hostId || ctx.activeHostId?.(),
 rpc: (req) => rpcHost(ctx, entry.current?._hostId, req),
 });
 const doneBtn = button(t("Done"), () => entry.onDone(), "primary small");
@@ -3880,6 +3882,7 @@ const groupVoice = M.voice?.attach?.(groupTextarea, groupTrailing, {
 ctx,
 targetKind: "group_chat",
 targetId: () => activeGroupId,
+hostId: () => activeGroupHost || ctx.activeHostId?.(),
 rpc: (req) => rpcHost(ctx, activeGroupHost, req),
 beforeNode: groupSendBtn,
 });
@@ -6092,6 +6095,7 @@ firstChatControls.startBtn.title = lbl;
 firstChatControls.startBtn.dataset.busy = chatStarting ? "true" : "false";
 firstChatControls.startBtn.disabled = dis;
 firstChatControls.input.disabled = dis;
+if (firstChatControls.pill) firstChatControls.pill.disabled = dis;
 firstChatControls.voice?.setDisabled?.(dis);
 }
 function unmountChat(keepFirstChat = false) {
@@ -6960,23 +6964,33 @@ const trailing = el("div", undefined, "composer-trailing");
 const meta = getBotModelMeta();
 const agentKey = M.agentKey?.(bot?.agent_id) || bot?.agent_id || "";
 const agentText = M.agentName?.(agentKey) || agentKey;
-const modelText = [meta?.label, meta?.effort].filter(Boolean).join(" · ");
-if (modelText) {
-const modelChip = el("span", modelText, "composer-pill bot-first-chat-pill");
-modelChip.setAttribute("role", "button");
-modelChip.tabIndex = 0;
-modelChip.addEventListener("click", () => { if (ready()) openEditAgentSheet(); });
-leading.append(modelChip);
-}
-if (agentText) {
-const agentChip = el("span", undefined, "composer-agent-pill bot-first-chat-pill");
-agentChip.setAttribute("role", "button");
-agentChip.tabIndex = 0;
+const modelLabel = meta?.label || "";
+const effRaw = String(meta?.effort || "").trim().toLowerCase();
+const effortShortMap = { none: "None", minimal: "Min", low: "Low", medium: "Med", high: "High", xhigh: "XHigh", max: "Max", ultra: "Ultra" };
+const effortLabel = effRaw ? t(effortShortMap[effRaw] || effRaw) : "";
+const primaryText = modelLabel || agentText;
+let unifiedChip = null;
+if (primaryText) {
+unifiedChip = button(
+"",
+() => { if (ready()) openEditAgentSheet(); },
+"composer-pill bot-first-chat-pill",
+);
+unifiedChip.type = "button";
 const iconNode = M.agentIcon?.(agentKey, ctx);
-if (iconNode) agentChip.append(iconNode);
-agentChip.append(el("span", agentText, "composer-agent-name"));
-agentChip.addEventListener("click", () => { if (ready()) openEditAgentSheet(); });
-leading.append(agentChip);
+if (iconNode) {
+const iconWrap = el("span", undefined, "composer-pill-agent-icon");
+iconWrap.append(iconNode);
+unifiedChip.append(iconWrap);
+}
+unifiedChip.append(el("span", primaryText, "composer-model-name"));
+if (modelLabel && effortLabel) {
+unifiedChip.append(el("span", effortLabel, "composer-model-effort"));
+}
+const aria = [agentText, modelLabel, effortLabel].filter(Boolean).join(" · ");
+unifiedChip.setAttribute("aria-label", aria);
+unifiedChip.title = aria;
+leading.append(unifiedChip);
 }
 const startBtn = button(
 t(chatStarting ? "Starting chat…" : "Start chat"),
@@ -6993,7 +7007,7 @@ beforeNode: startBtn,
 });
 globalThis.MkKeyboard?.keepFocus?.(leading, ctx.signal);
 row.append(leading, trailing);
-firstChatControls = { input, startBtn, voice: firstChatVoice };
+firstChatControls = { input, startBtn, pill: unifiedChip, voice: firstChatVoice };
 syncFirstChatBusy();
 composerBox.append(input, row);
 form.append(composerBox);

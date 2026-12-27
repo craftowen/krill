@@ -1401,6 +1401,7 @@
     "Could not enable background push.": "백그라운드 푸시를 활성화하지 못했습니다.",
     "Historical request.": "이전 요청입니다.",
     "Dispatch failed": "전달 실패",
+    "Chat options": "채팅 옵션",
   };
   function detectLanguage() {
     const nav = globalThis.navigator;

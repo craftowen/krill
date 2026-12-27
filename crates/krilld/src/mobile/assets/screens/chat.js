@@ -562,6 +562,7 @@ bot: "M12 8V4H8M4 8h16v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8Zm5 5v2m6-2v2M2 14h2m16
 "list-checks": "M13 5h8M13 12h8M13 19h8m-18-2 2 2 4-4M3 7l2 2 4-4",
 wrench: "M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94z",
 chevronRight: "m9 18 6-6-6-6",
+chevronLeft: "m15 18-6-6 6-6",
 chevronsDownUp: ["m7 20 5-5 5 5", "m7 4 5 5 5-5"],
 chevronsUpDown: ["m7 15 5 5 5-5", "m7 9 5-5 5 5"],
 arrowDown: "M12 5v14m-7-7 7 7 7-7",
@@ -1568,7 +1569,8 @@ const e = state.chatCache?.get(id);
 if (e && !pinned(state, id, e)) state.chatCache.delete(id);
 }
 function mountChat(root, opts) {
-const { ctx, sessionId, onSwitchTerm, agentIcon, botSession } = opts,
+const { ctx, sessionId, onSwitchTerm, botSession } = opts,
+agentIcon = opts.agentIcon || M.agentIcon,
 owningTransport = ctx.transport,
 agentName = (a) => M.agentName?.(a) || a;
 const { el, button, state } = ctx,
@@ -2656,12 +2658,10 @@ const stopGlyph = svgIcon("stop");
 if (stopGlyph) stopBtn.append(stopGlyph);
 else stopBtn.textContent = t("Stop");
 }
-const modelBtn = button(t("Model"), () => chooseModel(), "composer-pill"),
+const modelBtn = button(t("Model"), () => onTapUnifiedPill(), "composer-pill"),
+modelAgentIcon = el("span", undefined, "composer-pill-agent-icon"),
 modelName = el("span", undefined, "composer-model-name"),
 modelEffort = el("span", undefined, "composer-model-effort"),
-agentBtn = button(t("Switch agent"), () => chooseAgent(), "composer-agent-pill"),
-agentBtnIcon = el("span", undefined, "composer-agent-icon"),
-agentBtnName = el("span", undefined, "composer-agent-name"),
 stagedBadge = el("div", undefined, "chat-staged-badge"),
 contextMeter = button(
 t("Context"),
@@ -2669,11 +2669,8 @@ t("Context"),
 "composer-context",
 ),
 leading = el("div", undefined, "composer-leading");
-modelBtn.replaceChildren(modelName, modelEffort);
-agentBtn.type = "button";
-agentBtn.hidden = true;
-agentBtn.dataset.botAgentSwitch = "true";
-agentBtn.replaceChildren(agentBtnIcon, agentBtnName);
+modelAgentIcon.hidden = true;
+modelBtn.replaceChildren(modelAgentIcon, modelName, modelEffort);
 stagedBadge.hidden = true;
 stagedBadge.setAttribute("role", "status");
 stagedBadge.dataset.stagedSwitch = "true";
@@ -2832,7 +2829,7 @@ closeSuggestions();
 focusInputIfDesktop();
 },
 () =>
-(picker?.kind === "models" || picker?.kind === "agents") &&
+isSheetPicker(picker) &&
 !suggestions.dataset.pending,
 );
 choiceList.setAttribute("role", "listbox");
@@ -2877,7 +2874,7 @@ else M.app?.navigate?.("/accounts");
 ),
 );
 workingActions.append(queueBtn, steerBtn);
-leading.append(attachBtn, modelBtn, agentBtn, searchToggleBtn);
+leading.append(attachBtn, modelBtn, searchToggleBtn);
 statusRow.append(leading, contextMeter, stopBtn, sendBtn);
 const voiceCtl = M.voice?.attach?.(input, statusRow, {
 ctx,
@@ -2980,6 +2977,34 @@ isAtRestBot(),
 }
 function supportsStructuredBotActions() {
 return Boolean(botSession && resolvedBotId && hasStructuredBotCap());
+}
+function isSheetPicker(p) {
+return p?.kind === "models" || p?.kind === "agents" || p?.kind === "options";
+}
+function canSwitchBotAgent() {
+return Boolean(
+supportsStructuredBotActions() && !connUnsupported(entry.agentSwitchUnsupported),
+);
+}
+function canSelectModelFor(agent, status, currentModel) {
+const exitedBot = Boolean(botSession && isSessionExited()),
+controllable = CANONICAL_AGENTS.has(normScopeAgent(agent)),
+canBotModelFallback = Boolean(
+(exitedBot || isAtRestBot() || isStructuredBot()) &&
+typeof opts.loadBotModels === "function" &&
+typeof opts.onPickBotModel === "function",
+);
+return Boolean(
+agent &&
+(canBotModelFallback ||
+(capability("composer_models") &&
+(controllable ||
+!status ||
+status.supported ||
+status.model ||
+status.model_label ||
+currentModel))),
+);
 }
 function isBotWorkingNow() {
 const sess = state.sessions?.get(sessionId);
@@ -3297,7 +3322,7 @@ choices = [],
 choiceIndex = 0;
 function clampSuggestionsHeight() {
 if (!suggestions?.style) return;
-if (suggestions.hidden || picker?.kind === "models" || picker?.kind === "agents") {
+if (suggestions.hidden || isSheetPicker(picker)) {
 suggestions.style.maxHeight = "";
 return;
 }
@@ -3328,9 +3353,10 @@ syncProcessToggleButton();
 syncJumpButton();
 }
 function paintChoices(items, message) {
-const isModels = picker?.kind === "models",
+const isOptions = picker?.kind === "options",
+isModels = picker?.kind === "models",
 isAgents = picker?.kind === "agents",
-isSheet = isModels || isAgents;
+isSheet = isOptions || isModels || isAgents;
 choices = items;
 choiceIndex = isSheet ? Math.max(0, items.findIndex((i) => i.current)) : 0;
 const keepModelDialog =
@@ -3340,7 +3366,7 @@ modelDialog.parentElement === suggestions);
 if (!keepModelDialog) suggestions.replaceChildren();
 choiceList.replaceChildren();
 suggestions.hidden = false;
-if (isSheet) suggestions.dataset.kind = isAgents ? "agents" : "models";
+if (isSheet) suggestions.dataset.kind = picker.kind;
 else delete suggestions.dataset.kind;
 const head = el("div", undefined, "chat-actions"),
 close = button(
@@ -3353,11 +3379,12 @@ else input.focus?.();
 isSheet ? "ghost small chat-model-done" : "ghost small",
 );
 close.type = "button";
-head.append(
-el(
+const titleEl = el(
 "span",
 t(
-isAgents
+isOptions
+? "Chat options"
+: isAgents
 ? "Switch agent"
 : isModels
 ? "Model"
@@ -3366,9 +3393,26 @@ isAgents
 : "Commands and skills",
 ),
 isSheet ? "chat-model-title" : "muted",
-),
-close,
 );
+if (isSheet && picker?.fromOptions) {
+head.classList?.add?.("has-back");
+const backBtn = button(
+"",
+() => {
+if (!suggestions.dataset.pending) openChatOptions({ keepDialog: true });
+},
+"ghost small chat-sheet-back",
+);
+backBtn.type = "button";
+backBtn.dataset.sheetBack = "true";
+backBtn.setAttribute("aria-label", t("Back"));
+const backGlyph = svgIcon("chevronLeft");
+if (backGlyph) backBtn.append(backGlyph);
+backBtn.append(el("span", t("Back")));
+head.append(backBtn, titleEl, close);
+} else {
+head.append(titleEl, close);
+}
 input.setAttribute("aria-expanded", "true");
 let row = null,
 group;
@@ -3378,7 +3422,9 @@ group = item.group;
 row = el(
 "div",
 undefined,
-group === "models" || group === "agents"
+group === "options"
+? "chat-model-group chat-options-group"
+: group === "models" || group === "agents"
 ? "chat-model-group"
 : group === "efforts"
 ? "chat-effort-segment"
@@ -3394,7 +3440,11 @@ el("span", t("Reasoning Effort"), "muted chat-composer-section"),
 choiceList.append(row);
 }
 const cls =
-group === "models" || group === "agents"
+group === "options"
+? "ghost chat-composer-chip chat-model-row chat-option-nav-row"
+: group === "agents"
+? "ghost chat-composer-chip chat-model-row chat-agent-row"
+: group === "models"
 ? "ghost chat-composer-chip chat-model-row"
 : group === "efforts"
 ? "ghost chat-composer-chip chat-effort-option"
@@ -3407,8 +3457,41 @@ node.type = "button";
 node.tabIndex = -1;
 node.id = `chat-option-${sessionId}-${index}`;
 node.setAttribute("role", "option");
+if (group === "options") {
+node.dataset.optionRow = item.id;
+node.append(el("span", item.label, "chat-composer-option-label"));
+const valWrap = el("span", undefined, "chat-option-row-value");
+if (item.agentKey && typeof agentIcon === "function") {
+const iconNode = agentIcon(item.agentKey, { el, icon: ctx.icon });
+if (iconNode) {
+const iconWrap = el("span", undefined, "chat-option-agent-icon");
+iconWrap.append(iconNode);
+valWrap.append(iconWrap);
+}
+}
+if (item.value) valWrap.append(el("span", item.value, "chat-option-value-text muted"));
+const chev = el("span", undefined, "chat-option-chevron");
+chev.setAttribute("aria-hidden", "true");
+const chevGlyph = svgIcon("chevronRight");
+if (chevGlyph) chev.append(chevGlyph);
+else chev.textContent = "›";
+valWrap.append(chev);
+node.append(valWrap);
+} else if (group === "agents") {
+const main = el("span", undefined, "chat-agent-row-main");
+const iconNode = typeof agentIcon === "function" ? agentIcon(item.id, { el, icon: ctx.icon }) : null;
+if (iconNode) {
+const iconWrap = el("span", undefined, "chat-option-agent-icon");
+iconWrap.append(iconNode);
+main.append(iconWrap);
+}
+main.append(el("span", item.label, "chat-composer-option-label"));
+node.append(main);
+if (item.detail) node.append(el("span", item.detail, "muted"));
+} else {
 node.append(el("span", item.label, "chat-composer-option-label"));
 if (item.detail) node.append(el("span", item.detail, "muted"));
+}
 if ((group === "models" || group === "agents") && item.current) {
 const check = el("span", undefined, "chat-model-check");
 check.setAttribute("aria-hidden", "true");
@@ -3423,7 +3506,7 @@ item.node = node;
 }
 if (isSheet) {
 if (suggestions.style) suggestions.style.maxHeight = "";
-modelDialog.setAttribute("aria-label", t(isAgents ? "Switch agent" : "Model"));
+modelDialog.setAttribute("aria-label", t(isOptions ? "Chat options" : isAgents ? "Switch agent" : "Model"));
 modelDialog.replaceChildren(el("div", undefined, "sheet-handle"), head);
 if (items.length) {
 modelDialog.append(choiceList);
@@ -3454,7 +3537,7 @@ input.setAttribute(
 "aria-activedescendant",
 choices[choiceIndex]?.node.id || "",
 );
-if (!( (picker?.kind === "models" || picker?.kind === "agents") && suggestions.dataset.pending)) {
+if (!(isSheetPicker(picker) && suggestions.dataset.pending)) {
 choices[choiceIndex]?.node.scrollIntoView?.({ block: "nearest", inline: "nearest" });
 }
 }
@@ -3647,20 +3730,7 @@ paintChoices([], t("Search unavailable. Try again."));
 if (token.kind === "files") suggestTimer = setTimeout(load, 150);
 else load();
 }
-function selectChoice(index) {
-const choice = choices[index],
-token = picker;
-if (!choice || !token || !active() || composing) return;
-if (token.scope !== scope()) {
-closeSuggestions();
-return;
-}
-if (token.kind === "agents") {
-applyAgentSwitch(choice);
-return;
-}
-if (token.kind === "models") {
-if (choice.group === "efforts") {
+function selectEffortChoice(choice, token) {
 const agent = chatAgent();
 const activeModelId =
 modelSheetState?.activeModelId ||
@@ -3685,6 +3755,33 @@ modelHint: activeModelId,
 sendModelHint: footerUncertain,
 botFallback: Boolean(token.botFallback),
 });
+}
+function selectChoice(index) {
+const choice = choices[index],
+token = picker;
+if (!choice || !token || !active() || composing) return;
+if (token.scope !== scope()) {
+closeSuggestions();
+return;
+}
+if (token.kind === "options") {
+if (choice.group === "options") {
+if (choice.id === "agent") chooseAgent({ fromOptions: true });
+else if (choice.id === "model") chooseModel({ fromOptions: true });
+return;
+}
+if (choice.group === "efforts") {
+selectEffortChoice(choice, token);
+return;
+}
+}
+if (token.kind === "agents") {
+applyAgentSwitch(choice);
+return;
+}
+if (token.kind === "models") {
+if (choice.group === "efforts") {
+selectEffortChoice(choice, token);
 return;
 }
 const effort =
@@ -3742,7 +3839,7 @@ input.setAttribute("aria-autocomplete", "list");
 input.setAttribute("aria-expanded", "false");
 input.addEventListener("click", () => {
 globalThis.MkKeyboard?.sync?.();
-if (picker?.kind !== "models" && picker?.kind !== "agents") suggest();
+if (!isSheetPicker(picker)) suggest();
 });
 input.addEventListener("keydown", (event) => {
 const modEnterDuringHangul = Boolean(
@@ -3852,15 +3949,167 @@ const cur = normScopeAgent(chatAgent());
 if (cur && !seen.has(cur)) list.unshift({ id: cur, name: agentName(cur) || cur });
 return list;
 }
-function chooseAgent() {
-if (!active() || entry.agentSwitchPending || !supportsStructuredBotActions() || connUnsupported(entry.agentSwitchUnsupported))
-return;
-if (picker?.kind === "agents") {
+function currentComposerMeta() {
+const context = scope(),
+agent = chatAgent(),
+botMeta = botSession ? opts.getBotModel?.() || null : null,
+botState = botSession ? entry.botChatState : null,
+status = matchesChatAgent(entry.composerStatus?.agent) ? entry.composerStatus : null,
+currentEntryModel = entry.model?.agent === agent && entry.model.scope === context ? entry.model : null,
+currentModel = currentEntryModel?.label || null,
+useBotFallback = !currentModel && !status?.model_label && !status?.model,
+observedModel =
+currentModel ||
+status?.model_label ||
+status?.model ||
+botState?.model ||
+botMeta?.label ||
+botMeta?.model ||
+null,
+observedEffort =
+currentEntryModel?.effort ||
+status?.effort ||
+botState?.effort ||
+(useBotFallback ? botMeta?.effort : null) ||
+null;
+return { context, agent, botMeta, botState, status, currentEntryModel, currentModel, observedModel, observedEffort };
+}
+function currentAvailableEfforts(meta) {
+const context = meta.context,
+status = meta.status,
+activeModelId =
+(modelSheetState?.context === context ? modelSheetState.activeModelId : null) ||
+meta.currentEntryModel?.id ||
+status?.model ||
+meta.botState?.model ||
+meta.botMeta?.model ||
+null;
+let rawEfforts = [];
+if (modelSheetState?.context === context && modelSheetState.effortSupported) {
+const activeItem = modelSheetState.models?.find((m) => m.id === activeModelId);
+rawEfforts = activeItem?.efforts?.length ? activeItem.efforts : modelSheetState.statusEfforts || [];
+} else if (status?.effort_supported || status?.efforts?.length || status?.models?.length) {
+const modelMatch = status?.models?.find((m) => m.id === activeModelId);
+rawEfforts = modelMatch?.efforts?.length ? modelMatch.efforts : status?.efforts || [];
+} else if (entry.modelChoices?.scope === context) {
+rawEfforts = (entry.modelChoices.items || []).filter((i) => i.group === "efforts").map((i) => i.id);
+}
+return sortEfforts(rawEfforts);
+}
+function onTapUnifiedPill() {
+if (!active() || entry.modelPending || entry.agentSwitchPending) return;
+if (isSheetPicker(picker)) {
 closeSuggestions();
 return;
 }
+if (canSwitchBotAgent()) {
+openChatOptions();
+} else {
+chooseModel();
+}
+}
+function botAgentLabel(id) {
+const key = normScopeAgent(id);
+return (key && availableBotAgents().find((a) => a.id === key)?.name) || agentName(key || id) || "";
+}
+function openChatOptions(sheetOpts = {}) {
+if (!active() || entry.modelPending || entry.agentSwitchPending || !canSwitchBotAgent()) return;
+const keepDialog = Boolean(sheetOpts.keepDialog);
+if (!keepDialog && isSheetPicker(picker)) {
+closeSuggestions();
+return;
+}
+if (keepDialog) {
+suggestVersion++;
+clearTimeout(suggestTimer);
+suggestTimer = null;
+delete suggestions.dataset.pending;
+} else {
 closeSuggestions();
 globalThis.document?.activeElement?.blur?.();
+}
+const meta = currentComposerMeta(),
+context = meta.context,
+version = suggestVersion,
+curAgentKey = normScopeAgent(meta.agent),
+staged = activeStagedSwitch(),
+stagedAgentKey = staged?.agentId ? normScopeAgent(staged.agentId) : "",
+displayAgentKey = stagedAgentKey || curAgentKey,
+agentDisplay = botAgentLabel(displayAgentKey) || t("Agent"),
+agentStaged = Boolean(stagedAgentKey && stagedAgentKey !== curAgentKey),
+canPickModel = canSelectModelFor(meta.agent, meta.status, meta.currentModel),
+stagedModelRaw = staged?.modelLabel || staged?.model || null,
+modelRaw = stagedModelRaw || (agentStaged ? null : meta.observedModel),
+modelDisplay = modelRaw ? fullModel(modelRaw) : "",
+modelStaged = Boolean(stagedModelRaw && !agentStaged),
+efforts = canPickModel && !agentStaged ? currentAvailableEfforts(meta) : [],
+activeEffort = (staged && !agentStaged ? staged.effort : null) || meta.observedEffort || null,
+canBotModelFallback = Boolean(
+botSession &&
+typeof opts.loadBotModels === "function" &&
+typeof opts.onPickBotModel === "function",
+),
+useBotFallback = Boolean(
+canBotModelFallback &&
+(isSessionExited() || (isAtRestBot() && !capability("composer_models")) || !capability("composer_models")),
+);
+const items = [
+{
+id: "agent",
+group: "options",
+label: t("Agent"),
+agentKey: displayAgentKey,
+value: agentStaged ? `${agentDisplay} · ${t("Next turn")}` : agentDisplay,
+},
+];
+if (canPickModel) {
+items.push({
+id: "model",
+group: "options",
+label: t("Model"),
+value: modelDisplay ? (modelStaged ? `${modelDisplay} · ${t("Next turn")}` : modelDisplay) : "",
+});
+}
+if (canPickModel && efforts.length > 1) {
+for (const eff of efforts) {
+items.push({
+id: eff,
+group: "efforts",
+current: eff === activeEffort,
+label: t(EFFORT_LABELS.get(eff) || eff),
+});
+}
+}
+picker = { kind: "options", scope: context, botFallback: useBotFallback };
+paintChoices(items);
+if (canPickModel && !agentStaged && efforts.length <= 1 && capability("chat_composer") && !meta.status && state.connection?.phase === "ready") {
+refreshStatus(false)
+.then(() => {
+if (active() && picker?.kind === "options" && suggestVersion === version && scope() === context && !suggestions.hidden) {
+const nextEfforts = currentAvailableEfforts(currentComposerMeta());
+if (nextEfforts.length > 1) openChatOptions({ keepDialog: true });
+}
+})
+.catch(() => {});
+}
+}
+function chooseAgent(sheetOpts = {}) {
+if (!active() || entry.agentSwitchPending || !canSwitchBotAgent())
+return;
+const fromOptions = Boolean(sheetOpts?.fromOptions);
+if (!fromOptions && picker?.kind === "agents") {
+closeSuggestions();
+return;
+}
+if (fromOptions) {
+suggestVersion++;
+clearTimeout(suggestTimer);
+suggestTimer = null;
+delete suggestions.dataset.pending;
+} else {
+closeSuggestions();
+globalThis.document?.activeElement?.blur?.();
+}
 const context = scope(),
 cur = normScopeAgent(chatAgent()),
 staged = activeStagedSwitch(),
@@ -3872,7 +4121,7 @@ current: a.id === cur,
 label: a.name,
 detail: stagedAgent && stagedAgent === a.id && a.id !== cur ? t("Next turn") : "",
 }));
-picker = { kind: "agents", scope: context };
+picker = { kind: "agents", scope: context, fromOptions };
 paintChoices(items);
 }
 async function applyAgentSwitch(choice) {
@@ -4154,13 +4403,21 @@ refreshBotChatState(true).catch(() => {});
 botStateFlight = p;
 return p;
 }
-async function chooseModel() {
+async function chooseModel(sheetOpts = {}) {
 if (!active() || entry.modelPending) return;
-if (picker?.kind === "models") {
+const fromOptions = Boolean(sheetOpts?.fromOptions);
+if (!fromOptions && picker?.kind === "models") {
 closeSuggestions();
 return;
 }
+if (fromOptions) {
+suggestVersion++;
+clearTimeout(suggestTimer);
+suggestTimer = null;
+delete suggestions.dataset.pending;
+} else {
 closeSuggestions();
+}
 const canBotModelFallback = Boolean(
 botSession &&
 typeof opts.loadBotModels === "function" &&
@@ -4174,12 +4431,12 @@ if (!useBotFallback && !capability("composer_models")) {
 if (canBotModelFallback) useBotFallback = true;
 else return;
 }
-globalThis.document?.activeElement?.blur?.();
+if (!fromOptions) globalThis.document?.activeElement?.blur?.();
 const context = scope(),
 version = suggestVersion,
 warm =
 entry.modelChoices?.scope === context ? entry.modelChoices.items : [];
-picker = { kind: "models", scope: context, botFallback: useBotFallback };
+picker = { kind: "models", scope: context, botFallback: useBotFallback, fromOptions };
 paintChoices(warm, warm.length ? undefined : t("Loading…"));
 try {
 let data;
@@ -4329,7 +4586,7 @@ label: t(EFFORT_LABELS.get(eff) || eff),
 return items;
 }
 function paintModelSheetError(message, restartInfo = null) {
-if ((picker?.kind !== "models" && picker?.kind !== "agents") || suggestions.hidden) return;
+if (!isSheetPicker(picker) || suggestions.hidden) return;
 const items = picker?.kind === "models" && modelSheetState ? buildModelSheetItems(modelSheetState) : choices;
 paintChoices(items.length ? items : [], message);
 for (const child of Array.from(modelDialog.children || [])) {
@@ -4367,9 +4624,9 @@ operation = { scope: context },
 sendEffort = choice && !effortOnly && chatAgent() === "claude" ? undefined : effort,
 prevSheetState = modelSheetState ? { ...modelSheetState } : null;
 entry.modelPending = operation;
-if (picker?.kind === "models" && !suggestions.hidden) {
+if ((picker?.kind === "models" || picker?.kind === "options") && !suggestions.hidden) {
 suggestions.dataset.pending = "true";
-if (modelSheetState && modelSheetState.context === context) {
+if (picker.kind === "models" && modelSheetState && modelSheetState.context === context) {
 if (choice && !effortOnly) {
 modelSheetState.activeModelId = choice.id;
 const nextEfforts = choice.efforts?.length
@@ -4390,6 +4647,12 @@ if (chosen?.node) chosen.node.dataset.pending = "true";
 for (const item of choices) {
 if (item.node && (choice && !effortOnly ? item.group === "models" : true))
 item.node.disabled = true;
+}
+} else if (picker.kind === "options") {
+const chosen = choices.find((item) => item.group === "efforts" && item.id === effort);
+if (chosen?.node) chosen.node.dataset.pending = "true";
+for (const item of choices) {
+if (item.node) item.node.disabled = true;
 }
 }
 }
@@ -4685,37 +4948,31 @@ if (prevHidden) syncComposerHeight();
 }
 let lastAgentIconKey = null;
 function syncAgent() {
-const context = scope(),
-agent = chatAgent(),
-exitedBot = Boolean(botSession && isSessionExited()),
-botMeta = botSession ? opts.getBotModel?.() || null : null,
-botState = botSession ? entry.botChatState : null,
-status = matchesChatAgent(entry.composerStatus?.agent) ? entry.composerStatus : null,
-currentEntryModel = entry.model?.agent === agent && entry.model.scope === context ? entry.model : null,
-currentModel = currentEntryModel?.label || null,
-useBotFallback = !currentModel && !status?.model_label && !status?.model,
-observedModel =
-currentModel ||
-status?.model_label ||
-status?.model ||
-botState?.model ||
-botMeta?.label ||
-botMeta?.model ||
-null,
-observedEffort =
-currentEntryModel?.effort ||
-status?.effort ||
-botState?.effort ||
-(useBotFallback ? botMeta?.effort : null) ||
-null,
-effortKey = String(observedEffort || "").toLowerCase(),
-hasEffort = Boolean(observedEffort && (EFFORT_SHORT.has(effortKey) || EFFORT_LABELS.has(effortKey))),
+const meta = currentComposerMeta(),
+agent = meta.agent,
+status = meta.status,
+currentModel = meta.currentModel,
+observedModel = meta.observedModel,
+observedEffort = meta.observedEffort,
+canSwitchAgent = canSwitchBotAgent(),
+canPickModel = canSelectModelFor(agent, status, currentModel),
+staged = activeStagedSwitch(),
+curAgentKey = normScopeAgent(agent),
+stagedAgentKey = staged?.agentId ? normScopeAgent(staged.agentId) : "",
+displayAgentKey = canSwitchAgent && stagedAgentKey ? stagedAgentKey : curAgentKey,
+stagedChangedAgent = Boolean(canSwitchAgent && stagedAgentKey && stagedAgentKey !== curAgentKey),
+pillModelRaw = (staged?.modelLabel || staged?.model) || (stagedChangedAgent ? null : observedModel),
+pillEffortRaw = staged ? (staged.effort || (stagedChangedAgent ? null : observedEffort)) : observedEffort,
+effortKey = String(pillEffortRaw || "").toLowerCase(),
+hasEffort = Boolean(pillEffortRaw && (EFFORT_SHORT.has(effortKey) || EFFORT_LABELS.has(effortKey))),
 hasStatus = capability("chat_composer"),
-modelText = observedModel ? shortModel(observedModel) : t("Model"),
-displayModel = observedModel ? fullModel(observedModel) : t("Model"),
-effortLong = hasEffort ? t(EFFORT_LABELS.get(effortKey) || observedEffort) : "",
-effortShort = hasEffort ? t(EFFORT_SHORT.get(effortKey) || EFFORT_LABELS.get(effortKey) || observedEffort) : "",
-label = hasEffort ? `${displayModel} · ${effortLong}` : displayModel;
+displayAgentName = canSwitchAgent ? botAgentLabel(displayAgentKey) : (agentName(displayAgentKey) || displayAgentKey || ""),
+modelText = pillModelRaw ? shortModel(pillModelRaw) : canSwitchAgent ? (displayAgentName || t("Model")) : t("Model"),
+displayModel = pillModelRaw ? fullModel(pillModelRaw) : canSwitchAgent ? (displayAgentName || t("Model")) : t("Model"),
+effortLong = hasEffort ? t(EFFORT_LABELS.get(effortKey) || pillEffortRaw) : "",
+effortShort = hasEffort ? t(EFFORT_SHORT.get(effortKey) || EFFORT_LABELS.get(effortKey) || pillEffortRaw) : "",
+baseLabel = hasEffort ? `${displayModel} · ${effortLong}` : displayModel,
+label = canSwitchAgent && pillModelRaw && displayAgentName ? `${displayAgentName} · ${baseLabel}` : baseLabel;
 shell.dataset.composerStatus = String(hasStatus);
 if ((modelBtn.getAttribute ? modelBtn.getAttribute("aria-label") : modelBtn.attrs?.["aria-label"]) !== label) modelBtn.setAttribute("aria-label", label);
 modelName.textContent = modelText;
@@ -4724,6 +4981,30 @@ modelEffort.textContent = effortShort;
 if (hasEffort) modelEffort.dataset.effort = effortKey;
 else delete modelEffort.dataset.effort;
 modelBtn.title = label;
+if (staged) modelBtn.dataset.staged = "true";
+else delete modelBtn.dataset.staged;
+if (canSwitchAgent) {
+modelBtn.dataset.botAgentSwitch = "true";
+const nextIconKey = displayAgentKey || agent || "";
+if (lastAgentIconKey !== nextIconKey) {
+lastAgentIconKey = nextIconKey;
+const iconNode = typeof agentIcon === "function" ? agentIcon(nextIconKey, { el, icon: ctx.icon }) : null;
+if (iconNode) {
+modelAgentIcon.hidden = false;
+modelAgentIcon.replaceChildren(iconNode);
+} else {
+modelAgentIcon.hidden = true;
+modelAgentIcon.replaceChildren();
+}
+}
+} else {
+delete modelBtn.dataset.botAgentSwitch;
+if (lastAgentIconKey !== null) {
+lastAgentIconKey = null;
+modelAgentIcon.hidden = true;
+modelAgentIcon.replaceChildren();
+}
+}
 const percent = !entry.model || matchesModel(agent, entry.model.id, status?.model) ? status?.context?.percent : undefined, known = typeof percent === "number" && Number.isFinite(percent);
 contextMeter.hidden = !known;
 if (known) {
@@ -4735,51 +5016,11 @@ setContextRing(contextMeter, usage);
 } else {
 delete contextMeter.dataset.percent;
 }
-const controllable = CANONICAL_AGENTS.has(normScopeAgent(agent));
-const canBotModelFallback = Boolean(
-(exitedBot || isAtRestBot() || isStructuredBot()) &&
-typeof opts.loadBotModels === "function" &&
-typeof opts.onPickBotModel === "function",
-);
-modelBtn.hidden =
-!agent ||
-(!canBotModelFallback &&
-(!capability("composer_models") ||
-(!controllable &&
-!!status &&
-!status.supported &&
-!status.model &&
-!status.model_label &&
-!currentModel)));
+modelBtn.hidden = !canPickModel && !canSwitchAgent;
 modelBtn.disabled =
 !!entry.modelPending ||
+!!entry.agentSwitchPending ||
 state.connection?.phase !== "ready";
-const showAgentSwitch = Boolean(
-supportsStructuredBotActions() && !connUnsupported(entry.agentSwitchUnsupported),
-);
-agentBtn.hidden = !showAgentSwitch;
-if (showAgentSwitch) {
-const aLabel = agentName(agent) || t("Agent");
-if (agentBtnName.textContent !== aLabel) agentBtnName.textContent = aLabel;
-const aAria = `${t("Switch agent")}: ${aLabel}`;
-if (agentBtn.title !== aAria) {
-agentBtn.setAttribute("aria-label", aAria);
-agentBtn.title = aAria;
-}
-const nextIconKey = agent || "";
-if (lastAgentIconKey !== nextIconKey) {
-lastAgentIconKey = nextIconKey;
-const iconNode = typeof agentIcon === "function" ? agentIcon(agent, { el, icon: ctx.icon }) : null;
-if (iconNode) {
-agentBtnIcon.hidden = false;
-agentBtnIcon.replaceChildren(iconNode);
-} else {
-agentBtnIcon.hidden = true;
-agentBtnIcon.replaceChildren();
-}
-}
-agentBtn.disabled = Boolean(entry.agentSwitchPending) || state.connection?.phase !== "ready";
-}
 syncStagedSwitchBadge();
 const text = liveQuestion ? t("Answer the current question above") : agent
 ? t("Message {0}", agentName(agent))
@@ -5873,6 +6114,7 @@ if (cleared) pinLatestSoon();
 input.disabled = !!liveQuestion;
 modelBtn.disabled =
 !!entry.modelPending ||
+!!entry.agentSwitchPending ||
 state.connection?.phase !== "ready";
 const nextAccept = capability("file_attachments") ? "" : "image/*";
 if (photoPicker.accept !== nextAccept) photoPicker.accept = nextAccept;
@@ -6194,7 +6436,7 @@ triggerStop(e);
 composer.addEventListener("submit", (e) => {
 e.preventDefault();
 if (!suggestions.hidden) {
-if (picker?.kind === "models" || picker?.kind === "agents") return;
+if (isSheetPicker(picker)) return;
 closeSuggestions();
 }
 dispatchPrompt({
@@ -6381,7 +6623,7 @@ const onDocKeyDown = (e) => {
 if (!active() || !isVisible()) return;
 if (e.key === "Escape") {
 if (!suggestions.hidden && !suggestions.dataset.pending) {
-const wasSheet = picker?.kind === "models" || picker?.kind === "agents";
+const wasSheet = isSheetPicker(picker);
 e.preventDefault?.();
 closeSuggestions();
 if (wasSheet) focusInputIfDesktop();

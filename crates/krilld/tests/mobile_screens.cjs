@@ -5016,7 +5016,7 @@ async function mobBotsScreensRegressions(){
   await f6.flush();
   const formBefore=f6.find('.bot-first-chat-form');
   const inputBefore=formBefore.querySelector('textarea');
-  const btnBefore=formBefore.querySelector('button');
+  const btnBefore=formBefore.querySelector('.bot-first-chat-send');
   inputBefore.value='Hello bot';
   const sendP=btnBefore.action();
   assert.equal(f6.find('.bot-first-chat-form'),formBefore,'MOB-6: chatStarting updates form in place without DOM teardown');
@@ -8144,7 +8144,7 @@ async function orcaParityMobileBotsAuditRegressions(){
  }
  console.log('PASS orcaParityMobileBotsAuditRegressions: Group Chat overhaul, Empty Bot composer, #connection-banner on subpages, More Search, no duplicate drawer back, hoisted MkKeyboard & lightbox pinch guard');
 }
-async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();await imageViewerRegressions();await wave2bRegressions();await structuredBotsV0520Regressions();await webPushV0521Regressions();await orcaParityMobileBotsAuditRegressions();await v0527BenchMobileScreensRegressions();await v0522MobileSweepRegressions();await v0523MobileUxAnd8ProviderRegressions();await v0525AuditAndUxFixesRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
+async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();await imageViewerRegressions();await wave2bRegressions();await structuredBotsV0520Regressions();await webPushV0521Regressions();await orcaParityMobileBotsAuditRegressions();await v0527BenchMobileScreensRegressions();await v0528PipitoGuardAndUnifiedPillRegressions();await v0522MobileSweepRegressions();await v0523MobileUxAnd8ProviderRegressions();await v0525AuditAndUxFixesRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
 async function v0525AuditAndUxFixesRegressions(){
  // 1) Part B #1 (P0): onBotItemUpdated persists via M.localDb without ReferenceError: saveWorkspaceToLocalDb is not defined
  {
@@ -8393,5 +8393,212 @@ async function v0527BenchMobileScreensRegressions(){
   assert(streamOptsSeen.includes(true),'bots.js passes streaming:true to renderRichText for in_progress group messages');
   bf.abort.abort();
   console.log('PASS v0.5.27 Bot Item #57 mobile screens regressions: details diff per-line cap (<20ms), workspaces multi-repo resilience & degraded badges, bots streaming guard');
+}
+async function v0528PipitoGuardAndUnifiedPillRegressions(){
+ // 1. Pipito mic visibility guard in app.js (capabilities.voice_available, reactive flips, active recording protection, multi-host isolation, legacy voice.status fallback + TTL + reconnect/visibilitychange, runtime "Pipito is not running" auto-hide)
+ {
+  const appSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/app.js'),'utf8');
+  const lines=appSrc.split('\n');
+  const voiceSlice=lines.slice(lines.findIndex(l=>l.includes('const voiceEncodeWav=')),lines.findIndex(l=>l.includes('M.voice='))+1).join('\n');
+  const f=fixture('home',{});
+  const E=f.ctx.el('div').constructor;
+  let nowMs=100000;
+  class FakeDate extends Date{static now(){return nowMs;}}
+  const errorToasts=[];
+  const makeVoiceSandbox=()=>{
+   const gumPending=[];
+   const box=vm.createContext({
+    M:{},el:(t,tx,c)=>new E(t,tx,c),t:s=>s,
+    button:(l,a,c)=>{const b=new E('button',l,c);b.action=a;return b;},
+    error:e=>errorToasts.push(e),
+    document:{body:new E('body'),getElementById:()=>null},
+    navigator:{vibrate:()=>{},mediaDevices:{getUserMedia:()=>new Promise(r=>gumPending.push(r))}},
+    AudioContext:class{
+     constructor(){this.sampleRate=16000;this.state='running';this.destination={};}
+     createMediaStreamSource(){return {connect(){},disconnect(){}};}
+     createScriptProcessor(){const p={connect(){},disconnect(){},onaudioprocess:null};return p;}
+     suspend(){this.state='suspended';return Promise.resolve();}
+     resume(){this.state='running';return Promise.resolve();}
+     close(){this.state='closed';return Promise.resolve();}
+    },
+    isSecureContext:true,Float32Array,ArrayBuffer,DataView,Uint8Array,
+    btoa:s=>Buffer.from(s,'binary').toString('base64'),
+    setInterval:()=>1,clearInterval:()=>{},setTimeout:()=>1,clearTimeout:()=>{},
+    Date:FakeDate,Math,Promise,Error,Event,
+   });
+   vm.runInContext(voiceSlice,box);
+   return {box,gumPending};
+  };
+
+  // (a) capabilities.voice_available === false -> hidden, true -> visible, dynamic flip false -> true -> false, active recording stays visible until idle
+  {
+   const {box,gumPending}=makeVoiceSandbox();
+   const rpcCalls=[];
+   const rpc=async req=>{rpcCalls.push(req);return {ok:true};};
+   const snapFalse={capabilities:{voice_available:false}};
+   const snapTrue={capabilities:{voice_available:true}};
+   const stateObj={snapshot:snapFalse,connection:{phase:'ready',generation:1},cached:false};
+   const ta=new E('textarea'),host=new E('div');
+   const ctl1=box.M.voice.attach(ta,host,{ctx:{state:stateObj,rpc,t:s=>s,activeHostId:()=>'h1'},targetKind:'session',targetId:'1'});
+   const ctl2=box.M.voice.attach(ta,host,{ctx:{state:stateObj,rpc,t:s=>s,activeHostId:()=>'h1'},targetKind:'bot_chat',targetId:'b1'});
+   assert.equal(ctl1.el.hidden,true,'voice_available=false hides mic by default');
+   assert.equal(ctl2.el.hidden,true,'all mounted voice controls hidden when voice_available=false');
+   assert(!rpcCalls.some(c=>c.action==='voice.status'),'authoritative voice_available boolean does not send redundant voice.status probe');
+
+   // Dynamic flip false -> true
+   stateObj.snapshot=snapTrue;
+   box.M.voice.syncSnapshot('h1',snapTrue,{ready:true,cached:false,connGen:1,rpc});
+   assert.equal(ctl1.el.hidden,false,'dynamic flip false->true shows ctl1 immediately');
+   assert.equal(ctl2.el.hidden,false,'dynamic flip false->true shows ctl2 immediately');
+
+   // Active recording stays visible when snapshot flips true -> false, then hides immediately once stopped
+   const startP=ctl1.el.children[0].action();
+   gumPending.shift()({getTracks:()=>[{stop(){}}]});
+   await startP;
+   const snapFalse2={capabilities:{voice_available:false}};
+   stateObj.snapshot=snapFalse2;
+   box.M.voice.syncSnapshot('h1',snapFalse2,{ready:true,cached:false,connGen:1,rpc});
+   assert.equal(ctl1.el.hidden,false,'active recording keeps its own mic control visible until stopped');
+   assert.equal(ctl2.el.hidden,true,'idle sibling control hides immediately when voice_available flips false');
+   await ctl1.stop(true);
+   assert.equal(ctl1.el.hidden,true,'previously recording control hides immediately once cancelled/idle');
+
+   // Cached offline snapshot (even with voice_available:true) never shows mic until live snapshot
+   const snapCachedTrue={capabilities:{voice_available:true}};
+   stateObj.snapshot=snapCachedTrue;stateObj.cached=true;
+   box.M.voice.syncSnapshot('h1',snapCachedTrue,{ready:false,cached:true,connGen:1,rpc});
+   assert.equal(ctl1.el.hidden,true,'cached offline snapshot keeps mic hidden');
+
+   // Multi-host isolation: host-on visible while host-off hidden simultaneously
+   const snapOn={capabilities:{voice_available:true}},snapOff={capabilities:{voice_available:false}};
+   const conns=[
+    {id:'h-on',connection:{phase:'ready'},cached:false,snapshot:snapOn},
+    {id:'h-off',connection:{phase:'ready'},cached:false,snapshot:snapOff},
+   ];
+   const ctlOn=box.M.voice.attach(ta,host,{ctx:{rpc,t:s=>s,getConnections:()=>conns},hostId:'h-on'});
+   const ctlOff=box.M.voice.attach(ta,host,{ctx:{rpc,t:s=>s,getConnections:()=>conns},hostId:'h-off'});
+   assert.equal(ctlOn.el.hidden,false,'host with voice_available=true shows mic');
+   assert.equal(ctlOff.el.hidden,true,'host with voice_available=false hides mic independently');
+   ctl1.cleanup();ctl2.cleanup();ctlOn.cleanup();ctlOff.cleanup();
+  }
+
+  // (b) Legacy daemon fallback (omits capabilities.voice_available): default hidden, TTL-cached voice.status probe, silent error hide, reconnect + visibilitychange re-probe
+  {
+   const {box}=makeVoiceSandbox();
+   let statusReply={available:true,status:'ready'},statusShouldFail=false,statusCalls=0;
+   const rpc=async req=>{
+    if(req.action==='voice.status'){
+     statusCalls++;
+     if(statusShouldFail)throw new Error('RPC failed');
+     return statusReply;
+    }
+    return {ok:true};
+   };
+   const legacySnap={capabilities:{chat_tail:true}};
+   const stateObj={snapshot:legacySnap,connection:{phase:'ready',generation:1},cached:false};
+   const ta=new E('textarea'),host=new E('div');
+   const tick=async()=>{for(let i=0;i<6;i++)await Promise.resolve();};
+   const ctlA=box.M.voice.attach(ta,host,{ctx:{state:stateObj,rpc,t:s=>s,activeHostId:()=>'legacy-1'},targetKind:'session',targetId:'1'});
+   const ctlB=box.M.voice.attach(ta,host,{ctx:{state:stateObj,rpc,t:s=>s,activeHostId:()=>'legacy-1'},targetKind:'bot_chat',targetId:'2'});
+   assert.equal(ctlA.el.hidden,true,'legacy daemon defaults to hidden before voice.status resolves');
+   await tick();
+   assert.equal(statusCalls,1,'legacy voice.status probe deduplicates across mounted controls on same host');
+   assert.equal(ctlA.el.hidden,false,'legacy daemon shows mic once voice.status returns available:true');
+   assert.equal(ctlB.el.hidden,false,'all mounted controls on legacy host show once confirmed');
+
+   // Within 15s TTL: attaching another control does NOT spam voice.status
+   nowMs+=5000;
+   const ctlC=box.M.voice.attach(ta,host,{ctx:{state:stateObj,rpc,t:s=>s,activeHostId:()=>'legacy-1'}});
+   await tick();
+   assert.equal(statusCalls,1,'within 15s TTL no duplicate voice.status probe');
+   assert.equal(ctlC.el.hidden,false,'new control inherits cached availability');
+
+   // visibilitychange (onVisible) re-probes and hides silently when Pipito stopped
+   statusReply={available:false,status:'not_running'};
+   box.M.voice.onVisible();
+   await tick();
+   assert.equal(statusCalls,2,'visibilitychange re-probes legacy host');
+   assert.equal(ctlA.el.hidden,true,'legacy mic hides when voice.status returns not_running');
+
+   // Reconnect (connGen bump) re-probes; RPC error hides silently with ZERO error toast
+   statusShouldFail=true;
+   stateObj.connection={phase:'ready',generation:2};
+   box.M.voice.syncSnapshot('legacy-1',legacySnap,{ready:true,cached:false,connGen:2,rpc});
+   await tick();
+   assert.equal(statusCalls,3,'reconnect re-probes legacy host');
+   assert.equal(ctlA.el.hidden,true,'probe error keeps mic hidden');
+   assert.equal(errorToasts.length,0,'legacy probe failure never shows error toast');
+
+   // Reconnect succeeds with { status: 'ready' } (without available field) -> shows mic
+   statusShouldFail=false;statusReply={status:'ready'};
+   stateObj.connection={phase:'ready',generation:3};
+   box.M.voice.syncSnapshot('legacy-1',legacySnap,{ready:true,cached:false,connGen:3,rpc});
+   await tick();
+   assert.equal(ctlA.el.hidden,false,'status===ready also confirms availability');
+   ctlA.cleanup();ctlB.cleanup();ctlC.cleanup();
+  }
+
+  // (c) Runtime recording failure ("Pipito is not running") immediately flips cached voiceAvailable = false and hides mic
+  {
+   const {box,gumPending}=makeVoiceSandbox();
+   const snapTrue={capabilities:{voice_available:true}};
+   const stateObj={snapshot:snapTrue,connection:{phase:'ready',generation:1},cached:false};
+   const rpc=async req=>{
+    if(req.action==='voice.stream_start')return {stream_id:'s-down'};
+    if(req.action==='voice.stream_finish'||req.action==='voice.transcribe')throw new Error('Pipito is not running');
+    return {ok:true};
+   };
+   const ta=new E('textarea'),host=new E('div');
+   const ctl=box.M.voice.attach(ta,host,{ctx:{state:stateObj,rpc,t:s=>s,activeHostId:()=>'h-run'},targetKind:'session',targetId:'7'});
+   assert.equal(ctl.el.hidden,false,'mic starts visible when snapshot says voice_available=true');
+   const startP=ctl.el.children[0].action();
+   gumPending.shift()({getTracks:()=>[{stop(){}}]});
+   await startP;
+   await assert.rejects(()=>ctl.stop(false),/Pipito is not running/);
+   assert.equal(ctl.el.hidden,true,'runtime "Pipito is not running" error immediately hides mic');
+   assert.equal(box.M.voice.isAvailable('h-run'),false,'cached voiceAvailable flipped to false');
+   // Same stale snapshot keeps mic hidden; fresh snapshot with voice_available:true re-enables it
+   box.M.voice.syncSnapshot('h-run',snapTrue,{ready:true,cached:false,connGen:1,rpc});
+   assert.equal(ctl.el.hidden,true,'stale snapshot from before failure stays overridden as hidden');
+   const snapRecovered={capabilities:{voice_available:true}};
+   stateObj.snapshot=snapRecovered;
+   box.M.voice.syncSnapshot('h-run',snapRecovered,{ready:true,cached:false,connGen:1,rpc});
+   assert.equal(ctl.el.hidden,false,'new snapshot with voice_available=true restores mic');
+   ctl.cleanup();
+  }
+  f.abort.abort();
+ }
+
+ // 2. bots.js empty/first-chat composer merges modelChip + agentChip into ONE unified pill opening openEditAgentSheet
+ {
+  const bObj={id:'b-first',name:'First Bot',agent_id:'claude',model:'claude-sonnet-4-6',effort:'high',paused:false};
+  const bf=fixture('bots',{
+   route:{botId:'b-first'},
+   state:{connection:{phase:'ready'},snapshot:{capabilities:{bots:true,bots_bundle:true,voice_available:false}}},
+   rpc:async req=>{
+    if(req.action==='bots.workspace')return {bot:bObj,bots:[bObj],items:[],statuses:[],suggestions:[],requests:[],sessions:[],etag:'ef1'};
+    if(req.action==='bots.models')return {models:[{id:'claude-sonnet-4-6',label:'Sonnet 4.6',efforts:['low','medium','high']}]};
+    return {};
+   },
+  });
+  await bf.flush();
+  const emptyForm=bf.find('.bot-first-chat-form');
+  assert(emptyForm,'first-chat composer renders');
+  const leading=emptyForm.querySelector('.composer-leading');
+  const pills=leading.children.filter(c=>String(c.className||'').includes('bot-first-chat-pill'));
+  assert.equal(pills.length,1,'bots.js first-chat composer renders ONLY 1 unified pill');
+  assert(!emptyForm.querySelector('.composer-agent-pill'),'bots.js first-chat composer omits separate composer-agent-pill');
+  const unified=pills[0];
+  assert(unified.querySelector('.composer-pill-agent-icon'),'first-chat unified pill includes provider icon');
+  assert(unified.querySelector('.composer-model-name')?.textContent?.includes('Sonnet 4.6'),'first-chat unified pill displays model name');
+  assert.equal(unified.querySelector('.composer-model-effort')?.textContent,'High','first-chat unified pill displays compact effort');
+  const sheetsBefore=bf.sheets.length;
+  unified.action();
+  await bf.flush();
+  assert(bf.sheets.length>sheetsBefore,'tapping first-chat unified pill opens edit agent/model sheet');
+  bf.abort.abort();
+ }
+
+ console.log('PASS v0.5.28 Bot Item #58 mobile screens regressions: Pipito mic-hide guard (voice_available, reactive flips, active rec, multi-host, legacy voice.status TTL/reconnect/visibility, runtime auto-hide) + bots.js single unified first-chat pill');
 }
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};
