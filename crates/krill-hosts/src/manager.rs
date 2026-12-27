@@ -1646,19 +1646,18 @@ exec /usr/bin/perl -MIO::Socket::UNIX -e '$s = IO::Socket::UNIX->new(Local => $A
         fs::write(
             &script,
             r#"#!/bin/sh
-is_master=0
 last=""
 for a in "$@"; do
-  if [ "$a" = "ControlMaster=yes" ]; then is_master=1; fi
   last="$a"
 done
 case "$last" in
   *--probe)
     printf 'krill-os=windows\nkrill-arch=x86_64\nkrill-version=0.5.28\nkrill-bridge=ok\n'
-    if [ "$is_master" = "1" ]; then
-      exec cat >/dev/null
-    fi
-    exit 0
+    # Match real `krill __bridge --probe`: block until stdin EOF.
+    # `bridge::probe()` passes Stdio::null() (exits immediately), while
+    # `Relay::start()` keeps Stdio::piped() open even when `control_path()`
+    # omits `ControlMaster=yes` under long `TMPDIR` paths (SUN_PATH_MAX).
+    exec cat >/dev/null
     ;;
   *)
     exit 1
@@ -1683,6 +1682,8 @@ esac
             .unwrap();
         manager.ensure_tunnel_socket("win-pc").unwrap();
         assert_eq!(manager.remote_os("win-pc").as_deref(), Some("windows"));
+        // Give the fake keepalive child time to exit if it failed to stay open on stdin.
+        std::thread::sleep(Duration::from_millis(25));
         manager.record_ipc_outcome("win-pc", true, None);
         let pid = manager.tunnel_pid("win-pc").unwrap();
         let epoch_before = target.transport_epoch();
@@ -1716,7 +1717,7 @@ esac
 
     #[test]
     fn retiring_live_tunnel_does_not_block_disconnect_or_reconnect() {
-        let dir = std::env::temp_dir().join(format!("m131-nonblock-drop-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("m131-nbd-{}", std::process::id()));
         fs::remove_dir_all(&dir).ok();
         fs::create_dir_all(&dir).unwrap();
         let script = dir.join("ssh");
