@@ -8788,5 +8788,196 @@ async function v0528PipitoGuardAndUnifiedPillRegressions(){
 
   console.log(`PASS v0.5.29 Bot Item #59 mobile screens regressions: ko i18n, Settings Auto-translate thinking switch + ui.prefs_set sync + legacy silent fallback, M.uiPrefs snapshot sync, embedded gzip ${totalGz}/479232 bytes`);
  }
+ await s60MobileStabilityRegressions();
+}
+async function s60MobileStabilityRegressions(){
+ const appSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/app.js'),'utf8');
+ const botsSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/screens/bots.js'),'utf8');
+
+ // 1. P0-4 (app.js:194,219): .screen[data-fallback] replaces buggy .empty check so Bot Detail / Chat with .empty never re-renders on snapshot pushes!
+ {
+  assert(appSrc.includes('sec.dataset.fallback=1;'),'P0-4: app.js:194 stamps fallback placeholder .screen with data-fallback');
+  assert(appSrc.includes("root.querySelector('.screen[data-fallback]')"),'P0-4: app.js:219 checks .screen[data-fallback]');
+  const snapStart=appSrc.indexOf(' function snapshot(data,draw=true){');
+  const snapEnd=appSrc.indexOf('\n function showConnection(',snapStart);
+  assert(snapStart>0&&snapEnd>snapStart,'located snapshot() in app.js');
+  const snapFn=appSrc.slice(snapStart,snapEnd);
+  let renders=0,updates=0,hasScreen=true,hasFallback=false,hasEmpty=true;
+  const sb={
+   endpoint:{describeHost(){}},
+   group(){},
+   state:{connection:{phase:'ready',generation:1}},
+   M:{},
+   activeView:{id:'h1'},
+   transport:null,
+   syncTabBar(){},
+   pendingRecent:null,
+   deepLink:null,
+   root:{
+    querySelector(sel){
+     if(sel==='.screen')return hasScreen?{}:null;
+     if(sel==='.screen[data-fallback]')return hasFallback?{}:null;
+     if(sel==='.empty')return hasEmpty?{}:null;
+     return null;
+    },
+   },
+   render(){renders++;},
+   update(){updates++;},
+   error(e){throw e;},
+  };
+  vm.createContext(sb);
+  vm.runInContext(snapFn+'\nglobalThis.runSnapshot=snapshot;',sb);
+  // Real Bot Detail screen containing <p class="empty"> (NO data-fallback): snapshot push calls update(), NEVER render()!
+  sb.runSnapshot({host:{display_name:'Mac'},sessions:[]},true);
+  assert.equal(renders,0,'P0-4: bot-detail containing .empty must NOT trigger full render() on snapshot push');
+  assert.equal(updates,1,'P0-4: bot-detail receives in-place update() on snapshot push');
+  // Fallback placeholder screen (data-fallback="1"): snapshot push triggers render()!
+  hasFallback=true;
+  sb.runSnapshot({host:{display_name:'Mac'},sessions:[]},true);
+  assert.equal(renders,1,'P0-4: fallback placeholder with data-fallback triggers render() on snapshot arrival');
+ }
+
+ // 2. P0-5 (app.js:270-272): selectHost missing pool entry throws clean Error; getConnections handles null endpoint/credentials without TypeError.
+ {
+  const shLine=appSrc.split('\n').find(l=>l.includes('function selectHost('));
+  const shLine2=appSrc.split('\n')[appSrc.split('\n').indexOf(shLine)+1];
+  const gcLine=appSrc.split('\n').find(l=>l.includes('function getConnections('));
+  assert(shLine&&gcLine,'located selectHost and getConnections in app.js');
+  const sb={
+   endpoint:{profiles:()=>[{id:'h-gone',name:'Mac',active:true}]},
+   pool:{sync(){},get:()=>undefined,owns:()=>false},
+   transport:{},
+   state:{preferences:{},connection:{phase:'idle',message:'Not connected'}},
+   M:{recentSession:{list:id=>id?[{id:1}]:[]}},
+   landing:false,
+   Error,JSON,
+  };
+  vm.createContext(sb);
+  vm.runInContext(shLine+'\n'+shLine2+'\n'+gcLine+'\nglobalThis.sh=selectHost;globalThis.gc=getConnections;',sb);
+  assert.throws(()=>sb.sh('h-gone'),/Desktop is no longer saved\./,'P0-5: selectHost throws clean Error when pool.get returns undefined');
+  // getConnections when entry exists with credentials: null OR endpoint: null
+  sb.pool.get=()=>({id:'h-gone',endpoint:{credentials:null},connection:{phase:'idle',message:'Not connected'}});
+  let conns=sb.gc();
+  assert.deepEqual(conns[0].recent,[],'P0-5: getConnections handles null credentials without TypeError');
+  sb.pool.get=()=>({id:'h-gone',endpoint:null,connection:{phase:'idle',message:'Not connected'}});
+  conns=sb.gc();
+  assert.deepEqual(conns[0].recent,[],'P0-5: getConnections handles null endpoint without TypeError');
+ }
+
+ // 3. P1-3 (bots.js:718-765): savePrefetchedChatToDb never detaches mounted chatCache entry, marks _clipped, truncated:1, and lastSuccess.
+ {
+  const fnStart=botsSrc.indexOf('function savePrefetchedChatToDb(');
+  const fnEnd=botsSrc.indexOf('function scheduleBotsPrefetch(',fnStart);
+  const store=new Map();
+  const dbBox={
+   M:{localDb:{get:(_h,_s,_k,id)=>store.get(id)||null,set:(_h,_s,_k,id,v)=>store.set(id,v)}},
+   Array,Set,Map,Date,Number,JSON,
+  };
+  vm.createContext(dbBox);
+  vm.runInContext(botsSrc.slice(fnStart,fnEnd)+'\nglobalThis.save=savePrefetchedChatToDb;',dbBox);
+  const bucket={hostId:'h1',scope:'sc1',persistable:true};
+  const mountedEntry={offset:0,items:[],loaded:false,mounts:1,sending:true,attachments:['pic.png'],queuedPrompts:['q1']};
+  const chatCache=new Map([[77,mountedEntry]]);
+  const ctx={getConnections:()=>[{id:'h1',active:true}],state:{chatCache}};
+  const many=Array.from({length:45},(_,i)=>({id:`100:${i}`,kind:'assistant',text:i===44?'x'.repeat(13000):`msg ${i}`}));
+  dbBox.save(ctx,bucket,77,{bound:true,generation:'g1',page_start:100,next_offset:500,items:many},0);
+  assert.equal(chatCache.get(77),mountedEntry,'P1-3: prefetch must NEVER replace a currently mounted chatCache entry');
+  assert.equal(chatCache.get(77).sending,true,'P1-3: mounted entry sending flag preserved');
+  assert.deepEqual(chatCache.get(77).queuedPrompts,['q1'],'P1-3: mounted entry queuedPrompts preserved');
+  const saved=store.get('77');
+  assert.equal(saved.items.length,40,'P1-3: tail sliced to 40 items');
+  assert.equal(saved.items[0]._clipped,true,'P1-3: tail[0] marked _clipped when sliced from same page');
+  assert.equal(saved.truncated,1,'P1-3: >12KB item marks truncated:1 in localDb');
+  assert(typeof saved.lastSuccess==='number'&&saved.lastSuccess>0,'P1-3: persists lastSuccess in localDb');
+  assert.equal(saved.items[39].text.length,12000,'P1-3: >12KB text sliced to 12000 in localDb');
+  // Unmounted session gets seeded into chatCache with lastSuccess & truncated:1
+  dbBox.save(ctx,bucket,78,{bound:true,generation:'g1',page_start:100,next_offset:500,items:many},0);
+  const seeded=chatCache.get(78);
+  assert(seeded&&seeded.truncated===1&&seeded.lastSuccess>0&&seeded.items[0]._clipped===true,'P1-3: unmounted prefetch seeds chatCache with _clipped, truncated:1, and lastSuccess');
+ }
+
+ // 4. P1-3 (bots.js): Snapshot update + 300ms load(false) start/finish invokes chatHandle.update() ONCE (eliminating 3x cascade).
+ {
+  let chatUpdates=0,wsCalls=0;
+  const botObj={id:'b-cas',name:'Cascade Bot',emoji:'🤖',agent_id:'claude',model:'sonnet',paused:false};
+  const sessObj={session_id:901,bot_id:'b-cas',live:true,working:false,kind:'home',label:'Home'};
+  const snap={capabilities:{bots:true,bots_bundle:true},bots:{count:1,needs_you:0,pending_access:0,live_sessions:1,rev:1},sessions:[{id:901,agent:'claude',state:'Done',exited:false}]};
+  const f=fixture('bots',{
+   route:{botId:'b-cas'},
+   state:{connection:{phase:'ready',generation:1},snapshot:snap,sessions:new Map([[901,{id:901,agent:'claude',state:'Done',exited:false}]]),chatCache:new Map()},
+   rpc:async req=>{
+    if(req.action==='bots.workspace'){
+     wsCalls++;
+     return {bot:botObj,bots:[botObj],items:[],statuses:[],suggestions:[],requests:[],sessions:[sessObj],etag:`e-${wsCalls}`};
+    }
+    return {};
+   },
+  });
+  f.M.chat={mount:(node)=>{node.append(f.ctx.el('div','chat','chat-view'));return {update(){chatUpdates++;},setVisible(){},setQuestion(){},setBotItems(){},unmount(){}};}};
+  await f.flush();
+  chatUpdates=0;
+  // Simulate snapshot push bumping bots.rev -> view.update() -> schedules 300ms load(false) (loading=true;draw() + loading=false;draw())
+  snap.bots.rev=2;
+  f.view.update();
+  const refreshTimer=[...f.timers.entries()].find(([,t])=>t.ms===300);
+  assert(refreshTimer,'P1-3 setup: snapshot change scheduled 300ms load(false)');
+  f.timers.delete(refreshTimer[0]);
+  refreshTimer[1].fn();
+  await f.flush();
+  assert(wsCalls>=2,'P1-3 setup: background load(false) completed');
+  assert.equal(chatUpdates,1,'P1-3: snapshot + load(false) start/finish triggers chatHandle.update() ONCE (no 3x cascade)');
+  f.abort.abort();
+ }
+
+ // 5. P1-4 (bots.js:7348): loadMoreItems guards against double-tap concurrency and discards stale pages on filter toggle!
+ {
+  const botObj={id:'b-pg',name:'Page Bot',emoji:'🤖',agent_id:'claude',paused:false};
+  let itemsCalls=[],resolveMore=null;
+  const f=fixture('bots',{
+   route:{botId:'b-pg'},
+   state:{connection:{phase:'ready',generation:1},snapshot:{capabilities:{bots:true,bots_bundle:true},sessions:[]},sessions:new Map(),chatCache:new Map()},
+   rpc:async req=>{
+    if(req.action==='bots.workspace'){
+     return req.include_closed
+      ?{bot:botObj,bots:[botObj],items:[{uid:'closed-1',owner_bot_id:'b-pg',title:'Closed item',status:'done'}],items_next_cursor:'cur-closed-2',statuses:[],suggestions:[],requests:[],sessions:[],etag:'e-closed'}
+      :{bot:botObj,bots:[botObj],items:[{uid:'open-1',owner_bot_id:'b-pg',title:'Open item',status:'needs_you'}],items_next_cursor:'cur-open-2',statuses:[],suggestions:[],requests:[],sessions:[],etag:'e-open'};
+    }
+    if(req.action==='bots.items'){
+     itemsCalls.push(req);
+     return new Promise(r=>{resolveMore=r;});
+    }
+    return {};
+   },
+  });
+  await f.flush();
+  // Open Bot Panel sheet -> Work/Items tab
+  await f.find('.bot-panel-btn').action();
+  const pBody=f.ctx.el('div');
+  f.sheets.at(-1)[3](pBody,new AbortController().signal);
+  const moreBtn=pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Load more');
+  assert(moreBtn,'P1-4 setup: Load more button rendered');
+  // Double-tap Load more -> only ONE RPC dispatched & button disabled while in flight
+  const p1=moreBtn.action();
+  const p2=moreBtn.action();
+  await f.flush();
+  assert.equal(itemsCalls.length,1,'P1-4: double-tap Load more dispatches only 1 bots.items RPC');
+  assert.equal(moreBtn.disabled,true,'P1-4: Load more button disabled while request is in flight');
+  // Toggle Include closed filter while loadMoreItems is still in flight!
+  const closedBtn=pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Include closed');
+  assert(closedBtn,'P1-4 setup: Include closed filter button present');
+  await closedBtn.action();
+  await f.flush();
+  assert(pBody.textContent.includes('Closed item'),'P1-4: filter toggle loaded closed items');
+  // Now resolve the stale open-filter loadMoreItems response!
+  resolveMore({items:[{uid:'stale-open-2',owner_bot_id:'b-pg',title:'Stale open page 2',status:'needs_you'}],next_cursor:null});
+  await Promise.all([p1,p2]);
+  await f.flush();
+  assert(!pBody.textContent.includes('Stale open page 2'),'P1-4: stale loadMoreItems response discarded after filter change');
+  assert(pBody.textContent.includes('Closed item'),'P1-4: current filter items retained');
+  assert(pBody.descendants().some(n=>n.tagName==='BUTTON'&&n.textContent==='Load more'),'P1-4: current filter itemsCursor preserved (not clobbered to null by stale page)');
+  f.abort.abort();
+ }
+
+ console.log('PASS s60MobileStabilityRegressions: P0-4 data-fallback, P0-5 app.js guards, P1-3 prefetch !cur.mounts/_clipped/truncated/lastSuccess & no 3x chatHandle.update(), P1-4 loadMoreItems concurrency & filter race');
 }
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};

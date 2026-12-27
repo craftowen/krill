@@ -4674,5 +4674,57 @@ async function testEmptyWorkspaceGroupAndSplitClosePromotion() {
     f.view.cleanup();
     console.log("PASS v0.5.25 session regressions: readCommands no-write, sheetSignal, Term label, no raw Unknown");
   }
+
+  // P0-5: Guarded null derefs in session.js (onAnswerQuestion with null handle, pendingSession with header lacking h1)
+  {
+    let capturedChatOpts = null;
+    const f = fixture(
+      [{ id: 7, title: "Main", cwd: "/repo", state: "Working", agent: "claude", exited: false }],
+      { capabilities: { chat_tail: true } },
+      false,
+    );
+    f.view.cleanup();
+    f.sandbox.KrillMobile.chat = {
+      mount(_node, opts) {
+        capturedChatOpts = opts;
+        return {
+          setVisible() {},
+          setQuestion() {},
+          update() {},
+          unmount() {},
+        };
+      },
+    };
+    const chatKey = f.ctx.sessionKey?.(7) ?? 7;
+    const chatView = f.sandbox.KrillMobile.screens.session(f.ctx.el("div"), {
+      ...f.ctx,
+      state: { ...f.state, preferences: { sessionViewModes: { [chatKey]: "chat" } } },
+    });
+    assert(capturedChatOpts, "P0-5: chat mounted in chat mode without attached terminal handle");
+    assert.doesNotThrow(
+      () => capturedChatOpts.onAnswerQuestion("tok-1", [0]),
+      "P0-5: onAnswerQuestion with null handle must not throw TypeError",
+    );
+    chatView?.cleanup?.();
+
+    // pendingSession with header missing <h1> must not throw TypeError
+    const fPend = fixture(
+      [{ id: 7, title: "Main", cwd: "/repo", state: "Working", agent: "claude", exited: false }],
+      { capabilities: { chat_tail: true } },
+      false,
+    );
+    const bareHeader = fPend.ctx.el("header");
+    assert.doesNotThrow(() => {
+      const pendView = fPend.sandbox.KrillMobile.screens.session(fPend.ctx.el("div"), {
+        ...fPend.ctx,
+        route: { groupKey: "g", sessionId: "new" },
+        creating: () => ({ group: fPend.state.groups.get("g"), viewMode: "chat" }),
+        header: () => bareHeader,
+      });
+      pendView?.cleanup?.();
+    }, "P0-5: pendingSession tolerates header without h1 without throwing TypeError");
+    fPend.view.cleanup();
+    console.log("PASS P0-5 session.js null-deref guards: onAnswerQuestion with null handle & pendingSession header h1");
+  }
 }
 module.exports = { fixture, main };

@@ -1970,8 +1970,8 @@ if (Number.isSafeInteger(data.rev)) {
 if (data.rev < rev) return last;
 rev = data.rev;
 }
-if ((data.unchanged || push) && last && data.etag === last.etag)
-return last;
+if (data.unchanged) return last;
+if (push && last && data.etag === last.etag) return last;
 for (const s of data.sessions || [])
 if (!Number.isSafeInteger(s.id) || s.id <= 0)
 throw Error("Unsupported session ID. Update the desktop.");

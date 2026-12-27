@@ -1603,6 +1603,9 @@ entry.agent = snap.agent || "";
 entry.bound = Boolean(snap.bound);
 entry.initialized = Boolean(snap.bound);
 entry.loaded = true;
+const ts = snap.lastSuccess || snap.at;
+if (typeof ts === "number" && ts > 0) entry.lastSuccess = ts;
+if (snap.truncated) entry.truncated = 1;
 if (typeof snap.clearedAtMs === "number") entry.clearedAtMs = snap.clearedAtMs;
 if (Array.isArray(snap.botNotes)) {
 entry.botNotes = snap.botNotes;
@@ -1624,13 +1627,16 @@ if (!persistDbDirty) return;
 persistDbDirty = false;
 const sc = resolveChatDbScope();
 if (!sc || !M.localDb || !entry.bound || !entry.loaded) return;
-const tail = entry.items.slice(-40).map((it) => {
+let trunc = 0;
+const prev = entry.items.at(-41);
+const tail = entry.items.slice(-40).map((it, i) => {
 const copy = { ...it };
 delete copy._retainedBytes;
-if (typeof copy.text === "string" && copy.text.length > 12000) copy.text = copy.text.slice(0, 12000);
-if (typeof copy.translated_text === "string" && copy.translated_text.length > 12000) copy.translated_text = copy.translated_text.slice(0, 12000);
+for (const k of ["text", "translated_text"]) if (typeof copy[k] === "string" && copy[k].length > 12000) { copy[k] = copy[k].slice(0, 12000); trunc = 1; }
+if (!i && prev && prev._pageStart === copy._pageStart) copy._clipped = true;
 return copy;
 });
+const now = Date.now();
 M.localDb.set(sc.hostId, sc.scope, "chat", String(sessionId), {
 items: tail,
 offset: entry.offset || 0,
@@ -1640,7 +1646,9 @@ bound: true,
 clearedAtMs: entry.clearedAtMs,
 botNotes: Array.isArray(entry.botNotes) ? entry.botNotes.slice(-20) : [],
 pages: Array.isArray(entry.pages) ? entry.pages.slice(-2) : [],
-at: Date.now(),
+lastSuccess: entry.lastSuccess || now,
+...(trunc ? { truncated: 1 } : {}),
+at: now,
 });
 };
 const persistEntryToLocalDb = (immediate = false) => {
@@ -2041,6 +2049,7 @@ fillPages = 0;
 let resetHistory = !!entry.latestRecovery,
 refreshLatest =
 resetHistory ||
+!!entry.truncated ||
 (!!entry.initialized && Date.now() - lastSuccess > 3000);
 // Only the reader moving up stops following; pins and late layout growth never do.
 let lastTop = 0,
@@ -3209,7 +3218,9 @@ compatibleAgent =
 (!prevAgent || !normAgent || prevAgent === normAgent) &&
 (!entryAgent || !normAgent || entryAgent === normAgent),
 compatibleGroup =
-prevGroup === groupKey || (isCwdGroup(prevGroup) && isCwdGroup(groupKey)),
+prevGroup === groupKey ||
+(isCwdGroup(prevGroup) && isCwdGroup(groupKey)) ||
+(!!botSession && (!prevGroup || !groupKey || prevGroup.startsWith("bot:") !== groupKey.startsWith("bot:"))),
 compatibleMeta =
 (!prevProvider || !provider || prevProvider === provider) &&
 (!prevAccount || !accountId || prevAccount === accountId) &&
@@ -4324,6 +4335,7 @@ typeof snap.working === "boolean" ||
 typeof snap.runtime_fence === "number",
 );
 if (!hasData) return false;
+if (typeof snap.runtime_fence === "number" && typeof entry.botChatState?.runtime_fence === "number" && snap.runtime_fence < entry.botChatState.runtime_fence) return false;
 const prevWorking = Boolean(entry.botChatState?.working);
 if (
 !snap.engine_mode &&
@@ -4376,7 +4388,8 @@ if (force) botStateQueued = true;
 return force ? botStateFlight : botStateFlight.catch(() => {});
 }
 const owner = ctx.transport,
-linkEpoch = state.connection?.generation;
+linkEpoch = state.connection?.generation,
+pg = pushGen;
 const p = Promise.resolve().then(async () => {
 try {
 const res = await ctx.rpc({
@@ -4387,7 +4400,8 @@ session_id: sessionId,
 if (
 !active() ||
 owner !== ctx.transport ||
-linkEpoch !== state.connection?.generation
+linkEpoch !== state.connection?.generation ||
+pg !== pushGen
 )
 return;
 botStateFailures = 0;
@@ -9655,7 +9669,8 @@ return true;
 }
 let subscribed = false,
 subscribedOffset = null,
-subscribedConn = null;
+subscribedConn = null,
+pushGen = 0;
 function pollDelay() {
 return capability("chat_push") && subscribed ? 5000 : 1500;
 }
@@ -9730,9 +9745,24 @@ syncWorkingControls();
 }
 function applyPollPayload(
 res,
-{ start, latest, resetHistory: wasResetHistory, changed, sameTail, fromPush },
+{ start, latest, resetHistory: wasResetHistory, changed, sameTail, fromPush, pg },
 ) {
-if (typeof res.session_state === "string" && res.session_state) {
+const hadItems = entry.items.length,
+wasLoaded = entry.loaded;
+const generationChanged = Boolean(
+!res.bound ||
+(entry.generation &&
+res.generation &&
+entry.generation !== res.generation),
+);
+const keepReading = !following && !generationChanged && hadItems > 0;
+const reset = Boolean(
+generationChanged ||
+(!keepReading && (res.reset || changed || (latest && wasResetHistory))),
+);
+const raced = !fromPush && !reset && pg !== undefined && pg !== pushGen,
+rewound = raced && typeof res.next_offset === "number" && res.next_offset < entry.offset;
+if (!raced && typeof res.session_state === "string" && res.session_state) {
 applyAuthoritativeSessionState(
 res.session_state,
 typeof res.working === "boolean" ? res.working : undefined,
@@ -9753,19 +9783,6 @@ botNotesChanged = true;
 const rItems = res.items || [];
 const metaChanged =
 entry.agent !== (res.agent || "") || entry.bound !== !!res.bound;
-const hadItems = entry.items.length,
-wasLoaded = entry.loaded;
-const generationChanged = Boolean(
-!res.bound ||
-(entry.generation &&
-res.generation &&
-entry.generation !== res.generation),
-);
-const keepReading = !following && !generationChanged && hadItems > 0;
-const reset = Boolean(
-generationChanged ||
-(!keepReading && (res.reset || changed || (latest && wasResetHistory))),
-);
 const anchor =
 (!sameTail && (rItems.length || metaChanged || reset)) || !pollStatus.hidden
 ? readerAnchor()
@@ -9794,15 +9811,28 @@ entry.loaded = true;
 refreshLatest = false;
 resetHistory = false;
 entry.latestRecovery = false;
+if (latest && !rewound) delete entry.truncated;
 const effectiveStart = res.page_start ?? (res.reset ? 0 : start);
 const incoming = normalizeItems(res, effectiveStart),
 before = entry.items.length,
 prevIds = new Set(entry.items.map((item) => item.id));
 let reconciled = false;
 if (incoming.length) {
-if ((latest || (keepReading && res.reset)) && !reset && !sameTail) {
-const incomingIds = new Set(incoming.map((item) => item.id)),
-overlap = entry.items.findIndex((old) => incomingIds.has(old.id));
+if ((latest || (keepReading && res.reset)) && !reset && !sameTail && !rewound) {
+const incomingIds = new Set(incoming.map((item) => item.id));
+let overlap = entry.items.findIndex((old) => incomingIds.has(old.id)), merged = incoming;
+if (overlap < 0 && entry.items.length) {
+const sig = (x) => `${x.kind || ""}\0${x.at ?? ""}\0${x.tool_id || x.tool_name || ""}\0${String(x.text || "").slice(0, 128)}`,
+a = entry.items.map(sig), b = incoming.map(sig),
+tryAt = (oi, ni, n) => {
+if ((n < 2 && !(n === 1 && incoming[ni]?.at != null)) || !a.slice(oi, oi + n).every((v, j) => v === b[ni + j])) return 0;
+overlap = oi;
+merged = incoming.map((x, i) => (i >= ni && i < ni + n ? { ...x, id: entry.items[oi + i - ni].id } : x));
+return 1;
+};
+for (let k = Math.max(0, a.length - b.length); k < a.length && !tryAt(k, 0, a.length - k); k++);
+for (let m = 1; overlap < 0 && m < b.length && !tryAt(0, m, Math.min(a.length, b.length - m)); m++);
+}
 if (overlap < 0 && !following && hadItems > 0) {
 entry.live = {
 items: incoming,
@@ -9813,14 +9843,14 @@ if (firstNew) entry.unreadFromId ||= firstNew.id;
 } else {
 const next =
 overlap >= 0
-? [...entry.items.slice(0, overlap), ...incoming]
-: incoming;
+? [...entry.items.slice(0, overlap), ...merged]
+: merged;
 reconciled =
 next.length !== entry.items.length ||
 next.some((item, i) => !sameItem(entry.items[i], item));
 if (reconciled) entry.items = next;
 }
-} else if (!sameTail) {
+} else if (!sameTail && !rewound) {
 const byId = new Map(entry.items.map((item, i) => [item.id, i]));
 for (const item of incoming) {
 const at = byId.get(item.id);
@@ -9851,7 +9881,7 @@ if (firstUnread) entry.unreadFromId ||= firstUnread.id;
 if (typeof res.bot_id === "string" && res.bot_id) {
 resolvedBotId = res.bot_id;
 }
-if (typeof res.next_offset === "number") entry.offset = res.next_offset;
+if (typeof res.next_offset === "number" && !rewound) entry.offset = res.next_offset;
 if (fromPush && subscribed) {
 subscribedOffset = entry.offset;
 subscribedConn = state.connection?.generation ?? null;
@@ -9879,7 +9909,7 @@ const committedAssistant = incoming.some(
 (item.kind || "assistant") === "assistant" &&
 Boolean(assistantDisplayText(item).trim()),
 );
-if (hasInlineBotState) {
+if (hasInlineBotState && !raced) {
 const merged = { ...(entry.botChatState || {}) };
 if ("streaming_text" in res) merged.streaming_text = res.streaming_text || "";
 if ("streaming_reasoning" in res) merged.streaming_reasoning = res.streaming_reasoning || "";
@@ -9898,7 +9928,7 @@ merged.streaming_reasoning = "";
 merged.streaming_reasoning_translated = "";
 }
 applyBotChatState(merged);
-} else if (botSession && committedAssistant && entry.botChatState && (res.session_state === "Done" || entry.botChatState.working === false)) {
+} else if (!raced && botSession && committedAssistant && entry.botChatState && (res.session_state === "Done" || entry.botChatState.working === false)) {
 entry.botChatState.streaming_text = "";
 entry.botChatState.streaming_reasoning = "";
 entry.botChatState.streaming_reasoning_translated = "";
@@ -9986,8 +10016,10 @@ refreshStatus(true).catch(() => {});
 function handlePush(p) {
 if (disposed || !p || p.session !== sessionId) return;
 if (p.push === "chat_stale") {
+pushGen++;
 subscribedOffset = null;
-requestLatest();
+refreshLatest = true;
+if (inFlight) refreshPollQueued = true;
 if (
 active() &&
 isVisible() &&
@@ -10013,6 +10045,7 @@ state.connection?.phase !== "ready"
 return;
 if (p.push !== "chat_delta" || !p.data || typeof p.data !== "object")
 return;
+pushGen++;
 const res = p.data;
 if (
 typeof res.cleared_at_ms === "number" &&
@@ -10081,7 +10114,7 @@ try {
 // v0.1.37 이하 데몬은 latest를 모르는 필드로 거부한다. chat_tail이 없는 데몬이 그렇게 거부하면 처음부터 이어 읽는다(빈 화면으로 남기지 않는다).
 if (entry.noTail && state.snapshot?.capabilities?.chat_tail === true)
 entry.noTail = false;
-let start = entry.offset;
+let start = entry.offset, pg = pushGen;
 let latest = !entry.initialized || refreshLatest,
 res = await ctx.rpc({
 action: "chat_poll",
@@ -10132,6 +10165,7 @@ if (
 (res.reset || changed || (!res.bound && canRecover))
 ) {
 requestLatest();
+pg = pushGen;
 res = await ctx.rpc({
 action: "chat_poll",
 session: sessionId,
@@ -10181,6 +10215,7 @@ resetHistory,
 changed,
 sameTail,
 fromPush: false,
+pg,
 });
 } catch (error) {
 if (!current()) return;
@@ -10455,6 +10490,8 @@ M.localDb.ready(dbScope.hostId, dbScope.scope).then(() => {
 if (disposed || entry.loaded || entry.items.length) return;
 const lateHit = M.localDb.get(dbScope.hostId, dbScope.scope, "chat", String(sessionId));
 if (hydrateEntryFromLocalDb(lateHit)) {
+lastSuccess = entry.lastSuccess || 0;
+if (entry.truncated) refreshLatest = true;
 renderItems();
 updateStatus();
 }

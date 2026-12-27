@@ -12697,6 +12697,360 @@ async function unboundEmptyAndVisibilityTransitions() {
 
         console.log("PASS v0.5.29 Bot Item #59 mobile chat regressions: translated reasoning headline+body, 원문 보기/번역 보기 toggle, late reconcile, WorkRun translated summary, live streaming_reasoning_translated toggle+merge+reset");
       }
+
+      // s60 Mobile PWA stability regressions: P0-3 chat_stale no-wipe + legacy shifted-ID anchor, P1-2 pushGen no-rewind + refreshBotChatState + runtime_fence, P1-3 localDb _clipped/truncated/lastSuccess, P1-4 syncReadScope bot:<id> <-> worktree groupKey
+      {
+        // 1. P0-3 (a) Immutable IDs: chat_stale recovers via latest:true WITHOUT clearTranscript wipe, keeping DOM card identity, scrollTop, and patching translated_text in place.
+        {
+          let stalePhase = 0;
+          const f = fixture({
+            lang: "ko",
+            capabilities: { chat_tail: true, chat_push: true },
+            handler: async (req) => {
+              if (req.action === "chat_poll") {
+                if (stalePhase === 0) {
+                  return {
+                    generation: "g-s60-p03",
+                    agent: "claude",
+                    bound: true,
+                    page_start: 0,
+                    next_offset: 300,
+                    items: [
+                      { id: "0:0", kind: "user", text: "Check daemon", at: 1000 },
+                      { id: "100:0", kind: "reasoning", text: "Inspecting logs", at: 1001 },
+                      { id: "200:0", kind: "assistant", text: "Initial reply", at: 1002 },
+                    ],
+                  };
+                }
+                return {
+                  generation: "g-s60-p03",
+                  agent: "claude",
+                  bound: true,
+                  page_start: 0,
+                  next_offset: 400,
+                  items: [
+                    { id: "0:0", kind: "user", text: "Check daemon", at: 1000 },
+                    { id: "100:0", kind: "reasoning", text: "Inspecting logs", translated_text: "로그 점검 중", at: 1001 },
+                    { id: "200:0", kind: "assistant", text: "Initial reply", at: 1002 },
+                    { id: "300:0", kind: "assistant", text: "Follow-up after stale", at: 1003 },
+                  ],
+                };
+              }
+              return { ok: true };
+            },
+          });
+          await flush();
+          const feed = f.find("chat-feed");
+          const card0Before = feed.children.find((n) => n.dataset?.chatId === "g-s60-p03:0:0");
+          const card2Before = feed.children.find((n) => n.dataset?.chatId === "g-s60-p03:200:0");
+          assert(card0Before && card2Before, "P0-3a setup: initial cards mounted");
+          feed.scrollTop = 120;
+          feed.dispatchEvent(new Event("scroll"));
+          stalePhase = 1;
+          f.M.chat.onPush({ push: "chat_stale", session: 7 });
+          await flush();
+          assert.equal(feed.children.find((n) => n.dataset?.chatId === "g-s60-p03:0:0"), card0Before, "P0-3a: chat_stale must preserve existing DOM card node (no clearTranscript wipe)");
+          assert.equal(feed.children.find((n) => n.dataset?.chatId === "g-s60-p03:200:0"), card2Before, "P0-3a: assistant card node identity preserved across chat_stale");
+          assert.equal(f.entry.latestRecovery, false, "P0-3a: chat_stale does not enter latestRecovery error state");
+          assert.equal(feed.scrollTop, 120, "P0-3a: scrolled-up scrollTop preserved across chat_stale");
+          assert(f.root.textContent.includes("로그 점검 중"), "P0-3a: late Korean translated_text patched in place on chat_stale");
+          assert(f.root.textContent.includes("Follow-up after stale"), "P0-3a: new tail item appended on chat_stale");
+          f.dispose();
+        }
+
+        // 2. P0-3 (b) Legacy daemon shifted page_start:idx IDs: content/kind/timestamp fallback anchor merges overlap without wiping earlier items or card identity!
+        {
+          let phase = 0;
+          const f = fixture({
+            capabilities: { chat_tail: true, chat_push: true },
+            handler: async (req) => {
+              if (req.action === "chat_poll") {
+                if (phase === 0) {
+                  return {
+                    generation: "g-legacy",
+                    agent: "claude",
+                    bound: true,
+                    page_start: 0,
+                    next_offset: 300,
+                    items: [
+                      { id: "0:0", kind: "user", text: "Earlier prompt", at: 2000 },
+                      { id: "0:1", kind: "assistant", text: "Shared reply 1", at: 2001 },
+                      { id: "0:2", kind: "assistant", text: "Shared reply 2", at: 2002 },
+                    ],
+                  };
+                }
+                // Legacy daemon shifts page_start 0 -> 100 so EVERY id shifts!
+                return {
+                  generation: "g-legacy",
+                  agent: "claude",
+                  bound: true,
+                  page_start: 100,
+                  next_offset: 400,
+                  items: [
+                    { id: "100:0", kind: "assistant", text: "Shared reply 1", at: 2001 },
+                    { id: "100:1", kind: "assistant", text: "Shared reply 2", at: 2002 },
+                    { id: "100:2", kind: "assistant", text: "Brand new reply 3", at: 2003 },
+                  ],
+                };
+              }
+              return { ok: true };
+            },
+          });
+          await flush();
+          const feed = f.find("chat-feed");
+          const earlierCard = feed.children.find((n) => n.dataset?.chatId === "g-legacy:0:0");
+          const sharedCard = feed.children.find((n) => n.dataset?.chatId === "g-legacy:0:1");
+          feed.scrollTop = 90;
+          feed.dispatchEvent(new Event("scroll"));
+          phase = 1;
+          f.M.chat.onPush({ push: "chat_stale", session: 7 });
+          await flush();
+          assert(!f.entry.live, "P0-3b: legacy shifted-ID overlap merges instead of freezing into entry.live");
+          assert.equal(f.entry.items.length, 4, "P0-3b: earlier item + overlapping items + new item preserved");
+          assert.equal(feed.children.find((n) => n.dataset?.chatId === "g-legacy:0:0"), earlierCard, "P0-3b: earlier page DOM card preserved");
+          assert.equal(feed.children.find((n) => n.dataset?.chatId === "g-legacy:0:1"), sharedCard, "P0-3b: matched shifted-ID card preserves DOM identity");
+          assert.equal(f.entry.items[3].text, "Brand new reply 3", "P0-3b: new item appended");
+          f.dispose();
+        }
+
+        // 3. P1-2: pushGen blocks out-of-order pollNow offset rewind & botChatState flicker, refreshBotChatState pushGen race, and runtime_fence regression.
+        {
+          let pollNum = 0, resolveStalePoll = null, resolveStaleState = null;
+          let stateMode = "init";
+          const f = fixture({
+            botSession: true,
+            botId: "b-p12",
+            capabilities: { chat_tail: true, chat_push: true, bots_structured: true },
+            getBotSession: () => ({ session_id: 7, bot_id: "b-p12", live: true, working: true, engine_mode: "structured", lifecycle: "live" }),
+            handler: async (req) => {
+              if (req.action === "chat_poll") {
+                pollNum++;
+                if (pollNum === 1) {
+                  return {
+                    generation: "g-p12",
+                    agent: "claude",
+                    bound: true,
+                    page_start: 0,
+                    next_offset: 100,
+                    items: [{ id: "0:0", kind: "assistant", text: "Initial" }],
+                    working: false,
+                    runtime_fence: 3,
+                  };
+                }
+                return new Promise((r) => { resolveStalePoll = r; });
+              }
+              if (req.action === "bots.chat.state") {
+                if (stateMode === "init") {
+                  return { bot_id: "b-p12", session_id: 7, engine_mode: "structured", lifecycle: "live", active_agent_id: "claude", working: false, runtime_fence: 3 };
+                }
+                if (stateMode === "defer") {
+                  return new Promise((r) => { resolveStaleState = r; });
+                }
+                return { bot_id: "b-p12", session_id: 7, engine_mode: "structured", lifecycle: "live", active_agent_id: "claude", working: false, streaming_text: "old fence", runtime_fence: 2 };
+              }
+              return { ok: true };
+            },
+          });
+          await flush();
+          assert.equal(f.entry.offset, 100);
+          // Trigger pollNow #2 (in-flight at offset 100)
+          f.update();
+          await flush();
+          assert(resolveStalePoll, "P1-2a setup: pollNow in-flight");
+          // Deliver newer chat_delta push advancing offset -> 200 and working -> true, runtime_fence -> 4
+          f.M.chat.onPush({
+            push: "chat_delta",
+            session: 7,
+            data: {
+              generation: "g-p12",
+              agent: "claude",
+              bound: true,
+              page_start: 100,
+              next_offset: 200,
+              items: [{ id: "100:0", kind: "assistant", text: "Pushed reply" }],
+              working: true,
+              streaming_text: "Live streaming...",
+              runtime_fence: 4,
+            },
+          });
+          await flush();
+          assert.equal(f.entry.offset, 200);
+          assert.equal(f.entry.botChatState.working, true);
+          // Now resolve stale pollNow with older next_offset: 100 and working: false!
+          resolveStalePoll({
+            generation: "g-p12",
+            agent: "claude",
+            bound: true,
+            page_start: 0,
+            next_offset: 100,
+            items: [{ id: "0:0", kind: "assistant", text: "Initial" }],
+            working: false,
+            streaming_text: "",
+            runtime_fence: 3,
+          });
+          await flush();
+          assert.equal(f.entry.offset, 200, "P1-2a: out-of-order pollNow must NOT rewind entry.offset");
+          assert(f.entry.items.some((i) => i.id === "100:0"), "P1-2a: pushed item survives stale pollNow");
+          assert.equal(f.entry.botChatState.working, true, "P1-2a: stale pollNow must NOT revert working state");
+          assert.equal(f.entry.botChatState.streaming_text, "Live streaming...", "P1-2a: stale pollNow must NOT wipe streaming_text");
+
+          // (b) refreshBotChatState in-flight when push advances pushGen -> stale response rejected!
+          stateMode = "defer";
+          const stP = f.refreshBotChatState(true);
+          await flush();
+          assert(resolveStaleState, "P1-2b setup: refreshBotChatState in-flight");
+          f.M.chat.onPush({
+            push: "chat_delta",
+            session: 7,
+            data: {
+              generation: "g-p12",
+              agent: "claude",
+              bound: true,
+              page_start: 200,
+              next_offset: 210,
+              items: [],
+              working: true,
+              streaming_text: "Push v2",
+              runtime_fence: 5,
+            },
+          });
+          await flush();
+          resolveStaleState({ bot_id: "b-p12", session_id: 7, engine_mode: "structured", lifecycle: "live", active_agent_id: "claude", working: false, streaming_text: "Stale RPC", runtime_fence: 5 });
+          await stP;
+          await flush();
+          assert.equal(f.entry.botChatState.streaming_text, "Push v2", "P1-2b: stale refreshBotChatState rejected when pushGen advanced");
+          assert.equal(f.entry.botChatState.working, true, "P1-2b: working stays true after stale refreshBotChatState rejection");
+
+          // (c) Lower runtime_fence (2 < 5) rejected even without concurrent push!
+          stateMode = "low-fence";
+          await f.refreshBotChatState(true);
+          await flush();
+          assert.equal(f.entry.botChatState.runtime_fence, 5, "P1-2c: lower runtime_fence response rejected");
+          assert.equal(f.entry.botChatState.streaming_text, "Push v2", "P1-2c: state preserved on lower runtime_fence");
+          f.dispose();
+        }
+
+        // 4. P1-3: localDb flush marks _clipped, truncated:1, lastSuccess; fresh non-truncated hydration polls incrementally, truncated hydration refreshes full text!
+        {
+          const db = new Map();
+          const fakeDb = {
+            get: (h, s, k, id) => db.get(`${h}:${s}:${k}:${id}`) || null,
+            set: (h, s, k, id, v) => { db.set(`${h}:${s}:${k}:${id}`, v); return Promise.resolve(true); },
+            del: (h, s, k, id) => { db.delete(`${h}:${s}:${k}:${id}`); return Promise.resolve(true); },
+            ready: async () => {},
+          };
+          const items45 = Array.from({ length: 45 }, (_, i) => ({
+            id: `500:${i}`,
+            kind: "assistant",
+            text: i === 44 ? "L".repeat(13000) : `Msg ${i}`,
+          }));
+          const f1 = fixture({
+            localDb: fakeDb,
+            extraCtx: { getConnections: () => [{ id: "h1", active: true, cacheScope: "sc1" }] },
+            capabilities: { chat_tail: true },
+            handler: async (req) =>
+              req.action === "chat_poll"
+                ? { generation: "g-db", agent: "claude", bound: true, page_start: 500, next_offset: 900, items: items45 }
+                : {},
+          });
+          await flush();
+          f1.dispose(); // triggers flushEntryToLocalDb()
+          const saved = db.get("h1:sc1:chat:7");
+          assert(saved, "P1-3 setup: entry persisted to localDb on unmount");
+          assert.equal(saved.items.length, 40, "P1-3: tail sliced to 40");
+          assert.equal(saved.items[0]._clipped, true, "P1-3: tail[0]._clipped set on >40 slice in same page");
+          assert.equal(saved.truncated, 1, "P1-3: >12KB item sets truncated:1");
+          assert(typeof saved.lastSuccess === "number" && saved.lastSuccess > 0, "P1-3: lastSuccess persisted");
+
+          // Fresh truncated snapshot -> initial poll requests latest:true to recover full >12KB text & clears entry.truncated
+          const truncPolls = [];
+          const f2 = fixture({
+            localDb: fakeDb,
+            extraCtx: { getConnections: () => [{ id: "h1", active: true, cacheScope: "sc1" }] },
+            capabilities: { chat_tail: true },
+            handler: async (req) => {
+              if (req.action === "chat_poll") {
+                truncPolls.push(req);
+                return { generation: "g-db", agent: "claude", bound: true, page_start: 500, next_offset: 900, items: items45 };
+              }
+              return {};
+            },
+          });
+          await flush();
+          assert.equal(truncPolls[0]?.latest, true, "P1-3: truncated:1 snapshot triggers latest:true refresh to restore full text");
+          assert.equal(f2.entry.truncated, undefined, "P1-3: entry.truncated cleared after full latest refresh");
+          assert.equal(f2.entry.items.at(-1).text.length, 13000, "P1-3: full 13000-char text recovered");
+          f2.dispose();
+
+          // Fresh non-truncated snapshot -> initial poll uses incremental offset (no unnecessary 40->128 latest:true reload!)
+          db.set("h1:sc1:chat:7", {
+            items: [{ id: "500:40", kind: "assistant", text: "short", _pageStart: 500, _clipped: true }],
+            offset: 900,
+            generation: "g-db",
+            agent: "claude",
+            bound: true,
+            pages: [{ start: 500, next: 900 }],
+            lastSuccess: Date.now(),
+            at: Date.now(),
+          });
+          const incPolls = [];
+          const f3 = fixture({
+            localDb: fakeDb,
+            extraCtx: { getConnections: () => [{ id: "h1", active: true, cacheScope: "sc1" }] },
+            capabilities: { chat_tail: true },
+            handler: async (req) => {
+              if (req.action === "chat_poll") {
+                incPolls.push(req);
+                return { generation: "g-db", agent: "claude", bound: true, page_start: 900, next_offset: 900, items: [] };
+              }
+              return {};
+            },
+          });
+          await flush();
+          assert.equal(incPolls[0]?.latest, undefined, "P1-3: fresh non-truncated localDb hydration polls incrementally instead of latest:true");
+          assert.equal(incPolls[0]?.offset, 900, "P1-3: incremental poll starts at persisted offset");
+          f3.dispose();
+        }
+
+        // 5. P1-4: syncReadScope allows bidirectional bot:<id> <-> real worktree groupKey on botSession without wiping DOM, while still isolating different bots.
+        {
+          const f = fixture({
+            botSession: true,
+            botId: "bot-9",
+            session: { id: 7, state: "Done", agent: "agy", cwd: "/work/bot-9", groupKey: "wt:/work/bot-9" },
+            capabilities: { chat_tail: true },
+            handler: async (req) =>
+              req.action === "chat_poll"
+                ? { generation: "g-b9", agent: "agy", bound: true, page_start: 0, next_offset: 50, items: [{ id: "0:0", kind: "assistant", text: "Bot 9 reply" }] }
+                : {},
+          });
+          await flush();
+          const feed = f.find("chat-feed");
+          const cardBefore = feed.children.find((n) => n.dataset?.chatId === "g-b9:0:0");
+          assert(cardBefore, "P1-4 setup: initial card rendered");
+          // Real worktree -> synthetic-named bot:bot-9 (without _synthetic flag!)
+          f.state.sessions.get(7).groupKey = "bot:bot-9";
+          f.update();
+          await flush();
+          assert.equal(f.entry.loaded, true, "P1-4: worktree -> bot:<id> preserves loaded state (no skeleton)");
+          assert.equal(feed.children.find((n) => n.dataset?.chatId === "g-b9:0:0"), cardBefore, "P1-4: worktree -> bot:<id> preserves DOM card");
+          // bot:bot-9 -> real worktree
+          f.state.sessions.get(7).groupKey = "wt:/work/bot-9";
+          f.update();
+          await flush();
+          assert.equal(f.entry.loaded, true, "P1-4: bot:<id> -> worktree preserves loaded state");
+          assert.equal(feed.children.find((n) => n.dataset?.chatId === "g-b9:0:0"), cardBefore, "P1-4: bot:<id> -> worktree preserves DOM card");
+          // bot:bot-9 -> bot:bot-other MUST still clear scope (different bot isolation!)
+          f.state.sessions.get(7).groupKey = "bot:bot-9";
+          f.update();
+          f.state.sessions.get(7).groupKey = "bot:bot-other";
+          f.update();
+          assert.equal(f.entry.loaded, false, "P1-4: transition to a DIFFERENT bot:<other> still resets read scope");
+          f.dispose();
+        }
+
+        console.log("PASS s60MobileChatStabilityRegressions: P0-3 chat_stale no-wipe + legacy shifted-ID anchor, P1-2 pushGen/runtime_fence, P1-3 localDb _clipped/truncated/lastSuccess, P1-4 syncReadScope bot:<id> <-> worktree");
+      }
     }
   }
 }

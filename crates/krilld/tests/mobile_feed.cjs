@@ -163,3 +163,18 @@ test('chat_delta and chat_stale pushes forward to onChatPush without triggering 
  assert.equal(h.chatPushes[1].push,'chat_stale');
  h.transport.close();
 });
+
+test('unchanged: true reply never wipes last snapshot when a concurrent push changed etag or last is empty',async()=>{
+ const h=harness(),socket=await armed(h);
+ const refresh=h.transport.refresh();await flush();
+ h.push(socket,body('p2',{rev:2,sessions:[{id:42,state:'Working',agent:'claude'}]}));await flush();
+ const snapsAfterPush=h.snapshots.length;
+ assert.equal(h.snapshots.at(-1).data.etag,'p2');
+ // Stale unchanged:true reply referencing pre-push etag 'e1' (with no rev, like older daemon or race)
+ h.respond(socket,{unchanged:true,etag:'e1',feed:2500});
+ const res=await refresh;
+ assert.equal(res.etag,'p2','unchanged:true returns existing last snapshot instead of wiping state');
+ assert.deepEqual(Array.from(res.sessions,s=>s.id),[42],'existing sessions survive mismatched unchanged:true reply');
+ assert.equal(h.snapshots.length,snapsAfterPush,'mismatched unchanged:true must not emit wiped onSnapshot');
+ h.transport.close();
+});

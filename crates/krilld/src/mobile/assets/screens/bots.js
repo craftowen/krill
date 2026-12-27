@@ -715,9 +715,13 @@ if (!res.reset && !cleared && prev && Array.isArray(prev.items) && (!prev.genera
 const seen = new Set(prev.items.map((x) => x.id));
 merged = [...prev.items, ...incoming.filter((x) => !seen.has(x.id))];
 }
-const tail = merged.slice(-40).map((it) => {
-if (typeof it.text === "string" && it.text.length > 12000) return { ...it, text: it.text.slice(0, 12000) };
-return it;
+let trunc = 0;
+const prev40 = merged.at(-41);
+const tail = merged.slice(-40).map((it, i) => {
+let c = it;
+for (const k of ["text", "translated_text"]) if (typeof c[k] === "string" && c[k].length > 12000) { c = { ...c, [k]: c[k].slice(0, 12000) }; trunc = 1; }
+if (!i && prev40 && prev40._pageStart === c._pageStart && !c._clipped) c = { ...c, _clipped: true };
+return c;
 });
 const prevPages = !res.reset && !cleared && Array.isArray(prev?.pages)
 ? prev.pages.filter((p) => p && typeof p === "object" && !Array.isArray(p) && Number.isSafeInteger(p.start) && Number.isSafeInteger(p.next))
@@ -725,6 +729,7 @@ const prevPages = !res.reset && !cleared && Array.isArray(prev?.pages)
 const pages = typeof res.next_offset === "number" && Number.isSafeInteger(start) && start >= 0 && res.next_offset >= 0 && start !== res.next_offset
 ? [...prevPages.filter((p) => p.start !== start), { start, next: res.next_offset }].slice(-2)
 : prevPages.slice(-2);
+const now = Date.now();
 const snap = {
 items: tail,
 offset: typeof res.next_offset === "number" ? res.next_offset : (prev?.offset || 0),
@@ -734,14 +739,16 @@ bound: true,
 clearedAtMs: typeof res.cleared_at_ms === "number" ? res.cleared_at_ms : prev?.clearedAtMs,
 botNotes: Array.isArray(res.bot_notes) ? res.bot_notes.slice(-20) : (prev?.botNotes || []),
 pages,
-at: Date.now(),
+lastSuccess: now,
+...(trunc ? { truncated: 1 } : {}),
+at: now,
 };
 if (bucket.persistable) M.localDb?.set?.(bucket.hostId, bucket.scope, "chat", String(sid), snap);
 const activeHost = (ctx.getConnections?.() || []).find((h) => h.active)?.id ?? null;
 if ((bucket.hostId === activeHost || bucket.hostId === "local") && ctx.state) {
 const cm = ctx.state.chatCache || (ctx.state.chatCache = new Map());
 const cur = cm.get(sid);
-if (!cur || (!cur.loaded && !cur.items?.length)) {
+if (!cur || (!cur.mounts && !cur.progress && !cur.sending && !cur.loaded && !cur.items?.length)) {
 cm.set(sid, {
 offset: snap.offset,
 items: snap.items.map((it) => ({ ...it, _retainedBytes: JSON.stringify(it).length * 2 })),
@@ -749,6 +756,8 @@ agent: snap.agent,
 bound: true,
 initialized: true,
 loaded: true,
+lastSuccess: now,
+...(trunc ? { truncated: 1 } : {}),
 generation: snap.generation,
 clearedAtMs: snap.clearedAtMs,
 botNotes: snap.botNotes,
@@ -5551,8 +5560,7 @@ let toolsLoaded = false;
 let toolsLoading = false;
 let botSessions = [];
 let activeSessionId = routeSessionId;
-let chatHandle = null;
-let chatMountedSid = null;
+let chatHandle = null, chatMountedSid = null, chatSig = "";
 let chatStarting = false;
 let chatRefusal = null;
 let includeClosed = false;
@@ -5567,7 +5575,7 @@ let docsError = null;
 let allowMemoryDelete = false;
 let loading = false;
 let failure = null;
-let loadSeq = 0;
+let loadSeq = 0, moreBusy = 0, moreSeq = 0;
 let savedPanelScrollTop = 0;
 let lastMarkedOpenedEventId = null;
 const avatars = new Map();
@@ -6105,6 +6113,7 @@ chatHandle.unmount?.();
 chatHandle = null;
 }
 chatMountedSid = null;
+chatSig = "";
 }
 let detailSnapRefreshTimer = null;
 function scheduleDetailSnapRefresh() {
@@ -6557,7 +6566,7 @@ chatHandle?.refreshBotChatState?.(true)?.catch?.(() => {});
 }
 await load(true).catch(() => {});
 }
-function ensureChatMounted() {
+function ensureChatMounted(syncChat = false) {
 const wantSid = Number(activeSessionId);
 const canMount = Number.isSafeInteger(wantSid) && wantSid > 0 && typeof M.chat?.mount === "function";
 if (!canMount) {
@@ -6574,17 +6583,19 @@ return;
 }
 if (!isBotSessionExited(wantSid)) chatRefusal = null;
 ensureBotSessionEntry(wantSid);
+const conn = ctx.state.connection, sig = [wantSid, activeHostId(), conn?.phase, conn?.generation, ctx.state.cached, isBotSessionExited(wantSid), bot?.agent_id, bot?.model, bot?.effort].join("|");
 if (chatMountedSid === wantSid && chatHandle) {
 chatHandle.setVisible?.(true);
 chatHandle.setQuestion?.(botLiveQuestion(wantSid));
 chatHandle.setBotItems?.(items);
-chatHandle.update?.();
+if (syncChat || sig !== chatSig) { chatSig = sig; chatHandle.update?.(); }
 return;
 }
 unmountChat();
 lastEmptyKey = null;
 chatStage.replaceChildren();
 chatMountedSid = wantSid;
+chatSig = sig;
 chatHandle = M.chat.mount(chatStage, {
 ctx,
 sessionId: wantSid,
@@ -7088,6 +7099,7 @@ const hid = activeHostId();
 const bucket = botsCacheBucket(ctx, hid);
 if (force) invalidateBotsCache(ctx, hid, botId);
 const seq = ++loadSeq;
+moreBusy = 0;
 loading = true;
 failure = null;
 draw();
@@ -7318,20 +7330,28 @@ draw();
 }
 }
 async function loadMoreItems() {
-if (!itemsCursor || !ready()) return;
+if (moreBusy || !itemsCursor || !ready()) return;
+const seq = loadSeq, tok = ++moreSeq, c = includeClosed, sn = includeSnoozed;
+moreBusy = tok;
+moreItemsBtn.disabled = true;
+try {
 const res = await ctx.rpc(withWaitingCap(ctx, null, {
 action: "bots.items",
 bot_id: botId,
-include_closed: includeClosed,
-include_snoozed: includeSnoozed,
+include_closed: c,
+include_snoozed: sn,
 limit: 25,
 cursor: itemsCursor,
 }));
-if (ctx.signal.aborted) return;
+if (ctx.signal.aborted || seq !== loadSeq || c !== includeClosed || sn !== includeSnoozed) return;
 const seen = new Set(items.map((x) => x.uid));
 for (const item of res?.items || []) if (!seen.has(item.uid)) items.push(item);
 itemsCursor = res?.next_cursor || null;
 draw();
+} finally {
+if (moreBusy === tok) moreBusy = 0;
+moreItemsBtn.disabled = Boolean(moreBusy) || !ready();
+}
 }
 const snapshotPanelScroll = () => {
 if (panelOpen) savedPanelScrollTop = panelBody.scrollTop || 0;
@@ -8726,7 +8746,7 @@ expandedItems.add(key);
 draw();
 },
 });
-moreItemsBtn.disabled = !ready();
+moreItemsBtn.disabled = Boolean(moreBusy) || !ready();
 sync(itemSec, itemsCursor ? [itemHead, itemStatusTabs, itemFilters, itemsWrap, moreItemsBtn] : [itemHead, itemStatusTabs, itemFilters, itemsWrap]);
 nodes.push(itemSec);
 const offerCards = renderOffersCards();
@@ -9779,7 +9799,7 @@ nodes.push(dangerSec);
 }
 return nodes;
 }
-function draw() {
+function draw(syncChat = false) {
 if (ctx.signal.aborted) return;
 const live = liveBotSessions();
 const needsCount = currentNeedsCount();
@@ -9931,7 +9951,7 @@ screenNodes.push(statusNotice);
 }
 screenNodes.push(chatStage);
 sync(screen, screenNodes);
-ensureChatMounted();
+ensureChatMounted(syncChat);
 if (panelOpen) renderBotPanel();
 }
 const detailSnapSig = () => {
@@ -9973,7 +9993,7 @@ lastDetailSnapSig = nextSnapSig;
 scheduleDetailSnapRefresh();
 }
 if (!bot && loaded && !loading) findBotOnOtherHost(activeHostId()).catch(() => {});
-draw();
+draw(true);
 },
 cleanup() {
 clearTimeout(detailSnapRefreshTimer);
