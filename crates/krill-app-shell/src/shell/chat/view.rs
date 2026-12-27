@@ -5690,7 +5690,9 @@ impl Shell {
         }
         let session = self.layout.session(pane)?;
         let key = (self.layout.host(pane).clone(), session);
-        if self.layout.focused() == Some(pane)
+        let focus_blocked = self.chat_focus_blocked(window, cx);
+        if !focus_blocked
+            && self.layout.focused() == Some(pane)
             && matches!(&self.chat.focus_pending, Some(ChatFocus::Terminal(id)) if *id == key)
         {
             window.focus(&self.focus, cx);
@@ -5722,7 +5724,9 @@ impl Shell {
         }
         if self.layout.focused() == Some(pane) {
             self.apply_pending_draft(window, cx);
-            if matches!(&self.chat.focus_pending, Some(ChatFocus::Composer(id)) if *id == key) {
+            if !focus_blocked
+                && matches!(&self.chat.focus_pending, Some(ChatFocus::Composer(id)) if *id == key)
+            {
                 input_state.update(cx, |state, cx| state.focus(window, cx));
                 self.chat.focus_pending = None;
             }
@@ -5778,12 +5782,57 @@ impl Shell {
             agent_state == krill_proto::control::AgentState::Working || has_sending_pending;
         let stop_cooling_down = self.is_chat_stop_cooldown(&key, cx);
         let fold_live = show_live_tail && !has_unmerged_new_turn;
-        let fold = Some((fold_live, !detailed));
-        if self.chat.logs.get_mut(&key).is_some_and(|log| {
-            let changed = log.set_turn_fold(fold);
-            log.sync_timing(agent_state, std::time::Instant::now());
-            changed
-        }) {
+        let (is_screen_heuristic_done, is_explicit_hook_done) = self
+            .sidebar
+            .read(cx)
+            .session_on(&key.0, key.1)
+            .map_or((false, false), |s| {
+                let is_done = s.status.state == krill_proto::control::AgentState::Done;
+                (
+                    is_done && s.status.source == Some(krill_proto::control::Source::Screen),
+                    is_done && s.status.source == Some(krill_proto::control::Source::Hook),
+                )
+            });
+        // P0-2: Hold `fold.live == true` briefly across transient `Working -> Done` blips
+        // (screen-heuristic dips or settled-turn flickers) without delaying explicit hook
+        // completions, Stops, exits, or newly submitted turns.
+        let allow_fold_hysteresis = agent_state == krill_proto::control::AgentState::Done
+            && !has_unmerged_new_turn
+            && !stop_cooling_down
+            && !is_explicit_hook_done
+            && (is_screen_heuristic_done || (last_turn_settled && !detailed));
+        let now = std::time::Instant::now();
+        let (fold_changed, wake_after) =
+            self.chat.logs.get_mut(&key).map_or((false, None), |log| {
+                let (changed, wake_after) = log.set_turn_fold_with_hysteresis(
+                    fold_live,
+                    !detailed,
+                    allow_fold_hysteresis,
+                    now,
+                );
+                log.sync_timing(agent_state, now);
+                (changed, wake_after)
+            });
+        if let Some(delay) = wake_after {
+            if !self.chat.fold_live_grace_timers.contains_key(&key) {
+                let grace_key = key.clone();
+                let timer = cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(delay).await;
+                    this.update(cx, |this, cx| {
+                        this.chat.fold_live_grace_timers.remove(&grace_key);
+                        if let Some(log) = this.chat.logs.get_mut(&grace_key) {
+                            log.expire_fold_live_grace();
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                });
+                self.chat.fold_live_grace_timers.insert(key.clone(), timer);
+            }
+        } else {
+            self.chat.fold_live_grace_timers.remove(&key);
+        }
+        if fold_changed {
             self.recompute_chat_find(&key);
         }
 
@@ -6291,6 +6340,7 @@ impl Shell {
             let list = self.chat.lists.entry((pane, session)).or_insert_with(|| {
                 ChatList::new(
                     host,
+                    session,
                     &display_feed,
                     tail_len,
                     tail_rev,

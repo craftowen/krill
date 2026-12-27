@@ -290,6 +290,20 @@ pub(crate) struct QueuedChatPrompt {
     pub attachments: Vec<DraftAttachment>,
 }
 
+/// Grace window holding `turn_fold.live == true` across transient `Working -> Done` blips
+/// so the last turn does not jump open/shut and flash spinners (`P0-2`).
+pub(super) const FOLD_LIVE_HYSTERESIS: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FoldLiveGrace {
+    #[default]
+    Idle,
+    Holding {
+        until: std::time::Instant,
+    },
+    Expired,
+}
+
 #[derive(Default)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -318,6 +332,9 @@ pub(crate) struct SessionChatLog {
     expanded_turn_diffs: BTreeSet<usize>,
     visual_source_mode: BTreeSet<(usize, usize)>,
     timing: work_run::WorkRunTimingState,
+    /// Last displayed active `turn_elapsed_secs` notified to UI so 250ms ticks only repaint
+    /// when the displayed second counter actually advances (`P0-2`).
+    last_notified_elapsed_secs: Option<u64>,
     cached_feed: Option<Arc<work_run::DisplayFeed>>,
     pub answered: BTreeSet<String>,
     binding: (String, String),
@@ -344,6 +361,8 @@ pub(crate) struct SessionChatLog {
     observed_user_at_ms: BTreeMap<usize, u64>,
     /// Simple view groups settled activity under the prompt that started it.
     turn_fold: Option<work_run::TurnFold>,
+    /// Hysteresis state holding `turn_fold.live == true` briefly across transient `Working -> Done` blips.
+    fold_live_grace: FoldLiveGrace,
     /// Carried over across an in-place account switch: keep existing rows visible until the
     /// replacement session returns its first bound/non-empty transcript, then replace cleanly.
     pub(super) replace_on_next_poll: bool,
@@ -407,7 +426,13 @@ impl SessionChatLog {
     }
 
     /// Configures turn bars and settled-turn folding (`Some((live, fold_settled))`) or disables.
+    #[cfg(test)]
     pub(super) fn set_turn_fold(&mut self, config: Option<(bool, bool)>) -> bool {
+        self.fold_live_grace = FoldLiveGrace::Idle;
+        self.apply_turn_fold(config)
+    }
+
+    fn apply_turn_fold(&mut self, config: Option<(bool, bool)>) -> bool {
         let next = config.map(|(live, fold_settled)| work_run::TurnFold {
             live,
             fold_settled,
@@ -424,6 +449,50 @@ impl SessionChatLog {
             self.cached_feed = None;
             self.revision = self.revision.wrapping_add(1);
             true
+        }
+    }
+
+    /// Configures turn folding with a brief hysteresis grace when dropping `live` from `true` to
+    /// `false`, returning `(changed, wake_after)` so transient `Working <-> Done` blips do not
+    /// collapse and reopen the last turn (`P0-2`).
+    pub(super) fn set_turn_fold_with_hysteresis(
+        &mut self,
+        desired_live: bool,
+        fold_settled: bool,
+        allow_hysteresis: bool,
+        now: std::time::Instant,
+    ) -> (bool, Option<Duration>) {
+        if desired_live {
+            self.fold_live_grace = FoldLiveGrace::Idle;
+            return (self.apply_turn_fold(Some((true, fold_settled))), None);
+        }
+        let was_live = self.turn_fold.as_ref().is_some_and(|f| f.live);
+        if was_live && allow_hysteresis {
+            match self.fold_live_grace {
+                FoldLiveGrace::Idle => {
+                    self.fold_live_grace = FoldLiveGrace::Holding {
+                        until: now + FOLD_LIVE_HYSTERESIS,
+                    };
+                    let changed = self.apply_turn_fold(Some((true, fold_settled)));
+                    return (changed, Some(FOLD_LIVE_HYSTERESIS));
+                }
+                FoldLiveGrace::Holding { until } if now < until => {
+                    let changed = self.apply_turn_fold(Some((true, fold_settled)));
+                    return (changed, Some(until.saturating_duration_since(now)));
+                }
+                FoldLiveGrace::Holding { .. } | FoldLiveGrace::Expired => {
+                    self.fold_live_grace = FoldLiveGrace::Idle;
+                }
+            }
+        } else {
+            self.fold_live_grace = FoldLiveGrace::Idle;
+        }
+        (self.apply_turn_fold(Some((false, fold_settled))), None)
+    }
+
+    pub(super) fn expire_fold_live_grace(&mut self) {
+        if matches!(self.fold_live_grace, FoldLiveGrace::Holding { .. }) {
+            self.fold_live_grace = FoldLiveGrace::Expired;
         }
     }
 
@@ -575,10 +644,12 @@ impl SessionChatLog {
         self.expanded_replies.clear();
         self.more_actions = None;
         self.turn_fold = None;
+        self.fold_live_grace = FoldLiveGrace::Idle;
         self.wrapped_code.clear();
         self.expanded_turn_diffs.clear();
         self.visual_source_mode.clear();
         self.timing.clear();
+        self.last_notified_elapsed_secs = None;
         self.cached_feed = None;
         self.multi_selected.clear();
         self.submissions.clear();
@@ -1163,6 +1234,7 @@ impl ChatList {
     )]
     fn new(
         host: krill_app_core::hosts::HostId,
+        session: SessionId,
         feed: &Arc<work_run::DisplayFeed>,
         pending_len: usize,
         pending_rev: u64,
@@ -1194,35 +1266,45 @@ impl ChatList {
             notifies: 0,
         }));
         let scroll_obs_for_handler = std::rc::Rc::clone(&scroll_obs);
+        let scroll_key = (host.clone(), session);
         // Only notify Shell when scroll crosses a visual/chrome transition boundary
         // (following_tail, near_top preload trigger, or active minimap turn), eliminating
         // 60-120Hz full-window re-render storms during trackpad scrolling.
         state.set_scroll_handler(move |ev, _, cx| {
-            let changed = {
+            let (changed, entered_near_top) = {
                 let mut obs = scroll_obs_for_handler.borrow_mut();
                 #[cfg(test)]
                 {
                     obs.scroll_events = obs.scroll_events.saturating_add(1);
                 }
+                let prev = obs.last_visual;
                 let next = compute_chat_scroll_visual(
                     &obs.feed,
                     obs.base_index,
                     ev.visible_range.start,
                     ev.is_following_tail,
                 );
-                if next == obs.last_visual {
-                    false
+                if next == prev {
+                    (false, false)
                 } else {
                     obs.last_visual = next;
                     #[cfg(test)]
                     {
                         obs.notifies = obs.notifies.saturating_add(1);
                     }
-                    true
+                    (true, next.near_top && !prev.near_top)
                 }
             };
             if changed {
-                owner.update(cx, |_, cx| cx.notify()).ok();
+                let retry_key = scroll_key.clone();
+                owner
+                    .update(cx, |this, cx| {
+                        if entered_near_top {
+                            this.reset_earlier_chat_retries(&retry_key);
+                        }
+                        cx.notify();
+                    })
+                    .ok();
             }
         });
         Self {
@@ -1486,6 +1568,8 @@ pub(super) struct ChatFindState {
     _sub: Subscription,
     pub matches: Vec<usize>,
     pub active: usize,
+    #[cfg(test)]
+    pub(super) recompute_count: usize,
 }
 
 pub(super) type ChatContentStamp = (u64, u64, usize, usize);
@@ -1551,6 +1635,10 @@ pub(crate) struct ChatState {
     pub(super) composer_applies: BTreeMap<ChatKey, ComposerApplyState>,
     earlier_tasks: BTreeMap<ChatKey, Task<()>>,
     earlier_retry_after: BTreeMap<ChatKey, Task<()>>,
+    /// Consecutive `load_earlier_chat` failure count keyed by `(before_offset, count)` (`P0-1`).
+    earlier_failures: BTreeMap<ChatKey, (u64, u32)>,
+    /// One-shot timers expiring `SessionChatLog::fold_live_grace` (`P0-2`).
+    pub(super) fold_live_grace_timers: BTreeMap<ChatKey, Task<()>>,
     last_composer_poll: BTreeMap<ChatKey, std::time::Instant>,
     #[cfg(test)]
     pub next_poll_io: Option<tokio::sync::oneshot::Receiver<()>>,
@@ -2022,12 +2110,131 @@ fn deser_opt_at<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Err
     d.deserialize_any(AtVisitor)
 }
 
+/// Maximum consecutive automatic retries for `load_earlier_chat` on the same byte boundary (`P0-1`).
+const MAX_EARLIER_RETRIES: u32 = 3;
+/// Initial exponential backoff delay (seconds) after the first `load_earlier_chat` failure (`P0-1`).
+const EARLIER_RETRY_BASE_SECS: u64 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WireChatItemKind {
+    Known(ChatItemKind),
+    BotDecisionAnswer,
+    Unknown,
+}
+
+fn deserialize_wire_chat_item_kind<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<WireChatItemKind, D::Error> {
+    struct KindVisitor;
+    impl serde::de::Visitor<'_> for KindVisitor {
+        type Value = WireChatItemKind;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("chat item kind string")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(match v {
+                "user" => WireChatItemKind::Known(ChatItemKind::User),
+                "assistant" => WireChatItemKind::Known(ChatItemKind::Assistant),
+                "reasoning" => WireChatItemKind::Known(ChatItemKind::Reasoning),
+                "tool_call" => WireChatItemKind::Known(ChatItemKind::ToolCall),
+                "tool_result" => WireChatItemKind::Known(ChatItemKind::ToolResult),
+                "question" => WireChatItemKind::Known(ChatItemKind::Question),
+                "permission" => WireChatItemKind::Known(ChatItemKind::Permission),
+                "bot_decision_answer" => WireChatItemKind::BotDecisionAnswer,
+                _ => WireChatItemKind::Unknown,
+            })
+        }
+    }
+    d.deserialize_str(KindVisitor)
+}
+
+fn deser_opt_item_num<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    struct ItemNumVisitor;
+    impl<'de> serde::de::Visitor<'de> for ItemNumVisitor {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("optional item_num string or integer")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            let trimmed = v.trim();
+            Ok(
+                (!trimmed.is_empty() && trimmed.len() <= krill_proto::agent_history::MAX_TEXT)
+                    .then(|| trimmed.to_owned()),
+            )
+        }
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok((v >= 0).then(|| v.to_string()))
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D2: serde::Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+            d.deserialize_any(self)
+        }
+    }
+    d.deserialize_any(ItemNumVisitor)
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.get(..end).unwrap_or_default().to_owned()
+}
+
+fn format_bot_decision_answer_text(
+    item_num: Option<&str>,
+    title: &str,
+    text: &str,
+    decision: Option<&str>,
+) -> String {
+    let primary = text.trim();
+    let body = if primary.is_empty() {
+        decision.map_or("", str::trim)
+    } else {
+        primary
+    };
+    let title = title.trim();
+    let header = match (
+        item_num.map(str::trim).filter(|s| !s.is_empty()),
+        !title.is_empty(),
+    ) {
+        (Some(num), true) => format!("#{num} {title}"),
+        (Some(num), false) => format!("#{num}"),
+        (None, true) => title.to_owned(),
+        (None, false) => String::new(),
+    };
+    let combined = match (!header.is_empty(), !body.is_empty()) {
+        (true, true) if body.contains('\n') => format!("{header}\n{body}"),
+        (true, true) => format!("{header}: {body}"),
+        (true, false) => header,
+        (false, _) => body.to_owned(),
+    };
+    truncate_utf8_bytes(&combined, krill_proto::agent_history::MAX_CHAT_TEXT)
+}
+
 #[derive(serde::Deserialize)]
 struct WireChatItem {
-    kind: ChatItemKind,
+    #[serde(deserialize_with = "deserialize_wire_chat_item_kind")]
+    kind: WireChatItemKind,
+    #[serde(default)]
     text: String,
     #[serde(default)]
     title: String,
+    #[serde(default, deserialize_with = "deser_opt_item_num")]
+    item_num: Option<String>,
+    #[serde(default)]
+    decision: Option<String>,
     #[serde(default)]
     tool_name: String,
     #[serde(default)]
@@ -2052,6 +2259,10 @@ impl WireChatItem {
             MAX_CHAT_TEXT, MAX_QUESTION_OPTIONS, MAX_TEXT, MAX_TRANSLATED_CHAT_TEXT,
         };
         if self.text.len() > MAX_CHAT_TEXT
+            || self
+                .decision
+                .as_ref()
+                .is_some_and(|d| d.len() > MAX_CHAT_TEXT)
             || self.title.len() > MAX_TEXT
             || self.tool_name.len() > MAX_TEXT
             || self.tool_id.len() > MAX_TEXT
@@ -2064,9 +2275,29 @@ impl WireChatItem {
         {
             return None;
         }
+        let (kind, text) = match self.kind {
+            WireChatItemKind::Known(kind) => (kind, self.text),
+            WireChatItemKind::BotDecisionAnswer => (
+                ChatItemKind::User,
+                format_bot_decision_answer_text(
+                    self.item_num.as_deref(),
+                    &self.title,
+                    &self.text,
+                    self.decision.as_deref(),
+                ),
+            ),
+            WireChatItemKind::Unknown => (
+                ChatItemKind::User,
+                if self.text.is_empty() && !self.title.is_empty() {
+                    self.title.clone()
+                } else {
+                    self.text
+                },
+            ),
+        };
         Some(ChatItem {
-            kind: self.kind,
-            text: self.text,
+            kind,
+            text,
             title: self.title,
             tool_name: self.tool_name,
             tool_id: self.tool_id,
@@ -2089,7 +2320,9 @@ struct WireChatSnapshotData {
     #[serde(default)]
     transcript_path: String,
     next_offset: u64,
+    #[serde(default)]
     reset: bool,
+    #[serde(default)]
     bound: bool,
     items: Option<Vec<WireChatItem>>,
     page_start: Option<u64>,
@@ -2150,7 +2383,110 @@ impl WireChatSnapshotData {
 struct WireChatEnvelope {
     #[serde(default)]
     ok: bool,
+    #[serde(default)]
+    error: Option<String>,
     data: Option<WireChatSnapshotData>,
+}
+
+#[derive(Debug)]
+enum WireParseError {
+    /// Genuine legacy daemon that lacks workflow `chat_poll` or tail paging fields.
+    UnsupportedByDaemon(String),
+    /// Modern daemon returned `ok: false` with a runtime RPC error.
+    RpcError(String),
+    /// JSON deserialization or schema validation failed — must never trigger offset-0 replay.
+    ParseError(String),
+}
+
+impl WireParseError {
+    fn summary(&self, mode: &'static str) -> String {
+        match self {
+            Self::UnsupportedByDaemon(detail) => format!("{mode}_unsupported: {detail}"),
+            Self::RpcError(detail) => format!("{mode}_rpc_error: {detail}"),
+            Self::ParseError(detail) => format!("{mode}_parse_failed: {detail}"),
+        }
+    }
+}
+
+fn bounded_error_text(raw: &str) -> String {
+    raw.chars().take(120).collect()
+}
+
+fn is_legacy_unsupported_rpc_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("unknown action")
+        || lower.contains("unsupported")
+        || lower.contains("not implemented")
+}
+
+fn parse_chat_envelope(raw: &str) -> Result<WireChatSnapshotData, WireParseError> {
+    match serde_json::from_str::<WireChatEnvelope>(raw) {
+        Ok(env) => {
+            if !env.ok {
+                let err = env.error.as_deref().unwrap_or("unknown");
+                let bounded = bounded_error_text(err);
+                return Err(if is_legacy_unsupported_rpc_error(err) {
+                    WireParseError::UnsupportedByDaemon(bounded)
+                } else {
+                    WireParseError::RpcError(bounded)
+                });
+            }
+            env.data.ok_or_else(|| {
+                WireParseError::ParseError(format!("missing_data(len={})", raw.len()))
+            })
+        }
+        Err(err) => {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw)
+                && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false)
+            {
+                let msg = value
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown");
+                let bounded = bounded_error_text(msg);
+                return Err(if is_legacy_unsupported_rpc_error(msg) {
+                    WireParseError::UnsupportedByDaemon(bounded)
+                } else {
+                    WireParseError::RpcError(bounded)
+                });
+            }
+            Err(WireParseError::ParseError(format!(
+                "invalid_json(len={}, line={}, col={}): {}",
+                raw.len(),
+                err.line(),
+                err.column(),
+                bounded_error_text(&err.to_string())
+            )))
+        }
+    }
+}
+
+fn parse_chat_snapshot_detailed(
+    raw: &str,
+) -> Result<(ChatPollSnapshot, Option<u64>), WireParseError> {
+    let data = parse_chat_envelope(raw)?;
+    let parsed = data.into_snapshot(true).ok_or_else(|| {
+        WireParseError::ParseError(format!("snapshot_validation_failed(len={})", raw.len()))
+    })?;
+    Ok((parsed.snapshot, parsed.cleared_at_ms))
+}
+
+fn parse_chat_page_detailed(raw: &str) -> Result<ChatPage, WireParseError> {
+    let data = parse_chat_envelope(raw)?;
+    let parsed = data.into_snapshot(false).ok_or_else(|| {
+        WireParseError::ParseError(format!("page_validation_failed(len={})", raw.len()))
+    })?;
+    let (Some(start), Some(has_earlier)) = (parsed.page_start, parsed.has_earlier) else {
+        return Err(WireParseError::UnsupportedByDaemon(
+            "missing_tail_paging_fields".to_owned(),
+        ));
+    };
+    Ok(ChatPage {
+        start,
+        has_earlier,
+        snapshot: parsed.snapshot,
+        cleared_at_ms: parsed.cleared_at_ms,
+    })
 }
 
 #[derive(serde::Deserialize)]
@@ -2175,47 +2511,14 @@ fn parse_chat_clear_at_ms(raw: &str) -> Option<u64> {
 }
 
 /// Parses an incremental JSON `chat_poll` response in a single typed pass (including per-item `at`).
+#[cfg(all(test, unix))]
 fn parse_chat_snapshot(raw: &str) -> Option<(ChatPollSnapshot, Option<u64>)> {
-    let env: WireChatEnvelope = serde_json::from_str(raw).ok()?;
-    if !env.ok {
-        return None;
-    }
-    let parsed = env.data?.into_snapshot(true)?;
-    Some((parsed.snapshot, parsed.cleared_at_ms))
+    parse_chat_snapshot_detailed(raw).ok()
 }
 
 /// `None` also covers an older daemon, which has no tail page and is read from the start instead.
 fn parse_chat_page(raw: &str) -> Option<ChatPage> {
-    let env: WireChatEnvelope = serde_json::from_str(raw).ok()?;
-    if !env.ok {
-        return None;
-    }
-    let parsed = env.data?.into_snapshot(false)?;
-    Some(ChatPage {
-        start: parsed.page_start?,
-        has_earlier: parsed.has_earlier?,
-        snapshot: parsed.snapshot,
-        cleared_at_ms: parsed.cleared_at_ms,
-    })
-}
-
-/// Produces a short, redacted summary of a failed workflow JSON poll response without logging chat text.
-fn summarize_workflow_json_error(raw: &str, mode: &'static str) -> String {
-    match serde_json::from_str::<serde_json::Value>(raw) {
-        Ok(value) => {
-            if value.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
-                let err = value
-                    .get("error")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("unknown");
-                let bounded: String = err.chars().take(120).collect();
-                format!("{mode}_rpc_error: {bounded}")
-            } else {
-                format!("{mode}_parse_failed(len={})", raw.len())
-            }
-        }
-        Err(_) => format!("{mode}_invalid_json(len={})", raw.len()),
-    }
+    parse_chat_page_detailed(raw).ok()
 }
 
 /// Summarizes why a `ChatPoll` IPC exchange failed without including chat content or paths.
@@ -4246,6 +4549,8 @@ impl Shell {
         chat.last_composer_poll.remove(&old_key);
         chat.earlier_tasks.remove(&old_key);
         chat.earlier_retry_after.remove(&old_key);
+        chat.earlier_failures.remove(&old_key);
+        chat.fold_live_grace_timers.remove(&old_key);
         chat.request_tasks.remove(&old_key);
         chat.prompt_tasks.remove(&old_key);
         chat.turn_tasks.retain(|(k, _), _| k != &old_key);
@@ -4658,6 +4963,8 @@ impl Shell {
         chat.composer_applies.retain(|key, _| keep(key));
         chat.earlier_tasks.retain(|key, _| keep(key));
         chat.earlier_retry_after.retain(|key, _| keep(key));
+        chat.earlier_failures.retain(|key, _| keep(key));
+        chat.fold_live_grace_timers.retain(|key, _| keep(key));
         chat.last_composer_poll.retain(|key, _| keep(key));
         chat.request_tasks.retain(|key, _| keep(key));
         chat.fork_rewind_tasks.retain(|key, _| keep(key));
@@ -5364,7 +5671,7 @@ impl Shell {
                         gate.await.ok();
                     }
                     let mut workflow_err: Option<String> = None;
-                    let mut workflow_transport_err: Option<std::io::Error> = None;
+                    let mut workflow_no_fallback_err: Option<std::io::Error> = None;
                     let is_transport_stall = |err: &std::io::Error| {
                         matches!(
                             err.kind(),
@@ -5379,18 +5686,28 @@ impl Shell {
                     };
                     let page = match seed {
                         Some(workflow) => match workflow(&chat_tail_request(session, None)) {
-                            Ok(raw) => {
-                                let parsed = parse_chat_page(&raw);
-                                if parsed.is_none() {
-                                    workflow_err =
-                                        Some(summarize_workflow_json_error(&raw, "tail"));
+                            Ok(raw) => match parse_chat_page_detailed(&raw) {
+                                Ok(page) => Some(page),
+                                Err(err @ WireParseError::UnsupportedByDaemon(_)) => {
+                                    workflow_err = Some(err.summary("tail"));
+                                    None
                                 }
-                                parsed
-                            }
+                                Err(err) => {
+                                    // P0-1: Never fall back to binary `Action::ChatPoll { offset: 0 }`
+                                    // on a JSON parse/schema/RPC failure — preserve existing log state.
+                                    let summary = err.summary("tail");
+                                    workflow_err = Some(summary.clone());
+                                    workflow_no_fallback_err = Some(std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        summary,
+                                    ));
+                                    None
+                                }
+                            },
                             Err(err) => {
                                 workflow_err = Some(format!("tail_io({:?}): {}", err.kind(), err));
                                 if is_transport_stall(&err) {
-                                    workflow_transport_err = Some(err);
+                                    workflow_no_fallback_err = Some(err);
                                 }
                                 None
                             }
@@ -5400,29 +5717,35 @@ impl Shell {
                     let mut cleared_at_ms: Option<u64> = None;
                     let reply = if page.is_some() {
                         None
-                    } else if let Some(err) = workflow_transport_err {
-                        // BOT-19: skip redundant second 10s Action::ChatPoll fallback when
-                        // the first workflow RPC already hit a transport timeout/disconnect.
+                    } else if let Some(err) = workflow_no_fallback_err {
+                        // BOT-19 / P0-1: skip binary Action::ChatPoll fallback on transport stalls
+                        // or JSON deserialization/RPC errors (never replay from byte 0).
                         Some(Err(err))
                     } else {
                         let json_snap = match incremental_workflow {
                             Some(workflow) => {
                                 match workflow(&chat_incremental_poll_request(session, offset)) {
-                                    Ok(raw) => {
-                                        let parsed = parse_chat_snapshot(&raw);
-                                        if parsed.is_none() {
-                                            workflow_err = Some(summarize_workflow_json_error(
-                                                &raw,
-                                                "incremental",
-                                            ));
+                                    Ok(raw) => match parse_chat_snapshot_detailed(&raw) {
+                                        Ok(parsed) => Some(parsed),
+                                        Err(err @ WireParseError::UnsupportedByDaemon(_)) => {
+                                            workflow_err = Some(err.summary("incremental"));
+                                            None
                                         }
-                                        parsed
-                                    }
+                                        Err(err) => {
+                                            let summary = err.summary("incremental");
+                                            workflow_err = Some(summary.clone());
+                                            workflow_no_fallback_err = Some(std::io::Error::new(
+                                                std::io::ErrorKind::InvalidData,
+                                                summary,
+                                            ));
+                                            None
+                                        }
+                                    },
                                     Err(err) => {
                                         workflow_err =
                                             Some(format!("inc_io({:?}): {}", err.kind(), err));
                                         if is_transport_stall(&err) {
-                                            workflow_transport_err = Some(err);
+                                            workflow_no_fallback_err = Some(err);
                                         }
                                         None
                                     }
@@ -5433,7 +5756,7 @@ impl Shell {
                         if let Some((snap, cleared_ms)) = json_snap {
                             cleared_at_ms = cleared_ms;
                             Some(Ok(Reply::AgentHistory(Response::ChatPolled(snap))))
-                        } else if let Some(err) = workflow_transport_err {
+                        } else if let Some(err) = workflow_no_fallback_err {
                             Some(Err(err))
                         } else {
                             Some(call(&Request::AgentHistory(Action::ChatPoll {
@@ -5720,6 +6043,11 @@ impl Shell {
         cutoff_changed
     }
 
+    pub(super) fn reset_earlier_chat_retries(&mut self, key: &ChatKey) {
+        self.chat.earlier_failures.remove(key);
+        self.chat.earlier_retry_after.remove(key);
+    }
+
     fn load_earlier_chat(&mut self, pane: super::PaneId, key: &ChatKey, cx: &mut Context<Self>) {
         let Some(log) = self.chat.logs.get(key) else {
             return;
@@ -5727,6 +6055,16 @@ impl Shell {
         let Some(before) = log.earlier else {
             return;
         };
+        if self
+            .chat
+            .earlier_failures
+            .get(key)
+            .is_some_and(|&(failed_before, count)| {
+                failed_before == before && count >= MAX_EARLIER_RETRIES
+            })
+        {
+            return;
+        }
         if self.chat.earlier_retry_after.contains_key(key) {
             return;
         }
@@ -5748,10 +6086,15 @@ impl Shell {
         let task_key = key.clone();
         let session = key.1;
         let task = cx.spawn(async move |this, cx| {
-            let page = cx
+            let page_result: Result<ChatPage, String> = cx
                 .background_executor()
                 .spawn(async move {
-                    parse_chat_page(&call(&chat_tail_request(session, Some(before))).ok()?)
+                    match call(&chat_tail_request(session, Some(before))) {
+                        Ok(raw) => {
+                            parse_chat_page_detailed(&raw).map_err(|err| err.summary("earlier"))
+                        }
+                        Err(err) => Err(format!("earlier_io({:?}): {}", err.kind(), err)),
+                    }
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -5762,27 +6105,67 @@ impl Shell {
                 if log.earlier != Some(before) {
                     return;
                 }
-                let Some(page) = page else {
-                    let retry_key = task_key.clone();
-                    let cooldown = cx.spawn(async move |this, cx| {
-                        cx.background_executor().timer(Duration::from_secs(2)).await;
-                        this.update(cx, |this, cx| {
-                            if this.chat.earlier_retry_after.remove(&retry_key).is_some()
-                                && let Some(retry_pane) = this.chat_pane(&retry_key)
-                            {
-                                this.load_earlier_chat(retry_pane, &retry_key, cx);
-                                cx.notify();
+                let page = match page_result {
+                    Ok(page) => page,
+                    Err(err_reason) => {
+                        let failures = match this.chat.earlier_failures.get(&task_key).copied() {
+                            Some((prev_before, count)) if prev_before == before => {
+                                count.saturating_add(1)
                             }
-                        })
-                        .ok();
-                    });
-                    this.chat
-                        .earlier_retry_after
-                        .insert(task_key.clone(), cooldown);
-                    cx.notify();
-                    return;
+                            _ => 1,
+                        };
+                        this.chat
+                            .earlier_failures
+                            .insert(task_key.clone(), (before, failures));
+                        if failures >= MAX_EARLIER_RETRIES {
+                            this.chat.earlier_retry_after.remove(&task_key);
+                            tracing::warn!(
+                                host = %task_key.0,
+                                session = task_key.1.0,
+                                before,
+                                failures,
+                                max_retries = MAX_EARLIER_RETRIES,
+                                error = %err_reason,
+                                "load_earlier_chat exhausted automatic retries; waiting for manual scroll or retry"
+                            );
+                            cx.notify();
+                            return;
+                        }
+                        let backoff_secs = EARLIER_RETRY_BASE_SECS
+                            .saturating_mul(1u64 << failures.saturating_sub(1));
+                        tracing::warn!(
+                            host = %task_key.0,
+                            session = task_key.1.0,
+                            before,
+                            failures,
+                            retry_secs = backoff_secs,
+                            error = %err_reason,
+                            "load_earlier_chat failed; scheduling exponential backoff retry"
+                        );
+                        let retry_key = task_key.clone();
+                        let cooldown = cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_secs(backoff_secs))
+                                .await;
+                            this.update(cx, |this, cx| {
+                                if this.chat.earlier_retry_after.remove(&retry_key).is_some()
+                                    && let Some(retry_pane) = this.chat_pane(&retry_key)
+                                {
+                                    this.load_earlier_chat(retry_pane, &retry_key, cx);
+                                    cx.notify();
+                                }
+                            })
+                            .ok();
+                        });
+                        this.chat
+                            .earlier_retry_after
+                            .insert(task_key.clone(), cooldown);
+                        cx.notify();
+                        return;
+                    }
                 };
                 this.chat.earlier_retry_after.remove(&task_key);
+                this.chat.earlier_failures.remove(&task_key);
                 let snapshot = page.snapshot;
                 if log.binding != (snapshot.session_id, snapshot.transcript_path) {
                     return;
@@ -5865,15 +6248,20 @@ impl Shell {
         );
         let prev_usage = log.context_usage.clone();
         let prev_timing_active = log.timing.is_active();
+        let prev_notified_elapsed = log.last_notified_elapsed_secs;
         if log.replace_on_next_poll && !snap.bound && snap.items.is_empty() && !snap.reset {
             if !snap.agent.is_empty() {
                 log.agent = snap.agent;
             }
             log.offset = snap.next_offset;
             log.sync_timing(agent_state, now);
+            let current_elapsed = log.timing.turn_elapsed_secs(now);
+            let elapsed_ticked = current_elapsed != prev_notified_elapsed;
+            log.last_notified_elapsed_secs = current_elapsed;
             return log.agent != prev_agent
                 || log.offset != prev_offset
-                || log.timing.is_active() != prev_timing_active;
+                || log.timing.is_active() != prev_timing_active
+                || elapsed_ticked;
         }
         let replace_carried = log.replace_on_next_poll;
         let prev_binding = log.binding.clone();
@@ -5887,7 +6275,12 @@ impl Shell {
                 log.agent = snap.agent;
             }
             log.sync_timing(agent_state, now);
-            return log.agent != prev_agent || log.timing.is_active() != prev_timing_active;
+            let current_elapsed = log.timing.turn_elapsed_secs(now);
+            let elapsed_ticked = current_elapsed != prev_notified_elapsed;
+            log.last_notified_elapsed_secs = current_elapsed;
+            return log.agent != prev_agent
+                || log.timing.is_active() != prev_timing_active
+                || elapsed_ticked;
         }
         // CHAT-6: Treat the first bind from an empty unbound log as `initial_bind` even when
         // `snap.reset == true` so `log.epoch` does not jump and orphan `pending_epochs` submitted
@@ -5909,6 +6302,9 @@ impl Shell {
         let prev_binding_epoch = log.binding_epoch;
         if reset {
             log.reset_transcript();
+            self.chat.earlier_failures.remove(&key);
+            self.chat.earlier_retry_after.remove(&key);
+            self.chat.fold_live_grace_timers.remove(&key);
             self.chat.open_memory_notes.retain(|(k, _)| k != &key);
             ChatState::clear_original_thinking_set(&mut self.chat.show_original_thinking, &key);
             let new_epoch = log.epoch;
@@ -6075,6 +6471,10 @@ impl Shell {
             log.cached_feed = None;
         }
         log.sync_timing(agent_state, now);
+        let current_elapsed = log.timing.turn_elapsed_secs(now);
+        let timing_state_changed = log.timing.is_active() != prev_timing_active;
+        let elapsed_ticked = current_elapsed != prev_notified_elapsed;
+        log.last_notified_elapsed_secs = current_elapsed;
         log.offset = snap.next_offset;
         // A matching transcript result is evidence of a response; queue delivery is not.
         let resolved: Vec<_> = log
@@ -6102,13 +6502,16 @@ impl Shell {
                 resolved_changed = true;
             }
         }
-        let log_changed = log.revision != prev_rev
+        // P0-2: Only recompute chat-find when feed rows could actually change, and only emit a
+        // lightweight repaint when timing transitions or displayed `turn_elapsed_secs` advances
+        // by >= 1s (never on every 250ms poll tick).
+        let feed_content_changed = log.revision != prev_rev || log.unread_from != prev_unread;
+        let log_changed = feed_content_changed
             || log.agent != prev_agent
             || log.offset != prev_offset
             || log.bound != prev_bound
-            || log.unread_from != prev_unread
-            || log.timing.is_active()
-            || prev_timing_active
+            || timing_state_changed
+            || elapsed_ticked
             || resolved_changed
             || log.context_usage != prev_usage
             || (
@@ -6151,7 +6554,7 @@ impl Shell {
         }
         let pending_changed = exited_escalated
             || self.chat.pending_prompts.get(&key).map_or(0, Vec::len) != prev_pending_len;
-        if log_changed {
+        if feed_content_changed {
             self.recompute_chat_find(&key);
         }
         log_changed || pending_changed
@@ -8477,7 +8880,17 @@ impl Shell {
             .any(|((k, _), input)| k == &key && input.read(cx).focus_handle(cx).is_focused(window))
     }
 
+    pub(super) fn chat_focus_blocked(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.page_open()
+            || self.has_workspace_focus_blocker()
+            || self.has_side_panel_focus(window, cx)
+            || self.bot_ui.search.is_some()
+    }
+
     pub(super) fn flush_chat_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chat_focus_blocked(window, cx) {
+            return;
+        }
         let Some(focused) = self.layout.focused() else {
             return;
         };
@@ -12984,6 +13397,8 @@ impl Shell {
                 _sub: sub,
                 matches: Vec::new(),
                 active: 0,
+                #[cfg(test)]
+                recompute_count: 0,
             },
         );
         cx.notify();
@@ -13093,6 +13508,10 @@ impl Shell {
             Vec::new()
         };
         if let Some(find) = self.chat.finds.get_mut(key) {
+            #[cfg(test)]
+            {
+                find.recompute_count = find.recompute_count.saturating_add(1);
+            }
             find.matches = matches;
             if find.active >= find.matches.len() {
                 find.active = 0;
@@ -13122,6 +13541,8 @@ impl Shell {
         let Some(session) = self.layout.session(pane) else {
             return;
         };
+        let key = (self.layout.host(pane).clone(), session);
+        self.reset_earlier_chat_retries(&key);
         if let Some(list) = self.chat.lists.get(&(pane, session)) {
             list.state.scroll_to(gpui::ListOffset {
                 item_ix: 0,

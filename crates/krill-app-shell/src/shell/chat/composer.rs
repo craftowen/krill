@@ -636,7 +636,6 @@ impl Shell {
                 ))
                 // Orca `#47587`: clicking or dragging the picker's scrollbar must not close it.
                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
                     this.chat.composer_popover.remove(&close_key);
                     cx.notify();

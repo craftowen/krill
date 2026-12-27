@@ -1858,7 +1858,17 @@ fn chat_list_scroll_handler_notifies_only_on_visual_transitions(cx: &mut gpui::T
         })
         .collect();
     let feed = Arc::new(work_run::DisplayFeed::project(1_000, &items));
-    let list = ChatList::new(local_key(SessionId(1)).0, &feed, 0, 0, 0, 1, 0, owner);
+    let list = ChatList::new(
+        local_key(SessionId(1)).0,
+        SessionId(1),
+        &feed,
+        0,
+        0,
+        0,
+        1,
+        0,
+        owner,
+    );
     list.set_base_index(1_000);
 
     // Mount the list in a separate test window so Shell::notify() re-renders do not replace its hitboxes.
@@ -1905,4 +1915,583 @@ fn chat_list_scroll_handler_notifies_only_on_visual_transitions(cx: &mut gpui::T
         shell_notify_delta, 1,
         "Shell observer must wake exactly once across 21 scroll events (got {shell_notify_delta})"
     );
+}
+
+#[test]
+fn parse_chat_page_and_snapshot_tolerate_bot_decision_answer_and_unknown_kinds() {
+    let raw = serde_json::json!({
+        "ok": true,
+        "data": {
+            "agent": "agy",
+            "session_id": "bot-9-session",
+            "transcript_path": "/tmp/bot-9.jsonl",
+            "next_offset": 25_821_414u64,
+            "reset": false,
+            "bound": true,
+            "page_start": 25_300_000u64,
+            "has_earlier": true,
+            "items": [
+                {
+                    "kind": "bot_decision_answer",
+                    "item_num": "59",
+                    "title": "Korean thinking translation",
+                    "text": "Approve",
+                    "at": "2026-12-27T11:29:41Z"
+                },
+                {
+                    "kind": "bot_decision_answer",
+                    "item_num": 60,
+                    "title": "",
+                    "decision": "Defer to next sprint",
+                    "at": "2026-12-27T11:30:00Z"
+                },
+                {
+                    "kind": "future_widget",
+                    "text": "Future widget body",
+                    "at": "2026-12-27T11:31:00Z"
+                },
+                {
+                    "kind": "future_title_only_card",
+                    "title": "Fallback title text"
+                }
+            ]
+        }
+    })
+    .to_string();
+
+    let page = parse_chat_page(&raw)
+        .expect("parse_chat_page must tolerate bot_decision_answer and unknown kinds");
+    assert_eq!(page.start, 25_300_000);
+    assert!(page.has_earlier);
+    assert_eq!(page.snapshot.items.len(), 4);
+    assert_eq!(page.snapshot.items[0].kind, ChatItemKind::User);
+    assert_eq!(
+        page.snapshot.items[0].text,
+        "#59 Korean thinking translation: Approve"
+    );
+    assert_eq!(page.snapshot.items[0].at, "2026-12-27T11:29:41Z");
+    assert_eq!(page.snapshot.items[1].kind, ChatItemKind::User);
+    assert_eq!(page.snapshot.items[1].text, "#60: Defer to next sprint");
+    assert_eq!(page.snapshot.items[2].kind, ChatItemKind::User);
+    assert_eq!(page.snapshot.items[2].text, "Future widget body");
+    assert_eq!(page.snapshot.items[3].kind, ChatItemKind::User);
+    assert_eq!(page.snapshot.items[3].text, "Fallback title text");
+
+    let (snap, _) = parse_chat_snapshot(&raw)
+        .expect("parse_chat_snapshot must tolerate bot_decision_answer and unknown kinds");
+    assert_eq!(snap.items.len(), 4);
+    assert_eq!(snap.items[0].kind, ChatItemKind::User);
+    assert_eq!(snap.items[2].kind, ChatItemKind::User);
+}
+
+#[gpui::test]
+fn poll_session_chat_never_falls_back_to_offset_zero_on_json_parse_error(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (view, cx) = open(cx, state_path("chat-no-offset-zero-fallback"));
+    let sid = SessionId(996);
+    let key = local_key(sid);
+    let binary_calls = Arc::new(AtomicUsize::new(0));
+    let binary_calls_cb = Arc::clone(&binary_calls);
+    let phase = Arc::new(AtomicUsize::new(0));
+    let wf_phase = Arc::clone(&phase);
+
+    let pane = view.update(cx, |shell, cx| {
+        let pane = shell.layout.focused().unwrap();
+        shell.layout.set_session(pane, sid);
+        shell.paths = Some(krill_proto::daemon::Paths {
+            socket: "/unused".into(),
+            holder: "/unused".into(),
+            krilld: "/unused".into(),
+        });
+        shell.chat.poll_call = Some(Arc::new(move |request| {
+            let Request::AgentHistory(Action::ChatPoll { offset, .. }) = request else {
+                panic!("expected ChatPoll");
+            };
+            binary_calls_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(Reply::AgentHistory(Response::ChatPolled(
+                ChatPollSnapshot {
+                    agent: "claude".into(),
+                    session_id: "legacy".into(),
+                    transcript_path: "/tmp/legacy.jsonl".into(),
+                    bound: true,
+                    next_offset: *offset + 10,
+                    items: vec![ChatItem {
+                        kind: ChatItemKind::Assistant,
+                        text: "from-binary".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            )))
+        }));
+        shell.chat.workflow_call = Some(Arc::new(move |raw| {
+            let req: serde_json::Value = serde_json::from_str(raw).unwrap();
+            if req["action"] != "chat_poll" {
+                return Ok(r#"{"ok":true,"data":{}}"#.to_owned());
+            }
+            match wf_phase.load(Ordering::SeqCst) {
+                // Phase 0: malformed JSON during initial seed -> MUST NOT fall back to offset 0!
+                0 => Ok(r#"{"ok":true,"data":{"items":[{"kind":123}]}}"#.to_owned()),
+                // Phase 1: valid seed at offset 1000
+                1 => Ok(serde_json::json!({
+                    "ok": true,
+                    "data": {
+                        "agent": "claude",
+                        "session_id": "s-1",
+                        "transcript_path": "/tmp/s-1.jsonl",
+                        "bound": true,
+                        "reset": false,
+                        "next_offset": 1000,
+                        "page_start": 500,
+                        "has_earlier": false,
+                        "items": [{"kind": "assistant", "text": "seeded-ok"}]
+                    }
+                })
+                .to_string()),
+                // Phase 2: malformed JSON on incremental poll -> MUST preserve items & offset 1000!
+                _ => Ok(r#"{"ok":true,"data":{"items":"corrupt"}}"#.to_owned()),
+            }
+        }));
+        shell.toggle_chat_view(cx);
+        pane
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        binary_calls.load(Ordering::SeqCst),
+        0,
+        "seed JSON parse error must NEVER fall back to binary Action::ChatPoll {{ offset: 0 }}"
+    );
+    view.read_with(cx, |shell, _| {
+        assert!(shell.chat.poll_failed.contains(&key));
+        assert!(
+            shell
+                .chat
+                .poll_failure_reasons
+                .get(&key)
+                .is_some_and(|r| r.contains("InvalidData") || r.contains("parse_failed"))
+        );
+    });
+
+    // Recover with valid seed at offset 1000.
+    phase.store(1, Ordering::SeqCst);
+    view.update(cx, |shell, cx| shell.poll_session_chat(pane, sid, cx));
+    cx.run_until_parked();
+    assert_eq!(binary_calls.load(Ordering::SeqCst), 0);
+    view.read_with(cx, |shell, _| {
+        let log = &shell.chat.logs[&key];
+        assert!(log.seeded);
+        assert_eq!(log.offset, 1000);
+        assert_eq!(log.items.len(), 1);
+        assert_eq!(log.items[0].text, "seeded-ok");
+    });
+
+    // Corrupt incremental poll -> still zero binary fallback, items and offset=1000 preserved!
+    phase.store(2, Ordering::SeqCst);
+    view.update(cx, |shell, cx| shell.poll_session_chat(pane, sid, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        binary_calls.load(Ordering::SeqCst),
+        0,
+        "incremental JSON parse error must NEVER fall back to binary Action::ChatPoll"
+    );
+    view.read_with(cx, |shell, _| {
+        let log = &shell.chat.logs[&key];
+        assert_eq!(log.offset, 1000);
+        assert_eq!(log.items.len(), 1);
+        assert_eq!(log.items[0].text, "seeded-ok");
+        assert!(shell.chat.poll_failed.contains(&key));
+    });
+}
+
+#[gpui::test]
+fn load_earlier_chat_backs_off_and_stops_after_max_retries_until_manual_reset(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (view, cx) = open(cx, state_path("chat-earlier-max-retries"));
+    let sid = SessionId(997);
+    let key = local_key(sid);
+    let earlier_calls = Arc::new(AtomicUsize::new(0));
+    let earlier_calls_cb = Arc::clone(&earlier_calls);
+    let should_fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let should_fail_cb = Arc::clone(&should_fail);
+
+    let pane = view.update(cx, |shell, cx| {
+        let pane = shell.layout.focused().unwrap();
+        shell.layout.set_session(pane, sid);
+        shell.paths = Some(krill_proto::daemon::Paths {
+            socket: "/unused".into(),
+            holder: "/unused".into(),
+            krilld: "/unused".into(),
+        });
+        shell.chat.workflow_call = Some(Arc::new(move |req| {
+            let v: serde_json::Value = serde_json::from_str(req).unwrap();
+            if v.get("action").and_then(|a| a.as_str()) != Some("chat_poll") {
+                return Ok(r#"{"ok":true,"data":{}}"#.to_owned());
+            }
+            if v.get("latest").and_then(serde_json::Value::as_bool) == Some(true) {
+                let is_before = v
+                    .get("end_offset")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some();
+                if is_before {
+                    earlier_calls_cb.fetch_add(1, Ordering::SeqCst);
+                    if should_fail_cb.load(Ordering::SeqCst) {
+                        return Ok(r#"{"ok":true,"data":{"items":[{"kind":123}]}}"#.to_owned());
+                    }
+                }
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "data": {
+                        "agent": "claude",
+                        "session_id": "tail-cap",
+                        "transcript_path": "/tmp/cap.jsonl",
+                        "bound": true,
+                        "reset": false,
+                        "next_offset": 1000,
+                        "page_start": if is_before { 0 } else { 500 },
+                        "has_earlier": !is_before,
+                        "items": [{
+                            "kind": "assistant",
+                            "text": if is_before { "older-recovered" } else { "newest" }
+                        }]
+                    }
+                })
+                .to_string());
+            }
+            Ok(serde_json::json!({
+                "ok": true,
+                "data": {
+                    "agent": "claude",
+                    "session_id": "tail-cap",
+                    "transcript_path": "/tmp/cap.jsonl",
+                    "bound": true,
+                    "reset": false,
+                    "next_offset": 1000,
+                    "items": []
+                }
+            })
+            .to_string())
+        }));
+        shell.toggle_chat_view(cx);
+        pane
+    });
+    cx.run_until_parked();
+
+    // Attempt 1 failed -> scheduled 2s backoff.
+    assert_eq!(earlier_calls.load(Ordering::SeqCst), 1);
+
+    // 1s later: still cooling down.
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(earlier_calls.load(Ordering::SeqCst), 1);
+
+    // +1s (2s total): attempt 2 fires and fails -> schedules 4s backoff.
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(earlier_calls.load(Ordering::SeqCst), 2);
+
+    // +3s: still cooling down (exponential 4s backoff, not fixed 2s!).
+    cx.executor().advance_clock(Duration::from_secs(3));
+    cx.run_until_parked();
+    assert_eq!(earlier_calls.load(Ordering::SeqCst), 2);
+
+    // +1s (4s since attempt 2): attempt 3 fires and exhausts MAX_EARLIER_RETRIES (3).
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(earlier_calls.load(Ordering::SeqCst), 3);
+
+    // Advance 60s and poke both poll + near-top triggers -> ZERO further retries!
+    cx.executor().advance_clock(Duration::from_secs(60));
+    cx.run_until_parked();
+    view.update(cx, |shell, cx| {
+        shell.poll_session_chat(pane, sid, cx);
+        shell.trigger_load_earlier_if_near_top(pane, &key, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        earlier_calls.load(Ordering::SeqCst),
+        3,
+        "load_earlier_chat must stop automatically after MAX_EARLIER_RETRIES"
+    );
+    view.read_with(cx, |shell, _| {
+        assert!(!shell.chat.earlier_retry_after.contains_key(&key));
+        assert!(!shell.chat.earlier_tasks.contains_key(&key));
+    });
+
+    // Manual scroll/retry resets the failure cap and succeeds cleanly.
+    should_fail.store(false, Ordering::SeqCst);
+    view.update(cx, |shell, cx| {
+        shell.reset_earlier_chat_retries(&key);
+        shell.trigger_load_earlier_if_near_top(pane, &key, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(earlier_calls.load(Ordering::SeqCst), 4);
+    view.read_with(cx, |shell, _| {
+        let log = &shell.chat.logs[&key];
+        assert_eq!(log.earlier, None);
+        assert_eq!(log.items.len(), 2);
+        assert_eq!(log.items[0].text, "older-recovered");
+    });
+}
+
+#[gpui::test]
+fn working_elapsed_ticks_skip_redundant_notify_and_recompute_chat_find(
+    cx: &mut gpui::TestAppContext,
+) {
+    use krill_proto::control::AgentState;
+
+    let (view, cx) = open(cx, state_path("chat-elapsed-tick-find"));
+    let sid = SessionId(990);
+    let key = local_key(sid);
+    let host = key.0.clone();
+    let t0 = std::time::Instant::now();
+
+    let empty_snap = |next_offset: u64| ChatPollSnapshot {
+        agent: "claude".into(),
+        session_id: "tick-session".into(),
+        transcript_path: "/tmp/tick.jsonl".into(),
+        bound: true,
+        next_offset,
+        items: Vec::new(),
+        ..Default::default()
+    };
+
+    cx.update(|window, cx| {
+        view.update(cx, |shell, cx| {
+            let pane = shell.layout.focused().unwrap();
+            shell.layout.set_session(pane, sid);
+            shell.layout.set_chat_view(pane, true);
+            let initial_changed = shell.apply_chat_poll_for_host_with_state(
+                sid,
+                host.clone(),
+                ChatPollSnapshot {
+                    items: vec![ChatItem {
+                        kind: ChatItemKind::User,
+                        text: "check needle".into(),
+                        ..Default::default()
+                    }],
+                    ..empty_snap(100)
+                },
+                None,
+                AgentState::Working,
+                t0,
+            );
+            assert!(initial_changed);
+            shell.toggle_chat_find(window, cx);
+            shell.chat.finds.get_mut(&key).unwrap().query = "needle".into();
+            shell.recompute_chat_find(&key);
+            let base_recomputes = shell.chat.finds[&key].recompute_count;
+            assert_eq!(shell.chat.finds[&key].matches.len(), 1);
+
+            // 250ms, 500ms, 750ms ticks within the same elapsed second -> NO notify, NO find recompute!
+            for ms in [250, 500, 750] {
+                let changed = shell.apply_chat_poll_for_host_with_state(
+                    sid,
+                    host.clone(),
+                    empty_snap(100),
+                    None,
+                    AgentState::Working,
+                    t0 + Duration::from_millis(ms),
+                );
+                assert!(
+                    !changed,
+                    "sub-second tick at +{ms}ms must not trigger unconditional cx.notify()"
+                );
+                assert_eq!(
+                    shell.chat.finds[&key].recompute_count, base_recomputes,
+                    "sub-second tick at +{ms}ms must not call recompute_chat_find"
+                );
+            }
+
+            // +1000ms: displayed elapsed second advances (0s -> 1s) -> lightweight notify, STILL no find recompute!
+            let sec_tick = shell.apply_chat_poll_for_host_with_state(
+                sid,
+                host.clone(),
+                empty_snap(100),
+                None,
+                AgentState::Working,
+                t0 + Duration::from_millis(1000),
+            );
+            assert!(
+                sec_tick,
+                "1s elapsed increment must trigger lightweight UI notify"
+            );
+            assert_eq!(
+                shell.chat.finds[&key].recompute_count, base_recomputes,
+                "pure elapsed-second tick must NOT rerun recompute_chat_find"
+            );
+
+            // +1250ms: still in second 1 -> no notify, no find recompute!
+            let same_sec = shell.apply_chat_poll_for_host_with_state(
+                sid,
+                host.clone(),
+                empty_snap(100),
+                None,
+                AgentState::Working,
+                t0 + Duration::from_millis(1250),
+            );
+            assert!(!same_sec);
+            assert_eq!(shell.chat.finds[&key].recompute_count, base_recomputes);
+
+            // New item arrives -> notify AND recompute_chat_find updates matches!
+            let item_added = shell.apply_chat_poll_for_host_with_state(
+                sid,
+                host.clone(),
+                ChatPollSnapshot {
+                    items: vec![ChatItem {
+                        kind: ChatItemKind::Assistant,
+                        text: "second needle match".into(),
+                        ..Default::default()
+                    }],
+                    ..empty_snap(200)
+                },
+                None,
+                AgentState::Working,
+                t0 + Duration::from_millis(1500),
+            );
+            assert!(item_added);
+            assert_eq!(shell.chat.finds[&key].recompute_count, base_recomputes + 1);
+            assert_eq!(shell.chat.finds[&key].matches.len(), 2);
+        });
+    });
+}
+
+#[test]
+fn fold_live_hysteresis_suppresses_transient_working_done_flicker() {
+    let mut log = SessionChatLog::default();
+    let t0 = std::time::Instant::now();
+
+    let (changed, wake) = log.set_turn_fold_with_hysteresis(true, true, true, t0);
+    assert!(changed);
+    assert_eq!(wake, None);
+    assert!(log.turn_fold.as_ref().is_some_and(|f| f.live));
+
+    // Transient drop to Done holds live=true during the 2s grace window.
+    let (changed, wake) =
+        log.set_turn_fold_with_hysteresis(false, true, true, t0 + Duration::from_millis(500));
+    assert!(!changed);
+    assert_eq!(wake, Some(FOLD_LIVE_HYSTERESIS));
+    assert!(log.turn_fold.as_ref().is_some_and(|f| f.live));
+
+    // Still inside grace window at +1.5s -> stays live=true without toggling.
+    let (changed, wake) =
+        log.set_turn_fold_with_hysteresis(false, true, true, t0 + Duration::from_millis(1500));
+    assert!(!changed);
+    assert!(wake.is_some());
+    assert!(log.turn_fold.as_ref().is_some_and(|f| f.live));
+
+    // Returning to Working before grace expires cancels grace with zero collapse/expand churn.
+    let (changed, wake) =
+        log.set_turn_fold_with_hysteresis(true, true, true, t0 + Duration::from_millis(1800));
+    assert!(!changed);
+    assert_eq!(wake, None);
+    assert!(log.turn_fold.as_ref().is_some_and(|f| f.live));
+
+    // Sustained Done past the 2s grace window cleanly collapses to live=false.
+    let (changed, wake) =
+        log.set_turn_fold_with_hysteresis(false, true, true, t0 + Duration::from_secs(2));
+    assert!(!changed);
+    assert!(wake.is_some());
+    let (changed, wake) =
+        log.set_turn_fold_with_hysteresis(false, true, true, t0 + Duration::from_secs(4));
+    assert!(changed);
+    assert_eq!(wake, None);
+    assert!(log.turn_fold.as_ref().is_some_and(|f| !f.live));
+
+    // Explicit completion (allow_hysteresis = false) transitions immediately without waiting.
+    let _ = log.set_turn_fold_with_hysteresis(true, true, true, t0 + Duration::from_secs(5));
+    let (changed, wake) =
+        log.set_turn_fold_with_hysteresis(false, true, false, t0 + Duration::from_secs(5));
+    assert!(changed);
+    assert_eq!(wake, None);
+    assert!(log.turn_fold.as_ref().is_some_and(|f| !f.live));
+}
+
+#[gpui::test]
+fn flush_chat_focus_does_not_steal_focus_when_modal_side_panel_or_bot_search_active(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::Focusable as _;
+
+    let (view, cx) = open(cx, state_path("chat-focus-steal-guard"));
+    let sid = SessionId(989);
+    let key = local_key(sid);
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        view.update(cx, |shell, cx| {
+            let pane = shell.layout.focused().unwrap();
+            shell.layout.set_session(pane, sid);
+            shell.layout.set_chat_view(pane, true);
+            let composer = shell.ensure_chat_input(key.clone(), window, cx);
+            let side_focus = shell.side_panel_focus.clone();
+
+            // 1. Side panel focused -> flush_chat_focus must NOT steal focus into chat composer.
+            window.focus(&side_focus, cx);
+            shell.chat.focus_pending = Some(ChatFocus::Composer(key.clone()));
+            shell.flush_chat_focus(window, cx);
+            assert!(
+                !composer.read(cx).focus_handle(cx).is_focused(window),
+                "flush_chat_focus must not steal focus while side panel is focused"
+            );
+            assert!(shell.chat.focus_pending.is_some());
+
+            // 2. Bot search active -> flush_chat_focus must NOT steal focus.
+            window.focus(&shell.focus, cx);
+            let search_input = cx.new(|cx| gpui_component::input::InputState::new(window, cx));
+            let search_sub = cx.subscribe(
+                &search_input,
+                |_, _, _: &gpui_component::input::InputEvent, _| {},
+            );
+            shell.bot_ui.search = Some((search_input.clone(), search_sub));
+            search_input.update(cx, |st, cx| st.focus(window, cx));
+            shell.chat.focus_pending = Some(ChatFocus::Composer(key.clone()));
+            shell.flush_chat_focus(window, cx);
+            assert!(
+                search_input.read(cx).focus_handle(cx).is_focused(window),
+                "flush_chat_focus must not steal focus while bot search is open"
+            );
+            shell.bot_ui.search = None;
+
+            // 3. Workspace focus blocker (`confirm_close_tab`) active -> must NOT steal focus.
+            let blocker_input = cx.new(|cx| gpui_component::input::InputState::new(window, cx));
+            blocker_input.update(cx, |st, cx| st.focus(window, cx));
+            shell.confirm_close_tab = Some(pane);
+            assert!(shell.has_workspace_focus_blocker());
+            shell.chat.focus_pending = Some(ChatFocus::Composer(key.clone()));
+            shell.flush_chat_focus(window, cx);
+            assert!(
+                !composer.read(cx).focus_handle(cx).is_focused(window),
+                "flush_chat_focus must not steal focus while workspace focus blocker is open"
+            );
+            shell.confirm_close_tab = None;
+
+            // 4. Page modal open -> must NOT steal focus.
+            shell.open_settings(
+                krill_app_core::settings::AdminTab::Appearance,
+                Some(window),
+                cx,
+            );
+            assert!(shell.page_open());
+            shell.chat.focus_pending = Some(ChatFocus::Composer(key.clone()));
+            shell.flush_chat_focus(window, cx);
+            assert!(
+                !composer.read(cx).focus_handle(cx).is_focused(window),
+                "flush_chat_focus must not steal focus while settings page modal is open"
+            );
+            shell.close_settings(Some(window), cx);
+            assert!(!shell.page_open());
+
+            // 5. Once blockers clear, flush_chat_focus focuses composer normally.
+            window.focus(&shell.focus, cx);
+            shell.flush_chat_focus(window, cx);
+            assert!(
+                composer.read(cx).focus_handle(cx).is_focused(window),
+                "flush_chat_focus should focus composer once blockers close"
+            );
+            assert!(shell.chat.focus_pending.is_none());
+        });
+    });
 }

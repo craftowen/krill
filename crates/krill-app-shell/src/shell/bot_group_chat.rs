@@ -234,6 +234,73 @@ pub(super) struct GroupTimelineCache {
 }
 
 const GROUP_LIST_OVERDRAW: gpui::Pixels = gpui::px(320.);
+/// Maximum concurrent member `ChatPoll` IPC calls per group-room poll (`P1-3`).
+const MAX_GROUP_MEMBER_POLL_CONCURRENCY: usize = 4;
+
+fn poll_group_member_sessions(
+    sessions: &[SessionId],
+    call: &krill_app_core::resources::Call,
+) -> BTreeMap<SessionId, Vec<ChatItem>> {
+    let mut map = BTreeMap::new();
+    if sessions.is_empty() {
+        return map;
+    }
+    if sessions.len() == 1 {
+        let sid = sessions[0];
+        if let Ok(Reply::AgentHistory(Response::ChatPolled(snap))) =
+            call(&Request::AgentHistory(Action::ChatPoll {
+                session: sid,
+                offset: 0,
+            }))
+        {
+            map.insert(sid, snap.items);
+        }
+        return map;
+    }
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let results = std::sync::Mutex::new(Vec::<(SessionId, Vec<ChatItem>)>::with_capacity(
+        sessions.len(),
+    ));
+    let run_worker = || loop {
+        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let Some(&sid) = sessions.get(idx) else {
+            break;
+        };
+        if let Ok(Reply::AgentHistory(Response::ChatPolled(snap))) =
+            call(&Request::AgentHistory(Action::ChatPoll {
+                session: sid,
+                offset: 0,
+            }))
+            && let Ok(mut guard) = results.lock()
+        {
+            guard.push((sid, snap.items));
+        }
+    };
+    let helper_count = sessions
+        .len()
+        .min(MAX_GROUP_MEMBER_POLL_CONCURRENCY)
+        .saturating_sub(1);
+    std::thread::scope(|scope| {
+        for _ in 0..helper_count {
+            if let Err(err) = std::thread::Builder::new()
+                .name("krill-grp-poll".into())
+                .spawn_scoped(scope, run_worker)
+            {
+                tracing::debug!(
+                    error = %err,
+                    "failed to spawn group member poll helper; continuing on caller thread"
+                );
+            }
+        }
+        run_worker();
+    });
+    if let Ok(guard) = results.into_inner() {
+        for (sid, items) in guard {
+            map.insert(sid, items);
+        }
+    }
+    map
+}
 
 #[derive(Default)]
 #[expect(
@@ -243,12 +310,18 @@ const GROUP_LIST_OVERDRAW: gpui::Pixels = gpui::px(320.);
 pub(super) struct RoomState {
     pub room: Option<BotGroupRoomView>,
     pub reply_audience: BotGroupReplyAudience,
+    /// Monotonic generation incremented on each `SetGroupReplyAudience` request so a slow
+    /// failing RPC cannot roll back a newer succeeded audience update (`P1-3`).
+    pub audience_gen: u64,
     pub loading: bool,
     pub poll_gen: u64,
     pub poll_seq: u64,
     pub active_poll_seq: Option<u64>,
     pub repoll_needed: bool,
     pub loading_earlier: bool,
+    /// Monotonic generation for `load_earlier_group_messages` invalidated on thread clear/reload
+    /// or a newer pagination request so stale responses are discarded (`P1-3`).
+    pub load_gen: u64,
     pub sending: bool,
     pub stopping_all: bool,
     pub stopping_bots: HashSet<BotId>,
@@ -1268,8 +1341,10 @@ impl Shell {
             if let Some(state) = self.bot_ui.group_chat.rooms.get_mut(&key) {
                 state.loading = false;
                 state.active_poll_seq = None;
+                state.loading_earlier = false;
                 state.error = None;
                 state.poll_gen = state.poll_gen.wrapping_add(1);
+                state.load_gen = state.load_gen.wrapping_add(1);
             }
             self.poll_group_room(key, cx);
         }
@@ -1557,29 +1632,21 @@ impl Shell {
                             limit: Some(ROOM_PAGE_LIMIT),
                         },
                     );
-                    let mut map: BTreeMap<SessionId, Vec<ChatItem>> = BTreeMap::new();
-                    // Skip serial member ChatPoll calls when ReadGroupRoom already failed (`BOT-42`).
-                    if room_res.is_ok()
+                    // Skip member ChatPoll calls when ReadGroupRoom already failed (`BOT-42`),
+                    // and fan out remaining member polls with bounded concurrency (`P1-3`).
+                    let map = if room_res.is_ok()
                         && !sessions_to_poll.is_empty()
                         && !matches!(
                             target_for_sessions,
                             super::bot_section::ResolvedHostTarget::Offline
-                        )
-                    {
+                        ) {
                         let call = krill_app_core::resources::daemon_call_for(
                             target_for_sessions.into_target(),
                         );
-                        for sid in sessions_to_poll {
-                            if let Ok(Reply::AgentHistory(Response::ChatPolled(snap))) =
-                                call(&Request::AgentHistory(Action::ChatPoll {
-                                    session: sid,
-                                    offset: 0,
-                                }))
-                            {
-                                map.insert(sid, snap.items);
-                            }
-                        }
-                    }
+                        poll_group_member_sessions(&sessions_to_poll, &call)
+                    } else {
+                        BTreeMap::new()
+                    };
                     (room_res, map)
                 })
                 .await;
@@ -1786,6 +1853,9 @@ impl Shell {
             return;
         };
         state.loading_earlier = true;
+        state.load_gen = state.load_gen.wrapping_add(1);
+        let load_gen = state.load_gen;
+        let poll_gen = state.poll_gen;
         state.action_error = None;
         state.follow_paused = true;
         state.load_earlier_scroll.cancel();
@@ -1811,7 +1881,17 @@ impl Shell {
                 let Some(state) = this.bot_ui.group_chat.rooms.get_mut(&key) else {
                     return;
                 };
+                // P1-3: Never let a superseded pagination response clear `loading_earlier` for a
+                // newer request or prepend messages into a cleared/reloaded thread.
+                if state.load_gen != load_gen {
+                    return;
+                }
                 state.loading_earlier = false;
+                if state.poll_gen != poll_gen {
+                    state.load_earlier_scroll.cancel();
+                    cx.notify();
+                    return;
+                }
                 let mut added_earlier = false;
                 match res {
                     Ok(BotRpcResponse::GroupRoom(earlier)) => {
@@ -2136,6 +2216,8 @@ impl Shell {
         state.action_error = None;
         state.no_reply_hint = None;
         state.poll_gen = state.poll_gen.wrapping_add(1);
+        state.audience_gen = state.audience_gen.wrapping_add(1);
+        let audience_gen = state.audience_gen;
         let prev_sidebar_audience = self
             .sidebar_groups
             .iter_mut()
@@ -2162,6 +2244,16 @@ impl Shell {
                 .await;
             this.update(cx, |this, cx| {
                 if let Err(err) = res {
+                    // P1-3: Ignore stale rollback if a newer audience change superseded this RPC.
+                    let is_current = this
+                        .bot_ui
+                        .group_chat
+                        .rooms
+                        .get(&key)
+                        .is_some_and(|room| room.audience_gen == audience_gen);
+                    if !is_current {
+                        return;
+                    }
                     if let Some(prev) = prev_sidebar_audience
                         && let Some(s) = this
                             .sidebar_groups
@@ -2285,6 +2377,8 @@ impl Shell {
                             } else {
                                 room_state.reply_audience = view.reply_audience.clone();
                                 room_state.room = Some(view);
+                                room_state.loading_earlier = false;
+                                room_state.load_gen = room_state.load_gen.wrapping_add(1);
                                 room_state.pending_optimistic_messages.clear();
                                 room_state.expanded_turns.clear();
                                 room_state.member_items.clear();
@@ -2386,7 +2480,9 @@ impl Shell {
                             .entry(next_key.clone())
                             .or_default();
                         next_room.sending = false;
+                        next_room.loading_earlier = false;
                         next_room.poll_gen = next_room.poll_gen.wrapping_add(1);
+                        next_room.load_gen = next_room.load_gen.wrapping_add(1);
                         next_room.reply_audience = view.reply_audience.clone();
                         next_room.room = Some(view);
                         next_room.pending_optimistic_messages.clear();
@@ -6457,5 +6553,269 @@ mod tests {
         let merged = merge_polled_room(Some(&prev), polled);
         assert_eq!(merged.messages.len(), 1);
         assert_eq!(merged.messages[0].message_id, persisted.message_id);
+    }
+
+    #[test]
+    fn poll_group_member_sessions_runs_members_concurrently() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let in_flight_cb = Arc::clone(&in_flight);
+        let peak_cb = Arc::clone(&peak);
+        let call: krill_app_core::resources::Call = Arc::new(move |req| {
+            let Request::AgentHistory(Action::ChatPoll { session, .. }) = req else {
+                panic!("expected ChatPoll");
+            };
+            let current = in_flight_cb.fetch_add(1, Ordering::SeqCst) + 1;
+            peak_cb.fetch_max(current, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(40));
+            in_flight_cb.fetch_sub(1, Ordering::SeqCst);
+            Ok(Reply::AgentHistory(Response::ChatPolled(
+                krill_proto::agent_history::ChatPollSnapshot {
+                    bound: true,
+                    items: vec![ChatItem {
+                        kind: ChatItemKind::Assistant,
+                        text: format!("member-{}", session.0),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            )))
+        });
+
+        let sessions = [SessionId(11), SessionId(12), SessionId(13), SessionId(14)];
+        let map = poll_group_member_sessions(&sessions, &call);
+        assert_eq!(map.len(), 4);
+        for sid in sessions {
+            assert_eq!(map[&sid][0].text, format!("member-{}", sid.0));
+        }
+        assert!(
+            peak.load(Ordering::SeqCst) >= 2,
+            "member ChatPoll calls must execute concurrently, got peak={}",
+            peak.load(Ordering::SeqCst)
+        );
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn set_group_reply_audience_ignores_stale_error_rollback_when_audience_gen_advanced(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (view, cx) = crate::shell::tests::open(
+            cx,
+            crate::shell::tests::state_path("grp-audience-stale-rollback"),
+        );
+        let key = GroupRoomKey {
+            host: HostId::Local,
+            group_id: "grp-race".to_owned(),
+            thread_id: Some("thr-1".to_owned()),
+        };
+        let rpc1_ran = Arc::new(AtomicBool::new(false));
+        let rpc2_ran = Arc::new(AtomicBool::new(false));
+        let rpc1_ran_cb = Arc::clone(&rpc1_ran);
+        let rpc2_ran_cb = Arc::clone(&rpc2_ran);
+
+        view.update(cx, |shell, _| {
+            shell.sidebar_groups = vec![crate::shell::bot_section::SidebarGroup {
+                host: HostId::Local,
+                summary: krill_proto::bots::BotGroupSummary {
+                    group: krill_proto::bots::BotGroupChat {
+                        id: "grp-race".into(),
+                        name: "Race Team".into(),
+                        description: String::new(),
+                        bot_ids: Vec::new(),
+                        created_at_ms: 1,
+                        updated_at_ms: 1,
+                    },
+                    reply_audience: BotGroupReplyAudience::Bot {
+                        bot_id: BotId::new("bot-init").unwrap(),
+                    },
+                    threads: Vec::new(),
+                    latest_message: None,
+                    active_turns: Vec::new(),
+                },
+            }];
+            shell.bot_ui.group_chat.rooms.insert(
+                key.clone(),
+                RoomState {
+                    reply_audience: BotGroupReplyAudience::Bot {
+                        bot_id: BotId::new("bot-init").unwrap(),
+                    },
+                    ..RoomState::default()
+                },
+            );
+            shell.bot_rpc_override = Some(Arc::new(move |req| match req {
+                BotRpcRequest::SetGroupReplyAudience {
+                    audience: BotGroupReplyAudience::All,
+                    ..
+                } => {
+                    rpc1_ran_cb.store(true, Ordering::SeqCst);
+                    Err("slow rpc1 failed".to_owned())
+                }
+                BotRpcRequest::SetGroupReplyAudience {
+                    audience: BotGroupReplyAudience::Mentions,
+                    ..
+                } => {
+                    rpc2_ran_cb.store(true, Ordering::SeqCst);
+                    Ok(BotRpcResponse::Ok)
+                }
+                _ => Ok(BotRpcResponse::Ok),
+            }));
+        });
+
+        // RPC #1 queues All (audience_gen = 1, will fail); RPC #2 supersedes with Mentions
+        // (audience_gen = 2, succeeds) before RPC #1's failure callback runs.
+        view.update(cx, |shell, cx| {
+            shell.set_group_reply_audience(key.clone(), BotGroupReplyAudience::All, cx);
+            shell.set_group_reply_audience(key.clone(), BotGroupReplyAudience::Mentions, cx);
+        });
+        cx.run_until_parked();
+
+        assert!(rpc1_ran.load(Ordering::SeqCst), "RPC #1 must have executed");
+        assert!(rpc2_ran.load(Ordering::SeqCst), "RPC #2 must have executed");
+        view.read_with(cx, |shell, _| {
+            let room = &shell.bot_ui.group_chat.rooms[&key];
+            assert_eq!(
+                room.reply_audience,
+                BotGroupReplyAudience::Mentions,
+                "stale RPC #1 error must not clobber newer succeeded RPC #2 room audience"
+            );
+            assert_eq!(
+                shell.sidebar_groups[0].reply_audience,
+                BotGroupReplyAudience::Mentions,
+                "stale RPC #1 error must not clobber newer succeeded RPC #2 sidebar audience"
+            );
+            assert!(
+                room.action_error.is_none(),
+                "stale RPC #1 error must not overwrite current room action_error"
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn load_earlier_group_messages_discards_stale_response_when_load_gen_or_poll_gen_advanced(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (view, cx) =
+            crate::shell::tests::open(cx, crate::shell::tests::state_path("grp-earlier-stale-gen"));
+        let key = GroupRoomKey {
+            host: HostId::Local,
+            group_id: "grp-pag".to_owned(),
+            thread_id: Some("thr-1".to_owned()),
+        };
+
+        let initial_room = sample_room(
+            Some("thr-1"),
+            vec![sample_room_msg("m-new", "fresh message", 200)],
+            true,
+        );
+        let stale_earlier_room = sample_room(
+            Some("thr-1"),
+            vec![sample_room_msg("m-stale", "stale pre-clear message", 100)],
+            false,
+        );
+        let rpc_calls = Arc::new(AtomicUsize::new(0));
+        let rpc_calls_cb = Arc::clone(&rpc_calls);
+
+        view.update(cx, |shell, _| {
+            shell.bot_ui.group_chat.rooms.insert(
+                key.clone(),
+                RoomState {
+                    room: Some(initial_room.clone()),
+                    ..RoomState::default()
+                },
+            );
+            let stale_reply = stale_earlier_room.clone();
+            shell.bot_rpc_override = Some(Arc::new(move |req| match req {
+                BotRpcRequest::ReadGroupRoom {
+                    before_message_id: Some(_),
+                    ..
+                } => {
+                    rpc_calls_cb.fetch_add(1, Ordering::SeqCst);
+                    Ok(BotRpcResponse::GroupRoom(stale_reply.clone()))
+                }
+                _ => Ok(BotRpcResponse::Ok),
+            }));
+        });
+
+        // Subcase A: `load_gen` advances (thread clear + newer load) while RPC #1 is in flight.
+        view.update(cx, |shell, cx| {
+            shell.load_earlier_group_messages(key.clone(), cx);
+            let state = shell.bot_ui.group_chat.rooms.get_mut(&key).unwrap();
+            state.load_gen = state.load_gen.wrapping_add(1);
+            state.loading_earlier = true;
+            state.room = Some(sample_room(
+                Some("thr-1"),
+                vec![sample_room_msg("m-post-clear", "post clear", 300)],
+                true,
+            ));
+        });
+        cx.run_until_parked();
+        assert_eq!(rpc_calls.load(Ordering::SeqCst), 1);
+        view.read_with(cx, |shell, _| {
+            let state = &shell.bot_ui.group_chat.rooms[&key];
+            assert!(
+                state.loading_earlier,
+                "stale earlier response must NEVER clear loading_earlier for a newer request"
+            );
+            let ids: Vec<_> = state
+                .room
+                .as_ref()
+                .unwrap()
+                .messages
+                .iter()
+                .map(|m| m.message_id.as_str())
+                .collect();
+            assert_eq!(
+                ids,
+                ["m-post-clear"],
+                "stale pre-clear pagination response must be discarded"
+            );
+        });
+
+        // Subcase B: `poll_gen` advances (room invalidated/reloaded) while pagination is in flight.
+        view.update(cx, |shell, cx| {
+            shell
+                .bot_ui
+                .group_chat
+                .rooms
+                .get_mut(&key)
+                .unwrap()
+                .loading_earlier = false;
+            shell.load_earlier_group_messages(key.clone(), cx);
+            shell.invalidate_group_rooms(Some(&HostId::Local), Some(&["grp-pag".to_owned()]));
+        });
+        cx.run_until_parked();
+        assert_eq!(rpc_calls.load(Ordering::SeqCst), 2);
+        view.read_with(cx, |shell, _| {
+            let state = &shell.bot_ui.group_chat.rooms[&key];
+            assert!(
+                !state.loading_earlier,
+                "current load_gen request must clear loading_earlier even when poll_gen discarded payload"
+            );
+            let ids: Vec<_> = state
+                .room
+                .as_ref()
+                .unwrap()
+                .messages
+                .iter()
+                .map(|m| m.message_id.as_str())
+                .collect();
+            assert_eq!(
+                ids,
+                ["m-post-clear"],
+                "pagination response arriving after poll_gen bump must be discarded"
+            );
+        });
     }
 }
