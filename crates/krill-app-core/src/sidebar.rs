@@ -1197,6 +1197,8 @@ pub struct Sidebar {
     focused_synced: Option<SessionId>,
     /// 셸의 포커스 칸 세션이 속한 호스트.
     focused_host: HostId,
+    /// The focused pane belongs to a bot.
+    focused_bot: bool,
     /// 보지 않은 사이 완료·대기로 바뀐 세션(OWE-662).
     unread: BTreeSet<SessionId>,
     /// 보지 않은 사이 완료·대기로 바뀐 원격 호스트 세션(`BOT-30`).
@@ -1562,6 +1564,7 @@ impl Sidebar {
             focused: None,
             focused_synced: None,
             focused_host: HostId::Local,
+            focused_bot: false,
             unread: BTreeSet::new(),
             remote_unread: BTreeSet::new(),
             read_done: BTreeMap::new(),
@@ -3303,7 +3306,7 @@ impl Sidebar {
         self.set_focused_on(HostId::Local, session, cx);
     }
 
-    /// 셸이 포커스 칸의 호스트·세션을 알린다. 접혀 있는 저장소·워크트리를 펼치고 해당 세션 행을 선택·노출한다.
+    /// 셸이 포커스 칸의 호스트·세션을 알린다. 접혀 있는 저장소·워크트리를 펼치고 해당 세션 행을 선택하며, 노출은 [`Self::follow_focused`]를 따른다.
     pub fn set_focused_on(
         &mut self,
         host: HostId,
@@ -3341,7 +3344,7 @@ impl Sidebar {
                 }
             }
             if changed {
-                self.reveal_focused(cx);
+                self.follow_focused(cx);
                 if self.options.filters.hide_sleeping {
                     self.rebuild(cx);
                 }
@@ -3367,7 +3370,7 @@ impl Sidebar {
                 }
                 self.sync_focused_row(id, changed, cx);
                 if changed {
-                    self.reveal_focused(cx);
+                    self.follow_focused(cx);
                 }
             }
         } else {
@@ -3713,6 +3716,19 @@ impl Sidebar {
             }
         }
         uncollapsed
+    }
+
+    /// Tells whether the focused pane belongs to a bot. Call it before [`Self::set_focused_on`].
+    pub fn set_focused_bot(&mut self, bot: bool) {
+        self.focused_bot = bot;
+    }
+
+    /// Scrolls the project list to the newly focused session. Bots have their own section, so
+    /// opening one leaves the list where it is; [`Self::reveal_focused`] is the explicit request.
+    pub fn follow_focused(&mut self, cx: &mut Context<Self>) {
+        if !self.focused_bot && crate::settings::sidebar_follow_session(cx) {
+            self.reveal_focused(cx);
+        }
     }
 
     /// 현재 포커스된 세션(또는 그 워크트리) 행으로 스크롤·선택한다.
