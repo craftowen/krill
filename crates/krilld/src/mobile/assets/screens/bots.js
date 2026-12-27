@@ -2388,9 +2388,9 @@ const submit = button(t("Comment"), () => entry.onComment(), "secondary small");
 const cardVoice = M.voice?.attach?.(input, controls, {
 ctx,
 targetKind: "item",
-targetId: () => entry.current?.uid,
-hostId: () => entry.current?._hostId || ctx.activeHostId?.(),
-rpc: (req) => rpcHost(ctx, entry.current?._hostId, req),
+targetId: () => (entry?.current ?? item)?.uid,
+hostId: () => (entry?.current ?? item)?._hostId || ctx.activeHostId?.(),
+rpc: (req) => rpcHost(ctx, (entry?.current ?? item)?._hostId, req),
 });
 const doneBtn = button(t("Done"), () => entry.onDone(), "primary small");
 const waitBtn = button(t("Waiting"), () => entry.onWait(), "ghost small");

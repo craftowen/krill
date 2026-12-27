@@ -9884,7 +9884,7 @@ const merged = { ...(entry.botChatState || {}) };
 if ("streaming_text" in res) merged.streaming_text = res.streaming_text || "";
 if ("streaming_reasoning" in res) merged.streaming_reasoning = res.streaming_reasoning || "";
 if ("streaming_reasoning_translated" in res) merged.streaming_reasoning_translated = res.streaming_reasoning_translated || "";
-else if ("streaming_reasoning" in res && !merged.streaming_reasoning) merged.streaming_reasoning_translated = "";
+else if ("streaming_reasoning" in res) merged.streaming_reasoning_translated = "";
 if ("pending_prompt" in res) merged.pending_prompt = res.pending_prompt || null;
 if (typeof res.working === "boolean") merged.working = res.working;
 if (typeof res.lifecycle === "string" && res.lifecycle) merged.lifecycle = res.lifecycle;

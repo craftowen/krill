@@ -8713,7 +8713,66 @@ async function v0528PipitoGuardAndUnifiedPillRegressions(){
   assert.equal(upRpc.length,2,'reconnect with empty daemon language re-syncs');
   assert.deepEqual({...upRpc[1]},{action:'ui.prefs_set',language:'ko',translate_thinking:false});
 
-  // 4. Embedded mobile gzip total strictly <= 479,232 bytes (468 KiB budget)
+  // 4. v0.5.29 urgent iPhone bugfix: brand-new bot-item-card with real app.js M.voice.attach synchronously invoking hostId() before entry assignment must not throw TypeError (evaluating 'entry.current') and must resolve exact hostId/targetId
+  {
+   const voiceSlice=appLines.slice(appLines.findIndex(l=>l.includes('const voiceEncodeWav=')),appLines.findIndex(l=>l.includes('M.voice='))+1).join('\n');
+   const hostIdsSeen=[];
+   const targetIdsSeen=[];
+   const bObj={id:'b-voice-card',name:'Voice Bot',agent_id:'claude',paused:false};
+   const itemObj={uid:'itm-voice-1',owner_bot_id:'b-voice-card',title:'Confirm deploy',status:'needs_you',_hostId:'h-remote'};
+   const conns=[
+    {id:'h-remote',active:true,connection:{phase:'ready',generation:1},cached:false,snapshot:{capabilities:{bots:true,bots_bundle:true,voice_available:true}}},
+    {id:'h-off',active:false,connection:{phase:'ready',generation:1},cached:false,snapshot:{capabilities:{bots:true,bots_bundle:true,voice_available:false}}},
+   ];
+   const bf=fixture('bots',{
+    route:{botId:'b-voice-card'},
+    state:{connection:{phase:'ready',generation:1},snapshot:conns[0].snapshot},
+    rpc:async req=>{
+     if(req.action==='bots.workspace')return {bot:bObj,bots:[bObj],items:[itemObj],statuses:[],suggestions:[],requests:[],sessions:[],etag:'evc1'};
+     return {};
+    },
+   });
+   bf.ctx.getConnections=()=>conns;
+   bf.ctx.activeHostId=()=>'h-fallback';
+   // Mount real M.voice from app.js inside a sandbox wired to bf.ctx's Element class and wrap attach to spy hostId/targetId synchronously
+   const E=bf.ctx.el('div').constructor;
+   const vbox=vm.createContext({
+    M:{},el:(t,tx,c)=>new E(t,tx,c),t:s=>s,
+    button:(l,a,c)=>{const b=new E('button',l,c);b.action=a;return b;},
+    error:e=>{throw e;},
+    document:{body:new E('body'),getElementById:()=>null},
+    navigator:{vibrate:()=>{}},
+    isSecureContext:true,Float32Array,ArrayBuffer,DataView,Uint8Array,
+    btoa:s=>Buffer.from(s,'binary').toString('base64'),
+    setInterval:()=>1,clearInterval:()=>{},setTimeout:()=>1,clearTimeout:()=>{},
+    Date,Math,Promise,Error,Event,
+   });
+   vm.runInContext(voiceSlice,vbox);
+   const realAttach=vbox.M.voice.attach;
+   bf.M.voice={
+    ...vbox.M.voice,
+    attach(ta,host,opts){
+     // Invoke hostId & targetId synchronously before calling realAttach (mirrors app.js sync()->getHostKey())
+     if(typeof opts?.hostId==='function')hostIdsSeen.push(opts.hostId());
+     if(typeof opts?.targetId==='function')targetIdsSeen.push(opts.targetId());
+     return realAttach(ta,host,opts);
+    },
+   };
+   await bf.flush();
+   // Open Bot Panel (Items tab) -> creates a brand-new bot-item-card with cardMap empty!
+   await bf.find('.bot-panel-btn').action();
+   const panelBody=bf.ctx.el('div');
+   assert.doesNotThrow(()=>{bf.sheets.at(-1)[3](panelBody);},'brand-new bot-item-card with real M.voice.attach must not throw TypeError on entry.current');
+   const card=panelBody.querySelector('.bot-item-card');
+   assert(card,'bot-item-card rendered cleanly');
+   assert(hostIdsSeen.includes('h-remote'),'cardVoice hostId resolved item._hostId synchronously before entry assignment');
+   assert(targetIdsSeen.includes('itm-voice-1'),'cardVoice targetId resolved item.uid synchronously before entry assignment');
+   const voiceCtl=card.querySelector('.voice-ctl');
+   assert(voiceCtl&&voiceCtl.hidden===false,'cardVoice mic visible because h-remote has voice_available=true');
+   bf.abort.abort();
+  }
+
+  // 5. Embedded mobile gzip total strictly <= 479,232 bytes (468 KiB budget)
   const assetRoot=path.join(__dirname,'../src/mobile/assets'),zlib=require('node:zlib');
   const indexHtml=fs.readFileSync(path.join(assetRoot,'index.html'),'utf8');
   const inv=indexHtml.split('<meta name="krill-update" content="1 ')[1].split('"')[0].split(' ');
