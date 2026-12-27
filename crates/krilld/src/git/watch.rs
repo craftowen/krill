@@ -1121,21 +1121,32 @@ mod crlf_tests {
             force: false,
         };
         let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
+        let mut saw_changed = false;
+        let (changes, branch) = loop {
             if let GitWatchReply::Changed { .. } =
                 Hub::handle_locked(&hub, "krill-app-sidebar", &req)
             {
-                break;
+                saw_changed = true;
+            }
+            // Wait until the initial snapshot completes and any delayed pre-watch
+            // FSEvents notifications from repo setup settle cleanly.
+            if saw_changed
+                && let Some((first_changes, first_branch)) = Hub::cached_if_clean(&hub, &root)
+                && let Some((second_changes, second_branch)) = Hub::cached_if_clean(&hub, &root)
+            {
+                assert!(
+                    Arc::ptr_eq(&first_changes, &second_changes),
+                    "repeated clean cache reads must reuse the same snapshot Arc"
+                );
+                assert_eq!(first_branch, second_branch);
+                break (first_changes, first_branch);
             }
             assert!(
                 Instant::now() < deadline,
-                "watch did not produce initial snapshot"
+                "clean active watch did not settle to return cached snapshot without spawning git"
             );
             thread::sleep(Duration::from_millis(20));
-        }
-
-        let (changes, branch) = Hub::cached_if_clean(&hub, &root)
-            .expect("clean active watch must return cached snapshot without spawning git");
+        };
         assert_eq!(branch, "main");
         assert_eq!(changes.files.len(), 1);
         assert_eq!(changes.files[0].path, b"tracked.txt");
