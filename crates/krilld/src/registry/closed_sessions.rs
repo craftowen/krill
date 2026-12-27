@@ -181,6 +181,13 @@ impl ClosedLedger {
         }
     }
 
+    #[cfg(test)]
+    fn flush_wait(&self, timeout: Duration) {
+        if let Some(writer) = &self.writer {
+            writer.flush_observed(timeout).ok();
+        }
+    }
+
     pub(crate) fn contains(&self, id: SessionId) -> bool {
         lock(&self.ranges).contains(id)
     }
@@ -211,6 +218,7 @@ mod tests {
         assert_eq!(known_floor(&dir).unwrap(), 41);
 
         ledger.record_closed(SessionId(90));
+        ledger.flush_wait(Duration::from_secs(5));
         assert_eq!(known_floor(&dir).unwrap(), 90);
 
         fs::write(dir.join(FILE_NAME), b"{corrupt").unwrap();

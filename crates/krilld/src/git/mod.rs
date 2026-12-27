@@ -44,8 +44,10 @@ const MAX_RESOLVE_PROGRAM_CACHE: usize = 64;
 /// git 자식 실행 상한. 멈춘 훅·credential helper가 큐 워커를 영구 블록하지 않게 한다.
 #[cfg(not(test))]
 const TIMEOUT: Duration = Duration::from_secs(30);
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 const TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(all(test, windows))]
+const TIMEOUT: Duration = Duration::from_secs(5);
 /// K-15: 타임아웃 SIGKILL 전 SIGTERM 유예. git의 시그널 핸들러가 `index.lock`을 정리할 시간을 준다.
 #[cfg(not(test))]
 const TERMINATE_GRACE: Duration = Duration::from_secs(2);
