@@ -36,6 +36,7 @@ pub mod status;
 pub mod store;
 mod sys;
 mod term;
+pub mod thinking_translate;
 mod upgrade;
 pub mod usage;
 pub mod voice;

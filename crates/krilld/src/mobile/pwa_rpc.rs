@@ -1998,6 +1998,15 @@ enum Action {
     },
     #[serde(rename = "push.test")]
     PushTest {},
+    #[serde(rename = "ui.prefs_get")]
+    UiPrefsGet {},
+    #[serde(rename = "ui.prefs_set")]
+    UiPrefsSet {
+        #[serde(default)]
+        language: Option<String>,
+        #[serde(default)]
+        translate_thinking: Option<bool>,
+    },
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2376,6 +2385,7 @@ struct JournalChatLiveDecor {
     runtime_fence: u64,
     streaming_text: String,
     streaming_reasoning: String,
+    streaming_reasoning_translated: Option<String>,
     pending_prompt: Option<krill_proto::bots::BotPendingPromptRequest>,
 }
 
@@ -2393,6 +2403,13 @@ impl JournalChatLiveDecor {
         ctx.update(self.streaming_text.as_bytes());
         ctx.update(&(self.streaming_reasoning.len() as u64).to_le_bytes());
         ctx.update(self.streaming_reasoning.as_bytes());
+        if let Some(ref translated) = self.streaming_reasoning_translated {
+            ctx.update(&[1]);
+            ctx.update(&(translated.len() as u64).to_le_bytes());
+            ctx.update(translated.as_bytes());
+        } else {
+            ctx.update(&[0]);
+        }
         if let Some(ref prompt) = self.pending_prompt {
             ctx.update(&[1]);
             if let Ok(encoded) = serde_json::to_vec(prompt) {
@@ -2466,6 +2483,12 @@ fn collect_bot_chat_decor(
                     multi_select: p.multi_select,
                 }
             });
+            let streaming_reasoning = stream
+                .as_ref()
+                .map_or_else(String::new, |s| s.reasoning.clone());
+            let streaming_reasoning_translated = registry
+                .thinking_translator()
+                .translate_or_enqueue_for_session(Some(session_id), &streaming_reasoning, true);
             JournalChatLiveDecor {
                 engine_mode: rec.engine_mode,
                 lifecycle,
@@ -2473,9 +2496,8 @@ fn collect_bot_chat_decor(
                 working,
                 runtime_fence: rec.runtime_fence,
                 streaming_text: stream.as_ref().map_or_else(String::new, |s| s.text.clone()),
-                streaming_reasoning: stream
-                    .as_ref()
-                    .map_or_else(String::new, |s| s.reasoning.clone()),
+                streaming_reasoning,
+                streaming_reasoning_translated,
                 pending_prompt,
             }
         });
@@ -2539,6 +2561,12 @@ fn decorate_chat_page_with(
                     "streaming_reasoning".into(),
                     jm.streaming_reasoning.as_str().into(),
                 );
+                if let Some(ref translated) = jm.streaming_reasoning_translated {
+                    object.insert(
+                        "streaming_reasoning_translated".into(),
+                        translated.as_str().into(),
+                    );
+                }
                 let prompt_val = jm
                     .pending_prompt
                     .as_ref()
@@ -3462,7 +3490,7 @@ impl Backend {
                         let resolved = registry.resolve_chat_transcript(sid);
                         if crate::bots::journal::is_bot_chat_journal_session_id(
                             &resolved.session_id,
-                        ) && let Some((snap, start, rec)) =
+                        ) && let Some((mut snap, start, rec)) =
                             registry.bots_if_configured().and_then(|bots| {
                                 let rec = bots.journal().get_session(sid).ok().flatten()?;
                                 let (snap, start) = bots
@@ -3472,10 +3500,12 @@ impl Backend {
                                 Some((snap, start, rec))
                             })
                         {
+                            registry.enrich_chat_snapshot(Some(sid), &mut snap);
                             (snap, start, Some(rec))
                         } else {
-                            let (snap, start) =
+                            let (mut snap, start) =
                                 crate::agent_history::chat::latest_page(resolved, end_offset)?;
+                            registry.enrich_chat_snapshot(Some(sid), &mut snap);
                             (snap, start, None)
                         }
                     };
@@ -3516,10 +3546,10 @@ impl Backend {
                         (bounded, Some(rec))
                     } else {
                         let (snapshot, rec) = registry.chat_poll_with_journal(sid, offset);
-                        (
-                            crate::agent_history::chat::replay_page(snapshot, offset, end)?,
-                            rec,
-                        )
+                        let mut replayed =
+                            crate::agent_history::chat::replay_page(snapshot, offset, end)?;
+                        registry.enrich_chat_snapshot(Some(sid), &mut replayed);
+                        (replayed, rec)
                     }
                 } else {
                     registry.chat_poll_with_journal(sid, offset)
@@ -5871,6 +5901,34 @@ impl Backend {
                 let reply = self.push_service().send_test(&device_id)?;
                 to_value(reply)
             }
+            Action::UiPrefsGet {} => {
+                let registry = self.registry.upgrade().ok_or_else(invalid)?;
+                let prefs = registry.ui_prefs();
+                Ok(json!({
+                    "language": prefs.language,
+                    "translate_thinking": prefs.translate_thinking,
+                }))
+            }
+            Action::UiPrefsSet {
+                language,
+                translate_thinking,
+            } => {
+                let registry = self.registry.upgrade().ok_or_else(invalid)?;
+                let mut prefs = registry.ui_prefs();
+                if let Some(raw_lang) = language {
+                    prefs.language = crate::thinking_translate::parse_rpc_language(&raw_lang)
+                        .map_err(|_| invalid())?;
+                }
+                if let Some(enabled) = translate_thinking {
+                    prefs.translate_thinking = enabled;
+                }
+                let saved = registry.set_ui_prefs(prefs)?;
+                *crate::session::lock(&self.snapshot_cache) = None;
+                Ok(json!({
+                    "language": saved.language,
+                    "translate_thinking": saved.translate_thinking,
+                }))
+            }
         }
     }
     fn ensure_bots_active(&self) -> io::Result<()> {
@@ -6174,6 +6232,7 @@ impl Backend {
         }
 
         registry.live_sessions_fingerprint().hash(&mut h);
+        registry.thinking_translator().version().hash(&mut h);
         mgr.runtime().live_state_fingerprint().hash(&mut h);
         mgr.structured().live_state_fingerprint().hash(&mut h);
 
@@ -8091,6 +8150,7 @@ impl Backend {
             for name in [
                 "projects.toml",
                 "settings.toml",
+                crate::thinking_translate::UI_PREFS_FILE,
                 "sidebar.bin",
                 "worktree-comments.toml",
                 "session-titles.json",
@@ -8298,11 +8358,13 @@ impl Backend {
             .repo_icons
             .resolve_swr(&catalog.icon_targets(), self.dir.as_deref());
         let capabilities = Self::snapshot_capabilities_json(voice_available);
+        let ui_prefs = registry.ui_prefs();
         let mut data = json!({"sessions":cards,"orchestration":self.orchestration()?,
             "bots":self.snapshot_bots_summary()?,
             "plugins":self.snapshot_plugins_summary(),
             "repositories":catalog.repositories_json_with_icons(&repo_icons),"workspaces":catalog.workspaces_json_with_icons(&workspace_titles, &ranks, &awake, &repo_icons),"truncated":truncated,
             "capabilities":capabilities,
+            "ui_prefs":{"language":ui_prefs.language,"translate_thinking":ui_prefs.translate_thinking},
             "quick_commands":self.merged_quick_commands_json(),
             "host":self.host,"agents":agents_value});
         bound_snapshot_payload(&mut data);
@@ -18517,6 +18579,184 @@ value = "{}"
 
         stop.store(true, Ordering::Relaxed);
         handle.join().ok();
+        drop(registry);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn ui_prefs_rpc_snapshot_and_thinking_translation_fields_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "krill-pwa-ui-prefs-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+
+        let registry = Arc::new(Registry::new(None, Some(dir.as_path())));
+        let backend = Backend::new(
+            Arc::downgrade(&registry),
+            Some(dir.as_path()),
+            ServerHello {
+                proto_min: 1,
+                proto_max: 1,
+                features: 0,
+                build: "test".to_owned(),
+                instance_id: 1,
+            },
+        );
+
+        // 1. ui.prefs_set updates prefs, persists ui_prefs.json, and invalidates snapshot ETag.
+        // Start from explicit English so the test is independent of host LANG.
+        let set_en: Value = serde_json::from_str(
+            &backend
+                .request(r#"{"action":"ui.prefs_set","language":"en","translate_thinking":true}"#),
+        )
+        .unwrap();
+        assert_eq!(set_en["ok"], true, "{set_en}");
+        assert_eq!(set_en["data"]["language"], "en");
+
+        let snap0 = backend.snapshot_since(None).unwrap();
+        let etag0 = snap0["etag"].as_str().unwrap().to_owned();
+        assert_eq!(snap0["ui_prefs"]["language"], "en");
+        assert_eq!(snap0["ui_prefs"]["translate_thinking"], true);
+
+        let set_ko: Value =
+            serde_json::from_str(&backend.request(
+                r#"{"action":"ui.prefs_set","language":"ko-KR","translate_thinking":true}"#,
+            ))
+            .unwrap();
+        assert_eq!(set_ko["ok"], true, "{set_ko}");
+        assert_eq!(set_ko["data"]["language"], "ko");
+        assert_eq!(set_ko["data"]["translate_thinking"], true);
+
+        let got: Value =
+            serde_json::from_str(&backend.request(r#"{"action":"ui.prefs_get"}"#)).unwrap();
+        assert_eq!(got["ok"], true);
+        assert_eq!(got["data"]["language"], "ko");
+        assert_eq!(got["data"]["translate_thinking"], true);
+
+        let snap1 = backend.snapshot_since(Some(&etag0)).unwrap();
+        assert_ne!(snap1["unchanged"], Value::Bool(true));
+        assert_eq!(snap1["ui_prefs"]["language"], "ko");
+        assert_eq!(snap1["ui_prefs"]["translate_thinking"], true);
+        let etag1 = snap1["etag"].as_str().unwrap().to_owned();
+
+        // Partial update keeps language intact and flips translate_thinking.
+        let set_off: Value = serde_json::from_str(
+            &backend.request(r#"{"action":"ui.prefs_set","translate_thinking":false}"#),
+        )
+        .unwrap();
+        assert_eq!(set_off["ok"], true);
+        assert_eq!(set_off["data"]["language"], "ko");
+        assert_eq!(set_off["data"]["translate_thinking"], false);
+
+        let snap2 = backend.snapshot_since(Some(&etag1)).unwrap();
+        assert_ne!(snap2["unchanged"], Value::Bool(true));
+        assert_eq!(snap2["ui_prefs"]["translate_thinking"], false);
+
+        // Unsupported language rejected.
+        let bad_lang: Value =
+            serde_json::from_str(&backend.request(r#"{"action":"ui.prefs_set","language":"fr"}"#))
+                .unwrap();
+        assert_eq!(bad_lang["ok"], false);
+
+        // 2. Re-enable Korean translation and verify chat_poll (latest & incremental) emits `translated_text`
+        // on reasoning items and omits it when disabled.
+        let _ = backend
+            .request(r#"{"action":"ui.prefs_set","language":"ko","translate_thinking":true}"#);
+        let reasoning_src =
+            "Inspecting the mobile RPC pipeline to verify Korean thinking translations appear.";
+        let reasoning_ko =
+            "모바일 RPC 파이프라인을 점검해 한국어 생각 번역이 표시되는지 확인합니다.";
+        registry
+            .thinking_translator()
+            .insert_cached_for_test(reasoning_src, reasoning_ko);
+
+        let transcript = dir.join("claude-mobile-reason.jsonl");
+        let line = json!({
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    { "type": "thinking", "thinking": reasoning_src },
+                    { "type": "text", "text": "All checked." }
+                ]
+            }
+        });
+        fs::write(&transcript, format!("{line}\n")).unwrap();
+        let sid = SessionId(808);
+        registry
+            .agent_control()
+            .remember_session(
+                sid,
+                &control::AgentLaunch {
+                    profile: "claude".to_owned(),
+                    permission: krill_proto::agent::Permission::Manual,
+                },
+                Some("claude-mobile-reason-1".to_owned()),
+                dir.to_string_lossy().as_bytes().to_vec(),
+                None,
+            )
+            .unwrap();
+        registry.agent_control().bind_discovered_session(
+            sid,
+            "claude-mobile-reason-1",
+            Some(&transcript),
+        );
+
+        let latest_res: Value = serde_json::from_str(
+            &backend
+                .request(&json!({"action":"chat_poll","session":sid.0,"latest":true}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(latest_res["ok"], true, "{latest_res}");
+        let items = latest_res["data"]["items"].as_array().unwrap();
+        let reasoning_json = items
+            .iter()
+            .find(|i| i["kind"] == "reasoning")
+            .expect("reasoning item in latest chat_poll");
+        assert_eq!(reasoning_json["translated_text"], reasoning_ko);
+        let assistant_json = items
+            .iter()
+            .find(|i| i["kind"] == "assistant")
+            .expect("assistant item");
+        assert!(assistant_json.get("translated_text").is_none());
+
+        // Turn off translate_thinking -> `translated_text` omitted cleanly.
+        let _ = backend.request(r#"{"action":"ui.prefs_set","translate_thinking":false}"#);
+        let off_res: Value = serde_json::from_str(
+            &backend.request(&json!({"action":"chat_poll","session":sid.0,"offset":0}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(off_res["ok"], true);
+        let reasoning_off = off_res["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["kind"] == "reasoning")
+            .unwrap();
+        assert!(reasoning_off.get("translated_text").is_none());
+
+        // 3. JournalChatLiveDecor fingerprint updates when `streaming_reasoning_translated` changes.
+        let decor_none = JournalChatLiveDecor {
+            engine_mode: krill_proto::bots::BotEngineMode::Structured,
+            lifecycle: krill_proto::bots::BotSessionLifecycle::Live,
+            provider: "claude".to_owned(),
+            working: true,
+            runtime_fence: 1,
+            streaming_text: String::new(),
+            streaming_reasoning: reasoning_src.to_owned(),
+            streaming_reasoning_translated: None,
+            pending_prompt: None,
+        };
+        let fp_none = decor_none.fingerprint();
+        let decor_some = JournalChatLiveDecor {
+            streaming_reasoning_translated: Some(reasoning_ko.to_owned()),
+            ..decor_none
+        };
+        assert_ne!(fp_none, decor_some.fingerprint());
+
         drop(registry);
         fs::remove_dir_all(&dir).ok();
     }

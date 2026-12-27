@@ -416,6 +416,8 @@ pub struct Registry {
     lineage: Mutex<prompt_safety::SessionLineage>,
     /// Serializes synthetic SGR scroll-history captures across concurrent callers.
     scroll_capture_lock: Mutex<()>,
+    /// Daemon-synced UI preferences (`ui_prefs.json`) and non-blocking thinking translator (Item #59).
+    thinking_translator: Arc<crate::thinking_translate::ThinkingTranslator>,
 }
 
 impl std::fmt::Debug for Registry {
@@ -483,6 +485,13 @@ impl Registry {
             .count();
         let kept_ids: Vec<_> = kept.iter().map(|session| session.id).collect();
         let closed_ledger = closed_sessions::ClosedLedger::open(dir, &kept_ids);
+        let thinking_translator =
+            crate::thinking_translate::ThinkingTranslator::new(dir.map(Path::to_path_buf));
+        thinking_translator.set_wake_callback(Arc::new(|session_id| {
+            if let Some(sid) = session_id {
+                crate::mobile::pwa_rpc::notify_chat_session(sid.0);
+            }
+        }));
         let reg = Self {
             app_opened: OnceLock::new(),
             last_gc: Mutex::new(Instant::now()),
@@ -535,6 +544,7 @@ impl Registry {
             launch_ledger: prompt_safety::LaunchLedger::default(),
             lineage: Mutex::new(prompt_safety::SessionLineage::open(dir)),
             scroll_capture_lock: Mutex::new(()),
+            thinking_translator,
             watch: crate::watch::Watch::new(if holder.is_some() {
                 HolderStatus::Linked
             } else {
@@ -2195,8 +2205,28 @@ impl Registry {
                 scroll_history,
                 max_lines,
             ),
-            Request::GetUiPrefs => Ok(Reply::UiPrefs(control::UiPrefs::default())),
-            Request::SetUiPrefs { prefs } => Ok(Reply::UiPrefs(prefs)),
+            Request::GetUiPrefs => {
+                if peer.scope.full() {
+                    Ok(Reply::UiPrefs(self.ui_prefs()))
+                } else {
+                    peer.deny("ui-prefs", &self.audit);
+                    Err(Failure::Denied)
+                }
+            }
+            Request::SetUiPrefs { prefs } => {
+                if !peer.scope.full() {
+                    peer.deny("ui-prefs", &self.audit);
+                    Err(Failure::Denied)
+                } else if prefs.language.len() > control::MAX_UI_PREFS_LANGUAGE_BYTES
+                    || prefs.language.chars().any(char::is_control)
+                {
+                    Err(Failure::BadRequest)
+                } else {
+                    self.set_ui_prefs(prefs)
+                        .map(Reply::UiPrefs)
+                        .map_err(|e| os(&e))
+                }
+            }
             Request::WaitStatus { session } => self
                 .tap(peer, session)
                 .ok_or(Failure::NoSession)
@@ -6329,10 +6359,11 @@ impl Registry {
         {
             return None;
         }
-        let snap = bots
+        let mut snap = bots
             .journal()
             .poll_items_bounded_for_session(&rec, offset, end_offset)
             .ok()?;
+        self.enrich_chat_snapshot(Some(id), &mut snap);
         Some((snap, rec))
     }
 
@@ -6356,10 +6387,11 @@ impl Registry {
         {
             return None;
         }
-        let (snap, start) = bots
+        let (mut snap, start) = bots
             .journal()
             .latest_items_page_for_session(&rec, before_seq)
             .ok()?;
+        self.enrich_chat_snapshot(Some(id), &mut snap);
         Some((snap, start, rec))
     }
 
@@ -6418,10 +6450,11 @@ impl Registry {
                 };
                 return (snap, journal_rec);
             }
-            if let Ok(snap) = bots
+            if let Ok(mut snap) = bots
                 .journal()
                 .poll_items_bounded_for_session(rec, offset, None)
             {
+                self.enrich_chat_snapshot(Some(id), &mut snap);
                 return (snap, journal_rec);
             }
         }
@@ -6767,14 +6800,54 @@ impl Registry {
             if !resolve_only
                 && (offset == 0 || from_journal_cursor)
                 && let Some(ref rec) = journal_rec
-                && let Ok(journal_snap) = bots
+                && let Ok(mut journal_snap) = bots
                     .journal()
                     .poll_items_bounded_for_session(rec, offset, None)
             {
+                self.enrich_chat_snapshot(Some(id), &mut journal_snap);
                 return (journal_snap, journal_rec);
             }
         }
+        if !resolve_only {
+            self.enrich_chat_snapshot(Some(id), &mut snapshot);
+        }
         (snapshot, journal_rec)
+    }
+
+    /// Returns daemon-synced UI preferences (`language` and `translate_thinking`).
+    #[must_use]
+    pub fn ui_prefs(&self) -> control::UiPrefs {
+        self.thinking_translator.ui_prefs()
+    }
+
+    /// Returns `true` when the effective daemon UI language is Korean (`"ko"`).
+    #[must_use]
+    pub fn is_korean_ui(&self) -> bool {
+        self.thinking_translator.is_korean()
+    }
+
+    /// Persists and applies updated daemon UI preferences.
+    pub fn set_ui_prefs(&self, prefs: control::UiPrefs) -> io::Result<control::UiPrefs> {
+        self.thinking_translator.set_ui_prefs(prefs)
+    }
+
+    /// Returns the shared non-blocking thinking translator for this daemon registry.
+    #[must_use]
+    pub fn thinking_translator(&self) -> &Arc<crate::thinking_translate::ThinkingTranslator> {
+        &self.thinking_translator
+    }
+
+    /// Applies cached Korean reasoning translations and enqueues uncached misses without blocking.
+    pub(crate) fn enrich_chat_snapshot(
+        &self,
+        session_id: Option<SessionId>,
+        snapshot: &mut krill_proto::agent_history::ChatPollSnapshot,
+    ) {
+        crate::agent_history::chat::apply_reasoning_translations(
+            &self.thinking_translator,
+            session_id,
+            &mut snapshot.items,
+        );
     }
 
     pub(crate) fn deliver_input_to_tap(tap: &Tap, bytes: &[u8], submit: bool) -> io::Result<()> {
@@ -7247,6 +7320,10 @@ impl Registry {
             ^ sidebar::revision(&self.sidebar).wrapping_mul(0xBF58_476D_1CE4_E5B9)
             ^ crate::agent_history::vault::agy_swr_revision().wrapping_mul(0x9E37_79B9_7F4A_7C15)
             ^ status::foreground_swr_revision().wrapping_mul(0x2545_F491_4F6C_DD1D)
+            ^ self
+                .thinking_translator
+                .prefs_revision()
+                .wrapping_mul(0x94D0_49BB_1331_11EB)
     }
 
     /// Cheap in-memory fingerprint of live PTY session IDs, exited status, and agent status
@@ -14751,6 +14828,139 @@ mod spawn_observability_tests {
         assert!(transient_miss.items.is_empty());
 
         mgr.shutdown();
+        drop(reg);
+        std::fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn ui_prefs_ipc_persists_normalizes_and_enriches_chat_polled_reasoning() -> io::Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("krill-ui-prefs-registry-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir)?;
+
+        let reg = Arc::new(Registry::new(None, Some(&dir)));
+        let peer = Peer {
+            pid: None,
+            scope: Scope::Full,
+        };
+        let mut clients = HashMap::new();
+
+        // SetUiPrefs normalizes & persists to ui_prefs.json and bumps dashboard_revision.
+        let rev_before = reg.dashboard_revision();
+        let reply = reg.handle_as(
+            &peer,
+            Role::Interactive,
+            "",
+            Request::SetUiPrefs {
+                prefs: control::UiPrefs {
+                    language: "ko-KR".to_owned(),
+                    translate_thinking: true,
+                },
+            },
+            &mut clients,
+        );
+        assert_eq!(
+            reply,
+            Reply::UiPrefs(control::UiPrefs {
+                language: "ko".to_owned(),
+                translate_thinking: true,
+            })
+        );
+        assert_ne!(reg.dashboard_revision(), rev_before);
+        assert!(dir.join(crate::thinking_translate::UI_PREFS_FILE).is_file());
+
+        // Fresh Registry reloads persisted ui_prefs.json on startup.
+        let reg2 = Arc::new(Registry::new(None, Some(&dir)));
+        let got = reg2.handle_as(
+            &peer,
+            Role::Interactive,
+            "",
+            Request::GetUiPrefs,
+            &mut clients,
+        );
+        assert_eq!(
+            got,
+            Reply::UiPrefs(control::UiPrefs {
+                language: "ko".to_owned(),
+                translate_thinking: true,
+            })
+        );
+
+        // ChatPolled reasoning item picks up cached Korean translation cleanly.
+        let reasoning_src =
+            "Let's inspect the daemon registry to verify how reasoning translations flow.";
+        reg2.thinking_translator().insert_cached_for_test(
+            reasoning_src,
+            "데몬 레지스트리를 살펴보며 생각 번역 흐름을 확인합니다.",
+        );
+        let transcript = dir.join("claude-reasoning.jsonl");
+        let line = serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    { "type": "thinking", "thinking": reasoning_src },
+                    { "type": "text", "text": "Done checking." }
+                ]
+            }
+        });
+        std::fs::write(&transcript, format!("{line}\n"))?;
+        let sid = SessionId(77);
+        reg2.agents.remember_session(
+            sid,
+            &control::AgentLaunch {
+                profile: "claude".to_owned(),
+                permission: krill_proto::agent::Permission::Manual,
+            },
+            Some("claude-reason-1".to_owned()),
+            dir.to_string_lossy().as_bytes().to_vec(),
+            None,
+        )?;
+        reg2.agents
+            .bind_discovered_session(sid, "claude-reason-1", Some(&transcript));
+
+        let polled = reg2.chat_poll(sid, 0);
+        assert!(polled.bound);
+        let reasoning_item = polled
+            .items
+            .iter()
+            .find(|i| i.kind == krill_proto::agent_history::ChatItemKind::Reasoning)
+            .expect("reasoning item");
+        assert_eq!(
+            reasoning_item.translated_text.as_deref(),
+            Some("데몬 레지스트리를 살펴보며 생각 번역 흐름을 확인합니다.")
+        );
+        let assistant_item = polled
+            .items
+            .iter()
+            .find(|i| i.kind == krill_proto::agent_history::ChatItemKind::Assistant)
+            .expect("assistant item");
+        assert_eq!(assistant_item.translated_text, None);
+
+        // Turning translate_thinking off suppresses translated_text immediately.
+        let _ = reg2.handle_as(
+            &peer,
+            Role::Interactive,
+            "",
+            Request::SetUiPrefs {
+                prefs: control::UiPrefs {
+                    language: "ko".to_owned(),
+                    translate_thinking: false,
+                },
+            },
+            &mut clients,
+        );
+        let polled_off = reg2.chat_poll(sid, 0);
+        let reasoning_off = polled_off
+            .items
+            .iter()
+            .find(|i| i.kind == krill_proto::agent_history::ChatItemKind::Reasoning)
+            .expect("reasoning item when disabled");
+        assert_eq!(reasoning_off.translated_text, None);
+
+        drop(reg2);
         drop(reg);
         std::fs::remove_dir_all(&dir).ok();
         Ok(())

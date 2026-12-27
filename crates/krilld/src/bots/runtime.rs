@@ -579,6 +579,13 @@ impl BotRuntime {
         }
     }
 
+    fn is_korean_ui(&self) -> bool {
+        lock(&self.inner.callbacks)
+            .as_ref()
+            .and_then(|cb| cb.registry.upgrade())
+            .is_some_and(|reg| reg.is_korean_ui())
+    }
+
     /// Returns the currently bound `link_id` for `session_id` if owned by `bot_id`.
     #[must_use]
     pub(crate) fn session_link_for_bot(
@@ -3288,6 +3295,7 @@ impl BotRuntime {
             Some(&launch_cwd),
             kind == BotSessionKind::Home && link_id.is_none() && group_key.is_none(),
         );
+        apply_korean_thinking_directive(&mut preamble, registry.is_korean_ui());
         let initial_recent_chats = if is_owner_private_chat_session(kind, link_id.as_deref())
             && group_key.is_none()
         {
@@ -6206,6 +6214,7 @@ impl BotRuntime {
             created_at_ms,
             new,
             launch_cwd,
+            self.is_korean_ui(),
         )
         .map(Some)
     }
@@ -6286,6 +6295,7 @@ impl BotRuntime {
             created_at_ms,
             new,
             launch_cwd,
+            self.is_korean_ui(),
         )
         .map(Some)
     }
@@ -6302,11 +6312,12 @@ impl BotRuntime {
         created_at_ms: u64,
         new: SessionId,
         launch_cwd: &std::path::Path,
+        korean_ui: bool,
     ) -> Result<BotAccountSwitchLaunch, String> {
         let home = init_bot_home(store.root(), &bot, None).map_err(|err| err.to_string())?;
         let soul = store.get_soul(&bot.id).unwrap_or_default();
         let memory = store.get_memory(&bot.id).unwrap_or_default();
-        let preamble = build_session_preamble(
+        let mut preamble = build_session_preamble(
             &bot,
             Some(&soul),
             Some(&memory),
@@ -6314,6 +6325,7 @@ impl BotRuntime {
             Some(launch_cwd),
             personal_home,
         );
+        apply_korean_thinking_directive(&mut preamble, korean_ui);
 
         if bot.connectors.composio.enabled {
             composio::resolve_and_register_composio_with_root(
@@ -9164,6 +9176,13 @@ pub(crate) fn resolve_launch_cwd(
         }
     }
     home.to_path_buf()
+}
+
+/// Appends the Layer 1 Korean thinking prompt directive when the daemon UI language is Korean.
+pub(crate) fn apply_korean_thinking_directive(preamble: &mut String, korean_ui: bool) {
+    if korean_ui {
+        crate::thinking_translate::append_korean_thinking_directive(preamble);
+    }
 }
 
 fn instructions_match_bot(instructions: &str, bot: &BotConfig) -> bool {
@@ -16124,5 +16143,37 @@ mod tests {
         .unwrap();
 
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn korean_thinking_directive_injected_only_when_korean_and_matches_bot() {
+        let bot = BotConfig::new(
+            BotId::new("bot-ko-dir").unwrap(),
+            "KrillHelper",
+            "claude",
+            1_000,
+        )
+        .unwrap();
+        let base = build_session_preamble(&bot, Some("Be helpful."), None, None, None, true);
+
+        let mut en_preamble = base.clone();
+        apply_korean_thinking_directive(&mut en_preamble, false);
+        assert_eq!(en_preamble, base);
+        assert!(!en_preamble.contains(crate::thinking_translate::KOREAN_THINKING_DIRECTIVE));
+
+        let mut ko_preamble = base;
+        apply_korean_thinking_directive(&mut ko_preamble, true);
+        assert!(ko_preamble.contains(crate::thinking_translate::KOREAN_THINKING_DIRECTIVE));
+        assert!(instructions_match_bot(&ko_preamble, &bot));
+        assert_eq!(
+            krill_proto::bots::strip_launch_preamble(&ko_preamble),
+            Some("")
+        );
+        assert_eq!(
+            krill_proto::bots::strip_launch_preamble(&format!(
+                "{ko_preamble}\n\n---\n\nCheck deploy status"
+            )),
+            Some("Check deploy status")
+        );
     }
 }

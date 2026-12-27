@@ -870,6 +870,7 @@ impl BotsManager {
             Some(&launch_cwd),
             personal_home,
         );
+        runtime::apply_korean_thinking_directive(&mut preamble, registry.is_korean_ui());
         if personal_home {
             let chats =
                 self.runtime
@@ -1462,7 +1463,7 @@ impl BotsManager {
             runtime::resolve_launch_cwd(bot, &home, None)
         };
         let personal_home = session.kind == BotSessionKind::Home && session.link_id.is_none();
-        let preamble = krill_proto::bots::build_session_preamble(
+        let mut preamble = krill_proto::bots::build_session_preamble(
             bot,
             Some(&soul),
             Some(&memory),
@@ -1470,6 +1471,7 @@ impl BotsManager {
             Some(&launch_cwd),
             personal_home,
         );
+        runtime::apply_korean_thinking_directive(&mut preamble, registry.is_korean_ui());
         let grant = match self.tool_relay.prepare_launch_for_bot(bot) {
             Ok(Some(g)) => Some(g),
             Ok(None) => Some(
@@ -1660,9 +1662,24 @@ impl BotsManager {
                     )
                     .ok();
             }
-            structured::StructuredEvent::StreamDelta { session_id, .. } => {
+            structured::StructuredEvent::StreamDelta {
+                session_id,
+                is_reasoning,
+                ..
+            } => {
                 // Streaming preview is already buffered in memory (64 KiB cap) by `StructuredEngine`;
                 // wake subscribed mobile feeds (80ms debounce inside `feed.rs`) with 0 SQLite I/O.
+                if is_reasoning
+                    && let Some(reg) = self.registry_weak().upgrade()
+                    && let Some(stream) = self.structured.active_stream(session_id)
+                    && !stream.reasoning.is_empty()
+                {
+                    reg.thinking_translator().warm_for_session(
+                        Some(session_id),
+                        &stream.reasoning,
+                        true,
+                    );
+                }
                 crate::mobile::pwa_rpc::notify_chat_session(session_id.0);
             }
             structured::StructuredEvent::ItemCommitted {
@@ -1671,6 +1688,12 @@ impl BotsManager {
                 turn_id,
                 item,
             } => {
+                if item.kind == krill_proto::agent_history::ChatItemKind::Reasoning
+                    && let Some(reg) = self.registry_weak().upgrade()
+                {
+                    reg.thinking_translator()
+                        .warm_for_session(Some(session_id), &item.text, false);
+                }
                 let fence = self
                     .journal
                     .get_session(session_id)
@@ -2115,6 +2138,13 @@ impl BotsManager {
                 || (live_pty && registry.agent_working(session_id))
         };
 
+        let streaming_reasoning = stream
+            .as_ref()
+            .map_or_else(String::new, |s| s.reasoning.clone());
+        let streaming_reasoning_translated = registry
+            .thinking_translator()
+            .translate_or_enqueue_for_session(Some(session_id), &streaming_reasoning, true);
+
         Ok(BotChatStateSnapshot {
             bot_id: bot_id.clone(),
             session_id,
@@ -2128,10 +2158,8 @@ impl BotsManager {
             staged_switch,
             pending_prompt,
             streaming_text: stream.as_ref().map_or_else(String::new, |s| s.text.clone()),
-            streaming_reasoning: stream
-                .as_ref()
-                .map_or_else(String::new, |s| s.reasoning.clone()),
-            streaming_reasoning_translated: None,
+            streaming_reasoning,
+            streaming_reasoning_translated,
             runtime_fence: fence,
         })
     }
@@ -2432,7 +2460,7 @@ impl BotsManager {
             runtime::resolve_launch_cwd(&bot, &home, None)
         };
         let personal_home = fresh.kind == BotSessionKind::Home && fresh.link_id.is_none();
-        let preamble = krill_proto::bots::build_session_preamble(
+        let mut preamble = krill_proto::bots::build_session_preamble(
             &bot,
             Some(&soul),
             Some(&memory),
@@ -2440,6 +2468,7 @@ impl BotsManager {
             Some(&launch_cwd),
             personal_home,
         );
+        runtime::apply_korean_thinking_directive(&mut preamble, registry.is_korean_ui());
         if bot.connectors.composio.enabled {
             composio::resolve_and_register_composio_with_root(
                 &bot,
@@ -17288,7 +17317,44 @@ mod tests {
         assert_eq!(snap.lifecycle, BotSessionLifecycle::Live);
         assert!(snap.working);
         assert_eq!(snap.streaming_reasoning, "checking logs");
+        assert_eq!(snap.streaming_reasoning_translated, None);
         assert_eq!(snap.streaming_text, "All systems ");
+
+        // Item #59: Korean UI + cached streaming reasoning translation populates `streaming_reasoning_translated`.
+        let long_reason = "Inspecting the structured event pipeline and verifying reasoning translation delivery.";
+        reg.set_ui_prefs(krill_proto::control::UiPrefs {
+            language: "ko".to_owned(),
+            translate_thinking: true,
+        })
+        .unwrap();
+        reg.thinking_translator().insert_cached_for_test(
+            &format!("checking logs{long_reason}"),
+            "로그를 확인하고 구조화 이벤트 파이프라인과 생각 번역 전달을 점검 중입니다.",
+        );
+        sink(structured::StructuredEvent::StreamDelta {
+            session_id: home_sid,
+            turn_id: "t1".to_owned(),
+            is_reasoning: true,
+            text_delta: long_reason.to_owned(),
+        });
+        let BotRpcResponse::BotChatState(snap_ko) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::GetBotChatState {
+                bot_id: bot.id.clone(),
+                session_id: home_sid,
+            },
+        ) else {
+            panic!("expected BotChatState with translation");
+        };
+        assert_eq!(
+            snap_ko.streaming_reasoning_translated.as_deref(),
+            Some("로그를 확인하고 구조화 이벤트 파이프라인과 생각 번역 전달을 점검 중입니다.")
+        );
+        reg.set_ui_prefs(krill_proto::control::UiPrefs {
+            language: "en".to_owned(),
+            translate_thinking: true,
+        })
+        .unwrap();
         assert_eq!(
             snap.pending_prompt.as_ref().map(|p| p.request_id.as_str()),
             Some("perm-1")

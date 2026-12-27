@@ -57,14 +57,35 @@ pub(crate) fn estimated_chat_item_wire_bytes(item: &ChatItem) -> usize {
             _ => 0,
         })
         .sum();
+    let translated_bytes = item.translated_text.as_deref().map_or(0, |t| {
+        let extra: usize = t
+            .bytes()
+            .map(|b| match b {
+                b'"' | b'\\' | b'\n' | b'\r' | b'\t' => 1,
+                0x00..=0x1f => 5,
+                _ => 0,
+            })
+            .sum();
+        t.len() + extra + 24
+    });
     item.text.len()
         + json_escape_extra
+        + translated_bytes
         + item.title.len()
         + item.tool_name.len()
         + item.tool_id.len()
         + item.file_path.len()
         + options_bytes
         + 48
+}
+
+/// Applies non-blocking Korean thinking translations to `ChatItemKind::Reasoning` entries.
+pub(crate) fn apply_reasoning_translations(
+    translator: &crate::thinking_translate::ThinkingTranslator,
+    session_id: Option<krill_proto::SessionId>,
+    items: &mut [ChatItem],
+) -> bool {
+    translator.enrich_chat_items(session_id, items)
 }
 
 fn cap_single_record_items(items: &mut Vec<ChatItem>, max_bytes: usize) -> usize {
@@ -8899,5 +8920,43 @@ mod performance_tests {
         assert_eq!(snap3.items[0].text, "first msg edited");
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn apply_reasoning_translations_only_populates_reasoning_items_and_accounts_wire_bytes() {
+        let translator = crate::thinking_translate::ThinkingTranslator::new(None);
+        translator
+            .set_ui_prefs(krill_proto::control::UiPrefs {
+                language: "ko".to_owned(),
+                translate_thinking: true,
+            })
+            .unwrap();
+        let src = "Let's inspect the agent history parser to confirm reasoning translation works.";
+        let tr = "에이전트 히스토리 파서를 점검하여 생각 번역 동작을 확인합니다.";
+        translator.insert_cached_for_test(src, tr);
+
+        let mut items = vec![
+            ChatItem {
+                kind: ChatItemKind::User,
+                text: src.to_owned(),
+                ..ChatItem::default()
+            },
+            ChatItem {
+                kind: ChatItemKind::Reasoning,
+                text: src.to_owned(),
+                ..ChatItem::default()
+            },
+            ChatItem {
+                kind: ChatItemKind::Assistant,
+                text: src.to_owned(),
+                ..ChatItem::default()
+            },
+        ];
+        let before_bytes = estimated_chat_item_wire_bytes(&items[1]);
+        assert!(apply_reasoning_translations(&translator, None, &mut items));
+        assert_eq!(items[0].translated_text, None);
+        assert_eq!(items[1].translated_text.as_deref(), Some(tr));
+        assert_eq!(items[2].translated_text, None);
+        assert!(estimated_chat_item_wire_bytes(&items[1]) > before_bytes);
     }
 }
