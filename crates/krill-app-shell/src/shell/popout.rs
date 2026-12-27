@@ -2497,7 +2497,6 @@ impl Render for Dashboard {
                     this.close(window, cx);
                 }
             }))
-            .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close(window, cx)))
             .w(ui::DASHBOARD_SIZE.width)
             .max_w(viewport.width - ui::SPACE_4 * 2.)
             .h(ui::DASHBOARD_SIZE.height)
@@ -2814,7 +2813,35 @@ impl Render for Dashboard {
                             )
                     })),
             );
-        ui::modal_backdrop(viewport, ui::modal_focus_scope(card, &self.focus))
+        ui::modal_backdrop(
+            viewport,
+            div()
+                .id("dashboard-modal-backdrop")
+                .size_full()
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .id("dashboard-modal-backdrop-dismiss")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                                if gpui_component::GlobalState::is_in_deferred_context(cx)
+                                    || (ev.modifiers.shift
+                                        && gpui_component::TextSelection::has_selection(window, cx))
+                                {
+                                    return;
+                                }
+                                this.close(window, cx);
+                            }),
+                        ),
+                )
+                .child(ui::modal_focus_scope(card, &self.focus)),
+        )
     }
 }
 

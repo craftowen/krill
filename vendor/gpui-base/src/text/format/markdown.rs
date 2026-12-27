@@ -16,16 +16,309 @@ use crate::text::{
     },
 };
 
+/// Maximum Markdown bytes parsed with full CommonMark/GFM formatting.
+/// Any excess tail is rendered cleanly as chunked plain text with an informational note.
+pub(crate) const MAX_MARKDOWN_PARSE_BYTES: usize = 128 * 1024;
+/// Maximum byte length of a single paragraph parsed for inline Markdown formatting.
+/// Larger paragraphs fall back to plain text so huge single-line paragraphs render instantaneously.
+pub(crate) const MAX_PARAGRAPH_INLINE_BYTES: usize = 16 * 1024;
+/// Maximum nesting depth for blockquotes and lists to prevent exponential layout/recursion.
+pub(crate) const MAX_NESTING_DEPTH: usize = 8;
+/// Maximum recursion depth for nested inline formatting spans.
+const MAX_INLINE_NESTING_DEPTH: usize = 16;
+/// Maximum depth descended by `flatten_unclaimed_math` to keep recursion bounded.
+const MAX_MATH_FLATTEN_DEPTH: usize = 64;
+/// Chunk size for plain-text fallback blocks when Markdown exceeds [`MAX_MARKDOWN_PARSE_BYTES`].
+pub(crate) const PLAIN_TAIL_CHUNK_BYTES: usize = 4 * 1024;
+
 /// Parse Markdown into a tree of nodes.
 pub(crate) fn parse(source: &str, cx: &mut NodeContext) -> Result<ParsedDocument, SharedString> {
+    if source.len() <= MAX_MARKDOWN_PARSE_BYTES {
+        let blocks = parse_with_paragraph_cap(source, cx)?;
+        return Ok(ParsedDocument {
+            source: source.to_string().into(),
+            blocks: Arc::new(blocks),
+        });
+    }
+
+    let split_at = markdown_parse_split_point(source, MAX_MARKDOWN_PARSE_BYTES);
+    let head = &source[..split_at];
+    let tail = &source[split_at..];
+    let mut blocks = parse_with_paragraph_cap(head, cx)?;
+
+    if !tail.is_empty() {
+        let shown_kib = split_at.div_ceil(1024);
+        let tail_kib = tail.len().div_ceil(1024);
+        let notice_text = format!(
+            "Markdown formatting capped at {shown_kib} KiB; remaining {tail_kib} KiB rendered as plain text."
+        );
+        let mut notice = Paragraph::default();
+        notice.push(
+            InlineNode::new(notice_text.clone())
+                .marks(vec![(0..notice_text.len(), TextMark::default().italic())]),
+        );
+        blocks.push(BlockNode::Paragraph(notice));
+        push_plain_text_chunks(&mut blocks, tail, cx.offset + split_at);
+    }
+
+    Ok(ParsedDocument {
+        source: source.to_string().into(),
+        blocks: Arc::new(blocks),
+    })
+}
+
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    let mut idx = max_bytes.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn markdown_parse_split_point(source: &str, limit: usize) -> usize {
+    let boundary = floor_char_boundary(source, limit);
+    let prefix = &source[..boundary];
+    let window_start = floor_char_boundary(prefix, boundary.saturating_sub(8 * 1024));
+    let tail_window = &prefix[window_start..];
+    if let Some(pos) = tail_window.rfind("\n\n") {
+        let split = window_start + pos + 2;
+        if split > 0 {
+            return split;
+        }
+    }
+    if let Some(pos) = tail_window.rfind('\n') {
+        let split = window_start + pos + 1;
+        if split > 0 {
+            return split;
+        }
+    }
+    boundary
+}
+
+pub(crate) fn plain_paragraph_block(raw: &str, abs_start: usize) -> BlockNode {
+    let span = Span {
+        start: abs_start,
+        end: abs_start + raw.len(),
+    };
+    let mut paragraph = Paragraph::default();
+    paragraph.set_span(span);
+    let rendered = raw.replace("\r\n", " ").replace(['\n', '\r'], " ");
+    let linear = rendered.len() == raw.len();
+    let segment = SourceSegment {
+        rendered: 0..rendered.len(),
+        source: abs_start..abs_start + raw.len(),
+        linear,
+    };
+    let inline = if rendered.is_empty() {
+        InlineNode::new(rendered)
+    } else {
+        InlineNode::new(rendered).source_segments(vec![segment])
+    };
+    paragraph.push(inline);
+    BlockNode::Paragraph(paragraph)
+}
+
+pub(crate) fn push_plain_text_chunks(blocks: &mut Vec<BlockNode>, text: &str, base_offset: usize) {
+    let mut offset = 0usize;
+    while offset < text.len() {
+        let remaining = &text[offset..];
+        let end_rel = if remaining.len() <= PLAIN_TAIL_CHUNK_BYTES {
+            remaining.len()
+        } else {
+            let boundary = floor_char_boundary(remaining, PLAIN_TAIL_CHUNK_BYTES);
+            remaining[..boundary]
+                .rfind('\n')
+                .map(|pos| pos + 1)
+                .filter(|&pos| pos > 0)
+                .unwrap_or(boundary)
+        };
+        let chunk = &remaining[..end_rel];
+        let trimmed = chunk.trim_matches(['\r', '\n']);
+        if !trimmed.is_empty() {
+            let lead = chunk.len() - chunk.trim_start_matches(['\r', '\n']).len();
+            let abs_start = base_offset + offset + lead;
+            let span = Span {
+                start: abs_start,
+                end: abs_start + trimmed.len(),
+            };
+            let mut paragraph = Paragraph::default();
+            paragraph.set_span(span);
+            paragraph.push(InlineNode::new(trimmed.to_owned()).source_segments(vec![
+                SourceSegment {
+                    rendered: 0..trimmed.len(),
+                    source: abs_start..abs_start + trimmed.len(),
+                    linear: true,
+                },
+            ]));
+            blocks.push(BlockNode::Paragraph(paragraph));
+        }
+        if end_rel == 0 {
+            break;
+        }
+        offset += end_rel;
+    }
+}
+
+fn fence_marker(line: &str) -> Option<(u8, usize, &str)> {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
+    let first = *trimmed.as_bytes().first()?;
+    if !matches!(first, b'`' | b'~') {
+        return None;
+    }
+    let len = trimmed.bytes().take_while(|&b| b == first).count();
+    if len < 3 {
+        return None;
+    }
+    Some((first, len, trimmed[len..].trim()))
+}
+
+fn is_plain_paragraph_candidate(chunk: &str) -> bool {
+    let Some(first_line) = chunk.lines().find(|line| !line.trim().is_empty()) else {
+        return false;
+    };
+    let trimmed = first_line.trim_start();
+    let bytes = trimmed.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if matches!(first, b'#' | b'>' | b'|' | b'`' | b'~') {
+        return false;
+    }
+    if trimmed.starts_with("$$") || trimmed.starts_with("<!--") {
+        return false;
+    }
+    if matches!(first, b'-' | b'*' | b'+') && bytes.get(1).is_some_and(u8::is_ascii_whitespace) {
+        return false;
+    }
+    if trimmed.starts_with("---") || trimmed.starts_with("***") || trimmed.starts_with("___") {
+        return false;
+    }
+    if first == b'[' && trimmed.contains("]:") {
+        return false;
+    }
+    if first.is_ascii_digit() {
+        let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+        if matches!(bytes.get(digits), Some(b'.' | b')'))
+            && bytes.get(digits + 1).is_some_and(u8::is_ascii_whitespace)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn find_oversized_plain_paragraphs(source: &str) -> Vec<Range<usize>> {
+    if source.len() <= MAX_PARAGRAPH_INLINE_BYTES {
+        return Vec::new();
+    }
+    let mut oversized = Vec::new();
+    let mut open_fence: Option<(u8, usize)> = None;
+    let mut block_start: Option<usize> = None;
+    let mut block_end = 0usize;
+    let mut offset = 0usize;
+
+    for line in source.split_inclusive('\n') {
+        let line_end = offset + line.len();
+        let line_no_nl = line.trim_end_matches(['\r', '\n']);
+        if let Some((marker, len)) = open_fence {
+            if let Some((m, l, rest)) = fence_marker(line_no_nl)
+                && m == marker
+                && l >= len
+                && rest.is_empty()
+            {
+                open_fence = None;
+            }
+            block_start = None;
+            offset = line_end;
+            continue;
+        }
+        if let Some((m, l, rest)) = fence_marker(line_no_nl)
+            && (m != b'`' || !rest.contains('`'))
+        {
+            if let Some(start) = block_start.take() {
+                let chunk = &source[start..block_end];
+                if chunk.len() > MAX_PARAGRAPH_INLINE_BYTES && is_plain_paragraph_candidate(chunk) {
+                    oversized.push(start..block_end);
+                }
+            }
+            open_fence = Some((m, l));
+            offset = line_end;
+            continue;
+        }
+        if line_no_nl.trim().is_empty() {
+            if let Some(start) = block_start.take() {
+                let chunk = &source[start..block_end];
+                if chunk.len() > MAX_PARAGRAPH_INLINE_BYTES && is_plain_paragraph_candidate(chunk) {
+                    oversized.push(start..block_end);
+                }
+            }
+        } else {
+            block_start.get_or_insert(offset);
+            block_end = offset + line_no_nl.len();
+        }
+        offset = line_end;
+    }
+
+    if let Some(start) = block_start {
+        let chunk = &source[start..block_end];
+        if chunk.len() > MAX_PARAGRAPH_INLINE_BYTES && is_plain_paragraph_candidate(chunk) {
+            oversized.push(start..block_end);
+        }
+    }
+    oversized
+}
+
+fn parse_mdast_chunk(source: &str, cx: &mut NodeContext) -> Result<Vec<BlockNode>, SharedString> {
     let options = cx.markdown_extensions.parse_options();
     let mut root =
         markdown::to_mdast(source, &options).map_err(|e| SharedString::from(e.to_string()))?;
     let mut prose = options;
     prose.constructs.math_text = false;
     prose.constructs.math_flow = false;
-    flatten_unclaimed_math(&mut root, source, &prose, cx);
-    Ok(ast_to_document(source, root, cx))
+    flatten_unclaimed_math(&mut root, source, &prose, cx, 0);
+    Ok(ast_to_blocks(source, root, cx))
+}
+
+fn parse_with_paragraph_cap(
+    source: &str,
+    cx: &mut NodeContext,
+) -> Result<Vec<BlockNode>, SharedString> {
+    let oversized = find_oversized_plain_paragraphs(source);
+    if oversized.is_empty() {
+        return parse_mdast_chunk(source, cx);
+    }
+
+    let base_offset = cx.offset;
+    let mut blocks = Vec::new();
+    let mut cursor = 0usize;
+
+    for range in oversized {
+        if range.start > cursor {
+            let normal = &source[cursor..range.start];
+            if !normal.trim().is_empty() {
+                cx.offset = base_offset + cursor;
+                blocks.extend(parse_mdast_chunk(normal, cx)?);
+            }
+        }
+        blocks.push(plain_paragraph_block(
+            &source[range.start..range.end],
+            base_offset + range.start,
+        ));
+        cursor = range.end;
+    }
+
+    if cursor < source.len() {
+        let normal = &source[cursor..];
+        if !normal.trim().is_empty() {
+            cx.offset = base_offset + cursor;
+            blocks.extend(parse_mdast_chunk(normal, cx)?);
+        }
+    }
+    cx.offset = base_offset;
+    Ok(blocks)
 }
 
 /// Math parsing is on by default, so prose that merely contains two dollar
@@ -37,7 +330,16 @@ pub(crate) fn parse(source: &str, cx: &mut NodeContext) -> Result<ParsedDocument
 /// markup, splice the result into its parent with positions shifted back into
 /// the document. Plain prose keeps the literal node, whose atomic source
 /// mapping the selection tests rely on.
-fn flatten_unclaimed_math(node: &mut Node, source: &str, options: &ParseOptions, cx: &NodeContext) {
+fn flatten_unclaimed_math(
+    node: &mut Node,
+    source: &str,
+    options: &ParseOptions,
+    cx: &NodeContext,
+    depth: usize,
+) {
+    if depth >= MAX_MATH_FLATTEN_DEPTH {
+        return;
+    }
     let Some(children) = node.children_mut() else {
         return;
     };
@@ -64,7 +366,7 @@ fn flatten_unclaimed_math(node: &mut Node, source: &str, options: &ParseOptions,
             ix += count;
             continue;
         }
-        flatten_unclaimed_math(&mut children[ix], source, options, cx);
+        flatten_unclaimed_math(&mut children[ix], source, options, cx, depth + 1);
         ix += 1;
     }
 }
@@ -131,20 +433,102 @@ enum InlineGroup<'a> {
     Marked(TextMark, &'a [Node]),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InlineHtmlTagKind {
+    Strong = 0,
+    B = 1,
+    Em = 2,
+    I = 3,
+    U = 4,
+    S = 5,
+    Del = 6,
+    Strike = 7,
+    Mark = 8,
+}
+
+impl InlineHtmlTagKind {
+    const COUNT: usize = 9;
+
+    fn parse(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("strong") {
+            Some(Self::Strong)
+        } else if name.eq_ignore_ascii_case("b") {
+            Some(Self::B)
+        } else if name.eq_ignore_ascii_case("em") {
+            Some(Self::Em)
+        } else if name.eq_ignore_ascii_case("i") {
+            Some(Self::I)
+        } else if name.eq_ignore_ascii_case("u") {
+            Some(Self::U)
+        } else if name.eq_ignore_ascii_case("s") {
+            Some(Self::S)
+        } else if name.eq_ignore_ascii_case("del") {
+            Some(Self::Del)
+        } else if name.eq_ignore_ascii_case("strike") {
+            Some(Self::Strike)
+        } else if name.eq_ignore_ascii_case("mark") {
+            Some(Self::Mark)
+        } else {
+            None
+        }
+    }
+
+    fn mark(self, attrs: &str) -> TextMark {
+        match self {
+            Self::Strong | Self::B => TextMark::default().bold(),
+            Self::Em | Self::I => TextMark::default().italic(),
+            Self::U => TextMark::default().underline(),
+            Self::S | Self::Del | Self::Strike => TextMark::default().strikethrough(),
+            Self::Mark => {
+                let color = super::html::mark_color_from_values(
+                    inline_html_attr(attrs, "color"),
+                    inline_html_attr(attrs, "style"),
+                )
+                .unwrap_or_else(super::html::default_mark_color);
+                TextMark::default().highlight(color)
+            }
+        }
+    }
+}
+
 /// CommonMark hands each raw inline tag over as its own `Html` node, so
 /// `<strong>x</strong>` arrives as three siblings and the tags alone carry no
 /// text. Pair the formatting tags this renderer knows with their closing tag
-/// among the siblings and treat what lies between as a marked run, the same
-/// way `**x**` is handled.
+/// among the siblings in linear time and treat what lies between as a marked
+/// run, the same way `**x**` is handled.
 fn inline_groups(children: &[Node]) -> Vec<InlineGroup<'_>> {
+    if !children.iter().any(|child| matches!(child, Node::Html(_))) {
+        return children.iter().map(InlineGroup::Node).collect();
+    }
+
+    let mut open_stacks: [Vec<usize>; InlineHtmlTagKind::COUNT] = Default::default();
+    let mut matched_close: Vec<Option<(usize, InlineHtmlTagKind, &str)>> =
+        vec![None; children.len()];
+
+    for (ix, child) in children.iter().enumerate() {
+        let Some((closing, kind, attrs)) = inline_html_tag(child) else {
+            continue;
+        };
+        let slot = kind as usize;
+        if closing {
+            if let Some(open_ix) = open_stacks[slot].pop()
+                && let Some((_, _, open_attrs)) = inline_html_tag(&children[open_ix])
+            {
+                matched_close[open_ix] = Some((ix, kind, open_attrs));
+            }
+        } else {
+            open_stacks[slot].push(ix);
+        }
+    }
+
     let mut groups = Vec::with_capacity(children.len());
     let mut ix = 0;
     while ix < children.len() {
-        if let Some((false, name, attrs)) = inline_html_tag(&children[ix])
-            && let Some(mark) = inline_html_mark(&name, attrs)
-            && let Some(close) = matching_close_tag(children, ix, &name)
-        {
-            groups.push(InlineGroup::Marked(mark, &children[ix + 1..close]));
+        if let Some((close, kind, attrs)) = matched_close[ix] {
+            groups.push(InlineGroup::Marked(
+                kind.mark(attrs),
+                &children[ix + 1..close],
+            ));
             ix = close + 1;
             continue;
         }
@@ -154,7 +538,7 @@ fn inline_groups(children: &[Node]) -> Vec<InlineGroup<'_>> {
     groups
 }
 
-fn inline_html_tag(node: &Node) -> Option<(bool, String, &str)> {
+fn inline_html_tag(node: &Node) -> Option<(bool, InlineHtmlTagKind, &str)> {
     let Node::Html(html) = node else {
         return None;
     };
@@ -166,10 +550,14 @@ fn inline_html_tag(node: &Node) -> Option<(bool, String, &str)> {
         Some(rest) => (true, rest),
         None => (false, inner),
     };
-    let name_len = rest.chars().take_while(char::is_ascii_alphanumeric).count();
-    let name = rest[..name_len].to_ascii_lowercase();
+    let name_len = rest
+        .as_bytes()
+        .iter()
+        .take_while(|b| b.is_ascii_alphanumeric())
+        .count();
+    let kind = InlineHtmlTagKind::parse(&rest[..name_len])?;
     let attrs = rest[name_len..].trim();
-    (!name.is_empty()).then_some((closing, name, attrs))
+    Some((closing, kind, attrs))
 }
 
 fn inline_html_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
@@ -213,39 +601,23 @@ fn inline_html_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
-fn inline_html_mark(name: &str, attrs: &str) -> Option<TextMark> {
-    Some(match name {
-        "strong" | "b" => TextMark::default().bold(),
-        "em" | "i" => TextMark::default().italic(),
-        "u" => TextMark::default().underline(),
-        "s" | "del" | "strike" => TextMark::default().strikethrough(),
-        "mark" => {
-            let color = super::html::mark_color_from_values(
-                inline_html_attr(attrs, "color"),
-                inline_html_attr(attrs, "style"),
-            )
-            .unwrap_or_else(super::html::default_mark_color);
-            TextMark::default().highlight(color)
-        }
-        _ => return None,
-    })
-}
-
-fn matching_close_tag(children: &[Node], open: usize, name: &str) -> Option<usize> {
-    let mut depth = 0usize;
-    for (ix, child) in children.iter().enumerate().skip(open + 1) {
-        match inline_html_tag(child) {
-            Some((false, tag, _)) if tag == name => depth += 1,
-            Some((true, tag, _)) if tag == name => {
-                if depth == 0 {
-                    return Some(ix);
-                }
-                depth -= 1;
+fn collect_flat_inline_text(children: &[Node], out: &mut String) {
+    let mut stack: Vec<&Node> = children.iter().rev().collect();
+    while let Some(node) = stack.pop() {
+        match node {
+            Node::Text(val) => {
+                out.push_str(&val.value.replace("\r\n", " ").replace(['\n', '\r'], " "));
             }
-            _ => {}
+            Node::InlineCode(val) => out.push_str(&val.value),
+            Node::Break(_) => out.push('\n'),
+            Node::InlineMath(val) => out.push_str(&val.value),
+            _ => {
+                if let Some(sub) = node.children() {
+                    stack.extend(sub.iter().rev());
+                }
+            }
         }
     }
-    None
 }
 
 fn parse_inline_children(
@@ -254,15 +626,40 @@ fn parse_inline_children(
     children: &[Node],
     cx: &mut NodeContext,
 ) -> String {
+    parse_inline_children_at_depth(source, paragraph, children, cx, 0)
+}
+
+fn parse_inline_children_at_depth(
+    source: &str,
+    paragraph: &mut Paragraph,
+    children: &[Node],
+    cx: &mut NodeContext,
+    depth: usize,
+) -> String {
+    if depth >= MAX_INLINE_NESTING_DEPTH {
+        let mut flat = String::new();
+        collect_flat_inline_text(children, &mut flat);
+        if !flat.is_empty() {
+            paragraph.push(InlineNode::new(flat.clone()));
+        }
+        return flat;
+    }
     let mut text = String::new();
     for group in inline_groups(children) {
         match group {
             InlineGroup::Node(child) => {
-                text.push_str(&parse_paragraph(source, paragraph, child, cx));
+                text.push_str(&parse_paragraph_at_depth(
+                    source, paragraph, child, cx, depth,
+                ));
             }
             InlineGroup::Marked(mark, nodes) => {
-                text.push_str(&merge_children_with_mark(
-                    source, paragraph, nodes, mark, cx,
+                text.push_str(&merge_children_with_mark_at_depth(
+                    source,
+                    paragraph,
+                    nodes,
+                    mark,
+                    cx,
+                    depth + 1,
                 ));
             }
         }
@@ -340,13 +737,22 @@ fn push_merged(
 /// and italic. Inline images split the run and are emitted as sibling image
 /// nodes. The return value is the plain text from all children, for callers that
 /// need to pass text back to their parent node.
-fn merge_children_with_mark(
+fn merge_children_with_mark_at_depth(
     source: &str,
     paragraph: &mut Paragraph,
     children: &[mdast::Node],
     mark: TextMark,
     cx: &mut NodeContext,
+    depth: usize,
 ) -> String {
+    if depth >= MAX_INLINE_NESTING_DEPTH {
+        let mut flat = String::new();
+        collect_flat_inline_text(children, &mut flat);
+        if !flat.is_empty() {
+            push_merged(paragraph, flat.clone(), Vec::new(), Vec::new(), mark);
+        }
+        return flat;
+    }
     let mut text = String::new();
     let mut merged_text = String::new();
     let mut merged_marks = Vec::new();
@@ -355,10 +761,17 @@ fn merge_children_with_mark(
     for group in inline_groups(children) {
         let mut child_paragraph = Paragraph::default();
         let child_text = match group {
-            InlineGroup::Node(child) => parse_paragraph(source, &mut child_paragraph, child, cx),
-            InlineGroup::Marked(child_mark, nodes) => {
-                merge_children_with_mark(source, &mut child_paragraph, nodes, child_mark, cx)
+            InlineGroup::Node(child) => {
+                parse_paragraph_at_depth(source, &mut child_paragraph, child, cx, depth)
             }
+            InlineGroup::Marked(child_mark, nodes) => merge_children_with_mark_at_depth(
+                source,
+                &mut child_paragraph,
+                nodes,
+                child_mark,
+                cx,
+                depth + 1,
+            ),
         };
         text.push_str(&child_text);
 
@@ -746,11 +1159,12 @@ fn append_inline_html_blocks(paragraph: &mut Paragraph, blocks: Vec<BlockNode>) 
     Some(text)
 }
 
-fn parse_paragraph(
+fn parse_paragraph_at_depth(
     source: &str,
     paragraph: &mut Paragraph,
     node: &mdast::Node,
     cx: &mut NodeContext,
+    depth: usize,
 ) -> String {
     let span = node.position().map(|pos| Span {
         start: cx.offset + pos.start.offset,
@@ -773,7 +1187,13 @@ fn parse_paragraph(
 
     match node {
         Node::Paragraph(val) => {
-            text.push_str(&parse_inline_children(source, paragraph, &val.children, cx));
+            text.push_str(&parse_inline_children_at_depth(
+                source,
+                paragraph,
+                &val.children,
+                cx,
+                depth,
+            ));
         }
         Node::Text(val) => {
             // A CommonMark *soft* break lives inside this value as a plain
@@ -791,30 +1211,33 @@ fn parse_paragraph(
             paragraph.push(mapped_inline(source, text.clone(), node, cx))
         }
         Node::Emphasis(val) => {
-            text = merge_children_with_mark(
+            text = merge_children_with_mark_at_depth(
                 source,
                 paragraph,
                 &val.children,
                 TextMark::default().italic(),
                 cx,
+                depth + 1,
             );
         }
         Node::Strong(val) => {
-            text = merge_children_with_mark(
+            text = merge_children_with_mark_at_depth(
                 source,
                 paragraph,
                 &val.children,
                 TextMark::default().bold(),
                 cx,
+                depth + 1,
             );
         }
         Node::Delete(val) => {
-            text = merge_children_with_mark(
+            text = merge_children_with_mark_at_depth(
                 source,
                 paragraph,
                 &val.children,
                 TextMark::default().strikethrough(),
                 cx,
+                depth + 1,
             );
         }
         Node::InlineCode(val) => {
@@ -836,7 +1259,7 @@ fn parse_paragraph(
                 ..Default::default()
             });
 
-            text = merge_children_with_mark(
+            text = merge_children_with_mark_at_depth(
                 source,
                 paragraph,
                 &val.children,
@@ -845,6 +1268,7 @@ fn parse_paragraph(
                     ..Default::default()
                 },
                 cx,
+                depth + 1,
             );
         }
         Node::Image(raw) => {
@@ -928,7 +1352,7 @@ fn parse_paragraph(
                 identifier: Some(link.identifier.clone().into()),
             };
 
-            text = merge_children_with_mark(
+            text = merge_children_with_mark_at_depth(
                 source,
                 paragraph,
                 &link.children,
@@ -937,6 +1361,7 @@ fn parse_paragraph(
                     ..Default::default()
                 },
                 cx,
+                depth + 1,
             );
         }
         _ => {
@@ -949,21 +1374,16 @@ fn parse_paragraph(
     text
 }
 
-fn ast_to_document(source: &str, root: mdast::Node, cx: &mut NodeContext) -> ParsedDocument {
+fn ast_to_blocks(source: &str, root: mdast::Node, cx: &mut NodeContext) -> Vec<BlockNode> {
     let root = match root {
         Node::Root(r) => r,
-        _ => panic!("expected root node"),
+        _ => return Vec::new(),
     };
 
-    let blocks = root
-        .children
+    root.children
         .into_iter()
-        .map(|c| ast_to_node(source, c, cx))
-        .collect();
-    ParsedDocument {
-        source: source.to_string().into(),
-        blocks: Arc::new(blocks),
-    }
+        .map(|c| ast_to_node_at_depth(source, c, cx, 0))
+        .collect()
 }
 
 fn new_span(pos: Option<markdown::unist::Position>, cx: &NodeContext) -> Option<Span> {
@@ -975,7 +1395,30 @@ fn new_span(pos: Option<markdown::unist::Position>, cx: &NodeContext) -> Option<
     })
 }
 
-fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockNode {
+fn flatten_overflow_container(
+    source: &str,
+    children: Vec<mdast::Node>,
+    cx: &mut NodeContext,
+) -> Vec<BlockNode> {
+    let mut out = Vec::new();
+    let mut stack: Vec<mdast::Node> = children.into_iter().rev().collect();
+    while let Some(node) = stack.pop() {
+        match node {
+            Node::Blockquote(val) => stack.extend(val.children.into_iter().rev()),
+            Node::List(val) => stack.extend(val.children.into_iter().rev()),
+            Node::ListItem(val) => stack.extend(val.children.into_iter().rev()),
+            other => out.push(ast_to_node_at_depth(source, other, cx, MAX_NESTING_DEPTH)),
+        }
+    }
+    out
+}
+
+fn ast_to_node_at_depth(
+    source: &str,
+    value: mdast::Node,
+    cx: &mut NodeContext,
+    depth: usize,
+) -> BlockNode {
     let span = new_span(value.position().cloned(), cx);
     let parse_cx = MarkdownParseContext::new(source, cx.offset);
     if let Some(mut node) = cx.markdown_extensions.parse_block(&value, &parse_cx) {
@@ -987,42 +1430,59 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
     }
 
     match value {
-        Node::Root(_) => unreachable!("node::Root should be handled separately"),
+        Node::Root(_) => BlockNode::Unknown,
         Node::Paragraph(val) => {
+            if let Some(pos) = &val.position
+                && pos.end.offset.saturating_sub(pos.start.offset) > MAX_PARAGRAPH_INLINE_BYTES
+                && let Some(raw) = source.get(pos.start.offset..pos.end.offset)
+            {
+                return plain_paragraph_block(raw, cx.offset + pos.start.offset);
+            }
             let mut paragraph = Paragraph::default();
             parse_inline_children(source, &mut paragraph, &val.children, cx);
             paragraph.span = new_span(val.position, cx);
             BlockNode::Paragraph(paragraph)
         }
         Node::Blockquote(val) => {
+            let span = new_span(val.position, cx);
+            if depth >= MAX_NESTING_DEPTH {
+                return BlockNode::Root {
+                    children: flatten_overflow_container(source, val.children, cx),
+                    span,
+                };
+            }
             let children = val
                 .children
                 .into_iter()
-                .map(|c| ast_to_node(source, c, cx))
+                .map(|c| ast_to_node_at_depth(source, c, cx, depth + 1))
                 .collect();
-            BlockNode::Blockquote {
-                children,
-                span: new_span(val.position, cx),
-            }
+            BlockNode::Blockquote { children, span }
         }
         Node::List(list) => {
+            let span = new_span(list.position, cx);
+            if depth >= MAX_NESTING_DEPTH {
+                return BlockNode::Root {
+                    children: flatten_overflow_container(source, list.children, cx),
+                    span,
+                };
+            }
             let children = list
                 .children
                 .into_iter()
-                .map(|c| ast_to_node(source, c, cx))
+                .map(|c| ast_to_node_at_depth(source, c, cx, depth + 1))
                 .collect();
             BlockNode::List {
                 ordered: list.ordered,
                 start: list.start,
                 children,
-                span: new_span(list.position, cx),
+                span,
             }
         }
         Node::ListItem(val) => {
             let children = val
                 .children
                 .into_iter()
-                .map(|c| ast_to_node(source, c, cx))
+                .map(|c| ast_to_node_at_depth(source, c, cx, depth))
                 .collect();
             BlockNode::ListItem {
                 children,
@@ -1116,7 +1576,11 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
                 .collect();
             val.children.iter().for_each(|c| {
                 if let Node::TableRow(row) = c {
-                    parse_table_row(source, &mut table, row, cx);
+                    if table.children.len() < node::MAX_TABLE_ROWS + 1 {
+                        parse_table_row(source, &mut table, row, cx);
+                    } else {
+                        table.truncated_rows += 1;
+                    }
                 }
             });
             table.span = new_span(val.position, cx);

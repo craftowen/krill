@@ -20,6 +20,8 @@ use tree_sitter::{
 const MAX_INJECTION_RANGES: usize = 4096;
 const MAX_INJECTION_BYTES: usize = 512 * 1024;
 const MAX_INJECTION_LANGUAGE_BYTES: usize = 64;
+/// Lines longer than this byte cap skip syntax highlighting spans and render as plain text.
+pub const MAX_SYNTAX_LINE_BYTES: usize = 4096;
 /// Parse attempts, not resulting layers: a failed parse still spends budget.
 /// Matches past it keep host highlighting but get no injected tokens.
 const MAX_NON_COMBINED_INJECTION_PARSES: usize = 512;
@@ -1179,6 +1181,58 @@ impl SyntaxHighlighter {
     /// let styles = highlighter.styles(&range, &*theme);
     /// ```
     pub fn styles(
+        &self,
+        range: &Range<usize>,
+        theme: &dyn gpui_base::input::HighlightStyleResolver,
+    ) -> Vec<(Range<usize>, HighlightStyle)> {
+        let clamped_start = range.start.min(self.text.len());
+        let clamped_end = range.end.min(self.text.len());
+        if clamped_start >= clamped_end || self.tree.is_none() || self.query.is_none() {
+            return vec![(range.start..range.end, HighlightStyle::default())];
+        }
+
+        let start_row = self.text.offset_to_point(clamped_start).row;
+        let end_row = self
+            .text
+            .offset_to_point(clamped_end.saturating_sub(1))
+            .row;
+        let has_overlong =
+            (start_row..=end_row).any(|row| self.text.line_len(row) > MAX_SYNTAX_LINE_BYTES);
+        if !has_overlong {
+            return self.styles_uncapped(range, theme);
+        }
+
+        let mut out = Vec::new();
+        let mut short_group_start: Option<usize> = None;
+        for row in start_row..=end_row {
+            let row_start = self.text.line_start_offset(row).max(clamped_start);
+            let row_end = self.text.line_start_offset(row + 1).min(clamped_end);
+            if row_start >= row_end {
+                continue;
+            }
+            if self.text.line_len(row) > MAX_SYNTAX_LINE_BYTES {
+                if let Some(group_start) = short_group_start.take() {
+                    out.extend(self.styles_uncapped(&(group_start..row_start), theme));
+                }
+                out.push((row_start..row_end, HighlightStyle::default()));
+            } else {
+                short_group_start.get_or_insert(row_start);
+            }
+        }
+        if let Some(group_start) = short_group_start {
+            out.extend(self.styles_uncapped(&(group_start..clamped_end), theme));
+        }
+        if clamped_end < range.end {
+            out.push((clamped_end..range.end, HighlightStyle::default()));
+        }
+        if out.is_empty() {
+            vec![(range.start..range.end, HighlightStyle::default())]
+        } else {
+            out
+        }
+    }
+
+    fn styles_uncapped(
         &self,
         range: &Range<usize>,
         theme: &dyn gpui_base::input::HighlightStyleResolver,

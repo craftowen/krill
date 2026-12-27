@@ -17,6 +17,8 @@ use gpui_component::input::{
 const LARGE_FILE_INCREMENTAL_BYTES: usize = 128 * 1024;
 /// Lines of context above and below an edit re-tokenized during incremental updates.
 const INCREMENTAL_CONTEXT_LINES: usize = 64;
+/// Maximum byte length of a single line before syntax tokenization is skipped in favor of plain text.
+pub const MAX_SYNTAX_LINE_BYTES: usize = 4096;
 
 /// 파일 에디터(`EditorState`)에 경량 문법 하이라이터 팩토리를 설치한다.
 /// 지원하는 언어(`html`, `css`, `javascript`, `typescript`, `tsx`, `toml`, `yaml`, `bash`, `sql`, `diff`, `python`, `go`, `c`, `cpp`, `java`, `swift`, `kotlin`)는
@@ -238,19 +240,44 @@ fn shift_offset(offset: usize, delta: isize) -> Option<usize> {
 }
 
 fn has_unbalanced_multiline_delimiter(lang: Lang, src: &str) -> bool {
-    match lang {
-        Lang::Html => src.matches("<!--").count() != src.matches("-->").count(),
-        Lang::Css | Lang::Js | Lang::Go | Lang::CFamily | Lang::Swift => {
-            src.matches("/*").count() != src.matches("*/").count()
-                || (matches!(lang, Lang::Js | Lang::Go)
-                    && src.bytes().filter(|&b| b == b'`').count() % 2 == 1)
+    let mut open_block = 0usize;
+    let mut close_block = 0usize;
+    let mut backticks = 0usize;
+    let mut triple_double = 0usize;
+    let mut triple_single = 0usize;
+
+    for line in src.split_inclusive('\n') {
+        if line_body_len(line) > MAX_SYNTAX_LINE_BYTES {
+            continue;
         }
-        Lang::Python => {
-            src.matches("\"\"\"").count() % 2 == 1 || src.matches("'''").count() % 2 == 1
+        match lang {
+            Lang::Html => {
+                open_block += line.matches("<!--").count();
+                close_block += line.matches("-->").count();
+            }
+            Lang::Css | Lang::Js | Lang::Go | Lang::CFamily | Lang::Swift => {
+                open_block += line.matches("/*").count();
+                close_block += line.matches("*/").count();
+                if matches!(lang, Lang::Js | Lang::Go) {
+                    backticks += line.bytes().filter(|&b| b == b'`').count();
+                }
+            }
+            Lang::Python => {
+                triple_double += line.matches("\"\"\"").count();
+                triple_single += line.matches("'''").count();
+            }
+            Lang::Sql => {
+                open_block += line.matches("/*").count();
+                close_block += line.matches("*/").count();
+            }
+            Lang::Toml | Lang::Yaml | Lang::Bash | Lang::Diff => return false,
         }
-        Lang::Sql => src.matches("/*").count() != src.matches("*/").count(),
-        Lang::Toml | Lang::Yaml | Lang::Bash | Lang::Diff => false,
     }
+
+    open_block != close_block
+        || backticks % 2 == 1
+        || triple_double % 2 == 1
+        || triple_single % 2 == 1
 }
 
 impl InputHighlighter for BuiltinHighlighter {
@@ -276,6 +303,9 @@ impl InputHighlighter for BuiltinHighlighter {
     ) -> Vec<(Range<usize>, HighlightStyle)> {
         if range.is_empty() {
             return Vec::new();
+        }
+        if self.tokens.is_empty() {
+            return vec![(range.clone(), HighlightStyle::default())];
         }
         let start_idx = self.tokens.partition_point(|t| t.range.end <= range.start);
         let mut out = Vec::new();
@@ -310,22 +340,350 @@ fn tokenize(lang: Lang, src: &str) -> Vec<TokenSpan> {
     tokenize_with_base(lang, src, 0)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MultilineState {
+    None,
+    BlockComment,
+    HtmlComment,
+    Backtick,
+    TripleDouble,
+    TripleSingle,
+}
+
+#[inline]
+fn line_body_len(line: &str) -> usize {
+    line.trim_end_matches(['\r', '\n']).len()
+}
+
+fn has_overlong_line(src: &str) -> bool {
+    src.split_inclusive('\n')
+        .any(|line| line_body_len(line) > MAX_SYNTAX_LINE_BYTES)
+}
+
+fn preceding_backslashes(bytes: &[u8], pos: usize) -> usize {
+    let mut count = 0usize;
+    let mut idx = pos;
+    while idx > 0 && bytes[idx - 1] == b'\\' {
+        count += 1;
+        idx -= 1;
+    }
+    count
+}
+
+fn find_unescaped_byte(bytes: &[u8], target: u8) -> Option<usize> {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == target {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn count_unescaped_byte(bytes: &[u8], target: u8) -> usize {
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == target {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+fn find_unescaped_triple(bytes: &[u8], delim: [u8; 3]) -> Option<usize> {
+    let mut i = 0usize;
+    while i + 3 <= bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if &bytes[i..i + 3] == delim.as_slice() {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn count_unescaped_triple(bytes: &[u8], delim: [u8; 3]) -> usize {
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i + 3 <= bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if &bytes[i..i + 3] == delim.as_slice() {
+            count += 1;
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+    count
+}
+
+fn ends_with_unescaped_byte(bytes: &[u8], target: u8) -> bool {
+    bytes.len() >= 2
+        && bytes[bytes.len() - 1] == target
+        && preceding_backslashes(bytes, bytes.len() - 1).is_multiple_of(2)
+}
+
+fn ends_with_unescaped_triple(bytes: &[u8], delim: [u8; 3]) -> bool {
+    bytes.len() >= 6
+        && &bytes[bytes.len() - 3..] == delim.as_slice()
+        && preceding_backslashes(bytes, bytes.len() - 3).is_multiple_of(2)
+}
+
+fn detect_trailing_multiline_state(
+    lang: Lang,
+    chunk: &str,
+    chunk_base: usize,
+    last: Option<&TokenSpan>,
+) -> MultilineState {
+    let Some(last) = last else {
+        return MultilineState::None;
+    };
+    if last.range.end != chunk_base + chunk.len() || last.range.start < chunk_base {
+        return MultilineState::None;
+    }
+    let tok = chunk
+        .get(last.range.start - chunk_base..)
+        .unwrap_or_default();
+    match (lang, last.kind) {
+        (Lang::Css | Lang::Js | Lang::Go | Lang::CFamily | Lang::Swift, "comment")
+            if tok.starts_with("/*") && (tok.len() < 4 || !tok.ends_with("*/")) =>
+        {
+            MultilineState::BlockComment
+        }
+        (Lang::Html, "comment")
+            if tok.starts_with("<!--") && (tok.len() < 7 || !tok.ends_with("-->")) =>
+        {
+            MultilineState::HtmlComment
+        }
+        (Lang::Js | Lang::Go, "string")
+            if tok.starts_with('`') && !ends_with_unescaped_byte(tok.as_bytes(), b'`') =>
+        {
+            MultilineState::Backtick
+        }
+        (Lang::Python, "string")
+            if tok.starts_with("\"\"\"")
+                && !ends_with_unescaped_triple(tok.as_bytes(), *b"\"\"\"") =>
+        {
+            MultilineState::TripleDouble
+        }
+        (Lang::Python, "string")
+            if tok.starts_with("'''") && !ends_with_unescaped_triple(tok.as_bytes(), *b"'''") =>
+        {
+            MultilineState::TripleSingle
+        }
+        _ => MultilineState::None,
+    }
+}
+
+fn advance_multiline_state_over_skipped_line(state: MultilineState, line: &str) -> MultilineState {
+    match state {
+        MultilineState::None => MultilineState::None,
+        MultilineState::BlockComment => match line.rfind("*/") {
+            Some(close)
+                if line
+                    .get(close + 2..)
+                    .is_some_and(|tail| tail.contains("/*")) =>
+            {
+                MultilineState::BlockComment
+            }
+            Some(_) => MultilineState::None,
+            None => MultilineState::BlockComment,
+        },
+        MultilineState::HtmlComment => match line.rfind("-->") {
+            Some(close)
+                if line
+                    .get(close + 3..)
+                    .is_some_and(|tail| tail.contains("<!--")) =>
+            {
+                MultilineState::HtmlComment
+            }
+            Some(_) => MultilineState::None,
+            None => MultilineState::HtmlComment,
+        },
+        MultilineState::Backtick => {
+            if count_unescaped_byte(line.as_bytes(), b'`').is_multiple_of(2) {
+                MultilineState::Backtick
+            } else {
+                MultilineState::None
+            }
+        }
+        MultilineState::TripleDouble => {
+            if count_unescaped_triple(line.as_bytes(), *b"\"\"\"").is_multiple_of(2) {
+                MultilineState::TripleDouble
+            } else {
+                MultilineState::None
+            }
+        }
+        MultilineState::TripleSingle => {
+            if count_unescaped_triple(line.as_bytes(), *b"'''").is_multiple_of(2) {
+                MultilineState::TripleSingle
+            } else {
+                MultilineState::None
+            }
+        }
+    }
+}
+
+fn tokenize_short_run(
+    lang: Lang,
+    chunk: &str,
+    chunk_base: usize,
+    multiline: &mut MultilineState,
+    out: &mut Vec<TokenSpan>,
+) {
+    if chunk.is_empty() {
+        return;
+    }
+    let mut sub_offset = 0usize;
+    match *multiline {
+        MultilineState::None => {}
+        MultilineState::BlockComment => {
+            if let Some(close) = chunk.find("*/") {
+                let end = close + 2;
+                push(out, chunk_base, 0..end, "comment");
+                *multiline = MultilineState::None;
+                sub_offset = end;
+            } else {
+                push(out, chunk_base, 0..chunk.len(), "comment");
+                return;
+            }
+        }
+        MultilineState::HtmlComment => {
+            if let Some(close) = chunk.find("-->") {
+                let end = close + 3;
+                push(out, chunk_base, 0..end, "comment");
+                *multiline = MultilineState::None;
+                sub_offset = end;
+            } else {
+                push(out, chunk_base, 0..chunk.len(), "comment");
+                return;
+            }
+        }
+        MultilineState::Backtick => {
+            if let Some(close) = find_unescaped_byte(chunk.as_bytes(), b'`') {
+                let end = close + 1;
+                push(out, chunk_base, 0..end, "string");
+                *multiline = MultilineState::None;
+                sub_offset = end;
+            } else {
+                push(out, chunk_base, 0..chunk.len(), "string");
+                return;
+            }
+        }
+        MultilineState::TripleDouble => {
+            if let Some(close) = find_unescaped_triple(chunk.as_bytes(), *b"\"\"\"") {
+                let end = close + 3;
+                push(out, chunk_base, 0..end, "string");
+                *multiline = MultilineState::None;
+                sub_offset = end;
+            } else {
+                push(out, chunk_base, 0..chunk.len(), "string");
+                return;
+            }
+        }
+        MultilineState::TripleSingle => {
+            if let Some(close) = find_unescaped_triple(chunk.as_bytes(), *b"'''") {
+                let end = close + 3;
+                push(out, chunk_base, 0..end, "string");
+                *multiline = MultilineState::None;
+                sub_offset = end;
+            } else {
+                push(out, chunk_base, 0..chunk.len(), "string");
+                return;
+            }
+        }
+    }
+
+    let rest = chunk.get(sub_offset..).unwrap_or_default();
+    if rest.is_empty() {
+        return;
+    }
+    let rest_base = chunk_base + sub_offset;
+    let before = out.len();
+    tokenize_chunk(lang, rest, rest_base, out);
+    if out.len() > before {
+        *multiline = detect_trailing_multiline_state(lang, rest, rest_base, out.last());
+    }
+}
+
+fn tokenize_into(lang: Lang, src: &str, base: usize, out: &mut Vec<TokenSpan>) {
+    if !has_overlong_line(src) {
+        tokenize_chunk(lang, src, base, out);
+        return;
+    }
+
+    let mut offset = 0usize;
+    let mut run_start: Option<usize> = None;
+    let mut multiline = MultilineState::None;
+
+    for line in src.split_inclusive('\n') {
+        let line_len = line.len();
+        if line_body_len(line) > MAX_SYNTAX_LINE_BYTES {
+            if let Some(start) = run_start.take() {
+                tokenize_short_run(
+                    lang,
+                    src.get(start..offset).unwrap_or_default(),
+                    base + start,
+                    &mut multiline,
+                    out,
+                );
+            }
+            multiline = advance_multiline_state_over_skipped_line(multiline, line);
+        } else {
+            run_start.get_or_insert(offset);
+        }
+        offset += line_len;
+    }
+
+    if let Some(start) = run_start {
+        tokenize_short_run(
+            lang,
+            src.get(start..offset).unwrap_or_default(),
+            base + start,
+            &mut multiline,
+            out,
+        );
+    }
+}
+
 fn tokenize_with_base(lang: Lang, src: &str, base: usize) -> Vec<TokenSpan> {
     let mut out = Vec::new();
+    tokenize_into(lang, src, base, &mut out);
+    out
+}
+
+fn tokenize_chunk(lang: Lang, src: &str, base: usize, out: &mut Vec<TokenSpan>) {
     match lang {
-        Lang::Html => tokenize_html(src, base, &mut out),
-        Lang::Css => tokenize_css(src, base, &mut out),
-        Lang::Js => tokenize_js(src, base, &mut out),
-        Lang::Toml => tokenize_toml(src, base, &mut out),
-        Lang::Yaml => tokenize_yaml(src, base, &mut out),
-        Lang::Bash => tokenize_bash(src, base, &mut out),
-        Lang::Sql => tokenize_sql(src, base, &mut out),
-        Lang::Diff => tokenize_diff(src, base, &mut out),
-        Lang::Python => tokenize_python(src, base, &mut out),
+        Lang::Html => tokenize_html(src, base, out),
+        Lang::Css => tokenize_css(src, base, out),
+        Lang::Js => tokenize_js(src, base, out),
+        Lang::Toml => tokenize_toml(src, base, out),
+        Lang::Yaml => tokenize_yaml(src, base, out),
+        Lang::Bash => tokenize_bash(src, base, out),
+        Lang::Sql => tokenize_sql(src, base, out),
+        Lang::Diff => tokenize_diff(src, base, out),
+        Lang::Python => tokenize_python(src, base, out),
         Lang::Go => tokenize_c_like(
             src,
             base,
-            &mut out,
+            out,
             &[
                 "break",
                 "case",
@@ -360,7 +718,7 @@ fn tokenize_with_base(lang: Lang, src: &str, base: usize) -> Vec<TokenSpan> {
         Lang::CFamily => tokenize_c_like(
             src,
             base,
-            &mut out,
+            out,
             &[
                 "auto",
                 "break",
@@ -419,7 +777,7 @@ fn tokenize_with_base(lang: Lang, src: &str, base: usize) -> Vec<TokenSpan> {
         Lang::Swift => tokenize_c_like(
             src,
             base,
-            &mut out,
+            out,
             &[
                 "actor",
                 "as",
@@ -471,7 +829,6 @@ fn tokenize_with_base(lang: Lang, src: &str, base: usize) -> Vec<TokenSpan> {
             false,
         ),
     }
-    out
 }
 
 fn push(out: &mut Vec<TokenSpan>, base: usize, range: Range<usize>, kind: &'static str) {
@@ -581,12 +938,22 @@ fn tokenize_html(src: &str, base: usize, out: &mut Vec<TokenSpan>) {
                     if tag_name.eq_ignore_ascii_case("style") {
                         let close =
                             find_ascii_case_insensitive(bytes, b"</style", i).unwrap_or(len);
-                        tokenize_css(src.get(i..close).unwrap_or_default(), base + i, out);
+                        tokenize_into(
+                            Lang::Css,
+                            src.get(i..close).unwrap_or_default(),
+                            base + i,
+                            out,
+                        );
                         i = close;
                     } else if tag_name.eq_ignore_ascii_case("script") {
                         let close =
                             find_ascii_case_insensitive(bytes, b"</script", i).unwrap_or(len);
-                        tokenize_js(src.get(i..close).unwrap_or_default(), base + i, out);
+                        tokenize_into(
+                            Lang::Js,
+                            src.get(i..close).unwrap_or_default(),
+                            base + i,
+                            out,
+                        );
                         i = close;
                     }
                     break;
@@ -1543,6 +1910,121 @@ mod tests {
         assert!(
             inc_total < full_total,
             "incremental update ({inc_total:?}) should beat full retokenize ({full_total:?}) on >128 KiB files"
+        );
+    }
+
+    struct DummyResolver;
+
+    impl HighlightStyleResolver for DummyResolver {
+        fn style(&self, _name: &str) -> Option<HighlightStyle> {
+            Some(HighlightStyle {
+                font_weight: Some(gpui::FontWeight::BOLD),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[test]
+    fn overlong_single_line_js_css_html_skip_tokenization_under_50ms() {
+        let js = format!(
+            "const a = 1;{}",
+            "function f(x){return x+1;}".repeat(20_000)
+        );
+        let css = format!(".a{{color:red;}}{}", ".b{margin:10px 20px;}".repeat(25_000));
+        let html = format!(
+            "<svg>{}</svg>",
+            "<path d=\"M0 0 L10 10\" fill=\"none\"/>".repeat(15_000)
+        );
+        assert!(js.len() > 500 * 1024);
+        assert!(css.len() > 500 * 1024);
+        assert!(html.len() > 500 * 1024);
+
+        for (lang, src) in [("js", &js), ("css", &css), ("svg", &html)] {
+            let start = std::time::Instant::now();
+            let spans = tokenize_for(lang, src);
+            let elapsed = start.elapsed();
+            assert!(
+                spans.is_empty(),
+                "{lang} >4 KiB single line must emit zero syntax tokens"
+            );
+            assert!(
+                elapsed < std::time::Duration::from_millis(50),
+                "{lang} 500 KiB single-line tokenization took {elapsed:?} (>= 50ms)"
+            );
+
+            let rope = Rope::from(src.as_str());
+            let mut hl = BuiltinHighlighter {
+                lang: Lang::parse(lang).unwrap(),
+                name: SharedString::from(lang),
+                tokens: Vec::new(),
+            };
+            hl.update_tokens(None, &rope);
+            let styles = hl.styles(&(0..src.len()), &DummyResolver);
+            assert_eq!(styles, vec![(0..src.len(), HighlightStyle::default())]);
+        }
+    }
+
+    #[test]
+    fn overlong_line_preserves_multiline_comment_and_string_state() {
+        let pad = "a".repeat(MAX_SYNTAX_LINE_BYTES + 256);
+
+        // 1. JS block comment opened before an overlong line and closed after it.
+        let js_still_open = format!("/* open\n{pad}\nstill comment */ const x = 42;\n");
+        let js_tokens = tokenize_for("js", &js_still_open);
+        let pad_start = "/* open\n".len();
+        let pad_end = pad_start + pad.len();
+        assert!(
+            js_tokens
+                .iter()
+                .all(|(r, _)| r.end <= pad_start || r.start >= pad_end),
+            "overlong line must not emit syntax tokens"
+        );
+        let close_start = js_still_open.find("still comment */").unwrap();
+        assert!(
+            js_tokens
+                .iter()
+                .any(|(r, k)| *k == "comment" && r.start == close_start),
+            "multiline block comment must continue onto the short line after a skipped overlong line"
+        );
+        let const_start = js_still_open.find("const").unwrap();
+        assert!(
+            js_tokens
+                .iter()
+                .any(|(r, k)| *k == "keyword" && *r == (const_start..const_start + 5)),
+            "code after closing */ must resume normal JS highlighting"
+        );
+
+        // 2. JS block comment closed on the overlong line itself.
+        let js_closed_on_long = format!("/* open\n{pad} */\nconst y = 7;\n");
+        let js_closed_tokens = tokenize_for("js", &js_closed_on_long);
+        let const_y = js_closed_on_long.find("const").unwrap();
+        assert!(
+            js_closed_tokens
+                .iter()
+                .any(|(r, k)| *k == "keyword" && *r == (const_y..const_y + 5)),
+            "closing */ on an overlong line must close block comment state for subsequent lines"
+        );
+
+        // 3. HTML comment spanning a skipped overlong line.
+        let html = format!("<!-- start\n{pad}\nend --><div>ok</div>\n");
+        let html_tokens = tokenize_for("html", &html);
+        let div_pos = html.find("div").unwrap();
+        assert!(
+            html_tokens
+                .iter()
+                .any(|(r, k)| *k == "tag" && *r == (div_pos..div_pos + 3)),
+            "HTML tag after closing --> must highlight cleanly"
+        );
+
+        // 4. Python triple-quoted string spanning a skipped overlong line.
+        let py = format!("s = \"\"\"start\n{pad}\nend\"\"\"\ndef ok():\n    return 1\n");
+        let py_tokens = tokenize_for("python", &py);
+        let def_pos = py.find("def").unwrap();
+        assert!(
+            py_tokens
+                .iter()
+                .any(|(r, k)| *k == "keyword" && *r == (def_pos..def_pos + 3)),
+            "Python keyword after closing triple quote must highlight cleanly"
         );
     }
 }

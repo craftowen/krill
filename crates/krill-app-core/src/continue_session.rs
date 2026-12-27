@@ -373,7 +373,6 @@ impl Render for Dialog {
             .capture_key_down(
                 cx.listener(|d, e: &KeyDownEvent, window, cx| d.on_key(e, window, cx)),
             )
-            .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(Event::Close)))
             .child(
                 div()
                     .flex_none()
@@ -399,7 +398,32 @@ impl Render for Dialog {
             .child(footer);
         ui::modal_backdrop(
             window.viewport_size(),
-            ui::modal_focus_scope(card, &self.focus),
+            div()
+                .id("continue-session-backdrop")
+                .size_full()
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .id("continue-session-backdrop-dismiss")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|_, ev: &gpui::MouseDownEvent, window, cx| {
+                                if gpui_component::GlobalState::is_in_deferred_context(cx)
+                                    || (ev.modifiers.shift
+                                        && gpui_component::TextSelection::has_selection(window, cx))
+                                {
+                                    return;
+                                }
+                                cx.emit(Event::Close);
+                            }),
+                        ),
+                )
+                .child(ui::modal_focus_scope(card, &self.focus)),
         )
     }
 }

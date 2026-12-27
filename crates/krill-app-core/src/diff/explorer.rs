@@ -2315,9 +2315,6 @@ impl Panel {
             .flex()
             .flex_col()
             .gap_4()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.cancel_explorer_delete(cx);
-            }))
             .child(
                 div()
                     .id("explorer-delete-dialog-body")
@@ -2387,7 +2384,32 @@ impl Panel {
             );
         Some(ui::modal_backdrop(
             window.viewport_size(),
-            ui::modal_focus_scope(card, &pending.scope_focus),
+            div()
+                .id("explorer-delete-backdrop")
+                .size_full()
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .id("explorer-delete-backdrop-dismiss")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                                if gpui_component::GlobalState::is_in_deferred_context(cx)
+                                    || (ev.modifiers.shift
+                                        && gpui_component::TextSelection::has_selection(window, cx))
+                                {
+                                    return;
+                                }
+                                this.cancel_explorer_delete(cx);
+                            }),
+                        ),
+                )
+                .child(ui::modal_focus_scope(card, &pending.scope_focus)),
         ))
     }
 

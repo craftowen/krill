@@ -257,10 +257,37 @@ fn open_markdown_link(
     crate::terminal::path_link::open_markdown_link_with_app(url, None, cx);
 }
 
-/// 마크다운 미리보기(gpui-component `TextView`). 원본↔미리보기 토글은 파일 탭 쪽(OWE-663/665)에서.
+/// Maximum bytes rendered synchronously in a non-virtualized inline Markdown preview.
+/// File-tab Markdown previews use [`markdown_scrollable`] (virtualized `gpui::list`).
+const MAX_INLINE_MARKDOWN_PREVIEW_BYTES: usize = 128 * 1024;
+
+fn bound_inline_markdown_source(source: SharedString) -> (SharedString, Option<usize>) {
+    if source.len() <= MAX_INLINE_MARKDOWN_PREVIEW_BYTES {
+        return (source, None);
+    }
+    let mut cut = MAX_INLINE_MARKDOWN_PREVIEW_BYTES;
+    while cut > 0 && !source.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let prefix = source.get(..cut).unwrap_or_default();
+    let split = prefix
+        .rfind('\n')
+        .map(|pos| pos + 1)
+        .filter(|&pos| pos > 0)
+        .unwrap_or(cut);
+    let omitted = source.len().saturating_sub(split);
+    (
+        SharedString::from(source.get(..split).unwrap_or_default().to_owned()),
+        Some(omitted),
+    )
+}
+
+/// 마크다운 미리보기(gpui-component `TextView`). 인라인 카드(예: 아티팩트 상세)처럼 고정 높이가 없는
+/// 컨테이너에서도 안전하게 동작하며, 초대형 문서는 동기 레이아웃 프리즈를 막기 위해 `128 KiB` 상한을 둔다.
 pub fn markdown(id: impl Into<ElementId>, source: impl Into<SharedString>, cx: &App) -> AnyElement {
     let pal = crate::ui::palette(cx);
     let id = id.into();
+    let (bounded, omitted_bytes) = bound_inline_markdown_source(source.into());
     div()
         .id(id.clone())
         .size_full()
@@ -270,7 +297,45 @@ pub fn markdown(id: impl Into<ElementId>, source: impl Into<SharedString>, cx: &
         .text_size(crate::ui::TEXT_MD)
         .bg(pal.editor_surface)
         .text_color(pal.foreground)
-        .child(TextView::markdown(id, source).on_link_click(open_markdown_link))
+        .child(TextView::markdown(id, bounded).on_link_click(open_markdown_link))
+        .when_some(omitted_bytes, |view, omitted| {
+            view.child(
+                div()
+                    .pt_2()
+                    .text_size(crate::ui::TEXT_XS)
+                    .text_color(pal.muted_foreground)
+                    .child(format!(
+                        "+{} KiB more (open full file preview to scroll all blocks)",
+                        omitted.div_ceil(1024)
+                    )),
+            )
+        })
+        .into_any_element()
+}
+
+/// 파일 탭 전용 가상화 마크다운 미리보기(`TextView::scrollable(true)`).
+/// `4 MiB` `.md` 파일도 뷰포트에 보이는 블록만 레이아웃하므로 동기 프리즈가 없다.
+pub fn markdown_scrollable(
+    id: impl Into<ElementId>,
+    source: impl Into<SharedString>,
+    cx: &App,
+) -> AnyElement {
+    let pal = crate::ui::palette(cx);
+    let id = id.into();
+    div()
+        .id(id.clone())
+        .size_full()
+        .p(crate::ui::SPACE_4)
+        .font_family(crate::ui::FONT_UI)
+        .text_size(crate::ui::TEXT_MD)
+        .bg(pal.editor_surface)
+        .text_color(pal.foreground)
+        .child(
+            TextView::markdown(id, source)
+                .scrollable(true)
+                .selectable(true)
+                .on_link_click(open_markdown_link),
+        )
         .into_any_element()
 }
 
@@ -1081,5 +1146,374 @@ mod performance_tests {
                 .count()
                 > 1
         );
+    }
+
+    #[test]
+    fn bound_inline_markdown_source_clamps_oversized_utf8_cleanly() {
+        let small = SharedString::from("# short\nhello");
+        let (out, omitted) = bound_inline_markdown_source(small.clone());
+        assert_eq!(out, small);
+        assert_eq!(omitted, None);
+
+        let huge = SharedString::from("한글 문장입니다.\n".repeat(12_000));
+        assert!(huge.len() > MAX_INLINE_MARKDOWN_PREVIEW_BYTES);
+        let (clamped, omitted) = bound_inline_markdown_source(huge.clone());
+        assert!(clamped.len() <= MAX_INLINE_MARKDOWN_PREVIEW_BYTES);
+        assert!(huge.starts_with(clamped.as_ref()));
+        assert_eq!(omitted, Some(huge.len() - clamped.len()));
+    }
+
+    #[gpui::test]
+    fn markdown_caps_200kib_600_row_table_50_deep_blockquote_100kib_paragraph_and_5000_unclosed_strong(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::fmt::Write as _;
+
+        use gpui_component::text::TextViewState;
+
+        struct ScrollableMdHost {
+            source: SharedString,
+        }
+        impl Render for ScrollableMdHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(640.)).h(px(400.)).child(markdown_scrollable(
+                    "md-200k-scroll",
+                    self.source.clone(),
+                    cx,
+                ))
+            }
+        }
+
+        cx.update(gpui_component::init);
+
+        // 1. 200 KiB Markdown document: capped parse + informational notice + plain tail.
+        let mut md_200k = String::with_capacity(210 * 1024);
+        for i in 0..3_200 {
+            writeln!(
+                md_200k,
+                "Paragraph {i} with **bold** and `code` and a bit more filler text.\n"
+            )
+            .unwrap();
+        }
+        assert!(md_200k.len() > 200 * 1024);
+        let t_200k = std::time::Instant::now();
+        let state_200k = cx.update(|cx| cx.new(|cx| TextViewState::markdown(&md_200k, cx)));
+        cx.run_until_parked();
+        let elapsed_200k = t_200k.elapsed();
+        let rendered_200k = state_200k.read_with(cx, |s, _| s.rendered_text().as_str().to_owned());
+        assert!(
+            rendered_200k.contains("Markdown formatting capped at"),
+            "200 KiB markdown must append a clear cap notice"
+        );
+        assert!(
+            rendered_200k.contains("Paragraph 3199"),
+            "excess tail beyond 128 KiB must still be rendered as plain text"
+        );
+        assert!(
+            elapsed_200k < std::time::Duration::from_secs(2),
+            "200 KiB markdown parse took too long: {elapsed_200k:?}"
+        );
+
+        // 2. 100 KiB single-line paragraph with inline markup falls back to plain text instantaneously.
+        let para_100k = "word **bold** *italic* ".repeat(4_500);
+        assert!(para_100k.len() > 100 * 1024);
+        let t_para = std::time::Instant::now();
+        let state_para = cx.update(|cx| cx.new(|cx| TextViewState::markdown(&para_100k, cx)));
+        cx.run_until_parked();
+        let elapsed_para = t_para.elapsed();
+        let rendered_para = state_para.read_with(cx, |s, _| s.rendered_text().as_str().to_owned());
+        assert!(
+            rendered_para.contains("**bold**"),
+            "100 KiB single-line paragraph must fall back to plain text without inline parsing"
+        );
+        assert!(
+            elapsed_para < std::time::Duration::from_millis(250),
+            "100 KiB single-line paragraph took too long: {elapsed_para:?}"
+        );
+
+        // 3. 600-row Markdown table caps rows at 100 and draws cleanly.
+        let mut table_600 = String::from("| ColA | ColB |\n| --- | --- |\n");
+        for row in 0..600 {
+            writeln!(table_600, "| row-{row} | val-{row} |").unwrap();
+        }
+        let t_table = std::time::Instant::now();
+        let state_table = cx.update(|cx| cx.new(|cx| TextViewState::markdown(&table_600, cx)));
+        cx.run_until_parked();
+        let elapsed_table = t_table.elapsed();
+        let rendered_table =
+            state_table.read_with(cx, |s, _| s.rendered_text().as_str().to_owned());
+        assert!(rendered_table.contains("row-0"));
+        assert!(rendered_table.contains("row-99"));
+        assert!(
+            !rendered_table.contains("row-100"),
+            "table body rows past MAX_TABLE_ROWS (100) must be truncated"
+        );
+        assert!(
+            elapsed_table < std::time::Duration::from_millis(500),
+            "600-row table parse took too long: {elapsed_table:?}"
+        );
+
+        // 4. 50-deep blockquote & 20-deep nested list stay bounded without recursion blowup.
+        let deep_quote = format!("{}deeply nested quote payload", "> ".repeat(50));
+        let state_quote = cx.update(|cx| cx.new(|cx| TextViewState::markdown(&deep_quote, cx)));
+        cx.run_until_parked();
+        assert!(
+            state_quote
+                .read_with(cx, |s, _| s.rendered_text().as_str().to_owned())
+                .contains("deeply nested quote payload")
+        );
+
+        let mut deep_list = String::new();
+        for level in 0..20 {
+            deep_list.push_str(&"  ".repeat(level));
+            writeln!(deep_list, "- item {level}").unwrap();
+        }
+        let state_list = cx.update(|cx| cx.new(|cx| TextViewState::markdown(&deep_list, cx)));
+        cx.run_until_parked();
+        assert!(
+            state_list
+                .read_with(cx, |s, _| s.rendered_text().as_str().to_owned())
+                .contains("item 19")
+        );
+
+        // 5. 5,000 unclosed <strong> tags (40 KiB) AND 1,500 unclosed <b> tags (< 16 KiB inline path)
+        // must both complete in linear time without O(k^2) stall.
+        let unclosed_strong = "<strong>".repeat(5_000);
+        let t_strong = std::time::Instant::now();
+        let _state_strong =
+            cx.update(|cx| cx.new(|cx| TextViewState::markdown(&unclosed_strong, cx)));
+        cx.run_until_parked();
+        let elapsed_strong = t_strong.elapsed();
+        assert!(
+            elapsed_strong < std::time::Duration::from_millis(500),
+            "5,000 unclosed <strong> took too long: {elapsed_strong:?}"
+        );
+
+        let unclosed_b = format!("{}tail", "<b>".repeat(1_500));
+        let t_b = std::time::Instant::now();
+        let state_b = cx.update(|cx| cx.new(|cx| TextViewState::markdown(&unclosed_b, cx)));
+        cx.run_until_parked();
+        let elapsed_b = t_b.elapsed();
+        assert!(
+            state_b
+                .read_with(cx, |s, _| s.rendered_text().as_str().to_owned())
+                .contains("tail")
+        );
+        assert!(
+            elapsed_b < std::time::Duration::from_millis(500),
+            "1,500 unclosed <b> inline HTML tags took too long: {elapsed_b:?}"
+        );
+
+        // 6. 20Hz streaming appends on a single 48 KiB block without blank lines stay bounded.
+        let t_stream = std::time::Instant::now();
+        let stream_state = cx.update(|cx| cx.new(|cx| TextViewState::markdown("start", cx)));
+        cx.run_until_parked();
+        let chunk = "streaming token chunk without blank lines ".repeat(6);
+        for _ in 0..200 {
+            stream_state.update(cx, |s, cx| s.push_str(&chunk, cx));
+            cx.run_until_parked();
+        }
+        let elapsed_stream = t_stream.elapsed();
+        assert!(stream_state.read_with(cx, |s, _| s.rendered_text().len()) > 40 * 1024);
+        assert!(
+            elapsed_stream < std::time::Duration::from_secs(3),
+            "streaming 48 KiB single-block append degraded to O(n^2): {elapsed_stream:?}"
+        );
+
+        // 7. Virtualized file-tab preview (`markdown_scrollable`) draws a 200 KiB doc cleanly.
+        let (_host, vcx) = cx.add_window_view(|_, _| ScrollableMdHost {
+            source: SharedString::from(md_200k),
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+    }
+
+    #[gpui::test]
+    fn treesitter_highlighter_and_editor_soft_wrap_guard_500kib_single_line(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_component::highlighter::{
+            HighlightTheme, MAX_SYNTAX_LINE_BYTES, SyntaxHighlighter,
+        };
+        use gpui_component::input::{Editor, EditorState, Rope};
+
+        struct WrapHost {
+            editor: gpui::Entity<EditorState>,
+        }
+        impl Render for WrapHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .w(px(640.))
+                    .h(px(400.))
+                    .child(Editor::new(&self.editor))
+            }
+        }
+
+        cx.update(gpui_component::init);
+
+        // 1. SyntaxHighlighter::styles skips lines exceeding MAX_SYNTAX_LINE_BYTES while keeping short lines styled.
+        let long_rust = format!("let s = \"{}\";", "x".repeat(MAX_SYNTAX_LINE_BYTES + 256));
+        let mixed =
+            format!("fn alpha() {{ let n = 1; }}\n{long_rust}\nfn beta() {{ let m = 2; }}\n");
+        let rope = Rope::from(mixed.as_str());
+        let mut hl = SyntaxHighlighter::new("rust");
+        hl.update(None, &rope, None);
+        let theme = HighlightTheme::default_dark();
+        let styles = hl.styles(&(0..mixed.len()), theme.as_ref());
+        let long_start = mixed.find(&long_rust).unwrap();
+        let long_end = long_start + long_rust.len();
+        assert!(
+            styles
+                .iter()
+                .filter(|(r, _)| r.start < long_end && r.end > long_start)
+                .all(|(_, style)| *style == gpui::HighlightStyle::default()),
+            "overlong >4 KiB Rust line must receive only plain default style"
+        );
+        assert!(
+            styles
+                .iter()
+                .any(|(r, style)| r.end <= long_start && style.color.is_some()),
+            "short Rust line before overlong line must keep syntax colors"
+        );
+        assert!(
+            styles
+                .iter()
+                .any(|(r, style)| r.start >= long_end && style.color.is_some()),
+            "short Rust line after overlong line must keep syntax colors"
+        );
+
+        // 2. EditorState with soft_wrap(true) on a 500 KiB single-line document must not freeze TextWrapper.
+        let minified = "const x=1;function f(a){return a+1;}".repeat(14_500);
+        assert!(minified.len() > 500 * 1024);
+        let t_wrap = std::time::Instant::now();
+        let (_host, vcx) = cx.add_window_view(|window, cx| {
+            let editor = cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .soft_wrap(true)
+                    .default_value(minified)
+            });
+            WrapHost { editor }
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let elapsed_wrap = t_wrap.elapsed();
+        assert!(
+            elapsed_wrap < std::time::Duration::from_secs(2),
+            "500 KiB single-line Editor soft_wrap draw stalled: {elapsed_wrap:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn popover_stays_open_during_drag_select_and_nested_popover_interaction(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{Modifiers, MouseButton, point};
+        use gpui_component::popover::Popover;
+
+        struct NestedPopoverHost;
+        impl Render for NestedPopoverHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .w(px(600.))
+                    .h(px(500.))
+                    .child(gpui_component::TextSelectionLayer)
+                    .child(
+                        Popover::new("outer-selection-popover")
+                            .trigger(
+                                Button::new("outer-popover-trigger")
+                                    .debug_selector(|| "outer-popover-trigger".into())
+                                    .label("Open outer"),
+                            )
+                            .content(|_, _, _| {
+                                div()
+                                    .debug_selector(|| "outer-popover-body".into())
+                                    .w(px(220.))
+                                    .h(px(140.))
+                                    .p_2()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(gpui_component::SelectableText::new(
+                                        "outer-selectable-text",
+                                        "Selectable popover content",
+                                    ))
+                                    .child(
+                                        Popover::new("inner-nested-popover")
+                                            .trigger(
+                                                Button::new("inner-popover-trigger")
+                                                    .debug_selector(|| {
+                                                        "inner-popover-trigger".into()
+                                                    })
+                                                    .label("Open inner"),
+                                            )
+                                            .content(|_, _, _| {
+                                                div()
+                                                    .debug_selector(|| "inner-popover-body".into())
+                                                    .w(px(180.))
+                                                    .h(px(80.))
+                                                    .child("Inner content")
+                                            }),
+                                    )
+                            }),
+                    )
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let (_view, vcx) = cx.add_window_view(|_, _| NestedPopoverHost);
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+
+        // Open outer popover.
+        let outer_trigger = vcx.debug_bounds("outer-popover-trigger").unwrap();
+        vcx.simulate_click(outer_trigger.center(), Modifiers::default());
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        let outer_body = vcx
+            .debug_bounds("outer-popover-body")
+            .expect("outer popover should open");
+
+        // 1. MouseDown inside outer popover -> drag outside -> MouseUp outside keeps popover open.
+        let inside = point(outer_body.left() + px(16.), outer_body.top() + px(16.));
+        let outside = point(px(540.), px(440.));
+        vcx.simulate_mouse_down(inside, MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_move(outside, MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_up(outside, MouseButton::Left, Modifiers::default());
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(
+            vcx.debug_bounds("outer-popover-body").is_some(),
+            "dragging a text selection out of a popover must not dismiss it"
+        );
+
+        // 2. Open nested inner popover and click inside it: outer popover must remain open.
+        let inner_trigger = vcx.debug_bounds("inner-popover-trigger").unwrap();
+        vcx.simulate_click(inner_trigger.center(), Modifiers::default());
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        let inner_body = vcx
+            .debug_bounds("inner-popover-body")
+            .expect("inner nested popover should open");
+        vcx.simulate_click(inner_body.center(), Modifiers::default());
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(
+            vcx.debug_bounds("outer-popover-body").is_some(),
+            "clicking inside a nested popover must keep the enclosing popover open"
+        );
+        assert!(
+            vcx.debug_bounds("inner-popover-body").is_some(),
+            "clicking inside the nested popover itself must keep it open"
+        );
+
+        // 3. First outside click dismisses inner popover while keeping outer open; second dismisses outer.
+        vcx.simulate_click(outside, Modifiers::default());
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(vcx.debug_bounds("inner-popover-body").is_none());
+        assert!(vcx.debug_bounds("outer-popover-body").is_some());
+
+        vcx.simulate_click(outside, Modifiers::default());
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(vcx.debug_bounds("outer-popover-body").is_none());
     }
 }

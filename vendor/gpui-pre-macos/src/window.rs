@@ -1296,6 +1296,13 @@ impl MacWindow {
                     if kind == WindowKind::Floating {
                         // Let the window float keep above normal windows.
                         native_window.setLevel_(NSFloatingWindowLevel);
+                        // Keep floating panels pinned instead of hiding when focus or
+                        // text selection shifts to another window or application.
+                        // SAFETY: `native_window` is a valid, non-null `NSPanel`
+                        // (`PANEL_CLASS`) initialized above on the main thread;
+                        // `setHidesOnDeactivate:` is a standard `NSWindow` setter
+                        // taking a `BOOL`.
+                        native_window.setHidesOnDeactivate_(NO);
                         native_window.setAcceptsMouseMovedEvents_(YES);
                     } else {
                         native_window.setLevel_(NSNormalWindowLevel);

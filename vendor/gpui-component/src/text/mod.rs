@@ -26,7 +26,12 @@ use gpui_base::input::{InputEdit, Point, RopeExt as _};
 use ropey::Rope;
 
 #[cfg(feature = "tree-sitter")]
-use crate::highlighter::{LanguageRegistry, SyntaxHighlighter};
+use crate::highlighter::{LanguageRegistry, MAX_SYNTAX_LINE_BYTES, SyntaxHighlighter};
+
+#[cfg(feature = "tree-sitter")]
+const MAX_CODE_BLOCK_HIGHLIGHT_BYTES: usize = 64 * 1024;
+#[cfg(feature = "tree-sitter")]
+const CODE_BLOCK_PARSE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2);
 
 #[cfg(test)]
 mod window_selection;
@@ -95,6 +100,15 @@ pub(crate) fn component_code_block_highlighter(
             return Vec::new();
         };
         let code = block.code();
+        if code.is_empty() || code.len() > MAX_CODE_BLOCK_HIGHLIGHT_BYTES {
+            return Vec::new();
+        }
+        if !code
+            .split('\n')
+            .any(|line| line.trim_end_matches('\r').len() <= MAX_SYNTAX_LINE_BYTES)
+        {
+            return Vec::new();
+        }
         HIGHLIGHTERS.with(|cache| {
             let mut cache = cache.borrow_mut();
             let highlighter = cache
@@ -117,7 +131,9 @@ pub(crate) fn component_code_block_highlighter(
                 old_end_position,
                 new_end_position: code_rope.offset_to_point(code.len()),
             };
-            highlighter.update_input(Some(edit), &code_rope, None);
+            if !highlighter.update_input(Some(edit), &code_rope, Some(CODE_BLOCK_PARSE_TIMEOUT)) {
+                return Vec::new();
+            }
             highlighter.styles(&(0..code.len()), highlight_theme.as_ref())
         })
     }

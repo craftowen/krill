@@ -1694,11 +1694,18 @@ impl Paragraph {
     }
 }
 
+/// Maximum body rows rendered and measured for a single Markdown/HTML table.
+/// Tables with more body rows append a muted informational footer row instead
+/// of synchronously shaping hundreds of rows on the UI thread.
+pub(crate) const MAX_TABLE_ROWS: usize = 100;
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Table {
     pub(crate) children: Vec<TableRow>,
     pub(crate) column_aligns: Vec<ColumnumnAlign>,
     pub(crate) span: Option<Span>,
+    /// Number of body rows omitted beyond [`MAX_TABLE_ROWS`] during parsing.
+    pub(crate) truncated_rows: usize,
     /// The [`TableData`] handed to the `table_actions` hook, kept between
     /// frames; see [`Table::cached_table_data`].
     pub(crate) table_data_cache: TableDataCache,
@@ -3036,7 +3043,7 @@ fn measure_table_text_columns(
 ) -> (Vec<f32>, Vec<(usize, usize)>) {
     let mut col_w = vec![CELL_MIN_PX; col_count];
     let mut custom_cells = Vec::new();
-    for (row_ix, row) in table.children.iter().enumerate() {
+    for (row_ix, row) in table.children.iter().take(MAX_TABLE_ROWS + 1).enumerate() {
         let text_style = text_styles.row(row_ix);
         let font_size = text_style.font_size.to_pixels(window.rem_size());
         for (ix, cell) in row.children.iter().enumerate() {
@@ -3557,6 +3564,7 @@ impl BlockNode {
         let col_count = table
             .children
             .iter()
+            .take(MAX_TABLE_ROWS + 1)
             .map(|row| row.children.len())
             .max()
             .unwrap_or(0);
@@ -3742,12 +3750,17 @@ impl BlockNode {
                 .refine_style(&slack_style)
         };
 
-        let row_count = table.children.len();
+        let visible_rows = &table.children[..table.children.len().min(MAX_TABLE_ROWS + 1)];
+        let row_count = visible_rows.len();
+        let omitted_rows = table
+            .truncated_rows
+            .saturating_add(table.children.len().saturating_sub(row_count));
+        let has_truncation_footer = omitted_rows > 0;
         let [top_left, top_right, bottom_left, bottom_right] =
             Self::table_row_corner_radii(style, window);
-        let mut rows = Vec::with_capacity(row_count);
+        let mut rows = Vec::with_capacity(row_count + usize::from(has_truncation_footer));
         let mut cell_ordinal = 0;
-        for (row_ix, row) in table.children.iter().enumerate() {
+        for (row_ix, row) in visible_rows.iter().enumerate() {
             let mut cells = Vec::with_capacity(col_count * 2);
             for (ix, column) in columns.iter().enumerate() {
                 let is_last_col = ix + 1 == col_count;
@@ -3792,10 +3805,11 @@ impl BlockNode {
                     );
                 }
             }
+            let is_last_rendered_row = !has_truncation_footer && row_ix + 1 == row_count;
             rows.push(
                 div()
                     .w_full()
-                    .when(row_ix < row_count - 1, |this| this.border_b_1())
+                    .when(!is_last_rendered_row, |this| this.border_b_1())
                     .border_color(style.border())
                     .flex()
                     .flex_row()
@@ -3809,11 +3823,24 @@ impl BlockNode {
                             .when_some(top_right, |this, radius| this.rounded_tr(radius))
                             .refine_style(&style.table_head())
                     })
-                    .when(row_ix + 1 == row_count, |this| {
+                    .when(is_last_rendered_row, |this| {
                         this.when_some(bottom_left, |this, radius| this.rounded_bl(radius))
                             .when_some(bottom_right, |this, radius| this.rounded_br(radius))
                     })
                     .children(cells)
+                    .into_any_element(),
+            );
+        }
+        if has_truncation_footer {
+            rows.push(
+                div()
+                    .w_full()
+                    .px_3()
+                    .py(px(7.))
+                    .text_color(style.muted_foreground())
+                    .when_some(bottom_left, |this, radius| this.rounded_bl(radius))
+                    .when_some(bottom_right, |this, radius| this.rounded_br(radius))
+                    .child(format!("+{omitted_rows} more rows"))
                     .into_any_element(),
             );
         }
@@ -4551,6 +4578,7 @@ mod tests {
             }],
             column_aligns: vec![],
             span: None,
+            truncated_rows: 0,
             table_data_cache: TableDataCache::default(),
             column_widths_cache: TableColumnWidthsCache::default(),
         };
@@ -5000,6 +5028,7 @@ mod tests {
             ],
             column_aligns: vec![ColumnumnAlign::Left, ColumnumnAlign::Right],
             span: None,
+            truncated_rows: 0,
             table_data_cache: TableDataCache::default(),
             column_widths_cache: TableColumnWidthsCache::default(),
         };
@@ -5027,6 +5056,7 @@ mod tests {
                 .collect(),
             column_aligns,
             span: None,
+            truncated_rows: 0,
             table_data_cache: TableDataCache::default(),
             column_widths_cache: TableColumnWidthsCache::default(),
         }

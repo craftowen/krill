@@ -15,6 +15,20 @@ use gpui_kit_assets::IconName;
 
 const CHAT_TOP_CONTROLS_GROUP: &str = "chat-top-controls";
 const MAX_RENDERED_DIFF_LINES: usize = 200;
+const MAX_RENDERED_DIFF_LINE_BYTES: usize = krill_app_core::editor::syntax::MAX_SYNTAX_LINE_BYTES;
+
+fn truncate_diff_display_line(line: &str) -> std::borrow::Cow<'_, str> {
+    if line.len() <= MAX_RENDERED_DIFF_LINE_BYTES {
+        return std::borrow::Cow::Borrowed(line);
+    }
+    let mut cut = MAX_RENDERED_DIFF_LINE_BYTES;
+    while cut > 0 && !line.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let prefix = line.get(..cut).unwrap_or(line);
+    let omitted = line.len().saturating_sub(prefix.len());
+    std::borrow::Cow::Owned(format!("{prefix} … (+{omitted} bytes)"))
+}
 
 fn render_diff_block(palette: &ui::Palette, text: &str) -> AnyElement {
     let mut rows = Vec::new();
@@ -31,6 +45,7 @@ fn render_diff_block(palette: &ui::Palette, text: &str) -> AnyElement {
         } else {
             (ui::transparent(), palette.muted_foreground)
         };
+        let display_line = truncate_diff_display_line(line).into_owned();
         rows.push(
             div()
                 .w_full()
@@ -41,7 +56,7 @@ fn render_diff_block(palette: &ui::Palette, text: &str) -> AnyElement {
                 .font_family(ui::FONT_MONO)
                 .text_size(ui::TEXT_XS)
                 .text_color(fg)
-                .child(line.to_owned()),
+                .child(display_line),
         );
     }
     if total_lines > MAX_RENDERED_DIFF_LINES {
@@ -9516,5 +9531,25 @@ mod view_regression_tests {
             cx.debug_bounds("chat-wrap-code").is_some(),
             "completed standalone bash code reply without prose must remain visible"
         );
+    }
+
+    #[test]
+    fn truncate_diff_display_line_caps_overlong_utf8_lines() {
+        let short = "+let x = 1;";
+        assert!(matches!(
+            truncate_diff_display_line(short),
+            std::borrow::Cow::Borrowed("+let x = 1;")
+        ));
+
+        let ascii_huge = format!("+{}", "a".repeat(50_000));
+        let ascii_out = truncate_diff_display_line(&ascii_huge);
+        assert!(ascii_out.len() < MAX_RENDERED_DIFF_LINE_BYTES + 64);
+        assert!(ascii_out.contains("… (+"));
+
+        let ko_huge = format!("+{}", "한글".repeat(10_000));
+        let ko_out = truncate_diff_display_line(&ko_huge);
+        assert!(ko_out.len() < MAX_RENDERED_DIFF_LINE_BYTES + 64);
+        assert!(ko_out.starts_with("+한글"));
+        assert!(ko_out.contains("bytes)"));
     }
 }

@@ -3177,7 +3177,6 @@ impl Render for Palette {
                     });
                 }
             })
-            .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(Event::Dismiss)))
             .child(search_bar)
             .children(filter_section)
             .child(list_body)
@@ -3206,6 +3205,24 @@ impl Render for Palette {
                 .items_start()
                 .justify_center()
                 .pt(top_offset)
+                .child(
+                    div()
+                        .id("jump-backdrop-dismiss")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|_, ev: &gpui::MouseDownEvent, window, cx| {
+                                if gpui_component::GlobalState::is_in_deferred_context(cx)
+                                    || (ev.modifiers.shift
+                                        && gpui_component::TextSelection::has_selection(window, cx))
+                                {
+                                    return;
+                                }
+                                cx.emit(Event::Dismiss);
+                            }),
+                        ),
+                )
                 .child(palette),
         )
         .with_priority(1)

@@ -1524,7 +1524,8 @@ impl View {
             .flex()
             .flex_col()
             .gap_4()
-            .on_click(|_, _, cx| cx.stop_propagation())
+            .occlude()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .flex()
@@ -1637,10 +1638,19 @@ impl View {
                             cx.notify();
                         }
                     }))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.settings.tidy_review = false;
-                        cx.notify();
-                    }))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                            if gpui_component::GlobalState::is_in_deferred_context(cx)
+                                || (ev.modifiers.shift
+                                    && gpui_component::TextSelection::has_selection(window, cx))
+                            {
+                                return;
+                            }
+                            this.settings.tidy_review = false;
+                            cx.notify();
+                        }),
+                    )
                     .child(dialog),
                 &self.focus,
             ),
@@ -2541,6 +2551,93 @@ mod tests {
                 input.read(cx).value().as_str(),
                 "My draft",
                 "external focus refresh must not overwrite a dirty user draft"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn bot_tidy_review_drag_select_release_on_backdrop_keeps_modal_open(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use krill_proto::bots::{BotMemoryHistoryEntry, BotMemoryTidyStatus};
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let bot_id = BotId::new("bot-tidy").unwrap();
+        let mut bot =
+            BotConfig::new(bot_id.clone(), "Keeper", "claude", 1_700_000_000_000).unwrap();
+        bot.memory_tidy.enabled = true;
+        let tidy_id = "tidy-run-1".to_owned();
+        let status = BotMemoryTidyStatus {
+            enabled: true,
+            interval_secs: 86_400,
+            last_run_ms: Some(1_700_000_000_000),
+            last_tidy_id: Some(tidy_id.clone()),
+            consecutive_failures: 0,
+            auto_disabled: false,
+            undoable: true,
+        };
+        let entry = BotMemoryHistoryEntry {
+            entry_id: tidy_id,
+            bot_id: bot_id.clone(),
+            timestamp_ms: 1_700_000_000_000,
+            actor: "tidy".to_owned(),
+            action: "tidy".to_owned(),
+            added: vec!["Archived 2 lines to memory/archive.md".to_owned()],
+            removed: vec!["old-1".to_owned(), "old-2".to_owned(), "dup-3".to_owned()],
+            before_content: String::new(),
+            after_content: String::new(),
+            undoable: true,
+            undone: false,
+        };
+        let rpc: super::super::BotRpcCall = Arc::new(move |req| match req {
+            BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(vec![bot.clone()])),
+            _ => Ok(BotRpcResponse::Ok),
+        });
+
+        let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.show_in_panel(&bot_id, super::super::DetailTab::Settings, cx);
+                v.open_settings_page(SettingsPage::TidyUp, cx);
+                v.soul_memory.tidy_status = Some(status);
+                v.soul_memory.memory_history = vec![entry];
+                v.settings.tidy_review = true;
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+
+        let dialog = vcx
+            .debug_bounds("bot-tidy-review")
+            .expect("bot-tidy-review dialog must be visible");
+
+        // Drag-select starting inside the dialog and releasing outside on the backdrop must NOT close it.
+        let inside = gpui::point(dialog.left() + px(24.), dialog.top() + px(24.));
+        let outside = gpui::point(px(4.), px(4.));
+        vcx.simulate_mouse_down(inside, gpui::MouseButton::Left, gpui::Modifiers::default());
+        vcx.simulate_mouse_move(outside, gpui::MouseButton::Left, gpui::Modifiers::default());
+        vcx.simulate_mouse_up(outside, gpui::MouseButton::Left, gpui::Modifiers::default());
+        vcx.run_until_parked();
+
+        vcx.update(|_, cx| {
+            assert!(
+                view.read(cx).settings.tidy_review,
+                "mouse drag starting inside bot-tidy-review and releasing on backdrop must keep dialog open"
+            );
+        });
+        assert!(vcx.debug_bounds("bot-tidy-review").is_some());
+
+        // Direct click on the backdrop outside the dialog closes cleanly.
+        vcx.simulate_click(outside, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(
+                !view.read(cx).settings.tidy_review,
+                "direct left-click on backdrop must close bot-tidy-review"
             );
         });
     }

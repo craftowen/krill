@@ -3399,9 +3399,6 @@ impl View {
             .w(px(960.))
             .max_w((window.viewport_size().width - ui::SPACE_4 * 2.).max(px(0.)))
             .max_h((window.viewport_size().height - ui::SPACE_4 * 2.).max(px(0.)))
-            .on_mouse_down_out(
-                cx.listener(|this, _, window, cx| this.close_modal_in(Some(window), cx)),
-            )
             .rounded(ui::RADIUS_LG)
             .bg(p.popover)
             .text_color(p.popover_foreground)
@@ -3818,7 +3815,32 @@ impl View {
 
         Some(ui::modal_backdrop(
             window.viewport_size(),
-            ui::modal_focus_scope(dialog, &self.modal_focus),
+            div()
+                .id("automations-modal-backdrop")
+                .size_full()
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .id("automations-modal-backdrop-dismiss")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                                if gpui_component::GlobalState::is_in_deferred_context(cx)
+                                    || (ev.modifiers.shift
+                                        && gpui_component::TextSelection::has_selection(window, cx))
+                                {
+                                    return;
+                                }
+                                this.close_modal_in(Some(window), cx);
+                            }),
+                        ),
+                )
+                .child(ui::modal_focus_scope(dialog, &self.modal_focus)),
         ))
     }
 }
@@ -5183,5 +5205,68 @@ mod tests {
         .unwrap_err();
         assert_eq!(missing_err.kind(), std::io::ErrorKind::NotFound);
         assert_eq!(missing_err.to_string(), text::ERR_SCHEDULE_NOT_FOUND.get());
+    }
+
+    #[gpui::test]
+    fn automations_modal_stays_open_on_drag_out_and_deferred_popover_click(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "krill-automations-drag-select-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        cx.update(gpui_component::init);
+        let (view, visual) =
+            cx.add_window_view(|_, cx| View::new(Some(dir.clone()), Some(dir.clone()), cx));
+        visual.run_until_parked();
+
+        visual.update(|window, cx| {
+            view.update(cx, |v, cx| v.open_editor_modal(None, window, cx));
+        });
+        visual.run_until_parked();
+        let dialog = visual
+            .debug_bounds("automations-editor-modal")
+            .expect("editor modal must render");
+
+        // 1. MouseDown inside modal -> drag outside -> MouseUp on backdrop keeps modal pinned open.
+        let inside = dialog.center();
+        let outside = gpui::point(px(4.), px(4.));
+        visual.simulate_mouse_down(inside, gpui::MouseButton::Left, gpui::Modifiers::default());
+        visual.simulate_mouse_move(outside, gpui::MouseButton::Left, gpui::Modifiers::default());
+        visual.simulate_mouse_up(outside, gpui::MouseButton::Left, gpui::Modifiers::default());
+        visual.run_until_parked();
+        visual.read_entity(&view, |v, _| {
+            assert!(
+                v.modal.is_some(),
+                "dragging text selection out onto backdrop must not dismiss automations modal"
+            );
+        });
+
+        // 2. Backdrop click while a deferred child popover is active keeps modal open.
+        let deferred_guard =
+            visual.update(|_, cx| gpui_component::GlobalState::register_deferred_popover(cx));
+        visual.simulate_click(outside, gpui::Modifiers::default());
+        visual.run_until_parked();
+        visual.read_entity(&view, |v, _| {
+            assert!(
+                v.modal.is_some(),
+                "clicking while a child deferred popover is active must not close automations modal"
+            );
+        });
+        drop(deferred_guard);
+
+        // 3. Plain direct left-click on backdrop outside modal dismisses cleanly.
+        visual.simulate_click(outside, gpui::Modifiers::default());
+        visual.run_until_parked();
+        visual.read_entity(&view, |v, _| {
+            assert!(
+                v.modal.is_none(),
+                "direct click on backdrop must dismiss automations modal"
+            );
+        });
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

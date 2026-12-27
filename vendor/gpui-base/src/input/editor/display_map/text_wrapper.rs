@@ -17,6 +17,11 @@ use crate::input::{
     layout::{LastLayout, WhitespaceIndicators},
 };
 
+/// Lines longer than this byte threshold skip soft-wrap measurement so CoreText
+/// does not synchronously shape thousands of wrapped rows on the UI thread for
+/// minified bundles or huge single-line pastes.
+pub(crate) const MAX_WRAP_LINE_BYTES: usize = 8 * 1024;
+
 /// Controls how soft-wrapped continuation lines are indented.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WrappingIndent {
@@ -547,8 +552,12 @@ impl TextWrapper {
             let mut prev_boundary_ix = 0;
             let mut indent_chars = 0;
 
-            // If wrap_width is Pixels::MAX, skip wrapping to disable word wrap
-            if let Some(wrap_width) = wrap_width {
+            // If wrap_width is Pixels::MAX, skip wrapping to disable word wrap.
+            // Also skip ultra-long lines (> 8 KiB) so minified files or huge
+            // pastes cannot freeze the UI thread in CoreText row shaping.
+            if let Some(wrap_width) = wrap_width
+                && line.len() <= MAX_WRAP_LINE_BYTES
+            {
                 // Borrowed for lines within a single rope chunk.
                 let line_str: Cow<str> = line.into();
                 match self.wrapping_indent {

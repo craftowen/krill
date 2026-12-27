@@ -242,6 +242,8 @@ pub(super) fn normalize_fence_language_key(tag: &str) -> String {
 
 const MAX_HIGHLIGHT_CACHE_ENTRIES: usize = 256;
 const MAX_HIGHLIGHT_CACHE_CODE_BYTES: usize = 64 * 1024;
+const MAX_SYNTAX_LINE_BYTES: usize = krill_app_core::editor::syntax::MAX_SYNTAX_LINE_BYTES;
+const TREESITTER_PARSE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2);
 
 type HighlightRuns = Arc<[(Range<usize>, HighlightStyle)]>;
 
@@ -297,6 +299,13 @@ pub(super) fn highlight_code_runs_cached(
     }
     if code.len() > MAX_HIGHLIGHT_CACHE_CODE_BYTES {
         // Avoid synchronous per-frame tree-sitter reparsing on oversized (>64 KiB) code fences.
+        return Arc::from([]);
+    }
+    if !code
+        .split('\n')
+        .any(|line| line.trim_end_matches('\r').len() <= MAX_SYNTAX_LINE_BYTES)
+    {
+        // Skip highlighting blocks whose lines all exceed the 4 KiB per-line syntax cap.
         return Arc::from([]);
     }
 
@@ -387,8 +396,14 @@ fn highlight_with_treesitter(
             .entry(lang.to_owned())
             .or_insert_with(|| SyntaxHighlighter::new(lang));
         let rope = Rope::from_str(code);
-        highlighter.update(None, &rope, None);
-        highlighter.styles(&(0..code.len()), highlight_theme)
+        if !highlighter.update(None, &rope, Some(TREESITTER_PARSE_TIMEOUT)) {
+            return Vec::new();
+        }
+        highlighter
+            .styles(&(0..code.len()), highlight_theme)
+            .into_iter()
+            .filter(|(_, style)| *style != HighlightStyle::default())
+            .collect()
     })
 }
 
@@ -490,6 +505,55 @@ mod tests {
             runs,
             vec![(0..6, outer), (6..13, inner), (13..text.len(), outer)],
             "narrower inner span must take precedence while keeping outer prefix and suffix"
+        );
+    }
+
+    #[test]
+    fn highlight_code_runs_caps_500kib_single_line_and_mixed_overlong_lines() {
+        let theme = HighlightTheme::default_dark();
+
+        // 500 KiB single-line JS, CSS, and JSON must all return empty runs in < 50ms.
+        let minified_js = "const x=1;function f(a){return a+1;}".repeat(15_000);
+        let minified_css = ".card{color:#fff;margin:8px;}".repeat(18_000);
+        let minified_json = format!("[{}0]", "{\"k\":\"value\",\"n\":42},".repeat(25_000));
+        for (lang, src) in [
+            ("js", &minified_js),
+            ("css", &minified_css),
+            ("json", &minified_json),
+        ] {
+            assert!(src.len() > 500 * 1024);
+            let start = std::time::Instant::now();
+            let runs = highlight_code_runs(lang, src, &theme);
+            let elapsed = start.elapsed();
+            assert!(
+                runs.is_empty(),
+                "{lang} 500 KiB single line must skip highlighting"
+            );
+            assert!(
+                elapsed < std::time::Duration::from_millis(50),
+                "{lang} 500 KiB single line took {elapsed:?} (>= 50ms)"
+            );
+        }
+
+        // Mixed short + >4 KiB single line within 64 KiB block: short lines highlight, >4 KiB line stays plain.
+        let long_line = format!("let s = \"{}\";", "a".repeat(MAX_SYNTAX_LINE_BYTES + 128));
+        let mixed_rust = format!("fn a() {{ let x = 1; }}\n{long_line}\nfn b() {{ let y = 2; }}\n");
+        assert!(mixed_rust.len() < MAX_HIGHLIGHT_CACHE_CODE_BYTES);
+        let long_start = mixed_rust.find(&long_line).unwrap();
+        let long_end = long_start + long_line.len();
+        let runs = highlight_code_runs("rust", &mixed_rust, &theme);
+        assert!(
+            runs.iter().any(|(r, _)| r.end <= long_start),
+            "short line before >4 KiB line must still highlight"
+        );
+        assert!(
+            runs.iter().any(|(r, _)| r.start >= long_end),
+            "short line after >4 KiB line must still highlight"
+        );
+        assert!(
+            runs.iter()
+                .all(|(r, _)| r.end <= long_start || r.start >= long_end),
+            "overlong >4 KiB Rust line must emit zero styled highlight runs"
         );
     }
 }

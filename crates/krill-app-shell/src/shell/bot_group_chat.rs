@@ -33,6 +33,7 @@ use super::Shell;
 const ROOM_PAGE_LIMIT: u32 = 80;
 const EVERYONE_HANDLE: &str = "@everyone";
 const TURN_COLLAPSE_LINE_LIMIT: usize = 8;
+const TURN_COLLAPSE_BYTE_LIMIT: usize = 4 * 1024;
 /// Threads shown inline in the group subheader before the rest move into an overflow menu.
 const GROUP_THREAD_STRIP_MAX: usize = 4;
 
@@ -847,14 +848,26 @@ fn resolved_thread_id(key: &GroupRoomKey, state: Option<&RoomState>) -> Option<S
 /// returns the first `TURN_COLLAPSE_LINE_LIMIT` lines followed by an ellipsis (closing any
 /// unclosed triple-backtick fence so markdown stays well-formed).
 fn group_turn_display_body(body: &str, expanded: bool) -> (String, bool) {
-    let mut lines = body.lines();
-    let head: Vec<&str> = lines.by_ref().take(TURN_COLLAPSE_LINE_LIMIT).collect();
-    if expanded || lines.next().is_none() {
+    if expanded {
         return (body.to_owned(), false);
     }
+    let mut lines = body.lines();
+    let head: Vec<&str> = lines.by_ref().take(TURN_COLLAPSE_LINE_LIMIT).collect();
+    let has_more_lines = lines.next().is_some();
     let mut preview = head.join("\n");
-    let open_fences = head
-        .iter()
+    let over_byte_limit = preview.len() > TURN_COLLAPSE_BYTE_LIMIT;
+    if !has_more_lines && !over_byte_limit {
+        return (body.to_owned(), false);
+    }
+    if over_byte_limit {
+        let mut cut = TURN_COLLAPSE_BYTE_LIMIT;
+        while cut > 0 && !preview.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        preview.truncate(cut);
+    }
+    let open_fences = preview
+        .lines()
         .filter(|line| line.trim_start().starts_with("```"))
         .count();
     if !open_fences.is_multiple_of(2) {
@@ -4222,8 +4235,9 @@ impl Shell {
         let reply_handle = bot.map_or_else(|| msg.sender_id.clone(), |b| b.slug.clone());
         let bot_base_dir = bot.and_then(|b| self.bot_folder(b));
 
-        let has_details =
-            live_preview.is_some() || msg.body.lines().count() > TURN_COLLAPSE_LINE_LIMIT;
+        let has_details = live_preview.is_some()
+            || msg.body.len() > TURN_COLLAPSE_BYTE_LIMIT
+            || msg.body.lines().count() > TURN_COLLAPSE_LINE_LIMIT;
         let show_body = if is_working {
             live_preview.is_some() || !msg.body.trim().is_empty()
         } else {
@@ -5807,6 +5821,19 @@ mod tests {
             fenced_collapsed.ends_with("\n```\n…"),
             "clamped code fence should be closed before ellipsis, got {fenced_collapsed:?}"
         );
+
+        let huge_single_line = "한글".repeat(10_000);
+        let (clamped_body, clamped_flag) = group_turn_display_body(&huge_single_line, false);
+        assert!(
+            clamped_flag,
+            "50 KiB single-line turn must collapse when not expanded"
+        );
+        assert!(clamped_body.len() <= TURN_COLLAPSE_BYTE_LIMIT + 16);
+        assert!(clamped_body.ends_with("\n…"));
+
+        let (expanded_huge, expanded_flag) = group_turn_display_body(&huge_single_line, true);
+        assert!(!expanded_flag);
+        assert_eq!(expanded_huge.len(), huge_single_line.len());
     }
 
     #[test]

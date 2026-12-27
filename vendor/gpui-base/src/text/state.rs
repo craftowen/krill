@@ -42,6 +42,13 @@ const MAX_COALESCED_UPDATES_PER_PARSE: usize = 64;
 // Preserve exact first-layout height for small documents while bounding the
 // amount of source parsed synchronously on the UI thread.
 const MAX_SYNC_FULL_REPLACE_BYTES: usize = 4 * 1024;
+// Measure every block up front only for small scrollable documents; larger
+// documents stay purely viewport-virtualized so opening multi-MiB Markdown
+// never blocks the UI thread measuring off-screen blocks.
+const MAX_MEASURE_ALL_BLOCKS: usize = 64;
+// Bound the incremental tail reparse window during streaming appends so a
+// huge single paragraph/table/fence cannot degrade to O(n^2) at 20 Hz.
+const MAX_INCREMENTAL_REPARSE_BYTES: usize = 16 * 1024;
 // Repaint a streamed fade at about 30 fps, not at the display refresh rate.
 const STREAM_FADE_TICK: Duration = Duration::from_millis(33);
 
@@ -98,6 +105,7 @@ pub struct TextViewState {
     entity_id: EntityId,
     pub(super) focus_handle: FocusHandle,
     pub(super) list_state: ListState,
+    list_measures_all: bool,
 
     /// The bounds of the text view
     bounds: Bounds<Pixels>,
@@ -217,6 +225,7 @@ impl TextViewState {
             // as zero height until scrolled into view, which makes the
             // scrollbar jitter as more blocks get measured during scrolling.
             list_state: ListState::new(0, gpui::ListAlignment::Top, px(1000.)).measure_all(),
+            list_measures_all: true,
             text_view_style: Arc::default(),
             code_block_actions: None,
             code_block_highlighter: None,
@@ -483,6 +492,19 @@ impl TextViewState {
         }
     }
 
+    fn sync_list_virtualization(&mut self) {
+        let block_count = self.parsed_content.document.blocks.len();
+        let should_measure_all = block_count <= MAX_MEASURE_ALL_BLOCKS;
+        if should_measure_all != self.list_measures_all {
+            self.list_measures_all = should_measure_all;
+            self.list_state = if should_measure_all {
+                ListState::new(block_count, gpui::ListAlignment::Top, px(1000.)).measure_all()
+            } else {
+                ListState::new(block_count, gpui::ListAlignment::Top, px(200.))
+            };
+        }
+    }
+
     /// Remeasure inline resources after their prepared content or metrics change.
     ///
     /// Call from the resource owner's completion handler, through a weak entity
@@ -534,6 +556,7 @@ impl TextViewState {
                     );
                     self.parsed_content = content;
                     self.parsed_error = None;
+                    self.sync_list_virtualization();
                     self.invalidate_measured_heights();
                     if !self.is_selecting {
                         self.reset_selection_and_adapter(cx);
@@ -601,6 +624,7 @@ impl TextViewState {
                 }
                 self.parsed_content = content;
                 self.parsed_error = None;
+                self.sync_list_virtualization();
                 self.compatible_layout_update = parsed_update.selection_compatible;
                 if parsed_update.full_parse {
                     self.invalidate_measured_heights();
@@ -1288,11 +1312,31 @@ fn parse_content(
         ..NodeContext::default()
     };
 
+    // Once a streaming Markdown document has already crossed the parse cap,
+    // append incoming chunks as plain-text blocks without reparsing.
+    if options.append
+        && format == TextViewFormat::Markdown
+        && content.document.source.len() >= format::markdown::MAX_MARKDOWN_PARSE_BYTES
+    {
+        let base_offset = content.document.source.len();
+        let blocks = Arc::make_mut(&mut content.document.blocks);
+        format::markdown::push_plain_text_chunks(blocks, &options.pending_text, base_offset);
+        let mut next_source =
+            String::with_capacity(content.document.source.len() + options.pending_text.len());
+        next_source.push_str(content.document.source.as_ref());
+        next_source.push_str(&options.pending_text);
+        content.document.source = next_source.into();
+        return Ok(content);
+    }
+
     // Re-parse the last block together with the appended text, so a block the
     // new text continues (an unclosed list, a fenced code block) is not split
-    // in two. A block without a span cannot be located in `source` — the HTML
-    // parser never records spans — so it is left in place and only the
-    // appended text is parsed, positioned at the end of the current source.
+    // in two. When the trailing block has already grown past
+    // `MAX_INCREMENTAL_REPARSE_BYTES`, freeze it in place and parse only the
+    // appended delta so streaming stays bounded rather than O(n^2). A block
+    // without a span cannot be located in `source` — the HTML parser never
+    // records spans — so it is left in place and only the appended text is
+    // parsed, positioned at the end of the current source.
     let last_span = options
         .append
         .then(|| {
@@ -1302,7 +1346,12 @@ fn parse_content(
                 .last()
                 .and_then(|block| block.span())
         })
-        .flatten();
+        .flatten()
+        .filter(|span| {
+            span.start <= content.document.source.len()
+                && content.document.source.len().saturating_sub(span.start)
+                    <= MAX_INCREMENTAL_REPARSE_BYTES
+        });
 
     let mut source = String::new();
     if let Some(span) = last_span {
@@ -1323,8 +1372,11 @@ fn parse_content(
     }?;
 
     if options.append {
-        content.document.source =
-            format!("{}{}", content.document.source, options.pending_text).into();
+        let mut next_source =
+            String::with_capacity(content.document.source.len() + options.pending_text.len());
+        next_source.push_str(content.document.source.as_ref());
+        next_source.push_str(&options.pending_text);
+        content.document.source = next_source.into();
         Arc::make_mut(&mut content.document.blocks)
             .extend(Arc::unwrap_or_clone(new_document.blocks));
     } else {

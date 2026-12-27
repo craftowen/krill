@@ -1,18 +1,75 @@
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui::{
-    Anchor, AnyElement, App, Context, DismissEvent, ElementId, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, KeyBinding, MouseButton, ParentElement as _,
-    Render, RenderOnce, Role, StatefulInteractiveElement as _, StyleRefinement, Styled,
-    Subscription, Window, div, prelude::FluentBuilder as _,
+    Anchor, AnyElement, App, Context, DismissEvent, ElementId, EntityId, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, KeyBinding, MouseButton, MouseDownEvent,
+    ParentElement as _, Render, RenderOnce, Role, StatefulInteractiveElement as _, StyleRefinement,
+    Styled, Subscription, Window, div, prelude::FluentBuilder as _,
 };
 
 use crate::{
     DeferredPopover, GlobalState, Popup, ResolvedPosition, Selectable, StyledExt as _,
+    TextSelection,
     actions::{Cancel, Confirm},
 };
 
 const CONTEXT: &str = "Popover";
+
+thread_local! {
+    static ACTIVE_POPOVERS: RefCell<Vec<EntityId>> = const { RefCell::new(Vec::new()) };
+}
+
+/// RAII token tracking an open [`PopoverState`] on the current UI thread so
+/// outer popovers do not dismiss when clicking inside a nested popover.
+struct ActivePopoverGuard(EntityId);
+
+impl ActivePopoverGuard {
+    fn register(id: EntityId) -> Self {
+        ACTIVE_POPOVERS.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            stack.retain(|&existing| existing != id);
+            stack.push(id);
+        });
+        Self(id)
+    }
+}
+
+impl Drop for ActivePopoverGuard {
+    fn drop(&mut self) {
+        ACTIVE_POPOVERS.with(|stack| {
+            stack.borrow_mut().retain(|&existing| existing != self.0);
+        });
+    }
+}
+
+fn has_nested_popover_above(id: EntityId) -> bool {
+    ACTIVE_POPOVERS.with(|stack| {
+        let stack = stack.borrow();
+        stack
+            .iter()
+            .position(|&existing| existing == id)
+            .is_some_and(|pos| pos + 1 < stack.len())
+    })
+}
+
+fn should_keep_popover_open_for_selection(
+    event: &MouseDownEvent,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    if TextSelection::touch_selection(window, cx)
+        .is_some_and(|snapshot| snapshot.dragging().is_some())
+    {
+        return true;
+    }
+    if (event.modifiers.shift || event.button != MouseButton::Left)
+        && TextSelection::has_selection(window, cx)
+    {
+        return true;
+    }
+    false
+}
 
 pub(crate) fn init(cx: &mut App) {
     cx.bind_keys([
@@ -39,6 +96,9 @@ pub struct PopoverState {
     /// Held while open, so that a state collected without being closed — this
     /// lives in element state — takes its registration with it.
     deferred_context: Option<DeferredPopover>,
+    /// Tracks nesting order so interacting with a nested popover does not
+    /// dismiss an enclosing popover prematurely.
+    active_guard: Option<ActivePopoverGuard>,
 }
 
 impl PopoverState {
@@ -51,6 +111,7 @@ impl PopoverState {
             on_open_change: None,
             dismiss_subscription: None,
             deferred_context: None,
+            active_guard: None,
         }
     }
 
@@ -74,6 +135,7 @@ impl PopoverState {
     pub fn set_open(&mut self, open: bool, cx: &mut Context<Self>) {
         self.open = open;
         self.deferred_context = open.then(|| GlobalState::register_deferred_popover(cx));
+        self.active_guard = open.then(|| ActivePopoverGuard::register(cx.entity_id()));
     }
 
     #[doc(hidden)]
@@ -309,6 +371,9 @@ impl RenderOnce for Popover {
             if let Some(open) = self.open {
                 state.sync_open(open, window, cx);
             }
+            if state.open && state.active_guard.is_none() {
+                state.active_guard = Some(ActivePopoverGuard::register(cx.entity_id()));
+            }
         });
 
         let open = state.read(cx).is_open();
@@ -364,8 +429,14 @@ impl RenderOnce for Popover {
             })
             .when(self.overlay_closable, |this| {
                 this.on_mouse_down_out({
+                    let my_id = state.entity_id();
                     let state = state.clone();
-                    move |_, window, cx| {
+                    move |event, window, cx| {
+                        if has_nested_popover_above(my_id)
+                            || should_keep_popover_open_for_selection(event, window, cx)
+                        {
+                            return;
+                        }
                         state.update(cx, |state, cx| state.dismiss(window, cx));
                         cx.notify(parent_view_id);
                     }

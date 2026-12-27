@@ -1261,13 +1261,37 @@ impl Render for Wizard {
                 Self::close(cx);
                 cx.stop_propagation();
             }))
-            .on_mouse_down_out(cx.listener(|_, _, _, cx| Self::close(cx)))
             .child(self.render_header(cx))
             .child(body)
             .child(Self::render_footer(cx));
         ui::modal_backdrop(
             window.viewport_size(),
-            ui::modal_focus_scope(card, &self.focus),
+            div()
+                .id("onboarding-wizard-backdrop")
+                .size_full()
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .id("onboarding-wizard-backdrop-dismiss")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|_, ev: &gpui::MouseDownEvent, window, cx| {
+                                if gpui_component::GlobalState::is_in_deferred_context(cx)
+                                    || (ev.modifiers.shift
+                                        && gpui_component::TextSelection::has_selection(window, cx))
+                                {
+                                    return;
+                                }
+                                Self::close(cx);
+                            }),
+                        ),
+                )
+                .child(ui::modal_focus_scope(card, &self.focus)),
         )
     }
 }

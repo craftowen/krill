@@ -28,6 +28,15 @@ const CLEAN_CACHE_TABS: usize = 16;
 const FILE_REQUESTS_FILE: &str = "file-requests.json";
 const FILE_REQUESTS_LOCK: &str = "file-requests.lock";
 const MAX_REQUEST_FILE_BYTES: u64 = 256 * 1024;
+/// Lines exceeding `8 KiB` (e.g. minified bundles) disable soft-wrap in the file editor
+/// so `CoreText` does not synchronously shape thousands of visual rows on the UI thread.
+const MAX_SOFT_WRAP_LINE_BYTES: usize = 8 * 1024;
+
+fn should_soft_wrap_text(text: &str) -> bool {
+    !text
+        .split('\n')
+        .any(|line| line.trim_end_matches('\r').len() > MAX_SOFT_WRAP_LINE_BYTES)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1432,7 +1441,9 @@ impl Shell {
             Some(Body::Text {
                 shown: Some(shown), ..
             }) => match shown {
-                Shown::Markdown(src, md_id) => fview::markdown(md_id.clone(), src.clone(), cx),
+                Shown::Markdown(src, md_id) => {
+                    fview::markdown_scrollable(md_id.clone(), src.clone(), cx)
+                }
                 Shown::Table(view) => view.clone().into_any_element(),
                 Shown::Notebook(Ok(nb)) => {
                     fview::notebook(("file-ipynb", id.get()), nb.clone(), window, cx)
@@ -2580,12 +2591,14 @@ impl Shell {
                 let language = editor::language(kind, &path);
                 let preview = editor::preview(kind);
                 let shown = prepared.map(|prepared| build_preview(prepared, cx));
+                let soft_wrap = should_soft_wrap_text(&text);
                 let state = cx.new(|cx| {
                     let mut ed = EditorState::new(window, cx)
                         .language(language)
                         .line_number(true)
-                        // OWE-874: 긴 줄은 자동 줄 바꿈(기본값 true를 고정 — 잘려서 못 보는 일이 없게).
-                        .soft_wrap(true)
+                        // OWE-874: 긴 줄은 자동 줄 바꿈(단, 8 KiB 초과 초장문·minified 줄이 있으면
+                        // UI 스레드 CoreText 동기 셰이핑 프리즈를 막기 위해 자동 줄 바꿈을 끈다).
+                        .soft_wrap(soft_wrap)
                         .default_value(text);
                     editor::syntax::install(&mut ed, language, cx);
                     ed
@@ -2797,8 +2810,10 @@ impl Shell {
                         let editor_focused = this.layout.focused() == Some(pane)
                             && next_shown.is_none()
                             && state.read(cx).focus_handle(cx).is_focused(window);
+                        let soft_wrap = should_soft_wrap_text(&text);
                         state.update(cx, |s, cx| {
                             let cursor = s.cursor_position();
+                            s.set_soft_wrap(soft_wrap, window, cx);
                             s.set_value(text, window, cx);
                             s.set_cursor_position(cursor, window, cx);
                         });
