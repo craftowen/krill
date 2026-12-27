@@ -8,6 +8,9 @@ use super::{IGNORED_WORKTREE_DIRS, path_from_line};
 
 pub(super) const FAST_POLL_INTERVAL: Duration = Duration::from_millis(400);
 pub(super) const SLOW_POLL_INTERVAL: Duration = Duration::from_secs(3);
+/// Slow worktree walks exceeding this duration trigger exponential backoff up to `SLOW_POLL_MAX_INTERVAL`.
+pub(super) const SLOW_FS_THRESHOLD: Duration = Duration::from_millis(200);
+pub(super) const SLOW_POLL_MAX_INTERVAL: Duration = Duration::from_secs(60);
 pub(super) const FALLBACK_GRACE_WINDOW: Duration = FAST_POLL_INTERVAL;
 pub(super) const FALLBACK_LOG_COOLDOWN: Duration = Duration::from_secs(60);
 pub(super) const STAT_ENTRY_BUDGET: usize = 1024;
@@ -99,6 +102,7 @@ pub(super) struct StatPoller {
     prev_fast: u64,
     prev_slow: u64,
     last_slow: Instant,
+    slow_interval: Duration,
     pub(super) last_slow_fsevents_seq: u64,
     pub(super) pending_fallback: Option<PendingFallback>,
     pub(super) last_fallback_log: Option<Instant>,
@@ -140,19 +144,47 @@ impl StatPoller {
         // Hash fixed git metadata before the worktree walk so large worktrees cannot starve
         // metadata detection out of the entry budget.
         let prev_fast = fast_fingerprint(&metadata, &mut head_cache, &mut counts);
+        let scan_started = Instant::now();
         let prev_slow = scan_worktree(&repo, &mut counts);
-        Self {
+        let mut poller = Self {
             repo,
             metadata,
             head_cache,
             prev_fast,
             prev_slow,
             last_slow: now,
+            slow_interval: SLOW_POLL_INTERVAL,
             last_slow_fsevents_seq,
             pending_fallback: None,
             last_fallback_log: None,
             fsevents_seq,
             fallback_hits,
+        };
+        poller.adjust_slow_interval(scan_started.elapsed());
+        poller
+    }
+
+    #[cfg(test)]
+    pub(super) fn slow_interval(&self) -> Duration {
+        self.slow_interval
+    }
+
+    pub(super) fn adjust_slow_interval(&mut self, scan_elapsed: Duration) {
+        if scan_elapsed >= SLOW_FS_THRESHOLD {
+            let next = self
+                .slow_interval
+                .saturating_mul(2)
+                .min(SLOW_POLL_MAX_INTERVAL);
+            if next != self.slow_interval {
+                tracing::debug!(
+                    elapsed_ms = u64::try_from(scan_elapsed.as_millis()).unwrap_or(u64::MAX),
+                    next_interval_ms = u64::try_from(next.as_millis()).unwrap_or(u64::MAX),
+                    "git watch slow poller backing off on slow filesystem"
+                );
+                self.slow_interval = next;
+            }
+        } else if self.slow_interval > SLOW_POLL_INTERVAL {
+            self.slow_interval = (self.slow_interval / 2).max(SLOW_POLL_INTERVAL);
         }
     }
 
@@ -187,12 +219,14 @@ impl StatPoller {
             self.prev_fast = next_fast;
         }
 
-        let slow = if now.saturating_duration_since(self.last_slow) >= SLOW_POLL_INTERVAL {
+        let slow = if now.saturating_duration_since(self.last_slow) >= self.slow_interval {
             self.last_slow = now;
             // Read the FSEvents watermark BEFORE scanning the worktree so mid-scan FSEvents
             // are never consumed by an earlier snapshot of a visited file.
             let seq_before = self.fsevents_seq.load(Ordering::Acquire);
+            let scan_started = Instant::now();
             let next_slow = scan_worktree(&self.repo, &mut counts);
+            self.adjust_slow_interval(scan_started.elapsed());
             let seq_after = self.fsevents_seq.load(Ordering::Acquire);
             if next_slow == self.prev_slow {
                 self.last_slow_fsevents_seq = seq_before;
@@ -251,6 +285,14 @@ impl StatPoller {
             );
         }
     }
+}
+
+/// Fixed-cost git metadata fingerprint (HEAD, index, packed-refs, branch loose ref, etc.)
+/// used both by the fast stat poller and by `Hub::cached_if_clean`.
+pub(super) fn fast_metadata_stamp(metadata: &[PathBuf]) -> u64 {
+    let mut head_cache = HeadRefCache::default();
+    let mut counts = StatCounts::default();
+    fast_fingerprint(metadata, &mut head_cache, &mut counts)
 }
 
 fn fast_fingerprint(
@@ -363,4 +405,58 @@ fn hash_entry(path: &Path, meta: &fs::Metadata) -> u64 {
     h ^= h >> 27;
     h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
     h ^ (h >> 31)
+}
+
+#[cfg(test)]
+mod backoff_tests {
+    use super::*;
+
+    #[test]
+    fn slow_fs_walk_backs_off_exponentially_and_recovers_when_fast() {
+        let dir =
+            std::env::temp_dir().join(format!("krill-stat-poll-backoff-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let t0 = Instant::now();
+        let mut poller = StatPoller::new_with_worktree(
+            dir.clone(),
+            Vec::new(),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            t0,
+            |_, _| 1,
+        );
+        assert_eq!(poller.slow_interval(), SLOW_POLL_INTERVAL);
+
+        // Simulate a slow worktree walk (> 200ms) -> backs off 3s -> 6s -> 12s ... capped at 60s.
+        poller.adjust_slow_interval(SLOW_FS_THRESHOLD);
+        assert_eq!(poller.slow_interval(), SLOW_POLL_INTERVAL * 2);
+
+        // Intermediate 3s tick must be skipped while backed off to 6s.
+        let skipped = poller.step_with_worktree(t0 + SLOW_POLL_INTERVAL, |_, _| 1);
+        assert_eq!(skipped.slow, SlowOutcome::Skipped);
+
+        // At 6s, slow scan runs (fast this time) and smoothly steps back down toward 3s.
+        let ran = poller.step_with_worktree(t0 + SLOW_POLL_INTERVAL * 2, |_, _| 1);
+        assert_eq!(ran.slow, SlowOutcome::Unchanged);
+        assert_eq!(poller.slow_interval(), SLOW_POLL_INTERVAL);
+
+        // Repeated slow walks cap at SLOW_POLL_MAX_INTERVAL (60s).
+        for _ in 0..8 {
+            poller.adjust_slow_interval(SLOW_FS_THRESHOLD + Duration::from_millis(50));
+        }
+        assert_eq!(poller.slow_interval(), SLOW_POLL_MAX_INTERVAL);
+
+        // Real elapsed walk exceeding 200ms automatically triggers backoff in step_with_worktree.
+        let t_next = t0 + SLOW_POLL_INTERVAL * 2 + SLOW_POLL_MAX_INTERVAL;
+        poller.slow_interval = SLOW_POLL_INTERVAL;
+        let slow_step = poller.step_with_worktree(t_next, |_, _| {
+            std::thread::sleep(SLOW_FS_THRESHOLD + Duration::from_millis(15));
+            1
+        });
+        assert_eq!(slow_step.slow, SlowOutcome::Unchanged);
+        assert_eq!(poller.slow_interval(), SLOW_POLL_INTERVAL * 2);
+
+        fs::remove_dir_all(&dir).ok();
+    }
 }

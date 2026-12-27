@@ -43,6 +43,78 @@ pub(crate) fn query_with_branch(
     submit(q, repo, cancel, |result| result)
 }
 
+/// [`query`]와 같되, 워커에서 `git status` 직전의 메타데이터 지문과 현재 브랜치를 sidecar에 함께 기록한다.
+/// `Watch` 잠금 밖에서 메타 지문을 계산하고, `Hub::cached_if_clean`가 clean 재사용 여부를 판정하는 데 쓴다.
+pub(crate) fn query_with_watch_meta(
+    q: &GitQueue,
+    repo: PathBuf,
+    metadata: Vec<PathBuf>,
+    cancel: Arc<AtomicBool>,
+    sidecar: Arc<std::sync::Mutex<Option<(String, u64)>>>,
+) -> Receiver<Result<Changes, String>> {
+    let (tx, rx) = mpsc::channel();
+    q.enqueue(
+        repo,
+        0,
+        Box::new(move |program, repo| {
+            let result = if cancel.load(Ordering::Acquire) {
+                Err("git query cancelled".to_owned())
+            } else {
+                let meta_stamp = super::watch::fast_metadata_stamp(&metadata);
+                run(program, repo, &cancel).map(|(changes, branch)| {
+                    *crate::session::lock(&sidecar) = Some((branch, meta_stamp));
+                    changes
+                })
+            };
+            tx.send(result).ok();
+        }),
+    );
+    rx
+}
+
+pub(crate) type QueryBranchOutcome = (PathBuf, Result<(Changes, String), String>);
+
+/// 완료된 `(repo, Result<(Changes, String), String>)`를 공유 `mpsc::Sender`로 완료 순서대로 보낸다.
+/// 큐 거부·패닉 때도 `Drop` 가드가 반드시 오류를 보내므로 호출자의 `inflight` 집합이 누수되지 않는다.
+pub(crate) fn query_with_branch_into(
+    q: &GitQueue,
+    repo: PathBuf,
+    cancel: Arc<AtomicBool>,
+    done: mpsc::Sender<QueryBranchOutcome>,
+) {
+    struct NotifyOnDrop {
+        repo: Option<PathBuf>,
+        done: mpsc::Sender<QueryBranchOutcome>,
+    }
+    impl Drop for NotifyOnDrop {
+        fn drop(&mut self) {
+            if let Some(repo) = self.repo.take() {
+                self.done
+                    .send((repo, Err("git queue rejected job".to_owned())))
+                    .ok();
+            }
+        }
+    }
+    let mut guard = NotifyOnDrop {
+        repo: Some(repo.clone()),
+        done,
+    };
+    q.enqueue(
+        repo,
+        0,
+        Box::new(move |program, repo| {
+            let result = if cancel.load(Ordering::Acquire) {
+                Err("git query cancelled".to_owned())
+            } else {
+                run(program, repo, &cancel)
+            };
+            if let Some(owned_repo) = guard.repo.take() {
+                guard.done.send((owned_repo, result)).ok();
+            }
+        }),
+    );
+}
+
 fn submit<T: Send + 'static>(
     q: &GitQueue,
     repo: PathBuf,

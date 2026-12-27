@@ -2,7 +2,7 @@
 
 use krill_proto::os::ffi::{OsStrExt as _, OsStringExt as _};
 use krill_proto::os::net::UnixStream;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -19,34 +19,65 @@ use krill_proto::screen::Msg as _;
 
 use crate::hosts::{HostId, HostTarget};
 
-use super::{IdentifiedSnapshot, Meta, PolledSnapshot, Session, Snapshot, Source, Tree};
+use super::{
+    IdentifiedSnapshot, Meta, PolledSnapshot, RepoLoadState, Session, Snapshot, Source, Tree,
+};
 
-/// krilld `git::watch::Hub`의 최대 감시 슬롯 수(8)를 넘기지 않는다.
-const MAX_WATCHES: usize = 8;
+/// 한 번의 `GitWatch` 파이프라인 배치에 실을 최대 활성 감시 수.
+/// 워크트리가 이를 넘으면 활성 세션 워크트리를 우선하고 나머지를 라운드로빈 페이징한다.
+const MAX_WATCHES: usize = 16;
+/// 단일 느린 워크트리가 타임아웃·실패했을 때 재시도 전까지 건너뛰는 백오프.
+const SLOW_WATCH_BACKOFF: Duration = Duration::from_secs(10);
+/// `Unchanged { pending: true }`가 이 시간 이상 이어지면 `RepoLoadState::Loading`으로 표시한다.
+const LOADING_STATE_DELAY: Duration = Duration::from_millis(500);
+/// 배치 내 단일 `GitWatch` 응답 대기 상한(전체 배치 시한보다 짧아 남은 정상 저장소를 같은 주기에 이어 폴링한다).
+const PER_WATCH_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct WatchState {
     generation: u64,
     dirty: Option<usize>,
+    load_state: RepoLoadState,
+    backoff_until: Option<Instant>,
+    pending_since: Option<Instant>,
 }
 
-/// 워크트리별 `GitWatch` 세대·미커밋 파일 수 캐시(N19).
+/// 워크트리별 `GitWatch` 세대·미커밋 파일 수·로드 상태 캐시(N19).
 /// `FSEvents` 변화가 없으면 krilld가 `Unchanged`를 즉시 돌려줘 10초 주기 `git status` 폴링 없이 결과를 재사용한다.
+/// 한 워크트리가 느리거나 실패해도 다른 정상 워크트리의 세대·`dirty`를 지우지 않는다.
 #[derive(Default)]
 pub(super) struct WatchCache {
     entries: BTreeMap<PathBuf, WatchState>,
+    repo_states: BTreeMap<PathBuf, RepoLoadState>,
+    /// 데몬에 `visible=true`로 등록해 둔 워크트리 집합(페이징·제거 시 정리 대상 추적).
+    active_watches: BTreeSet<PathBuf>,
+    /// `MAX_WATCHES`를 초과한 워크트리 목록을 라운드로빈으로 순회하는 커서.
+    page_cursor: usize,
+}
+
+struct PartialBatchOutcome {
+    replies: Vec<GitWatchReply>,
+    error: Option<io::Error>,
+}
+
+struct WatchPlan {
+    removed: Vec<PathBuf>,
+    healthy: Vec<PathBuf>,
+    probation: Vec<PathBuf>,
 }
 
 impl WatchCache {
     fn matches_trees(&self, trees: &BTreeMap<PathBuf, Vec<PathBuf>>) -> bool {
-        let mut count = 0usize;
-        for tree in trees.values().flatten().take(MAX_WATCHES) {
-            if !self.entries.contains_key(tree) {
-                return false;
-            }
-            count += 1;
+        let mut unique = BTreeSet::new();
+        for tree in trees.values().flatten() {
+            unique.insert(tree);
         }
-        count == self.entries.len()
+        if unique.len() > MAX_WATCHES {
+            // More worktrees than one batch window: let rotation advance on the next poll.
+            return false;
+        }
+        unique.len() == self.entries.len()
+            && unique.iter().all(|tree| self.entries.contains_key(*tree))
     }
 
     fn cached_dirty(&self) -> BTreeMap<PathBuf, usize> {
@@ -56,26 +87,210 @@ impl WatchCache {
             .collect()
     }
 
+    fn repo_load_states(&self) -> BTreeMap<PathBuf, RepoLoadState> {
+        self.repo_states.clone()
+    }
+
+    fn recompute_repo_states(&mut self, trees: &BTreeMap<PathBuf, Vec<PathBuf>>) {
+        self.repo_states.clear();
+        for (repo, worktrees) in trees {
+            let mut state = RepoLoadState::Ready;
+            for wt in worktrees {
+                match self.entries.get(wt).map(|e| &e.load_state) {
+                    Some(RepoLoadState::TimedOut(msg)) => {
+                        state = RepoLoadState::TimedOut(msg.clone());
+                        break;
+                    }
+                    Some(RepoLoadState::Loading) => {
+                        state = RepoLoadState::Loading;
+                    }
+                    _ => {}
+                }
+            }
+            if state != RepoLoadState::Ready {
+                self.repo_states.insert(repo.clone(), state);
+            }
+        }
+    }
+
+    /// 현재 스냅샷의 전체 워크트리에서 제거 대상·정상 배치·타임아웃 복구 프로브(probation) 배치를 분리한다.
+    /// `priority`에 포함된(활성 세션 보유) 워크트리를 먼저 채우고, 남은 슬롯은 `page_cursor`로 라운드로빈 순회한다.
+    fn plan_poll(
+        &mut self,
+        trees: &BTreeMap<PathBuf, Vec<PathBuf>>,
+        priority: &BTreeSet<PathBuf>,
+        now: Instant,
+    ) -> WatchPlan {
+        let mut all: Vec<PathBuf> = Vec::new();
+        let mut all_set: BTreeSet<PathBuf> = BTreeSet::new();
+        for tree in trees.values().flatten() {
+            if all_set.insert(tree.clone()) {
+                all.push(tree.clone());
+            }
+        }
+
+        // 스냅샷에서 실제로 사라진 워크트리만 항목과 데몬 감시에서 제거한다(페이징으로 밀린 항목은 dirty 유지).
+        let mut removed: Vec<PathBuf> = self
+            .entries
+            .keys()
+            .filter(|k| !all_set.contains(*k))
+            .cloned()
+            .collect();
+        for old in &removed {
+            self.entries.remove(old);
+            self.active_watches.remove(old);
+        }
+
+        let mut eligible_priority: Vec<PathBuf> = Vec::new();
+        let mut eligible_rest: Vec<PathBuf> = Vec::new();
+        for tree in &all {
+            let state = self.entries.entry(tree.clone()).or_default();
+            if state.backoff_until.is_some_and(|until| now < until) {
+                continue;
+            }
+            if priority.contains(tree) {
+                eligible_priority.push(tree.clone());
+            } else {
+                eligible_rest.push(tree.clone());
+            }
+        }
+
+        let mut selected: Vec<PathBuf> = Vec::with_capacity(MAX_WATCHES);
+        for tree in eligible_priority {
+            if selected.len() >= MAX_WATCHES {
+                break;
+            }
+            selected.push(tree);
+        }
+        let rest_slots = MAX_WATCHES.saturating_sub(selected.len());
+        if rest_slots > 0 && !eligible_rest.is_empty() {
+            if eligible_rest.len() <= rest_slots {
+                selected.extend(eligible_rest);
+            } else {
+                let start = self.page_cursor % eligible_rest.len();
+                for offset in 0..rest_slots {
+                    let idx = (start + offset) % eligible_rest.len();
+                    selected.push(eligible_rest[idx].clone());
+                }
+                self.page_cursor = (start + rest_slots) % eligible_rest.len();
+            }
+        }
+
+        // 데몬 활성 슬롯 상한을 넘지 않게 회전 아웃된 유휴 감시만 정리한다(캐시된 dirty는 그대로 보존).
+        let selected_set: BTreeSet<&PathBuf> = selected.iter().collect();
+        let new_count = selected
+            .iter()
+            .filter(|t| !self.active_watches.contains(*t))
+            .count();
+        let overflow = self
+            .active_watches
+            .len()
+            .saturating_add(new_count)
+            .saturating_sub(MAX_WATCHES);
+        if overflow > 0 {
+            let evict: Vec<PathBuf> = self
+                .active_watches
+                .iter()
+                .filter(|t| !selected_set.contains(t))
+                .take(overflow)
+                .cloned()
+                .collect();
+            for old in evict {
+                self.active_watches.remove(&old);
+                if !removed.contains(&old) {
+                    removed.push(old);
+                }
+            }
+        }
+
+        let mut healthy = Vec::new();
+        let mut probation = Vec::new();
+        for tree in selected {
+            let is_probation = self
+                .entries
+                .get(&tree)
+                .is_some_and(|s| matches!(s.load_state, RepoLoadState::TimedOut(_)));
+            if is_probation {
+                probation.push(tree);
+            } else {
+                healthy.push(tree);
+            }
+        }
+
+        WatchPlan {
+            removed,
+            healthy,
+            probation,
+        }
+    }
+
+    fn build_requests(&mut self, removed: &[PathBuf], polled: &[PathBuf]) -> Vec<GitWatchRequest> {
+        let mut requests = Vec::with_capacity(removed.len() + polled.len());
+        for old in removed {
+            requests.push(GitWatchRequest {
+                repo: old.as_os_str().as_bytes().to_vec(),
+                visible: false,
+                since: 0,
+                force: false,
+            });
+        }
+        for tree in polled {
+            let state = self.entries.entry(tree.clone()).or_default();
+            requests.push(GitWatchRequest {
+                repo: tree.as_os_str().as_bytes().to_vec(),
+                visible: true,
+                since: state.generation,
+                force: false,
+            });
+        }
+        requests
+    }
+
+    /// 부분 응답을 먼저 모두 반영하고, 타임아웃 시 문제가 된 단일 워크트리만 백오프·`TimedOut` 처리하며
+    /// 아직 응답을 못 받은 나머지 정상 워크트리 목록을 돌려준다.
+    fn apply_partial_batch(
+        &mut self,
+        removed_count: usize,
+        polled: &[PathBuf],
+        outcome: PartialBatchOutcome,
+        now: Instant,
+    ) -> (Vec<PathBuf>, Option<io::Error>) {
+        let answered = outcome.replies.len().saturating_sub(removed_count);
+        for (tree, reply) in polled
+            .iter()
+            .zip(outcome.replies.into_iter().skip(removed_count))
+        {
+            self.active_watches.insert(tree.clone());
+            let state = self.entries.entry(tree.clone()).or_default();
+            apply_watch_reply(state, reply, now);
+        }
+        let Some(error) = outcome.error else {
+            return (Vec::new(), None);
+        };
+        if is_timeout_error(&error) {
+            if let Some(culprit) = polled.get(answered) {
+                let state = self.entries.entry(culprit.clone()).or_default();
+                state.load_state = RepoLoadState::TimedOut(error.to_string());
+                state.backoff_until = Some(now + SLOW_WATCH_BACKOFF);
+                state.pending_since = None;
+            }
+            let remaining = polled
+                .get(answered.saturating_add(1)..)
+                .map_or_else(Vec::new, <[PathBuf]>::to_vec);
+            return (remaining, Some(error));
+        }
+        (Vec::new(), Some(error))
+    }
+
     #[cfg(all(test, unix))]
     pub(super) fn poll(
         &mut self,
         trees: &BTreeMap<PathBuf, Vec<PathBuf>>,
         mut call: impl FnMut(GitWatchRequest) -> io::Result<GitWatchReply>,
     ) -> BTreeMap<PathBuf, usize> {
-        let current: Vec<PathBuf> = trees
-            .values()
-            .flatten()
-            .take(MAX_WATCHES)
-            .cloned()
-            .collect();
-        let removed: Vec<PathBuf> = self
-            .entries
-            .keys()
-            .filter(|k| !current.contains(k))
-            .cloned()
-            .collect();
-        for old in removed {
-            self.entries.remove(&old);
+        let now = Instant::now();
+        let plan = self.plan_poll(trees, &BTreeSet::new(), now);
+        for old in &plan.removed {
             call(GitWatchRequest {
                 repo: old.as_os_str().as_bytes().to_vec(),
                 visible: false,
@@ -84,7 +299,7 @@ impl WatchCache {
             })
             .ok();
         }
-        for tree in current {
+        for tree in plan.healthy.into_iter().chain(plan.probation) {
             let state = self.entries.entry(tree.clone()).or_default();
             let req = GitWatchRequest {
                 repo: tree.as_os_str().as_bytes().to_vec(),
@@ -93,64 +308,49 @@ impl WatchCache {
                 force: false,
             };
             match call(req) {
-                Ok(reply) => apply_watch_reply(state, reply),
+                Ok(reply) => {
+                    self.active_watches.insert(tree);
+                    apply_watch_reply(state, reply, now);
+                }
+                Err(err) if is_timeout_error(&err) => {
+                    state.load_state = RepoLoadState::TimedOut(err.to_string());
+                    state.backoff_until = Some(now + SLOW_WATCH_BACKOFF);
+                    state.pending_since = None;
+                }
                 Err(_) => break,
             }
         }
+        self.recompute_repo_states(trees);
         self.cached_dirty()
     }
 
     /// 모든 제거·감시 `GitWatchRequest`를 한 배치로 묶어 단일 파이프라인 왕복으로 처리한다.
+    #[cfg(all(test, unix))]
     pub(super) fn poll_batch(
         &mut self,
         trees: &BTreeMap<PathBuf, Vec<PathBuf>>,
         call_batch: impl FnOnce(&[GitWatchRequest]) -> io::Result<Vec<GitWatchReply>>,
     ) -> io::Result<BTreeMap<PathBuf, usize>> {
-        let current: Vec<PathBuf> = trees
-            .values()
-            .flatten()
-            .take(MAX_WATCHES)
-            .cloned()
-            .collect();
-        let removed: Vec<PathBuf> = self
-            .entries
-            .keys()
-            .filter(|k| !current.contains(k))
-            .cloned()
-            .collect();
-        let removed_count = removed.len();
-        let mut requests = Vec::with_capacity(removed_count + current.len());
-        for old in removed {
-            self.entries.remove(&old);
-            requests.push(GitWatchRequest {
-                repo: old.as_os_str().as_bytes().to_vec(),
-                visible: false,
-                since: 0,
-                force: false,
-            });
-        }
-        for tree in &current {
-            let state = self.entries.entry(tree.clone()).or_default();
-            requests.push(GitWatchRequest {
-                repo: tree.as_os_str().as_bytes().to_vec(),
-                visible: true,
-                since: state.generation,
-                force: false,
-            });
-        }
+        let now = Instant::now();
+        let plan = self.plan_poll(trees, &BTreeSet::new(), now);
+        let polled: Vec<PathBuf> = plan.healthy.into_iter().chain(plan.probation).collect();
+        let requests = self.build_requests(&plan.removed, &polled);
         if !requests.is_empty() {
             let replies = call_batch(&requests)?;
             if replies.len() != requests.len() {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            for (tree, reply) in current
-                .into_iter()
-                .zip(replies.into_iter().skip(removed_count))
-            {
-                let state = self.entries.entry(tree).or_default();
-                apply_watch_reply(state, reply);
-            }
+            let _ = self.apply_partial_batch(
+                plan.removed.len(),
+                &polled,
+                PartialBatchOutcome {
+                    replies,
+                    error: None,
+                },
+                now,
+            );
         }
+        self.recompute_repo_states(trees);
         Ok(self.cached_dirty())
     }
 
@@ -160,6 +360,8 @@ impl WatchCache {
         mut call: impl FnMut(GitWatchRequest) -> io::Result<GitWatchReply>,
     ) {
         let prev = std::mem::take(&mut self.entries);
+        self.repo_states.clear();
+        self.active_watches.clear();
         for tree in prev.into_keys() {
             call(GitWatchRequest {
                 repo: tree.as_os_str().as_bytes().to_vec(),
@@ -176,6 +378,8 @@ impl WatchCache {
         call_batch: impl FnOnce(&[GitWatchRequest]) -> io::Result<Vec<GitWatchReply>>,
     ) -> io::Result<()> {
         let prev = std::mem::take(&mut self.entries);
+        self.repo_states.clear();
+        self.active_watches.clear();
         if prev.is_empty() {
             return Ok(());
         }
@@ -193,7 +397,14 @@ impl WatchCache {
     }
 }
 
-fn apply_watch_reply(state: &mut WatchState, reply: GitWatchReply) {
+fn is_timeout_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
+}
+
+fn apply_watch_reply(state: &mut WatchState, reply: GitWatchReply, now: Instant) {
     match reply {
         GitWatchReply::Changed {
             generation,
@@ -201,15 +412,140 @@ fn apply_watch_reply(state: &mut WatchState, reply: GitWatchReply) {
         } => {
             state.generation = generation;
             state.dirty = Some(changes.files.len());
+            state.load_state = RepoLoadState::Ready;
+            state.backoff_until = None;
+            state.pending_since = None;
         }
-        GitWatchReply::Unchanged { .. } => {}
-        GitWatchReply::Failed { generation, .. } => {
+        GitWatchReply::Unchanged { pending } => {
+            state.backoff_until = None;
+            if pending && state.dirty.is_none() {
+                let since = *state.pending_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= LOADING_STATE_DELAY {
+                    state.load_state = RepoLoadState::Loading;
+                } else {
+                    state.load_state = RepoLoadState::Ready;
+                }
+            } else {
+                state.pending_since = None;
+                state.load_state = RepoLoadState::Ready;
+            }
+        }
+        GitWatchReply::Failed { generation, error } => {
             state.generation = generation;
             state.dirty = None;
+            state.pending_since = None;
+            state.load_state = RepoLoadState::TimedOut(error);
+            state.backoff_until = Some(now + SLOW_WATCH_BACKOFF);
         }
         GitWatchReply::Hidden => {
             state.dirty = None;
+            state.pending_since = None;
+            state.load_state = RepoLoadState::Ready;
         }
+    }
+}
+
+/// 여러 `GitWatchRequest` 프레임을 한 버퍼에 인코딩해 단일 `write_all`로 파이프라이닝한다.
+/// 중간에 타임아웃·오류가 나더라도 그 전까지 도착한 정상 응답을 버리지 않고 돌려준다.
+fn watch_exchange_batch_partial_io<S: io::Read + io::Write>(
+    stream: &mut S,
+    reqs: &[GitWatchRequest],
+    mut set_read_timeout: impl FnMut(&mut S, Duration) -> io::Result<()>,
+    deadline: Option<Instant>,
+    per_reply_timeout: Option<Duration>,
+) -> PartialBatchOutcome {
+    if reqs.is_empty() {
+        return PartialBatchOutcome {
+            replies: Vec::new(),
+            error: None,
+        };
+    }
+    let mut batch = Vec::with_capacity(reqs.len().saturating_mul(64));
+    for req in reqs {
+        match Request::GitWatch(req.clone()).encode() {
+            Ok(frame) => batch.extend_from_slice(&frame),
+            Err(err) => {
+                return PartialBatchOutcome {
+                    replies: Vec::new(),
+                    error: Some(err.into()),
+                };
+            }
+        }
+    }
+    if let Err(err) = stream.write_all(&batch) {
+        return PartialBatchOutcome {
+            replies: Vec::new(),
+            error: Some(err),
+        };
+    }
+    let mut replies = Vec::with_capacity(reqs.len());
+    for _ in 0..reqs.len() {
+        let mut timeout = deadline.map(|limit| limit.saturating_duration_since(Instant::now()));
+        if let Some(cap) = per_reply_timeout {
+            timeout = Some(timeout.map_or(cap, |rem| rem.min(cap)));
+        }
+        if let Some(remaining) = timeout {
+            if remaining.is_zero() {
+                return PartialBatchOutcome {
+                    replies,
+                    error: Some(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "git watch batch deadline exceeded",
+                    )),
+                };
+            }
+            if let Err(err) = set_read_timeout(stream, remaining) {
+                return PartialBatchOutcome {
+                    replies,
+                    error: Some(err),
+                };
+            }
+        }
+        let frame = match krill_proto::ipc::read_frame(stream) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => {
+                return PartialBatchOutcome {
+                    replies,
+                    error: Some(io::ErrorKind::UnexpectedEof.into()),
+                };
+            }
+            Err(err) => {
+                let err = if err.kind() == io::ErrorKind::WouldBlock {
+                    io::Error::from(io::ErrorKind::TimedOut)
+                } else {
+                    err
+                };
+                return PartialBatchOutcome {
+                    replies,
+                    error: Some(err),
+                };
+            }
+        };
+        let (kind, bytes) = frame;
+        let reply = match Reply::decode(kind, &bytes).map_err(io::Error::other) {
+            Ok(Reply::GitWatch(reply)) => reply,
+            Ok(Reply::Failed(f)) => GitWatchReply::Failed {
+                generation: 0,
+                error: f.to_string(),
+            },
+            Ok(_) => {
+                return PartialBatchOutcome {
+                    replies,
+                    error: Some(io::ErrorKind::InvalidData.into()),
+                };
+            }
+            Err(err) => {
+                return PartialBatchOutcome {
+                    replies,
+                    error: Some(err),
+                };
+            }
+        };
+        replies.push(reply);
+    }
+    PartialBatchOutcome {
+        replies,
+        error: None,
     }
 }
 
@@ -218,42 +554,14 @@ fn apply_watch_reply(state: &mut WatchState, reply: GitWatchReply) {
 fn watch_exchange_batch_io<S: io::Read + io::Write>(
     stream: &mut S,
     reqs: &[GitWatchRequest],
-    mut set_read_timeout: impl FnMut(&mut S, Duration) -> io::Result<()>,
+    set_read_timeout: impl FnMut(&mut S, Duration) -> io::Result<()>,
     deadline: Option<Instant>,
 ) -> io::Result<Vec<GitWatchReply>> {
-    if reqs.is_empty() {
-        return Ok(Vec::new());
+    let outcome = watch_exchange_batch_partial_io(stream, reqs, set_read_timeout, deadline, None);
+    match outcome.error {
+        Some(err) => Err(err),
+        None => Ok(outcome.replies),
     }
-    let mut batch = Vec::with_capacity(reqs.len().saturating_mul(64));
-    for req in reqs {
-        batch.extend_from_slice(&Request::GitWatch(req.clone()).encode()?);
-    }
-    stream.write_all(&batch)?;
-    let mut replies = Vec::with_capacity(reqs.len());
-    for _ in 0..reqs.len() {
-        if let Some(limit) = deadline {
-            let remaining = limit.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "git watch batch deadline exceeded",
-                ));
-            }
-            set_read_timeout(stream, remaining)?;
-        }
-        let (kind, bytes) =
-            krill_proto::ipc::read_frame(stream)?.ok_or(io::ErrorKind::UnexpectedEof)?;
-        let reply = match Reply::decode(kind, &bytes).map_err(io::Error::other)? {
-            Reply::GitWatch(reply) => reply,
-            Reply::Failed(f) => GitWatchReply::Failed {
-                generation: 0,
-                error: f.to_string(),
-            },
-            _ => return Err(io::ErrorKind::InvalidData.into()),
-        };
-        replies.push(reply);
-    }
-    Ok(replies)
 }
 
 fn watch_exchange_batch(
@@ -262,6 +570,21 @@ fn watch_exchange_batch(
     deadline: Option<Instant>,
 ) -> io::Result<Vec<GitWatchReply>> {
     watch_exchange_batch_io(stream, reqs, |s, d| s.set_read_timeout(Some(d)), deadline)
+}
+
+fn watch_exchange_batch_partial(
+    stream: &mut UnixStream,
+    reqs: &[GitWatchRequest],
+    deadline: Option<Instant>,
+    per_reply_timeout: Option<Duration>,
+) -> PartialBatchOutcome {
+    watch_exchange_batch_partial_io(
+        stream,
+        reqs,
+        |s, d| s.set_read_timeout(Some(d)),
+        deadline,
+        per_reply_timeout,
+    )
 }
 
 struct Conn {
@@ -484,6 +807,8 @@ pub(super) struct Socket {
 struct Shared {
     target: HostTarget,
     conn: Mutex<Option<Conn>>,
+    /// 타임아웃 이력이 있는 느린 저장소(probation)를 메인 IPC 스트림(`conn`)과 격리해 프로브하는 보조 연결.
+    watch_conn: Mutex<Option<Conn>>,
     watches: Mutex<WatchCache>,
     branches: Mutex<BTreeMap<PathBuf, String>>,
     external: Mutex<ExternalCache>,
@@ -509,6 +834,7 @@ impl Socket {
                 target,
                 snapshot,
                 conn: Mutex::new(None),
+                watch_conn: Mutex::new(None),
                 watches: Mutex::new(WatchCache::default()),
                 branches: Mutex::new(BTreeMap::new()),
                 external: Mutex::new(ExternalCache::default()),
@@ -624,13 +950,102 @@ impl Shared {
         res.map(|value| (value, identity, epoch))
     }
 
+    /// `GitWatch` 전용 연결 실행기. `slot`은 정상 배치의 경우 `self.conn`,
+    /// 타임아웃 이력이 있는 probation 프로브의 경우 `self.watch_conn`을 쓴다.
+    /// 타임아웃으로는 `HostTarget` 연결 상태를 장애로 기록하지 않아 정상 호스트·저장소를 보호한다.
+    fn run_watch_exchange(
+        &self,
+        slot: &Mutex<Option<Conn>>,
+        read: Duration,
+        reqs: &[GitWatchRequest],
+        deadline: Instant,
+        per_reply_timeout: Duration,
+    ) -> io::Result<PartialBatchOutcome> {
+        let mut guard = slot
+            .lock()
+            .map_err(|_| io::Error::other("sidebar watch socket mutex poisoned"))?;
+        if !self.target.is_current() {
+            *guard = None;
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let current_epoch = self.target.transport_epoch();
+        let required = FEAT_CONTROL | FEAT_GIT_WATCH;
+        if guard
+            .as_ref()
+            .is_none_or(|c| c.features & required != required || c.epoch != current_epoch)
+        {
+            *guard = Some(connect(&self.target, required, read)?);
+        }
+        let Some(conn) = guard.as_mut() else {
+            return Err(io::Error::other("sidebar watch socket missing"));
+        };
+        if let Err(e) = conn.stream.set_read_timeout(Some(read)) {
+            *guard = None;
+            return Err(e);
+        }
+        let epoch = conn.epoch;
+        let outcome = watch_exchange_batch_partial(
+            &mut conn.stream,
+            reqs,
+            Some(deadline),
+            Some(per_reply_timeout),
+        );
+        if !self.target.is_current() {
+            *guard = None;
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        match &outcome.error {
+            None => {
+                if self.target.transport_epoch() != epoch {
+                    *guard = None;
+                }
+                self.target.record_outcome_for_epoch(epoch, true, None);
+            }
+            Some(err) if is_timeout_error(err) => {
+                // 타임아웃으로 미수신 프레임이 소켓에 남을 수 있어 해당 슬롯만 닫되,
+                // 호스트 전체 연결 장애(`record_outcome_for_epoch(false)`)로는 전파하지 않는다.
+                *guard = None;
+            }
+            Some(err) => {
+                *guard = None;
+                self.target
+                    .record_outcome_for_epoch(epoch, false, Some(err));
+            }
+        }
+        Ok(outcome)
+    }
+
     /// 워크트리별 미커밋 파일 수(`Request::GitWatch` 재사용).
-    /// 미지원 데몬(`Unsupported`)·단위 저장소 거부(`Failed`)는 캐시/생략으로 내리고,
-    /// 실제 전송 끊김·타임아웃은 오류로 올려 `poll()`이 장애로 기록하게 한다.
+    /// 한 저장소가 타임아웃·실패해도 이미 도착한 정상 저장소 응답과 `WatchCache` 세대를 유지하며,
+    /// 타임아웃된 저장소만 백오프·격리하고 남은 정상 저장소는 이어서 조회한다.
     fn try_dirty(
         &self,
         trees: &BTreeMap<PathBuf, Vec<PathBuf>>,
+        priority: &BTreeSet<PathBuf>,
         skip_remote_poll: bool,
+    ) -> io::Result<BTreeMap<PathBuf, usize>> {
+        let is_local = self.target.allow_local_launch();
+        let batch_timeout = if is_local {
+            LOCAL_GIT_WATCH_DEADLINE
+        } else {
+            REMOTE_GIT_WATCH_DEADLINE
+        };
+        self.try_dirty_with_timeouts(
+            trees,
+            priority,
+            skip_remote_poll,
+            batch_timeout,
+            PER_WATCH_REPLY_TIMEOUT,
+        )
+    }
+
+    fn try_dirty_with_timeouts(
+        &self,
+        trees: &BTreeMap<PathBuf, Vec<PathBuf>>,
+        priority: &BTreeSet<PathBuf>,
+        skip_remote_poll: bool,
+        batch_timeout: Duration,
+        per_reply_timeout: Duration,
     ) -> io::Result<BTreeMap<PathBuf, usize>> {
         let Ok(mut cache) = self.watches.lock() else {
             return Ok(BTreeMap::new());
@@ -665,47 +1080,117 @@ impl Shared {
                 return Ok(cache.cached_dirty());
             }
         }
-        let batch_timeout = if is_local {
-            LOCAL_GIT_WATCH_DEADLINE
-        } else {
-            REMOTE_GIT_WATCH_DEADLINE
-        };
-        let res = self.with_conn(FEAT_CONTROL | FEAT_GIT_WATCH, batch_timeout, |stream| {
-            let deadline = Instant::now() + batch_timeout;
-            let res = cache.poll_batch(trees, |reqs| {
-                watch_exchange_batch(stream, reqs, Some(deadline))
-            });
-            if res.is_err() {
-                for state in cache.entries.values_mut() {
-                    state.generation = 0;
-                }
+
+        let now = Instant::now();
+        let deadline = now + batch_timeout;
+        let plan = cache.plan_poll(trees, priority, now);
+
+        let mut transport_error: Option<io::Error> = None;
+        let mut any_success = false;
+
+        // 1) 정상 저장소 배치: 기존 `self.conn`을 재사용해 단일 UDS·단일 파이프라인 왕복 유지.
+        // 한 저장소가 타임아웃돼도 이미 받은 응답을 보존하고 남은 정상 저장소는 즉시 이어서 조회한다.
+        let mut pending_removed = plan.removed;
+        let mut pending_healthy = plan.healthy;
+        while !pending_removed.is_empty() || !pending_healthy.is_empty() {
+            let remaining_budget = deadline.saturating_duration_since(Instant::now());
+            if remaining_budget.is_zero() {
+                break;
             }
-            res
-        });
-        match res {
-            Ok(out) => {
-                if !is_local && let Ok(mut guard) = self.last_remote_watch.lock() {
-                    *guard = Some(Instant::now());
+            let reqs = cache.build_requests(&pending_removed, &pending_healthy);
+            let removed_count = pending_removed.len();
+            let outcome = match self.run_watch_exchange(
+                &self.conn,
+                remaining_budget,
+                &reqs,
+                deadline,
+                per_reply_timeout,
+            ) {
+                Ok(outcome) => outcome,
+                Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                    cache.recompute_repo_states(trees);
+                    return Ok(cache.cached_dirty());
                 }
-                Ok(out)
+                Err(err) => {
+                    transport_error = Some(err);
+                    break;
+                }
+            };
+            let had_error = outcome.error.is_some();
+            if !outcome.replies.is_empty() || !had_error {
+                any_success = true;
             }
-            Err(error) => {
-                for state in cache.entries.values_mut() {
-                    state.generation = 0;
+            let (rest, err) =
+                cache.apply_partial_batch(removed_count, &pending_healthy, outcome, Instant::now());
+            pending_removed.clear();
+            match err {
+                None => break,
+                Some(err) if is_timeout_error(&err) => {
+                    pending_healthy = rest;
                 }
-                if error.kind() == io::ErrorKind::Unsupported {
-                    Ok(cache.cached_dirty())
-                } else {
-                    Err(error)
+                Some(err) => {
+                    transport_error = Some(err);
+                    break;
                 }
             }
         }
+
+        // 2) 타임아웃 이력이 있는 probation 저장소: 전용 `self.watch_conn`으로 격리해 개별 프로브하므로
+        // 다시 타임아웃돼도 메인 `self.conn` 스트림을 절대 끊지 않는다.
+        if transport_error.is_none() {
+            for tree in plan.probation {
+                let remaining_budget = deadline.saturating_duration_since(Instant::now());
+                if remaining_budget.is_zero() {
+                    break;
+                }
+                let slice = [tree];
+                let reqs = cache.build_requests(&[], &slice);
+                match self.run_watch_exchange(
+                    &self.watch_conn,
+                    remaining_budget.min(per_reply_timeout),
+                    &reqs,
+                    deadline,
+                    per_reply_timeout,
+                ) {
+                    Ok(outcome) => {
+                        if outcome.error.is_none() {
+                            any_success = true;
+                        }
+                        let _ = cache.apply_partial_batch(0, &slice, outcome, Instant::now());
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Unsupported => break,
+                    Err(_) => {}
+                }
+            }
+        }
+
+        cache.recompute_repo_states(trees);
+        if any_success
+            && !is_local
+            && let Ok(mut guard) = self.last_remote_watch.lock()
+        {
+            *guard = Some(Instant::now());
+        }
+        if let Some(err) = transport_error
+            && !any_success
+            && !is_timeout_error(&err)
+        {
+            return Err(err);
+        }
+        Ok(cache.cached_dirty())
     }
 
     fn cached_dirty(&self) -> BTreeMap<PathBuf, usize> {
         self.watches
             .lock()
             .map(|cache| cache.cached_dirty())
+            .unwrap_or_default()
+    }
+
+    fn repo_load_states(&self) -> BTreeMap<PathBuf, RepoLoadState> {
+        self.watches
+            .lock()
+            .map(|cache| cache.repo_load_states())
             .unwrap_or_default()
     }
 
@@ -718,6 +1203,11 @@ impl Shared {
     }
 
     fn fetch_identified(&self) -> io::Result<IdentifiedSnapshot> {
+        self.fetch_identified_with_source()
+            .map(|(observed, _)| observed)
+    }
+
+    fn fetch_identified_with_source(&self) -> io::Result<(IdentifiedSnapshot, bool)> {
         if !self.target.is_current() {
             return Err(io::ErrorKind::Interrupted.into());
         }
@@ -730,7 +1220,7 @@ impl Shared {
             && snapshot.epoch == self.target.transport_epoch()
             && snapshot.at.elapsed() < Duration::from_millis(450)
         {
-            return Ok(snapshot.observed.clone());
+            return Ok((snapshot.observed.clone(), false));
         }
         let is_local = self.target.allow_local_launch();
         // 외부 에이전트 상태는 로컬 호스트에서만 TTL 캐시에서 읽는다. 실패해도 krilld 스냅샷은 그대로 돌려준다.
@@ -771,7 +1261,7 @@ impl Shared {
                     closed,
                     target: self.target.clone(),
                 });
-                Ok(snapshot)
+                Ok((snapshot, true))
             }
             Err(error) => {
                 *cached = None;
@@ -787,44 +1277,67 @@ impl Shared {
     ) -> Meta {
         let is_local = self.target.allow_local_launch();
         let known = self.branches.lock().map(|g| g.clone()).unwrap_or_default();
-        trees
-            .values()
-            .flatten()
-            .map(|tree| {
+        let timed_out_repos = self.repo_load_states();
+        let mut out = BTreeMap::new();
+        for (repo, worktrees) in trees {
+            let repo_timed_out =
+                matches!(timed_out_repos.get(repo), Some(RepoLoadState::TimedOut(_)));
+            for tree in worktrees {
                 let meta = Tree {
-                    branch: is_local
+                    branch: (is_local && !repo_timed_out)
                         .then(|| branch(tree))
                         .flatten()
                         .or_else(|| known.get(tree).cloned()),
                     dirty: dirty.get(tree).copied(),
                 };
-                (tree.clone(), meta)
-            })
-            .collect()
+                out.insert(tree.clone(), meta);
+            }
+        }
+        out
     }
 
     fn meta(&self, trees: &BTreeMap<PathBuf, Vec<PathBuf>>) -> Meta {
+        self.meta_prioritized(trees, &BTreeSet::new())
+    }
+
+    fn meta_prioritized(
+        &self,
+        trees: &BTreeMap<PathBuf, Vec<PathBuf>>,
+        priority: &BTreeSet<PathBuf>,
+    ) -> Meta {
         let dirty = self
-            .try_dirty(trees, false)
+            .try_dirty(trees, priority, false)
             .unwrap_or_else(|_| self.cached_dirty());
         self.meta_from_dirty(trees, &dirty)
     }
 
-    fn try_meta(
+    fn try_meta_prioritized(
         &self,
         trees: &BTreeMap<PathBuf, Vec<PathBuf>>,
+        priority: &BTreeSet<PathBuf>,
         fetch_elapsed: Duration,
     ) -> io::Result<Meta> {
         let skip_remote_poll = !self.target.allow_local_launch() && fetch_elapsed >= SLOW_POLL;
-        let dirty = self.try_dirty(trees, skip_remote_poll)?;
+        let dirty = self.try_dirty(trees, priority, skip_remote_poll)?;
         Ok(self.meta_from_dirty(trees, &dirty))
     }
 
     fn poll(&self) -> io::Result<PolledSnapshot> {
         let fetch_started = Instant::now();
-        let observed = self.fetch_identified()?;
+        let (observed, fetched_live) = self.fetch_identified_with_source()?;
         let fetch_elapsed = fetch_started.elapsed();
-        let meta = self.try_meta(&observed.snapshot.trees, fetch_elapsed)?;
+        let priority: BTreeSet<PathBuf> = observed
+            .snapshot
+            .sessions
+            .iter()
+            .filter_map(|s| s.worktree.clone())
+            .collect();
+        let meta =
+            match self.try_meta_prioritized(&observed.snapshot.trees, &priority, fetch_elapsed) {
+                Ok(meta) => meta,
+                Err(err) if !fetched_live && !is_timeout_error(&err) => return Err(err),
+                Err(_) => self.meta_from_dirty(&observed.snapshot.trees, &self.cached_dirty()),
+            };
         Ok(PolledSnapshot { observed, meta })
     }
 
@@ -846,10 +1359,15 @@ impl Shared {
                 .ok();
         }
         cache.entries.clear();
+        cache.repo_states.clear();
+        cache.active_watches.clear();
         if let Ok(mut guard) = self.last_remote_watch.lock() {
             *guard = None;
         }
         *connection = None;
+        if let Ok(mut wconn) = self.watch_conn.lock() {
+            *wconn = None;
+        }
     }
 }
 
@@ -901,6 +1419,18 @@ impl Source for Socket {
 
     fn meta(&self, trees: &BTreeMap<PathBuf, Vec<PathBuf>>) -> Meta {
         self.shared.meta(trees)
+    }
+
+    fn meta_prioritized(
+        &self,
+        trees: &BTreeMap<PathBuf, Vec<PathBuf>>,
+        priority: &BTreeSet<PathBuf>,
+    ) -> Meta {
+        self.shared.meta_prioritized(trees, priority)
+    }
+
+    fn repo_load_states(&self) -> BTreeMap<PathBuf, RepoLoadState> {
+        self.shared.repo_load_states()
     }
 
     fn poll_snapshot(&self) -> super::PollSnapshot {
@@ -2574,5 +3104,340 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn git_watch_timeout_on_one_repo_preserves_observed_snapshot_and_healthy_siblings() {
+        use krill_proto::control::{Info, RepositoryTrees, SidebarData};
+        use krill_proto::git::{ChangedFile, Changes};
+        use krill_proto::ipc::{self as wire, ServerHello};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root =
+            std::env::temp_dir().join(format!("krill-sidebar-watch-iso-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        fs::create_dir_all(&root).unwrap();
+        let sock_path = root.join("daemon.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+
+        let slow_repo = PathBuf::from("/a-slow-repo");
+        let fast_repo = PathBuf::from("/z-fast-repo");
+        let slow_bytes = slow_repo.as_os_str().as_bytes().to_vec();
+        let fast_bytes = fast_repo.as_os_str().as_bytes().to_vec();
+
+        // Mock daemon: serves snapshot (both repos) fast, hangs on `/a-slow-repo` GitWatch,
+        // and replies immediately with 2 dirty files for `/z-fast-repo`.
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let mut conns = Vec::new();
+            while !server_stop.load(Ordering::Acquire) {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let s_stop = Arc::clone(&server_stop);
+                    let slow_b = slow_bytes.clone();
+                    let fast_b = fast_bytes.clone();
+                    conns.push(std::thread::spawn(move || {
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .unwrap();
+                        let hello = ServerHello {
+                            proto_min: wire::PROTO_MIN,
+                            proto_max: wire::PROTO_MAX,
+                            features: wire::FEATURES,
+                            build: "fixture".into(),
+                            instance_id: 1,
+                        };
+                        if stream.write_all(&hello.encode().unwrap()).is_err() {
+                            return;
+                        }
+                        if wire::read_frame(&mut stream).ok().flatten().is_none() {
+                            return;
+                        }
+                        while !s_stop.load(Ordering::Acquire) {
+                            let Ok(Some((kind, body))) = wire::read_frame(&mut stream) else {
+                                break;
+                            };
+                            let Ok(req) = Request::decode(kind, &body) else {
+                                break;
+                            };
+                            match req {
+                                Request::List => {
+                                    if stream
+                                        .write_all(
+                                            &Reply::Sessions(vec![Info {
+                                                session: krill_proto::SessionId(1),
+                                                pid: 100,
+                                                status: None,
+                                            }])
+                                            .encode()
+                                            .unwrap(),
+                                        )
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Request::States => {
+                                    if stream
+                                        .write_all(&Reply::States(vec![]).encode().unwrap())
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Request::Sidebar => {
+                                    if stream
+                                        .write_all(
+                                            &Reply::Sidebar(SidebarData {
+                                                repositories: vec![
+                                                    RepositoryTrees {
+                                                        repo: slow_b.clone(),
+                                                        worktrees: vec![slow_b.clone()],
+                                                    },
+                                                    RepositoryTrees {
+                                                        repo: fast_b.clone(),
+                                                        worktrees: vec![fast_b.clone()],
+                                                    },
+                                                ],
+                                                ..Default::default()
+                                            })
+                                            .encode()
+                                            .unwrap(),
+                                        )
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Request::SessionAccounts => {
+                                    if stream
+                                        .write_all(
+                                            &Reply::SessionAccounts(vec![]).encode().unwrap(),
+                                        )
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Request::GitWatch(w) if w.repo == slow_b && w.visible => {
+                                    // Stall past client per-reply timeout.
+                                    while !s_stop.load(Ordering::Acquire) {
+                                        std::thread::sleep(Duration::from_millis(20));
+                                    }
+                                    break;
+                                }
+                                Request::GitWatch(w) if w.repo == fast_b && w.visible => {
+                                    let reply = if w.since >= 4 {
+                                        GitWatchReply::Unchanged { pending: false }
+                                    } else {
+                                        GitWatchReply::Changed {
+                                            generation: 4,
+                                            changes: Changes {
+                                                files: vec![
+                                                    ChangedFile {
+                                                        path: b"a.rs".to_vec(),
+                                                        old_path: None,
+                                                        status: *b" M",
+                                                        staged: None,
+                                                        unstaged: None,
+                                                    },
+                                                    ChangedFile {
+                                                        path: b"b.rs".to_vec(),
+                                                        old_path: None,
+                                                        status: *b" M",
+                                                        staged: None,
+                                                        unstaged: None,
+                                                    },
+                                                ],
+                                                limited: false,
+                                            },
+                                        }
+                                    };
+                                    if stream
+                                        .write_all(&Reply::GitWatch(reply).encode().unwrap())
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Request::GitWatch(_) => {
+                                    let frame =
+                                        Reply::GitWatch(GitWatchReply::Hidden).encode().unwrap();
+                                    if stream.write_all(&frame).is_err() {
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }));
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            for c in conns {
+                c.join().ok();
+            }
+        });
+
+        let socket = Socket::new(HostTarget::remote("iso-test", sock_path));
+        // Fetch snapshot first, then run try_dirty_with_timeouts with short timeouts so the test is fast.
+        let (observed, fetched_live) = socket.shared.fetch_identified_with_source().unwrap();
+        assert!(fetched_live);
+        assert_eq!(observed.snapshot.trees.len(), 2);
+
+        let dirty = socket
+            .shared
+            .try_dirty_with_timeouts(
+                &observed.snapshot.trees,
+                &BTreeSet::new(),
+                false,
+                Duration::from_millis(400),
+                Duration::from_millis(80),
+            )
+            .expect("single-repo GitWatch timeout must not fail poll");
+        assert_eq!(
+            dirty.get(&fast_repo),
+            Some(&2),
+            "healthy sibling after slow repo must still receive its dirty count"
+        );
+        let states = socket.repo_load_states();
+        assert!(
+            matches!(states.get(&slow_repo), Some(RepoLoadState::TimedOut(_))),
+            "slow repo must be marked TimedOut: {states:?}"
+        );
+        assert!(
+            !states.contains_key(&fast_repo),
+            "healthy sibling must remain Ready: {states:?}"
+        );
+        assert_eq!(
+            socket.shared.watches.lock().unwrap().entries[&fast_repo].generation,
+            4,
+            "healthy sibling WatchCache generation must never be wiped"
+        );
+
+        // Expire slow repo backoff -> probation retry uses isolated `watch_conn`, leaving main `self.conn` intact!
+        socket
+            .shared
+            .watches
+            .lock()
+            .unwrap()
+            .entries
+            .get_mut(&slow_repo)
+            .unwrap()
+            .backoff_until = Instant::now().checked_sub(Duration::from_secs(1));
+        *socket.shared.last_remote_watch.lock().unwrap() = None;
+        assert!(socket.shared.conn.lock().unwrap().is_some());
+        let dirty2 = socket
+            .shared
+            .try_dirty_with_timeouts(
+                &observed.snapshot.trees,
+                &BTreeSet::new(),
+                false,
+                Duration::from_millis(300),
+                Duration::from_millis(60),
+            )
+            .unwrap();
+        assert_eq!(dirty2.get(&fast_repo), Some(&2));
+        assert!(
+            socket.shared.conn.lock().unwrap().is_some(),
+            "probation timeout on slow repo must NOT drop main IPC stream `self.conn`"
+        );
+        assert_eq!(
+            socket.shared.watches.lock().unwrap().entries[&fast_repo].generation,
+            4,
+            "healthy sibling generation remains intact across probation retry timeout"
+        );
+
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+        drop(socket);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn watch_cache_supports_over_eight_worktrees_and_pages_beyond_window() {
+        use krill_proto::git::{ChangedFile, Changes};
+
+        // 20 worktrees across 2 repos (> old MAX_WATCHES=8 and > new MAX_WATCHES=16).
+        let mut trees = BTreeMap::new();
+        let mut all_paths = Vec::new();
+        for r in 0..2 {
+            let repo = PathBuf::from(format!("/repo-{r}"));
+            let mut wts = Vec::new();
+            for i in 0..10 {
+                let wt = PathBuf::from(format!("/repo-{r}/wt-{i:02}"));
+                wts.push(wt.clone());
+                all_paths.push(wt);
+            }
+            trees.insert(repo, wts);
+        }
+        // Mark the last worktree (index 19) as having an active session so it is prioritized on poll 1.
+        let priority = BTreeSet::from([all_paths[19].clone()]);
+        let mut cache = WatchCache::default();
+
+        let run_round = |cache: &mut WatchCache| -> BTreeMap<PathBuf, usize> {
+            let now = Instant::now();
+            let plan = cache.plan_poll(&trees, &priority, now);
+            let polled: Vec<PathBuf> = plan.healthy.into_iter().chain(plan.probation).collect();
+            let reqs = cache.build_requests(&plan.removed, &polled);
+            let mut replies = Vec::with_capacity(reqs.len());
+            for req in &reqs {
+                if req.visible {
+                    replies.push(GitWatchReply::Changed {
+                        generation: 1,
+                        changes: Changes {
+                            files: vec![ChangedFile {
+                                path: b"dirty.rs".to_vec(),
+                                old_path: None,
+                                status: *b" M",
+                                staged: None,
+                                unstaged: None,
+                            }],
+                            limited: false,
+                        },
+                    });
+                } else {
+                    replies.push(GitWatchReply::Hidden);
+                }
+            }
+            let _ = cache.apply_partial_batch(
+                plan.removed.len(),
+                &polled,
+                PartialBatchOutcome {
+                    replies,
+                    error: None,
+                },
+                now,
+            );
+            cache.recompute_repo_states(&trees);
+            cache.cached_dirty()
+        };
+
+        let first = run_round(&mut cache);
+        assert_eq!(first.len(), MAX_WATCHES);
+        assert_eq!(
+            first.get(&all_paths[19]),
+            Some(&1),
+            "active-session worktree past index 8 must be prioritized on the first poll"
+        );
+        assert_eq!(
+            first.get(&all_paths[9]),
+            Some(&1),
+            "worktree at index 9 must not be dropped by old MAX_WATCHES=8 cap"
+        );
+
+        let second = run_round(&mut cache);
+        for wt in &all_paths {
+            assert_eq!(
+                second.get(wt),
+                Some(&1),
+                "paging must cover every worktree ({}) without silent drop",
+                wt.display()
+            );
+        }
     }
 }

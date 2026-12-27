@@ -261,7 +261,17 @@ pub(super) struct DiskSnapshot {
 }
 
 impl DiskSnapshot {
-    pub fn load(path: Option<&Path>, mut snapshot: Snapshot, mut meta: Meta) -> Self {
+    #[cfg(test)]
+    pub fn load(path: Option<&Path>, snapshot: Snapshot, meta: Meta) -> Self {
+        Self::load_with_skipped(path, snapshot, meta, &BTreeSet::new())
+    }
+
+    pub(super) fn load_with_skipped(
+        path: Option<&Path>,
+        mut snapshot: Snapshot,
+        mut meta: Meta,
+        skip_repos: &BTreeSet<PathBuf>,
+    ) -> Self {
         let basis = snapshot.clone();
         let dir = path
             .and_then(Path::parent)
@@ -300,11 +310,16 @@ impl DiskSnapshot {
                 }
             }
             if imported_file.is_some() {
-                for wt_path in snapshot.trees.values().flatten() {
-                    if !imported_meta.contains_key(wt_path)
-                        && let Some(live) = ipc::branch(wt_path)
-                    {
-                        meta.entry(wt_path.clone()).or_default().branch = Some(live);
+                for (repo, trees) in &snapshot.trees {
+                    if skip_repos.contains(repo) {
+                        continue;
+                    }
+                    for wt_path in trees {
+                        if !imported_meta.contains_key(wt_path)
+                            && let Some(live) = ipc::branch(wt_path)
+                        {
+                            meta.entry(wt_path.clone()).or_default().branch = Some(live);
+                        }
                     }
                 }
             }
@@ -366,8 +381,9 @@ impl DiskSnapshot {
             .collect();
         let worktree_created_at = snapshot
             .trees
-            .values()
-            .flatten()
+            .iter()
+            .filter(|(repo, _)| !skip_repos.contains(*repo))
+            .flat_map(|(_, trees)| trees.iter())
             .filter_map(|p| Some((p.clone(), created_ms(p)?)))
             .collect();
         Self {
@@ -484,6 +500,7 @@ impl Sidebar {
                             s.meta.clone(),
                             s.disk.generation,
                             s.is_active(),
+                            s.timed_out_local_repos(),
                         ))
                     } else {
                         s.disk.parked.set(true);
@@ -492,7 +509,8 @@ impl Sidebar {
                 }) else {
                     return;
                 };
-                let Some((path, snapshot, meta, generation, active)) = poll_state else {
+                let Some((path, snapshot, meta, generation, active, skip_repos)) = poll_state
+                else {
                     // Hidden or awaiting pending disk writes: park until visibility/write-completion wakes us.
                     if wake_rx.changed().await.is_err() {
                         return;
@@ -500,7 +518,14 @@ impl Sidebar {
                     continue;
                 };
                 let data = bg
-                    .spawn(async move { DiskSnapshot::load(path.as_deref(), snapshot, meta) })
+                    .spawn(async move {
+                        DiskSnapshot::load_with_skipped(
+                            path.as_deref(),
+                            snapshot,
+                            meta,
+                            &skip_repos,
+                        )
+                    })
                     .await;
                 if this
                     .update(cx, |s, cx| {

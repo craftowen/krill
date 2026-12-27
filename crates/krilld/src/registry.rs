@@ -2348,7 +2348,7 @@ impl Registry {
                     let size = self.request_size(peer);
                     let reply = crate::git::worktree::serve(&w, size, |c| self.create(peer, c));
                     if matches!(reply, Reply::WorktreeCreated(_)) {
-                        lock(&self.sidebar).invalidate();
+                        self.invalidate_sidebar_repo(&w.repo);
                     }
                     Ok(reply)
                 } else {
@@ -2359,7 +2359,7 @@ impl Registry {
                 if peer.authorize("worktree-rm", SessionId(0), &self.audit) {
                     let reply = crate::git::worktree::serve_remove(&w);
                     if matches!(reply, Reply::WorktreeRemoved(_)) {
-                        lock(&self.sidebar).invalidate();
+                        self.invalidate_sidebar_repo(&w.repo);
                     }
                     Ok(reply)
                 } else {
@@ -2387,7 +2387,13 @@ impl Registry {
             Request::Resources(action) => self.resources(peer, action),
             Request::GitChanges { repo } => {
                 if peer.scope.full() {
-                    Ok(crate::git::changes::serve(&repo))
+                    use krill_proto::os::ffi::OsStrExt as _;
+                    let raw_path = PathBuf::from(std::ffi::OsStr::from_bytes(&repo));
+                    if let Some((changes, _)) = self.cached_git_changes_if_clean(&raw_path) {
+                        Ok(Reply::GitChanges((*changes).clone()))
+                    } else {
+                        Ok(crate::git::changes::serve(&repo))
+                    }
                 } else {
                     peer.deny("git-changes", &self.audit);
                     Err(Failure::Denied)
@@ -2395,9 +2401,11 @@ impl Registry {
             }
             Request::GitWatch(req) => {
                 if peer.scope.full() {
-                    Ok(Reply::GitWatch(
-                        lock(&self.git_watch).handle_for(client_name, &req),
-                    ))
+                    Ok(Reply::GitWatch(crate::git::watch::Hub::handle_locked(
+                        &self.git_watch,
+                        client_name,
+                        &req,
+                    )))
                 } else {
                     peer.deny("git-watch", &self.audit);
                     Err(Failure::Denied)
@@ -5835,6 +5843,28 @@ impl Registry {
 
     pub(crate) fn agent_control(&self) -> &crate::agent::control::Control {
         &self.agents
+    }
+
+    /// 단일 저장소(`repo` 경로의 `git-common-dir`)의 사이드바 캐시만 무효화한다.
+    /// `repository_key` FS 조회는 반드시 `self.sidebar` 잠금 밖에서 수행한다.
+    fn invalidate_sidebar_repo(&self, repo_bytes: &[u8]) {
+        use krill_proto::os::ffi::OsStrExt as _;
+        if repo_bytes.is_empty() {
+            lock(&self.sidebar).invalidate();
+            return;
+        }
+        let repo_path = Path::new(std::ffi::OsStr::from_bytes(repo_bytes));
+        let common_dir = sidebar::repository_key(repo_path);
+        lock(&self.sidebar).invalidate_repo(&common_dir);
+    }
+
+    /// 활성 FS 감시 스냅샷(`git::watch::Hub`)이 clean이고 메타데이터 지문이 그대로면
+    /// git 서브프로세스 없이 캐시된 `(Changes, branch)`를 돌려준다.
+    pub(crate) fn cached_git_changes_if_clean(
+        &self,
+        root: &Path,
+    ) -> Option<(Arc<krill_proto::git::Changes>, String)> {
+        crate::git::watch::Hub::cached_if_clean(&self.git_watch, root)
     }
 
     pub(crate) fn mobile_repositories(&self) -> io::Result<Vec<control::RepositoryTrees>> {

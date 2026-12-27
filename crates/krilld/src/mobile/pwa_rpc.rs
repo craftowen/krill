@@ -8368,6 +8368,7 @@ impl Backend {
         Ok(requests::snapshot(&store))
     }
     /// 미캐시(cold) cwd는 `Null`을, 만료된 cwd는 직전 값을 즉시(`0ms`) 반환하고 cwd별로 하나의 백그라운드 조회만 예약한다.
+    /// 활성 FS 감시 스냅샷(`git::watch::Hub`)이 clean이면 git 서브프로세스 없이 즉시 재사용한다.
     fn git_summaries_swr(
         &self,
         cwds: impl IntoIterator<Item = PathBuf>,
@@ -8394,6 +8395,22 @@ impl Backend {
             }
         }
         cold.extend(stale);
+        if !cold.is_empty()
+            && let Some(reg) = self.registry.upgrade()
+        {
+            let mut remaining = Vec::with_capacity(cold.len());
+            for cwd in cold {
+                if let Some((changes, branch)) = reg.cached_git_changes_if_clean(&cwd) {
+                    let (added, deleted) = totals(&changes);
+                    let value = json!({"branch":branch,"added":added,"deleted":deleted});
+                    cache_git_summary(&self.git_cache, cwd.clone(), value.clone());
+                    found.insert(cwd, value);
+                } else {
+                    remaining.push(cwd);
+                }
+            }
+            cold = remaining;
+        }
         {
             let mut inflight = crate::session::lock(&self.git_inflight);
             cold.retain(|cwd| inflight.insert(cwd.clone()));
@@ -8409,27 +8426,34 @@ impl Backend {
                 .spawn(move || {
                     crate::alloc::mobile_thread().ok();
                     let queue = crate::git::queue().ok();
-                    let pending: Vec<_> = cold
-                        .into_iter()
-                        .map(|cwd| {
-                            let rx = queue.map(|q| {
-                                crate::git::changes::query_with_branch(
-                                    q,
-                                    cwd.clone(),
-                                    Arc::new(AtomicBool::new(false)),
-                                )
-                            });
-                            (cwd, rx)
-                        })
-                        .collect();
-                    for (cwd, rx) in pending {
-                        let value = rx
-                            .and_then(|rx| rx.recv().ok())
-                            .and_then(Result::ok)
-                            .map_or(Value::Null, |(changes, branch)| {
-                                let (added, deleted) = totals(&changes);
-                                json!({"branch":branch,"added":added,"deleted":deleted})
-                            });
+                    let (done_tx, done_rx) = std::sync::mpsc::channel();
+                    let mut remaining = 0usize;
+                    for cwd in cold {
+                        if let Some(q) = queue {
+                            crate::git::changes::query_with_branch_into(
+                                q,
+                                cwd,
+                                Arc::new(AtomicBool::new(false)),
+                                done_tx.clone(),
+                            );
+                            remaining += 1;
+                        } else {
+                            cache_git_summary(&cache, cwd.clone(), Value::Null);
+                            crate::session::lock(&inflight).remove(&cwd);
+                            revision.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    drop(done_tx);
+                    // 완료된 저장소부터 순서에 상관없이 즉시 캐시·리비전을 밀어 느린 저장소 1개가
+                    // 정상 형제 저장소의 갱신을 막지 않게 한다.
+                    for _ in 0..remaining {
+                        let Ok((cwd, result)) = done_rx.recv() else {
+                            break;
+                        };
+                        let value = result.ok().map_or(Value::Null, |(changes, branch)| {
+                            let (added, deleted) = totals(&changes);
+                            json!({"branch":branch,"added":added,"deleted":deleted})
+                        });
                         cache_git_summary(&cache, cwd.clone(), value);
                         crate::session::lock(&inflight).remove(&cwd);
                         revision.fetch_add(1, Ordering::Relaxed);
@@ -10321,6 +10345,169 @@ mod tests {
             assert_eq!(backend.git_summaries_swr([dir.clone()])[&dir], expected);
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn slow_repo_does_not_block_healthy_git_summary_push_and_reuses_clean_watch() {
+        let root =
+            std::env::temp_dir().join(format!("mk-pwa-git-swr-isolation-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        fs::create_dir_all(&root).unwrap();
+
+        let slow = root.join("slow-repo");
+        let healthy = root.join("healthy-repo");
+        for (repo, branch) in [(&slow, "slow-br"), (&healthy, "healthy-br")] {
+            fs::create_dir_all(repo).unwrap();
+            let out = Command::new("git")
+                .args(["init", "-q", "-b", branch])
+                .current_dir(repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            fs::write(repo.join("f.txt"), "one\n").unwrap();
+            for args in [
+                vec!["-c", "user.name=t", "-c", "user.email=t@t", "add", "f.txt"],
+                vec![
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-qm",
+                    "init",
+                ],
+            ] {
+                let st = Command::new("git")
+                    .args(args)
+                    .current_dir(repo)
+                    .status()
+                    .unwrap();
+                assert!(st.success());
+            }
+        }
+
+        // 1. Out-of-order completion: submit [slow, healthy] while slow is gated on GitQueue.
+        // Healthy must complete and bump git_revision immediately BEFORE slow is released!
+        let backend = test_backend();
+        let gate = crate::git::queue().unwrap().submit(
+            slow.clone(),
+            [
+                "-c",
+                "alias.swr-iso-gate=!touch .git/iso-started; while test ! -e .git/iso-release; do sleep 0.01; done",
+                "swr-iso-gate",
+            ],
+        );
+        let wait_started = Instant::now() + Duration::from_secs(5);
+        while !slow.join(".git/iso-started").exists() {
+            assert!(Instant::now() < wait_started, "slow gate did not start");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let initial = backend.git_summaries_swr([slow.clone(), healthy.clone()]);
+        assert_eq!(initial[&slow], Value::Null);
+        assert_eq!(initial[&healthy], Value::Null);
+
+        let wait_healthy = Instant::now() + Duration::from_secs(3);
+        while crate::session::lock(&backend.git_cache)
+            .get(&healthy)
+            .is_none()
+        {
+            assert!(
+                Instant::now() < wait_healthy,
+                "healthy sibling must complete out-of-order while slow repo is still blocked"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            crate::session::lock(&backend.git_cache)[&healthy].1,
+            json!({"branch":"healthy-br","added":0,"deleted":0})
+        );
+        assert!(
+            backend.git_revision.load(Ordering::Relaxed) >= 1,
+            "healthy completion must bump git_revision immediately"
+        );
+        assert!(
+            crate::session::lock(&backend.git_inflight).contains(&slow),
+            "slow repo should still be in flight while healthy already published"
+        );
+
+        fs::write(slow.join(".git/iso-release"), "").unwrap();
+        assert!(
+            gate.recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap()
+                .status
+                .success()
+        );
+        let wait_slow = Instant::now() + Duration::from_secs(5);
+        while !crate::session::lock(&backend.git_inflight).is_empty() {
+            assert!(Instant::now() < wait_slow, "slow repo did not finish");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            crate::session::lock(&backend.git_cache)[&slow].1,
+            json!({"branch":"slow-br","added":0,"deleted":0})
+        );
+
+        // 2. Clean FS-watcher snapshot reuse via Registry: git_summaries_swr returns fresh data
+        // synchronously with zero git_inflight and Request::GitChanges also reuses the snapshot.
+        let reg = Arc::new(Registry::new(None, None));
+        let watch_req = krill_proto::git::GitWatchRequest {
+            repo: healthy.as_os_str().as_bytes().to_vec(),
+            visible: true,
+            since: 0,
+            force: false,
+        };
+        let wait_watch = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let control::Reply::GitWatch(krill_proto::git::GitWatchReply::Changed { .. }) =
+                reg.handle_control_mobile(control::Request::GitWatch(watch_req.clone()))
+            {
+                break;
+            }
+            assert!(Instant::now() < wait_watch, "watch did not settle");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            reg.cached_git_changes_if_clean(&healthy).is_some(),
+            "registry must expose clean active watch snapshot"
+        );
+        let control::Reply::GitChanges(reused_changes) =
+            reg.handle_control_mobile(control::Request::GitChanges {
+                repo: healthy.as_os_str().as_bytes().to_vec(),
+            })
+        else {
+            panic!("expected GitChanges reply");
+        };
+        assert!(reused_changes.files.is_empty());
+        let watched_backend = Backend::new(
+            Arc::downgrade(&reg),
+            None,
+            ServerHello {
+                proto_min: krill_proto::ipc::PROTO_MIN,
+                proto_max: krill_proto::ipc::PROTO_MAX,
+                features: krill_proto::ipc::FEATURES,
+                build: "test".into(),
+                instance_id: 1,
+            },
+        );
+        let reused = watched_backend.git_summaries_swr([healthy.clone()]);
+        assert_eq!(
+            reused[&healthy],
+            json!({"branch":"healthy-br","added":0,"deleted":0})
+        );
+        assert!(
+            crate::session::lock(&watched_backend.git_inflight).is_empty(),
+            "clean watch reuse must not schedule a redundant background git fetch"
+        );
+        let _ = reg.handle_control_mobile(control::Request::GitWatch(
+            krill_proto::git::GitWatchRequest {
+                visible: false,
+                ..watch_req
+            },
+        ));
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]

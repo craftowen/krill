@@ -105,6 +105,38 @@ impl std::fmt::Debug for GitQueue {
     }
 }
 
+/// `repo` 경로의 `git-common-dir` 정규 경로를 구한다. 링크된 워크트리와 주 워크트리가 같은 키를
+/// 공유해 한 느린 저장소가 워커 4개를 모두 점유하고 다른 저장소를 굶기지 않게 한다.
+/// git 저장소 밖이면 정규화된 `repo` 경로를 그대로 돌려준다.
+pub(crate) fn common_dir_key(repo: &Path) -> PathBuf {
+    let canonical = fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
+    for root in canonical.ancestors() {
+        let dot = root.join(".git");
+        let git_dir = if dot.is_dir() {
+            Some(dot)
+        } else {
+            fs::read(&dot).ok().and_then(|bytes| {
+                let rest = bytes.strip_prefix(b"gitdir:")?.trim_ascii();
+                if rest.is_empty() {
+                    return None;
+                }
+                Some(root.join(Path::new(OsStr::from_bytes(rest))))
+            })
+        };
+        if let Some(dir) = git_dir {
+            let common = fs::read(dir.join("commondir"))
+                .ok()
+                .and_then(|bytes| {
+                    let rest = bytes.trim_ascii();
+                    (!rest.is_empty()).then(|| dir.join(Path::new(OsStr::from_bytes(rest))))
+                })
+                .unwrap_or(dir);
+            return fs::canonicalize(&common).unwrap_or(common);
+        }
+    }
+    canonical
+}
+
 impl GitQueue {
     /// `PATH`의 `git`, 워커 [`MAX_CONCURRENT`]개.
     pub fn new() -> io::Result<Self> {
@@ -124,10 +156,23 @@ impl GitQueue {
 
     /// `repo`에서 `git <고정 옵션> <args>`를 실행하도록 넣는다. 결과(종료 코드·stdout·stderr)는 돌려준 채널로 온다.
     ///
-    /// 같은 레포는 정규 경로로 판정한다. 한 저장소의 워크트리들은 refs를 공유하므로 변경 작업은
-    /// 주 워크트리(레포 루트)를 `repo`로 넘긴다.
-    // ponytail: 경로 키. 링크된 워크트리 경로로 넘기면 다른 레포로 본다 — 그런 호출자가 생기면 common dir로 키를 바꾼다.
+    /// 같은 저장소(링크된 워크트리 포함)는 `git-common-dir` 정규 경로로 묶어 직렬화한다.
     pub fn submit<I, S>(&self, repo: impl Into<PathBuf>, args: I) -> Receiver<io::Result<Output>>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
+        self.submit_with_timeout(repo, args, TIMEOUT)
+    }
+
+    /// 실행 상한(`timeout`)을 지정해 `git <고정 옵션> <args>`를 실행한다.
+    /// 사이드바 탐색 같은 짧은 읽기 경로가 느린 저장소에 30초씩 묶이지 않게 한다.
+    pub fn submit_with_timeout<I, S>(
+        &self,
+        repo: impl Into<PathBuf>,
+        args: I,
+        timeout: Duration,
+    ) -> Receiver<io::Result<Output>>
     where
         I: IntoIterator<Item = S>,
         S: Into<OsString>,
@@ -145,19 +190,20 @@ impl GitQueue {
             return rx;
         }
         let submitted = Instant::now();
+        let queue_budget = timeout.saturating_mul(2);
         self.enqueue(
             repo.into(),
             retained,
             Box::new(move |program, repo| {
                 // Queue residence and execution have separate budgets so one
                 // timed-out predecessor cannot expire the next accepted job.
-                let result = if submitted.elapsed() >= TIMEOUT.saturating_mul(2) {
+                let result = if submitted.elapsed() >= queue_budget {
                     Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "git queue deadline elapsed before execution",
                     ))
                 } else {
-                    run(program, repo, &args)
+                    run_with_timeout(program, repo, &args, timeout)
                 };
                 reply.send(result).ok();
             }),
@@ -214,7 +260,7 @@ impl GitQueue {
     }
 
     fn enqueue(&self, repo: PathBuf, retained: usize, execute: Execute) {
-        let key = fs::canonicalize(&repo).unwrap_or_else(|_| repo.clone());
+        let key = common_dir_key(&repo);
         self.enqueue_key(repo, key, retained, execute);
     }
 
@@ -433,13 +479,32 @@ fn command(program: &Path, repo: &Path, args: &[OsString]) -> Command {
 }
 
 fn run(program: &Path, repo: &Path, args: &[OsString]) -> io::Result<Output> {
-    run_guarded(program, repo, args, || Ok(()))
+    run_with_timeout(program, repo, args, TIMEOUT)
+}
+
+fn run_with_timeout(
+    program: &Path,
+    repo: &Path,
+    args: &[OsString],
+    timeout: Duration,
+) -> io::Result<Output> {
+    run_guarded_with_timeout(program, repo, args, timeout, || Ok(()))
 }
 
 fn run_guarded(
     program: &Path,
     repo: &Path,
     args: &[OsString],
+    guard: impl FnMut() -> io::Result<()>,
+) -> io::Result<Output> {
+    run_guarded_with_timeout(program, repo, args, TIMEOUT, guard)
+}
+
+fn run_guarded_with_timeout(
+    program: &Path,
+    repo: &Path,
+    args: &[OsString],
+    timeout: Duration,
     mut guard: impl FnMut() -> io::Result<()>,
 ) -> io::Result<Output> {
     guard()?;
@@ -461,7 +526,7 @@ fn run_guarded(
     let mut out = Vec::new();
     let mut err = Vec::new();
     let mut buf = [0u8; 8192];
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let (mut out_eof, mut err_eof) = (false, false);
     loop {
         if let Err(error) = guard() {
@@ -624,5 +689,139 @@ mod resolve_tests {
         let state = lock(&queue.shared.state);
         assert!(state.pending.is_empty());
         assert_eq!(state.pending_bytes, 0);
+    }
+
+    #[test]
+    fn linked_worktrees_of_one_repo_cannot_starve_other_repos() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = std::env::temp_dir().join(format!(
+            "krill-git-common-dir-isolation-{}",
+            std::process::id()
+        ));
+        fs::remove_dir_all(&root).ok();
+        fs::create_dir_all(&root).unwrap();
+
+        let slow_repo = root.join("slow-mono");
+        let healthy_repo = root.join("healthy-sibling");
+        let git_ok = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        for repo in [&slow_repo, &healthy_repo] {
+            let r = repo.to_str().unwrap();
+            git_ok(&["init", "-q", r]);
+            git_ok(&["-C", r, "commit", "-q", "--allow-empty", "-m", "init"]);
+        }
+
+        // Create 4 linked worktrees under slow_repo (plus main = 5 paths sharing 1 git-common-dir).
+        let mut slow_trees = vec![slow_repo.clone()];
+        for i in 0..4 {
+            let wt = root.join(format!("slow-wt-{i}"));
+            git_ok(&[
+                "-C",
+                slow_repo.to_str().unwrap(),
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                &format!("wt-{i}"),
+                wt.to_str().unwrap(),
+            ]);
+            slow_trees.push(wt);
+        }
+
+        // All linked worktrees of slow_repo resolve to the exact same common-dir key,
+        // distinct from healthy_repo.
+        let slow_key = common_dir_key(&slow_repo);
+        for wt in &slow_trees {
+            assert_eq!(common_dir_key(wt), slow_key);
+        }
+        assert_ne!(common_dir_key(&healthy_repo), slow_key);
+
+        let gate = root.join("release");
+        let started = root.join("started");
+        let script = root.join("fake-git");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nif [ \"$3\" = \"slow\" ]; then\n  touch '{}'\n  while [ ! -e '{}' ]; do sleep 0.01; done\n  echo slow-done\nelse\n  echo healthy-done\nfi\n",
+                started.display(),
+                gate.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let queue = GitQueue::with_program(script, MAX_CONCURRENT).unwrap();
+        // Flood all 5 worktrees of slow_repo FIRST (more than MAX_CONCURRENT = 4).
+        let slow_rxs: Vec<_> = slow_trees
+            .iter()
+            .map(|wt| queue.submit(wt, ["slow"]))
+            .collect();
+        let wait_started = Instant::now() + Duration::from_secs(2);
+        while !started.exists() && Instant::now() < wait_started {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(started.exists(), "slow repo job did not start");
+        // Only 1 worker slot may be occupied by slow_repo across all 5 linked worktrees;
+        // the remaining 4 must stay queued behind slow_key.
+        {
+            let st = lock(&queue.shared.state);
+            assert_eq!(st.busy.len(), 1);
+            assert!(st.busy.contains(&slow_key));
+            assert_eq!(st.pending.len(), 4);
+        }
+
+        // Healthy sibling repo must finish immediately without waiting for slow_repo's 5 queued worktrees!
+        let t0 = Instant::now();
+        let healthy_out = queue
+            .submit(&healthy_repo, ["fast"])
+            .recv_timeout(Duration::from_secs(1))
+            .expect("healthy sibling must not be starved by slow repo's linked worktrees")
+            .unwrap();
+        assert_eq!(healthy_out.stdout, b"healthy-done\n");
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "healthy sibling waited {:?}",
+            t0.elapsed()
+        );
+
+        fs::write(&gate, "").unwrap();
+        for rx in slow_rxs {
+            let out = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            assert_eq!(out.stdout, b"slow-done\n");
+        }
+        drop(queue);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn submit_with_timeout_honors_short_deadline() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root =
+            std::env::temp_dir().join(format!("krill-git-short-timeout-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        fs::create_dir_all(&root).unwrap();
+        let script = root.join("slow-git");
+        fs::write(&script, "#!/bin/sh\nsleep 5\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let queue = GitQueue::with_program(script, 1).unwrap();
+        let started = Instant::now();
+        let err = queue
+            .submit_with_timeout(&root, ["status"], Duration::from_millis(80))
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(queue);
+        fs::remove_dir_all(&root).ok();
     }
 }

@@ -157,6 +157,16 @@ pub struct Tree {
     pub dirty: Option<usize>,
 }
 
+/// 저장소별 git 감시·메타데이터 로드 상태.
+/// 한 저장소가 느리거나 타임아웃돼도 정상 형제 저장소를 숨기지 않고 해당 저장소 헤더에만 표시한다.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum RepoLoadState {
+    #[default]
+    Ready,
+    Loading,
+    TimedOut(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Snapshot {
     pub sessions: Vec<Session>,
@@ -213,6 +223,18 @@ pub trait Source: Send + Sync {
     /// 워크트리 행의 git 정보. 모르면 비워 둔다(UI가 숨긴다).
     fn meta(&self, _trees: &BTreeMap<PathBuf, Vec<PathBuf>>) -> Meta {
         Meta::new()
+    }
+    /// 활성 세션이 있는 워크트리(`priority`)를 우선 감시해 git 정보를 읽는다.
+    fn meta_prioritized(
+        &self,
+        trees: &BTreeMap<PathBuf, Vec<PathBuf>>,
+        _priority: &BTreeSet<PathBuf>,
+    ) -> Meta {
+        self.meta(trees)
+    }
+    /// 마지막 폴링의 저장소별 git 감시 로드 상태(`Ready`가 아닌 항목만 담아도 된다).
+    fn repo_load_states(&self) -> BTreeMap<PathBuf, RepoLoadState> {
+        BTreeMap::new()
     }
     /// 폴링 한 번: `fetch` 뒤 그 트리로 `meta`. 기본은 호출한 스레드에서 바로 돈다.
     /// 소켓 소스는 호스트 전용 스레드에서 돌려 원격 ssh·IPC 대기가 공유 실행기 스레드를 붙잡지 않게 한다.
@@ -1050,6 +1072,8 @@ pub struct Sidebar {
     snapshot: Snapshot,
     local_list: LocalList,
     meta: Meta,
+    /// 호스트·저장소별 git 감시 로드 상태(`Loading` / `TimedOut`만 보관, 정상은 부재).
+    repo_load_states: BTreeMap<(HostId, PathBuf), RepoLoadState>,
     local_status: HostStatus,
     relink: Relink,
     remote_hosts: Vec<RemoteHost>,
@@ -1449,6 +1473,7 @@ impl Sidebar {
             snapshot: Snapshot::default(),
             local_list: LocalList::Pending,
             meta: Meta::new(),
+            repo_load_states: BTreeMap::new(),
             local_status: HostStatus::Connected,
             relink: Relink::Steady,
             remote_hosts: Vec::new(),
@@ -1665,6 +1690,73 @@ impl Sidebar {
             .retain(|path| live.contains(&krill_proto::path::identity(path)));
         self.manually_folded_cards
             .retain(|path| live.contains(&krill_proto::path::identity(path)));
+        let local_repos: BTreeSet<PathBuf> = self
+            .snapshot
+            .trees
+            .keys()
+            .map(|repo| krill_proto::path::identity(repo))
+            .collect();
+        self.repo_load_states.retain(|(host, repo), _| {
+            !host.is_local() || local_repos.contains(&krill_proto::path::identity(repo))
+        });
+    }
+
+    pub(super) fn repo_load_state(&self, host: &HostId, repo: &Path) -> Option<&RepoLoadState> {
+        self.repo_load_states
+            .get(&(host.clone(), repo.to_path_buf()))
+    }
+
+    pub(super) fn timed_out_local_repos(&self) -> BTreeSet<PathBuf> {
+        self.repo_load_states
+            .iter()
+            .filter(|((host, _), state)| {
+                host.is_local() && matches!(state, RepoLoadState::TimedOut(_))
+            })
+            .map(|((_, repo), _)| repo.clone())
+            .collect()
+    }
+
+    fn sync_repo_load_states(
+        &mut self,
+        host: &HostId,
+        next: BTreeMap<PathBuf, RepoLoadState>,
+    ) -> bool {
+        let mut filtered: BTreeMap<PathBuf, RepoLoadState> = BTreeMap::new();
+        for (repo, state) in next {
+            if state != RepoLoadState::Ready {
+                filtered.insert(repo, state);
+            }
+        }
+        let prev: BTreeMap<PathBuf, RepoLoadState> = self
+            .repo_load_states
+            .iter()
+            .filter(|((h, _), _)| h == host)
+            .map(|((_, repo), state)| (repo.clone(), state.clone()))
+            .collect();
+        if prev == filtered {
+            return false;
+        }
+        self.repo_load_states.retain(|(h, _), _| h != host);
+        for (repo, state) in filtered {
+            self.repo_load_states.insert((host.clone(), repo), state);
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub fn set_repo_load_state_for_test(
+        &mut self,
+        host: HostId,
+        repo: PathBuf,
+        state: RepoLoadState,
+        cx: &mut Context<Self>,
+    ) {
+        if state == RepoLoadState::Ready {
+            self.repo_load_states.remove(&(host, repo));
+        } else {
+            self.repo_load_states.insert((host, repo), state);
+        }
+        cx.notify();
     }
 
     /// 외부 파일(`projects.toml`, `worktree-comments.toml`) 변경을 즉시 반영해 사이드바 트리를 다시 그린다.
@@ -2284,6 +2376,12 @@ impl Sidebar {
                         .iter()
                         .any(|entry| *host == HostId::Remote(entry.id.clone()))
                 });
+                s.repo_load_states.retain(|(host, _), _| {
+                    host.is_local()
+                        || s.remote_hosts
+                            .iter()
+                            .any(|entry| *host == HostId::Remote(entry.id.clone()))
+                });
                 if changed {
                     s.rebuild(cx);
                 }
@@ -2557,7 +2655,15 @@ impl Sidebar {
                         let real_started = std::time::Instant::now();
                         let sim_started = bg.now();
                         let clock = bg.clone();
-                        let (source, res, histories, mut closed, poll_elapsed, completed_at) = bg
+                        let (
+                            source,
+                            res,
+                            histories,
+                            mut closed,
+                            repo_states,
+                            poll_elapsed,
+                            completed_at,
+                        ) = bg
                             .spawn(async move {
                                 if forget {
                                     source.forget_snapshot();
@@ -2565,11 +2671,20 @@ impl Sidebar {
                                 let res = source.poll_snapshot().await;
                                 let histories = source.prompt_histories();
                                 let closed = source.closed_sessions();
+                                let repo_states = source.repo_load_states();
                                 let poll_elapsed = real_started
                                     .elapsed()
                                     .max(clock.now().saturating_duration_since(sim_started));
                                 let completed_at = clock.now();
-                                (source, res, histories, closed, poll_elapsed, completed_at)
+                                (
+                                    source,
+                                    res,
+                                    histories,
+                                    closed,
+                                    repo_states,
+                                    poll_elapsed,
+                                    completed_at,
+                                )
                             })
                             .await;
                         let next_delay = this.update(cx, |s, cx| {
@@ -2637,6 +2752,9 @@ impl Sidebar {
                                     }
                                     let repo_keys: Vec<PathBuf> =
                                         entry.snapshot.trees.keys().cloned().collect();
+                                    if s.sync_repo_load_states(&host_id_key, repo_states) {
+                                        changed = true;
+                                    }
                                     let probed =
                                         s.remote_probed_repos.entry(id.clone()).or_default();
                                     for repo in repo_keys {
@@ -4601,8 +4719,16 @@ impl Sidebar {
                 };
                 let sp = sidebar_path.clone();
                 let fresh = forced;
-                let (result, comments, auto_titles, prompt_histories, closed_sessions, fallback) =
-                    bg.spawn(async move {
+                let (
+                    result,
+                    comments,
+                    auto_titles,
+                    prompt_histories,
+                    closed_sessions,
+                    repo_states,
+                    fallback,
+                ) = bg
+                    .spawn(async move {
                         if fresh {
                             source.forget_snapshot();
                         }
@@ -4629,7 +4755,12 @@ impl Sidebar {
                                     &mut imported_meta,
                                 );
                             }
-                            let mut meta = source.meta(&snapshot.trees);
+                            let priority: BTreeSet<PathBuf> = snapshot
+                                .sessions
+                                .iter()
+                                .filter_map(|s| s.worktree.clone())
+                                .collect();
+                            let mut meta = source.meta_prioritized(&snapshot.trees, &priority);
                             for (key, value) in imported_meta {
                                 let entry = meta.entry(key).or_default();
                                 if entry.branch.is_none() {
@@ -4642,6 +4773,7 @@ impl Sidebar {
                             (snapshot, meta, observed.machine_identity)
                         });
                         let closed_sessions = source.closed_sessions();
+                        let repo_states = source.repo_load_states();
                         // 데몬이 응답하지 않아도 등록된 로컬 프로젝트는 목록에 남긴다.
                         let fallback = if result.is_err()
                             && let Some(ref dir) = state_dir
@@ -4663,6 +4795,7 @@ impl Sidebar {
                             auto_titles,
                             prompt_histories,
                             closed_sessions,
+                            repo_states,
                             fallback,
                         )
                     })
@@ -4684,6 +4817,8 @@ impl Sidebar {
                         identity_changed = s.observe_machine(HostId::Local, identity);
                         (snapshot, meta)
                     });
+                    let load_states_changed =
+                        result.is_ok() && s.sync_repo_load_states(&HostId::Local, repo_states);
                     s.apply_with_auto_titles(
                         result,
                         comments,
@@ -4698,6 +4833,8 @@ impl Sidebar {
                         } else {
                             s.rebuild(cx);
                         }
+                    } else if load_states_changed {
+                        cx.notify();
                     }
                     s.is_visible().then(|| s.poll_interval())
                 });

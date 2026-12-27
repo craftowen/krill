@@ -21,8 +21,8 @@ use krill_proto::control::{AgentProfile, Program};
 use super::{
     Activate, CHILD_INDENT, Collapse, DeleteFocus, Dismiss, Expand, KEY_CONTEXT, NewAgent1,
     NewAgent2, NewAgent3, NewAgent4, OpenInCursor, OpenInFinder, OpenInVsCode, OpenInZed,
-    ROW_GROUP, ROW_HEIGHT, Rename, Row, SelectNext, SelectPrev, Sidebar, Target, TogglePin,
-    basename, state_text, text,
+    ROW_GROUP, ROW_HEIGHT, Rename, RepoLoadState, Row, SelectNext, SelectPrev, Sidebar, Target,
+    TogglePin, basename, state_text, text,
 };
 use crate::hosts::{HostId, HostStatus};
 use crate::ui;
@@ -484,6 +484,105 @@ fn row_menu(
         }
     }
     menu
+}
+
+fn repo_load_aria_suffix(state: &RepoLoadState) -> Option<&'static str> {
+    match state {
+        RepoLoadState::Ready => None,
+        RepoLoadState::Loading => Some(match crate::i18n::language() {
+            crate::i18n::Language::Ko => "Git 상태 확인 중",
+            crate::i18n::Language::En => "Loading git status",
+        }),
+        RepoLoadState::TimedOut(_) => Some(match crate::i18n::language() {
+            crate::i18n::Language::Ko => "Git 상태 응답 지연",
+            crate::i18n::Language::En => "Git status timed out",
+        }),
+    }
+}
+
+fn render_repo_load_badge(
+    index: usize,
+    state: &RepoLoadState,
+    p: &ui::Palette,
+) -> Option<AnyElement> {
+    match state {
+        RepoLoadState::Ready => None,
+        RepoLoadState::Loading => {
+            let tip = match crate::i18n::language() {
+                crate::i18n::Language::Ko => "Git 상태 확인 중",
+                crate::i18n::Language::En => "Checking git status",
+            };
+            Some(
+                div()
+                    .id(("repo-load-state", index))
+                    .debug_selector(move || format!("repo-load-state-{index}"))
+                    .flex_none()
+                    .px_1()
+                    .rounded(ui::RADIUS_XS)
+                    .bg(p.muted)
+                    .flex()
+                    .items_center()
+                    .gap_0p5()
+                    .text_size(ui::TEXT_2XS)
+                    .text_color(p.muted_foreground)
+                    .child(
+                        div()
+                            .size(ui::STATE_DOT)
+                            .rounded_full()
+                            .flex_none()
+                            .bg(p.muted_foreground),
+                    )
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
+                    })
+                    .into_any_element(),
+            )
+        }
+        RepoLoadState::TimedOut(reason) => {
+            let (label, base_tip) = match crate::i18n::language() {
+                crate::i18n::Language::Ko => (
+                    "지연",
+                    "이 저장소의 Git 상태 응답이 지연되고 있습니다 (다른 저장소는 정상 표시)",
+                ),
+                crate::i18n::Language::En => (
+                    "Slow",
+                    "Git status timed out for this repository (other repositories remain unaffected)",
+                ),
+            };
+            let detail = reason.trim();
+            let tip = if detail.is_empty() {
+                base_tip.to_owned()
+            } else {
+                format!("{base_tip}: {detail}")
+            };
+            Some(
+                div()
+                    .id(("repo-load-state", index))
+                    .debug_selector(move || format!("repo-load-state-{index}"))
+                    .flex_none()
+                    .px_1()
+                    .rounded(ui::RADIUS_XS)
+                    .bg(p.muted)
+                    .flex()
+                    .items_center()
+                    .gap_0p5()
+                    .text_size(ui::TEXT_2XS)
+                    .text_color(p.warning)
+                    .child(
+                        div()
+                            .size(ui::STATE_DOT)
+                            .rounded_full()
+                            .flex_none()
+                            .bg(p.warning),
+                    )
+                    .child(label)
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                    })
+                    .into_any_element(),
+            )
+        }
+    }
 }
 
 pub(super) struct ProjectHeaderMeta {
@@ -1130,10 +1229,15 @@ impl Sidebar {
                                 .count()
                         });
                 let meta = self.project_header_meta(&row_host, path, p);
+                let repo_load_state = self.repo_load_state(&row_host, path).cloned();
+                let repo_status_badge = repo_load_state
+                    .as_ref()
+                    .and_then(|state| render_repo_load_badge(index, state, p));
                 let host_inline = (!self.is_under_host_header(index, &row_host))
                     .then(|| self.project_host_inline(index, &row_host, cx))
                     .flatten();
-                let aria = match &meta.host_label {
+                let load_aria = repo_load_state.as_ref().and_then(repo_load_aria_suffix);
+                let mut aria = match &meta.host_label {
                     Some(host_label) => format!(
                         "{} {} — {} {wt_count}",
                         text::REPOSITORY.get(),
@@ -1142,6 +1246,10 @@ impl Sidebar {
                     ),
                     None => format!("{} {} {wt_count}", text::REPOSITORY.get(), meta.name),
                 };
+                if let Some(suffix) = load_aria {
+                    aria.push_str(", ");
+                    aria.push_str(suffix);
+                }
                 let tip_headline = meta.tip_headline;
                 let tip_detail = meta.tip_detail;
                 repo_heading(base)
@@ -1190,6 +1298,7 @@ impl Sidebar {
                             )
                             .when_some(host_inline, gpui::ParentElement::child),
                     )
+                    .when_some(repo_status_badge, gpui::ParentElement::child)
                     // 펼친 동안에는 워크트리가 보이므로 개수는 접혔을 때만 보인다.
                     .when(wt_count > 0 && closed, |d| {
                         d.child(

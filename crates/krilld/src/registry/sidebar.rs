@@ -18,6 +18,8 @@ pub(super) struct Cache {
     /// 저장소별 `<common_dir>/worktrees` 디렉터리 지문. 외부 CLI로 워크트리가 추가·삭제되면
     /// TTL(30초)을 기다리지 않고 다음 사이드바 폴링에서 즉시 재조회한다.
     worktree_stamps: BTreeMap<Vec<u8>, (PathBuf, u64)>,
+    /// 저장소별 워크트리 브랜치 캐시(조회 워커가 잠금 밖에서 채워 느린 저장소 폴백에 재사용한다).
+    branches: BTreeMap<Vec<u8>, Vec<(Vec<u8>, String)>>,
     inflight: BTreeMap<PathBuf, Arc<Discovery>>,
     /// cwd별 백그라운드 조회. 요청 스레드는 파일·git IO를 직접 하지 않고 시한까지만 기다린다.
     lookups: BTreeMap<PathBuf, Arc<Discovery>>,
@@ -49,16 +51,131 @@ impl Cache {
         self.trees.clear();
         self.repositories.clear();
         self.worktree_stamps.clear();
+        self.branches.clear();
         self.inflight.clear();
         self.lookups.clear();
         self.last.clear();
     }
+
+    /// 단일 저장소(`common_dir`)에 속한 캐시 항목만 무효화한다.
+    /// 다른 정상 저장소의 캐시·`last` 폴백을 지우지 않아 cold-start 연쇄 지연을 막는다.
+    pub(super) fn invalidate_repo(&mut self, common_dir: &Path) {
+        let mut affected_repos: BTreeSet<Vec<u8>> = self
+            .worktree_stamps
+            .iter()
+            .filter(|(_, (cd, _))| cd == common_dir)
+            .map(|(repo, _)| repo.clone())
+            .collect();
+        let repo_root_hint = if common_dir.file_name().is_some_and(|n| n == ".git") {
+            common_dir.parent().map(Path::to_path_buf)
+        } else {
+            None
+        };
+        if let Some(root) = &repo_root_hint {
+            let root_bytes = root.as_os_str().as_bytes().to_vec();
+            if self.repositories.contains_key(&root_bytes) {
+                affected_repos.insert(root_bytes);
+            }
+        }
+        let mut affected_paths: BTreeSet<PathBuf> = BTreeSet::new();
+        if let Some(root) = repo_root_hint {
+            affected_paths.insert(root);
+        }
+        for (cwd, (_, repo)) in &self.trees {
+            if repo.as_ref().is_some_and(|r| affected_repos.contains(r)) {
+                affected_paths.insert(cwd.clone());
+            }
+        }
+        for repo in &affected_repos {
+            if let Some((_, trees)) = self.repositories.get(repo) {
+                for wt in &trees.worktrees {
+                    affected_paths.insert(PathBuf::from(std::ffi::OsString::from_vec(wt.clone())));
+                }
+            }
+        }
+        for (cwd, last) in &self.last {
+            if last
+                .as_ref()
+                .is_some_and(|trees| affected_repos.contains(&trees.repo))
+            {
+                affected_paths.insert(cwd.clone());
+            }
+        }
+        let mut removed = self.inflight.remove(common_dir).is_some();
+        let before_trees = self.trees.len();
+        self.trees.retain(|cwd, (_, repo)| {
+            !affected_paths.contains(cwd)
+                && !repo.as_ref().is_some_and(|r| affected_repos.contains(r))
+        });
+        removed |= self.trees.len() != before_trees;
+        let before_repos = self.repositories.len();
+        self.repositories.retain(|r, _| !affected_repos.contains(r));
+        removed |= self.repositories.len() != before_repos;
+        let before_stamps = self.worktree_stamps.len();
+        self.worktree_stamps
+            .retain(|r, (cd, _)| !affected_repos.contains(r) && cd != common_dir);
+        removed |= self.worktree_stamps.len() != before_stamps;
+        self.branches.retain(|r, _| !affected_repos.contains(r));
+        let before_lookups = self.lookups.len();
+        self.lookups.retain(|cwd, _| !affected_paths.contains(cwd));
+        removed |= self.lookups.len() != before_lookups;
+        let before_last = self.last.len();
+        self.last.retain(|cwd, last| {
+            !affected_paths.contains(cwd)
+                && !last
+                    .as_ref()
+                    .is_some_and(|trees| affected_repos.contains(&trees.repo))
+        });
+        removed |= self.last.len() != before_last;
+        if removed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// 잠금을 쥔 채 파일 시스템 호출을 하지 않고 TTL 기준 캐시 상태만 판별한다.
+    fn probe_fresh(&self, path: &Path) -> FreshProbe {
+        let Some((at, repo)) = self.trees.get(path) else {
+            return FreshProbe::Miss;
+        };
+        if at.elapsed() >= DISCOVERY_TTL {
+            return FreshProbe::Miss;
+        }
+        let Some(repo) = repo else {
+            return FreshProbe::NonRepo;
+        };
+        let Some((at, trees)) = self.repositories.get(repo) else {
+            return FreshProbe::Miss;
+        };
+        if at.elapsed() >= DISCOVERY_TTL {
+            return FreshProbe::Miss;
+        }
+        let stamp = self.worktree_stamps.get(repo).cloned();
+        FreshProbe::Repo {
+            trees: trees.clone(),
+            stamp,
+        }
+    }
+}
+
+enum FreshProbe {
+    Miss,
+    NonRepo,
+    Repo {
+        trees: RepositoryTrees,
+        stamp: Option<(PathBuf, u64)>,
+    },
 }
 
 /// 한 사이드바 요청이 저장소 조회를 기다리는 최대 시간. 앱 읽기 시한(5초)보다 충분히 짧아야 한다.
 /// 파일 열기가 멈춰도(예: macOS 개인정보 보호 확인 지연) 응답은 이 안에 나간다.
 const LOOKUP_BUDGET: Duration = Duration::from_millis(1500);
+/// 단일 느린 저장소가 전체 예산을 소진해 형제 저장소를 굶기지 않도록 주는 저장소별 대기 상한(데스크톱).
+const PER_REPO_LOOKUP_BUDGET: Duration = Duration::from_millis(250);
 const MOBILE_LOOKUP_BUDGET: Duration = Duration::from_millis(150);
+/// 단일 느린 저장소의 모바일 대기 상한.
+const MOBILE_PER_REPO_LOOKUP_BUDGET: Duration = Duration::from_millis(50);
+/// `sidebar::discover`의 `git worktree list` 실행 상한(기본 30초 대신 3초로 제한).
+const DISCOVER_TIMEOUT: Duration = Duration::from_secs(3);
 /// `git worktree list` 캐시 유효 시간. 워크트리 생성·삭제는 `invalidate()` 또는
 /// `<common_dir>/worktrees` 지문 변화로 즉시 갱신되므로 정상 유휴 상태에서 3초마다 git을 띄우지 않는다.
 const DISCOVERY_TTL: Duration = Duration::from_secs(30);
@@ -95,7 +212,8 @@ pub(super) fn snapshot_with_projects(
     entries: &[(SessionId, Option<PathBuf>)],
     state_dir: Option<&Path>,
 ) -> Result<SidebarData, Failure> {
-    let (sessions, mut repositories) = collect_repositories(cache, entries, LOOKUP_BUDGET)?;
+    let (sessions, mut repositories, stale_repos) =
+        collect_repositories(cache, entries, LOOKUP_BUDGET, PER_REPO_LOOKUP_BUDGET)?;
     if let Some(dir) = state_dir {
         include_project_roots(&mut repositories, dir);
     }
@@ -106,7 +224,7 @@ pub(super) fn snapshot_with_projects(
         prompt_histories: Vec::new(),
         closed_sessions: krill_proto::control::ClosedSessionRanges::default(),
     };
-    populate_branches(&mut data);
+    populate_branches_with_cache(cache, &mut data, &stale_repos);
     Ok(data)
 }
 
@@ -115,7 +233,12 @@ pub(super) fn mobile_repositories(
     entries: &[(SessionId, Option<PathBuf>)],
     state_dir: Option<&Path>,
 ) -> Result<(Vec<SessionDirectory>, Vec<RepositoryTrees>), Failure> {
-    let (sessions, mut repositories) = collect_repositories(cache, entries, MOBILE_LOOKUP_BUDGET)?;
+    let (sessions, mut repositories, _) = collect_repositories(
+        cache,
+        entries,
+        MOBILE_LOOKUP_BUDGET,
+        MOBILE_PER_REPO_LOOKUP_BUDGET,
+    )?;
     if let Some(dir) = state_dir {
         include_project_roots(&mut repositories, dir);
     }
@@ -130,62 +253,158 @@ struct RequestMemo {
     lookups: HashMap<PathBuf, Option<RepositoryTrees>>,
 }
 
+type CollectedRepositories = (
+    Vec<SessionDirectory>,
+    Vec<RepositoryTrees>,
+    BTreeSet<Vec<u8>>,
+);
+type WorktreeBranches = Vec<(Vec<u8>, String)>;
+type RepoDiscovery = (RepositoryTrees, WorktreeBranches);
+
 fn collect_repositories(
     cache: &Arc<Mutex<Cache>>,
     entries: &[(SessionId, Option<PathBuf>)],
     budget: Duration,
-) -> Result<(Vec<SessionDirectory>, Vec<RepositoryTrees>), Failure> {
-    let deadline = Instant::now() + budget;
-    let mut sessions = Vec::new();
+    per_repo_budget: Duration,
+) -> Result<CollectedRepositories, Failure> {
+    let overall_deadline = Instant::now() + budget;
+    let mut sessions = Vec::with_capacity(entries.len());
+    let mut session_paths: Vec<(SessionId, Option<PathBuf>)> = Vec::with_capacity(entries.len());
+    let mut unique_paths: Vec<PathBuf> = Vec::new();
+    let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    {
+        let mut state = lock(cache);
+        for (session, observed) in entries {
+            if let Some(path) = observed {
+                state.directories.insert(*session, path.clone());
+            }
+            let path = state.directories.get(session).cloned();
+            sessions.push(SessionDirectory {
+                session: *session,
+                cwd: path
+                    .as_ref()
+                    .map_or_else(Vec::new, |p| p.as_os_str().as_bytes().to_vec()),
+            });
+            if let Some(p) = &path
+                && seen_paths.insert(p.clone())
+            {
+                unique_paths.push(p.clone());
+            }
+            session_paths.push((*session, path));
+        }
+    }
+
+    let mut memo = RequestMemo::default();
+    let mut stale_repos: BTreeSet<Vec<u8>> = BTreeSet::new();
+
+    // 1단계: 잠금 안에서 메모리 캐시만 빠르게 확인하고 FS 호출은 잠금 밖으로 뺀다.
+    let mut stamp_checks: Vec<(PathBuf, RepositoryTrees, PathBuf, u64)> = Vec::new();
+    let mut need_lookup: Vec<PathBuf> = Vec::new();
+    {
+        let state = lock(cache);
+        for path in unique_paths {
+            match state.probe_fresh(&path) {
+                FreshProbe::NonRepo => {
+                    memo.lookups.insert(path, None);
+                }
+                FreshProbe::Repo { trees, stamp: None } => {
+                    memo.lookups.insert(path, Some(trees));
+                }
+                FreshProbe::Repo {
+                    trees,
+                    stamp: Some((common_dir, prev_stamp)),
+                } => {
+                    stamp_checks.push((path, trees, common_dir, prev_stamp));
+                }
+                FreshProbe::Miss => {
+                    need_lookup.push(path);
+                }
+            }
+        }
+    }
+
+    // 2단계: `worktrees_stamp`는 잠금 밖에서 저장소당 1회만 확인한다.
+    for (path, trees, common_dir, prev_stamp) in stamp_checks {
+        let current = *memo
+            .stamps
+            .entry(common_dir.clone())
+            .or_insert_with(|| worktrees_stamp(&common_dir));
+        if current == prev_stamp {
+            memo.lookups.insert(path, Some(trees));
+        } else {
+            need_lookup.push(path);
+        }
+    }
+
+    // 3단계: 미스·만료된 모든 경로의 백그라운드 조회를 병렬로 먼저 띄우고,
+    // `last` 폴백이 있으면 SWR로 즉시 돌려준다.
+    let mut cold_waits: Vec<(PathBuf, Arc<Discovery>)> = Vec::new();
+    if !need_lookup.is_empty() {
+        let mut state = lock(cache);
+        for path in need_lookup {
+            let Some(flight) = ensure_lookup_flight(cache, &mut state, &path) else {
+                let fallback = state.last.get(&path).cloned().flatten();
+                if let Some(trees) = &fallback {
+                    stale_repos.insert(trees.repo.clone());
+                }
+                memo.lookups.insert(path, fallback);
+                continue;
+            };
+            if let Some(cached) = state.last.get(&path).cloned() {
+                if let Some(trees) = &cached {
+                    stale_repos.insert(trees.repo.clone());
+                }
+                memo.lookups.insert(path, cached);
+            } else {
+                cold_waits.push((path, flight));
+            }
+        }
+    }
+
+    // 4단계: 각 cold 저장소를 독립된 저장소별 예산(`min(remaining, per_repo_budget)`)으로만 기다린다.
+    // 병렬로 이미 완료된 정상 형제 저장소는 전체 예산이 소진됐더라도 즉시 회수한다.
+    for (path, flight) in cold_waits {
+        let found = wait_flight_isolated(cache, &path, &flight, overall_deadline, per_repo_budget);
+        if found.is_none()
+            && let Some(Some(trees)) = lock(cache).last.get(&path).cloned()
+        {
+            stale_repos.insert(trees.repo);
+        }
+        memo.lookups.insert(path, found);
+    }
+
     let mut repositories: BTreeMap<Vec<u8>, RepositoryTrees> = BTreeMap::new();
     let mut bytes = 0usize;
     let mut orphans: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    let mut memo = RequestMemo::default();
-    for (session, observed) in entries {
-        let path = {
-            let mut cache = lock(cache);
-            if let Some(path) = observed {
-                cache.directories.insert(*session, path.clone());
-            }
-            cache.directories.get(session).cloned()
-        };
-        sessions.push(SessionDirectory {
-            session: *session,
-            cwd: path
-                .as_ref()
-                .map_or_else(Vec::new, |p| p.as_os_str().as_bytes().to_vec()),
-        });
-        let Some(path) = path else { continue };
-        let trees = if let Some(cached) = memo.lookups.get(&path) {
-            cached.clone()
-        } else {
-            let found = lookup_with_memo(cache, &path, deadline, &mut memo.stamps);
-            memo.lookups.insert(path.clone(), found.clone());
-            found
-        };
-        let Some(trees) = trees else {
-            let home = lock(cache).homes.get(session).cloned();
-            if let Some((cwd, repo)) = home
-                && cwd == path
-            {
-                orphans.push((repo, cwd.as_os_str().as_bytes().to_vec()));
-            }
-            continue;
-        };
-        lock(cache)
-            .homes
-            .insert(*session, (path.clone(), trees.repo.clone()));
-        if let Some(previous) = repositories.get(&trees.repo) {
-            if previous == &trees || previous.worktrees.len() > trees.worktrees.len() {
+    {
+        let mut state = lock(cache);
+        for (session, path) in session_paths {
+            let Some(path) = path else { continue };
+            let trees = memo.lookups.get(&path).cloned().flatten();
+            let Some(trees) = trees else {
+                if let Some((cwd, repo)) = state.homes.get(&session).cloned()
+                    && cwd == path
+                {
+                    orphans.push((repo, cwd.as_os_str().as_bytes().to_vec()));
+                }
                 continue;
+            };
+            state
+                .homes
+                .insert(session, (path.clone(), trees.repo.clone()));
+            if let Some(previous) = repositories.get(&trees.repo) {
+                if previous == &trees || previous.worktrees.len() > trees.worktrees.len() {
+                    continue;
+                }
+                bytes -=
+                    previous.repo.len() + previous.worktrees.iter().map(Vec::len).sum::<usize>();
             }
-            bytes -= previous.repo.len() + previous.worktrees.iter().map(Vec::len).sum::<usize>();
+            bytes += trees.repo.len() + trees.worktrees.iter().map(Vec::len).sum::<usize>();
+            if bytes > 512 * 1024 {
+                return Err(Failure::BadRequest);
+            }
+            repositories.insert(trees.repo.clone(), trees);
         }
-        bytes += trees.repo.len() + trees.worktrees.iter().map(Vec::len).sum::<usize>();
-        if bytes > 512 * 1024 {
-            return Err(Failure::BadRequest);
-        }
-        repositories.insert(trees.repo.clone(), trees);
     }
     for (repo, cwd) in orphans {
         if !repositories.contains_key(&repo) {
@@ -193,7 +412,11 @@ fn collect_repositories(
             let found = if let Some(cached) = memo.lookups.get(&root) {
                 cached.clone()
             } else {
-                let res = lookup_with_memo(cache, &root, deadline, &mut memo.stamps);
+                let repo_deadline = Instant::now()
+                    + overall_deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(per_repo_budget);
+                let res = lookup_with_memo(cache, &root, repo_deadline, &mut memo.stamps);
                 memo.lookups.insert(root, res.clone());
                 res
             };
@@ -234,53 +457,98 @@ fn collect_repositories(
     cache
         .worktree_stamps
         .retain(|repo, _| reachable.contains(repo));
+    cache.branches.retain(|repo, _| reachable.contains(repo));
     let Cache {
         directories, last, ..
     } = &mut *cache;
     last.retain(|path, _| directories.values().any(|p| p == path));
     drop(cache);
-    Ok((sessions, repositories.into_values().collect()))
+    Ok((sessions, repositories.into_values().collect(), stale_repos))
+}
+
+fn ensure_lookup_flight(
+    cache: &Arc<Mutex<Cache>>,
+    state: &mut Cache,
+    path: &Path,
+) -> Option<Arc<Discovery>> {
+    if let Some(flight) = state.lookups.get(path) {
+        return Some(Arc::clone(flight));
+    }
+    let flight = Arc::new(Discovery::default());
+    let (shared, owned, done) = (Arc::clone(cache), path.to_owned(), Arc::clone(&flight));
+    let spawned = std::thread::Builder::new()
+        .name("krilld-sidebar-lookup".into())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            crate::alloc::mobile_thread().ok();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                discover_cached(&shared, &owned)
+            }))
+            .ok()
+            .flatten();
+            complete_lookup(&shared, owned, &done, result);
+            crate::alloc::purge();
+        });
+    if spawned.is_err() {
+        return None;
+    }
+    state.lookups.insert(path.to_owned(), Arc::clone(&flight));
+    Some(flight)
+}
+
+fn wait_flight_isolated(
+    cache: &Mutex<Cache>,
+    path: &Path,
+    flight: &Discovery,
+    overall_deadline: Instant,
+    per_repo_budget: Duration,
+) -> Option<RepositoryTrees> {
+    let mut result = lock(&flight.result);
+    if matches!(*result, DiscoveryResult::Pending) {
+        let now = Instant::now();
+        let slice = overall_deadline
+            .saturating_duration_since(now)
+            .min(per_repo_budget);
+        if !slice.is_zero() {
+            let repo_deadline = now + slice;
+            while matches!(*result, DiscoveryResult::Pending) {
+                let Some(left) = repo_deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                result = flight
+                    .ready
+                    .wait_timeout(result, left)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+        }
+    }
+    match &*result {
+        DiscoveryResult::Ready(trees) => trees.clone(),
+        DiscoveryResult::Pending => {
+            drop(result);
+            lock(cache).last.get(path).cloned().flatten()
+        }
+    }
 }
 
 /// [`DISCOVERY_TTL`] 안의 캐시가 있고 `<common_dir>/worktrees`가 바뀌지 않았으면 IO 없이 돌려준다.
 /// 바깥 `None`은 캐시 없음, 안쪽 `None`은 저장소가 아님이다.
+#[cfg(test)]
 #[expect(
     clippy::option_option,
     reason = "캐시 없음과 '저장소 아님' 캐시를 구분한다"
 )]
 fn fresh(cache: &Cache, path: &Path) -> Option<Option<RepositoryTrees>> {
-    fresh_with_memo(cache, path, &mut HashMap::new())
-}
-
-#[expect(
-    clippy::option_option,
-    reason = "캐시 없음과 '저장소 아님' 캐시를 구분한다"
-)]
-fn fresh_with_memo(
-    cache: &Cache,
-    path: &Path,
-    stamps: &mut HashMap<PathBuf, u64>,
-) -> Option<Option<RepositoryTrees>> {
-    let (at, repo) = cache.trees.get(path)?;
-    if at.elapsed() >= DISCOVERY_TTL {
-        return None;
+    match cache.probe_fresh(path) {
+        FreshProbe::Miss => None,
+        FreshProbe::NonRepo => Some(None),
+        FreshProbe::Repo { trees, stamp: None } => Some(Some(trees)),
+        FreshProbe::Repo {
+            trees,
+            stamp: Some((common_dir, prev_stamp)),
+        } => (worktrees_stamp(&common_dir) == prev_stamp).then_some(Some(trees)),
     }
-    let Some(repo) = repo else {
-        return Some(None);
-    };
-    let (at, trees) = cache.repositories.get(repo)?;
-    if at.elapsed() >= DISCOVERY_TTL {
-        return None;
-    }
-    if let Some((common_dir, prev_stamp)) = cache.worktree_stamps.get(repo) {
-        let current = *stamps
-            .entry(common_dir.clone())
-            .or_insert_with(|| worktrees_stamp(common_dir));
-        if current != *prev_stamp {
-            return None;
-        }
-    }
-    Some(Some(trees.clone()))
 }
 
 /// 요청 스레드용 조회. 파일·git IO는 cwd당 하나의 백그라운드 스레드가 맡고, 여기서는 `deadline`까지만
@@ -296,56 +564,35 @@ fn lookup_with_memo(
     deadline: Instant,
     stamps: &mut HashMap<PathBuf, u64>,
 ) -> Option<RepositoryTrees> {
+    let probe = lock(cache).probe_fresh(path);
+    match probe {
+        FreshProbe::NonRepo => return None,
+        FreshProbe::Repo { trees, stamp: None } => return Some(trees),
+        FreshProbe::Repo {
+            trees,
+            stamp: Some((common_dir, prev_stamp)),
+        } => {
+            let current = *stamps
+                .entry(common_dir.clone())
+                .or_insert_with(|| worktrees_stamp(&common_dir));
+            if current == prev_stamp {
+                return Some(trees);
+            }
+        }
+        FreshProbe::Miss => {}
+    }
     let flight = {
         let mut state = lock(cache);
-        if let Some(hit) = fresh_with_memo(&state, path, stamps) {
-            return hit;
-        }
-        let flight = if let Some(flight) = state.lookups.get(path) {
-            Arc::clone(flight)
-        } else {
-            let flight = Arc::new(Discovery::default());
-            let (shared, owned, done) = (Arc::clone(cache), path.to_owned(), Arc::clone(&flight));
-            let spawned = std::thread::Builder::new()
-                .name("krilld-sidebar-lookup".into())
-                .stack_size(128 * 1024)
-                .spawn(move || {
-                    crate::alloc::mobile_thread().ok();
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        discover_cached(&shared, &owned)
-                    }))
-                    .ok()
-                    .flatten();
-                    complete_lookup(&shared, owned, &done, result);
-                    crate::alloc::purge();
-                });
-            if spawned.is_err() {
-                return state.last.get(path).cloned().flatten();
-            }
-            state.lookups.insert(path.to_owned(), Arc::clone(&flight));
-            flight
+        let Some(flight) = ensure_lookup_flight(cache, &mut state, path) else {
+            return state.last.get(path).cloned().flatten();
         };
         if let Some(cached) = state.last.get(path).cloned() {
             return cached;
         }
         flight
     };
-    let mut result = lock(&flight.result);
-    while matches!(*result, DiscoveryResult::Pending) {
-        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-            drop(result);
-            return lock(cache).last.get(path).cloned().flatten();
-        };
-        result = flight
-            .ready
-            .wait_timeout(result, left)
-            .unwrap_or_else(PoisonError::into_inner)
-            .0;
-    }
-    match &*result {
-        DiscoveryResult::Ready(trees) => trees.clone(),
-        DiscoveryResult::Pending => None,
-    }
+    let budget = deadline.saturating_duration_since(Instant::now());
+    wait_flight_isolated(cache, path, &flight, deadline, budget)
 }
 
 fn complete_lookup(
@@ -374,8 +621,18 @@ fn complete_lookup(
 
 /// 차단 조회(백그라운드 스레드 전용). 같은 저장소의 여러 cwd는 한 번의 git 호출을 공유한다.
 fn discover_cached(cache: &Mutex<Cache>, path: &Path) -> Option<RepositoryTrees> {
-    if let Some(hit) = fresh(&lock(cache), path) {
-        return hit;
+    match lock(cache).probe_fresh(path) {
+        FreshProbe::NonRepo => return None,
+        FreshProbe::Repo { trees, stamp: None } => return Some(trees),
+        FreshProbe::Repo {
+            trees,
+            stamp: Some((common_dir, prev_stamp)),
+        } => {
+            if worktrees_stamp(&common_dir) == prev_stamp {
+                return Some(trees);
+            }
+        }
+        FreshProbe::Miss => {}
     }
     let key = repository_key(path);
     let (flight, owner) = {
@@ -391,10 +648,18 @@ fn discover_cached(cache: &Mutex<Cache>, path: &Path) -> Option<RepositoryTrees>
         }
     };
     if owner {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| discover(path)))
-            .ok()
-            .flatten();
-        publish_discovery(cache, &key, &flight, result.clone());
+        let discovered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            discover_with_branches(path)
+        }))
+        .ok()
+        .flatten();
+        let (result, branches) = match discovered {
+            Some((trees, branches)) => (Some(trees), branches),
+            None => (None, Vec::new()),
+        };
+        // FS 지문 계산은 잠금 밖(조회 워커)에서 끝내고 잠금 안에서는 메모리 맵만 갱신한다.
+        let stamp = result.as_ref().map(|_| worktrees_stamp(&key));
+        publish_discovery(cache, &key, &flight, result.clone(), branches, stamp);
         result
     } else {
         let mut result = lock(&flight.result);
@@ -416,6 +681,8 @@ fn publish_discovery(
     key: &Path,
     flight: &Arc<Discovery>,
     result: Option<RepositoryTrees>,
+    branches: Vec<(Vec<u8>, String)>,
+    stamp: Option<u64>,
 ) {
     {
         let mut cache = lock(cache);
@@ -441,10 +708,12 @@ fn publish_discovery(
                 cache
                     .repositories
                     .insert(trees.repo.clone(), (completed, trees.clone()));
-                cache.worktree_stamps.insert(
-                    trees.repo.clone(),
-                    (key.to_path_buf(), worktrees_stamp(key)),
-                );
+                if let Some(stamp) = stamp {
+                    cache
+                        .worktree_stamps
+                        .insert(trees.repo.clone(), (key.to_path_buf(), stamp));
+                }
+                cache.branches.insert(trees.repo.clone(), branches);
             }
             cache.inflight.remove(key);
         }
@@ -527,7 +796,7 @@ fn worktrees_stamp(common_dir: &Path) -> u64 {
     h.max(1)
 }
 
-fn repository_key(cwd: &Path) -> PathBuf {
+pub(super) fn repository_key(cwd: &Path) -> PathBuf {
     for root in cwd.ancestors() {
         let dot = root.join(".git");
         let dir = if dot.is_dir() {
@@ -626,6 +895,7 @@ fn head_branch(tree: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
+#[cfg(test)]
 fn populate_branches(data: &mut SidebarData) {
     #[cfg(test)]
     POPULATE_BRANCHES_CALLS.with(|c| c.set(c.get().saturating_add(1)));
@@ -647,18 +917,95 @@ fn populate_branches(data: &mut SidebarData) {
     data.branches = branches;
 }
 
-fn discover(cwd: &Path) -> Option<RepositoryTrees> {
-    // All reads share the existing repository queue and fixed git environment.
+/// 느린/진행 중 폴백 저장소(`stale_repos`)는 조회 워커가 채운 캐시 브랜치를 그대로 쓰고,
+/// 정상 저장소만 잠금 밖에서 브랜치를 갱신한다.
+fn populate_branches_with_cache(
+    cache: &Mutex<Cache>,
+    data: &mut SidebarData,
+    stale_repos: &BTreeSet<Vec<u8>>,
+) {
+    #[cfg(test)]
+    POPULATE_BRANCHES_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+    let cached_stale: HashMap<Vec<u8>, Vec<(Vec<u8>, String)>> = if stale_repos.is_empty() {
+        HashMap::new()
+    } else {
+        let state = lock(cache);
+        stale_repos
+            .iter()
+            .filter_map(|r| state.branches.get(r).map(|b| (r.clone(), b.clone())))
+            .collect()
+    };
+    let mut branches = Vec::new();
+    let mut refreshed: Vec<(Vec<u8>, WorktreeBranches)> = Vec::new();
+    for repo in &data.repositories {
+        if branches.len() >= 512 {
+            break;
+        }
+        if stale_repos.contains(&repo.repo) {
+            if let Some(cached) = cached_stale.get(&repo.repo) {
+                for entry in cached {
+                    if branches.len() >= 512 {
+                        break;
+                    }
+                    branches.push(entry.clone());
+                }
+            }
+            continue;
+        }
+        let mut repo_branches = Vec::new();
+        for wt in &repo.worktrees {
+            if branches.len() >= 512 {
+                break;
+            }
+            if wt.is_empty() || wt.len() > 4096 {
+                continue;
+            }
+            let path = PathBuf::from(std::ffi::OsString::from_vec(wt.clone()));
+            if let Some(branch) = head_branch(&path) {
+                repo_branches.push((wt.clone(), branch.clone()));
+                branches.push((wt.clone(), branch));
+            }
+        }
+        refreshed.push((repo.repo.clone(), repo_branches));
+    }
+    if !refreshed.is_empty() {
+        let mut state = lock(cache);
+        for (repo, list) in refreshed {
+            if state.repositories.contains_key(&repo) {
+                state.branches.insert(repo, list);
+            }
+        }
+    }
+    data.branches = branches;
+}
+
+fn discover_with_branches(cwd: &Path) -> Option<RepoDiscovery> {
+    // All reads share the existing repository queue with a bounded 3s read timeout.
     let queue = crate::git::queue().ok()?;
     let output = queue
-        .submit(cwd, ["worktree", "list", "--porcelain", "-z"])
+        .submit_with_timeout(
+            cwd,
+            ["worktree", "list", "--porcelain", "-z"],
+            DISCOVER_TIMEOUT,
+        )
         .recv()
         .ok()?
         .ok()?;
     if !output.status.success() {
         return None;
     }
-    parse(&output.stdout)
+    let trees = parse(&output.stdout)?;
+    let branches = trees
+        .worktrees
+        .iter()
+        .take(512)
+        .filter(|wt| !wt.is_empty() && wt.len() <= 4096)
+        .filter_map(|wt| {
+            let path = PathBuf::from(std::ffi::OsString::from_vec(wt.clone()));
+            head_branch(&path).map(|branch| (wt.clone(), branch))
+        })
+        .collect();
+    Some((trees, branches))
 }
 
 fn parse(bytes: &[u8]) -> Option<RepositoryTrees> {
@@ -1337,5 +1684,112 @@ mod concurrency_tests {
         assert!(Arc::ptr_eq(state.lookups.get(&path).unwrap(), &new_flight));
         assert_eq!(state.last.get(&path), Some(&Some(fresh_trees)));
         assert_eq!(state.revision, rev_before);
+    }
+
+    #[test]
+    fn slow_repo_does_not_starve_healthy_sibling_and_per_repo_invalidate_preserves_siblings() {
+        let base =
+            std::env::temp_dir().join(format!("krilld-sidebar-isolation-{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        std::fs::create_dir_all(&base).unwrap();
+        let base = krill_proto::os::canonicalize(&base).unwrap();
+
+        let git = |args: &[&str]| {
+            let ok = krill_proto::os::background_command("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+
+        let healthy = base.join("healthy");
+        let sibling_a = base.join("sibling-a");
+        for repo in [&healthy, &sibling_a] {
+            let r = repo.to_str().unwrap();
+            git(&["init", "-q", "-b", "main", r]);
+            git(&["-C", r, "commit", "-q", "--allow-empty", "-m", "init"]);
+        }
+
+        // 1. Cold stuck repo #1 (never completes) MUST NOT starve cold healthy sibling #2,
+        // and total wait must stay bounded by PER_REPO_LOOKUP_BUDGET (far below LOOKUP_BUDGET).
+        let cache = Arc::new(Mutex::new(Cache::default()));
+        let stuck_path = base.join("wedged-repo");
+        let stuck_flight = Arc::new(Discovery::default());
+        lock(&cache)
+            .lookups
+            .insert(stuck_path.clone(), Arc::clone(&stuck_flight));
+
+        let started = Instant::now();
+        let data = snapshot(
+            &cache,
+            &[
+                (SessionId(1), Some(stuck_path.clone())),
+                (SessionId(2), Some(healthy.clone())),
+            ],
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "slow repo should be capped to per-repo slice (~250ms), took {elapsed:?}"
+        );
+        let healthy_bytes = healthy.as_os_str().as_bytes().to_vec();
+        assert_eq!(data.repositories.len(), 1);
+        assert_eq!(data.repositories[0].repo, healthy_bytes);
+
+        // Mobile budget also isolates slow repo #1 (<= 50ms slice) and returns healthy sibling #2.
+        let m_cache = Arc::new(Mutex::new(Cache::default()));
+        lock(&m_cache)
+            .lookups
+            .insert(stuck_path.clone(), Arc::new(Discovery::default()));
+        let m_started = Instant::now();
+        let (_, m_repos) = mobile_repositories(
+            &m_cache,
+            &[
+                (SessionId(1), Some(stuck_path)),
+                (SessionId(2), Some(healthy.clone())),
+            ],
+            None,
+        )
+        .unwrap();
+        assert!(
+            m_started.elapsed() < Duration::from_millis(400),
+            "mobile slow repo should be capped to ~50ms slice"
+        );
+        assert_eq!(m_repos.len(), 1);
+        assert_eq!(m_repos[0].repo, healthy_bytes);
+
+        // 2. Per-repo invalidation on sibling_a must NOT purge healthy's cached entries or `last` fallback.
+        let both_cache = Arc::new(Mutex::new(Cache::default()));
+        let warm = snapshot(
+            &both_cache,
+            &[
+                (SessionId(1), Some(sibling_a.clone())),
+                (SessionId(2), Some(healthy.clone())),
+            ],
+        )
+        .unwrap();
+        assert_eq!(warm.repositories.len(), 2);
+
+        let common_a = repository_key(&sibling_a);
+        lock(&both_cache).invalidate_repo(&common_a);
+
+        let state = lock(&both_cache);
+        let sibling_a_bytes = sibling_a.as_os_str().as_bytes().to_vec();
+        assert!(!state.repositories.contains_key(&sibling_a_bytes));
+        assert!(!state.last.contains_key(&sibling_a));
+        assert!(
+            state.repositories.contains_key(&healthy_bytes),
+            "invalidating repo A must preserve repo B's cached repository entry"
+        );
+        assert!(
+            state.last.contains_key(&healthy),
+            "invalidating repo A must preserve repo B's stale-while-revalidate fallback"
+        );
+        drop(state);
+
+        std::fs::remove_dir_all(&base).ok();
     }
 }

@@ -72,6 +72,16 @@ impl SearchBudget {
 /// 검색 결과 최대 매치 수(상한 도달 시 `truncated = true`).
 pub const DEFAULT_MAX_RESULTS: usize = 2_000;
 
+/// 단일 파일당 표시할 최대 매치 수. lockfile·로그 등 노이즈 파일 하나가 전체 예산을
+/// 독점해 다른 파일 결과를 굶기지 않게 파일별로 상한을 둔다.
+pub const DEFAULT_MAX_MATCHES_PER_FILE: usize = 50;
+
+/// `rg --max-columns` 열 상한(minified 단일 줄 폭주 방지).
+const RG_MAX_COLUMNS: usize = 2_048;
+
+/// 폴백 검색기가 정규식에 넘기는 단일 줄 최대 바이트 수(16 KiB).
+const MAX_LINE_BYTES: usize = 16 * 1024;
+
 /// 검색 대상 단일 파일 최대 크기(에디터 한도와 동일한 4 MiB).
 const MAX_SEARCH_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -125,6 +135,7 @@ pub struct SearchOptions {
     pub include_pattern: String,
     pub exclude_pattern: String,
     pub max_results: usize,
+    pub max_matches_per_file: usize,
 }
 
 impl Default for SearchOptions {
@@ -137,6 +148,7 @@ impl Default for SearchOptions {
             include_pattern: String::new(),
             exclude_pattern: String::new(),
             max_results: DEFAULT_MAX_RESULTS,
+            max_matches_per_file: DEFAULT_MAX_MATCHES_PER_FILE,
         }
     }
 }
@@ -160,6 +172,10 @@ pub struct SearchFileResult {
     pub path: PathBuf,
     pub relative_path: String,
     pub matches: Vec<SearchMatch>,
+    /// 파일별 상한을 넘어 생략된 매치 수(정확한 개수 또는 조기 중단 시 최소 하한 `>= 1`).
+    pub omitted_matches: usize,
+    /// 이 파일이 파일별 매치 상한에 도달했는지 여부.
+    pub capped: bool,
 }
 
 /// 전체 워크스페이스 검색 결과.
@@ -180,6 +196,7 @@ pub enum SearchRow {
         file_name: String,
         dir_path: String,
         match_count: usize,
+        capped: bool,
         collapsed: bool,
     },
     Match {
@@ -188,6 +205,10 @@ pub enum SearchRow {
         path: PathBuf,
         relative_path: String,
         hit: SearchMatch,
+    },
+    FileTruncated {
+        file_idx: usize,
+        omitted: usize,
     },
 }
 
@@ -312,7 +333,9 @@ impl WorkspaceSearch {
 
     pub(crate) fn rebuild_rows(&mut self) {
         let prev_selection = self.selected_row.and_then(|ix| match self.rows.get(ix) {
-            Some(SearchRow::FileHeader { file_idx, .. }) => Some((*file_idx, None)),
+            Some(
+                SearchRow::FileHeader { file_idx, .. } | SearchRow::FileTruncated { file_idx, .. },
+            ) => Some((*file_idx, None)),
             Some(SearchRow::Match {
                 file_idx,
                 match_idx,
@@ -331,6 +354,7 @@ impl WorkspaceSearch {
                 file_name,
                 dir_path,
                 match_count: file.matches.len(),
+                capped: file.capped,
                 collapsed,
             });
             if !collapsed {
@@ -341,6 +365,12 @@ impl WorkspaceSearch {
                         path: file.path.clone(),
                         relative_path: file.relative_path.clone(),
                         hit: hit.clone(),
+                    });
+                }
+                if file.capped {
+                    self.rows.push(SearchRow::FileTruncated {
+                        file_idx,
+                        omitted: file.omitted_matches,
                     });
                 }
             }
@@ -706,7 +736,13 @@ fn search_with_rg_control(
     } else {
         options.max_results
     };
-    let max_count = max_results.saturating_add(1).to_string();
+    let max_per_file = if options.max_matches_per_file == 0 {
+        DEFAULT_MAX_MATCHES_PER_FILE
+    } else {
+        options.max_matches_per_file
+    };
+    let max_count = max_per_file.min(max_results).saturating_add(1).to_string();
+    let max_columns = RG_MAX_COLUMNS.to_string();
     let include_globs = parse_glob_patterns(&options.include_pattern);
     let exclude_globs = parse_glob_patterns(&options.exclude_pattern);
 
@@ -723,6 +759,9 @@ fn search_with_rg_control(
             "--hidden",
             "--max-filesize",
             "4M",
+            "--max-columns",
+            &max_columns,
+            "--max-columns-preview",
             "--max-count",
             &max_count,
             "--color",
@@ -813,7 +852,7 @@ fn search_with_rg_control(
         output.truncate(max_stdout_bytes);
     }
 
-    let mut result = parse_rg_json_lines(root, &output, max_results);
+    let mut result = parse_rg_json_lines(root, &output, max_results, max_per_file);
     if timed_out || stdout_capped {
         result.truncated = true;
     }
@@ -851,17 +890,30 @@ struct RgSubmatch {
     end: usize,
 }
 
-fn parse_rg_json_lines(root: &Path, stdout: &[u8], max_results: usize) -> SearchResult {
-    let mut grouped: BTreeMap<String, Vec<SearchMatch>> = BTreeMap::new();
+#[derive(Default)]
+struct RgFileGroup {
+    matches: Vec<SearchMatch>,
+    omitted_matches: usize,
+    capped: bool,
+}
+
+fn parse_rg_json_lines(
+    root: &Path,
+    stdout: &[u8],
+    max_results: usize,
+    max_per_file: usize,
+) -> SearchResult {
+    let mut grouped: BTreeMap<String, RgFileGroup> = BTreeMap::new();
     let mut total_matches = 0usize;
-    let mut truncated = false;
+    let mut global_truncated = false;
+    let mut parse_truncated = false;
 
     for raw_line in stdout.split(|&b| b == b'\n') {
         if raw_line.is_empty() {
             continue;
         }
         let Ok(envelope) = serde_json::from_slice::<RgEnvelope<'_>>(raw_line) else {
-            truncated = true;
+            parse_truncated = true;
             continue;
         };
         if envelope.kind != "match" {
@@ -881,28 +933,48 @@ fn parse_rg_json_lines(root: &Path, stdout: &[u8], max_results: usize) -> Search
         if rel.is_empty() {
             continue;
         }
+        let clean_line = line_text.trim_end_matches(['\r', '\n']);
+        let mut cursor = (clean_line.len() <= MAX_LINE_BYTES).then(LineColCursor::default);
+        let entry = grouped.entry(rel).or_default();
         for sub in data.submatches {
+            if entry.matches.len() >= max_per_file {
+                entry.capped = true;
+                entry.omitted_matches = entry.omitted_matches.saturating_add(1);
+                continue;
+            }
             if total_matches >= max_results {
-                truncated = true;
+                global_truncated = true;
                 break;
             }
-            let hit = match_from_byte_span(&line_text, line_number, sub.start, sub.end);
-            grouped.entry(rel.clone()).or_default().push(hit);
+            let exact_col0 = cursor.as_mut().map(|c| c.col_at(clean_line, sub.start));
+            let hit = match_from_byte_span_with_col(
+                clean_line,
+                line_number,
+                sub.start,
+                sub.end,
+                exact_col0,
+            );
+            entry.matches.push(hit);
             total_matches = total_matches.saturating_add(1);
         }
-        if truncated {
+        if global_truncated {
             break;
         }
     }
 
+    let mut any_capped = false;
     let files = grouped
         .into_iter()
-        .map(|(relative_path, mut matches)| {
-            matches.sort_by_key(|m| (m.line, m.column));
+        .filter(|(_, group)| !group.matches.is_empty())
+        .map(|(relative_path, mut group)| {
+            group.matches.sort_by_key(|m| (m.line, m.column));
+            any_capped |= group.capped;
             SearchFileResult {
                 path: root.join(&relative_path),
                 relative_path,
-                matches,
+                matches: group.matches,
+                omitted_matches: group.omitted_matches,
+                capped: group.capped,
             }
         })
         .collect();
@@ -910,7 +982,7 @@ fn parse_rg_json_lines(root: &Path, stdout: &[u8], max_results: usize) -> Search
     SearchResult {
         files,
         total_matches,
-        truncated,
+        truncated: global_truncated || parse_truncated || any_capped,
     }
 }
 
@@ -922,6 +994,45 @@ fn normalize_rel_path(raw: &str) -> String {
         .to_owned()
 }
 
+fn floor_char_boundary_idx(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn ceil_char_boundary_idx(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+/// Advances across sorted byte offsets on a single bounded line in `O(line_len)` total time.
+#[derive(Default)]
+struct LineColCursor {
+    byte_idx: usize,
+    char_col: usize,
+}
+
+impl LineColCursor {
+    fn col_at(&mut self, clean_line: &str, target_byte: usize) -> usize {
+        let clamped = floor_char_boundary_idx(clean_line, target_byte);
+        if clamped < self.byte_idx {
+            self.byte_idx = 0;
+            self.char_col = 0;
+        }
+        if clamped > self.byte_idx {
+            let segment = clean_line.get(self.byte_idx..clamped).unwrap_or("");
+            self.char_col = self.char_col.saturating_add(segment.chars().count());
+            self.byte_idx = clamped;
+        }
+        self.char_col
+    }
+}
+
 fn preview_window_start(col0: usize, len_chars: usize) -> usize {
     if col0.saturating_add(len_chars) <= MAX_PREVIEW_CHARS {
         0
@@ -930,6 +1041,12 @@ fn preview_window_start(col0: usize, len_chars: usize) -> usize {
     }
 }
 
+/// Guaranteed O(1) per-match preview extraction using a bounded UTF-8 window around
+/// `byte_start..byte_end` instead of scanning the entire line from byte 0.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by unit tests and internal wrapper")
+)]
 fn match_from_byte_span(
     raw_line: &str,
     line_number: u32,
@@ -937,24 +1054,57 @@ fn match_from_byte_span(
     byte_end: usize,
 ) -> SearchMatch {
     let clean_line = raw_line.trim_end_matches(['\r', '\n']);
-    let clamped_start = byte_start.min(clean_line.len());
-    let clamped_end = byte_end.max(clamped_start).min(clean_line.len());
+    match_from_byte_span_with_col(clean_line, line_number, byte_start, byte_end, None)
+}
 
-    let mut col0 = 0usize;
-    let mut len_chars = 0usize;
-    for (byte_idx, _) in clean_line.char_indices() {
-        if byte_idx < clamped_start {
-            col0 = col0.saturating_add(1);
-        } else if byte_idx < clamped_end {
-            len_chars = len_chars.saturating_add(1);
-        } else {
-            break;
-        }
-    }
+fn match_from_byte_span_with_col(
+    clean_line: &str,
+    line_number: u32,
+    byte_start: usize,
+    byte_end: usize,
+    exact_col0: Option<usize>,
+) -> SearchMatch {
+    let clamped_start = floor_char_boundary_idx(clean_line, byte_start);
+    let clamped_end = ceil_char_boundary_idx(clean_line, byte_end.max(clamped_start));
+    let len_chars = clean_line
+        .get(clamped_start..clamped_end)
+        .map_or(0, |s| s.chars().count());
+
+    let col0 = if let Some(exact) = exact_col0 {
+        exact
+    } else if clamped_start <= MAX_PREVIEW_CHARS * 4 {
+        clean_line
+            .get(..clamped_start)
+            .map_or(0, |s| s.chars().count())
+    } else {
+        // Beyond 4 * MAX_PREVIEW_CHARS bytes, col0 >= MAX_PREVIEW_CHARS is guaranteed, so
+        // preview_window_start(col0, len_chars) == col0 - PREVIEW_CONTEXT_BEFORE and
+        // split_highlighted_preview aligns the match at char index PREVIEW_CONTEXT_BEFORE.
+        clamped_start
+    };
+
     let window_start = preview_window_start(col0, len_chars);
+    let window_byte_start = if window_start == 0 {
+        0
+    } else {
+        let chars_before = col0.saturating_sub(window_start);
+        if chars_before == 0 {
+            clamped_start
+        } else {
+            clean_line
+                .get(..clamped_start)
+                .unwrap_or("")
+                .char_indices()
+                .rev()
+                .nth(chars_before - 1)
+                .map_or(0, |(idx, _)| idx)
+        }
+    };
+
     let preview: String = clean_line
+        .get(window_byte_start..)
+        .unwrap_or("")
         .chars()
-        .skip(window_start)
         .take(MAX_PREVIEW_CHARS)
         .map(|c| if c == '\t' || c.is_control() { ' ' } else { c })
         .collect();
@@ -978,6 +1128,11 @@ fn search_worktree_fallback_with_matcher(
     } else {
         options.max_results
     };
+    let max_per_file = if options.max_matches_per_file == 0 {
+        DEFAULT_MAX_MATCHES_PER_FILE
+    } else {
+        options.max_matches_per_file
+    };
     let include_globs = parse_glob_patterns(&options.include_pattern);
     let exclude_globs = parse_glob_patterns(&options.exclude_pattern);
 
@@ -993,11 +1148,12 @@ fn search_worktree_fallback_with_matcher(
 
     let mut files = Vec::new();
     let mut total_matches = 0usize;
-    let mut truncated = false;
+    let mut global_truncated = false;
+    let mut any_capped = false;
 
     for (path, relative_path) in candidates {
         if budget.stopped() || budget.bytes >= MAX_FALLBACK_READ_BYTES {
-            truncated = true;
+            global_truncated = true;
             break;
         }
         if is_rel_ignored(&ignored_set, &relative_path) {
@@ -1023,7 +1179,7 @@ fn search_worktree_fallback_with_matcher(
             continue;
         }
         if budget.bytes.saturating_add(meta.len()) > MAX_FALLBACK_READ_BYTES {
-            truncated = true;
+            global_truncated = true;
             break;
         }
         let Ok(file) = fs::File::open(&path) else {
@@ -1044,7 +1200,7 @@ fn search_worktree_fallback_with_matcher(
             .bytes
             .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
         if bytes.len() > usize::try_from(MAX_SEARCH_FILE_BYTES).unwrap_or(usize::MAX) {
-            truncated = true;
+            global_truncated = true;
             continue;
         }
         if bytes.iter().take(8_192).any(|&b| b == 0) {
@@ -1055,41 +1211,61 @@ fn search_worktree_fallback_with_matcher(
         };
 
         let mut file_matches = Vec::new();
+        let mut file_omitted = 0usize;
+        let mut file_capped = false;
         for (line_idx, raw_line) in content.lines().enumerate() {
             if budget.stopped() {
-                truncated = true;
+                global_truncated = true;
                 break;
             }
+            // Clamp oversized lines BEFORE invoking regex so minified bundles stay bounded.
+            let clean_line = raw_line.trim_end_matches(['\r', '\n']);
+            let search_line = if clean_line.len() > MAX_LINE_BYTES {
+                let limit = floor_char_boundary_idx(clean_line, MAX_LINE_BYTES);
+                clean_line.get(..limit).unwrap_or(clean_line)
+            } else {
+                clean_line
+            };
             let line_number = u32::try_from(line_idx.saturating_add(1)).unwrap_or(u32::MAX);
-            for (byte_start, byte_end) in matcher.find_spans(
-                raw_line,
-                budget,
-                max_results.saturating_sub(total_matches).saturating_add(1),
-            ) {
-                if total_matches >= max_results {
-                    truncated = true;
+            let per_file_left = max_per_file.saturating_sub(file_matches.len());
+            let global_left = max_results.saturating_sub(total_matches);
+            let span_limit = per_file_left.min(global_left).saturating_add(1);
+            let mut cursor = LineColCursor::default();
+            for (byte_start, byte_end) in matcher.find_spans(search_line, budget, span_limit) {
+                if file_matches.len() >= max_per_file {
+                    file_capped = true;
+                    file_omitted = file_omitted.saturating_add(1);
                     break;
                 }
-                file_matches.push(match_from_byte_span(
-                    raw_line,
+                if total_matches >= max_results {
+                    global_truncated = true;
+                    break;
+                }
+                let exact_col0 = cursor.col_at(search_line, byte_start);
+                file_matches.push(match_from_byte_span_with_col(
+                    search_line,
                     line_number,
                     byte_start,
                     byte_end,
+                    Some(exact_col0),
                 ));
                 total_matches = total_matches.saturating_add(1);
             }
-            if truncated {
+            if global_truncated || file_capped {
                 break;
             }
         }
         if !file_matches.is_empty() {
+            any_capped |= file_capped;
             files.push(SearchFileResult {
                 path,
                 relative_path,
                 matches: file_matches,
+                omitted_matches: file_omitted,
+                capped: file_capped,
             });
         }
-        if truncated {
+        if global_truncated {
             break;
         }
     }
@@ -1098,13 +1274,16 @@ fn search_worktree_fallback_with_matcher(
         nodes = budget.nodes,
         read_bytes = budget.bytes,
         total_matches,
-        truncated = truncated || budget.truncated,
+        truncated = global_truncated || any_capped || budget.truncated,
         "fallback search budget"
     );
     SearchResult {
         files,
         total_matches,
-        truncated: truncated || budget.truncated || budget.bytes >= MAX_FALLBACK_READ_BYTES,
+        truncated: global_truncated
+            || any_capped
+            || budget.truncated
+            || budget.bytes >= MAX_FALLBACK_READ_BYTES,
     }
 }
 
@@ -2184,6 +2363,7 @@ impl Panel {
                         file_name,
                         dir_path,
                         match_count,
+                        capped,
                         collapsed,
                         ..
                     } => {
@@ -2191,6 +2371,11 @@ impl Panel {
                         let rel_for_click = relative_path.clone();
                         let menu_path = path.clone();
                         let menu_rel = relative_path.clone();
+                        let count_label = if capped {
+                            format!("{match_count}+")
+                        } else {
+                            match_count.to_string()
+                        };
 
                         Some(
                             div()
@@ -2272,8 +2457,8 @@ impl Panel {
                                         .bg(p.muted)
                                         .font_family(ui::FONT_MONO)
                                         .text_size(ui::TEXT_2XS)
-                                        .text_color(muted)
-                                        .child(match_count.to_string()),
+                                        .text_color(if capped { p.warning } else { muted })
+                                        .child(count_label),
                                 )
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -2409,9 +2594,57 @@ impl Panel {
                                 .into_any_element(),
                         )
                     }
+                    SearchRow::FileTruncated { file_idx, omitted } => {
+                        let truncated_selector = format!("search-file-truncated-{file_idx}");
+                        let label = file_truncated_label(omitted);
+                        Some(
+                            div()
+                                .id(ElementId::Name(SharedString::from(row_selector.clone())))
+                                .debug_selector(move || row_selector.clone())
+                                .h(px(ROW_HEIGHT))
+                                .w_full()
+                                .pl(px(54.))
+                                .pr_2()
+                                .flex()
+                                .items_center()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(SharedString::from(
+                                            truncated_selector.clone(),
+                                        )))
+                                        .debug_selector(move || truncated_selector.clone())
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(ui::TEXT_2XS)
+                                        .text_color(muted)
+                                        .child(label),
+                                )
+                                .into_any_element(),
+                        )
+                    }
                 }
             })
             .collect()
+    }
+}
+
+fn file_truncated_label(omitted: usize) -> String {
+    match crate::i18n::language() {
+        crate::i18n::Language::Ko => {
+            if omitted > 1 {
+                format!("이 파일에 +{omitted}개 이상 일치 항목 생략")
+            } else {
+                "이 파일에 추가 일치 항목 더 있음".to_owned()
+            }
+        }
+        crate::i18n::Language::En => {
+            if omitted > 1 {
+                format!("+{omitted} more matches in this file")
+            } else {
+                "More matches in this file".to_owned()
+            }
+        }
     }
 }
 
@@ -2618,11 +2851,15 @@ mod performance_tests {
                     path: PathBuf::from("/repo/src/a.rs"),
                     relative_path: "src/a.rs".into(),
                     matches: vec![hit(1), hit(2)],
+                    omitted_matches: 0,
+                    capped: false,
                 },
                 SearchFileResult {
                     path: PathBuf::from("/repo/src/b.rs"),
                     relative_path: "src/b.rs".into(),
                     matches: vec![hit(10), hit(20)],
+                    omitted_matches: 0,
+                    capped: false,
                 },
             ],
             total_matches: 4,
@@ -2667,6 +2904,156 @@ mod performance_tests {
         assert!(search.collapsed_files.is_empty());
         assert_eq!(search.rows.len(), 6);
         assert_eq!(search.selected_row, Some(3));
+    }
+
+    #[test]
+    fn single_noisy_file_capped_does_not_starve_other_files_and_emits_truncated_row() {
+        let root =
+            std::env::temp_dir().join(format!("krill-search-per-file-cap-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        fs::create_dir_all(root.join("src")).unwrap();
+
+        // File 1 sorts alphabetically first and has 500 matches.
+        let mut noisy = String::new();
+        for i in 0..500 {
+            use std::fmt::Write as _;
+            writeln!(noisy, "line {i} NEEDLE_TOKEN value").unwrap();
+        }
+        fs::write(root.join("src/a_noisy.log"), &noisy).unwrap();
+        // File 2 sorts after File 1 and has 3 matches.
+        fs::write(
+            root.join("src/z_clean.rs"),
+            "let a = NEEDLE_TOKEN;\nlet b = NEEDLE_TOKEN;\nlet c = NEEDLE_TOKEN;\n",
+        )
+        .unwrap();
+
+        let opts = SearchOptions {
+            query: "NEEDLE_TOKEN".into(),
+            case_sensitive: true,
+            ..SearchOptions::default()
+        };
+
+        for run_fn in [search_worktree, search_worktree_fallback] {
+            let res = run_fn(&root, &opts).unwrap();
+            assert_eq!(res.files.len(), 2, "second file must not be starved");
+            let noisy_res = res
+                .files
+                .iter()
+                .find(|f| f.relative_path == "src/a_noisy.log")
+                .unwrap();
+            let clean_res = res
+                .files
+                .iter()
+                .find(|f| f.relative_path == "src/z_clean.rs")
+                .unwrap();
+
+            assert_eq!(noisy_res.matches.len(), DEFAULT_MAX_MATCHES_PER_FILE);
+            assert!(noisy_res.capped);
+            assert!(noisy_res.omitted_matches >= 1);
+
+            assert_eq!(clean_res.matches.len(), 3);
+            assert!(!clean_res.capped);
+            assert_eq!(clean_res.omitted_matches, 0);
+            assert_eq!(res.total_matches, DEFAULT_MAX_MATCHES_PER_FILE + 3);
+            assert!(res.truncated);
+
+            let mut ws = WorkspaceSearch::new(root.clone());
+            ws.result = res;
+            ws.rebuild_rows();
+            assert!(ws.rows.iter().any(|row| matches!(
+                row,
+                SearchRow::FileHeader {
+                    file_idx: 0,
+                    match_count,
+                    capped: true,
+                    ..
+                } if *match_count == DEFAULT_MAX_MATCHES_PER_FILE
+            )));
+            assert!(ws.rows.iter().any(|row| matches!(
+                row,
+                SearchRow::FileTruncated {
+                    file_idx: 0,
+                    omitted,
+                } if *omitted >= 1
+            )));
+            assert!(
+                !ws.rows
+                    .iter()
+                    .any(|row| matches!(row, SearchRow::FileTruncated { file_idx: 1, .. }))
+            );
+        }
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn minified_long_line_is_guarded_and_o1_preview_stays_aligned() {
+        // 1. Direct O(1) preview test on a 2 MiB single line with 1,000 matches near the end.
+        let mut huge = "a".repeat(2 * 1024 * 1024);
+        let base_offset = huge.len();
+        for _ in 0..1_000 {
+            huge.push_str("xxNEEDLEyy");
+        }
+        let started = Instant::now();
+        for i in 0..1_000 {
+            let start = base_offset + i * 10 + 2;
+            let end = start + 6;
+            let hit = match_from_byte_span(&huge, 1, start, end);
+            let (_, matched, _) =
+                split_highlighted_preview(&hit.line_content, hit.column, hit.match_length);
+            assert_eq!(matched, "NEEDLE");
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "1,000 previews on a 2 MiB line must be O(1), took {:?}",
+            started.elapsed()
+        );
+
+        // 2. Fallback search clamps > MAX_LINE_BYTES lines before regex and still caps matches per file.
+        let root =
+            std::env::temp_dir().join(format!("krill-search-minified-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        fs::create_dir_all(&root).unwrap();
+        let minified = format!(
+            "{}{}{}\n",
+            "x".repeat(50),
+            "MIN_HIT ".repeat(200),
+            "z".repeat(256 * 1024)
+        );
+        fs::write(root.join("bundle.min.js"), &minified).unwrap();
+        fs::write(root.join("normal.rs"), "let v = MIN_HIT;\n").unwrap();
+
+        let t0 = Instant::now();
+        let res = search_worktree_fallback(
+            &root,
+            &SearchOptions {
+                query: "MIN_HIT".into(),
+                case_sensitive: true,
+                ..SearchOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "minified fallback search took {:?}",
+            t0.elapsed()
+        );
+        let min_file = res
+            .files
+            .iter()
+            .find(|f| f.relative_path == "bundle.min.js")
+            .unwrap();
+        assert_eq!(min_file.matches.len(), DEFAULT_MAX_MATCHES_PER_FILE);
+        assert!(min_file.capped);
+        let normal_file = res
+            .files
+            .iter()
+            .find(|f| f.relative_path == "normal.rs")
+            .unwrap();
+        assert_eq!(normal_file.matches.len(), 1);
+        assert!(!normal_file.capped);
+
+        fs::remove_dir_all(&root).ok();
     }
 }
 

@@ -1104,11 +1104,20 @@ fn workspace_search_panel_tab_virtualized_rows_and_open_file_at_work(
 
     let repo = Repo::new();
     std::fs::create_dir_all(repo.0.join("src")).unwrap();
-    let mut big_source = String::new();
-    for i in 0..150 {
-        writeln!(big_source, "pub fn needle_item_{i:03}() {{}}").unwrap();
+    // Put 80 matches in `src/many_0.rs` (capped at DEFAULT_MAX_MATCHES_PER_FILE = 50 + FileTruncated row)
+    // and 40 matches each in `src/many_1.rs..=src/many_3.rs` so 150+ virtualized rows stay exercised.
+    let mut capped_source = String::new();
+    for i in 0..80 {
+        writeln!(capped_source, "pub fn needle_item_{i:03}() {{}}").unwrap();
     }
-    std::fs::write(repo.0.join("src/many.rs"), &big_source).unwrap();
+    std::fs::write(repo.0.join("src/many_0.rs"), &capped_source).unwrap();
+    let mut uncapped_source = String::new();
+    for i in 0..40 {
+        writeln!(uncapped_source, "pub fn needle_item_{i:03}() {{}}").unwrap();
+    }
+    for idx in 1..=3 {
+        std::fs::write(repo.0.join(format!("src/many_{idx}.rs")), &uncapped_source).unwrap();
+    }
     std::fs::write(
         repo.0.join("src/other.rs"),
         "fn main() {\n    let NEEDLE_ITEM = 1;\n}\n",
@@ -1201,11 +1210,35 @@ fn workspace_search_panel_tab_virtualized_rows_and_open_file_at_work(
     );
 
     assert!(cx.debug_bounds("search-summary").is_some());
+    // 50 (capped `many_0.rs`) + 3 * 40 (`many_1..3.rs`) + 1 (`other.rs`) = 171 matches.
     assert_eq!(
         cx.update(|_, cx| view.read(cx).search_result().total_matches),
-        151
+        171
     );
-    assert_eq!(cx.update(|_, cx| view.read(cx).search_rows().len()), 153);
+    assert!(
+        cx.update(|_, cx| {
+            let res = view.read(cx).search_result();
+            res.files[0].capped
+                && res.files[0].matches.len() == search::DEFAULT_MAX_MATCHES_PER_FILE
+        }),
+        "src/many_0.rs must be capped at DEFAULT_MAX_MATCHES_PER_FILE"
+    );
+    assert!(
+        cx.update(|_, cx| {
+            view.read(cx).search_rows().iter().any(|row| {
+                matches!(
+                    row,
+                    search::SearchRow::FileTruncated {
+                        file_idx: 0,
+                        omitted,
+                    } if *omitted >= 1
+                )
+            })
+        }),
+        "capped file must emit a FileTruncated row"
+    );
+    // 5 headers + 171 matches + 1 FileTruncated row = 177 rows.
+    assert_eq!(cx.update(|_, cx| view.read(cx).search_rows().len()), 177);
     assert!(
         cx.update(|_, cx| view.read(cx).search.rendered_rows) < 60,
         "uniform_list must virtualize 150+ search result rows"
@@ -1217,14 +1250,14 @@ fn workspace_search_panel_tab_virtualized_rows_and_open_file_at_work(
     cx.run_until_parked();
     assert_eq!(
         cx.update(|_, cx| view.read(cx).search_result().total_matches),
-        150
+        170
     );
     assert_eq!(
         cx.update(|_, cx| view.read(cx).search_result().files.len()),
-        1
+        4
     );
 
-    // Click match row 1 (line 1, column 8 of `src/many.rs`) -> emits `OpenFileAt`.
+    // Click match row 1 (line 1, column 8 of `src/many_0.rs`) -> emits `OpenFileAt`.
     let match_row = cx.debug_bounds("search-row-1").unwrap();
     cx.simulate_mouse_down(match_row.center(), MouseButton::Left, Modifiers::default());
     cx.simulate_mouse_up(match_row.center(), MouseButton::Left, Modifiers::default());
@@ -1233,18 +1266,19 @@ fn workspace_search_panel_tab_virtualized_rows_and_open_file_at_work(
     assert_eq!(
         opened_at.borrow().as_slice(),
         &[OpenFileAt {
-            path: repo.0.join("src/many.rs"),
+            path: repo.0.join("src/many_0.rs"),
             line: 1,
             column: 8,
         }]
     );
 
-    // Click file header row 0 -> collapses file matches.
+    // Click file header row 0 -> collapses `src/many_0.rs` (50 matches + 1 FileTruncated row hidden).
     let header_row = cx.debug_bounds("search-row-0").unwrap();
     cx.simulate_mouse_down(header_row.center(), MouseButton::Left, Modifiers::default());
     cx.simulate_mouse_up(header_row.center(), MouseButton::Left, Modifiers::default());
     cx.run_until_parked();
-    assert_eq!(cx.update(|_, cx| view.read(cx).search_rows().len()), 1);
+    // 4 headers + 3 * 40 matches = 124 rows remain after collapsing file 0.
+    assert_eq!(cx.update(|_, cx| view.read(cx).search_rows().len()), 124);
 }
 
 #[test]
