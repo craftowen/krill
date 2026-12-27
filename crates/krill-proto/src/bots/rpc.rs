@@ -2312,6 +2312,13 @@ impl fmt::Debug for BotRpcResponse {
                     "streaming_reasoning_bytes",
                     &state.streaming_reasoning.len(),
                 )
+                .field(
+                    "streaming_reasoning_translated_bytes",
+                    &state
+                        .streaming_reasoning_translated
+                        .as_deref()
+                        .map_or(0, str::len),
+                )
                 .field("runtime_fence", &state.runtime_fence)
                 .finish(),
         }
@@ -2334,6 +2341,8 @@ pub(crate) const IMPORTED_EXTERNAL_BOTS_RESPONSE_TAG: u8 = 23;
 pub(crate) const ITEMS_PAGE_RESPONSE_TAG: u8 = 25;
 /// Postcard variant discriminant for [`BotRpcResponse::BotSessions`] (0-indexed variant 30).
 pub(crate) const BOT_SESSIONS_RESPONSE_TAG: u8 = 30;
+/// Postcard variant discriminant for [`BotRpcResponse::BotChatState`] (0-indexed variant 53).
+pub(crate) const BOT_CHAT_STATE_RESPONSE_TAG: u8 = 53;
 
 fn item_has_waiting_meta(item: &BotItem) -> bool {
     item.waiting_reason.is_some() || item.waiting_since_ms.is_some()
@@ -2708,6 +2717,12 @@ impl BotRpcResponse {
                     append_tool_server_v045_meta(&mut body, tool)?;
                 }
             }
+            Self::BotChatState(state) if state.streaming_reasoning_translated.is_some() => {
+                body.extend(
+                    postcard::to_stdvec(&state.streaming_reasoning_translated)
+                        .map_err(crate::ipc::Error::Codec)?,
+                );
+            }
             _ => {}
         }
         Ok(body)
@@ -2726,6 +2741,7 @@ impl BotRpcResponse {
                     | IMPORTED_EXTERNAL_BOTS_RESPONSE_TAG
                     | ITEMS_PAGE_RESPONSE_TAG
                     | BOT_SESSIONS_RESPONSE_TAG
+                    | BOT_CHAT_STATE_RESPONSE_TAG
             )
         ) {
             let (mut resp, mut tail) =
@@ -2803,6 +2819,19 @@ impl BotRpcResponse {
                         for tool in &mut status.connected_tools {
                             tail = decode_tool_server_v045_meta(tail, tool)?;
                         }
+                    }
+                    Self::BotChatState(state) => {
+                        let (translated, _rest) = postcard::take_from_bytes::<Option<String>>(tail)
+                            .map_err(crate::ipc::Error::Codec)?;
+                        if translated
+                            .as_ref()
+                            .is_some_and(|s| s.len() > crate::ipc::MAX_FRAME)
+                        {
+                            return Err(crate::ipc::Error::Codec(
+                                postcard::Error::DeserializeBadEncoding,
+                            ));
+                        }
+                        state.streaming_reasoning_translated = translated;
                     }
                     _ => {}
                 }

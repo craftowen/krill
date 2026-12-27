@@ -1605,6 +1605,7 @@ fn b5_background_flush_queued_prompt_preserves_scrolled_up_state(cx: &mut gpui::
                 staged_switch: None,
                 streaming_text: String::new(),
                 streaming_reasoning: String::new(),
+                streaming_reasoning_translated: None,
                 pending_prompt: None,
                 runtime_fence: 0,
             },

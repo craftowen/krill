@@ -310,6 +310,47 @@ pub enum Request {
         scroll_history: bool,
         max_lines: u32,
     },
+    /// Fetch daemon-synced UI preferences (effective UI language and thinking translation, Item #59).
+    GetUiPrefs,
+    /// Update daemon-synced UI preferences (effective UI language and thinking translation, Item #59).
+    SetUiPrefs {
+        prefs: UiPrefs,
+    },
+}
+
+/// Maximum UTF-8 byte length of [`UiPrefs::language`].
+pub const MAX_UI_PREFS_LANGUAGE_BYTES: usize = 32;
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Shared UI/daemon preference snapshot for effective UI language and thinking translation (Item #59).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiPrefs {
+    /// Effective UI language code (`"ko"` or `"en"`).
+    #[serde(default, deserialize_with = "ui_prefs_language")]
+    pub language: String,
+    /// Auto-translate non-Korean agent thinking paragraphs when language is Korean.
+    #[serde(default = "default_true")]
+    pub translate_thinking: bool,
+}
+
+impl Default for UiPrefs {
+    fn default() -> Self {
+        Self {
+            language: String::new(),
+            translate_thinking: true,
+        }
+    }
+}
+
+fn ui_prefs_language<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let text = String::deserialize(d)?;
+    if text.len() > MAX_UI_PREFS_LANGUAGE_BYTES || text.chars().any(char::is_control) {
+        return Err(serde::de::Error::custom("invalid ui prefs language"));
+    }
+    Ok(text)
 }
 
 /// Default maximum wait for human typing / unsent composer draft before injecting a prompt.
@@ -1589,6 +1630,8 @@ pub enum Reply {
         bytes: Vec<u8>,
         truncated: bool,
     },
+    /// [`Request::GetUiPrefs`] / [`Request::SetUiPrefs`]의 응답(Item #59).
+    UiPrefs(UiPrefs),
 }
 
 /// Maximum number of diagnostic string entries attached to an explain trace.
@@ -1971,6 +2014,13 @@ impl Msg for Reply {
             body.extend(resp.encode_wire_body()?);
             return crate::ipc::encode_frame(Self::KIND, &body);
         }
+        if let Self::AgentHistory(crate::agent_history::Response::ChatPolled(snap)) = self
+            && crate::agent_history::chat_poll_has_translations(snap)
+        {
+            let mut body = postcard::to_stdvec(self).map_err(crate::ipc::Error::Codec)?;
+            crate::agent_history::append_chat_poll_translations(&mut body, snap)?;
+            return crate::ipc::encode_frame(Self::KIND, &body);
+        }
         crate::ipc::encode(Self::KIND, self)
     }
 
@@ -2151,18 +2201,28 @@ impl Msg for Reply {
             }
             return Ok(reply);
         }
-        // Backward-compatible decode for legacy `Reply::AgentHistory(Response::ChatPolled(_))`
-        // frames that predate `ChatPollSnapshot::context_usage` (variant 24, inner variant 3).
+        // Backward-compatible decode for `Reply::AgentHistory(Response::ChatPolled(_))`
+        // (variant 24, inner variant 3):
+        // - supports legacy frames predating `ChatPollSnapshot::context_usage`
+        // - decodes optional trailing Item #59 `ChatItem::translated_text` table when present.
         if kind == Self::KIND && body.first() == Some(&24) && body.get(1) == Some(&3) {
-            return match crate::ipc::decode(Self::KIND, kind, body) {
-                Ok(reply) => Ok(reply),
-                Err(crate::ipc::Error::Codec(postcard::Error::DeserializeUnexpectedEnd)) => {
+            return match postcard::take_from_bytes::<Self>(body) {
+                Ok((mut reply, tail)) => {
+                    if !tail.is_empty()
+                        && let Self::AgentHistory(crate::agent_history::Response::ChatPolled(snap)) =
+                            &mut reply
+                    {
+                        let _ = crate::agent_history::decode_chat_poll_translations(tail, snap)?;
+                    }
+                    Ok(reply)
+                }
+                Err(postcard::Error::DeserializeUnexpectedEnd) => {
                     let mut extended = Vec::with_capacity(body.len().saturating_add(1));
                     extended.extend_from_slice(body);
                     extended.push(0);
                     crate::ipc::decode(Self::KIND, kind, &extended)
                 }
-                Err(err) => Err(err),
+                Err(err) => Err(crate::ipc::Error::Codec(err)),
             };
         }
         crate::ipc::decode(Self::KIND, kind, body)

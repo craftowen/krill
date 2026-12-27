@@ -251,6 +251,8 @@ impl From<&Entry> for VaultTarget {
 pub const MAX_CHAT_ITEMS: usize = 128;
 /// Hybrid Chat 개별 카드 본문 바이트 상한.
 pub const MAX_CHAT_TEXT: usize = 16_384;
+/// Hybrid Chat 개별 카드 번역 본문 바이트 상한(한국어 UTF-8 3바이트 팽창 여유 포함).
+pub const MAX_TRANSLATED_CHAT_TEXT: usize = MAX_CHAT_TEXT.saturating_mul(3);
 /// 질문 카드 한 건의 최대 선택지 수.
 pub const MAX_QUESTION_OPTIONS: usize = 16;
 
@@ -278,29 +280,163 @@ pub struct ChatQuestionOption {
 }
 
 /// 4대 에이전트(`claude`·`codex`·`agy`·`opencode`) 트랜스크립트를 단일 스키마로 정규화한 카드 항목(OWE-945 / MK-242).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// JSON(`is_human_readable`)에서는 `translated_text`를 `skip_serializing_if = "Option::is_none"`으로
+/// 직렬화한다. 바이너리 postcard(`Reply::AgentHistory(Response::ChatPolled(_))`)에서는 N-1 호환을
+/// 위해 기존 9필드 레이아웃을 고정하고 `translated_text`를 옵션 꼬리 테이블로 실어 보낸다.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChatItem {
     pub kind: ChatItemKind,
-    #[serde(deserialize_with = "chat_text")]
     pub text: String,
-    #[serde(default, deserialize_with = "text")]
     pub title: String,
-    #[serde(default, deserialize_with = "text")]
     pub tool_name: String,
-    #[serde(default, deserialize_with = "text")]
     pub tool_id: String,
-    #[serde(default, deserialize_with = "text")]
     pub file_path: String,
-    #[serde(default)]
     pub is_error: bool,
-    #[serde(default)]
     pub multi_select: bool,
-    #[serde(default, deserialize_with = "question_options")]
     pub options: Vec<ChatQuestionOption>,
     /// 원본 레코드 시각(RFC 3339 문자열 또는 epoch 밀리초). 모바일 JSON에만 따로 싣는다 —
     /// postcard 와이어는 바뀌지 않아 버전이 다른 앱·데몬 사이에서도 그대로 읽힌다.
-    #[serde(skip)]
     pub at: String,
+    /// Optional Korean translation of non-Korean `Reasoning` text (Item #59).
+    pub translated_text: Option<String>,
+}
+
+impl Serialize for ChatItem {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct WireV0528<'a> {
+            kind: ChatItemKind,
+            text: &'a str,
+            title: &'a str,
+            tool_name: &'a str,
+            tool_id: &'a str,
+            file_path: &'a str,
+            is_error: bool,
+            multi_select: bool,
+            options: &'a [ChatQuestionOption],
+        }
+        #[derive(Serialize)]
+        struct Human<'a> {
+            kind: ChatItemKind,
+            text: &'a str,
+            title: &'a str,
+            tool_name: &'a str,
+            tool_id: &'a str,
+            file_path: &'a str,
+            is_error: bool,
+            multi_select: bool,
+            options: &'a [ChatQuestionOption],
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            translated_text: &'a Option<String>,
+        }
+        if serializer.is_human_readable() {
+            Human {
+                kind: self.kind,
+                text: &self.text,
+                title: &self.title,
+                tool_name: &self.tool_name,
+                tool_id: &self.tool_id,
+                file_path: &self.file_path,
+                is_error: self.is_error,
+                multi_select: self.multi_select,
+                options: &self.options,
+                translated_text: &self.translated_text,
+            }
+            .serialize(serializer)
+        } else {
+            WireV0528 {
+                kind: self.kind,
+                text: &self.text,
+                title: &self.title,
+                tool_name: &self.tool_name,
+                tool_id: &self.tool_id,
+                file_path: &self.file_path,
+                is_error: self.is_error,
+                multi_select: self.multi_select,
+                options: &self.options,
+            }
+            .serialize(serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ChatItem {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct WireV0528 {
+            kind: ChatItemKind,
+            #[serde(deserialize_with = "chat_text")]
+            text: String,
+            #[serde(default, deserialize_with = "text")]
+            title: String,
+            #[serde(default, deserialize_with = "text")]
+            tool_name: String,
+            #[serde(default, deserialize_with = "text")]
+            tool_id: String,
+            #[serde(default, deserialize_with = "text")]
+            file_path: String,
+            #[serde(default)]
+            is_error: bool,
+            #[serde(default)]
+            multi_select: bool,
+            #[serde(default, deserialize_with = "question_options")]
+            options: Vec<ChatQuestionOption>,
+        }
+        #[derive(Deserialize)]
+        struct Human {
+            kind: ChatItemKind,
+            #[serde(deserialize_with = "chat_text")]
+            text: String,
+            #[serde(default, deserialize_with = "text")]
+            title: String,
+            #[serde(default, deserialize_with = "text")]
+            tool_name: String,
+            #[serde(default, deserialize_with = "text")]
+            tool_id: String,
+            #[serde(default, deserialize_with = "text")]
+            file_path: String,
+            #[serde(default)]
+            is_error: bool,
+            #[serde(default)]
+            multi_select: bool,
+            #[serde(default, deserialize_with = "question_options")]
+            options: Vec<ChatQuestionOption>,
+            #[serde(default, deserialize_with = "optional_translated_chat_text")]
+            translated_text: Option<String>,
+        }
+        if deserializer.is_human_readable() {
+            let h = Human::deserialize(deserializer)?;
+            Ok(Self {
+                kind: h.kind,
+                text: h.text,
+                title: h.title,
+                tool_name: h.tool_name,
+                tool_id: h.tool_id,
+                file_path: h.file_path,
+                is_error: h.is_error,
+                multi_select: h.multi_select,
+                options: h.options,
+                at: String::new(),
+                translated_text: h.translated_text,
+            })
+        } else {
+            let w = WireV0528::deserialize(deserializer)?;
+            Ok(Self {
+                kind: w.kind,
+                text: w.text,
+                title: w.title,
+                tool_name: w.tool_name,
+                tool_id: w.tool_id,
+                file_path: w.file_path,
+                is_error: w.is_error,
+                multi_select: w.multi_select,
+                options: w.options,
+                at: String::new(),
+                translated_text: None,
+            })
+        }
+    }
 }
 
 /// Real-time context window usage captured from the latest transcript turn (Orca parity).
@@ -408,6 +544,104 @@ fn text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 
 fn chat_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     bounded_string::<D, MAX_CHAT_TEXT>(d)
+}
+
+fn translated_chat_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    bounded_string::<D, MAX_TRANSLATED_CHAT_TEXT>(d)
+}
+
+fn optional_translated_chat_text<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<String>, D::Error> {
+    struct Optional;
+    impl<'de> serde::de::Visitor<'de> for Optional {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("optional bounded translated chat text")
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            d2: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            translated_chat_text(d2).map(Some)
+        }
+    }
+    d.deserialize_option(Optional)
+}
+
+#[derive(Serialize)]
+struct TranslatedChatEntryRef<'a> {
+    index: u32,
+    text: &'a str,
+}
+
+#[derive(Deserialize)]
+struct TranslatedChatEntry {
+    index: u32,
+    #[serde(deserialize_with = "translated_chat_text")]
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct TranslatedChatEntries(
+    #[serde(deserialize_with = "translated_chat_entries")] Vec<TranslatedChatEntry>,
+);
+
+fn translated_chat_entries<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<TranslatedChatEntry>, D::Error> {
+    crate::control::bounded::<D, TranslatedChatEntry, { crate::ipc::MAX_FRAME }>(d)
+}
+
+pub(crate) fn chat_poll_has_translations(snap: &ChatPollSnapshot) -> bool {
+    snap.items.iter().any(|item| item.translated_text.is_some())
+}
+
+pub(crate) fn append_chat_poll_translations(
+    body: &mut Vec<u8>,
+    snap: &ChatPollSnapshot,
+) -> Result<(), crate::ipc::Error> {
+    let entries: Vec<TranslatedChatEntryRef<'_>> = snap
+        .items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let text = item.translated_text.as_deref()?;
+            let index = u32::try_from(idx).ok()?;
+            Some(TranslatedChatEntryRef { index, text })
+        })
+        .collect();
+    body.extend(postcard::to_stdvec(&entries).map_err(crate::ipc::Error::Codec)?);
+    Ok(())
+}
+
+pub(crate) fn decode_chat_poll_translations<'a>(
+    tail: &'a [u8],
+    snap: &mut ChatPollSnapshot,
+) -> Result<&'a [u8], crate::ipc::Error> {
+    let (TranslatedChatEntries(entries), next) =
+        postcard::take_from_bytes::<TranslatedChatEntries>(tail)
+            .map_err(crate::ipc::Error::Codec)?;
+    for entry in entries {
+        let Ok(idx) = usize::try_from(entry.index) else {
+            return Err(crate::ipc::Error::Codec(
+                postcard::Error::DeserializeBadEncoding,
+            ));
+        };
+        let Some(item) = snap.items.get_mut(idx) else {
+            return Err(crate::ipc::Error::Codec(
+                postcard::Error::DeserializeBadEncoding,
+            ));
+        };
+        item.translated_text = Some(entry.text);
+    }
+    Ok(next)
 }
 
 fn bounded_string<'de, D: serde::Deserializer<'de>, const LIMIT: usize>(

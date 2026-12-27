@@ -2441,34 +2441,211 @@ pub struct BotPendingPromptRequest {
 }
 
 /// Live runtime, staged-switch, and streaming state snapshot for a bot chat session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// On binary postcard wire formats, `streaming_reasoning_translated` (Item #59) is omitted from
+/// the frozen v0.5.20 14-field layout and carried as an optional trailing wire field by
+/// [`super::BotRpcResponse::encode_wire_body`] / [`super::BotRpcResponse::decode_wire_body`]
+/// to preserve N-1 compatibility.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotChatStateSnapshot {
     pub bot_id: BotId,
     pub session_id: crate::SessionId,
-    #[serde(default)]
     pub engine_mode: BotEngineMode,
-    #[serde(default)]
     pub lifecycle: BotSessionLifecycle,
-    #[serde(default)]
     pub active_agent_id: String,
-    #[serde(default)]
     pub model: Option<String>,
-    #[serde(default)]
     pub effort: Option<String>,
-    #[serde(default)]
     pub permission_mode: crate::agent::Permission,
-    #[serde(default)]
     pub working: bool,
-    #[serde(default)]
     pub staged_switch: Option<StagedBotSwitch>,
-    #[serde(default)]
     pub pending_prompt: Option<BotPendingPromptRequest>,
-    #[serde(default)]
     pub streaming_text: String,
-    #[serde(default)]
     pub streaming_reasoning: String,
-    #[serde(default)]
+    pub streaming_reasoning_translated: Option<String>,
     pub runtime_fence: u64,
+}
+
+impl Serialize for BotChatStateSnapshot {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct WireV0520<'a> {
+            bot_id: &'a BotId,
+            session_id: crate::SessionId,
+            engine_mode: BotEngineMode,
+            lifecycle: BotSessionLifecycle,
+            active_agent_id: &'a str,
+            model: &'a Option<String>,
+            effort: &'a Option<String>,
+            permission_mode: crate::agent::Permission,
+            working: bool,
+            staged_switch: &'a Option<StagedBotSwitch>,
+            pending_prompt: &'a Option<BotPendingPromptRequest>,
+            streaming_text: &'a str,
+            streaming_reasoning: &'a str,
+            runtime_fence: u64,
+        }
+        #[derive(Serialize)]
+        struct Human<'a> {
+            bot_id: &'a BotId,
+            session_id: crate::SessionId,
+            engine_mode: BotEngineMode,
+            lifecycle: BotSessionLifecycle,
+            active_agent_id: &'a str,
+            model: &'a Option<String>,
+            effort: &'a Option<String>,
+            permission_mode: crate::agent::Permission,
+            working: bool,
+            staged_switch: &'a Option<StagedBotSwitch>,
+            pending_prompt: &'a Option<BotPendingPromptRequest>,
+            streaming_text: &'a str,
+            streaming_reasoning: &'a str,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            streaming_reasoning_translated: &'a Option<String>,
+            runtime_fence: u64,
+        }
+        if serializer.is_human_readable() {
+            Human {
+                bot_id: &self.bot_id,
+                session_id: self.session_id,
+                engine_mode: self.engine_mode,
+                lifecycle: self.lifecycle,
+                active_agent_id: &self.active_agent_id,
+                model: &self.model,
+                effort: &self.effort,
+                permission_mode: self.permission_mode,
+                working: self.working,
+                staged_switch: &self.staged_switch,
+                pending_prompt: &self.pending_prompt,
+                streaming_text: &self.streaming_text,
+                streaming_reasoning: &self.streaming_reasoning,
+                streaming_reasoning_translated: &self.streaming_reasoning_translated,
+                runtime_fence: self.runtime_fence,
+            }
+            .serialize(serializer)
+        } else {
+            WireV0520 {
+                bot_id: &self.bot_id,
+                session_id: self.session_id,
+                engine_mode: self.engine_mode,
+                lifecycle: self.lifecycle,
+                active_agent_id: &self.active_agent_id,
+                model: &self.model,
+                effort: &self.effort,
+                permission_mode: self.permission_mode,
+                working: self.working,
+                staged_switch: &self.staged_switch,
+                pending_prompt: &self.pending_prompt,
+                streaming_text: &self.streaming_text,
+                streaming_reasoning: &self.streaming_reasoning,
+                runtime_fence: self.runtime_fence,
+            }
+            .serialize(serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BotChatStateSnapshot {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct WireV0520 {
+            bot_id: BotId,
+            session_id: crate::SessionId,
+            #[serde(default)]
+            engine_mode: BotEngineMode,
+            #[serde(default)]
+            lifecycle: BotSessionLifecycle,
+            #[serde(default)]
+            active_agent_id: String,
+            #[serde(default)]
+            model: Option<String>,
+            #[serde(default)]
+            effort: Option<String>,
+            #[serde(default)]
+            permission_mode: crate::agent::Permission,
+            #[serde(default)]
+            working: bool,
+            #[serde(default)]
+            staged_switch: Option<StagedBotSwitch>,
+            #[serde(default)]
+            pending_prompt: Option<BotPendingPromptRequest>,
+            #[serde(default)]
+            streaming_text: String,
+            #[serde(default)]
+            streaming_reasoning: String,
+            #[serde(default)]
+            runtime_fence: u64,
+        }
+        #[derive(Deserialize)]
+        struct Human {
+            bot_id: BotId,
+            session_id: crate::SessionId,
+            #[serde(default)]
+            engine_mode: BotEngineMode,
+            #[serde(default)]
+            lifecycle: BotSessionLifecycle,
+            #[serde(default)]
+            active_agent_id: String,
+            #[serde(default)]
+            model: Option<String>,
+            #[serde(default)]
+            effort: Option<String>,
+            #[serde(default)]
+            permission_mode: crate::agent::Permission,
+            #[serde(default)]
+            working: bool,
+            #[serde(default)]
+            staged_switch: Option<StagedBotSwitch>,
+            #[serde(default)]
+            pending_prompt: Option<BotPendingPromptRequest>,
+            #[serde(default)]
+            streaming_text: String,
+            #[serde(default)]
+            streaming_reasoning: String,
+            #[serde(default)]
+            streaming_reasoning_translated: Option<String>,
+            #[serde(default)]
+            runtime_fence: u64,
+        }
+        if deserializer.is_human_readable() {
+            let h = Human::deserialize(deserializer)?;
+            Ok(Self {
+                bot_id: h.bot_id,
+                session_id: h.session_id,
+                engine_mode: h.engine_mode,
+                lifecycle: h.lifecycle,
+                active_agent_id: h.active_agent_id,
+                model: h.model,
+                effort: h.effort,
+                permission_mode: h.permission_mode,
+                working: h.working,
+                staged_switch: h.staged_switch,
+                pending_prompt: h.pending_prompt,
+                streaming_text: h.streaming_text,
+                streaming_reasoning: h.streaming_reasoning,
+                streaming_reasoning_translated: h.streaming_reasoning_translated,
+                runtime_fence: h.runtime_fence,
+            })
+        } else {
+            let w = WireV0520::deserialize(deserializer)?;
+            Ok(Self {
+                bot_id: w.bot_id,
+                session_id: w.session_id,
+                engine_mode: w.engine_mode,
+                lifecycle: w.lifecycle,
+                active_agent_id: w.active_agent_id,
+                model: w.model,
+                effort: w.effort,
+                permission_mode: w.permission_mode,
+                working: w.working,
+                staged_switch: w.staged_switch,
+                pending_prompt: w.pending_prompt,
+                streaming_text: w.streaming_text,
+                streaming_reasoning: w.streaming_reasoning,
+                streaming_reasoning_translated: None,
+                runtime_fence: w.runtime_fence,
+            })
+        }
+    }
 }
 
 /// Live or recently tracked session associated with a bot.

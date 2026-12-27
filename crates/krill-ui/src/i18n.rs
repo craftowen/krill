@@ -3351,6 +3351,8 @@ catalog! {
         INSTALL_ALIAS_SAVED => ("에일리어스를 저장했습니다: {path} (새 터미널부터 적용됩니다)", "Saved aliases to {path} (applies to new terminals)"),
         INSTALL_ALIAS_REMOVED => ("셸 설정에서 Krill 에일리어스 블록을 제거했습니다.", "Removed Krill alias block from shell profile."),
         INSTALL_ALIAS_ERR_INVALID => ("'{alias}'은(는) 유효한 별칭 이름이 아닙니다 (영문, 숫자, _, - 만 가능).", "'{alias}' is not a valid alias name (ASCII letters, digits, _, - only)."),
+        TRANSLATE_THINKING_TITLE => ("생각 과정 자동 번역", "Auto-translate thinking"),
+        TRANSLATE_THINKING_DESC => ("한국어 설정 시 영어로 출력되는 에이전트 생각 과정을 실시간으로 한국어로 번역합니다.", "Automatically translate non-Korean agent thinking into Korean when Korean UI is active."),
     }
     chat {
         PROMPT_PLACEHOLDER => ("무엇이든 물어보세요", "Ask anything"),
@@ -3887,6 +3889,9 @@ catalog! {
         PROVIDER_PICKER_TITLE => ("에이전트 선택", "Select agent"),
         PROVIDER_CHIP_LABEL => ("에이전트 선택: {provider}", "Select agent: {provider}"),
         START_AND_SEND => ("{agent} 시작 후 전송", "Start {agent} and send"),
+        SHOW_ORIGINAL_THINKING => ("원문 보기", "Show original"),
+        SHOW_TRANSLATED_THINKING => ("번역 보기", "Show translation"),
+        THINKING_TRANSLATED_BADGE => ("번역됨", "Translated"),
     }
     updater_relaunch {
         ROLLBACK_DONE_TITLE => ("업데이트 실패로 이전 버전으로 롤백했습니다", "Update failed; restored the previous version"),
@@ -6749,6 +6754,50 @@ mod platform_shortcut_tests {
         assert_eq!(
             catalog::settings::CLEANUP_POLICY_KEEP_WHEN_DESC.in_language(Language::En),
             "Choose whether policy-based cleanup protects uncommitted changes only or also ignored local files."
+        );
+    }
+
+    #[test]
+    fn thinking_translation_i18n_keys_complete_ko_en() {
+        assert_eq!(
+            catalog::settings::TRANSLATE_THINKING_TITLE.in_language(Language::Ko),
+            "생각 과정 자동 번역"
+        );
+        assert_eq!(
+            catalog::settings::TRANSLATE_THINKING_TITLE.in_language(Language::En),
+            "Auto-translate thinking"
+        );
+        assert_eq!(
+            catalog::settings::TRANSLATE_THINKING_DESC.in_language(Language::Ko),
+            "한국어 설정 시 영어로 출력되는 에이전트 생각 과정을 실시간으로 한국어로 번역합니다."
+        );
+        assert_eq!(
+            catalog::settings::TRANSLATE_THINKING_DESC.in_language(Language::En),
+            "Automatically translate non-Korean agent thinking into Korean when Korean UI is active."
+        );
+        assert_eq!(
+            catalog::chat::SHOW_ORIGINAL_THINKING.in_language(Language::Ko),
+            "원문 보기"
+        );
+        assert_eq!(
+            catalog::chat::SHOW_ORIGINAL_THINKING.in_language(Language::En),
+            "Show original"
+        );
+        assert_eq!(
+            catalog::chat::SHOW_TRANSLATED_THINKING.in_language(Language::Ko),
+            "번역 보기"
+        );
+        assert_eq!(
+            catalog::chat::SHOW_TRANSLATED_THINKING.in_language(Language::En),
+            "Show translation"
+        );
+        assert_eq!(
+            catalog::chat::THINKING_TRANSLATED_BADGE.in_language(Language::Ko),
+            "번역됨"
+        );
+        assert_eq!(
+            catalog::chat::THINKING_TRANSLATED_BADGE.in_language(Language::En),
+            "Translated"
         );
     }
 }

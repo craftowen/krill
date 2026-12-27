@@ -2131,6 +2131,7 @@ impl BotsManager {
             streaming_reasoning: stream
                 .as_ref()
                 .map_or_else(String::new, |s| s.reasoning.clone()),
+            streaming_reasoning_translated: None,
             runtime_fence: fence,
         })
     }

@@ -175,6 +175,7 @@ fn vault_search_and_resume_roundtrip_and_agent_parsing() {
                 description: "Low latency".into(),
             }],
             at: String::new(),
+            translated_text: None,
         }],
         context_usage: Some(ContextUsageSnapshot {
             input_tokens: 1_200,
@@ -279,6 +280,95 @@ fn vault_search_and_resume_roundtrip_and_agent_parsing() {
         postcard::to_allocvec(&timed).unwrap(),
         postcard::to_allocvec(&item).unwrap()
     );
+}
+
+#[test]
+fn chat_item_translated_text_wire_and_json_compat() {
+    let untranslated = ChatItem {
+        kind: ChatItemKind::Reasoning,
+        text: "Inspecting layout".into(),
+        ..ChatItem::default()
+    };
+    let translated = ChatItem {
+        kind: ChatItemKind::Reasoning,
+        text: "Inspecting layout".into(),
+        translated_text: Some("레이아웃을 살펴보는 중".into()),
+        ..ChatItem::default()
+    };
+
+    // JSON omits `translated_text` when None and preserves it when Some; legacy JSON without key decodes to None.
+    let json_none = serde_json::to_string(&untranslated).unwrap();
+    assert!(!json_none.contains("translated_text"), "{json_none}");
+    assert_eq!(
+        serde_json::from_str::<ChatItem>(&json_none).unwrap(),
+        untranslated
+    );
+    let json_some = serde_json::to_string(&translated).unwrap();
+    assert!(json_some.contains("translated_text"), "{json_some}");
+    assert_eq!(
+        serde_json::from_str::<ChatItem>(&json_some).unwrap(),
+        translated
+    );
+    let legacy_json = r#"{"kind":"reasoning","text":"Checking logs"}"#;
+    let parsed_legacy: ChatItem = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(parsed_legacy.translated_text, None);
+
+    // Oversized translated_text is rejected on JSON decode.
+    let oversized_json = serde_json::json!({
+        "kind": "reasoning",
+        "text": "ok",
+        "translated_text": "a".repeat(MAX_TRANSLATED_CHAT_TEXT + 1),
+    })
+    .to_string();
+    assert!(serde_json::from_str::<ChatItem>(&oversized_json).is_err());
+
+    // Postcard Reply::AgentHistory(Response::ChatPolled(_)) carries translations in optional trailer
+    // while keeping frozen 9-field item layout for N-1 compatibility.
+    let snap = ChatPollSnapshot {
+        agent: "claude".into(),
+        session_id: "sid-translate".into(),
+        transcript_path: "/tmp/sid-translate.jsonl".into(),
+        next_offset: 512,
+        reset: false,
+        bound: true,
+        items: vec![
+            ChatItem {
+                kind: ChatItemKind::User,
+                text: "hello".into(),
+                ..ChatItem::default()
+            },
+            translated.clone(),
+            untranslated.clone(),
+        ],
+        context_usage: None,
+    };
+    let reply = Reply::AgentHistory(Response::ChatPolled(snap.clone()));
+    let encoded = reply.encode().unwrap();
+    let (kind, body) = crate::ipc::read_frame(&mut encoded.as_slice())
+        .unwrap()
+        .unwrap();
+    assert_eq!(Reply::decode(kind, &body).unwrap(), reply);
+
+    // N-1 decoder (`postcard::from_bytes`, ignoring trailing bytes) decodes base items cleanly.
+    let legacy_decoded: Reply = postcard::from_bytes(&body).unwrap();
+    let Reply::AgentHistory(Response::ChatPolled(legacy_snap)) = legacy_decoded else {
+        panic!("expected ChatPolled");
+    };
+    assert_eq!(legacy_snap.items.len(), 3);
+    assert_eq!(legacy_snap.items[1].text, "Inspecting layout");
+    assert_eq!(legacy_snap.items[1].translated_text, None);
+
+    // Snapshot with all-None translated_text emits no trailer (bit-identical to frozen v0.5.28 layout).
+    let no_trans_reply = Reply::AgentHistory(Response::ChatPolled(ChatPollSnapshot {
+        items: vec![untranslated],
+        ..snap
+    }));
+    let no_trans_encoded = no_trans_reply.encode().unwrap();
+    let (nk, nb) = crate::ipc::read_frame(&mut no_trans_encoded.as_slice())
+        .unwrap()
+        .unwrap();
+    assert_eq!(nb, postcard::to_stdvec(&no_trans_reply).unwrap());
+    assert_eq!(Reply::decode(nk, &nb).unwrap(), no_trans_reply);
 }
 
 proptest::proptest! {

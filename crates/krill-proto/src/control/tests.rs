@@ -2004,3 +2004,48 @@ fn tier1_pillar5_capture_ex_wire_roundtrip() {
     assert_eq!(postcard::to_stdvec(&reply).unwrap()[0], 44);
     roundtrip(&reply);
 }
+
+#[test]
+fn ui_prefs_wire_and_json_roundtrip() {
+    let get_req = Request::GetUiPrefs;
+    assert_eq!(postcard::to_stdvec(&get_req).unwrap()[0], 41);
+    roundtrip(&get_req);
+
+    let set_req = Request::SetUiPrefs {
+        prefs: UiPrefs {
+            language: "ko".into(),
+            translate_thinking: true,
+        },
+    };
+    assert_eq!(postcard::to_stdvec(&set_req).unwrap()[0], 42);
+    roundtrip(&set_req);
+
+    let set_off = Request::SetUiPrefs {
+        prefs: UiPrefs {
+            language: "en".into(),
+            translate_thinking: false,
+        },
+    };
+    roundtrip(&set_off);
+
+    let reply = Reply::UiPrefs(UiPrefs {
+        language: "ko".into(),
+        translate_thinking: true,
+    });
+    assert_eq!(postcard::to_stdvec(&reply).unwrap()[0], 45);
+    roundtrip(&reply);
+
+    let default_prefs: UiPrefs = serde_json::from_str("{}").unwrap();
+    assert_eq!(default_prefs, UiPrefs::default());
+    assert!(default_prefs.translate_thinking);
+    assert!(default_prefs.language.is_empty());
+
+    let oversized = Request::SetUiPrefs {
+        prefs: UiPrefs {
+            language: "x".repeat(MAX_UI_PREFS_LANGUAGE_BYTES + 1),
+            translate_thinking: true,
+        },
+    };
+    let encoded = postcard::to_stdvec(&oversized).unwrap();
+    assert!(postcard::from_bytes::<Request>(&encoded).is_err());
+}

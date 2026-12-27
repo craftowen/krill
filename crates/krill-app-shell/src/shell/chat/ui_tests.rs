@@ -11029,6 +11029,7 @@ fn structured_state_snap(
         pending_prompt: None,
         streaming_text: String::new(),
         streaming_reasoning: String::new(),
+        streaming_reasoning_translated: None,
         runtime_fence: 1,
     }
 }

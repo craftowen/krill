@@ -430,6 +430,7 @@ impl JournalItemRecord {
             } else {
                 String::new()
             },
+            translated_text: None,
         }
     }
 }
@@ -3845,6 +3846,7 @@ mod tests {
             multi_select: false,
             options: Vec::new(),
             at: String::new(),
+            translated_text: None,
         };
         let seq1 = journal
             .append_item(

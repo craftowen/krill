@@ -4499,12 +4499,15 @@ fn v0520_structured_rpc_tags_redaction_and_bot_sessions_trailer_n_minus_1_compat
         }),
         streaming_text: "SECRET_STREAMING_REPLY".to_owned(),
         streaming_reasoning: "SECRET_CHAIN_OF_THOUGHT".to_owned(),
+        streaming_reasoning_translated: Some("SECRET_TRANSLATED_THOUGHT".to_owned()),
         runtime_fence: 7,
     };
     let state_resp = BotRpcResponse::BotChatState(Box::new(snapshot));
     let state_dbg = format!("{state_resp:?}");
     assert!(!state_dbg.contains("SECRET_STREAMING_REPLY"));
     assert!(!state_dbg.contains("SECRET_CHAIN_OF_THOUGHT"));
+    assert!(!state_dbg.contains("SECRET_TRANSLATED_THOUGHT"));
+    assert!(state_dbg.contains("streaming_reasoning_translated_bytes"));
 
     let state_wire = state_resp.encode_wire_body().unwrap();
     assert_eq!(state_wire.first().copied(), Some(53));
@@ -4520,10 +4523,20 @@ fn v0520_structured_rpc_tags_redaction_and_bot_sessions_trailer_n_minus_1_compat
     assert_eq!(Reply::decode(crk, &crb).unwrap(), ctrl_reply);
 
     let state_json = serde_json::to_string(&state_resp).unwrap();
+    assert!(state_json.contains("streaming_reasoning_translated"));
     assert_eq!(
         serde_json::from_str::<BotRpcResponse>(&state_json).unwrap(),
         state_resp
     );
+
+    // N-1 postcard decoder (`postcard::from_bytes` ignoring trailing bytes) decodes frozen v0.5.20 layout.
+    let legacy_state: BotRpcResponse = postcard::from_bytes(&sb).unwrap();
+    let BotRpcResponse::BotChatState(legacy_snap) = legacy_state else {
+        panic!("expected BotChatState");
+    };
+    assert_eq!(legacy_snap.streaming_reasoning, "SECRET_CHAIN_OF_THOUGHT");
+    assert_eq!(legacy_snap.streaming_reasoning_translated, None);
+    assert_eq!(legacy_snap.runtime_fence, 7);
 
     // 2b. Binary postcard + JSON roundtrip with ALL-None and MIXED Some/None optional fields
     //     across tags 115..=120, StagedBotSwitch, and BotChatStateSnapshot (guards against
@@ -4650,6 +4663,7 @@ fn v0520_structured_rpc_tags_redaction_and_bot_sessions_trailer_n_minus_1_compat
             pending_prompt: None,
             streaming_text: String::new(),
             streaming_reasoning: String::new(),
+            streaming_reasoning_translated: None,
             runtime_fence: 1,
         },
         // Mixed: model Some, effort None, staged_switch Some(all None), pending_prompt None.
@@ -4667,6 +4681,7 @@ fn v0520_structured_rpc_tags_redaction_and_bot_sessions_trailer_n_minus_1_compat
             pending_prompt: None,
             streaming_text: "hello".to_owned(),
             streaming_reasoning: String::new(),
+            streaming_reasoning_translated: None,
             runtime_fence: 2,
         },
         // Mixed: model None, effort Some, staged_switch None, pending_prompt Some(empty options).
@@ -4692,6 +4707,7 @@ fn v0520_structured_rpc_tags_redaction_and_bot_sessions_trailer_n_minus_1_compat
             }),
             streaming_text: String::new(),
             streaming_reasoning: "thinking".to_owned(),
+            streaming_reasoning_translated: Some("생각하는 중".to_owned()),
             runtime_fence: 3,
         },
         // Mixed: staged_switch with partial Some/None fields.
@@ -4709,6 +4725,7 @@ fn v0520_structured_rpc_tags_redaction_and_bot_sessions_trailer_n_minus_1_compat
             pending_prompt: None,
             streaming_text: String::new(),
             streaming_reasoning: String::new(),
+            streaming_reasoning_translated: None,
             runtime_fence: 4,
         },
     ];
@@ -4726,6 +4743,11 @@ fn v0520_structured_rpc_tags_redaction_and_bot_sessions_trailer_n_minus_1_compat
         assert_eq!(Reply::decode(rk, &rb).unwrap(), reply);
 
         let json_str = serde_json::to_string(&resp).unwrap();
+        if snap.streaming_reasoning_translated.is_none() {
+            assert!(!json_str.contains("streaming_reasoning_translated"));
+        } else {
+            assert!(json_str.contains("streaming_reasoning_translated"));
+        }
         assert_eq!(
             serde_json::from_str::<BotRpcResponse>(&json_str).unwrap(),
             resp

@@ -1950,17 +1950,25 @@ struct WireChatItem {
     options: Vec<krill_proto::agent_history::ChatQuestionOption>,
     #[serde(default, deserialize_with = "deser_opt_at")]
     at: String,
+    #[serde(default)]
+    translated_text: Option<String>,
 }
 
 impl WireChatItem {
     fn into_chat_item(self) -> Option<ChatItem> {
-        use krill_proto::agent_history::{MAX_CHAT_TEXT, MAX_QUESTION_OPTIONS, MAX_TEXT};
+        use krill_proto::agent_history::{
+            MAX_CHAT_TEXT, MAX_QUESTION_OPTIONS, MAX_TEXT, MAX_TRANSLATED_CHAT_TEXT,
+        };
         if self.text.len() > MAX_CHAT_TEXT
             || self.title.len() > MAX_TEXT
             || self.tool_name.len() > MAX_TEXT
             || self.tool_id.len() > MAX_TEXT
             || self.file_path.len() > MAX_TEXT
             || self.options.len() > MAX_QUESTION_OPTIONS
+            || self
+                .translated_text
+                .as_ref()
+                .is_some_and(|t| t.len() > MAX_TRANSLATED_CHAT_TEXT)
         {
             return None;
         }
@@ -1975,6 +1983,7 @@ impl WireChatItem {
             multi_select: self.multi_select,
             options: self.options,
             at: self.at,
+            translated_text: self.translated_text,
         })
     }
 }

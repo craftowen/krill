@@ -2195,6 +2195,8 @@ impl Registry {
                 scroll_history,
                 max_lines,
             ),
+            Request::GetUiPrefs => Ok(Reply::UiPrefs(control::UiPrefs::default())),
+            Request::SetUiPrefs { prefs } => Ok(Reply::UiPrefs(prefs)),
             Request::WaitStatus { session } => self
                 .tap(peer, session)
                 .ok_or(Failure::NoSession)
@@ -10801,6 +10803,7 @@ fn read_only(req: &Request) -> bool {
             | Request::Bot(_)
             | Request::Voice(_)
             | Request::SearchSessions { .. }
+            | Request::GetUiPrefs
     ) && !matches!(req, Request::RemoteFs(r) if !r.is_read_only())
         && !matches!(req, Request::Bot(r) if !r.is_read_only())
         && !matches!(req, Request::Voice(r) if !r.is_read_only())
