@@ -152,8 +152,122 @@ chip.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " "
 return chip;
 }
 const isLocalImgSrc = (s) => /^file:\/\//i.test(s = String(s || "").trim()) || Boolean(s) && !(/^[a-z][a-z0-9+.-]*:/i.test(s) && !/^[a-z]:[\\/]/i.test(s));
-const INLINE_TOKENS =
-/\\([\\`*_~[\]])|(`+)(.*?)\2(?!`)|(\*\*\*|___)(?=\S)(.+?\S|\S)\4|(\*\*|__|~~)(?=\S)(.+?\S|\S)\6|(?<![A-Za-z0-9])\*(?=\S)(?!\*)(.+?\S|\S)\*(?![A-Za-z0-9])|(?<![A-Za-z0-9_])_(?=\S)(.+?\S|\S)_(?![A-Za-z0-9_])|!\[([^\]\n]*)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|(file:\/\/[^\s<>)\]]+)|<(https?:\/\/[^\s<>]+)>|(https?:\/\/[^\s<>"'`\u1100-\u11ff\u3130-\u318f\uac00-\ud7af\u3000-\u303f\uff00-\uffef]+)/gi;
+const MAX_INLINE_PARSE_CHARS = 4096,
+MAX_INLINE_TOKENS = 512,
+MAX_RICH_TEXT_CHARS = 65536,
+MAX_TABLE_ROWS = 100,
+MAX_NESTING_DEPTH = 8,
+MAX_HIGHLIGHT_BLOCK_CHARS = 20000,
+MAX_HIGHLIGHT_LINE_CHARS = 2048,
+MAX_DIFF_LINE_CHARS = 4096,
+STREAM_MAX_TAIL_CHARS = 4096;
+function isInlineWs(code) {
+return code <= 32 || code === 160 || code === 0xfeff || (code >= 0x2000 && code <= 0x200b) || code === 0x3000;
+}
+function isAsciiAlnum(code) {
+return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+function isAsciiWord(code) {
+return code === 95 || isAsciiAlnum(code);
+}
+function isUrlStopChar(code) {
+return (
+isInlineWs(code) ||
+code === 60 ||
+code === 62 ||
+code === 34 ||
+code === 39 ||
+code === 96 ||
+(code >= 0x1100 && code <= 0x11ff) ||
+(code >= 0x3130 && code <= 0x318f) ||
+(code >= 0xac00 && code <= 0xd7af) ||
+(code >= 0x3000 && code <= 0x303f) ||
+(code >= 0xff00 && code <= 0xffef)
+);
+}
+function httpSchemeLen(text, i, limit) {
+if (i + 7 > limit) return 0;
+const c0 = text.charCodeAt(i) | 32;
+if (c0 !== 104) return 0;
+if ((text.charCodeAt(i + 1) | 32) !== 116 || (text.charCodeAt(i + 2) | 32) !== 116 || (text.charCodeAt(i + 3) | 32) !== 112)
+return 0;
+const c4 = text.charCodeAt(i + 4);
+if (c4 === 58 && text.charCodeAt(i + 5) === 47 && text.charCodeAt(i + 6) === 47) return 7;
+if ((c4 | 32) === 115 && i + 8 <= limit && text.charCodeAt(i + 5) === 58 && text.charCodeAt(i + 6) === 47 && text.charCodeAt(i + 7) === 47)
+return 8;
+return 0;
+}
+function scanLinkUrl(text, start, limit) {
+let p = start,
+parenDepth = 0;
+while (p < limit) {
+const c = text.charCodeAt(p);
+if (isInlineWs(c)) return -1;
+if (c === 40) {
+if (parenDepth !== 0) return -1;
+parenDepth = 1;
+p++;
+} else if (c === 41) {
+if (parenDepth === 1) {
+parenDepth = 0;
+p++;
+} else {
+return p > start ? p : -1;
+}
+} else {
+p++;
+}
+}
+return -1;
+}
+function trimBalancedUrl(rawUrl) {
+let openP = 0, closeP = 0, openB = 0, closeB = 0, openC = 0, closeC = 0, openA = 0, closeA = 0;
+for (let k = 0; k < rawUrl.length; k++) {
+const c = rawUrl.charCodeAt(k);
+if (c === 40) openP++;
+else if (c === 41) closeP++;
+else if (c === 91) openB++;
+else if (c === 93) closeB++;
+else if (c === 123) openC++;
+else if (c === 125) closeC++;
+else if (c === 60) openA++;
+else if (c === 62) closeA++;
+}
+let cut = rawUrl.length;
+while (cut > 8) {
+const c = rawUrl.charCodeAt(cut - 1);
+if (c === 46 || c === 44 || c === 59 || c === 58 || c === 33 || c === 63) {
+cut--;
+continue;
+}
+if (c === 41 && closeP > openP) { closeP--; cut--; continue; }
+if (c === 93 && closeB > openB) { closeB--; cut--; continue; }
+if (c === 125 && closeC > openC) { closeC--; cut--; continue; }
+if (c === 62 && closeA > openA) { closeA--; cut--; continue; }
+break;
+}
+return [rawUrl.slice(0, cut), rawUrl.slice(cut)];
+}
+function buildBacktickIndex(text, limit) {
+const runs = new Map();
+let p = 0;
+while (p < limit) {
+if (text.charCodeAt(p) !== 96) {
+p++;
+continue;
+}
+const start = p;
+while (p < text.length && text.charCodeAt(p) === 96) p++;
+const len = p - start;
+let entry = runs.get(len);
+if (!entry) {
+entry = { pos: [], cur: 0 };
+runs.set(len, entry);
+}
+entry.pos.push(start);
+}
+return runs;
+}
 function appendText(el, parent, str) {
 if (!str) return;
 const doc = globalThis.document;
@@ -162,87 +276,166 @@ parent.append(doc.createTextNode(str));
 else parent.append(el("span", str));
 }
 // Build inline formatting with text nodes/elements only; transcript HTML never becomes markup.
+// Linear-time bounded scanner: guarantees O(n) on unclosed delimiters and pathological inputs.
 function renderInline(el, parent, text, depth = 0, richOpts = null) {
-if (depth >= 8) {
+if (!text) return;
+if (depth >= MAX_NESTING_DEPTH) {
 appendText(el, parent, text);
 return;
 }
-let end = 0;
-for (const match of text.matchAll(INLINE_TOKENS)) {
-if (match.index > end)
-appendText(el, parent, text.slice(end, match.index));
-const [, escaped, ticks, code, biMark, biBody, mark, body, starBody, ubody, imgAlt, imgSrc, label, href, bareFile, angleUrl, bareUrl] = match;
-let trailing = "";
-if (escaped) appendText(el, parent, escaped);
-else if (ticks) parent.append(el("code", code, "chat-inline-code"));
-else if (biMark) {
-const strong = el("strong"), em = el("em");
-renderInline(el, em, biBody, depth + 1, richOpts);
-strong.append(em);
-parent.append(strong);
-} else if (mark || starBody !== undefined || ubody !== undefined) {
-const tag =
-mark === "~~" ? "del" : mark === "**" || mark === "__" ? "strong" : "em",
-node = el(tag);
-renderInline(el, node, ubody ?? starBody ?? body, depth + 1, richOpts);
-parent.append(node);
-} else if (imgSrc !== undefined) {
-if (isLocalImgSrc(imgSrc)) {
-parent.append(makeImageTrigger(el, imgSrc, imgAlt, richOpts));
-} else if (/^https?:\/\//i.test(imgSrc)) {
-const node = el("a", undefined, "chat-link");
-node.setAttribute("href", imgSrc);
-node.setAttribute("target", "_blank");
-node.setAttribute("rel", "noopener noreferrer");
-appendText(el, node, imgAlt || imgSrc);
-parent.append(node);
-} else {
-appendText(el, parent, match[0]);
-}
-} else if (bareFile) {
-let cleanHref = bareFile;
-while (cleanHref.length > 7 && /[.,;:!?]$/.test(cleanHref)) {
-trailing = cleanHref.slice(-1) + trailing;
-cleanHref = cleanHref.slice(0, -1);
-}
-parent.append(makeFileChip(el, cleanHref, "", richOpts));
-if (trailing) appendText(el, parent, trailing);
-} else if (angleUrl || bareUrl) {
-let cleanHref = angleUrl || bareUrl;
-if (bareUrl) {
-while (cleanHref.length > 8) {
-const last = cleanHref.slice(-1);
-if (/[.,;:!?]/.test(last)) {
-trailing = last + trailing;
-cleanHref = cleanHref.slice(0, -1);
+const scanLimit = Math.min(text.length, MAX_INLINE_PARSE_CHARS);
+const noClose = Object.create(null);
+let backtickIndex = null,
+noLinkBefore = 0,
+end = 0,
+i = 0,
+lineEnd = -1,
+tokens = 0;
+const nextLineEnd = (pos) => {
+const nl = text.indexOf("\n", pos);
+return nl < 0 || nl > scanLimit ? scanLimit : nl;
+};
+while (i < scanLimit && tokens < MAX_INLINE_TOKENS) {
+if (i >= lineEnd) lineEnd = nextLineEnd(i);
+const c = text.charCodeAt(i);
+if (c === 10) {
+i++;
 continue;
 }
-if (last === ")" || last === "]" || last === "}" || last === ">") {
-const openChar = last === ")" ? "(" : last === "]" ? "[" : last === "}" ? "{" : "<";
-let openCount = 0;
-let closeCount = 0;
-for (const ch of cleanHref) {
-if (ch === openChar) openCount++;
-else if (ch === last) closeCount++;
+// Backslash escapes: \ ` * _ ~ [ ]
+if (c === 92 && i + 1 < scanLimit) {
+const nc = text.charCodeAt(i + 1);
+if (nc === 92 || nc === 96 || nc === 42 || nc === 95 || nc === 126 || nc === 91 || nc === 93) {
+if (i > end) appendText(el, parent, text.slice(end, i));
+appendText(el, parent, text[i + 1]);
+i += 2;
+end = i;
+tokens++;
+continue;
 }
-if (closeCount > openCount) {
-trailing = last + trailing;
-cleanHref = cleanHref.slice(0, -1);
+i++;
+continue;
+}
+// Inline code spans: exact matching contiguous backtick runs (O(1) amortized via index)
+if (c === 96) {
+let runEnd = i + 1;
+while (runEnd < text.length && text.charCodeAt(runEnd) === 96) runEnd++;
+const runLen = runEnd - i;
+if (runEnd < lineEnd) {
+if (!backtickIndex) backtickIndex = buildBacktickIndex(text, scanLimit);
+const entry = backtickIndex.get(runLen);
+if (entry) {
+while (entry.cur < entry.pos.length && entry.pos[entry.cur] < runEnd) entry.cur++;
+if (entry.cur < entry.pos.length && entry.pos[entry.cur] < lineEnd) {
+const closePos = entry.pos[entry.cur];
+entry.cur++;
+if (i > end) appendText(el, parent, text.slice(end, i));
+parent.append(el("code", text.slice(runEnd, closePos), "chat-inline-code"));
+i = closePos + runLen;
+end = i;
+tokens++;
 continue;
 }
 }
+}
+i = runEnd;
+continue;
+}
+// Emphasis / Strong / Strikethrough: ***, ___, **, __, ~~, *, _
+if (c === 42 || c === 95 || c === 126) {
+let runEnd = i + 1;
+while (runEnd < text.length && text.charCodeAt(runEnd) === c) runEnd++;
+const runLen = runEnd - i;
+if (runLen > 3 || (c === 126 && runLen !== 2)) {
+i = runEnd;
+continue;
+}
+let matched = false;
+const tryLengths = c === 126 ? [2] : runLen === 3 ? [3, 2] : [runLen];
+for (const d of tryLengths) {
+if (i + d >= lineEnd || isInlineWs(text.charCodeAt(i + d))) continue;
+if (d === 1) {
+if (c === 42 && i > 0 && isAsciiAlnum(text.charCodeAt(i - 1))) continue;
+if (c === 95 && i > 0 && isAsciiWord(text.charCodeAt(i - 1))) continue;
+}
+const mark = text.slice(i, i + d);
+if ((noClose[mark] || 0) >= lineEnd) continue;
+let closePos = -1,
+searchFrom = i + d + 1;
+while (searchFrom + d <= lineEnd) {
+const p = text.indexOf(mark, searchFrom);
+if (p < 0 || p + d > lineEnd) break;
+if (!isInlineWs(text.charCodeAt(p - 1))) {
+if (d > 1) {
+closePos = p;
+break;
+}
+const afterOk =
+p + 1 >= text.length ||
+(c === 42 ? !isAsciiAlnum(text.charCodeAt(p + 1)) : !isAsciiWord(text.charCodeAt(p + 1)));
+if (afterOk) {
+closePos = p;
 break;
 }
 }
-if (/^https?:\/\//i.test(cleanHref)) {
-const node = el("a", cleanHref, "chat-link");
-node.setAttribute("href", cleanHref);
+searchFrom = p + 1;
+}
+if (closePos < 0) {
+noClose[mark] = lineEnd;
+continue;
+}
+if (i > end) appendText(el, parent, text.slice(end, i));
+const body = text.slice(i + d, closePos);
+if (d === 3) {
+const strong = el("strong"), em = el("em");
+renderInline(el, em, body, depth + 1, richOpts);
+strong.append(em);
+parent.append(strong);
+} else {
+const tag = c === 126 ? "del" : d === 2 ? "strong" : "em",
+node = el(tag);
+renderInline(el, node, body, depth + 1, richOpts);
+parent.append(node);
+}
+i = closePos + d;
+end = i;
+tokens++;
+matched = true;
+break;
+}
+if (!matched) i = runEnd;
+continue;
+}
+// Images ![alt](src) and Links [label](href)
+if ((c === 33 && i + 1 < lineEnd && text.charCodeAt(i + 1) === 91) || c === 91) {
+const isImg = c === 33,
+openPos = isImg ? i + 1 : i;
+if (openPos >= noLinkBefore) {
+const closeBracket = text.indexOf("]", openPos + 1);
+if (closeBracket < 0 || closeBracket >= lineEnd) {
+noLinkBefore = lineEnd;
+} else if (closeBracket + 1 >= lineEnd || text.charCodeAt(closeBracket + 1) !== 40) {
+noLinkBefore = closeBracket + 1;
+} else {
+const urlEnd = scanLinkUrl(text, closeBracket + 2, lineEnd);
+if (urlEnd < 0) {
+noLinkBefore = closeBracket + 1;
+} else if (isImg || closeBracket > openPos + 1) {
+const label = text.slice(openPos + 1, closeBracket),
+href = text.slice(closeBracket + 2, urlEnd);
+if (i > end) appendText(el, parent, text.slice(end, i));
+if (isImg) {
+if (isLocalImgSrc(href)) {
+parent.append(makeImageTrigger(el, href, label, richOpts));
+} else if (/^https?:\/\//i.test(href)) {
+const node = el("a", undefined, "chat-link");
+node.setAttribute("href", href);
 node.setAttribute("target", "_blank");
 node.setAttribute("rel", "noopener noreferrer");
+appendText(el, node, label || href);
 parent.append(node);
-if (trailing) appendText(el, parent, trailing);
 } else {
-appendText(el, parent, match[0]);
+appendText(el, parent, text.slice(i, urlEnd + 1));
 }
 } else if (/^(https?:\/\/|mailto:)/i.test(href)) {
 const node = el("a", undefined, "chat-link");
@@ -253,8 +446,97 @@ renderInline(el, node, label, depth + 1, richOpts);
 parent.append(node);
 } else if (/^file:\/\//i.test(href)) {
 parent.append(makeFileChip(el, href, label, richOpts));
-} else appendText(el, parent, match[0]);
-end = match.index + match[0].length;
+} else {
+appendText(el, parent, text.slice(i, urlEnd + 1));
+}
+i = urlEnd + 1;
+end = i;
+tokens++;
+continue;
+}
+}
+}
+i = isImg ? i + 2 : i + 1;
+continue;
+}
+// Angle autolink <https://...>
+if (c === 60) {
+const sLen = httpSchemeLen(text, i + 1, lineEnd);
+if (sLen > 0) {
+let p = i + 1 + sLen;
+while (p < lineEnd) {
+const uc = text.charCodeAt(p);
+if (isInlineWs(uc) || uc === 60 || uc === 62) break;
+p++;
+}
+if (p < lineEnd && text.charCodeAt(p) === 62) {
+const cleanHref = text.slice(i + 1, p);
+if (i > end) appendText(el, parent, text.slice(end, i));
+const node = el("a", cleanHref, "chat-link");
+node.setAttribute("href", cleanHref);
+node.setAttribute("target", "_blank");
+node.setAttribute("rel", "noopener noreferrer");
+parent.append(node);
+i = p + 1;
+end = i;
+tokens++;
+continue;
+}
+}
+i++;
+continue;
+}
+// Bare file:// URL
+if ((c === 102 || c === 70) && i + 7 < lineEnd && text.slice(i, i + 7).toLowerCase() === "file://") {
+let p = i + 7;
+while (p < lineEnd) {
+const uc = text.charCodeAt(p);
+if (isInlineWs(uc) || uc === 60 || uc === 62 || uc === 41 || uc === 93) break;
+p++;
+}
+if (p > i + 7) {
+let cut = p;
+while (cut - i > 7) {
+const lc = text.charCodeAt(cut - 1);
+if (lc === 46 || lc === 44 || lc === 59 || lc === 58 || lc === 33 || lc === 63) cut--;
+else break;
+}
+if (i > end) appendText(el, parent, text.slice(end, i));
+parent.append(makeFileChip(el, text.slice(i, cut), "", richOpts));
+if (cut < p) appendText(el, parent, text.slice(cut, p));
+i = p;
+end = i;
+tokens++;
+continue;
+}
+}
+// Bare http(s):// URL
+if (c === 104 || c === 72) {
+const sLen = httpSchemeLen(text, i, lineEnd);
+if (sLen > 0) {
+let p = i + sLen;
+while (p < lineEnd && !isUrlStopChar(text.charCodeAt(p))) p++;
+if (p > i + sLen) {
+const [cleanHref, trailing] = trimBalancedUrl(text.slice(i, p));
+if (i > end) appendText(el, parent, text.slice(end, i));
+if (httpSchemeLen(cleanHref, 0, cleanHref.length) > 0) {
+const node = el("a", cleanHref, "chat-link");
+node.setAttribute("href", cleanHref);
+node.setAttribute("target", "_blank");
+node.setAttribute("rel", "noopener noreferrer");
+parent.append(node);
+if (trailing) appendText(el, parent, trailing);
+} else {
+appendText(el, parent, text.slice(i, p));
+}
+i = p;
+end = i;
+tokens++;
+continue;
+}
+}
+}
+i++;
 }
 if (end < text.length) appendText(el, parent, text.slice(end));
 }
@@ -499,32 +781,18 @@ const HL_HASH_RE = /(\/\*[\s\S]*?\*\/|\/\/[^\n]*|#[^\n]*)|("(?:\\[\s\S]|[^"\\])*
 const HL_SQL_RE = /(\/\*[\s\S]*?\*\/|--[^\n]*)|("(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')|(\b\d+(?:\.\d+)?\b)|(\b[A-Za-z_]\w*\b)|([+\-*/%=<>!|]+)/g;
 const HL_DEF_RE = /(\/\*[\s\S]*?\*\/|\/\/[^\n]*|<!--[\s\S]*?-->)|("(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`)|(@[A-Za-z_]\w*|#\[[^\]]*\])|(\b(?:0[xXbBoO][\da-fA-F_]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?[a-zA-Z_]*)\b)|(\b[A-Za-z_$][\w$]*\b)|([+\-*/%=!<>&|^~?:]+)/g;
 const HL_COLON_RE = /\s*:/y;
-function highlightCode(el, codeEl, code, langLabel) {
-const raw = String(code ?? "");
-if (!raw) return;
-if (raw.length > 20000) {
-codeEl.textContent = raw;
-return;
+function hasLongLine(str, maxLen) {
+let pos = 0;
+while (pos < str.length) {
+const nl = str.indexOf("\n", pos),
+end = nl < 0 ? str.length : nl;
+if (end - pos > maxLen) return true;
+if (nl < 0) break;
+pos = nl + 1;
 }
-const lang = String(langLabel || "").toLowerCase();
-if (lang === "diff") {
-const lines = raw.split("\n");
-lines.forEach((line, idx) => {
-const suffix = idx < lines.length - 1 ? "\n" : "";
-const cls = line.startsWith("+") && !line.startsWith("+++")
-? "diff-line diff-added"
-: line.startsWith("-") && !line.startsWith("---")
-? "diff-line diff-deleted"
-: line.startsWith("@@")
-? "diff-line diff-hunk"
-: "diff-line";
-codeEl.append(el("span", line + suffix, cls));
-});
-return;
+return false;
 }
-const hashComment = HL_HASH_LANG.test(lang),
-sqlComment = lang === "sql",
-pattern = hashComment ? HL_HASH_RE : sqlComment ? HL_SQL_RE : HL_DEF_RE;
+function highlightSegment(el, codeEl, raw, pattern, sqlComment, lang) {
 let last = 0;
 for (const m of raw.matchAll(pattern)) {
 if (m.index > last) appendText(el, codeEl, raw.slice(last, m.index));
@@ -551,6 +819,54 @@ last = m.index + full.length;
 }
 if (last < raw.length) appendText(el, codeEl, raw.slice(last));
 }
+function highlightCode(el, codeEl, code, langLabel) {
+const raw = String(code ?? "");
+if (!raw) return;
+if (raw.length > MAX_HIGHLIGHT_BLOCK_CHARS) {
+codeEl.textContent = raw;
+return;
+}
+const lang = String(langLabel || "").toLowerCase();
+if (lang === "diff") {
+const lines = raw.split("\n");
+lines.forEach((line, idx) => {
+const suffix = idx < lines.length - 1 ? "\n" : "",
+truncated = line.length > MAX_DIFF_LINE_CHARS,
+display = truncated
+? `${line.slice(0, MAX_DIFF_LINE_CHARS)} … (+${line.length - MAX_DIFF_LINE_CHARS} chars truncated)`
+: line,
+cls = (line.startsWith("+") && !line.startsWith("+++")
+? "diff-line diff-added"
+: line.startsWith("-") && !line.startsWith("---")
+? "diff-line diff-deleted"
+: line.startsWith("@@")
+? "diff-line diff-hunk"
+: "diff-line") + (truncated ? " diff-line-truncated" : ""),
+span = el("span", display + suffix, cls);
+if (truncated && span.dataset) span.dataset.truncated = "true";
+codeEl.append(span);
+});
+return;
+}
+const hashComment = HL_HASH_LANG.test(lang),
+sqlComment = lang === "sql",
+pattern = hashComment ? HL_HASH_RE : sqlComment ? HL_SQL_RE : HL_DEF_RE;
+if (!hasLongLine(raw, MAX_HIGHLIGHT_LINE_CHARS)) {
+highlightSegment(el, codeEl, raw, pattern, sqlComment, lang);
+return;
+}
+const lines = raw.split("\n");
+for (let idx = 0; idx < lines.length; idx++) {
+const line = lines[idx],
+suffix = idx < lines.length - 1 ? "\n" : "";
+if (line.length > MAX_HIGHLIGHT_LINE_CHARS) {
+appendText(el, codeEl, line + suffix);
+} else {
+highlightSegment(el, codeEl, line, pattern, sqlComment, lang);
+if (suffix) appendText(el, codeEl, suffix);
+}
+}
+}
 const KNOWN_CHAT_KINDS = new Set([
 "user",
 "assistant",
@@ -564,7 +880,21 @@ const KNOWN_CHAT_KINDS = new Set([
 function renderRichText(el, text, richOpts, mdDepth = 0) {
 const translate = richOpts?.t || ((s) => s),
 wrap = el("div", undefined, "chat-md"),
-blocks = parseRichBlocks(text);
+rawInput = String(text ?? "");
+let parseInput = rawInput,
+plainTail = "";
+if (mdDepth === 0 && rawInput.length > MAX_RICH_TEXT_CHARS) {
+let cut = MAX_RICH_TEXT_CHARS;
+const paraBreak = rawInput.lastIndexOf("\n\n", MAX_RICH_TEXT_CHARS);
+if (paraBreak > MAX_RICH_TEXT_CHARS - 2048) cut = paraBreak + 2;
+else {
+const lineBreak = rawInput.lastIndexOf("\n", MAX_RICH_TEXT_CHARS);
+if (lineBreak > MAX_RICH_TEXT_CHARS - 2048) cut = lineBreak + 1;
+}
+parseInput = rawInput.slice(0, cut);
+plainTail = rawInput.slice(cut);
+}
+const blocks = parseRichBlocks(parseInput);
 let nextBlockIndex = blocks.reduce((m, b) => Math.max(m, typeof b.blockIndex === "number" ? b.blockIndex + 1 : 0), 0);
 const rich = (tag, value, cls) => {
 const node = el(tag, undefined, cls);
@@ -670,17 +1000,33 @@ const table = el("table", undefined, "chat-table"),
 thead = el("thead"),
 tbody = el("tbody"),
 scroll = el("div", undefined, "chat-table-wrap"),
-headRow = el("tr");
-for (const value of cells(line)) headRow.append(rich("th", value));
+headRow = el("tr"),
+headCells = cells(line);
+for (const value of headCells) headRow.append(rich("th", value));
 thead.append(headRow);
 n += 2;
+let renderedRows = 0,
+omittedRows = 0;
 while (n < lines.length && tableLine(lines[n])) {
 if (!separator(lines[n])) {
+if (renderedRows < MAX_TABLE_ROWS) {
 const row = el("tr");
 for (const value of cells(lines[n])) row.append(rich("td", value));
 tbody.append(row);
+renderedRows++;
+} else {
+omittedRows++;
+}
 }
 n++;
+}
+if (omittedRows > 0) {
+const noticeRow = el("tr", undefined, "chat-table-truncated"),
+noticeCell = el("td", `+${omittedRows} more rows`, "muted");
+if (headCells.length > 1) noticeCell.setAttribute("colspan", String(headCells.length));
+if (noticeRow.dataset) noticeRow.dataset.omittedRows = String(omittedRows);
+noticeRow.append(noticeCell);
+tbody.append(noticeRow);
 }
 n--;
 table.append(thead);
@@ -715,7 +1061,7 @@ n++;
 }
 n--;
 const quote = el("blockquote", undefined, "chat-quote");
-if (mdDepth < 4) {
+if (mdDepth + 1 < MAX_NESTING_DEPTH) {
 const inner = renderRichText(el, quoteLines.join("\n"), richOpts, mdDepth + 1);
 quote.append(...Array.from(inner.children || []));
 } else {
@@ -735,7 +1081,7 @@ listStack[listStack.length - 1].tag !== tag
 )
 listStack.pop();
 let top = listStack[listStack.length - 1];
-if (!top || top.indent < indent) {
+if (!top || (top.indent < indent && listStack.length < MAX_NESTING_DEPTH)) {
 const listNode = el(tag, undefined, tag === "ol" ? "chat-ol" : "chat-ul");
 listNode.dataset.listKind = tag;
 if (bullet[3] && bullet[3] !== "1") listNode.setAttribute("start", bullet[3]);
@@ -796,7 +1142,51 @@ para.push(trimmed);
 }
 flushPara();
 }
+if (plainTail) {
+const notice = el("p", `+${plainTail.length.toLocaleString()} chars (plain text)`, "chat-p muted chat-md-truncated"),
+tailNode = el("p", plainTail, "chat-p chat-md-plain-tail");
+if (notice.dataset) notice.dataset.truncated = "true";
+wrap.append(notice, tailNode);
+}
 return wrap;
+}
+function streamSplitIndex(text) {
+let fence = null,
+splitAt = 0,
+i = 0;
+while (i < text.length) {
+const nl = text.indexOf("\n", i),
+end = nl < 0 ? text.length : nl,
+line = text.slice(i, end).trimStart();
+if (!fence) {
+const m = line.match(/^(`{3,}|~{3,})/);
+if (m) fence = m[1][0].repeat(m[1].length);
+else if (!line && i > 0) splitAt = end + (nl >= 0 ? 1 : 0);
+else if (nl >= 0 && end - i <= STREAM_MAX_TAIL_CHARS) {
+if (nl + 1 - splitAt >= STREAM_MAX_TAIL_CHARS) splitAt = nl + 1;
+} else {
+if (i > splitAt && end - splitAt > STREAM_MAX_TAIL_CHARS) splitAt = i;
+while (end - splitAt > STREAM_MAX_TAIL_CHARS) {
+const cut = splitAt + STREAM_MAX_TAIL_CHARS;
+let snap = cut;
+for (let back = cut; back > Math.max(splitAt + 1, cut - 256); back--) {
+const ch = text.charCodeAt(back - 1);
+if (ch === 32 || ch === 9) {
+snap = back;
+break;
+}
+}
+splitAt = snap;
+}
+}
+} else if (line.startsWith(fence) && line.slice(fence.length).trim() === "") {
+fence = null;
+if (nl >= 0 && text[nl + 1] === "\n") splitAt = nl + 2;
+}
+if (nl < 0) break;
+i = nl + 1;
+}
+return splitAt;
 }
 // Plain-language step names let non-developers skim what the agent did without opening tool payloads.
 const TOOL_STEPS = {
@@ -2376,6 +2766,50 @@ choiceList.id = `chat-composer-options-${sessionId}`;
 suggestions.hidden = true;
 modelDialog.setAttribute("aria-modal", "true");
 modelDialog.setAttribute("aria-label", t("Model"));
+function currentSelectionText() {
+try {
+return String(
+globalThis.window?.getSelection?.()?.toString?.() ??
+globalThis.getSelection?.()?.toString?.() ??
+"",
+);
+} catch {
+return "";
+}
+}
+function bindBackdropDismiss(target, onDismiss, canDismiss) {
+let downOnBackdrop = null,
+sawPointerDown = false,
+downSelection = "";
+const onDown = (event) => {
+downOnBackdrop = event.target === target;
+downSelection = currentSelectionText();
+};
+target.addEventListener("pointerdown", (event) => {
+sawPointerDown = true;
+onDown(event);
+});
+target.addEventListener("mousedown", (event) => {
+if (!sawPointerDown) onDown(event);
+});
+target.addEventListener("close", () => {
+downOnBackdrop = null;
+sawPointerDown = false;
+downSelection = "";
+});
+target.addEventListener("click", (event) => {
+const originOk = downOnBackdrop !== false,
+prevSel = downSelection;
+downOnBackdrop = null;
+sawPointerDown = false;
+downSelection = "";
+if (event.target !== target || !originOk) return;
+const curSel = currentSelectionText();
+if (curSel && curSel !== prevSel) return;
+if (canDismiss && !canDismiss(event)) return;
+onDismiss(event);
+});
+}
 modelDialog.addEventListener("cancel", (event) => {
 event.preventDefault();
 if (!suggestions.dataset.pending) {
@@ -2383,25 +2817,24 @@ closeSuggestions();
 focusInputIfDesktop();
 }
 });
-modelDialog.addEventListener("click", (event) => {
-if (
-event.target === modelDialog &&
-!suggestions.dataset.pending
-) {
+bindBackdropDismiss(
+modelDialog,
+() => {
 closeSuggestions();
 focusInputIfDesktop();
-}
-});
-suggestions.addEventListener("click", (event) => {
-if (
+},
+() => !suggestions.dataset.pending,
+);
+bindBackdropDismiss(
+suggestions,
+() => {
+closeSuggestions();
+focusInputIfDesktop();
+},
+() =>
 (picker?.kind === "models" || picker?.kind === "agents") &&
-event.target === suggestions &&
-!suggestions.dataset.pending
-) {
-closeSuggestions();
-focusInputIfDesktop();
-}
-});
+!suggestions.dataset.pending,
+);
 choiceList.setAttribute("role", "listbox");
 choiceList.setAttribute("aria-label", t("Commands, skills and files"));
 const box = el("div", undefined, "chat-composer-box"),
@@ -5802,9 +6235,7 @@ actionsDialog.addEventListener("cancel", (e) => {
 e.preventDefault();
 closeActionsSheet();
 });
-actionsDialog.addEventListener("click", (e) => {
-if (e.target === actionsDialog) closeActionsSheet();
-});
+bindBackdropDismiss(actionsDialog, () => closeActionsSheet());
 let searchOpen = false,
 searchQuery = "",
 searchHits = [],
@@ -6732,27 +7163,6 @@ structuredPromptSig = "",
 structuredPromptBusy = false,
 structuredPromptErr = "",
 structuredPromptDraft = null;
-function streamSplitIndex(text) {
-let fence = null,
-splitAt = 0,
-i = 0;
-while (i < text.length) {
-const nl = text.indexOf("\n", i),
-end = nl < 0 ? text.length : nl,
-line = text.slice(i, end).trimStart();
-if (!fence) {
-const m = line.match(/^(`{3,}|~{3,})/);
-if (m) fence = m[1][0].repeat(m[1].length);
-else if (!line && i > 0) splitAt = end + (nl >= 0 ? 1 : 0);
-} else if (line.startsWith(fence) && line.slice(fence.length).trim() === "") {
-fence = null;
-if (nl >= 0 && text[nl + 1] === "\n") splitAt = nl + 2;
-}
-if (nl < 0) break;
-i = nl + 1;
-}
-return splitAt;
-}
 function clearStreamingThrottle() {
 clearTimeout(streamingThrottleTimer);
 streamingThrottleTimer = null;
@@ -8522,13 +8932,17 @@ return;
 }
 container.replaceChildren();
 for (const line of String(value ?? "").split("\n")) {
-container.append(
-el(
+const truncated = line.length > MAX_DIFF_LINE_CHARS,
+display = truncated
+? `${line.slice(0, MAX_DIFF_LINE_CHARS)} … (+${line.length - MAX_DIFF_LINE_CHARS} chars truncated)`
+: line,
+span = el(
 "span",
-line + "\n",
-`diff-line ${line.startsWith("+") && !line.startsWith("+++") ? "diff-added" : line.startsWith("-") && !line.startsWith("---") ? "diff-deleted" : line.startsWith("@@") ? "diff-hunk" : ""}`,
-),
+display + "\n",
+`diff-line ${line.startsWith("+") && !line.startsWith("+++") ? "diff-added" : line.startsWith("-") && !line.startsWith("---") ? "diff-deleted" : line.startsWith("@@") ? "diff-hunk" : ""}${truncated ? " diff-line-truncated" : ""}`,
 );
+if (truncated && span.dataset) span.dataset.truncated = "true";
+container.append(span);
 }
 }
 function openDiff(filePath) {
@@ -9832,6 +10246,7 @@ fenceLang,
 parseRichBlocks,
 highlightCode,
 renderRichText,
+streamSplitIndex,
 userMessageFolds,
 onPush(payload) {
 for (const fn of [...pushHandlers]) fn(payload);

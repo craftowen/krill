@@ -127,6 +127,7 @@ function fixture(options = {}) {
     MkKeyboard: options.MkKeyboard,
     ResizeObserver: options.ResizeObserver,
     getComputedStyle: options.getComputedStyle,
+    ...(options.window ? { window: options.window } : {}),
   };
   vm.createContext(sandbox);
   vm.runInContext(
@@ -11912,6 +11913,248 @@ async function unboundEmptyAndVisibilityTransitions() {
           fx.dispose();
         }
         console.log("PASS v0.5.25 chat regressions: immediate send clear + ↕ hide + fail restore, Changed 1 file dedupe, incremental streaming preview, and Text node highlighting");
+      }
+      // v0.5.27 Bot Item #57: Mobile PWA markdown freeze elimination, per-line code/diff caps, and backdrop text-selection pinning.
+      {
+        const { performance } = require("node:perf_hooks");
+        const maxTagDepth = (node, tag, cur = 0) => {
+          const next = node?.tag === tag ? cur + 1 : cur;
+          let m = next;
+          for (const c of node?.children || []) {
+            if (c && typeof c === "object") m = Math.max(m, maxTagDepth(c, tag, next));
+          }
+          return m;
+        };
+        // 1) Pathological unclosed delimiters (*, _, [, (, `) x10,000 render linearly (< 20ms each)
+        {
+          const fx = fixture();
+          fx.doc.createTextNode = (t) => ({ nodeType: 3, textContent: String(t), remove() {}, parentElement: null, descendants: () => [] });
+          // Warm JIT once before timing assertions
+          fx.M.chat.renderRichText(fx.ctx.el, "**warm** _up_ `code` [a](https://example.com)");
+          const pathological = [
+            ["stars_10k", "*".repeat(10000)],
+            ["stars_prose_10k", "a " + "*".repeat(10000)],
+            ["stars_unclosed_10k", "*a ".repeat(3334)],
+            ["underscores_10k", "_".repeat(10000)],
+            ["underscores_unclosed_10k", "_a ".repeat(3334)],
+            ["links_unclosed_5k", "[a](".repeat(5000)],
+            ["links_parens_10k", "[a](" + "(".repeat(10000)],
+            ["brackets_nested_5k", "[".repeat(5000) + "](" + "x".repeat(5000)],
+            ["backticks_10k", "`".repeat(10000)],
+            ["backticks_prose_10k", "a " + "`".repeat(10000)],
+          ];
+          for (const [label, input] of pathological) {
+            const t0 = performance.now();
+            const out = fx.M.chat.renderRichText(fx.ctx.el, input);
+            const dt = performance.now() - t0;
+            assert(out && out.children.length > 0, `${label}: rendered output present`);
+            assert(dt < 20, `${label}: expected < 20ms, got ${dt.toFixed(2)}ms`);
+          }
+          fx.dispose();
+        }
+        // 2) 600-row table cap (100 rows + "+500 more rows"), 50-deep blockquote/list cap (<= 8), and 64 KiB markdown input cap
+        {
+          const fx = fixture();
+          const t0 = performance.now();
+          const tableMd = "| Col A | Col B |\n| --- | --- |\n" + "| cell1 | cell2 |\n".repeat(600);
+          const tableWrap = fx.M.chat.renderRichText(fx.ctx.el, tableMd);
+          const tableDt = performance.now() - t0;
+          assert(tableDt < 20, `600-row table expected < 20ms, got ${tableDt.toFixed(2)}ms`);
+          const tbody = tableWrap.descendants().find((n) => n.tag === "tbody");
+          assert(tbody, "600-row table renders tbody");
+          assert.equal(tbody.children.length, 101, "600-row table capped at 100 data rows + 1 notice row");
+          const noticeRow = tbody.children[100];
+          assert.equal(noticeRow.className, "chat-table-truncated");
+          assert.equal(noticeRow.children[0].textContent, "+500 more rows");
+          assert.equal(noticeRow.children[0].attrs.colspan, "2");
+
+          const quote50 = fx.M.chat.renderRichText(fx.ctx.el, "> ".repeat(50) + "deep quote");
+          assert.equal(maxTagDepth(quote50, "blockquote"), 8, "50-deep blockquote capped cleanly at depth 8");
+          assert(quote50.textContent.includes("deep quote"), "50-deep blockquote preserves inner text");
+
+          const list50 = fx.M.chat.renderRichText(
+            fx.ctx.el,
+            Array.from({ length: 50 }, (_, idx) => "  ".repeat(idx) + `- item ${idx}`).join("\n"),
+          );
+          assert.equal(maxTagDepth(list50, "ul"), 8, "50-deep list capped cleanly at depth 8");
+          assert(list50.textContent.includes("item 49"), "50-deep list preserves deepest item text");
+
+          const hugeMd = ("Paragraph **bold** with `code`.\n\n").repeat(3000);
+          const hugeWrap = fx.M.chat.renderRichText(fx.ctx.el, hugeMd);
+          assert(hugeWrap.descendants().some((n) => String(n.className || "").includes("chat-md-truncated")), "64 KiB+ markdown appends muted truncation notice");
+          assert(hugeWrap.descendants().some((n) => String(n.className || "").includes("chat-md-plain-tail")), "64 KiB+ markdown preserves tail as plain text");
+          fx.dispose();
+        }
+        // 3) streamSplitIndex splits a 20 KiB single-paragraph stream without blank lines monotonically & preserves fixed DOM
+        {
+          const fx = fixture({
+            botSession: true,
+            botId: "b-long-stream",
+            capabilities: { chat_tail: true, bots_structured: true },
+            handler: async (req) => {
+              if (req.action === "bots.chat.state") {
+                return { bot_id: "b-long-stream", session_id: 7, working: true, streaming_text: "word ".repeat(4100), streaming_reasoning: "" };
+              }
+              return { generation: "g-ls", bound: true, agent: "claude", items: [], next_offset: 0 };
+            },
+          });
+          await flush();
+          const p20k = "word ".repeat(4100);
+          const split1 = fx.M.chat.streamSplitIndex(p20k);
+          assert(split1 > 16000 && split1 < p20k.length, `20 KiB single-paragraph stream splits near tail (got ${split1}/${p20k.length})`);
+          assert(p20k.length - split1 <= 4096, "tail after split stays <= 4096 chars");
+          const split2 = fx.M.chat.streamSplitIndex(p20k + "extra token");
+          assert.equal(split2, split1, "checkpoint split stays monotonic across small streaming appends");
+
+          const list20k = "- list item entry\n".repeat(1200);
+          const listSplit = fx.M.chat.streamSplitIndex(list20k);
+          assert(listSplit > 16000 && listSplit < list20k.length, "20 KiB single-newline list splits without blank lines");
+          assert.equal(list20k[listSplit - 1], "\n", "newline-bearing block splits cleanly on newline boundary");
+
+          const body = fx.find("chat-streaming-body");
+          const fixedNode0 = body?.children?.[0]?.children?.[0];
+          assert(fixedNode0, "20 KiB single-paragraph stream commits fixed prefix DOM node");
+          fx.entry.botChatState = { ...fx.entry.botChatState, streaming_text: p20k + "more tokens" };
+          fx.update();
+          assert.equal(body?.children?.[0]?.children?.[0], fixedNode0, "subsequent streaming tick reuses finalized prefix DOM node without rebuilding from byte 0");
+          fx.dispose();
+        }
+        // 4) 50 KiB single-line code/diff block + mixed per-line >2048 cap skip regex highlight cleanly (< 20ms)
+        {
+          const fx = fixture();
+          fx.doc.createTextNode = (t) => ({ nodeType: 3, textContent: String(t), remove() {}, parentElement: null, descendants: () => [] });
+          const code50k = "const minified = '" + "a".repeat(50 * 1024) + "';";
+          const codeEl = fx.ctx.el("code");
+          const t0 = performance.now();
+          fx.M.chat.highlightCode(fx.ctx.el, codeEl, code50k, "js");
+          const dt50 = performance.now() - t0;
+          assert(dt50 < 20, `50 KiB single-line highlightCode expected < 20ms, got ${dt50.toFixed(2)}ms`);
+          assert.equal(codeEl.children.length, 0, "50 KiB single-line code skips regex span creation");
+
+          const mixedCode = `const ok = 1;\nconst longLine = "${"b".repeat(3000)}";\nreturn ok;`;
+          const mixedEl = fx.ctx.el("code");
+          const t1 = performance.now();
+          fx.M.chat.highlightCode(fx.ctx.el, mixedEl, mixedCode, "js");
+          const dtMix = performance.now() - t1;
+          assert(dtMix < 20, `mixed >2048-char line highlightCode expected < 20ms, got ${dtMix.toFixed(2)}ms`);
+          assert(mixedEl.children.some((n) => n.className === "tok-kw" && n.textContent === "const"), "normal lines before long line stay highlighted");
+          assert(mixedEl.children.some((n) => n.className === "tok-kw" && n.textContent === "return"), "normal lines after long line stay highlighted");
+          assert(mixedEl.children.some((n) => n.nodeType === 3 && n.textContent.includes("b".repeat(3000))), ">2048-char line bypasses regex tokenizing as plain text");
+          assert(!mixedEl.children.some((n) => n.className === "tok-str" && n.textContent.includes("b".repeat(1000))), ">2048-char line creates zero tok-str spans");
+
+          const diffCode = "@@ -1,1 +1,1 @@\n+" + "z".repeat(10000);
+          const diffEl = fx.ctx.el("code");
+          fx.M.chat.highlightCode(fx.ctx.el, diffEl, diffCode, "diff");
+          assert.equal(diffEl.children[1].dataset.truncated, "true", "chat diff block truncates oversized >4096-char diff lines");
+          assert(diffEl.children[1].textContent.includes("chars truncated"), "chat diff block appends clean truncation indicator");
+          fx.dispose();
+        }
+        // 5) Backdrop pointerdown inside modelDialog / suggestions / actionsDialog + click on backdrop does NOT dismiss; genuine backdrop click DOES dismiss
+        {
+          let selectionText = "";
+          const mockWindow = { getSelection: () => ({ toString: () => selectionText }) };
+          const fireWithTarget = (receiver, type, target) => {
+            const ev = new Event(type, { bubbles: true, cancelable: true });
+            Object.defineProperty(ev, "target", { value: target });
+            receiver.dispatchEvent(ev);
+          };
+          const fx = fixture({
+            window: mockWindow,
+            capabilities: { chat_tail: true, chat_composer: true, composer_models: true },
+            handler: async (req) => {
+              if (req.action === "chat_poll") {
+                return {
+                  bound: true,
+                  generation: "g-bd",
+                  agent: "claude",
+                  next_offset: 1,
+                  items: [{ id: "m1", kind: "assistant", text: "Selectable response text" }],
+                };
+              }
+              if (req.action === "chat_composer") {
+                return { agent: "claude", supported: true, model: "sonnet" };
+              }
+              if (req.action === "composer_models") {
+                return {
+                  supported: true,
+                  current: "sonnet",
+                  items: [
+                    { id: "sonnet", label: "Sonnet" },
+                    { id: "opus", label: "Opus" },
+                  ],
+                };
+              }
+              return { ok: true };
+            },
+          });
+          await flush();
+          // (a) modelDialog & suggestions backdrop guard
+          fx.find("composer-pill").action();
+          await flush();
+          const suggestions = fx.find("chat-composer-suggestions");
+          const modelDialog = suggestions.descendants().find((n) => n.tag === "dialog");
+          const innerChoice = modelDialog.descendants().find((n) => n !== modelDialog);
+          assert(modelDialog && innerChoice && suggestions.hidden === false, "modelDialog opened for backdrop test");
+
+          // Drag from inside modelDialog onto backdrop -> stays open
+          fireWithTarget(modelDialog, "pointerdown", innerChoice);
+          fireWithTarget(modelDialog, "click", modelDialog);
+          assert.equal(suggestions.hidden, false, "pointerdown inside modelDialog + click on backdrop must NOT dismiss");
+
+          // Drag from inside suggestions onto backdrop -> stays open
+          fireWithTarget(suggestions, "pointerdown", innerChoice);
+          fireWithTarget(suggestions, "click", suggestions);
+          assert.equal(suggestions.hidden, false, "pointerdown inside suggestions + click on backdrop must NOT dismiss");
+
+          // Active text selection change during click on backdrop -> stays open
+          selectionText = "";
+          fireWithTarget(modelDialog, "pointerdown", modelDialog);
+          selectionText = "selected model text";
+          fireWithTarget(modelDialog, "click", modelDialog);
+          assert.equal(suggestions.hidden, false, "selection created during backdrop gesture must NOT dismiss modelDialog");
+          selectionText = "";
+
+          // Genuine pointerdown + click on modelDialog backdrop -> closes
+          fireWithTarget(modelDialog, "pointerdown", modelDialog);
+          fireWithTarget(modelDialog, "click", modelDialog);
+          assert.equal(suggestions.hidden, true, "genuine pointerdown+click on modelDialog backdrop dismisses");
+
+          // Re-open and verify genuine pointerdown + click on suggestions backdrop -> closes
+          fx.find("composer-pill").action();
+          await flush();
+          assert.equal(suggestions.hidden, false);
+          fireWithTarget(suggestions, "pointerdown", suggestions);
+          fireWithTarget(suggestions, "click", suggestions);
+          assert.equal(suggestions.hidden, true, "genuine pointerdown+click on suggestions backdrop dismisses");
+
+          // (b) actionsDialog backdrop guard
+          const moreBtn = fx.root.descendants().find((n) => n.className === "icon-button chat-msg-more");
+          assert(moreBtn, "message actions trigger present");
+          moreBtn.action();
+          const actionsDialog = fx.find("chat-actions-sheet");
+          const innerAction = actionsDialog.descendants().find((n) => n !== actionsDialog);
+          assert.equal(actionsDialog.open, true, "actionsDialog opened");
+
+          // Drag from inside actionsDialog onto backdrop -> stays open
+          fireWithTarget(actionsDialog, "pointerdown", innerAction);
+          fireWithTarget(actionsDialog, "click", actionsDialog);
+          assert.equal(actionsDialog.open, true, "pointerdown inside actionsDialog + click on backdrop must NOT dismiss");
+
+          // Active text selection change -> stays open
+          selectionText = "";
+          fireWithTarget(actionsDialog, "pointerdown", actionsDialog);
+          selectionText = "selected action text";
+          fireWithTarget(actionsDialog, "click", actionsDialog);
+          assert.equal(actionsDialog.open, true, "selection change during backdrop gesture must NOT dismiss actionsDialog");
+          selectionText = "";
+
+          // Genuine pointerdown + click on actionsDialog backdrop -> closes
+          fireWithTarget(actionsDialog, "pointerdown", actionsDialog);
+          fireWithTarget(actionsDialog, "click", actionsDialog);
+          assert.equal(actionsDialog.open, false, "genuine pointerdown+click on actionsDialog backdrop dismisses");
+          fx.dispose();
+        }
+        console.log("PASS v0.5.27 Bot Item #57 mobile chat regressions: linear markdown (<20ms), table/depth/64KB caps, single-paragraph stream split, per-line code/diff caps, backdrop selection pinning");
       }
     }
   }

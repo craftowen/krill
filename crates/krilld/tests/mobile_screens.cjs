@@ -8144,7 +8144,7 @@ async function orcaParityMobileBotsAuditRegressions(){
  }
  console.log('PASS orcaParityMobileBotsAuditRegressions: Group Chat overhaul, Empty Bot composer, #connection-banner on subpages, More Search, no duplicate drawer back, hoisted MkKeyboard & lightbox pinch guard');
 }
-async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();await imageViewerRegressions();await wave2bRegressions();await structuredBotsV0520Regressions();await webPushV0521Regressions();await orcaParityMobileBotsAuditRegressions();await v0522MobileSweepRegressions();await v0523MobileUxAnd8ProviderRegressions();await v0525AuditAndUxFixesRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
+async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();await imageViewerRegressions();await wave2bRegressions();await structuredBotsV0520Regressions();await webPushV0521Regressions();await orcaParityMobileBotsAuditRegressions();await v0527BenchMobileScreensRegressions();await v0522MobileSweepRegressions();await v0523MobileUxAnd8ProviderRegressions();await v0525AuditAndUxFixesRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
 async function v0525AuditAndUxFixesRegressions(){
  // 1) Part B #1 (P0): onBotItemUpdated persists via M.localDb without ReferenceError: saveWorkspaceToLocalDb is not defined
  {
@@ -8287,5 +8287,111 @@ async function v0525AuditAndUxFixesRegressions(){
   assert(app.includes("typeof hideNotice==='function'&&hideNotice()"),'Part C #5: route change clears stale #notice');
  }
  console.log('PASS v0.5.25 audit & UX regressions: saveWorkspaceToLocalDb, folders seed, loadToolsList, group copy/i18n, Needs You sort, decision input focus, Drop progress guard, plugin revert & CSS contracts');
+}
+async function v0527BenchMobileScreensRegressions(){
+  const {performance}=require('node:perf_hooks');
+  // (a) details.js renderDiffLines caps 50 KiB & 200 KiB single-line minified diffs cleanly (< 20ms)
+  const df=fixture('git');
+  for(const kb of [50,200]){
+   const pre=df.ctx.el('pre');
+   const hugeDiff='@@ -1,2 +1,2 @@\n-normal deleted line\n+'+'m'.repeat(kb*1024);
+   const t0=performance.now();
+   const handle=df.M.renderDiffLines(pre,hugeDiff,{el:df.ctx.el});
+   await handle.promise;
+   const dt=performance.now()-t0;
+   assert(dt<20,`renderDiffLines ${kb} KiB single line expected < 20ms, got ${dt.toFixed(2)}ms`);
+   assert.equal(pre.children.length,3);
+   assert.equal(pre.children[1].textContent,'-normal deleted line\n','normal diff line rendered verbatim');
+   assert.equal(pre.children[1].dataset.truncated,undefined,'normal diff line not marked truncated');
+   assert.equal(pre.children[2].dataset.truncated,'true',`${kb} KiB diff line marked truncated`);
+   assert(pre.children[2].textContent.length<4200,`${kb} KiB diff line display length capped safely`);
+   assert(pre.children[2].textContent.includes('chars truncated'),`${kb} KiB diff line includes truncation indicator`);
+  }
+  df.abort.abort();
+
+  // (b) workspaces.js multi-repo resilience: healthy repo renders cleanly alongside missing/malformed/stale/timed-out/pending sibling repos
+  const wf=fixture('workspaces',{
+   state:{
+    connection:{phase:'ready'},
+    groups:null,
+    snapshot:{
+     host:{display_name:'Mac mini'},
+     repositories:[
+      null,
+      {key:'r-ok',label:'healthy-repo',path:'/work/healthy-repo'},
+      {key:'r-stale',label:'slow-monorepo',path:'/work/slow-monorepo',git_status:'timed_out'},
+      {key:'r-pending',path:'/work/loading-repo',git_status:'pending'},
+      {key:'r-empty-err',label:'offline-mount',path:'/mnt/offline',git_error:'git timed out'},
+     ],
+     workspaces:[
+      {key:'w-ok',repo_key:'r-ok',label:'main',branch:'main',path:'/work/healthy-repo'},
+      {key:'w-stale',repo_key:'r-stale',label:null,branch:null,path:'/work/slow-monorepo'},
+      {key:'w-pend',repo_key:'r-pending',label:'feat',branch:'feat',path:'/work/loading-repo'},
+     ],
+     sessions:[
+      {id:1,worktree_key:'w-ok',repo_key:'r-ok',state:'Working',branch:'main',lines:['ok']},
+      {id:2,worktree_key:'w-stale',repo_key:'r-stale',state:'Unknown',branch:null,lines:null},
+     ],
+     orchestration:{gates:[],questions:[],runs:[],tasks:[]},
+    },
+   },
+  });
+  const toggles=wf.all().filter(n=>n.classList.contains('repo-toggle')&&!n.parentElement.hidden);
+  const byLabel=name=>toggles.find(n=>n.querySelector('.repo-label')?.textContent===name);
+  assert(byLabel('healthy-repo'),'healthy sibling repository renders cleanly');
+  assert(byLabel('slow-monorepo'),'timed-out sibling repository renders cleanly');
+  assert(byLabel('loading-repo'),'repository missing label falls back to path basename cleanly');
+  assert(byLabel('offline-mount'),'degraded 0-worktree repository still surfaces with fallback badge');
+  assert.equal(byLabel('healthy-repo').querySelector('.repo-state-badge').hidden,true,'healthy repository hides degraded badge');
+  assert.equal(byLabel('slow-monorepo').querySelector('.repo-state-badge').hidden,false,'timed-out repository displays subtle fallback badge');
+  assert.equal(byLabel('slow-monorepo').querySelector('.repo-state-badge').textContent,'Stale');
+  assert.equal(byLabel('slow-monorepo').querySelector('.repo-state-badge').dataset.repoState,'stale');
+  assert.equal(byLabel('loading-repo').querySelector('.repo-state-badge').textContent,'Loading…');
+  assert.equal(byLabel('offline-mount').querySelector('.repo-state-badge').textContent,'Error');
+  assert(wf.all().some(n=>n.dataset.group==='w-ok'),'healthy repo worktree row renders cleanly');
+  assert(wf.all().some(n=>n.dataset.group==='w-stale'),'stale repo worktree row with null label/branch renders without crashing');
+  wf.abort.abort();
+
+  // (c) unordered legacy snapshot with missing label on one group never throws during sort
+  const leg=fixture('workspaces',{
+   state:{
+    connection:{phase:'ready'},
+    groups:null,
+    snapshot:{
+     repositories:[{key:'r1',label:'alpha'},{key:'r2',label:'beta',stale:true}],
+     sessions:[
+      {id:11,worktree_key:'g1',repo_key:'r1',state:'Working',group_label:'ok-ws'},
+      {id:12,worktree_key:'g2',repo_key:'r2',state:'Unknown'},
+     ],
+    },
+   },
+  });
+  assert(leg.all().some(n=>n.dataset.group==='g1'),'unordered legacy healthy group renders even when sibling lacks label');
+  assert(leg.all().some(n=>n.dataset.group==='g2'),'unordered legacy missing-label group renders with safe fallback');
+  leg.abort.abort();
+
+  // (d) bots.js passes streaming:true on in_progress group messages and handles pathological markdown < 20ms
+  const streamOptsSeen=[];
+  const bf=fixture('bots',{
+   route:{groupId:'grp-bench'},
+   state:{snapshot:{capabilities:{bots:true,bots_bundle:true},bots:{rev:'r1'}}},
+   rpc:async req=>{
+    if(req.action==='bots.hub')return {bots:[{id:'b1',name:'Bench Bot',slug:'bench',agent_id:'claude',paused:false}],items:[],requests:[],statuses:[],groups:[{id:'grp-bench',name:'Bench Group',bot_ids:['b1']}],sessions:[],etag:'eg-b'};
+    if(req.action==='bots.groups.read')return {group:{group:{id:'grp-bench',name:'Bench Group',bot_ids:['b1']},messages:[{message_id:'gm1',sender_id:'b1',sender_name:'Bench Bot',body:'*a '.repeat(3334)+'\n\n```js\nconst x = 1;\n```',created_at_ms:1000,in_progress:true}],threads:[],active_thread_id:null,has_earlier:false,active_run:true}};
+    return {};
+   },
+  });
+  const chatBox={KrillMobile:{},document:bf.doc,navigator:{},AbortController,Date,console,setTimeout,clearTimeout,setInterval,clearInterval,localStorage:{getItem:()=>null,setItem(){}},Event,URL};
+  vm.createContext(chatBox);
+  vm.runInContext(fs.readFileSync(path.join(__dirname,'../src/mobile/assets/screens/chat.js'),'utf8'),chatBox);
+  const realRenderRich=chatBox.KrillMobile.chat.renderRichText;
+  bf.M.chat={...chatBox.KrillMobile.chat,renderRichText:(elFn,txt,opts)=>{streamOptsSeen.push(Boolean(opts?.streaming));return realRenderRich(elFn,txt,opts);}};
+  const tBot=performance.now();
+  await bf.flush();
+  const dtBot=performance.now()-tBot;
+  assert(dtBot<50,`bots group pathological markdown render expected < 50ms, got ${dtBot.toFixed(2)}ms`);
+  assert(streamOptsSeen.includes(true),'bots.js passes streaming:true to renderRichText for in_progress group messages');
+  bf.abort.abort();
+  console.log('PASS v0.5.27 Bot Item #57 mobile screens regressions: details diff per-line cap (<20ms), workspaces multi-repo resilience & degraded badges, bots streaming guard');
 }
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};

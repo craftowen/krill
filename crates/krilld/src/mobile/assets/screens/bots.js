@@ -4761,8 +4761,12 @@ head.append(cp);
 const formattedBody = formatGroupMsgBody(msg.body || "", t);
 const bodyNode =
 typeof M.chat?.renderRichText === "function"
-? M.chat.renderRichText(el, formattedBody, groupRichOpts)
-: el("p", formattedBody);
+? M.chat.renderRichText(
+el,
+formattedBody,
+msg.in_progress ? { ...groupRichOpts, streaming: true } : groupRichOpts,
+)
+: el("p", formattedBody.length > 65536 ? `${formattedBody.slice(0, 65536)} …` : formattedBody);
 item.append(head, bodyNode);
 groupMsgNodes.set(msgKey, { sig: itemSig, node: item });
 msgNodes.push(item);
