@@ -1441,7 +1441,7 @@ fn recorder_worker(
 
     loop {
         enum NextWork {
-            Op(AsyncOp),
+            Op { op: AsyncOp, more_queued: bool },
             FlushPending,
             IdleSeal,
             Exit,
@@ -1451,13 +1451,14 @@ fn recorder_worker(
             let mut state = lock(&handle.mu);
             loop {
                 if let Some(op) = state.queue.pop_front() {
+                    let more_queued = !state.queue.is_empty();
                     if let AsyncOp::Batch { batch, .. } = &op {
                         state.queued_bytes = state
                             .queued_bytes
                             .saturating_sub(batch.bytes.len().saturating_add(batch.snapshot.len()));
                     }
                     state.in_flight = true;
-                    break NextWork::Op(op);
+                    break NextWork::Op { op, more_queued };
                 }
                 if state.queue.capacity() > 0 {
                     state.queue.shrink_to_fit();
@@ -1533,7 +1534,10 @@ fn recorder_worker(
                 }
                 crate::alloc::purge();
             }
-            NextWork::Op(AsyncOp::Batch { ticket, batch }) => {
+            NextWork::Op {
+                op: AsyncOp::Batch { ticket, batch },
+                more_queued,
+            } => {
                 completed_ticket = Some(ticket);
                 let batch_seq = batch.seq;
                 let batch_len = batch.bytes.len() as u64;
@@ -1560,7 +1564,13 @@ fn recorder_worker(
                         if !snapshot.is_empty() {
                             r.keyframe(snapshot);
                         }
-                        r.append_coalesced(&bytes, Instant::now());
+                        if more_queued {
+                            r.append_coalesced(&bytes, Instant::now());
+                        } else if !bytes.is_empty() {
+                            r.append_at(&bytes, Instant::now());
+                        } else {
+                            r.flush_pending();
+                        }
                     }));
                     if result.is_err() {
                         tracing::warn!("pty batch recording panicked; kept as gap");
@@ -1572,13 +1582,17 @@ fn recorder_worker(
                     }
                 }
             }
-            NextWork::Op(AsyncOp::DropSpan {
-                ticket,
-                len,
-                resized,
-                generation,
-                clear,
-            }) => {
+            NextWork::Op {
+                op:
+                    AsyncOp::DropSpan {
+                        ticket,
+                        len,
+                        resized,
+                        generation,
+                        clear,
+                    },
+                ..
+            } => {
                 completed_ticket = Some(ticket);
                 if let Some(sz) = resized {
                     last_size = sz;
@@ -1600,11 +1614,15 @@ fn recorder_worker(
                     }
                 }
             }
-            NextWork::Op(AsyncOp::Seal {
-                ticket,
-                resized,
-                generation,
-            }) => {
+            NextWork::Op {
+                op:
+                    AsyncOp::Seal {
+                        ticket,
+                        resized,
+                        generation,
+                    },
+                ..
+            } => {
                 completed_ticket = Some(ticket);
                 if let Some(sz) = resized {
                     last_size = sz;
@@ -2239,6 +2257,56 @@ mod async_tests {
             queue_cap, 0,
             "drained async queue must shrink capacity to 0"
         );
+        async_rec.finish(None);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn drained_async_batch_flushes_immediately_for_kill_9_durability() {
+        let root = tmp("drained-immediate-flush");
+        let store = Store::open(&root, Limits::default()).unwrap();
+        let id = SessionId(9511);
+        let size = WinSize { cols: 80, rows: 24 };
+        let rec = store.recorder(id, size).unwrap();
+        let mut async_rec = AsyncRecorder::start(rec, |_| {}).ok().unwrap();
+
+        let payload = b"REMOTE_BEFORE_KILL\r\n";
+        async_rec.record(0, payload, None, None);
+
+        // Wait only for the worker to finish processing the single drained batch — do NOT call
+        // flush(), do NOT trigger a cold-read barrier, and do NOT sleep past COALESCE_FLUSH_WINDOW.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let state = lock(&async_rec.handle.mu);
+            if state.completed_gen >= state.enqueued_gen && !state.in_flight {
+                assert!(
+                    !state.coalesce.has_pending(),
+                    "drained single batch must flush immediately without waiting for COALESCE_FLUSH_WINDOW"
+                );
+                break;
+            }
+            drop(state);
+            assert!(
+                Instant::now() < deadline,
+                "async worker did not finish batch"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        // Read directly from disk simulating an immediate kill -9 before any flush/seal barrier.
+        let segs = segments(&store.session_dir(id)).unwrap();
+        assert_eq!(segs.len(), 1, "segment file must already exist on disk");
+        let seg = segment::read(&segs[0], store.key.as_deref())
+            .unwrap()
+            .expect("flushed chunk must be immediately readable from disk after kill -9");
+        let mut on_disk = Vec::new();
+        for record in seg.records {
+            if let Record::Data(chunk) = record {
+                on_disk.extend_from_slice(&chunk);
+            }
+        }
+        assert_eq!(on_disk, payload);
+
         async_rec.finish(None);
         fs::remove_dir_all(&root).ok();
     }
