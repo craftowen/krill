@@ -368,15 +368,21 @@ async function main(){
    };
    window.orcaHandle=KrillMobile.chat.mount(mainEl,{
     ctx,sessionId:91,botSession:true,botId:"b91",
+    agentIcon:key=>el("span",(key||"A").slice(0,1).toUpperCase(),"agent-icon"),
     getBotModel:()=>({agent:"claude",model:"claude-sonnet-4-6",label:"Sonnet 4.6",effort:"high"}),
     getBotAgents:()=>[{id:"claude",name:"Claude Code",current:true},{id:"codex",name:"Codex",current:false}],
    });
    await new Promise(r=>setTimeout(r,80));await waitFrames();
    const searchBtn=mainEl.querySelector(".chat-search-toggle");
    const pill=mainEl.querySelector(".composer-pill");
+   const agentIcon=pill?.querySelector(".composer-pill-agent-icon");
    const effortEl=mainEl.querySelector(".composer-model-effort");
-   const agentPill=mainEl.querySelector(".composer-agent-pill");
-   const pr=pill.getBoundingClientRect(),ar=agentPill.getBoundingClientRect();
+   const hasSeparateAgentPill=Boolean(mainEl.querySelector(".composer-agent-pill"));
+   const sendBtn=mainEl.querySelector(".composer-send");
+   const rowEl=mainEl.querySelector(".chat-status-row");
+   const pr=pill.getBoundingClientRect(),srMain=sendBtn.getBoundingClientRect(),rr=rowEl.getBoundingClientRect();
+   const iconR=agentIcon?agentIcon.getBoundingClientRect():null;
+   const agentIconVisible=Boolean(agentIcon&&!agentIcon.hidden&&iconR&&iconR.width>0);
    const effortClipped=Boolean(effortEl&&effortEl.scrollWidth>effortEl.clientWidth+1);
    const searchDisplay=getComputedStyle(searchBtn).display;
    const trailingBox=el("div",undefined,"chat-status-row");
@@ -398,10 +404,12 @@ async function main(){
    const blockedDot=el("span",undefined,"status-dot blocked");
    mainEl.append(blockedDot);
    const blockedMask=getComputedStyle(blockedDot).webkitMaskImage||getComputedStyle(blockedDot).maskImage;
-   return {searchDisplay,pillW:pr.width,pillR:pr.right,agentL:ar.left,agentW:ar.width,effortClipped,effortSW:effortEl?.scrollWidth||0,effortCW:effortEl?.clientWidth||0,trailingSameRow:Math.abs(vr.top-sr.top)<=2&&vr.right<=sr.left+0.5,sBarH,marks,marksAfter,blockedMask};
+   return {searchDisplay,hasSeparateAgentPill,agentIconVisible,pillW:pr.width,pillR:pr.right,sendL:srMain.left,rowR:rr.right,overflow:document.documentElement.scrollWidth,effortClipped,effortSW:effortEl?.scrollWidth||0,effortCW:effortEl?.clientWidth||0,trailingSameRow:Math.abs(vr.top-sr.top)<=2&&vr.right<=sr.left+0.5,sBarH,marks,marksAfter,blockedMask};
   `);
   assert.equal(orcaNarrow.searchDisplay,'none',`#230-1: search toggle hidden at 320px (${JSON.stringify(orcaNarrow)})`);
-  assert(orcaNarrow.pillW>=44&&orcaNarrow.agentW>=40&&orcaNarrow.pillR<=orcaNarrow.agentL+0.5,`#230-1: 320px pills keep legible width without colliding (${JSON.stringify(orcaNarrow)})`);
+  assert.equal(orcaNarrow.hasSeparateAgentPill,false,`unified pill omits separate .composer-agent-pill (${JSON.stringify(orcaNarrow)})`);
+  assert.equal(orcaNarrow.agentIconVisible,true,`unified pill shows provider icon (${JSON.stringify(orcaNarrow)})`);
+  assert(orcaNarrow.pillW>=44&&orcaNarrow.pillR<=orcaNarrow.sendL+0.5&&orcaNarrow.overflow<=320,`#230-1: 320px unified pill keeps legible width without colliding (${JSON.stringify(orcaNarrow)})`);
   assert.equal(orcaNarrow.effortClipped,false,`#243: .composer-model-effort stays unclipped at 320px (${JSON.stringify(orcaNarrow)})`);
   assert.equal(orcaNarrow.trailingSameRow,true,`#243: .composer-trailing voice and send buttons share one horizontal row (${JSON.stringify(orcaNarrow)})`);
   assert(orcaNarrow.sBarH<=54,`#230-11: 320px search bar stays single-row (${orcaNarrow.sBarH}px)`);
@@ -410,13 +418,29 @@ async function main(){
   assert.equal(orcaNarrow.blockedMask,'none',`#230-14: .status-dot.blocked has no ? SVG mask (${orcaNarrow.blockedMask})`);
   await browser('set','viewport','1024','768');
   const orcaWide=await evaluate(`
-   const agentPill=document.querySelector(".composer-agent-pill");
-   const maxW=getComputedStyle(agentPill).maxWidth;
+   const waitFrames=()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+   const pill=document.querySelector(".composer-pill");
+   const sendBtn=document.querySelector(".composer-send");
+   const effortEl=document.querySelector(".composer-model-effort");
+   const hasSeparateAgentPill=Boolean(document.querySelector(".composer-agent-pill"));
+   const pr=pill.getBoundingClientRect(),sr=sendBtn.getBoundingClientRect();
+   const effortClipped=Boolean(effortEl&&effortEl.scrollWidth>effortEl.clientWidth+1);
+   pill.click();await waitFrames();
+   const dialog=document.querySelector("dialog.chat-model-sheet");
+   const sugg=document.querySelector(".chat-composer-suggestions");
+   const sheetOpen=Boolean(dialog&&dialog.open);
+   const sheetKind=sugg?.dataset?.kind||"";
+   const optionsRows=document.querySelectorAll(".chat-options-group button").length;
+   if(dialog?.open&&typeof dialog.close==="function")dialog.close();
    window.orcaHandle?.unmount?.();
-   return {maxW};
+   return {hasSeparateAgentPill,pillW:pr.width,pillR:pr.right,sendL:sr.left,overflow:document.documentElement.scrollWidth,effortClipped,sheetOpen,sheetKind,optionsRows};
   `);
-  assert.equal(orcaWide.maxW,'none',`#230-1: 1024px lifts 112px max-width cap on agent pill (${orcaWide.maxW})`);
-  console.log('PASS Chromium 390x844, 320x568 & 1024x768 chat prefetch, automatic pagination, no manual earlier button, bots/agents 64px scroll layout, Orca parity, stable reader anchor, trusted touch, dictation stability, immediate scroll-to-bottom on submit, bulk work-process toggle, C1-C4 scroll-teleport guards, 320px/1024px composer non-collision, single-row search <mark> highlight & blocked dot mask');
+  assert.equal(orcaWide.hasSeparateAgentPill,false,`1024px omits separate .composer-agent-pill (${JSON.stringify(orcaWide)})`);
+  assert(orcaWide.pillW>=44&&orcaWide.pillR<=orcaWide.sendL+0.5&&orcaWide.overflow<=1024&&!orcaWide.effortClipped,`1024px unified pill stays unclipped without colliding (${JSON.stringify(orcaWide)})`);
+  assert.equal(orcaWide.sheetOpen,true,`tapping unified pill opens Chat options dialog (${JSON.stringify(orcaWide)})`);
+  assert.equal(orcaWide.sheetKind,'options',`unified pill sheet opens in options kind (${JSON.stringify(orcaWide)})`);
+  assert(orcaWide.optionsRows>=1,`Chat options sheet renders drill-down rows (${JSON.stringify(orcaWide)})`);
+  console.log('PASS Chromium 390x844, 320x568 & 1024x768 chat prefetch, automatic pagination, no manual earlier button, bots/agents 64px scroll layout, Orca parity, stable reader anchor, trusted touch, dictation stability, immediate scroll-to-bottom on submit, bulk work-process toggle, C1-C4 scroll-teleport guards, 320px/1024px unified composer pill + Chat options sheet, single-row search <mark> highlight & blocked dot mask');
  }finally{for(const p of pending.values()){clearTimeout(p.timer);p.reject(Error('CDP closed'));}socket?.close();await browser('close').catch(()=>{});await new Promise(resolve=>server.close(resolve));}
 }
 main().catch(error=>{console.error(error);process.exitCode=1;});
