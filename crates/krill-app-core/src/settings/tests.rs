@@ -13451,3 +13451,129 @@ fn persist_settings_io_error_returns_typed_io_variant() {
     );
     fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn translate_thinking_defaults_true_persists_and_maps_effective_ui_prefs() {
+    // 1. Default and missing-key TOML upgrade both default `translate_thinking` to true.
+    let defaults = Settings::default();
+    assert!(defaults.translate_thinking);
+    let legacy = Settings::parse_with_language("theme = 'dark'\n", Language::Ko).unwrap();
+    assert!(legacy.translate_thinking);
+
+    // 2. Roundtrip persistence for false and true.
+    let d = dir("translate-thinking-roundtrip");
+    fs::write(d.join(SETTINGS_FILE), "language = 'ko'\n").unwrap();
+    let (disabled, _) = persist_settings_edit(&d, |s| s.translate_thinking = false).unwrap();
+    assert!(!disabled.translate_thinking);
+    let saved_false = fs::read_to_string(d.join(SETTINGS_FILE)).unwrap();
+    let reparsed_false = Settings::parse_with_language(&saved_false, Language::En).unwrap();
+    assert!(!reparsed_false.translate_thinking);
+
+    let (enabled, _) = persist_settings_edit(&d, |s| s.translate_thinking = true).unwrap();
+    assert!(enabled.translate_thinking);
+    let saved_true = fs::read_to_string(d.join(SETTINGS_FILE)).unwrap();
+    let reparsed_true = Settings::parse_with_language(&saved_true, Language::En).unwrap();
+    assert!(reparsed_true.translate_thinking);
+    fs::remove_dir_all(&d).ok();
+
+    // 3. `effective_ui_prefs_with` maps Ko -> "ko", En -> "en" and carries `translate_thinking`.
+    let mut s = Settings {
+        language: LanguageChoice::Ko,
+        translate_thinking: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        s.effective_ui_prefs_with(Language::En),
+        krill_proto::control::UiPrefs {
+            language: "ko".to_owned(),
+            translate_thinking: true,
+        }
+    );
+    s.language = LanguageChoice::En;
+    s.translate_thinking = false;
+    assert_eq!(
+        s.effective_ui_prefs_with(Language::Ko),
+        krill_proto::control::UiPrefs {
+            language: "en".to_owned(),
+            translate_thinking: false,
+        }
+    );
+    s.language = LanguageChoice::System;
+    s.translate_thinking = true;
+    assert_eq!(
+        s.effective_ui_prefs_with(Language::Ko),
+        krill_proto::control::UiPrefs {
+            language: "ko".to_owned(),
+            translate_thinking: true,
+        }
+    );
+    assert_eq!(
+        s.effective_ui_prefs_with(Language::En),
+        krill_proto::control::UiPrefs {
+            language: "en".to_owned(),
+            translate_thinking: true,
+        }
+    );
+
+    // 4. Settings search index reaches translate_thinking in both Korean and English.
+    for query in ["번역", "생각 과정", "translate", "thinking", "reasoning"] {
+        assert!(
+            search::search_hits(query).contains(&(
+                AdminTab::Appearance,
+                crate::i18n::catalog::settings::TRANSLATE_THINKING_TITLE,
+            )),
+            "missing translate_thinking search hit for `{query}`"
+        );
+    }
+}
+
+#[gpui::test]
+fn general_tab_renders_translate_thinking_switch_below_language_and_toggles(
+    cx: &mut TestAppContext,
+) {
+    let d = dir("translate-thinking-switch-ui");
+    init(cx, &d);
+    cx.update(|cx| set_language(Language::Ko, cx));
+    cx.run_until_parked();
+
+    let (_view, vcx) = cx.add_window_view(|_, cx| SettingsView::new(cx));
+    vcx.simulate_resize(size(px(820.), px(2400.)));
+    vcx.run_until_parked();
+
+    let lang_bounds = vcx
+        .debug_bounds("language-ko")
+        .expect("language-ko must render in General/Appearance tab");
+    let toggle_bounds = vcx
+        .debug_bounds("translate-thinking-toggle")
+        .expect("translate-thinking-toggle must render in General/Appearance tab");
+    let zoom_bounds = vcx
+        .debug_bounds("zoom-value")
+        .expect("zoom-value must render below translate-thinking-toggle");
+    assert!(
+        lang_bounds.bottom() <= toggle_bounds.top(),
+        "translate-thinking-toggle must sit below Language row: lang={lang_bounds:?} toggle={toggle_bounds:?}"
+    );
+    assert!(
+        toggle_bounds.bottom() <= zoom_bounds.top(),
+        "translate-thinking-toggle must sit above Zoom row: toggle={toggle_bounds:?} zoom={zoom_bounds:?}"
+    );
+
+    vcx.update(|_, cx| assert!(current(cx).translate_thinking));
+    vcx.simulate_click(toggle_bounds.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        assert!(!current(cx).translate_thinking);
+        assert_eq!(
+            effective_ui_prefs(cx),
+            krill_proto::control::UiPrefs {
+                language: "ko".to_owned(),
+                translate_thinking: false,
+            }
+        );
+    });
+
+    vcx.simulate_click(toggle_bounds.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|_, cx| assert!(current(cx).translate_thinking));
+    fs::remove_dir_all(&d).ok();
+}

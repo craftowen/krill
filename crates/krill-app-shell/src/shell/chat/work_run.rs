@@ -70,6 +70,27 @@ pub(super) fn unwrap_claude_pasted_content(text: &str) -> std::borrow::Cow<'_, s
 
 pub(super) const MAX_PREAMBLE_CHARS: usize = 160;
 
+/// Returns `true` when an optional reasoning translation contains visible non-whitespace text.
+pub(super) fn has_reasoning_translation(translated: Option<&str>) -> bool {
+    translated.is_some_and(|t| !t.trim().is_empty())
+}
+
+/// Selects between translated reasoning text and original reasoning text.
+/// Returns `(displayed_text, showing_translation)`.
+pub(super) fn display_reasoning_text<'a>(
+    raw: &'a str,
+    translated: Option<&'a str>,
+    show_original: bool,
+) -> (&'a str, bool) {
+    if !show_original
+        && let Some(t) = translated
+        && !t.trim().is_empty()
+    {
+        return (t, true);
+    }
+    (raw, false)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RawSpan {
     start: usize,
@@ -1852,6 +1873,8 @@ pub(super) struct WorkRun {
     pub counts: WorkCounts,
     pub category_counts: Vec<(ToolCategory, usize)>,
     pub latest_detail: String,
+    pub has_tool_detail: bool,
+    pub translated_fingerprint: u64,
     pub changed_files: usize,
     pub diff_added: usize,
     pub diff_deleted: usize,
@@ -1922,6 +1945,7 @@ impl WorkRun {
         let mut files = BTreeSet::new();
         let mut diff_added = 0usize;
         let mut diff_deleted = 0usize;
+        let mut translated_hasher = std::collections::hash_map::DefaultHasher::new();
 
         for (offset, item) in slice.iter().enumerate() {
             let abs_idx = span.start() + offset;
@@ -2024,8 +2048,13 @@ impl WorkRun {
                     }
                 }
                 ChatItemKind::Reasoning => {
+                    use std::hash::Hash as _;
                     counts.reasoning += 1;
-                    let detail = first_non_empty_line(&item.text);
+                    abs_idx.hash(&mut translated_hasher);
+                    item.translated_text.hash(&mut translated_hasher);
+                    let (display_text, _) =
+                        display_reasoning_text(&item.text, item.translated_text.as_deref(), false);
+                    let detail = first_non_empty_line(display_text);
                     if !detail.is_empty() {
                         thought_detail = Some(detail);
                     }
@@ -2049,12 +2078,15 @@ impl WorkRun {
             }
         }
 
+        let has_tool_detail = tool_detail.is_some();
         Self {
             span,
             steps,
             counts,
             category_counts,
             latest_detail: tool_detail.or(thought_detail).unwrap_or("").to_owned(),
+            has_tool_detail,
+            translated_fingerprint: std::hash::Hasher::finish(&translated_hasher),
             changed_files: files.len(),
             diff_added,
             diff_deleted,
@@ -2149,12 +2181,32 @@ impl WorkRun {
         (is_live && total > 0).then(|| format!("{}/{}", self.completed_tools(), total))
     }
 
+    #[cfg(test)]
     pub(super) fn active_detail(&self) -> &str {
+        self.active_detail_with(|_| false)
+    }
+
+    pub(super) fn active_detail_with(&self, show_original: impl Fn(usize) -> bool) -> &str {
         for step in self.steps.iter().rev() {
             if let WorkStep::Tool(ToolPair::CallOnly { call, .. }) = step {
                 let detail = call_detail(call);
                 if !detail.is_empty() {
                     return detail;
+                }
+            }
+        }
+        if !self.has_tool_detail {
+            for step in self.steps.iter().rev() {
+                if let WorkStep::Reasoning { abs_idx, item } = step {
+                    let (text, _) = display_reasoning_text(
+                        &item.text,
+                        item.translated_text.as_deref(),
+                        show_original(*abs_idx),
+                    );
+                    let detail = first_non_empty_line(text);
+                    if !detail.is_empty() {
+                        return detail;
+                    }
                 }
             }
         }
@@ -2180,12 +2232,17 @@ impl WorkRun {
     }
 
     /// Returns the latest non-empty reasoning step in this run for Orca-style live disclosure.
-    pub(super) fn latest_reasoning(&self) -> Option<(usize, &str)> {
+    pub(super) fn latest_reasoning(&self) -> Option<(usize, &str, Option<&str>)> {
         for step in self.steps.iter().rev() {
             if let WorkStep::Reasoning { abs_idx, item } = step {
                 let text = item.text.trim();
-                if !text.is_empty() {
-                    return Some((*abs_idx, text));
+                let translated = item
+                    .translated_text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty());
+                if !text.is_empty() || translated.is_some() {
+                    return Some((*abs_idx, text, translated));
                 }
             }
         }
@@ -2199,6 +2256,7 @@ impl WorkRun {
 pub(super) struct LiveTurnActivity {
     pub label: String,
     pub reasoning: Option<(usize, String)>,
+    pub reasoning_translated: Option<String>,
 }
 
 /// Resolves the live activity label and optional live reasoning disclosure for a working turn.
@@ -2208,6 +2266,7 @@ pub(super) fn describe_live_activity(feed: &DisplayFeed, stopping: bool) -> Live
         return LiveTurnActivity {
             label: ctext::STOPPING.get().to_owned(),
             reasoning: None,
+            reasoning_translated: None,
         };
     }
     match feed.rows().last() {
@@ -2216,26 +2275,40 @@ pub(super) fn describe_live_activity(feed: &DisplayFeed, stopping: bool) -> Live
                 return LiveTurnActivity {
                     label: tool_label,
                     reasoning: None,
+                    reasoning_translated: None,
                 };
             }
-            let reasoning = run
-                .latest_reasoning()
-                .map(|(abs_idx, text)| (abs_idx, text.to_owned()));
+            let (reasoning, reasoning_translated) = match run.latest_reasoning() {
+                Some((abs_idx, text, translated)) => (
+                    Some((abs_idx, text.to_owned())),
+                    translated.map(str::to_owned),
+                ),
+                None => (None, None),
+            };
             LiveTurnActivity {
                 label: ctext::STATE_THINKING.get().to_owned(),
                 reasoning,
+                reasoning_translated,
             }
         }
         Some(DisplayRow::Item { abs_idx, item }) if item.kind == ChatItemKind::Reasoning => {
             let text = item.text.trim();
+            let translated = item
+                .translated_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty());
             LiveTurnActivity {
                 label: ctext::STATE_THINKING.get().to_owned(),
-                reasoning: (!text.is_empty()).then(|| (*abs_idx, text.to_owned())),
+                reasoning: (!text.is_empty() || translated.is_some())
+                    .then(|| (*abs_idx, text.to_owned())),
+                reasoning_translated: translated.map(str::to_owned),
             }
         }
         _ => LiveTurnActivity {
             label: ctext::STATE_WORKING_LIVE.get().to_owned(),
             reasoning: None,
+            reasoning_translated: None,
         },
     }
 }
@@ -2348,7 +2421,18 @@ impl WorkStep {
         }
     }
 
+    pub(super) fn has_reasoning_translation(&self) -> bool {
+        matches!(
+            self,
+            Self::Reasoning { item, .. } if has_reasoning_translation(item.translated_text.as_deref())
+        )
+    }
+
     pub(super) fn headline(&self) -> String {
+        self.headline_for(false)
+    }
+
+    pub(super) fn headline_for(&self, show_original: bool) -> String {
         match self {
             Self::Tool(ToolPair::CallOnly { call, .. }) => {
                 let detail = call_detail(call);
@@ -2385,7 +2469,12 @@ impl WorkStep {
                 }
             }
             Self::Reasoning { item, .. } => {
-                let line = first_non_empty_line(&item.text);
+                let (display_text, _) = display_reasoning_text(
+                    &item.text,
+                    item.translated_text.as_deref(),
+                    show_original,
+                );
+                let line = first_non_empty_line(display_text);
                 if line.is_empty() {
                     let title = first_non_empty_line(&item.title);
                     if title.is_empty() {
@@ -2418,6 +2507,10 @@ impl WorkStep {
     }
 
     pub(super) fn body_sections(&self) -> Vec<StepBodySection<'_>> {
+        self.body_sections_for(false)
+    }
+
+    pub(super) fn body_sections_for(&self, show_original: bool) -> Vec<StepBodySection<'_>> {
         match self {
             Self::Tool(ToolPair::CallOnly { call_abs_idx, call }) => {
                 if call.text.trim().is_empty() {
@@ -2479,13 +2572,18 @@ impl WorkStep {
                 }
             }
             Self::Reasoning { abs_idx, item } => {
-                if item.text.trim().is_empty() {
+                let (display_text, _) = display_reasoning_text(
+                    &item.text,
+                    item.translated_text.as_deref(),
+                    show_original,
+                );
+                if display_text.trim().is_empty() {
                     Vec::new()
                 } else {
                     vec![StepBodySection {
                         abs_idx: *abs_idx,
                         label: None,
-                        text: &item.text,
+                        text: display_text,
                     }]
                 }
             }
@@ -2493,9 +2591,14 @@ impl WorkStep {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn copy_text(&self) -> String {
+        self.copy_text_for(false)
+    }
+
+    pub(super) fn copy_text_for(&self, show_original: bool) -> String {
         let mut parts = Vec::new();
-        for section in self.body_sections() {
+        for section in self.body_sections_for(show_original) {
             let cleaned = krill_term::select::clean_text(section.text);
             if !cleaned.is_empty() {
                 parts.push(cleaned);

@@ -4,6 +4,12 @@
 use super::AdminTab;
 use crate::i18n::{Language, Message, SETTINGS_SEARCH_INDEX as INDEX};
 
+const EXTRA_INDEX: &[(AdminTab, Message, &[&str])] = &[(
+    AdminTab::Appearance,
+    super::text::TRANSLATE_THINKING_TITLE,
+    &["translate", "thinking", "reasoning", "korean"],
+)];
+
 /// 검색어와 맞는 설정. 색인 행, 그리고 색인 행이 안 맞은 페이지는 이름이나 부제가 맞을 때 페이지 자체.
 /// 내비 탭 순서이며 부모 탭의 항목이 하위 페이지보다 앞이다. 빈 검색어면 비어 있다.
 pub(super) fn search_hits(query: &str) -> Vec<(AdminTab, Message)> {
@@ -15,6 +21,7 @@ pub(super) fn search_hits(query: &str) -> Vec<(AdminTab, Message)> {
     let both = |m: Message| [Language::Ko, Language::En].map(|l| m.in_language(l));
     let mut hits: Vec<_> = INDEX
         .iter()
+        .chain(EXTRA_INDEX.iter())
         .filter(|(_, title, words)| {
             both(*title).into_iter().any(hit) || words.iter().copied().any(hit)
         })

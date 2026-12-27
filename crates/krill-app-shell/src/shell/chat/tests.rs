@@ -4067,3 +4067,76 @@ fn structured_hairline_dividers_classify_and_stay_out_of_work_runs() {
         }
     }
 }
+
+#[test]
+fn work_run_and_live_activity_prefer_translated_reasoning_and_respect_show_original() {
+    // 1. `display_reasoning_text` defaults to non-empty translation and falls back cleanly.
+    assert_eq!(
+        work_run::display_reasoning_text("Checking files", Some("파일 확인 중"), false),
+        ("파일 확인 중", true)
+    );
+    assert_eq!(
+        work_run::display_reasoning_text("Checking files", Some("파일 확인 중"), true),
+        ("Checking files", false)
+    );
+    assert_eq!(
+        work_run::display_reasoning_text("Checking files", Some("   "), false),
+        ("Checking files", false)
+    );
+    assert_eq!(
+        work_run::display_reasoning_text("Checking files", None, false),
+        ("Checking files", false)
+    );
+
+    // 2. `WorkRun` thought headline, step headline/body/copy, and `describe_live_activity` use `translated_text`.
+    let items = vec![
+        Arc::new(ChatItem {
+            kind: ChatItemKind::User,
+            text: "코드 검토해줘".into(),
+            ..Default::default()
+        }),
+        Arc::new(ChatItem {
+            kind: ChatItemKind::Reasoning,
+            text: "Inspecting Cargo.toml\nChecking dependencies".into(),
+            translated_text: Some("Cargo.toml 확인 중\n의존성 점검 중".into()),
+            ..Default::default()
+        }),
+        Arc::new(ChatItem {
+            kind: ChatItemKind::Reasoning,
+            text: "Reviewing settings module".into(),
+            translated_text: Some("설정 모듈을 검토하고 있습니다".into()),
+            ..Default::default()
+        }),
+    ];
+    let feed = work_run::DisplayFeed::project(0, &items);
+    let run = feed
+        .rows()
+        .iter()
+        .find_map(|r| match r {
+            work_run::DisplayRow::WorkRun(run) => Some(run),
+            _ => None,
+        })
+        .expect("two consecutive reasoning items must group into a WorkRun");
+    assert_eq!(run.active_detail(), "설정 모듈을 검토하고 있습니다");
+    assert_eq!(
+        run.active_detail_with(|abs_idx| abs_idx == 2),
+        "Reviewing settings module"
+    );
+    assert_eq!(run.steps[0].headline(), "Cargo.toml 확인 중");
+    assert_eq!(run.steps[0].headline_for(true), "Inspecting Cargo.toml");
+    assert_eq!(
+        run.steps[0].copy_text(),
+        "Cargo.toml 확인 중\n의존성 점검 중"
+    );
+    assert_eq!(
+        run.steps[0].copy_text_for(true),
+        "Inspecting Cargo.toml\nChecking dependencies"
+    );
+
+    let act = work_run::describe_live_activity(&feed, false);
+    assert_eq!(act.reasoning, Some((2, "Reviewing settings module".into())));
+    assert_eq!(
+        act.reasoning_translated.as_deref(),
+        Some("설정 모듈을 검토하고 있습니다")
+    );
+}

@@ -12360,3 +12360,276 @@ fn chat_composer_omits_voice_mic_when_pipito_not_ready_and_shows_when_ready(
         "chat composer must remove composer-voice-mic when Pipito stops"
     );
 }
+
+#[gpui::test]
+fn chat_streaming_reasoning_renders_translation_by_default_and_toggles_original(
+    cx: &mut TestAppContext,
+) {
+    use krill_proto::bots::{BotEngineMode, BotRpcRequest, BotRpcResponse, BotSessionLifecycle};
+
+    let sid = SessionId(941);
+    let bot = structured_bot_for(sid, BotEngineMode::Structured, BotSessionLifecycle::Live, 0);
+    let bot_id = bot.id.clone();
+    let mut snap = structured_state_snap(bot_id.clone(), sid, BotSessionLifecycle::Live);
+    snap.working = true;
+    snap.streaming_reasoning = "Analyzing repository layout...".to_owned();
+    snap.streaming_reasoning_translated = Some("저장소 구조를 분석하고 있습니다...".to_owned());
+
+    let rpc_snap = snap.clone();
+    let rpc: krill_bots_ui::bots::BotRpcCall = std::sync::Arc::new(move |req| match req {
+        BotRpcRequest::GetBotChatState { .. } => {
+            Ok(BotRpcResponse::BotChatState(Box::new(rpc_snap.clone())))
+        }
+        _ => Ok(BotRpcResponse::Ok),
+    });
+
+    let (shell, cx) = open(cx, state_path("chat-streaming-thinking-translate"));
+    cx.simulate_resize(size(px(900.), px(720.)));
+    let key = local_key(sid);
+    shell.update(cx, |s, cx| {
+        s.sidebar_collapsed = true;
+        s.panel_collapsed = true;
+        s.bot_rpc_override = Some(rpc);
+        s.apply_sidebar_state(0, vec![bot], Vec::new(), cx);
+        let pane = s.layout.focused().unwrap();
+        s.layout.set_session(pane, sid);
+        s.layout.set_chat_view(pane, true);
+        s.apply_bot_chat_state(&key, snap.clone(), cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    // 1. Translated Korean reasoning is rendered by default with badge + toggle button.
+    assert!(
+        cx.debug_bounds("chat-streaming-reasoning").is_some(),
+        "live streaming reasoning block must render"
+    );
+    assert!(
+        cx.debug_bounds("chat-streaming-reasoning-translated-badge")
+            .is_some(),
+        "translated badge must appear when showing translated live reasoning"
+    );
+    shell.read_with(cx, |s, _| {
+        assert_eq!(
+            s.chat
+                .rendered_streaming_reasoning
+                .get(&key)
+                .map(String::as_str),
+            Some("저장소 구조를 분석하고 있습니다...")
+        );
+        assert!(!s.chat.is_showing_original_thinking_live(&key));
+    });
+
+    // 2. Clicking toggle switches to original English reasoning.
+    let toggle_btn = cx
+        .debug_bounds("chat-streaming-reasoning-toggle-orig")
+        .expect("live streaming reasoning toggle button must render");
+    cx.simulate_click(toggle_btn.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-streaming-reasoning-translated-badge")
+            .is_none(),
+        "translated badge must hide when showing original live reasoning"
+    );
+    shell.read_with(cx, |s, _| {
+        assert_eq!(
+            s.chat
+                .rendered_streaming_reasoning
+                .get(&key)
+                .map(String::as_str),
+            Some("Analyzing repository layout...")
+        );
+        assert!(s.chat.is_showing_original_thinking_live(&key));
+    });
+
+    // 3. Clicking toggle again switches back to translated Korean reasoning.
+    let toggle_btn = cx
+        .debug_bounds("chat-streaming-reasoning-toggle-orig")
+        .expect("toggle button must remain visible when showing original");
+    cx.simulate_click(toggle_btn.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-streaming-reasoning-translated-badge")
+            .is_some(),
+        "translated badge must reappear after toggling back to translation"
+    );
+    shell.read_with(cx, |s, _| {
+        assert_eq!(
+            s.chat
+                .rendered_streaming_reasoning
+                .get(&key)
+                .map(String::as_str),
+            Some("저장소 구조를 분석하고 있습니다...")
+        );
+        assert!(!s.chat.is_showing_original_thinking_live(&key));
+    });
+
+    // 4. Toggling to original and completing the turn clears the `:live` override for next turn.
+    cx.simulate_click(toggle_btn.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(s.chat.is_showing_original_thinking_live(&key));
+    });
+    let mut done_snap = snap;
+    done_snap.working = false;
+    done_snap.lifecycle = BotSessionLifecycle::AtRest;
+    done_snap.streaming_reasoning.clear();
+    done_snap.streaming_reasoning_translated = None;
+    shell.update(cx, |s, cx| {
+        s.apply_bot_chat_state(&key, done_snap, cx);
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(
+            !s.chat.is_showing_original_thinking_live(&key),
+            "live original override must clear when turn finishes"
+        );
+    });
+}
+
+#[gpui::test]
+fn chat_solo_reasoning_and_work_run_toggle_translation_and_copy_displayed_text(
+    cx: &mut TestAppContext,
+) {
+    // 1. Solo Reasoning card with translated_text shows Korean by default, toggles to English,
+    //    and `chat-reasoning-copy` copies whichever text is currently displayed.
+    let (shell, cx) = fixture(
+        cx,
+        "chat-solo-reasoning-translate-copy",
+        vec![
+            ChatItem {
+                kind: ChatItemKind::User,
+                text: "확인해줘".into(),
+                ..Default::default()
+            },
+            ChatItem {
+                kind: ChatItemKind::Reasoning,
+                text: "Checking original English reasoning".into(),
+                translated_text: Some("원본 영어 생각 과정을 한국어로 확인 중".into()),
+                ..Default::default()
+            },
+            ChatItem {
+                kind: ChatItemKind::Assistant,
+                text: "완료했습니다.".into(),
+                ..Default::default()
+            },
+        ],
+    );
+
+    assert!(
+        cx.debug_bounds("chat-reasoning-translated-badge").is_some(),
+        "solo reasoning card must show translated badge by default"
+    );
+    let disclosure = cx
+        .debug_bounds("chat-disclosure")
+        .expect("solo reasoning disclosure must render");
+    cx.simulate_click(disclosure.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+
+    let copy_btn = cx
+        .debug_bounds("chat-reasoning-copy")
+        .expect("chat-reasoning-copy must render when expanded");
+    cx.simulate_click(copy_btn.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    let copied_ko = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap_or_default();
+    assert_eq!(
+        copied_ko, "원본 영어 생각 과정을 한국어로 확인 중",
+        "chat-reasoning-copy must copy translated text when translation is displayed"
+    );
+
+    // Click "원문 보기" -> badge hides and copy button copies original English text.
+    let orig_btn = cx
+        .debug_bounds("chat-reasoning-toggle-orig")
+        .expect("chat-reasoning-toggle-orig must render when translated_text is present");
+    cx.simulate_click(orig_btn.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-reasoning-translated-badge").is_none(),
+        "translated badge must hide after switching to original"
+    );
+    let copy_btn = cx
+        .debug_bounds("chat-reasoning-copy")
+        .expect("chat-reasoning-copy must still render");
+    cx.simulate_click(copy_btn.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    let copied_en = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap_or_default();
+    assert_eq!(
+        copied_en, "Checking original English reasoning",
+        "chat-reasoning-copy must copy original text after clicking show original"
+    );
+
+    // Click "번역 보기" -> switches back to Korean translation.
+    let orig_btn = cx
+        .debug_bounds("chat-reasoning-toggle-orig")
+        .expect("toggle button must remain clickable to return to translation");
+    cx.simulate_click(orig_btn.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-reasoning-translated-badge").is_some(),
+        "translated badge must reappear when switching back to translation"
+    );
+
+    // 2. WorkRun reasoning step renders translated badge + toggle and copies displayed text.
+    let key = local_key(SESSION);
+    shell.update(cx, |s, cx| {
+        s.apply_chat_poll(
+            SESSION,
+            ChatPollSnapshot {
+                agent: "claude".into(),
+                bound: true,
+                reset: true,
+                items: vec![
+                    ChatItem {
+                        kind: ChatItemKind::User,
+                        text: "두 단계 점검해줘".into(),
+                        ..Default::default()
+                    },
+                    ChatItem {
+                        kind: ChatItemKind::Reasoning,
+                        text: "First English thought".into(),
+                        translated_text: Some("첫 번째 한국어 생각".into()),
+                        ..Default::default()
+                    },
+                    ChatItem {
+                        kind: ChatItemKind::Reasoning,
+                        text: "Second English thought".into(),
+                        translated_text: Some("두 번째 한국어 생각".into()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let work_run_toggle = cx
+        .debug_bounds("chat-work-run-toggle")
+        .expect("two consecutive reasoning items must render as a WorkRun");
+    cx.simulate_click(work_run_toggle.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-work-step-reasoning-translated-badge")
+            .is_some(),
+        "expanded WorkRun reasoning step must show translated badge by default"
+    );
+    let step_orig_btn = cx
+        .debug_bounds("chat-reasoning-toggle-orig")
+        .expect("expanded WorkRun reasoning step must render toggle button");
+    cx.simulate_click(step_orig_btn.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(
+            s.chat.is_showing_original_thinking_item(&key, 1)
+                || s.chat.is_showing_original_thinking_item(&key, 2),
+            "clicking WorkRun reasoning toggle must record original override"
+        );
+    });
+}

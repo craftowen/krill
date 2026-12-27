@@ -17,6 +17,12 @@ const CHAT_TOP_CONTROLS_GROUP: &str = "chat-top-controls";
 const MAX_RENDERED_DIFF_LINES: usize = 200;
 const MAX_RENDERED_DIFF_LINE_BYTES: usize = krill_app_core::editor::syntax::MAX_SYNTAX_LINE_BYTES;
 
+struct StreamingPreview {
+    reasoning: String,
+    reasoning_translated: Option<String>,
+    text: String,
+}
+
 fn truncate_diff_display_line(line: &str) -> std::borrow::Cow<'_, str> {
     if line.len() <= MAX_RENDERED_DIFF_LINE_BYTES {
         return std::borrow::Cow::Borrowed(line);
@@ -760,7 +766,9 @@ impl Shell {
             ctext::WORK_HISTORY.get().to_owned()
         } else {
             let summary = run.header_label(run_is_live);
-            let active_detail = run.active_detail();
+            let active_detail = run.active_detail_with(|abs_idx| {
+                self.chat.is_showing_original_thinking_item(&key, abs_idx)
+            });
             if run_is_live && !active_detail.is_empty() {
                 format!("{summary} · {active_detail}")
             } else {
@@ -1075,12 +1083,19 @@ impl Shell {
             .is_some_and(|(copied_key, idx, at)| {
                 *copied_key == key && *idx == step_abs_idx && at.elapsed() < Duration::from_secs(2)
             });
-        let headline = step.headline();
+        let is_reasoning_step = matches!(step, work_run::WorkStep::Reasoning { .. });
+        let has_reasoning_translation = step.has_reasoning_translation();
+        let show_original = is_reasoning_step
+            && self
+                .chat
+                .is_showing_original_thinking_item(&key, step_abs_idx);
+        let showing_translation = has_reasoning_translation && !show_original;
+        let headline = step.headline_for(show_original);
         let verb = step.verb(run_is_live);
         let step_is_live = run_is_live && step.is_pending_call();
         let file_path = step.file_path();
-        let copy_text = step.copy_text();
-        let sections = step.body_sections();
+        let copy_text = step.copy_text_for(show_original);
+        let sections = step.body_sections_for(show_original);
 
         let toggle = div()
             .id(SharedString::from(format!(
@@ -1168,6 +1183,16 @@ impl Shell {
                     })
                     .child(headline),
             )
+            .children(showing_translation.then(|| {
+                div()
+                    .flex_none()
+                    .debug_selector(|| "chat-work-step-reasoning-translated-badge".into())
+                    .child(ui::badge(
+                        palette,
+                        ui::BadgeTone::Muted,
+                        ctext::THINKING_TRANSLATED_BADGE.get(),
+                    ))
+            }))
             .child(
                 div().flex_none().flex().items_center().child(
                     gpui_component::Icon::new(if step_expanded {
@@ -1228,6 +1253,32 @@ impl Shell {
                             this.open_file_on_at(open_host.clone(), path.clone(), 1, 1, cx);
                         })),
                     )
+            }))
+            .children(has_reasoning_translation.then(|| {
+                let toggle_label = if show_original {
+                    ctext::SHOW_TRANSLATED_THINKING.get()
+                } else {
+                    ctext::SHOW_ORIGINAL_THINKING.get()
+                };
+                let toggle_key = key.clone();
+                div().flex_none().child(
+                    Button::new(SharedString::from(format!(
+                        "chat-work-step-reasoning-toggle-orig-{}-{step_abs_idx}",
+                        pane.get()
+                    )))
+                    .debug_selector(|| "chat-reasoning-toggle-orig".into())
+                    .label(toggle_label)
+                    .accessibility_label(toggle_label)
+                    .ghost()
+                    .xsmall()
+                    .text_color(muted_fg)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.chat
+                            .toggle_original_thinking_item(&toggle_key, step_abs_idx);
+                        cx.notify();
+                    })),
+                )
             }))
             .children((!copy_text.is_empty()).then(|| {
                 let copy_key = key.clone();
@@ -1779,10 +1830,23 @@ impl Shell {
 
         let is_reasoning = matches!(item.kind, ChatItemKind::Reasoning);
         let message_row = matches!(item.kind, ChatItemKind::User | ChatItemKind::Assistant);
+        let show_original_reasoning =
+            is_reasoning && self.chat.is_showing_original_thinking_item(&key, abs_idx);
+        let (reasoning_display_text, reasoning_showing_translation) = if is_reasoning {
+            work_run::display_reasoning_text(
+                &item.text,
+                item.translated_text.as_deref(),
+                show_original_reasoning,
+            )
+        } else {
+            (item.text.as_str(), false)
+        };
         let action_raw_text = if item.kind == ChatItemKind::User {
             let unwrapped =
                 krill_proto::bots::strip_launch_preamble(&item.text).unwrap_or(&item.text);
             super::bot_rows::parse_prompt_sender_tag(unwrapped).1
+        } else if is_reasoning {
+            reasoning_display_text
         } else {
             item.text.as_str()
         };
@@ -2104,8 +2168,9 @@ impl Shell {
                     .logs
                     .get(&key)
                     .is_some_and(|log| log.is_step_expanded(abs_idx));
-                let summary = item
-                    .text
+                let has_translation =
+                    work_run::has_reasoning_translation(item.translated_text.as_deref());
+                let summary = reasoning_display_text
                     .lines()
                     .find(|line| !line.trim().is_empty())
                     .map(str::trim)
@@ -2130,7 +2195,7 @@ impl Shell {
                     .rounded(ui::RADIUS_XS)
                     .hover(|s| s.bg(palette.muted.opacity(0.6)))
                     .focus_visible(|s| s.bg(palette.muted.opacity(0.6)))
-                    .w_full()
+                    .flex_1()
                     .min_w_0()
                     .px_1()
                     .py_1()
@@ -2163,6 +2228,16 @@ impl Shell {
                             .text_color(muted_fg)
                             .child(summary),
                     )
+                    .children(reasoning_showing_translation.then(|| {
+                        div()
+                            .flex_none()
+                            .debug_selector(|| "chat-reasoning-translated-badge".into())
+                            .child(ui::badge(
+                                palette,
+                                ui::BadgeTone::Muted,
+                                ctext::THINKING_TRANSLATED_BADGE.get(),
+                            ))
+                    }))
                     .child(
                         div().flex_none().flex().items_center().child(
                             gpui_component::Icon::new(if expanded {
@@ -2175,6 +2250,42 @@ impl Shell {
                         ),
                     );
 
+                let orig_toggle_btn = has_translation.then(|| {
+                    let toggle_label = if show_original_reasoning {
+                        ctext::SHOW_TRANSLATED_THINKING.get()
+                    } else {
+                        ctext::SHOW_ORIGINAL_THINKING.get()
+                    };
+                    let toggle_key = key.clone();
+                    div().flex_none().child(
+                        Button::new(SharedString::from(format!(
+                            "chat-reasoning-toggle-orig-{}-{abs_idx}",
+                            pane.get()
+                        )))
+                        .debug_selector(|| "chat-reasoning-toggle-orig".into())
+                        .label(toggle_label)
+                        .accessibility_label(toggle_label)
+                        .ghost()
+                        .xsmall()
+                        .text_color(muted_fg)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.chat
+                                .toggle_original_thinking_item(&toggle_key, abs_idx);
+                            cx.notify();
+                        })),
+                    )
+                });
+
+                let header_row = div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(toggle)
+                    .children(orig_toggle_btn);
+
                 let mut reasoning_el = div()
                     .id(SharedString::from(item_selector))
                     .debug_selector(move || debug_selector.clone())
@@ -2183,7 +2294,7 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(toggle);
+                    .child(header_row);
 
                 if expanded {
                     let body = self.append_chat_segments(
@@ -2198,7 +2309,7 @@ impl Shell {
                                 pane.get()
                             )))
                             .debug_selector(|| "chat-message-body".into()),
-                        &item.text,
+                        reasoning_display_text,
                         &SegmentStyle {
                             pane,
                             session,
@@ -4641,6 +4752,59 @@ impl Shell {
             .then_some(activity.reasoning.as_ref())
             .flatten()
             .map(|(abs_idx, text)| {
+                let abs_idx = *abs_idx;
+                let show_original = self.chat.is_showing_original_thinking_item(key, abs_idx);
+                let has_translation =
+                    work_run::has_reasoning_translation(activity.reasoning_translated.as_deref());
+                let (display_text, showing_translation) = work_run::display_reasoning_text(
+                    text,
+                    activity.reasoning_translated.as_deref(),
+                    show_original,
+                );
+                let orig_header = has_translation.then(|| {
+                    let toggle_label = if show_original {
+                        ctext::SHOW_TRANSLATED_THINKING.get()
+                    } else {
+                        ctext::SHOW_ORIGINAL_THINKING.get()
+                    };
+                    let toggle_key = key.clone();
+                    div()
+                        .mb_1()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1p5()
+                        .children(showing_translation.then(|| {
+                            div()
+                                .flex_none()
+                                .debug_selector(|| "chat-live-reasoning-translated-badge".into())
+                                .child(ui::badge(
+                                    palette,
+                                    ui::BadgeTone::Muted,
+                                    ctext::THINKING_TRANSLATED_BADGE.get(),
+                                ))
+                        }))
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "chat-live-reasoning-toggle-orig-{}-{abs_idx}",
+                                pane.get()
+                            )))
+                            .debug_selector(|| "chat-live-reasoning-toggle-orig".into())
+                            .label(toggle_label)
+                            .accessibility_label(toggle_label)
+                            .ghost()
+                            .xsmall()
+                            .text_color(muted)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.chat
+                                        .toggle_original_thinking_item(&toggle_key, abs_idx);
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                });
                 div()
                     .id(SharedString::from(format!(
                         "chat-live-reasoning-{}-{abs_idx}",
@@ -4655,8 +4819,11 @@ impl Shell {
                     .border_color(palette.border)
                     .max_h(gpui::px(220.))
                     .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
                     .text_size(ui::TEXT_SM)
                     .text_color(muted)
+                    .children(orig_header)
                     .child(gpui_component::SelectableText::new(
                         SharedString::from(format!(
                             "chat-live-reasoning-text-{}-{}-{}-{abs_idx}",
@@ -4664,7 +4831,7 @@ impl Shell {
                             key.1.0,
                             self.chat.logs.get(key).map_or(0, |log| log.epoch),
                         )),
-                        text.clone(),
+                        display_text.to_owned(),
                     ))
             });
 
@@ -5701,14 +5868,23 @@ impl Shell {
                 post_activity.push(item.clone());
             }
         }
-        let streaming_preview: Option<Arc<(String, String)>> = self
+        let streaming_preview: Option<Arc<StreamingPreview>> = self
             .bot_chat_state(&key)
             .filter(|st| {
                 st.working
                     && (!st.streaming_text.trim().is_empty()
-                        || !st.streaming_reasoning.trim().is_empty())
+                        || !st.streaming_reasoning.trim().is_empty()
+                        || work_run::has_reasoning_translation(
+                            st.streaming_reasoning_translated.as_deref(),
+                        ))
             })
-            .map(|st| Arc::new((st.streaming_reasoning.clone(), st.streaming_text.clone())));
+            .map(|st| {
+                Arc::new(StreamingPreview {
+                    reasoning: st.streaming_reasoning.clone(),
+                    reasoning_translated: st.streaming_reasoning_translated.clone(),
+                    text: st.streaming_text.clone(),
+                })
+            });
         let pre_activity_cards: Arc<[super::PendingChatPrompt]> = Arc::from(pre_activity);
         let post_activity_cards: Arc<[super::PendingChatPrompt]> = Arc::from(post_activity);
         let pending_len = pre_activity_cards.len() + post_activity_cards.len();
@@ -5778,10 +5954,20 @@ impl Shell {
             if let Some(activity) = live_activity.as_ref() {
                 activity.label.hash(&mut hasher);
                 activity.reasoning.hash(&mut hasher);
+                activity.reasoning_translated.hash(&mut hasher);
+                if let Some((abs_idx, _)) = activity.reasoning.as_ref() {
+                    self.chat
+                        .is_showing_original_thinking_item(&key, *abs_idx)
+                        .hash(&mut hasher);
+                }
             }
+            self.chat
+                .is_showing_original_thinking_live(&key)
+                .hash(&mut hasher);
             if let Some(stream) = streaming_preview.as_ref() {
-                stream.0.hash(&mut hasher);
-                stream.1.hash(&mut hasher);
+                stream.reasoning.hash(&mut hasher);
+                stream.reasoning_translated.hash(&mut hasher);
+                stream.text.hash(&mut hasher);
             }
             hasher.finish()
         };
@@ -6180,9 +6366,17 @@ impl Shell {
                             && after_activity == 0
                             && let Some(stream) = streaming_for_rows.as_ref()
                         {
-                            return Self::render_streaming_preview_row(
-                                pane, &stream.0, &stream.1, cx,
-                            );
+                            let key_for_row = pending_key.clone();
+                            return owner
+                                .update(cx, |this, cx| {
+                                    this.render_streaming_preview_row(
+                                        pane,
+                                        &key_for_row,
+                                        stream,
+                                        cx,
+                                    )
+                                })
+                                .unwrap_or_else(|_| div().into_any_element());
                         }
                         let post_ix = after_activity.saturating_sub(usize::from(has_stream));
                         if let Some(pending_item) = post_rows.get(post_ix) {
@@ -6937,16 +7131,26 @@ impl Shell {
     }
 
     /// Live streaming preview row rendered in the feed tail from `BotChatStateSnapshot`'s
-    /// `streaming_reasoning` and `streaming_text` while a structured turn is actively running.
+    /// `streaming_reasoning`, `streaming_reasoning_translated`, and `streaming_text` while a
+    /// structured turn is actively running.
     fn render_streaming_preview_row(
+        &mut self,
         pane: super::super::PaneId,
-        reasoning: &str,
-        text: &str,
-        cx: &gpui::App,
+        key: &ChatKey,
+        stream: &StreamingPreview,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = ui::palette(cx);
-        let reasoning_trimmed = reasoning.trim();
-        let text_trimmed = text.trim();
+        let show_original = self.chat.is_showing_original_thinking_live(key);
+        let has_translation =
+            work_run::has_reasoning_translation(stream.reasoning_translated.as_deref());
+        let (display_reasoning, showing_translation) = work_run::display_reasoning_text(
+            &stream.reasoning,
+            stream.reasoning_translated.as_deref(),
+            show_original,
+        );
+        let reasoning_trimmed = display_reasoning.trim();
+        let text_trimmed = stream.text.trim();
         let mut inner = div()
             .w_full()
             .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
@@ -6955,6 +7159,33 @@ impl Shell {
             .flex_col()
             .gap_1p5();
         if !reasoning_trimmed.is_empty() {
+            #[cfg(test)]
+            self.chat
+                .rendered_streaming_reasoning
+                .insert(key.clone(), reasoning_trimmed.to_owned());
+            let toggle_btn = has_translation.then(|| {
+                let toggle_label = if show_original {
+                    ctext::SHOW_TRANSLATED_THINKING.get()
+                } else {
+                    ctext::SHOW_ORIGINAL_THINKING.get()
+                };
+                let toggle_key = key.clone();
+                Button::new(SharedString::from(format!(
+                    "chat-streaming-reasoning-toggle-orig-{}",
+                    pane.get()
+                )))
+                .debug_selector(|| "chat-streaming-reasoning-toggle-orig".into())
+                .label(toggle_label)
+                .accessibility_label(toggle_label)
+                .ghost()
+                .xsmall()
+                .text_color(palette.muted_foreground)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.chat.toggle_original_thinking_live(&toggle_key);
+                    cx.notify();
+                }))
+            });
             inner = inner.child(
                 div()
                     .id(SharedString::from(format!(
@@ -6971,14 +7202,39 @@ impl Shell {
                     .gap_0p5()
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .items_center()
+                            .justify_between()
                             .gap_1p5()
-                            .text_size(ui::TEXT_XS)
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(palette.muted_foreground)
-                            .child(ui::status::working_spinner(12., palette.muted_foreground))
-                            .child(ctext::STREAMING_THINKING.get()),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_size(ui::TEXT_XS)
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(palette.muted_foreground)
+                                    .child(ui::status::working_spinner(
+                                        12.,
+                                        palette.muted_foreground,
+                                    ))
+                                    .child(ctext::STREAMING_THINKING.get())
+                                    .children(showing_translation.then(|| {
+                                        div()
+                                            .flex_none()
+                                            .debug_selector(|| {
+                                                "chat-streaming-reasoning-translated-badge".into()
+                                            })
+                                            .child(ui::badge(
+                                                palette,
+                                                ui::BadgeTone::Muted,
+                                                ctext::THINKING_TRANSLATED_BADGE.get(),
+                                            ))
+                                    })),
+                            )
+                            .children(toggle_btn.map(|btn| div().flex_none().child(btn))),
                     )
                     .child(
                         div()

@@ -6,7 +6,7 @@
 //! 정규화된 `ChatItem` 카드 스트림·인터랙티브 질문 카드·권한 승인 카드·하단 Live Activity Strip을
 //! 렌더링하고 1-클릭으로 `[Chat | Term]` 양방향 전환을 제공한다.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -806,6 +806,7 @@ fn row_content_fingerprint(row: &work_run::DisplayRow) -> u64 {
             item.tool_id.hash(&mut hasher);
             item.tool_name.hash(&mut hasher);
             item.text.hash(&mut hasher);
+            item.translated_text.hash(&mut hasher);
             item.at.hash(&mut hasher);
         }
         work_run::DisplayRow::QuestionBatch { items } => {
@@ -818,6 +819,7 @@ fn row_content_fingerprint(row: &work_run::DisplayRow) -> u64 {
         work_run::DisplayRow::WorkRun(run) => {
             run.steps.len().hash(&mut hasher);
             run.latest_detail.hash(&mut hasher);
+            run.translated_fingerprint.hash(&mut hasher);
             run.changed_files.hash(&mut hasher);
             run.diff_added.hash(&mut hasher);
             run.diff_deleted.hash(&mut hasher);
@@ -872,7 +874,8 @@ fn rows_same_layout(a: &work_run::DisplayRow, b: &work_run::DisplayRow) -> bool 
                     || (a_item.kind == b_item.kind
                         && a_item.tool_id == b_item.tool_id
                         && a_item.text.len() == b_item.text.len()
-                        && a_item.text == b_item.text))
+                        && a_item.text == b_item.text
+                        && a_item.translated_text == b_item.translated_text))
         }
         (
             work_run::DisplayRow::QuestionBatch { items: a_items },
@@ -890,6 +893,7 @@ fn rows_same_layout(a: &work_run::DisplayRow, b: &work_run::DisplayRow) -> bool 
             a_run.span == b_run.span
                 && a_run.steps.len() == b_run.steps.len()
                 && a_run.latest_detail == b_run.latest_detail
+                && a_run.translated_fingerprint == b_run.translated_fingerprint
                 && a_run.changed_files == b_run.changed_files
                 && a_run.diff_added == b_run.diff_added
                 && a_run.diff_deleted == b_run.diff_deleted
@@ -1686,6 +1690,11 @@ pub(crate) struct ChatState {
     /// Per-pane cache for `render_auth_required_banner` terminal screen scan keyed by `Weak<Screen>`.
     pub(super) auth_prompt_screen_cache:
         std::cell::RefCell<HashMap<PaneId, (std::rc::Weak<krill_term::grid::Screen>, bool)>>,
+    /// Per-item and live-stream thinking-translation overrides (`"{pane_key}:item:{abs_idx}"` and
+    /// `"{pane_key}:live"`, Item #59). Presence means "show original text instead of translation".
+    pub(super) show_original_thinking: HashSet<String>,
+    #[cfg(test)]
+    pub(super) rendered_streaming_reasoning: BTreeMap<ChatKey, String>,
     #[cfg(test)]
     pub(super) launch_ready_hook: Option<LaunchReadyHook>,
     #[cfg(test)]
@@ -1694,6 +1703,89 @@ pub(crate) struct ChatState {
     pub opened_system_paths: Vec<std::path::PathBuf>,
     #[cfg(test)]
     pub revealed_paths: Vec<std::path::PathBuf>,
+}
+
+impl ChatState {
+    pub(super) fn thinking_pane_key(key: &ChatKey) -> String {
+        let host = match &key.0 {
+            krill_app_core::hosts::HostId::Local => "local",
+            krill_app_core::hosts::HostId::Remote(id) => id.as_str(),
+        };
+        format!("{host}:{}", key.1.0)
+    }
+
+    pub(super) fn thinking_item_key(key: &ChatKey, abs_idx: usize) -> String {
+        format!("{}:item:{abs_idx}", Self::thinking_pane_key(key))
+    }
+
+    pub(super) fn thinking_live_key(key: &ChatKey) -> String {
+        format!("{}:live", Self::thinking_pane_key(key))
+    }
+
+    pub(super) fn is_showing_original_thinking_item(&self, key: &ChatKey, abs_idx: usize) -> bool {
+        self.show_original_thinking
+            .contains(&Self::thinking_item_key(key, abs_idx))
+    }
+
+    pub(super) fn toggle_original_thinking_item(&mut self, key: &ChatKey, abs_idx: usize) {
+        let entry = Self::thinking_item_key(key, abs_idx);
+        if !self.show_original_thinking.remove(&entry) {
+            self.show_original_thinking.insert(entry);
+        }
+        if let Some(log) = self.logs.get_mut(key) {
+            log.bump_layout_revision();
+        }
+    }
+
+    pub(super) fn is_showing_original_thinking_live(&self, key: &ChatKey) -> bool {
+        self.show_original_thinking
+            .contains(&Self::thinking_live_key(key))
+    }
+
+    pub(super) fn toggle_original_thinking_live(&mut self, key: &ChatKey) {
+        let entry = Self::thinking_live_key(key);
+        if !self.show_original_thinking.remove(&entry) {
+            self.show_original_thinking.insert(entry);
+        }
+    }
+
+    pub(super) fn clear_original_thinking_live(&mut self, key: &ChatKey) {
+        self.show_original_thinking
+            .remove(&Self::thinking_live_key(key));
+    }
+
+    pub(super) fn clear_original_thinking_for_key(&mut self, key: &ChatKey) {
+        Self::clear_original_thinking_set(&mut self.show_original_thinking, key);
+    }
+
+    pub(super) fn clear_original_thinking_set(set: &mut HashSet<String>, key: &ChatKey) {
+        let prefix = format!("{}:", Self::thinking_pane_key(key));
+        set.retain(|entry| !entry.starts_with(&prefix));
+    }
+
+    pub(super) fn rebase_original_thinking_set(
+        set: &mut HashSet<String>,
+        key: &ChatKey,
+        delta: usize,
+    ) {
+        if delta == 0 {
+            return;
+        }
+        let item_prefix = format!("{}:item:", Self::thinking_pane_key(key));
+        let updated: Vec<String> = set
+            .drain()
+            .map(|entry| {
+                if let Some(rest) = entry.strip_prefix(&item_prefix)
+                    && let Ok(idx) = rest.parse::<usize>()
+                {
+                    format!("{item_prefix}{}", idx.saturating_add(delta))
+                } else {
+                    entry
+                }
+            })
+            .collect();
+        set.extend(updated);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4523,6 +4615,12 @@ impl Shell {
         chat.agy_auth_picker.retain(keep);
         chat.worker_dock_expanded.retain(keep);
         chat.worker_dock_cleared.retain(has_dispatch);
+        let live_prefixes: Vec<String> = shown
+            .iter()
+            .map(|key| format!("{}:", ChatState::thinking_pane_key(key)))
+            .collect();
+        chat.show_original_thinking
+            .retain(|entry| live_prefixes.iter().any(|prefix| entry.starts_with(prefix)));
         chat.worker_dock_owner_stopped.retain(has_dispatch);
         chat.worker_keep_open.retain(keep);
         chat.worker_banner_kept.retain(has_dispatch);
@@ -4864,7 +4962,9 @@ impl Shell {
                             st.working = false;
                             st.streaming_text.clear();
                             st.streaming_reasoning.clear();
+                            st.streaming_reasoning_translated = None;
                         }
+                        this.chat.clear_original_thinking_live(&task_key);
                         for bot in &mut this.sidebar_bots {
                             if bot.host == host && bot.id == bot_id {
                                 for sess in &mut bot.sessions {
@@ -5555,6 +5655,11 @@ impl Shell {
                 log.base_index = CHAT_BASE_ORIGIN;
                 log.rebase_by(delta);
                 let epoch = log.epoch;
+                ChatState::rebase_original_thinking_set(
+                    &mut self.chat.show_original_thinking,
+                    &key,
+                    delta,
+                );
                 if let Some(pending) = self.chat.pending_prompts.get_mut(&key) {
                     for entry in pending.iter_mut() {
                         if self.chat.pending_epochs.get(&(key.clone(), entry.id)) == Some(&epoch)
@@ -5593,6 +5698,11 @@ impl Shell {
                 let delta = CHAT_BASE_ORIGIN - old_base;
                 let epoch = log.epoch;
                 log.rebase_by(delta);
+                ChatState::rebase_original_thinking_set(
+                    &mut self.chat.show_original_thinking,
+                    &key,
+                    delta,
+                );
                 if let Some(pending) = self.chat.pending_prompts.get_mut(&key) {
                     for entry in pending.iter_mut() {
                         if self.chat.pending_epochs.get(&(key.clone(), entry.id)) == Some(&epoch)
@@ -5800,6 +5910,7 @@ impl Shell {
         if reset {
             log.reset_transcript();
             self.chat.open_memory_notes.retain(|(k, _)| k != &key);
+            ChatState::clear_original_thinking_set(&mut self.chat.show_original_thinking, &key);
             let new_epoch = log.epoch;
             let same_binding = prev_bound
                 && snap.bound
@@ -6355,10 +6466,18 @@ impl Shell {
                 k != key || active_prompt_id.as_deref() == Some(req_id.as_str())
             });
         let finished_turn = prev_working && !snap.working;
+        let started_turn = !prev_working && snap.working;
         let cleared_waiting = prev_waiting && snap.pending_prompt.is_none() && !snap.working;
         let fence_bumped = prev
             .as_ref()
             .is_some_and(|p| p.runtime_fence != snap.runtime_fence);
+        if finished_turn
+            || started_turn
+            || fence_bumped
+            || snap.streaming_reasoning.trim().is_empty()
+        {
+            self.chat.clear_original_thinking_live(key);
+        }
         self.chat.bot_chat_states.insert(key.clone(), snap);
         let matching_panes: Vec<PaneId> = (0..self.layout.tabs().len())
             .flat_map(|idx| self.layout.tab_panes(idx))
@@ -12309,9 +12428,11 @@ impl Shell {
             st.pending_prompt = None;
             st.streaming_text.clear();
             st.streaming_reasoning.clear();
+            st.streaming_reasoning_translated = None;
             st.working = false;
             st.lifecycle = krill_proto::bots::BotSessionLifecycle::AtRest;
         }
+        self.chat.clear_original_thinking_for_key(key);
         let task_key = key.clone();
         let win = window.as_deref().map(Window::window_handle).or(self.window);
         cx.spawn(async move |this, cx| {
@@ -13082,14 +13203,23 @@ fn display_row_matches_query(row: &work_run::DisplayRow, query_lower: &str) -> b
     match row {
         work_run::DisplayRow::Item { item, .. } => {
             item.text.to_lowercase().contains(query_lower)
+                || item
+                    .translated_text
+                    .as_deref()
+                    .is_some_and(|t| t.to_lowercase().contains(query_lower))
                 || item.title.to_lowercase().contains(query_lower)
                 || item.file_path.to_lowercase().contains(query_lower)
         }
         work_run::DisplayRow::WorkRun(run) => run.steps.iter().any(|step| {
             step.headline().to_lowercase().contains(query_lower)
+                || step.headline_for(true).to_lowercase().contains(query_lower)
                 || step.file_path().to_lowercase().contains(query_lower)
                 || step
                     .body_sections()
+                    .iter()
+                    .any(|sec| sec.text.to_lowercase().contains(query_lower))
+                || step
+                    .body_sections_for(true)
                     .iter()
                     .any(|sec| sec.text.to_lowercase().contains(query_lower))
         }),

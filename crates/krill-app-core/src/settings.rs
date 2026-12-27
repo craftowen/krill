@@ -240,6 +240,9 @@ pub struct Settings {
     pub ui_theme_light: crate::ui::LightUiTheme,
     /// Saved choices win; `system` (or an absent key) follows the OS preferred language (ko, otherwise en).
     pub language: LanguageChoice,
+    /// 한국어 설정 시 영어로 출력되는 에이전트 생각 과정을 실시간 한국어로 번역할지(기본 true, Item #59).
+    #[serde(default = "default_true")]
+    pub translate_thinking: bool,
     /// UI 배율(1.0 = 100%). 적용할 때 `ZOOM_MIN..=ZOOM_MAX`로 자른다.
     /// 레거시 `zoom` 키는 첫 로드 시 `terminal_font_size`로 이관하고 `ui_zoom = 1.0`으로 초기화한다(OWE-843).
     #[serde(rename = "ui_zoom")]
@@ -621,6 +624,7 @@ impl Default for Settings {
             ui_theme_dark: crate::ui::DarkUiTheme::default(),
             ui_theme_light: crate::ui::LightUiTheme::default(),
             language: LanguageChoice::System,
+            translate_thinking: true,
             zoom: 1.0,
             notifications: true,
             keep_awake: KeepAwake::Off,
@@ -799,6 +803,25 @@ impl Settings {
     #[must_use]
     pub const fn resolved_language_with(&self, system: Language) -> Language {
         self.language.resolve(system)
+    }
+
+    /// Effective UI language (`"ko"` / `"en"`) and thinking-translation preference for daemon sync.
+    #[must_use]
+    pub fn effective_ui_prefs(&self) -> krill_proto::control::UiPrefs {
+        self.effective_ui_prefs_with(locale::system_language())
+    }
+
+    /// Deterministic variant of [`Self::effective_ui_prefs`] for a caller-provided system language.
+    #[must_use]
+    pub fn effective_ui_prefs_with(&self, system: Language) -> krill_proto::control::UiPrefs {
+        let language = match self.resolved_language_with(system) {
+            Language::Ko => "ko",
+            Language::En => "en",
+        };
+        krill_proto::control::UiPrefs {
+            language: language.to_owned(),
+            translate_thinking: self.translate_thinking,
+        }
     }
 
     pub fn parse(s: &str) -> Result<Self, toml::de::Error> {
@@ -2231,6 +2254,20 @@ pub fn copy_on_select(cx: &App) -> bool {
 pub fn chat_auto_continue_after_rate_limit(cx: &App) -> bool {
     cx.try_global::<Config>()
         .is_none_or(|c| c.settings.chat_auto_continue_after_rate_limit)
+}
+
+/// 한국어 설정 시 에이전트 생각 과정 자동 번역 켜기/끄기. `init` 전이면 기본값 true.
+pub fn translate_thinking(cx: &App) -> bool {
+    cx.try_global::<Config>()
+        .is_none_or(|c| c.settings.translate_thinking)
+}
+
+/// 현재 UI 언어와 생각 번역 설정을 데몬 동기화용 `UiPrefs`로 돌려준다(Item #59).
+pub fn effective_ui_prefs(cx: &App) -> krill_proto::control::UiPrefs {
+    let system_language = cx
+        .try_global::<Config>()
+        .map_or_else(locale::system_language, |c| c.system_language);
+    current(cx).effective_ui_prefs_with(system_language)
 }
 
 /// 채팅 턴 하단에 수정 파일·증감 줄 수 요약 카드를 표시할지. `init` 전이면 기본값 true.
@@ -7906,6 +7943,25 @@ impl SettingsView {
                         language_button("language-en", text::EN.get(), LanguageChoice::En),
                     ],
                 )))
+                .into_any_element(),
+            crate::ui::group_row()
+                .child(search_focus.label(
+                    p,
+                    text::TRANSLATE_THINKING_TITLE.get(),
+                    Some(text::TRANSLATE_THINKING_DESC.get()),
+                ))
+                .child(
+                    layout::controls().child(
+                        layout::switch(
+                            p,
+                            "translate-thinking-toggle",
+                            s.translate_thinking,
+                            false,
+                            |next, _, cx| edit(cx, move |s| s.translate_thinking = next),
+                        )
+                        .aria_label(text::TRANSLATE_THINKING_TITLE.get()),
+                    ),
+                )
                 .into_any_element(),
             crate::ui::group_row()
                 .child(search_focus.label(p, text::ZOOM.get(), None))

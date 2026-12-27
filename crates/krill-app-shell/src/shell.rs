@@ -746,6 +746,8 @@ fn wheel_scroll_delta(pixel_y: f32, alt_boost: bool, scroll_speed: f32) -> f32 {
 )]
 pub struct Shell {
     language: krill_app_core::i18n::Language,
+    /// Last `UiPrefs` pushed to the local daemon so unrelated config edits skip redundant RPCs.
+    last_synced_ui_prefs: Option<krill_proto::control::UiPrefs>,
     sidebar: gpui::Entity<sidebar::Sidebar>,
     _sidebar_selection: Subscription,
     _sidebar_new_session: Subscription,
@@ -1599,6 +1601,7 @@ impl Shell {
         });
         let mut shell = Self {
             language: krill_app_core::i18n::language(),
+            last_synced_ui_prefs: None,
             sidebar,
             appearance: None,
             terminal_theme,
@@ -1807,6 +1810,7 @@ impl Shell {
         Self::register_overlay_hosts(cx);
         Self::register_account_switch_host(cx);
         shell.refresh_local_state(cx);
+        shell.sync_ui_prefs_to_daemon(true, cx);
         #[cfg(not(test))]
         shell.ensure_voice_status_synced(cx);
         shell.orch_poll = Some(Self::poll_orchestration(cx));
@@ -2643,6 +2647,7 @@ impl Shell {
         self.record_workspace_nav(cx);
         self.sync_focused_session(cx);
         self.refresh_local_state(cx);
+        self.sync_ui_prefs_to_daemon(false, cx);
         self.voice.shortcut_loaded = false;
         if cfg!(not(test)) || self.voice.call.is_some() {
             self.refresh_voice_status_now(cx);
@@ -4228,6 +4233,39 @@ impl Shell {
         cx.notify();
     }
 
+    /// Syncs effective UI language and thinking-translation toggle to `krilld` asynchronously.
+    /// Older daemons or disconnected sockets are ignored silently so UI is never blocked.
+    pub(super) fn sync_ui_prefs_to_daemon(&mut self, force: bool, cx: &mut Context<Self>) {
+        let prefs = krill_app_core::settings::effective_ui_prefs(cx);
+        if !force && self.last_synced_ui_prefs.as_ref() == Some(&prefs) {
+            return;
+        }
+        let target = self
+            .paths
+            .clone()
+            .filter(|_| self.link == Link::Up)
+            .map(krill_app_core::hosts::HostTarget::local)
+            .or_else(|| {
+                (cfg!(not(test)) && self.paths.is_none())
+                    .then(|| krill_proto::daemon::Paths::dev().ok())
+                    .flatten()
+                    .map(krill_app_core::hosts::HostTarget::local)
+            });
+        let Some(target) = target else {
+            return;
+        };
+        if self.link == Link::Up {
+            self.last_synced_ui_prefs = Some(prefs.clone());
+        }
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(err) = send_ui_prefs_to_target(&target, &prefs) {
+                    tracing::debug!(error = %err, "ui prefs sync to daemon skipped");
+                }
+            })
+            .detach();
+    }
+
     pub(super) fn state_dir(&self, cx: &App) -> Option<PathBuf> {
         self.path
             .as_deref()
@@ -4249,6 +4287,7 @@ impl Shell {
         if self.terminal_theme != krill_app_core::ui::terminal_theme(cx) {
             self.push_appearance(cx);
         }
+        self.sync_ui_prefs_to_daemon(false, cx);
         if let Some(settings) = self.settings() {
             let (selected_host, selected_snap) = {
                 let view = settings.read(cx);
@@ -4396,6 +4435,7 @@ impl Shell {
         if link != Link::Up {
             krill_app_core::alert::disconnected(cx);
             self.appearance = None;
+            self.last_synced_ui_prefs = None;
         }
         let reconnecting = link == Link::Down;
         self.sidebar
@@ -4418,6 +4458,7 @@ impl Shell {
         }
         self.accounts_poll = (self.link == Link::Up).then(|| Self::poll_accounts(cx));
         if self.link == Link::Up {
+            self.sync_ui_prefs_to_daemon(true, cx);
             self.load_agents(None, cx);
             self.refresh_accounts_for_host(
                 krill_app_core::hosts::HostId::Local,
@@ -13020,6 +13061,35 @@ fn return_pooled_orch_conn(
             },
         );
     }
+}
+
+fn send_ui_prefs_to_target(
+    target: &krill_app_core::hosts::HostTarget,
+    prefs: &krill_proto::control::UiPrefs,
+) -> std::io::Result<()> {
+    use krill_proto::control::{FEAT_CONTROL, Reply, Request};
+    use krill_proto::screen::Msg as _;
+    use std::io::Write as _;
+
+    let hello = daemon::client_hello(ClientRole::App, "krill-app-ui-prefs");
+    let mut conn = target.connect(&hello).map_err(std::io::Error::other)?;
+    if conn.negotiated.features & FEAT_CONTROL == 0 {
+        return Ok(());
+    }
+    let timeout = Duration::from_secs(2);
+    conn.stream.set_read_timeout(Some(timeout)).ok();
+    conn.stream.set_write_timeout(Some(timeout)).ok();
+    let encoded = Request::SetUiPrefs {
+        prefs: prefs.clone(),
+    }
+    .encode()
+    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    conn.stream.write_all(&encoded)?;
+    let _ = ipc::read_frame(&mut conn.stream)
+        .ok()
+        .flatten()
+        .and_then(|(kind, body)| Reply::decode(kind, &body).ok());
+    Ok(())
 }
 
 fn connect_remote_orch_stream(
