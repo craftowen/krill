@@ -1800,6 +1800,31 @@ impl View {
         }));
         cx.notify();
     }
+}
+
+fn is_bot_not_found_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("bot not found") || lower.contains("unknown bot")
+}
+
+enum GetBotRefresh {
+    Found(Box<BotConfig>),
+    NotFound(BotId),
+    Unavailable,
+}
+
+impl View {
+    fn evict_deleted_bot(&mut self, missing_id: &BotId) {
+        self.bots.retain(|b| &b.id != missing_id);
+        self.connectors.access_requests_cache.remove(missing_id);
+        self.all_access_requests.retain(|r| &r.bot_id != missing_id);
+        if self.selected_bot_id.as_ref() == Some(missing_id) {
+            self.selected_bot_id = self.bots.first().map(|b| b.id.clone());
+            self.connectors.bot_access_requests.clear();
+            self.connectors.loaded_connectors = None;
+            self.connectors.needs_sync_from_bot = true;
+        }
+    }
 
     pub fn copy_slack_manifest(&mut self, bot_name: &str, cx: &mut Context<Self>) {
         let yaml = generate_slack_socket_mode_manifest(bot_name);
@@ -1833,11 +1858,14 @@ impl View {
                                 bot_id: decided.bot_id.clone(),
                             },
                         ) {
-                            Ok(BotRpcResponse::Bot(bot)) => Some(*bot),
-                            _ => None,
+                            Ok(BotRpcResponse::Bot(bot)) => GetBotRefresh::Found(bot),
+                            Err(err) if is_bot_not_found_error(&err) => {
+                                GetBotRefresh::NotFound(decided.bot_id.clone())
+                            }
+                            _ => GetBotRefresh::Unavailable,
                         }
                     } else {
-                        None
+                        GetBotRefresh::Unavailable
                     };
                     Ok::<_, String>((resp, updated_bot))
                 })
@@ -1865,17 +1893,23 @@ impl View {
                         {
                             *slot = decided.clone();
                         }
-                        if let Some(updated) = updated_bot {
-                            if this.selected_bot_id.as_ref() == Some(&updated.id) {
-                                let was_clean = !this.connectors.has_dirty_inputs(cx);
-                                this.connectors.loaded_connectors =
-                                    Some(updated.connectors.clone());
-                                if was_clean {
-                                    this.connectors.force_sync_from_bot = true;
+                        match updated_bot {
+                            GetBotRefresh::Found(updated) => {
+                                if this.selected_bot_id.as_ref() == Some(&updated.id) {
+                                    let was_clean = !this.connectors.has_dirty_inputs(cx);
+                                    this.connectors.loaded_connectors =
+                                        Some(updated.connectors.clone());
+                                    if was_clean {
+                                        this.connectors.force_sync_from_bot = true;
+                                    }
+                                    this.connectors.needs_sync_from_bot = true;
                                 }
-                                this.connectors.needs_sync_from_bot = true;
+                                this.upsert_bot_config(*updated);
                             }
-                            this.upsert_bot_config(updated);
+                            GetBotRefresh::NotFound(missing_id) => {
+                                this.evict_deleted_bot(&missing_id);
+                            }
+                            GetBotRefresh::Unavailable => {}
                         }
                         this.emit_badge(cx);
                     }
@@ -1929,12 +1963,19 @@ impl View {
                         _ => fallback_bot_id,
                     };
                     let updated_bot = match target_bot_id {
-                        Some(bot_id) => match call_checked(&rpc, &BotRpcRequest::GetBot { bot_id })
-                        {
-                            Ok(BotRpcResponse::Bot(bot)) => Some(*bot),
-                            _ => None,
+                        Some(bot_id) => match call_checked(
+                            &rpc,
+                            &BotRpcRequest::GetBot {
+                                bot_id: bot_id.clone(),
+                            },
+                        ) {
+                            Ok(BotRpcResponse::Bot(bot)) => GetBotRefresh::Found(bot),
+                            Err(err) if is_bot_not_found_error(&err) => {
+                                GetBotRefresh::NotFound(bot_id)
+                            }
+                            _ => GetBotRefresh::Unavailable,
                         },
-                        None => None,
+                        None => GetBotRefresh::Unavailable,
                     };
                     let all_req = match call_checked(
                         &rpc,
@@ -2013,17 +2054,23 @@ impl View {
                                 this.connectors.bot_access_requests = filtered;
                             }
                         }
-                        if let Some(updated) = updated_bot {
-                            if this.selected_bot_id.as_ref() == Some(&updated.id) {
-                                let was_clean = !this.connectors.has_dirty_inputs(cx);
-                                this.connectors.loaded_connectors =
-                                    Some(updated.connectors.clone());
-                                if was_clean {
-                                    this.connectors.force_sync_from_bot = true;
+                        match updated_bot {
+                            GetBotRefresh::Found(updated) => {
+                                if this.selected_bot_id.as_ref() == Some(&updated.id) {
+                                    let was_clean = !this.connectors.has_dirty_inputs(cx);
+                                    this.connectors.loaded_connectors =
+                                        Some(updated.connectors.clone());
+                                    if was_clean {
+                                        this.connectors.force_sync_from_bot = true;
+                                    }
+                                    this.connectors.needs_sync_from_bot = true;
                                 }
-                                this.connectors.needs_sync_from_bot = true;
+                                this.upsert_bot_config(*updated);
                             }
-                            this.upsert_bot_config(updated);
+                            GetBotRefresh::NotFound(missing_id) => {
+                                this.evict_deleted_bot(&missing_id);
+                            }
+                            GetBotRefresh::Unavailable => {}
                         }
                         this.emit_badge(cx);
                         this.notice = Some(SharedString::from(text::SAVED.get()));

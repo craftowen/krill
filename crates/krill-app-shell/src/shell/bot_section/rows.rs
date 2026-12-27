@@ -547,8 +547,12 @@ impl Shell {
             v.hash(&mut h);
         }
         let sidebar = self.sidebar.read(cx);
+        let mut distinct_orch_hosts: Vec<&krill_app_core::hosts::HostId> = Vec::new();
         self.sidebar_bots.len().hash(&mut h);
         for b in &self.sidebar_bots {
+            if !distinct_orch_hosts.contains(&&b.host) {
+                distinct_orch_hosts.push(&b.host);
+            }
             b.host.hash(&mut h);
             b.id.hash(&mut h);
             b.name.hash(&mut h);
@@ -575,12 +579,21 @@ impl Shell {
                     sb_sess.is_exited().hash(&mut h);
                 }
             }
-            if let Some(orch) = self.orch_snapshot_for(&b.host) {
+        }
+        // Hash orchestration dispatches ONCE per distinct host (and once per unique session_id)
+        // instead of O(N_bots × N_dispatches) inside the per-bot loop.
+        for host in distinct_orch_hosts {
+            if let Some(orch) = self.orch_snapshot_for(host) {
+                host.hash(&mut h);
                 orch.dispatches.len().hash(&mut h);
+                let mut seen_sids = std::collections::HashSet::new();
                 for d in &orch.dispatches {
-                    if let Some(sid) = d.session_id.map(SessionId) {
-                        sidebar.is_unread_on(&b.host, sid).hash(&mut h);
-                        if let Some(ws) = sidebar.session_on(&b.host, sid) {
+                    if let Some(sid) = d.session_id.map(SessionId)
+                        && seen_sids.insert(sid)
+                    {
+                        sid.hash(&mut h);
+                        sidebar.is_unread_on(host, sid).hash(&mut h);
+                        if let Some(ws) = sidebar.session_on(host, sid) {
                             std::mem::discriminant(&ws.status.state).hash(&mut h);
                             ws.status.title.hash(&mut h);
                             ws.is_exited().hash(&mut h);
@@ -760,8 +773,81 @@ impl Shell {
         computed
     }
 
-    /// The whole section, placed between the top navigation and Projects.
-    pub(in crate::shell) fn render_bots_section(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// Fast structural layout signature for `BotsSectionView`'s height cache.
+    /// Changes whenever the intrinsic height of `bots-section` may change (viewport/sidebar size,
+    /// collapsed/scope state, bot/group/folder counts, folds, search/rename inputs, or view filters).
+    pub(in crate::shell) fn bots_section_layout_sig(
+        &self,
+        sidebar_width: f32,
+        viewport_height: gpui::Pixels,
+        cx: &gpui::App,
+    ) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        sidebar_width.to_bits().hash(&mut h);
+        f32::from(viewport_height).to_bits().hash(&mut h);
+        std::mem::discriminant(&self.language).hash(&mut h);
+        std::mem::discriminant(&self.sidebar_scope).hash(&mut h);
+        self.bot_ui.collapsed.hash(&mut h);
+        self.bot_ui.loaded.hash(&mut h);
+        self.bot_ui.search.is_some().hash(&mut h);
+        self.bot_ui.query.hash(&mut h);
+        self.bot_ui.preview_offset.hash(&mut h);
+        self.bot_ui.folded_bots.len().hash(&mut h);
+        for fb in &self.bot_ui.folded_bots {
+            fb.hash(&mut h);
+        }
+        self.bot_ui.folded_chats.len().hash(&mut h);
+        for fc in &self.bot_ui.folded_chats {
+            fc.hash(&mut h);
+        }
+        self.bot_ui.chat_steps.len().hash(&mut h);
+        for (k, v) in &self.bot_ui.chat_steps {
+            k.hash(&mut h);
+            v.hash(&mut h);
+        }
+        self.bot_ui.renaming.is_some().hash(&mut h);
+        self.bot_ui.renaming_group.is_some().hash(&mut h);
+        self.bot_ui.renaming_folder.is_some().hash(&mut h);
+        self.bot_ui.renaming_chat.is_some().hash(&mut h);
+        self.bot_ui.panel.deleted_chats.len().hash(&mut h);
+        let view_opts = self.bot_view(cx);
+        view_opts.hide_paused.hash(&mut h);
+        view_opts.hide_sleeping_workers.hash(&mut h);
+        view_opts.selected_bots.hash(&mut h);
+        view_opts.collapsed_folders.hash(&mut h);
+        self.sidebar_bots.len().hash(&mut h);
+        for b in &self.sidebar_bots {
+            b.host.hash(&mut h);
+            b.id.hash(&mut h);
+            b.paused.hash(&mut h);
+            b.sessions.len().hash(&mut h);
+        }
+        self.sidebar_groups.len().hash(&mut h);
+        for g in &self.sidebar_groups {
+            g.host.hash(&mut h);
+            g.group.id.hash(&mut h);
+        }
+        self.sidebar_folders.len().hash(&mut h);
+        for sf in &self.sidebar_folders {
+            sf.host.hash(&mut h);
+            sf.folder.id.hash(&mut h);
+            sf.folder.bot_ids.len().hash(&mut h);
+            sf.folder.group_ids.len().hash(&mut h);
+        }
+        std::sync::Arc::as_ptr(&self.orch_snapshot).hash(&mut h);
+        self.remote_orch_snapshots.len().hash(&mut h);
+        h.finish()
+    }
+
+    /// Renders `bots-section` either filling an already-sized cached sibling view (`fill_container`)
+    /// or measuring its natural `max_h(40%)` height on an uncached layout pass.
+    pub(in crate::shell) fn render_bots_section_with_probe(
+        &self,
+        fill_container: bool,
+        height_probe: Option<crate::shell::chrome_views::BotsSectionHeightProbe>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = ui::palette(cx);
         self.bot_ui.spinners.clear();
         let expand_full =
@@ -771,12 +857,16 @@ impl Shell {
             .debug_selector(|| "bots-section".into())
             .role(gpui::Role::Group)
             .aria_label(krill_app_core::i18n::catalog::sidebar::NAV_BOTS.get())
+            .relative()
             // Orca caps the section at 40% of the sidebar when Projects are also shown;
             // in Tools-only scope, let the bot list fill the available sidebar height.
             // F-01 / F-04: Enforce `.overflow_hidden()` on `bots-section` so scrolled/clipped bot
             // rows never bleed visually or hijack pointer/AX hits over the `프로젝트` section below.
-            .when(expand_full, gpui::Styled::flex_1)
-            .when(!expand_full, |d| d.flex_none().max_h(gpui::relative(0.4)))
+            .when(fill_container, gpui::Styled::size_full)
+            .when(!fill_container && expand_full, gpui::Styled::flex_1)
+            .when(!fill_container && !expand_full, |d| {
+                d.flex_none().max_h(gpui::relative(0.4))
+            })
             .overflow_hidden()
             // Orca SidebarBotsSplit: `border-b pb-2` with `worktree-sidebar-divider` tone.
             .border_b_1()
@@ -786,6 +876,20 @@ impl Shell {
             .w_full()
             .flex()
             .flex_col()
+            .when_some(height_probe, |d, (cell, sig)| {
+                d.child(
+                    gpui::canvas(
+                        move |bounds, _, _| {
+                            if bounds.size.height > px(0.) {
+                                cell.set(Some((sig, bounds.size.height)));
+                            }
+                        },
+                        |_, (), _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            })
             .child(self.render_bots_header(p, cx));
         if self.bot_ui.collapsed {
             return section.into_any_element();
@@ -2310,4 +2414,118 @@ fn status_text(session: &krill_app_core::sidebar::Session, bot_name: &str) -> Op
         && (agent.is_empty() || !title.eq_ignore_ascii_case(agent))
         && title != bot_name.trim())
     .then(|| title.to_owned())
+}
+
+#[cfg(all(test, unix))]
+mod fingerprint_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use gpui::TestAppContext;
+    use krill_app_core::sidebar::{Session, Snapshot, Source};
+    use krill_proto::SessionId;
+    use krill_proto::bots::{BotConfig, BotId};
+    use krill_proto::control::{AgentState, AgentStatus};
+    use krill_proto::orchestration::{
+        Dispatch, DispatchReleaseState, DispatchSessionOrigin, DispatchStatus, OrchestrationStore,
+    };
+
+    use super::view::BotSidebarView;
+    use crate::shell::tests::{open, state_path};
+
+    struct StaticSource(Snapshot);
+    impl Source for StaticSource {
+        fn fetch(&self) -> std::io::Result<Snapshot> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn bots_section_fingerprint_is_stable_and_tracks_orch_dispatch_updates(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = open(cx, state_path("bots-section-fingerprint-stability"));
+        let make_bot = |id: &str, name: &str| {
+            let cfg = BotConfig::new(BotId::new(id).unwrap(), name, "claude", 1_000).unwrap();
+            krill_bots_ui::bots::rpc::sidebar_snapshot(&[cfg], &[], &[], &[])
+                .bots
+                .remove(0)
+        };
+        let mut orch = OrchestrationStore::default();
+        for i in 0..20u64 {
+            orch.dispatches.push(Dispatch {
+                id: format!("d-{i}"),
+                run_id: "r-1".into(),
+                task_id: None,
+                worker_name: format!("w-{i}"),
+                agent: "claude".into(),
+                session_id: Some(900 + (i % 4)),
+                depth: 0,
+                cwd: "/tmp".into(),
+                prompt: String::new(),
+                status: DispatchStatus::Active,
+                summary: None,
+                archived_output: None,
+                started_at_ms: 1_000,
+                ended_at_ms: None,
+                release_state: DispatchReleaseState::default(),
+                session_origin: DispatchSessionOrigin::default(),
+                model: None,
+                effort: None,
+                retry_of: None,
+                request_id: None,
+            });
+        }
+
+        let view_opts = BotSidebarView::default();
+        let (sig1, sig2, comps_after_repeat) = view.update(cx, |s, cx| {
+            s.sidebar_bots = (0..10)
+                .map(|i| make_bot(&format!("bot-{i}"), &format!("Bot {i}")))
+                .collect();
+            s.orch_snapshot = Arc::new(orch);
+            s.bot_ui.section_cache_computations.set(0);
+            let s1 = s.bots_section_fingerprint(None, &view_opts, cx);
+            let _ = s.compute_bots_section_cached(None, &view_opts, cx);
+            let s2 = s.bots_section_fingerprint(None, &view_opts, cx);
+            let _ = s.compute_bots_section_cached(None, &view_opts, cx);
+            (s1, s2, s.bot_ui.section_cache_computations.get())
+        });
+        assert_eq!(
+            sig1, sig2,
+            "unchanged state must produce stable fingerprint"
+        );
+        assert_eq!(
+            comps_after_repeat, 1,
+            "second compute_bots_section_cached call must hit cache"
+        );
+
+        // Changing a dispatch worker session's state in the sidebar must invalidate the fingerprint.
+        view.update(cx, |s, cx| {
+            s.sidebar.update(cx, |sb, cx| {
+                sb.connect_source(
+                    Arc::new(StaticSource(Snapshot {
+                        sessions: vec![Session {
+                            id: SessionId(900),
+                            status: AgentStatus {
+                                state: AgentState::Working,
+                                agent: "claude".into(),
+                                ..AgentStatus::UNKNOWN
+                            },
+                            worktree: None,
+                            cwd: None,
+                            account: None,
+                        }],
+                        trees: BTreeMap::new(),
+                    })),
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        let sig3 = view.update(cx, |s, cx| s.bots_section_fingerprint(None, &view_opts, cx));
+        assert_ne!(
+            sig3, sig1,
+            "dispatch worker sidebar state change must update bots_section_fingerprint"
+        );
+    }
 }

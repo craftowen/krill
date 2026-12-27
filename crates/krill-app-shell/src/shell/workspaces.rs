@@ -376,6 +376,9 @@ impl Shell {
                     && !self.workspace_closing.contains(&(HostId::Local, *id))
                     && !self.restore_attempted.contains(id)
                     && !self.is_bot_bound_session(&HostId::Local, *id, cx)
+                    && !self.layout.is_bot_pane(*p)
+                    && !self.is_bot_home_pane(*p)
+                    && !self.restored_chat_panes_awaiting_bot_probe.contains(p)
                     && self.bot_for_pane(*p).is_none()
                     && self
                         .sidebar
@@ -920,15 +923,126 @@ impl Shell {
         }
     }
 
+    fn workspace_tab_labels_fingerprint(&self, cx: &App) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::mem::discriminant(&self.language).hash(&mut h);
+        self.layout.active().hash(&mut h);
+        self.layout.focused().hash(&mut h);
+        if let Some(ws) = &self.active_workspace {
+            ws.host.hash(&mut h);
+            ws.folder.hash(&mut h);
+        }
+        let sidebar = self.sidebar.read(cx);
+        sidebar.selected_workspace().hash(&mut h);
+        self.agents.as_ref().map(|a| a.profiles.len()).hash(&mut h);
+        if let Some(agents) = &self.agents {
+            for profile in &agents.profiles {
+                profile.id.hash(&mut h);
+                profile.name.hash(&mut h);
+            }
+        }
+        self.sidebar_bots.len().hash(&mut h);
+        for bot in &self.sidebar_bots {
+            bot.host.hash(&mut h);
+            bot.id.hash(&mut h);
+            bot.name.hash(&mut h);
+            bot.sessions.len().hash(&mut h);
+            for s in &bot.sessions {
+                s.session_id.hash(&mut h);
+                s.label.hash(&mut h);
+                s.live.hash(&mut h);
+                s.link_id.hash(&mut h);
+                std::mem::discriminant(&s.kind).hash(&mut h);
+            }
+        }
+        self.sidebar_groups.len().hash(&mut h);
+        for g in &self.sidebar_groups {
+            g.host.hash(&mut h);
+            g.group.id.hash(&mut h);
+            g.group.name.hash(&mut h);
+        }
+        let tabs = self.layout.tabs();
+        tabs.len().hash(&mut h);
+        for (i, tab) in tabs.iter().enumerate() {
+            tab.focused.hash(&mut h);
+            self.layout.tab_title(i).hash(&mut h);
+            let panes = self.layout.tab_panes(i);
+            panes.len().hash(&mut h);
+            for pane in panes {
+                pane.hash(&mut h);
+                let host = self.layout.host(pane);
+                host.hash(&mut h);
+                let session = self.layout.session(pane);
+                session.hash(&mut h);
+                self.layout.file(pane).hash(&mut h);
+                self.layout.is_bot_pane(pane).hash(&mut h);
+                self.layout
+                    .group_pane(pane)
+                    .map(|g| &g.group_id)
+                    .hash(&mut h);
+                if let Some(launch) = self.layout.launch(pane) {
+                    launch.cwd.hash(&mut h);
+                    std::mem::discriminant(&launch.program).hash(&mut h);
+                    if let Program::Agent { id } = &launch.program {
+                        id.hash(&mut h);
+                    }
+                }
+                self.titles.get(&pane).hash(&mut h);
+                self.split_launchers
+                    .get(&pane)
+                    .map(|l| &l.bot_id)
+                    .hash(&mut h);
+                if let Some(sid) = session {
+                    sidebar.folder_on(host, sid).hash(&mut h);
+                    if let Some(sess) = sidebar.session_on(host, sid) {
+                        sess.cwd.hash(&mut h);
+                        sess.worktree.hash(&mut h);
+                        sess.status.title.hash(&mut h);
+                        sess.status.agent.hash(&mut h);
+                        sess.status.foreground.hash(&mut h);
+                    }
+                }
+            }
+        }
+        h.finish()
+    }
+
     /// 전체 인덱스를 유지해 닫기·드래그 등 기존 액션과 같은 탭을 가리킨다.
+    /// 매 렌더마다 전체 탭 × 패인 × 워크스페이스 스캔을 반복하지 않도록 입력 지문으로 메모이즈한다.
     pub(super) fn workspace_tab_labels(&self, cx: &App) -> Vec<(usize, String)> {
+        let sig = self.workspace_tab_labels_fingerprint(cx);
+        if let Some((cached_sig, cached)) = self.workspace_tab_labels_cache.borrow().as_ref()
+            && *cached_sig == sig
+        {
+            return cached.clone();
+        }
+        #[cfg(test)]
+        self.workspace_tab_labels_computations.set(
+            self.workspace_tab_labels_computations
+                .get()
+                .saturating_add(1),
+        );
         let indices = self.workspace_tabs(cx);
         let mut labels: Vec<_> = indices
             .iter()
             .map(|&i| self.tab_display_label(i, cx))
             .collect();
         tabs::number_duplicates(&mut labels);
-        indices.into_iter().zip(labels).collect()
+        let result: Vec<(usize, String)> = indices.into_iter().zip(labels).collect();
+        *self.workspace_tab_labels_cache.borrow_mut() = Some((sig, result.clone()));
+        result
+    }
+
+    /// Hash of the active tab and last rendered `(tab_index, label)` list from the memoized cache.
+    pub(super) fn tab_bar_labels_hash(&self) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.layout.active().hash(&mut h);
+        if let Some((_, labels)) = self.workspace_tab_labels_cache.borrow().as_ref() {
+            labels.hash(&mut h);
+        }
+        h.finish()
     }
 
     pub(super) fn close_workspace_tabs(
@@ -956,6 +1070,201 @@ impl Shell {
             for i in closing.into_iter().rev() {
                 l.close_tab(i);
             }
+        });
+    }
+}
+
+#[cfg(all(test, unix))]
+mod restore_hidden_and_cache_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use gpui::TestAppContext;
+    use krill_app_core::hosts::HostId;
+    use krill_app_core::sidebar::{Snapshot, Source};
+    use krill_proto::SessionId;
+    use krill_proto::bots::{
+        BotConfig, BotEngineMode, BotId, BotSessionKind, BotSessionLifecycle, BotSessionSummary,
+    };
+
+    use crate::shell::Link;
+    use crate::shell::tests::{open, state_path};
+
+    struct StaticSource(Snapshot);
+    impl Source for StaticSource {
+        fn fetch(&self) -> std::io::Result<Snapshot> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn restore_hidden_skips_bot_and_unprobed_panes_and_prunes_dead_hidden_side_chat(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = open(cx, state_path("restore-hidden-skips-bot-panes"));
+        let bot_id = BotId::new("bot-8").unwrap();
+        let home_sid = SessionId(43082);
+        let dead_side_sid = SessionId(43108);
+        let unprobed_sid = SessionId(43109);
+
+        let (home_pane, dead_side_pane, unprobed_pane) = view.update(cx, |s, cx| {
+            s.link = Link::Up;
+            s.paths = Some(krill_proto::daemon::Paths {
+                socket: std::env::temp_dir().join("krill-nonexistent-restore-hidden.sock"),
+                holder: std::path::PathBuf::from("/bin/echo"),
+                krilld: std::path::PathBuf::from("/bin/echo"),
+            });
+            // Tab 0 stays active/visible.
+            // Tab 1: hidden bot home pane (`is_bot_pane=true`, `AtRest`)
+            s.layout.new_tab();
+            let home_pane = s.layout.focused().unwrap();
+            s.layout.set_session(home_pane, home_sid);
+            s.layout.set_bot_pane(home_pane, true);
+            // Tab 2: hidden dead bot side-chat pane (`is_bot_pane=true`)
+            s.layout.new_tab();
+            let dead_side_pane = s.layout.focused().unwrap();
+            s.layout.set_session(dead_side_pane, dead_side_sid);
+            s.layout.set_bot_pane(dead_side_pane, true);
+            // Tab 3: hidden unprobed chat pane awaiting bot probe
+            s.layout.new_tab();
+            let unprobed_pane = s.layout.focused().unwrap();
+            s.layout.set_session(unprobed_pane, unprobed_sid);
+            s.restored_chat_panes_awaiting_bot_probe
+                .insert(unprobed_pane);
+            // Switch back to Tab 0 so Tabs 1..3 are hidden.
+            s.layout.activate(0);
+
+            let visible = s.layout.visible();
+            s.restore_hidden_sessions(&visible, cx);
+            assert!(
+                !s.restore_attempted.contains(&home_sid),
+                "restore_hidden must skip persisted bot pane (Home AtRest)"
+            );
+            assert!(
+                !s.restore_attempted.contains(&dead_side_sid),
+                "restore_hidden must skip persisted dead bot pane"
+            );
+            assert!(
+                !s.restore_attempted.contains(&unprobed_sid),
+                "restore_hidden must skip unprobed chat panes awaiting bot probe"
+            );
+            (home_pane, dead_side_pane, unprobed_pane)
+        });
+
+        // Once local bots are loaded and cleanly probed, dead hidden side-chat panes are prunable
+        // while Home AtRest panes stay protected.
+        view.update(cx, |s, cx| {
+            s.sidebar.update(cx, |sb, cx| {
+                sb.connect_source(
+                    Arc::new(StaticSource(Snapshot {
+                        sessions: Vec::new(),
+                        trees: BTreeMap::new(),
+                    })),
+                    cx,
+                );
+            });
+            s.bot_ui.loaded = true;
+            let host_state = s.bot_ui.hosts.entry(HostId::Local).or_default();
+            host_state.probed = true;
+            host_state.last_error = None;
+            host_state.unsupported = None;
+            let sessions = vec![
+                BotSessionSummary {
+                    session_id: home_sid,
+                    bot_id: bot_id.clone(),
+                    link_id: None,
+                    pid: 0,
+                    live: false,
+                    working: false,
+                    label: "Krill".into(),
+                    created_at_ms: 1_000,
+                    kind: BotSessionKind::Home,
+                    last_error: None,
+                    last_message: None,
+                    last_activity_at_ms: 0,
+                    engine_mode: BotEngineMode::Structured,
+                    lifecycle: BotSessionLifecycle::AtRest,
+                    active_agent_id: None,
+                    staged_agent_id: None,
+                },
+                BotSessionSummary {
+                    session_id: dead_side_sid,
+                    bot_id: bot_id.clone(),
+                    link_id: None,
+                    pid: 0,
+                    live: false,
+                    working: false,
+                    label: "Old Side Chat".into(),
+                    created_at_ms: 1_000,
+                    kind: BotSessionKind::Chat,
+                    last_error: None,
+                    last_message: None,
+                    last_activity_at_ms: 0,
+                    engine_mode: BotEngineMode::Structured,
+                    lifecycle: BotSessionLifecycle::Closed,
+                    active_agent_id: None,
+                    staged_agent_id: None,
+                },
+            ];
+            let cfg = BotConfig::new(bot_id, "Krill", "claude", 1_000).unwrap();
+            let mut bot_row =
+                krill_bots_ui::bots::rpc::sidebar_snapshot(&[cfg], &[], &[], &sessions)
+                    .bots
+                    .remove(0);
+            bot_row.sessions = sessions;
+            s.sidebar_bots = vec![bot_row];
+
+            assert!(
+                s.blocks_session_prune(home_pane, &HostId::Local, home_sid, cx),
+                "Home AtRest bot pane must remain protected from prune"
+            );
+            assert!(
+                !s.blocks_session_prune(dead_side_pane, &HostId::Local, dead_side_sid, cx),
+                "hidden dead bot side-chat pane must be prunable once local bots are probed"
+            );
+            s.reconcile_restored_bot_panes_after_probe(cx);
+            assert!(
+                s.layout.pane_exists(home_pane),
+                "Home AtRest bot pane must survive reconcile_restored_bot_panes_after_probe"
+            );
+            assert!(
+                !s.layout.pane_exists(dead_side_pane),
+                "hidden dead bot side-chat pane must be pruned after probe"
+            );
+            assert!(
+                s.layout.pane_exists(unprobed_pane),
+                "non-bot unprobed pane must not be pruned as a dead bot pane"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn workspace_tab_labels_memoizes_and_invalidates_on_title_change(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx, state_path("workspace-tab-labels-cache"));
+        view.update(cx, |s, cx| {
+            *s.workspace_tab_labels_cache.borrow_mut() = None;
+            s.workspace_tab_labels_computations.set(0);
+            let first = s.workspace_tab_labels(cx);
+            let second = s.workspace_tab_labels(cx);
+            assert_eq!(first, second);
+            assert_eq!(
+                s.workspace_tab_labels_computations.get(),
+                1,
+                "repeated workspace_tab_labels calls with unchanged state must hit cache"
+            );
+
+            let pane = s.layout.focused().unwrap();
+            s.titles.insert(pane, "renamed-shell".into());
+            let third = s.workspace_tab_labels(cx);
+            assert_eq!(
+                s.workspace_tab_labels_computations.get(),
+                2,
+                "pane title change must invalidate workspace_tab_labels cache"
+            );
+            assert!(
+                third.iter().any(|(_, label)| label == "renamed-shell"),
+                "updated title must appear in cached labels: {third:?}"
+            );
         });
     }
 }

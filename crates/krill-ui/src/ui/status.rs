@@ -8,15 +8,17 @@
 
 use std::{
     cell::RefCell,
+    collections::HashMap,
     rc::Rc,
     sync::atomic::{AtomicUsize, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, ContentMask, Entity,
+    AnyElement, App, AppContext as _, BorrowAppContext as _, Bounds, ContentMask, Entity, Global,
     Hsla, InteractiveElement as _, IntoElement as _, ParentElement as _, Pixels, SharedString,
-    Styled as _, Transformation, canvas, div, percentage, prelude::FluentBuilder as _, px,
+    Styled as _, Transformation, WeakEntity, WindowId, canvas, div, percentage,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::{Icon, Sizable as _};
 use gpui_kit_assets::IconName;
@@ -39,10 +41,12 @@ const BELL_FILLED_SVG: &[u8] = br#"<svg viewBox="0 0 24 24" fill="currentColor" 
 /// 2 px stroke in a 10 px box = 4.8 in 24×24 coordinates).
 pub const BOT_ITEM_WAITING_SVG: &[u8] = br#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="4.8" xmlns="http://www.w3.org/2000/svg"><circle cx="12" cy="12" r="9.6"/><path d="M4.4 12a7.6 7.6 0 0 0 15.2 0z" fill="currentColor" stroke="none"/></svg>"#;
 
-/// 1초에 한 바퀴, 30fps 연속 회전. 모든 스피너가 앱 공용 시계(`repeat_synced`)로 같은 위상을 공유하고
+/// 1초에 한 바퀴, 15fps 공용 위상 시계 회전. 창 안의 모든 스피너가 단일 타이머(`SpinnerClock`)를
+/// 공유해 다수의 스피너가 위상이 엇갈려 60–120Hz `Window::draw` 폭풍을 일으키지 않게 하고,
 /// 비활성 창에서는 0fps 정적 링으로 멈춰 GPU·배터리 부하를 억제한다.
-const SPIN_FPS: f32 = 30.;
+const SPIN_FPS: u64 = 15;
 const SPIN_DURATION: Duration = Duration::from_secs(1);
+const SPIN_FRAME: Duration = Duration::from_nanos(1_000_000_000 / SPIN_FPS);
 
 /// 워크트리 행에 보이는 상태 묶음 수와 묶음마다 나란히 그리는 에이전트 아이콘 수.
 pub const MAX_GROUPS: usize = 3;
@@ -230,7 +234,154 @@ pub fn working_spinner(size_px: f32, color: Hsla) -> gpui::Div {
         .child(spinning_ring(size_px, color))
 }
 
-/// 30fps 애니메이션 타이머(`AnimationElement`)의 `window.current_view()` 대상을 부모 뷰(`Shell`·`Sidebar` 등)에서
+/// 창별 단일 15fps 위상 시계. 여러 [`CometSpinnerView`]가 서로 다른 시점에 생성돼도
+/// 매 프레임 경계마다 한 번의 `cx.update` 턴에서 함께 깨어나 `Window::draw`를 15Hz 이하로 합친다.
+struct SpinnerClock {
+    epoch: Instant,
+    windows: HashMap<WindowId, WindowSpinnerTicker>,
+}
+
+impl Global for SpinnerClock {}
+
+#[derive(Default)]
+struct WindowSpinnerTicker {
+    running: bool,
+    entries: Vec<(WeakEntity<CometSpinnerView>, bool)>,
+}
+
+impl SpinnerClock {
+    fn phase(&self, now: Instant) -> f32 {
+        let dur_ns = SPIN_DURATION.as_nanos();
+        if dur_ns == 0 {
+            return 0.0;
+        }
+        let elapsed_ns = now.saturating_duration_since(self.epoch).as_nanos() % dur_ns;
+        let frame_ns = SPIN_FRAME.as_nanos().max(1);
+        let quantized_ns = (elapsed_ns / frame_ns) * frame_ns;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "quantized_ns and dur_ns are both < 1e9, well within f64 exact integer range"
+        )]
+        let frac = (quantized_ns as f64) / (dur_ns as f64);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "frac is in [0.0, 1.0) so f64 -> f32 preserves full spinner rotation precision"
+        )]
+        {
+            frac as f32
+        }
+    }
+
+    fn delay_to_next_frame(&self, now: Instant) -> Duration {
+        let frame_ns = SPIN_FRAME.as_nanos().max(1);
+        let rem_ns = now.saturating_duration_since(self.epoch).as_nanos() % frame_ns;
+        let wait_ns = frame_ns.saturating_sub(rem_ns).max(1);
+        Duration::from_nanos(u64::try_from(wait_ns).unwrap_or(66_666_667))
+    }
+
+    fn current_phase(cx: &mut App) -> f32 {
+        let now = cx.background_executor().now();
+        if let Some(clock) = cx.try_global::<Self>() {
+            clock.phase(now)
+        } else {
+            cx.set_global(Self {
+                epoch: now,
+                windows: HashMap::new(),
+            });
+            0.0
+        }
+    }
+
+    fn register(view: &Entity<CometSpinnerView>, window: &mut gpui::Window, cx: &mut App) -> f32 {
+        let now = cx.background_executor().now();
+        if !cx.has_global::<Self>() {
+            cx.set_global(Self {
+                epoch: now,
+                windows: HashMap::new(),
+            });
+        }
+        let window_id = window.window_handle().window_id();
+        let weak = view.downgrade();
+        let (phase, start_ticker) = cx.update_global::<Self, _>(|clock, _| {
+            let phase = clock.phase(now);
+            let ticker = clock.windows.entry(window_id).or_default();
+            if let Some((_, seen)) = ticker
+                .entries
+                .iter_mut()
+                .find(|(existing, _)| existing.entity_id() == weak.entity_id())
+            {
+                *seen = true;
+            } else {
+                ticker.entries.push((weak, true));
+            }
+            let start = !ticker.running;
+            if start {
+                ticker.running = true;
+            }
+            (phase, start)
+        });
+
+        if start_ticker {
+            window
+                .spawn(cx, async move |cx| {
+                    loop {
+                        let Ok(delay) = cx.update(|_, cx| {
+                            cx.try_global::<Self>().map_or(SPIN_FRAME, |clock| {
+                                clock.delay_to_next_frame(cx.background_executor().now())
+                            })
+                        }) else {
+                            break;
+                        };
+                        cx.background_executor().timer(delay).await;
+                        let keep_running = cx.update(|window, cx| {
+                            let active = window.is_window_active() && !cx.reduce_motion();
+                            let mut to_notify = Vec::new();
+                            let mut still_running = false;
+                            if cx.has_global::<Self>() {
+                                cx.update_global::<Self, _>(|clock, _| {
+                                    if let Some(ticker) = clock.windows.get_mut(&window_id) {
+                                        if active {
+                                            ticker.entries.retain_mut(|(entry, seen)| {
+                                                if !*seen {
+                                                    return false;
+                                                }
+                                                if let Some(entity) = entry.upgrade() {
+                                                    *seen = false;
+                                                    to_notify.push(entity);
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            });
+                                            still_running = !to_notify.is_empty();
+                                        } else {
+                                            ticker.entries.clear();
+                                            still_running = false;
+                                        }
+                                        ticker.running = still_running;
+                                        if !still_running {
+                                            clock.windows.remove(&window_id);
+                                        }
+                                    }
+                                });
+                            }
+                            for entity in to_notify {
+                                cx.notify(entity.entity_id());
+                            }
+                            still_running
+                        });
+                        if !matches!(keep_running, Ok(true)) {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+        }
+        phase
+    }
+}
+
+/// 공용 15fps 위상 시계(`SpinnerClock`)의 `cx.notify()` 대상을 부모 뷰(`Shell`·`Sidebar` 등)에서
 /// 분리하는 전용 경량 뷰. `cx.notify()`가 이 엔티티에만 전달되어 `Shell::chrome_sync` 같은 부모 observer를 깨우지 않는다.
 struct CometSpinnerView {
     size_px: f32,
@@ -238,18 +389,22 @@ struct CometSpinnerView {
 }
 
 impl CometSpinnerView {
-    fn render_ring(size_px: f32, color: Hsla, window: &gpui::Window, cx: &App) -> AnyElement {
+    fn render_ring(
+        size_px: f32,
+        color: Hsla,
+        entity: Option<&Entity<Self>>,
+        window: &mut gpui::Window,
+        cx: &mut App,
+    ) -> AnyElement {
         if cx.reduce_motion() {
             icon(RING_FULL_SVG, size_px, color).into_any_element()
         } else if window.is_window_active() {
+            let delta = match entity {
+                Some(view) => SpinnerClock::register(view, window, cx),
+                None => SpinnerClock::current_phase(cx),
+            };
             icon(RING_SVG, size_px, color)
-                .with_animation(
-                    "agent-spinner",
-                    Animation::new(SPIN_DURATION)
-                        .repeat_synced()
-                        .with_max_fps(SPIN_FPS),
-                    |icon, delta| icon.transform(Transformation::rotate(percentage(delta))),
-                )
+                .transform(Transformation::rotate(percentage(delta)))
                 .into_any_element()
         } else {
             icon(RING_SVG, size_px, color).into_any_element()
@@ -263,7 +418,8 @@ impl gpui::Render for CometSpinnerView {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> impl gpui::IntoElement {
-        Self::render_ring(self.size_px, self.color, window, cx)
+        let entity = cx.entity();
+        Self::render_ring(self.size_px, self.color, Some(&entity), window, cx)
     }
 }
 
@@ -332,7 +488,7 @@ impl gpui::Element for ActiveCometSpinner {
             );
             view.into_any_element()
         } else {
-            CometSpinnerView::render_ring(size_px, color, window, cx)
+            CometSpinnerView::render_ring(size_px, color, None, window, cx)
         };
         let layout_id = child.request_layout(window, cx);
         (layout_id, child)
@@ -926,17 +1082,18 @@ mod tests {
             "unfocused window must not schedule spinner frames"
         );
 
-        // 2) 창 활성화: 즉시 30fps 회전 재개.
+        // 2) 창 활성화: 공용 15fps 위상 시계로 회전 재개.
         vcx.update(|window, _| window.activate_window());
         vcx.run_until_parked();
         let active_before = view.read_with(vcx, |v, _| v.renders);
         for _ in 0..12 {
-            vcx.executor().advance_clock(Duration::from_millis(50));
+            vcx.executor().advance_clock(Duration::from_millis(70));
             vcx.run_until_parked();
         }
+        let active_delta = view.read_with(vcx, |v, _| v.renders) - active_before;
         assert!(
-            view.read_with(vcx, |v, _| v.renders) >= active_before + 10,
-            "active window must resume smooth 30fps ticking"
+            active_delta >= 10,
+            "active window must resume 15fps ticking (got {active_delta})"
         );
 
         // 3) 다른 창으로 포커스 이탈: 최대 1회 잔여 틱 이후 완전 0fps 정지.
@@ -1063,12 +1220,13 @@ mod tests {
         ext_notifications.set(0);
         let renders_before = view.read_with(vcx, |v, _| v.renders);
         for _ in 0..12 {
-            vcx.executor().advance_clock(Duration::from_millis(50));
+            vcx.executor().advance_clock(Duration::from_millis(70));
             vcx.run_until_parked();
         }
+        let renders_delta = view.read_with(vcx, |v, _| v.renders) - renders_before;
         assert!(
-            view.read_with(vcx, |v, _| v.renders) >= renders_before + 10,
-            "active spinners must continue ticking at 30fps"
+            (10..=14).contains(&renders_delta),
+            "multiple active spinners must coalesce onto shared 15fps clock (got {renders_delta} draws in 840ms)"
         );
         assert_eq!(
             self_notifications.get(),
@@ -1079,6 +1237,60 @@ mod tests {
             ext_notifications.get(),
             0,
             "advancing spinner frames must not fire cx.observe on parent view"
+        );
+    }
+
+    #[gpui::test]
+    fn phase_staggered_spinners_coalesce_to_single_clock_rate(cx: &mut gpui::TestAppContext) {
+        struct StaggeredHost {
+            count: usize,
+            renders: usize,
+        }
+        impl gpui::Render for StaggeredHost {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                self.renders += 1;
+                div().size(px(120.)).children((0..self.count).map(|i| {
+                    div()
+                        .id(SharedString::from(format!("stagger-spinner-{i}")))
+                        .child(working_spinner(14., palette(cx).warning))
+                }))
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let (view, vcx) = cx.add_window_view(|_, _| StaggeredHost {
+            count: 1,
+            renders: 0,
+        });
+        vcx.update(|window, _| window.activate_window());
+        vcx.run_until_parked();
+
+        // Mount additional spinners at staggered 15ms offsets; all must share the single 15fps clock.
+        for next_count in 2..=5 {
+            vcx.executor().advance_clock(Duration::from_millis(15));
+            vcx.update(|_, cx| {
+                view.update(cx, |h, cx| {
+                    h.count = next_count;
+                    cx.notify();
+                });
+            });
+            vcx.run_until_parked();
+        }
+
+        let renders_before = view.read_with(vcx, |h, _| h.renders);
+        // Advance 1 full second in fine 10ms steps: uncoalesced spinners would draw 60-120x.
+        for _ in 0..100 {
+            vcx.executor().advance_clock(Duration::from_millis(10));
+            vcx.run_until_parked();
+        }
+        let draws_per_sec = view.read_with(vcx, |h, _| h.renders) - renders_before;
+        assert!(
+            (13..=16).contains(&draws_per_sec),
+            "5 phase-staggered spinners must coalesce to ~15 draws/sec, got {draws_per_sec}"
         );
     }
 

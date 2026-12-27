@@ -211,45 +211,81 @@ pub(super) fn chat_title(bot: &SidebarBot, s: &BotSessionSummary) -> SharedStrin
 }
 
 const CANONICAL_PATH_CACHE_MAX: usize = 512;
-const CANONICAL_PATH_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
 
-type CanonicalPathEntry = (std::time::Instant, Option<std::sync::Arc<std::path::Path>>);
-type CanonicalPathMap = std::collections::HashMap<std::path::PathBuf, CanonicalPathEntry>;
+type CanonicalPathMap =
+    std::collections::HashMap<std::path::PathBuf, std::sync::Arc<std::path::Path>>;
 
-fn cached_canonical_path(path: &std::path::Path) -> Option<std::sync::Arc<std::path::Path>> {
-    thread_local! {
-        static CACHE: std::cell::RefCell<CanonicalPathMap> =
-            std::cell::RefCell::new(std::collections::HashMap::new());
-    }
-    let now = std::time::Instant::now();
-    CACHE.with(|cell| {
-        if let Some((at, cached)) = cell.borrow().get(path)
-            && now.saturating_duration_since(*at) < CANONICAL_PATH_CACHE_TTL
-        {
-            return cached.clone();
-        }
-        let resolved = std::fs::canonicalize(path)
-            .ok()
-            .map(std::sync::Arc::<std::path::Path>::from);
+thread_local! {
+    /// Pre-canonicalized bot folder paths populated off the render path (on bot load/refresh),
+    /// so `same_bot_folder` and `path_within_bot_folder` NEVER invoke synchronous `std::fs::canonicalize`
+    /// during `Shell::render`.
+    static PRECANONICALIZED_PATHS: std::cell::RefCell<CanonicalPathMap> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Resolves canonical paths on a background thread for insertion into [`register_canonical_paths`].
+pub(super) fn pre_canonicalize_paths(
+    paths: Vec<std::path::PathBuf>,
+) -> Vec<(std::path::PathBuf, std::sync::Arc<std::path::Path>)> {
+    paths
+        .into_iter()
+        .filter_map(|path| {
+            std::fs::canonicalize(&path)
+                .ok()
+                .map(|canon| (path, std::sync::Arc::<std::path::Path>::from(canon)))
+        })
+        .collect()
+}
+
+/// Inserts pre-resolved canonical paths into the render-side lookup map (zero disk I/O).
+pub(super) fn register_canonical_paths(
+    pairs: impl IntoIterator<Item = (std::path::PathBuf, std::sync::Arc<std::path::Path>)>,
+) {
+    PRECANONICALIZED_PATHS.with(|cell| {
         let mut map = cell.borrow_mut();
-        if map.len() >= CANONICAL_PATH_CACHE_MAX && !map.contains_key(path) {
-            map.retain(|_, (at, _)| now.saturating_duration_since(*at) < CANONICAL_PATH_CACHE_TTL);
-            if map.len() >= CANONICAL_PATH_CACHE_MAX {
+        for (raw, canon) in pairs {
+            if map.len() >= CANONICAL_PATH_CACHE_MAX && !map.contains_key(&raw) {
                 map.clear();
             }
+            map.insert(raw, canon);
         }
-        map.insert(path.to_path_buf(), (now, resolved.clone()));
-        resolved
-    })
+    });
+}
+
+fn lookup_cached_canonical(path: &std::path::Path) -> Option<std::sync::Arc<std::path::Path>> {
+    PRECANONICALIZED_PATHS.with(|cell| cell.borrow().get(path).cloned())
+}
+
+/// Pure lexical normalization for macOS `/private/{tmp,var,etc}` symlink prefixes (zero disk I/O).
+fn strip_macos_private_prefix(path: &std::path::Path) -> Option<&std::path::Path> {
+    let rel = path
+        .strip_prefix("/private")
+        .or_else(|_| path.strip_prefix("/"))
+        .ok()?;
+    (rel.starts_with("tmp") || rel.starts_with("var") || rel.starts_with("etc")).then_some(rel)
 }
 
 fn same_bot_folder(bot_dir: &std::path::Path, candidate: &std::path::Path) -> bool {
     if krill_proto::path::equivalent(bot_dir, candidate) {
         return true;
     }
+    if let (Some(a), Some(b)) = (
+        strip_macos_private_prefix(bot_dir),
+        strip_macos_private_prefix(candidate),
+    ) && krill_proto::path::equivalent(a, b)
+    {
+        return true;
+    }
+    let a = lookup_cached_canonical(bot_dir);
+    let b = lookup_cached_canonical(candidate);
+    let a_ref = a.as_deref().unwrap_or(bot_dir);
+    let b_ref = b.as_deref().unwrap_or(candidate);
+    if (a.is_some() || b.is_some()) && krill_proto::path::equivalent(a_ref, b_ref) {
+        return true;
+    }
     matches!(
-        (cached_canonical_path(bot_dir), cached_canonical_path(candidate)),
-        (Some(a), Some(b)) if krill_proto::path::equivalent(&a, &b)
+        (strip_macos_private_prefix(a_ref), strip_macos_private_prefix(b_ref)),
+        (Some(ra), Some(rb)) if krill_proto::path::equivalent(ra, rb)
     )
 }
 
@@ -257,9 +293,23 @@ fn path_within_bot_folder(file: &std::path::Path, bot_dir: &std::path::Path) -> 
     if file.starts_with(bot_dir) {
         return true;
     }
+    if let (Some(rf), Some(rb)) = (
+        strip_macos_private_prefix(file),
+        strip_macos_private_prefix(bot_dir),
+    ) && rf.starts_with(rb)
+    {
+        return true;
+    }
+    let f = lookup_cached_canonical(file);
+    let b = lookup_cached_canonical(bot_dir);
+    let f_ref = f.as_deref().unwrap_or(file);
+    let b_ref = b.as_deref().unwrap_or(bot_dir);
+    if (f.is_some() || b.is_some()) && f_ref.starts_with(b_ref) {
+        return true;
+    }
     matches!(
-        (cached_canonical_path(file), cached_canonical_path(bot_dir)),
-        (Some(f), Some(b)) if f.starts_with(&b)
+        (strip_macos_private_prefix(f_ref), strip_macos_private_prefix(b_ref)),
+        (Some(rf), Some(rb)) if rf.starts_with(rb)
     )
 }
 
@@ -2444,11 +2494,13 @@ impl Shell {
     ) {
         let Some(rpc) = self.bot_rpc_on(host) else {
             // DESK-11: Stop / Run again / Take over with the daemon away say so.
-            self.notice = Some(text::DAEMON_UNAVAILABLE.get().to_owned());
+            self.set_error_notice(text::DAEMON_UNAVAILABLE.get());
             cx.notify();
             return;
         };
         let host_owned = host.clone();
+        let launch_tab = self.layout.active();
+        let launch_pane = self.layout.focused();
         let rollback_deleted = match &request {
             BotRpcRequest::StopBotSession { session_id, .. } => Some(*session_id),
             _ => None,
@@ -2480,9 +2532,18 @@ impl Shell {
                                 cx,
                             );
                         } else {
-                            this.open_bot_session_on(&host_owned, &bot_id, new_sid, cx);
+                            let same_context = !this.has_blocking_overlay()
+                                && this.dashboard.is_none()
+                                && this.layout.active() == launch_tab
+                                && this.layout.focused() == launch_pane;
+                            if same_context {
+                                this.open_bot_session_on(&host_owned, &bot_id, new_sid, cx);
+                            }
                         }
-                        this.notice = Some(text::CHAT_SESSION_RESTARTED.get().to_owned());
+                        this.set_notice_with_severity(
+                            text::CHAT_SESSION_RESTARTED.get(),
+                            super::notifications::NoticeSeverity::Info,
+                        );
                     }
                     Ok(_) => {}
                     Err(err) => {
@@ -2492,7 +2553,7 @@ impl Shell {
                                 .deleted_chats
                                 .remove(&(host_owned.clone(), sid));
                         }
-                        this.notice = Some(err);
+                        this.set_error_notice(err);
                     }
                 }
                 cx.notify();

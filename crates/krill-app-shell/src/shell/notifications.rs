@@ -45,9 +45,48 @@ impl Kind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum NoticeSeverity {
+    Info,
+    #[default]
+    Warning,
+    Error,
+}
+
+/// Infers severity for legacy direct `self.notice = Some(...)` writes so error messages
+/// automatically render with `NotificationType::Error` instead of ambiguous warning styling.
+pub(super) fn classify_notice_severity(message: &str) -> NoticeSeverity {
+    use krill_app_core::i18n;
+    let lower = message.to_ascii_lowercase();
+    let failed_ko = i18n::catalog::automations::LAST_RUN_FAILED.in_language(i18n::Language::Ko);
+    let error_ko = i18n::catalog::settings::SSH_STATUS_ERROR.in_language(i18n::Language::Ko);
+    let failed_active = i18n::catalog::automations::LAST_RUN_FAILED.get();
+    let error_active = i18n::catalog::settings::SSH_STATUS_ERROR.get();
+    if lower.contains("failed")
+        || lower.contains("error")
+        || lower.contains("cannot ")
+        || lower.contains("unable to")
+        || lower.contains("denied")
+        || lower.contains("unavailable")
+        || message.contains(failed_ko)
+        || message.contains(error_ko)
+        || (!failed_active.is_empty() && message.contains(failed_active))
+        || (!error_active.is_empty() && message.contains(error_active))
+    {
+        NoticeSeverity::Error
+    } else {
+        NoticeSeverity::Warning
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 enum Value {
     Text(String),
+    Notice {
+        seq: u64,
+        severity: NoticeSeverity,
+        message: String,
+    },
     Fix(FixNeed),
     Paste(krill_app_core::security::PendingPaste),
     AccountInput {
@@ -82,6 +121,21 @@ impl Shell {
                 sb.poll_error_notice().map(str::to_owned),
             )
         };
+        if let Some(message) = self.notice.clone() {
+            let severity = if self.notice_seq == 0 {
+                classify_notice_severity(&message)
+            } else {
+                self.notice_severity
+            };
+            current.push((
+                Kind::Notice,
+                Value::Notice {
+                    seq: self.notice_seq,
+                    severity,
+                    message,
+                },
+            ));
+        }
         for (kind, message) in [
             (
                 Kind::Link,
@@ -89,7 +143,6 @@ impl Shell {
                     .then(|| self.link.banner())
                     .flatten(),
             ),
-            (Kind::Notice, self.notice.clone()),
             (Kind::SidebarNotice, sb_notice),
             (Kind::SidebarPreferenceError, sb_pref_err),
             (Kind::SidebarPollError, sb_poll_err),
@@ -161,6 +214,53 @@ impl Shell {
             let closed_value = value.clone();
             let close_shell = shell.clone();
             let note = match &value {
+                Value::Notice {
+                    seq,
+                    severity,
+                    message,
+                } => {
+                    let message_text = krill_app_core::i18n::cached_notice(message);
+                    let note = match severity {
+                        NoticeSeverity::Error => {
+                            Notification::new().with_type(NotificationType::Error)
+                        }
+                        NoticeSeverity::Warning => {
+                            Notification::new().with_type(NotificationType::Warning)
+                        }
+                        NoticeSeverity::Info => {
+                            Notification::new().with_type(NotificationType::Info)
+                        }
+                    }
+                    .autohide(true);
+                    let marker = kind.key();
+                    let note = note.content(move |_, _, _| {
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .debug_selector({
+                                let marker = marker.clone();
+                                move || marker.to_string()
+                            })
+                            .child(message_text.clone())
+                            .into_any_element()
+                    });
+                    let click_shell = close_shell.clone();
+                    let click_seq = *seq;
+                    let click_msg = message.clone();
+                    note.on_click(move |_, _, cx| {
+                        click_shell
+                            .update(cx, |this, cx| {
+                                if this.notice_seq == click_seq
+                                    && this.notice.as_ref() == Some(&click_msg)
+                                {
+                                    this.clear_notice();
+                                    cx.notify();
+                                }
+                            })
+                            .ok();
+                    })
+                }
                 Value::Text(message) => {
                     let message = krill_app_core::i18n::cached_notice(message);
                     let note = match kind {
@@ -215,11 +315,6 @@ impl Shell {
                             click_shell
                                 .update(cx, |this, cx| {
                                     match (&click_kind, &click_value) {
-                                        (Kind::Notice, Value::Text(message))
-                                            if this.notice.as_ref() == Some(message) =>
-                                        {
-                                            this.notice = None;
-                                        }
                                         (Kind::SidebarNotice, Value::Text(message)) => {
                                             this.sidebar.update(cx, |sb, cx| {
                                                 if sb.notice() == Some(message.as_str()) {
@@ -319,10 +414,16 @@ impl Shell {
                 close_shell
                     .update(cx, |this, cx| {
                         match (&closed_kind, &closed_value) {
-                            (Kind::Notice, Value::Text(message))
-                                if this.notice.as_ref() == Some(message) =>
+                            (
+                                Kind::Notice,
+                                Value::Notice {
+                                    seq,
+                                    message,
+                                    ..
+                                },
+                            ) if this.notice_seq == *seq && this.notice.as_ref() == Some(message) =>
                             {
-                                this.notice = None;
+                                this.clear_notice();
                             }
                             (Kind::SidebarNotice, Value::Text(message)) => {
                                 this.sidebar.update(cx, |sb, cx| {
@@ -466,5 +567,51 @@ impl Shell {
                 .child(list.clone())
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(all(test, unix))]
+mod seq_tests {
+    use super::*;
+    use crate::shell::tests::{open, state_path};
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn repeated_identical_error_notice_retriggers_via_notice_seq(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (view, cx) = open(cx, state_path("toast-notice-seq-repeat"));
+
+        assert_eq!(
+            classify_notice_severity("Action failed: connection refused"),
+            NoticeSeverity::Error
+        );
+        assert_eq!(
+            classify_notice_severity("세션 재시작됨"),
+            NoticeSeverity::Warning
+        );
+
+        view.update(cx, |s, cx| {
+            s.set_error_notice("RPC failed: daemon busy");
+            assert_eq!(s.notice_seq, 1);
+            assert_eq!(s.notice_severity, NoticeSeverity::Error);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let first_id = view.read_with(cx, |s, _| s.notifications.notes[&Kind::Notice].entity_id());
+
+        // Repeating the exact same error text increments notice_seq and mounts a fresh toast.
+        view.update(cx, |s, cx| {
+            s.set_error_notice("RPC failed: daemon busy");
+            assert_eq!(s.notice_seq, 2);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let second_id = view.read_with(cx, |s, _| s.notifications.notes[&Kind::Notice].entity_id());
+        assert_ne!(
+            first_id, second_id,
+            "identical repeated error must re-trigger toast via monotonic notice_seq"
+        );
     }
 }

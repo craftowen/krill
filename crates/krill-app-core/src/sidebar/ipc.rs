@@ -26,6 +26,9 @@ use super::{
 /// 한 번의 `GitWatch` 파이프라인 배치에 실을 최대 활성 감시 수.
 /// 워크트리가 이를 넘으면 활성 세션 워크트리를 우선하고 나머지를 라운드로빈 페이징한다.
 const MAX_WATCHES: usize = 16;
+/// `MAX_WATCHES`를 넘는 워크트리 목록에서 `page_cursor`를 다음 페이지로 넘기기 전 최소 유지 시간.
+/// 500ms 폴링마다 페이지를 돌리면 `krilld`의 `FSEvents` + `git-watch-stat` 스레드가 초당 2회 생성·파괴된다.
+const PAGE_ROTATE_DWELL: Duration = Duration::from_secs(45);
 /// 단일 느린 워크트리가 타임아웃·실패했을 때 재시도 전까지 건너뛰는 백오프.
 const SLOW_WATCH_BACKOFF: Duration = Duration::from_secs(10);
 /// `Unchanged { pending: true }`가 이 시간 이상 이어지면 `RepoLoadState::Loading`으로 표시한다.
@@ -53,6 +56,8 @@ pub(super) struct WatchCache {
     active_watches: BTreeSet<PathBuf>,
     /// `MAX_WATCHES`를 초과한 워크트리 목록을 라운드로빈으로 순회하는 커서.
     page_cursor: usize,
+    /// 현재 페이지에 머무르기 시작한 시각. [`PAGE_ROTATE_DWELL`]이 지나기 전에는 커서를 옮기지 않는다.
+    last_page_advance: Option<Instant>,
 }
 
 struct PartialBatchOutcome {
@@ -67,17 +72,21 @@ struct WatchPlan {
 }
 
 impl WatchCache {
-    fn matches_trees(&self, trees: &BTreeMap<PathBuf, Vec<PathBuf>>) -> bool {
+    fn matches_trees(&self, trees: &BTreeMap<PathBuf, Vec<PathBuf>>, now: Instant) -> bool {
         let mut unique = BTreeSet::new();
         for tree in trees.values().flatten() {
             unique.insert(tree);
         }
+        let same_set = unique.len() == self.entries.len()
+            && unique.iter().all(|tree| self.entries.contains_key(*tree));
         if unique.len() > MAX_WATCHES {
-            // More worktrees than one batch window: let rotation advance on the next poll.
-            return false;
+            // Keep remote cooldown intact while the current page is still within its dwell window.
+            return same_set
+                && self
+                    .last_page_advance
+                    .is_some_and(|since| now.saturating_duration_since(since) < PAGE_ROTATE_DWELL);
         }
-        unique.len() == self.entries.len()
-            && unique.iter().all(|tree| self.entries.contains_key(*tree))
+        same_set
     }
 
     fn cached_dirty(&self) -> BTreeMap<PathBuf, usize> {
@@ -166,14 +175,27 @@ impl WatchCache {
         if rest_slots > 0 && !eligible_rest.is_empty() {
             if eligible_rest.len() <= rest_slots {
                 selected.extend(eligible_rest);
+                self.last_page_advance = None;
             } else {
+                match self.last_page_advance {
+                    None => {
+                        self.last_page_advance = Some(now);
+                    }
+                    Some(since) if now.saturating_duration_since(since) >= PAGE_ROTATE_DWELL => {
+                        self.page_cursor = (self.page_cursor % eligible_rest.len() + rest_slots)
+                            % eligible_rest.len();
+                        self.last_page_advance = Some(now);
+                    }
+                    Some(_) => {}
+                }
                 let start = self.page_cursor % eligible_rest.len();
                 for offset in 0..rest_slots {
                     let idx = (start + offset) % eligible_rest.len();
                     selected.push(eligible_rest[idx].clone());
                 }
-                self.page_cursor = (start + rest_slots) % eligible_rest.len();
             }
+        } else {
+            self.last_page_advance = None;
         }
 
         // 데몬 활성 슬롯 상한을 넘지 않게 회전 아웃된 유휴 감시만 정리한다(캐시된 dirty는 그대로 보존).
@@ -362,6 +384,7 @@ impl WatchCache {
         let prev = std::mem::take(&mut self.entries);
         self.repo_states.clear();
         self.active_watches.clear();
+        self.last_page_advance = None;
         for tree in prev.into_keys() {
             call(GitWatchRequest {
                 repo: tree.as_os_str().as_bytes().to_vec(),
@@ -380,6 +403,7 @@ impl WatchCache {
         let prev = std::mem::take(&mut self.entries);
         self.repo_states.clear();
         self.active_watches.clear();
+        self.last_page_advance = None;
         if prev.is_empty() {
             return Ok(());
         }
@@ -1067,6 +1091,7 @@ impl Shared {
             }
             return Ok(BTreeMap::new());
         }
+        let now = Instant::now();
         let is_local = self.target.allow_local_launch();
         if !is_local {
             let cooldown_hit = self
@@ -1075,13 +1100,12 @@ impl Shared {
                 .ok()
                 .and_then(|guard| *guard)
                 .is_some_and(|at| at.elapsed() < REMOTE_GIT_WATCH_INTERVAL)
-                && cache.matches_trees(trees);
+                && cache.matches_trees(trees, now);
             if skip_remote_poll || cooldown_hit {
                 return Ok(cache.cached_dirty());
             }
         }
 
-        let now = Instant::now();
         let deadline = now + batch_timeout;
         let plan = cache.plan_poll(trees, priority, now);
 
@@ -3379,9 +3403,11 @@ mod tests {
         let priority = BTreeSet::from([all_paths[19].clone()]);
         let mut cache = WatchCache::default();
 
-        let run_round = |cache: &mut WatchCache| -> BTreeMap<PathBuf, usize> {
-            let now = Instant::now();
+        let run_round = |cache: &mut WatchCache,
+                         now: Instant|
+         -> (Vec<PathBuf>, Vec<PathBuf>, BTreeMap<PathBuf, usize>) {
             let plan = cache.plan_poll(&trees, &priority, now);
+            let removed = plan.removed.clone();
             let polled: Vec<PathBuf> = plan.healthy.into_iter().chain(plan.probation).collect();
             let reqs = cache.build_requests(&plan.removed, &polled);
             let mut replies = Vec::with_capacity(reqs.len());
@@ -3414,10 +3440,12 @@ mod tests {
                 now,
             );
             cache.recompute_repo_states(&trees);
-            cache.cached_dirty()
+            (removed, polled, cache.cached_dirty())
         };
 
-        let first = run_round(&mut cache);
+        let t0 = Instant::now();
+        let (removed1, polled1, first) = run_round(&mut cache, t0);
+        assert!(removed1.is_empty());
         assert_eq!(first.len(), MAX_WATCHES);
         assert_eq!(
             first.get(&all_paths[19]),
@@ -3430,12 +3458,30 @@ mod tests {
             "worktree at index 9 must not be dropped by old MAX_WATCHES=8 cap"
         );
 
-        let second = run_round(&mut cache);
+        // Rapid 500ms polls inside PAGE_ROTATE_DWELL must keep page_cursor pinned with zero evictions.
+        for step in [
+            Duration::from_millis(500),
+            Duration::from_secs(10),
+            PAGE_ROTATE_DWELL.saturating_sub(Duration::from_secs(1)),
+        ] {
+            let (removed_dwell, polled_dwell, _) = run_round(&mut cache, t0 + step);
+            assert!(
+                removed_dwell.is_empty(),
+                "500ms/dwell polls must not evict watches before PAGE_ROTATE_DWELL ({step:?})"
+            );
+            assert_eq!(
+                polled_dwell, polled1,
+                "page_cursor must stay pinned during dwell ({step:?})"
+            );
+        }
+
+        // Once PAGE_ROTATE_DWELL elapses, rotation advances cleanly to cover remaining worktrees.
+        let (_, _, second) = run_round(&mut cache, t0 + PAGE_ROTATE_DWELL);
         for wt in &all_paths {
             assert_eq!(
                 second.get(wt),
                 Some(&1),
-                "paging must cover every worktree ({}) without silent drop",
+                "paging must cover every worktree ({}) after dwell without silent drop",
                 wt.display()
             );
         }

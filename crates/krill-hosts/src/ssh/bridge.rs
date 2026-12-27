@@ -20,10 +20,10 @@ use std::process::ExitCode;
 #[cfg(unix)]
 use std::process::{Child, Command, Stdio};
 #[cfg(unix)]
-use std::sync::Arc;
-#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+#[cfg(unix)]
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 #[cfg(unix)]
 use std::thread::JoinHandle;
@@ -54,6 +54,11 @@ const POLL: Duration = Duration::from_millis(50);
 const READ_POLL: Duration = Duration::from_millis(250);
 #[cfg(unix)]
 const MAX_CONNECTIONS: usize = 128;
+/// `ControlMaster` 하나당 동시에 띄울 최대 `krill __bridge` 중계 세션 수.
+/// `OpenSSH` 기본 `MaxSessions=10`(keepalive 포함) 아래로 제한해 사이드바·봇·히스토리 버스트가
+/// 서로 채널 할당에 밀려 EOF를 내지 않고 짧게 대기 뒤 순차 통과하게 한다.
+#[cfg(unix)]
+const MAX_CONCURRENT_RELAYS: usize = 6;
 /// ssh가 `ControlPath` 뒤에 붙이는 임시 접미사(`.XXXXXXXXXXXXXXXX`) 길이.
 #[cfg(unix)]
 const CONTROL_SUFFIX: usize = 17;
@@ -209,11 +214,69 @@ fn classify(stdout: &str, stderr: &str, code: Option<i32>) -> io::Result<Option<
     Ok(None)
 }
 
+/// `ControlMaster`당 동시 `krill __bridge` 중계 프로세스 수를 상한 이내로 직렬화/제한하는 세마포어.
+#[cfg(unix)]
+#[derive(Debug)]
+struct RelayLimiter {
+    active: Mutex<usize>,
+    cv: Condvar,
+    limit: usize,
+}
+
+#[cfg(unix)]
+struct RelayPermit {
+    limiter: Arc<RelayLimiter>,
+}
+
+#[cfg(unix)]
+impl Drop for RelayPermit {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.limiter.active.lock() {
+            *active = active.saturating_sub(1);
+            self.limiter.cv.notify_one();
+        }
+    }
+}
+
+#[cfg(unix)]
+impl RelayLimiter {
+    fn new(limit: usize) -> Self {
+        Self {
+            active: Mutex::new(0),
+            cv: Condvar::new(),
+            limit: limit.max(1),
+        }
+    }
+
+    fn acquire(self: &Arc<Self>, stopped: &AtomicBool) -> Option<RelayPermit> {
+        let mut active = self.active.lock().ok()?;
+        while *active >= self.limit {
+            if stopped.load(Ordering::Acquire) {
+                return None;
+            }
+            let (guard, _) = self.cv.wait_timeout(active, POLL).ok()?;
+            active = guard;
+        }
+        if stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        *active += 1;
+        Some(RelayPermit {
+            limiter: Arc::clone(self),
+        })
+    }
+
+    fn notify_all(&self) {
+        self.cv.notify_all();
+    }
+}
+
 /// 원격 중계 터널의 로컬 쪽: keepalive ssh(ControlMaster)와 연결별 중계 ssh를 잇는 accept 스레드.
 #[cfg(unix)]
 #[derive(Debug)]
 pub(crate) struct Relay {
     stopped: Arc<AtomicBool>,
+    limiter: Arc<RelayLimiter>,
     worker: Option<JoinHandle<()>>,
     /// keepalive `krill __bridge --probe`가 보고한 원격 `std::env::consts::OS`(`windows` 등, 모르면 빈 문자열).
     os: String,
@@ -335,17 +398,29 @@ impl Relay {
         };
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&stopped);
+        let limiter = Arc::new(RelayLimiter::new(MAX_CONCURRENT_RELAYS));
+        let accept_limiter = Arc::clone(&limiter);
         let opts = opts.clone();
         let program = ssh_bin.to_owned();
         let accept_control = control.map(std::path::Path::to_path_buf);
         let worker = thread::Builder::new()
             .name("bridge-accept".into())
-            .spawn(move || accept(&listener, &opts, accept_control.as_deref(), &program, &stop));
+            .spawn(move || {
+                accept(
+                    &listener,
+                    &opts,
+                    accept_control.as_deref(),
+                    &program,
+                    &stop,
+                    &accept_limiter,
+                );
+            });
         match worker {
             Ok(worker) => Ok((
                 child,
                 Self {
                     stopped,
+                    limiter,
                     worker: Some(worker),
                     os,
                 },
@@ -364,6 +439,7 @@ impl Relay {
 
     pub(crate) fn signal_stop(&self) {
         self.stopped.store(true, Ordering::Release);
+        self.limiter.notify_all();
     }
 
     pub(crate) fn is_alive(&self) -> bool {
@@ -376,6 +452,7 @@ impl Relay {
 impl Drop for Relay {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Release);
+        self.limiter.notify_all();
         if let Some(worker) = self.worker.take() {
             worker.join().ok();
         }
@@ -456,6 +533,7 @@ fn accept(
     control: Option<&std::path::Path>,
     program: &OsStr,
     stopped: &Arc<AtomicBool>,
+    limiter: &Arc<RelayLimiter>,
 ) {
     let mut workers = Vec::<JoinHandle<()>>::new();
     while !stopped.load(Ordering::Acquire) {
@@ -466,10 +544,14 @@ fn accept(
                 let control = control.map(std::path::Path::to_path_buf);
                 let program = program.to_owned();
                 let stopped = Arc::clone(stopped);
+                let limiter = Arc::clone(limiter);
                 if let Ok(worker) =
                     thread::Builder::new()
                         .name("bridge-forward".into())
                         .spawn(move || {
+                            let Some(_permit) = limiter.acquire(&stopped) else {
+                                return;
+                            };
                             forward(&socket, &opts, control.as_deref(), &program, &stopped).ok();
                         })
                 {
@@ -483,6 +565,7 @@ fn accept(
         }
     }
     stopped.store(true, Ordering::Release);
+    limiter.notify_all();
     for worker in workers {
         worker.join().ok();
     }
@@ -700,3 +783,53 @@ fn forward(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod concurrency_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn relay_limiter_caps_concurrent_relays_and_unblocks_on_drop_and_stop() {
+        let limiter = Arc::new(RelayLimiter::new(MAX_CONCURRENT_RELAYS));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for _ in 0..(MAX_CONCURRENT_RELAYS * 2) {
+            let l = Arc::clone(&limiter);
+            let s = Arc::clone(&stopped);
+            let a = Arc::clone(&active);
+            let m = Arc::clone(&max_seen);
+            handles.push(thread::spawn(move || {
+                let _permit = l.acquire(&s).expect("must acquire permit");
+                let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+                m.fetch_max(cur, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(20));
+                a.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(
+            max_seen.load(Ordering::SeqCst) <= MAX_CONCURRENT_RELAYS,
+            "concurrent relays must stay <= MAX_CONCURRENT_RELAYS ({MAX_CONCURRENT_RELAYS})"
+        );
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+
+        // Hold all permits, then stop -> blocked acquirer exits promptly with None.
+        let held: Vec<_> = (0..MAX_CONCURRENT_RELAYS)
+            .map(|_| limiter.acquire(&stopped).unwrap())
+            .collect();
+        let l_wait = Arc::clone(&limiter);
+        let s_wait = Arc::clone(&stopped);
+        let waiter = thread::spawn(move || l_wait.acquire(&s_wait).is_some());
+        thread::sleep(Duration::from_millis(20));
+        stopped.store(true, Ordering::Release);
+        limiter.notify_all();
+        assert!(!waiter.join().unwrap(), "stopped relay must unblock waiter");
+        drop(held);
+    }
+}

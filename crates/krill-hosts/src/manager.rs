@@ -29,6 +29,11 @@ const OFFLINE_BACKOFF: Duration = Duration::from_secs(60);
 /// 한 번에 내리면 느린 원격(Windows git 감시 등)마다 ssh를 새로 맺는다: 2026-12-03 tp-pc에서 한 시간에 약 775회.
 /// 정말 멈춘 터널은 이 횟수를 채우거나 ssh `ServerAlive`가 끊어 `reap_dead_tunnel`이 거둔다.
 const TIMEOUTS_BEFORE_TUNNEL_DROP: u32 = 5;
+/// 이미 연결됐거나 중계(`Bridge`)가 확인된 살아 있는 터널에서 단일 스트림 `EOF`/`BrokenPipe`가
+/// 짧은 창([`STREAM_EOF_WINDOW`]) 안에 이 횟수만큼 연속될 때만 공유 터널을 내린다.
+const STREAM_EOFS_BEFORE_TUNNEL_DROP: u32 = 2;
+/// 단일 스트림 EOF 연속 판정 시간 창. 창 밖의 산발적 1회 EOF는 공유 터널을 내리지 않는다.
+const STREAM_EOF_WINDOW: Duration = Duration::from_secs(10);
 /// SSH 인증 실패(잠긴 `ssh-agent`·키 미등록·암호 필요) 전용 느린 지수 백오프: 2분 → 5분 → 10분 상한.
 /// 원격 fail2ban/CrowdSec이 사용자 IP를 차단하지 않도록 빠른 네트워크 재시도와 분리한다.
 const AUTH_BACKOFF_SCHEDULE: [Duration; 3] = [
@@ -68,6 +73,42 @@ fn backoff_active_io_error(message: String) -> io::Error {
 fn is_backoff_active_error(err: &io::Error) -> bool {
     err.get_ref()
         .is_some_and(<dyn std::error::Error + Send + Sync>::is::<BackoffActiveError>)
+}
+
+/// 퇴역한 [`Tunnel`]의 `Drop`(ssh `wait` + 중계 스레드 조인)을 전용 백그라운드 스레드로 넘겨
+/// `statuses()`·`status()`·`reconnect_now()`·`disconnect_now()` 호출 스레드를 절대 막지 않는다.
+fn retire_tunnel(tunnel: Tunnel) {
+    static REAPER: std::sync::OnceLock<std::sync::mpsc::Sender<Tunnel>> =
+        std::sync::OnceLock::new();
+    let tx = REAPER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Tunnel>();
+        // If spawning the reaper thread fails, `rx` drops immediately and `tx.send` falls back
+        // to dropping the tunnel inline.
+        std::thread::Builder::new()
+            .name("krill-tunnel-reaper".into())
+            .spawn(move || {
+                while let Ok(tunnel) = rx.recv() {
+                    drop(tunnel);
+                }
+            })
+            .ok();
+        tx
+    });
+    if let Err(std::sync::mpsc::SendError(tunnel)) = tx.send(tunnel) {
+        drop(tunnel);
+    }
+}
+
+fn retire_opt_tunnel(tunnel: Option<Tunnel>) {
+    if let Some(tunnel) = tunnel {
+        retire_tunnel(tunnel);
+    }
+}
+
+fn retire_tunnels(tunnels: Vec<Tunnel>) {
+    for tunnel in tunnels {
+        retire_tunnel(tunnel);
+    }
 }
 
 /// 같은 접속 대상을 가리키는 관리자끼리 나누는 '꺼진 기기' 판정의 키.
@@ -194,6 +235,9 @@ struct RemoteSlot {
     failures: u32,
     /// 살아 있는 터널에서 잇달아 난 요청 시간 초과 수. 성공·터널 교체 때 0으로 돌아간다.
     timeouts: u32,
+    /// 살아 있는 터널에서 짧은 창 안에 잇달아 난 단일 스트림 `EOF`/`BrokenPipe` 수.
+    stream_eof_failures: u32,
+    last_stream_eof_at: Option<Instant>,
     auth_failures: u32,
     next_retry_at: Option<Instant>,
     last_error: Option<String>,
@@ -223,6 +267,8 @@ impl RemoteSlot {
             placeholder_socket,
             failures: 0,
             timeouts: 0,
+            stream_eof_failures: 0,
+            last_stream_eof_at: None,
             auth_failures: 0,
             next_retry_at: None,
             last_error: None,
@@ -362,6 +408,13 @@ impl HostManager {
         Self::default()
     }
 
+    /// `ensure_tunnel_socket`이 백오프 대기 중이라 돌려준 센티넬 `WouldBlock`인지 판별한다.
+    /// OS `SO_RCVTIMEO` 만료의 raw `WouldBlock`과 구분할 때 쓴다.
+    #[must_use]
+    pub fn is_backoff_active_error(err: &io::Error) -> bool {
+        is_backoff_active_error(err)
+    }
+
     /// 테스트·격리 환경에서 로컬 터널 소켓 디렉터리와 `ssh` 실행 파일을 주입해 생성한다.
     pub fn with_ssh_program(local_dir: PathBuf, ssh_bin: std::ffi::OsString) -> Self {
         Self {
@@ -473,6 +526,9 @@ impl HostManager {
                         retired_tunnels.push(tunnel);
                     }
                     slot.failures = 0;
+                    slot.timeouts = 0;
+                    slot.stream_eof_failures = 0;
+                    slot.last_stream_eof_at = None;
                     slot.auth_failures = 0;
                     slot.next_retry_at = None;
                     slot.agent_fingerprint = None;
@@ -487,7 +543,7 @@ impl HostManager {
                 }
             }
         }
-        drop(retired_tunnels);
+        retire_tunnels(retired_tunnels);
         drop(removed);
     }
 
@@ -518,7 +574,7 @@ impl HostManager {
                 Some((s.spec.clone(), s.status))
             })
             .collect();
-        drop(retired_tunnels);
+        retire_tunnels(retired_tunnels);
         if let Ok(external) = self.external.lock() {
             statuses.extend(external.values().map(|h| (h.spec.clone(), h.info.status)));
         }
@@ -547,7 +603,7 @@ impl HostManager {
             }
             (s.status, dead)
         };
-        drop(dead_tunnel);
+        retire_opt_tunnel(dead_tunnel);
         status
     }
 
@@ -597,6 +653,9 @@ impl HostManager {
             let old_tunnel = s.tunnel.take();
             s.next_retry_at = None;
             s.failures = 0;
+            s.timeouts = 0;
+            s.stream_eof_failures = 0;
+            s.last_stream_eof_at = None;
             s.auth_failures = 0;
             s.agent_fingerprint = None;
             s.last_agent_probe = None;
@@ -612,7 +671,7 @@ impl HostManager {
         if let Ok(mut auth) = AUTH_BACKOFF.lock() {
             auth.remove(&key);
         }
-        drop(old_tunnel);
+        retire_opt_tunnel(old_tunnel);
     }
 
     /// 사용자가 사이드바에서 '연결 해제'를 눌렀을 때 터널을 내리고 수동 끊김으로 고정한다.
@@ -635,11 +694,14 @@ impl HostManager {
             s.transport_epoch.fetch_add(1, Ordering::Release);
             let old_tunnel = s.tunnel.take();
             s.next_retry_at = None;
+            s.timeouts = 0;
+            s.stream_eof_failures = 0;
+            s.last_stream_eof_at = None;
             s.set_suspended(true);
             s.status = HostStatus::Disconnected;
             old_tunnel
         };
-        drop(old_tunnel);
+        retire_opt_tunnel(old_tunnel);
     }
 
     /// 지정한 [`HostId`]에 대한 전송 무관 [`HostTarget`]을 돌려준다.
@@ -825,7 +887,7 @@ impl HostManager {
 
         if let Some(dead) = s.reap_dead_tunnel() {
             drop(s);
-            drop(dead);
+            retire_tunnel(dead);
             s = slot
                 .lock()
                 .map_err(|_| io::Error::other("remote host slot poisoned"))?;
@@ -997,7 +1059,9 @@ impl HostManager {
             .map_err(|_| io::Error::other("remote host slot poisoned"))?;
         if s.generation != generation || !s.registration_active.load(Ordering::Acquire) {
             drop(s);
-            drop(started);
+            if let Ok((tunnel, _)) = started {
+                retire_tunnel(tunnel);
+            }
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionRefused,
                 "remote host settings changed while connecting",
@@ -1019,6 +1083,8 @@ impl HostManager {
                 s.linger = linger;
                 s.tunnel_starts = s.tunnel_starts.saturating_add(1);
                 s.timeouts = 0;
+                s.stream_eof_failures = 0;
+                s.last_stream_eof_at = None;
                 let result = Ok((
                     sock,
                     Arc::clone(&s.registration),
@@ -1026,7 +1092,7 @@ impl HostManager {
                     s.transport_epoch.load(Ordering::Acquire),
                 ));
                 drop(s);
-                drop(replaced);
+                retire_opt_tunnel(replaced);
                 result
             }
             Err(err) => {
@@ -1092,12 +1158,15 @@ impl HostManager {
             s.transport_epoch.fetch_add(1, Ordering::Release);
             let old_tunnel = s.tunnel.take();
             s.failures = s.failures.saturating_add(1);
+            s.timeouts = 0;
+            s.stream_eof_failures = 0;
+            s.last_stream_eof_at = None;
             let delay = Self::backoff_delay(s.failures);
             s.next_retry_at = Some(Instant::now() + delay);
             s.status = HostStatus::Disconnected;
             old_tunnel
         };
-        drop(old_tunnel);
+        retire_opt_tunnel(old_tunnel);
     }
 
     #[cfg(all(test, unix))]
@@ -1179,6 +1248,8 @@ impl HostManager {
             if ok {
                 s.failures = 0;
                 s.timeouts = 0;
+                s.stream_eof_failures = 0;
+                s.last_stream_eof_at = None;
                 s.auth_failures = 0;
                 s.agent_fingerprint = None;
                 s.last_agent_probe = None;
@@ -1217,7 +1288,38 @@ impl HostManager {
                     return;
                 }
             }
+            let stream_eof = err.is_some_and(|e| {
+                matches!(
+                    e.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
+                )
+            });
+            // 원격 중계(`RemoteEndpoint::Bridge`) 터널은 연결마다 ControlMaster 위에 별도
+            // `krill __bridge` 채널을 띄우므로 단일 스트림 EOF로 공유 터널 전체를 내리지 않는다.
+            // (POSIX `-L` 포워드는 원격 데몬 사망 시 즉시 EOF를 반환하므로 기존 즉시 재구축을 유지.)
+            let is_bridge_tunnel = s.tunnel.as_ref().is_some_and(|t| t.remote_os().is_some());
+            if stream_eof && is_bridge_tunnel && s.tunnel.as_mut().is_some_and(Tunnel::is_alive) {
+                let now = Instant::now();
+                let in_window = s
+                    .last_stream_eof_at
+                    .is_some_and(|prev| now.saturating_duration_since(prev) <= STREAM_EOF_WINDOW);
+                s.stream_eof_failures = if in_window {
+                    s.stream_eof_failures.saturating_add(1)
+                } else {
+                    1
+                };
+                s.last_stream_eof_at = Some(now);
+                if s.stream_eof_failures < STREAM_EOFS_BEFORE_TUNNEL_DROP {
+                    // 단일 스트림 일시 EOF로 살아 있는 공유 터널·전송 세대 전체를 내리지 않는다.
+                    if let Some(e) = err {
+                        s.last_error = Some(e.to_string());
+                    }
+                    return;
+                }
+            }
             s.timeouts = 0;
+            s.stream_eof_failures = 0;
+            s.last_stream_eof_at = None;
             s.transport_epoch.fetch_add(1, Ordering::Release);
             let mut dropped_tunnel = false;
             if let Some(t) = &mut s.tunnel
@@ -1267,7 +1369,7 @@ impl HostManager {
             }
             s.status = HostStatus::Disconnected;
         }
-        drop(retired_tunnel);
+        retire_opt_tunnel(retired_tunnel);
     }
 }
 
@@ -1532,6 +1634,130 @@ exec /usr/bin/perl -MIO::Socket::UNIX -e '$s = IO::Socket::UNIX->new(Local => $A
         OFFLINE.lock().unwrap().remove(&offline_key);
 
         drop(manager);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn single_eof_on_live_bridge_tunnel_is_resilient_and_consecutive_eof_drops() {
+        let dir = std::env::temp_dir().join(format!("m131-eof-resilient-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("ssh");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+is_master=0
+last=""
+for a in "$@"; do
+  if [ "$a" = "ControlMaster=yes" ]; then is_master=1; fi
+  last="$a"
+done
+case "$last" in
+  *--probe)
+    printf 'krill-os=windows\nkrill-arch=x86_64\nkrill-version=0.5.28\nkrill-bridge=ok\n'
+    if [ "$is_master" = "1" ]; then
+      exec cat >/dev/null
+    fi
+    exit 0
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let manager = HostManager::with_ssh_program(dir.clone(), script.into_os_string());
+        manager.sync_specs(&[RemoteHostSpec {
+            id: "win-pc".into(),
+            label: "Win PC".into(),
+            address: "owen@win-pc.local".into(),
+            port: None,
+            identity_file: None,
+            remote_socket: None,
+        }]);
+        let target = manager
+            .target_for(&HostId::Remote("win-pc".into()), None)
+            .unwrap();
+        manager.ensure_tunnel_socket("win-pc").unwrap();
+        assert_eq!(manager.remote_os("win-pc").as_deref(), Some("windows"));
+        manager.record_ipc_outcome("win-pc", true, None);
+        let pid = manager.tunnel_pid("win-pc").unwrap();
+        let epoch_before = target.transport_epoch();
+
+        // Single UnexpectedEof on a live Bridge tunnel must NOT drop the tunnel or arm backoff.
+        let eof = io::Error::new(io::ErrorKind::UnexpectedEof, "single channel EOF");
+        manager.record_ipc_outcome("win-pc", false, Some(&eof));
+        assert_eq!(manager.tunnel_pid("win-pc"), Some(pid));
+        assert_eq!(manager.status("win-pc"), HostStatus::Connected);
+        assert_eq!(target.transport_epoch(), epoch_before);
+        assert!(manager.ensure_tunnel_socket("win-pc").is_ok());
+
+        // An intervening success resets the streak, so another single BrokenPipe still keeps the tunnel.
+        manager.record_ipc_outcome("win-pc", true, None);
+        let pipe = io::Error::new(io::ErrorKind::BrokenPipe, "single broken pipe");
+        manager.record_ipc_outcome("win-pc", false, Some(&pipe));
+        assert_eq!(manager.tunnel_pid("win-pc"), Some(pid));
+        assert_eq!(target.transport_epoch(), epoch_before);
+
+        // A second consecutive EOF/BrokenPipe within the window drops the tunnel and arms backoff.
+        manager.record_ipc_outcome("win-pc", false, Some(&eof));
+        assert_eq!(manager.tunnel_pid("win-pc"), None);
+        assert_eq!(manager.status("win-pc"), HostStatus::Disconnected);
+        assert!(target.transport_epoch() > epoch_before);
+        let backoff_err = manager.ensure_tunnel_socket("win-pc").unwrap_err();
+        assert!(HostManager::is_backoff_active_error(&backoff_err));
+
+        drop(manager);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn retiring_live_tunnel_does_not_block_disconnect_or_reconnect() {
+        let dir = std::env::temp_dir().join(format!("m131-nonblock-drop-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("ssh");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-L" ]; then fwd="$a"; fi
+  prev="$a"
+done
+exec /usr/bin/perl -MIO::Socket::UNIX -e '$s = IO::Socket::UNIX->new(Local => $ARGV[0], Listen => 5) or exit 3; sleep 60' "${fwd%%:*}"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let manager = HostManager::with_ssh_program(dir.clone(), script.into_os_string());
+        manager.sync_specs(&[RemoteHostSpec {
+            id: "studio".into(),
+            label: "Studio".into(),
+            address: "owen@studio.local".into(),
+            port: None,
+            identity_file: None,
+            remote_socket: Some("/tmp/remote.sock".into()),
+        }]);
+        manager.ensure_tunnel_socket("studio").unwrap();
+        assert!(manager.tunnel_pid("studio").is_some());
+
+        let t0 = Instant::now();
+        manager.disconnect_now("studio");
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "disconnect_now must offload Tunnel::drop and return promptly"
+        );
+        assert_eq!(manager.tunnel_pid("studio"), None);
+        assert_eq!(manager.status("studio"), HostStatus::Disconnected);
+
+        drop(manager);
+        // Give background reaper a brief moment to clean up before removing dir.
+        std::thread::sleep(Duration::from_millis(50));
         fs::remove_dir_all(&dir).ok();
     }
 }

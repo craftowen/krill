@@ -325,6 +325,7 @@ impl Shell {
     ) {
         let mut view = self.bot_view(cx);
         let next = view.toggle_folder_collapsed(host.as_key(), folder_id);
+        let prev = !next;
         self.set_bot_view(view, cx);
 
         if let Some(f) = self
@@ -342,21 +343,49 @@ impl Shell {
 
         if let Some(rpc) = self.bot_rpc_on(host) {
             let fid = folder_id.to_owned();
-            cx.spawn(async move |_, cx| {
-                cx.background_executor()
+            let host_owned = host.clone();
+            cx.spawn(async move |this, cx| {
+                let fid_bg = fid.clone();
+                let res = cx
+                    .background_executor()
                     .spawn(async move {
                         update_bot_folder(
                             &rpc,
-                            fid,
+                            fid_bg,
                             None,
                             FieldPatch::Unchanged,
                             Some(next),
                             None,
                             None,
                         )
-                        .ok();
                     })
                     .await;
+                if let Err(err) = res {
+                    this.update(cx, |this, cx| {
+                        let mut view = this.bot_view(cx);
+                        if view.is_folder_collapsed(host_owned.as_key(), &fid) == next {
+                            let _ = view.toggle_folder_collapsed(host_owned.as_key(), &fid);
+                            this.set_bot_view(view, cx);
+                        }
+                        if let Some(f) = this
+                            .sidebar_folders
+                            .iter_mut()
+                            .find(|f| f.host == host_owned && f.folder.id == fid)
+                            && f.folder.collapsed == next
+                        {
+                            f.folder.collapsed = prev;
+                        }
+                        if let Some(entry) = this.bot_ui.hosts.get_mut(&host_owned)
+                            && let Some(f) = entry.folders.iter_mut().find(|f| f.id == fid)
+                            && f.collapsed == next
+                        {
+                            f.collapsed = prev;
+                        }
+                        this.set_error_notice(err);
+                        cx.notify();
+                    })
+                    .ok();
+                }
             })
             .detach();
         }
@@ -977,7 +1006,7 @@ impl Shell {
                 .await;
             this.update(cx, |this, cx| {
                 if let Some(err) = res {
-                    this.notice = Some(err);
+                    this.set_error_notice(err);
                     cx.notify();
                 }
                 this.refresh_bots_for_host(&host_owned, true, cx);
@@ -985,5 +1014,61 @@ impl Shell {
             .ok();
         })
         .detach();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod collapse_rollback_tests {
+    use std::sync::Arc;
+
+    use gpui::TestAppContext;
+    use krill_app_core::hosts::HostId;
+    use krill_proto::bots::BotFolder;
+
+    use super::super::SidebarFolder;
+    use crate::shell::notifications::NoticeSeverity;
+    use crate::shell::tests::{open, state_path};
+
+    #[gpui::test]
+    fn toggle_folder_collapsed_reverts_and_notifies_on_rpc_error(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx, state_path("folder-collapse-rollback"));
+        let folder = BotFolder {
+            id: "f-1".into(),
+            name: "Ops".into(),
+            color: None,
+            collapsed: false,
+            bot_ids: Vec::new(),
+            group_ids: Vec::new(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+        view.update(cx, |s, cx| {
+            s.bot_rpc_override = Some(Arc::new(|_| Err("folder update rejected".to_owned())));
+            s.sidebar_folders = vec![SidebarFolder {
+                host: HostId::Local,
+                folder: folder.clone(),
+            }];
+            s.bot_ui.hosts.entry(HostId::Local).or_default().folders = vec![folder];
+            s.toggle_folder_collapsed_on(&HostId::Local, "f-1", cx);
+            assert!(
+                s.bot_view(cx)
+                    .is_folder_collapsed(HostId::Local.as_key(), "f-1"),
+                "optimistic toggle should collapse immediately"
+            );
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |s, cx| {
+            assert!(
+                !s.bot_view(cx)
+                    .is_folder_collapsed(HostId::Local.as_key(), "f-1"),
+                "RPC failure must revert optimistic collapsed state in BotSidebarView"
+            );
+            assert!(
+                !s.sidebar_folders[0].folder.collapsed,
+                "RPC failure must revert optimistic collapsed state in sidebar_folders"
+            );
+            assert_eq!(s.notice.as_deref(), Some("folder update rejected"));
+            assert_eq!(s.notice_severity, NoticeSeverity::Error);
+        });
     }
 }

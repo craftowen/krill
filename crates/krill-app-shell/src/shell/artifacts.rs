@@ -903,6 +903,26 @@ impl Shell {
             self.sidebar_folders = folders;
             self.bot_ui.loaded = next_loaded;
             self.bot_ui.panel.stale = true;
+            // Pre-canonicalize local bot folders off the render path so `Shell::render`
+            // never calls synchronous `std::fs::canonicalize`.
+            let local_folders: Vec<std::path::PathBuf> = self
+                .sidebar_bots
+                .iter()
+                .filter(|b| b.host.is_local())
+                .filter_map(|b| self.bot_folder(b))
+                .collect();
+            if !local_folders.is_empty() {
+                cx.spawn(async move |_, cx| {
+                    let resolved = cx
+                        .background_executor()
+                        .spawn(
+                            async move { super::bot_panel::pre_canonicalize_paths(local_folders) },
+                        )
+                        .await;
+                    super::bot_panel::register_canonical_paths(resolved);
+                })
+                .detach();
+            }
             self.deduplicate_bot_home_panes(cx);
             // A restored chat may only now turn out to be a bot's: root its Files there.
             self.sync_diff_workspace(cx);
@@ -1167,6 +1187,7 @@ impl Shell {
                 let mut retry_delay = None;
                 let host_online =
                     host_owned.is_local() || this.is_remote_host_live(&host_owned, cx);
+                let now = std::time::Instant::now();
                 {
                     let Some(state) = this.bot_ui.hosts.get_mut(&host_owned) else {
                         return;
@@ -1178,12 +1199,34 @@ impl Shell {
                     let dirty = std::mem::take(&mut state.dirty);
                     match outcome {
                         Ok(sidebar_state) => {
-                            if state.consecutive_failures > 0 {
+                            let window_failures = this
+                                .bot_refresh_failures
+                                .get(&host_owned)
+                                .filter(|(since, _)| {
+                                    now.saturating_duration_since(*since)
+                                        <= BOT_REFRESH_FAILURE_WINDOW
+                                })
+                                .map_or(0, |(_, count)| *count);
+                            if state.consecutive_failures >= 2 || window_failures >= 2 {
                                 tracing::info!(
                                     host = %host_owned,
-                                    failures = state.consecutive_failures,
+                                    failures = state.consecutive_failures.max(window_failures),
                                     "bot list refresh recovered"
                                 );
+                            } else if state.consecutive_failures > 0 {
+                                tracing::debug!(
+                                    host = %host_owned,
+                                    failures = state.consecutive_failures,
+                                    "bot list refresh recovered after transient error"
+                                );
+                            }
+                            if this.bot_refresh_failures.get(&host_owned).is_some_and(
+                                |(since, _)| {
+                                    now.saturating_duration_since(*since)
+                                        > BOT_REFRESH_FAILURE_WINDOW
+                                },
+                            ) {
+                                this.bot_refresh_failures.remove(&host_owned);
                             }
                             state.probed = true;
                             state.groups_synced = true;
@@ -1208,8 +1251,9 @@ impl Shell {
                             this.store_bot_avatars_for_host(&host_owned, avatars);
                         }
                         Err(krill_bots_ui::bots::SidebarFetchError::Unsupported(version)) => {
+                            this.bot_refresh_failures.remove(&host_owned);
                             state.probed = true;
-                            state.unsupported = Some((version, std::time::Instant::now()));
+                            state.unsupported = Some((version, now));
                             state.consecutive_failures = 0;
                             state.next_retry_at = None;
                             state.last_error = None;
@@ -1233,20 +1277,44 @@ impl Shell {
                             if was_probed && state.consecutive_failures > 1 {
                                 should_rebuild = false;
                             }
-                            let delay = bot_retry_backoff(state.consecutive_failures);
-                            state.next_retry_at = Some(std::time::Instant::now() + delay);
+                            let window_failures = {
+                                let entry = this
+                                    .bot_refresh_failures
+                                    .entry(host_owned.clone())
+                                    .or_insert((now, 0));
+                                if now.saturating_duration_since(entry.0)
+                                    > BOT_REFRESH_FAILURE_WINDOW
+                                {
+                                    *entry = (now, 1);
+                                } else {
+                                    entry.1 = entry.1.saturating_add(1);
+                                }
+                                entry.1
+                            };
+                            let effective_failures =
+                                state.consecutive_failures.max(window_failures);
+                            let delay = bot_retry_backoff(effective_failures);
+                            state.next_retry_at = Some(now + delay);
                             if !host_online {
                                 tracing::debug!(
                                     host = %host_owned,
                                     error = %err,
                                     "bot list refresh skipped for offline remote host; preserving cached bots"
                                 );
-                            } else if state.consecutive_failures == 1 {
-                                tracing::warn!(
+                            } else if effective_failures == 1 {
+                                tracing::debug!(
                                     host = %host_owned,
                                     error = %err,
                                     retry_secs = delay.as_secs(),
-                                    "bot list refresh failed; preserving cached bots"
+                                    "bot list refresh transiently failed; preserving cached bots"
+                                );
+                            } else if effective_failures == 2 {
+                                tracing::warn!(
+                                    host = %host_owned,
+                                    error = %err,
+                                    failures = effective_failures,
+                                    retry_secs = delay.as_secs(),
+                                    "bot list refresh failed repeatedly; preserving cached bots"
                                 );
                             }
                             state.last_error = Some(err);
@@ -1293,6 +1361,10 @@ impl Shell {
         self.bot_ui.host_tasks.insert(host.clone(), task);
     }
 }
+
+/// Rolling window over which intermittent transient bot refresh failures accumulate backoff
+/// even if a single retry succeeds in between (prevents endless 2s WARN churn).
+const BOT_REFRESH_FAILURE_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
 
 fn bot_retry_backoff(consecutive_failures: u32) -> std::time::Duration {
     let secs = match consecutive_failures {
@@ -1549,6 +1621,93 @@ mod retry_backoff_tests {
             calls.load(Ordering::SeqCst),
             calls_before,
             "scheduled retry must not query remote host while status is Connecting"
+        );
+    }
+
+    #[gpui::test]
+    fn intermittent_bot_refresh_failures_accumulate_rolling_backoff(cx: &mut gpui::TestAppContext) {
+        let (shell, cx) = open(cx, state_path("bot-rolling-failure-backoff"));
+        let remote_host = HostId::Remote("ssh-intermittent".into());
+        let remote_spec = RemoteHostSpec {
+            id: "ssh-intermittent".into(),
+            label: "SSH Intermittent".into(),
+            address: "ubuntu@ssh-intermittent".into(),
+            port: None,
+            identity_file: None,
+            remote_socket: None,
+        };
+        let fail_flag = Arc::new(AtomicBool::new(true));
+        let fail_bg = Arc::clone(&fail_flag);
+        let remote_rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| {
+            if fail_bg.load(Ordering::SeqCst) {
+                return Err("unexpected end of file".to_owned());
+            }
+            match req {
+                BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(Vec::new())),
+                BotRpcRequest::ListItems { .. } => Ok(BotRpcResponse::Items(Vec::new())),
+                BotRpcRequest::ListAccessRequests { .. } => {
+                    Ok(BotRpcResponse::AccessRequests(Vec::new()))
+                }
+                BotRpcRequest::ListBotSessions { .. } => {
+                    Ok(BotRpcResponse::BotSessions(Vec::new()))
+                }
+                BotRpcRequest::ListGroupSummaries => Ok(BotRpcResponse::GroupSummaries(Vec::new())),
+                BotRpcRequest::ListSuggestions { .. } => {
+                    Ok(BotRpcResponse::Suggestions(Vec::new()))
+                }
+                BotRpcRequest::ListBotFolders => Ok(BotRpcResponse::BotFolders(Vec::new())),
+                _ => Ok(BotRpcResponse::Ok),
+            }
+        });
+
+        let rh = remote_host.clone();
+        shell.update(cx, |s, cx| {
+            s.link = Link::Up;
+            s.host_statuses = vec![(remote_spec, HostStatus::Connected)];
+            s.bot_rpc_overrides.insert(rh.clone(), remote_rpc);
+            s.refresh_bots_for_host(&rh, true, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            shell.read_with(cx, |s, _| s.bot_refresh_failures[&remote_host].1),
+            1
+        );
+
+        // Intervening success resets consecutive_failures to 0, but rolling window keeps count=1.
+        fail_flag.store(false, Ordering::SeqCst);
+        let rh2 = remote_host.clone();
+        shell.update(cx, |s, cx| {
+            s.refresh_bots_for_host(&rh2, true, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            shell.read_with(cx, |s, _| s.bot_ui.hosts[&remote_host].consecutive_failures),
+            0
+        );
+
+        // Second intermittent failure inside window escalates backoff beyond 2s (to 4s).
+        fail_flag.store(true, Ordering::SeqCst);
+        let rh3 = remote_host.clone();
+        let before = std::time::Instant::now();
+        shell.update(cx, |s, cx| {
+            s.refresh_bots_for_host(&rh3, true, cx);
+        });
+        cx.run_until_parked();
+        let (consec, window_count, retry_at) = shell.read_with(cx, |s, _| {
+            (
+                s.bot_ui.hosts[&remote_host].consecutive_failures,
+                s.bot_refresh_failures[&remote_host].1,
+                s.bot_ui.hosts[&remote_host].next_retry_at,
+            )
+        });
+        assert_eq!(consec, 1);
+        assert_eq!(window_count, 2);
+        let delay = retry_at
+            .expect("retry backoff must be armed")
+            .saturating_duration_since(before);
+        assert!(
+            delay >= Duration::from_secs(3),
+            "intermittent failure inside rolling window must back off to >= 4s, got {delay:?}"
         );
     }
 }

@@ -542,17 +542,16 @@ fn connect_bot_stream(target: &HostTarget) -> io::Result<(UnixStream, u64)> {
     let hello = daemon::client_hello(ClientRole::App, "krill-app-bots");
     let (conn, epoch) = target.connect_with_epoch(&hello).map_err(|err| match err {
         daemon::Error::Io(io_err) => {
-            let kind = if io_err.kind() == io::ErrorKind::WouldBlock {
-                io::ErrorKind::TimedOut
+            if crate::hosts::HostManager::is_backoff_active_error(&io_err) {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!("cannot talk to krilld: {io_err}"),
+                )
+            } else if io_err.kind() == io::ErrorKind::WouldBlock {
+                io::Error::new(io::ErrorKind::TimedOut, "cannot talk to krilld: timed out")
             } else {
-                io_err.kind()
-            };
-            let msg = if io_err.kind() == io::ErrorKind::WouldBlock {
-                "cannot talk to krilld: timed out".to_owned()
-            } else {
-                format!("cannot talk to krilld: {io_err}")
-            };
-            io::Error::new(kind, msg)
+                io::Error::new(io_err.kind(), format!("cannot talk to krilld: {io_err}"))
+            }
         }
         other => io::Error::other(other),
     })?;
@@ -3181,6 +3180,49 @@ mod tests {
         assert_eq!(accepts_mut.load(Ordering::SeqCst), 1);
         mut_server.join().unwrap();
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn connect_bot_stream_preserves_backoff_active_would_block_distinct_from_timeout() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir =
+            std::env::temp_dir().join(format!("krill-bot-rpc-backoff-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad_ssh = dir.join("fail-ssh");
+        std::fs::write(&bad_ssh, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&bad_ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let manager =
+            crate::hosts::HostManager::with_ssh_program(dir.clone(), bad_ssh.into_os_string());
+        manager.sync_specs(&[crate::hosts::RemoteHostSpec {
+            id: "backoff-host".into(),
+            label: "Backoff".into(),
+            address: "owen@backoff.local".into(),
+            port: None,
+            identity_file: None,
+            remote_socket: Some("/tmp/remote.sock".into()),
+        }]);
+        let target = manager
+            .target_for(&HostId::Remote("backoff-host".into()), None)
+            .unwrap();
+        // First connect fails and arms backoff.
+        assert!(connect_bot_stream(&target).is_err());
+        // Second connect hits active backoff -> must remain ErrorKind::WouldBlock, NOT TimedOut.
+        let err = connect_bot_stream(&target).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::WouldBlock,
+            "BackoffActiveError must stay ErrorKind::WouldBlock, got {err:?}"
+        );
+        assert!(
+            !err.to_string().contains("timed out"),
+            "BackoffActiveError must not be mislabeled as a timeout: {err}"
+        );
+
+        drop(manager);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

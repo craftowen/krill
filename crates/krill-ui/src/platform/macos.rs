@@ -268,6 +268,29 @@ impl Drop for LatencyActivity {
     }
 }
 
+/// 데몬 하트비트 연결이 살아 있는 동안 백그라운드에서도 App Nap 타이머 합치기만 막는 경량 `NSProcessInfo` 활동.
+/// `NSActivityOptions::Background`는 유휴 디스플레이·시스템 잠자기를 막지 않는다. Drop 시 끝난다.
+#[derive(Debug)]
+pub struct BackgroundActivity(Retained<ProtocolObject<dyn NSObjectProtocol>>);
+
+impl BackgroundActivity {
+    pub fn begin(reason: &str) -> Self {
+        Self(
+            NSProcessInfo::processInfo().beginActivityWithOptions_reason(
+                NSActivityOptions::Background,
+                &NSString::from_str(reason),
+            ),
+        )
+    }
+}
+
+impl Drop for BackgroundActivity {
+    fn drop(&mut self) {
+        // SAFETY: `self.0`은 `beginActivityWithOptions:reason:`이 돌려준 활동 토큰이고 Drop에서 한 번만 끝낸다.
+        unsafe { NSProcessInfo::processInfo().endActivity(&self.0) };
+    }
+}
+
 /// `[NSApp isActive]`. 메인 스레드에서만 부른다. 앱이 아직 없으면(테스트 플랫폼) `false`.
 pub fn app_is_active() -> bool {
     // SAFETY: `NSApp`은 AppKit이 내보내는 전역 포인터다. 널이면 아래에서 거른다.

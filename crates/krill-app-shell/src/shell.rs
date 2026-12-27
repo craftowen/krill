@@ -825,6 +825,9 @@ pub struct Shell {
     agent_client: Arc<dyn pane::AgentClient>,
     /// 마지막 입력 알림(누르면 닫힘).
     notice: Option<String>,
+    /// 단조 증가 알림 시퀀스. 동일한 오류 문구가 다시 발생해도 토스트가 재표시되게 한다.
+    notice_seq: u64,
+    notice_severity: notifications::NoticeSeverity,
     /// 이미 알린 계정 전환 실패. 데몬이 매 스냅샷마다 같은 실패를 다시 보내도 한 번만 띄운다.
     handoff_errors: HashSet<String>,
     notifications: notifications::Notifications,
@@ -832,6 +835,9 @@ pub struct Shell {
     external_switch: external_switch::ExternalSwitchTracker,
     /// 마지막 생존 시각 주기 저장([`away::HEARTBEAT`]).
     heartbeat: Option<Task<()>>,
+    /// macOS에서 데몬 하트비트 연결이 살아 있는 동안 App Nap 타이머 합치기만 막는 경량 활동 토큰.
+    #[cfg(target_os = "macos")]
+    background_activity: Option<platform::BackgroundActivity>,
     app_quit: Option<Subscription>,
     window: Option<AnyWindowHandle>,
     activation: Option<Subscription>,
@@ -927,6 +933,11 @@ pub struct Shell {
         krill_app_core::hosts::RemoteHostSpec,
         krill_app_core::hosts::HostStatus,
     )>,
+    /// 백그라운드에서 수집한 원격 호스트 OS 스냅샷(`host_id` -> `"windows"` 등).
+    /// UI 스레드(`folder::target_os`)가 `host_manager` 슬롯 락을 잡지 않고 읽는다.
+    host_remote_os: BTreeMap<String, String>,
+    /// 호스트별 봇 목록 일시 실패 롤링 창 `(창 시작 시각, 창 내 실패 수)`.
+    bot_refresh_failures: HashMap<krill_app_core::hosts::HostId, (std::time::Instant, u32)>,
     host_targets: HashMap<krill_app_core::hosts::HostId, krill_app_core::hosts::HostTarget>,
     host_generation: u64,
     #[cfg(test)]
@@ -1018,10 +1029,16 @@ pub struct Shell {
     startup_reconcile_panes: Vec<PaneId>,
     /// 마지막으로 OS 창 제목에 반영한 문자열. 동일 제목이면 매 프레임 `AppKit` FFI 호출을 생략한다.
     last_window_title: Option<String>,
+    /// `workspace_tab_labels` 입력 지문 메모이즈 캐시.
+    workspace_tab_labels_cache: WorkspaceTabLabelsCache,
+    #[cfg(test)]
+    pub(super) workspace_tab_labels_computations: std::cell::Cell<usize>,
     /// 터미널 칸별 캐시 뷰 엔티티.
     pane_views: HashMap<PaneId, gpui::Entity<pane_view::PaneView>>,
-    /// 크롬 형제 캐시 뷰(상태바·우측 패널)와 `Shell` notify 동기화 구독.
+    /// 크롬 형제 캐시 뷰(상태바·탭바·봇 섹션·우측 패널)와 `Shell` notify 동기화 구독.
     status_bar_view: gpui::Entity<chrome_views::StatusBarView>,
+    tab_bar_view: gpui::Entity<chrome_views::TabBarView>,
+    bots_section_view: gpui::Entity<chrome_views::BotsSectionView>,
     right_panel_view: gpui::Entity<chrome_views::RightPanelView>,
     _chrome_sync: Subscription,
     /// 테스트에서 루트 `Shell::render` 호출 횟수를 확인하는 카운터.
@@ -1031,6 +1048,8 @@ pub struct Shell {
     #[cfg(test)]
     pub(super) pane_renders: HashMap<PaneId, usize>,
 }
+
+type WorkspaceTabLabelsCache = std::cell::RefCell<Option<(u64, Vec<(usize, String)>)>>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum SidebarScope {
@@ -1581,12 +1600,24 @@ impl Shell {
             let weak = cx.weak_entity();
             cx.new(|_| chrome_views::StatusBarView::new(weak))
         };
+        let tab_bar_view = {
+            let weak = cx.weak_entity();
+            cx.new(|_| chrome_views::TabBarView::new(weak))
+        };
+        let bots_section_view = {
+            let weak = cx.weak_entity();
+            cx.new(|_| chrome_views::BotsSectionView::new(weak))
+        };
         let right_panel_view = {
             let weak = cx.weak_entity();
             cx.new(|_| chrome_views::RightPanelView::new(weak))
         };
         let chrome_sync = cx.observe_self(|this, cx| {
             this.status_bar_view.update(cx, |_, cx| cx.notify());
+            this.tab_bar_view.update(cx, |_, cx| cx.notify());
+            if !this.sidebar_collapsed && this.sidebar_scope != SidebarScope::Projects {
+                this.bots_section_view.update(cx, |_, cx| cx.notify());
+            }
             if !this.panel_collapsed {
                 this.right_panel_view.update(cx, |_, cx| cx.notify());
             }
@@ -1670,10 +1701,14 @@ impl Shell {
             agent_task: None,
             agent_client: Arc::new(pane::DaemonAgents),
             notice,
+            notice_seq: 0,
+            notice_severity: notifications::NoticeSeverity::Warning,
             handoff_errors: HashSet::new(),
             notifications: notifications::Notifications::default(),
             external_switch: external_switch::ExternalSwitchTracker::default(),
             heartbeat: None,
+            #[cfg(target_os = "macos")]
+            background_activity: None,
             app_quit: None,
             window: None,
             activation: None,
@@ -1733,6 +1768,8 @@ impl Shell {
             host_aliases: BTreeMap::new(),
             host_manager,
             host_statuses: Vec::new(),
+            host_remote_os: BTreeMap::new(),
+            bot_refresh_failures: HashMap::new(),
             host_targets: HashMap::new(),
             host_generation: 0,
             #[cfg(test)]
@@ -1790,8 +1827,13 @@ impl Shell {
             expanded_prompt_panes: HashSet::new(),
             startup_reconcile_panes: Vec::new(),
             last_window_title: None,
+            workspace_tab_labels_cache: std::cell::RefCell::new(None),
+            #[cfg(test)]
+            workspace_tab_labels_computations: std::cell::Cell::new(0),
             pane_views: HashMap::new(),
             status_bar_view,
+            tab_bar_view,
+            bots_section_view,
             right_panel_view,
             _chrome_sync: chrome_sync,
             #[cfg(test)]
@@ -3560,7 +3602,7 @@ impl Shell {
             loop {
                 let service = service.clone();
                 let manager = manager.clone();
-                let (registrations, statuses, info) = bg
+                let (registrations, statuses, info, remote_os) = bg
                     .spawn(async move {
                         let registrations = service.registrations();
                         let statuses = manager.statuses();
@@ -3568,11 +3610,18 @@ impl Shell {
                             .iter()
                             .map(|(spec, _)| (spec.id.clone(), manager.connection_info(&spec.id)))
                             .collect();
-                        (registrations, statuses, info)
+                        let remote_os: BTreeMap<String, String> = statuses
+                            .iter()
+                            .filter_map(|(spec, _)| {
+                                manager.remote_os(&spec.id).map(|os| (spec.id.clone(), os))
+                            })
+                            .collect();
+                        (registrations, statuses, info, remote_os)
                     })
                     .await;
                 if this
                     .update(cx, |shell, cx| {
+                        shell.host_remote_os = remote_os;
                         shell.apply_link_host_poll(
                             registrations.ok(),
                             &statuses,
@@ -3683,6 +3732,12 @@ impl Shell {
                     manager.reconnect_now(&id);
                 }
                 let statuses = manager.statuses();
+                let remote_os: BTreeMap<String, String> = statuses
+                    .iter()
+                    .filter_map(|(spec, _)| {
+                        manager.remote_os(&spec.id).map(|os| (spec.id.clone(), os))
+                    })
+                    .collect();
                 let targets = statuses
                     .iter()
                     .filter_map(|(spec, _)| {
@@ -3692,18 +3747,21 @@ impl Shell {
                             .map(|target| (host, target))
                     })
                     .collect();
-                complete.send((statuses, targets, paths, aliases)).ok();
+                complete
+                    .send((statuses, remote_os, targets, paths, aliases))
+                    .ok();
             })
             .detach();
         cx.spawn(async move |this, cx| {
             let result = result.await;
             this.update(cx, |this, cx| {
                 this.host_refresh_running = false;
-                if let Ok((statuses, targets, paths, aliases)) = result
+                if let Ok((statuses, remote_os, targets, paths, aliases)) = result
                     && this.host_generation == generation
                     && this.paths == paths
                 {
                     this.host_aliases = aliases;
+                    this.host_remote_os = remote_os;
                     let prev_connected: std::collections::HashSet<krill_app_core::hosts::HostId> =
                         this.host_statuses
                             .iter()
@@ -3912,6 +3970,54 @@ impl Shell {
             || self.has_active_account_handoff(host, session, cx)
     }
 
+    /// Returns `true` when `pane` is a hidden (non-active) dead bot side-chat pane whose session
+    /// is confirmed closed/absent from both live sessions and `ListBotSessions` after bots finished
+    /// probing on `host`. Home panes and visible/active panes are NEVER prunable.
+    pub(super) fn is_prunable_dead_hidden_bot_pane(
+        &self,
+        pane: PaneId,
+        host: &krill_app_core::hosts::HostId,
+        session: krill_proto::SessionId,
+        cx: &App,
+    ) -> bool {
+        if !self.bot_ui.loaded
+            || self.layout.visible().contains(&pane)
+            || self.is_bot_home_pane(pane)
+            || self.is_group_pane(pane)
+            || self.is_split_launcher(pane)
+            || self.layout.file(pane).is_some()
+        {
+            return false;
+        }
+        let host_confirmed = self
+            .bot_ui
+            .hosts
+            .get(host)
+            .is_some_and(|h| h.probed && h.last_error.is_none() && h.unsupported.is_none());
+        if !host_confirmed {
+            return false;
+        }
+        if self
+            .sidebar
+            .read(cx)
+            .session_on(host, session)
+            .is_some_and(|s| !s.is_exited())
+        {
+            return false;
+        }
+        for bot in self.sidebar_bots.iter().filter(|b| &b.host == host) {
+            if bot_section::is_bot_home_session_record(bot, session) {
+                return false;
+            }
+            if let Some(rec) = bot.sessions.iter().find(|s| s.session_id == session)
+                && rec.lifecycle != krill_proto::bots::BotSessionLifecycle::Closed
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     pub(super) fn blocks_session_prune(
         &self,
         pane: PaneId,
@@ -3919,8 +4025,13 @@ impl Shell {
         session: krill_proto::SessionId,
         cx: &App,
     ) -> bool {
-        self.expecting_account_replacement(pane, host, session, cx)
-            || self.is_bot_bound_session(host, session, cx)
+        if self.expecting_account_replacement(pane, host, session, cx) {
+            return true;
+        }
+        if self.is_prunable_dead_hidden_bot_pane(pane, host, session, cx) {
+            return false;
+        }
+        self.is_bot_bound_session(host, session, cx)
             || self.is_bot_home_pane(pane)
             || self.layout.is_bot_pane(pane)
             || self.bot_for_pane(pane).is_some()
@@ -4451,6 +4562,18 @@ impl Shell {
             self.workspace_closing.retain(|(host, _)| !host.is_local());
         }
         self.link = link;
+        #[cfg(target_os = "macos")]
+        {
+            if self.link == Link::Up {
+                if self.background_activity.is_none() {
+                    self.background_activity = Some(platform::BackgroundActivity::begin(
+                        "Krill daemon heartbeat connected",
+                    ));
+                }
+            } else {
+                self.background_activity = None;
+            }
+        }
         if let Some(settings) = self.settings() {
             settings.update(cx, |view, cx| {
                 view.sync_machine_local_status(self.machine_local_status(), cx);
@@ -6904,6 +7027,31 @@ impl Shell {
         !ev.closed
     }
 
+    pub(super) fn set_notice(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        let severity = notifications::classify_notice_severity(&message);
+        self.set_notice_with_severity(message, severity);
+    }
+
+    pub(super) fn set_error_notice(&mut self, message: impl Into<String>) {
+        self.set_notice_with_severity(message, notifications::NoticeSeverity::Error);
+    }
+
+    fn set_notice_with_severity(
+        &mut self,
+        message: impl Into<String>,
+        severity: notifications::NoticeSeverity,
+    ) {
+        self.notice = Some(message.into());
+        self.notice_severity = severity;
+        self.notice_seq = self.notice_seq.wrapping_add(1);
+    }
+
+    pub(super) fn clear_notice(&mut self) {
+        self.notice = None;
+        self.notice_severity = notifications::NoticeSeverity::Warning;
+    }
+
     fn show(&mut self, notice: Option<&Notice>, cx: &mut Context<Self>) {
         if let Some(n) = notice {
             // Delivery uncertainty is diagnostic only. Never log the input text.
@@ -6914,7 +7062,7 @@ impl Shell {
                 );
                 return;
             }
-            self.notice = Some(notice_text(n));
+            self.set_notice(notice_text(n));
             cx.notify();
         }
     }
@@ -8217,6 +8365,64 @@ impl Shell {
                 detached_any = true;
             }
         }
+        // Once bots have cleanly probed for a host, prune hidden non-active dead bot side-chat
+        // panes whose session is confirmed closed/absent from both live sessions and ListBotSessions.
+        let dead_hidden_bot_panes: Vec<PaneId> =
+            if self.role == WindowRole::Main && !self.layout_loading {
+                all_panes
+                    .iter()
+                    .copied()
+                    .filter(|&pane| {
+                        let Some(session) = self.layout.session(pane) else {
+                            return false;
+                        };
+                        let host = self.layout.host(pane);
+                        let is_bot_pane =
+                            self.layout.is_bot_pane(pane) || self.bot_for_pane(pane).is_some();
+                        is_bot_pane
+                            && self.sidebar.read(cx).host_connected(host)
+                            && !self.restoring_sessions.contains(&session)
+                            && !self.restarting_panes.contains(&pane)
+                            && !self.expecting_account_replacement(pane, host, session, cx)
+                            && self.is_prunable_dead_hidden_bot_pane(pane, host, session, cx)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        if !dead_hidden_bot_panes.is_empty() {
+            for &pane in &dead_hidden_bot_panes {
+                if let Some(session) = self.layout.session(pane) {
+                    let host = self.layout.host(pane).clone();
+                    self.gone_sessions.remove(&(host.clone(), session));
+                    self.observed_sessions.remove(&(host, session));
+                }
+            }
+            let keep_focus = self.layout.focused();
+            self.close_with_policy_and_focus(
+                close::Policy::Preserve,
+                keep_focus,
+                false,
+                cx,
+                |layout| {
+                    for index in (0..layout.tabs().len()).rev() {
+                        for pane in layout.tab_panes(index) {
+                            if dead_hidden_bot_panes.contains(&pane) {
+                                layout.activate(index);
+                                layout.focus(pane);
+                                layout.close_pane();
+                            }
+                        }
+                    }
+                    if let Some(pane) = keep_focus
+                        && let Some(tab) = layout.tab_of_pane(pane)
+                    {
+                        layout.activate(tab);
+                        layout.focus(pane);
+                    }
+                },
+            );
+        }
         if marked_any {
             self.save();
         }
@@ -8224,6 +8430,9 @@ impl Shell {
             self.sync(cx);
             self.poll_visible_chats(cx);
             let visible = self.layout.visible();
+            if released_any {
+                self.restore_hidden_sessions(&visible, cx);
+            }
             for pane in visible {
                 if let Some(key) = self.chat_key(pane)
                     && self.bound_bot_id_for_chat(&key, cx).is_some()
@@ -11620,8 +11829,44 @@ impl Render for Shell {
                                 .child(self.render_sidebar_header(window, cx))
                                 .child(self.render_sidebar_scope_bar(cx))
                                 .when(show_sidebar_tools, |d| {
+                                    let expand_full = self.sidebar_scope == SidebarScope::Tools
+                                        && !self.bot_ui.collapsed;
+                                    let bots_layout_sig = self.bots_section_layout_sig(
+                                        sidebar_width,
+                                        window.viewport_size().height,
+                                        cx,
+                                    );
+                                    let cached_bots_height = self
+                                        .bots_section_view
+                                        .read(cx)
+                                        .prepare_for_render(expand_full, bots_layout_sig);
+                                    let bots_el = if expand_full {
+                                        self.bots_section_view
+                                            .clone()
+                                            .cached(
+                                                gpui::StyleRefinement::default()
+                                                    .w_full()
+                                                    .flex_1()
+                                                    .min_h_0()
+                                                    .overflow_hidden(),
+                                            )
+                                            .into_any_element()
+                                    } else if let Some(height) = cached_bots_height {
+                                        self.bots_section_view
+                                            .clone()
+                                            .cached(
+                                                gpui::StyleRefinement::default()
+                                                    .w_full()
+                                                    .h(height)
+                                                    .flex_none()
+                                                    .overflow_hidden(),
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        self.bots_section_view.clone().into_any_element()
+                                    };
                                     d.child(self.render_agents(window, cx))
-                                        .child(self.render_bots_section(cx))
+                                        .child(bots_el)
                                         .child(self.bots_spinner_overlay())
                                 })
                                 .when(show_sidebar_projects, |d| {
@@ -11657,7 +11902,14 @@ impl Render for Shell {
                             .flex()
                             .flex_col()
                             .bg(shell_bg)
-                            .child(self.render_tab_bar(window, cx))
+                            .child(
+                                self.tab_bar_view.clone().cached(
+                                    gpui::StyleRefinement::default()
+                                        .w_full()
+                                        .h(krill_app_core::ui::TITLEBAR_HEIGHT)
+                                        .flex_none(),
+                                ),
+                            )
                             .child(
                                 div()
                                     .flex_1()

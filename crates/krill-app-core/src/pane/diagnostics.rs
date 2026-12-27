@@ -80,7 +80,7 @@ pub struct StartAttempt {
 }
 
 fn is_expected_stale_restore(operation: &str, code: &str) -> bool {
-    operation == "restore" && code == "no_session"
+    matches!(operation, "restore" | "restore_hidden") && code == "no_session"
 }
 
 /// Correlate retries using internal numeric IDs; no paths, accounts or provider conversation IDs.
@@ -208,9 +208,17 @@ mod tests {
     fn stale_restore_no_session_is_expected_only_for_restore() {
         let gone = crate::pane::failure_to_io_error(Failure::NoSession);
         assert!(is_expected_stale_restore("restore", details(&gone).code));
+        assert!(is_expected_stale_restore(
+            "restore_hidden",
+            details(&gone).code
+        ));
         assert!(!is_expected_stale_restore("spawn", details(&gone).code));
         assert!(!is_expected_stale_restore("attach", details(&gone).code));
         let other = crate::pane::failure_to_io_error(Failure::NoHolder);
         assert!(!is_expected_stale_restore("restore", details(&other).code));
+        assert!(!is_expected_stale_restore(
+            "restore_hidden",
+            details(&other).code
+        ));
     }
 }

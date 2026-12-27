@@ -1155,10 +1155,7 @@ where
             description,
             json,
         } => {
-            let mut bot_ids = Vec::with_capacity(members.len());
-            for m in &members {
-                bot_ids.push(resolve_bot_id(client, m)?);
-            }
+            let bot_ids = resolve_bot_ids(client, &members)?;
             let resp = client.call(BotRpcRequest::CreateGroup {
                 name,
                 bot_ids,
@@ -1177,13 +1174,7 @@ where
             json,
         } => {
             let bot_ids = match members {
-                Some(list) => {
-                    let mut ids = Vec::with_capacity(list.len());
-                    for m in &list {
-                        ids.push(resolve_bot_id(client, m)?);
-                    }
-                    Some(ids)
-                }
+                Some(list) => Some(resolve_bot_ids(client, &list)?),
                 None => None,
             };
             let resp = client.call(BotRpcRequest::UpdateGroup {
@@ -2714,27 +2705,16 @@ fn is_not_found_error(err: &CliError) -> bool {
     lower.contains("not found") || lower.contains("unknown bot")
 }
 
-/// Resolves a bot reference (exact ID, slug, or case-insensitive display name) to its `BotConfig`.
-fn resolve_bot(client: &mut dyn BotClient, selector: &str) -> Result<BotConfig, CliError> {
-    let trimmed = selector.trim();
-    if trimmed.is_empty() {
-        return Err(CliError::usage("bot selector must not be empty"));
-    }
-    if let Ok(bot_id) = BotId::new(trimmed) {
-        match client.call(BotRpcRequest::GetBot { bot_id }) {
-            Ok(BotRpcResponse::Bot(cfg)) => return Ok(*cfg),
-            Ok(_) => return Err(CliError::fail("unexpected reply for GetBot")),
-            Err(err) => {
-                if !is_not_found_error(&err) {
-                    return Err(err);
-                }
-            }
-        }
-    }
-    let resp = client.call(BotRpcRequest::ListBots)?;
-    let BotRpcResponse::Bots(bots) = resp else {
-        return Err(CliError::fail("unexpected reply for ListBots"));
-    };
+/// Returns `true` for canonical daemon-assigned numeric bot IDs (`bot-<digits>`).
+/// When `GetBot` returns `"bot not found"` for a canonical ID, retrying or falling back
+/// to `ListBots` cannot resurrect a deleted bot and only creates extra RPC bursts.
+fn is_canonical_bot_id(selector: &str) -> bool {
+    selector
+        .strip_prefix("bot-")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn match_bot_in_list(bots: &[BotConfig], trimmed: &str) -> Result<BotConfig, CliError> {
     if let Some(found) = bots
         .iter()
         .find(|b| b.id.as_str() == trimmed || b.slug.as_str() == trimmed)
@@ -2754,8 +2734,80 @@ fn resolve_bot(client: &mut dyn BotClient, selector: &str) -> Result<BotConfig, 
     }
 }
 
+/// Resolves a bot reference (exact ID, slug, or case-insensitive display name) to its `BotConfig`.
+fn resolve_bot(client: &mut dyn BotClient, selector: &str) -> Result<BotConfig, CliError> {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::usage("bot selector must not be empty"));
+    }
+    if let Ok(bot_id) = BotId::new(trimmed) {
+        match client.call(BotRpcRequest::GetBot { bot_id }) {
+            Ok(BotRpcResponse::Bot(cfg)) => return Ok(*cfg),
+            Ok(_) => return Err(CliError::fail("unexpected reply for GetBot")),
+            Err(err) => {
+                if !is_not_found_error(&err) {
+                    return Err(err);
+                }
+                if is_canonical_bot_id(trimmed) {
+                    return Err(CliError::fail(format!("bot '{trimmed}' not found")));
+                }
+            }
+        }
+    }
+    let resp = client.call(BotRpcRequest::ListBots)?;
+    let BotRpcResponse::Bots(bots) = resp else {
+        return Err(CliError::fail("unexpected reply for ListBots"));
+    };
+    match_bot_in_list(&bots, trimmed)
+}
+
 fn resolve_bot_id(client: &mut dyn BotClient, selector: &str) -> Result<BotId, CliError> {
     Ok(resolve_bot(client, selector)?.id)
+}
+
+/// Resolves multiple bot selectors without retrying `GetBot` after a `"bot not found"` reply:
+/// once `ListBots` is fetched for any slug/name fallback, all remaining selectors resolve from it.
+fn resolve_bot_ids(
+    client: &mut dyn BotClient,
+    selectors: &[String],
+) -> Result<Vec<BotId>, CliError> {
+    let mut cached_list: Option<Vec<BotConfig>> = None;
+    let mut out = Vec::with_capacity(selectors.len());
+    for selector in selectors {
+        let trimmed = selector.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::usage("bot selector must not be empty"));
+        }
+        if let Some(bots) = &cached_list {
+            out.push(match_bot_in_list(bots, trimmed)?.id);
+            continue;
+        }
+        if let Ok(bot_id) = BotId::new(trimmed) {
+            match client.call(BotRpcRequest::GetBot { bot_id }) {
+                Ok(BotRpcResponse::Bot(cfg)) => {
+                    out.push(cfg.id);
+                    continue;
+                }
+                Ok(_) => return Err(CliError::fail("unexpected reply for GetBot")),
+                Err(err) => {
+                    if !is_not_found_error(&err) {
+                        return Err(err);
+                    }
+                    if is_canonical_bot_id(trimmed) {
+                        return Err(CliError::fail(format!("bot '{trimmed}' not found")));
+                    }
+                }
+            }
+        }
+        let resp = client.call(BotRpcRequest::ListBots)?;
+        let BotRpcResponse::Bots(bots) = resp else {
+            return Err(CliError::fail("unexpected reply for ListBots"));
+        };
+        let found = match_bot_in_list(&bots, trimmed)?;
+        out.push(found.id);
+        cached_list = Some(bots);
+    }
+    Ok(out)
 }
 
 /// Parses a snooze deadline (`30m`, `2h`, `1d`, `1w`, epoch secs/ms, ISO `YYYY-MM-DD[THH:MM[:SS]Z]`,
@@ -3267,5 +3319,66 @@ mod exec_reply_path_tests {
             base.join("./chart.png").to_string_lossy().as_ref()
         );
         assert_eq!(resolved[2], abs);
+    }
+
+    struct StubClient {
+        responses: std::collections::VecDeque<Result<BotRpcResponse, CliError>>,
+        recorded: Vec<BotRpcRequest>,
+    }
+
+    impl BotClient for StubClient {
+        fn call(&mut self, request: BotRpcRequest) -> Result<BotRpcResponse, CliError> {
+            self.recorded.push(request);
+            self.responses
+                .pop_front()
+                .unwrap_or_else(|| Err(CliError::fail("unexpected extra RPC")))
+        }
+    }
+
+    #[test]
+    fn resolve_bot_stops_on_bot_not_found_for_canonical_id_and_caches_list_for_groups() {
+        let mut client = StubClient {
+            responses: std::collections::VecDeque::from([Err(CliError::fail("bot not found"))]),
+            recorded: Vec::new(),
+        };
+        let err = resolve_bot(&mut client, "bot-999").unwrap_err();
+        assert!(err.message.contains("not found"));
+        assert_eq!(
+            client.recorded.len(),
+            1,
+            "canonical deleted bot ID must not retry GetBot or fall back to ListBots"
+        );
+        assert!(matches!(client.recorded[0], BotRpcRequest::GetBot { .. }));
+
+        let bot_a = BotConfig::new(
+            BotId::new("bot-1").unwrap(),
+            "Alpha",
+            "claude",
+            1_700_000_000_000,
+        )
+        .unwrap();
+        let bot_b = BotConfig::new(
+            BotId::new("bot-2").unwrap(),
+            "Beta",
+            "codex",
+            1_700_000_000_001,
+        )
+        .unwrap();
+        let mut multi = StubClient {
+            responses: std::collections::VecDeque::from([
+                Err(CliError::fail("bot not found")),
+                Ok(BotRpcResponse::Bots(vec![bot_a, bot_b])),
+            ]),
+            recorded: Vec::new(),
+        };
+        let ids = resolve_bot_ids(&mut multi, &["alpha".to_owned(), "beta".to_owned()]).unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[0].as_str(), "bot-1");
+        assert_eq!(ids[1].as_str(), "bot-2");
+        assert_eq!(
+            multi.recorded.len(),
+            2,
+            "after first ListBots fallback, remaining slugs must not issue extra GetBot calls"
+        );
     }
 }

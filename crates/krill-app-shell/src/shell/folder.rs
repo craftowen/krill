@@ -257,8 +257,8 @@ impl Shell {
         let windows = match host {
             krill_app_core::hosts::HostId::Local => cfg!(windows),
             krill_app_core::hosts::HostId::Remote(id) => {
-                self.host_manager
-                    .remote_os(id)
+                self.host_remote_os
+                    .get(id)
                     .is_some_and(|os| os.eq_ignore_ascii_case("windows"))
                     || is_windows_path(path)
             }
