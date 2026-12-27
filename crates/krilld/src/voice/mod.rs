@@ -23,7 +23,7 @@ use krill_proto::voice::{
     VoiceTargetKind, VoiceTranscribeResult,
 };
 
-use bridge::{BridgeClient, StreamStartPayload, TranscribePayload, base64_encode};
+use bridge::{BridgeClient, BridgeDiscovery, StreamStartPayload, TranscribePayload, base64_encode};
 use context::ContextCache;
 use vocab::{VocabStore, now_unix_ms};
 
@@ -69,6 +69,45 @@ const MAX_ASSEMBLED_WAV_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PENDING_UPLOADS: usize = 8;
 /// 일반 프롬프트 학습 디스크 플러시 간격(ms).
 const AUTO_VOCAB_FLUSH_INTERVAL_MS: u64 = 5_000;
+/// 모바일 스냅샷 등 핫 패스용 Pipito 준비 여부 캐시 TTL.
+const READY_CACHE_TTL: Duration = Duration::from_secs(4);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BridgeFingerprint {
+    pid: u32,
+    port: u16,
+    started_at_ms: u64,
+    token: String,
+}
+
+impl From<&BridgeDiscovery> for BridgeFingerprint {
+    fn from(info: &BridgeDiscovery) -> Self {
+        Self {
+            pid: info.pid,
+            port: info.port,
+            started_at_ms: info.started_at_ms,
+            token: info.token.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ReadinessCache {
+    fingerprint: Option<BridgeFingerprint>,
+    ready: bool,
+    checked_at: Option<Instant>,
+    in_flight: bool,
+}
+
+fn is_unavailable_io_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::NotConnected
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::TimedOut
+    )
+}
 
 #[derive(Debug)]
 struct PendingUpload {
@@ -213,6 +252,7 @@ pub struct VoiceService {
     vocab: RwLock<VocabStore>,
     context: Arc<ContextCache>,
     uploads: Mutex<ChunkUploadStore>,
+    readiness: Arc<Mutex<ReadinessCache>>,
     bootstrapped: AtomicBool,
 }
 
@@ -229,14 +269,137 @@ impl VoiceService {
             vocab: RwLock::new(VocabStore::load(state_dir)),
             context: Arc::new(ContextCache::new()),
             uploads: Mutex::new(ChunkUploadStore::default()),
+            readiness: Arc::new(Mutex::new(ReadinessCache::default())),
             bootstrapped: AtomicBool::new(false),
+        }
+    }
+
+    /// 모바일 스냅샷 등 핫 패스용 비차단 Pipito 준비 여부 조회(`Ready`일 때만 `true`).
+    ///
+    /// - `bridge.json`이 없거나 PID가 종료됐으면 네트워크 호출 없이 즉시 `false`를 반환한다.
+    /// - 캐시가 `READY_CACHE_TTL` 이내면 캐시된 값을 즉시 반환한다.
+    /// - 캐시가 비었거나 만료됐으면 백그라운드 스레드에서 `/local/health`를 비동기 갱신하며 호출자를 막지 않는다.
+    #[must_use]
+    pub fn cached_is_ready(&self) -> bool {
+        let Some(discovery) = self.bridge.live_discovery() else {
+            self.invalidate_readiness();
+            return false;
+        };
+        let fp = BridgeFingerprint::from(&discovery);
+        let (result, should_spawn) = {
+            let mut guard = self
+                .readiness
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let same_instance = guard.fingerprint.as_ref() == Some(&fp);
+            if same_instance
+                && guard
+                    .checked_at
+                    .is_some_and(|at| at.elapsed() < READY_CACHE_TTL)
+            {
+                return guard.ready;
+            }
+            if !same_instance {
+                guard.ready = false;
+                guard.checked_at = None;
+            }
+            let result = guard.ready;
+            let should_spawn = if guard.in_flight {
+                false
+            } else {
+                guard.in_flight = true;
+                true
+            };
+            (result, should_spawn)
+        };
+        if should_spawn {
+            self.spawn_readiness_probe(discovery, fp);
+        }
+        result
+    }
+
+    fn invalidate_readiness(&self) {
+        let mut guard = self
+            .readiness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.fingerprint = None;
+        guard.ready = false;
+        guard.checked_at = None;
+    }
+
+    fn record_readiness(&self, fp: Option<BridgeFingerprint>, ready: bool) {
+        let mut guard = self
+            .readiness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(fp) = fp {
+            guard.fingerprint = Some(fp);
+            guard.ready = ready;
+            guard.checked_at = Some(Instant::now());
+        } else {
+            guard.fingerprint = None;
+            guard.ready = false;
+            guard.checked_at = None;
+        }
+    }
+
+    fn spawn_readiness_probe(&self, discovery: BridgeDiscovery, fp: BridgeFingerprint) {
+        struct InFlightReset(Arc<Mutex<ReadinessCache>>);
+        impl Drop for InFlightReset {
+            fn drop(&mut self) {
+                let mut guard = self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.in_flight = false;
+            }
+        }
+
+        let readiness = Arc::clone(&self.readiness);
+        let bridge = self.bridge.clone();
+        let spawned = thread::Builder::new()
+            .name("krill-voice-probe".to_owned())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let _reset = InFlightReset(Arc::clone(&readiness));
+                let outcome = BridgeClient::probe_discovery(&discovery);
+                let ready = outcome.status == VoiceConnectionStatus::Ready;
+                let still_matches = bridge
+                    .live_discovery()
+                    .is_some_and(|cur| BridgeFingerprint::from(&cur) == fp);
+                let mut guard = readiness
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if still_matches {
+                    guard.fingerprint = Some(fp);
+                    guard.ready = ready;
+                    guard.checked_at = Some(Instant::now());
+                } else {
+                    guard.fingerprint = None;
+                    guard.ready = false;
+                    guard.checked_at = None;
+                }
+            });
+        if spawned.is_err() {
+            let mut guard = self
+                .readiness
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.in_flight = false;
         }
     }
 
     /// Pipito 연결 상태와 Krill 음성 설정 요약을 반환한다.
     #[must_use]
     pub fn status(&self) -> VoiceStatusInfo {
-        let probe = self.bridge.health();
+        let discovery = self.bridge.live_discovery();
+        let probe = match &discovery {
+            Some(d) => BridgeClient::probe_discovery(d),
+            None => self.bridge.health(),
+        };
+        let available = probe.status == VoiceConnectionStatus::Ready;
+        self.record_readiness(discovery.as_ref().map(BridgeFingerprint::from), available);
         let (refine_enabled, vocab_count) = {
             let guard = self
                 .vocab
@@ -245,7 +408,7 @@ impl VoiceService {
             (guard.refine_enabled(), guard.vocab_count())
         };
         VoiceStatusInfo {
-            available: probe.status == VoiceConnectionStatus::Ready,
+            available,
             status: probe.status,
             app_version: probe.app_version,
             engine_ready: probe.engine_ready,
@@ -412,7 +575,15 @@ impl VoiceService {
             app: "Krill",
             app_category: snapshot.app_category,
         };
-        let resp = self.bridge.transcribe(&payload)?;
+        let resp = match self.bridge.transcribe(&payload) {
+            Ok(resp) => resp,
+            Err(err) => {
+                if is_unavailable_io_error(&err) {
+                    self.invalidate_readiness();
+                }
+                return Err(err);
+            }
+        };
         Ok(VoiceReply::Transcribed(VoiceTranscribeResult {
             silence: resp.silence,
             raw: resp.raw,
@@ -462,7 +633,15 @@ impl VoiceService {
             app: "Krill",
             app_category: snapshot.app_category,
         };
-        let resp = self.bridge.stream_start(&payload)?;
+        let resp = match self.bridge.stream_start(&payload) {
+            Ok(resp) => resp,
+            Err(err) => {
+                if is_unavailable_io_error(&err) {
+                    self.invalidate_readiness();
+                }
+                return Err(err);
+            }
+        };
         Ok((resp.stream_id, resp.live))
     }
 

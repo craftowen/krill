@@ -1038,3 +1038,139 @@ fn stream_id_and_bridge_token_reject_crlf_header_injection() {
 
     fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn cached_is_ready_fast_paths_missing_and_dead_pid_tracks_live_transitions_and_never_blocks() {
+    let dir = temp_dir("cached-readiness");
+    let bridge_path = dir.join("bridge.json");
+    let svc = VoiceService::with_bridge_override(Some(&dir), Some(bridge_path.clone()));
+
+    // 1. Missing bridge.json fast-paths immediately to false.
+    let started = Instant::now();
+    assert!(!svc.cached_is_ready());
+    assert!(
+        started.elapsed() < Duration::from_millis(50),
+        "missing bridge.json must not block: {:?}",
+        started.elapsed()
+    );
+
+    // 2. Stale bridge.json with dead PID fast-paths immediately to false without TCP connect.
+    fs::write(
+        &bridge_path,
+        r#"{"version":1,"pid":999999,"port":1,"token":"stale-tok","started_at_ms":1}"#,
+    )
+    .unwrap();
+    let started = Instant::now();
+    assert!(!svc.cached_is_ready());
+    assert!(
+        started.elapsed() < Duration::from_millis(50),
+        "dead PID bridge.json must not block: {:?}",
+        started.elapsed()
+    );
+
+    // 3. Hanging local TCP server must NEVER block cached_is_ready() on an 800ms timeout.
+    let hanging = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let hanging_port = hanging.local_addr().unwrap().port();
+    fs::write(
+        &bridge_path,
+        serde_json::json!({
+            "version": 1,
+            "pid": std::process::id(),
+            "port": hanging_port,
+            "token": "hang-tok",
+            "started_at_ms": 10,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let started = Instant::now();
+    assert!(!svc.cached_is_ready());
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "cold cached_is_ready() must return without blocking on TCP: {:?}",
+        started.elapsed()
+    );
+    drop(hanging);
+
+    // Wait briefly for the background probe to finish before pointing at MockPipito.
+    let wait_probe = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < wait_probe {
+        let in_flight = svc.readiness.lock().unwrap().in_flight;
+        if !in_flight {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // 4. MockPipito in Loading state (engine_ready: false) keeps cached_is_ready() false.
+    let mock_loading = MockPipito::start("tok-load", |_| {
+        (
+            200,
+            r#"{"ok":true,"version":1,"app_version":"1.5.0","engine_ready":false,"engine_error":null,"refine_available":true}"#
+                .to_owned(),
+        )
+    });
+    mock_loading.write_bridge_file(&bridge_path);
+    let st = svc.status();
+    assert_eq!(st.status, VoiceConnectionStatus::Loading);
+    assert!(!st.available);
+    assert!(!svc.cached_is_ready());
+    drop(mock_loading);
+
+    // 5. MockPipito in Ready state transitions cached_is_ready() from false -> true asynchronously.
+    let mock_ready = MockPipito::start("tok-ready-cache", |_| {
+        (
+            200,
+            r#"{"ok":true,"version":1,"app_version":"1.5.0","engine_ready":true,"engine_error":null,"refine_available":true}"#
+                .to_owned(),
+        )
+    });
+    mock_ready.write_bridge_file(&bridge_path);
+    // Cold call for the new fingerprint starts async probe and returns false without blocking.
+    assert!(!svc.cached_is_ready());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if svc.cached_is_ready() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        svc.cached_is_ready(),
+        "cached_is_ready() must flip to true once background probe sees Ready"
+    );
+
+    // 6. Deleting bridge.json immediately drops cached_is_ready() to false without waiting for TTL.
+    fs::remove_file(&bridge_path).unwrap();
+    assert!(!svc.cached_is_ready());
+
+    // 7. status() warms cache directly; dropping mock + ConnectionRefused on transcribe invalidates it.
+    mock_ready.write_bridge_file(&bridge_path);
+    let st = svc.status();
+    assert_eq!(st.status, VoiceConnectionStatus::Ready);
+    assert!(st.available);
+    assert!(svc.cached_is_ready());
+
+    drop(mock_ready);
+    let err = svc
+        .transcribe(TranscribeInput {
+            audio_wav: b"RIFF0000WAVE".to_vec(),
+            audio_wav_b64: None,
+            target_kind: None,
+            target_id: None,
+            refine_override: None,
+            target_lang: None,
+            upload_id: None,
+            chunk_index: 0,
+            total_chunks: 1,
+        })
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+    assert_eq!(err.to_string(), "Pipito is not running");
+    assert!(
+        !svc.cached_is_ready(),
+        "ConnectionRefused during transcribe must invalidate readiness cache immediately"
+    );
+
+    fs::remove_dir_all(&dir).ok();
+}

@@ -15788,30 +15788,56 @@ fn bot_group_chat_timeline_auto_scrolls_on_load_and_send_and_preserves_scroll_up
 
 #[gpui::test]
 fn voice_shortcut_sync_retries_after_initial_error_and_updates_shortcut(cx: &mut TestAppContext) {
-    use krill_proto::voice::{VoiceConfig, VoiceReply};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use krill_proto::voice::{
+        VoiceConfig, VoiceConnectionStatus, VoiceReply, VoiceRequest, VoiceStatusInfo,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let (view, cx) = open(cx, state_path("ui06-voice-sync-retry"));
-    let calls = Arc::new(AtomicUsize::new(0));
-    let calls_c = calls.clone();
-    let voice_call: krill_app_core::voice::VoiceCall = Arc::new(move |_| {
-        let n = calls_c.fetch_add(1, Ordering::SeqCst);
-        if n == 0 {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::ConnectionRefused,
-                "daemon starting",
-            ))
-        } else {
-            Ok(VoiceReply::Config(VoiceConfig {
-                desktop_shortcut: "cmd-shift-v".into(),
-                ..VoiceConfig::default()
-            }))
+    let should_fail = Arc::new(AtomicBool::new(true));
+    let fail_c = Arc::clone(&should_fail);
+    let config_calls = Arc::new(AtomicUsize::new(0));
+    let config_calls_c = Arc::clone(&config_calls);
+    let voice_call: krill_app_core::voice::VoiceCall = Arc::new(move |req| match req {
+        VoiceRequest::Status => {
+            if fail_c.load(Ordering::SeqCst) {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "daemon starting",
+                ))
+            } else {
+                Ok(VoiceReply::Status(VoiceStatusInfo {
+                    available: true,
+                    status: VoiceConnectionStatus::Ready,
+                    app_version: Some("1.5.0".into()),
+                    engine_ready: true,
+                    engine_error: None,
+                    refine_available: true,
+                    refine_enabled: true,
+                    vocab_count: 0,
+                }))
+            }
         }
+        VoiceRequest::ConfigGet => {
+            config_calls_c.fetch_add(1, Ordering::SeqCst);
+            if fail_c.load(Ordering::SeqCst) {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "daemon starting",
+                ))
+            } else {
+                Ok(VoiceReply::Config(VoiceConfig {
+                    desktop_shortcut: "cmd-shift-v".into(),
+                    ..VoiceConfig::default()
+                }))
+            }
+        }
+        _ => Err(std::io::Error::other("unused")),
     });
 
-    // 1. First sync fails transiently -> must not stay permanently locked as loaded.
+    // 1. First sync fails transiently -> must not stay permanently locked as loaded or ready.
     view.update(cx, |s, cx| {
         s.voice.call = Some(voice_call);
-        s.ensure_voice_shortcut_synced(cx);
+        s.ensure_voice_status_synced(cx);
     });
     cx.run_until_parked();
     view.read_with(cx, |s, _| {
@@ -15819,19 +15845,22 @@ fn voice_shortcut_sync_retries_after_initial_error_and_updates_shortcut(cx: &mut
             !s.voice.shortcut_loaded,
             "failed fetch must leave shortcut_loaded=false"
         );
-        assert!(!s.voice.shortcut_loading);
+        assert!(!s.voice.status_loading);
+        assert!(!s.voice.pipito_ready);
     });
 
-    // 2. Retry succeeds -> loads custom shortcut and marks shortcut_loaded=true.
+    // 2. Retry succeeds -> loads custom shortcut, marks shortcut_loaded=true and pipito_ready=true.
+    should_fail.store(false, Ordering::SeqCst);
     view.update(cx, |s, cx| {
-        s.ensure_voice_shortcut_synced(cx);
+        s.refresh_voice_status_now(cx);
     });
     cx.run_until_parked();
     view.read_with(cx, |s, _| {
         assert!(s.voice.shortcut_loaded);
         assert_eq!(s.voice.shortcut, "cmd-shift-v");
+        assert!(s.voice.pipito_ready);
     });
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(config_calls.load(Ordering::SeqCst), 2);
 }
 
 #[gpui::test]
@@ -16066,6 +16095,7 @@ fn voice_shortcut_respects_chat_mode_group_fallback_and_workspace_blockers(
         view.update(cx, |s, cx| {
             s.attach_test(pane, sid, ours, cx);
             s.layout.set_session(pane, sid);
+            s.voice.pipito_ready = true;
             s.voice.shortcut_loaded = true;
             s.voice.shortcut = "Alt+Shift+Space".into();
             let _ = s.ensure_chat_input(key.clone(), window, cx);
@@ -17342,6 +17372,27 @@ fn voice_shortcut_sync_retries_after_error_and_insert_does_not_steal_modal_focus
     let should_fail = Arc::new(AtomicBool::new(true));
     let fail_flag = Arc::clone(&should_fail);
     let voice_call: krill_app_core::voice::VoiceCall = Arc::new(move |req| match req {
+        krill_proto::voice::VoiceRequest::Status => {
+            if fail_flag.load(Ordering::SeqCst) {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    "offline",
+                ))
+            } else {
+                Ok(krill_proto::voice::VoiceReply::Status(
+                    krill_proto::voice::VoiceStatusInfo {
+                        available: true,
+                        status: krill_proto::voice::VoiceConnectionStatus::Ready,
+                        app_version: Some("1.5.0".into()),
+                        engine_ready: true,
+                        engine_error: None,
+                        refine_available: true,
+                        refine_enabled: true,
+                        vocab_count: 0,
+                    },
+                ))
+            }
+        }
         krill_proto::voice::VoiceRequest::ConfigGet => {
             if fail_flag.load(Ordering::SeqCst) {
                 Err(std::io::Error::new(
@@ -17371,7 +17422,7 @@ fn voice_shortcut_sync_retries_after_error_and_insert_does_not_steal_modal_focus
             s.attach_test(pane, SessionId(91), ours, cx);
             s.layout.set_session(pane, SessionId(91));
             s.layout.set_chat_view(pane, true);
-            s.ensure_voice_shortcut_synced(cx);
+            s.ensure_voice_status_synced(cx);
         });
     });
     cx.run_until_parked();
@@ -17379,9 +17430,10 @@ fn voice_shortcut_sync_retries_after_error_and_insert_does_not_steal_modal_focus
     cx.update(|_, cx| {
         let s = view.read(cx);
         assert!(
-            !s.voice.shortcut_loaded && !s.voice.shortcut_loading,
+            !s.voice.shortcut_loaded && !s.voice.status_loading,
             "failed ConfigGet must not latch shortcut_loaded"
         );
+        assert!(!s.voice.pipito_ready);
         assert_eq!(
             s.voice.shortcut,
             krill_proto::voice::DEFAULT_DESKTOP_SHORTCUT
@@ -17391,7 +17443,7 @@ fn voice_shortcut_sync_retries_after_error_and_insert_does_not_steal_modal_focus
     should_fail.store(false, Ordering::SeqCst);
     cx.update(|window, cx| {
         view.update(cx, |s, cx| {
-            s.ensure_voice_shortcut_synced(cx);
+            s.refresh_voice_status_now(cx);
             s.open_settings(krill_app_core::settings::AdminTab::Appearance, None, cx);
             let _ = window;
         });
@@ -17561,4 +17613,244 @@ fn column_divider_element_paints_background_in_translucent_mode(cx: &mut TestApp
         bg
     });
     assert!(expected.a > 0.0);
+}
+
+#[gpui::test]
+fn pipito_guard_hides_mic_skips_shortcut_recovers_dynamically_and_handles_runtime_race(
+    cx: &mut TestAppContext,
+) {
+    use super::bot_group_chat::{GroupRoomKey, RoomState};
+    use super::voice::{VoiceComposerTarget, VoicePhase};
+    use krill_app_core::hosts::HostId;
+    use krill_app_core::platform::audio::AudioLevelHandle;
+    use krill_proto::bots::{BotGroupChat, BotGroupReplyAudience, BotGroupSummary};
+    use krill_proto::voice::{
+        VoiceConfig, VoiceConnectionStatus, VoiceReply, VoiceRequest, VoiceStatusInfo,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    use std::time::Instant;
+
+    let (view, cx) = open(cx, state_path("pipito-guard-desktop"));
+    cx.update(|window, _| window.activate_window());
+    let (ours, _theirs) = UnixStream::pair().unwrap();
+    let sid = SessionId(8891);
+    let chat_key = (HostId::Local, sid);
+    let pane = layout_of(&view, cx).active_tab().focused;
+
+    // 0 = NotRunning, 1 = Loading, 2 = Ready, 3 = NotInstalled
+    let status_mode = Arc::new(AtomicU8::new(0));
+    let mode_c = Arc::clone(&status_mode);
+    let voice_call: krill_app_core::voice::VoiceCall = Arc::new(move |req| match req {
+        VoiceRequest::Status => {
+            let status = match mode_c.load(Ordering::Acquire) {
+                1 => VoiceConnectionStatus::Loading,
+                2 => VoiceConnectionStatus::Ready,
+                3 => VoiceConnectionStatus::NotInstalled,
+                _ => VoiceConnectionStatus::NotRunning,
+            };
+            let ready = status == VoiceConnectionStatus::Ready;
+            Ok(VoiceReply::Status(VoiceStatusInfo {
+                available: ready,
+                status,
+                app_version: ready.then(|| "1.5.0".into()),
+                engine_ready: ready,
+                engine_error: None,
+                refine_available: ready,
+                refine_enabled: true,
+                vocab_count: 0,
+            }))
+        }
+        VoiceRequest::ConfigGet => Ok(VoiceReply::Config(VoiceConfig {
+            desktop_shortcut: "Alt+Shift+Space".into(),
+            ..VoiceConfig::default()
+        })),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            "Pipito is not running",
+        )),
+    });
+
+    // 1. Default & NotRunning -> chat composer renders NO mic button, shortcut is NOT consumed, ZERO toast.
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.sidebar_collapsed = true;
+            s.panel_collapsed = true;
+            s.voice.call = Some(voice_call);
+            assert!(!s.voice.pipito_ready, "pipito_ready must default to false");
+            s.attach_test(pane, sid, ours, cx);
+            s.layout.set_session(pane, sid);
+            s.layout.set_chat_view(pane, true);
+            let input = s.ensure_chat_input(chat_key.clone(), window, cx);
+            input.update(cx, |state, cx| state.focus(window, cx));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("composer-voice-mic").is_none(),
+        "chat composer must NOT render composer-voice-mic when Pipito is NotRunning"
+    );
+
+    let key_ev = |held: bool| gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse("alt-shift-space").unwrap(),
+        is_held: held,
+        prefer_character_input: false,
+    };
+    let (handled_fresh, handled_held) = cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            let fresh = s.handle_voice_shortcut(&key_ev(false), window, cx);
+            let held = s.handle_voice_shortcut(&key_ev(true), window, cx);
+            (fresh, held)
+        })
+    });
+    assert!(
+        !handled_fresh && !handled_held,
+        "voice shortcut must NOT consume keystrokes (fresh or held) when Pipito is not ready"
+    );
+    view.read_with(cx, |s, _| {
+        assert!(matches!(s.voice.phase, VoicePhase::Idle));
+        assert!(
+            s.notice.is_none(),
+            "shortcut while Pipito is stopped must never pop up a toast: {:?}",
+            s.notice
+        );
+    });
+
+    // Loading and NotInstalled also keep mic hidden and shortcut disabled.
+    for mode in [1_u8, 3_u8] {
+        status_mode.store(mode, Ordering::Release);
+        view.update(cx, super::Shell::refresh_voice_status_now);
+        cx.run_until_parked();
+        view.read_with(cx, |s, _| assert!(!s.voice.pipito_ready));
+        assert!(cx.debug_bounds("composer-voice-mic").is_none());
+    }
+
+    // 2. Pipito launches -> transitions to Ready dynamically without restart -> mic appears!
+    status_mode.store(2, Ordering::Release);
+    view.update(cx, super::Shell::refresh_voice_status_if_idle);
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| assert!(s.voice.pipito_ready));
+    assert!(
+        cx.debug_bounds("composer-voice-mic").is_some(),
+        "chat composer must automatically show composer-voice-mic once Pipito becomes Ready"
+    );
+
+    // 3. Pipito quits -> transitions back to NotRunning -> mic hides & shortcut stops intercepting.
+    status_mode.store(0, Ordering::Release);
+    view.update(cx, super::Shell::refresh_voice_status_if_idle);
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| assert!(!s.voice.pipito_ready));
+    assert!(
+        cx.debug_bounds("composer-voice-mic").is_none(),
+        "chat composer must automatically hide composer-voice-mic once Pipito quits"
+    );
+    let handled_after_quit = cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.handle_voice_shortcut(&key_ev(false), window, cx)
+        })
+    });
+    assert!(!handled_after_quit);
+
+    // 4. Active dictation keeps mic rendered so user can always stop in-flight recording.
+    view.update(cx, |s, cx| {
+        s.voice.phase = VoicePhase::Starting {
+            session_id: 10,
+            target: VoiceComposerTarget::Chat(chat_key.clone()),
+            started_at: Instant::now(),
+            level: AudioLevelHandle::new(),
+            aborted: Arc::new(AtomicBool::new(false)),
+        };
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("composer-voice-mic").is_some(),
+        "in-flight recording must keep mic button rendered until stopped"
+    );
+
+    // 5. Runtime race fallback: "Pipito is not running" / "Pipito is not installed" during
+    //    transcription immediately flips pipito_ready=false and hides mic button.
+    for race_err in ["Pipito is not running", "Pipito is not installed"] {
+        cx.update(|window, cx| {
+            view.update(cx, |s, cx| {
+                s.voice.pipito_ready = true;
+                s.voice.phase = VoicePhase::Transcribing {
+                    session_id: 11,
+                    target: VoiceComposerTarget::Chat(chat_key.clone()),
+                };
+                s.finish_voice_transcription(11, Err(race_err.to_owned()), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |s, _| {
+            assert!(
+                !s.voice.pipito_ready,
+                "runtime error {race_err:?} must immediately flip pipito_ready=false"
+            );
+        });
+        assert!(
+            cx.debug_bounds("composer-voice-mic").is_none(),
+            "mic button must disappear immediately after runtime error {race_err:?}"
+        );
+    }
+
+    // 6. Group chat composer also hides mic when Pipito is not ready and shows it when Ready.
+    let group_key = GroupRoomKey {
+        host: HostId::Local,
+        group_id: "grp-pipito-guard".into(),
+        thread_id: None,
+    };
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.voice.flash_task = None;
+            s.voice.phase = VoicePhase::Idle;
+            let grp = BotGroupChat {
+                id: "grp-pipito-guard".into(),
+                name: "Guard Crew".into(),
+                bot_ids: Vec::new(),
+                description: String::new(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            };
+            s.sidebar_groups = vec![crate::shell::bot_section::SidebarGroup {
+                host: HostId::Local,
+                summary: BotGroupSummary {
+                    group: grp,
+                    reply_audience: BotGroupReplyAudience::All,
+                    threads: Vec::new(),
+                    latest_message: None,
+                    active_turns: Vec::new(),
+                },
+            }];
+            s.layout.new_tab();
+            let gp = s.layout.focused().unwrap();
+            s.layout.set_group_pane(
+                gp,
+                Some(krill_app_core::layout::GroupPaneTarget {
+                    group_id: "grp-pipito-guard".into(),
+                    thread_id: None,
+                }),
+            );
+            s.bot_ui
+                .group_chat
+                .rooms
+                .insert(group_key.clone(), RoomState::default());
+            let _ = s.ensure_group_composer(&group_key, window, cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("composer-voice-mic").is_none(),
+        "group chat composer must NOT render composer-voice-mic when Pipito is not ready"
+    );
+
+    status_mode.store(2, Ordering::Release);
+    view.update(cx, super::Shell::refresh_voice_status_now);
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("composer-voice-mic").is_some(),
+        "group chat composer must show composer-voice-mic once Pipito becomes Ready"
+    );
 }

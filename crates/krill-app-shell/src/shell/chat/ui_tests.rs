@@ -12320,3 +12320,42 @@ fn sync_bot_composers_preserves_switched_agent_cmd_enter_commits_ime_and_narrow_
     });
     let _ = pane;
 }
+
+#[gpui::test]
+fn chat_composer_omits_voice_mic_when_pipito_not_ready_and_shows_when_ready(
+    cx: &mut TestAppContext,
+) {
+    let (shell, cx) = fixture(cx, "chat-composer-pipito-mic-visibility", Vec::new());
+
+    // By default pipito_ready is false -> composer must NOT render composer-voice-mic.
+    assert!(
+        cx.debug_bounds("desktop-chat-composer").is_some(),
+        "chat composer should render"
+    );
+    assert!(
+        cx.debug_bounds("composer-voice-mic").is_none(),
+        "chat composer must omit composer-voice-mic when Pipito is not ready"
+    );
+
+    // Flipping pipito_ready to true makes composer-voice-mic appear immediately.
+    shell.update(cx, |s, cx| {
+        s.voice.pipito_ready = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("composer-voice-mic").is_some(),
+        "chat composer must render composer-voice-mic when Pipito is ready"
+    );
+
+    // Flipping pipito_ready back to false removes composer-voice-mic cleanly.
+    shell.update(cx, |s, cx| {
+        s.voice.pipito_ready = false;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("composer-voice-mic").is_none(),
+        "chat composer must remove composer-voice-mic when Pipito stops"
+    );
+}

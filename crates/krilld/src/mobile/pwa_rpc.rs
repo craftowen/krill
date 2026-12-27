@@ -895,6 +895,8 @@ pub(super) struct Backend {
     // ponytail: global drop lock, per-upload locks if concurrent uploads matter
     drop_lock: Mutex<()>,
     voice_fallback: std::sync::OnceLock<Arc<crate::voice::VoiceService>>,
+    #[cfg(test)]
+    voice_override: std::sync::OnceLock<Arc<crate::voice::VoiceService>>,
     push_fallback: std::sync::OnceLock<Arc<super::push::WebPushService>>,
     pending_models: Arc<Mutex<HashMap<SessionId, composer::PendingModelChange>>>,
     pending_model_workers: Arc<Mutex<std::collections::HashSet<SessionId>>>,
@@ -930,6 +932,7 @@ type SnapshotDependencies = (Vec<PathBuf>, Vec<FileStamp>);
 
 struct DashboardSnapshot {
     revision: u64,
+    voice_available: bool,
     paths: Vec<PathBuf>,
     stamps: Vec<FileStamp>,
     at: Instant,
@@ -2742,6 +2745,8 @@ impl Backend {
             drop_inbox: krill_proto::os::home_dir().map(|home| krill_proto::drop::inbox_dir(&home)),
             drop_lock: Mutex::default(),
             voice_fallback: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            voice_override: std::sync::OnceLock::new(),
             push_fallback: std::sync::OnceLock::new(),
             pending_models: Arc::default(),
             pending_model_workers: Arc::default(),
@@ -2750,7 +2755,15 @@ impl Backend {
             bots_workspace_cache: Mutex::default(),
         }
     }
+    #[cfg(test)]
+    fn set_voice_service_for_test(&self, service: Arc<crate::voice::VoiceService>) {
+        self.voice_override.set(service).ok();
+    }
     fn voice_service(&self) -> Arc<crate::voice::VoiceService> {
+        #[cfg(test)]
+        if let Some(svc) = self.voice_override.get() {
+            return Arc::clone(svc);
+        }
         if let Some(reg) = self.registry.upgrade() {
             reg.voice()
         } else {
@@ -8004,8 +8017,10 @@ impl Backend {
         // This mutex is a snapshot-only singleflight, independent of registry/session IO.
         let mut cached = crate::session::lock(&self.snapshot_cache);
         let revision = self.effective_revision(&registry);
+        let voice_available = self.voice_service().cached_is_ready();
         if let Some(snapshot) = cached.as_ref()
             && snapshot.revision == revision
+            && snapshot.voice_available == voice_available
             && snapshot.at.elapsed() < GIT_TTL
             && snapshot.stamps == file_stamps(&snapshot.paths)
         {
@@ -8020,7 +8035,7 @@ impl Backend {
         let base_paths = self.snapshot_paths(&Value::Null);
         let before = file_stamps(&base_paths);
         let mut catalog_used = None;
-        let mut data = self.snapshot(&mut catalog_used)?;
+        let mut data = self.snapshot_with_voice(&mut catalog_used, voice_available)?;
         let rev = self.snapshot_rev.fetch_add(1, Ordering::Relaxed) + 1;
         let bytes = serde_json::to_vec(&data).map_err(io::Error::other)?;
         let etag: String = hex(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref())
@@ -8038,6 +8053,7 @@ impl Backend {
         {
             *cached = Some(DashboardSnapshot {
                 revision,
+                voice_available,
                 paths,
                 stamps,
                 at: Instant::now(),
@@ -8152,9 +8168,19 @@ impl Backend {
         catalog
     }
 
+    #[cfg(test)]
     fn snapshot(
         &self,
         catalog_used: &mut Option<Arc<super::workspaces::Catalog>>,
+    ) -> io::Result<Value> {
+        let voice_available = self.voice_service().cached_is_ready();
+        self.snapshot_with_voice(catalog_used, voice_available)
+    }
+
+    fn snapshot_with_voice(
+        &self,
+        catalog_used: &mut Option<Arc<super::workspaces::Catalog>>,
+        voice_available: bool,
     ) -> io::Result<Value> {
         let registry = self.registry.upgrade().ok_or_else(invalid)?;
         let dashboard = registry.mobile_dashboard_inputs_swr()?;
@@ -8271,15 +8297,59 @@ impl Backend {
         let repo_icons = self
             .repo_icons
             .resolve_swr(&catalog.icon_targets(), self.dir.as_deref());
+        let capabilities = Self::snapshot_capabilities_json(voice_available);
         let mut data = json!({"sessions":cards,"orchestration":self.orchestration()?,
             "bots":self.snapshot_bots_summary()?,
             "plugins":self.snapshot_plugins_summary(),
             "repositories":catalog.repositories_json_with_icons(&repo_icons),"workspaces":catalog.workspaces_json_with_icons(&workspace_titles, &ranks, &awake, &repo_icons),"truncated":truncated,
-            "capabilities":{"snapshot_groups":true,"session_create":true,"session_close":true,"workspace_create":true,"worktree_create":true,"hybrid_chat":true,"chat_tail":true,"chat_push":true,"chat_interrupt":true,"live_prompt_reply":true,"prompt_steer":true,"quick_commands":true,"command_catalog":true,"mention_files":true,"composer_models":true,"chat_composer":true,"model_set":true,"change_feed":true,"drop":true,"file_attachments":true,"image_viewer":true,"bots":true,"bots_item_waiting":true,"bots_bundle":true,"bots_session_restart":true,"bots_structured":true,"bot_folders":true,"bot_settings_full":true,"bot_events":true,"bot_oneshot_schedules":true,"repo_icons":true,"plugins":true,"web_push":true},
+            "capabilities":capabilities,
             "quick_commands":self.merged_quick_commands_json(),
             "host":self.host,"agents":agents_value});
         bound_snapshot_payload(&mut data);
         Ok(data)
+    }
+    fn snapshot_capabilities_json(voice_available: bool) -> Value {
+        const ENABLED: &[&str] = &[
+            "snapshot_groups",
+            "session_create",
+            "session_close",
+            "workspace_create",
+            "worktree_create",
+            "hybrid_chat",
+            "chat_tail",
+            "chat_push",
+            "chat_interrupt",
+            "live_prompt_reply",
+            "prompt_steer",
+            "quick_commands",
+            "command_catalog",
+            "mention_files",
+            "composer_models",
+            "chat_composer",
+            "model_set",
+            "change_feed",
+            "drop",
+            "file_attachments",
+            "image_viewer",
+            "bots",
+            "bots_item_waiting",
+            "bots_bundle",
+            "bots_session_restart",
+            "bots_structured",
+            "bot_folders",
+            "bot_settings_full",
+            "bot_events",
+            "bot_oneshot_schedules",
+            "repo_icons",
+            "plugins",
+            "web_push",
+        ];
+        let mut caps = serde_json::Map::with_capacity(ENABLED.len().saturating_add(1));
+        for &key in ENABLED {
+            caps.insert(key.to_owned(), Value::Bool(true));
+        }
+        caps.insert("voice_available".to_owned(), Value::Bool(voice_available));
+        Value::Object(caps)
     }
     fn snapshot_plugins_summary(&self) -> Value {
         let Some(dir) = self.dir.as_deref() else {
@@ -11236,7 +11306,7 @@ mod revision_tests {
             let sessions: Vec<_> = (1..=64).map(|id| json!({"id":id,"title":"fixture","state":"Working","lines":["one","two","three"]})).collect();
             let data = json!({"sessions":sessions,"padding":"x".repeat(ipc::MAX_FRAME - 20_000),"etag":"stack"});
             *crate::session::lock(&backend.snapshot_cache) = Some(DashboardSnapshot {
-                revision: backend.effective_revision(&registry), paths: Vec::new(), stamps: Vec::new(), at: Instant::now(), data, etag: "stack".into(), rev: 1,
+                revision: backend.effective_revision(&registry), voice_available: false, paths: Vec::new(), stamps: Vec::new(), at: Instant::now(), data, etag: "stack".into(), rev: 1,
             });
             let reply = backend.request("{\"action\":\"snapshot\"}");
             assert!(reply.len() > ipc::MAX_FRAME - 20_000);
@@ -11273,6 +11343,7 @@ mod revision_tests {
         backend.git_revision.store(7, Ordering::Relaxed);
         *crate::session::lock(&backend.snapshot_cache) = Some(DashboardSnapshot {
             revision: backend.effective_revision(&registry),
+            voice_available: false,
             paths: Vec::new(),
             stamps: Vec::new(),
             at: Instant::now(),
@@ -18296,6 +18367,156 @@ value = "{}"
         assert_eq!(hub3["data"]["bots"][0]["name"], "RenamedBot");
 
         mgr.shutdown();
+        drop(registry);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn snapshot_capabilities_voice_available_and_voice_status_reflect_pipito_readiness() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicBool;
+
+        let dir = std::env::temp_dir().join(format!(
+            "krill-pwa-voice-cap-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let bridge_path = dir.join("bridge.json");
+
+        let registry = Arc::new(Registry::new(None, Some(dir.as_path())));
+        let backend = Backend::new(
+            Arc::downgrade(&registry),
+            Some(dir.as_path()),
+            ServerHello {
+                proto_min: 1,
+                proto_max: 1,
+                features: 0,
+                build: "test".to_owned(),
+                instance_id: 1,
+            },
+        );
+        let voice_svc = Arc::new(crate::voice::VoiceService::with_bridge_override(
+            Some(&dir),
+            Some(bridge_path.clone()),
+        ));
+        backend.set_voice_service_for_test(voice_svc);
+
+        // 1. Missing bridge.json -> capabilities.voice_available == false, voice.status available == false.
+        let snap0 = backend.snapshot_since(None).unwrap();
+        assert_eq!(snap0["capabilities"]["voice_available"], false);
+        let etag0 = snap0["etag"].as_str().unwrap().to_owned();
+
+        let st0: Value =
+            serde_json::from_str(&backend.request(r#"{"action":"voice.status"}"#)).unwrap();
+        assert_eq!(st0["ok"], true);
+        assert_eq!(st0["data"]["available"], false);
+        assert_eq!(st0["data"]["status"], "not_installed");
+
+        // 2. Start a lightweight local mock Pipito HTTP bridge switching from Loading -> Ready.
+        let engine_ready = Arc::new(AtomicBool::new(false));
+        let engine_ready_bg = Arc::clone(&engine_ready);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).ok();
+                        stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                        let mut req = Vec::new();
+                        let mut buf = [0u8; 512];
+                        while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                            match stream.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    if let Some(slice) = buf.get(..n) {
+                                        req.extend_from_slice(slice);
+                                    }
+                                    if req.len() >= 4096 {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let ready = engine_ready_bg.load(Ordering::Acquire);
+                        let body = format!(
+                            r#"{{"ok":true,"version":1,"app_version":"1.5.0","engine_ready":{ready},"engine_error":null,"refine_available":true}}"#
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        stream.write_all(resp.as_bytes()).ok();
+                        stream.flush().ok();
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        fs::write(
+            &bridge_path,
+            json!({
+                "version": 1,
+                "pid": std::process::id(),
+                "port": port,
+                "token": "mock-pwa-voice-token",
+                "started_at_ms": 1_763_900_000_000_u64,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Loading state -> available == false, snapshot voice_available == false.
+        let st_loading: Value =
+            serde_json::from_str(&backend.request(r#"{"action":"voice.status"}"#)).unwrap();
+        assert_eq!(st_loading["ok"], true);
+        assert_eq!(st_loading["data"]["status"], "loading");
+        assert_eq!(st_loading["data"]["available"], false);
+        let snap_loading = backend.snapshot_since(Some(&etag0)).unwrap();
+        assert_eq!(snap_loading["unchanged"], true);
+
+        // Ready state -> voice.status returns available == true and warms cache -> snapshot invalidates etag even within GIT_TTL!
+        engine_ready.store(true, Ordering::Release);
+        let st_ready: Value =
+            serde_json::from_str(&backend.request(r#"{"action":"voice.status"}"#)).unwrap();
+        assert_eq!(st_ready["ok"], true);
+        assert_eq!(st_ready["data"]["status"], "ready");
+        assert_eq!(st_ready["data"]["available"], true);
+
+        let snap_ready = backend.snapshot_since(Some(&etag0)).unwrap();
+        assert_ne!(
+            snap_ready["unchanged"],
+            Value::Bool(true),
+            "voice_available transition false->true must invalidate cached snapshot"
+        );
+        assert_eq!(snap_ready["capabilities"]["voice_available"], true);
+        let etag_ready = snap_ready["etag"].as_str().unwrap().to_owned();
+        assert_ne!(etag_ready, etag0);
+
+        // Deleting bridge.json (Pipito quit) -> snapshot immediately flips voice_available back to false & changes etag!
+        fs::remove_file(&bridge_path).unwrap();
+        let snap_gone = backend.snapshot_since(Some(&etag_ready)).unwrap();
+        assert_ne!(
+            snap_gone["unchanged"],
+            Value::Bool(true),
+            "voice_available transition true->false must invalidate cached snapshot"
+        );
+        assert_eq!(snap_gone["capabilities"]["voice_available"], false);
+        let etag_gone = snap_gone["etag"].as_str().unwrap().to_owned();
+        assert_ne!(etag_gone, etag_ready);
+
+        stop.store(true, Ordering::Relaxed);
+        handle.join().ok();
         drop(registry);
         fs::remove_dir_all(&dir).ok();
     }

@@ -3021,6 +3021,7 @@ impl Shell {
             thread_id: target.thread_id.clone(),
         };
         self.ensure_group_poll_timer(cx);
+        self.maybe_ensure_voice_status_synced(cx);
         let should_seed = self
             .bot_ui
             .group_chat
@@ -5474,7 +5475,7 @@ impl Shell {
                                     })),
                                 )
                             })
-                            .child(self.render_group_voice_control(pane, &send_key, sending, cx))
+                            .children(self.render_group_voice_control(pane, &send_key, sending, cx))
                             .child(
                                 Button::new(SharedString::from(format!(
                                     "group-composer-send-{pid}"

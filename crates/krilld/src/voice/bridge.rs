@@ -39,6 +39,34 @@ pub(crate) fn validate_stream_id(stream_id: &str) -> io::Result<&str> {
     Ok(stream_id)
 }
 
+/// `bridge.json`에 기록된 PID가 OS 수준에서 명백히 종료됐는지 빠르게 확인한다(네트워크·서브프로세스 호출 없음).
+/// `pid == 0`은 미기재로 간주해 `false`를 반환하고 실제 `/local/health` 프로브로 위임한다.
+pub(crate) fn is_pid_definitely_dead(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let Ok(raw) = i32::try_from(pid) else {
+            return true;
+        };
+        let Some(pid) = rustix::process::Pid::from_raw(raw) else {
+            return true;
+        };
+        matches!(
+            rustix::process::test_kill_process(pid),
+            Err(rustix::io::Errno::SRCH)
+        )
+    }
+    #[cfg(windows)]
+    {
+        match crate::sys::start_us(pid) {
+            Ok(_) => false,
+            Err(err) => err.kind() != io::ErrorKind::PermissionDenied,
+        }
+    }
+}
+
 fn is_valid_bridge_token(token: &str) -> bool {
     !token.trim().is_empty() && !token.bytes().any(|b| b.is_ascii_control())
 }
@@ -169,6 +197,10 @@ impl BridgeClient {
         if let Some(path) = self.effective_override() {
             return Some(path);
         }
+        if cfg!(test) {
+            // 단위 테스트가 호스트의 실제 Pipito 앱·bridge.json에 접속하지 않게 격리한다.
+            return None;
+        }
         default_bridge_path()
     }
 
@@ -199,6 +231,9 @@ impl BridgeClient {
             // 테스트 환경에서는 호스트의 실제 /Applications/Pipito.app을 보지 않고 지정 경로 존재 여부만 본다.
             return override_path.exists();
         }
+        if cfg!(test) {
+            return false;
+        }
         if let Some(path) = default_bridge_path() {
             if path.exists() {
                 return true;
@@ -210,24 +245,18 @@ impl BridgeClient {
         pipito_app_installed()
     }
 
-    pub fn health(&self) -> ProbeOutcome {
-        let Ok(bridge) = self.read_discovery() else {
-            let status = if self.detect_installed() {
-                VoiceConnectionStatus::NotRunning
-            } else {
-                VoiceConnectionStatus::NotInstalled
-            };
-            return ProbeOutcome {
-                status,
-                app_version: None,
-                engine_ready: false,
-                engine_error: None,
-                refine_available: false,
-            };
-        };
+    /// `bridge.json`을 읽고 기록된 PID가 명백히 종료됐으면 네트워크 호출 없이 즉시 `None`을 반환한다.
+    pub(crate) fn live_discovery(&self) -> Option<BridgeDiscovery> {
+        let info = self.read_discovery().ok()?;
+        if is_pid_definitely_dead(info.pid) {
+            return None;
+        }
+        Some(info)
+    }
 
+    pub(crate) fn probe_discovery(bridge: &BridgeDiscovery) -> ProbeOutcome {
         match http_json_request(
-            &bridge,
+            bridge,
             "GET",
             "/local/health",
             None,
@@ -264,6 +293,33 @@ impl BridgeClient {
         }
     }
 
+    pub fn health(&self) -> ProbeOutcome {
+        let Ok(bridge) = self.read_discovery() else {
+            let status = if self.detect_installed() {
+                VoiceConnectionStatus::NotRunning
+            } else {
+                VoiceConnectionStatus::NotInstalled
+            };
+            return ProbeOutcome {
+                status,
+                app_version: None,
+                engine_ready: false,
+                engine_error: None,
+                refine_available: false,
+            };
+        };
+        if is_pid_definitely_dead(bridge.pid) {
+            return ProbeOutcome {
+                status: VoiceConnectionStatus::NotRunning,
+                app_version: None,
+                engine_ready: false,
+                engine_error: None,
+                refine_available: false,
+            };
+        }
+        Self::probe_discovery(&bridge)
+    }
+
     pub fn warm(&self) -> io::Result<bool> {
         let bridge = self.read_discovery()?;
         let (status, body) = http_json_request(
@@ -295,6 +351,12 @@ impl BridgeClient {
                 },
             )
         })?;
+        if is_pid_definitely_dead(bridge.pid) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Pipito is not running",
+            ));
+        }
         let req_bytes = serde_json::to_vec(payload)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "serialize error"))?;
         let (status, body) = http_json_request(
@@ -304,7 +366,14 @@ impl BridgeClient {
             Some(&req_bytes),
             HEALTH_TIMEOUT,
             TRANSCRIBE_TIMEOUT,
-        )?;
+        )
+        .map_err(|err| {
+            if err.kind() == io::ErrorKind::ConnectionRefused {
+                io::Error::new(io::ErrorKind::NotConnected, "Pipito is not running")
+            } else {
+                err
+            }
+        })?;
         decode_transcribe_response(status, &body)
     }
 
@@ -322,6 +391,12 @@ impl BridgeClient {
                 },
             )
         })?;
+        if is_pid_definitely_dead(bridge.pid) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Pipito is not running",
+            ));
+        }
         let req_bytes = serde_json::to_vec(payload)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "serialize error"))?;
         let (status, body) = http_json_request(
@@ -331,7 +406,14 @@ impl BridgeClient {
             Some(&req_bytes),
             HEALTH_TIMEOUT,
             STREAM_START_TIMEOUT,
-        )?;
+        )
+        .map_err(|err| {
+            if err.kind() == io::ErrorKind::ConnectionRefused {
+                io::Error::new(io::ErrorKind::NotConnected, "Pipito is not running")
+            } else {
+                err
+            }
+        })?;
         if status == 404 || status == 405 {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,

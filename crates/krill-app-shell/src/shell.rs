@@ -1808,7 +1808,7 @@ impl Shell {
         Self::register_account_switch_host(cx);
         shell.refresh_local_state(cx);
         #[cfg(not(test))]
-        shell.ensure_voice_shortcut_synced(cx);
+        shell.ensure_voice_status_synced(cx);
         shell.orch_poll = Some(Self::poll_orchestration(cx));
         #[cfg(not(test))]
         {
@@ -2234,6 +2234,10 @@ impl Shell {
                                 })
                         }));
                         drop(cache);
+                        #[cfg(not(test))]
+                        if window_active {
+                            this.ensure_voice_status_synced(cx);
+                        }
                         if changed {
                             cx.notify();
                         }
@@ -2640,8 +2644,9 @@ impl Shell {
         self.sync_focused_session(cx);
         self.refresh_local_state(cx);
         self.voice.shortcut_loaded = false;
-        self.voice.shortcut_loading = false;
-        self.ensure_voice_shortcut_synced(cx);
+        if cfg!(not(test)) || self.voice.call.is_some() {
+            self.refresh_voice_status_now(cx);
+        }
         self.files.refocus = true;
         self.focus_modal_or_workspace(window, cx);
         cx.notify();
@@ -4327,7 +4332,7 @@ impl Shell {
             );
             self.refresh_ssh_hosts(cx);
             self.refresh_bots_for_host(&krill_app_core::hosts::HostId::Local, true, cx);
-            self.ensure_voice_shortcut_synced(cx);
+            self.maybe_ensure_voice_status_synced(cx);
             return;
         }
         let home = krill_app_core::accounts::default_home();
@@ -10672,6 +10677,9 @@ impl Render for Shell {
                 this.on_window_active_changed(active, cx);
                 if active {
                     krill_app_core::onboarding::actions::recheck_needed(cx).detach();
+                    if cfg!(not(test)) || this.voice.call.is_some() {
+                        this.refresh_voice_status_if_idle(cx);
+                    }
                 }
                 if !active && let Some(pane) = this.layout.focused() {
                     this.commit_ime(pane, Some(window), cx);

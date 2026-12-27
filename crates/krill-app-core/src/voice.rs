@@ -198,6 +198,19 @@ fn send_voice_on_conn(
     }
 }
 
+/// 오류 메시지가 Pipito 미실행·미설치 등 로컬 음성 브리지 불가 상태를 뜻하는지 판정한다.
+#[must_use]
+pub fn is_pipito_unavailable_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("pipito is not running")
+        || lower.contains("pipito is not installed")
+        || lower.contains("not_running")
+        || lower.contains("not_installed")
+        || lower.contains("connection refused")
+        || msg.contains(crate::i18n::catalog::daemon_notice::VOICE_PIPITO_NOT_RUNNING.get())
+        || msg.contains(crate::i18n::catalog::daemon_notice::VOICE_PIPITO_NOT_INSTALLED.get())
+}
+
 /// `krilld`에 `Request::Voice`를 보내는 라이브 IPC 호출기.
 #[must_use]
 pub fn daemon_voice_call(target: Option<HostTarget>) -> VoiceCall {
@@ -711,5 +724,23 @@ mod tests {
             *seen.lock().unwrap(),
             vec![(0, 3, 256 * 1024), (1, 3, 256 * 1024), (2, 3, 88 * 1024)]
         );
+    }
+
+    #[test]
+    fn pipito_unavailable_error_classifier_matches_expected_messages() {
+        assert!(is_pipito_unavailable_error("Pipito is not running"));
+        assert!(is_pipito_unavailable_error("Pipito is not installed"));
+        assert!(is_pipito_unavailable_error("status: not_running"));
+        assert!(is_pipito_unavailable_error(
+            "Connection refused (os error 61)"
+        ));
+        assert!(is_pipito_unavailable_error(
+            crate::i18n::catalog::daemon_notice::VOICE_PIPITO_NOT_RUNNING.get()
+        ));
+        assert!(is_pipito_unavailable_error(
+            crate::i18n::catalog::daemon_notice::VOICE_PIPITO_NOT_INSTALLED.get()
+        ));
+        assert!(!is_pipito_unavailable_error("Microphone permission denied"));
+        assert!(!is_pipito_unavailable_error("empty audio recording"));
     }
 }

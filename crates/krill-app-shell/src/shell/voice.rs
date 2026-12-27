@@ -1,7 +1,8 @@
 //! 데스크톱 Shell 음성 받아쓰기 제어기(세션 채팅·봇 채팅·그룹 채팅 컴포저 공통).
 //!
-//! - 컴포저에는 항상 마이크 버튼(`composer-voice-mic`)만 두고, 녹음·변환·완료 상태는
-//!   화면 하단 중앙 Pipito 스타일 플로팅 필(`render_voice_floating_pill`)로 표시한다.
+//! - Pipito가 실행 중(`VoiceConnectionStatus::Ready`)일 때만 컴포저에 마이크 버튼(`composer-voice-mic`)을
+//!   표시하고 단축키를 활성화하며, 녹음·변환·완료 상태는 화면 하단 중앙 Pipito 스타일
+//!   플로팅 필(`render_voice_floating_pill`)로 표시한다.
 //! - 오디오 장치 열기(`AudioRecorder::start_with_level`)·종료 드레인(`stop`/`cancel`)·변환(`transcribe_wav`)을
 //!   모두 백그라운드 스레드에서 실행해 메인 UI 스레드 블로킹을 0ms로 유지한다.
 //! - 설정된 단축키(기본 `Alt+Shift+Space`)와 녹음 중 `Escape` 취소를 지원하며,
@@ -25,12 +26,15 @@ use krill_app_core::i18n::catalog::settings as stext;
 use krill_app_core::platform::audio::{AudioLevelHandle, AudioPcmTap, AudioRecorder, StoppedAudio};
 use krill_app_core::ui;
 use krill_app_core::voice::{self, VoiceCall, VoiceStreamClient};
-use krill_proto::voice::{DEFAULT_DESKTOP_SHORTCUT, VoiceTargetKind, VoiceTranscribeResult};
+use krill_proto::voice::{
+    DEFAULT_DESKTOP_SHORTCUT, VoiceConnectionStatus, VoiceTargetKind, VoiceTranscribeResult,
+};
 
 use super::bot_group_chat::GroupRoomKey;
 use super::chat::ChatKey;
 use super::{PaneId, Shell};
 
+const VOICE_STATUS_TTL: Duration = Duration::from_secs(5);
 const VOICE_TICK_INTERVAL: Duration = Duration::from_millis(60);
 const VOICE_STREAM_FEED_INTERVAL: Duration = Duration::from_millis(180);
 const VOICE_MAX_DURATION: Duration = Duration::from_secs(60);
@@ -230,10 +234,12 @@ pub(super) struct ShellVoiceState {
     pub(super) smoothed_level: f32,
     pub(super) wave_tick: u32,
     pub(super) mic_mouse_down_at: Option<Instant>,
+    pub(super) pipito_ready: bool,
+    pub(super) status_checked_at: Option<Instant>,
+    pub(super) status_loading: bool,
+    pub(super) status_gen: u64,
     pub(super) shortcut: String,
     pub(super) shortcut_loaded: bool,
-    pub(super) shortcut_loading: bool,
-    pub(super) shortcut_gen: u64,
     pub(super) error: Option<SharedString>,
     pub(super) last_dictated: HashMap<VoiceComposerTarget, String>,
     pub(super) call: Option<VoiceCall>,
@@ -252,10 +258,12 @@ impl Default for ShellVoiceState {
             smoothed_level: 0.0,
             wave_tick: 0,
             mic_mouse_down_at: None,
+            pipito_ready: false,
+            status_checked_at: None,
+            status_loading: false,
+            status_gen: 0,
             shortcut: DEFAULT_DESKTOP_SHORTCUT.to_owned(),
             shortcut_loaded: false,
-            shortcut_loading: false,
-            shortcut_gen: 0,
             error: None,
             last_dictated: HashMap::new(),
             call: None,
@@ -269,6 +277,26 @@ impl Default for ShellVoiceState {
 }
 
 impl ShellVoiceState {
+    pub(super) fn is_pipito_ready(&self) -> bool {
+        self.pipito_ready
+    }
+
+    pub(super) fn is_active_dictation(&self) -> bool {
+        matches!(
+            self.phase,
+            VoicePhase::Starting { .. }
+                | VoicePhase::Recording { .. }
+                | VoicePhase::Transcribing { .. }
+        )
+    }
+
+    pub(super) fn mark_pipito_unavailable(&mut self) -> bool {
+        self.status_checked_at = Some(Instant::now());
+        let was_ready = self.pipito_ready;
+        self.pipito_ready = false;
+        was_ready
+    }
+
     fn cancel_stream(&mut self) {
         if let Some(stream) = self.stream.take() {
             stream.cancel();
@@ -357,33 +385,85 @@ impl ShellVoiceState {
 }
 
 impl Shell {
-    /// 데몬에 저장된 최신 `desktop_shortcut`을 비동기로 동기화한다.
-    pub(super) fn ensure_voice_shortcut_synced(&mut self, cx: &mut Context<Self>) {
-        if self.voice.shortcut_loaded || self.voice.shortcut_loading {
+    /// 테스트에서 모의 `VoiceCall`이 주입되지 않은 경우 불필요한 백그라운드 호출을 생략하는 경량 래퍼.
+    pub(super) fn maybe_ensure_voice_status_synced(&mut self, cx: &mut Context<Self>) {
+        if cfg!(not(test)) || self.voice.call.is_some() {
+            self.ensure_voice_status_synced(cx);
+        }
+    }
+
+    /// 데몬에서 Pipito 실행 상태(`VoiceConnectionStatus::Ready`)와 최신 `desktop_shortcut`을
+    /// 비동기로 동기화한다(`VOICE_STATUS_TTL` 디바운스, UI 스레드 비차단).
+    pub(super) fn ensure_voice_status_synced(&mut self, cx: &mut Context<Self>) {
+        self.sync_voice_status(false, false, cx);
+    }
+
+    /// TTL을 무시하고 즉시 Pipito 상태와 미로드 단축키를 비동기 재조회한다(진행 중 요청이 있으면 취소·대체).
+    pub(super) fn refresh_voice_status_now(&mut self, cx: &mut Context<Self>) {
+        self.sync_voice_status(true, true, cx);
+    }
+
+    /// TTL을 무시하되 이미 진행 중인 조회가 없을 때만 비동기 재조회한다(창 활성화 복귀용).
+    pub(super) fn refresh_voice_status_if_idle(&mut self, cx: &mut Context<Self>) {
+        self.sync_voice_status(true, false, cx);
+    }
+
+    fn sync_voice_status(&mut self, force: bool, preempt_in_flight: bool, cx: &mut Context<Self>) {
+        let status_due = force
+            || self
+                .voice
+                .status_checked_at
+                .is_none_or(|at| at.elapsed() >= VOICE_STATUS_TTL);
+        if !status_due {
             return;
         }
-        self.voice.shortcut_loading = true;
-        self.voice.shortcut_gen = self.voice.shortcut_gen.wrapping_add(1);
-        let generation = self.voice.shortcut_gen;
+        if self.voice.status_loading && !preempt_in_flight {
+            return;
+        }
+        let need_shortcut = !self.voice.shortcut_loaded;
+        self.voice.status_loading = true;
+        self.voice.status_gen = self.voice.status_gen.wrapping_add(1);
+        let generation = self.voice.status_gen;
         let call = self.voice.caller();
         cx.spawn(async move |this, cx| {
-            let cfg = cx
+            let (status_res, cfg_res) = cx
                 .background_executor()
-                .spawn(async move { voice::fetch_config(&call) })
+                .spawn(async move {
+                    let status_res = voice::fetch_status(&call);
+                    let cfg_res = if need_shortcut {
+                        Some(voice::fetch_config(&call))
+                    } else {
+                        None
+                    };
+                    (status_res, cfg_res)
+                })
                 .await;
             this.update(cx, |this, cx| {
-                if this.voice.shortcut_gen != generation {
+                if this.voice.status_gen != generation {
                     return;
                 }
-                this.voice.shortcut_loading = false;
-                if let Ok(cfg) = cfg {
+                this.voice.status_loading = false;
+                this.voice.status_checked_at = Some(Instant::now());
+                let mut changed = false;
+                let next_ready = matches!(
+                    status_res,
+                    Ok(info) if info.status == VoiceConnectionStatus::Ready
+                );
+                if this.voice.pipito_ready != next_ready {
+                    this.voice.pipito_ready = next_ready;
+                    changed = true;
+                }
+                if let Some(Ok(cfg)) = cfg_res {
                     this.voice.shortcut_loaded = true;
                     if !cfg.desktop_shortcut.trim().is_empty()
                         && this.voice.shortcut != cfg.desktop_shortcut
                     {
                         this.voice.shortcut = cfg.desktop_shortcut;
-                        cx.notify();
+                        changed = true;
                     }
+                }
+                if changed {
+                    cx.notify();
                 }
             })
             .ok();
@@ -392,29 +472,37 @@ impl Shell {
     }
 
     /// 창 키 입력이 설정된 음성 받아쓰기 단축키와 일치하면 포커스된 컴포저에서 녹음을 토글한다.
+    /// Pipito가 준비(`Ready`)되지 않았으면 키 입력을 가로채지 않고 `false`를 반환한다.
     pub(super) fn handle_voice_shortcut(
         &mut self,
         ev: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.ensure_voice_shortcut_synced(cx);
+        self.maybe_ensure_voice_status_synced(cx);
         if !voice::matches_shortcut(&ev.keystroke, &self.voice.shortcut) {
             return false;
         }
-        // 키 반복(is_held)을 무시해 단축키를 누르고 있어도 녹음이 끊기지 않게 한다.
-        if ev.is_held {
-            return true;
-        }
-        // 이미 녹음(또는 마이크 열기) 중이면 어느 대상이든 즉시 중지하고 변환한다.
+        // 이미 녹음(또는 마이크 열기) 중이면 반복 키(is_held)만 삼키고 새 입력으로 중지·변환한다.
         if let VoicePhase::Starting { target, .. } | VoicePhase::Recording { target, .. } =
             &self.voice.phase
         {
+            if ev.is_held {
+                return true;
+            }
             let target = target.clone();
             self.stop_voice_dictation(&target, false, window, cx);
             return true;
         }
         if matches!(self.voice.phase, VoicePhase::Transcribing { .. }) {
+            return true;
+        }
+        // Pipito가 실행 중이 아니면 단축키를 소비하지도, 녹음을 시작하지도, 토스트를 띄우지도 않는다.
+        if !self.voice.is_pipito_ready() {
+            return false;
+        }
+        // 키 반복(is_held)을 무시해 단축키를 누르고 있어도 녹음이 끊기지 않게 한다.
+        if ev.is_held {
             return true;
         }
         if let Some(target) = self.focused_voice_target(window, cx) {
@@ -582,6 +670,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.voice.is_pipito_ready() {
+            return;
+        }
         if !matches!(
             self.voice.phase,
             VoicePhase::Idle | VoicePhase::Finished { .. }
@@ -692,6 +783,9 @@ impl Shell {
                     Ok(None) => {}
                     Err(err) => {
                         this.voice.cancel_stream();
+                        if voice::is_pipito_unavailable_error(&err) {
+                            this.voice.mark_pipito_unavailable();
+                        }
                         let localized = krill_app_core::i18n::cached_notice(&err);
                         this.notice = Some(localized.clone());
                         this.voice.error = Some(SharedString::from(localized));
@@ -904,6 +998,9 @@ impl Shell {
                 }
             }
             Err(err) => {
+                if voice::is_pipito_unavailable_error(&err) {
+                    self.voice.mark_pipito_unavailable();
+                }
                 let msg = krill_app_core::i18n::cached_notice(&err);
                 self.notice = Some(msg.clone());
                 self.voice.error = Some(SharedString::from(msg));
@@ -1012,14 +1109,18 @@ impl Shell {
 
     /// 세션/봇 채팅 컴포저 및 그룹 채팅 컴포저에서 공유하는 마이크 버튼 렌더러.
     ///
-    /// 인라인 녹음 칩이나 변환 배지를 넣지 않고 항상 마이크 버튼(`composer-voice-mic`)만 렌더링한다.
+    /// Pipito가 준비(`Ready`)되지 않았고 진행 중인 녹음·변환도 없으면 `None`을 반환해
+    /// 마이크 버튼과 빈 여백을 아예 렌더링하지 않는다.
     pub(super) fn render_voice_composer_control(
         &self,
         id_suffix: &str,
         target: VoiceComposerTarget,
         disabled: bool,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Option<AnyElement> {
+        if !self.voice.is_pipito_ready() && !self.voice.is_active_dictation() {
+            return None;
+        }
         let is_rec = self.voice.is_recording_for(&target);
         let is_busy = self.voice.is_transcribing_for(&target);
         let busy_elsewhere = self.voice.is_busy_elsewhere(&target);
@@ -1057,27 +1158,29 @@ impl Shell {
             btn = btn.ghost();
         }
 
-        btn.on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _, window, cx| {
+        Some(
+            btn.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    if is_disabled {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    this.voice.mark_mic_mouse_down();
+                    this.toggle_voice_for_target(&down_target, window, cx);
+                }),
+            )
+            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 if is_disabled {
                     return;
                 }
-                cx.stop_propagation();
-                this.voice.mark_mic_mouse_down();
-                this.toggle_voice_for_target(&down_target, window, cx);
-            }),
+                if matches!(ev, ClickEvent::Mouse(_)) && this.voice.take_mic_mouse_down_consumed() {
+                    return;
+                }
+                this.toggle_voice_for_target(&click_target, window, cx);
+            }))
+            .into_any_element(),
         )
-        .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-            if is_disabled {
-                return;
-            }
-            if matches!(ev, ClickEvent::Mouse(_)) && this.voice.take_mic_mouse_down_consumed() {
-                return;
-            }
-            this.toggle_voice_for_target(&click_target, window, cx);
-        }))
-        .into_any_element()
     }
 
     /// 화면 하단 중앙에 띄우는 Pipito 스타일 다크 캡슐 음성 플로팅 필 오버레이.
@@ -1371,7 +1474,7 @@ impl Shell {
         key: &ChatKey,
         disabled: bool,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Option<AnyElement> {
         self.render_voice_composer_control(
             &format!("chat-{}", pane.get()),
             VoiceComposerTarget::Chat(key.clone()),
@@ -1386,7 +1489,7 @@ impl Shell {
         key: &GroupRoomKey,
         disabled: bool,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Option<AnyElement> {
         self.render_voice_composer_control(
             &format!("group-{}", pane.get()),
             VoiceComposerTarget::Group(key.clone()),

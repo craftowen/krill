@@ -2613,12 +2613,15 @@ impl Shell {
                                 )
                         }),
                     )
-                    .child(div().flex_none().child(self.render_chat_voice_control(
-                        pane,
-                        &key,
-                        matches!(primary_action, super::ComposerPrimaryAction::Sending),
-                        cx,
-                    )))
+                    .children(
+                        self.render_chat_voice_control(
+                            pane,
+                            &key,
+                            matches!(primary_action, super::ComposerPrimaryAction::Sending),
+                            cx,
+                        )
+                        .map(|mic| div().flex_none().child(mic)),
+                    )
                     .child(div().flex_none().flex().items_center().gap_1().child({
                         use gpui_component::button::ButtonCustomVariant;
                         match primary_action {
@@ -2871,6 +2874,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.maybe_ensure_voice_status_synced(cx);
         let submit_key = key.clone();
         let palette = ui::palette(cx);
         let muted_fg = palette.muted_foreground;
