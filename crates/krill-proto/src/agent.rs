@@ -1430,6 +1430,25 @@ mod native_chat_idle_stop_tests {
 /// A `.cmd` shim's cmd.exe is the child; its grandchild holds stdout. Timing out must end both.
 #[cfg(all(test, windows))]
 mod capture_tree_tests {
+    const HELPER_EXE_ENV: &str = "KRILL_CAPTURE_HELPER_EXE";
+    const HELPER_PID_FILE_ENV: &str = "KRILL_CAPTURE_GRANDCHILD_PID_FILE";
+    const HELPER_TEST: &str = "agent::capture_tree_tests::capture_grandchild_helper";
+
+    /// Grandchild helper invoked through `agent.cmd`. Returns immediately unless the parent test
+    /// sets `HELPER_PID_FILE_ENV`, so `cargo test -- --ignored` stays harmless.
+    #[test]
+    #[ignore = "helper process for batch shim timeout test"]
+    fn capture_grandchild_helper() {
+        let Some(pid_file) = std::env::var_os(HELPER_PID_FILE_ENV) else {
+            return;
+        };
+        let pid_file = std::path::PathBuf::from(pid_file);
+        let tmp = pid_file.with_extension("pid.tmp");
+        std::fs::write(&tmp, std::process::id().to_string()).unwrap();
+        std::fs::rename(&tmp, &pid_file).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+
     #[test]
     fn capture_timeout_ends_batch_shim_grandchild() {
         let root = std::env::temp_dir().join(format!("krill-capture-tree-{}", std::process::id()));
@@ -1440,18 +1459,19 @@ mod capture_tree_tests {
         std::fs::write(
             &shim,
             format!(
-                "@echo off\r\npowershell.exe -NoProfile -Command \"Set-Content -LiteralPath '{}' $PID; Start-Sleep 60\"\r\n",
-                pid_file.display()
+                "@echo off\r\n\"%{HELPER_EXE_ENV}%\" {HELPER_TEST} --exact --ignored --nocapture --test-threads=1\r\n"
             ),
         )
         .unwrap();
-        let out = super::capture(
-            std::process::Command::new(&shim),
-            std::time::Duration::from_secs(5),
-        );
+        let exe = std::env::current_exe().unwrap();
+        let mut cmd = std::process::Command::new(&shim);
+        cmd.env(HELPER_EXE_ENV, exe)
+            .env(HELPER_PID_FILE_ENV, &pid_file);
+        let out = super::capture(cmd, std::time::Duration::from_secs(5));
         assert!(out.is_none());
         let pid = std::fs::read_to_string(&pid_file).unwrap();
         let pid = pid.trim();
+        assert!(!pid.is_empty(), "grandchild pid file was empty");
         let list = std::process::Command::new("tasklist.exe")
             .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
             .output()
