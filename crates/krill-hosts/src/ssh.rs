@@ -193,6 +193,8 @@ impl SshOptions {
         }
         args.extend([
             "-o".to_owned(),
+            "SendEnv=-*".to_owned(),
+            "-o".to_owned(),
             "ServerAliveInterval=15".to_owned(),
             "-o".to_owned(),
             "ServerAliveCountMax=3".to_owned(),
@@ -412,11 +414,42 @@ pub fn remote_query() -> String {
          l() {{ {linger}; }}; \
          f() {{ for d in {dirs}; do if [ -S \"$HOME/$d/run/krilld.sock\" ]; then printf \"%s\\n\" \"$d\"; l; exit 0; fi; done; }}; \
          if [ \"$(uname -s)\" != Linux ]; then f; exit 0; fi; \
-         k=\"$HOME/.local/bin/krill\"; [ -x \"$k\" ] || k=$(command -v krill); \
+         [ \"${{LC_CTYPE-}}\" = UTF-8 ] && unset LC_CTYPE; \
+         if [ -z \"${{XDG_RUNTIME_DIR-}}\" ] && [ -d \"/run/user/$(id -u)\" ]; then XDG_RUNTIME_DIR=\"/run/user/$(id -u)\"; export XDG_RUNTIME_DIR; fi; \
+         if [ -z \"${{DBUS_SESSION_BUS_ADDRESS-}}\" ] && [ -n \"${{XDG_RUNTIME_DIR-}}\" ] && [ -S \"$XDG_RUNTIME_DIR/bus\" ]; then DBUS_SESSION_BUS_ADDRESS=\"unix:path=$XDG_RUNTIME_DIR/bus\"; export DBUS_SESSION_BUS_ADDRESS; fi; \
+         for p in \"$HOME/.local/bin\" \"$HOME/.cargo/bin\" /usr/local/bin; do case \":$PATH:\" in *\":$p:\"*) ;; *) [ -d \"$p\" ] && PATH=\"$PATH:$p\" ;; esac; done; export PATH; \
+         k=\"\"; for c in \"$HOME/.local/bin/krill\" \"$HOME/.cargo/bin/krill\"; do if [ -x \"$c\" ]; then k=\"$c\"; break; fi; done; \
+         [ -n \"$k\" ] || k=$(command -v krill 2>/dev/null) || {{ [ -x /usr/local/bin/krill ] && k=/usr/local/bin/krill; }}; \
          if [ -z \"$k\" ]; then f; printf \"%s\\n\" {MISSING_MARK}; l; exit 0; fi; \
          if ! e=$(\"$k\" ls </dev/null 2>&1 >/dev/null); then f; printf \"%s %s\\n\" {WAKE_FAILED_MARK} \"$(printf %s \"$e\" | head -n 1)\"; l; exit 0; fi; \
          f; printf \"%s\\n\" \"{linux}\"; l'"
     )
+}
+
+/// Removes local `LANG` and `LC_*` variables from a local `ssh` child command so
+/// macOS `/etc/ssh/ssh_config.d/100-macos.conf`'s `SendEnv LANG LC_*` cannot leak
+/// local macOS locale settings (such as `LC_CTYPE=UTF-8` or `en_KR.UTF-8`) onto
+/// remote hosts while preserving `SSH_AUTH_SOCK` and other local SSH client state.
+#[cfg(unix)]
+fn scrub_local_locale_env(cmd: &mut Command) {
+    for key in [
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LC_COLLATE",
+        "LC_MESSAGES",
+        "LC_MONETARY",
+        "LC_NUMERIC",
+        "LC_TIME",
+    ] {
+        cmd.env_remove(key);
+    }
+    for (key, _) in std::env::vars_os() {
+        let Some(name) = key.to_str() else { continue };
+        if name == "LANG" || name.starts_with("LC_") {
+            cmd.env_remove(&key);
+        }
+    }
 }
 
 /// [`remote_query`] 출력에서 Linux systemd linger 상태를 읽는다(macOS·비systemd·출력 없음이면 `NotApplicable`).
@@ -927,7 +960,9 @@ impl Tunnel {
         // stdin 파이프의 쓰기 쪽은 `child`가 쥔다. 이 프로세스가 죽으면 닫혀 원격 `cat`과 ssh가 끝난다.
         // stderr는 파이프로 받아 초반 16KiB만 수집하고 나머지는 즉시 비워, 인증 실패(`Permission denied`·잠긴 에이전트)
         // 원인을 잃지 않으면서도 장기 실행 터널의 stderr 파이프가 막히지 않게 한다.
-        let mut child = Command::new(ssh_bin)
+        let mut cmd = Command::new(ssh_bin);
+        scrub_local_locale_env(&mut cmd);
+        let mut child = cmd
             .args(opts.tunnel_args(&local, remote))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

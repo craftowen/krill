@@ -379,7 +379,54 @@ mod tests {
             assert_eq!(original.screen().cursor, restored.screen().cursor);
         }
     }
+
+    #[test]
+    fn unterminated_apc_osc_bounds_capture_rewind() {
+        let size = WinSize { cols: 80, rows: 24 };
+        let look = Appearance::load(std::path::PathBuf::new());
+
+        for prefix in [
+            b"\x1b_Ga=t,m=1;".as_slice(),
+            b"\x1b]1337;File=inline=1:".as_slice(),
+            b"\x1bP0;1q".as_slice(),
+        ] {
+            let mut boundary = Boundary::default();
+            boundary.advance(prefix);
+            let chunk = vec![b'A'; 64 * 1024];
+            for _ in 0..32 {
+                boundary.advance(&chunk);
+                assert!(
+                    boundary.pending <= MAX_BOUNDARY_PENDING,
+                    "pending {} exceeded MAX_BOUNDARY_PENDING for prefix={prefix:?}",
+                    boundary.pending
+                );
+            }
+            assert_eq!(
+                boundary.pending, 0,
+                "runaway unterminated sequence must reset cleanly to Ground"
+            );
+            // Subsequent ST and plain text stay grounded.
+            boundary.advance(b"\x1b\\hello");
+            assert_eq!(boundary.pending, 0);
+        }
+
+        // Engine-level verification: runaway unterminated OSC 1337 does not wedge capture_rewind or cold_keyframe.
+        let mut engine = Engine::new(size);
+        engine.feed(b"\x1b]1337;File=inline=1:", Feed::Live, &look);
+        let chunk = vec![b'A'; 64 * 1024];
+        for _ in 0..20 {
+            engine.feed(&chunk, Feed::Live, &look);
+            assert!(engine.capture_rewind() <= MAX_BOUNDARY_PENDING);
+        }
+        assert_eq!(engine.capture_rewind(), 0);
+        assert!(engine.cold_keyframe().unwrap().is_some());
+    }
 }
+
+/// Maximum pending bytes tracked for an incomplete UTF-8 or escape control sequence.
+/// Runaway unterminated APC/DCS/OSC/CSI payloads reset cleanly to `Ground` so
+/// `capture_rewind()` and `cold_keyframe()` never wedge.
+pub(crate) const MAX_BOUNDARY_PENDING: usize = 1024 * 1024;
 
 /// Incomplete UTF-8/escape bytes have not affected the captured screen yet.
 /// Rewind the raw subscription over them rather than sending a continuation to a fresh host parser.
@@ -465,6 +512,9 @@ impl Boundary {
                     7 if osc => self.clear(),
                     _ => {}
                 },
+            }
+            if !matches!(self.state, BoundaryState::Ground) && self.pending > MAX_BOUNDARY_PENDING {
+                self.clear();
             }
         }
     }

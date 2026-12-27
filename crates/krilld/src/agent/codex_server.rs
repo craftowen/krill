@@ -1126,8 +1126,8 @@ fn terminate_orphan_pid(pid: u32) {
 /// `--ws-token-file` (never spawning an unauthenticated WebSocket server).
 pub(crate) fn probe_binary_supports_app_server(exe: &Path) -> bool {
     let mut cmd = krill_proto::os::background_command(exe);
+    crate::shell::apply_login_network_env(&mut cmd);
     cmd.args(["app-server", "--help"])
-        .env("PATH", OsStr::from_bytes(crate::shell::login_path()))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1176,6 +1176,7 @@ fn spawn_and_healthcheck(
         .map_err(|_| SpawnFailure::Transient("capability token write failed"))?;
 
     let mut cmd = krill_proto::os::background_command(exe);
+    crate::shell::apply_login_network_env(&mut cmd);
     cmd.arg("app-server")
         .arg("--listen")
         .arg(&endpoint)
@@ -1184,7 +1185,6 @@ fn spawn_and_healthcheck(
         .arg("--ws-token-file")
         .arg(&token_path)
         .env("CODEX_HOME", codex_home)
-        .env("PATH", OsStr::from_bytes(crate::shell::login_path()))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());

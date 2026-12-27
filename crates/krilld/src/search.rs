@@ -3,12 +3,18 @@
 //! 잠정 결정 의존: MK-024 세그먼트·콜드 재생(`Store::history`/`History::page`). 거부 시 이 모듈의
 //! 콜드 순회만 되돌리면 핫+화면 검색과 와이어 포맷은 유지된다. 페이지의 근사/Gap 한계는 응답에 드러낸다.
 
+use std::time::{Duration, Instant};
+
 use krill_proto::screen::{Cell, Flags, Seq};
 use krill_proto::search::{Direction, Hit, SearchRequest, SearchResult, Snapshot, Source};
 
 use crate::attach::Tap;
 
 use crate::store::replay_gate as replay;
+
+/// Hard per-search scan deadline so searching multi-megabyte cold segments with a
+/// short query cannot wedge the search worker indefinitely.
+pub(crate) const SEARCH_DEADLINE: Duration = Duration::from_secs(3);
 
 /// 요청 하나. 디스크 IO/재생 중에는 라이브 Term 잠금을 잡지 않는다.
 pub fn search(tap: &Tap, req: &SearchRequest) -> SearchResult {
@@ -36,7 +42,25 @@ pub(crate) fn search_cancellable(
     options: krill_proto::search::Options,
     cancelled: &dyn Fn() -> bool,
 ) -> SearchResult {
-    search_admitted(tap, req, options, cancelled, None)
+    search_admitted(
+        tap,
+        req,
+        options,
+        cancelled,
+        None,
+        Instant::now() + SEARCH_DEADLINE,
+    )
+}
+
+#[cfg(all(test, unix))]
+fn search_with_deadline(
+    tap: &Tap,
+    req: &SearchRequest,
+    options: krill_proto::search::Options,
+    cancelled: &dyn Fn() -> bool,
+    budget: Duration,
+) -> SearchResult {
+    search_admitted(tap, req, options, cancelled, None, Instant::now() + budget)
 }
 
 fn search_admitted(
@@ -45,6 +69,7 @@ fn search_admitted(
     options: krill_proto::search::Options,
     cancelled: &dyn Fn() -> bool,
     admitted: Option<replay::Permit<'static>>,
+    deadline: Instant,
 ) -> SearchResult {
     let (screen, revision, seq) = tap.capture();
     let mut reply = SearchResult {
@@ -67,8 +92,18 @@ fn search_admitted(
     let Ok(pattern) = options.compile(&req.query) else {
         return reply;
     };
+    let timed_out = || Instant::now() >= deadline;
+    let stop = || cancelled() || timed_out();
     // guarded()가 live.seq를 먼저 올린 뒤 recorder.append()와 publish()를 부르므로 검색 시점 seq가 디스크에 기록될 때까지 기다린다.
-    tap.wait(|p| p.end >= seq.0 || p.closed || cancelled());
+    let wait_budget = deadline.saturating_duration_since(Instant::now());
+    let waited = tap.wait_timeout(wait_budget, |p| p.end >= seq.0 || p.closed || cancelled());
+    if cancelled() {
+        reply.incomplete = true;
+        return reply;
+    }
+    if waited.end < seq.0 && !waited.closed {
+        reply.incomplete = true;
+    }
     let target = req.after.and_then(|cursor| match req.direction {
         Direction::Next => cursor.index.checked_add(1),
         Direction::Previous => cursor.index.checked_sub(1),
@@ -82,41 +117,59 @@ fn search_admitted(
         last: None,
         selected: None,
     };
-    let history = tap.store().map(|store| store.history(tap.id()));
+    let history = if timed_out() {
+        reply.incomplete = true;
+        None
+    } else {
+        tap.store().map(|store| store.history(tap.id()))
+    };
     let mut used_cold = false;
+    let mut any_cold_rows = false;
     let mut disk_end = 0;
     match history {
         Some(Ok(history)) if !history.is_empty() => {
             // Limit the paired cold engines only; input, live capture and hot/UI
             // reads never acquire this permit. Cancellation remains generation-based.
             if admitted.is_none() {
-                let Some(permit) = replay::acquire(cancelled) else {
+                let Some(permit) = replay::acquire(&stop) else {
                     reply.incomplete = true;
-                    return reply;
+                    if cancelled() {
+                        return reply;
+                    }
+                    // Deadline expired waiting for admission: return partial viewport result.
+                    scan.rows(Source::Screen, &screen.rows);
+                    return finish_reply(reply, req, scan);
                 };
                 // A queued query may have crossed clear/privacy/output changes. Drop
                 // its old grid/manifest and take one fresh snapshot while admitted.
                 drop(scan);
                 drop(screen);
                 drop(history);
-                return search_admitted(tap, req, options, cancelled, Some(permit));
+                return search_admitted(tap, req, options, cancelled, Some(permit), deadline);
             }
             reply.approximate = true;
             let mut pages = 0u32;
             let mut page_rows = 0usize;
-            history.visit_until(seq.0, cancelled, |page, event| {
+            let mut open_source: Option<Source> = None;
+            history.visit_until(seq.0, &stop, |page, event| {
                 let source = Source::Cold {
                     page: u32::try_from(page).unwrap_or(u32::MAX),
                 };
                 match event {
                     crate::store::HistoryEvent::Rows(rows) => {
-                        scan.rows_at(source, &rows, page_rows);
+                        if stop() {
+                            return;
+                        }
+                        any_cold_rows = true;
+                        open_source = Some(source);
+                        scan.rows_at_until(source, &rows, page_rows, &stop);
                         page_rows = page_rows.saturating_add(rows.len());
                     }
                     crate::store::HistoryEvent::End(result) => {
                         pages = pages.saturating_add(1);
                         scan.finish_page(source, page_rows);
                         page_rows = 0;
+                        open_source = None;
                         match result {
                             Ok(data) => {
                                 if !used_cold {
@@ -133,6 +186,10 @@ fn search_admitted(
                     }
                 }
             });
+            if let Some(source) = open_source {
+                scan.finish_page(source, page_rows);
+                reply.incomplete = true;
+            }
             reply.snapshot.pages = pages;
         }
         _ => reply.incomplete = true,
@@ -143,12 +200,17 @@ fn search_admitted(
         reply.incomplete = true;
         return reply;
     }
-    reply.incomplete |= used_cold && disk_end < seq.0;
-    if !used_cold {
+    let hit_deadline = timed_out();
+    reply.incomplete |= hit_deadline || (used_cold && disk_end < seq.0);
+    if !used_cold && !any_cold_rows {
         let (_, hot) = tap.history(0, crate::HOT_LINES);
         scan.rows(Source::Hot, &hot);
     }
     scan.rows(Source::Screen, &screen.rows);
+    finish_reply(reply, req, scan)
+}
+
+fn finish_reply(mut reply: SearchResult, req: &SearchRequest, scan: Scan<'_>) -> SearchResult {
     reply.total = scan.total;
     let after = req
         .after
@@ -208,8 +270,21 @@ impl Scan<'_> {
     }
 
     fn rows_at(&mut self, source: Source, rows: &[Vec<Cell>], offset: usize) {
+        self.rows_at_until(source, rows, offset, &|| false);
+    }
+
+    fn rows_at_until(
+        &mut self,
+        source: Source,
+        rows: &[Vec<Cell>],
+        offset: usize,
+        stop: &dyn Fn() -> bool,
+    ) {
         let total_rows = u32::try_from(rows.len()).unwrap_or(u32::MAX);
         for (row, cells) in rows.iter().enumerate() {
+            if row.trailing_zeros() >= 6 && stop() {
+                break;
+            }
             let (text, spans) = text_spans(cells);
             // 겹치지 않는 리터럴 일치. 바이트 위치를 셀 대응표로 하이라이트 범위로 바꾼다.
             let mut matches = self

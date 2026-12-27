@@ -20,7 +20,11 @@ use super::{LEVEL, OVERHEAD, RESUME, Store, WINDOW_LOG, lock, mkdir, privacy, se
 use crate::session::Gap;
 
 /// Keep the compression window during bursts, then release it for quiet sessions.
-const IDLE_SEAL: Duration = Duration::from_secs(5);
+const IDLE_SEAL: Duration = Duration::from_secs(2);
+/// Coalesce small async burst writes before flushing a zstd/GCM chunk to disk.
+const COALESCE_CHUNK: usize = 32 * 1024;
+/// Upper bound on how long unflushed coalesced bytes wait before hitting disk.
+const COALESCE_FLUSH_WINDOW: Duration = Duration::from_millis(50);
 /// Per-session bounded async recording queue (10 sessions <= 6.25 MiB worst-case, 0 when idle).
 pub(crate) const MAX_ASYNC_QUEUE_BYTES: usize = 640 * 1024;
 pub(crate) const MAX_ASYNC_QUEUE_ITEMS: usize = 128;
@@ -35,6 +39,18 @@ struct Open {
     raw: u64,
     /// 온전히 쓴 파일 길이.
     len: u64,
+    /// Bytes encoded into `enc` that have not been flushed to `file` yet.
+    pending_raw: u64,
+    /// Reserved token-bucket budget held until `pending_raw` flushes or seals.
+    pending_reserved: u64,
+    /// Timestamp of the earliest unflushed coalesced write in `enc`.
+    pending_since: Option<Instant>,
+}
+
+enum WriteOutcome {
+    Ok,
+    FailedBeforeBuffer,
+    FailedDuringFlush,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -151,7 +167,11 @@ impl Recorder {
     /// 삭제 전 인코더를 버리고 같은 seq부터 새 세그먼트를 시작한다.
     fn refresh(&mut self, generation: u64) {
         if self.generation != generation {
-            self.open = None;
+            if let Some(o) = self.open.take()
+                && o.pending_reserved > 0
+            {
+                self.store.settle(o.pending_reserved, 0);
+            }
             self.keyframe.clear();
             self.lost = 0;
             self.crashed = false;
@@ -181,6 +201,17 @@ impl Recorder {
         self.last_output?.checked_add(IDLE_SEAL)
     }
 
+    fn has_pending(&self) -> bool {
+        self.open.as_ref().is_some_and(|o| o.pending_raw > 0)
+    }
+
+    fn flush_deadline(&self) -> Option<Instant> {
+        self.open
+            .as_ref()?
+            .pending_since?
+            .checked_add(COALESCE_FLUSH_WINDOW)
+    }
+
     pub(crate) fn keyframe(&mut self, bytes: Vec<u8>) {
         let store = Arc::clone(&self.store);
         let pause = store.record_guard();
@@ -193,6 +224,10 @@ impl Recorder {
 
     fn observe_pause(&mut self, epoch: u64) {
         if self.pause_epoch != epoch {
+            // Flush any bytes already committed under the prior non-paused epoch before dropping `open`.
+            if self.has_pending() && self.flush_open_chunk().is_err() {
+                self.abandon();
+            }
             // 열린 파일은 봉인하지 않고 버린다. 이미 flush한 청크는 복구할 수 있고, 중지 ACK 뒤 쓰기는 없다.
             self.crashed |= self.open.take().is_some();
             self.keyframe.clear();
@@ -203,6 +238,30 @@ impl Recorder {
     }
 
     pub(crate) fn append_at(&mut self, bytes: &[u8], now: Instant) {
+        self.append_inner(bytes, now, true);
+    }
+
+    /// Appends `bytes` into the open zstd encoder and defers `enc.flush()` until
+    /// [`COALESCE_CHUNK`] bytes accumulate, [`COALESCE_FLUSH_WINDOW`] elapses, or
+    /// an explicit flush/seal/read barrier occurs.
+    pub(crate) fn append_coalesced(&mut self, bytes: &[u8], now: Instant) {
+        self.append_inner(bytes, now, false);
+    }
+
+    pub(crate) fn flush_pending(&mut self) {
+        let store = Arc::clone(&self.store);
+        let pause = store.record_guard();
+        self.refresh(store.generation.load(Ordering::Acquire));
+        self.observe_pause(pause.epoch);
+        if pause.paused {
+            return;
+        }
+        if self.has_pending() && self.flush_open_chunk().is_err() {
+            self.abandon();
+        }
+    }
+
+    fn append_inner(&mut self, bytes: &[u8], now: Instant, flush_immediately: bool) {
         let store = Arc::clone(&self.store);
         let pause = store.record_guard();
         self.refresh(store.generation.load(Ordering::Acquire));
@@ -247,14 +306,23 @@ impl Recorder {
             recs.push(Record::Gap(self.lost));
         }
         recs.push(Record::Data(bytes.to_vec()));
-        let mut spent = 0;
-        let res = self.write(&recs, n, &mut spent);
-        self.store.settle(need, spent);
+        let mut header_spent = 0;
+        let outcome = self.write_records(&recs, n, need, &mut header_spent, flush_immediately, now);
         self.seq += n;
-        if res.is_err() {
-            self.abandon();
-            self.lost += n;
-            return;
+        match outcome {
+            WriteOutcome::Ok => {}
+            WriteOutcome::FailedBeforeBuffer => {
+                self.store.settle(need, header_spent);
+                self.abandon();
+                self.lost = self.lost.saturating_add(n);
+                return;
+            }
+            WriteOutcome::FailedDuringFlush => {
+                // `abandon()` already folded `open.pending_raw` (including `n`) into `self.lost`
+                // and refunded `open.pending_reserved`.
+                self.abandon();
+                return;
+            }
         }
         self.crashed = false;
         self.lost = 0;
@@ -388,6 +456,8 @@ impl Recorder {
             enc,
             mut crypto,
             len,
+            pending_raw,
+            pending_reserved,
             ..
         }) = self.open.take()
         else {
@@ -395,26 +465,52 @@ impl Recorder {
         };
         #[cfg(test)]
         write_hook::before_seal(self.id);
+        let mut wrote_tail = false;
         if let Ok(mut tail) = enc.finish() {
-            if let Some(crypto) = &mut crypto
-                && crypto.seal(&mut tail).is_err()
-            {
-                return;
+            let sealed_ok = crypto
+                .as_mut()
+                .map_or(Ok(()), |stream| stream.seal(&mut tail));
+            if sealed_ok.is_ok() {
+                let frame = segment::chunk(&tail);
+                if file.write_all(&frame).is_ok() {
+                    let frame_len = frame.len() as u64;
+                    if pending_reserved > 0 {
+                        self.store.settle(pending_reserved, frame_len);
+                    } else {
+                        self.store.charge(frame_len);
+                    }
+                    wrote_tail = true;
+                } else {
+                    file.set_len(len).ok();
+                }
             }
-            let frame = segment::chunk(&tail);
-            if file.write_all(&frame).is_ok() {
-                self.store.charge(frame.len() as u64);
-            } else {
-                file.set_len(len).ok();
+        }
+        if !wrote_tail {
+            if pending_reserved > 0 {
+                self.store.settle(pending_reserved, 0);
+            }
+            if pending_raw > 0 {
+                self.lost = self.lost.saturating_add(pending_raw);
             }
         }
         drop(file);
         self.trim(&path).ok();
+        if self.encoded.capacity() > 0 {
+            self.encoded = Vec::new();
+        }
+        if self.keyframe.is_empty() && self.keyframe.capacity() > 0 {
+            self.keyframe = Vec::new();
+        }
+        crate::alloc::purge();
     }
 
     /// Advances `seq` across `Store::clear` without touching disk.
     fn discard_for_clear(&mut self, generation: u64, len: u64, resized: Option<WinSize>) {
-        self.open = None;
+        if let Some(o) = self.open.take()
+            && o.pending_reserved > 0
+        {
+            self.store.settle(o.pending_reserved, 0);
+        }
         self.last_output = None;
         self.keyframe.clear();
         self.lost = 0;
@@ -456,7 +552,97 @@ impl Recorder {
         self.seq = self.seq.saturating_add(len);
     }
 
-    /// 레코드들을 청크 하나로 쓴다. 세그먼트가 없으면 새로 연다. 실패하면 호출자가 [`Self::abandon`].
+    /// Flushes any coalesced bytes currently buffered inside `open.enc` into one encrypted `.krs` chunk.
+    fn flush_open_chunk(&mut self) -> io::Result<()> {
+        let Some(open) = &mut self.open else {
+            return Ok(());
+        };
+        if open.pending_raw == 0 {
+            return Ok(());
+        }
+        open.enc.flush()?;
+        if let Some(crypto) = &mut open.crypto {
+            crypto.seal(open.enc.get_mut())?;
+        }
+        let frame = segment::chunk(open.enc.get_ref());
+        open.enc.get_mut().clear();
+        open.file.write_all(&frame)?;
+        let frame_len = frame.len() as u64;
+        open.len += frame_len;
+        let reserved = std::mem::take(&mut open.pending_reserved);
+        open.pending_raw = 0;
+        open.pending_since = None;
+        if reserved > 0 {
+            self.store.settle(reserved, frame_len);
+        } else {
+            self.store.charge(frame_len);
+        }
+        Ok(())
+    }
+
+    /// Writes `recs` into the open zstd stream, flushing immediately when `flush_now` is set or
+    /// when buffered coalesced bytes reach [`COALESCE_CHUNK`] or the segment seal threshold.
+    fn write_records(
+        &mut self,
+        recs: &[Record],
+        raw: u64,
+        need: u64,
+        header_spent: &mut u64,
+        flush_now: bool,
+        now: Instant,
+    ) -> WriteOutcome {
+        #[cfg(test)]
+        write_hook::before_write(self.id);
+        if self.open.is_none() {
+            let keyframe = matches!(recs.first(), Some(Record::Keyframe(_)));
+            match self.create(header_spent, keyframe) {
+                Ok(open) => self.open = Some(open),
+                Err(e)
+                    if e.kind() == io::ErrorKind::AlreadyExists && self.reclaim_empty_segment() =>
+                {
+                    match self.create(header_spent, keyframe) {
+                        Ok(open) => self.open = Some(open),
+                        Err(_) => return WriteOutcome::FailedBeforeBuffer,
+                    }
+                }
+                Err(_) => return WriteOutcome::FailedBeforeBuffer,
+            }
+        }
+        let Some(open) = &mut self.open else {
+            return WriteOutcome::FailedBeforeBuffer;
+        };
+        self.encoded.clear();
+        for r in recs {
+            r.encode_into(&mut self.encoded);
+        }
+        let written = open.enc.write_all(&self.encoded);
+        self.encoded.fill(0);
+        self.encoded.clear();
+        if self.encoded.capacity() > 256 * 1024 {
+            self.encoded = Vec::new();
+        }
+        if written.is_err() {
+            return WriteOutcome::FailedBeforeBuffer;
+        }
+        if *header_spent > 0 {
+            let covered = (*header_spent).min(need);
+            self.store.settle(covered, *header_spent);
+        }
+        let rem_need = need.saturating_sub(*header_spent);
+        open.raw = open.raw.saturating_add(raw);
+        open.pending_raw = open.pending_raw.saturating_add(raw);
+        open.pending_reserved = open.pending_reserved.saturating_add(rem_need);
+        open.pending_since.get_or_insert(now);
+        let should_flush = flush_now
+            || open.pending_raw >= COALESCE_CHUNK as u64
+            || open.raw >= self.store.limits.seal_bytes;
+        if should_flush && self.flush_open_chunk().is_err() {
+            return WriteOutcome::FailedDuringFlush;
+        }
+        WriteOutcome::Ok
+    }
+
+    /// 레코드들을 청크 하나로 쓴다(즉시 flush). 세그먼트가 없으면 새로 연다. 실패하면 호출자가 [`Self::abandon`].
     fn write(&mut self, recs: &[Record], raw: u64, spent: &mut u64) -> io::Result<()> {
         #[cfg(test)]
         write_hook::before_write(self.id);
@@ -498,9 +684,16 @@ impl Recorder {
         let frame = segment::chunk(open.enc.get_ref());
         open.enc.get_mut().clear();
         open.file.write_all(&frame)?;
-        open.len += frame.len() as u64;
+        let frame_len = frame.len() as u64;
+        open.len += frame_len;
         open.raw += raw;
-        *spent += frame.len() as u64;
+        let reserved = std::mem::take(&mut open.pending_reserved);
+        open.pending_raw = 0;
+        open.pending_since = None;
+        if reserved > 0 {
+            self.store.settle(reserved, 0);
+        }
+        *spent += frame_len;
         Ok(())
     }
 
@@ -570,12 +763,21 @@ impl Recorder {
             crypto,
             raw: 0,
             len: prefix.len() as u64,
+            pending_raw: 0,
+            pending_reserved: 0,
+            pending_since: None,
         })
     }
 
     /// 쓰기에 실패한 세그먼트를 온전한 데까지 잘라 닫는다. 인코더 상태가 디스크와 어긋났으니 이어 쓰지 않는다.
     fn abandon(&mut self) {
         if let Some(o) = self.open.take() {
+            if o.pending_reserved > 0 {
+                self.store.settle(o.pending_reserved, 0);
+            }
+            if o.pending_raw > 0 {
+                self.lost = self.lost.saturating_add(o.pending_raw);
+            }
             if o.len <= (HEADER_LEN + if o.crypto.is_some() { SALT_LEN } else { 0 }) as u64 {
                 drop(o.file);
                 self.store.discard(&o.path, self.generation).ok();
@@ -659,6 +861,50 @@ enum WorkerLifecycle {
     Dead,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoalesceState {
+    Clean,
+    CleanFlushRequested,
+    Pending,
+    PendingFlushRequested,
+}
+
+impl CoalesceState {
+    const fn has_pending(self) -> bool {
+        matches!(self, Self::Pending | Self::PendingFlushRequested)
+    }
+
+    const fn flush_requested(self) -> bool {
+        matches!(
+            self,
+            Self::CleanFlushRequested | Self::PendingFlushRequested
+        )
+    }
+
+    const fn request_flush(self) -> Self {
+        match self {
+            Self::Clean | Self::CleanFlushRequested => Self::CleanFlushRequested,
+            Self::Pending | Self::PendingFlushRequested => Self::PendingFlushRequested,
+        }
+    }
+
+    const fn clear_flush_request(self) -> Self {
+        match self {
+            Self::Clean | Self::CleanFlushRequested => Self::Clean,
+            Self::Pending | Self::PendingFlushRequested => Self::Pending,
+        }
+    }
+
+    const fn with_pending(self, pending: bool) -> Self {
+        match (pending, self.flush_requested()) {
+            (false, false) => Self::Clean,
+            (false, true) => Self::CleanFlushRequested,
+            (true, false) => Self::Pending,
+            (true, true) => Self::PendingFlushRequested,
+        }
+    }
+}
+
 struct AsyncState {
     queue: VecDeque<AsyncOp>,
     queued_bytes: usize,
@@ -667,6 +913,7 @@ struct AsyncState {
     in_flight: bool,
     idle_sealing: bool,
     worker_open: bool,
+    coalesce: CoalesceState,
     lifecycle: WorkerLifecycle,
 }
 
@@ -679,9 +926,20 @@ impl AsyncHandle {
     fn flush(&self) {
         let mut state = lock(&self.mu);
         let target = state.enqueued_gen;
-        while (state.completed_gen < target || state.idle_sealing)
+        if state.coalesce.has_pending() || !state.queue.is_empty() || state.in_flight {
+            state.coalesce = state.coalesce.request_flush();
+            self.cv.notify_all();
+        }
+        while (state.completed_gen < target
+            || state.idle_sealing
+            || state.coalesce.has_pending()
+            || (state.coalesce.flush_requested() && state.in_flight))
             && state.lifecycle != WorkerLifecycle::Dead
         {
+            if state.coalesce.has_pending() && !state.coalesce.flush_requested() {
+                state.coalesce = state.coalesce.request_flush();
+                self.cv.notify_all();
+            }
             state = self.cv.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
     }
@@ -689,11 +947,22 @@ impl AsyncHandle {
     fn flush_cancelled(&self, cancelled: &dyn Fn() -> bool) -> io::Result<()> {
         let mut state = lock(&self.mu);
         let target = state.enqueued_gen;
-        while (state.completed_gen < target || state.idle_sealing)
+        if state.coalesce.has_pending() || !state.queue.is_empty() || state.in_flight {
+            state.coalesce = state.coalesce.request_flush();
+            self.cv.notify_all();
+        }
+        while (state.completed_gen < target
+            || state.idle_sealing
+            || state.coalesce.has_pending()
+            || (state.coalesce.flush_requested() && state.in_flight))
             && state.lifecycle != WorkerLifecycle::Dead
         {
             if cancelled() {
                 return Err(io::ErrorKind::Interrupted.into());
+            }
+            if state.coalesce.has_pending() && !state.coalesce.flush_requested() {
+                state.coalesce = state.coalesce.request_flush();
+                self.cv.notify_all();
             }
             let (guard, _) = self
                 .cv
@@ -862,6 +1131,7 @@ impl AsyncRecorder {
         let store = Arc::clone(&recorder.store);
         let id = recorder.id;
         let projected_open = recorder.open.is_some();
+        let projected_pending = recorder.has_pending();
         let projected_pause_epoch = recorder.pause_epoch;
         let projected_snapshots = recorder.snapshots;
         let projected_generation = recorder.generation;
@@ -875,6 +1145,11 @@ impl AsyncRecorder {
                 in_flight: false,
                 idle_sealing: false,
                 worker_open: projected_open,
+                coalesce: if projected_pending {
+                    CoalesceState::Pending
+                } else {
+                    CoalesceState::Clean
+                },
                 lifecycle: WorkerLifecycle::Running,
             }),
             cv: Condvar::new(),
@@ -1141,6 +1416,7 @@ impl Drop for WorkerExitGuard<'_> {
         state.in_flight = false;
         state.idle_sealing = false;
         state.worker_open = false;
+        state.coalesce = CoalesceState::Clean;
         state.lifecycle = WorkerLifecycle::Dead;
         self.handle.cv.notify_all();
     }
@@ -1166,6 +1442,7 @@ fn recorder_worker(
     loop {
         enum NextWork {
             Op(AsyncOp),
+            FlushPending,
             IdleSeal,
             Exit,
         }
@@ -1182,12 +1459,33 @@ fn recorder_worker(
                     state.in_flight = true;
                     break NextWork::Op(op);
                 }
+                if state.queue.capacity() > 0 {
+                    state.queue.shrink_to_fit();
+                }
                 if state.lifecycle == WorkerLifecycle::Stopping {
                     break NextWork::Exit;
                 }
-                if let Some(at) = rec.as_ref().and_then(Recorder::idle_deadline) {
+                let has_pending = rec.as_ref().is_some_and(Recorder::has_pending);
+                if state.coalesce.flush_requested() {
+                    if has_pending {
+                        state.in_flight = true;
+                        state.coalesce = state.coalesce.clear_flush_request();
+                        break NextWork::FlushPending;
+                    }
+                    state.coalesce = state.coalesce.clear_flush_request();
+                    handle.cv.notify_all();
+                }
+                let flush_at = rec.as_ref().and_then(Recorder::flush_deadline);
+                let idle_at = rec.as_ref().and_then(Recorder::idle_deadline);
+                let next_at = flush_at.into_iter().chain(idle_at).min();
+                if let Some(at) = next_at {
                     let now = Instant::now();
-                    if at <= now {
+                    if flush_at.is_some_and(|f| f <= now) {
+                        state.in_flight = true;
+                        state.coalesce = state.coalesce.clear_flush_request();
+                        break NextWork::FlushPending;
+                    }
+                    if idle_at.is_some_and(|i| i <= now) {
                         state.in_flight = true;
                         state.idle_sealing = true;
                         break NextWork::IdleSeal;
@@ -1212,6 +1510,17 @@ fn recorder_worker(
         }
         match work {
             NextWork::Exit => break,
+            NextWork::FlushPending => {
+                if let Some(r) = &mut rec {
+                    if store.is_clearing() {
+                        r.discard_for_clear(store.generation.load(Ordering::Acquire), 0, None);
+                    } else if panic::catch_unwind(AssertUnwindSafe(|| r.flush_pending())).is_err() {
+                        tracing::warn!("pty flush panicked; continuing");
+                        let seq = r.seq();
+                        rec = recover_worker_recorder(rec.take(), seq, last_size);
+                    }
+                }
+            }
             NextWork::IdleSeal => {
                 if let Some(r) = &mut rec {
                     if store.is_clearing() {
@@ -1222,6 +1531,7 @@ fn recorder_worker(
                         rec = recover_worker_recorder(rec.take(), seq, last_size);
                     }
                 }
+                crate::alloc::purge();
             }
             NextWork::Op(AsyncOp::Batch { ticket, batch }) => {
                 completed_ticket = Some(ticket);
@@ -1250,7 +1560,7 @@ fn recorder_worker(
                         if !snapshot.is_empty() {
                             r.keyframe(snapshot);
                         }
-                        r.append(&bytes);
+                        r.append_coalesced(&bytes, Instant::now());
                     }));
                     if result.is_err() {
                         tracing::warn!("pty batch recording panicked; kept as gap");
@@ -1326,6 +1636,14 @@ fn recorder_worker(
             state.completed_gen = state.completed_gen.max(ticket);
         }
         state.worker_open = rec.as_ref().is_some_and(|r| r.open.is_some());
+        let has_pending = rec.as_ref().is_some_and(Recorder::has_pending);
+        state.coalesce = state.coalesce.with_pending(has_pending);
+        if state.queue.is_empty() && !has_pending {
+            state.coalesce = CoalesceState::Clean;
+            if state.queue.capacity() > 0 {
+                state.queue.shrink_to_fit();
+            }
+        }
         handle.cv.notify_all();
     }
 }
@@ -1832,6 +2150,95 @@ mod async_tests {
             thread::sleep(Duration::from_millis(5));
         }
         drop(clear_guard);
+        async_rec.finish(None);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn burst_writes_coalesce_zstd_chunks_and_release_encoder() {
+        let root = tmp("coalesce-chunks");
+        let store = Store::open(&root, Limits::default()).unwrap();
+        let id = SessionId(9509);
+        let size = WinSize { cols: 80, rows: 24 };
+        let mut rec = store.recorder(id, size).unwrap();
+
+        // 64 × 1 KiB small burst writes should coalesce into <= 4 flushed chunks (~32 KiB each),
+        // not 64 individual zstd/GCM frames.
+        let now = Instant::now();
+        let mut expected = Vec::with_capacity(64 * 1024);
+        for i in 0..64u32 {
+            let mut line = format!("burst-{i:04}-").into_bytes();
+            line.resize(1024, b'x');
+            rec.append_coalesced(&line, now);
+            expected.extend_from_slice(&line);
+        }
+        // Flush any remaining partial chunk < COALESCE_CHUNK, then seal.
+        rec.flush_pending();
+        assert!(!rec.has_pending());
+        assert_eq!(IDLE_SEAL, Duration::from_secs(2));
+        rec.seal();
+        assert!(rec.open.is_none());
+        assert_eq!(rec.encoded.capacity(), 0);
+
+        // Inspect on-disk segment chunks: v2 has 32B salt after 32B header; each chunk has 8B head (len + crc32).
+        let segs = segments(&store.session_dir(id)).unwrap();
+        assert_eq!(segs.len(), 1);
+        let raw_file = fs::read(segs.first().unwrap()).unwrap();
+        let version = u16::from_le_bytes([raw_file[4], raw_file[5]]);
+        let mut offset = HEADER_LEN + if version == 2 { SALT_LEN } else { 0 };
+        let mut chunks = 0usize;
+        while offset + 8 <= raw_file.len() {
+            let len_bytes: [u8; 4] = raw_file[offset..offset + 4].try_into().unwrap();
+            let chunk_len = u32::from_le_bytes(len_bytes) as usize;
+            offset += 8 + chunk_len;
+            chunks += 1;
+        }
+        assert_eq!(offset, raw_file.len());
+        assert!(
+            chunks <= 5,
+            "64 small burst writes should coalesce into <= 5 zstd chunks, got {chunks}"
+        );
+
+        // Verify 100% lossless round-trip of all 64 KiB.
+        let mut actual = Vec::new();
+        store
+            .raw(id, 0, expected.len() as u64, |piece| {
+                if let Piece::Data { bytes, .. } = piece {
+                    actual.extend_from_slice(&bytes);
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(actual, expected);
+
+        // Also verify AsyncRecorder flushes buffered bytes cleanly on cold read and shrinks queue capacity.
+        let id2 = SessionId(9510);
+        let rec2 = store.recorder(id2, size).unwrap();
+        let mut async_rec = AsyncRecorder::start(rec2, |_| {}).ok().unwrap();
+        let mut seq2 = 0u64;
+        let mut expected2 = Vec::new();
+        for i in 0..40u32 {
+            let line = format!("async-small-{i:02}\r\n").into_bytes();
+            async_rec.record(seq2, &line, None, None);
+            seq2 += line.len() as u64;
+            expected2.extend_from_slice(&line);
+        }
+        // Cold read barrier must flush buffered bytes before returning.
+        let mut actual2 = Vec::new();
+        store
+            .raw(id2, 0, seq2, |piece| {
+                if let Piece::Data { bytes, .. } = piece {
+                    actual2.extend_from_slice(&bytes);
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(actual2, expected2);
+        let queue_cap = lock(&async_rec.handle.mu).queue.capacity();
+        assert_eq!(
+            queue_cap, 0,
+            "drained async queue must shrink capacity to 0"
+        );
         async_rec.finish(None);
         fs::remove_dir_all(&root).ok();
     }

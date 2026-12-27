@@ -73,6 +73,9 @@ const SPIN: Duration = Duration::from_micros(10);
 /// 세션마다 메모리에 두는 최근 원본(원본 스트림 구독자의 큐). 넘게 밀린 구독자는 디스크에서 읽는다.
 // ponytail: 고정 256KiB 비압축(세션 10개 2.5MB). 메모리가 빠듯하면 zstd 링(ARCHITECTURE §3) 또는 크기 축소.
 pub(crate) const RING: usize = 256 * 1_024;
+/// Post-burst idle baseline retained in `Out.ring` for active disk-backed sessions; parked
+/// disk-backed sessions drain to 0 bytes so idle sessions do not pin 256–512 KiB rings.
+const RING_IDLE_BASELINE: usize = 16 * 1_024;
 /// 화면 구독자가 모두 떠난 뒤 강등까지 기다리는 시간. 탭을 오가는 동안 강등·복원이 반복되지 않게 한다.
 pub const PARK_GRACE: Duration = Duration::from_secs(10);
 
@@ -288,6 +291,27 @@ impl Shared {
         }
     }
 
+    /// Shrinks `Out.ring` after post-burst quiesce or parking so burst-grown capacities
+    /// (256–512 KiB) are returned to the allocator. Disk-backed sessions safely drop backlog
+    /// beyond the idle baseline (0 when parked); non-recording sessions only reclaim slack capacity.
+    fn quiesce_ring(&self, parked: bool) {
+        let mut out = lock(&self.out);
+        if self.store.is_some() {
+            let keep = if parked { 0 } else { RING_IDLE_BASELINE };
+            if out.ring.len() > keep {
+                let drop_n = out.ring.len() - keep;
+                out.ring.drain(..drop_n);
+            }
+            if out.ring.capacity() > keep.max(RING_IDLE_BASELINE)
+                || (parked && out.ring.is_empty() && out.ring.capacity() > 0)
+            {
+                out.ring.shrink_to_fit();
+            }
+        } else if out.ring.capacity() > out.ring.len().saturating_add(RING_IDLE_BASELINE) {
+            out.ring.shrink_to_fit();
+        }
+    }
+
     /// 구독자가 0이 된 지 [`PARK_GRACE`]가 지났다. 그 사이 구독자가 오갔으면(`epoch`가 다르면) 아무것도 안 한다.
     fn park(&self, epoch: u64) {
         self.park_with(epoch, |engine| engine.demote(&self.look));
@@ -302,6 +326,7 @@ impl Shared {
         if live.update_engine(demote).is_some() {
             live.parked = true;
             drop(live);
+            self.quiesce_ring(true);
             crate::alloc::purge();
         } else {
             let revision = live.revision;
@@ -1385,9 +1410,9 @@ fn read_loop(shared: &Arc<Shared>, source: Source<'_>, rec: Option<Recorder>) ->
             handoff::wait(shared, &mut unused);
             continue;
         }
-        let (sync_at, trim_at) = {
+        let (sync_at, quiesce_at) = {
             let live = shared.live();
-            (live.engine.sync_deadline(), live.engine.trim_deadline())
+            (live.engine.sync_deadline(), live.engine.quiesce_deadline())
         };
         let now = Instant::now();
         if sync_at.is_some_and(|at| at <= now) {
@@ -1395,15 +1420,21 @@ fn read_loop(shared: &Arc<Shared>, source: Source<'_>, rec: Option<Recorder>) ->
             shared.publish(&[], rev, false);
             continue;
         }
-        if trim_at.is_some_and(|at| at <= now) {
+        if quiesce_at.is_some_and(|at| at <= now) {
             // 화면은 그대로라 발행하지 않는다.
-            shared.live().update_engine(Engine::trim);
+            let parked = {
+                let mut live = shared.live();
+                live.update_engine(Engine::trim);
+                live.parked
+            };
+            shared.quiesce_ring(parked);
+            crate::alloc::purge();
             continue;
         }
         let record_deadline = rec.as_ref().and_then(SessionRecorder::idle_deadline);
         let deadline = sync_at
             .into_iter()
-            .chain(trim_at)
+            .chain(quiesce_at)
             .chain(record_deadline)
             .min();
         let timeout = deadline.map(|at| at.saturating_duration_since(Instant::now()));

@@ -93,6 +93,8 @@ fn ssh_options_argv_builder_includes_port_key_and_stability_flags() {
             "-o",
             "StrictHostKeyChecking=accept-new",
             "-o",
+            "SendEnv=-*",
+            "-o",
             "ServerAliveInterval=15",
             "-o",
             "ServerAliveCountMax=3",
@@ -133,6 +135,8 @@ fn ssh_options_argv_builder_includes_port_key_and_stability_flags() {
             "BatchMode=yes",
             "-o",
             "StrictHostKeyChecking=accept-new",
+            "-o",
+            "SendEnv=-*",
             "-o",
             "ServerAliveInterval=15",
             "-o",
@@ -903,4 +907,44 @@ fn sweep_skips_live_pid_forward_and_control_sockets_without_connecting() {
     child.wait().ok();
     drop(listeners);
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn common_args_blocks_local_sendenv_locale_leak() {
+    let opts = SshOptions::new("dev@linux-box");
+    let args = opts.common_args_with_config(5, Some("stricthostkeychecking ask\n"));
+    let has_sendenv_clear = args.windows(2).any(|pair| pair == ["-o", "SendEnv=-*"]);
+    assert!(
+        has_sendenv_clear,
+        "common_args must include `-o SendEnv=-*`: {args:?}"
+    );
+
+    #[cfg(unix)]
+    {
+        // Verify scrub_local_locale_env clears LANG/LC_* on the local ssh child while preserving SSH_AUTH_SOCK.
+        let mut probe = Command::new("/bin/sh");
+        probe
+            .env("LANG", "en_KR.UTF-8")
+            .env("LC_CTYPE", "UTF-8")
+            .env("SSH_AUTH_SOCK", "/tmp/keep-agent.sock");
+        scrub_local_locale_env(&mut probe);
+        probe.args([
+            "-c",
+            "printf 'LANG=%s|LC_CTYPE=%s|SOCK=%s' \"${LANG-unset}\" \"${LC_CTYPE-unset}\" \"${SSH_AUTH_SOCK-unset}\"",
+        ]);
+        let res = probe.output().unwrap();
+        assert!(res.status.success());
+        assert_eq!(
+            String::from_utf8(res.stdout).unwrap(),
+            "LANG=unset|LC_CTYPE=unset|SOCK=/tmp/keep-agent.sock"
+        );
+    }
+
+    // Verify remote_query checks user bin dirs and neutralizes macOS-only LC_CTYPE=UTF-8 without clobbering remote env.
+    let q = remote_query();
+    assert!(q.contains("$HOME/.local/bin"), "{q}");
+    assert!(q.contains("$HOME/.cargo/bin"), "{q}");
+    assert!(q.contains("/usr/local/bin"), "{q}");
+    assert!(q.contains("LC_CTYPE"), "{q}");
+    assert!(q.contains("XDG_RUNTIME_DIR"), "{q}");
 }

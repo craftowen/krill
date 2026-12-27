@@ -128,16 +128,18 @@ const ENV_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 #[cfg(unix)]
 const PATH_MARKER: &[u8] = b"__MK_PATH__=";
 #[cfg(unix)]
-const PATH_PROBE: &str = "/usr/bin/printf '\\n__MK_PATH__='; /usr/bin/printenv PATH";
+const PATH_PROBE: &str =
+    "printf '\\n__MK_PATH__='; printenv PATH 2>/dev/null || printf '%s\\n' \"$PATH\"";
 #[cfg(unix)]
 const ENV_START_MARKER: &[u8] = b"__MK_ENV0_START__\0";
 #[cfg(unix)]
 const ENV_END_MARKER: &[u8] = b"\0__MK_ENV0_END__";
 #[cfg(unix)]
-const ENV_PROBE: &str = "/usr/bin/printf '\\n__MK_ENV0_START__\\0'; /usr/bin/env -0; /usr/bin/printf '\\0__MK_ENV0_END__'";
+const ENV_PROBE: &str = "printf '\\n__MK_ENV0_START__\\0'; env -0 2>/dev/null || awk 'BEGIN{for(k in ENVIRON) printf \"%s=%s%c\", k, ENVIRON[k], 0}' 2>/dev/null; printf '\\0__MK_ENV0_END__'";
 
-/// launchd 환경에서 그대로 물려줄 변수. HOME·USER·LOGNAME·SHELL은 passwd에서, PATH는 [`LAUNCHD_PATH`]로 새로 채운다.
-/// `XPC_*`·`__CFBundleIdentifier`는 부모 잡을 가리키는 값이라 넘기지 않는다.
+/// launchd·원격 데몬 환경에서 그대로 물려줄 안전한 세션 변수. HOME·USER·LOGNAME·SHELL은 passwd에서,
+/// PATH는 [`LAUNCHD_PATH`]로 새로 채운다. `XPC_*`·`__CFBundleIdentifier`·`MK_*`·`KRILL_*`·`NVM_BIN`·`__MISE_*`
+/// 같은 개발 셸·내부 오염 값은 여전히 넘기지 않는다.
 const KEEP: &[&[u8]] = &[
     b"TMPDIR",
     b"KRILL_SOCKET_DIR",
@@ -146,6 +148,47 @@ const KEEP: &[&[u8]] = &[
     b"COMMAND_MODE",
     b"LANG",
     b"AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+    b"ZDOTDIR",
+    b"XDG_RUNTIME_DIR",
+    b"XDG_CONFIG_HOME",
+    b"XDG_DATA_HOME",
+    b"XDG_CACHE_HOME",
+    b"XDG_STATE_HOME",
+    b"DBUS_SESSION_BUS_ADDRESS",
+    b"HTTP_PROXY",
+    b"HTTPS_PROXY",
+    b"ALL_PROXY",
+    b"NO_PROXY",
+    b"http_proxy",
+    b"https_proxy",
+    b"all_proxy",
+    b"no_proxy",
+    b"SSL_CERT_FILE",
+    b"SSL_CERT_DIR",
+    b"DOCKER_HOST",
+    b"DISPLAY",
+    b"WAYLAND_DISPLAY",
+];
+
+/// Network, TLS CA bundle, and SSH agent/command keys forwarded from the user's login
+/// environment to daemon-spawned subprocesses (such as `codex app-server`).
+const LOGIN_NETWORK_ENV_KEYS: &[&[u8]] = &[
+    b"HTTP_PROXY",
+    b"HTTPS_PROXY",
+    b"ALL_PROXY",
+    b"NO_PROXY",
+    b"http_proxy",
+    b"https_proxy",
+    b"all_proxy",
+    b"no_proxy",
+    b"SSL_CERT_FILE",
+    b"SSL_CERT_DIR",
+    b"NODE_EXTRA_CA_CERTS",
+    b"REQUESTS_CA_BUNDLE",
+    b"CURL_CA_BUNDLE",
+    b"GIT_SSH",
+    b"GIT_SSH_COMMAND",
+    b"SSH_AUTH_SOCK",
 ];
 
 /// 세션 셸 설정.
@@ -395,6 +438,53 @@ impl PathBufFromBytes for std::path::PathBuf {
     }
 }
 
+/// Applies the user's login `PATH` plus non-secret proxy, TLS CA, and SSH environment
+/// variables to a daemon-spawned subprocess (`codex app-server`, `git`, `gh`, etc.).
+pub(crate) fn apply_login_network_env(cmd: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        let probed = if cfg!(test) { None } else { login_env() };
+        apply_login_network_env_from(cmd, probed.as_deref(), login_path());
+    }
+    #[cfg(windows)]
+    {
+        let user_env = sys::user_environment().ok();
+        apply_login_network_env_from(cmd, user_env.as_deref(), login_path());
+    }
+}
+
+fn apply_login_network_env_from(
+    cmd: &mut std::process::Command,
+    probed: Option<&[(Vec<u8>, Vec<u8>)]>,
+    fallback_path: &[u8],
+) {
+    let probed_path = probed.and_then(|pairs| {
+        pairs
+            .iter()
+            .rev()
+            .find(|(k, v)| same_key(k, b"PATH") && !v.is_empty())
+            .map(|(_, v)| v.as_slice())
+    });
+    cmd.env(
+        "PATH",
+        std::ffi::OsStr::from_bytes(probed_path.unwrap_or(fallback_path)),
+    );
+    if let Some(pairs) = probed {
+        for (k, v) in pairs {
+            if !v.is_empty()
+                && LOGIN_NETWORK_ENV_KEYS
+                    .iter()
+                    .any(|allowed| same_key(allowed, k))
+            {
+                cmd.env(
+                    std::ffi::OsStr::from_bytes(k),
+                    std::ffi::OsStr::from_bytes(v),
+                );
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 fn rc_fingerprint(home: &std::path::Path) -> Vec<(bool, u64, u64)> {
     const USER_FILES: &[&str] = &[
@@ -403,10 +493,19 @@ fn rc_fingerprint(home: &std::path::Path) -> Vec<(bool, u64, u64)> {
         ".zshrc",
         ".zlogin",
         ".bash_profile",
+        ".bash_login",
         ".bashrc",
         ".profile",
+        ".config/fish/config.fish",
     ];
-    const SYS_FILES: &[&str] = &["/etc/zshenv", "/etc/zprofile", "/etc/zshrc", "/etc/profile"];
+    const SYS_FILES: &[&str] = &[
+        "/etc/zshenv",
+        "/etc/zprofile",
+        "/etc/zshrc",
+        "/etc/profile",
+        "/etc/bash.bashrc",
+        "/etc/environment",
+    ];
     USER_FILES
         .iter()
         .map(|name| home.join(name))
@@ -423,6 +522,75 @@ fn rc_fingerprint(home: &std::path::Path) -> Vec<(bool, u64, u64)> {
             Err(_) => (false, 0, 0),
         })
         .collect()
+}
+
+/// Parses Linux PAM `/etc/environment` key=value lines so remote Linux sessions inherit
+/// system-wide proxy, locale, CA, and toolchain variables even when `krilld` started under
+/// bare SSH without PAM login.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn parse_etc_environment(content: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut out = Vec::new();
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let line = trimmed
+            .strip_prefix("export ")
+            .map_or(trimmed, str::trim_start);
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        if !allow_etc_environment_key(key.as_bytes()) {
+            continue;
+        }
+        let val = raw_val.trim();
+        let unquoted = val
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(val);
+        out.push((key.as_bytes().to_vec(), unquoted.as_bytes().to_vec()));
+    }
+    out
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn allow_etc_environment_key(key: &[u8]) -> bool {
+    let Some(&first) = key.first() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    if !key.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_') {
+        return false;
+    }
+    if matches!(
+        key,
+        b"HOME"
+            | b"USER"
+            | b"LOGNAME"
+            | b"SHELL"
+            | b"PATH"
+            | b"TERM"
+            | b"COLORTERM"
+            | b"PWD"
+            | b"OLDPWD"
+            | b"SHLVL"
+            | b"_"
+    ) {
+        return false;
+    }
+    !key.starts_with(b"MK_") && !key.starts_with(b"KRILL_") && !key.starts_with(b"ORCA_")
+}
+
+#[cfg(target_os = "linux")]
+fn linux_etc_environment() -> Vec<(Vec<u8>, Vec<u8>)> {
+    std::fs::read_to_string("/etc/environment")
+        .map(|text| parse_etc_environment(&text))
+        .unwrap_or_default()
 }
 
 /// Windows는 탐침이 레지스트리 읽기라 싸다. [`PATH_REFRESH`]마다 다시 만들어 krilld 수명 내내 낡지 않는다.
@@ -510,7 +678,9 @@ impl Shell {
     #[must_use]
     pub fn launch(&self) -> Launch {
         let inherited = std::env::vars_os().map(|(k, v)| (k.into_vec(), v.into_vec()));
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
+        let base = linux_etc_environment();
+        #[cfg(all(unix, not(target_os = "linux")))]
         let base = Vec::new();
         // 실패하면 빈 바탕, 곧 물려받은 env만 거르는 이전 동작이다.
         #[cfg(windows)]
@@ -518,6 +688,16 @@ impl Shell {
         let mut launch =
             self.launch_from(sys::user().ok().as_ref(), base, inherited, system_lang());
         if matches!(self, Self::Custom { .. }) {
+            #[cfg(unix)]
+            {
+                if let Some(probed) = login_env() {
+                    merge_login_env(&mut launch.env, &probed);
+                }
+                if env_value(&launch.env, b"PATH") == Some(LAUNCHD_PATH) {
+                    set_path(&mut launch, login_path());
+                }
+            }
+            #[cfg(windows)]
             set_path(&mut launch, login_path());
         }
         #[cfg(windows)]
@@ -537,10 +717,15 @@ impl Shell {
         let mut launch = self.launch_with_lang(user, inherited.clone(), lang.clone());
         if matches!(self, Self::Custom { .. }) {
             let login = Self::Login.launch_with_lang(user, inherited, lang);
-            set_path(
-                &mut launch,
-                probe_path(&login).as_deref().unwrap_or(LAUNCHD_PATH),
-            );
+            if let Some(probed) = probe_login_env(&login) {
+                merge_login_env(&mut launch.env, &probed);
+            }
+            if env_value(&launch.env, b"PATH") == Some(LAUNCHD_PATH) {
+                set_path(
+                    &mut launch,
+                    probe_path(&login).as_deref().unwrap_or(LAUNCHD_PATH),
+                );
+            }
         }
         launch
     }

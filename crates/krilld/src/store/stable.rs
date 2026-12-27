@@ -1162,4 +1162,48 @@ mod tests {
 
         fs::remove_dir_all(path).ok();
     }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn replay_checkpoints_do_not_retain_2mib_sync_buffers() {
+        use tikv_jemalloc_ctl::thread::{allocatedp, deallocatedp};
+        let (allocated, deallocated) = (allocatedp::read().unwrap(), deallocatedp::read().unwrap());
+        let heap = || i128::from(allocated.get()) - i128::from(deallocated.get());
+
+        let (path, store, mut rec) = fixture("replay-cp-sync-trim");
+        // Create 16 small sealed segments so ReplayCache populates multiple static checkpoints + 1 rolling
+        // checkpoint while grid history stays small (~1.2 MiB total vs 15+ MiB if 2 MiB SyncState buffers leaked).
+        for n in 0..16 {
+            rec.append(&output(n * 10, (n + 1) * 10));
+            rec.seal();
+        }
+        let frozen = store
+            .stable_manifest(SessionId(701), rec.seq(), &|| false)
+            .unwrap();
+
+        let before = heap();
+        let indexed = frozen.index(&[], &|| false).unwrap();
+        assert_eq!(indexed.len(), 16);
+        let _ = frozen.range(10, 0, 24, None, &|| false).unwrap();
+        let retained = heap() - before;
+
+        let cp_count = {
+            let guard = super::super::lock(&frozen.cache);
+            let cache = guard.as_ref().expect("replay cache populated");
+            cache.static_cps.len() + usize::from(cache.rolling_cp.is_some())
+        };
+        assert!(
+            cp_count >= 5,
+            "expected multiple checkpoints, got {cp_count}"
+        );
+        // Without mk_trim_sync_buffer in clone_ground(), 7 checkpoints alone retain 14+ MiB in SyncState buffers.
+        assert!(
+            retained < 4 * 1024 * 1024,
+            "ReplayCache with {cp_count} checkpoints retained {retained} bytes (expected < 4 MiB without 2 MiB sync buffers)"
+        );
+
+        drop(frozen);
+        drop(rec);
+        fs::remove_dir_all(path).ok();
+    }
 }

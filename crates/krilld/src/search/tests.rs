@@ -231,3 +231,96 @@ fn queued_cold_search_refreshes_its_snapshot_after_viewport_clear() {
     session.wait().unwrap();
     fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn cold_scrollback_search_respects_deadline() {
+    use std::fs::{self, File};
+    use std::io::Write as _;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use krill_proto::SessionId;
+    use krill_proto::holder::WinSize;
+
+    let root = std::env::temp_dir().join(format!("search-deadline-{}", std::process::id()));
+    fs::remove_dir_all(&root).ok();
+    let store = crate::store::Store::open(
+        &root,
+        crate::store::Limits {
+            seal_bytes: 16 * 1024,
+            ..crate::store::Limits::default()
+        },
+    )
+    .unwrap();
+    let id = SessionId(199);
+    let size = WinSize { cols: 80, rows: 24 };
+    let pty = rustix_openpty::openpty(None, None).unwrap();
+    let mut mode = rustix::termios::tcgetattr(&pty.user).unwrap();
+    mode.make_raw();
+    rustix::termios::tcsetattr(&pty.user, rustix::termios::OptionalActions::Now, &mode).unwrap();
+    let mut output = File::from(pty.user);
+    let session = crate::Session::start(
+        id,
+        pty.controller,
+        size,
+        Arc::new(crate::Appearance::load(PathBuf::new())),
+        Some(store.recorder(id, size).unwrap()),
+    )
+    .unwrap();
+    let tap = session.tap();
+
+    // Generate multiple sealed cold segments dense with 1-char matches plus a visible viewport match.
+    let mut total_bytes = 0u64;
+    let line = format!("{}\r\n", "a".repeat(78));
+    let batch = line.repeat(300);
+    for _ in 0..8 {
+        output.write_all(batch.as_bytes()).unwrap();
+        total_bytes += batch.len() as u64;
+    }
+    let tail = b"visible-a-tail\r\n";
+    output.write_all(tail).unwrap();
+    total_bytes += tail.len() as u64;
+
+    let pulse = tap.wait_timeout(Duration::from_secs(5), |p| p.end >= total_bytes);
+    assert_eq!(pulse.end, total_bytes);
+    let hist = store.history(id).unwrap();
+    assert!(
+        hist.len() >= 4,
+        "expected multiple cold segments, got {}",
+        hist.len()
+    );
+
+    // Zero/tiny deadline returns promptly with a bounded partial result marked incomplete=true.
+    let started = Instant::now();
+    let result = search_with_deadline(
+        &tap,
+        &SearchRequest {
+            req: 7,
+            query: "a".into(),
+            direction: Direction::Next,
+            after: None,
+        },
+        krill_proto::search::Options::default(),
+        &|| false,
+        Duration::ZERO,
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "expired deadline search must return promptly, took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        result.incomplete,
+        "deadline-bounded search must mark incomplete=true"
+    );
+    assert!(
+        result.total > 0 && result.hit.is_some(),
+        "deadline-bounded search should still return bounded partial hits from viewport/hot"
+    );
+
+    drop(output);
+    session.wait().unwrap();
+    fs::remove_dir_all(root).ok();
+}

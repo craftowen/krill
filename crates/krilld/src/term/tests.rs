@@ -344,8 +344,9 @@ fn demote_drops_hot_history_keeps_screen_and_modes() {
     assert_eq!(e.history_len(), 200);
 }
 
-/// OWE-1114: 강등 중 출력은 묶음마다 grid를 자르지 않고 정리를 한 번 예약한다. 이어지는 출력이 예약을 미루지 않고,
-/// 정리·강등·승격이 예약을 지운다. 새 행은 여전히 쌓지 않는다.
+/// Post-burst sliding quiesce timer: demoted output defers grid trimming and slides the deadline
+/// forward on subsequent burst chunks so mid-burst output never thrashes 1,000-row allocations,
+/// while quiesce/demote/promote clear the pending deadline cleanly.
 #[test]
 fn demoted_output_defers_grid_trim_once() {
     let look = fresh();
@@ -355,12 +356,13 @@ fn demoted_output_defers_grid_trim_once() {
     let lines = "line\r\n".repeat(200);
     e.feed(lines.as_bytes(), Feed::Live, &look);
     let first = e.trim_deadline();
-    assert!(first.is_some(), "demoted output schedules a trim");
+    assert!(first.is_some(), "demoted output schedules a quiesce trim");
+    std::thread::sleep(std::time::Duration::from_millis(5));
     e.feed(lines.as_bytes(), Feed::Live, &look);
-    assert_eq!(
-        e.trim_deadline(),
-        first,
-        "more output keeps the first deadline"
+    let second = e.trim_deadline();
+    assert!(
+        second > first,
+        "subsequent burst chunk slides the quiesce deadline forward: first={first:?} second={second:?}"
     );
     assert_eq!(e.history_len(), 0);
     e.trim();
@@ -370,9 +372,13 @@ fn demoted_output_defers_grid_trim_once() {
     assert_eq!(e.trim_deadline(), None, "demote truncates now");
     e.feed(lines.as_bytes(), Feed::Live, &look);
     e.promote(&look);
-    assert_eq!(e.trim_deadline(), None, "promote keeps the cache");
+    assert_eq!(e.trim_deadline(), None, "promote clears pending quiesce");
     e.feed(lines.as_bytes(), Feed::Live, &look);
     assert_eq!(e.history_len(), 200);
+    assert!(
+        e.quiesce_deadline().is_some(),
+        "active sessions also schedule post-burst quiesce"
+    );
 }
 
 /// 핫 스크롤백 상한은 [`HOT_LINES`]를 넘지 못하고, 강등을 풀면 만들 때의 상한으로 돌아간다.
@@ -1564,4 +1570,191 @@ fn tier1_osc_7501_and_7577_live_only_and_query_silent() {
             .is_empty()
     );
     assert_eq!(engine.osc_resume_argv(), (2, None));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn post_burst_quiesce_trims_sync_and_inactive_grid() {
+    use tikv_jemalloc_ctl::thread::{allocatedp, deallocatedp};
+    let (allocated, deallocated) = (allocatedp::read().unwrap(), deallocatedp::read().unwrap());
+    let heap = || i128::from(allocated.get()) - i128::from(deallocated.get());
+
+    let look = fresh();
+    let mut engine = Engine::new(WinSize {
+        cols: 200,
+        rows: 40,
+    });
+    // Populate 1,000 primary history rows, enter alt-screen, and trigger a DEC 2026 sync update
+    // (which allocates a large SyncState.buffer).
+    let burst = "x".repeat(160) + "\r\n";
+    for _ in 0..1_200 {
+        engine.feed(burst.as_bytes(), Feed::Live, &look);
+    }
+    engine.feed(b"\x1b[?1049hALT-SCREEN\r\n", Feed::Live, &look);
+    // Grow SyncState.buffer with a 1.5 MiB synchronized update, ending with home+marker so alt-screen content stays visible.
+    let mut sync_burst = Vec::with_capacity(1_536 * 1024 + 64);
+    sync_burst.extend_from_slice(b"\x1b[?2026h");
+    sync_burst.extend(std::iter::repeat_n(b' ', 1_536 * 1024));
+    sync_burst.extend_from_slice(b"\x1b[HALT-SCREEN\r\n\x1b[?2026l");
+    engine.feed(&sync_burst, Feed::Live, &look);
+    drop(sync_burst);
+
+    assert!(engine.quiesce_deadline().is_some());
+    let before_quiesce = heap();
+
+    // Active post-burst quiesce must trim SyncState.buffer (~1.5+ MiB) while preserving alt-screen.
+    engine.quiesce_post_burst();
+    let after_active_quiesce = heap();
+    assert_eq!(engine.quiesce_deadline(), None);
+    assert!(
+        before_quiesce - after_active_quiesce >= 1024 * 1024,
+        "active quiesce_post_burst must release >= 1 MiB SyncState.buffer: before={before_quiesce} after={after_active_quiesce}"
+    );
+    assert!(engine.screen_text().contains("ALT-SCREEN"));
+
+    // Demoting while on alt-screen must truncate `inactive_grid` (1,000 unpacked 200-col rows ~4+ MiB)
+    // while keeping primary scrollback packed in `parked_hot`.
+    let before_demote = heap();
+    engine.demote(&look);
+    let after_demote = heap();
+    assert_eq!(engine.term.inactive_grid.history_size(), 0);
+    assert!(
+        before_demote - after_demote >= 1024 * 1024,
+        "alt-screen demote must release inactive_grid unpacked rows: before={before_demote} after={after_demote}"
+    );
+    // Leaving alt-screen and promoting restores packed primary history cleanly.
+    engine.promote(&look);
+    engine.feed(b"\x1b[?1049l", Feed::Live, &look);
+    assert!(!engine.snapshot_hot_rows().is_empty());
+}
+
+#[test]
+fn incomplete_kitty_chunked_upload_and_sixel_allocate_zero() {
+    let look = fresh();
+    let mut engine = Engine::new(SIZE);
+    engine.feed(b"before-img\r\n", Feed::Live, &look);
+
+    #[cfg(not(windows))]
+    let measure = || {
+        use tikv_jemalloc_ctl::thread::{allocatedp, deallocatedp};
+        let (a, d) = (allocatedp::read().unwrap(), deallocatedp::read().unwrap());
+        i128::from(a.get()) - i128::from(d.get())
+    };
+    #[cfg(not(windows))]
+    let before = measure();
+
+    // 10+ MiB incomplete Kitty graphics chunked upload (`m=1` never followed by `m=0`).
+    let payload = vec![b'A'; 64 * 1024];
+    for idx in 0..170 {
+        let mut frame = Vec::with_capacity(payload.len() + 48);
+        if idx == 0 {
+            frame.extend_from_slice(b"\x1b_Ga=t,f=32,s=100,v=100,m=1;");
+        } else {
+            frame.extend_from_slice(b"\x1b_Gm=1;");
+        }
+        frame.extend_from_slice(&payload);
+        frame.extend_from_slice(b"\x1b\\");
+        assert!(engine.feed(&frame, Feed::Live, &look).is_empty());
+    }
+    // Plus an unterminated Kitty chunk + a 2 MiB Sixel DCS payload.
+    engine.feed(b"\x1b_Ga=t,m=1;", Feed::Live, &look);
+    for _ in 0..16 {
+        assert!(engine.feed(&payload, Feed::Live, &look).is_empty());
+    }
+    engine.feed(b"\x1b\\\x1bP0;1q", Feed::Live, &look);
+    for _ in 0..32 {
+        assert!(engine.feed(&payload, Feed::Live, &look).is_empty());
+    }
+    engine.feed(b"\x1b\\", Feed::Live, &look);
+
+    #[cfg(not(windows))]
+    {
+        let retained = measure() - before;
+        assert!(
+            retained < 256 * 1024,
+            "Kitty APC + Sixel DCS must drop payload with ~0B retained heap, got {retained}B"
+        );
+    }
+
+    // Terminal remains fully responsive to output and queries immediately after.
+    let reply = engine.feed(b"after-img\r\n\x1b[c", Feed::Live, &look);
+    assert_eq!(reply, "\x1b[?6c");
+    assert!(engine.screen_text().contains("after-img"));
+}
+
+#[test]
+fn unterminated_and_huge_osc1337_and_osc52_memory_capped() {
+    let look = fresh();
+    let mut engine = Engine::new(SIZE);
+    engine.feed(
+        b"\x1b]2;safe-title\x07\x1b]52;c;aGVsbG8=\x07",
+        Feed::Live,
+        &look,
+    );
+    assert_eq!(engine.title(), "safe-title");
+    assert_eq!(engine.clipboard(), (1, "hello"));
+
+    #[cfg(not(windows))]
+    let measure = || {
+        use tikv_jemalloc_ctl::thread::{allocatedp, deallocatedp};
+        let (a, d) = (allocatedp::read().unwrap(), deallocatedp::read().unwrap());
+        i128::from(a.get()) - i128::from(d.get())
+    };
+    #[cfg(not(windows))]
+    let before = measure();
+
+    // 1. 10 MiB iTerm2 OSC 1337 inline image terminated by BEL.
+    let chunk = vec![b'B'; 64 * 1024];
+    engine.feed(b"\x1b]1337;File=inline=1:", Feed::Live, &look);
+    for _ in 0..160 {
+        engine.feed(&chunk, Feed::Live, &look);
+    }
+    // BEL terminator must NOT ring the terminal bell when closing an overflowed OSC.
+    engine.feed(b"\x07after-osc1337\r\n", Feed::Live, &look);
+    assert_eq!(engine.screen().bells, 0);
+    assert!(engine.screen_text().contains("after-osc1337"));
+
+    // 2. 10 MiB oversized OSC 52 clipboard terminated by split ST (`\x1b` then `\`) must be
+    // aborted without corrupting prior clipboard or exceeding memory cap.
+    engine.feed(b"\x1b]52;c;", Feed::Live, &look);
+    for _ in 0..160 {
+        engine.feed(&chunk, Feed::Live, &look);
+    }
+    engine.feed(b"\x1b", Feed::Live, &look);
+    engine.feed(b"\\after-osc52\r\n", Feed::Live, &look);
+    assert_eq!(engine.clipboard(), (1, "hello"));
+    assert!(engine.screen_text().contains("after-osc52"));
+
+    // 3. 10 MiB unterminated OSC 1337 followed by C1 ST (0x9c) + normal OSC 7/title.
+    engine.feed(b"\x1b]1337;File=inline=1:", Feed::Live, &look);
+    for _ in 0..160 {
+        engine.feed(&chunk, Feed::Live, &look);
+    }
+    engine.feed(b"\x9cafter-c1st\r\n\x1b]2;recovered\x07", Feed::Live, &look);
+    assert!(engine.screen_text().contains("after-c1st"));
+    assert_eq!(engine.title(), "recovered");
+
+    #[cfg(not(windows))]
+    {
+        let peak_retained = measure() - before;
+        // Must stay strictly bounded near MAX_OSC_BYTES (1 MiB) + small overhead, nowhere near 20+ MiB.
+        assert!(
+            peak_retained < 3 * 1024 * 1024,
+            "10 MiB OSC streams must stay bounded, retained={peak_retained}B"
+        );
+        // Post-burst quiesce recreates oversized parsers and releases osc_raw capacity back to ~0B.
+        engine.quiesce_post_burst();
+        let after_quiesce = measure() - before;
+        assert!(
+            after_quiesce < 512 * 1024,
+            "quiesce_post_burst must drop oversized vte osc_raw buffers, retained={after_quiesce}B"
+        );
+    }
+
+    // 4. Valid 512 KiB OSC 52 clipboard (<= MAX_CLIPBOARD, ~699 KiB base64) still succeeds!
+    let max = krill_proto::clipboard::MAX_CLIPBOARD / 3 * 3;
+    let valid_osc52 = format!("\x1b]52;c;{}\x07", "QUFB".repeat(max / 3));
+    engine.feed(valid_osc52.as_bytes(), Feed::Live, &look);
+    assert_eq!(engine.clipboard().0, 2);
+    assert_eq!(engine.clipboard().1.len(), max);
 }

@@ -300,10 +300,35 @@ fn inject_zsh_env(login: &mut Launch, state: &Path) {
         let orig = login
             .env
             .iter()
+            .rev()
             .find(|(k, _)| k.as_slice() == b"ZDOTDIR")
             .map(|(_, v)| v.clone())
-            .filter(|v| v != &zdotdir_bytes)
-            .unwrap_or_default();
+            .filter(|v| !v.is_empty() && v != &zdotdir_bytes)
+            .or_else(|| {
+                login
+                    .env
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k.as_slice() == b"KRILL_ORIG_ZDOTDIR")
+                    .map(|(_, v)| v.clone())
+                    .filter(|v| !v.is_empty() && v != &zdotdir_bytes)
+            });
+        #[cfg(unix)]
+        let orig = orig.or_else(|| {
+            if cfg!(test) {
+                None
+            } else {
+                crate::shell::login_env().and_then(|probed| {
+                    probed
+                        .into_iter()
+                        .rev()
+                        .find(|(k, _)| k.as_slice() == b"ZDOTDIR")
+                        .map(|(_, v)| v)
+                        .filter(|v| !v.is_empty() && v != &zdotdir_bytes)
+                })
+            }
+        });
+        let orig = orig.unwrap_or_default();
         login
             .env
             .retain(|(k, _)| k.as_slice() != b"ZDOTDIR" && k.as_slice() != b"KRILL_ORIG_ZDOTDIR");
@@ -3744,6 +3769,44 @@ mod independent_state_verifier {
             assert!(installed);
             assert!(hooks_file.exists());
         }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn inject_zsh_env_preserves_custom_zdotdir() {
+        let root = std::env::temp_dir().join(format!("krill-zdotdir-keep-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        let state = root.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+
+        let custom_zdot = b"/home/remote/.config/zsh".to_vec();
+        let mut launch = Launch {
+            argv: vec![b"/bin/zsh".to_vec(), b"-l".to_vec()],
+            env: vec![
+                (b"HOME".to_vec(), b"/home/remote".to_vec()),
+                (b"ZDOTDIR".to_vec(), custom_zdot.clone()),
+            ],
+        };
+        inject_zsh_env(&mut launch, &state);
+
+        let orig = launch
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == b"KRILL_ORIG_ZDOTDIR")
+            .map(|(_, v)| v.as_slice());
+        assert_eq!(orig, Some(custom_zdot.as_slice()));
+
+        // Re-injecting onto an already-injected launch must preserve KRILL_ORIG_ZDOTDIR instead of wiping it.
+        inject_zsh_env(&mut launch, &state);
+        let orig_again = launch
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == b"KRILL_ORIG_ZDOTDIR")
+            .map(|(_, v)| v.as_slice());
+        assert_eq!(orig_again, Some(custom_zdot.as_slice()));
+
         std::fs::remove_dir_all(&root).ok();
     }
 }

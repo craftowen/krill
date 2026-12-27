@@ -1316,3 +1316,82 @@ fn rebuild_preserves_concurrent_resize_park_and_clear() {
 
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn out_ring_shrinks_after_burst_quiesce() {
+    use crate::store::{Limits, Piece, Store};
+
+    let root = std::env::temp_dir().join(format!("krill-ring-quiesce-{}", std::process::id()));
+    std::fs::remove_dir_all(&root).ok();
+    let store = Store::open(&root, Limits::default()).unwrap();
+    let id = SessionId(9601);
+    let size = WinSize { cols: 80, rows: 24 };
+    let pty = rustix_openpty::openpty(None, None).unwrap();
+    let mut mode = rustix::termios::tcgetattr(&pty.user).unwrap();
+    mode.make_raw();
+    rustix::termios::tcsetattr(&pty.user, rustix::termios::OptionalActions::Now, &mode).unwrap();
+    let session = Session::start(
+        id,
+        pty.controller,
+        size,
+        Arc::new(Appearance::load(PathBuf::new())),
+        Some(store.recorder(id, size).unwrap()),
+    )
+    .unwrap();
+    let tap = session.tap();
+    let viewer = tap.watch();
+    let mut output = std::fs::File::from(pty.user);
+
+    // Emit a 320 KiB burst so Out.ring fills to RING (256 KiB) and grows capacity >= 256 KiB.
+    let chunk = vec![b'Z'; 16 * 1024];
+    let total = 20 * chunk.len() as u64;
+    for _ in 0..20 {
+        output.write_all(&chunk).unwrap();
+    }
+    let pulse = tap.wait_timeout(Duration::from_secs(5), |p| p.end >= total);
+    assert_eq!(pulse.end, total);
+    let peak_cap = lock(&tap.0.out).ring.capacity();
+    assert!(
+        peak_cap >= RING,
+        "expected burst ring cap >= {RING}, got {peak_cap}"
+    );
+
+    // Wait for the 1s sliding post-burst quiesce timer to fire on the active session.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while lock(&tap.0.out).ring.capacity() > RING_IDLE_BASELINE * 2 {
+        assert!(
+            Instant::now() < deadline,
+            "active post-burst quiesce did not shrink Out.ring: cap={}",
+            lock(&tap.0.out).ring.capacity()
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(lock(&tap.0.out).ring.len() <= RING_IDLE_BASELINE);
+
+    // Parking shrinks the disk-backed ring all the way to 0 bytes, while Tap::read + Tap::disk
+    // still recover 100% of the burst cleanly.
+    tap.0.quiesce_ring(true);
+    assert_eq!(lock(&tap.0.out).ring.len(), 0);
+    assert_eq!(lock(&tap.0.out).ring.capacity(), 0);
+
+    let mut recovered = 0u64;
+    match tap.read(0, 64) {
+        Read::Disk { to } => {
+            assert_eq!(to, total);
+            tap.disk(0, to, |piece| {
+                if let Piece::Data { bytes, .. } = piece {
+                    recovered += bytes.len() as u64;
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+        other => panic!("expected Read::Disk after parked ring shrink, got {other:?}"),
+    }
+    assert_eq!(recovered, total);
+
+    drop(viewer);
+    drop(output);
+    session.wait().unwrap();
+    std::fs::remove_dir_all(&root).ok();
+}

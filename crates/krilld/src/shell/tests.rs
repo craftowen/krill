@@ -34,7 +34,6 @@ fn polluted() -> Vec<(Vec<u8>, Vec<u8>)> {
         kv("__MISE_ORIG_PATH", "/usr/bin"),
         kv("MISE_SHELL", "zsh"),
         kv("KRILL_SESSION", "internal"),
-        kv("ZDOTDIR", "/polluted/zdot"),
         kv("XPC_SERVICE_NAME", "application.dev"),
         kv("HOME", "/Users/other"),
         kv("SHELL", "/bin/bash"),
@@ -73,7 +72,6 @@ fn env_is_launchd_baseline_only() {
         "__MISE_ORIG_PATH",
         "MISE_SHELL",
         "KRILL_SESSION",
-        "ZDOTDIR",
         "XPC_SERVICE_NAME",
     ] {
         assert_eq!(get(&l, gone), None, "{gone}");
@@ -492,4 +490,190 @@ fn probe_login_env_and_merge_preserve_exports_and_explicit_overrides() {
     assert!(fallback.contains("/.local/bin"));
     assert!(fallback.contains("/opt/homebrew/bin"));
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn custom_program_merges_remote_login_env() {
+    let dir = std::env::temp_dir().join(format!("krill-custom-env-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let home = dir.join("home");
+    let tool_bin = home.join("tool-bin");
+    std::fs::create_dir_all(&tool_bin).unwrap();
+    std::fs::write(
+        home.join(".zprofile"),
+        "export CARGO_HOME=\"$HOME/.cargo\"\nexport RUSTUP_HOME=\"$HOME/.rustup\"\nexport PATH=\"$HOME/tool-bin:$PATH\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".zshrc"),
+        "export REMOTE_CUSTOM_VAR=preserved-in-custom\nexport MK_INTERNAL_LEAK=drop-me\n",
+    )
+    .unwrap();
+    let user = User {
+        name: b"owen".to_vec(),
+        home: home.as_os_str().as_bytes().to_vec(),
+        shell: b"/bin/zsh".to_vec(),
+    };
+    let custom = Shell::Custom {
+        program: b"/bin/sh".to_vec(),
+        args: vec![b"-c".to_vec(), b"true".to_vec()],
+    };
+    let launch = custom.launch_with(Some(&user), polluted());
+    assert_eq!(
+        get(&launch, "REMOTE_CUSTOM_VAR"),
+        Some(&b"preserved-in-custom"[..])
+    );
+    assert_eq!(
+        get(&launch, "CARGO_HOME"),
+        Some(home.join(".cargo").as_os_str().as_bytes())
+    );
+    assert_eq!(
+        get(&launch, "RUSTUP_HOME"),
+        Some(home.join(".rustup").as_os_str().as_bytes())
+    );
+    assert_eq!(get(&launch, "MK_INTERNAL_LEAK"), None);
+    let path = String::from_utf8_lossy(get(&launch, "PATH").unwrap());
+    assert!(
+        path.split(':').any(|p| p == tool_bin.to_str().unwrap()),
+        "custom program PATH missing tool-bin: {path}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn zdotdir_and_remote_proxy_xdg_env_preserved() {
+    let mut env = polluted();
+    let preserved = [
+        ("ZDOTDIR", "/home/remote/.config/zsh"),
+        ("XDG_RUNTIME_DIR", "/run/user/1000"),
+        ("XDG_CONFIG_HOME", "/home/remote/.config"),
+        ("XDG_DATA_HOME", "/home/remote/.local/share"),
+        ("XDG_CACHE_HOME", "/home/remote/.cache"),
+        ("XDG_STATE_HOME", "/home/remote/.local/state"),
+        ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
+        ("HTTP_PROXY", "http://proxy.internal:8080"),
+        ("HTTPS_PROXY", "http://proxy.internal:8443"),
+        ("ALL_PROXY", "socks5://proxy.internal:1080"),
+        ("NO_PROXY", "localhost,127.0.0.1"),
+        ("http_proxy", "http://proxy.internal:8080"),
+        ("https_proxy", "http://proxy.internal:8443"),
+        ("all_proxy", "socks5://proxy.internal:1080"),
+        ("no_proxy", "localhost,127.0.0.1"),
+        ("SSL_CERT_FILE", "/etc/ssl/certs/corp-ca.pem"),
+        ("SSL_CERT_DIR", "/etc/ssl/certs"),
+        ("DOCKER_HOST", "unix:///run/user/1000/docker.sock"),
+        ("DISPLAY", ":1"),
+        ("WAYLAND_DISPLAY", "wayland-0"),
+    ];
+    for (k, v) in preserved {
+        env.push(kv(k, v));
+    }
+    let launch = Shell::Login.launch_with_lang(Some(&owen()), env, None);
+    for (k, v) in preserved {
+        assert_eq!(get(&launch, k), Some(v.as_bytes()), "missing kept key {k}");
+    }
+    // Dev-shell pollution remains excluded.
+    for dropped in [
+        "NVM_BIN",
+        "__MISE_DIFF",
+        "KRILL_SESSION",
+        "XPC_SERVICE_NAME",
+    ] {
+        assert_eq!(get(&launch, dropped), None, "must still strip {dropped}");
+    }
+}
+
+#[test]
+fn probe_works_without_usr_bin_env() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = std::env::temp_dir().join(format!("krill-portable-probe-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let fake_bin = dir.join("bin");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    // Simulate a minimal Linux/BusyBox host where `env -0` is unsupported and `printenv` is absent.
+    let fake_env = fake_bin.join("env");
+    std::fs::write(&fake_env, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&fake_env, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Symlink real `awk` into fake_bin so the awk fallback works even with a tiny PATH.
+    let awk_src = ["/usr/bin/awk", "/bin/awk"]
+        .into_iter()
+        .map(std::path::Path::new)
+        .find(|p| p.exists())
+        .expect("system awk present");
+    std::os::unix::fs::symlink(awk_src, fake_bin.join("awk")).unwrap();
+
+    // Wrapper shell that ignores `-l -i` and runs `/bin/sh -c <probe>` with a restricted PATH.
+    let fake_shell = dir.join("fake-shell");
+    std::fs::write(
+        &fake_shell,
+        format!(
+            "#!/bin/sh\nexport PATH=\"{}\"\nexport PORTABLE_PROBE_TOKEN=ok-via-awk\nshift 3\nexec /bin/sh -c \"$1\"\n",
+            fake_bin.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_shell, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let login = Launch {
+        argv: vec![fake_shell.as_os_str().as_bytes().to_vec()],
+        env: vec![
+            kv("HOME", dir.to_str().unwrap()),
+            kv("PATH", fake_bin.to_str().unwrap()),
+        ],
+    };
+    let probed_path =
+        probe_path(&login).expect("portable PATH_PROBE should succeed without printenv");
+    assert_eq!(probed_path, fake_bin.as_os_str().as_bytes());
+    let probed_env = probe_login_env(&login).expect("portable ENV_PROBE should fall back to awk");
+    assert!(
+        probed_env
+            .iter()
+            .any(|(k, v)| k == b"PORTABLE_PROBE_TOKEN" && v == b"ok-via-awk"),
+        "missing PORTABLE_PROBE_TOKEN in {probed_env:?}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn parse_etc_environment_and_apply_login_network_env_work() {
+    let parsed = parse_etc_environment(
+        "# comment\n\
+         PATH=\"/usr/local/bin:/usr/bin\"\n\
+         HTTP_PROXY=\"http://corp-proxy:3128\"\n\
+         export SSL_CERT_FILE='/etc/ssl/corp.pem'\n\
+         LANG=en_US.UTF-8\n\
+         MK_INTERNAL=blocked\n\
+         KRILL_SECRET=blocked\n",
+    );
+    assert!(parsed.contains(&kv("HTTP_PROXY", "http://corp-proxy:3128")));
+    assert!(parsed.contains(&kv("SSL_CERT_FILE", "/etc/ssl/corp.pem")));
+    assert!(parsed.contains(&kv("LANG", "en_US.UTF-8")));
+    assert!(
+        !parsed
+            .iter()
+            .any(|(k, _)| k == b"PATH" || k == b"MK_INTERNAL" || k == b"KRILL_SECRET")
+    );
+
+    let probed = vec![
+        kv("PATH", "/remote/custom/bin:/usr/bin:/bin"),
+        kv("HTTPS_PROXY", "http://proxy.corp:8443"),
+        kv("SSL_CERT_FILE", "/etc/ssl/corp-ca.pem"),
+        kv("GIT_SSH_COMMAND", "ssh -i /home/u/.ssh/id"),
+        kv("UNRELATED_SECRET", "must-not-forward"),
+    ];
+    let mut cmd = Command::new("/bin/sh");
+    cmd.env_clear();
+    apply_login_network_env_from(&mut cmd, Some(&probed), b"/fallback/bin");
+    let out = cmd
+        .args([
+            "-c",
+            "printf '%s|%s|%s|%s|%s' \"$PATH\" \"$HTTPS_PROXY\" \"$SSL_CERT_FILE\" \"$GIT_SSH_COMMAND\" \"${UNRELATED_SECRET-unset}\"",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "/remote/custom/bin:/usr/bin:/bin|http://proxy.corp:8443|/etc/ssl/corp-ca.pem|ssh -i /home/u/.ssh/id|unset"
+    );
 }

@@ -73,8 +73,212 @@ use crate::appearance::Appearance;
 /// 핫 스크롤백 행 수의 고정 상한이자 기본값(ARCHITECTURE §4, AGENTS 메모리 예산). 넘는 행은 세그먼트(MK-024)가 맡는다.
 /// [`Engine::with_history`]로 더 작게 둘 수는 있어도 이보다 크게 둘 수는 없다.
 pub const HOT_LINES: usize = 1_000;
-/// 강등 중 출력이 이어질 때 grid 캐시(alacritty가 한 번에 늘리는 1,000행)를 버리는 간격(OWE-1114).
-const TRIM_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+/// 출력 버스트가 멈춘 뒤 유휴 정리([`Engine::quiesce_post_burst`])를 돌릴 때까지의 슬라이딩 대기 시간.
+/// 버스트 도중 매번 grid 캐시를 잘라 재할당하는 스래시를 막고, 활성·강등 세션 모두 버스트 뒤 메모리를 반납한다.
+pub(crate) const POST_BURST_QUIESCE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Maximum OSC payload bytes passed to the main terminal parser (`1 MiB` comfortably
+/// accommodates `MAX_CLIPBOARD` = 512 KiB base64 OSC 52 ≈ 699 KiB + framing while bounding
+/// iTerm2 OSC 1337 inline images and runaway OSC 52).
+const MAX_OSC_BYTES: usize = 1024 * 1024;
+/// Maximum OSC payload bytes passed to the sideband `RawScan` parser (which only inspects
+/// short OSC 7 / 9;9 / 7501 / 7577 markers).
+const MAX_SCAN_OSC_BYTES: usize = 16 * 1024;
+/// Any OSC larger than 4 KiB marks the parser for Ground-state recreation on quiesce/demote
+/// so `vte::Parser.osc_raw` releases its peak Vec capacity back to 0 bytes.
+const LARGE_OSC_RESET_THRESHOLD: usize = 4 * 1024;
+
+/// No-op VTE handler/performer used to abort an overflowing OSC via `0x18` (CAN) without
+/// dispatching truncated payload bytes to `Term` or `RawScan`.
+struct DropOsc;
+
+impl ansi::Handler for DropOsc {}
+impl Perform for DropOsc {}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum OscGuardState {
+    #[default]
+    Ground,
+    Escape,
+    EscapeIntermediate,
+    Osc {
+        len: usize,
+    },
+    /// Overflowed OSC: discarding payload bytes until BEL / ST / C1 ST / CAN / SUB.
+    OscDrop,
+    /// Saw `ESC` inside `OscDrop`; a following `\` closes ST silently, anything else resumes `Escape`.
+    OscDropEsc,
+}
+
+/// Zero-allocation streaming byte-state guard that bounds `vte::Parser.osc_raw` memory
+/// without modifying `vendor/vte`.
+#[derive(Clone, Copy)]
+struct OscGuard {
+    state: OscGuardState,
+    cap: usize,
+    oversized: bool,
+}
+
+impl OscGuard {
+    const fn new(cap: usize) -> Self {
+        Self {
+            state: OscGuardState::Ground,
+            cap,
+            oversized: false,
+        }
+    }
+
+    const fn is_ground(&self) -> bool {
+        matches!(self.state, OscGuardState::Ground)
+    }
+
+    /// Streams `bytes` through `emit`: `Some(slice)` forwards bytes and returns how many
+    /// were consumed; `None` aborts an OSC that exceeded `self.cap`. Stops early if `emit`
+    /// consumes fewer bytes than offered (e.g. `RawScan` stop markers) and returns the exact
+    /// number of input bytes consumed from `bytes`.
+    fn filter(&mut self, bytes: &[u8], mut emit: impl FnMut(Option<&[u8]>) -> usize) -> usize {
+        if self.is_ground() && !bytes.contains(&0x1b) {
+            return emit(Some(bytes));
+        }
+        let mut i = 0;
+        while i < bytes.len() {
+            match self.state {
+                OscGuardState::Ground => {
+                    let rest = bytes.get(i..).unwrap_or_default();
+                    let next_esc = rest.iter().position(|&b| b == 0x1b);
+                    let end = next_esc.map_or(rest.len(), |pos| pos + 1);
+                    let slice = rest.get(..end).unwrap_or_default();
+                    let consumed = emit(Some(slice));
+                    i += consumed;
+                    if consumed < slice.len() {
+                        return i;
+                    }
+                    if next_esc.is_some() {
+                        self.state = OscGuardState::Escape;
+                    }
+                }
+                OscGuardState::Escape => {
+                    let Some(&byte) = bytes.get(i) else { break };
+                    let consumed = emit(Some(std::slice::from_ref(&byte)));
+                    i += consumed;
+                    if consumed == 0 {
+                        return i;
+                    }
+                    match byte {
+                        0x5d => self.state = OscGuardState::Osc { len: 0 },
+                        0x20..=0x2f => self.state = OscGuardState::EscapeIntermediate,
+                        0x1b | 0x00..=0x17 | 0x19 | 0x1c..=0x1f | 0x7f..=0xff => {}
+                        _ => self.state = OscGuardState::Ground,
+                    }
+                }
+                OscGuardState::EscapeIntermediate => {
+                    let Some(&byte) = bytes.get(i) else { break };
+                    let consumed = emit(Some(std::slice::from_ref(&byte)));
+                    i += consumed;
+                    if consumed == 0 {
+                        return i;
+                    }
+                    match byte {
+                        0x1b => self.state = OscGuardState::Escape,
+                        0x20..=0x2f | 0x00..=0x17 | 0x19 | 0x1c..=0x1f | 0x7f..=0xff => {}
+                        _ => self.state = OscGuardState::Ground,
+                    }
+                }
+                OscGuardState::Osc { mut len } => {
+                    let start = i;
+                    let mut hit_overflow = false;
+                    let mut next_state = None;
+                    while let Some(&byte) = bytes.get(i) {
+                        match byte {
+                            0x07 | 0x18 | 0x1a => {
+                                if len > LARGE_OSC_RESET_THRESHOLD {
+                                    self.oversized = true;
+                                }
+                                i += 1;
+                                next_state = Some(OscGuardState::Ground);
+                                break;
+                            }
+                            0x1b => {
+                                if len > LARGE_OSC_RESET_THRESHOLD {
+                                    self.oversized = true;
+                                }
+                                i += 1;
+                                next_state = Some(OscGuardState::Escape);
+                                break;
+                            }
+                            0x00..=0x06 | 0x08..=0x17 | 0x19 | 0x1c..=0x1f => {
+                                i += 1;
+                            }
+                            _ => {
+                                if len >= self.cap {
+                                    hit_overflow = true;
+                                    self.oversized = true;
+                                    break;
+                                }
+                                len += 1;
+                                i += 1;
+                            }
+                        }
+                    }
+                    if i > start {
+                        let slice = bytes.get(start..i).unwrap_or_default();
+                        let consumed = emit(Some(slice));
+                        if consumed < slice.len() {
+                            // Rare stop inside OSC; advance state conservatively and return.
+                            self.state = OscGuardState::Osc { len };
+                            return start + consumed;
+                        }
+                    }
+                    if hit_overflow {
+                        emit(None);
+                        // Discard the overflowing byte and enter OscDrop.
+                        i += 1;
+                        self.state = OscGuardState::OscDrop;
+                    } else if let Some(state) = next_state {
+                        self.state = state;
+                    } else {
+                        if len > LARGE_OSC_RESET_THRESHOLD {
+                            self.oversized = true;
+                        }
+                        self.state = OscGuardState::Osc { len };
+                    }
+                }
+                OscGuardState::OscDrop => {
+                    let rest = bytes.get(i..).unwrap_or_default();
+                    let Some(pos) = rest
+                        .iter()
+                        .position(|&b| matches!(b, 0x07 | 0x18 | 0x1a | 0x1b | 0x9c))
+                    else {
+                        return bytes.len();
+                    };
+                    let term_byte = rest.get(pos).copied().unwrap_or(0x07);
+                    i += pos + 1;
+                    self.state = if term_byte == 0x1b {
+                        OscGuardState::OscDropEsc
+                    } else {
+                        OscGuardState::Ground
+                    };
+                }
+                OscGuardState::OscDropEsc => {
+                    let Some(&byte) = bytes.get(i) else { break };
+                    if byte == b'\\' {
+                        // Consume ST (`ESC \`) silently and return to Ground.
+                        i += 1;
+                        self.state = OscGuardState::Ground;
+                        continue;
+                    }
+                    // Not ST: forward the pending `ESC` to the parser and reprocess `byte` in Escape.
+                    let esc_consumed = emit(Some(&[0x1b]));
+                    if esc_consumed == 0 {
+                        return i;
+                    }
+                    self.state = OscGuardState::Escape;
+                }
+            }
+        }
+        i
+    }
+}
 
 /// 모드 2031(Contour 색 구성 알림).
 const SCHEME_MODE: u16 = 2031;
@@ -347,13 +551,14 @@ pub(crate) struct Engine {
     events: Receiver<Event>,
     scan: Parser,
     scheme: RawScan,
+    parser_osc: OscGuard,
+    scan_osc: OscGuard,
     cli_boundary: crate::cli::Boundary,
     /// 강등이 풀렸을 때의 핫 스크롤백 행 수(≤ [`HOT_LINES`]).
     hot: usize,
     /// 강등 중인지 여부.
     demoted: bool,
-    /// 강등 중 출력으로 grid에 남은 캐시 행을 버릴 시각(OWE-1114). 묶음마다 자르면 alacritty가 다음 묶음에서
-    /// 1,000행을 다시 할당해 출력이 몰릴 때 CPU가 40배 넘게 든다.
+    /// 출력 버스트가 잦아든 뒤 grid 캐시·sync 버퍼·과대 OSC 파서를 정리할 슬라이딩 시각.
     trim_at: Option<Instant>,
     /// 강등(`demote`)이나 자식이 보낸 `CSI 3 J`·`RIS` 직전의 핫 스크롤백(최신 행부터, 행별 RLE postcard).
     parked_hot: VecDeque<Box<[u8]>>,
@@ -573,12 +778,17 @@ impl Engine {
     pub(crate) fn with_history(size: WinSize, history: usize) -> Self {
         let hot = history.min(HOT_LINES);
         let (tx, events) = mpsc::channel();
+        let mut parser = Processor::new();
+        // Release vte's eager 2 MiB DEC 2026 sync buffer until a session actually enters sync mode.
+        parser.mk_trim_sync_buffer();
         Self {
             term: Term::new(config(hot), &Dims(size), Events(tx)),
-            parser: Processor::new(),
+            parser,
             events,
             scan: Parser::new(),
             scheme: RawScan::default(),
+            parser_osc: OscGuard::new(MAX_OSC_BYTES),
+            scan_osc: OscGuard::new(MAX_SCAN_OSC_BYTES),
             cli_boundary: crate::cli::Boundary::default(),
             hot,
             demoted: false,
@@ -597,6 +807,55 @@ impl Engine {
         }
     }
 
+    fn advance_scan(&mut self, rest: &[u8]) -> usize {
+        let scan = &mut self.scan;
+        let scheme = &mut self.scheme;
+        self.scan_osc.filter(rest, |event| {
+            if let Some(slice) = event {
+                scan.advance_until_terminated(scheme, slice)
+            } else {
+                scan.advance(&mut DropOsc, &[0x18]);
+                0
+            }
+        })
+    }
+
+    fn advance_parser(&mut self, bytes: &[u8]) {
+        let parser = &mut self.parser;
+        let term = &mut self.term;
+        self.parser_osc.filter(bytes, |event| {
+            if let Some(slice) = event {
+                parser.advance(term, slice);
+                slice.len()
+            } else {
+                if parser.sync_timeout().sync_timeout().is_none() {
+                    parser.advance(&mut DropOsc, &[0x18]);
+                } else {
+                    parser.advance(term, &[0x18]);
+                }
+                0
+            }
+        });
+    }
+
+    fn maybe_reset_oversized_parsers(&mut self) {
+        if self.parser_osc.oversized && self.parser.mk_is_quiescent() {
+            let preceding = self.parser.mk_preceding_char();
+            let mut fresh = Processor::new();
+            fresh.mk_trim_sync_buffer();
+            if let Some(ch) = preceding {
+                let mut buf = [0u8; 4];
+                fresh.advance(&mut DropOsc, ch.encode_utf8(&mut buf).as_bytes());
+            }
+            self.parser = fresh;
+            self.parser_osc.oversized = false;
+        }
+        if self.scan_osc.oversized && self.scan.mk_is_ground() {
+            self.scan = Parser::new();
+            self.scan_osc.oversized = false;
+        }
+    }
+
     /// 바이트를 처리하고, 그 안의 질의에 대한 응답(PTY에 쓸 바이트)을 질의 순서대로 돌려준다.
     pub(crate) fn feed(&mut self, bytes: &[u8], feed: Feed, look: &Appearance) -> String {
         self.cli_boundary.advance(bytes);
@@ -608,6 +867,8 @@ impl Engine {
         // have no side effects while its parser has no pending sequence/codepoint
         // and no deferred clear is waiting for DEC 2026 sync termination.
         if !self.scan.mk_is_ground()
+            || !self.scan_osc.is_ground()
+            || !self.parser_osc.is_ground()
             || self.scheme.clear.is_cleared()
             || !bytes.is_ascii()
             || bytes.contains(&0x1b)
@@ -615,7 +876,7 @@ impl Engine {
             let mut rest = bytes;
             while !rest.is_empty() {
                 self.scheme.stop = StopReason::None;
-                let n = self.scan.advance_until_terminated(&mut self.scheme, rest);
+                let n = self.advance_scan(rest);
                 match self.scheme.stop {
                     StopReason::Before2J => {
                         self.scheme.stop = StopReason::None;
@@ -623,12 +884,12 @@ impl Engine {
                         if let Some(prefix) = rest.get(..n.saturating_sub(1))
                             && !prefix.is_empty()
                         {
-                            self.parser.advance(&mut self.term, prefix);
+                            self.advance_parser(prefix);
                         }
                         self.pre_2j_hot =
                             (self.hot > 0).then(|| self.primary_history_rows_newest());
                         if let Some(clear_byte) = rest.get(n.saturating_sub(1)..n) {
-                            self.parser.advance(&mut self.term, clear_byte);
+                            self.advance_parser(clear_byte);
                         }
                     }
                     StopReason::BeforeClear => {
@@ -643,7 +904,7 @@ impl Engine {
                         if let Some(prefix) = rest.get(..n.saturating_sub(1))
                             && !prefix.is_empty()
                         {
-                            self.parser.advance(&mut self.term, prefix);
+                            self.advance_parser(prefix);
                         }
                         let pre_clear = if use_pre_2j && let Some(rows) = self.pre_2j_hot.take() {
                             Some(rows)
@@ -654,7 +915,7 @@ impl Engine {
                             None
                         };
                         if let Some(clear_byte) = rest.get(n.saturating_sub(1)..n) {
-                            self.parser.advance(&mut self.term, clear_byte);
+                            self.advance_parser(clear_byte);
                         }
                         if self.sync_deadline().is_none() {
                             self.pre_2j_hot = None;
@@ -689,7 +950,7 @@ impl Engine {
                             None
                         };
                         if let Some(chunk) = rest.get(..n) {
-                            self.parser.advance(&mut self.term, chunk);
+                            self.advance_parser(chunk);
                         }
                         if self.sync_deadline().is_none() {
                             if let Some(rows) = pre_clear {
@@ -714,7 +975,7 @@ impl Engine {
                     self.flush_post_2j();
                 }
             }
-            self.parser.advance(&mut self.term, bytes);
+            self.advance_parser(bytes);
         }
         let osc_status_update = self.scheme.osc_status_update.take();
         let osc_resume_update = self.scheme.osc_resume_update.take();
@@ -746,35 +1007,59 @@ impl Engine {
                 }
             }
             self.set_history(0, look);
-            self.trim_later();
-        } else if self.history_len() >= self.hot {
-            if !self.parked_hot.is_empty() {
-                self.parked_hot.clear();
-                self.parked_hot.shrink_to_fit();
+            self.schedule_quiesce();
+        } else {
+            if self.history_len() >= self.hot {
+                if !self.parked_hot.is_empty() {
+                    self.parked_hot.clear();
+                    self.parked_hot.shrink_to_fit();
+                }
+                if !self.scheme.clear.is_after_2j() {
+                    self.post_2j_hot = None;
+                }
             }
-            if !self.scheme.clear.is_after_2j() {
-                self.post_2j_hot = None;
+            if feed == Feed::Live && !bytes.is_empty() {
+                self.schedule_quiesce();
             }
         }
         out
     }
 
-    /// 강등 중 출력 뒤 grid 캐시를 [`TRIM_DELAY`] 안에 한 번 자르도록 예약한다. 이미 예약돼 있으면 미루지 않아
-    /// 출력이 계속돼도 캐시가 그 간격보다 오래 남지 않는다.
-    fn trim_later(&mut self) {
-        self.trim_at
-            .get_or_insert_with(|| Instant::now() + TRIM_DELAY);
+    /// 슬라이딩 post-burst 정리 타이머를 재설정한다. 버스트 중 새 청크가 올 때마다 뒤로 밀어
+    /// 버스트 한복판에서 grid 캐시를 반복 재할당하는 스래시를 막고, 출력이 1초 멈춘 뒤 한 번 정리한다.
+    fn schedule_quiesce(&mut self) {
+        self.trim_at = Some(Instant::now() + POST_BURST_QUIESCE);
     }
 
-    /// 예약된 grid 캐시 정리 시각. 없으면 `None`.
+    /// 예약된 post-burst 정리 시각. 없으면 `None`.
+    pub(crate) fn quiesce_deadline(&self) -> Option<Instant> {
+        self.trim_at
+    }
+
+    /// 예약된 grid 캐시 정리 시각([`Self::quiesce_deadline`] 별칭). 없으면 `None`.
+    #[cfg(test)]
     pub(crate) fn trim_deadline(&self) -> Option<Instant> {
-        self.trim_at
+        self.quiesce_deadline()
     }
 
-    /// 예약된 grid 캐시 정리를 지금 한다. 강등이 풀렸으면 캐시를 그대로 쓴다.
+    /// 출력 버스트가 잦아든 뒤 활성·강등 세션 모두에서 불필요한 버퍼를 반납한다:
+    /// - DEC 2026 sync가 닫혀 있으면 2 MiB `SyncState.buffer` 용량을 0으로 줄인다.
+    /// - grid 캐시 행(`grid`·`inactive_grid`)을 자른다(강등 중이면 대체 화면 뒤 비활성 기본 grid도 비운다).
+    /// - `parked_hot` 잉여 용량을 줄이고, 대형 OSC(>4 KiB)를 거친 파서를 바닥 상태에서 교체해 `osc_raw`를 반납한다.
+    pub(crate) fn quiesce_post_burst(&mut self) {
+        self.trim_at = None;
+        self.term.grid_mut().truncate();
+        self.term.inactive_grid.truncate();
+        self.parser.mk_trim_sync_buffer();
+        self.parked_hot.shrink_to_fit();
+        self.maybe_reset_oversized_parsers();
+        crate::alloc::purge();
+    }
+
+    /// 예약된 grid 캐시 정리를 지금 한다.
     pub(crate) fn trim(&mut self) {
-        if self.trim_at.take().is_some() && self.demoted {
-            self.term.grid_mut().truncate();
+        if self.trim_at.take().is_some() {
+            self.quiesce_post_burst();
         }
     }
 
@@ -836,20 +1121,30 @@ impl Engine {
                 self.save_hot();
             }
             self.set_history(0, look);
-            self.trim_later();
-        } else if !self.parked_hot.is_empty() && self.history_len() >= self.hot {
-            self.parked_hot.clear();
-            self.parked_hot.shrink_to_fit();
+            self.schedule_quiesce();
+        } else {
+            if !self.parked_hot.is_empty() && self.history_len() >= self.hot {
+                self.parked_hot.clear();
+                self.parked_hot.shrink_to_fit();
+            }
+            if feed == Feed::Live {
+                self.schedule_quiesce();
+            }
         }
         out
     }
 
     /// 숨긴 세션 강등(MK-035): 핫 스크롤백을 비워 메모리를 돌려주고 새 행을 쌓지 않는다. 화면·모드·제목·파서 꼬리는
-    /// 그대로다. 파서가 바닥 상태(sync 버퍼·미완성 제어열·UTF-8 꼬리 없음)일 때 빈 sync 버퍼의 용량만 돌려준다.
-    /// REP 직전 문자를 포함한 파서 상태는 유지한다. 버린 행은 세그먼트(MK-024) 콜드 페이지에 있다.
+    /// 그대로다. 파서가 바닥 상태(sync 버퍼·미완성 제어열·UTF-8 꼬리 없음)일 때 빈 sync 버퍼와 과대 OSC 파서 용량을
+    /// 돌려준다. REP 직전 문자를 포함한 파서 상태는 유지한다. 버린 행은 세그먼트(MK-024) 콜드 페이지에 있다.
     pub(crate) fn demote(&mut self, look: &Appearance) {
         if !self.demoted {
-            if !self.term.mode().contains(TermMode::ALT_SCREEN) && self.history_len() > 0 {
+            if self.term.mode().contains(TermMode::ALT_SCREEN) {
+                if self.term.inactive_grid.history_size() > 0 && !self.scheme.clear.is_cleared() {
+                    let rows = self.primary_history_rows_newest();
+                    self.save_hot_rows(rows);
+                }
+            } else if self.history_len() > 0 {
                 if self.scheme.clear.is_cleared() {
                     // pre_2j_hot already holds the pre-clear snapshot to save when sync ends.
                 } else if self.scheme.clear == ClearTrack::After2J {
@@ -863,10 +1158,13 @@ impl Engine {
         self.set_history(0, look);
         self.trim_at = None;
         // `set_options`만으로는 alacritty가 캐시 1,000행을 남긴다(비공개 MK-009 스파이크 기록 원인 3).
-        // ponytail: 대체 화면 중에는 기본 화면 grid가 비활성이라 공개 API로 truncate할 수 없어 캐시가 최대 1,000행
-        // 남는다. 대체 화면을 오래 쓰는 에이전트가 문제가 되면 좁은 포크(MK-006)로 비활성 grid도 자른다.
+        // 대체 화면 중에는 기본 화면이 `inactive_grid`에 있으므로 두 grid 모두 자른다.
         self.term.grid_mut().truncate();
+        self.term.inactive_grid.truncate();
         self.parser.mk_trim_sync_buffer();
+        self.parked_hot.shrink_to_fit();
+        self.maybe_reset_oversized_parsers();
+        crate::alloc::purge();
     }
 
     /// 강등을 푼다: 핫 스크롤백을 다시 만들 때의 상한(≤ [`HOT_LINES`])까지 쌓는다(이전 행은 콜드 페이지로).
@@ -1093,7 +1391,11 @@ impl Engine {
 
     /// 파서가 바닥 상태일 때(sync 미활성, [`Self::capture_rewind`] == 0, `scan` ground) 전체 엔진 상태를 복제한다.
     pub(crate) fn clone_ground(&self) -> Option<Self> {
-        if !self.parser.mk_is_quiescent() || self.capture_rewind() != 0 || !self.scan.mk_is_ground()
+        if !self.parser.mk_is_quiescent()
+            || self.capture_rewind() != 0
+            || !self.scan.mk_is_ground()
+            || !self.parser_osc.is_ground()
+            || !self.scan_osc.is_ground()
         {
             return None;
         }
@@ -1106,12 +1408,14 @@ impl Engine {
         );
         copy.rebase_replay(self);
         if let Some(ch) = self.parser.mk_preceding_char() {
-            struct SeedPreceding;
-            impl ansi::Handler for SeedPreceding {}
             let mut buf = [0u8; 4];
             copy.parser
-                .advance(&mut SeedPreceding, ch.encode_utf8(&mut buf).as_bytes());
+                .advance(&mut DropOsc, ch.encode_utf8(&mut buf).as_bytes());
         }
+        copy.term.grid_mut().truncate();
+        copy.term.inactive_grid.truncate();
+        copy.parked_hot.shrink_to_fit();
+        copy.parser.mk_trim_sync_buffer();
         Some(copy)
     }
 
