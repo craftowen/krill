@@ -65,6 +65,7 @@ const MAX_SEED_FILE_BYTES: u64 = 256 * 1024;
 const MAX_PAGE_TRANSLATED_BYTES: usize = 256 * 1024;
 const CACHE_ENTRY_OVERHEAD_BYTES: usize = 64;
 const MAX_WAITERS_PER_KEY: usize = 8;
+const MAX_COMPLETED_SESSIONS: usize = 256;
 
 type CacheKey = [u8; 16];
 type WakeCallback = Arc<dyn Fn(Option<SessionId>) + Send + Sync>;
@@ -898,6 +899,7 @@ struct TranslatorInner {
     prefs: Mutex<UiPrefs>,
     prefs_revision: AtomicU64,
     version: AtomicU64,
+    completed_sessions: Mutex<HashMap<SessionId, u64>>,
     cache: Mutex<BoundedLruCache>,
     queue: Mutex<QueueState>,
     queue_cv: Condvar,
@@ -1016,6 +1018,7 @@ impl ThinkingTranslator {
                 prefs: Mutex::new(initial_prefs),
                 prefs_revision: AtomicU64::new(1),
                 version: AtomicU64::new(0),
+                completed_sessions: Mutex::new(HashMap::new()),
                 cache: Mutex::new(BoundedLruCache::new(max_entries, max_bytes)),
                 queue: Mutex::new(QueueState::new()),
                 queue_cv: Condvar::new(),
@@ -1070,6 +1073,62 @@ impl ThinkingTranslator {
     #[must_use]
     pub fn prefs_revision(&self) -> u64 {
         self.inner.prefs_revision.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when Korean thinking translation is currently enabled.
+    #[must_use]
+    pub fn is_translation_active(&self) -> bool {
+        let prefs = self.ui_prefs();
+        is_korean_prefs(&prefs) && prefs.translate_thinking
+    }
+
+    /// Returns the last translator [`Self::version`] at which a background translation
+    /// completed for `session_id` (or `0` if none has completed yet).
+    #[must_use]
+    pub fn session_translation_version(&self, session_id: SessionId) -> u64 {
+        lock(&self.inner.completed_sessions)
+            .get(&session_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Pure in-memory cache lookup for `text` that never enqueues background translation jobs.
+    /// Returns `Some(translated)` only when Korean translation is active and at least one
+    /// eligible paragraph hits the LRU cache.
+    #[must_use]
+    pub fn translate_cached_only(&self, text: &str) -> Option<String> {
+        if text.is_empty() || !self.is_translation_active() {
+            return None;
+        }
+        let segments = split_segments(text);
+        if segments.is_empty() {
+            return None;
+        }
+        let mut assembled = String::with_capacity(text.len());
+        let mut translated_any = false;
+        for seg in &segments {
+            match *seg {
+                TextSegment::Verbatim(s) | TextSegment::CodeFence(s) => assembled.push_str(s),
+                TextSegment::Paragraph(para) => {
+                    if needs_korean_translation(para) {
+                        let key = cache_key(para);
+                        if let Some(korean) = lock(&self.inner.cache).get(&key) {
+                            assembled.push_str(&korean);
+                            translated_any = true;
+                        } else {
+                            assembled.push_str(para);
+                        }
+                    } else {
+                        assembled.push_str(para);
+                    }
+                }
+            }
+        }
+        if !translated_any {
+            return None;
+        }
+        clamp_utf8_bytes(&mut assembled, MAX_TRANSLATED_CHAT_TEXT);
+        Some(assembled)
     }
 
     /// Non-blocking paragraph-level Korean translator for thinking text.
@@ -1325,8 +1384,25 @@ fn worker_loop(inner: &TranslatorInner) {
         match outcome {
             Ok(Some(translated)) => {
                 lock(&inner.cache).insert(job.key, translated);
-                inner.version.fetch_add(1, Ordering::Release);
+                let new_version = inner
+                    .version
+                    .fetch_add(1, Ordering::Release)
+                    .wrapping_add(1);
                 let waiters = guard.release();
+                if !waiters.is_empty() {
+                    let mut completed = lock(&inner.completed_sessions);
+                    if completed.len() >= MAX_COMPLETED_SESSIONS
+                        && let Some(oldest_sid) = completed
+                            .iter()
+                            .min_by_key(|(_, ver)| **ver)
+                            .map(|(sid, _)| *sid)
+                    {
+                        completed.remove(&oldest_sid);
+                    }
+                    for &sid in &waiters {
+                        completed.insert(sid, new_version);
+                    }
+                }
                 let wake = lock(&inner.wake_cb).clone();
                 if let Some(cb) = wake {
                     if waiters.is_empty() {
@@ -1976,5 +2052,46 @@ mod tests {
             krill_proto::bots::strip_launch_preamble(&with_user),
             Some("오늘 배포 상태 확인해 줘")
         );
+    }
+
+    #[test]
+    fn translate_cached_only_never_enqueues_and_session_translation_version_advances() {
+        let server =
+            MockTranslateServer::start(|q, _| (200, google_json_for(&format!("[번역] {q}"))));
+        let translator = ThinkingTranslator::with_http_endpoint(
+            None,
+            server.base_url.clone(),
+            SsrfPolicy::AllowLoopback,
+        );
+        translator
+            .set_ui_prefs(UiPrefs {
+                language: "ko".to_owned(),
+                translate_thinking: true,
+            })
+            .unwrap();
+
+        let sid = SessionId(4242);
+        let text = "Inspecting the feed subscription state before emitting a translation patch.";
+        assert_eq!(translator.session_translation_version(sid), 0);
+        // Pure cache lookup must NOT enqueue an HTTP translation request on miss.
+        assert_eq!(translator.translate_cached_only(text), None);
+        assert_eq!(server.request_count(), 0);
+
+        // Session-aware enqueue runs in background and bumps both version() and session_translation_version().
+        let v_before = translator.version();
+        assert_eq!(
+            translator.translate_or_enqueue_for_session(Some(sid), text, false),
+            None
+        );
+        assert!(wait_for_version(
+            &translator,
+            v_before + 1,
+            Duration::from_secs(2)
+        ));
+        assert!(translator.session_translation_version(sid) > v_before);
+        let hit = translator
+            .translate_cached_only(text)
+            .expect("translate_cached_only must hit LRU cache once worker completes");
+        assert!(hit.starts_with("[번역]"));
     }
 }

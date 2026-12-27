@@ -186,6 +186,23 @@ pub(crate) struct KeychainSpec<'a> {
 pub(crate) fn load_or_create_default(
     spec: KeychainSpec<'_>,
 ) -> Result<Zeroizing<[u8; 32]>, KeyLoadError> {
+    load_or_create_default_inner(spec, true)
+}
+
+/// Like [`load_or_create_default`], but logs legacy ACL denial at `DEBUG` instead of `WARN`
+/// when the caller can transparently auto-recover (e.g., an empty 66-byte bot secrets vault).
+#[cfg(not(test))]
+pub(crate) fn load_or_create_default_quiet_legacy(
+    spec: KeychainSpec<'_>,
+) -> Result<Zeroizing<[u8; 32]>, KeyLoadError> {
+    load_or_create_default_inner(spec, false)
+}
+
+#[cfg(not(test))]
+fn load_or_create_default_inner(
+    spec: KeychainSpec<'_>,
+    warn_on_legacy_acl: bool,
+) -> Result<Zeroizing<[u8; 32]>, KeyLoadError> {
     let _gate = lock(&KEYCHAIN_GATE);
     let _ui = disable_ui_guard()?;
     let keychain = SecKeychain::default().map_err(|err| {
@@ -196,7 +213,7 @@ pub(crate) fn load_or_create_default(
         );
         KeyLoadError::keychain_locked(err.code())
     })?;
-    load_or_create_locked(spec, &keychain, None)
+    load_or_create_locked(spec, &keychain, None, warn_on_legacy_acl)
 }
 
 /// Loads or creates a 32-byte master key in an explicit macOS [`SecKeychain`] (used by tests).
@@ -211,7 +228,7 @@ pub(crate) fn load_or_create_in_keychain(
 ) -> Result<Zeroizing<[u8; 32]>, KeyLoadError> {
     let _gate = lock(&KEYCHAIN_GATE);
     let _ui = disable_ui_guard()?;
-    load_or_create_locked(spec, keychain, keychain_path)
+    load_or_create_locked(spec, keychain, keychain_path, true)
 }
 
 fn disable_ui_guard() -> Result<
@@ -270,6 +287,7 @@ fn load_or_create_locked(
     spec: KeychainSpec<'_>,
     keychain: &SecKeychain,
     keychain_path: Option<&Path>,
+    warn_on_legacy_acl: bool,
 ) -> Result<Zeroizing<[u8; 32]>, KeyLoadError> {
     // Fast path: if this process observed a legacy ACL denial for this exact
     // `(service, legacy_service, account, keychain_path)` and the caller is performing a
@@ -361,7 +379,7 @@ fn load_or_create_locked(
                     keychain_path,
                     err.code(),
                 );
-                if first_warn {
+                if warn_on_legacy_acl && first_warn {
                     tracing::warn!(
                         service = legacy_service,
                         status = err.code(),

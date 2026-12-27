@@ -388,18 +388,19 @@ fn time_transitions_occur_on_exact_same_tick_while_screen_is_cached() {
         assert_eq!(cached.eval_counts().screen_evals, 0);
     }
 
-    // 4. STRAY_WORKING (3,000ms = tick 30) for Hook Working with unchanged idle composer.
-    {
+    // 4. STRAY_WORKING (3,000ms = tick 30 for claude; 15,000ms = tick 150 for agy)
+    // for Hook Working with unchanged idle composer.
+    for (agent, expected_tick, max_tick) in [("claude", 30u32, 35u32), ("agy", 150u32, 155u32)] {
         let mut cached = Detector::default();
         let mut uncached = Detector::uncached_with_rules(ScreenRules::default());
-        let working = status(AgentState::Working, Some(Source::Hook), "agy", 888);
+        let working = status(AgentState::Working, Some(Source::Hook), agent, 888);
         let idle = "Answer finished.\n> ";
         let mut dismissed_tick = None;
-        for tick in 0..=35u32 {
+        for tick in 0..=max_tick {
             let at = now + POLL * tick;
             let c = cached.observe_with_composer("", idle, 1, &working, at, true);
             let u = uncached.observe_with_composer("", idle, 1, &working, at, true);
-            assert_eq!(c, u, "STRAY_WORKING mismatch at tick {tick}");
+            assert_eq!(c, u, "STRAY_WORKING mismatch for {agent} at tick {tick}");
             if tick == 0 {
                 cached.reset_eval_counts();
             }
@@ -409,8 +410,8 @@ fn time_transitions_occur_on_exact_same_tick_while_screen_is_cached() {
         }
         assert_eq!(
             dismissed_tick,
-            Some(30),
-            "STRAY_WORKING must dismiss at tick 30 (3000ms)"
+            Some(expected_tick),
+            "STRAY_WORKING for {agent} must dismiss at tick {expected_tick}"
         );
         assert_eq!(cached.eval_counts().screen_evals, 0);
     }

@@ -783,7 +783,8 @@ fn agy_esc_interrupted_and_quiet_idle_composer_recover_hook_working_without_regr
     st.inferred(ID, recovered, 140);
     assert_eq!(st.get(ID).state, AgentState::Working);
 
-    // 2. Missed Stop hook with plain idle composer and no spinner recovers after STRAY_WORKING grace.
+    // 2. Missed Stop hook for agy with plain idle composer must NOT demote after 3s (avoids
+    // Working <-> Done flicker while waiting on subagents/tools/swarm), and recovers after AGY_STRAY_WORKING (15s).
     let quiet_idle = "Answer finished.\n> ";
     let base = now + Duration::from_secs(10);
     assert!(
@@ -796,13 +797,83 @@ fn agy_esc_interrupted_and_quiet_idle_composer_recover_hook_working_without_regr
             .observe_with_composer("", quiet_idle, 4, &st.get(ID), base + QUIET, true)
             .is_none()
     );
+    assert!(
+        detector
+            .observe_with_composer("", quiet_idle, 4, &st.get(ID), base + STRAY_WORKING, true)
+            .is_none(),
+        "agy hook Working must survive 3s quiet pause without oscillating to Done"
+    );
+    assert!(
+        detector
+            .observe_with_composer(
+                "",
+                quiet_idle,
+                4,
+                &st.get(ID),
+                base + AGY_STRAY_WORKING.saturating_sub(Duration::from_millis(1)),
+                true,
+            )
+            .is_none()
+    );
     let after_grace = detector
-        .observe_with_composer("", quiet_idle, 4, &st.get(ID), base + STRAY_WORKING, true)
+        .observe_with_composer(
+            "",
+            quiet_idle,
+            4,
+            &st.get(ID),
+            base + AGY_STRAY_WORKING,
+            true,
+        )
         .expect(
-            "quiet idle composer without spinner must recover Hook Working after STRAY_WORKING",
+            "quiet idle composer without spinner must recover agy Hook Working after AGY_STRAY_WORKING",
         );
     assert_eq!(after_grace.state, AgentState::Done);
     assert_eq!(after_grace.dismissed_since, Some(st.get(ID).since_unix_ns));
     st.inferred(ID, after_grace, 150);
+    assert_eq!(st.get(ID).state, AgentState::Done);
+
+    // 3. Non-agy agents (e.g. claude) keep the 3s STRAY_WORKING grace, and agy Stop(fullyIdle:true)
+    // still marks Done immediately without waiting for any screen grace.
+    let st_claude = Statuses::open(None);
+    let mut det_claude = Detector::default();
+    let claude_work = crate::status::tests::event(
+        1,
+        200,
+        "claude",
+        r#"{"hook_event_name":"UserPromptSubmit"}"#,
+    );
+    st_claude.hook(&[(ID, &claude_work)]).unwrap();
+    assert!(
+        det_claude
+            .observe_with_composer("", quiet_idle, 1, &st_claude.get(ID), base, true)
+            .is_none()
+    );
+    let claude_recovered = det_claude
+        .observe_with_composer(
+            "",
+            quiet_idle,
+            1,
+            &st_claude.get(ID),
+            base + STRAY_WORKING,
+            true,
+        )
+        .expect("non-agy Hook Working must still recover after STRAY_WORKING (3s)");
+    assert_eq!(claude_recovered.state, AgentState::Done);
+
+    let agy_work =
+        crate::status::tests::event(3, 210, "agy", r#"{"hook_event_name":"PreInvocation"}"#);
+    st.hook(&[(ID, &agy_work)]).unwrap();
+    assert_eq!(st.get(ID).state, AgentState::Working);
+    let agy_post =
+        crate::status::tests::event(4, 215, "agy", r#"{"hook_event_name":"PostInvocation"}"#);
+    st.hook(&[(ID, &agy_post)]).unwrap();
+    assert_eq!(st.get(ID).state, AgentState::Working);
+    let agy_done = crate::status::tests::event(
+        5,
+        220,
+        "agy",
+        r#"{"hook_event_name":"Stop","fullyIdle":true}"#,
+    );
+    st.hook(&[(ID, &agy_done)]).unwrap();
     assert_eq!(st.get(ID).state, AgentState::Done);
 }

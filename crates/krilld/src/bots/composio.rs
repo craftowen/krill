@@ -130,11 +130,18 @@ fn read_api_key(
             bot.connectors.composio.api_key_secret_ref.as_deref(),
             "composio_api_key",
         )
-        .map_err(|err| BotErrorDetail {
-            category: BotErrorCategory::NotSetUp,
-            agent_name: None,
-            message: format!("failed to read Composio API key: {}", err.kind()),
-            resets_at_ms: None,
+        .map_err(|err| {
+            let message = if secrets.is_legacy_acl_locked() {
+                "bot secret vault is locked by a legacy macOS Keychain ACL; reset the vault and re-enter your Composio API key".to_owned()
+            } else {
+                format!("failed to read Composio API key: {}", err.kind())
+            };
+            BotErrorDetail {
+                category: BotErrorCategory::NotSetUp,
+                agent_name: None,
+                message,
+                resets_at_ms: None,
+            }
         })?
         .ok_or_else(|| BotErrorDetail {
             category: BotErrorCategory::NotSetUp,

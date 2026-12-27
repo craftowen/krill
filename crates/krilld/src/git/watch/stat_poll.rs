@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use super::{IGNORED_WORKTREE_DIRS, path_from_line};
 
 pub(super) const FAST_POLL_INTERVAL: Duration = Duration::from_millis(400);
-pub(super) const SLOW_POLL_INTERVAL: Duration = Duration::from_secs(3);
+pub(super) const SLOW_POLL_INTERVAL: Duration = Duration::from_secs(15);
 /// Slow worktree walks exceeding this duration trigger exponential backoff up to `SLOW_POLL_MAX_INTERVAL`.
 pub(super) const SLOW_FS_THRESHOLD: Duration = Duration::from_millis(200);
 pub(super) const SLOW_POLL_MAX_INTERVAL: Duration = Duration::from_secs(60);
@@ -99,8 +99,8 @@ pub(super) struct StatPoller {
     repo: PathBuf,
     metadata: Vec<PathBuf>,
     head_cache: HeadRefCache,
-    prev_fast: u64,
-    prev_slow: u64,
+    prev_fast: Option<u64>,
+    prev_slow: Option<u64>,
     last_slow: Instant,
     slow_interval: Duration,
     pub(super) last_slow_fsevents_seq: u64,
@@ -111,6 +111,34 @@ pub(super) struct StatPoller {
 }
 
 impl StatPoller {
+    /// Constructs a deferred poller without performing any synchronous filesystem walks.
+    /// The initial fast metadata baseline and slow worktree baseline are populated lazily on
+    /// the shared background timer thread so `register()` never stalls request threads.
+    pub(super) fn new_deferred(
+        repo: PathBuf,
+        metadata: Vec<PathBuf>,
+        fsevents_seq: Arc<AtomicU64>,
+        fallback_hits: Arc<AtomicU64>,
+        now: Instant,
+    ) -> Self {
+        let last_slow_fsevents_seq = fsevents_seq.load(Ordering::Acquire);
+        Self {
+            repo,
+            metadata,
+            head_cache: HeadRefCache::default(),
+            prev_fast: None,
+            prev_slow: None,
+            last_slow: now,
+            slow_interval: SLOW_POLL_INTERVAL,
+            last_slow_fsevents_seq,
+            pending_fallback: None,
+            last_fallback_log: None,
+            fsevents_seq,
+            fallback_hits,
+        }
+    }
+
+    #[cfg(all(test, unix))]
     pub(super) fn new(
         repo: PathBuf,
         metadata: Vec<PathBuf>,
@@ -128,6 +156,7 @@ impl StatPoller {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn new_with_worktree(
         repo: PathBuf,
         metadata: Vec<PathBuf>,
@@ -150,8 +179,8 @@ impl StatPoller {
             repo,
             metadata,
             head_cache,
-            prev_fast,
-            prev_slow,
+            prev_fast: Some(prev_fast),
+            prev_slow: Some(prev_slow),
             last_slow: now,
             slow_interval: SLOW_POLL_INTERVAL,
             last_slow_fsevents_seq,
@@ -214,10 +243,8 @@ impl StatPoller {
 
         let mut counts = StatCounts::default();
         let next_fast = fast_fingerprint(&self.metadata, &mut self.head_cache, &mut counts);
-        let fast_changed = next_fast != self.prev_fast;
-        if fast_changed {
-            self.prev_fast = next_fast;
-        }
+        let fast_changed = self.prev_fast.is_some_and(|prev| next_fast != prev);
+        self.prev_fast = Some(next_fast);
 
         let slow = if now.saturating_duration_since(self.last_slow) >= self.slow_interval {
             self.last_slow = now;
@@ -228,31 +255,39 @@ impl StatPoller {
             let next_slow = scan_worktree(&self.repo, &mut counts);
             self.adjust_slow_interval(scan_started.elapsed());
             let seq_after = self.fsevents_seq.load(Ordering::Acquire);
-            if next_slow == self.prev_slow {
-                self.last_slow_fsevents_seq = seq_before;
-                SlowOutcome::Unchanged
-            } else {
-                self.prev_slow = next_slow;
-                if seq_after == self.last_slow_fsevents_seq {
-                    // Wake immediately via PollStep::changed(), but defer counting/logging the
-                    // fallback hit across FALLBACK_GRACE_WINDOW so async FSEvents delivery lag
-                    // does not create false positives.
-                    self.pending_fallback = Some(PendingFallback {
-                        detected_at: now,
-                        baseline_seq: seq_after,
-                        counts,
-                    });
-                    SlowOutcome::PendingFallback
-                } else {
-                    // Advance only to `seq_before` when pre-scan FSEvents already explain the
-                    // change, preserving mid-scan events for the next slow scan; if the event
-                    // arrived during the scan itself, advance to `seq_after` so it does not leak.
-                    self.last_slow_fsevents_seq = if seq_before == self.last_slow_fsevents_seq {
-                        seq_after
+            match self.prev_slow {
+                None => {
+                    self.prev_slow = Some(next_slow);
+                    self.last_slow_fsevents_seq = seq_before;
+                    SlowOutcome::Unchanged
+                }
+                Some(prev) if next_slow == prev => {
+                    self.last_slow_fsevents_seq = seq_before;
+                    SlowOutcome::Unchanged
+                }
+                Some(_) => {
+                    self.prev_slow = Some(next_slow);
+                    if seq_after == self.last_slow_fsevents_seq {
+                        // Wake immediately via PollStep::changed(), but defer counting/logging the
+                        // fallback hit across FALLBACK_GRACE_WINDOW so async FSEvents delivery lag
+                        // does not create false positives.
+                        self.pending_fallback = Some(PendingFallback {
+                            detected_at: now,
+                            baseline_seq: seq_after,
+                            counts,
+                        });
+                        SlowOutcome::PendingFallback
                     } else {
-                        seq_before
-                    };
-                    SlowOutcome::ChangedWithFsevents
+                        // Advance only to `seq_before` when pre-scan FSEvents already explain the
+                        // change, preserving mid-scan events for the next slow scan; if the event
+                        // arrived during the scan itself, advance to `seq_after` so it does not leak.
+                        self.last_slow_fsevents_seq = if seq_before == self.last_slow_fsevents_seq {
+                            seq_after
+                        } else {
+                            seq_before
+                        };
+                        SlowOutcome::ChangedWithFsevents
+                    }
                 }
             }
         } else {

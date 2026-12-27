@@ -3,11 +3,12 @@
 //! Hidden is the initial state: no watcher, polling, or git children. Hiding cancels and reaps
 //! pending work before returning. Filesystem notifications use one bounded wake slot.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -145,20 +146,151 @@ const IGNORED_WORKTREE_DIRS: &[&str] = &[
     ".venv",
 ];
 
-struct ActiveWatcher {
-    _watcher: RecommendedWatcher,
-    stop: Arc<AtomicBool>,
-    poller: Option<thread::JoinHandle<()>>,
-    fallback_hits: Arc<AtomicU64>,
+struct StatTask {
+    id: u64,
+    poller: StatPoller,
+    tx: SyncSender<()>,
+    next_due: Instant,
 }
 
-impl Drop for ActiveWatcher {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(handle) = self.poller.take() {
-            handle.thread().unpark();
+#[derive(Default)]
+struct SharedStatState {
+    next_id: u64,
+    active_ids: BTreeSet<u64>,
+    tasks: BTreeMap<u64, StatTask>,
+    thread_spawned: bool,
+    #[cfg(test)]
+    thread_spawns: usize,
+}
+
+/// Process-global shared background timer thread that steps every active `StatPoller`
+/// without spawning one idle OS thread per watched repository.
+struct SharedStatScheduler {
+    state: Mutex<SharedStatState>,
+    changed: Condvar,
+}
+
+impl SharedStatScheduler {
+    fn global() -> &'static Self {
+        static SCHEDULER: OnceLock<SharedStatScheduler> = OnceLock::new();
+        SCHEDULER.get_or_init(|| Self {
+            state: Mutex::new(SharedStatState::default()),
+            changed: Condvar::new(),
+        })
+    }
+
+    fn register(&self, poller: StatPoller, tx: SyncSender<()>) -> StatTaskGuard {
+        let mut state = crate::session::lock(&self.state);
+        state.next_id = state.next_id.wrapping_add(1).max(1);
+        let id = state.next_id;
+        state.active_ids.insert(id);
+        state.tasks.insert(
+            id,
+            StatTask {
+                id,
+                poller,
+                tx,
+                next_due: Instant::now() + FAST_POLL_INTERVAL,
+            },
+        );
+        if !state.thread_spawned {
+            state.thread_spawned = true;
+            #[cfg(test)]
+            {
+                state.thread_spawns = state.thread_spawns.saturating_add(1);
+            }
+            let spawned = thread::Builder::new()
+                .name("git-watch-stat".into())
+                .stack_size(256 * 1024)
+                .spawn(move || {
+                    crate::alloc::mobile_thread().ok();
+                    Self::global().run_loop();
+                });
+            if spawned.is_err() {
+                state.thread_spawned = false;
+                #[cfg(test)]
+                {
+                    state.thread_spawns = state.thread_spawns.saturating_sub(1);
+                }
+            }
+        }
+        self.changed.notify_one();
+        StatTaskGuard { id }
+    }
+
+    fn unregister(&self, id: u64) {
+        let mut state = crate::session::lock(&self.state);
+        state.active_ids.remove(&id);
+        state.tasks.remove(&id);
+    }
+
+    fn run_loop(&self) {
+        loop {
+            let task = {
+                let mut state = crate::session::lock(&self.state);
+                loop {
+                    let Some((&earliest_id, earliest_due)) = state
+                        .tasks
+                        .iter()
+                        .min_by_key(|(_, t)| t.next_due)
+                        .map(|(id, t)| (id, t.next_due))
+                    else {
+                        state = self
+                            .changed
+                            .wait(state)
+                            .unwrap_or_else(PoisonError::into_inner);
+                        continue;
+                    };
+                    let now = Instant::now();
+                    if earliest_due > now {
+                        state = self
+                            .changed
+                            .wait_timeout(state, earliest_due - now)
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .0;
+                        continue;
+                    }
+                    if let Some(task) = state.tasks.remove(&earliest_id) {
+                        break task;
+                    }
+                }
+            };
+            let mut task = task;
+            let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                task.poller.step(Instant::now())
+            }));
+            match step {
+                Ok(outcome) if outcome.changed() => {
+                    task.tx.try_send(()).ok();
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    tracing::error!("git-watch-stat poll panicked; isolated");
+                }
+            }
+            task.next_due = Instant::now() + FAST_POLL_INTERVAL;
+            let mut state = crate::session::lock(&self.state);
+            if state.active_ids.contains(&task.id) {
+                state.tasks.insert(task.id, task);
+            }
         }
     }
+}
+
+struct StatTaskGuard {
+    id: u64,
+}
+
+impl Drop for StatTaskGuard {
+    fn drop(&mut self) {
+        SharedStatScheduler::global().unregister(self.id);
+    }
+}
+
+struct ActiveWatcher {
+    _watcher: RecommendedWatcher,
+    _stat_guard: StatTaskGuard,
+    fallback_hits: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for Watch {
@@ -460,7 +592,7 @@ impl Drop for Watch {
 }
 
 const MAX_WATCHES: usize = 32;
-const STALE_WATCH: Duration = Duration::from_secs(5);
+const STALE_WATCH: Duration = Duration::from_secs(30);
 
 fn stop_watcher_async(watcher: ActiveWatcher) {
     // Stopping the stream is another fseventsd round trip; drop inline only if spawn fails.
@@ -947,36 +1079,18 @@ fn register(
         }
     }
     paths.commit().map_err(|e| e.to_string())?;
-    let stop = Arc::new(AtomicBool::new(false));
-    let poller_stop = Arc::clone(&stop);
     let fallback_hits = Arc::new(AtomicU64::new(0));
-    let mut state = StatPoller::new(
+    let state = StatPoller::new_deferred(
         repo.to_path_buf(),
         metadata,
         fsevents_seq,
         Arc::clone(&fallback_hits),
         Instant::now(),
     );
-    let poller = thread::Builder::new()
-        .name("git-watch-stat".into())
-        .stack_size(256 * 1024)
-        .spawn(move || {
-            crate::alloc::mobile_thread().ok();
-            while !poller_stop.load(Ordering::Acquire) {
-                thread::park_timeout(FAST_POLL_INTERVAL);
-                if poller_stop.load(Ordering::Acquire) {
-                    break;
-                }
-                if state.step(Instant::now()).changed() {
-                    tx.try_send(()).ok();
-                }
-            }
-        })
-        .ok();
+    let stat_guard = SharedStatScheduler::global().register(state, tx);
     Ok(ActiveWatcher {
         _watcher: watcher,
-        stop,
-        poller,
+        _stat_guard: stat_guard,
         fallback_hits,
     })
 }

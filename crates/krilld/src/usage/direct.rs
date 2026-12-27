@@ -42,6 +42,11 @@ const CACHE_TTL: Duration = Duration::from_mins(30);
 /// 실패 재시도 간격: 30초부터 실패마다 두 배, 15분 상한.
 const FAILURE_RETRY: Duration = Duration::from_secs(30);
 const MAX_FAILURE_RETRY: Duration = Duration::from_mins(15);
+/// 영구 인증 오류(401/403/만료)는 자격증명 지문이 바뀔 때까지(또는 6시간) 대기해
+/// 주기마다 `curl`·`/usr/bin/security`와 WARN 로그를 반복하지 않는다.
+const AUTH_FAILURE_BACKOFF: Duration = Duration::from_hours(6);
+/// macOS 로그인 키체인이 잠긴 동안은 WARN이나 오류 캐시 없이 조용히 미룬다.
+const KEYCHAIN_LOCKED_DEFER: Duration = Duration::from_mins(5);
 /// 429에 Retry-After가 없거나 못 읽을 때(HTTP-date·curl 7.84 미만) 기다리는 시간.
 const RATE_LIMIT_RETRY: Duration = Duration::from_mins(5);
 /// 손상된 Retry-After가 며칠씩 조회를 막지 않게 하는 상한. 429 동안 마지막 정상 값도 이만큼 유지한다.
@@ -309,6 +314,19 @@ fn apply_result(job: &Key, result: Fetched, now: Option<u64>) -> Option<ProfileU
             mark_rate_limited(&mut lock(&CACHE), job, now);
             None
         }
+        // OS 키체인 잠금 등 일시적 전제조건 미충족: WARN이나 거짓 Credentials 오류 없이 조용히 미룬다.
+        Fetched::Deferred(wait) => {
+            let mut retry = lock(&RETRY);
+            let entry = retry.entry(job.clone()).or_insert_with(Retry::new);
+            entry.until = Instant::now() + wait;
+            drop(retry);
+            tracing::debug!(
+                provider = job.1.as_str(),
+                profile = %profile_id(&job.2),
+                "direct usage refresh deferred while OS keychain is locked"
+            );
+            None
+        }
         Fetched::Failed(reason) => {
             if job.1 == ProviderKind::Codex && reason == Failure::Http(401) {
                 lock(&AUTH_REJECTED).insert(job.clone());
@@ -334,6 +352,8 @@ enum Fetched {
     Usage(Usage, krill_proto::usage::AccountMeters),
     /// HTTP 429와 Retry-After. 같은 토큰을 다른 도구(Claude Code·Orca)와 함께 쓰면 자주 걸린다.
     RateLimited(Option<Duration>),
+    /// macOS 기본 키체인 잠금 등 일시적 전제조건 미충족으로 조용히 미룬다.
+    Deferred(Duration),
     Failed(Failure),
 }
 
@@ -376,6 +396,10 @@ struct Retry {
     reason: Option<Failure>,
 }
 
+const fn is_permanent_auth_failure(reason: Failure) -> bool {
+    matches!(reason, Failure::Expired | Failure::Http(401 | 403))
+}
+
 impl Retry {
     fn new() -> Self {
         Self {
@@ -386,18 +410,15 @@ impl Retry {
     }
 
     /// Like the scheduler failure streak: warn once, double the wait, reset on success.
-    /// A changed reason starts a new streak; 429 only changes the deadline.
+    /// Permanent auth failures (`Expired`, `Http(401)`, `Http(403)`) park for
+    /// [`AUTH_FAILURE_BACKOFF`] (6h) until credentials change (`evict_if_credentials_changed`).
     /// A transient `Transport` blip while a profile is already in a persistent auth failure
-    /// (`Expired`, `Http(401)`, `Http(403)`) keeps the auth streak intact instead of ping-ponging
-    /// warnings on every offline/wake cycle.
+    /// keeps the auth streak and backoff intact instead of ping-ponging warnings on offline/wake.
     fn fail(&mut self, reason: Failure, now: Instant) -> bool {
-        let persistent_auth = matches!(
-            self.reason,
-            Some(Failure::Expired | Failure::Http(401 | 403))
-        );
+        let persistent_auth = self.reason.is_some_and(is_permanent_auth_failure);
         if persistent_auth && reason == Failure::Transport {
             self.failures = self.failures.saturating_add(1);
-            self.until = now + failure_wait(self.failures);
+            self.until = now + AUTH_FAILURE_BACKOFF;
             return false;
         }
         let report = self.reason != Some(reason);
@@ -406,7 +427,12 @@ impl Retry {
         }
         self.reason = Some(reason);
         self.failures = self.failures.saturating_add(1);
-        self.until = now + failure_wait(self.failures);
+        let wait = if is_permanent_auth_failure(reason) {
+            AUTH_FAILURE_BACKOFF
+        } else {
+            failure_wait(self.failures)
+        };
+        self.until = now + wait;
         report
     }
 }
@@ -528,9 +554,12 @@ fn fetch(
     home: &Path,
     state: Option<&Path>,
 ) -> Fetched {
-    let (token, account) = match usage_credentials(provider, dir, host, home, state) {
+    let (token, account) = match usage_credentials_checked(provider, dir, host, home, state) {
         Ok(credentials) => credentials,
-        Err(reason) => return Fetched::Failed(reason),
+        Err(CredentialReadError::KeychainLocked) => {
+            return Fetched::Deferred(KEYCHAIN_LOCKED_DEFER);
+        }
+        Err(CredentialReadError::Failed(reason)) => return Fetched::Failed(reason),
     };
     let (usage, mut meters) = match fetch_usage(provider, &token, account.as_deref(), curl_response)
     {
@@ -1405,6 +1434,19 @@ fn other_credentials_with_env(
     parse_credentials(provider, &read_file(&dir.join("auth.json"))?)
 }
 
+enum KeychainLookup {
+    Found(Zeroizing<Vec<u8>>),
+    NotFound,
+    #[cfg(any(target_os = "macos", test))]
+    Locked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CredentialReadError {
+    KeychainLocked,
+    Failed(Failure),
+}
+
 #[cfg(test)]
 fn credentials(
     provider: ProviderKind,
@@ -1413,7 +1455,7 @@ fn credentials(
     home: &Path,
     state: Option<&Path>,
 ) -> Option<Credentials> {
-    usage_credentials(provider, dir, host, home, state).ok()
+    usage_credentials_checked(provider, dir, host, home, state).ok()
 }
 
 fn usage_credentials(
@@ -1423,20 +1465,64 @@ fn usage_credentials(
     home: &Path,
     state: Option<&Path>,
 ) -> Result<Credentials, Failure> {
-    if provider == ProviderKind::Claude {
-        return claude_credentials_at(dir, host, keychain, now_secs().saturating_mul(1000));
+    match usage_credentials_checked(provider, dir, host, home, state) {
+        Ok(c) => Ok(c),
+        Err(CredentialReadError::Failed(reason)) => Err(reason),
+        Err(CredentialReadError::KeychainLocked) => Err(Failure::Credentials),
     }
-    other_credentials(provider, dir, host, home, state).ok_or(Failure::Credentials)
 }
 
-/// Re-read the CLI-owned store on every attempt. Never rotate its refresh token or
-/// fall through to a different account just because the selected token expired.
+fn usage_credentials_checked(
+    provider: ProviderKind,
+    dir: &Path,
+    host: bool,
+    home: &Path,
+    state: Option<&Path>,
+) -> Result<Credentials, CredentialReadError> {
+    if provider == ProviderKind::Claude {
+        return claude_credentials_at_with_lookup(
+            dir,
+            host,
+            keychain_lookup,
+            now_secs().saturating_mul(1000),
+        );
+    }
+    other_credentials(provider, dir, host, home, state)
+        .ok_or(CredentialReadError::Failed(Failure::Credentials))
+}
+
+#[cfg(test)]
 fn claude_credentials_at(
     dir: &Path,
     host: bool,
     read_secret: impl Fn(&str, &str) -> Option<Zeroizing<Vec<u8>>>,
     now_ms: i64,
 ) -> Result<Credentials, Failure> {
+    match claude_credentials_at_with_lookup(
+        dir,
+        host,
+        |s, a| match read_secret(s, a) {
+            Some(bytes) => KeychainLookup::Found(bytes),
+            None => KeychainLookup::NotFound,
+        },
+        now_ms,
+    ) {
+        Ok(c) => Ok(c),
+        Err(CredentialReadError::Failed(f)) => Err(f),
+        Err(CredentialReadError::KeychainLocked) => Err(Failure::Credentials),
+    }
+}
+
+/// Re-read the CLI-owned store on every attempt. Never rotate its refresh token or
+/// fall through to a different account just because the selected token expired.
+/// When macOS default Keychain is locked and no disk credentials file exists, returns
+/// [`CredentialReadError::KeychainLocked`] so the caller defers silently instead of logging WARN.
+fn claude_credentials_at_with_lookup(
+    dir: &Path,
+    host: bool,
+    read_secret: impl Fn(&str, &str) -> KeychainLookup,
+    now_ms: i64,
+) -> Result<Credentials, CredentialReadError> {
     let user = claude_keychain_user();
     let mut dirs = vec![dir.to_path_buf()];
     for candidate in [
@@ -1455,21 +1541,46 @@ fn claude_credentials_at(
     } else {
         &[user.as_str(), "claude-code-user"]
     };
-    let selected = dirs
+    #[cfg(any(target_os = "macos", test))]
+    let mut saw_locked = false;
+    #[cfg(not(any(target_os = "macos", test)))]
+    let saw_locked = false;
+    let mut selected: Option<Result<Credentials, Failure>> = None;
+    'keychain_scan: for d in &dirs {
+        let Some(service) = claude_service((!host).then_some(d.as_path())) else {
+            continue;
+        };
+        for account in accounts {
+            match read_secret(&service, account) {
+                KeychainLookup::Found(raw) => {
+                    if let Some(res) = claude_credential(&raw, now_ms) {
+                        selected = Some(res);
+                        break 'keychain_scan;
+                    }
+                }
+                KeychainLookup::NotFound => {}
+                #[cfg(any(target_os = "macos", test))]
+                KeychainLookup::Locked => {
+                    saw_locked = true;
+                    break 'keychain_scan;
+                }
+            }
+        }
+    }
+    if let Some(res) = selected {
+        return res.map_err(CredentialReadError::Failed);
+    }
+    if let Some(res) = [".credentials.json", "credentials.json"]
         .iter()
-        .find_map(|dir| {
-            let service = claude_service((!host).then_some(dir.as_path()))?;
-            accounts.iter().find_map(|account| {
-                let raw = read_secret(&service, account)?;
-                claude_credential(&raw, now_ms)
-            })
-        })
-        .or_else(|| {
-            [".credentials.json", "credentials.json"]
-                .iter()
-                .find_map(|name| claude_credential(&read_file(&dir.join(name))?, now_ms))
-        });
-    selected.unwrap_or(Err(Failure::Credentials))
+        .find_map(|name| claude_credential(&read_file(&dir.join(name))?, now_ms))
+    {
+        return res.map_err(CredentialReadError::Failed);
+    }
+    if saw_locked {
+        Err(CredentialReadError::KeychainLocked)
+    } else {
+        Err(CredentialReadError::Failed(Failure::Credentials))
+    }
 }
 
 fn claude_credential(raw: &[u8], now_ms: i64) -> Option<Result<Credentials, Failure>> {
@@ -1672,27 +1783,31 @@ pub(crate) fn is_json_object_credential(raw: &[u8]) -> bool {
 // Claude Code·agy(go-keyring)는 `/usr/bin/security`로 항목을 만들어 ACL이 그 도구만 믿는다.
 // krilld가 SecItem으로 직접 읽으면 macOS가 매번 로그인 키체인 암호를 묻는다 — Orca처럼 같은 도구로 읽는다.
 #[cfg(all(not(test), not(windows)))]
-fn keychain(service: &str, account: &str) -> Option<Zeroizing<Vec<u8>>> {
+fn keychain_lookup(service: &str, account: &str) -> KeychainLookup {
     #[cfg(target_os = "macos")]
     if !crate::keychain_key::is_default_keychain_unlocked() {
-        return None;
+        return KeychainLookup::Locked;
     }
     let mut cmd = krill_proto::os::background_command("/usr/bin/security");
     cmd.args(["find-generic-password", "-s", service, "-a", account, "-w"]);
-    let (status, stdout) = accounts::agy_native::run_command_with_timeout(
+    let Some((status, stdout)) = accounts::agy_native::run_command_with_timeout(
         &mut cmd,
         None,
         true,
         MAX_BYTES,
         accounts::agy_native::KEYCHAIN_TIMEOUT,
-    )?;
-    status
-        .success()
-        .then(|| decode_macos_security_password(&stdout))
+    ) else {
+        return KeychainLookup::NotFound;
+    };
+    if status.success() {
+        KeychainLookup::Found(decode_macos_security_password(&stdout))
+    } else {
+        KeychainLookup::NotFound
+    }
 }
 // Windows 자격 증명 관리자: go-keyring(`service:account`), keytar/Bun(`service/account`), keyring-rs(`account.service`) 순으로 찾는다.
 #[cfg(all(not(test), windows))]
-fn keychain(service: &str, account: &str) -> Option<Zeroizing<Vec<u8>>> {
+fn keychain_lookup(service: &str, account: &str) -> KeychainLookup {
     [
         format!("{service}:{account}"),
         format!("{service}/{account}"),
@@ -1701,10 +1816,20 @@ fn keychain(service: &str, account: &str) -> Option<Zeroizing<Vec<u8>>> {
     ]
     .into_iter()
     .find_map(|target| crate::sys::generic_credential(&target))
+    .map_or(KeychainLookup::NotFound, KeychainLookup::Found)
 }
 #[cfg(test)]
-fn keychain(_: &str, _: &str) -> Option<Zeroizing<Vec<u8>>> {
-    None
+fn keychain_lookup(_: &str, _: &str) -> KeychainLookup {
+    KeychainLookup::NotFound
+}
+
+fn keychain(service: &str, account: &str) -> Option<Zeroizing<Vec<u8>>> {
+    match keychain_lookup(service, account) {
+        KeychainLookup::Found(bytes) => Some(bytes),
+        KeychainLookup::NotFound => None,
+        #[cfg(any(target_os = "macos", test))]
+        KeychainLookup::Locked => None,
+    }
 }
 
 /// 인증 정보를 전달하므로 PATH를 검색하지 않고 OS 기본 curl을 쓴다.
@@ -4124,6 +4249,98 @@ mod tests {
             Some((429, None))
         );
         assert_eq!(parse_status_tail("\n"), None);
+    }
+
+    #[test]
+    fn permanent_auth_failures_park_for_six_hours_until_credentials_change_and_locked_keychain_defers()
+     {
+        let t0 = Instant::now();
+        for auth_err in [Failure::Http(401), Failure::Http(403), Failure::Expired] {
+            let mut retry = Retry::new();
+            assert!(retry.fail(auth_err, t0));
+            assert_eq!(
+                retry.until,
+                t0 + AUTH_FAILURE_BACKOFF,
+                "auth failure {auth_err:?} must park for >= 6h"
+            );
+            // Transient transport blip while parked must NOT shorten backoff or re-warn.
+            assert!(!retry.fail(Failure::Transport, t0 + Duration::from_secs(10)));
+            assert_eq!(
+                retry.until,
+                t0 + Duration::from_secs(10) + AUTH_FAILURE_BACKOFF
+            );
+        }
+
+        // Transient non-auth failure keeps normal exponential backoff (30s -> 60s -> ... -> 15m).
+        let mut transient = Retry::new();
+        assert!(transient.fail(Failure::Transport, t0));
+        assert_eq!(transient.until, t0 + FAILURE_RETRY);
+
+        // Credential fingerprint change immediately evicts parked retry state.
+        let root =
+            std::env::temp_dir().join(format!("krilld-usage-auth-park-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        let home = root.join("home");
+        let dir = root.join("codex-profile");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"tokens":{"access_token":"old"}}"#,
+        )
+        .unwrap();
+
+        let key = (home.clone(), ProviderKind::Codex, dir.clone());
+        run_fetch_job(&key, false, None, || Fetched::Failed(Failure::Http(401)));
+        assert!(
+            lock(&RETRY)
+                .get(&key)
+                .is_some_and(|r| r.until > Instant::now() + Duration::from_hours(5)),
+            "401 failure must park profile in RETRY for ~6h"
+        );
+        // Updating auth.json changes the credential digest and immediately unparks the profile.
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"tokens":{"access_token":"new"}}"#,
+        )
+        .unwrap();
+        evict_if_credentials_changed(&home, None, ProviderKind::Codex, &dir, false);
+        assert!(
+            !lock(&RETRY).contains_key(&key),
+            "credential update must immediately clear parked auth failure"
+        );
+
+        // Locked macOS Keychain returns KeychainLocked and defers silently without error cache.
+        let claude_dir = root.join("claude-locked");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let err = claude_credentials_at_with_lookup(
+            &claude_dir,
+            false,
+            |_, _| KeychainLookup::Locked,
+            1_000,
+        );
+        assert_eq!(err, Err(CredentialReadError::KeychainLocked));
+
+        let locked_key = (home.clone(), ProviderKind::Claude, claude_dir.clone());
+        evict_profile(&home, ProviderKind::Claude, &claude_dir);
+        let outcome = apply_result(
+            &locked_key,
+            Fetched::Deferred(KEYCHAIN_LOCKED_DEFER),
+            Some(1),
+        );
+        assert!(outcome.is_none());
+        assert!(!lock(&CACHE).contains_key(&locked_key));
+        assert!(!lock(&AUTH_REJECTED).contains(&locked_key));
+        assert!(
+            lock(&RETRY)
+                .get(&locked_key)
+                .is_some_and(|r| r.reason.is_none() && r.until > Instant::now()),
+            "locked keychain defer must schedule retry without recording a failure reason"
+        );
+
+        evict_profile(&home, ProviderKind::Claude, &claude_dir);
+        evict_profile(&home, ProviderKind::Codex, &dir);
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

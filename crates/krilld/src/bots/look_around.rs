@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1486,6 +1488,142 @@ pub fn tidy_due_after_ms(every: TidyEvery, tz: Option<&str>, now_ms: u64) -> Opt
     })
 }
 
+#[cfg(unix)]
+const TZIF_CACHE_CAP: usize = 64;
+#[cfg(unix)]
+const LOCALTIME_TTL: Duration = Duration::from_secs(60);
+#[cfg(unix)]
+const LOCAL_TZ_TTL: Duration = Duration::from_secs(60);
+
+#[cfg(unix)]
+struct CachedLocaltime {
+    checked_at: Instant,
+    stamp: Option<(Option<SystemTime>, u64)>,
+    bytes: Option<Arc<[u8]>>,
+}
+
+#[cfg(unix)]
+struct CachedLocalTz {
+    checked_at: Instant,
+    env_tz: Option<String>,
+    resolved: Option<String>,
+}
+
+#[cfg(unix)]
+struct CachedZone {
+    last_used: u64,
+    bytes: Option<Arc<[u8]>>,
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct TzifCache {
+    tick: u64,
+    zones: BTreeMap<String, CachedZone>,
+    localtime: Option<CachedLocaltime>,
+    local_tz: Option<CachedLocalTz>,
+}
+
+#[cfg(unix)]
+static TZIF_CACHE: OnceLock<Mutex<TzifCache>> = OnceLock::new();
+
+#[cfg(all(unix, test))]
+static TZIF_DISK_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(unix)]
+fn tzif_cache() -> &'static Mutex<TzifCache> {
+    TZIF_CACHE.get_or_init(|| Mutex::new(TzifCache::default()))
+}
+
+#[cfg(unix)]
+fn file_stamp(path: &Path) -> Option<(Option<SystemTime>, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
+#[cfg(unix)]
+fn read_localtime_tzif_cached() -> Option<Arc<[u8]>> {
+    let now = Instant::now();
+    {
+        let guard = lock(tzif_cache());
+        if let Some(ref entry) = guard.localtime
+            && now.saturating_duration_since(entry.checked_at) < LOCALTIME_TTL
+        {
+            return entry.bytes.clone();
+        }
+    }
+    let path = Path::new("/etc/localtime");
+    let stamp = file_stamp(path);
+    {
+        let mut guard = lock(tzif_cache());
+        if let Some(ref mut entry) = guard.localtime
+            && entry.stamp == stamp
+        {
+            entry.checked_at = now;
+            return entry.bytes.clone();
+        }
+    }
+    #[cfg(test)]
+    TZIF_DISK_READS.fetch_add(1, Ordering::Relaxed);
+    let bytes: Option<Arc<[u8]>> = fs::read(path).ok().map(Arc::from);
+    let mut guard = lock(tzif_cache());
+    guard.localtime = Some(CachedLocaltime {
+        checked_at: now,
+        stamp,
+        bytes: bytes.clone(),
+    });
+    bytes
+}
+
+#[cfg(unix)]
+fn read_iana_tzif_cached(spec: &str) -> Option<Arc<[u8]>> {
+    {
+        let mut guard = lock(tzif_cache());
+        let next_tick = guard.tick.saturating_add(1);
+        if let Some(entry) = guard.zones.get_mut(spec) {
+            entry.last_used = next_tick;
+            let hit = entry.bytes.clone();
+            guard.tick = next_tick;
+            return hit;
+        }
+    }
+    #[cfg(test)]
+    TZIF_DISK_READS.fetch_add(1, Ordering::Relaxed);
+    let mut loaded: Option<Arc<[u8]>> = None;
+    for base in [
+        "/usr/share/zoneinfo",
+        "/var/db/timezone/zoneinfo",
+        "/usr/share/lib/zoneinfo",
+    ] {
+        let path = Path::new(base).join(spec);
+        if let Ok(bytes) = fs::read(path) {
+            loaded = Some(Arc::from(bytes));
+            break;
+        }
+    }
+    let mut guard = lock(tzif_cache());
+    if !guard.zones.contains_key(spec)
+        && guard.zones.len() >= TZIF_CACHE_CAP
+        && let Some(evict_key) = guard
+            .zones
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(k, _)| k.clone())
+    {
+        guard.zones.remove(&evict_key);
+    }
+    guard.tick = guard.tick.saturating_add(1);
+    let tick = guard.tick;
+    guard.zones.insert(
+        spec.to_owned(),
+        CachedZone {
+            last_used: tick,
+            bytes: loaded.clone(),
+        },
+    );
+    loaded
+}
+
 /// This computer's local IANA zone (Unix `TZ` env override, then `/etc/localtime`) or fixed UTC
 /// offset (`+HH:MM` on Windows), so presets run on the owner's wall clock.
 #[must_use]
@@ -1493,10 +1631,27 @@ pub fn local_tz() -> Option<String> {
     #[cfg(unix)]
     {
         let env_tz = std::env::var("TZ").ok();
+        let now = Instant::now();
+        {
+            let guard = lock(tzif_cache());
+            if let Some(ref entry) = guard.local_tz
+                && entry.env_tz == env_tz
+                && now.saturating_duration_since(entry.checked_at) < LOCAL_TZ_TTL
+            {
+                return entry.resolved.clone();
+            }
+        }
         let localtime_target = std::fs::read_link("/etc/localtime")
             .ok()
             .map(|p| p.to_string_lossy().into_owned());
-        resolve_unix_local_tz(env_tz.as_deref(), localtime_target.as_deref())
+        let resolved = resolve_unix_local_tz(env_tz.as_deref(), localtime_target.as_deref());
+        let mut guard = lock(tzif_cache());
+        guard.local_tz = Some(CachedLocalTz {
+            checked_at: now,
+            env_tz,
+            resolved: resolved.clone(),
+        });
+        resolved
     }
     #[cfg(windows)]
     {
@@ -1561,7 +1716,7 @@ pub fn cron_calendar_for_tz(unix_secs: u64, tz: Option<&str>) -> io::Result<[u32
     #[cfg(unix)]
     {
         if spec.eq_ignore_ascii_case("local") {
-            if let Ok(bytes) = fs::read("/etc/localtime")
+            if let Some(bytes) = read_localtime_tzif_cached()
                 && let Some(offset) = tzif_offset_for_unix_secs(&bytes, unix_secs)
             {
                 return calendar_from_offset(unix_secs, offset);
@@ -1574,19 +1729,11 @@ pub fn cron_calendar_for_tz(unix_secs: u64, tz: Option<&str>) -> io::Result<[u32
             }
             return crate::sys::cron_calendar(unix_secs);
         }
-        if is_safe_iana_name(spec) {
-            for base in [
-                "/usr/share/zoneinfo",
-                "/var/db/timezone/zoneinfo",
-                "/usr/share/lib/zoneinfo",
-            ] {
-                let path = Path::new(base).join(spec);
-                if let Ok(bytes) = fs::read(path)
-                    && let Some(offset) = tzif_offset_for_unix_secs(&bytes, unix_secs)
-                {
-                    return calendar_from_offset(unix_secs, offset);
-                }
-            }
+        if is_safe_iana_name(spec)
+            && let Some(bytes) = read_iana_tzif_cached(spec)
+            && let Some(offset) = tzif_offset_for_unix_secs(&bytes, unix_secs)
+        {
+            return calendar_from_offset(unix_secs, offset);
         }
     }
     #[cfg(windows)]
@@ -3331,5 +3478,46 @@ mod tests {
         assert_eq!(up.schedules[0].last_ms, Some(now - 5_000));
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tzif_cache_eliminates_repeated_disk_reads_and_bounds_entries() {
+        {
+            let mut guard = lock(tzif_cache());
+            *guard = TzifCache::default();
+        }
+        TZIF_DISK_READS.store(0, Ordering::Relaxed);
+
+        let base_secs = 1_780_000_000_u64;
+        for step in 0..200_u64 {
+            let cal = cron_calendar_for_tz(base_secs + step * 3_600, Some("Asia/Seoul")).unwrap();
+            assert!(cal[1] < 24);
+        }
+        let reads_after_seoul = TZIF_DISK_READS.load(Ordering::Relaxed);
+        assert_eq!(
+            reads_after_seoul, 1,
+            "200 Asia/Seoul lookups must perform only 1 TZif disk read, got {reads_after_seoul}"
+        );
+
+        for step in 0..50_u64 {
+            let cal = cron_calendar_for_tz(base_secs + step * 3_600, Some("local")).unwrap();
+            assert!(cal[1] < 24);
+        }
+        let reads_after_local = TZIF_DISK_READS.load(Ordering::Relaxed);
+        assert!(
+            reads_after_local <= reads_after_seoul + 1,
+            "50 local TZ lookups must perform at most 1 /etc/localtime read, got {}",
+            reads_after_local - reads_after_seoul
+        );
+
+        // Cache must remain strictly bounded to TZIF_CACHE_CAP (64) entries.
+        for i in 0..80_u32 {
+            let _ = read_iana_tzif_cached(&format!("NonExistent/Zone{i}"));
+        }
+        assert!(
+            lock(tzif_cache()).zones.len() <= TZIF_CACHE_CAP,
+            "TZif cache exceeded cap {TZIF_CACHE_CAP}"
+        );
     }
 }

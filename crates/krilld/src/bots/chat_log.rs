@@ -396,6 +396,22 @@ pub fn poll_bot_chat_log(
     offset: u64,
     end_offset: Option<u64>,
 ) -> Option<ChatPollSnapshot> {
+    poll_bot_chat_log_with_origins(agent, session_id, path, offset, end_offset)
+        .map(|(snap, _)| snap)
+}
+
+/// Like [`poll_bot_chat_log`], also returning per-item immutable [`crate::agent_history::chat::ChatItemOrigin`]s.
+#[must_use]
+pub(crate) fn poll_bot_chat_log_with_origins(
+    agent: &str,
+    session_id: &str,
+    path: &Path,
+    offset: u64,
+    end_offset: Option<u64>,
+) -> Option<(
+    ChatPollSnapshot,
+    Vec<crate::agent_history::chat::ChatItemOrigin>,
+)> {
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return None;
@@ -407,16 +423,19 @@ pub fn poll_bot_chat_log(
 
     let effective_limit = end_offset.map_or(file_len, |end| end.min(file_len));
     if offset > effective_limit {
-        return Some(ChatPollSnapshot {
-            agent: agent_s,
-            session_id: sid_s,
-            transcript_path: tp_s,
-            next_offset: 0,
-            reset: true,
-            bound: true,
-            items: Vec::new(),
-            context_usage: None,
-        });
+        return Some((
+            ChatPollSnapshot {
+                agent: agent_s,
+                session_id: sid_s,
+                transcript_path: tp_s,
+                next_offset: 0,
+                reset: true,
+                bound: true,
+                items: Vec::new(),
+                context_usage: None,
+            },
+            Vec::new(),
+        ));
     }
     let mut file = File::open(path).ok()?;
     file.seek(SeekFrom::Start(offset)).ok()?;
@@ -424,6 +443,7 @@ pub fn poll_bot_chat_log(
     let mut reader = BufReader::with_capacity(8192, file.take(readable));
     let mut pos = offset;
     let mut items: Vec<ChatItem> = Vec::new();
+    let mut origins: Vec<crate::agent_history::chat::ChatItemOrigin> = Vec::new();
     let mut bytes_read = 0_u64;
     let mut wire_bytes = 0_usize;
     let mut line: Vec<u8> = Vec::new();
@@ -468,6 +488,7 @@ pub fn poll_bot_chat_log(
             bytes_read = bytes_read.saturating_add(skipped);
             continue;
         }
+        let record_offset = pos;
         if let Some(item) = parse_bot_chat_log_line(&line) {
             let est = crate::agent_history::chat::estimated_chat_item_wire_bytes(&item);
             if !items.is_empty() && wire_bytes.saturating_add(est) > MAX_CHAT_RESPONSE_BYTES {
@@ -475,21 +496,28 @@ pub fn poll_bot_chat_log(
             }
             wire_bytes = wire_bytes.saturating_add(est);
             items.push(item);
+            origins.push(crate::agent_history::chat::ChatItemOrigin {
+                id: format!("{record_offset}:0"),
+                start_offset: record_offset,
+            });
         }
         pos = pos.saturating_add(n_u64);
         bytes_read = bytes_read.saturating_add(n_u64);
     }
 
-    Some(ChatPollSnapshot {
-        agent: agent_s,
-        session_id: sid_s,
-        transcript_path: tp_s,
-        next_offset: pos,
-        reset: false,
-        bound: true,
-        items,
-        context_usage: None,
-    })
+    Some((
+        ChatPollSnapshot {
+            agent: agent_s,
+            session_id: sid_s,
+            transcript_path: tp_s,
+            next_offset: pos,
+            reset: false,
+            bound: true,
+            items,
+            context_usage: None,
+        },
+        origins,
+    ))
 }
 
 /// Reads a bounded tail page backwards from a daemon-managed bot chat log JSONL file
@@ -500,6 +528,22 @@ pub fn latest_bot_chat_log_page(
     path: &Path,
     before: Option<u64>,
 ) -> io::Result<(ChatPollSnapshot, u64)> {
+    let (snap, start, _) =
+        latest_bot_chat_log_page_with_origins(agent_label, session_id, path, before)?;
+    Ok((snap, start))
+}
+
+/// Like [`latest_bot_chat_log_page`], also returning per-item immutable [`crate::agent_history::chat::ChatItemOrigin`]s.
+pub(crate) fn latest_bot_chat_log_page_with_origins(
+    agent_label: &str,
+    session_id: &str,
+    path: &Path,
+    before: Option<u64>,
+) -> io::Result<(
+    ChatPollSnapshot,
+    u64,
+    Vec<crate::agent_history::chat::ChatItemOrigin>,
+)> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err(io::Error::new(
@@ -550,15 +594,16 @@ pub fn latest_bot_chat_log_page(
         }
     }
     if leading >= complete {
-        let page = poll_bot_chat_log(agent_label, session_id, path, start, Some(end))
-            .ok_or_else(|| io::Error::other("bot chat log unavailable"))?;
-        return Ok((page, start));
+        let (page, origins) =
+            poll_bot_chat_log_with_origins(agent_label, session_id, path, start, Some(end))
+                .ok_or_else(|| io::Error::other("bot chat log unavailable"))?;
+        return Ok((page, start, origins));
     }
 
     let window_end = scan_start.saturating_add(u64::try_from(complete).unwrap_or(0));
     let mut count = 0_usize;
     let mut page_bytes = 0_usize;
-    let mut accepted: Vec<ChatItem> = Vec::new();
+    let mut accepted: Vec<(u64, ChatItem)> = Vec::new();
     for line in bytes
         .get(leading..complete)
         .unwrap_or_default()
@@ -583,13 +628,22 @@ pub fn latest_bot_chat_log_page(
         page_bytes = page_bytes.saturating_add(line_bytes);
         start = start.saturating_sub(line_len);
         if let Some(chat_item) = item {
-            accepted.push(chat_item);
+            accepted.push((start, chat_item));
         }
         if count >= MAX_CHAT_ITEMS || page_bytes >= MAX_CHAT_RESPONSE_BYTES {
             break;
         }
     }
     accepted.reverse();
+    let mut items = Vec::with_capacity(accepted.len());
+    let mut origins = Vec::with_capacity(accepted.len());
+    for (record_offset, chat_item) in accepted {
+        items.push(chat_item);
+        origins.push(crate::agent_history::chat::ChatItemOrigin {
+            id: format!("{record_offset}:0"),
+            start_offset: record_offset,
+        });
+    }
 
     Ok((
         ChatPollSnapshot {
@@ -599,10 +653,11 @@ pub fn latest_bot_chat_log_page(
             next_offset: window_end,
             reset: false,
             bound: true,
-            items: accepted,
+            items,
             context_usage: None,
         },
         start,
+        origins,
     ))
 }
 

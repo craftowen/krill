@@ -4,8 +4,8 @@ use crate::session::lock;
 use krill_proto::os::ffi::{OsStrExt as _, OsStringExt as _};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use krill_proto::SessionId;
 use krill_proto::control::{Failure, RepositoryTrees, SessionDirectory, SidebarData};
@@ -55,6 +55,7 @@ impl Cache {
         self.inflight.clear();
         self.lookups.clear();
         self.last.clear();
+        clear_sidebar_io_caches();
     }
 
     /// 단일 저장소(`common_dir`)에 속한 캐시 항목만 무효화한다.
@@ -130,6 +131,7 @@ impl Cache {
         if removed {
             self.revision = self.revision.wrapping_add(1);
         }
+        invalidate_sidebar_io_for_repo(common_dir, &affected_paths);
     }
 
     /// 잠금을 쥔 채 파일 시스템 호출을 하지 않고 TTL 기준 캐시 상태만 판별한다.
@@ -727,13 +729,19 @@ fn publish_discovery(
 #[cfg(test)]
 thread_local! {
     static WORKTREES_STAMP_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WORKTREES_STAMP_DISK_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static POPULATE_BRANCHES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PROJECTS_TOML_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HEAD_BRANCH_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 pub(super) fn reset_test_counters() {
     WORKTREES_STAMP_CALLS.with(|c| c.set(0));
+    WORKTREES_STAMP_DISK_SCANS.with(|c| c.set(0));
     POPULATE_BRANCHES_CALLS.with(|c| c.set(0));
+    PROJECTS_TOML_PARSES.with(|c| c.set(0));
+    HEAD_BRANCH_READS.with(|c| c.set(0));
 }
 
 #[cfg(test)]
@@ -746,15 +754,75 @@ pub(super) fn populate_branches_calls() -> usize {
     POPULATE_BRANCHES_CALLS.with(std::cell::Cell::get)
 }
 
+const SIDEBAR_META_TTL: Duration = Duration::from_secs(3);
+const PROJECTS_CACHE_CAP: usize = 16;
+const HEAD_BRANCH_CACHE_CAP: usize = 512;
+const WORKTREES_STAMP_CACHE_CAP: usize = 256;
+
+struct CachedProjects {
+    stamp: (Option<SystemTime>, u64),
+    paths: Vec<Vec<u8>>,
+}
+
+struct CachedWorktreesStamp {
+    checked_at: Instant,
+    dir_mtime: Option<SystemTime>,
+    stamp: u64,
+}
+
+#[derive(Default)]
+struct SidebarIoCaches {
+    projects: HashMap<PathBuf, CachedProjects>,
+    head_branches: HashMap<PathBuf, (Instant, Option<String>)>,
+    worktrees_stamps: HashMap<PathBuf, CachedWorktreesStamp>,
+}
+
+static SIDEBAR_IO_CACHES: OnceLock<Mutex<SidebarIoCaches>> = OnceLock::new();
+
+fn sidebar_io_caches() -> &'static Mutex<SidebarIoCaches> {
+    SIDEBAR_IO_CACHES.get_or_init(|| Mutex::new(SidebarIoCaches::default()))
+}
+
+fn clear_sidebar_io_caches() {
+    let mut caches = lock(sidebar_io_caches());
+    caches.head_branches.clear();
+    caches.worktrees_stamps.clear();
+}
+
+fn invalidate_sidebar_io_for_repo(common_dir: &Path, affected_paths: &BTreeSet<PathBuf>) {
+    let mut caches = lock(sidebar_io_caches());
+    caches.worktrees_stamps.remove(common_dir);
+    caches
+        .head_branches
+        .retain(|path, _| !affected_paths.contains(path));
+}
+
 /// `<common_dir>/worktrees` 디렉터리와 직속 항목(최대 512개)의 이름·mtime 지문.
 /// 외부 `git worktree add/remove`가 일어나면 30초 TTL을 기다리지 않고 즉시 재조회한다.
+/// 디렉터리 mtime이 같고 3초 TTL 안이면 `read_dir`과 하위 `metadata` 스캔을 생략한다.
 fn worktrees_stamp(common_dir: &Path) -> u64 {
     #[cfg(test)]
     WORKTREES_STAMP_CALLS.with(|c| c.set(c.get().saturating_add(1)));
     let dir = common_dir.join("worktrees");
     let Ok(dir_meta) = std::fs::symlink_metadata(&dir) else {
+        lock(sidebar_io_caches())
+            .worktrees_stamps
+            .remove(common_dir);
         return 0;
     };
+    let dir_modified = dir_meta.modified().ok();
+    let now = Instant::now();
+    {
+        let caches = lock(sidebar_io_caches());
+        if let Some(cached) = caches.worktrees_stamps.get(common_dir)
+            && cached.dir_mtime == dir_modified
+            && now.saturating_duration_since(cached.checked_at) < SIDEBAR_META_TTL
+        {
+            return cached.stamp;
+        }
+    }
+    #[cfg(test)]
+    WORKTREES_STAMP_DISK_SCANS.with(|c| c.set(c.get().saturating_add(1)));
     let mut entries_info = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.flatten().take(512) {
@@ -780,9 +848,7 @@ fn worktrees_stamp(common_dir: &Path) -> u64 {
             h = h.wrapping_mul(0x0100_0000_01b3);
         }
     };
-    let dir_mtime = dir_meta
-        .modified()
-        .ok()
+    let dir_mtime = dir_modified
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .unwrap_or_default();
     mix(&dir_mtime.as_secs().to_le_bytes());
@@ -793,7 +859,33 @@ fn worktrees_stamp(common_dir: &Path) -> u64 {
         mix(&secs.to_le_bytes());
         mix(&nanos.to_le_bytes());
     }
-    h.max(1)
+    let stamp = h.max(1);
+    let mut caches = lock(sidebar_io_caches());
+    if !caches.worktrees_stamps.contains_key(common_dir)
+        && caches.worktrees_stamps.len() >= WORKTREES_STAMP_CACHE_CAP
+    {
+        caches
+            .worktrees_stamps
+            .retain(|_, v| now.saturating_duration_since(v.checked_at) < SIDEBAR_META_TTL);
+        if caches.worktrees_stamps.len() >= WORKTREES_STAMP_CACHE_CAP
+            && let Some(oldest) = caches
+                .worktrees_stamps
+                .iter()
+                .min_by_key(|(_, v)| v.checked_at)
+                .map(|(k, _)| k.clone())
+        {
+            caches.worktrees_stamps.remove(&oldest);
+        }
+    }
+    caches.worktrees_stamps.insert(
+        common_dir.to_path_buf(),
+        CachedWorktreesStamp {
+            checked_at: now,
+            dir_mtime: dir_modified,
+            stamp,
+        },
+    );
+    stamp
 }
 
 pub(super) fn repository_key(cwd: &Path) -> PathBuf {
@@ -825,7 +917,7 @@ pub(super) fn include_projects(data: &mut SidebarData, state_dir: &Path) {
     populate_branches(data);
 }
 
-fn include_project_roots(repositories: &mut Vec<RepositoryTrees>, state_dir: &Path) {
+fn load_cached_project_paths(state_dir: &Path) -> Option<Vec<Vec<u8>>> {
     #[derive(Default, serde::Deserialize)]
     #[serde(default)]
     struct File {
@@ -838,19 +930,55 @@ fn include_project_roots(repositories: &mut Vec<RepositoryTrees>, state_dir: &Pa
         archived: bool,
         host_id: Option<String>,
     }
-    let Ok(raw) = std::fs::read_to_string(state_dir.join("projects.toml")) else {
-        return;
+    let toml_path = state_dir.join("projects.toml");
+    let Ok(meta) = std::fs::metadata(&toml_path) else {
+        lock(sidebar_io_caches()).projects.remove(&toml_path);
+        return None;
     };
-    let Ok(file) = toml::from_str::<File>(&raw) else {
-        return;
-    };
+    let stamp = (meta.modified().ok(), meta.len());
+    {
+        let caches = lock(sidebar_io_caches());
+        if let Some(cached) = caches.projects.get(&toml_path)
+            && cached.stamp == stamp
+        {
+            return Some(cached.paths.clone());
+        }
+    }
+    let raw = std::fs::read_to_string(&toml_path).ok()?;
+    #[cfg(test)]
+    PROJECTS_TOML_PARSES.with(|c| c.set(c.get().saturating_add(1)));
+    let file = toml::from_str::<File>(&raw).ok()?;
+    let mut paths = Vec::with_capacity(file.projects.len());
     for p in file.projects {
         let cleaned = krill_proto::orchestration::clean_workspace_path_str(&p.path);
         let path = cleaned.as_bytes();
         if p.archived || p.host_id.is_some() || path.is_empty() || path.len() > 4096 {
             continue;
         }
-        let path = path.to_vec();
+        paths.push(path.to_vec());
+    }
+    let mut caches = lock(sidebar_io_caches());
+    if !caches.projects.contains_key(&toml_path)
+        && caches.projects.len() >= PROJECTS_CACHE_CAP
+        && let Some(evict) = caches.projects.keys().next().cloned()
+    {
+        caches.projects.remove(&evict);
+    }
+    caches.projects.insert(
+        toml_path,
+        CachedProjects {
+            stamp,
+            paths: paths.clone(),
+        },
+    );
+    Some(paths)
+}
+
+fn include_project_roots(repositories: &mut Vec<RepositoryTrees>, state_dir: &Path) {
+    let Some(paths) = load_cached_project_paths(state_dir) else {
+        return;
+    };
+    for path in paths {
         // 예전 앱이 연결 워크트리를 프로젝트로 등록했으면 이미 본 저장소 아래에 있다 — 따로 세우지 않는다.
         if repositories.iter().any(|r| r.worktrees.contains(&path)) {
             continue;
@@ -879,7 +1007,9 @@ fn small_file(path: &Path) -> Option<String> {
     Some(text)
 }
 
-fn head_branch(tree: &Path) -> Option<String> {
+fn head_branch_uncached(tree: &Path) -> Option<String> {
+    #[cfg(test)]
+    HEAD_BRANCH_READS.with(|c| c.set(c.get().saturating_add(1)));
     let git = tree.join(".git");
     let dir = if git.is_dir() {
         git
@@ -893,6 +1023,40 @@ fn head_branch(tree: &Path) -> Option<String> {
         .strip_prefix("ref: refs/heads/")
         .filter(|b| !b.is_empty() && b.len() <= krill_proto::control::MAX_TITLE_TEXT)
         .map(str::to_owned)
+}
+
+fn head_branch(tree: &Path) -> Option<String> {
+    let now = Instant::now();
+    {
+        let caches = lock(sidebar_io_caches());
+        if let Some((at, branch)) = caches.head_branches.get(tree)
+            && now.saturating_duration_since(*at) < SIDEBAR_META_TTL
+        {
+            return branch.clone();
+        }
+    }
+    let branch = head_branch_uncached(tree);
+    let mut caches = lock(sidebar_io_caches());
+    if !caches.head_branches.contains_key(tree)
+        && caches.head_branches.len() >= HEAD_BRANCH_CACHE_CAP
+    {
+        caches
+            .head_branches
+            .retain(|_, (at, _)| now.saturating_duration_since(*at) < SIDEBAR_META_TTL);
+        if caches.head_branches.len() >= HEAD_BRANCH_CACHE_CAP
+            && let Some(oldest) = caches
+                .head_branches
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(k, _)| k.clone())
+        {
+            caches.head_branches.remove(&oldest);
+        }
+    }
+    caches
+        .head_branches
+        .insert(tree.to_path_buf(), (now, branch.clone()));
+    branch
 }
 
 #[cfg(test)]
@@ -1534,6 +1698,89 @@ mod tests {
         let single = snapshot_with_projects(&cache_single, &entries, Some(&base)).unwrap();
         assert_eq!(populate_branches_calls(), 1);
         assert_eq!(single, legacy);
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn projects_toml_head_branch_and_worktrees_stamp_caches_skip_redundant_io() {
+        let base =
+            std::env::temp_dir().join(format!("krilld-sidebar-io-cache-{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        std::fs::create_dir_all(&base).unwrap();
+        let base = krill_proto::os::canonicalize(&base).unwrap();
+
+        let repo = base.join("repo");
+        std::fs::create_dir_all(repo.join(".git/worktrees/wt1")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let toml_path = base.join("projects.toml");
+        std::fs::write(
+            &toml_path,
+            format!(
+                "[[projects]]\npath = \"{}\"\n",
+                repo.to_string_lossy().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+
+        clear_sidebar_io_caches();
+        lock(sidebar_io_caches()).projects.clear();
+        reset_test_counters();
+
+        // Repeated projects.toml reads with unchanged (mtime, len) parse TOML only once.
+        for _ in 0..10 {
+            let mut repos = Vec::new();
+            include_project_roots(&mut repos, &base);
+            assert_eq!(repos.len(), 1);
+        }
+        assert_eq!(
+            PROJECTS_TOML_PARSES.with(std::cell::Cell::get),
+            1,
+            "unchanged projects.toml must only be parsed once"
+        );
+
+        // Modifying projects.toml (different len/mtime) immediately invalidates cache and re-parses.
+        let repo2 = base.join("repo-two");
+        std::fs::write(
+            &toml_path,
+            format!(
+                "[[projects]]\npath = \"{}\"\n[[projects]]\npath = \"{}\"\n",
+                repo.to_string_lossy().replace('\\', "\\\\"),
+                repo2.to_string_lossy().replace('\\', "\\\\"),
+            ),
+        )
+        .unwrap();
+        let mut repos_after = Vec::new();
+        include_project_roots(&mut repos_after, &base);
+        assert_eq!(repos_after.len(), 2);
+        assert_eq!(
+            PROJECTS_TOML_PARSES.with(std::cell::Cell::get),
+            2,
+            "modified projects.toml must re-parse immediately"
+        );
+
+        // Repeated head_branch calls within 3s TTL hit memory cache after 1 disk read.
+        for _ in 0..10 {
+            assert_eq!(head_branch(&repo).as_deref(), Some("main"));
+        }
+        assert_eq!(
+            HEAD_BRANCH_READS.with(std::cell::Cell::get),
+            1,
+            "head_branch must serve repeated lookups within 3s TTL from cache"
+        );
+
+        // Repeated worktrees_stamp calls within 3s TTL with unchanged dir mtime skip read_dir.
+        let common = repo.join(".git");
+        let first_stamp = worktrees_stamp(&common);
+        assert_ne!(first_stamp, 0);
+        for _ in 0..10 {
+            assert_eq!(worktrees_stamp(&common), first_stamp);
+        }
+        assert_eq!(
+            WORKTREES_STAMP_DISK_SCANS.with(std::cell::Cell::get),
+            1,
+            "worktrees_stamp must skip redundant read_dir scans within 3s TTL"
+        );
 
         std::fs::remove_dir_all(&base).ok();
     }

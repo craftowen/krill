@@ -1255,6 +1255,21 @@ impl BotChatJournal {
         after_seq: u64,
         end_seq: Option<u64>,
     ) -> io::Result<ChatPollSnapshot> {
+        self.poll_items_bounded_for_session_with_origins(session, after_seq, end_seq)
+            .map(|(snap, _)| snap)
+    }
+
+    /// Like [`Self::poll_items_bounded_for_session`], also returning per-item immutable
+    /// [`crate::agent_history::chat::ChatItemOrigin`]s (`id = seq`, `start_offset = encode_journal_cursor(seq - 1)`).
+    pub(crate) fn poll_items_bounded_for_session_with_origins(
+        &self,
+        session: &JournalSessionRecord,
+        after_seq: u64,
+        end_seq: Option<u64>,
+    ) -> io::Result<(
+        ChatPollSnapshot,
+        Vec<crate::agent_history::chat::ChatItemOrigin>,
+    )> {
         let after_seq = decode_journal_cursor(after_seq);
         let end_seq = end_seq.map(decode_journal_cursor);
         let db_path_str = clamp_utf8_bytes(&self.db_path.to_string_lossy(), MAX_TEXT).to_owned();
@@ -1262,7 +1277,14 @@ impl BotChatJournal {
             clamp_utf8_bytes(&synthetic_journal_session_id(session.session_id), MAX_TEXT)
                 .to_owned();
         self.with_conn(|conn| {
-            poll_items_for_session_conn(conn, session, after_seq, end_seq, db_path_str, synth_sid)
+            poll_items_for_session_conn_with_origins(
+                conn,
+                session,
+                after_seq,
+                end_seq,
+                db_path_str,
+                synth_sid,
+            )
         })
     }
 
@@ -1299,13 +1321,35 @@ impl BotChatJournal {
         session: &JournalSessionRecord,
         before_seq: Option<u64>,
     ) -> io::Result<(ChatPollSnapshot, u64)> {
+        let (snap, start, _) =
+            self.latest_items_page_for_session_with_origins(session, before_seq)?;
+        Ok((snap, start))
+    }
+
+    /// Like [`Self::latest_items_page_for_session`], also returning per-item immutable
+    /// [`crate::agent_history::chat::ChatItemOrigin`]s (`id = seq`, `start_offset = encode_journal_cursor(seq - 1)`).
+    pub(crate) fn latest_items_page_for_session_with_origins(
+        &self,
+        session: &JournalSessionRecord,
+        before_seq: Option<u64>,
+    ) -> io::Result<(
+        ChatPollSnapshot,
+        u64,
+        Vec<crate::agent_history::chat::ChatItemOrigin>,
+    )> {
         let before_seq = before_seq.map(decode_journal_cursor);
         let db_path_str = clamp_utf8_bytes(&self.db_path.to_string_lossy(), MAX_TEXT).to_owned();
         let synth_sid =
             clamp_utf8_bytes(&synthetic_journal_session_id(session.session_id), MAX_TEXT)
                 .to_owned();
         self.with_conn(|conn| {
-            latest_items_page_for_session_conn(conn, session, before_seq, db_path_str, synth_sid)
+            latest_items_page_for_session_conn_with_origins(
+                conn,
+                session,
+                before_seq,
+                db_path_str,
+                synth_sid,
+            )
         })
     }
 
@@ -2334,6 +2378,28 @@ fn poll_items_for_session_conn(
     db_path_str: String,
     synth_sid: String,
 ) -> io::Result<ChatPollSnapshot> {
+    poll_items_for_session_conn_with_origins(
+        conn,
+        session,
+        after_seq,
+        end_seq,
+        db_path_str,
+        synth_sid,
+    )
+    .map(|(snap, _)| snap)
+}
+
+fn poll_items_for_session_conn_with_origins(
+    conn: &Connection,
+    session: &JournalSessionRecord,
+    after_seq: u64,
+    end_seq: Option<u64>,
+    db_path_str: String,
+    synth_sid: String,
+) -> io::Result<(
+    ChatPollSnapshot,
+    Vec<crate::agent_history::chat::ChatItemOrigin>,
+)> {
     let agent = clamp_utf8_bytes(&session.provider, MAX_TEXT).to_owned();
     let sid_i64 = u64_to_i64(session.session_id.0);
 
@@ -2346,29 +2412,35 @@ fn poll_items_for_session_conn(
     let effective_end = end_seq.map_or(max_seq, |end| end.min(max_seq));
 
     if after_seq > effective_end {
-        return Ok(ChatPollSnapshot {
-            agent,
-            session_id: synth_sid,
-            transcript_path: db_path_str,
-            next_offset: 0,
-            reset: true,
-            bound: true,
-            items: Vec::new(),
-            context_usage: session.context_usage.clone(),
-        });
+        return Ok((
+            ChatPollSnapshot {
+                agent,
+                session_id: synth_sid,
+                transcript_path: db_path_str,
+                next_offset: 0,
+                reset: true,
+                bound: true,
+                items: Vec::new(),
+                context_usage: session.context_usage.clone(),
+            },
+            Vec::new(),
+        ));
     }
 
     if after_seq == effective_end {
-        return Ok(ChatPollSnapshot {
-            agent,
-            session_id: synth_sid,
-            transcript_path: db_path_str,
-            next_offset: encode_journal_cursor(after_seq),
-            reset: false,
-            bound: true,
-            items: Vec::new(),
-            context_usage: session.context_usage.clone(),
-        });
+        return Ok((
+            ChatPollSnapshot {
+                agent,
+                session_id: synth_sid,
+                transcript_path: db_path_str,
+                next_offset: encode_journal_cursor(after_seq),
+                reset: false,
+                bound: true,
+                items: Vec::new(),
+                context_usage: session.context_usage.clone(),
+            },
+            Vec::new(),
+        ));
     }
 
     let limit_i64 = i64::try_from(MAX_CHAT_ITEMS).unwrap_or(128);
@@ -2386,6 +2458,7 @@ fn poll_items_for_session_conn(
         .map_err(sql_err)?;
 
     let mut items = Vec::new();
+    let mut origins = Vec::new();
     let mut used_bytes = 0_usize;
     let mut next_offset = after_seq;
 
@@ -2399,21 +2472,28 @@ fn poll_items_for_session_conn(
         used_bytes = used_bytes.saturating_add(est);
         next_offset = rec.seq;
         items.push(chat_item);
+        origins.push(crate::agent_history::chat::ChatItemOrigin {
+            id: rec.seq.to_string(),
+            start_offset: encode_journal_cursor(rec.seq.saturating_sub(1)),
+        });
         if items.len() >= MAX_CHAT_ITEMS || used_bytes >= MAX_CHAT_RESPONSE_BYTES {
             break;
         }
     }
 
-    Ok(ChatPollSnapshot {
-        agent,
-        session_id: synth_sid,
-        transcript_path: db_path_str,
-        next_offset: encode_journal_cursor(next_offset),
-        reset: false,
-        bound: true,
-        items,
-        context_usage: session.context_usage.clone(),
-    })
+    Ok((
+        ChatPollSnapshot {
+            agent,
+            session_id: synth_sid,
+            transcript_path: db_path_str,
+            next_offset: encode_journal_cursor(next_offset),
+            reset: false,
+            bound: true,
+            items,
+            context_usage: session.context_usage.clone(),
+        },
+        origins,
+    ))
 }
 
 fn latest_items_page_for_session_conn(
@@ -2423,6 +2503,27 @@ fn latest_items_page_for_session_conn(
     db_path_str: String,
     synth_sid: String,
 ) -> io::Result<(ChatPollSnapshot, u64)> {
+    let (snap, start, _) = latest_items_page_for_session_conn_with_origins(
+        conn,
+        session,
+        before_seq,
+        db_path_str,
+        synth_sid,
+    )?;
+    Ok((snap, start))
+}
+
+fn latest_items_page_for_session_conn_with_origins(
+    conn: &Connection,
+    session: &JournalSessionRecord,
+    before_seq: Option<u64>,
+    db_path_str: String,
+    synth_sid: String,
+) -> io::Result<(
+    ChatPollSnapshot,
+    u64,
+    Vec<crate::agent_history::chat::ChatItemOrigin>,
+)> {
     let agent = clamp_utf8_bytes(&session.provider, MAX_TEXT).to_owned();
     let sid_i64 = u64_to_i64(session.session_id.0);
     let limit_plus_one = i64::try_from(MAX_CHAT_ITEMS.saturating_add(1)).unwrap_or(129);
@@ -2477,7 +2578,15 @@ fn latest_items_page_for_session_conn(
         0
     };
 
-    let items = accepted.into_iter().map(|(_, item)| item).collect();
+    let mut items = Vec::with_capacity(accepted.len());
+    let mut origins = Vec::with_capacity(accepted.len());
+    for (seq, item) in accepted {
+        items.push(item);
+        origins.push(crate::agent_history::chat::ChatItemOrigin {
+            id: seq.to_string(),
+            start_offset: encode_journal_cursor(seq.saturating_sub(1)),
+        });
+    }
     Ok((
         ChatPollSnapshot {
             agent,
@@ -2490,6 +2599,7 @@ fn latest_items_page_for_session_conn(
             context_usage: session.context_usage.clone(),
         },
         encode_journal_cursor(start_cursor),
+        origins,
     ))
 }
 

@@ -140,9 +140,12 @@ pub fn serve(
     )
 }
 
-/// 앱 감시 연결의 ping이 [`krill_proto::daemon::INTERVAL`]보다 이만큼 이상 늦으면 앱 프로세스 전체 정지를 의심해
-/// 기록한다(앱 안 감시 스레드도 같이 멈추면 앱 로그에는 남지 않는다).
-const APP_PING_LATE: Duration = Duration::from_secs(2);
+/// 앱 감시 연결의 ping이 [`krill_proto::daemon::INTERVAL`]보다 이만큼 이상 늦으면 지연을 기록한다.
+/// 백그라운드 App Nap·타이머 합치기로 인한 2~4초 단발 지연에 거짓 경고를 내지 않도록 5초를 기준으로 삼고,
+/// 단발성 중등도 지연(5~15초)은 debug, 연속 2회 이상 또는 15초 이상 심각 지연만 warn으로 남긴다.
+const APP_PING_LATE: Duration = Duration::from_secs(5);
+const APP_PING_SEVERE: Duration = Duration::from_secs(15);
+const APP_PING_WARN_STREAK: u32 = 2;
 
 /// 직전 ping(`prev`)에서 `now`까지가 예상 간격보다 [`APP_PING_LATE`] 이상 늦었으면 늦은 만큼.
 /// `Instant`는 깨어 있는 시계라 시스템 잠자기는 늦음으로 세지 않는다. krilld 자신이 멈춰도 늦음으로 보인다.
@@ -152,25 +155,73 @@ fn ping_late(prev: Option<Instant>, now: Instant) -> Option<Duration> {
     (late >= APP_PING_LATE).then_some(late)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PingLateLevel {
+    Jitter { late: Duration, streak: u32 },
+    Stall { late: Duration, streak: u32 },
+}
+
+#[derive(Default)]
+struct AppPingTracker {
+    last_ping: Option<Instant>,
+    consecutive_late: u32,
+}
+
+impl AppPingTracker {
+    fn observe(&mut self, now: Instant) -> Option<PingLateLevel> {
+        let prev = self.last_ping.replace(now);
+        let Some(late) = ping_late(prev, now) else {
+            self.consecutive_late = 0;
+            return None;
+        };
+        self.consecutive_late = self.consecutive_late.saturating_add(1);
+        if late >= APP_PING_SEVERE || self.consecutive_late >= APP_PING_WARN_STREAK {
+            Some(PingLateLevel::Stall {
+                late,
+                streak: self.consecutive_late,
+            })
+        } else {
+            Some(PingLateLevel::Jitter {
+                late,
+                streak: self.consecutive_late,
+            })
+        }
+    }
+}
+
 /// 감시 연결(MK-026, OWE-586): 클라이언트가 닫을 때까지 열어 두고, 오는 프레임에는 [`Refused::BadRequest`]로
 /// 답한다. [`krill_proto::daemon::PING`]에는 nonce를 되돌린 [`krill_proto::daemon::PONG`]으로 답해 EOF 없이 멈춘
 /// 데몬 감시(앱 감시 연결 하트비트)에 응한다. `app`은 앱(App 역할) 연결의 피어 pid다 — ping이 크게 늦으면 기록한다.
 /// krilld가 죽으면 커널이 닫아 클라이언트가 바로 안다.
 pub fn watch(mut stream: UnixStream, app: Option<u32>) -> io::Result<()> {
     stream.set_read_timeout(None)?;
-    let mut last_ping = None;
+    let mut tracker = AppPingTracker::default();
     while let Some((kind, body)) = ipc::read_frame(&mut stream)? {
         if kind == krill_proto::daemon::PING
             && let Ok(nonce) = krill_proto::daemon::ping_nonce(kind, &body)
         {
             let now = Instant::now();
-            if let (Some(app_pid), Some(late)) = (app, ping_late(last_ping.replace(now), now)) {
-                let late_ms = u64::try_from(late.as_millis()).unwrap_or(u64::MAX);
-                tracing::warn!(
-                    app_pid,
-                    late_ms,
-                    "app heartbeat late; app process may have stalled"
-                );
+            if let (Some(app_pid), Some(event)) = (app, tracker.observe(now)) {
+                match event {
+                    PingLateLevel::Stall { late, streak } => {
+                        let late_ms = u64::try_from(late.as_millis()).unwrap_or(u64::MAX);
+                        tracing::warn!(
+                            app_pid,
+                            late_ms,
+                            consecutive_late = streak,
+                            "app heartbeat late; app process may have stalled"
+                        );
+                    }
+                    PingLateLevel::Jitter { late, streak } => {
+                        let late_ms = u64::try_from(late.as_millis()).unwrap_or(u64::MAX);
+                        tracing::debug!(
+                            app_pid,
+                            late_ms,
+                            consecutive_late = streak,
+                            "isolated app heartbeat jitter observed"
+                        );
+                    }
+                }
             }
             stream.write_all(&krill_proto::daemon::pong(nonce)?)?;
         } else {

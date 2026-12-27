@@ -32,6 +32,18 @@ use super::vault::{
     strip_injected_user_blocks, strip_windows_verbatim,
 };
 
+/// Daemon-internal per-item stable origin locator returned alongside [`ChatPollSnapshot`]
+/// without modifying `krill-proto` wire types.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChatItemOrigin {
+    /// Immutable display ID (`"{record_byte_offset}:{sub_index}"` for JSONL files,
+    /// `"{seq}"` for SQLite bot chat journal rows).
+    pub(crate) id: String,
+    /// Exact byte/cursor boundary of this item's start so `bound_chat_page_value` can advance
+    /// `page_start` accurately when front items are drained for frame size budget.
+    pub(crate) start_offset: u64,
+}
+
 /// 폴링 1회당 읽는 최대 바이트(512 KiB).
 const MAX_POLL_BYTES: u64 = 512 * 1024;
 const MAX_SKIP_BYTES: u64 = 64 * 1024 * 1024;
@@ -263,6 +275,7 @@ pub(crate) fn resolve_session_bounded_for(
 /// 바탕으로 트랜스크립트를 증분 폴링하고, 해석된 `(path, session_id)`도 함께 반환한다.
 /// 네이티브 `VaultAgent`가 없는 봇 런타임(`cursor`, `grok`, `omp`, `gemini`, `openclaude`)은
 /// 데몬 관리 봇 채팅 턴 로그(`<state_dir>/bots/chat-logs/<sid>.jsonl`, `DAEMON-3`)를 폴백으로 읽는다.
+#[cfg(test)]
 pub(crate) fn poll_session_bounded_for(
     state_dir: Option<&Path>,
     krill_session_id: Option<krill_proto::SessionId>,
@@ -272,30 +285,56 @@ pub(crate) fn poll_session_bounded_for(
     min_birth_secs: Option<u64>,
     claimed: &(BTreeSet<String>, BTreeSet<PathBuf>),
 ) -> (ChatPollSnapshot, Option<(PathBuf, String)>) {
+    let (snap, _, resolved) = poll_session_bounded_for_with_origins(
+        state_dir,
+        krill_session_id,
+        stored,
+        fallback_cwd,
+        offset,
+        min_birth_secs,
+        claimed,
+    );
+    (snap, resolved)
+}
+
+pub(crate) fn poll_session_bounded_for_with_origins(
+    state_dir: Option<&Path>,
+    krill_session_id: Option<krill_proto::SessionId>,
+    stored: Option<&StoredLaunch>,
+    fallback_cwd: &[u8],
+    offset: u64,
+    min_birth_secs: Option<u64>,
+    claimed: &(BTreeSet<String>, BTreeSet<PathBuf>),
+) -> (
+    ChatPollSnapshot,
+    Vec<ChatItemOrigin>,
+    Option<(PathBuf, String)>,
+) {
     let needs_fallback = stored.is_none_or(|s| agent_for_session(s).is_none());
     if needs_fallback && let (Some(dir), Some(sid)) = (state_dir, krill_session_id) {
         let agent_label = stored.map_or("", |s| s.profile.as_str());
         let path = crate::bots::chat_log::log_path(dir, sid);
         let synthetic_sid = crate::bots::chat_log::synthetic_session_id(sid);
-        if let Some(snap) = crate::bots::chat_log::poll_bot_chat_log(
+        if let Some((snap, origins)) = crate::bots::chat_log::poll_bot_chat_log_with_origins(
             agent_label,
             &synthetic_sid,
             &path,
             offset,
             None,
         ) {
-            return (snap, None);
+            return (snap, origins, None);
         }
     }
     if let Some(stored) = stored
         && let Some(agent) = agent_for_session(stored)
         && let Some((path, session_id)) = resolve_direct_bound_transcript(agent, stored)
     {
-        let snapshot = poll_transcript_file_until(agent, &session_id, &path, offset, None);
-        return (snapshot, Some((path, session_id)));
+        let (snapshot, origins) =
+            poll_transcript_file_until_with_origins(agent, &session_id, &path, offset, None);
+        return (snapshot, origins, Some((path, session_id)));
     }
     let roots = collect_roots(state_dir);
-    poll_session_in_bounded(
+    poll_session_in_bounded_with_origins(
         &roots,
         stored,
         fallback_cwd,
@@ -305,6 +344,7 @@ pub(crate) fn poll_session_bounded_for(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn poll_session_in_bounded(
     roots: &VaultRoots,
     stored: Option<&StoredLaunch>,
@@ -313,8 +353,31 @@ pub(crate) fn poll_session_in_bounded(
     min_birth_secs: Option<u64>,
     claimed: &(BTreeSet<String>, BTreeSet<PathBuf>),
 ) -> (ChatPollSnapshot, Option<(PathBuf, String)>) {
+    let (snap, _, resolved) = poll_session_in_bounded_with_origins(
+        roots,
+        stored,
+        fallback_cwd,
+        offset,
+        min_birth_secs,
+        claimed,
+    );
+    (snap, resolved)
+}
+
+pub(crate) fn poll_session_in_bounded_with_origins(
+    roots: &VaultRoots,
+    stored: Option<&StoredLaunch>,
+    fallback_cwd: &[u8],
+    offset: u64,
+    min_birth_secs: Option<u64>,
+    claimed: &(BTreeSet<String>, BTreeSet<PathBuf>),
+) -> (
+    ChatPollSnapshot,
+    Vec<ChatItemOrigin>,
+    Option<(PathBuf, String)>,
+) {
     let Some(stored) = stored else {
-        return (ChatPollSnapshot::default(), None);
+        return (ChatPollSnapshot::default(), Vec::new(), None);
     };
     let Some(agent) = agent_for_session(stored) else {
         return (
@@ -323,6 +386,7 @@ pub(crate) fn poll_session_in_bounded(
                 reset: offset > 0,
                 ..ChatPollSnapshot::default()
             },
+            Vec::new(),
             None,
         );
     };
@@ -362,11 +426,13 @@ pub(crate) fn poll_session_in_bounded(
                 items: Vec::new(),
                 context_usage: None,
             },
+            Vec::new(),
             None,
         );
     };
-    let snapshot = poll_transcript_file(agent, &session_id, &path, offset);
-    (snapshot, Some((path, session_id)))
+    let (snapshot, origins) =
+        poll_transcript_file_until_with_origins(agent, &session_id, &path, offset, None);
+    (snapshot, origins, Some((path, session_id)))
 }
 
 fn parse_agent_profile(profile: &str) -> Option<VaultAgent> {
@@ -398,6 +464,7 @@ fn agent_for_session(stored: &StoredLaunch) -> Option<VaultAgent> {
 }
 
 /// 트랜스크립트 파일 하나를 `offset` 바이트부터 증분 정규화해 읽는다.
+#[cfg(test)]
 pub(crate) fn poll_transcript_file(
     agent: VaultAgent,
     session_id: &str,
@@ -409,20 +476,29 @@ pub(crate) fn poll_transcript_file(
 
 /// Replays an observed mobile page without reading records appended beyond its end.
 /// The registry has already resolved the transcript; client offsets cannot select a path.
+#[cfg(test)]
 pub(crate) fn replay_page(
     snapshot: ChatPollSnapshot,
     offset: u64,
     end_offset: u64,
 ) -> std::io::Result<ChatPollSnapshot> {
+    replay_page_with_origins(snapshot, offset, end_offset).map(|(snap, _)| snap)
+}
+
+pub(crate) fn replay_page_with_origins(
+    snapshot: ChatPollSnapshot,
+    offset: u64,
+    end_offset: u64,
+) -> std::io::Result<(ChatPollSnapshot, Vec<ChatItemOrigin>)> {
     if snapshot.reset || !snapshot.bound {
-        return Ok(snapshot);
+        return Ok((snapshot, Vec::new()));
     }
     if crate::bots::chat_log::is_bot_chat_log_session_id(&snapshot.session_id) {
         if end_offset <= offset {
             return Err(std::io::Error::other("invalid chat page boundary"));
         }
         let path = Path::new(&snapshot.transcript_path);
-        return crate::bots::chat_log::poll_bot_chat_log(
+        return crate::bots::chat_log::poll_bot_chat_log_with_origins(
             &snapshot.agent,
             &snapshot.session_id,
             path,
@@ -441,16 +517,17 @@ pub(crate) fn replay_page(
         return Err(std::io::Error::other("invalid chat page boundary"));
     }
     if agent == VaultAgent::OpenCode && path.extension().is_some_and(|e| e == "json" || e == "db") {
-        return Ok(poll_opencode_session(
+        let snap = poll_opencode_session(
             &snapshot.agent,
             &snapshot.session_id,
             path,
             &snapshot.transcript_path,
             offset,
             Some(end_offset),
-        ));
+        );
+        return Ok((snap, Vec::new()));
     }
-    Ok(poll_transcript_file_until(
+    Ok(poll_transcript_file_until_with_origins(
         agent,
         &snapshot.session_id,
         path,
@@ -540,12 +617,20 @@ pub(crate) fn latest_page(
     snapshot: ChatPollSnapshot,
     before: Option<u64>,
 ) -> std::io::Result<(ChatPollSnapshot, u64)> {
+    let (snap, start, _) = latest_page_with_origins(snapshot, before)?;
+    Ok((snap, start))
+}
+
+pub(crate) fn latest_page_with_origins(
+    snapshot: ChatPollSnapshot,
+    before: Option<u64>,
+) -> std::io::Result<(ChatPollSnapshot, u64, Vec<ChatItemOrigin>)> {
     if !snapshot.bound {
-        return Ok((snapshot, 0));
+        return Ok((snapshot, 0, Vec::new()));
     }
     if crate::bots::chat_log::is_bot_chat_log_session_id(&snapshot.session_id) {
         let path = Path::new(&snapshot.transcript_path);
-        return crate::bots::chat_log::latest_bot_chat_log_page(
+        return crate::bots::chat_log::latest_bot_chat_log_page_with_origins(
             &snapshot.agent,
             &snapshot.session_id,
             path,
@@ -556,7 +641,8 @@ pub(crate) fn latest_page(
         .ok_or_else(|| std::io::Error::other("unknown chat transcript agent"))?;
     let path = Path::new(&snapshot.transcript_path);
     if agent == VaultAgent::OpenCode && path.extension().is_some_and(|e| e == "db") {
-        return latest_opencode_database(&snapshot, before);
+        let (snap, start) = latest_opencode_database(&snapshot, before)?;
+        return Ok((snap, start, Vec::new()));
     }
     if agent == VaultAgent::OpenCode && path.extension().is_some_and(|e| e == "json" || e == "db") {
         let mut page = load_opencode_session(
@@ -566,7 +652,7 @@ pub(crate) fn latest_page(
             &snapshot.transcript_path,
         );
         if !page.bound {
-            return Ok((page, 0));
+            return Ok((page, 0, Vec::new()));
         }
         let end = before.map_or(page.items.len(), |n| {
             usize::try_from(n)
@@ -589,10 +675,19 @@ pub(crate) fn latest_page(
             start -= 1;
         }
         page.items = page.items.get(start..end).unwrap_or_default().to_vec();
+        let origins: Vec<ChatItemOrigin> = (start..end)
+            .map(|idx| {
+                let off = u64::try_from(idx).unwrap_or(0);
+                ChatItemOrigin {
+                    id: format!("{off}:0"),
+                    start_offset: off,
+                }
+            })
+            .collect();
         if before.is_some() {
             page.next_offset = u64::try_from(end).unwrap_or(0);
         }
-        return Ok((page, u64::try_from(start).unwrap_or(0)));
+        return Ok((page, u64::try_from(start).unwrap_or(0), origins));
     }
     let mut file = File::open(path)?;
     let end = before.unwrap_or(u64::MAX).min(file.metadata()?.len());
@@ -636,8 +731,14 @@ pub(crate) fn latest_page(
         }
     }
     if leading >= complete {
-        let page = poll_transcript_file_until(agent, &snapshot.session_id, path, start, Some(end));
-        return Ok((page, start));
+        let (page, origins) = poll_transcript_file_until_with_origins(
+            agent,
+            &snapshot.session_id,
+            path,
+            start,
+            Some(end),
+        );
+        return Ok((page, start, origins));
     }
     let max_boundary_lookback = 16usize;
     let mut count = 0usize;
@@ -778,6 +879,7 @@ pub(crate) fn latest_page(
     let mut consumed = start;
     let mut out_bytes = 0usize;
     let mut items: Vec<ChatItem> = Vec::new();
+    let mut origins: Vec<ChatItemOrigin> = Vec::new();
     let mut previous_codex_record = None;
     for AcceptedTailLine {
         bytes: n_u64,
@@ -786,6 +888,8 @@ pub(crate) fn latest_page(
         items: mut line_items,
     } in accepted
     {
+        let record_offset = consumed;
+        let mut sub_indices: Vec<usize> = (0..line_items.len()).collect();
         // Claude names a prompt's pasted images in the next record: fold them into that prompt.
         if let [only] = line_items.as_slice()
             && only.kind == ChatItemKind::User
@@ -796,6 +900,7 @@ pub(crate) fn latest_page(
             let paths: Vec<String> = only.file_path.lines().map(str::to_owned).collect();
             add_image_paths(previous, &paths);
             line_items.clear();
+            sub_indices.clear();
         }
         if previous_codex_record
             .zip(codex_record)
@@ -812,6 +917,9 @@ pub(crate) fn latest_page(
             let paths: Vec<String> = current.file_path.lines().map(str::to_owned).collect();
             add_image_paths(previous, &paths);
             line_items.remove(0);
+            if !sub_indices.is_empty() {
+                sub_indices.remove(0);
+            }
             previous_codex_record = None;
         } else if !line_items.is_empty() {
             previous_codex_record = codex_record;
@@ -826,9 +934,16 @@ pub(crate) fn latest_page(
         }
         if items.is_empty() && line_bytes > MAX_CHAT_RESPONSE_BYTES {
             line_bytes = cap_single_record_items(&mut line_items, MAX_CHAT_RESPONSE_BYTES);
+            sub_indices.truncate(line_items.len());
         }
         consumed = consumed.saturating_add(n_u64);
         out_bytes = out_bytes.saturating_add(line_bytes);
+        for sub_idx in sub_indices {
+            origins.push(ChatItemOrigin {
+                id: format!("{record_offset}:{sub_idx}"),
+                start_offset: record_offset,
+            });
+        }
         items.extend(line_items);
         if !agy_media.is_empty() {
             apply_agy_media_fallback(&mut items, &agy_media);
@@ -896,9 +1011,10 @@ pub(crate) fn latest_page(
         items,
         context_usage: latest_context_usage,
     };
-    Ok((page, start))
+    Ok((page, start, origins))
 }
 
+#[cfg(test)]
 fn poll_transcript_file_until(
     agent: VaultAgent,
     session_id: &str,
@@ -906,25 +1022,39 @@ fn poll_transcript_file_until(
     offset: u64,
     end_offset: Option<u64>,
 ) -> ChatPollSnapshot {
+    poll_transcript_file_until_with_origins(agent, session_id, path, offset, end_offset).0
+}
+
+fn poll_transcript_file_until_with_origins(
+    agent: VaultAgent,
+    session_id: &str,
+    path: &Path,
+    offset: u64,
+    end_offset: Option<u64>,
+) -> (ChatPollSnapshot, Vec<ChatItemOrigin>) {
     let path_str = bounded(&path.to_string_lossy(), MAX_TEXT);
     let agent_str = bounded(agent.profile(), MAX_TEXT);
     let sid_str = bounded(session_id, MAX_TEXT);
 
     if agent == VaultAgent::OpenCode && path.extension().is_some_and(|e| e == "json" || e == "db") {
-        return poll_opencode_session(&agent_str, &sid_str, path, &path_str, offset, end_offset);
+        let snap = poll_opencode_session(&agent_str, &sid_str, path, &path_str, offset, end_offset);
+        return (snap, Vec::new());
     }
 
     let Ok(meta) = fs::metadata(path) else {
-        return ChatPollSnapshot {
-            agent: agent_str,
-            session_id: sid_str,
-            transcript_path: path_str,
-            next_offset: offset,
-            reset: false,
-            bound: false,
-            items: Vec::new(),
-            context_usage: None,
-        };
+        return (
+            ChatPollSnapshot {
+                agent: agent_str,
+                session_id: sid_str,
+                transcript_path: path_str,
+                next_offset: offset,
+                reset: false,
+                bound: false,
+                items: Vec::new(),
+                context_usage: None,
+            },
+            Vec::new(),
+        );
     };
     let meta_len = meta.len();
     let (pre_start, pre_reset) = if offset > meta_len {
@@ -936,29 +1066,35 @@ fn poll_transcript_file_until(
         end.min(meta_len).saturating_sub(pre_start)
     });
     if pre_readable == 0 {
-        return ChatPollSnapshot {
-            agent: agent_str,
-            session_id: sid_str,
-            transcript_path: path_str,
-            next_offset: pre_start,
-            reset: pre_reset,
-            bound: true,
-            items: Vec::new(),
-            context_usage: None,
-        };
+        return (
+            ChatPollSnapshot {
+                agent: agent_str,
+                session_id: sid_str,
+                transcript_path: path_str,
+                next_offset: pre_start,
+                reset: pre_reset,
+                bound: true,
+                items: Vec::new(),
+                context_usage: None,
+            },
+            Vec::new(),
+        );
     }
 
     let Ok(mut file) = File::open(path) else {
-        return ChatPollSnapshot {
-            agent: agent_str,
-            session_id: sid_str,
-            transcript_path: path_str,
-            next_offset: offset,
-            reset: false,
-            bound: false,
-            items: Vec::new(),
-            context_usage: None,
-        };
+        return (
+            ChatPollSnapshot {
+                agent: agent_str,
+                session_id: sid_str,
+                transcript_path: path_str,
+                next_offset: offset,
+                reset: false,
+                bound: false,
+                items: Vec::new(),
+                context_usage: None,
+            },
+            Vec::new(),
+        );
     };
     let file_len = file.metadata().map_or(meta_len, |m| m.len());
     let (start_offset, reset) = if offset > file_len {
@@ -967,16 +1103,19 @@ fn poll_transcript_file_until(
         (offset, false)
     };
     if file.seek(SeekFrom::Start(start_offset)).is_err() {
-        return ChatPollSnapshot {
-            agent: agent_str,
-            session_id: sid_str,
-            transcript_path: path_str,
-            next_offset: start_offset,
-            reset,
-            bound: true,
-            items: Vec::new(),
-            context_usage: None,
-        };
+        return (
+            ChatPollSnapshot {
+                agent: agent_str,
+                session_id: sid_str,
+                transcript_path: path_str,
+                next_offset: start_offset,
+                reset,
+                bound: true,
+                items: Vec::new(),
+                context_usage: None,
+            },
+            Vec::new(),
+        );
     }
 
     // Limit the underlying reader itself so even read-ahead and oversized-line scanning
@@ -988,6 +1127,7 @@ fn poll_transcript_file_until(
     let mut batch_bytes = 0_u64;
     let mut page_bytes = 0_usize;
     let mut items: Vec<ChatItem> = Vec::new();
+    let mut origins: Vec<ChatItemOrigin> = Vec::new();
     let mut previous_codex_record = None;
     let mut latest_context_usage: Option<(ContextUsageSnapshot, bool)> = None;
     let mut observed_model: Option<String> = None;
@@ -996,6 +1136,7 @@ fn poll_transcript_file_until(
 
     while batch_bytes < MAX_POLL_BYTES {
         line.clear();
+        let record_offset = consumed;
         let n = match (&mut reader)
             .take(MAX_POLL_BYTES)
             .read_until(b'\n', &mut line)
@@ -1049,6 +1190,10 @@ fn poll_transcript_file_until(
                     text: "Skipped oversized entry".into(),
                     ..Default::default()
                 });
+                origins.push(ChatItemOrigin {
+                    id: format!("{record_offset}:0"),
+                    start_offset: record_offset,
+                });
                 if items.len() >= MAX_CHAT_ITEMS {
                     break;
                 }
@@ -1091,6 +1236,7 @@ fn poll_transcript_file_until(
         };
         let mut line_items = Vec::new();
         parse_line_into_items(agent, &val, &mut line_items);
+        let mut sub_indices: Vec<usize> = (0..line_items.len()).collect();
         let agy_media = if agent == VaultAgent::Agy {
             agy_media_image_paths(&val)
         } else {
@@ -1106,6 +1252,7 @@ fn poll_transcript_file_until(
             let paths: Vec<String> = only.file_path.lines().map(str::to_owned).collect();
             add_image_paths(previous, &paths);
             line_items.clear();
+            sub_indices.clear();
         }
         // Only Codex's two representations of the same adjacent event may merge.
         // Separate records with the same text must remain separate messages.
@@ -1124,6 +1271,9 @@ fn poll_transcript_file_until(
             let paths: Vec<String> = current.file_path.lines().map(str::to_owned).collect();
             add_image_paths(previous, &paths);
             line_items.remove(0);
+            if !sub_indices.is_empty() {
+                sub_indices.remove(0);
+            }
             previous_codex_record = None;
         } else if !line_items.is_empty() {
             previous_codex_record = codex_record;
@@ -1138,9 +1288,16 @@ fn poll_transcript_file_until(
         }
         if items.is_empty() && line_bytes > MAX_CHAT_RESPONSE_BYTES {
             line_bytes = cap_single_record_items(&mut line_items, MAX_CHAT_RESPONSE_BYTES);
+            sub_indices.truncate(line_items.len());
         }
         consumed = consumed.saturating_add(n_u64);
         page_bytes = page_bytes.saturating_add(line_bytes);
+        for sub_idx in sub_indices {
+            origins.push(ChatItemOrigin {
+                id: format!("{record_offset}:{sub_idx}"),
+                start_offset: record_offset,
+            });
+        }
         items.extend(line_items);
         if !agy_media.is_empty() {
             apply_agy_media_fallback(&mut items, &agy_media);
@@ -1156,16 +1313,19 @@ fn poll_transcript_file_until(
         max_windows.apply_if_inferred(&mut usage, explicit_win);
         usage
     });
-    ChatPollSnapshot {
-        agent: agent_str,
-        session_id: sid_str,
-        transcript_path: path_str,
-        next_offset: consumed,
-        reset,
-        bound: true,
-        items,
-        context_usage: latest_context_usage,
-    }
+    (
+        ChatPollSnapshot {
+            agent: agent_str,
+            session_id: sid_str,
+            transcript_path: path_str,
+            next_offset: consumed,
+            reset,
+            bound: true,
+            items,
+            context_usage: latest_context_usage,
+        },
+        origins,
+    )
 }
 
 fn opencode_storage_root(path: &Path) -> Option<&Path> {
@@ -8958,5 +9118,64 @@ mod performance_tests {
         assert_eq!(items[1].translated_text.as_deref(), Some(tr));
         assert_eq!(items[2].translated_text, None);
         assert!(estimated_chat_item_wire_bytes(&items[1]) > before_bytes);
+    }
+
+    #[test]
+    fn jsonl_item_origins_stay_immutable_across_appends_and_latest_page() {
+        let dir = std::env::temp_dir().join(format!(
+            "krilld-chat-immutable-origins-{}",
+            std::process::id()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("claude.jsonl");
+        let line0 =
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"first question\"}}\n";
+        let line1 = "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"step one\"},{\"type\":\"text\",\"text\":\"first answer\"}]}}\n";
+        fs::write(&path, format!("{line0}{line1}")).unwrap();
+
+        let seed = ChatPollSnapshot {
+            agent: "claude".into(),
+            session_id: "s-immut".into(),
+            transcript_path: path.to_string_lossy().into_owned(),
+            bound: true,
+            ..Default::default()
+        };
+        let (page1, start1, origins1) = latest_page_with_origins(seed.clone(), None).unwrap();
+        assert_eq!(start1, 0);
+        assert_eq!(page1.items.len(), 3);
+        assert_eq!(origins1.len(), 3);
+        let offset1 = u64::try_from(line0.len()).unwrap();
+        assert_eq!(origins1[0].id, "0:0");
+        assert_eq!(origins1[0].start_offset, 0);
+        assert_eq!(origins1[1].id, format!("{offset1}:0"));
+        assert_eq!(origins1[1].start_offset, offset1);
+        assert_eq!(origins1[2].id, format!("{offset1}:1"));
+        assert_eq!(origins1[2].start_offset, offset1);
+
+        // Append more records: existing items MUST keep the exact same IDs and start offsets
+        // whether queried via latest_page or incremental poll.
+        let line2 =
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"second question\"}}\n";
+        let offset2 = u64::try_from(line0.len() + line1.len()).unwrap();
+        fs::write(&path, format!("{line0}{line1}{line2}")).unwrap();
+
+        let (page2, _start2, origins2) = latest_page_with_origins(seed, None).unwrap();
+        assert_eq!(page2.items.len(), 4);
+        assert_eq!(&origins2[..3], &origins1[..]);
+        assert_eq!(origins2[3].id, format!("{offset2}:0"));
+        assert_eq!(origins2[3].start_offset, offset2);
+
+        let (delta, delta_origins) = poll_transcript_file_until_with_origins(
+            VaultAgent::Claude,
+            "s-immut",
+            &path,
+            offset2,
+            None,
+        );
+        assert_eq!(delta.items.len(), 1);
+        assert_eq!(delta_origins, vec![origins2[3].clone()]);
+
+        fs::remove_dir_all(&dir).ok();
     }
 }

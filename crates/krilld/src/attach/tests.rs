@@ -245,18 +245,61 @@ fn watch_answers_ping_with_pong() {
     worker.join().unwrap().unwrap();
 }
 
-/// 앱 하트비트 ping이 예상 간격(2초)보다 2초 이상 늦을 때만 앱 정지 의심으로 본다. 첫 ping은 비교 대상이 없다.
+/// 앱 하트비트 ping이 예상 간격보다 [`APP_PING_LATE`](5초) 이상 늦을 때만 지연으로 본다. 첫 ping은 비교 대상이 없다.
 #[test]
 fn app_ping_late_only_beyond_interval_plus_threshold() {
     let t0 = Instant::now();
     let interval = krill_proto::daemon::INTERVAL;
     assert_eq!(ping_late(None, t0), None);
     assert_eq!(ping_late(Some(t0), t0 + interval), None);
-    let just_under = interval + Duration::from_millis(1_999);
+    let just_under = interval + Duration::from_millis(4_999);
     assert_eq!(ping_late(Some(t0), t0 + just_under), None);
     assert_eq!(
-        ping_late(Some(t0), t0 + interval + Duration::from_millis(3_500)),
-        Some(Duration::from_millis(3_500))
+        ping_late(Some(t0), t0 + interval + Duration::from_millis(5_500)),
+        Some(Duration::from_millis(5_500))
+    );
+
+    // Isolated 5-15s App Nap jitter logs as Jitter; consecutive late pings or >=15s escalate to Stall.
+    let mut tracker = AppPingTracker::default();
+    assert_eq!(tracker.observe(t0), None);
+    let t1 = t0 + interval + Duration::from_secs(6);
+    assert_eq!(
+        tracker.observe(t1),
+        Some(PingLateLevel::Jitter {
+            late: Duration::from_secs(6),
+            streak: 1,
+        })
+    );
+    // An on-time ping resets the streak.
+    let t2 = t1 + interval;
+    assert_eq!(tracker.observe(t2), None);
+    let t3 = t2 + interval + Duration::from_secs(6);
+    assert_eq!(
+        tracker.observe(t3),
+        Some(PingLateLevel::Jitter {
+            late: Duration::from_secs(6),
+            streak: 1,
+        })
+    );
+    // Second consecutive late ping escalates to Stall warning.
+    let t4 = t3 + interval + Duration::from_secs(6);
+    assert_eq!(
+        tracker.observe(t4),
+        Some(PingLateLevel::Stall {
+            late: Duration::from_secs(6),
+            streak: 2,
+        })
+    );
+    // On-time reset followed by a severe (>=15s) single-ping stall warns immediately.
+    let t5 = t4 + interval;
+    assert_eq!(tracker.observe(t5), None);
+    let t6 = t5 + interval + Duration::from_secs(16);
+    assert_eq!(
+        tracker.observe(t6),
+        Some(PingLateLevel::Stall {
+            late: Duration::from_secs(16),
+            streak: 1,
+        })
     );
 }
 

@@ -22,6 +22,49 @@ const MAX_INTERVAL: Duration = Duration::from_secs(60);
 const CHAT_DEBOUNCE: Duration = Duration::from_millis(80);
 const CHAT_FALLBACK_TICK: Duration = Duration::from_secs(1);
 const CHAT_WATCHED_FALLBACK_TICK: Duration = Duration::from_secs(5);
+pub(super) const MAX_PENDING_REASONING: usize = 16;
+pub(super) const PENDING_REASONING_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Clone)]
+pub(crate) struct PendingReasoningItem {
+    pub(crate) id: String,
+    pub(crate) text: String,
+    pub(crate) orig_page_start: u64,
+    pub(crate) item_json: Value,
+    pub(crate) enqueued_at: Instant,
+}
+
+#[derive(Clone)]
+pub(crate) struct PendingReasoningEnvelope {
+    pub(crate) agent: String,
+    pub(crate) session_id: String,
+    pub(crate) transcript_path: String,
+    pub(crate) generation: String,
+    pub(crate) translator_version: u64,
+    pub(crate) items: Vec<PendingReasoningItem>,
+}
+
+impl PendingReasoningEnvelope {
+    pub(crate) fn merge_from(&mut self, incoming: Self, now: Instant) {
+        self.agent = incoming.agent;
+        self.session_id = incoming.session_id;
+        self.transcript_path = incoming.transcript_path;
+        self.generation = incoming.generation;
+        self.items
+            .retain(|item| now.saturating_duration_since(item.enqueued_at) < PENDING_REASONING_TTL);
+        for item in incoming.items {
+            if let Some(existing) = self.items.iter_mut().find(|e| e.id == item.id) {
+                *existing = item;
+            } else {
+                self.items.push(item);
+            }
+        }
+        if self.items.len() > MAX_PENDING_REASONING {
+            let drop_n = self.items.len() - MAX_PENDING_REASONING;
+            self.items.drain(..drop_n);
+        }
+    }
+}
 
 fn is_bot_journal_db_path(path: Option<&Path>) -> bool {
     path.and_then(Path::file_name)
@@ -35,6 +78,10 @@ pub(crate) struct ChatFeedPoll {
     pub(crate) next_offset: u64,
     pub(crate) watch_path: Option<PathBuf>,
     pub(crate) live_state_fp: Option<u64>,
+    pub(crate) translator_version: u64,
+    pub(crate) pending_reasoning: Option<PendingReasoningEnvelope>,
+    pub(crate) replaced_pending_reasoning: bool,
+    pub(crate) rearm_translation_check: bool,
 }
 
 struct ChatSub {
@@ -47,6 +94,8 @@ struct ChatSub {
     push_driven: bool,
     stale_notified_offset: Option<u64>,
     live_state_fp: Option<u64>,
+    translator_version: u64,
+    pending_reasoning: Option<PendingReasoningEnvelope>,
 }
 
 impl ChatSub {
@@ -77,6 +126,9 @@ struct State {
     etag: Option<String>,
     rev: u64,
     chat_sub: Option<ChatSub>,
+    /// Pending untranslated committed reasoning items staged by `Action::ChatPoll` before
+    /// `chat_subscribe` attaches or while subscribed, keyed by session ID.
+    staged_pending_reasoning: Option<(u64, PendingReasoningEnvelope)>,
     stopped: bool,
 }
 
@@ -218,12 +270,23 @@ impl Feed {
             CHAT_FALLBACK_TICK
         };
         let now = Instant::now();
+        let initial_translator_version = self
+            .registry
+            .upgrade()
+            .map_or(0, |r| r.thinking_translator().version());
         let mut old_sub = None;
         let armed = {
             let mut state = lock(&self.state);
             if state.stopped {
                 false
             } else {
+                let staged = state
+                    .staged_pending_reasoning
+                    .take()
+                    .and_then(|(sid, env)| (sid == session).then_some(env));
+                let translator_version = staged
+                    .as_ref()
+                    .map_or(initial_translator_version, |env| env.translator_version);
                 old_sub = state.chat_sub.replace(ChatSub {
                     session,
                     offset,
@@ -234,6 +297,8 @@ impl Feed {
                     push_driven,
                     stale_notified_offset: None,
                     live_state_fp: None,
+                    translator_version,
+                    pending_reasoning: staged,
                 });
                 self.changed.notify_all();
                 if self.spawn() {
@@ -279,6 +344,31 @@ impl Feed {
             sub.stale_notified_offset = None;
             sub.next_tick = Instant::now() + sub.fallback_tick();
             self.changed.notify_all();
+        }
+    }
+
+    fn note_pending_reasoning(&self, session: u64, env: PendingReasoningEnvelope) {
+        if env.items.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut state = lock(&self.state);
+        if state.stopped {
+            return;
+        }
+        if let Some(sub) = state.chat_sub.as_mut()
+            && sub.session == session
+        {
+            if let Some(existing) = sub.pending_reasoning.as_mut() {
+                existing.merge_from(env, now);
+            } else {
+                sub.translator_version = sub.translator_version.min(env.translator_version);
+                sub.pending_reasoning = Some(env);
+            }
+            sub.last_notify.get_or_insert(now);
+            self.changed.notify_all();
+        } else {
+            state.staged_pending_reasoning = Some((session, env));
         }
     }
 
@@ -405,6 +495,8 @@ impl Feed {
                 let offset = sub.offset;
                 let prev_path = sub.watch_path.clone();
                 let prev_live_state_fp = sub.live_state_fp;
+                let prev_translator_version = sub.translator_version;
+                let pending_reasoning = sub.pending_reasoning.clone();
                 drop(state);
 
                 let poll = self
@@ -412,10 +504,12 @@ impl Feed {
                     .upgrade()
                     .and_then(|registry| registry.mobile_gateway().map(Arc::clone))
                     .map(|gateway| {
-                        gateway.backend().poll_chat_for_feed_with_state(
+                        gateway.backend().poll_chat_for_feed_full(
                             session,
                             offset,
                             prev_live_state_fp,
+                            prev_translator_version,
+                            pending_reasoning.as_ref(),
                         )
                     });
                 let mut new_watcher = None;
@@ -448,12 +542,28 @@ impl Feed {
                 }
                 let mut old_watcher = None;
                 if let Some(Ok(res)) = poll {
-                    if path_changed && let Some(s) = state.chat_sub.as_mut() {
-                        s.push_driven = is_bot_journal_db_path(res.watch_path.as_deref());
-                        s.watch_path = res.watch_path;
-                        old_watcher = s.watcher.take();
-                        s.watcher = new_watcher.take();
-                        s.next_tick = Instant::now() + s.fallback_tick();
+                    if let Some(s) = state.chat_sub.as_mut() {
+                        if path_changed {
+                            s.push_driven = is_bot_journal_db_path(res.watch_path.as_deref());
+                            s.watch_path = res.watch_path;
+                            old_watcher = s.watcher.take();
+                            s.watcher = new_watcher.take();
+                            s.next_tick = Instant::now() + s.fallback_tick();
+                        }
+                        if res.replaced_pending_reasoning {
+                            s.pending_reasoning = res.pending_reasoning;
+                        } else if let Some(incoming) = res.pending_reasoning {
+                            let now_merge = Instant::now();
+                            if let Some(existing) = s.pending_reasoning.as_mut() {
+                                existing.merge_from(incoming, now_merge);
+                            } else {
+                                s.pending_reasoning = Some(incoming);
+                            }
+                        }
+                        s.translator_version = res.translator_version;
+                        if res.rearm_translation_check {
+                            s.last_notify.get_or_insert_with(Instant::now);
+                        }
                     }
                     if let Some(delta) = res.delta
                         && let Some((frame, stale)) = chat_push(session, &delta)
@@ -561,6 +671,12 @@ pub(super) fn unsubscribe_chat(session: u64) {
 pub(super) fn note_chat_poll(session: u64, next_offset: u64) {
     if let Some(feed) = CURRENT.with(|current| current.borrow().clone()) {
         feed.note_chat_poll(session, next_offset);
+    }
+}
+
+pub(super) fn note_pending_reasoning(session: u64, env: PendingReasoningEnvelope) {
+    if let Some(feed) = CURRENT.with(|current| current.borrow().clone()) {
+        feed.note_pending_reasoning(session, env);
     }
 }
 
@@ -841,5 +957,142 @@ mod tests {
             assert_eq!(sub.offset, 256);
         }
         feed.stop();
+    }
+
+    #[test]
+    fn late_committed_reasoning_translation_pushes_patch_delta_without_rewinding_offset() {
+        let dir =
+            std::env::temp_dir().join(format!("krill-feed-late-translate-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let registry = Arc::new(Registry::new(None, Some(&dir)));
+        registry
+            .start_mobile(ServerHello {
+                proto_min: PROTO_MIN,
+                proto_max: PROTO_MAX,
+                features: FEATURES,
+                build: "feed-test".into(),
+                instance_id: 1,
+            })
+            .unwrap();
+        registry
+            .set_ui_prefs(krill_proto::control::UiPrefs {
+                language: "ko".to_owned(),
+                translate_thinking: true,
+            })
+            .unwrap();
+
+        let reasoning_text =
+            "Let us check the daemon feed scheduler to make sure late translations arrive cleanly.";
+        let translated_ko =
+            "지연 번역이 깔끔하게 도착하도록 데몬 피드 스케줄러를 확인해 보겠습니다.";
+        let transcript = dir.join("late-translate.jsonl");
+        let user_line = serde_json::json!({
+            "type": "user",
+            "message": { "role": "user", "content": "check feed scheduler" }
+        })
+        .to_string();
+        let assistant_line = serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    { "type": "thinking", "thinking": reasoning_text },
+                    { "type": "text", "text": "Checked." }
+                ]
+            }
+        })
+        .to_string();
+        let record_offset = (user_line.len() + 1) as u64;
+        let contents = format!("{user_line}\n{assistant_line}\n");
+        let head_offset = contents.len() as u64;
+        std::fs::write(&transcript, &contents).unwrap();
+
+        let session_id = 777_u64;
+        let sid = krill_proto::SessionId(session_id);
+        registry
+            .agent_control()
+            .remember_session(
+                sid,
+                &krill_proto::control::AgentLaunch {
+                    profile: "claude".to_owned(),
+                    permission: krill_proto::agent::Permission::Manual,
+                },
+                Some("s-late-tr".to_owned()),
+                dir.to_string_lossy().as_bytes().to_vec(),
+                None,
+            )
+            .unwrap();
+        registry
+            .agent_control()
+            .bind_discovered_session(sid, "s-late-tr", Some(&transcript));
+
+        let initial_ver = registry.thinking_translator().version();
+        let item_id = format!("{record_offset}:0");
+
+        let pushed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let pushed_sink = Arc::clone(&pushed);
+        let feed = Feed::new(Arc::downgrade(&registry), move |frame: &[u8]| {
+            let (kind, body) =
+                ipc::read_frame(&mut &frame[..])?.ok_or(io::ErrorKind::InvalidData)?;
+            if let MobileReply::Workflow(text) = MobileReply::decode(kind, &body)? {
+                lock(&pushed_sink).push(text);
+            }
+            Ok(())
+        });
+
+        feed.note_pending_reasoning(
+            session_id,
+            PendingReasoningEnvelope {
+                agent: "claude".to_owned(),
+                session_id: "s-late-tr".to_owned(),
+                transcript_path: transcript.to_string_lossy().into_owned(),
+                generation: "gen-late-tr".to_owned(),
+                translator_version: initial_ver,
+                items: vec![PendingReasoningItem {
+                    id: item_id.clone(),
+                    text: reasoning_text.to_owned(),
+                    orig_page_start: 0,
+                    item_json: serde_json::json!({
+                        "id": item_id,
+                        "kind": "reasoning",
+                        "text": reasoning_text,
+                    }),
+                    enqueued_at: Instant::now(),
+                }],
+            },
+        );
+        assert!(feed.subscribe_chat(session_id, head_offset, Some(transcript.clone())));
+
+        // Simulate background translation worker completing & waking the subscribed session.
+        registry
+            .thinking_translator()
+            .insert_cached_for_test(reasoning_text, translated_ko);
+        notify_chat_session(session_id);
+
+        until(|| !lock(&pushed).is_empty());
+        let frames = lock(&pushed).clone();
+        let msg: Value = serde_json::from_str(&frames[0]).unwrap();
+        assert_eq!(msg["push"], "chat_delta");
+        assert_eq!(msg["session"], session_id);
+        assert_eq!(msg["data"]["next_offset"], head_offset);
+        assert_eq!(msg["data"]["page_start"], 0);
+        assert_eq!(msg["data"]["items"][0]["id"], format!("{record_offset}:0"));
+        assert_eq!(msg["data"]["items"][0]["translated_text"], translated_ko);
+        assert_eq!(
+            lock(&feed.state).chat_sub.as_ref().unwrap().offset,
+            head_offset
+        );
+        assert!(
+            lock(&feed.state)
+                .chat_sub
+                .as_ref()
+                .unwrap()
+                .pending_reasoning
+                .is_none()
+        );
+        feed.stop();
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

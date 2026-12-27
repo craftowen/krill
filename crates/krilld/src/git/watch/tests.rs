@@ -850,3 +850,73 @@ fn symbolic_head_ref_rejects_detached_and_traversal() {
     fs::write(&head, "ref: /etc/passwd\n").unwrap();
     assert_eq!(read_symbolic_head_ref(&head), None);
 }
+
+#[test]
+fn deferred_stat_poller_skips_sync_walk_and_shared_scheduler_uses_single_thread() {
+    let dir = Dir::new("deferred_shared_stat");
+    dir.git(&["init", "-q"]);
+    fs::write(dir.0.join("file.txt"), "v1\n").unwrap();
+    dir.git(&["add", "file.txt"]);
+    dir.git(&["commit", "-qm", "init"]);
+
+    let metadata = metadata_dirs(&dir.0).unwrap();
+    let fsevents_seq = Arc::new(AtomicU64::new(0));
+    let fallback_hits = Arc::new(AtomicU64::new(0));
+    let t0 = Instant::now();
+
+    // Deferred construction must perform zero synchronous directory walks.
+    let mut poller = StatPoller::new_deferred(
+        dir.0.clone(),
+        metadata,
+        Arc::clone(&fsevents_seq),
+        Arc::clone(&fallback_hits),
+        t0,
+    );
+    // First fast tick seeds prev_fast without firing a spurious change.
+    let first_fast = poller.step(t0 + FAST_POLL_INTERVAL);
+    assert!(!first_fast.fast_changed);
+    assert_eq!(first_fast.slow, SlowOutcome::Skipped);
+    assert_eq!(first_fast.counts.read_dirs, 0);
+
+    // First slow tick seeds prev_slow without firing a spurious fallback hit.
+    let t_slow1 = t0 + SLOW_POLL_INTERVAL;
+    let first_slow = poller.step(t_slow1);
+    assert_eq!(first_slow.slow, SlowOutcome::Unchanged);
+    assert!(!first_slow.changed());
+    assert!(first_slow.counts.read_dirs > 0);
+
+    // Subsequent edit without FSEvents is detected on the next slow tick.
+    fs::write(dir.0.join("file.txt"), "v2\n").unwrap();
+    let second_slow = poller.step(t_slow1 + SLOW_POLL_INTERVAL);
+    assert_eq!(second_slow.slow, SlowOutcome::PendingFallback);
+    assert!(second_slow.changed());
+
+    // Multiple registered watches share ONE background timer thread.
+    let sched = SharedStatScheduler::global();
+    let active_before = crate::session::lock(&sched.state).active_ids.len();
+    let mut guards = Vec::new();
+    for _ in 0..4 {
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let p = StatPoller::new_deferred(
+            dir.0.clone(),
+            Vec::new(),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Instant::now(),
+        );
+        guards.push(sched.register(p, tx));
+    }
+    {
+        let st = crate::session::lock(&sched.state);
+        assert_eq!(
+            st.thread_spawns, 1,
+            "shared stat scheduler must spawn at most 1 background thread"
+        );
+        assert_eq!(st.active_ids.len(), active_before + 4);
+    }
+    drop(guards);
+    assert_eq!(
+        crate::session::lock(&sched.state).active_ids.len(),
+        active_before
+    );
+}

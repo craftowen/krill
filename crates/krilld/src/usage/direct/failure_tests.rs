@@ -124,11 +124,16 @@ fn retry_deadline_doubles_and_caps_until_reason_changes() {
     let now = Instant::now();
     let mut retry = Retry::new();
     for (count, secs) in [30, 60, 120, 240, 480, 900, 900].into_iter().enumerate() {
-        assert_eq!(retry.fail(Failure::Expired, now), count == 0);
+        assert_eq!(retry.fail(Failure::Transport, now), count == 0);
         assert_eq!(retry.until.duration_since(now), Duration::from_secs(secs));
     }
-    assert!(retry.fail(Failure::Http(401), now));
+    assert!(retry.fail(Failure::Http(500), now));
     assert_eq!(retry.until.duration_since(now), FAILURE_RETRY);
+    // Permanent auth failures park immediately at AUTH_FAILURE_BACKOFF (6h) until credentials change.
+    assert!(retry.fail(Failure::Expired, now));
+    assert_eq!(retry.until.duration_since(now), AUTH_FAILURE_BACKOFF);
+    assert!(retry.fail(Failure::Http(401), now));
+    assert_eq!(retry.until.duration_since(now), AUTH_FAILURE_BACKOFF);
 }
 
 #[test]
@@ -136,15 +141,17 @@ fn transient_transport_error_does_not_reset_auth_failure_streak_or_rewarn() {
     let now = Instant::now();
     let mut retry = Retry::new();
     assert!(retry.fail(Failure::Http(401), now));
+    assert_eq!(retry.until.duration_since(now), AUTH_FAILURE_BACKOFF);
     assert!(!retry.fail(Failure::Http(401), now));
-    // A brief offline/wake transport error keeps the persistent 401 streak intact.
+    // A brief offline/wake transport error keeps the persistent 401 streak and 6h parking intact.
     assert!(!retry.fail(Failure::Transport, now));
     assert_eq!(retry.reason, Some(Failure::Http(401)));
     assert_eq!(retry.failures, 3);
+    assert_eq!(retry.until.duration_since(now), AUTH_FAILURE_BACKOFF);
     // Returning to 401 once back online must not re-warn or reset backoff to 30s.
     assert!(!retry.fail(Failure::Http(401), now));
     assert_eq!(retry.failures, 4);
-    assert_eq!(retry.until.duration_since(now), Duration::from_secs(240));
+    assert_eq!(retry.until.duration_since(now), AUTH_FAILURE_BACKOFF);
 }
 
 #[test]

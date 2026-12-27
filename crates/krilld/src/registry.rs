@@ -3851,7 +3851,7 @@ impl Registry {
         // would otherwise spawn a bare login shell and overwrite the bot tab's `SessionId`.
         if let Some(ref bots) = bots_mgr {
             if bots.is_journal_or_structured_session(old) {
-                tracing::warn!(
+                tracing::debug!(
                     session = old.0,
                     "refusing Request::Resume for active journal-owned AtRest/Structured bot session"
                 );
@@ -3868,7 +3868,7 @@ impl Registry {
                         rec.lifecycle != krill_proto::bots::BotSessionLifecycle::Closed
                     })
             {
-                tracing::warn!(
+                tracing::debug!(
                     session = old.0,
                     "refusing bare Login Request::Resume for active journal-owned bot session"
                 );
@@ -6339,14 +6339,15 @@ impl Registry {
     }
 
     /// Serves a bounded replay range from `bot-chats.db` along with the already-loaded
-    /// [`crate::bots::journal::JournalSessionRecord`] so callers skip duplicate SQLite queries.
-    pub(crate) fn chat_poll_bounded_journal_with_session(
+    /// [`crate::bots::journal::JournalSessionRecord`] and per-item immutable origins.
+    pub(crate) fn chat_poll_bounded_journal_with_session_and_origins(
         &self,
         id: SessionId,
         offset: u64,
         end_offset: Option<u64>,
     ) -> Option<(
         krill_proto::agent_history::ChatPollSnapshot,
+        Vec<crate::agent_history::chat::ChatItemOrigin>,
         crate::bots::journal::JournalSessionRecord,
     )> {
         let bots = self.bots_if_configured()?;
@@ -6359,23 +6360,24 @@ impl Registry {
         {
             return None;
         }
-        let mut snap = bots
+        let (mut snap, origins) = bots
             .journal()
-            .poll_items_bounded_for_session(&rec, offset, end_offset)
+            .poll_items_bounded_for_session_with_origins(&rec, offset, end_offset)
             .ok()?;
         self.enrich_chat_snapshot(Some(id), &mut snap);
-        Some((snap, rec))
+        Some((snap, origins, rec))
     }
 
     /// Serves a reverse tail page from `bot-chats.db` along with the already-loaded
-    /// [`crate::bots::journal::JournalSessionRecord`] so callers skip duplicate SQLite queries.
-    pub(crate) fn chat_latest_page_journal_with_session(
+    /// [`crate::bots::journal::JournalSessionRecord`] and per-item immutable origins.
+    pub(crate) fn chat_latest_page_journal_with_session_and_origins(
         &self,
         id: SessionId,
         before_seq: Option<u64>,
     ) -> Option<(
         krill_proto::agent_history::ChatPollSnapshot,
         u64,
+        Vec<crate::agent_history::chat::ChatItemOrigin>,
         crate::bots::journal::JournalSessionRecord,
     )> {
         let bots = self.bots_if_configured()?;
@@ -6387,22 +6389,23 @@ impl Registry {
         {
             return None;
         }
-        let (mut snap, start) = bots
+        let (mut snap, start, origins) = bots
             .journal()
-            .latest_items_page_for_session(&rec, before_seq)
+            .latest_items_page_for_session_with_origins(&rec, before_seq)
             .ok()?;
         self.enrich_chat_snapshot(Some(id), &mut snap);
-        Some((snap, start, rec))
+        Some((snap, start, origins, rec))
     }
 
-    /// Incremental chat poll that also returns the loaded [`crate::bots::journal::JournalSessionRecord`]
-    /// (when present) so downstream mobile RPC decoration does not re-query SQLite.
-    pub(crate) fn chat_poll_with_journal(
+    /// Incremental chat poll that also returns per-item immutable origins and the loaded
+    /// [`crate::bots::journal::JournalSessionRecord`] (when present).
+    pub(crate) fn chat_poll_with_journal_and_origins(
         &self,
         id: SessionId,
         offset: u64,
     ) -> (
         krill_proto::agent_history::ChatPollSnapshot,
+        Vec<crate::agent_history::chat::ChatItemOrigin>,
         Option<crate::bots::journal::JournalSessionRecord>,
     ) {
         self.chat_poll_inner_with_journal(id, offset, false)
@@ -6425,6 +6428,7 @@ impl Registry {
         resolve_only: bool,
     ) -> (
         krill_proto::agent_history::ChatPollSnapshot,
+        Vec<crate::agent_history::chat::ChatItemOrigin>,
         Option<crate::bots::journal::JournalSessionRecord>,
     ) {
         use krill_proto::os::ffi::OsStrExt as _;
@@ -6448,14 +6452,14 @@ impl Registry {
                     items: Vec::new(),
                     context_usage: rec.context_usage.clone(),
                 };
-                return (snap, journal_rec);
+                return (snap, Vec::new(), journal_rec);
             }
-            if let Ok(mut snap) = bots
+            if let Ok((mut snap, origins)) = bots
                 .journal()
-                .poll_items_bounded_for_session(rec, offset, None)
+                .poll_items_bounded_for_session_with_origins(rec, offset, None)
             {
                 self.enrich_chat_snapshot(Some(id), &mut snap);
-                return (snap, journal_rec);
+                return (snap, origins, journal_rec);
             }
         }
         let (root_pid, raw_fg, exited) = {
@@ -6584,6 +6588,7 @@ impl Registry {
                             reset: !resolve_only && offset > 0,
                             ..Default::default()
                         },
+                        Vec::new(),
                         journal_rec,
                     );
                 }
@@ -6632,6 +6637,7 @@ impl Registry {
                         items: Vec::new(),
                         context_usage: None,
                     },
+                    Vec::new(),
                     journal_rec,
                 );
             }
@@ -6682,17 +6688,18 @@ impl Registry {
         for old_path in &cleared.transcript_paths {
             claimed.1.insert(PathBuf::from(old_path));
         }
-        let (mut snapshot, resolved) = if resolve_only {
-            crate::agent_history::chat::resolve_session_bounded_for(
+        let (mut snapshot, origins, resolved) = if resolve_only {
+            let (snap, res) = crate::agent_history::chat::resolve_session_bounded_for(
                 self.state_dir().as_deref(),
                 Some(id),
                 stored.as_ref(),
                 &cwd,
                 min_birth,
                 &claimed,
-            )
+            );
+            (snap, Vec::new(), res)
         } else {
-            crate::agent_history::chat::poll_session_bounded_for(
+            crate::agent_history::chat::poll_session_bounded_for_with_origins(
                 self.state_dir().as_deref(),
                 Some(id),
                 stored.as_ref(),
@@ -6792,7 +6799,7 @@ impl Registry {
                     items: Vec::new(),
                     context_usage: rec.context_usage.clone(),
                 };
-                return (snap, journal_rec);
+                return (snap, Vec::new(), journal_rec);
             }
             // Only fall back to the SQLite journal when the caller has not already switched to
             // a native file byte offset; otherwise a transient native file miss would feed a byte
@@ -6800,18 +6807,18 @@ impl Registry {
             if !resolve_only
                 && (offset == 0 || from_journal_cursor)
                 && let Some(ref rec) = journal_rec
-                && let Ok(mut journal_snap) = bots
+                && let Ok((mut journal_snap, journal_origins)) = bots
                     .journal()
-                    .poll_items_bounded_for_session(rec, offset, None)
+                    .poll_items_bounded_for_session_with_origins(rec, offset, None)
             {
                 self.enrich_chat_snapshot(Some(id), &mut journal_snap);
-                return (journal_snap, journal_rec);
+                return (journal_snap, journal_origins, journal_rec);
             }
         }
         if !resolve_only {
             self.enrich_chat_snapshot(Some(id), &mut snapshot);
         }
-        (snapshot, journal_rec)
+        (snapshot, origins, journal_rec)
     }
 
     /// Returns daemon-synced UI preferences (`language` and `translate_thinking`).

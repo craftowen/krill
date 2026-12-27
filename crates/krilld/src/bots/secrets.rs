@@ -38,9 +38,43 @@ use crate::session::lock;
 const MAGIC: &[u8; 4] = b"KBS1";
 const SALT_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
+const EMPTY_JSON_MAP_LEN: usize = 2;
 const MAX_SECRET_REF_BYTES: usize = 256;
 const MAX_VAULT_BYTES: usize = 4 * 1024 * 1024;
 const VAULT_FILE: &str = "secrets.enc";
+
+/// Exact byte size of an encrypted empty `{}` vault (`MAGIC(4) + SALT(32) + NONCE(12) + TAG(16) + "{}"(2) == 66`).
+fn empty_vault_byte_len() -> usize {
+    MAGIC.len() + SALT_LEN + NONCE_LEN + aead::AES_256_GCM.tag_len() + EMPTY_JSON_MAP_LEN
+}
+
+/// Returns `true` only when `raw` has the `KBS1` header and exact ciphertext length of an empty
+/// `{}` JSON map (66 bytes). Any non-empty secret map serializes to at least 8 bytes (`{"x":""}` -> 72 bytes).
+fn is_provably_empty_vault_bytes(raw: &[u8]) -> bool {
+    raw.len() == empty_vault_byte_len() && raw.get(..MAGIC.len()) == Some(MAGIC.as_slice())
+}
+
+fn unique_legacy_empty_backup_path(root: &Path) -> PathBuf {
+    let primary = root.join(format!("{VAULT_FILE}.legacy-empty.bak"));
+    if !primary.exists() {
+        return primary;
+    }
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0_u64, |d| d.as_secs());
+    for attempt in 0_u32..1000 {
+        let name = if attempt == 0 {
+            format!("{VAULT_FILE}.legacy-empty-{ts}.bak")
+        } else {
+            format!("{VAULT_FILE}.legacy-empty-{ts}-{attempt}.bak")
+        };
+        let candidate = root.join(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    primary
+}
 
 #[cfg(all(target_os = "macos", not(test)))]
 const KEYCHAIN_SERVICE: &str = "com.krill.bots-secret-key.v2";
@@ -119,6 +153,7 @@ impl MasterKey {
         root: &Path,
         allow_create: bool,
         check_legacy: bool,
+        quiet_legacy_acl: bool,
     ) -> io::Result<Arc<Self>> {
         if !crate::usage::accounts::agy_native::backend::is_real_home_for_state_path(root) {
             return Self::load_or_create_file(root, allow_create);
@@ -131,13 +166,19 @@ impl MasterKey {
         let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let account =
             crate::mobile::devices::hex(&Sha256::digest(canonical.as_os_str().as_bytes()));
-        match crate::keychain_key::load_or_create_default(crate::keychain_key::KeychainSpec {
+        let spec = crate::keychain_key::KeychainSpec {
             service: KEYCHAIN_SERVICE,
             legacy_service: Some(LEGACY_KEYCHAIN_SERVICE),
             account: &account,
             allow_create,
             check_legacy,
-        }) {
+        };
+        let loaded = if quiet_legacy_acl {
+            crate::keychain_key::load_or_create_default_quiet_legacy(spec)
+        } else {
+            crate::keychain_key::load_or_create_default(spec)
+        };
+        match loaded {
             Ok(bytes) => {
                 clear_locked_warned(root);
                 Ok(Arc::new(Self(bytes)))
@@ -148,7 +189,7 @@ impl MasterKey {
                     crate::keychain_key::KeyLoadErrorKind::LegacyAclLocked(_)
                 );
                 if is_legacy_locked {
-                    if mark_locked_warned(root) {
+                    if !quiet_legacy_acl && mark_locked_warned(root) {
                         tracing::warn!(
                             reason = err.log_kind(),
                             status = ?err.os_status(),
@@ -178,6 +219,7 @@ impl MasterKey {
         root: &Path,
         allow_create: bool,
         _check_legacy: bool,
+        _quiet_legacy_acl: bool,
     ) -> io::Result<Arc<Self>> {
         Self::load_or_create_file(root, allow_create)
     }
@@ -310,6 +352,8 @@ pub struct SecretVault {
     io_lock: Mutex<()>,
     key: Mutex<Option<Arc<MasterKey>>>,
     legacy_acl_locked: AtomicBool,
+    #[cfg(test)]
+    simulate_legacy_acl_locked: AtomicBool,
 }
 
 impl fmt::Debug for SecretVault {
@@ -335,6 +379,8 @@ impl SecretVault {
             io_lock: Mutex::new(()),
             key: Mutex::new(None),
             legacy_acl_locked: AtomicBool::new(false),
+            #[cfg(test)]
+            simulate_legacy_acl_locked: AtomicBool::new(false),
         }
     }
 
@@ -349,7 +395,20 @@ impl SecretVault {
             io_lock: Mutex::new(()),
             key: Mutex::new(Some(Arc::new(MasterKey(Zeroizing::new(raw_key))))),
             legacy_acl_locked: AtomicBool::new(false),
+            simulate_legacy_acl_locked: AtomicBool::new(false),
         }
+    }
+
+    /// Creates a vault handle simulating an ACL-locked legacy macOS `.v1` Keychain item (`-25293`)
+    /// when `check_legacy = true`, while succeeding on `.v2` creation (`check_legacy = false`).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn new_with_simulated_legacy_acl_lock(bots_root: PathBuf) -> Self {
+        let vault = Self::new(bots_root);
+        vault
+            .simulate_legacy_acl_locked
+            .store(true, Ordering::Release);
+        vault
     }
 
     /// Returns `true` if this vault recently failed to unlock due to a legacy macOS Keychain ACL.
@@ -381,7 +440,10 @@ impl SecretVault {
 
         // Obtain/create a fresh upgrade-resilient `.v2` key FIRST (bypassing locked legacy key)
         // before moving the existing encrypted vault aside.
-        let fresh_key = MasterKey::load_or_create(&self.root, true, false)?;
+        #[cfg(test)]
+        self.simulate_legacy_acl_locked
+            .store(false, Ordering::Release);
+        let fresh_key = MasterKey::load_or_create(&self.root, true, false, false)?;
 
         let backup = if self.vault_path.exists() {
             let dst = unique_locked_backup_path(&self.root);
@@ -518,12 +580,60 @@ impl SecretVault {
         Ok(removed)
     }
 
-    fn key(&self, allow_create: bool) -> io::Result<Arc<MasterKey>> {
+    /// Transparently backs up a provably empty (66-byte) legacy ACL-locked `secrets.enc` to
+    /// `secrets.enc.legacy-empty.bak` and migrates the vault to a fresh `.v2` master key.
+    fn auto_migrate_empty_locked_vault_locked(&self) -> io::Result<()> {
+        ensure_no_symlink_path(&self.root)?;
+        ensure_no_symlink_path(&self.vault_path)?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.root)?;
+
+        let backup_path = unique_legacy_empty_backup_path(&self.root);
+        ensure_no_symlink_path(&backup_path)?;
+
+        #[cfg(all(target_os = "macos", not(test)))]
+        invalidate_macos_keychain_cache(&self.root);
+
+        #[cfg(test)]
+        self.simulate_legacy_acl_locked
+            .store(false, Ordering::Release);
+
+        // Obtain/create the upgrade-resilient `.v2` key FIRST (bypassing locked legacy `.v1`)
+        // before moving the empty legacy vault aside.
+        let fresh_key = MasterKey::load_or_create(&self.root, true, false, true)?;
+        if self.vault_path.exists() {
+            fs::rename(&self.vault_path, &backup_path)?;
+        }
+
+        *lock(&self.key) = Some(fresh_key);
+        self.legacy_acl_locked.store(false, Ordering::Release);
+        clear_locked_warned(&self.root);
+
+        let empty = BTreeMap::new();
+        self.save_map_locked(&empty)?;
+        tracing::info!(
+            backup = ?backup_path.file_name(),
+            "auto-migrated empty legacy ACL-locked bot secret vault to upgrade-resilient key"
+        );
+        Ok(())
+    }
+
+    fn key(&self, allow_create: bool, quiet_legacy_acl: bool) -> io::Result<Arc<MasterKey>> {
         if let Some(existing) = lock(&self.key).as_ref() {
             return Ok(Arc::clone(existing));
         }
         let vault_exists = self.vault_path.exists();
-        match MasterKey::load_or_create(&self.root, allow_create, vault_exists) {
+        #[cfg(test)]
+        if vault_exists && self.simulate_legacy_acl_locked.load(Ordering::Acquire) {
+            self.legacy_acl_locked.store(true, Ordering::Release);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "bot vault key unavailable (legacy macOS keychain ACL blocked access (keychain status -25293))",
+            ));
+        }
+        match MasterKey::load_or_create(&self.root, allow_create, vault_exists, quiet_legacy_acl) {
             Ok(loaded) => {
                 self.legacy_acl_locked.store(false, Ordering::Release);
                 *lock(&self.key) = Some(Arc::clone(&loaded));
@@ -581,7 +691,15 @@ impl SecretVault {
         let aad = raw.get(..ct_start).unwrap_or_default();
         let mut buf = Zeroizing::new(raw.get(ct_start..).unwrap_or_default().to_vec());
 
-        let master = self.key(false)?;
+        let provably_empty = is_provably_empty_vault_bytes(&raw);
+        let master = match self.key(false, provably_empty) {
+            Ok(master) => master,
+            Err(_err) if provably_empty && self.is_legacy_acl_locked() => {
+                self.auto_migrate_empty_locked_vault_locked()?;
+                return Ok(BTreeMap::new());
+            }
+            Err(err) => return Err(err),
+        };
         let aead_key = master.derive_aead(&salt)?;
         let nonce = aead::Nonce::assume_unique_for_key(nonce_bytes);
         let plain = aead_key
@@ -604,7 +722,7 @@ impl SecretVault {
     fn save_map_locked(&self, map: &BTreeMap<String, Zeroizing<String>>) -> io::Result<()> {
         ensure_no_symlink_path(&self.root)?;
         ensure_no_symlink_path(&self.vault_path)?;
-        let master = self.key(true)?;
+        let master = self.key(true, false)?;
         let rng = SystemRandom::new();
         let mut salt = [0u8; SALT_LEN];
         let mut nonce_bytes = [0u8; NONCE_LEN];
@@ -936,5 +1054,87 @@ mod tests {
         assert!(locked.get_ref("legacy-token").unwrap().is_none());
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn empty_locked_legacy_vault_auto_migrates_on_read_and_set_while_nonempty_stays_protected() {
+        assert_eq!(empty_vault_byte_len(), 66);
+
+        // 1. Seed a provably empty 66-byte vault encrypted with an unreadable legacy key.
+        let dir_read = temp_dir("empty-legacy-read");
+        let seed_read = SecretVault::with_static_key(dir_read.clone(), [0x55; 32]);
+        {
+            let _g = lock(&seed_read.io_lock);
+            seed_read.save_map_locked(&BTreeMap::new()).unwrap();
+        }
+        let raw_empty = fs::read(dir_read.join(VAULT_FILE)).unwrap();
+        assert_eq!(raw_empty.len(), 66);
+        assert!(is_provably_empty_vault_bytes(&raw_empty));
+
+        let locked_read = SecretVault::new_with_simulated_legacy_acl_lock(dir_read.clone());
+        assert_eq!(
+            locked_read.get_ref("composio_api_key").unwrap(),
+            None,
+            "empty 66-byte locked legacy vault must transparently auto-migrate on read"
+        );
+        assert!(!locked_read.is_legacy_acl_locked());
+        assert!(
+            dir_read.join("secrets.enc.legacy-empty.bak").is_file(),
+            "auto-migration must back up secrets.enc to secrets.enc.legacy-empty.bak"
+        );
+        locked_read
+            .set_ref("composio_api_key", Zeroizing::new("ck-fresh".to_owned()))
+            .unwrap();
+        assert_eq!(
+            locked_read
+                .get_ref("composio_api_key")
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("ck-fresh")
+        );
+        fs::remove_dir_all(&dir_read).ok();
+
+        // 2. Direct set_ref() on a 66-byte locked legacy vault must auto-recover instead of deadlocking.
+        let dir_write = temp_dir("empty-legacy-write");
+        let seed_write = SecretVault::with_static_key(dir_write.clone(), [0x66; 32]);
+        {
+            let _g = lock(&seed_write.io_lock);
+            seed_write.save_map_locked(&BTreeMap::new()).unwrap();
+        }
+        let locked_write = SecretVault::new_with_simulated_legacy_acl_lock(dir_write.clone());
+        locked_write
+            .set_ref(
+                "bot-1:composio_api_key",
+                Zeroizing::new("ck-new".to_owned()),
+            )
+            .unwrap();
+        assert!(!locked_write.is_legacy_acl_locked());
+        assert!(dir_write.join("secrets.enc.legacy-empty.bak").is_file());
+        assert_eq!(
+            locked_write
+                .get_ref("bot-1:composio_api_key")
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("ck-new")
+        );
+        fs::remove_dir_all(&dir_write).ok();
+
+        // 3. Non-empty (>66 bytes) locked legacy vault must NEVER auto-wipe; stays locked and errors.
+        let dir_nonempty = temp_dir("nonempty-legacy");
+        let seed_nonempty = SecretVault::with_static_key(dir_nonempty.clone(), [0x77; 32]);
+        seed_nonempty
+            .set_ref("k", Zeroizing::new("v".to_owned()))
+            .unwrap();
+        let raw_nonempty = fs::read(dir_nonempty.join(VAULT_FILE)).unwrap();
+        assert!(raw_nonempty.len() > 66);
+        assert!(!is_provably_empty_vault_bytes(&raw_nonempty));
+
+        let locked_nonempty = SecretVault::new_with_simulated_legacy_acl_lock(dir_nonempty.clone());
+        assert!(locked_nonempty.get_ref("k").is_err());
+        assert!(locked_nonempty.is_legacy_acl_locked());
+        assert!(!dir_nonempty.join("secrets.enc.legacy-empty.bak").exists());
+        fs::remove_dir_all(&dir_nonempty).ok();
     }
 }

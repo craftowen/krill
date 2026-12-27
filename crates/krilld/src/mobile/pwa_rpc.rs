@@ -903,6 +903,9 @@ pub(super) struct Backend {
     pending_model_seq: Arc<AtomicU64>,
     bots_hub_cache: Mutex<HashMap<HubBundleKey, CachedBotBundle>>,
     bots_workspace_cache: Mutex<HashMap<WorkspaceBundleKey, CachedBotBundle>>,
+    /// Short-lived negative cache of deleted/unknown bot IDs so repeat `GetBot` polls
+    /// short-circuit cleanly without hammering `BotManager::handle_rpc`.
+    missing_bots: Mutex<HashMap<String, Instant>>,
 }
 
 type HubBundleKey = (usize, bool);
@@ -2039,7 +2042,13 @@ fn shrink_chat_item_strings(item: &mut Value, max_chars: usize) -> bool {
 /// Ensures serialized `chat_poll` / `chat_delta` responses always stay strictly below
 /// `MAX_FRAME - 1024` so a burst of large tool outputs never overflows `Backend::request`
 /// into an infinite `"response unavailable"` retry storm (`MOB-7`).
+#[cfg(test)]
 fn bound_chat_page_value(value: &mut Value) {
+    let mut empty = Vec::new();
+    bound_chat_page_value_with_starts(value, &mut empty);
+}
+
+fn bound_chat_page_value_with_starts(value: &mut Value, item_starts: &mut Vec<u64>) {
     if wrapped_ok_len(value) <= CHAT_PAGE_MAX_BYTES {
         return;
     }
@@ -2055,6 +2064,11 @@ fn bound_chat_page_value(value: &mut Value) {
         let drop_count = (len / 2).max(1).min(len - 1);
         if let Some(items) = value.get_mut("items").and_then(Value::as_array_mut) {
             items.drain(..drop_count);
+            if item_starts.len() >= drop_count {
+                item_starts.drain(..drop_count);
+            } else {
+                item_starts.clear();
+            }
             dropped_front = true;
         }
     }
@@ -2074,9 +2088,17 @@ fn bound_chat_page_value(value: &mut Value) {
         && let Some(items) = value.get_mut("items").and_then(Value::as_array_mut)
     {
         items.clear();
+        item_starts.clear();
         dropped_front = true;
     }
     if dropped_front && let Some(obj) = value.as_object_mut() {
+        let remaining_non_empty = obj
+            .get("items")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        if remaining_non_empty && let Some(&new_page_start) = item_starts.first() {
+            obj.insert("page_start".into(), new_page_start.into());
+        }
         obj.insert("has_earlier".into(), Value::Bool(true));
     }
 }
@@ -2304,16 +2326,28 @@ fn chat_page_value(
     Ok(value)
 }
 
+#[cfg(test)]
 fn chat_page_value_for(
-    mut snapshot: krill_proto::agent_history::ChatPollSnapshot,
+    snapshot: krill_proto::agent_history::ChatPollSnapshot,
     offset: u64,
     is_bot_session: bool,
 ) -> io::Result<Value> {
+    chat_page_value_for_with_origins(snapshot, offset, is_bot_session, None).map(|(v, _)| v)
+}
+
+fn chat_page_value_for_with_origins(
+    mut snapshot: krill_proto::agent_history::ChatPollSnapshot,
+    offset: u64,
+    is_bot_session: bool,
+    origins: Option<&[crate::agent_history::chat::ChatItemOrigin]>,
+) -> io::Result<(Value, Vec<u64>)> {
     let identity = crate::agent_history::chat::generation(&snapshot);
     let generation = hex(ring::digest::digest(&ring::digest::SHA256, identity.as_bytes()).as_ref());
     let start = if snapshot.reset { 0 } else { offset };
-    let mut kept_meta: Vec<(usize, String, Option<OwnerDecisionNotice>)> =
+    let aligned_origins = origins.filter(|o| o.len() == snapshot.items.len());
+    let mut kept_meta: Vec<(String, String, Option<OwnerDecisionNotice>)> =
         Vec::with_capacity(snapshot.items.len());
+    let mut kept_starts: Vec<u64> = Vec::with_capacity(snapshot.items.len());
     let mut kept_items = Vec::with_capacity(snapshot.items.len());
     for (orig_index, mut item) in snapshot.items.into_iter().enumerate() {
         if item.kind == krill_proto::agent_history::ChatItemKind::Assistant
@@ -2340,7 +2374,14 @@ fn chat_page_value_for(
                 decision_notice = Some(parsed);
             }
         }
-        kept_meta.push((orig_index, item.at.clone(), decision_notice));
+        let (item_id, item_start) =
+            if let Some(origin) = aligned_origins.and_then(|o| o.get(orig_index)) {
+                (origin.id.clone(), origin.start_offset)
+            } else {
+                (format!("{start}:{orig_index}"), start)
+            };
+        kept_meta.push((item_id, item.at.clone(), decision_notice));
+        kept_starts.push(item_start);
         kept_items.push(item);
     }
     snapshot.items = kept_items;
@@ -2351,11 +2392,9 @@ fn chat_page_value_for(
         object.insert("page_start".into(), start.into());
         object.insert("reply_mode".into(), "review_in_term".into());
         if let Some(items) = object.get_mut("items").and_then(Value::as_array_mut) {
-            // These are display IDs for an observed [start, next_offset) page. Historical
-            // replay must keep that byte end so later appends cannot change the partition.
-            for (item, (orig_index, at, decision_notice)) in items.iter_mut().zip(kept_meta) {
+            for (item, (item_id, at, decision_notice)) in items.iter_mut().zip(kept_meta) {
                 if let Some(fields) = item.as_object_mut() {
-                    fields.insert("id".into(), format!("{start}:{orig_index}").into());
+                    fields.insert("id".into(), item_id.into());
                     if !at.is_empty() {
                         fields.insert("at".into(), at.into());
                     }
@@ -2374,7 +2413,83 @@ fn chat_page_value_for(
             }
         }
     }
-    Ok(value)
+    Ok((value, kept_starts))
+}
+
+fn extract_pending_reasoning_envelope(
+    registry: &Registry,
+    value: &Value,
+    translator_version: u64,
+) -> Option<feed::PendingReasoningEnvelope> {
+    if !registry.thinking_translator().is_translation_active() {
+        return None;
+    }
+    let items_arr = value.get("items")?.as_array()?;
+    if items_arr.is_empty() {
+        return None;
+    }
+    let page_start = value.get("page_start").and_then(Value::as_u64).unwrap_or(0);
+    let now = Instant::now();
+    let mut pending = Vec::new();
+    for item in items_arr {
+        if item.get("kind").and_then(Value::as_str) != Some("reasoning") {
+            continue;
+        }
+        if item
+            .get("translated_text")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        {
+            continue;
+        }
+        let Some(id) = item.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(text) = item.get("text").and_then(Value::as_str) else {
+            continue;
+        };
+        if !crate::thinking_translate::needs_korean_translation(text) {
+            continue;
+        }
+        pending.push(feed::PendingReasoningItem {
+            id: id.to_owned(),
+            text: text.to_owned(),
+            orig_page_start: page_start,
+            item_json: item.clone(),
+            enqueued_at: now,
+        });
+    }
+    if pending.is_empty() {
+        return None;
+    }
+    if pending.len() > feed::MAX_PENDING_REASONING {
+        let drop_n = pending.len() - feed::MAX_PENDING_REASONING;
+        pending.drain(..drop_n);
+    }
+    Some(feed::PendingReasoningEnvelope {
+        agent: value
+            .get("agent")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        session_id: value
+            .get("session_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        transcript_path: value
+            .get("transcript_path")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        generation: value
+            .get("generation")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        translator_version,
+        items: pending,
+    })
 }
 
 struct JournalChatLiveDecor {
@@ -2508,6 +2623,7 @@ fn decorate_chat_page_with(
     registry: &Registry,
     session_id: SessionId,
     value: &mut Value,
+    mut item_starts: Vec<u64>,
     include_bot_notes: bool,
     known_journal: Option<&crate::bots::journal::JournalSessionRecord>,
     precomputed_decor: PrecomputedBotDecor<'_>,
@@ -2579,7 +2695,7 @@ fn decorate_chat_page_with(
             object.insert("bot_notes".into(), Value::Array(notes));
         }
     }
-    bound_chat_page_value(value);
+    bound_chat_page_value_with_starts(value, &mut item_starts);
 }
 
 fn review_in_term() -> io::Error {
@@ -2781,6 +2897,7 @@ impl Backend {
             pending_model_seq: Arc::default(),
             bots_hub_cache: Mutex::default(),
             bots_workspace_cache: Mutex::default(),
+            missing_bots: Mutex::default(),
         }
     }
     #[cfg(test)]
@@ -3481,41 +3598,52 @@ impl Backend {
             } => {
                 let registry = self.registry.upgrade().ok_or_else(invalid)?;
                 let sid = SessionId(session);
+                let tr_ver_before = registry.thinking_translator().version();
                 if latest {
-                    let (snapshot, start, journal_rec) = if let Some((snap, start, rec)) =
-                        registry.chat_latest_page_journal_with_session(sid, end_offset)
-                    {
-                        (snap, start, Some(rec))
-                    } else {
-                        let resolved = registry.resolve_chat_transcript(sid);
-                        if crate::bots::journal::is_bot_chat_journal_session_id(
-                            &resolved.session_id,
-                        ) && let Some((mut snap, start, rec)) =
-                            registry.bots_if_configured().and_then(|bots| {
-                                let rec = bots.journal().get_session(sid).ok().flatten()?;
-                                let (snap, start) = bots
-                                    .journal()
-                                    .latest_items_page_for_session(&rec, end_offset)
-                                    .ok()?;
-                                Some((snap, start, rec))
-                            })
+                    let (snapshot, start, origins, journal_rec) =
+                        if let Some((snap, start, origins, rec)) = registry
+                            .chat_latest_page_journal_with_session_and_origins(sid, end_offset)
                         {
-                            registry.enrich_chat_snapshot(Some(sid), &mut snap);
-                            (snap, start, Some(rec))
+                            (snap, start, origins, Some(rec))
                         } else {
-                            let (mut snap, start) =
-                                crate::agent_history::chat::latest_page(resolved, end_offset)?;
-                            registry.enrich_chat_snapshot(Some(sid), &mut snap);
-                            (snap, start, None)
-                        }
-                    };
+                            let resolved = registry.resolve_chat_transcript(sid);
+                            if crate::bots::journal::is_bot_chat_journal_session_id(
+                                &resolved.session_id,
+                            ) && let Some((mut snap, start, origins, rec)) =
+                                registry.bots_if_configured().and_then(|bots| {
+                                    let rec = bots.journal().get_session(sid).ok().flatten()?;
+                                    let (snap, start, origins) = bots
+                                        .journal()
+                                        .latest_items_page_for_session_with_origins(
+                                            &rec, end_offset,
+                                        )
+                                        .ok()?;
+                                    Some((snap, start, origins, rec))
+                                })
+                            {
+                                registry.enrich_chat_snapshot(Some(sid), &mut snap);
+                                (snap, start, origins, Some(rec))
+                            } else {
+                                let (mut snap, start, origins) =
+                                    crate::agent_history::chat::latest_page_with_origins(
+                                        resolved, end_offset,
+                                    )?;
+                                registry.enrich_chat_snapshot(Some(sid), &mut snap);
+                                (snap, start, origins, None)
+                            }
+                        };
                     let is_bot_session = journal_rec.is_some()
                         || registry
                             .bots_if_configured()
                             .and_then(|mgr| mgr.bot_id_for_session_in(&registry, sid))
                             .is_some();
                     let next_offset = snapshot.next_offset;
-                    let mut value = chat_page_value_for(snapshot, start, is_bot_session)?;
+                    let (mut value, item_starts) = chat_page_value_for_with_origins(
+                        snapshot,
+                        start,
+                        is_bot_session,
+                        Some(&origins),
+                    )?;
                     if let Some(object) = value.as_object_mut() {
                         let already_has_earlier = object
                             .get("has_earlier")
@@ -3530,29 +3658,38 @@ impl Backend {
                         &registry,
                         sid,
                         &mut value,
+                        item_starts,
                         end_offset.is_none(),
                         journal_rec.as_ref(),
                         PrecomputedBotDecor::Compute,
                     );
                     if end_offset.is_none() {
                         feed::note_chat_poll(session, next_offset);
+                        if let Some(env) =
+                            extract_pending_reasoning_envelope(&registry, &value, tr_ver_before)
+                        {
+                            feed::note_pending_reasoning(session, env);
+                        }
                     }
                     return Ok(value);
                 }
-                let (snapshot, journal_rec) = if let Some(end) = end_offset {
-                    if let Some((bounded, rec)) =
-                        registry.chat_poll_bounded_journal_with_session(sid, offset, Some(end))
+                let (snapshot, origins, journal_rec) = if let Some(end) = end_offset {
+                    if let Some((bounded, origins, rec)) = registry
+                        .chat_poll_bounded_journal_with_session_and_origins(sid, offset, Some(end))
                     {
-                        (bounded, Some(rec))
+                        (bounded, origins, Some(rec))
                     } else {
-                        let (snapshot, rec) = registry.chat_poll_with_journal(sid, offset);
-                        let mut replayed =
-                            crate::agent_history::chat::replay_page(snapshot, offset, end)?;
+                        let (snapshot, _, rec) =
+                            registry.chat_poll_with_journal_and_origins(sid, offset);
+                        let (mut replayed, origins) =
+                            crate::agent_history::chat::replay_page_with_origins(
+                                snapshot, offset, end,
+                            )?;
                         registry.enrich_chat_snapshot(Some(sid), &mut replayed);
-                        (replayed, rec)
+                        (replayed, origins, rec)
                     }
                 } else {
-                    registry.chat_poll_with_journal(sid, offset)
+                    registry.chat_poll_with_journal_and_origins(sid, offset)
                 };
                 let is_bot_session = journal_rec.is_some()
                     || registry
@@ -3560,17 +3697,28 @@ impl Backend {
                         .and_then(|mgr| mgr.bot_id_for_session_in(&registry, sid))
                         .is_some();
                 let next_offset = snapshot.next_offset;
-                let mut value = chat_page_value_for(snapshot, offset, is_bot_session)?;
+                let (mut value, item_starts) = chat_page_value_for_with_origins(
+                    snapshot,
+                    offset,
+                    is_bot_session,
+                    Some(&origins),
+                )?;
                 decorate_chat_page_with(
                     &registry,
                     sid,
                     &mut value,
+                    item_starts,
                     end_offset.is_none(),
                     journal_rec.as_ref(),
                     PrecomputedBotDecor::Compute,
                 );
                 if end_offset.is_none() {
                     feed::note_chat_poll(session, next_offset);
+                    if let Some(env) =
+                        extract_pending_reasoning_envelope(&registry, &value, tr_ver_before)
+                    {
+                        feed::note_pending_reasoning(session, env);
+                    }
                 }
                 Ok(value)
             }
@@ -7580,6 +7728,37 @@ impl Backend {
         &self,
         req: krill_proto::bots::BotRpcRequest,
     ) -> io::Result<krill_proto::bots::BotRpcResponse> {
+        const MISSING_BOT_TTL: Duration = Duration::from_secs(30);
+        const MISSING_BOT_CAP: usize = 128;
+
+        let get_bot_id = match &req {
+            krill_proto::bots::BotRpcRequest::GetBot { bot_id } => Some(bot_id.as_str().to_owned()),
+            _ => None,
+        };
+        if let Some(ref bid) = get_bot_id {
+            let guard = crate::session::lock(&self.missing_bots);
+            if guard
+                .get(bid)
+                .is_some_and(|at| at.elapsed() < MISSING_BOT_TTL)
+            {
+                return Err(io::Error::other(format!("bot not found: {bid}")));
+            }
+        }
+        let deleted_bot_id = match &req {
+            krill_proto::bots::BotRpcRequest::DeleteBot { bot_id, .. } => {
+                Some(bot_id.as_str().to_owned())
+            }
+            _ => None,
+        };
+        let may_create_bots = matches!(
+            req,
+            krill_proto::bots::BotRpcRequest::CreateBot(_)
+                | krill_proto::bots::BotRpcRequest::CreateBotV2(_)
+                | krill_proto::bots::BotRpcRequest::ImportBotZip { .. }
+                | krill_proto::bots::BotRpcRequest::ImportBotZipV2 { .. }
+                | krill_proto::bots::BotRpcRequest::ImportExternalBots { .. }
+                | krill_proto::bots::BotRpcRequest::ImportExternalBotCopy { .. }
+        );
         let mutates = !req.is_read_only()
             && !matches!(
                 req,
@@ -7588,11 +7767,37 @@ impl Backend {
         let registry = self.registry.upgrade().ok_or_else(invalid)?;
         let mgr = registry.bots().map_err(io::Error::other)?;
         match mgr.handle_rpc(&registry, req) {
-            krill_proto::bots::BotRpcResponse::Error(msg) => Err(io::Error::other(msg)),
+            krill_proto::bots::BotRpcResponse::Error(msg) => {
+                if let Some(bid) = get_bot_id
+                    && msg.starts_with("bot not found")
+                {
+                    let mut guard = crate::session::lock(&self.missing_bots);
+                    if guard.len() >= MISSING_BOT_CAP {
+                        guard.retain(|_, at| at.elapsed() < MISSING_BOT_TTL);
+                        if guard.len() >= MISSING_BOT_CAP
+                            && let Some(oldest) = guard
+                                .iter()
+                                .min_by_key(|(_, at)| **at)
+                                .map(|(k, _)| k.clone())
+                        {
+                            guard.remove(&oldest);
+                        }
+                    }
+                    guard.insert(bid, Instant::now());
+                }
+                Err(io::Error::other(msg))
+            }
             krill_proto::bots::BotRpcResponse::SessionRefused(refusal) => {
                 Err(io::Error::other(BotRefusedIoError(*refusal)))
             }
             resp => {
+                if let Some(bid) = deleted_bot_id {
+                    crate::session::lock(&self.missing_bots).insert(bid, Instant::now());
+                } else if may_create_bots {
+                    crate::session::lock(&self.missing_bots).clear();
+                } else if let Some(bid) = get_bot_id {
+                    crate::session::lock(&self.missing_bots).remove(&bid);
+                }
                 if mutates {
                     *crate::session::lock(&self.snapshot_cache) = None;
                     crate::session::lock(&self.bots_hub_cache).clear();
@@ -7870,15 +8075,29 @@ impl Backend {
         self.poll_chat_for_feed_with_state(session, offset, None)
     }
 
+    #[cfg(test)]
     pub(super) fn poll_chat_for_feed_with_state(
         &self,
         session: u64,
         offset: u64,
         prev_live_state_fp: Option<u64>,
     ) -> io::Result<feed::ChatFeedPoll> {
+        self.poll_chat_for_feed_full(session, offset, prev_live_state_fp, 0, None)
+    }
+
+    pub(super) fn poll_chat_for_feed_full(
+        &self,
+        session: u64,
+        offset: u64,
+        prev_live_state_fp: Option<u64>,
+        prev_translator_version: u64,
+        pending_reasoning: Option<&feed::PendingReasoningEnvelope>,
+    ) -> io::Result<feed::ChatFeedPoll> {
         let registry = self.registry.upgrade().ok_or_else(invalid)?;
         let sid = SessionId(session);
-        let (snapshot, journal_rec) = registry.chat_poll_with_journal(sid, offset);
+        let tr_ver_before = registry.thinking_translator().version();
+        let (snapshot, origins, journal_rec) =
+            registry.chat_poll_with_journal_and_origins(sid, offset);
         let next_offset = snapshot.next_offset;
         let watch_path = (!snapshot.transcript_path.is_empty())
             .then(|| PathBuf::from(&snapshot.transcript_path));
@@ -7889,33 +8108,149 @@ impl Backend {
             .and_then(|(_, _, jm)| jm.as_ref().map(JournalChatLiveDecor::fingerprint));
         let live_state_changed = live_state_fp != prev_live_state_fp
             && (live_state_fp.is_some() || prev_live_state_fp.is_some());
+        let cur_translator_version = registry.thinking_translator().version();
+
         if !snapshot.reset
             && snapshot.items.is_empty()
             && next_offset == offset
             && !live_state_changed
         {
+            if let Some(env) = pending_reasoning
+                && !env.items.is_empty()
+                && cur_translator_version != prev_translator_version
+            {
+                let now = Instant::now();
+                let mut patched_items: Vec<Value> = Vec::new();
+                let mut patch_page_start: Option<u64> = None;
+                let mut remaining_items: Vec<feed::PendingReasoningItem> = Vec::new();
+                for item in &env.items {
+                    if now.saturating_duration_since(item.enqueued_at)
+                        >= feed::PENDING_REASONING_TTL
+                    {
+                        continue;
+                    }
+                    if let Some(translated) = registry
+                        .thinking_translator()
+                        .translate_cached_only(&item.text)
+                    {
+                        if let Some(existing_start) = patch_page_start
+                            && existing_start != item.orig_page_start
+                        {
+                            // Keep items from a different page_start for the next immediate tick
+                            // so every patched item preserves its exact `_pageStart` in chat.js.
+                            remaining_items.push(item.clone());
+                            continue;
+                        }
+                        patch_page_start = Some(item.orig_page_start);
+                        let mut patched = item.item_json.clone();
+                        if let Some(obj) = patched.as_object_mut() {
+                            obj.insert("translated_text".into(), translated.into());
+                        }
+                        patched_items.push(patched);
+                    } else {
+                        remaining_items.push(item.clone());
+                    }
+                }
+                let has_more_ready = !remaining_items.is_empty() && !patched_items.is_empty();
+                let next_pending =
+                    (!remaining_items.is_empty()).then(|| feed::PendingReasoningEnvelope {
+                        agent: env.agent.clone(),
+                        session_id: env.session_id.clone(),
+                        transcript_path: env.transcript_path.clone(),
+                        generation: env.generation.clone(),
+                        translator_version: cur_translator_version,
+                        items: remaining_items,
+                    });
+                if let Some(page_start) = patch_page_start
+                    && !patched_items.is_empty()
+                {
+                    let mut delta = json!({
+                        "agent": env.agent,
+                        "session_id": env.session_id,
+                        "transcript_path": env.transcript_path,
+                        "generation": env.generation,
+                        "bound": true,
+                        "reset": false,
+                        "page_start": page_start.min(offset),
+                        "next_offset": offset,
+                        "reply_mode": "review_in_term",
+                        "items": patched_items,
+                    });
+                    decorate_chat_page_with(
+                        &registry,
+                        sid,
+                        &mut delta,
+                        Vec::new(),
+                        false,
+                        journal_rec.as_ref(),
+                        PrecomputedBotDecor::Ready(bot_decor.as_ref()),
+                    );
+                    return Ok(feed::ChatFeedPoll {
+                        delta: Some(delta),
+                        next_offset: offset,
+                        watch_path,
+                        live_state_fp,
+                        translator_version: if has_more_ready {
+                            prev_translator_version
+                        } else {
+                            cur_translator_version
+                        },
+                        pending_reasoning: next_pending,
+                        replaced_pending_reasoning: true,
+                        rearm_translation_check: has_more_ready,
+                    });
+                }
+                return Ok(feed::ChatFeedPoll {
+                    delta: None,
+                    next_offset,
+                    watch_path,
+                    live_state_fp,
+                    translator_version: cur_translator_version,
+                    pending_reasoning: next_pending,
+                    replaced_pending_reasoning: true,
+                    rearm_translation_check: false,
+                });
+            }
             return Ok(feed::ChatFeedPoll {
                 delta: None,
                 next_offset,
                 watch_path,
                 live_state_fp,
+                translator_version: cur_translator_version,
+                pending_reasoning: None,
+                replaced_pending_reasoning: false,
+                rearm_translation_check: false,
             });
         }
         let is_bot_session = bot_decor.is_some();
-        let mut delta = chat_page_value_for(snapshot, offset, is_bot_session)?;
+        let (mut delta, item_starts) =
+            chat_page_value_for_with_origins(snapshot, offset, is_bot_session, Some(&origins))?;
         decorate_chat_page_with(
             &registry,
             sid,
             &mut delta,
+            item_starts,
             true,
             journal_rec.as_ref(),
             PrecomputedBotDecor::Ready(bot_decor.as_ref()),
         );
+        let new_pending = extract_pending_reasoning_envelope(&registry, &delta, tr_ver_before);
+        let has_pending_translation_ready = pending_reasoning.is_some_and(|env| {
+            !env.items.is_empty() && cur_translator_version != prev_translator_version
+        });
         Ok(feed::ChatFeedPoll {
             delta: Some(delta),
             next_offset,
             watch_path,
             live_state_fp,
+            translator_version: if has_pending_translation_ready {
+                prev_translator_version
+            } else {
+                cur_translator_version
+            },
+            pending_reasoning: new_pending,
+            replaced_pending_reasoning: false,
+            rearm_translation_check: has_pending_translation_ready,
         })
     }
     fn control(&self, request: &Request) -> io::Result<Reply> {
@@ -18756,6 +19091,116 @@ value = "{}"
             ..decor_none
         };
         assert_ne!(fp_none, decor_some.fingerprint());
+
+        drop(registry);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn bound_chat_page_updates_page_start_from_remaining_first_item_and_preserves_immutable_ids() {
+        use crate::agent_history::chat::ChatItemOrigin;
+        use krill_proto::agent_history::{ChatItem, ChatItemKind, ChatPollSnapshot};
+
+        let big_text = "x".repeat(260 * 1024);
+        let mut items = Vec::new();
+        let mut origins = Vec::new();
+        for idx in 0..6_u64 {
+            let record_off = (idx + 1) * 10_000;
+            items.push(ChatItem {
+                kind: ChatItemKind::Assistant,
+                text: format!("item-{idx}: {big_text}"),
+                ..ChatItem::default()
+            });
+            origins.push(ChatItemOrigin {
+                id: format!("{record_off}:0"),
+                start_offset: record_off,
+            });
+        }
+        let snap = ChatPollSnapshot {
+            agent: "claude".into(),
+            session_id: "s-bound-start".into(),
+            transcript_path: "/tmp/s-bound-start.jsonl".into(),
+            next_offset: 90_000,
+            reset: false,
+            bound: true,
+            items,
+            context_usage: None,
+        };
+        let (mut value, mut starts) =
+            chat_page_value_for_with_origins(snap, 10_000, false, Some(&origins)).unwrap();
+        assert_eq!(value["page_start"], 10_000);
+        assert_eq!(value["items"][0]["id"], "10000:0");
+        assert_eq!(value["items"][5]["id"], "60000:0");
+
+        bound_chat_page_value_with_starts(&mut value, &mut starts);
+        assert!(wrapped_ok_len(&value) <= CHAT_PAGE_MAX_BYTES);
+        assert_eq!(value["has_earlier"], true);
+        let kept = value["items"].as_array().unwrap();
+        assert!(!kept.is_empty());
+        assert!(kept.len() < 6);
+        let first_id = kept[0]["id"].as_str().unwrap();
+        let expected_start: u64 = first_id.split(':').next().unwrap().parse().unwrap();
+        assert_eq!(
+            value["page_start"].as_u64(),
+            Some(expected_start),
+            "draining front items must advance page_start to remaining items[0] offset"
+        );
+        assert_eq!(starts.first().copied(), Some(expected_start));
+    }
+
+    #[test]
+    fn pwa_rpc_negative_caches_missing_bot_ids_and_clears_on_create() {
+        let dir = std::env::temp_dir().join(format!(
+            "krilld-pwa-missing-bot-cache-{}",
+            std::process::id()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let registry = Arc::new(Registry::new(None, Some(dir.as_path())));
+        let backend = Backend::new(
+            Arc::downgrade(&registry),
+            Some(dir.as_path()),
+            ServerHello {
+                proto_min: 1,
+                proto_max: 1,
+                features: 0,
+                build: "test".to_owned(),
+                instance_id: 1,
+            },
+        );
+
+        // Create one bot so Bots subsystem is active.
+        let created: Value = serde_json::from_str(&backend.request(
+            &json!({"action":"bots.create","name":"CacheTest","agent_id":"claude"}).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(created["ok"], true, "{created}");
+
+        // Querying a nonexistent bot populates `missing_bots` negative cache.
+        let miss1: Value = serde_json::from_str(
+            &backend.request(r#"{"action":"bots.avatar.read","bot_id":"ghost_bot"}"#),
+        )
+        .unwrap();
+        assert_eq!(miss1["ok"], false);
+        assert!(
+            crate::session::lock(&backend.missing_bots).contains_key("ghost_bot"),
+            "missing bot ID must be recorded in negative cache"
+        );
+
+        // Repeat lookup hits negative cache cleanly and still returns ok: false.
+        let miss2: Value = serde_json::from_str(
+            &backend.request(r#"{"action":"bots.tools.list","bot_id":"ghost_bot"}"#),
+        )
+        .unwrap();
+        assert_eq!(miss2["ok"], false);
+
+        // Creating another bot clears negative cache cleanly.
+        let created2: Value = serde_json::from_str(&backend.request(
+            &json!({"action":"bots.create","name":"CacheTest2","agent_id":"claude"}).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(created2["ok"], true, "{created2}");
+        assert!(crate::session::lock(&backend.missing_bots).is_empty());
 
         drop(registry);
         fs::remove_dir_all(&dir).ok();

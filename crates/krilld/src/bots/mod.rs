@@ -2843,7 +2843,15 @@ impl BotsManager {
         match &resp {
             BotRpcResponse::Error(msg) => {
                 let err_kind = redacted_err_kind(msg);
-                tracing::warn!(rpc = req_kind, kind = err_kind, "bot RPC returned error");
+                if is_expected_bot_rpc_error(msg) {
+                    tracing::debug!(
+                        rpc = req_kind,
+                        kind = err_kind,
+                        "bot RPC returned expected error"
+                    );
+                } else {
+                    tracing::warn!(rpc = req_kind, kind = err_kind, "bot RPC returned error");
+                }
             }
             BotRpcResponse::SessionRefused(refusal) => {
                 tracing::warn!(
@@ -8725,14 +8733,27 @@ impl Drop for InFlightScheduleGuard<'_> {
     }
 }
 
-/// Returns a redacted static label for a [`BotRpcRequest`] variant (for structured L-04 logs).
+/// Returns `true` for expected client validation or stale-ID lookup errors that should log
+/// at `DEBUG` rather than `WARN`.
+fn is_expected_bot_rpc_error(msg: &str) -> bool {
+    let trimmed = msg.trim();
+    trimmed.starts_with("bot not found")
+        || trimmed == "send a message first to generate a title"
+        || trimmed.starts_with("cannot regenerate title for")
+}
+
+/// Returns a redacted, safely truncated diagnostic prefix (up to 64 bytes, stripped of paths
+/// and colon-delimited details) for structured L-04 logs instead of collapsing to opaque `"error"`.
 fn redacted_err_kind(msg: &str) -> &str {
-    let head = msg.split(':').next().unwrap_or("error").trim();
-    if head.is_empty() || head.len() > 64 || head.contains('/') || head.contains('\\') {
-        "error"
-    } else {
-        head
+    let line = msg.lines().next().unwrap_or("").trim();
+    let before_colon = line.split(':').next().unwrap_or("").trim();
+    let before_path = before_colon.split(['/', '\\']).next().unwrap_or("").trim();
+    let mut end = before_path.len().min(64);
+    while end > 0 && !before_path.is_char_boundary(end) {
+        end = end.saturating_sub(1);
     }
+    let prefix = before_path.get(..end).unwrap_or("").trim();
+    if prefix.is_empty() { "error" } else { prefix }
 }
 
 const fn bot_rpc_variant_name(req: &BotRpcRequest) -> &'static str {
@@ -8740,14 +8761,106 @@ const fn bot_rpc_variant_name(req: &BotRpcRequest) -> &'static str {
         BotRpcRequest::ListBots => "ListBots",
         BotRpcRequest::GetBot { .. } => "GetBot",
         BotRpcRequest::CreateBot(_) => "CreateBot",
-        BotRpcRequest::CreateBotV2(_) => "CreateBotV2",
         BotRpcRequest::UpdateBot(_) => "UpdateBot",
         BotRpcRequest::DeleteBot { .. } => "DeleteBot",
+        BotRpcRequest::StartBotSession { .. } => "StartBotSession",
         BotRpcRequest::GetSoul { .. } => "GetSoul",
         BotRpcRequest::SetSoul { .. } => "SetSoul",
         BotRpcRequest::GetMemory { .. } => "GetMemory",
-        BotRpcRequest::StartBotSession { .. } => "StartBotSession",
+        BotRpcRequest::UpdateMemory { .. } => "UpdateMemory",
+        BotRpcRequest::ForgetMemoryFact { .. } => "ForgetMemoryFact",
+        BotRpcRequest::RunMemoryTidy { .. } => "RunMemoryTidy",
+        BotRpcRequest::RunLookAround { .. } => "RunLookAround",
+        BotRpcRequest::ListItems { .. } => "ListItems",
+        BotRpcRequest::CreateItem(_) => "CreateItem",
+        BotRpcRequest::UpdateItem(_) => "UpdateItem",
+        BotRpcRequest::AddItemComment { .. } => "AddItemComment",
+        BotRpcRequest::AddItemLink { .. } => "AddItemLink",
+        BotRpcRequest::ListGroups => "ListGroups",
+        BotRpcRequest::CreateGroup { .. } => "CreateGroup",
+        BotRpcRequest::SendBotMail { .. } => "SendBotMail",
+        BotRpcRequest::PostBotReply { .. } => "PostBotReply",
+        BotRpcRequest::SetConnectorConfig { .. } => "SetConnectorConfig",
+        BotRpcRequest::SetSecret { .. } => "SetSecret",
+        BotRpcRequest::DeleteSecret { .. } => "DeleteSecret",
+        BotRpcRequest::ConnectorStatus { .. } => "ConnectorStatus",
+        BotRpcRequest::ReloadConnectors { .. } => "ReloadConnectors",
+        BotRpcRequest::ListAccessRequests { .. } => "ListAccessRequests",
+        BotRpcRequest::DecideAccessRequest { .. } => "DecideAccessRequest",
+        BotRpcRequest::StartGoogleOAuth { .. } => "StartGoogleOAuth",
+        BotRpcRequest::TriggerSyncNow { .. } => "TriggerSyncNow",
+        BotRpcRequest::ToolRelayStatus => "ToolRelayStatus",
+        BotRpcRequest::ExportBotZip { .. } => "ExportBotZip",
+        BotRpcRequest::ImportBotZip { .. } => "ImportBotZip",
+        BotRpcRequest::ImportExternalBots { .. } => "ImportExternalBots",
+        BotRpcRequest::CreateBotV2(_) => "CreateBotV2",
+        BotRpcRequest::UpdateBotExtras(_) => "UpdateBotExtras",
+        BotRpcRequest::ImportBotZipV2 { .. } => "ImportBotZipV2",
+        BotRpcRequest::UploadBotAvatar { .. } => "UploadBotAvatar",
+        BotRpcRequest::GetBotAvatar { .. } => "GetBotAvatar",
+        BotRpcRequest::ListItemsPage { .. } => "ListItemsPage",
+        BotRpcRequest::GetBotItem { .. } => "GetBotItem",
+        BotRpcRequest::AnswerBotItem { .. } => "AnswerBotItem",
+        BotRpcRequest::MarkBotItemsOpened { .. } => "MarkBotItemsOpened",
+        BotRpcRequest::GetMemoryHistory { .. } => "GetMemoryHistory",
+        BotRpcRequest::EditMemoryFact { .. } => "EditMemoryFact",
+        BotRpcRequest::UndoMemoryChange { .. } => "UndoMemoryChange",
+        BotRpcRequest::GetMemoryTidyStatus { .. } => "GetMemoryTidyStatus",
+        BotRpcRequest::UndoMemoryTidy { .. } => "UndoMemoryTidy",
+        BotRpcRequest::ListMemoryTopics { .. } => "ListMemoryTopics",
+        BotRpcRequest::GetMemoryTopic { .. } => "GetMemoryTopic",
+        BotRpcRequest::SetMemoryTopic { .. } => "SetMemoryTopic",
+        BotRpcRequest::ListSuggestions { .. } => "ListSuggestions",
+        BotRpcRequest::DismissSuggestion { .. } => "DismissSuggestion",
+        BotRpcRequest::StartSuggestion { .. } => "StartSuggestion",
+        BotRpcRequest::MarkUpNextSeen { .. } => "MarkUpNextSeen",
+        BotRpcRequest::ListBotSessions { .. } => "ListBotSessions",
+        BotRpcRequest::ResetBotChat { .. } => "ResetBotChat",
+        BotRpcRequest::StopBotSession { .. } => "StopBotSession",
+        BotRpcRequest::RetryBotKickoff { .. } => "RetryBotKickoff",
+        BotRpcRequest::TakeOverWorkspace { .. } => "TakeOverWorkspace",
+        BotRpcRequest::SendBotRunAgain { .. } => "SendBotRunAgain",
+        BotRpcRequest::UpdateGroup { .. } => "UpdateGroup",
+        BotRpcRequest::DeleteGroup { .. } => "DeleteGroup",
+        BotRpcRequest::ReorderGroups { .. } => "ReorderGroups",
+        BotRpcRequest::NewGroupThread { .. } => "NewGroupThread",
+        BotRpcRequest::ReadGroup { .. } => "ReadGroup",
+        BotRpcRequest::SendGroupMessage { .. } => "SendGroupMessage",
+        BotRpcRequest::StopGroup { .. } => "StopGroup",
+        BotRpcRequest::TestConnector { .. } => "TestConnector",
+        BotRpcRequest::RedeemPairingCode { .. } => "RedeemPairingCode",
+        BotRpcRequest::StartMcpOAuth { .. } => "StartMcpOAuth",
+        BotRpcRequest::McpOAuthStatus { .. } => "McpOAuthStatus",
+        BotRpcRequest::CancelMcpOAuth { .. } => "CancelMcpOAuth",
+        BotRpcRequest::ListComposioConnections { .. } => "ListComposioConnections",
+        BotRpcRequest::StartComposioConnect { .. } => "StartComposioConnect",
+        BotRpcRequest::DisconnectComposioAccount { .. } => "DisconnectComposioAccount",
+        BotRpcRequest::SetDefaultTrackerBot { .. } => "SetDefaultTrackerBot",
+        BotRpcRequest::GetDefaultTrackerBots => "GetDefaultTrackerBots",
+        BotRpcRequest::ListAgentModels { .. } => "ListAgentModels",
+        BotRpcRequest::GetBotUpcoming { .. } => "GetBotUpcoming",
+        BotRpcRequest::RunScheduleNow { .. } => "RunScheduleNow",
+        BotRpcRequest::GetBotSettingsExtras { .. } => "GetBotSettingsExtras",
+        BotRpcRequest::UpdateBotSettingsExtras { .. } => "UpdateBotSettingsExtras",
+        BotRpcRequest::RemoveBotMember { .. } => "RemoveBotMember",
+        BotRpcRequest::OfferBot { .. } => "OfferBot",
+        BotRpcRequest::ListBotOffers { .. } => "ListBotOffers",
+        BotRpcRequest::ResolveBotOffer { .. } => "ResolveBotOffer",
+        BotRpcRequest::ListImportedSources => "ListImportedSources",
+        BotRpcRequest::ImportExternalBotCopy { .. } => "ImportExternalBotCopy",
+        BotRpcRequest::ListGroupSummaries => "ListGroupSummaries",
+        BotRpcRequest::ReadGroupRoom { .. } => "ReadGroupRoom",
+        BotRpcRequest::SetGroupReplyAudience { .. } => "SetGroupReplyAudience",
+        BotRpcRequest::SendGroupMessageWithAudience { .. } => "SendGroupMessageWithAudience",
+        BotRpcRequest::StopGroupMember { .. } => "StopGroupMember",
+        BotRpcRequest::WithCapabilities { .. } => "WithCapabilities",
+        BotRpcRequest::ClearGroupThread { .. } => "ClearGroupThread",
+        BotRpcRequest::AnswerBotItemWithOptions { .. } => "AnswerBotItemWithOptions",
         BotRpcRequest::SendBotChatPrompt { .. } => "SendBotChatPrompt",
+        BotRpcRequest::RenameBotChat { .. } => "RenameBotChat",
+        BotRpcRequest::RegenerateBotChatTitle { .. } => "RegenerateBotChatTitle",
+        BotRpcRequest::ListBotRecentChats { .. } => "ListBotRecentChats",
+        BotRpcRequest::CreateSuggestion { .. } => "CreateSuggestion",
         BotRpcRequest::SendBotParallelTurn { .. } => "SendBotParallelTurn",
         BotRpcRequest::ListBotParallelTurns { .. } => "ListBotParallelTurns",
         BotRpcRequest::CancelBotParallelTurn { .. } => "CancelBotParallelTurn",
@@ -8759,8 +8872,6 @@ const fn bot_rpc_variant_name(req: &BotRpcRequest) -> &'static str {
         BotRpcRequest::UpdateBotFolder { .. } => "UpdateBotFolder",
         BotRpcRequest::DeleteBotFolder { .. } => "DeleteBotFolder",
         BotRpcRequest::ReorderBotFolders { .. } => "ReorderBotFolders",
-        BotRpcRequest::StopBotSession { .. } => "StopBotSession",
-        BotRpcRequest::ResetBotChat { .. } => "ResetBotChat",
         BotRpcRequest::RestartBotSession { .. } => "RestartBotSession",
         BotRpcRequest::SwitchBotSessionAgent { .. } => "SwitchBotSessionAgent",
         BotRpcRequest::ClearBotChat { .. } => "ClearBotChat",
@@ -8768,29 +8879,6 @@ const fn bot_rpc_variant_name(req: &BotRpcRequest) -> &'static str {
         BotRpcRequest::GetBotChatState { .. } => "GetBotChatState",
         BotRpcRequest::RespondBotStructuredPrompt { .. } => "RespondBotStructuredPrompt",
         BotRpcRequest::InterruptBotTurn { .. } => "InterruptBotTurn",
-        BotRpcRequest::RetryBotKickoff { .. } => "RetryBotKickoff",
-        BotRpcRequest::SendBotRunAgain { .. } => "SendBotRunAgain",
-        BotRpcRequest::SendBotMail { .. } => "SendBotMail",
-        BotRpcRequest::SendGroupMessage { .. } => "SendGroupMessage",
-        BotRpcRequest::SendGroupMessageWithAudience { .. } => "SendGroupMessageWithAudience",
-        BotRpcRequest::CreateGroup { .. } => "CreateGroup",
-        BotRpcRequest::UpdateGroup { .. } => "UpdateGroup",
-        BotRpcRequest::DeleteGroup { .. } => "DeleteGroup",
-        BotRpcRequest::ClearGroupThread { .. } => "ClearGroupThread",
-        BotRpcRequest::StopGroup { .. } => "StopGroup",
-        BotRpcRequest::StopGroupMember { .. } => "StopGroupMember",
-        BotRpcRequest::RunScheduleNow { .. } => "RunScheduleNow",
-        BotRpcRequest::StartSuggestion { .. } => "StartSuggestion",
-        BotRpcRequest::CreateItem(_) => "CreateItem",
-        BotRpcRequest::UpdateItem(_) => "UpdateItem",
-        BotRpcRequest::AnswerBotItem { .. } => "AnswerBotItem",
-        BotRpcRequest::AnswerBotItemWithOptions { .. } => "AnswerBotItemWithOptions",
-        BotRpcRequest::TestConnector { .. } => "TestConnector",
-        BotRpcRequest::StartMcpOAuth { .. } => "StartMcpOAuth",
-        BotRpcRequest::McpOAuthStatus { .. } => "McpOAuthStatus",
-        BotRpcRequest::ImportExternalBots { .. } => "ImportExternalBots",
-        BotRpcRequest::ImportExternalBotCopy { .. } => "ImportExternalBotCopy",
-        _ => "BotRpc",
     }
 }
 
@@ -19838,5 +19926,49 @@ for raw in sys.stdin:
         drop(reg);
         reader_worker.join().ok();
         fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn bot_rpc_variant_name_is_exhaustive_and_redacted_err_kind_preserves_safe_prefixes() {
+        let bid = BotId::new("bot-diag").unwrap();
+        // Variants that previously collapsed to wildcard "BotRpc" must emit exact names.
+        assert_eq!(
+            bot_rpc_variant_name(&BotRpcRequest::RegenerateBotChatTitle {
+                bot_id: bid.clone(),
+                session_id: SessionId(1),
+            }),
+            "RegenerateBotChatTitle"
+        );
+        assert_eq!(
+            bot_rpc_variant_name(&BotRpcRequest::GetBotUpcoming {
+                bot_id: bid.clone(),
+            }),
+            "GetBotUpcoming"
+        );
+        assert_eq!(
+            bot_rpc_variant_name(&BotRpcRequest::ListComposioConnections { bot_id: bid }),
+            "ListComposioConnections"
+        );
+
+        // Long or path-bearing error messages preserve safe prefixes instead of opaque "error".
+        assert_eq!(
+            redacted_err_kind("failed to open /Users/secret/path/file.json: permission denied"),
+            "failed to open"
+        );
+        let long_msg = "this is a very descriptive error message exceeding sixty four bytes in total length: detail";
+        let truncated = redacted_err_kind(long_msg);
+        assert_ne!(truncated, "error");
+        assert!(truncated.len() <= 64);
+        assert!(long_msg.starts_with(truncated));
+        assert_eq!(redacted_err_kind("/Users/only/path"), "error");
+
+        // Expected client validation and missing-bot errors are downgraded to debug.
+        assert!(is_expected_bot_rpc_error("bot not found: bot-deleted"));
+        assert!(is_expected_bot_rpc_error(
+            "send a message first to generate a title"
+        ));
+        assert!(!is_expected_bot_rpc_error(
+            "failed to read Composio API key"
+        ));
     }
 }

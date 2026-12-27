@@ -16,8 +16,13 @@ pub const QUIET: Duration = Duration::from_millis(300);
 /// 대화상자를 한 번도 못 본 Claude hook waiting을 떠도는 hook으로 보는 유예. 실제 대화상자는 이 안에 그려진다.
 pub const STRAY_WAITING: Duration = Duration::from_secs(5);
 
-/// hook `Working` 상태에서 스피너·진행 표시 없이 빈 컴포저로 정지해 있으면 누락된 `Stop` 훅(예: `agy` `Esc` 취소)으로 보는 유예.
+/// hook `Working` 상태에서 스피너·진행 표시 없이 빈 컴포저로 정지해 있으면 누락된 `Stop` 훅으로 보는 유예.
 pub const STRAY_WORKING: Duration = Duration::from_secs(3);
+
+/// `agy`는 스웜 워커·서브에이전트·긴 도구 대기 중에도 컴포저가 잠시 조용해지므로 3초 유예에서
+/// `Working <-> Done` 진동이 생기지 않게 긴 유예를 둔다. `Esc` 취소는 [`ScreenEval::agy_interrupted`]로
+/// 즉시(`QUIET`) 복구하고, 정상 종료는 `Stop`(`fullyIdle: true`) 훅이 바로 `Done`을 반영한다.
+pub const AGY_STRAY_WORKING: Duration = Duration::from_secs(15);
 
 /// 제목·화면으로 얻은 상태. 프로세스 종료와 hook은 별도 경로다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,7 +309,12 @@ impl Detector {
                     now
                 }
             };
-            if quiet && now.saturating_duration_since(first) >= STRAY_WORKING {
+            let grace = if is_agy {
+                AGY_STRAY_WORKING
+            } else {
+                STRAY_WORKING
+            };
+            if quiet && now.saturating_duration_since(first) >= grace {
                 self.idle_working = None;
                 return Some(Evidence {
                     state: AgentState::Done,
