@@ -489,14 +489,10 @@ fn row_menu(
 fn repo_load_aria_suffix(state: &RepoLoadState) -> Option<&'static str> {
     match state {
         RepoLoadState::Ready => None,
-        RepoLoadState::Loading => Some(match crate::i18n::language() {
-            crate::i18n::Language::Ko => "Git 상태 확인 중",
-            crate::i18n::Language::En => "Loading git status",
-        }),
-        RepoLoadState::TimedOut(_) => Some(match crate::i18n::language() {
-            crate::i18n::Language::Ko => "Git 상태 응답 지연",
-            crate::i18n::Language::En => "Git status timed out",
-        }),
+        RepoLoadState::Loading => Some(crate::i18n::catalog::sidebar::REPO_LOAD_LOADING_ARIA.get()),
+        RepoLoadState::TimedOut(_) => {
+            Some(crate::i18n::catalog::sidebar::REPO_LOAD_TIMED_OUT_ARIA.get())
+        }
     }
 }
 
@@ -508,10 +504,7 @@ fn render_repo_load_badge(
     match state {
         RepoLoadState::Ready => None,
         RepoLoadState::Loading => {
-            let tip = match crate::i18n::language() {
-                crate::i18n::Language::Ko => "Git 상태 확인 중",
-                crate::i18n::Language::En => "Checking git status",
-            };
+            let tip = crate::i18n::catalog::sidebar::REPO_LOAD_CHECKING_TIP.get();
             Some(
                 div()
                     .id(("repo-load-state", index))
@@ -539,16 +532,8 @@ fn render_repo_load_badge(
             )
         }
         RepoLoadState::TimedOut(reason) => {
-            let (label, base_tip) = match crate::i18n::language() {
-                crate::i18n::Language::Ko => (
-                    "지연",
-                    "이 저장소의 Git 상태 응답이 지연되고 있습니다 (다른 저장소는 정상 표시)",
-                ),
-                crate::i18n::Language::En => (
-                    "Slow",
-                    "Git status timed out for this repository (other repositories remain unaffected)",
-                ),
-            };
+            let label = crate::i18n::catalog::sidebar::REPO_LOAD_SLOW_LABEL.get();
+            let base_tip = crate::i18n::catalog::sidebar::REPO_LOAD_SLOW_TIP.get();
             let detail = reason.trim();
             let tip = if detail.is_empty() {
                 base_tip.to_owned()

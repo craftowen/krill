@@ -2119,6 +2119,11 @@ catalog! {
         PROMPT_COPIED => ("프롬프트 복사됨", "Prompt copied"),
         PROMPT_TIMELINE_TITLE => ("최근 프롬프트 히스토리", "Recent Prompt History"),
         TURN_BADGE => ("턴 {n}", "Turn {n}"),
+        REPO_LOAD_LOADING_ARIA => ("Git 상태 확인 중", "Loading git status"),
+        REPO_LOAD_TIMED_OUT_ARIA => ("Git 상태 응답 지연", "Git status timed out"),
+        REPO_LOAD_CHECKING_TIP => ("Git 상태 확인 중", "Checking git status"),
+        REPO_LOAD_SLOW_LABEL => ("지연", "Slow"),
+        REPO_LOAD_SLOW_TIP => ("이 저장소의 Git 상태 응답이 지연되고 있습니다 (다른 저장소는 정상 표시)", "Git status timed out for this repository (other repositories remain unaffected)"),
     }
     link {
         RECONNECTING => ("세션 데몬에 다시 연결하는 중… 세션은 krill-holder가 보관하고 있습니다", "Reconnecting to the session daemon… krill-holder is keeping your sessions"),
@@ -2326,6 +2331,8 @@ catalog! {
         SEARCH_REMOTE_UNSUPPORTED => ("원격 호스트 작업공간은 아직 검색할 수 없습니다", "Searching a remote host workspace is not supported yet"),
         REMOTE_DISCONNECTED => ("원격 호스트에 연결되지 않았습니다. 연결되면 변경 사항을 불러옵니다", "Not connected to the remote host. Changes load once it connects"),
         SEARCH_COPY_LINE_PATH => ("상대 경로:줄 복사", "Copy Path:Line"),
+        SEARCH_FILE_MORE_MATCHES => ("이 파일에 +{count}개 이상 일치 항목 생략", "+{count} more matches in this file"),
+        SEARCH_FILE_MORE_MATCHES_SINGLE => ("이 파일에 추가 일치 항목 더 있음", "More matches in this file"),
     }
     editor {
         QUICK_OPEN_FAILED => ("파일 목록을 불러오지 못했습니다", "Couldn't load the file list"),
@@ -4101,6 +4108,7 @@ catalog! {
         IPYNB_INVALID => ("노트북을 읽을 수 없습니다(nbformat 4 JSON만 지원)", "Couldn't read the notebook (only nbformat 4 JSON is supported)"),
         IPYNB_EMPTY => ("셀이 없습니다", "No cells"),
         IPYNB_OUTPUT_OMITTED => ("{mime} 출력 생략", "{mime} output omitted"),
+        MARKDOWN_INLINE_TRUNCATED => ("+{kib} KiB 더 있음 (전체 블록을 보려면 파일 미리보기에서 여세요)", "+{kib} KiB more (open full file preview to scroll all blocks)"),
     }
     permissions {
         LOCATION_SKIP_SUMMARY => ("개발 실행에서는 설치 위치 점검을 건너뜁니다.", "Location check skipped for dev runs."),

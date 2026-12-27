@@ -2630,21 +2630,11 @@ impl Panel {
 }
 
 fn file_truncated_label(omitted: usize) -> String {
-    match crate::i18n::language() {
-        crate::i18n::Language::Ko => {
-            if omitted > 1 {
-                format!("이 파일에 +{omitted}개 이상 일치 항목 생략")
-            } else {
-                "이 파일에 추가 일치 항목 더 있음".to_owned()
-            }
-        }
-        crate::i18n::Language::En => {
-            if omitted > 1 {
-                format!("+{omitted} more matches in this file")
-            } else {
-                "More matches in this file".to_owned()
-            }
-        }
+    if omitted > 1 {
+        let count = omitted.to_string();
+        text::SEARCH_FILE_MORE_MATCHES.format(&[("count", &count)])
+    } else {
+        text::SEARCH_FILE_MORE_MATCHES_SINGLE.get().to_owned()
     }
 }
 

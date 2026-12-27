@@ -299,15 +299,13 @@ pub fn markdown(id: impl Into<ElementId>, source: impl Into<SharedString>, cx: &
         .text_color(pal.foreground)
         .child(TextView::markdown(id, bounded).on_link_click(open_markdown_link))
         .when_some(omitted_bytes, |view, omitted| {
+            let kib = omitted.div_ceil(1024).to_string();
             view.child(
                 div()
                     .pt_2()
                     .text_size(crate::ui::TEXT_XS)
                     .text_color(pal.muted_foreground)
-                    .child(format!(
-                        "+{} KiB more (open full file preview to scroll all blocks)",
-                        omitted.div_ceil(1024)
-                    )),
+                    .child(text::MARKDOWN_INLINE_TRUNCATED.format(&[("kib", &kib)])),
             )
         })
         .into_any_element()
