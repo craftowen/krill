@@ -1402,6 +1402,10 @@
     "Historical request.": "이전 요청입니다.",
     "Dispatch failed": "전달 실패",
     "Chat options": "채팅 옵션",
+    "Auto-translate thinking": "생각 과정 자동 번역",
+    "Translate English thinking into Korean": "한국어 설정 시 영문 생각 과정을 실시간으로 한국어 번역합니다.",
+    "Show original": "원문 보기",
+    "Show translation": "번역 보기",
   };
   function detectLanguage() {
     const nav = globalThis.navigator;

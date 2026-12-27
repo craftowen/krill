@@ -97,8 +97,9 @@ M.screens.settings=(root,ctx)=>{
   vocabAdd.addEventListener('submit',ev=>{ev.preventDefault();if(vocabComposing||voiceSaving||!lastCfg||lastSt?.status==='not_installed')return;const w=vocabIn.value.trim();if(!w)return;ctx.act(async()=>{await saveVoice({add_pinned:w});if(!ctx.signal.aborted&&vocabIn.value.trim()===w)vocabIn.value='';});},{signal:ctx.signal});
   function ensureVoice(){const h=voiceHost(),ok=!!h;voiceSec.hidden=!ok;if(ok){if(!voiceLoaded||voiceTargetId!==(h.id??null))loadVoice();}else{voiceGen++;voiceBusy=false;voiceSaving=false;voiceLoaded=false;voiceTargetId=null;lastSt=null;lastCfg=null;voiceReload.disabled=false;clearVoiceBody();}}
 
-  let ensurePush=null;
-  function syncSettings(){const hosts=ctx.getConnections?.()||[];text(deskCount,hosts.length?`${hosts.filter(h=>h.connection?.phase==='ready').length}/${hosts.length}`:'0');deskEmpty.hidden=hosts.length>0;sync(deskCards,hosts.map(hostRow));for(const [id,e] of hostRows)if(!hosts.some(h=>h.id===id)){e.card.remove();hostRows.delete(id);}ensureVoice();ensurePlugins();ensurePush?.();}
+  let ensurePush=null,trChk=null;
+  const curTranslate=()=>typeof state.preferences.translateThinking==='boolean'?state.preferences.translateThinking:typeof state.snapshot?.ui_prefs?.translate_thinking==='boolean'?state.snapshot.ui_prefs.translate_thinking:true;
+  function syncSettings(){const hosts=ctx.getConnections?.()||[];text(deskCount,hosts.length?`${hosts.filter(h=>h.connection?.phase==='ready').length}/${hosts.length}`:'0');deskEmpty.hidden=hosts.length>0;sync(deskCards,hosts.map(hostRow));for(const [id,e] of hostRows)if(!hosts.some(h=>h.id===id)){e.card.remove();hostRows.delete(id);}if(trChk)trChk.checked=curTranslate();ensureVoice();ensurePlugins();ensurePush?.();}
 
   // 3.5) Plugins disclosure card (read-only install/consent, toggle enabled plugins)
   let pluginsOpen=false,pluginsBusy=false,pluginsData=null,pluginsTargetId=null,pluginsGen=0,pluginsAbort=null;
@@ -167,7 +168,14 @@ M.screens.settings=(root,ctx)=>{
   // 4) Preferences section
   list.append(sectionHead('Preferences'));
   const controls=el('div',undefined,'settings-group settings-prefs-card');
-  for(const [key,label,options,fallback] of [['defaultSessionView','Default session view',[['chat','Chat'],['term','Term']],'term'],['appearance','Theme',[['system','System'],['light','Light'],['dark','Dark']],'dark'],['language','Language',[['system','System'],['en','English',true],['ko','한국어',true]],'system'],['uiTextScale','UI text size',[[1,'100%'],[1.25,'125%'],[1.5,'150%']],1]])controls.append(segmented(key,label,options,key==='defaultSessionView'?(!['chat','term'].includes(state.preferences[key])?fallback:state.preferences[key]):(state.preferences[key]??fallback),v=>ctx.savePreferences({[key]:v})));
+  const pushUiPrefs=(lv,tv)=>{const lang=M.uiPrefs?.effLang?M.uiPrefs.effLang(lv):lv==='ko'||lv==='en'?lv:(M.i18n?.language||(/^ko(?:$|[-_])/i.test(String(globalThis.navigator?.language||''))?'ko':'en')),req={action:'ui.prefs_set',language:lang,translate_thinking:tv!==false},send=fn=>{try{Promise.resolve(fn()).then(r=>{if(r&&typeof r==='object')state.uiPrefs=r;}).catch(()=>{});}catch{}},hs=readyHosts();state.uiPrefs={...(state.uiPrefs||{}),language:lang,translate_thinking:req.translate_thinking};if(hs.length)for(const h of hs)send(()=>voiceRpcFor(h,req));else if(state.connection?.phase==='ready'&&!state.cached&&typeof ctx.rpc==='function')send(()=>ctx.rpc(req));};
+  for(const [key,label,options,fallback] of [['defaultSessionView','Default session view',[['chat','Chat'],['term','Term']],'term'],['appearance','Theme',[['system','System'],['light','Light'],['dark','Dark']],'dark'],['language','Language',[['system','System'],['en','English',true],['ko','한국어',true]],'system'],['uiTextScale','UI text size',[[1,'100%'],[1.25,'125%'],[1.5,'150%']],1]])controls.append(segmented(key,label,options,key==='defaultSessionView'?(!['chat','term'].includes(state.preferences[key])?fallback:state.preferences[key]):(state.preferences[key]??fallback),v=>{if(key==='language'){M.i18n?.configure?.(v);pushUiPrefs(v,curTranslate());}ctx.savePreferences({[key]:v});}));
+  const trRow=el('label',undefined,'setting-row'),trCopy=el('span',undefined,'link-copy');
+  trChk=el('input',undefined,'ios-switch');trChk.type='checkbox';trChk.checked=curTranslate();trChk.dataset.prefKey='translateThinking';trChk.dataset.focusKey='preference-translateThinking';trChk.setAttribute('aria-label',t('Auto-translate thinking'));
+  trCopy.append(el('span',t('Auto-translate thinking')),el('small',t('Translate English thinking into Korean'),'muted'));
+  trRow.append(trCopy,trChk);
+  trChk.addEventListener('change',()=>{const next=trChk.checked;ctx.savePreferences({translateThinking:next});pushUiPrefs(state.preferences.language,next);},{signal:ctx.signal});
+  controls.append(trRow);
   list.append(controls);
 
   // 4.5) Notifications & Background Web Push section

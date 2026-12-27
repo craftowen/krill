@@ -1628,6 +1628,7 @@ const tail = entry.items.slice(-40).map((it) => {
 const copy = { ...it };
 delete copy._retainedBytes;
 if (typeof copy.text === "string" && copy.text.length > 12000) copy.text = copy.text.slice(0, 12000);
+if (typeof copy.translated_text === "string" && copy.translated_text.length > 12000) copy.translated_text = copy.translated_text.slice(0, 12000);
 return copy;
 });
 M.localDb.set(sc.hostId, sc.scope, "chat", String(sessionId), {
@@ -1677,6 +1678,18 @@ const dbHit = M.localDb.get(dbScope.hostId, dbScope.scope, "chat", String(sessio
 hydrateEntryFromLocalDb(dbHit);
 }
 entry.pages ||= [];
+const origReasoning = (entry.origReasoning ||= new Set());
+const hasTr = (s) => typeof s === "string" && s.trim().length > 0;
+const reasoningText = (item, key) =>
+!origReasoning.has(key) && hasTr(item?.translated_text)
+? item.translated_text
+: item?.text || "";
+const syncOrigBtn = (btn, orig) => {
+const lbl = t(orig ? "Show translation" : "Show original");
+btn.textContent = lbl;
+btn.setAttribute("aria-label", lbl);
+btn.setAttribute("aria-pressed", String(orig));
+};
 entry.photoVersion ||= 0;
 entry.attachments ||= entry.photo ? [entry.photo] : [];
 entry.mounts = (entry.mounts || 0) + 1;
@@ -4239,6 +4252,7 @@ entry.botChatState.staged_switch = null;
 entry.botChatState.pending_prompt = null;
 entry.botChatState.streaming_text = "";
 entry.botChatState.streaming_reasoning = "";
+entry.botChatState.streaming_reasoning_translated = "";
 entry.botChatState.working = false;
 entry.botChatState.lifecycle = "at_rest";
 }
@@ -4305,6 +4319,7 @@ snap.staged_switch ||
 snap.pending_prompt ||
 snap.streaming_text ||
 snap.streaming_reasoning ||
+snap.streaming_reasoning_translated ||
 typeof snap.working === "boolean" ||
 typeof snap.runtime_fence === "number",
 );
@@ -7393,6 +7408,9 @@ return p.text || (p.fileLabel ? p.fileLabel : p.photo ? t("Photo") : "");
 }
 let streamingCard = null,
 streamingReasonEl = null,
+sReasonHead = null,
+sReasonBtn = null,
+sReasonTxt = null,
 streamingBodyEl = null,
 streamingFixedEl = null,
 streamingTailEl = null,
@@ -7412,14 +7430,26 @@ streamingThrottleTimer = null;
 function hasLiveStreamingPreview() {
 if (!botSession || entry.live) return false;
 const st = entry.botChatState;
-return Boolean(String(st?.streaming_text || "") || String(st?.streaming_reasoning || ""));
+return Boolean(
+String(st?.streaming_text || "") ||
+String(st?.streaming_reasoning || "") ||
+String(st?.streaming_reasoning_translated || ""),
+);
 }
 function syncStreamingPreview(forceRender = false) {
 const st = botSession && !entry.live ? entry.botChatState : null;
 const text = String(st?.streaming_text || "");
 const reasoning = String(st?.streaming_reasoning || "");
-const show = Boolean(text || reasoning);
-const sig = show ? `${reasoning.length}:${reasoning}\0${text.length}:${text}` : "";
+const rTr = String(st?.streaming_reasoning_translated || "");
+const hasRTr = hasTr(rTr);
+if (!reasoning && !hasRTr) origReasoning.delete("__live__");
+const showOrig = origReasoning.has("__live__");
+const shownR = !showOrig && hasRTr ? rTr : reasoning;
+const canToggle = Boolean(hasRTr && reasoning);
+const show = Boolean(text || shownR);
+const sig = show
+? `${canToggle ? (showOrig ? 1 : 2) : 0}:${shownR.length}:${shownR}\0${text.length}:${text}`
+: "";
 if (!show) {
 clearStreamingThrottle();
 streamingRenderedAt = 0;
@@ -7429,7 +7459,7 @@ streamingCard.remove();
 resize?.unobserve(streamingCard);
 observedTail.delete(streamingCard);
 streamingCard = null;
-streamingReasonEl = null;
+streamingReasonEl = sReasonHead = sReasonBtn = sReasonTxt = null;
 streamingBodyEl = null;
 streamingFixedEl = null;
 streamingTailEl = null;
@@ -7464,6 +7494,20 @@ if (!streamingCard) {
 streamingCard = el("article", undefined, "chat-card chat-assistant chat-streaming-preview");
 streamingCard.dataset.chatStreaming = "true";
 streamingReasonEl = el("div", undefined, "chat-streaming-reasoning");
+sReasonHead = el("div", undefined, "chat-reasoning-body-head");
+sReasonBtn = button(
+"",
+() => {
+if (origReasoning.has("__live__")) origReasoning.delete("__live__");
+else origReasoning.add("__live__");
+syncStreamingPreview(true);
+},
+"chat-reasoning-orig-btn",
+);
+sReasonHead.append(sReasonBtn);
+sReasonHead.hidden = true;
+sReasonTxt = el("div", undefined, "chat-streaming-reasoning-text");
+streamingReasonEl.append(sReasonHead, sReasonTxt);
 streamingBodyEl = el("div", undefined, "chat-streaming-body");
 streamingFixedEl = el("div", undefined, "chat-streaming-fixed");
 streamingTailEl = el("div", undefined, "chat-streaming-tail");
@@ -7479,8 +7523,11 @@ syncObservedTail();
 if (sigChanged) {
 streamingSig = sig;
 streamingRenderedAt = now;
-streamingReasonEl.hidden = !reasoning;
-streamingReasonEl.textContent = reasoning || "";
+streamingReasonEl.hidden = !shownR;
+sReasonTxt.textContent = shownR || "";
+sReasonHead.hidden = !canToggle;
+if (canToggle) syncOrigBtn(sReasonBtn, showOrig);
+else sReasonBtn.textContent = "";
 streamingBodyEl.hidden = !text;
 if (text) {
 const streamRichOpts = { ...richOptsFor("stream"), streaming: true };
@@ -8342,7 +8389,7 @@ run.activeDetail = trimmed;
 node = noteNode;
 } else if (item.kind === "reasoning") {
 run.thoughts++;
-const thoughtLine = firstNonEmptyLine(item.text);
+const thoughtLine = firstNonEmptyLine(reasoningText(item, key));
 if (!run.count)
 run.thoughtDetail = thoughtLine || run.thoughtDetail;
 run.activeDetail = thoughtLine || t("Reasoning");
@@ -8483,6 +8530,8 @@ dKey.startsWith("botnote:") ||
 cards.has(dKey.slice(10).replace(/:\d+$/, "")));
 if (!keep) entry.disclosures.delete(dKey);
 }
+for (const rKey of origReasoning)
+if (rKey !== "__live__" && !cards.has(rKey)) origReasoning.delete(rKey);
 }
 if (incremental) {
 for (const node of nodes) {
@@ -8708,15 +8757,17 @@ renderRichText(el, assistantDisplayText(item), richOpts),
 messageMeta(item),
 );
 } else if (kind === "reasoning") {
-const details = el("details", undefined, "chat-reasoning"),
+const translated = hasTr(item.translated_text),
+fallbackHead = t(item.status === "completed" ? "Thought" : "Reasoning"),
+headText = () =>
+translated
+? firstNonEmptyLine(reasoningText(item, key)) || fallbackHead
+: fallbackHead,
+details = el("details", undefined, "chat-reasoning"),
 summary = el("summary", undefined, "chat-reasoning-summary"),
 iconWrap = el("span", undefined, "chat-reasoning-icon"),
 brain = svgIcon("brain"),
-headline = el(
-"span",
-t(item.status === "completed" ? "Thought" : "Reasoning"),
-"chat-reasoning-headline",
-),
+headline = el("span", headText(), "chat-reasoning-headline"),
 caretWrap = el("span", undefined, "chat-reasoning-caret"),
 caret = svgIcon("chevronRight");
 iconWrap.setAttribute("aria-hidden", "true");
@@ -8728,7 +8779,30 @@ rememberDetails(details, key);
 details.append(summary);
 lazyDetails(details, () => {
 const body = el("div", undefined, "chat-reasoning-body");
+if (translated) {
+const headBar = el("div", undefined, "chat-reasoning-body-head"),
+content = el("div", undefined, "chat-reasoning-text"),
+origBtn = button(
+"",
+() => {
+if (origReasoning.has(key)) origReasoning.delete(key);
+else origReasoning.add(key);
+syncR();
+for (const g of toolRuns.values()) if (g.memberKeys?.has(key)) { renderItems(); break; }
+},
+"chat-reasoning-orig-btn",
+),
+syncR = () => {
+headline.textContent = headText();
+syncOrigBtn(origBtn, origReasoning.has(key));
+content.replaceChildren(renderRichText(el, reasoningText(item, key), richOpts));
+};
+headBar.append(origBtn);
+body.append(headBar, content);
+syncR();
+} else {
 body.append(renderRichText(el, item.text, richOpts));
+}
 details.append(body);
 });
 card.append(details);
@@ -9431,6 +9505,7 @@ entry.composerStatus = null; entry.composerStatusAt = 0; entry.composerProbes = 
 entry.items = [];
 entry.retainedBytes = 0;
 if (clearSessionState) entry.disclosures?.clear();
+if (clearSessionState) entry.origReasoning?.clear();
 if (clearSessionState) entry.unreadFromId = null;
 entry.streamingUnread = false;
 entry.dismissedErr = "";
@@ -9553,6 +9628,7 @@ if (
 (b.id !== undefined && a.id !== b.id) ||
 a.kind !== b.kind ||
 a.text !== b.text ||
+(a.translated_text || "") !== (b.translated_text || "") ||
 a.at !== b.at ||
 a.title !== b.title ||
 a.tool_name !== b.tool_name ||
@@ -9745,8 +9821,17 @@ next.some((item, i) => !sameItem(entry.items[i], item));
 if (reconciled) entry.items = next;
 }
 } else if (!sameTail) {
-const seen = new Set(entry.items.map((item) => item.id));
-entry.items.push(...incoming.filter((item) => !seen.has(item.id)));
+const byId = new Map(entry.items.map((item, i) => [item.id, i]));
+for (const item of incoming) {
+const at = byId.get(item.id);
+if (at === undefined) {
+byId.set(item.id, entry.items.length);
+entry.items.push(item);
+} else if (!sameItem(entry.items[at], item)) {
+entry.items[at] = item;
+reconciled = true;
+}
+}
 }
 rememberPage(effectiveStart, res.next_offset);
 }
@@ -9778,6 +9863,7 @@ const hasInlineBotState = Boolean(
 botSession &&
 ("streaming_text" in res ||
 "streaming_reasoning" in res ||
+"streaming_reasoning_translated" in res ||
 "pending_prompt" in res ||
 typeof res.working === "boolean" ||
 typeof res.lifecycle === "string" ||
@@ -9797,6 +9883,8 @@ if (hasInlineBotState) {
 const merged = { ...(entry.botChatState || {}) };
 if ("streaming_text" in res) merged.streaming_text = res.streaming_text || "";
 if ("streaming_reasoning" in res) merged.streaming_reasoning = res.streaming_reasoning || "";
+if ("streaming_reasoning_translated" in res) merged.streaming_reasoning_translated = res.streaming_reasoning_translated || "";
+else if ("streaming_reasoning" in res && !merged.streaming_reasoning) merged.streaming_reasoning_translated = "";
 if ("pending_prompt" in res) merged.pending_prompt = res.pending_prompt || null;
 if (typeof res.working === "boolean") merged.working = res.working;
 if (typeof res.lifecycle === "string" && res.lifecycle) merged.lifecycle = res.lifecycle;
@@ -9807,11 +9895,13 @@ if ("staged_switch" in res) merged.staged_switch = res.staged_switch || null;
 if (committedAssistant && merged.working === false) {
 merged.streaming_text = "";
 merged.streaming_reasoning = "";
+merged.streaming_reasoning_translated = "";
 }
 applyBotChatState(merged);
 } else if (botSession && committedAssistant && entry.botChatState && (res.session_state === "Done" || entry.botChatState.working === false)) {
 entry.botChatState.streaming_text = "";
 entry.botChatState.streaming_reasoning = "";
+entry.botChatState.streaming_reasoning_translated = "";
 }
 if (
 reconciled ||

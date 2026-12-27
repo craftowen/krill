@@ -8600,5 +8600,134 @@ async function v0528PipitoGuardAndUnifiedPillRegressions(){
  }
 
  console.log('PASS v0.5.28 Bot Item #58 mobile screens regressions: Pipito mic-hide guard (voice_available, reactive flips, active rec, multi-host, legacy voice.status TTL/reconnect/visibility, runtime auto-hide) + bots.js single unified first-chat pill');
+
+ // v0.5.29 Bot Item #59: Korean thinking i18n, Mobile Settings "Auto-translate thinking" switch + ui.prefs_set RPC sync + app.js M.uiPrefs snapshot sync + embedded gzip budget guard
+ {
+  // 1. i18n.js Korean translations for all 4 v0.5.29 keys
+  const i18nSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/i18n.js'),'utf8');
+  const koBox=vm.createContext({navigator:{language:'ko-KR'}});
+  vm.runInContext(i18nSrc,koBox);
+  const K=koBox.KrillMobile.i18n;
+  assert.equal(K.t('Auto-translate thinking'),'생각 과정 자동 번역');
+  assert.equal(K.t('Translate English thinking into Korean'),'한국어 설정 시 영문 생각 과정을 실시간으로 한국어 번역합니다.');
+  assert.equal(K.t('Show original'),'원문 보기');
+  assert.equal(K.t('Show translation'),'번역 보기');
+
+  // 2. Mobile Settings "Auto-translate thinking" switch + Language change syncs ui.prefs_set cleanly (and degrades silently on older daemon)
+  const rpcLog=[];
+  let rejectPrefs=false;
+  const sf=fixture('settings',{
+   t:(s,...v)=>K.t(s,...v),
+   state:{connection:{phase:'ready'},preferences:{language:'ko'}},
+   rpc:async req=>{
+    rpcLog.push(req);
+    if(req.action==='ui.prefs_set'&&rejectPrefs)throw new Error('unsupported action');
+    return {language:req.language||'ko',translate_thinking:req.translate_thinking!==false};
+   },
+  });
+  const trChk=sf.all().find(n=>n.tagName==='INPUT'&&n.dataset?.prefKey==='translateThinking');
+  assert(trChk,'Auto-translate thinking switch renders in Settings Preferences');
+  assert.equal(trChk.checked,true,'Auto-translate thinking defaults to enabled');
+  assert.equal(trChk.getAttribute('aria-label'),'생각 과정 자동 번역');
+  assert(sf.root.textContent.includes('한국어 설정 시 영문 생각 과정을 실시간으로 한국어 번역합니다.'),'Korean description rendered');
+
+  // Toggle OFF -> updates preference and invokes ui.prefs_set
+  trChk.checked=false;
+  emit(trChk,'change');
+  await sf.flush();
+  assert.equal(sf.state.preferences.translateThinking,false,'toggling OFF saves translateThinking=false');
+  assert.deepEqual({...rpcLog.at(-1)},{action:'ui.prefs_set',language:'ko',translate_thinking:false},'toggling OFF sends ui.prefs_set with translate_thinking:false');
+
+  // Toggle ON -> updates preference and invokes ui.prefs_set
+  trChk.checked=true;
+  emit(trChk,'change');
+  await sf.flush();
+  assert.equal(sf.state.preferences.translateThinking,true,'toggling ON saves translateThinking=true');
+  assert.deepEqual({...rpcLog.at(-1)},{action:'ui.prefs_set',language:'ko',translate_thinking:true},'toggling ON sends ui.prefs_set with translate_thinking:true');
+
+  // Changing Language to English syncs ui.prefs_set with language:'en'
+  const langGroup=sf.all().find(n=>n.getAttribute('role')==='group'&&n.getAttribute('aria-label')==='언어');
+  const enBtn=langGroup.children.find(n=>n.getAttribute('aria-label')==='English');
+  await enBtn.action();
+  await sf.flush();
+  assert.equal(sf.state.preferences.language,'en');
+  assert.deepEqual({...rpcLog.at(-1)},{action:'ui.prefs_set',language:'en',translate_thinking:true},'changing Language sends ui.prefs_set with effective language');
+
+  // Reactive update from desktop snapshot reflects on switch
+  sf.state.preferences.translateThinking=false;
+  sf.view.update();
+  assert.equal(trChk.checked,false,'view.update() syncs switch to state.preferences.translateThinking');
+
+  // Older daemon rejecting ui.prefs_set degrades silently without error toasts
+  rejectPrefs=true;
+  trChk.checked=true;
+  emit(trChk,'change');
+  await sf.flush();
+  assert.equal(sf.state.preferences.translateThinking,true,'local preference still saved when daemon rejects ui.prefs_set');
+  assert.equal(sf.errors.length,0,'rejected ui.prefs_set never triggers error toast');
+  sf.abort.abort();
+
+  // 3. app.js M.uiPrefs snapshot sync: updates local translateThinking from snapshot.ui_prefs, syncs once on initial ready connection when daemon language is empty, silent on legacy daemon / cached snapshot
+  const appSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/app.js'),'utf8');
+  const appLines=appSrc.split('\n');
+  const uiPrefsSlice=appLines.slice(appLines.findIndex(l=>l.includes('const uiPrefsSynced=')),appLines.findIndex(l=>l.includes('M.uiPrefs='))+1).join('\n');
+  const ls=new Map();
+  const upBox=vm.createContext({
+   M:{i18n:{language:'ko'}},
+   state:{preferences:{language:'system'},uiPrefs:null},
+   localStorage:{getItem:k=>ls.get(k)||null,setItem:(k,v)=>ls.set(k,v)},
+   navigator:{language:'ko-KR'},
+   Set,WeakSet,Promise,JSON,String,
+  });
+  upBox.globalThis=upBox;
+  vm.runInContext(uiPrefsSlice,upBox);
+  const upRpc=[];
+  const rpcFn=async req=>{upRpc.push(req);return {language:req.language,translate_thinking:req.translate_thinking};};
+
+  // Legacy daemon omitting ui_prefs -> no-op
+  upBox.M.uiPrefs.syncSnapshot('h1',{sessions:[]},{ready:true,cached:false,connGen:1,rpc:rpcFn});
+  assert.equal(upRpc.length,0,'legacy snapshot omitting ui_prefs sends no ui.prefs_set');
+  assert.equal(upBox.state.uiPrefs,null);
+
+  // Cached offline snapshot -> ignored
+  upBox.M.uiPrefs.syncSnapshot('h1',{ui_prefs:{language:'',translate_thinking:false}},{ready:false,cached:true,connGen:1,rpc:rpcFn});
+  assert.equal(upRpc.length,0,'cached snapshot does not sync ui_prefs');
+  assert.equal(upBox.state.preferences.translateThinking,undefined);
+
+  // Live snapshot with empty daemon language -> syncs effective lang ('ko') + translate_thinking ONCE per connGen
+  const snapInit={ui_prefs:{language:'',translate_thinking:true}};
+  upBox.M.uiPrefs.syncSnapshot('h1',snapInit,{ready:true,cached:false,connGen:1,rpc:rpcFn});
+  upBox.M.uiPrefs.syncSnapshot('h1',{ui_prefs:{language:'',translate_thinking:true}},{ready:true,cached:false,connGen:1,rpc:rpcFn});
+  assert.equal(upRpc.length,1,'initial ready connection with empty daemon language syncs ui.prefs_set exactly once');
+  assert.deepEqual({...upRpc[0]},{action:'ui.prefs_set',language:'ko',translate_thinking:true});
+  assert.equal(upBox.state.preferences.translateThinking,true);
+
+  // Live snapshot with desktop-set language:'ko' and translate_thinking:false -> updates local cache + localStorage, no redundant RPC
+  upBox.M.uiPrefs.syncSnapshot('h1',{ui_prefs:{language:'ko',translate_thinking:false}},{ready:true,cached:false,connGen:1,rpc:rpcFn});
+  assert.equal(upRpc.length,1,'non-empty daemon ui_prefs.language sends no redundant ui.prefs_set');
+  assert.equal(upBox.state.preferences.translateThinking,false,'snapshot.ui_prefs.translate_thinking updates local preference');
+  assert.equal(JSON.parse(ls.get('krill-mobile-ui-v1')).translateThinking,false,'updated translateThinking persisted to localStorage');
+
+  // Reconnect (connGen=2) with restarted daemon (empty language) syncs again with current translateThinking=false
+  upBox.M.uiPrefs.syncSnapshot('h1',{ui_prefs:{language:'',translate_thinking:false}},{ready:true,cached:false,connGen:2,rpc:rpcFn});
+  assert.equal(upRpc.length,2,'reconnect with empty daemon language re-syncs');
+  assert.deepEqual({...upRpc[1]},{action:'ui.prefs_set',language:'ko',translate_thinking:false});
+
+  // 4. Embedded mobile gzip total strictly <= 479,232 bytes (468 KiB budget)
+  const assetRoot=path.join(__dirname,'../src/mobile/assets'),zlib=require('node:zlib');
+  const indexHtml=fs.readFileSync(path.join(assetRoot,'index.html'),'utf8');
+  const inv=indexHtml.split('<meta name="krill-update" content="1 ')[1].split('"')[0].split(' ');
+  const extra=['index.html','sw.js'];
+  const allAssets=[...new Set([...inv,...extra])];
+  let totalGz=0;
+  for(const rel of allAssets){
+   const gz=fs.readFileSync(path.join(assetRoot,rel+'.gz'));
+   assert.deepEqual(zlib.gunzipSync(gz),fs.readFileSync(path.join(assetRoot,rel)),`${rel}.gz matches plain asset`);
+   totalGz+=gz.length;
+  }
+  assert(totalGz<=479232,`embedded gzip total ${totalGz} must be <= 479232 bytes`);
+
+  console.log(`PASS v0.5.29 Bot Item #59 mobile screens regressions: ko i18n, Settings Auto-translate thinking switch + ui.prefs_set sync + legacy silent fallback, M.uiPrefs snapshot sync, embedded gzip ${totalGz}/479232 bytes`);
+ }
 }
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};

@@ -12397,6 +12397,306 @@ async function unboundEmptyAndVisibilityTransitions() {
 
         console.log("PASS v0.5.28 Bot Item #58 mobile chat regressions: single unified pill, Chat options drill-down (Agent/Model/Effort + Back + ko i18n), staged pill state, direct Model sheet for non-bot");
       }
+
+      // v0.5.29 Bot Item #59: Korean thinking translation rendering, "원문 보기 / 번역 보기" toggle, WorkRun thought preview, and live streaming_reasoning_translated
+      {
+        // (1) Standalone reasoning item with translated_text: Korean headline + body by default, toggle 원문 보기 <-> 번역 보기, plus late translated_text reconciliation
+        let pollItems = [
+          {
+            id: "tr-1",
+            kind: "reasoning",
+            status: "completed",
+            text: "Checking build configuration\nInspecting Cargo.toml and workspace members.",
+            translated_text: "빌드 설정을 확인하는 중\nCargo.toml과 워크스페이스 구성을 점검합니다.",
+          },
+          { id: "tr-a1", kind: "assistant", text: "설정을 확인했습니다." },
+          {
+            id: "tr-late",
+            kind: "reasoning",
+            status: "completed",
+            text: "Analyzing test failures\nChecking assertion line 42.",
+          },
+        ];
+        const fxTr = fixture({
+          lang: "ko",
+          handler: async (req) => {
+            if (req.action === "chat_poll") {
+              return {
+                generation: "g-tr",
+                agent: "claude",
+                bound: true,
+                page_start: 0,
+                next_offset: pollItems.length,
+                items: pollItems,
+              };
+            }
+            return {};
+          },
+        });
+        await flush();
+
+        const feed = fxTr.find("chat-feed");
+        const reasonCards = feed.children.filter((c) => c.className === "chat-card chat-reasoning");
+        assert.equal(reasonCards.length, 2, "two standalone reasoning cards separated by assistant reply");
+
+        // Card 1: translated_text present -> Korean headline by default, lazy body closed
+        const d1 = reasonCards[0].children[0];
+        assert.equal(d1.className, "chat-reasoning");
+        assert.equal(d1.children.length, 1, "closed reasoning remains lazy");
+        const h1 = d1.descendants().find((n) => n.className === "chat-reasoning-headline");
+        assert.equal(h1.textContent, "빌드 설정을 확인하는 중", "summary headline shows Korean translated first line by default");
+
+        // Expand card 1 -> Korean body + "원문 보기" button
+        d1.open = true;
+        d1.dispatchEvent(new Event("toggle"));
+        const body1 = d1.descendants().find((n) => n.className === "chat-reasoning-body");
+        assert(body1, "expanded reasoning renders body");
+        assert(body1.textContent.includes("Cargo.toml과 워크스페이스 구성을 점검합니다."), "expanded body displays Korean translation by default");
+        const origBtn1 = body1.descendants().find((n) => n.className === "chat-reasoning-orig-btn");
+        assert(origBtn1, "reasoning with translated_text renders chat-reasoning-orig-btn");
+        assert.equal(origBtn1.textContent, "원문 보기", "button starts as 원문 보기");
+        assert.equal(origBtn1.attrs["aria-pressed"], "false");
+
+        // Click "원문 보기" -> original English headline & body, label becomes "번역 보기"
+        origBtn1.click();
+        assert.equal(h1.textContent, "Checking build configuration", "toggling to original updates summary headline in-place");
+        assert(body1.textContent.includes("Inspecting Cargo.toml and workspace members."), "toggling to original updates body text in-place");
+        assert(!body1.textContent.includes("워크스페이스 구성을 점검"), "translated text replaced when showing original");
+        assert.equal(origBtn1.textContent, "번역 보기", "button label switches to 번역 보기");
+        assert.equal(origBtn1.attrs["aria-pressed"], "true");
+
+        // Click "번역 보기" -> restores Korean headline & body, label returns to "원문 보기"
+        origBtn1.click();
+        assert.equal(h1.textContent, "빌드 설정을 확인하는 중", "clicking 번역 보기 restores Korean headline");
+        assert(body1.textContent.includes("Cargo.toml과 워크스페이스 구성을 점검합니다."), "clicking 번역 보기 restores Korean body");
+        assert.equal(origBtn1.textContent, "원문 보기", "button label returns to 원문 보기");
+        assert.equal(origBtn1.attrs["aria-pressed"], "false");
+
+        // Card 2: initially untranslated -> fallback headline "생각", no orig button; late poll with translated_text upgrades in-place preserving open state
+        const d2 = reasonCards[1].children[0];
+        assert.equal(d2.descendants().find((n) => n.className === "chat-reasoning-headline").textContent, "생각");
+        d2.open = true;
+        d2.dispatchEvent(new Event("toggle"));
+        assert(!d2.descendants().some((n) => n.className === "chat-reasoning-orig-btn"), "untranslated reasoning omits orig toggle button");
+        assert(d2.textContent.includes("Checking assertion line 42."));
+
+        pollItems = [
+          pollItems[0],
+          pollItems[1],
+          {
+            ...pollItems[2],
+            translated_text: "테스트 실패 원인 분석 중\n42번 줄 단언문을 확인합니다.",
+          },
+        ];
+        await fxTr.poll({
+          generation: "g-tr",
+          agent: "claude",
+          bound: true,
+          page_start: 0,
+          next_offset: pollItems.length,
+          items: pollItems,
+        });
+        const d2Up = reasonCards[1].children[0];
+        assert.equal(d2Up.open, true, "reconciled translated reasoning preserves expanded state");
+        assert.equal(d2Up.descendants().find((n) => n.className === "chat-reasoning-headline").textContent, "테스트 실패 원인 분석 중");
+        assert(d2Up.textContent.includes("42번 줄 단언문을 확인합니다."), "late translated_text updates expanded body");
+        assert.equal(d2Up.descendants().find((n) => n.className === "chat-reasoning-orig-btn")?.textContent, "원문 보기");
+        fxTr.dispose();
+
+        // (2) WorkRun collapsed thought preview uses translated_text and updates when user toggles original
+        const fxRun = fixture({ lang: "ko" });
+        await flush();
+        await fxRun.poll({
+          generation: "g-run",
+          bound: true,
+          page_start: 0,
+          next_offset: 2,
+          items: [
+            {
+              id: "wr1",
+              kind: "reasoning",
+              text: "First hypothesis check\nDetails 1",
+              translated_text: "첫 번째 가설 점검\n세부 내용 1",
+            },
+            {
+              id: "wr2",
+              kind: "reasoning",
+              text: "Second boundary check\nDetails 2",
+              translated_text: "두 번째 경계 조건 확인\n세부 내용 2",
+            },
+          ],
+        });
+        const runEl = fxRun.find("chat-tool-run");
+        assert(runEl, "contiguous translated reasoning items coalesce into a WorkRun");
+        assert.equal(runEl.open, false);
+        assert.equal(
+          runEl.children[0].textContent,
+          "생각 2회 · 두 번째 경계 조건 확인",
+          "collapsed WorkRun thought summary uses translated_text",
+        );
+        // Toggle 2nd reasoning inside WorkRun to original -> WorkRun summary updates to English, then back to Korean
+        runEl.open = true;
+        runEl.dispatchEvent(new Event("toggle"));
+        const innerCards = runEl.children[1].children.filter((c) => c.className === "chat-card chat-reasoning");
+        assert.equal(innerCards.length, 2);
+        const innerD2 = innerCards[1].children[0];
+        innerD2.open = true;
+        innerD2.dispatchEvent(new Event("toggle"));
+        const innerBtn2 = innerD2.descendants().find((n) => n.className === "chat-reasoning-orig-btn");
+        assert.equal(innerBtn2?.textContent, "원문 보기");
+        innerBtn2.click();
+        assert.equal(
+          runEl.children[0].textContent,
+          "생각 2회 · Second boundary check",
+          "WorkRun summary updates to original when inner thought toggled to original",
+        );
+        innerBtn2.click();
+        assert.equal(
+          runEl.children[0].textContent,
+          "생각 2회 · 두 번째 경계 조건 확인",
+          "WorkRun summary restores Korean when toggled back to translation",
+        );
+        fxRun.dispose();
+
+        // (3) Live streaming_reasoning with streaming_reasoning_translated: Korean by default, toggles 원문 보기 <-> 번역 보기, preserves across inline push updates, resets after turn ends
+        let liveState = {
+          bot_id: "b-think",
+          session_id: 7,
+          engine_mode: "structured",
+          lifecycle: "live",
+          active_agent_id: "claude",
+          working: true,
+          streaming_reasoning: "Inspecting daemon translator queue",
+          streaming_reasoning_translated: "데몬 번역기 큐를 점검하는 중",
+          streaming_text: "",
+        };
+        const fxLive = fixture({
+          lang: "ko",
+          botSession: true,
+          botId: "b-think",
+          capabilities: { bots_structured: true, chat_push: true },
+          handler: async (req) => {
+            if (req.action === "bots.chat.state") return structuredClone(liveState);
+            if (req.action === "chat_poll") {
+              return {
+                generation: "g-live-tr",
+                agent: "claude",
+                bound: true,
+                page_start: 0,
+                next_offset: 1,
+                items: [{ id: "u1", kind: "user", text: "상태 확인해줘" }],
+              };
+            }
+            return {};
+          },
+        });
+        await flush();
+
+        const preview = fxLive.find("chat-card chat-assistant chat-streaming-preview");
+        assert(preview, "live streaming preview card renders");
+        const liveReason = preview.descendants().find((n) => n.className === "chat-streaming-reasoning");
+        const liveText = preview.descendants().find((n) => n.className === "chat-streaming-reasoning-text");
+        const liveBtn = preview.descendants().find((n) => n.className === "chat-reasoning-orig-btn");
+        assert(liveReason && !liveReason.hidden, "streaming reasoning block visible");
+        assert.equal(liveText.textContent, "데몬 번역기 큐를 점검하는 중", "live streaming reasoning shows Korean translation by default");
+        assert(liveBtn && !liveBtn.parentElement.hidden, "live streaming reasoning shows toggle button when translated");
+        assert.equal(liveBtn.textContent, "원문 보기");
+        assert.equal(liveBtn.attrs["aria-pressed"], "false");
+
+        // Toggle live streaming reasoning to original English
+        liveBtn.click();
+        assert.equal(liveText.textContent, "Inspecting daemon translator queue", "live streaming reasoning switches to original English");
+        assert.equal(liveBtn.textContent, "번역 보기");
+        assert.equal(liveBtn.attrs["aria-pressed"], "true");
+
+        // Inline chat_poll push updates streaming_reasoning + streaming_reasoning_translated while preserving user's original toggle
+        const flushStreamThrottle = () => {
+          for (const [k, fn] of [...fxLive.timers]) {
+            if (fn.ms <= 60) {
+              fxLive.timers.delete(k);
+              fn();
+            }
+          }
+        };
+        await fxLive.poll({
+          generation: "g-live-tr",
+          agent: "claude",
+          bound: true,
+          page_start: 1,
+          next_offset: 1,
+          items: [],
+          working: true,
+          streaming_reasoning: "Inspecting daemon translator queue\nChecking paragraph flush",
+          streaming_reasoning_translated: "데몬 번역기 큐를 점검하는 중\n문단 플러시 로직 확인",
+        });
+        flushStreamThrottle();
+        assert.equal(
+          liveText.textContent,
+          "Inspecting daemon translator queue\nChecking paragraph flush",
+          "inline push preserves user's 원문 보기 selection during active stream",
+        );
+
+        // Toggle back to Korean translation -> shows updated translated paragraphs
+        liveBtn.click();
+        assert.equal(
+          liveText.textContent,
+          "데몬 번역기 큐를 점검하는 중\n문단 플러시 로직 확인",
+          "toggling back to 번역 보기 renders updated Korean streaming translation",
+        );
+        assert.equal(liveBtn.textContent, "원문 보기");
+
+        // End streaming turn -> streaming_reasoning_translated cleared and __live__ toggle resets
+        liveBtn.click();
+        assert.equal(liveBtn.attrs["aria-pressed"], "true");
+        await fxLive.poll({
+          generation: "g-live-tr",
+          agent: "claude",
+          bound: true,
+          page_start: 1,
+          next_offset: 2,
+          items: [{ id: "a-done", kind: "assistant", text: "확인 완료했습니다." }],
+          working: false,
+        });
+        assert(!fxLive.find("chat-card chat-assistant chat-streaming-preview"), "streaming preview clears on committed assistant");
+
+        // Next streaming turn starts in Korean by default (toggle reset)
+        await fxLive.poll({
+          generation: "g-live-tr",
+          agent: "claude",
+          bound: true,
+          page_start: 2,
+          next_offset: 2,
+          items: [],
+          working: true,
+          streaming_reasoning: "Second turn analysis",
+          streaming_reasoning_translated: "두 번째 턴 분석 중",
+        });
+        flushStreamThrottle();
+        assert.equal(
+          fxLive.find("chat-streaming-reasoning-text")?.textContent,
+          "두 번째 턴 분석 중",
+          "next turn live streaming starts in Korean by default after reset",
+        );
+
+        // Untranslated live streaming hides toggle button and displays raw streaming_reasoning
+        await fxLive.poll({
+          generation: "g-live-tr",
+          agent: "claude",
+          bound: true,
+          page_start: 2,
+          next_offset: 2,
+          items: [],
+          working: true,
+          streaming_reasoning: "Raw untranslated thought",
+          streaming_reasoning_translated: "",
+        });
+        flushStreamThrottle();
+        assert.equal(fxLive.find("chat-streaming-reasoning-text")?.textContent, "Raw untranslated thought");
+        assert.equal(fxLive.find("chat-reasoning-orig-btn")?.parentElement?.hidden, true, "toggle hidden when streaming_reasoning_translated is empty");
+        fxLive.dispose();
+
+        console.log("PASS v0.5.29 Bot Item #59 mobile chat regressions: translated reasoning headline+body, 원문 보기/번역 보기 toggle, late reconcile, WorkRun translated summary, live streaming_reasoning_translated toggle+merge+reset");
+      }
     }
   }
 }

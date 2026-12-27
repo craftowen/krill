@@ -443,6 +443,10 @@ html.keyboard-open #mobile-app .chat-composer-box>.chat-input{max-height:min(96p
 .chat-reasoning[open]>summary .chat-reasoning-caret{transform:rotate(90deg)}
 .chat-reasoning-headline{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .chat-reasoning-body{padding-left:22px;max-height:240px;overflow-y:auto;overscroll-behavior:contain;font-size:var(--font-meta);color:var(--muted-foreground);opacity:.82}
+.chat-reasoning-body-head{display:flex;justify-content:flex-end;margin-bottom:4px}
+.chat-reasoning-body-head[hidden]{display:none}
+#mobile-app .chat-reasoning-orig-btn{min-height:28px;min-width:0;padding:3px 10px;border:1px solid var(--border);border-radius:var(--radius-pill);background:var(--surface-raised);color:var(--muted-foreground);font-size:calc(11px * var(--ui-scale,1));font-weight:500;line-height:1.3;white-space:nowrap;cursor:pointer}
+#mobile-app .chat-reasoning-orig-btn[aria-pressed=true]{color:var(--foreground);border-color:color-mix(in srgb,var(--accent) 45%,var(--border))}
 .chat-h{margin:0;font-size:var(--font-body);font-weight:600;line-height:1.5}
 .chat-md>h2.chat-h{font-size:var(--font-title)}
 .chat-md>h3.chat-h{font-size:calc(16px * var(--ui-scale,1))}
@@ -1254,7 +1258,7 @@ input.ios-switch[type=checkbox]:disabled{opacity:.45;cursor:default}
 .settings-prefs-card .segmented{display:flex;gap:2px;padding:3px;border:0;border-radius:10px;background:var(--seg-track)}
 .settings-prefs-card .segment{flex:1 1 0;min-height:var(--touch-target);padding:6px 4px;border-radius:8px;font-size:var(--font-meta);line-height:1.25;font-weight:500;color:var(--seg-muted)}
 .settings-prefs-card .segment[aria-pressed=true]{background:var(--seg-active);color:var(--foreground);font-weight:600;box-shadow:var(--seg-shadow)}
-.settings-privacy-card>.setting-row{padding:12px 16px;min-height:54px;flex-wrap:nowrap}
+.settings-prefs-card>.setting-row,.settings-privacy-card>.setting-row{padding:12px 16px;min-height:54px;flex-wrap:nowrap}
 .settings-privacy-card>.setting-row>span{flex:1;min-width:0;font-size:calc(15px * var(--ui-scale,1));line-height:1.35}
 .settings-footer-note{margin:8px 4px 2px;font-size:calc(12px * var(--ui-scale,1));line-height:1.5;color:var(--text-muted)}
 .settings-footer-link{display:inline-flex;align-items:center;min-height:var(--touch-target);min-width:var(--touch-target);padding:4px;font-size:calc(13px * var(--ui-scale,1));font-weight:500;color:var(--accent-text);text-decoration:none}
