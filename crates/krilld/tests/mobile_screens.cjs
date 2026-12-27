@@ -532,6 +532,8 @@ async function mobileAuditIdentity(){
   [{agent:'zsh',foreground:'node',title:'Codex task'},'codex']])assert.equal(M.sessionAgent(session),expected,JSON.stringify(session));
  const pi=M.agentIcon('pi',ctx);assert.equal(pi.getAttribute('class'),'agent-icon pi');assert.equal(pi.getAttribute('viewBox'),'0 0 800 800');assert.equal(pi.children.length,2);assert.equal(pi.children[0].getAttribute('fill-rule'),'evenodd');assert.equal(M.agentName('π'),'Pi');
  for(const name of ['omp','oh-my-pi','omp.exe']){const omp=M.agentIcon(name,ctx);assert.equal(omp.getAttribute('class'),'agent-icon omp','a known agent shows its logo, not a letter');}assert.equal(M.agentName('omp'),'Oh My Pi');
+ for(const name of ['aider','opencode2','copilot','amp','cline','continue','crush','devin','droid','dsh','goose','grok','hermes','kilo','kimi','kiro','mistral-vibe','muse','openclaude','qwen','trae','zcode'])assert(!M.agentIcon(name,ctx).className?.includes('custom'),`${name} shows its logo`);
+ assert(M.agentIcon('my-agent',ctx).className.includes('custom'),'an unknown agent keeps the letter tile');
  const ag=fixture('agents');ag.ctx.connections=[{id:'pc',name:'PC',connection:{phase:'ready'},snapshot:{capabilities:{bots:true},sessions:[{id:1,agent:'zsh',foreground:'pi',title:'Renamed task',worktree_key:'w'}]}}];ag.view.update();let row=ag.find('.agent-row-main');assert(row.textContent.includes('Pi'));assert(row.descendants().some(n=>n.getAttribute('class')==='agent-icon pi'));ag.ctx.connections[0].snapshot.sessions[0].foreground='codex';ag.view.update();assert.equal(ag.find('.agent-row-main'),row,'Agents row is keyed and reused across foreground switch');assert(row.textContent.includes('Codex'));assert(!row.descendants().some(n=>n.getAttribute('class')==='agent-icon pi'));ag.abort.abort();f.abort.abort();
  const w=fixture('workspaces'),{a:workspaceSession}=groups(w);workspaceSession.agent='zsh';workspaceSession.foreground='pi';w.state.preferences.workspaceTree['w:g-a']=false;w.view.update();const summary=w.all().find(n=>n.dataset.group==='g-a');assert(summary.textContent.includes('Pi'));assert(summary.descendants().some(n=>n.getAttribute('class')==='agent-icon pi'));w.abort.abort();
  const a=fixture('accounts',{rpc:()=>({accounts:[{id:'a',provider:'Antigravity',label:'Default',active:true,host_default:true,usage:{}},{id:'o',provider:'OpenCode',label:'Default',active:true,host_default:true,usage:{}}]})});await a.flush();for(const id of ['agy','opencode']){const mark=a.all().find(n=>n.getAttribute('class')===`agent-icon ${id}`);assert(mark);assert.equal(mark.children.at(-1).getAttribute('class'),'layer','accounts reuse the session multicolor mark');}a.abort.abort();
@@ -8773,7 +8775,7 @@ async function v0528PipitoGuardAndUnifiedPillRegressions(){
    bf.abort.abort();
   }
 
-  // 5. Embedded mobile gzip total strictly <= 479,232 bytes (468 KiB budget)
+  // 5. Embedded mobile gzip total strictly <= 495,616 bytes (484 KiB budget)
   const assetRoot=path.join(__dirname,'../src/mobile/assets'),zlib=require('node:zlib');
   const indexHtml=fs.readFileSync(path.join(assetRoot,'index.html'),'utf8');
   const inv=indexHtml.split('<meta name="krill-update" content="1 ')[1].split('"')[0].split(' ');
@@ -8785,9 +8787,9 @@ async function v0528PipitoGuardAndUnifiedPillRegressions(){
    assert.deepEqual(zlib.gunzipSync(gz),fs.readFileSync(path.join(assetRoot,rel)),`${rel}.gz matches plain asset`);
    totalGz+=gz.length;
   }
-  assert(totalGz<=479232,`embedded gzip total ${totalGz} must be <= 479232 bytes`);
+  assert(totalGz<=495616,`embedded gzip total ${totalGz} must be <= 495616 bytes`);
 
-  console.log(`PASS v0.5.29 Bot Item #59 mobile screens regressions: ko i18n, Settings Auto-translate thinking switch + ui.prefs_set sync + legacy silent fallback, M.uiPrefs snapshot sync, embedded gzip ${totalGz}/479232 bytes`);
+  console.log(`PASS v0.5.29 Bot Item #59 mobile screens regressions: ko i18n, Settings Auto-translate thinking switch + ui.prefs_set sync + legacy silent fallback, M.uiPrefs snapshot sync, embedded gzip ${totalGz}/495616 bytes`);
  }
 }
 if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};
