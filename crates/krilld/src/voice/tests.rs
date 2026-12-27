@@ -420,7 +420,7 @@ fn bridge_rejects_bad_auth_token() {
         &bridge_path,
         serde_json::json!({
             "version": 1,
-            "pid": 1,
+            "pid": std::process::id(),
             "port": mock.port,
             "token": "wrong-token",
             "started_at_ms": 1,
@@ -1021,7 +1021,7 @@ fn stream_id_and_bridge_token_reject_crlf_header_injection() {
         &bridge_path,
         serde_json::json!({
             "version": 1,
-            "pid": 1,
+            "pid": std::process::id(),
             "port": mock.port,
             "token": "tok\r\nOrigin: https://evil.example",
             "started_at_ms": 1,
@@ -1173,4 +1173,27 @@ fn cached_is_ready_fast_paths_missing_and_dead_pid_tracks_live_transitions_and_n
     );
 
     fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn map_connect_error_maps_refused_and_timeout_to_not_running_only() {
+    let refused = super::bridge::map_connect_error(io::Error::new(
+        io::ErrorKind::ConnectionRefused,
+        "connection refused",
+    ));
+    assert_eq!(refused.kind(), io::ErrorKind::NotConnected);
+    assert_eq!(refused.to_string(), "Pipito is not running");
+
+    let timed_out = super::bridge::map_connect_error(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "connect timed out",
+    ));
+    assert_eq!(timed_out.kind(), io::ErrorKind::NotConnected);
+    assert_eq!(timed_out.to_string(), "Pipito is not running");
+
+    let other = super::bridge::map_connect_error(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "access denied",
+    ));
+    assert_eq!(other.kind(), io::ErrorKind::PermissionDenied);
 }

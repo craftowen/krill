@@ -366,14 +366,7 @@ impl BridgeClient {
             Some(&req_bytes),
             HEALTH_TIMEOUT,
             TRANSCRIBE_TIMEOUT,
-        )
-        .map_err(|err| {
-            if err.kind() == io::ErrorKind::ConnectionRefused {
-                io::Error::new(io::ErrorKind::NotConnected, "Pipito is not running")
-            } else {
-                err
-            }
-        })?;
+        )?;
         decode_transcribe_response(status, &body)
     }
 
@@ -406,14 +399,7 @@ impl BridgeClient {
             Some(&req_bytes),
             HEALTH_TIMEOUT,
             STREAM_START_TIMEOUT,
-        )
-        .map_err(|err| {
-            if err.kind() == io::ErrorKind::ConnectionRefused {
-                io::Error::new(io::ErrorKind::NotConnected, "Pipito is not running")
-            } else {
-                err
-            }
-        })?;
+        )?;
         if status == 404 || status == 405 {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -661,6 +647,17 @@ fn http_binary_stream_request(
     )
 }
 
+pub(crate) fn map_connect_error(err: io::Error) -> io::Error {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut
+    ) {
+        io::Error::new(io::ErrorKind::NotConnected, "Pipito is not running")
+    } else {
+        err
+    }
+}
+
 fn http_raw_request(
     bridge: &BridgeDiscovery,
     method: &str,
@@ -682,7 +679,11 @@ fn http_raw_request(
     };
 
     let addr = SocketAddr::from(([127, 0, 0, 1], bridge.port));
-    let mut stream = TcpStream::connect_timeout(&addr, connect_timeout)?;
+    // Windows loopback retries SYN ~1-2s on a closed port before WSAECONNREFUSED, so an 800ms
+    // connect timeout yields TimedOut instead of ConnectionRefused. Map connect-stage failures
+    // here only, leaving post-connect read/write transcription timeouts untouched.
+    let mut stream =
+        TcpStream::connect_timeout(&addr, connect_timeout).map_err(map_connect_error)?;
     stream.set_read_timeout(Some(read_timeout))?;
     stream.set_write_timeout(Some(read_timeout))?;
 
