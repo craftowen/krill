@@ -229,10 +229,11 @@ pub fn upgrade_with_origins(stream: &mut TcpStream, allowed_origins: &[&str]) ->
         digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, challenge.as_bytes()).as_ref(),
         false,
     );
-    write!(
-        stream,
+    // `write!` on an unbuffered socket sends one segment per format fragment.
+    let response = format!(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nCache-Control: no-store\r\n\r\n"
-    )?;
+    );
+    stream.write_all(response.as_bytes())?;
     Ok(true)
 }
 
@@ -860,9 +861,10 @@ mod tests {
             part2.push(b'\n');
             part2.extend_from_slice(&masked_frame);
             client.write_all(&part2).unwrap();
-            let mut resp = [0u8; 256];
-            let n = client.read(&mut resp).unwrap();
-            String::from_utf8_lossy(&resp[..n]).into_owned()
+            // Read to EOF: closing with unread response bytes would reset the server's connection.
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            response
         });
 
         let (mut server, _) = listener.accept().unwrap();
