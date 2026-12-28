@@ -836,6 +836,7 @@ impl View {
         // ITEM-8: reopening an item brings its "Replying to" mark back.
         self.items.reply_hidden.remove(&uid);
         self.items.item_scroll = gpui::ScrollHandle::new();
+        self.items.links_scroll = gpui::ScrollHandle::new();
         self.items.open_uid = Some(uid);
         self.items.desc_open = false;
         self.items.open_comments.clear();

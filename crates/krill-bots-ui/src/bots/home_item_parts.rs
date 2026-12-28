@@ -28,6 +28,11 @@ use crate::ui;
 /// Events Activity shows before "Show earlier" (Orca reads a page of the newest).
 pub(super) const ACTIVITY_PAGE: usize = 30;
 
+/// Links an item shows without a fold; more sit behind a header that starts closed.
+const LINKS_UNFOLDED: usize = 2;
+/// The open list's height cap: four and a half 28px rows, so a cut row shows there is more.
+const LINKS_MAX_HEIGHT: f32 = 142.;
+
 /// The chat an item is from: the session whose bot made it, else the bot's Home Chat.
 #[derive(Debug, Clone)]
 pub(super) struct ItemChat {
@@ -588,8 +593,9 @@ impl View {
 
     /// Orca's `BotItemLinkChips`: full-width stacked PR/worker cards matching
     /// `owner-orca-reference.png` (PR icon + `PR #N`, no GitHub status reads since 2026-12-07;
-    /// worker state + title + Stop while running; finished workers go last; >2 links expand
-    /// via `+N more`).
+    /// worker state + title + Stop while running; finished workers go last). The header they sit in
+    /// never scrolls, so more than [`LINKS_UNFOLDED`] fold behind a counted header row and the open
+    /// list scrolls inside [`LINKS_MAX_HEIGHT`].
     pub(super) fn render_link_chips(
         &self,
         bot: &BotConfig,
@@ -610,10 +616,6 @@ impl View {
         };
         let mut links: Vec<(usize, &BotItemLink)> = item.links.iter().enumerate().collect();
         links.sort_by_key(|(_, l)| settled(l));
-        let expand_key = format!("links:{}", item.uid);
-        let expanded = self.items.open_changes.contains(&expand_key);
-        let visible_cap = if expanded { links.len() } else { 2 };
-        let hidden_count = links.len().saturating_sub(visible_cap);
         let mut col = div()
             .debug_selector(|| "bot-item-link-chips".into())
             .w_full()
@@ -621,12 +623,60 @@ impl View {
             .flex_col()
             .gap_1()
             .pt_0p5();
-        for (i, link) in links.into_iter().take(visible_cap) {
-            let card = |id: SharedString| {
+        if links.len() > LINKS_UNFOLDED {
+            let key = format!("links:{}", item.uid);
+            let open = self.items.open_changes.contains(&key);
+            let n = links.len().to_string();
+            let working = links
+                .iter()
+                .any(|(_, l)| matches!(l, BotItemLink::Dispatch(_)) && !settled(l));
+            col = col.child(
+                super::home::section_header(
+                    "bot-item-links-toggle",
+                    hm::LINKS_TITLE.get(),
+                    open,
+                    Some(hm::LINKS_COUNT.format(&[("n", &n)])),
+                    p,
+                )
+                .aria_label(SharedString::from(hm::LINKS_LABEL.format(&[("n", &n)])))
+                .when(working && !open, |d| {
+                    d.child(ui::status::status_glyph(
+                        krill_proto::control::AgentState::Working,
+                        false,
+                        ui::status::Size::Sm,
+                        cx,
+                    ))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.items.open_changes.remove(&key) {
+                        this.items.open_changes.insert(key.clone());
+                    }
+                    cx.notify();
+                })),
+            );
+            if !open {
+                return col;
+            }
+        }
+        let mut list = div()
+            .id("bot-item-links-list")
+            .debug_selector(|| "bot-item-links-list".into())
+            .w_full()
+            .max_h(px(LINKS_MAX_HEIGHT))
+            .overflow_y_scroll()
+            .track_scroll(&self.items.links_scroll)
+            .flex()
+            .flex_col()
+            .gap_1();
+        for (row, (i, link)) in links.into_iter().enumerate() {
+            let card = |label: &str, can_open: bool| {
+                let scroll = self.items.links_scroll.clone();
                 div()
-                    .id(id)
+                    .id(SharedString::from(format!("bot-item-link-{i}")))
+                    .debug_selector(move || format!("bot-item-link-{i}"))
                     .w_full()
                     .h(px(28.))
+                    .flex_none()
                     .min_w_0()
                     .flex()
                     .items_center()
@@ -636,8 +686,21 @@ impl View {
                     .bg(p.muted.opacity(0.75))
                     .text_size(ui::TEXT_XS)
                     .text_color(p.foreground)
-                    .cursor_pointer()
-                    .hover(|d| d.bg(p.muted))
+                    .when(can_open, |d| {
+                        d.role(gpui::Role::Button)
+                            .aria_label(SharedString::from(label.to_owned()))
+                            .tab_index(0)
+                            .focus_visible(|d| d.border_1().border_color(p.ring))
+                            .cursor_pointer()
+                            .hover(|d| d.bg(p.muted))
+                    })
+                    // Tab's key-up lands on the row it moved to: bring that row into view.
+                    .on_key_up(move |ev, window, _| {
+                        if ev.keystroke.key == "tab" {
+                            scroll.scroll_to_item(row);
+                            window.refresh();
+                        }
+                    })
             };
             let el = match link {
                 BotItemLink::Dispatch(id) => {
@@ -665,7 +728,7 @@ impl View {
                     };
                     let (open_bot, sid) = (bot.id.clone(), s.map(|s| s.session_id));
                     let (stop_bot, stop_sid) = (bot.id.clone(), sid);
-                    card(format!("bot-item-link-{i}").into())
+                    card(&title, sid.is_some())
                         .when(running, |d| d.pr(px(4.)))
                         .child(
                             div()
@@ -720,7 +783,7 @@ impl View {
                     let tip = repo_of(url)
                         .map_or_else(|| label.clone(), |repo| format!("{label} · {repo}"));
                     let open = url.clone();
-                    card(format!("bot-item-link-{i}").into())
+                    card(&label, true)
                         .child(
                             Icon::new(IconName::GitPullRequest)
                                 .size(px(14.))
@@ -742,7 +805,7 @@ impl View {
                         .trim_start_matches("https://")
                         .trim_start_matches("http://")
                         .to_owned();
-                    card(format!("bot-item-link-{i}").into())
+                    card(&label, true)
                         .child(
                             Icon::new(IconName::Globe)
                                 .size(px(14.))
@@ -762,20 +825,15 @@ impl View {
                     let is_local = self.host.is_local();
                     let base_dir = self.bot_home_folder(bot);
                     let resolved = resolve_bot_item_file_path(&path, is_local, base_dir.as_deref());
-                    card(format!("bot-item-link-{i}").into())
+                    let name = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned();
+                    card(&name, resolved.is_some())
                         .child(
                             Icon::new(IconName::File)
                                 .size(px(14.))
                                 .flex_none()
                                 .text_color(p.muted_foreground),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .child(path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned()),
-                        )
+                        .child(div().flex_1().min_w_0().truncate().child(name))
                         .when_some(resolved, |d, resolved_path| {
                             d.on_click(move |_, _, cx| {
                                 krill_app_core::file_format::reveal_local_path(&resolved_path, cx);
@@ -784,30 +842,9 @@ impl View {
                         .into_any_element()
                 }
             };
-            col = col.child(el);
+            list = list.child(el);
         }
-        if hidden_count > 0 {
-            let toggle_key = expand_key;
-            col = col.child(
-                div()
-                    .id("bot-item-links-more")
-                    .debug_selector(|| "bot-item-links-more".into())
-                    .self_start()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded(ui::RADIUS_XS)
-                    .cursor_pointer()
-                    .text_size(ui::TEXT_XS)
-                    .text_color(p.muted_foreground)
-                    .hover(|d| d.bg(p.muted.opacity(0.6)).text_color(p.foreground))
-                    .child(hm::MORE_LINKS.format(&[("n", &hidden_count.to_string())]))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.items.open_changes.insert(toggle_key.clone());
-                        cx.notify();
-                    })),
-            );
-        }
-        col
+        col.child(list)
     }
 
     /// Stops a worker session from its chip.
@@ -2459,6 +2496,133 @@ mod tests {
         vcx.run_until_parked();
         assert!(vcx.debug_bounds("bot-webhooks-card").is_none());
         assert!(vcx.debug_bounds("bot-webhook-copy-0").is_none());
+    }
+
+    #[gpui::test]
+    fn item_links_fold_by_count_and_keep_each_items_choice(cx: &mut gpui::TestAppContext) {
+        use std::sync::{Arc, Mutex};
+
+        use krill_proto::bots::{BotConfig, BotId, BotRpcRequest, BotRpcResponse};
+
+        let bot_id = BotId::new("bot-links").unwrap();
+        let bot = BotConfig::new(bot_id.clone(), "KrillBot", "agy", 1_700_000_000_000).unwrap();
+        let item = |uid: &str, n: usize| BotItem {
+            uid: uid.to_owned(),
+            number: 1,
+            owner_bot_id: bot_id.clone(),
+            title: "Links".to_owned(),
+            description: None,
+            done_means: None,
+            status: krill_proto::bots::BotItemStatus::Working,
+            close_note: None,
+            links: (0..n)
+                .map(|i| BotItemLink::Url(format!("https://example.com/{i}")))
+                .collect(),
+            events: vec![],
+            snoozed_until_ms: None,
+            version: 1,
+            last_activity_at_ms: 1_700_000_000_000,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+            closed_at_ms: None,
+            waiting_reason: None,
+            waiting_since_ms: None,
+        };
+        let items = Arc::new(Mutex::new(vec![
+            item("nine", 9),
+            item("three", 3),
+            item("two", 2),
+        ]));
+        let served = items.clone();
+        let rpc: super::super::BotRpcCall = Arc::new(move |req| match req {
+            BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(vec![bot.clone()])),
+            BotRpcRequest::ListItems { .. } => {
+                Ok(BotRpcResponse::Items(served.lock().unwrap().clone()))
+            }
+            BotRpcRequest::ListBotSessions { .. } => Ok(BotRpcResponse::BotSessions(vec![])),
+            _ => Ok(BotRpcResponse::Ok),
+        });
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+        vcx.simulate_resize(gpui::size(px(380.), px(960.)));
+        vcx.run_until_parked();
+        let open = |vcx: &mut gpui::VisualTestContext, uid: &str| {
+            vcx.update(|_, cx| {
+                view.update(cx, |v, cx| {
+                    v.show_in_panel(&bot_id, super::super::DetailTab::Items, cx);
+                    v.open_home_item(uid.to_owned(), cx);
+                });
+            });
+            vcx.run_until_parked();
+        };
+        let toggle = |vcx: &mut gpui::VisualTestContext| {
+            let at = vcx.debug_bounds("bot-item-links-toggle").unwrap().center();
+            vcx.simulate_click(at, gpui::Modifiers::none());
+            vcx.run_until_parked();
+        };
+
+        // One or two links need no fold; three or more start folded.
+        open(vcx, "two");
+        assert!(vcx.debug_bounds("bot-item-links-toggle").is_none());
+        assert!(vcx.debug_bounds("bot-item-link-1").is_some());
+        open(vcx, "three");
+        assert!(vcx.debug_bounds("bot-item-links-toggle").is_some());
+        assert!(vcx.debug_bounds("bot-item-links-list").is_none());
+
+        // The open list keeps every row at full height inside its cap.
+        open(vcx, "nine");
+        assert!(vcx.debug_bounds("bot-item-links-list").is_none());
+        toggle(vcx);
+        let list = vcx.debug_bounds("bot-item-links-list").unwrap();
+        assert_eq!(list.size.height, px(super::LINKS_MAX_HEIGHT));
+        assert_eq!(
+            vcx.debug_bounds("bot-item-link-0").unwrap().size.height,
+            px(28.)
+        );
+
+        // New data for the item leaves it open; another item keeps its own fold.
+        items.lock().unwrap()[0] = item("nine", 10);
+        vcx.update(|_, cx| view.update(cx, View::reload));
+        vcx.run_until_parked();
+        view.read_with(vcx, |v, _| {
+            let nine = v.items.items.iter().find(|i| i.uid == "nine").unwrap();
+            assert_eq!(nine.links.len(), 10, "the refresh must have landed");
+        });
+        assert!(vcx.debug_bounds("bot-item-links-list").is_some());
+        open(vcx, "three");
+        assert!(vcx.debug_bounds("bot-item-links-list").is_none());
+        open(vcx, "nine");
+        assert!(vcx.debug_bounds("bot-item-links-list").is_some());
+
+        // The same row folds it again, by mouse and by keyboard.
+        toggle(vcx);
+        assert!(vcx.debug_bounds("bot-item-links-list").is_none());
+        let press = |vcx: &mut gpui::VisualTestContext, key: &str| {
+            let keystroke = gpui::Keystroke::parse(key).unwrap();
+            vcx.simulate_keystrokes(key);
+            vcx.simulate_event(gpui::KeyUpEvent { keystroke });
+            vcx.run_until_parked();
+        };
+        toggle(vcx);
+        press(vcx, "enter");
+        assert!(vcx.debug_bounds("bot-item-links-list").is_none());
+        press(vcx, "enter");
+
+        // Tabbing to a row below the cap scrolls it into view.
+        let list = vcx.debug_bounds("bot-item-links-list").unwrap();
+        assert!(vcx.debug_bounds("bot-item-link-9").unwrap().top() > list.bottom());
+        for _ in 0..10 {
+            vcx.update(gpui::Window::focus_next);
+            vcx.run_until_parked();
+        }
+        vcx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("tab").unwrap(),
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("bot-item-link-9").unwrap().bottom() <= list.bottom());
     }
 
     #[test]
