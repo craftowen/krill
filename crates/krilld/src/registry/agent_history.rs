@@ -1,10 +1,14 @@
 //! MK-082의 외부 transcript → MK-052 재개 경계.
 //! 잠정 결정 의존: OWE-417의 `agent::resume_in`. 거부 시 이 모듈의 재개 분기만 제거한다.
 use super::{Failure, Launch, Path, Peer, Registry, Reply, control, lock, os};
+use crate::bots::native_import::{MAX_NATIVE_ROWS, NativeHistory, is_carried};
 use krill_proto::SessionId;
-use krill_proto::agent_history::{Action, Response, VaultAgent, VaultTarget};
-use std::collections::HashSet;
+use krill_proto::agent_history::{Action, ChatItem, Response, VaultAgent, VaultTarget};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Condvar, Mutex, PoisonError};
+
+/// Transcript pages (512 KiB each) read at most when carrying a legacy bot conversation over.
+const MAX_NATIVE_HISTORY_PAGES: usize = 8;
 
 struct ConversationResumeGuard<'a> {
     gate: &'a (Mutex<HashSet<(VaultAgent, String)>>, Condvar),
@@ -163,6 +167,134 @@ impl Registry {
         let (session, _) = self.spawn_holder(holder, session, argv, env, cwd_bytes, 80, 24)?;
         Ok(Reply::AgentHistory(Response::Resumed { session }))
     }
+}
+
+impl Registry {
+    /// Reads the tail of the conversation `id`'s launch record names, bypassing the bot journal.
+    ///
+    /// Only an exact id counts: a cwd or recency guess could belong to another bot that shares
+    /// the workspace.
+    pub(crate) fn native_bot_history(&self, id: SessionId) -> NativeHistory {
+        use crate::agent_history::chat;
+
+        let Ok(stored) = self.agents.stored(id) else {
+            return NativeHistory::Unreadable;
+        };
+        let Some(stored) = stored else {
+            return NativeHistory::Unbound;
+        };
+        let native = VaultAgent::parse(&stored.profile);
+        let bound_id = stored.session_id.as_deref().map_or("", str::trim);
+        if native.is_some()
+            && (bound_id.is_empty()
+                || self.agents.is_fallback_binding(id, Some(bound_id))
+                || self
+                    .agents
+                    .cleared_bindings(id)
+                    .contains(Some(bound_id), None))
+        {
+            return NativeHistory::Unbound;
+        }
+        let (snapshot, _) = chat::resolve_session_bounded_for(
+            self.state_dir().as_deref(),
+            Some(id),
+            Some(&stored),
+            &[],
+            None,
+            &(BTreeSet::new(), BTreeSet::new()),
+        );
+        if !snapshot.bound {
+            return if native.is_some() {
+                NativeHistory::Unreadable
+            } else {
+                NativeHistory::Unbound
+            };
+        }
+        let path = Path::new(&snapshot.transcript_path);
+        if native.is_some()
+            && (snapshot.session_id != bound_id
+                || (native == Some(VaultAgent::Agy)
+                    && crate::agent::control::is_agy_system_only_transcript(path)))
+        {
+            return NativeHistory::Unreadable;
+        }
+
+        // Pages arrive newest first; each is chronological inside.
+        let mut pages: Vec<Vec<(String, ChatItem)>> = Vec::new();
+        let mut total = 0usize;
+        let mut before = None;
+        let mut repeats: HashMap<String, usize> = HashMap::new();
+        for _ in 0..MAX_NATIVE_HISTORY_PAGES {
+            let Ok((page, start, origins)) =
+                chat::latest_page_with_origins(snapshot.clone(), before)
+            else {
+                if pages.is_empty() {
+                    return NativeHistory::Unreadable;
+                }
+                break;
+            };
+            let rows: Vec<_> = page
+                .items
+                .into_iter()
+                .enumerate()
+                .filter(|(_, item)| is_carried(item))
+                .map(|(idx, item)| {
+                    // SQLite-backed transcripts expose no per-row origin; key those by content.
+                    let position = origins.get(idx).map_or_else(
+                        || {
+                            let digest = content_digest(&item);
+                            let nth = repeats.entry(digest.clone()).or_default();
+                            *nth += 1;
+                            format!("{digest}:{nth}")
+                        },
+                        |origin| origin.id.clone(),
+                    );
+                    (format!("{}:{position}", snapshot.session_id), item)
+                })
+                .collect();
+            total = total.saturating_add(rows.len());
+            pages.push(rows);
+            if start == 0 || before == Some(start) || total >= MAX_NATIVE_ROWS {
+                break;
+            }
+            before = Some(start);
+        }
+        let mut rows: Vec<_> = pages.into_iter().rev().flatten().collect();
+        rows.drain(..rows.len().saturating_sub(MAX_NATIVE_ROWS));
+        NativeHistory::Found {
+            resume_id: native.map(|agent| {
+                // Pi resumes by session file, every other provider by id.
+                if agent == VaultAgent::Pi {
+                    snapshot.transcript_path.clone()
+                } else {
+                    bound_id.to_owned()
+                }
+            }),
+            provider: stored.profile,
+            rows,
+        }
+    }
+}
+
+fn content_digest(item: &ChatItem) -> String {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    for part in [
+        item.tool_name.as_str(),
+        &item.tool_id,
+        &item.title,
+        &item.text,
+    ] {
+        hasher.update(part.as_bytes());
+        hasher.update([0]);
+    }
+    hasher.update(format!("{:?}", item.kind));
+    let hash = hasher.finalize();
+    hash.iter().take(12).fold(String::new(), |mut out, byte| {
+        use std::fmt::Write as _;
+        write!(out, "{byte:02x}").ok();
+        out
+    })
 }
 
 /// A conversation has one live writer. Two agents resuming it append to the same transcript.

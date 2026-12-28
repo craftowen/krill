@@ -285,6 +285,8 @@ pub fn commit_in_place_session_switch(
         if registry.is_session_live(req.session_id) {
             registry.kill_bot_session_keep_id(req.session_id);
         }
+        // Turns a PTY took after its journal row was created are only in its transcript.
+        crate::bots::native_import::import(mgr, registry, req.session_id, now_ms);
     }
 
     let from_label = provider_display_label(&current.provider);

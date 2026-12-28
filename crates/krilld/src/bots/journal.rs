@@ -71,6 +71,9 @@ pub struct ProviderHandle {
     pub updated_at_ms: u64,
 }
 
+/// `item_key` prefix of rows copied from a legacy PTY session's native transcript.
+pub(crate) const NATIVE_ITEM_KEY_PREFIX: &str = "native:";
+
 /// Cross-provider handoff metadata persisted in `bot_chat_sessions.provider_handoff_json`.
 ///
 /// Preserves the earliest non-empty handle chain across chained switches (`A -> B -> C`) so an
@@ -1818,6 +1821,71 @@ impl BotChatJournal {
             .map_err(sql_err)?;
             tx.commit().map_err(sql_err)?;
             Ok(true)
+        })
+    }
+
+    /// Returns `true` when `session_id` holds conversation rows newer than `boundary_seq` that a
+    /// structured driver wrote, i.e. rows other than dividers and imported native history.
+    pub(crate) fn has_structured_items_since(
+        &self,
+        session_id: SessionId,
+        boundary_seq: u64,
+    ) -> io::Result<bool> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bot_chat_items \
+                 WHERE session_id = ?1 AND seq > ?2 \
+                   AND kind NOT IN ('context_clear', 'harness_switch', 'notice') \
+                   AND substr(item_key, 1, length(?3)) != ?3)",
+                params![
+                    u64_to_i64(session_id.0),
+                    u64_to_i64(boundary_seq),
+                    NATIVE_ITEM_KEY_PREFIX
+                ],
+                |row| row.get(0),
+            )
+            .map_err(sql_err)
+        })
+    }
+
+    /// Makes the next prompt carry the journal tail because the provider could not resume its own
+    /// conversation, keeping any handle chain an earlier provider switch preserved.
+    pub(crate) fn require_context_handoff(
+        &self,
+        session_id: SessionId,
+        from_provider: &str,
+        now_ms: u64,
+    ) -> io::Result<()> {
+        self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let Some(session) = load_session_by_id(&tx, session_id)? else {
+                return Ok(());
+            };
+            let mut handoff = session.provider_handoff.unwrap_or(ProviderSwitchHandoff {
+                origin_provider: from_provider.to_owned(),
+                from_provider: String::new(),
+                to_provider: String::new(),
+                previous_handles: Vec::new(),
+                previous_account_home: None,
+                previous_context_boundary_id: session.context_boundary_id,
+                previous_context_boundary_seq: session.context_boundary_seq,
+                context_required: true,
+                switched_at_ms: now_ms,
+            });
+            from_provider.clone_into(&mut handoff.from_provider);
+            handoff.to_provider = session.provider;
+            handoff.context_required = true;
+            let json = serde_json::to_string(&handoff).map_err(io::Error::other)?;
+            tx.execute(
+                "UPDATE bot_chat_sessions \
+                 SET provider_handoff_json = ?1, updated_at_ms = ?2 \
+                 WHERE session_id = ?3",
+                params![json, u64_to_i64(now_ms), u64_to_i64(session_id.0)],
+            )
+            .map_err(sql_err)?;
+            tx.commit().map_err(sql_err)
         })
     }
 

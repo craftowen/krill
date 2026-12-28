@@ -17,6 +17,7 @@ pub mod look_around;
 pub mod mcp_oauth;
 pub mod memory_history;
 pub mod memory_tidy;
+pub(crate) mod native_import;
 pub mod recent_chats;
 pub mod runtime;
 pub mod secrets;
@@ -671,6 +672,26 @@ impl BotsManager {
         if let Some(existing) = self.journal.get_session(session_id)? {
             return Ok(existing);
         }
+        // Bind a still-unidentified live PTY to its conversation while its process can be asked.
+        registry.resolve_chat_transcript(session_id);
+        let rec =
+            self.create_journal_session_for_binding(registry, bot, seed_bot, session_id, now_ms)?;
+        native_import::import(self, registry, session_id, now_ms);
+        Ok(self.journal.get_session(session_id)?.unwrap_or(rec))
+    }
+
+    /// Inserts the bare journal row for a legacy binding, leaving its earlier conversation behind.
+    fn create_journal_session_for_binding(
+        &self,
+        registry: &Registry,
+        bot: &BotConfig,
+        seed_bot: Option<&BotConfig>,
+        session_id: SessionId,
+        now_ms: u64,
+    ) -> io::Result<journal::JournalSessionRecord> {
+        if let Some(existing) = self.journal.get_session(session_id)? {
+            return Ok(existing);
+        }
         let Some((owner, kind, link_id, label, label_source, _created_at_ms)) =
             self.runtime.binding_snapshot_for_journal(session_id)
         else {
@@ -1121,6 +1142,15 @@ impl BotsManager {
                 ));
             }
         };
+
+        // The provider opened a new conversation instead of resuming: hand it the journal tail.
+        if let Some(wanted) = cfg.resume_native_id.as_deref()
+            && driver
+                .native_session_id()
+                .is_some_and(|got| !got.trim().is_empty() && got != wanted)
+        {
+            self.journal.require_context_handoff(sid, &canon, ts).ok();
+        }
 
         if let Some(ref g) = grant {
             self.tool_relay
@@ -2308,7 +2338,8 @@ impl BotsManager {
         let bot = self.store.get_bot(bot_id)?.ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("bot not found: {bot_id}"))
         })?;
-        let _rec = self.ensure_journal_session_for_binding(registry, &bot, session_id, ts)?;
+        // `/clear` discards the conversation, so a legacy binding must not import it first.
+        self.create_journal_session_for_binding(registry, &bot, None, session_id, ts)?;
 
         self.structured
             .stop_session(session_id, structured::DEFAULT_SHUTDOWN_TIMEOUT);
@@ -5223,6 +5254,7 @@ impl BotsManager {
                         if registry.is_session_live(old_sid) {
                             registry.kill_bot_session_keep_id(old_sid);
                         }
+                        native_import::import(self, registry, old_sid, ts);
                         self.journal
                             .fail_all_active_for_session(old_sid, None, "bot session restarted", ts)
                             .ok();
