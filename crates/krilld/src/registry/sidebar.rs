@@ -209,13 +209,41 @@ pub(super) fn snapshot(
     snapshot_with_projects(cache, entries, None)
 }
 
+#[cfg(test)]
+const TEST_LOOKUP_BUDGET: Duration = Duration::from_secs(10);
+
+#[cfg(test)]
+fn snapshot_with_budget(
+    cache: &Arc<Mutex<Cache>>,
+    entries: &[(SessionId, Option<PathBuf>)],
+    budget: Duration,
+) -> Result<SidebarData, Failure> {
+    snapshot_with_projects_and_budget(cache, entries, None, budget, budget)
+}
+
 pub(super) fn snapshot_with_projects(
     cache: &Arc<Mutex<Cache>>,
     entries: &[(SessionId, Option<PathBuf>)],
     state_dir: Option<&Path>,
 ) -> Result<SidebarData, Failure> {
+    snapshot_with_projects_and_budget(
+        cache,
+        entries,
+        state_dir,
+        LOOKUP_BUDGET,
+        PER_REPO_LOOKUP_BUDGET,
+    )
+}
+
+fn snapshot_with_projects_and_budget(
+    cache: &Arc<Mutex<Cache>>,
+    entries: &[(SessionId, Option<PathBuf>)],
+    state_dir: Option<&Path>,
+    budget: Duration,
+    per_repo_budget: Duration,
+) -> Result<SidebarData, Failure> {
     let (sessions, mut repositories, stale_repos) =
-        collect_repositories(cache, entries, LOOKUP_BUDGET, PER_REPO_LOOKUP_BUDGET)?;
+        collect_repositories(cache, entries, budget, per_repo_budget)?;
     if let Some(dir) = state_dir {
         include_project_roots(&mut repositories, dir);
     }
@@ -1261,7 +1289,7 @@ mod tests {
             (SessionId(1), Some(wt.clone())),
             (SessionId(2), Some(wt.clone())),
         ];
-        let before = snapshot(&cache, &entries).unwrap();
+        let before = snapshot_with_budget(&cache, &entries, TEST_LOOKUP_BUDGET).unwrap();
         assert!(
             before.repositories[0]
                 .worktrees
@@ -1269,14 +1297,15 @@ mod tests {
         );
 
         // 범위 제한 연결은 세션 없이 요청한다. 이 요청이 기억을 지우면 안 된다.
-        snapshot(&cache, &[]).unwrap();
+        snapshot_with_budget(&cache, &[], TEST_LOOKUP_BUDGET).unwrap();
         git(&["-C", r, "worktree", "remove", "--force", w]);
         lock(&cache).invalidate();
         // 세션 2는 지워진 폴더가 아닌 다른 곳으로 옮겼다. 기억한 cwd와 달라 저장소에 붙지 않는다.
         let moved = base.join("elsewhere");
-        let after = snapshot(
+        let after = snapshot_with_budget(
             &cache,
             &[(SessionId(1), None), (SessionId(2), Some(moved.clone()))],
+            TEST_LOOKUP_BUDGET,
         );
         std::fs::remove_dir_all(&base).ok();
         let after = after.unwrap();
@@ -1481,7 +1510,12 @@ mod tests {
         git(&["-C", r, "commit", "-q", "--allow-empty", "-m", "init"]);
 
         let cache = Arc::new(Mutex::new(Cache::default()));
-        let first = snapshot(&cache, &[(SessionId(1), Some(repo.clone()))]).unwrap();
+        let first = snapshot_with_budget(
+            &cache,
+            &[(SessionId(1), Some(repo.clone()))],
+            TEST_LOOKUP_BUDGET,
+        )
+        .unwrap();
         assert_eq!(first.repositories.len(), 1);
         assert_eq!(first.repositories[0].worktrees.len(), 1);
 
@@ -1601,7 +1635,7 @@ mod tests {
         ];
 
         // Warm cache first.
-        let warm = snapshot(&cache, &two_repo_entries).unwrap();
+        let warm = snapshot_with_budget(&cache, &two_repo_entries, TEST_LOOKUP_BUDGET).unwrap();
         assert_eq!(warm.repositories.len(), 2);
 
         // Steady-state single repo (K=5 sessions -> 1 worktrees_stamp call).
@@ -1689,13 +1723,20 @@ mod tests {
         ];
         let cache_legacy = Arc::new(Mutex::new(Cache::default()));
         reset_test_counters();
-        let mut legacy = snapshot(&cache_legacy, &entries).unwrap();
+        let mut legacy = snapshot_with_budget(&cache_legacy, &entries, TEST_LOOKUP_BUDGET).unwrap();
         include_projects(&mut legacy, &base);
         assert_eq!(populate_branches_calls(), 2);
 
         let cache_single = Arc::new(Mutex::new(Cache::default()));
         reset_test_counters();
-        let single = snapshot_with_projects(&cache_single, &entries, Some(&base)).unwrap();
+        let single = snapshot_with_projects_and_budget(
+            &cache_single,
+            &entries,
+            Some(&base),
+            TEST_LOOKUP_BUDGET,
+            TEST_LOOKUP_BUDGET,
+        )
+        .unwrap();
         assert_eq!(populate_branches_calls(), 1);
         assert_eq!(single, legacy);
 

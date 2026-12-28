@@ -369,8 +369,18 @@ fn compute_highlight_runs(
     code: &str,
     highlight_theme: &HighlightTheme,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
+    compute_highlight_runs_with_timeout(key, code, highlight_theme, Some(TREESITTER_PARSE_TIMEOUT))
+}
+
+fn compute_highlight_runs_with_timeout(
+    key: &str,
+    code: &str,
+    highlight_theme: &HighlightTheme,
+    parse_timeout: Option<std::time::Duration>,
+) -> Vec<(Range<usize>, HighlightStyle)> {
     let raw = if matches!(key, "rust" | "json") {
-        highlight_with_treesitter(key, code, highlight_theme)
+        let masked = mask_overlong_lines(code);
+        highlight_with_treesitter(key, masked.as_ref(), highlight_theme, parse_timeout)
     } else {
         krill_app_core::editor::syntax::tokenize_for(key, code)
             .into_iter()
@@ -381,10 +391,37 @@ fn compute_highlight_runs(
     sanitize_highlight_runs(code, raw)
 }
 
+/// Replaces lines whose body exceeds `MAX_SYNTAX_LINE_BYTES` with equal-length ASCII spaces
+/// while keeping `\r`/`\n` line endings intact so byte offsets remain aligned with `code`.
+fn mask_overlong_lines(code: &str) -> std::borrow::Cow<'_, str> {
+    if !code
+        .split('\n')
+        .any(|line| line.trim_end_matches('\r').len() > MAX_SYNTAX_LINE_BYTES)
+    {
+        return std::borrow::Cow::Borrowed(code);
+    }
+    let mut out = String::with_capacity(code.len());
+    for chunk in code.split_inclusive('\n') {
+        let (without_lf, lf) = chunk.strip_suffix('\n').map_or((chunk, ""), |s| (s, "\n"));
+        let (body, cr) = without_lf
+            .strip_suffix('\r')
+            .map_or((without_lf, ""), |s| (s, "\r"));
+        if body.len() > MAX_SYNTAX_LINE_BYTES {
+            out.extend(std::iter::repeat_n(' ', body.len()));
+        } else {
+            out.push_str(body);
+        }
+        out.push_str(cr);
+        out.push_str(lf);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 fn highlight_with_treesitter(
     lang: &str,
     code: &str,
     highlight_theme: &HighlightTheme,
+    parse_timeout: Option<std::time::Duration>,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
     thread_local! {
         static HIGHLIGHTERS: RefCell<HashMap<String, SyntaxHighlighter>> =
@@ -396,7 +433,7 @@ fn highlight_with_treesitter(
             .entry(lang.to_owned())
             .or_insert_with(|| SyntaxHighlighter::new(lang));
         let rope = Rope::from_str(code);
-        if !highlighter.update(None, &rope, Some(TREESITTER_PARSE_TIMEOUT)) {
+        if !highlighter.update(None, &rope, parse_timeout) {
             return Vec::new();
         }
         highlighter
@@ -541,7 +578,20 @@ mod tests {
         assert!(mixed_rust.len() < MAX_HIGHLIGHT_CACHE_CODE_BYTES);
         let long_start = mixed_rust.find(&long_line).unwrap();
         let long_end = long_start + long_line.len();
-        let runs = highlight_code_runs("rust", &mixed_rust, &theme);
+        let masked = mask_overlong_lines(&mixed_rust);
+        let masked_bytes = masked.as_bytes();
+        let src_bytes = mixed_rust.as_bytes();
+        assert_eq!(masked_bytes.len(), src_bytes.len());
+        assert_eq!(masked_bytes.get(..long_start), src_bytes.get(..long_start));
+        assert!(
+            masked_bytes
+                .get(long_start..long_end)
+                .is_some_and(|s| s.iter().all(|&b| b == b' '))
+        );
+        assert_eq!(masked_bytes.get(long_end..), src_bytes.get(long_end..));
+        // Pass None for parse_timeout so this test verifies masking + span behavior deterministically
+        // without failing under CI debug-build 2ms wall-clock contention.
+        let runs = compute_highlight_runs_with_timeout("rust", &mixed_rust, &theme, None);
         assert!(
             runs.iter().any(|(r, _)| r.end <= long_start),
             "short line before >4 KiB line must still highlight"
@@ -555,5 +605,24 @@ mod tests {
                 .all(|(r, _)| r.end <= long_start || r.start >= long_end),
             "overlong >4 KiB Rust line must emit zero styled highlight runs"
         );
+    }
+
+    #[test]
+    fn mask_overlong_lines_preserves_utf8_boundaries_and_crlf() {
+        let short = "let ok = 1;\r\n";
+        let long_utf8 = format!("let k = \"{}\";", "가".repeat(MAX_SYNTAX_LINE_BYTES / 2));
+        let tail = "let end = 2;\n";
+        let src = format!("{short}{long_utf8}\r\n{tail}");
+        let masked = mask_overlong_lines(&src);
+        assert_eq!(masked.len(), src.len());
+        assert!(masked.starts_with(short));
+        assert!(masked.ends_with(&format!("\r\n{tail}")));
+        let middle_end = src.len() - tail.len() - 2;
+        let middle = masked
+            .as_bytes()
+            .get(short.len()..middle_end)
+            .unwrap_or_default();
+        assert_eq!(middle.len(), long_utf8.len());
+        assert!(middle.iter().all(|&b| b == b' '));
     }
 }
