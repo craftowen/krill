@@ -2189,6 +2189,25 @@ impl BotRuntime {
             .collect()
     }
 
+    /// Scheduled sessions of `bot_id` whose last prompt was `prompt`, newest first.
+    pub(crate) fn schedule_sessions_by_prompt(
+        &self,
+        bot_id: &BotId,
+        prompt: &str,
+    ) -> Vec<SessionId> {
+        let mut found: Vec<(u64, SessionId)> = lock(&self.inner.sessions)
+            .iter()
+            .filter(|(_, b)| {
+                &b.bot_id == bot_id
+                    && b.kind == BotSessionKind::Schedule
+                    && b.last_prompt.as_deref().map(str::trim) == Some(prompt.trim())
+            })
+            .map(|(&sid, b)| (b.created_at_ms, sid))
+            .collect();
+        found.sort_by_key(|&(created, sid)| std::cmp::Reverse((created, sid.0)));
+        found.into_iter().map(|(_, sid)| sid).collect()
+    }
+
     /// Returns the persisted launch working directory recorded for `session_id`, if known.
     #[must_use]
     pub(crate) fn session_cwd(&self, session_id: SessionId) -> Option<String> {
