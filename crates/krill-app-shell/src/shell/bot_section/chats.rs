@@ -271,7 +271,7 @@ impl Shell {
 
     /// Orca "Delete chat": closes any open panes/tabs, hides the row optimistically, and stops the
     /// bot session via the shared `delete_bot_chat_on` path (`CHAT-10`).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn stop_bot_chat_on(
         &mut self,
         host: &krill_app_core::hosts::HostId,
@@ -283,7 +283,7 @@ impl Shell {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BotChatMenuAction {
     Open,
@@ -293,7 +293,7 @@ pub(super) enum BotChatMenuAction {
     Delete,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) const fn bot_chat_menu_actions(
     home: bool,
     can_regenerate_title: bool,

@@ -151,10 +151,10 @@ pub(super) struct ChatFacts {
     pub unread: bool,
     pub active: bool,
     /// True when the bot session is parked `AtRest` (`pid == 0`, ready to wake on first message).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub at_rest: bool,
     /// Queued target agent display label when an in-place switch is staged mid-turn.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub staged_agent: Option<String>,
     /// When it last moved, ms.
     pub at_ms: u64,
@@ -166,11 +166,11 @@ pub(super) struct ChatFacts {
 /// A worker one of its chats started (a krill orchestration dispatch).
 #[derive(Debug, Clone)]
 pub(super) struct WorkerFacts {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub key: String,
     pub session: Option<SessionId>,
     pub title: String,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub repo: Option<String>,
     pub state: AgentState,
     /// Still running (or waiting): not finished.
@@ -296,7 +296,7 @@ impl Shell {
                     .or(worker_name)
                     .unwrap_or_else(|| d.worker_name.clone())
             };
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             let repo = repo_path
                 .as_deref()
                 .and_then(|r| r.file_name().map(|n| n.to_string_lossy().into_owned()));
@@ -309,11 +309,11 @@ impl Shell {
                         ))
             });
             WorkerFacts {
-                #[cfg(test)]
+                #[cfg(all(test, unix))]
                 key: d.id.clone(),
                 session: session.map(|s| s.id),
                 title,
-                #[cfg(test)]
+                #[cfg(all(test, unix))]
                 repo,
                 state: session.map_or(AgentState::Unknown, |s| s.status.state),
                 live,
@@ -373,9 +373,9 @@ impl Shell {
                 let needs_you = live_chat_state.is_some_and(|st| st.pending_prompt.is_some())
                     || matches!(state, Some(AgentState::Waiting | AgentState::Blocked));
                 let home = super::is_bot_home_session_record(bot, s.session_id);
-                #[cfg(test)]
+                #[cfg(all(test, unix))]
                 let at_rest = krill_bots_ui::bots::is_at_rest_bot_session(s, live_chat_state);
-                #[cfg(test)]
+                #[cfg(all(test, unix))]
                 let staged_agent = krill_bots_ui::bots::sidebar_view::staged_switch_agent_label(
                     live_chat_state
                         .and_then(|st| st.staged_switch.as_ref().map(|sw| sw.agent_id.as_str()))
@@ -389,9 +389,9 @@ impl Shell {
                     needs_you,
                     unread: sidebar.is_unread_on(host, s.session_id),
                     active: focused == Some(s.session_id),
-                    #[cfg(test)]
+                    #[cfg(all(test, unix))]
                     at_rest,
-                    #[cfg(test)]
+                    #[cfg(all(test, unix))]
                     staged_agent,
                     at_ms: session
                         .map(|x| ms_of_ns(x.status.since_unix_ns))
@@ -2156,7 +2156,7 @@ fn avatar_tile(
 
 /// Orca `BotRowFoldToggle` mark priority (#46717): one mark at most — a folded worker's ask
 /// outranks the bot's own work, which outranks folded working workers.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) const fn bot_fold_mark(
     folded: bool,
     bot_working: bool,

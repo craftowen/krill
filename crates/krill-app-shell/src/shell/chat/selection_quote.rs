@@ -170,7 +170,7 @@ pub(super) fn render_reply_banner(
                 .text_size(ui::TEXT_XS)
                 .text_color(palette.accent_foreground)
                 .child(
-                    gpui_component::Icon::new(IconName::CornerUpLeft)
+                    gpui_component::Icon::new(IconName::Reply)
                         .size(px(ui::ICON_XS))
                         .flex_none()
                         .text_color(palette.accent_foreground),
