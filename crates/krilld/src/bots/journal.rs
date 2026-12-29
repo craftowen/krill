@@ -272,6 +272,7 @@ pub struct JournalSessionRecord {
     pub context_usage: Option<ContextUsageSnapshot>,
     pub created_at_ms: u64,
     pub last_activity_at_ms: u64,
+    pub last_owner_message_at_ms: u64,
     pub updated_at_ms: u64,
 }
 
@@ -521,6 +522,12 @@ pub struct JournalEpisodeRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitRolloverParams {
     pub session_id: SessionId,
+    /// Expected `bot_chat_sessions.runtime_fence` checked with CAS (`WHERE runtime_fence = ?`)
+    /// so concurrent attempts cannot trigger duplicate rollovers.
+    pub expected_runtime_fence: u64,
+    /// Optional lower-bound sequence number (`seq >= exclude_from_seq`) excluded from the closing
+    /// episode range (e.g. an incoming owner user message persisted safely before rollover).
+    pub exclude_from_seq: Option<u64>,
     pub trigger_reason: EpisodeTriggerReason,
     pub summary_text: String,
     pub divider_title: String,
@@ -1102,6 +1109,28 @@ impl BotChatJournal {
         })
     }
 
+    /// Records the timestamp of an explicit owner message without mutating `last_activity_at_ms`
+    /// or touching any automated/tool/worker-mail counters.
+    pub fn set_last_owner_message_at_ms(
+        &self,
+        session_id: SessionId,
+        ts_ms: u64,
+    ) -> io::Result<bool> {
+        let ts_i64 = u64_to_i64(ts_ms);
+        self.with_conn(|conn| {
+            let updated = conn
+                .execute(
+                    "UPDATE bot_chat_sessions \
+                     SET last_owner_message_at_ms = MAX(last_owner_message_at_ms, ?1), \
+                         updated_at_ms = MAX(updated_at_ms, ?1) \
+                     WHERE session_id = ?2",
+                    params![ts_i64, u64_to_i64(session_id.0)],
+                )
+                .map_err(sql_err)?;
+            Ok(updated > 0)
+        })
+    }
+
     /// Replaces the `provider_handles_json` list for `session_id`.
     pub fn set_provider_handles(
         &self,
@@ -1467,6 +1496,7 @@ impl BotChatJournal {
                 EpisodeTriggerReason::ManualClear,
                 "",
                 None,
+                None,
                 now_ms,
             )?;
             let boundary_id = format!("clear:{now_ms}:{new_fence}");
@@ -1818,10 +1848,13 @@ impl BotChatJournal {
         })
     }
 
-    /// Atomically closes the current execution epoch by recording a `bot_episodes` row,
-    /// appending a `krill:divider:context_rollover` divider, advancing `runtime_fence` and
-    /// `context_boundary_seq`, clearing provider handles and `context_usage`, and parking the
-    /// session `AtRest` under the **same `session_id`**.
+    /// Atomically closes the current execution epoch by verifying `expected_runtime_fence` (CAS),
+    /// recording a `bot_episodes` row, appending a `krill:divider:context_rollover` divider,
+    /// advancing `runtime_fence` and `context_boundary_seq`, clearing provider handles and
+    /// `context_usage`, and parking the session `AtRest` under the **same `session_id`**.
+    ///
+    /// Returns [`io::ErrorKind::AlreadyExists`] without writing any episode or divider row when
+    /// the stored `runtime_fence` no longer matches `params_in.expected_runtime_fence`.
     pub fn commit_rollover(
         &self,
         params_in: &CommitRolloverParams,
@@ -1829,6 +1862,7 @@ impl BotChatJournal {
     ) -> io::Result<RolloverOutcome> {
         let sid_i64 = u64_to_i64(params_in.session_id.0);
         let ts_i64 = u64_to_i64(now_ms);
+        let expected_fence_i64 = u64_to_i64(params_in.expected_runtime_fence);
         let divider_title = if params_in.divider_title.trim().is_empty() {
             "Context rolled over"
         } else {
@@ -1845,6 +1879,17 @@ impl BotChatJournal {
                     format!("bot chat session not found: {}", params_in.session_id.0),
                 )
             })?;
+            if session.runtime_fence != params_in.expected_runtime_fence {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "stale runtime_fence for session {}: expected {}, actual {}",
+                        params_in.session_id.0,
+                        params_in.expected_runtime_fence,
+                        session.runtime_fence
+                    ),
+                ));
+            }
 
             let episode = insert_episode_row(
                 &tx,
@@ -1852,6 +1897,7 @@ impl BotChatJournal {
                 params_in.trigger_reason,
                 &params_in.summary_text,
                 params_in.context_usage_pct,
+                params_in.exclude_from_seq,
                 now_ms,
             )?;
 
@@ -1894,29 +1940,41 @@ impl BotChatJournal {
                 .map_err(sql_err)?;
             let divider_seq = i64_to_u64(divider_seq_i64);
 
-            tx.execute(
-                "UPDATE bot_chat_sessions \
-                 SET lifecycle = 'at_rest', \
-                     runtime_fence = ?1, \
-                     context_boundary_id = ?2, \
-                     context_boundary_seq = ?3, \
-                     provider_handles_json = '[]', \
-                     provider_handoff_json = NULL, \
-                     staged_switch_json = NULL, \
-                     context_usage_json = NULL, \
-                     last_error = NULL, \
-                     last_activity_at_ms = MAX(last_activity_at_ms, ?4), \
-                     updated_at_ms = ?4 \
-                 WHERE session_id = ?5",
-                params![
-                    u64_to_i64(new_fence),
-                    boundary_id.as_str(),
-                    divider_seq_i64,
-                    ts_i64,
-                    sid_i64,
-                ],
-            )
-            .map_err(sql_err)?;
+            let updated_rows = tx
+                .execute(
+                    "UPDATE bot_chat_sessions \
+                     SET lifecycle = 'at_rest', \
+                         runtime_fence = ?1, \
+                         context_boundary_id = ?2, \
+                         context_boundary_seq = ?3, \
+                         provider_handles_json = '[]', \
+                         provider_handoff_json = NULL, \
+                         staged_switch_json = NULL, \
+                         context_usage_json = NULL, \
+                         last_error = NULL, \
+                         last_activity_at_ms = MAX(last_activity_at_ms, ?4), \
+                         updated_at_ms = ?4 \
+                     WHERE session_id = ?5 AND runtime_fence = ?6",
+                    params![
+                        u64_to_i64(new_fence),
+                        boundary_id.as_str(),
+                        divider_seq_i64,
+                        ts_i64,
+                        sid_i64,
+                        expected_fence_i64,
+                    ],
+                )
+                .map_err(sql_err)?;
+            if updated_rows == 0 {
+                // Dropping `tx` without commit rolls back the episode and divider inserts cleanly.
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "runtime_fence changed during rollover for session {}",
+                        params_in.session_id.0
+                    ),
+                ));
+            }
 
             let updated = load_session_by_id(&tx, params_in.session_id)?
                 .ok_or_else(|| io::Error::other("rolled-over bot chat session vanished"))?;
@@ -2592,7 +2650,7 @@ const SESSION_SELECT_COLS: &str = "\
     context_boundary_id, context_boundary_seq, provider_handles_json, \
     provider_handoff_json, staged_switch_json, label, label_source, \
     first_prompt, last_message, last_error, context_usage_json, \
-    created_at_ms, last_activity_at_ms, updated_at_ms";
+    created_at_ms, last_activity_at_ms, last_owner_message_at_ms, updated_at_ms";
 
 const ITEM_SELECT_COLS: &str = "\
     seq, session_id, item_key, turn_id, fence, kind, text, title, \
@@ -2613,7 +2671,7 @@ const SQL_SELECT_SESSION_BY_ID: &str = "\
     context_boundary_id, context_boundary_seq, provider_handles_json, \
     provider_handoff_json, staged_switch_json, label, label_source, \
     first_prompt, last_message, last_error, context_usage_json, \
-    created_at_ms, last_activity_at_ms, updated_at_ms \
+    created_at_ms, last_activity_at_ms, last_owner_message_at_ms, updated_at_ms \
     FROM bot_chat_sessions WHERE session_id = ?1";
 
 const SQL_LIST_SESSIONS_BY_BOT_ALL: &str = "\
@@ -2622,7 +2680,7 @@ const SQL_LIST_SESSIONS_BY_BOT_ALL: &str = "\
     context_boundary_id, context_boundary_seq, provider_handles_json, \
     provider_handoff_json, staged_switch_json, label, label_source, \
     first_prompt, last_message, last_error, context_usage_json, \
-    created_at_ms, last_activity_at_ms, updated_at_ms \
+    created_at_ms, last_activity_at_ms, last_owner_message_at_ms, updated_at_ms \
     FROM bot_chat_sessions WHERE bot_id = ?1 \
     ORDER BY last_activity_at_ms DESC, session_id DESC";
 
@@ -2632,7 +2690,7 @@ const SQL_LIST_SESSIONS_BY_BOT_OPEN: &str = "\
     context_boundary_id, context_boundary_seq, provider_handles_json, \
     provider_handoff_json, staged_switch_json, label, label_source, \
     first_prompt, last_message, last_error, context_usage_json, \
-    created_at_ms, last_activity_at_ms, updated_at_ms \
+    created_at_ms, last_activity_at_ms, last_owner_message_at_ms, updated_at_ms \
     FROM bot_chat_sessions WHERE bot_id = ?1 AND lifecycle != 'closed' \
     ORDER BY last_activity_at_ms DESC, session_id DESC";
 
@@ -2642,7 +2700,7 @@ const SQL_LIST_SESSIONS_ALL: &str = "\
     context_boundary_id, context_boundary_seq, provider_handles_json, \
     provider_handoff_json, staged_switch_json, label, label_source, \
     first_prompt, last_message, last_error, context_usage_json, \
-    created_at_ms, last_activity_at_ms, updated_at_ms \
+    created_at_ms, last_activity_at_ms, last_owner_message_at_ms, updated_at_ms \
     FROM bot_chat_sessions \
     ORDER BY last_activity_at_ms DESC, session_id DESC";
 
@@ -2652,7 +2710,7 @@ const SQL_LIST_SESSIONS_OPEN: &str = "\
     context_boundary_id, context_boundary_seq, provider_handles_json, \
     provider_handoff_json, staged_switch_json, label, label_source, \
     first_prompt, last_message, last_error, context_usage_json, \
-    created_at_ms, last_activity_at_ms, updated_at_ms \
+    created_at_ms, last_activity_at_ms, last_owner_message_at_ms, updated_at_ms \
     FROM bot_chat_sessions WHERE lifecycle != 'closed' \
     ORDER BY last_activity_at_ms DESC, session_id DESC";
 
@@ -2662,7 +2720,7 @@ const SQL_FIND_SESSION_BY_LINK: &str = "\
     context_boundary_id, context_boundary_seq, provider_handles_json, \
     provider_handoff_json, staged_switch_json, label, label_source, \
     first_prompt, last_message, last_error, context_usage_json, \
-    created_at_ms, last_activity_at_ms, updated_at_ms \
+    created_at_ms, last_activity_at_ms, last_owner_message_at_ms, updated_at_ms \
     FROM bot_chat_sessions \
     WHERE bot_id = ?1 AND link_id = ?2 AND lifecycle != 'closed' \
     ORDER BY last_activity_at_ms DESC, session_id DESC LIMIT 1";
@@ -3086,8 +3144,81 @@ fn open_and_migrate(path: &Path) -> io::Result<Connection> {
              updated_at_ms INTEGER NOT NULL\n\
          );\n\
          CREATE INDEX IF NOT EXISTS idx_bot_chat_submissions_session_state \n\
-             ON bot_chat_submissions(session_id, dispatch_state, created_at_ms);\n\
-         CREATE TABLE IF NOT EXISTS bot_episodes (\n\
+             ON bot_chat_submissions(session_id, dispatch_state, created_at_ms);",
+    )
+    .map_err(sql_err)?;
+
+    let mut user_version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(sql_err)?;
+    if user_version < 1 {
+        set_schema_version(&conn, 1)?;
+        user_version = 1;
+    }
+    if user_version < 2 {
+        migrate_v1_to_v2(&conn)?;
+        set_schema_version(&conn, 2)?;
+        user_version = 2;
+    }
+    // Defensive guard for dev databases that reached `user_version = 2` before
+    // `last_owner_message_at_ms` was added to the v2 schema. Future FTS5 (v3) plugs in
+    // directly as `if user_version < 3 { ... }`.
+    if !table_has_column(&conn, "bot_chat_sessions", "last_owner_message_at_ms")? {
+        conn.execute(
+            "ALTER TABLE bot_chat_sessions \
+             ADD COLUMN last_owner_message_at_ms INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(sql_err)?;
+    }
+    let _ = user_version;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode_600 = fs::Permissions::from_mode(0o600);
+        fs::set_permissions(path, mode_600.clone()).ok();
+        if wal_path.exists() {
+            fs::set_permissions(&wal_path, mode_600.clone()).ok();
+        }
+        if shm_path.exists() {
+            fs::set_permissions(&shm_path, mode_600).ok();
+        }
+    }
+
+    Ok(conn)
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> io::Result<bool> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(sql_err)?;
+    for row in rows {
+        if row.map_err(sql_err)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn set_schema_version(conn: &Connection, version: i64) -> io::Result<()> {
+    let ver_str = version.to_string();
+    conn.execute(
+        "INSERT OR REPLACE INTO bot_chat_meta (key, value) VALUES ('schema_version', ?1)",
+        params![ver_str],
+    )
+    .map_err(sql_err)?;
+    conn.execute_batch(&format!("PRAGMA user_version = {version};"))
+        .map_err(sql_err)?;
+    Ok(())
+}
+
+fn migrate_v1_to_v2(conn: &Connection) -> io::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS bot_episodes (\n\
              id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
              bot_id TEXT NOT NULL,\n\
              session_id INTEGER NOT NULL REFERENCES bot_chat_sessions(session_id) ON DELETE CASCADE,\n\
@@ -3107,35 +3238,15 @@ fn open_and_migrate(path: &Path) -> io::Result<Connection> {
              ON bot_episodes(bot_id, ended_at_ms DESC);",
     )
     .map_err(sql_err)?;
-
-    let user_version: i64 = conn
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(sql_err)?;
-    if user_version < CURRENT_DB_VERSION {
-        let ver_str = CURRENT_DB_VERSION.to_string();
+    if !table_has_column(conn, "bot_chat_sessions", "last_owner_message_at_ms")? {
         conn.execute(
-            "INSERT OR REPLACE INTO bot_chat_meta (key, value) VALUES ('schema_version', ?1)",
-            params![ver_str],
+            "ALTER TABLE bot_chat_sessions \
+             ADD COLUMN last_owner_message_at_ms INTEGER NOT NULL DEFAULT 0",
+            [],
         )
         .map_err(sql_err)?;
-        conn.execute_batch(&format!("PRAGMA user_version = {CURRENT_DB_VERSION};"))
-            .map_err(sql_err)?;
     }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode_600 = fs::Permissions::from_mode(0o600);
-        fs::set_permissions(path, mode_600.clone()).ok();
-        if wal_path.exists() {
-            fs::set_permissions(&wal_path, mode_600.clone()).ok();
-        }
-        if shm_path.exists() {
-            fs::set_permissions(&shm_path, mode_600).ok();
-        }
-    }
-
-    Ok(conn)
+    Ok(())
 }
 
 fn load_session_by_id(
@@ -3154,6 +3265,7 @@ fn record_epoch_episode_if_nonempty(
     trigger_reason: EpisodeTriggerReason,
     summary_text: &str,
     context_usage_pct: Option<u8>,
+    exclude_from_seq: Option<u64>,
     ended_at_ms: u64,
 ) -> io::Result<Option<JournalEpisodeRecord>> {
     let has_msg: Option<i64> = tx
@@ -3180,6 +3292,7 @@ fn record_epoch_episode_if_nonempty(
         trigger_reason,
         summary_text,
         context_usage_pct,
+        exclude_from_seq,
         ended_at_ms,
     )
     .map(Some)
@@ -3191,10 +3304,12 @@ fn insert_episode_row(
     trigger_reason: EpisodeTriggerReason,
     summary_text: &str,
     context_usage_pct: Option<u8>,
+    exclude_from_seq: Option<u64>,
     ended_at_ms: u64,
 ) -> io::Result<JournalEpisodeRecord> {
     let sid_i64 = u64_to_i64(session.session_id.0);
     let boundary_i64 = u64_to_i64(session.context_boundary_seq);
+    let upper_excl_i64 = exclude_from_seq.map_or(i64::MAX, u64_to_i64);
 
     let (min_seq_opt, max_seq_opt, min_ts_opt): (Option<i64>, Option<i64>, Option<i64>) = tx
         .query_row(
@@ -3202,8 +3317,9 @@ fn insert_episode_row(
              FROM bot_chat_items \
              WHERE session_id = ?1 \
                AND seq > ?2 \
+               AND seq < ?3 \
                AND kind IN ('user', 'assistant')",
-            params![sid_i64, boundary_i64],
+            params![sid_i64, boundary_i64, upper_excl_i64],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .map_err(sql_err)?;
@@ -3331,7 +3447,8 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<JournalSessionRec
     let usage_json: Option<String> = row.get(23)?;
     let created_at_ms: i64 = row.get(24)?;
     let last_activity_at_ms: i64 = row.get(25)?;
-    let updated_at_ms: i64 = row.get(26)?;
+    let last_owner_message_at_ms: i64 = row.get(26)?;
+    let updated_at_ms: i64 = row.get(27)?;
 
     let bot_id = BotId::new(&bot_id_raw).map_err(|err| {
         rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(err))
@@ -3392,6 +3509,7 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<JournalSessionRec
         context_usage,
         created_at_ms: i64_to_u64(created_at_ms),
         last_activity_at_ms: i64_to_u64(last_activity_at_ms),
+        last_owner_message_at_ms: i64_to_u64(last_owner_message_at_ms),
         updated_at_ms: i64_to_u64(updated_at_ms),
     })
 }
@@ -4770,6 +4888,8 @@ mod tests {
             .commit_rollover(
                 &CommitRolloverParams {
                     session_id: sid,
+                    expected_runtime_fence: 1,
+                    exclude_from_seq: None,
                     trigger_reason: EpisodeTriggerReason::ContextLimit,
                     summary_text: "Decisions: keep single timeline.".to_owned(),
                     divider_title: "Context auto-rolled over (75% context used)".to_owned(),
@@ -4781,6 +4901,31 @@ mod tests {
 
         assert_eq!(outcome.session.session_id, sid);
         assert_eq!(outcome.runtime_fence, 2);
+
+        // Stale runtime_fence CAS must reject duplicate rollover without inserting a second row.
+        let stale_err = journal
+            .commit_rollover(
+                &CommitRolloverParams {
+                    session_id: sid,
+                    expected_runtime_fence: 1,
+                    exclude_from_seq: None,
+                    trigger_reason: EpisodeTriggerReason::IdleGap,
+                    summary_text: "duplicate".to_owned(),
+                    divider_title: "duplicate".to_owned(),
+                    context_usage_pct: None,
+                },
+                2_010,
+            )
+            .expect_err("stale runtime_fence must reject duplicate rollover");
+        assert_eq!(stale_err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(journal.latest_episode(sid).unwrap().unwrap().epoch_seq, 1);
+
+        // `set_last_owner_message_at_ms` updates independently of `last_activity_at_ms`.
+        assert_eq!(outcome.session.last_owner_message_at_ms, 0);
+        journal.set_last_owner_message_at_ms(sid, 1_500).unwrap();
+        let after_owner_ts = journal.get_session(sid).unwrap().unwrap();
+        assert_eq!(after_owner_ts.last_owner_message_at_ms, 1_500);
+        assert_eq!(after_owner_ts.last_activity_at_ms, 2_000);
         assert!(
             outcome
                 .context_boundary_id
@@ -4852,7 +4997,45 @@ mod tests {
         assert_eq!(ep2.epoch_seq, 2);
         assert_eq!(ep2.trigger_reason, EpisodeTriggerReason::ManualClear);
 
+        // `exclude_from_seq` excludes a pre-persisted incoming owner message from the closing
+        // episode range while preserving it in `bot_chat_items`.
+        let e3_u = journal
+            .append_item(
+                sid,
+                &text_item("u3", JournalItemKind::User, "epoch 3 old"),
+                2_400,
+            )
+            .unwrap();
+        let incoming_owner_seq = journal
+            .append_item(
+                sid,
+                &text_item("u4", JournalItemKind::User, "epoch 4 trigger"),
+                2_500,
+            )
+            .unwrap();
+        let ep3_out = journal
+            .commit_rollover(
+                &CommitRolloverParams {
+                    session_id: sid,
+                    expected_runtime_fence: ep2_fence(&journal, sid),
+                    exclude_from_seq: Some(incoming_owner_seq),
+                    trigger_reason: EpisodeTriggerReason::ContextLimit,
+                    summary_text: "epoch 3 summary".to_owned(),
+                    divider_title: "Context auto-rolled over (80% context used)".to_owned(),
+                    context_usage_pct: Some(80),
+                },
+                2_600,
+            )
+            .unwrap();
+        assert_eq!(ep3_out.episode.item_seq_start, e3_u);
+        assert_eq!(ep3_out.episode.item_seq_end, e3_u);
+        assert_eq!(ep3_out.session.last_owner_message_at_ms, 1_500);
+
         journal.shutdown();
         fs::remove_dir_all(&dir).ok();
+    }
+
+    fn ep2_fence(journal: &BotChatJournal, sid: SessionId) -> u64 {
+        journal.get_session(sid).unwrap().unwrap().runtime_fence
     }
 }
