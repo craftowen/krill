@@ -32,7 +32,7 @@ use crate::bots::secrets::ensure_no_symlink_path;
 use crate::session::lock;
 
 /// Current SQLite schema version stored in `PRAGMA user_version` and `bot_chat_meta`.
-pub const CURRENT_DB_VERSION: i64 = 1;
+pub const CURRENT_DB_VERSION: i64 = 2;
 
 /// Prefix for synthetic `ChatPollSnapshot.session_id` values backed by `bot-chats.db`.
 pub const BOT_CHAT_JOURNAL_SESSION_PREFIX: &str = "krill-bot-journal-";
@@ -41,10 +41,15 @@ pub const BOT_CHAT_JOURNAL_SESSION_PREFIX: &str = "krill-bot-journal-";
 pub const DIVIDER_TOOL_PREFIX: &str = "krill:divider:";
 /// `ChatItem.tool_name` encoding a `/clear` context boundary divider.
 pub const DIVIDER_CONTEXT_CLEAR: &str = "krill:divider:context_clear";
+/// `ChatItem.tool_name` encoding an automatic context rollover epoch boundary divider.
+pub const DIVIDER_CONTEXT_ROLLOVER: &str = "krill:divider:context_rollover";
 /// `ChatItem.tool_name` encoding an in-place agent/harness switch divider.
 pub const DIVIDER_HARNESS_SWITCH: &str = "krill:divider:harness_switch";
 /// `ChatItem.tool_name` encoding a journal notice card.
 pub const DIVIDER_NOTICE: &str = "krill:divider:notice";
+
+/// Prefix for `bot_chat_sessions.context_boundary_id` created by automatic session rollover.
+pub const ROLLOVER_BOUNDARY_PREFIX: &str = "rollover:";
 
 /// Cumulative wire byte budget per `poll_items` page (512 KiB, well under `ipc::MAX_FRAME`).
 pub const MAX_CHAT_RESPONSE_BYTES: usize = 512 * 1024;
@@ -106,6 +111,7 @@ pub enum JournalItemKind {
     Question,
     Permission,
     ContextClear,
+    ContextRollover,
     HarnessSwitch,
     Notice,
 }
@@ -123,6 +129,7 @@ impl JournalItemKind {
             Self::Question => "question",
             Self::Permission => "permission",
             Self::ContextClear => "context_clear",
+            Self::ContextRollover => "context_rollover",
             Self::HarnessSwitch => "harness_switch",
             Self::Notice => "notice",
         }
@@ -140,6 +147,7 @@ impl JournalItemKind {
             "question" => Some(Self::Question),
             "permission" => Some(Self::Permission),
             "context_clear" => Some(Self::ContextClear),
+            "context_rollover" => Some(Self::ContextRollover),
             "harness_switch" => Some(Self::HarnessSwitch),
             "notice" => Some(Self::Notice),
             _ => None,
@@ -151,7 +159,7 @@ impl JournalItemKind {
     pub const fn is_divider(self) -> bool {
         matches!(
             self,
-            Self::ContextClear | Self::HarnessSwitch | Self::Notice
+            Self::ContextClear | Self::ContextRollover | Self::HarnessSwitch | Self::Notice
         )
     }
 
@@ -160,9 +168,11 @@ impl JournalItemKind {
     pub const fn to_chat_item_kind(self) -> ChatItemKind {
         match self {
             Self::User => ChatItemKind::User,
-            Self::Assistant | Self::ContextClear | Self::HarnessSwitch | Self::Notice => {
-                ChatItemKind::Assistant
-            }
+            Self::Assistant
+            | Self::ContextClear
+            | Self::ContextRollover
+            | Self::HarnessSwitch
+            | Self::Notice => ChatItemKind::Assistant,
             Self::Reasoning => ChatItemKind::Reasoning,
             Self::ToolCall => ChatItemKind::ToolCall,
             Self::ToolResult => ChatItemKind::ToolResult,
@@ -396,6 +406,7 @@ impl JournalItemRecord {
     pub fn to_chat_item(&self) -> ChatItem {
         let tool_name = match self.kind {
             JournalItemKind::ContextClear => DIVIDER_CONTEXT_CLEAR.to_owned(),
+            JournalItemKind::ContextRollover => DIVIDER_CONTEXT_ROLLOVER.to_owned(),
             JournalItemKind::HarnessSwitch => DIVIDER_HARNESS_SWITCH.to_owned(),
             JournalItemKind::Notice => {
                 if self.tool_name.starts_with(DIVIDER_TOOL_PREFIX) {
@@ -453,6 +464,74 @@ pub struct BotChatSubmission {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClearChatOutcome {
     pub session: JournalSessionRecord,
+    pub divider_seq: u64,
+    pub context_boundary_id: String,
+    pub runtime_fence: u64,
+}
+
+/// Reason an execution epoch ended and rolled over into a new epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EpisodeTriggerReason {
+    ContextLimit,
+    IdleGap,
+    ManualClear,
+}
+
+impl EpisodeTriggerReason {
+    /// Canonical storage string for `bot_episodes.trigger_reason`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ContextLimit => "context_limit",
+            Self::IdleGap => "idle_gap",
+            Self::ManualClear => "manual_clear",
+        }
+    }
+
+    /// Parses a stored `bot_episodes.trigger_reason` string.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "context_limit" => Some(Self::ContextLimit),
+            "idle_gap" => Some(Self::IdleGap),
+            "manual_clear" => Some(Self::ManualClear),
+            _ => None,
+        }
+    }
+}
+
+/// Persisted execution epoch summary row from `bot_episodes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalEpisodeRecord {
+    pub id: i64,
+    pub bot_id: BotId,
+    pub session_id: SessionId,
+    pub epoch_seq: u64,
+    pub started_at_ms: u64,
+    pub ended_at_ms: u64,
+    pub trigger_reason: EpisodeTriggerReason,
+    pub summary_text: String,
+    pub item_seq_start: u64,
+    pub item_seq_end: u64,
+    pub context_usage_pct: Option<u8>,
+}
+
+/// Parameters for [`BotChatJournal::commit_rollover`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitRolloverParams {
+    pub session_id: SessionId,
+    pub trigger_reason: EpisodeTriggerReason,
+    pub summary_text: String,
+    pub divider_title: String,
+    pub context_usage_pct: Option<u8>,
+}
+
+/// Outcome of [`BotChatJournal::commit_rollover`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RolloverOutcome {
+    pub session: JournalSessionRecord,
+    pub episode: JournalEpisodeRecord,
     pub divider_seq: u64,
     pub context_boundary_id: String,
     pub runtime_fence: u64,
@@ -1382,6 +1461,14 @@ impl BotChatJournal {
                 )
             })?;
             let new_fence = session.runtime_fence.saturating_add(1);
+            record_epoch_episode_if_nonempty(
+                &tx,
+                &session,
+                EpisodeTriggerReason::ManualClear,
+                "",
+                None,
+                now_ms,
+            )?;
             let boundary_id = format!("clear:{now_ms}:{new_fence}");
             let item_key = format!("divider:clear:{new_fence}:{now_ms}");
             let meta_json = serde_json::json!({
@@ -1731,6 +1818,286 @@ impl BotChatJournal {
         })
     }
 
+    /// Atomically closes the current execution epoch by recording a `bot_episodes` row,
+    /// appending a `krill:divider:context_rollover` divider, advancing `runtime_fence` and
+    /// `context_boundary_seq`, clearing provider handles and `context_usage`, and parking the
+    /// session `AtRest` under the **same `session_id`**.
+    pub fn commit_rollover(
+        &self,
+        params_in: &CommitRolloverParams,
+        now_ms: u64,
+    ) -> io::Result<RolloverOutcome> {
+        let sid_i64 = u64_to_i64(params_in.session_id.0);
+        let ts_i64 = u64_to_i64(now_ms);
+        let divider_title = if params_in.divider_title.trim().is_empty() {
+            "Context rolled over"
+        } else {
+            params_in.divider_title.trim()
+        };
+
+        self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let session = load_session_by_id(&tx, params_in.session_id)?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("bot chat session not found: {}", params_in.session_id.0),
+                )
+            })?;
+
+            let episode = insert_episode_row(
+                &tx,
+                &session,
+                params_in.trigger_reason,
+                &params_in.summary_text,
+                params_in.context_usage_pct,
+                now_ms,
+            )?;
+
+            let new_fence = session.runtime_fence.saturating_add(1);
+            let reason = params_in.trigger_reason.as_str();
+            let boundary_id = format!("{ROLLOVER_BOUNDARY_PREFIX}{now_ms}:{new_fence}:{reason}");
+            let item_key = format!("divider:rollover:{new_fence}:{now_ms}");
+            let meta_json = serde_json::json!({
+                "boundary_id": boundary_id,
+                "fence": new_fence,
+                "reason": reason,
+                "epoch_seq": episode.epoch_seq,
+                "episode_id": episode.id,
+                "context_usage_pct": params_in.context_usage_pct,
+            })
+            .to_string();
+
+            let divider_seq_i64: i64 = tx
+                .query_row(
+                    "INSERT INTO bot_chat_items (\
+                        session_id, item_key, turn_id, fence, kind, text, title, \
+                        tool_name, tool_id, file_path, is_error, multi_select, \
+                        options_json, meta_json, created_at_ms, updated_at_ms\
+                     ) VALUES (\
+                        ?1, ?2, '', ?3, 'context_rollover', ?4, ?4, \
+                        ?5, '', '', 0, 0, \
+                        '[]', ?6, ?7, ?7\
+                     ) RETURNING seq",
+                    params![
+                        sid_i64,
+                        item_key,
+                        u64_to_i64(new_fence),
+                        clamp_utf8_bytes(divider_title, MAX_TEXT),
+                        DIVIDER_CONTEXT_ROLLOVER,
+                        meta_json,
+                        ts_i64,
+                    ],
+                    |row| row.get(0),
+                )
+                .map_err(sql_err)?;
+            let divider_seq = i64_to_u64(divider_seq_i64);
+
+            tx.execute(
+                "UPDATE bot_chat_sessions \
+                 SET lifecycle = 'at_rest', \
+                     runtime_fence = ?1, \
+                     context_boundary_id = ?2, \
+                     context_boundary_seq = ?3, \
+                     provider_handles_json = '[]', \
+                     provider_handoff_json = NULL, \
+                     staged_switch_json = NULL, \
+                     context_usage_json = NULL, \
+                     last_error = NULL, \
+                     last_activity_at_ms = MAX(last_activity_at_ms, ?4), \
+                     updated_at_ms = ?4 \
+                 WHERE session_id = ?5",
+                params![
+                    u64_to_i64(new_fence),
+                    boundary_id.as_str(),
+                    divider_seq_i64,
+                    ts_i64,
+                    sid_i64,
+                ],
+            )
+            .map_err(sql_err)?;
+
+            let updated = load_session_by_id(&tx, params_in.session_id)?
+                .ok_or_else(|| io::Error::other("rolled-over bot chat session vanished"))?;
+            tx.commit().map_err(sql_err)?;
+
+            Ok(RolloverOutcome {
+                session: updated,
+                episode,
+                divider_seq,
+                context_boundary_id: boundary_id,
+                runtime_fence: new_fence,
+            })
+        })
+    }
+
+    /// Inserts an execution epoch summary row into `bot_episodes` for `session_id`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors explicit bot_episodes row columns"
+    )]
+    pub fn record_episode(
+        &self,
+        session_id: SessionId,
+        trigger_reason: EpisodeTriggerReason,
+        summary_text: &str,
+        started_at_ms: u64,
+        ended_at_ms: u64,
+        item_seq_start: u64,
+        item_seq_end: u64,
+        context_usage_pct: Option<u8>,
+    ) -> io::Result<JournalEpisodeRecord> {
+        self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let session = load_session_by_id(&tx, session_id)?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("bot chat session not found: {}", session_id.0),
+                )
+            })?;
+            let next_epoch_i64: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(epoch_seq), 0) + 1 FROM bot_episodes WHERE session_id = ?1",
+                    params![u64_to_i64(session_id.0)],
+                    |row| row.get(0),
+                )
+                .map_err(sql_err)?;
+            let pct_i64 = context_usage_pct.map(i64::from);
+            let id: i64 = tx
+                .query_row(
+                    "INSERT INTO bot_episodes (\
+                        bot_id, session_id, epoch_seq, started_at_ms, ended_at_ms, \
+                        trigger_reason, summary_text, item_seq_start, item_seq_end, \
+                        context_usage_pct\
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+                     RETURNING id",
+                    params![
+                        session.bot_id.as_str(),
+                        u64_to_i64(session_id.0),
+                        next_epoch_i64,
+                        u64_to_i64(started_at_ms),
+                        u64_to_i64(ended_at_ms),
+                        trigger_reason.as_str(),
+                        summary_text,
+                        u64_to_i64(item_seq_start),
+                        u64_to_i64(item_seq_end),
+                        pct_i64,
+                    ],
+                    |row| row.get(0),
+                )
+                .map_err(sql_err)?;
+            tx.commit().map_err(sql_err)?;
+            Ok(JournalEpisodeRecord {
+                id,
+                bot_id: session.bot_id,
+                session_id,
+                epoch_seq: i64_to_u64(next_epoch_i64),
+                started_at_ms,
+                ended_at_ms,
+                trigger_reason,
+                summary_text: summary_text.to_owned(),
+                item_seq_start,
+                item_seq_end,
+                context_usage_pct,
+            })
+        })
+    }
+
+    /// Returns the most recent persisted episode for `session_id`, if any.
+    pub fn latest_episode(
+        &self,
+        session_id: SessionId,
+    ) -> io::Result<Option<JournalEpisodeRecord>> {
+        if !self.is_open() && !self.db_path.exists() {
+            return Ok(None);
+        }
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {EPISODE_SELECT_COLS} FROM bot_episodes \
+                     WHERE session_id = ?1 \
+                     ORDER BY epoch_seq DESC, id DESC LIMIT 1"
+                ))
+                .map_err(sql_err)?;
+            stmt.query_row(params![u64_to_i64(session_id.0)], row_to_episode)
+                .optional()
+                .map_err(sql_err)
+        })
+    }
+
+    /// Returns `true` when at least one non-divider conversation message (`user` or `assistant`)
+    /// exists strictly after `after_seq`.
+    pub fn has_conversation_items_after(
+        &self,
+        session_id: SessionId,
+        after_seq: u64,
+    ) -> io::Result<bool> {
+        if !self.is_open() && !self.db_path.exists() {
+            return Ok(false);
+        }
+        self.with_conn(|conn| {
+            let found: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM bot_chat_items \
+                     WHERE session_id = ?1 \
+                       AND seq > ?2 \
+                       AND kind IN ('user', 'assistant') \
+                     LIMIT 1",
+                    params![u64_to_i64(session_id.0), u64_to_i64(after_seq)],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sql_err)?;
+            Ok(found.is_some())
+        })
+    }
+
+    /// Returns up to `limit` recent `user`/`assistant` rows in `(after_seq, up_to_seq]` ordered
+    /// chronologically (`seq ASC`), excluding all synthetic dividers.
+    pub fn recent_conversation_excerpt(
+        &self,
+        session_id: SessionId,
+        after_seq: u64,
+        up_to_seq: Option<u64>,
+        limit: usize,
+    ) -> io::Result<Vec<JournalItemRecord>> {
+        if (!self.is_open() && !self.db_path.exists()) || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let sid_i64 = u64_to_i64(session_id.0);
+        let after_i64 = u64_to_i64(after_seq);
+        let upper_i64 = up_to_seq.map_or(i64::MAX, u64_to_i64);
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {ITEM_SELECT_COLS} FROM bot_chat_items \
+                     WHERE session_id = ?1 \
+                       AND seq > ?2 \
+                       AND seq <= ?3 \
+                       AND kind IN ('user', 'assistant') \
+                     ORDER BY seq DESC LIMIT ?4"
+                ))
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map(
+                    params![sid_i64, after_i64, upper_i64, limit_i64],
+                    row_to_item,
+                )
+                .map_err(sql_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(sql_err)?);
+            }
+            out.reverse();
+            Ok(out)
+        })
+    }
+
     /// Reads an O(1)-bounded tail window of non-divider journal rows strictly after
     /// `boundary_seq`, enforcing both `max_rows` (default 256) and `max_bytes` (default 128 KiB),
     /// and returns them in chronological (`seq ASC`) order for cross-provider transcript handoff.
@@ -1754,7 +2121,7 @@ impl BotChatJournal {
                     "SELECT {ITEM_SELECT_COLS} FROM bot_chat_items \
                      WHERE session_id = ?1 \
                        AND seq > ?2 \
-                       AND kind NOT IN ('context_clear', 'harness_switch', 'notice') \
+                       AND kind NOT IN ('context_clear', 'context_rollover', 'harness_switch', 'notice') \
                      ORDER BY seq DESC LIMIT ?3"
                 ))
                 .map_err(sql_err)?;
@@ -2231,6 +2598,10 @@ const ITEM_SELECT_COLS: &str = "\
     seq, session_id, item_key, turn_id, fence, kind, text, title, \
     tool_name, tool_id, file_path, is_error, multi_select, \
     options_json, meta_json, created_at_ms, updated_at_ms";
+
+const EPISODE_SELECT_COLS: &str = "\
+    id, bot_id, session_id, epoch_seq, started_at_ms, ended_at_ms, \
+    trigger_reason, summary_text, item_seq_start, item_seq_end, context_usage_pct";
 
 const SUBMISSION_SELECT_COLS: &str = "\
     submission_id, session_id, fence, prompt_text, dispatch_state, \
@@ -2715,7 +3086,25 @@ fn open_and_migrate(path: &Path) -> io::Result<Connection> {
              updated_at_ms INTEGER NOT NULL\n\
          );\n\
          CREATE INDEX IF NOT EXISTS idx_bot_chat_submissions_session_state \n\
-             ON bot_chat_submissions(session_id, dispatch_state, created_at_ms);",
+             ON bot_chat_submissions(session_id, dispatch_state, created_at_ms);\n\
+         CREATE TABLE IF NOT EXISTS bot_episodes (\n\
+             id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+             bot_id TEXT NOT NULL,\n\
+             session_id INTEGER NOT NULL REFERENCES bot_chat_sessions(session_id) ON DELETE CASCADE,\n\
+             epoch_seq INTEGER NOT NULL,\n\
+             started_at_ms INTEGER NOT NULL,\n\
+             ended_at_ms INTEGER NOT NULL,\n\
+             trigger_reason TEXT NOT NULL,\n\
+             summary_text TEXT NOT NULL DEFAULT '',\n\
+             item_seq_start INTEGER NOT NULL DEFAULT 0,\n\
+             item_seq_end INTEGER NOT NULL DEFAULT 0,\n\
+             context_usage_pct INTEGER,\n\
+             UNIQUE(session_id, epoch_seq)\n\
+         );\n\
+         CREATE INDEX IF NOT EXISTS idx_bot_episodes_session_epoch \n\
+             ON bot_episodes(session_id, epoch_seq DESC);\n\
+         CREATE INDEX IF NOT EXISTS idx_bot_episodes_bot_ended \n\
+             ON bot_episodes(bot_id, ended_at_ms DESC);",
     )
     .map_err(sql_err)?;
 
@@ -2723,12 +3112,13 @@ fn open_and_migrate(path: &Path) -> io::Result<Connection> {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(sql_err)?;
     if user_version < CURRENT_DB_VERSION {
+        let ver_str = CURRENT_DB_VERSION.to_string();
         conn.execute(
-            "INSERT OR REPLACE INTO bot_chat_meta (key, value) VALUES ('schema_version', '1')",
-            [],
+            "INSERT OR REPLACE INTO bot_chat_meta (key, value) VALUES ('schema_version', ?1)",
+            params![ver_str],
         )
         .map_err(sql_err)?;
-        conn.execute_batch("PRAGMA user_version = 1;")
+        conn.execute_batch(&format!("PRAGMA user_version = {CURRENT_DB_VERSION};"))
             .map_err(sql_err)?;
     }
 
@@ -2756,6 +3146,152 @@ fn load_session_by_id(
     stmt.query_row(params![u64_to_i64(session_id.0)], row_to_session)
         .optional()
         .map_err(sql_err)
+}
+
+fn record_epoch_episode_if_nonempty(
+    tx: &rusqlite::Transaction<'_>,
+    session: &JournalSessionRecord,
+    trigger_reason: EpisodeTriggerReason,
+    summary_text: &str,
+    context_usage_pct: Option<u8>,
+    ended_at_ms: u64,
+) -> io::Result<Option<JournalEpisodeRecord>> {
+    let has_msg: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM bot_chat_items \
+             WHERE session_id = ?1 \
+               AND seq > ?2 \
+               AND kind IN ('user', 'assistant') \
+             LIMIT 1",
+            params![
+                u64_to_i64(session.session_id.0),
+                u64_to_i64(session.context_boundary_seq),
+            ],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    if has_msg.is_none() {
+        return Ok(None);
+    }
+    insert_episode_row(
+        tx,
+        session,
+        trigger_reason,
+        summary_text,
+        context_usage_pct,
+        ended_at_ms,
+    )
+    .map(Some)
+}
+
+fn insert_episode_row(
+    tx: &rusqlite::Transaction<'_>,
+    session: &JournalSessionRecord,
+    trigger_reason: EpisodeTriggerReason,
+    summary_text: &str,
+    context_usage_pct: Option<u8>,
+    ended_at_ms: u64,
+) -> io::Result<JournalEpisodeRecord> {
+    let sid_i64 = u64_to_i64(session.session_id.0);
+    let boundary_i64 = u64_to_i64(session.context_boundary_seq);
+
+    let (min_seq_opt, max_seq_opt, min_ts_opt): (Option<i64>, Option<i64>, Option<i64>) = tx
+        .query_row(
+            "SELECT MIN(seq), MAX(seq), MIN(created_at_ms) \
+             FROM bot_chat_items \
+             WHERE session_id = ?1 \
+               AND seq > ?2 \
+               AND kind IN ('user', 'assistant')",
+            params![sid_i64, boundary_i64],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(sql_err)?;
+    let item_seq_start = min_seq_opt.map_or(session.context_boundary_seq, i64_to_u64);
+    let item_seq_end = max_seq_opt.map_or(session.context_boundary_seq, i64_to_u64);
+    let started_at_ms = min_ts_opt.map_or(session.created_at_ms, i64_to_u64);
+
+    let next_epoch_i64: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(epoch_seq), 0) + 1 FROM bot_episodes WHERE session_id = ?1",
+            params![sid_i64],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    let pct_i64 = context_usage_pct.map(i64::from);
+    let id: i64 = tx
+        .query_row(
+            "INSERT INTO bot_episodes (\
+                bot_id, session_id, epoch_seq, started_at_ms, ended_at_ms, \
+                trigger_reason, summary_text, item_seq_start, item_seq_end, \
+                context_usage_pct\
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+             RETURNING id",
+            params![
+                session.bot_id.as_str(),
+                sid_i64,
+                next_epoch_i64,
+                u64_to_i64(started_at_ms),
+                u64_to_i64(ended_at_ms),
+                trigger_reason.as_str(),
+                summary_text,
+                u64_to_i64(item_seq_start),
+                u64_to_i64(item_seq_end),
+                pct_i64,
+            ],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    Ok(JournalEpisodeRecord {
+        id,
+        bot_id: session.bot_id.clone(),
+        session_id: session.session_id,
+        epoch_seq: i64_to_u64(next_epoch_i64),
+        started_at_ms,
+        ended_at_ms,
+        trigger_reason,
+        summary_text: summary_text.to_owned(),
+        item_seq_start,
+        item_seq_end,
+        context_usage_pct,
+    })
+}
+
+fn row_to_episode(row: &rusqlite::Row<'_>) -> rusqlite::Result<JournalEpisodeRecord> {
+    let id: i64 = row.get(0)?;
+    let bot_id_raw: String = row.get(1)?;
+    let sid: i64 = row.get(2)?;
+    let epoch_seq: i64 = row.get(3)?;
+    let started_at_ms: i64 = row.get(4)?;
+    let ended_at_ms: i64 = row.get(5)?;
+    let reason_raw: String = row.get(6)?;
+    let summary_text: String = row.get(7)?;
+    let item_seq_start: i64 = row.get(8)?;
+    let item_seq_end: i64 = row.get(9)?;
+    let pct_opt: Option<i64> = row.get(10)?;
+
+    let bot_id = BotId::new(&bot_id_raw).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(err))
+    })?;
+    let trigger_reason =
+        EpisodeTriggerReason::parse(&reason_raw).unwrap_or(EpisodeTriggerReason::IdleGap);
+    let context_usage_pct = pct_opt
+        .filter(|&v| v >= 0)
+        .and_then(|v| u8::try_from(v.min(100)).ok());
+
+    Ok(JournalEpisodeRecord {
+        id,
+        bot_id,
+        session_id: SessionId(i64_to_u64(sid)),
+        epoch_seq: i64_to_u64(epoch_seq),
+        started_at_ms: i64_to_u64(started_at_ms),
+        ended_at_ms: i64_to_u64(ended_at_ms),
+        trigger_reason,
+        summary_text,
+        item_seq_start: i64_to_u64(item_seq_start),
+        item_seq_end: i64_to_u64(item_seq_end),
+        context_usage_pct,
+    })
 }
 
 fn load_submission_by_id(
@@ -3091,7 +3627,7 @@ mod tests {
                         |r| r.get(0),
                     )
                     .map_err(sql_err)?;
-                assert_eq!(schema_ver, "1");
+                assert_eq!(schema_ver, "2");
 
                 let user_ver: i64 = conn
                     .query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -3113,6 +3649,7 @@ mod tests {
                     "bot_chat_sessions",
                     "bot_chat_items",
                     "bot_chat_submissions",
+                    "bot_episodes",
                 ] {
                     let count: i64 = conn
                         .query_row(
@@ -4020,6 +4557,300 @@ mod tests {
         let (full_page, full_start) = journal.latest_items_page(sid, None).unwrap().unwrap();
         assert_eq!(full_page.items.len(), 2);
         assert_eq!(full_start, 0);
+
+        journal.shutdown();
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn journal_migrates_v1_to_v2_preserving_data_and_is_idempotent() {
+        let (dir, db_path) = temp_db("migrate-v1-v2");
+        let bot_id = BotId::new("bot-migrate").unwrap();
+        let sid = SessionId(77);
+
+        // Create a genuine v1 database without `bot_episodes` and populate all v1 tables.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA foreign_keys = ON;
+                 CREATE TABLE bot_chat_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO bot_chat_meta (key, value) VALUES ('schema_version', '1');
+                 CREATE TABLE bot_chat_sessions (
+                     session_id INTEGER PRIMARY KEY,
+                     bot_id TEXT NOT NULL,
+                     kind TEXT NOT NULL,
+                     link_id TEXT,
+                     cwd TEXT NOT NULL,
+                     engine_mode TEXT NOT NULL,
+                     lifecycle TEXT NOT NULL,
+                     provider TEXT NOT NULL,
+                     model TEXT,
+                     effort TEXT,
+                     permission_mode TEXT,
+                     account_home TEXT,
+                     runtime_fence INTEGER NOT NULL DEFAULT 1,
+                     context_boundary_id TEXT NOT NULL DEFAULT '',
+                     context_boundary_seq INTEGER NOT NULL DEFAULT 0,
+                     provider_handles_json TEXT NOT NULL DEFAULT '[]',
+                     provider_handoff_json TEXT,
+                     staged_switch_json TEXT,
+                     label TEXT NOT NULL DEFAULT '',
+                     label_source TEXT NOT NULL DEFAULT 'default',
+                     first_prompt TEXT,
+                     last_message TEXT,
+                     last_error TEXT,
+                     context_usage_json TEXT,
+                     created_at_ms INTEGER NOT NULL,
+                     last_activity_at_ms INTEGER NOT NULL,
+                     updated_at_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE bot_chat_items (
+                     seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                     session_id INTEGER NOT NULL REFERENCES bot_chat_sessions(session_id) ON DELETE CASCADE,
+                     item_key TEXT NOT NULL,
+                     turn_id TEXT NOT NULL DEFAULT '',
+                     fence INTEGER NOT NULL DEFAULT 1,
+                     kind TEXT NOT NULL,
+                     text TEXT NOT NULL,
+                     title TEXT NOT NULL,
+                     tool_name TEXT NOT NULL,
+                     tool_id TEXT NOT NULL,
+                     file_path TEXT NOT NULL,
+                     is_error INTEGER NOT NULL DEFAULT 0,
+                     multi_select INTEGER NOT NULL DEFAULT 0,
+                     options_json TEXT NOT NULL DEFAULT '[]',
+                     meta_json TEXT NOT NULL DEFAULT '{}',
+                     created_at_ms INTEGER NOT NULL,
+                     updated_at_ms INTEGER NOT NULL,
+                     UNIQUE(session_id, item_key)
+                 );
+                 CREATE TABLE bot_chat_submissions (
+                     submission_id TEXT PRIMARY KEY,
+                     session_id INTEGER NOT NULL REFERENCES bot_chat_sessions(session_id) ON DELETE CASCADE,
+                     fence INTEGER NOT NULL,
+                     prompt_text TEXT NOT NULL,
+                     dispatch_state TEXT NOT NULL,
+                     echo_observed INTEGER NOT NULL DEFAULT 0,
+                     error_text TEXT,
+                     created_at_ms INTEGER NOT NULL,
+                     updated_at_ms INTEGER NOT NULL
+                 );
+                 INSERT INTO bot_chat_sessions (
+                     session_id, bot_id, kind, cwd, engine_mode, lifecycle, provider,
+                     first_prompt, last_message, created_at_ms, last_activity_at_ms, updated_at_ms
+                 ) VALUES (
+                     77, 'bot-migrate', 'home', '/tmp', 'structured', 'at_rest', 'claude',
+                     'v1 question', 'v1 answer', 1000, 2000, 2000
+                 );
+                 INSERT INTO bot_chat_items (
+                     session_id, item_key, kind, text, title, tool_name, tool_id, file_path,
+                     created_at_ms, updated_at_ms
+                 ) VALUES
+                     (77, 'u1', 'user', 'v1 question', '', '', '', '', 1000, 1000),
+                     (77, 'a1', 'assistant', 'v1 answer', '', '', '', '', 2000, 2000);
+                 INSERT INTO bot_chat_submissions (
+                     submission_id, session_id, fence, prompt_text, dispatch_state,
+                     created_at_ms, updated_at_ms
+                 ) VALUES ('sub-v1', 77, 1, 'v1 question', 'completed', 1000, 2000);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+
+        // Open twice to confirm migration preserves data and is fully idempotent.
+        for pass in 0..2 {
+            let journal = BotChatJournal::new(db_path.clone());
+            let rec = journal
+                .get_session(sid)
+                .unwrap()
+                .expect("v1 session must survive migration");
+            assert_eq!(rec.bot_id, bot_id);
+            assert_eq!(rec.first_prompt.as_deref(), Some("v1 question"));
+            assert_eq!(rec.last_message.as_deref(), Some("v1 answer"));
+
+            let poll = journal.poll_items(sid, 0).unwrap().unwrap();
+            assert_eq!(poll.items.len(), 2, "pass {pass} lost v1 items");
+            assert_eq!(poll.items[0].text, "v1 question");
+            assert_eq!(poll.items[1].text, "v1 answer");
+
+            journal
+                .with_conn(|conn| {
+                    let user_ver: i64 = conn
+                        .query_row("PRAGMA user_version", [], |r| r.get(0))
+                        .map_err(sql_err)?;
+                    assert_eq!(user_ver, CURRENT_DB_VERSION);
+                    let meta_ver: String = conn
+                        .query_row(
+                            "SELECT value FROM bot_chat_meta WHERE key = 'schema_version'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .map_err(sql_err)?;
+                    assert_eq!(meta_ver, "2");
+                    let sub_count: i64 = conn
+                        .query_row("SELECT COUNT(*) FROM bot_chat_submissions", [], |r| {
+                            r.get(0)
+                        })
+                        .map_err(sql_err)?;
+                    assert_eq!(sub_count, 1);
+                    let ep_table: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'bot_episodes'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .map_err(sql_err)?;
+                    assert_eq!(ep_table, 1);
+                    Ok(())
+                })
+                .unwrap();
+
+            journal.shutdown();
+        }
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn journal_rollover_records_episode_divider_and_excerpt_helpers() {
+        let (dir, db_path) = temp_db("rollover");
+        let journal = BotChatJournal::new(db_path);
+        let bot_id = BotId::new("bot-roll").unwrap();
+        let sid = SessionId(88);
+
+        journal
+            .upsert_at_rest_session(&base_session_params(88, &bot_id, "claude", None), 1_000)
+            .unwrap();
+        journal
+            .upsert_provider_handle(
+                sid,
+                ProviderHandle {
+                    provider: "claude".to_owned(),
+                    native_id: "claude-old-uuid".to_owned(),
+                    leaf_uuid: None,
+                    account_home: None,
+                    updated_at_ms: 1_100,
+                },
+                1_100,
+            )
+            .unwrap();
+        let usage = ContextUsageSnapshot {
+            input_tokens: 50_000,
+            cache_creation_input_tokens: 15_000,
+            cache_read_input_tokens: 10_000,
+            output_tokens: 1_000,
+            context_window_tokens: 100_000,
+            model: "claude-sonnet-4-6".to_owned(),
+            captured_at_ms: 1_200,
+        };
+        journal.set_context_usage(sid, Some(&usage), 1_200).unwrap();
+
+        assert!(!journal.has_conversation_items_after(sid, 0).unwrap());
+        let s1 = journal
+            .append_item(sid, &text_item("u1", JournalItemKind::User, "first"), 1_000)
+            .unwrap();
+        let _s2 = journal
+            .append_item(
+                sid,
+                &text_item("n1", JournalItemKind::Notice, "ignored divider"),
+                1_100,
+            )
+            .unwrap();
+        let s3 = journal
+            .append_item(
+                sid,
+                &text_item("a1", JournalItemKind::Assistant, "second"),
+                1_200,
+            )
+            .unwrap();
+        assert!(journal.has_conversation_items_after(sid, 0).unwrap());
+
+        let outcome = journal
+            .commit_rollover(
+                &CommitRolloverParams {
+                    session_id: sid,
+                    trigger_reason: EpisodeTriggerReason::ContextLimit,
+                    summary_text: "Decisions: keep single timeline.".to_owned(),
+                    divider_title: "Context auto-rolled over (75% context used)".to_owned(),
+                    context_usage_pct: Some(75),
+                },
+                2_000,
+            )
+            .unwrap();
+
+        assert_eq!(outcome.session.session_id, sid);
+        assert_eq!(outcome.runtime_fence, 2);
+        assert!(
+            outcome
+                .context_boundary_id
+                .starts_with(ROLLOVER_BOUNDARY_PREFIX)
+        );
+        assert!(outcome.session.provider_handles.is_empty());
+        assert!(outcome.session.context_usage.is_none());
+        assert_eq!(outcome.session.lifecycle, BotSessionLifecycle::AtRest);
+        assert_eq!(outcome.episode.epoch_seq, 1);
+        assert_eq!(
+            outcome.episode.trigger_reason,
+            EpisodeTriggerReason::ContextLimit
+        );
+        assert_eq!(outcome.episode.context_usage_pct, Some(75));
+        assert_eq!(outcome.episode.item_seq_start, s1);
+        assert_eq!(outcome.episode.item_seq_end, s3);
+
+        // Immediately after rollover, new epoch has 0 messages (prevents duplicate idle rollover).
+        assert!(
+            !journal
+                .has_conversation_items_after(sid, outcome.divider_seq)
+                .unwrap()
+        );
+
+        let latest = journal.latest_episode(sid).unwrap().unwrap();
+        assert_eq!(latest.id, outcome.episode.id);
+        assert_eq!(latest.summary_text, "Decisions: keep single timeline.");
+
+        let excerpt = journal
+            .recent_conversation_excerpt(sid, 0, Some(latest.item_seq_end), 10)
+            .unwrap();
+        assert_eq!(excerpt.len(), 2);
+        assert_eq!(excerpt[0].text, "first");
+        assert_eq!(excerpt[1].text, "second");
+
+        // Divider item is exposed with exact tool_name constant for Phase 1 UI.
+        let poll = journal.poll_items(sid, 0).unwrap().unwrap();
+        let div = poll
+            .items
+            .iter()
+            .find(|i| i.tool_name == DIVIDER_CONTEXT_ROLLOVER)
+            .expect("DIVIDER_CONTEXT_ROLLOVER must appear in poll_items");
+        assert_eq!(div.text, "Context auto-rolled over (75% context used)");
+
+        // Continuation context excludes `context_rollover` dividers.
+        let cont = journal
+            .continuation_context(sid, 0, DEFAULT_CONTINUATION_MAX_BYTES, 100)
+            .unwrap();
+        assert!(
+            cont.iter()
+                .all(|r| r.kind != JournalItemKind::ContextRollover)
+        );
+
+        // Manual clear on empty epoch skips creating an episode; non-empty epoch records manual_clear.
+        let _empty_clear = journal.clear_chat(sid, Some("Empty clear"), 2_100).unwrap();
+        assert_eq!(journal.latest_episode(sid).unwrap().unwrap().epoch_seq, 1);
+
+        journal
+            .append_item(
+                sid,
+                &text_item("u2", JournalItemKind::User, "epoch 2 msg"),
+                2_200,
+            )
+            .unwrap();
+        let _clear2 = journal
+            .clear_chat(sid, Some("Manual clear"), 2_300)
+            .unwrap();
+        let ep2 = journal.latest_episode(sid).unwrap().unwrap();
+        assert_eq!(ep2.epoch_seq, 2);
+        assert_eq!(ep2.trigger_reason, EpisodeTriggerReason::ManualClear);
 
         journal.shutdown();
         fs::remove_dir_all(&dir).ok();

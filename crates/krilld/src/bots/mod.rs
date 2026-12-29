@@ -18,6 +18,7 @@ pub mod mcp_oauth;
 pub mod memory_history;
 pub mod memory_tidy;
 pub mod recent_chats;
+pub mod rollover;
 pub mod runtime;
 pub mod secrets;
 pub mod store;
@@ -95,6 +96,7 @@ pub struct BotsManager {
     active_cron_sessions: Mutex<HashMap<(BotId, String), SessionId>>,
     last_persisted_context_usage:
         Mutex<HashMap<SessionId, krill_proto::agent_history::ContextUsageSnapshot>>,
+    rollover_policy: Mutex<rollover::RolloverPolicy>,
     in_flight_composio: Mutex<HashSet<BotId>>,
     in_flight_tidies: Mutex<HashSet<BotId>>,
     in_flight_schedules: Mutex<HashSet<(BotId, String)>>,
@@ -113,6 +115,8 @@ pub struct BotsManager {
     idle_stop_override: Mutex<IdleStopTestOverride>,
     #[cfg(test)]
     structured_bin_overrides: Mutex<HashMap<String, PathBuf>>,
+    #[cfg(test)]
+    rollover_summary_cli_override: Mutex<Option<PathBuf>>,
 }
 
 #[cfg(test)]
@@ -195,6 +199,7 @@ impl BotsManager {
             look_around_tracker: LookAroundTracker::default(),
             active_cron_sessions: Mutex::new(HashMap::new()),
             last_persisted_context_usage: Mutex::new(HashMap::new()),
+            rollover_policy: Mutex::new(rollover::RolloverPolicy::default()),
             in_flight_composio: Mutex::new(HashSet::new()),
             in_flight_tidies: Mutex::new(HashSet::new()),
             in_flight_schedules: Mutex::new(HashSet::new()),
@@ -213,6 +218,8 @@ impl BotsManager {
             idle_stop_override: Mutex::new(IdleStopTestOverride::Unset),
             #[cfg(test)]
             structured_bin_overrides: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            rollover_summary_cli_override: Mutex::new(None),
         });
         manager.self_weak.set(Arc::downgrade(&manager)).ok();
         let mgr_weak_events = Arc::downgrade(&manager);
@@ -475,6 +482,17 @@ impl BotsManager {
     #[cfg(test)]
     pub(crate) fn set_idle_stop_override_for_test(&self, setting: IdleStopTestOverride) {
         *lock(&self.idle_stop_override) = setting;
+    }
+
+    /// Configures the automatic Home session rollover policy.
+    pub fn set_rollover_policy(&self, policy: rollover::RolloverPolicy) {
+        *lock(&self.rollover_policy) = policy;
+    }
+
+    /// Overrides the CLI binary invoked for rollover episode summarization in unit tests.
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_rollover_summary_cli_override_for_test(&self, path: Option<PathBuf>) {
+        *lock(&self.rollover_summary_cli_override) = path;
     }
 
     /// Overrides the executable path for a structured provider (`"claude"` / `"codex"`) in tests.
@@ -814,6 +832,87 @@ impl BotsManager {
         Ok(session_id)
     }
 
+    /// Evaluates automatic epoch rollover for a `BotSessionKind::Home` Structured session before
+    /// sending a user turn. On trigger, stops only the old runtime process (keeping `session_id`),
+    /// summarizes the closing epoch with deterministic fallback, writes `bot_episodes` and a
+    /// `DIVIDER_CONTEXT_ROLLOVER` divider, resets `ProviderHandle` and `context_usage`, bumps
+    /// `runtime_fence`, and returns the refreshed session record.
+    ///
+    /// Summarization or rollover persistence errors never block the user's turn.
+    fn maybe_auto_rollover_home_session(
+        &self,
+        _bot: &BotConfig,
+        session: &journal::JournalSessionRecord,
+        prompt: &str,
+        ts: u64,
+    ) -> Option<journal::JournalSessionRecord> {
+        let policy = *lock(&self.rollover_policy);
+        let has_epoch_messages = self
+            .journal
+            .has_conversation_items_after(session.session_id, session.context_boundary_seq)
+            .unwrap_or(false);
+        let input = rollover::RolloverCheckInput {
+            session_kind: session.kind,
+            engine_mode: session.engine_mode,
+            is_command: prompt.starts_with('/'),
+            has_pending_provider_handoff: session
+                .provider_handoff
+                .as_ref()
+                .is_some_and(|h| h.context_required),
+            context_usage: session.context_usage.as_ref(),
+            last_activity_at_ms: session.last_activity_at_ms,
+            now_ms: ts,
+            has_epoch_messages,
+        };
+        let decision = rollover::evaluate_rollover(&input, policy)?;
+
+        let sid = session.session_id;
+        let idle_elapsed_ms = ts.saturating_sub(session.last_activity_at_ms);
+
+        // Stop the old execution process only; `session_id` remains identical.
+        self.structured
+            .stop_session(sid, structured::DEFAULT_SHUTDOWN_TIMEOUT);
+        lock(&self.last_persisted_context_usage).remove(&sid);
+        self.runtime.clear_session_turn_state_for_clear(sid);
+
+        let epoch_items = self
+            .journal
+            .recent_conversation_excerpt(sid, session.context_boundary_seq, None, 24)
+            .unwrap_or_default();
+        #[cfg(test)]
+        let cli_override = lock(&self.rollover_summary_cli_override).clone();
+        #[cfg(not(test))]
+        let cli_override: Option<PathBuf> = None;
+        let summary_text =
+            rollover::summarize_episode(&session.provider, &epoch_items, cli_override.as_deref());
+        let divider_title = rollover::rollover_divider_title(decision, idle_elapsed_ms);
+
+        match self.journal.commit_rollover(
+            &journal::CommitRolloverParams {
+                session_id: sid,
+                trigger_reason: decision.reason,
+                summary_text,
+                divider_title,
+                context_usage_pct: decision.context_usage_pct,
+            },
+            ts,
+        ) {
+            Ok(outcome) => {
+                crate::mobile::pwa_rpc::notify_chat_session(sid.0);
+                Some(outcome.session)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    session_id = sid.0,
+                    reason = decision.reason.as_str(),
+                    error = %err,
+                    "automatic bot session rollover failed; continuing turn without rollover"
+                );
+                None
+            }
+        }
+    }
+
     fn next_submission_id(&self, session_id: SessionId, fence: u64, ts: u64) -> String {
         let seq = self.submission_seq.fetch_add(1, Ordering::Relaxed);
         format!("sub-{}-{fence}-{ts}-{seq}", session_id.0)
@@ -871,6 +970,37 @@ impl BotsManager {
             personal_home,
         );
         runtime::apply_korean_thinking_directive(&mut preamble, registry.is_korean_ui());
+        if session.kind == BotSessionKind::Home
+            && session
+                .context_boundary_id
+                .starts_with(journal::ROLLOVER_BOUNDARY_PREFIX)
+            && session
+                .provider_handoff
+                .as_ref()
+                .is_none_or(|h| !h.context_required)
+            && let Ok(Some(episode)) = self.journal.latest_episode(sid)
+            && episode.trigger_reason != journal::EpisodeTriggerReason::ManualClear
+        {
+            let open_items = self
+                .items
+                .list_items(Some(&bot.id), None, false, true, ts)
+                .unwrap_or_default();
+            let tail_items = self
+                .journal
+                .recent_conversation_excerpt(
+                    sid,
+                    episode.item_seq_start.saturating_sub(1),
+                    Some(episode.item_seq_end),
+                    rollover::MAX_ROLLOVER_TAIL_TURNS,
+                )
+                .unwrap_or_default();
+            if let Some(addendum) =
+                rollover::build_rollover_context_addendum(&open_items, Some(&episode), &tail_items)
+            {
+                preamble.push_str("\n\n");
+                preamble.push_str(&addendum);
+            }
+        }
         if personal_home {
             let chats =
                 self.runtime
@@ -1235,6 +1365,16 @@ impl BotsManager {
             }
             return Ok((self.effective_session_pid(registry, session_id), seq));
         }
+
+        // Evaluate automatic session rollover for idle Home Structured sessions BEFORE waking
+        // the driver. Cross-provider handoffs (`provider_handoff.context_required`) take
+        // precedence and are handled by `structured::handoff`.
+        let session = if !steer && !self.runtime.turn_running(session_id) {
+            self.maybe_auto_rollover_home_session(bot, &session, trimmed, ts)
+                .unwrap_or(session)
+        } else {
+            session
+        };
 
         let driver = self.ensure_structured_driver_awake(registry, bot, &session, ts)?;
         let fresh_session = self
@@ -19970,5 +20110,362 @@ for raw in sys.stdin:
         assert!(!is_expected_bot_rpc_error(
             "failed to read Composio API key"
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn home_auto_rollover_preserves_session_id_records_episode_divider_and_injects_three_tier_preamble()
+     {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let state = std::env::temp_dir().join(format!(
+            "krilld-auto-rollover-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::remove_dir_all(&state).ok();
+        fs::create_dir_all(&state).unwrap();
+
+        let argv_dump = state.join("claude-argv.json");
+        let fake_claude = state.join("claude");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+
+if "--version" in sys.argv[1:]:
+    sys.stdout.write("2.1.299 (Claude Code)\n")
+    sys.stdout.flush()
+    sys.exit(0)
+
+with open({argv_dump:?}, "w", encoding="utf-8") as f:
+    json.dump(sys.argv[1:], f)
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mtype = msg.get("type")
+    if mtype == "control_request":
+        req_id = msg.get("request_id", "r1")
+        subtype = msg.get("request", {{}}).get("subtype", "")
+        if subtype == "initialize":
+            resp = {{
+                "type": "control_response",
+                "response": {{
+                    "subtype": "success",
+                    "request_id": req_id,
+                    "response": {{"models": []}},
+                }},
+            }}
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+            sys.stdout.write(json.dumps({{
+                "type": "system",
+                "subtype": "init",
+                "session_id": "claude-rollover-new",
+            }}) + "\n")
+            sys.stdout.flush()
+    elif mtype == "user":
+        sys.stdout.write(json.dumps({{
+            "type": "assistant",
+            "message": {{
+                "id": "msg-roll-1",
+                "role": "assistant",
+                "content": [{{"type": "text", "text": "Continued seamlessly in epoch 2."}}],
+            }},
+        }}) + "\n")
+        sys.stdout.write(json.dumps({{
+            "type": "result",
+            "subtype": "success",
+            "result": "Continued seamlessly in epoch 2.",
+            "is_error": False,
+        }}) + "\n")
+        sys.stdout.flush()
+"#,
+            argv_dump = argv_dump.to_string_lossy()
+        );
+        fs::write(&fake_claude, script).unwrap();
+        let mut perms = fs::metadata(&fake_claude).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_claude, perms).unwrap();
+
+        // Failing summarizer CLI forces deterministic fallback without blocking the user turn.
+        let fail_summarizer = state.join("fail-summarizer.sh");
+        fs::write(&fail_summarizer, "#!/bin/sh\nexit 1\n").unwrap();
+        let mut sperms = fs::metadata(&fail_summarizer).unwrap().permissions();
+        sperms.set_mode(0o755);
+        fs::set_permissions(&fail_summarizer, sperms).unwrap();
+
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        reg.bind_self_arc();
+        let mgr = reg.bots().unwrap();
+        mgr.set_structured_binary_override_for_test("claude", Some(fake_claude));
+        mgr.set_rollover_summary_cli_override_for_test(Some(fail_summarizer));
+
+        let BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "Rollover Bot".to_owned(),
+                description: "auto rollover test".to_owned(),
+                emoji: None,
+                avatar: None,
+                agent_id: "claude".to_owned(),
+                model: None,
+                effort: None,
+                permission_mode: Some(krill_proto::agent::Permission::Yolo),
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) else {
+            panic!("expected Bot");
+        };
+
+        // Tier 1: MEMORY.md content (must appear exactly once in launched preamble).
+        let memory_marker = "MEMORY_FACT_SINGLE_TIMELINE_2026";
+        mgr.store()
+            .append_memory_fact_line(&bot.id, memory_marker, Some("2026-12-29"), None)
+            .unwrap();
+
+        // Tier 2: Active BotItems (working, waiting, needs-you included; done excluded).
+        let actor = BotItemActor::Owner { device: None };
+        let _w = mgr
+            .items()
+            .create_item(
+                &CreateBotItemParams {
+                    bot_id: bot.id.clone(),
+                    title: "ACTIVE_WORK_ITEM".to_owned(),
+                    description: None,
+                    done_means: None,
+                    status: Some(BotItemStatus::Working),
+                    links: Vec::new(),
+                    waiting_reason: None,
+                },
+                &actor,
+                1_000,
+            )
+            .unwrap();
+        let _wt = mgr
+            .items()
+            .create_item(
+                &CreateBotItemParams {
+                    bot_id: bot.id.clone(),
+                    title: "WAITING_WORK_ITEM".to_owned(),
+                    description: None,
+                    done_means: None,
+                    status: Some(BotItemStatus::Waiting),
+                    links: Vec::new(),
+                    waiting_reason: Some("waiting for deploy".to_owned()),
+                },
+                &actor,
+                1_010,
+            )
+            .unwrap();
+        let _ny = mgr
+            .items()
+            .create_item(
+                &CreateBotItemParams {
+                    bot_id: bot.id.clone(),
+                    title: "NEEDS_YOU_ITEM".to_owned(),
+                    description: None,
+                    done_means: None,
+                    status: Some(BotItemStatus::NeedsYou),
+                    links: Vec::new(),
+                    waiting_reason: None,
+                },
+                &actor,
+                1_020,
+            )
+            .unwrap();
+        let _dn = mgr
+            .items()
+            .create_item(
+                &CreateBotItemParams {
+                    bot_id: bot.id.clone(),
+                    title: "DONE_EXCLUDED_ITEM".to_owned(),
+                    description: None,
+                    done_means: None,
+                    status: Some(BotItemStatus::Done),
+                    links: Vec::new(),
+                    waiting_reason: None,
+                },
+                &actor,
+                1_030,
+            )
+            .unwrap();
+
+        // Open Home structured session (AtRest).
+        let BotRpcResponse::SessionStarted {
+            session_id: home_sid,
+            ..
+        } = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::WithCapabilities {
+                capabilities: vec![
+                    krill_proto::bots::BOTS_STRUCTURED_CAPABILITY.into(),
+                    krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY.into(),
+                ],
+                request: Box::new(BotRpcRequest::StartBotSession {
+                    bot_id: bot.id.clone(),
+                    cwd: None,
+                    prompt: None,
+                }),
+            },
+        )
+        else {
+            panic!("expected SessionStarted");
+        };
+
+        // Seed epoch 1 conversation, old provider handle, and 75% context usage.
+        let ts = now_ms();
+        mgr.journal()
+            .upsert_provider_handle(
+                home_sid,
+                journal::ProviderHandle {
+                    provider: "claude".to_owned(),
+                    native_id: "claude-old-epoch-uuid".to_owned(),
+                    leaf_uuid: None,
+                    account_home: None,
+                    updated_at_ms: ts,
+                },
+                ts,
+            )
+            .unwrap();
+        for (idx, (kind, text)) in [
+            (journal::JournalItemKind::User, "EPOCH1_DECISION_KEEP_HOME"),
+            (
+                journal::JournalItemKind::Assistant,
+                "EPOCH1_ANSWER_PHASE2_READY",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let input = journal::JournalItemInput {
+                item_key: format!("seed-{idx}"),
+                turn_id: "seed-turn".to_owned(),
+                fence: 1,
+                kind,
+                text: text.to_owned(),
+                title: String::new(),
+                tool_name: String::new(),
+                tool_id: String::new(),
+                file_path: String::new(),
+                is_error: false,
+                multi_select: false,
+                options: Vec::new(),
+                meta_json: "{}".to_owned(),
+            };
+            mgr.journal().append_item(home_sid, &input, ts).unwrap();
+        }
+        mgr.journal()
+            .set_context_usage(
+                home_sid,
+                Some(&krill_proto::agent_history::ContextUsageSnapshot {
+                    input_tokens: 55_000,
+                    cache_creation_input_tokens: 10_000,
+                    cache_read_input_tokens: 10_000,
+                    output_tokens: 2_000,
+                    context_window_tokens: 100_000,
+                    model: "claude-sonnet-4-6".to_owned(),
+                    captured_at_ms: ts,
+                }),
+                ts,
+            )
+            .unwrap();
+
+        // Sending next turn triggers auto-rollover, deterministic summary fallback, fresh launch,
+        // and succeeds seamlessly under the EXACT SAME session_id.
+        let resp = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::SendBotChatPrompt {
+                bot_id: bot.id.clone(),
+                session_id: home_sid,
+                prompt: "Continue phase 2".to_owned(),
+            },
+        );
+        assert!(
+            matches!(resp, BotRpcResponse::Ok),
+            "rollover + failing summarizer must not block turn, got {resp:?}"
+        );
+
+        let rolled = mgr.journal().get_session(home_sid).unwrap().unwrap();
+        assert_eq!(rolled.session_id, home_sid);
+        assert_eq!(rolled.runtime_fence, 2);
+        assert!(
+            rolled
+                .context_boundary_id
+                .starts_with(journal::ROLLOVER_BOUNDARY_PREFIX)
+        );
+        assert!(
+            rolled
+                .provider_handles
+                .iter()
+                .all(|h| h.native_id != "claude-old-epoch-uuid"),
+            "old epoch provider handle must be reset"
+        );
+
+        let episode = mgr.journal().latest_episode(home_sid).unwrap().unwrap();
+        assert_eq!(episode.epoch_seq, 1);
+        assert_eq!(
+            episode.trigger_reason,
+            journal::EpisodeTriggerReason::ContextLimit
+        );
+        assert_eq!(episode.context_usage_pct, Some(75));
+        assert!(episode.summary_text.contains("EPOCH1_DECISION_KEEP_HOME"));
+
+        let poll = reg.chat_poll(home_sid, 0);
+        assert!(
+            poll.items
+                .iter()
+                .any(|i| i.tool_name == journal::DIVIDER_CONTEXT_ROLLOVER),
+            "expected DIVIDER_CONTEXT_ROLLOVER in poll items: {:?}",
+            poll.items
+        );
+
+        // Verify the launched fake claude received all 3 tiers cleanly (with MEMORY.md once!).
+        let argv_raw = fs::read_to_string(&argv_dump).expect("fake claude must record argv");
+        let argv: Vec<String> = serde_json::from_str(&argv_raw).unwrap();
+        let sys_idx = argv
+            .iter()
+            .position(|a| a == "--append-system-prompt")
+            .expect("--append-system-prompt flag missing");
+        let preamble = argv
+            .get(sys_idx + 1)
+            .expect("--append-system-prompt value missing");
+        assert_eq!(
+            preamble.matches(memory_marker).count(),
+            1,
+            "MEMORY.md must be injected exactly once: {preamble}"
+        );
+        assert!(preamble.contains("ACTIVE_WORK_ITEM"));
+        assert!(preamble.contains("WAITING_WORK_ITEM"));
+        assert!(preamble.contains("NEEDS_YOU_ITEM"));
+        assert!(!preamble.contains("DONE_EXCLUDED_ITEM"));
+        assert!(preamble.contains("EPOCH1_DECISION_KEEP_HOME"));
+        assert!(preamble.contains("EPOCH1_ANSWER_PHASE2_READY"));
+        assert!(!preamble.contains(journal::DIVIDER_CONTEXT_ROLLOVER));
+
+        // Wait briefly for fake claude reply to land in bot-chats.db.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_reply = false;
+        while std::time::Instant::now() < deadline {
+            if reg
+                .chat_poll(home_sid, 0)
+                .items
+                .iter()
+                .any(|i| i.text.contains("Continued seamlessly in epoch 2."))
+            {
+                saw_reply = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(saw_reply, "expected epoch 2 reply in bot-chats.db");
+
+        mgr.shutdown();
+        drop(reg);
+        fs::remove_dir_all(&state).ok();
     }
 }
