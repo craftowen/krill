@@ -1023,6 +1023,10 @@ enum Action {
         attachments: Vec<String>,
         #[serde(default)]
         mode: PromptMode,
+        #[serde(default)]
+        reply_to_item_id: Option<String>,
+        #[serde(default)]
+        reply_to_excerpt: Option<String>,
     },
     LivePromptReply {
         session: u64,
@@ -1579,6 +1583,23 @@ enum Action {
     BotsItemLink {
         item_id: String,
         link: krill_proto::bots::BotItemLink,
+    },
+    #[serde(rename = "bots.item.workroom")]
+    BotsItemWorkroom {
+        item_id: String,
+    },
+    #[serde(rename = "bots.item.followup")]
+    BotsItemFollowUp {
+        item_id: String,
+        text: String,
+        #[serde(default)]
+        request_id: Option<String>,
+    },
+    #[serde(rename = "bots.item.stop_worker")]
+    BotsItemStopWorker {
+        item_id: String,
+        #[serde(default)]
+        request_id: Option<String>,
     },
     #[serde(rename = "bots.access.list")]
     BotsAccessList {
@@ -3179,6 +3200,8 @@ impl Backend {
                 photos,
                 attachments,
                 mode,
+                reply_to_item_id,
+                reply_to_excerpt,
             } => {
                 if text.len() >= krill_proto::input::MAX_INPUT {
                     return Err(invalid());
@@ -3382,12 +3405,19 @@ impl Backend {
                         self.send_prompt(session, send_text).map(|()| None)
                     }
                 } else if let Some((reg, bots, bot_id)) = bot_binding {
+                    let reply_ctx = bots.build_model_reply_context(
+                        &reg,
+                        &bot_id,
+                        reply_to_item_id.as_deref(),
+                        reply_to_excerpt.as_deref(),
+                    );
                     self.ensure_not_agy_auth_screen(session).and_then(|()| {
-                        bots.deliver_or_resume_owner_prompt_with_steer_in(
+                        bots.deliver_or_resume_owner_prompt_with_context_in(
                             &reg,
                             &bot_id,
                             SessionId(session),
                             send_text,
+                            reply_ctx.as_deref(),
                             mode == PromptMode::Steer,
                         )
                         .map_err(map_bot_err)
@@ -4940,6 +4970,68 @@ impl Backend {
                     krill_proto::bots::BotRpcResponse::Item(item) => {
                         Ok(json!({"item": to_value(*item)?}))
                     }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsItemWorkroom { item_id } => {
+                self.ensure_bots_active()?;
+                let item_id = validate_bot_token(&item_id, 128)?;
+                match self
+                    .bot_rpc(krill_proto::bots::BotRpcRequest::GetBotItemWorkroom { item_id })?
+                {
+                    krill_proto::bots::BotRpcResponse::BotItemWorkroom(w) => Ok(json!({
+                        "item": to_value(w.item)?,
+                        "workroom": to_value(w.workroom)?,
+                    })),
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsItemFollowUp {
+                item_id,
+                text,
+                request_id,
+            } => {
+                self.ensure_bots_active()?;
+                let item_id = validate_bot_token(&item_id, 128)?;
+                let text = validate_bot_text(
+                    &text,
+                    krill_proto::bots::BOT_ITEM_COMMENT_MAX_BYTES,
+                    true,
+                    false,
+                )?;
+                let request_id = validate_opt_bot_token(request_id.as_deref(), 128)?;
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::FollowUpBotItem {
+                    item_id,
+                    text,
+                    request_id,
+                })? {
+                    krill_proto::bots::BotRpcResponse::BotItemFollowUp(res) => Ok(json!({
+                        "item": to_value(res.item)?,
+                        "delivery": res.delivery.as_str(),
+                        "routed_to": res.routed_to,
+                        "dispatch_id": res.dispatch_id,
+                        "reason": res.reason,
+                    })),
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsItemStopWorker {
+                item_id,
+                request_id,
+            } => {
+                self.ensure_bots_active()?;
+                let item_id = validate_bot_token(&item_id, 128)?;
+                let request_id = validate_opt_bot_token(request_id.as_deref(), 128)?;
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::StopBotItemWorker {
+                    item_id,
+                    request_id,
+                })? {
+                    krill_proto::bots::BotRpcResponse::BotItemWorkerStopped(res) => Ok(json!({
+                        "item": to_value(res.item)?,
+                        "stopped": res.stopped,
+                        "dispatch_id": res.dispatch_id,
+                        "reason": res.reason,
+                    })),
                     _ => Err(invalid()),
                 }
             }
@@ -8729,6 +8821,7 @@ impl Backend {
             "file_attachments",
             "image_viewer",
             "bots",
+            "bots_workroom",
             "bots_item_waiting",
             "bots_bundle",
             "bots_session_restart",
@@ -19201,6 +19294,268 @@ value = "{}"
         .unwrap();
         assert_eq!(created2["ok"], true, "{created2}");
         assert!(crate::session::lock(&backend.missing_bots).is_empty());
+
+        drop(registry);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn pwa_rpc_workroom_contract_fixture_and_prompt_reply_fields() {
+        let contract: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/bot_workroom_contract.json"
+        ))
+        .expect("bot_workroom_contract.json must parse");
+        let caps = Backend::snapshot_capabilities_json(false);
+        assert_eq!(caps[contract["capability_flag"].as_str().unwrap()], true);
+
+        let dir =
+            std::env::temp_dir().join(format!("krill-pwa-workroom-test-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let repo = dir.join("wt-pwa");
+        fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@krill.dev"]);
+        run_git(&["config", "user.name", "Test"]);
+        fs::write(repo.join("app.js"), "console.log(1);\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+        run_git(&["checkout", "-b", "feat/pwa-wr"]);
+        fs::write(repo.join("app.js"), "console.log(1);\nconsole.log(2);\n").unwrap();
+        run_git(&["add", "app.js"]);
+        run_git(&["commit", "-m", "update app"]);
+
+        let registry = Arc::new(Registry::new(None, Some(dir.as_path())));
+        let backend = Backend::new(
+            Arc::downgrade(&registry),
+            Some(dir.as_path()),
+            ServerHello {
+                proto_min: 1,
+                proto_max: 1,
+                features: 0,
+                build: "test".to_owned(),
+                instance_id: 1,
+            },
+        );
+
+        let created_bot: Value = serde_json::from_str(&backend.request(
+            &json!({"action":"bots.create","name":"PwaWorkroom","agent_id":"claude"}).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(created_bot["ok"], true, "{created_bot}");
+        let bot_id = created_bot["data"]["bot"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let created_item: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.item.create",
+                    "bot_id": bot_id,
+                    "title": "PWA workroom item",
+                    "status": "waiting",
+                    "waiting_reason": "owner review",
+                    "links": [{"dispatch": "dispatch:disp-pwa-1"}]
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(created_item["ok"], true, "{created_item}");
+        let item_id = created_item["data"]["item"]["uid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let mut orch = krill_proto::orchestration::OrchestrationStore::default();
+        orch.dispatches.push(krill_proto::orchestration::Dispatch {
+            id: "disp-pwa-1".to_owned(),
+            run_id: "run-pwa".to_owned(),
+            task_id: None,
+            worker_name: "worker-pwa".to_owned(),
+            agent: "codex".to_owned(),
+            session_id: None,
+            depth: 1,
+            cwd: repo.to_string_lossy().into_owned(),
+            prompt: "work".to_owned(),
+            status: krill_proto::orchestration::DispatchStatus::Active,
+            summary: None,
+            archived_output: None,
+            started_at_ms: 1,
+            ended_at_ms: None,
+            release_state: krill_proto::orchestration::DispatchReleaseState::Active,
+            session_origin: krill_proto::orchestration::DispatchSessionOrigin::Created,
+            model: None,
+            effort: None,
+            retry_of: None,
+            request_id: None,
+        });
+        orch.save(&dir).unwrap();
+
+        // 1. bots.item.workroom matches contract fixture keys strictly (no bot_id required).
+        let wr: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": contract["actions"]["workroom"]["action"],
+                    "item_id": item_id,
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(wr["ok"], true, "{wr}");
+        let wr_data = wr["data"].as_object().unwrap();
+        for key in contract["actions"]["workroom"]["data_keys"]
+            .as_array()
+            .unwrap()
+        {
+            assert!(
+                wr_data.contains_key(key.as_str().unwrap()),
+                "missing data key {key} in {wr}"
+            );
+        }
+        let details = &wr["data"]["workroom"];
+        for key in contract["actions"]["workroom"]["workroom_keys"]
+            .as_array()
+            .unwrap()
+        {
+            assert!(
+                details
+                    .as_object()
+                    .unwrap()
+                    .contains_key(key.as_str().unwrap()),
+                "missing workroom key {key} in {details}"
+            );
+        }
+        assert_eq!(details["dispatch_id"], "disp-pwa-1");
+        assert_eq!(details["worker_name"], "worker-pwa");
+        assert_eq!(details["worker_state"], "active");
+        assert_eq!(details["branch"], "feat/pwa-wr");
+        assert_eq!(details["total_added"], 1);
+        assert_eq!(details["total_removed"], 0);
+        assert_eq!(details["can_stop"], true);
+        assert_eq!(details["can_followup"], true);
+        assert_eq!(details["paused"], false);
+        let file0 = &details["changed_files"][0];
+        for key in contract["actions"]["workroom"]["changed_file_keys"]
+            .as_array()
+            .unwrap()
+        {
+            assert!(
+                file0
+                    .as_object()
+                    .unwrap()
+                    .contains_key(key.as_str().unwrap()),
+                "missing changed_file key {key} in {file0}"
+            );
+        }
+        assert_eq!(file0["path"], "app.js");
+
+        // Excluded v1 fields must not be present.
+        for excluded in contract["excluded_v1_fields"].as_array().unwrap() {
+            assert!(
+                details.get(excluded.as_str().unwrap()).is_none(),
+                "excluded v1 field {excluded} leaked in {details}"
+            );
+        }
+
+        // 2. bots.item.followup matches contract keys.
+        let fu: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": contract["actions"]["followup"]["action"],
+                    "item_id": item_id,
+                    "text": "Continue with edge cases",
+                    "request_id": "fu-1",
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(fu["ok"], true, "{fu}");
+        let fu_data = fu["data"].as_object().unwrap();
+        for key in contract["actions"]["followup"]["data_keys"]
+            .as_array()
+            .unwrap()
+        {
+            assert!(
+                fu_data.contains_key(key.as_str().unwrap()),
+                "missing followup key {key} in {fu}"
+            );
+        }
+        assert_eq!(fu["data"]["item"]["status"], "working");
+        assert_eq!(fu["data"]["delivery"], "delivered");
+        assert_eq!(fu["data"]["routed_to"], "bot_home");
+        assert_eq!(fu["data"]["dispatch_id"], "disp-pwa-1");
+
+        // 3. bots.item.stop_worker stops active worker cleanly.
+        let st: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": contract["actions"]["stop_worker"]["action"],
+                    "item_id": item_id,
+                    "request_id": "stop-1",
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(st["ok"], true, "{st}");
+        let st_data = st["data"].as_object().unwrap();
+        for key in contract["actions"]["stop_worker"]["data_keys"]
+            .as_array()
+            .unwrap()
+        {
+            assert!(
+                st_data.contains_key(key.as_str().unwrap()),
+                "missing stop_worker key {key} in {st}"
+            );
+        }
+        assert_eq!(st["data"]["stopped"], true);
+
+        // Repeat stop is harmless no-op (stopped: false).
+        let st2: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.item.stop_worker",
+                    "item_id": item_id,
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(st2["ok"], true, "{st2}");
+        assert_eq!(st2["data"]["stopped"], false);
+
+        // 4. Excluded `bots.chat_send` must fail deserialization; `prompt` accepts reply fields.
+        assert!(
+            serde_json::from_str::<Action>(
+                r#"{"action":"bots.chat_send","bot_id":"b1","text":"hi"}"#
+            )
+            .is_err()
+        );
+        let prompt_reply: Action = serde_json::from_str(
+            r#"{"action":"prompt","session":7,"text":"hi","reply_to_item_id":"b1#3","reply_to_excerpt":"ctx"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            prompt_reply,
+            Action::Prompt {
+                reply_to_item_id: Some(ref rid),
+                reply_to_excerpt: Some(ref ex),
+                ..
+            } if rid == "b1#3" && ex == "ctx"
+        ));
 
         drop(registry);
         fs::remove_dir_all(&dir).ok();

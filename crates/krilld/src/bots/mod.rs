@@ -26,6 +26,7 @@ pub mod sync;
 pub mod title_gen;
 pub mod tool_relay;
 pub mod trackers;
+pub mod workroom;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -93,6 +94,8 @@ pub struct BotsManager {
     memory_tidy_tracker: MemoryTidyTracker,
     look_around_tracker: LookAroundTracker,
     active_cron_sessions: Mutex<HashMap<(BotId, String), SessionId>>,
+    workroom_seen_requests: Mutex<HashSet<String>>,
+    workroom_event_cursors: Mutex<HashMap<BotId, u64>>,
     last_persisted_context_usage:
         Mutex<HashMap<SessionId, krill_proto::agent_history::ContextUsageSnapshot>>,
     in_flight_composio: Mutex<HashSet<BotId>>,
@@ -194,6 +197,8 @@ impl BotsManager {
             memory_tidy_tracker: MemoryTidyTracker::default(),
             look_around_tracker: LookAroundTracker::default(),
             active_cron_sessions: Mutex::new(HashMap::new()),
+            workroom_seen_requests: Mutex::new(HashSet::new()),
+            workroom_event_cursors: Mutex::new(HashMap::new()),
             last_persisted_context_usage: Mutex::new(HashMap::new()),
             in_flight_composio: Mutex::new(HashSet::new()),
             in_flight_tidies: Mutex::new(HashSet::new()),
@@ -1181,6 +1186,37 @@ impl BotsManager {
         steer: bool,
         link_id: Option<String>,
         mail_hop: u32,
+        on_bound: Option<&mut dyn FnMut(SessionId, u64)>,
+        on_rollback: Option<&mut dyn FnMut(SessionId, u64)>,
+    ) -> Result<(u32, u64), runtime::BotStartError> {
+        self.deliver_prompt_structured_with_context_and_hooks(
+            registry,
+            bot,
+            session_id,
+            prompt,
+            None,
+            steer,
+            link_id,
+            mail_hop,
+            on_bound,
+            on_rollback,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "structured prompt dispatch with model-only context and turn_seq hooks"
+    )]
+    fn deliver_prompt_structured_with_context_and_hooks(
+        &self,
+        registry: &Registry,
+        bot: &BotConfig,
+        session_id: SessionId,
+        prompt: &str,
+        model_context_prefix: Option<&str>,
+        steer: bool,
+        link_id: Option<String>,
+        mail_hop: u32,
         mut on_bound: Option<&mut dyn FnMut(SessionId, u64)>,
         mut on_rollback: Option<&mut dyn FnMut(SessionId, u64)>,
     ) -> Result<(u32, u64), runtime::BotStartError> {
@@ -1247,7 +1283,7 @@ impl BotsManager {
         // Build bounded 128 KiB / 36K prioritized handoff BEFORE appending the new user item
         // (and ONLY for non-command user prompts when `context_required == true`).
         let mut attached_handoff = false;
-        let wire_prompt = if !trimmed.starts_with('/')
+        let mut wire_prompt = if !trimmed.starts_with('/')
             && let Some(ref handoff) = fresh_session.provider_handoff
             && handoff.context_required
         {
@@ -1281,6 +1317,31 @@ impl BotsManager {
         } else {
             trimmed.to_owned()
         };
+
+        // Must-Fix #3: Sync recent item events into the bot Home coordinator's model prompt only
+        // (never polluting the user bubble in `bot-chats.db`), advancing the cursor only after
+        // dispatch succeeds.
+        let mut pending_sync_cursor: Option<u64> = None;
+        if !trimmed.starts_with('/')
+            && self.runtime.session_kind(session_id) == Some(BotSessionKind::Home)
+        {
+            let last_cursor = lock(&self.workroom_event_cursors)
+                .get(&bot.id)
+                .copied()
+                .unwrap_or(0);
+            if let Some((sync_block, next_cursor)) =
+                workroom::build_home_item_events_sync_block(&self.items, &bot.id, last_cursor)
+            {
+                wire_prompt = format!("{sync_block}\n\n{wire_prompt}");
+                pending_sync_cursor = Some(next_cursor);
+            }
+        }
+        // Must-Fix #5: Prepend fenced reply context strictly to the model prompt only.
+        if !trimmed.starts_with('/')
+            && let Some(ctx_prefix) = model_context_prefix.filter(|s| !s.trim().is_empty())
+        {
+            wire_prompt = format!("{ctx_prefix}\n\n{wire_prompt}");
+        }
 
         let submission_id = self.next_submission_id(session_id, fresh_session.runtime_fence, ts);
         // 1. Commit submission BEFORE stdin write (crash-safe ledger).
@@ -1354,6 +1415,9 @@ impl BotsManager {
                         .clear_handoff_required(session_id, now_ms())
                         .ok();
                 }
+                if let Some(next_cursor) = pending_sync_cursor {
+                    lock(&self.workroom_event_cursors).insert(bot.id.clone(), next_cursor);
+                }
                 self.runtime
                     .maybe_title_chat_from_prompt(&self.store, session_id, trimmed, false);
                 Ok((driver.pid(), turn_seq))
@@ -1374,6 +1438,10 @@ impl BotsManager {
                                 self.journal
                                     .clear_handoff_required(session_id, now_ms())
                                     .ok();
+                            }
+                            if let Some(next_cursor) = pending_sync_cursor {
+                                lock(&self.workroom_event_cursors)
+                                    .insert(bot.id.clone(), next_cursor);
                             }
                             self.runtime.maybe_title_chat_from_prompt(
                                 &self.store,
@@ -2921,6 +2989,25 @@ impl BotsManager {
         self.runtime.bot_for_session(session_id)
     }
 
+    /// Builds a fenced model-only reply context header from an explicit `BotItem` ID and
+    /// optional excerpt (`Action::Prompt`). Returns `None` when no valid item matches.
+    #[must_use]
+    pub(crate) fn build_model_reply_context(
+        &self,
+        registry: &Registry,
+        bot_id: &BotId,
+        reply_to_item_id: Option<&str>,
+        reply_to_excerpt: Option<&str>,
+    ) -> Option<String> {
+        workroom::build_model_reply_context_header(
+            &self.items,
+            registry.state_dir().as_deref(),
+            bot_id,
+            reply_to_item_id,
+            reply_to_excerpt,
+        )
+    }
+
     /// Returns `true` if `session_id` is currently bound to a bot runtime session.
     pub(crate) fn is_bot_session(&self, session_id: SessionId) -> bool {
         self.runtime.is_bot_session(session_id)
@@ -2970,16 +3057,25 @@ impl BotsManager {
             .map(|resumed| resumed.map(|(sid, _pid)| sid))
     }
 
-    pub(crate) fn deliver_or_resume_owner_prompt_with_steer_in(
+    /// Same as [`Self::deliver_or_resume_owner_prompt_in`], attaching an optional
+    /// fenced `model_context_prefix` only to the model prompt (never to the `bot-chats.db`
+    /// user bubble).
+    pub(crate) fn deliver_or_resume_owner_prompt_with_context_in(
         &self,
         registry: &Registry,
         bot_id: &BotId,
         session_id: SessionId,
         prompt: &str,
+        model_context_prefix: Option<&str>,
         steer: bool,
     ) -> Result<Option<SessionId>, runtime::BotStartError> {
-        self.deliver_or_resume_owner_prompt_with_pid_and_steer_in(
-            registry, bot_id, session_id, prompt, steer,
+        self.deliver_or_resume_owner_prompt_with_pid_and_context_in(
+            registry,
+            bot_id,
+            session_id,
+            prompt,
+            model_context_prefix,
+            steer,
         )
         .map(|resumed| resumed.map(|(sid, _pid)| sid))
     }
@@ -2993,17 +3089,18 @@ impl BotsManager {
         session_id: SessionId,
         prompt: &str,
     ) -> Result<Option<(SessionId, u32)>, runtime::BotStartError> {
-        self.deliver_or_resume_owner_prompt_with_pid_and_steer_in(
-            registry, bot_id, session_id, prompt, false,
+        self.deliver_or_resume_owner_prompt_with_pid_and_context_in(
+            registry, bot_id, session_id, prompt, None, false,
         )
     }
 
-    fn deliver_or_resume_owner_prompt_with_pid_and_steer_in(
+    fn deliver_or_resume_owner_prompt_with_pid_and_context_in(
         &self,
         registry: &Registry,
         bot_id: &BotId,
         session_id: SessionId,
         prompt: &str,
+        model_context_prefix: Option<&str>,
         steer: bool,
     ) -> Result<Option<(SessionId, u32)>, runtime::BotStartError> {
         self.ensure_runtime_rehydrated(registry);
@@ -3044,8 +3141,17 @@ impl BotsManager {
                 return Ok(None);
             }
             if jrec.engine_mode == BotEngineMode::Structured {
-                let _pid = self.deliver_prompt_structured(
-                    registry, &bot, session_id, trimmed, steer, None, 0,
+                let (_pid, _seq) = self.deliver_prompt_structured_with_context_and_hooks(
+                    registry,
+                    &bot,
+                    session_id,
+                    trimmed,
+                    model_context_prefix,
+                    steer,
+                    None,
+                    0,
+                    None,
+                    None,
                 )?;
                 return Ok(None);
             }
@@ -5729,6 +5835,42 @@ impl BotsManager {
                     Err(err) => BotRpcResponse::Error(err.to_string()),
                 }
             }
+            BotRpcRequest::GetBotItemWorkroom { item_id } => {
+                match workroom::compute_workroom(self, registry, &item_id, ts) {
+                    Ok(snap) => BotRpcResponse::BotItemWorkroom(Box::new(snap)),
+                    Err(err) => BotRpcResponse::Error(err),
+                }
+            }
+            BotRpcRequest::FollowUpBotItem {
+                item_id,
+                text,
+                request_id,
+            } => match workroom::followup_item(
+                self,
+                registry,
+                &item_id,
+                &text,
+                request_id.as_deref(),
+                &default_actor,
+                ts,
+            ) {
+                Ok(res) => BotRpcResponse::BotItemFollowUp(Box::new(res)),
+                Err(err) => BotRpcResponse::Error(err),
+            },
+            BotRpcRequest::StopBotItemWorker {
+                item_id,
+                request_id,
+            } => match workroom::stop_item_worker(
+                self,
+                registry,
+                &item_id,
+                request_id.as_deref(),
+                &default_actor,
+                ts,
+            ) {
+                Ok(res) => BotRpcResponse::BotItemWorkerStopped(Box::new(res)),
+                Err(err) => BotRpcResponse::Error(err),
+            },
             BotRpcRequest::AnswerBotItem {
                 item_id,
                 answer_text,
@@ -8446,6 +8588,7 @@ fn authorize_bot_session_rpc(
         | BotRpcRequest::ListItems { .. }
         | BotRpcRequest::ListItemsPage { .. }
         | BotRpcRequest::GetBotItem { .. }
+        | BotRpcRequest::GetBotItemWorkroom { .. }
         | BotRpcRequest::ListGroups
         | BotRpcRequest::ReadGroup { .. }
         | BotRpcRequest::ListGroupSummaries
@@ -8605,6 +8748,8 @@ fn authorize_bot_session_rpc(
         | BotRpcRequest::GetBotChatState { .. }
         | BotRpcRequest::RespondBotStructuredPrompt { .. }
         | BotRpcRequest::InterruptBotTurn { .. }
+        | BotRpcRequest::FollowUpBotItem { .. }
+        | BotRpcRequest::StopBotItemWorker { .. }
         | BotRpcRequest::StopBotSession { .. }
         | BotRpcRequest::RetryBotKickoff { .. }
         | BotRpcRequest::TakeOverWorkspace { .. }
@@ -8879,6 +9024,9 @@ const fn bot_rpc_variant_name(req: &BotRpcRequest) -> &'static str {
         BotRpcRequest::GetBotChatState { .. } => "GetBotChatState",
         BotRpcRequest::RespondBotStructuredPrompt { .. } => "RespondBotStructuredPrompt",
         BotRpcRequest::InterruptBotTurn { .. } => "InterruptBotTurn",
+        BotRpcRequest::GetBotItemWorkroom { .. } => "GetBotItemWorkroom",
+        BotRpcRequest::FollowUpBotItem { .. } => "FollowUpBotItem",
+        BotRpcRequest::StopBotItemWorker { .. } => "StopBotItemWorker",
     }
 }
 

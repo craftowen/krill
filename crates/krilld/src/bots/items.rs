@@ -1455,6 +1455,185 @@ impl BotItemsStore {
         })
     }
 
+    /// Persists an owner follow-up comment from the workroom drawer and transitions
+    /// `Done`/`Waiting`/`NeedsYou` items back to `Working`, preserving full audit history.
+    pub fn record_workroom_followup_comment(
+        &self,
+        item_id: &str,
+        actor: &BotItemActor,
+        text: &str,
+        now_ms: u64,
+    ) -> io::Result<(BotItem, BotItemStatus)> {
+        let cleaned = validate_comment(text)?;
+        self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let uid = resolve_item_uid(&tx, item_id)?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("bot item not found: {item_id}"),
+                )
+            })?;
+            let existing = load_item_by_uid(&tx, &uid)?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("bot item not found: {item_id}"),
+                )
+            })?;
+            let prev_status = existing.status;
+            let was_snoozed: Option<i64> = tx
+                .query_row(
+                    "SELECT snoozed_until_ms FROM items WHERE uid = ?1",
+                    params![uid],
+                    |row| row.get(0),
+                )
+                .map_err(sql_err)?;
+            insert_event(
+                &tx,
+                &uid,
+                BotItemEventKind::Commented,
+                actor,
+                &cleaned,
+                &[],
+                now_ms,
+            )?;
+            let event_row_id = tx.last_insert_rowid();
+            let reopen_to_working = matches!(
+                prev_status,
+                BotItemStatus::Done | BotItemStatus::Waiting | BotItemStatus::NeedsYou
+            );
+            if reopen_to_working {
+                insert_event(
+                    &tx,
+                    &uid,
+                    BotItemEventKind::Status,
+                    actor,
+                    "status -> working",
+                    &[],
+                    now_ms,
+                )?;
+            }
+            let auto_unsnooze =
+                was_snoozed.is_some() && matches!(actor, BotItemActor::Owner { .. });
+            if auto_unsnooze {
+                insert_event(
+                    &tx,
+                    &uid,
+                    BotItemEventKind::Unsnoozed,
+                    actor,
+                    "unsnoozed",
+                    &[],
+                    now_ms,
+                )?;
+            }
+            let next_mail_state: Option<&str> = if prev_status == BotItemStatus::NeedsYou {
+                Some("answered")
+            } else {
+                None
+            };
+            if reopen_to_working {
+                tx.execute(
+                    "UPDATE items SET status = 'working', closed_at_ms = NULL, \
+                     waiting_reason = NULL, waiting_since_ms = NULL, snoozed_until_ms = NULL, \
+                     mail_state = COALESCE(?1, mail_state), version = version + 1, \
+                     last_activity_at_ms = ?2, updated_at_ms = ?2, \
+                     others_last_event_id = CASE WHEN ?4 THEN ?3 ELSE others_last_event_id END \
+                     WHERE uid = ?5",
+                    params![
+                        next_mail_state,
+                        u64_to_i64(now_ms),
+                        event_row_id,
+                        !matches!(actor, BotItemActor::Bot { .. }),
+                        uid,
+                    ],
+                )
+                .map_err(sql_err)?;
+            } else if auto_unsnooze {
+                tx.execute(
+                    "UPDATE items SET snoozed_until_ms = NULL, version = version + 1, \
+                     last_activity_at_ms = ?1, updated_at_ms = ?1, \
+                     others_last_event_id = CASE WHEN ?3 THEN ?2 ELSE others_last_event_id END \
+                     WHERE uid = ?4",
+                    params![
+                        u64_to_i64(now_ms),
+                        event_row_id,
+                        !matches!(actor, BotItemActor::Bot { .. }),
+                        uid,
+                    ],
+                )
+                .map_err(sql_err)?;
+            } else {
+                tx.execute(
+                    "UPDATE items SET version = version + 1, last_activity_at_ms = ?1, \
+                     updated_at_ms = ?1, \
+                     others_last_event_id = CASE WHEN ?3 THEN ?2 ELSE others_last_event_id END \
+                     WHERE uid = ?4",
+                    params![
+                        u64_to_i64(now_ms),
+                        event_row_id,
+                        !matches!(actor, BotItemActor::Bot { .. }),
+                        uid,
+                    ],
+                )
+                .map_err(sql_err)?;
+            }
+            tx.commit().map_err(sql_err)?;
+            let updated = load_item_by_uid(conn, &uid)?
+                .ok_or_else(|| io::Error::other("workroom follow-up item vanished"))?;
+            Ok((updated, prev_status))
+        })
+    }
+
+    /// Records a worker-stop audit entry on `item_id` without changing its ownership or closing it.
+    pub fn record_workroom_worker_stop(
+        &self,
+        item_id: &str,
+        actor: &BotItemActor,
+        dispatch_id: &str,
+        worker_name: &str,
+        now_ms: u64,
+    ) -> io::Result<BotItem> {
+        let note = format!("Stopped worker {worker_name} ({dispatch_id})");
+        self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let uid = resolve_item_uid(&tx, item_id)?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("bot item not found: {item_id}"),
+                )
+            })?;
+            insert_event(
+                &tx,
+                &uid,
+                BotItemEventKind::Commented,
+                actor,
+                &note,
+                &[],
+                now_ms,
+            )?;
+            let event_row_id = tx.last_insert_rowid();
+            tx.execute(
+                "UPDATE items SET version = version + 1, last_activity_at_ms = ?1, \
+                 updated_at_ms = ?1, \
+                 others_last_event_id = CASE WHEN ?3 THEN ?2 ELSE others_last_event_id END \
+                 WHERE uid = ?4",
+                params![
+                    u64_to_i64(now_ms),
+                    event_row_id,
+                    !matches!(actor, BotItemActor::Bot { .. }),
+                    uid,
+                ],
+            )
+            .map_err(sql_err)?;
+            tx.commit().map_err(sql_err)?;
+            load_item_by_uid(conn, &uid)?
+                .ok_or_else(|| io::Error::other("stopped-worker item vanished"))
+        })
+    }
+
     /// Records an owner decision/answer for `item_id` and returns whether `mail_state == 'owed'`.
     #[expect(clippy::too_many_arguments, reason = "owner item answer payload")]
     pub fn answer_item(
