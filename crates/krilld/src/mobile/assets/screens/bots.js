@@ -1751,9 +1751,12 @@ const b = button(
 "",
 async () => {
 if (disabled || !ready()) return;
-await onSubmitAnswer({ answer_text: ch.label });
+b.disabled = true;
+b.setAttribute("aria-busy", "true");
+try { await onSubmitAnswer({ answer_text: ch.label }); }
+finally { if (!disabled) { b.disabled = false; b.setAttribute("aria-busy", "false"); } }
 },
-`${ch.recommended ? "primary" : "secondary"} small bot-opt-btn`,
+`${ch.recommended ? "primary is-rec" : "secondary"} small bot-opt-btn`,
 );
 b.setAttribute("aria-label", ch.label);
 b.append(el("span", ch.label));
@@ -1870,13 +1873,19 @@ const b = button(
 "",
 async () => {
 if (disabled || !ready()) return;
+b.disabled = true;
+b.setAttribute("aria-busy", "true");
+try {
 await onSubmitAnswer({
 option_index: idx,
 decision_id: `${event.id}:${dIdx}`,
 answer_text: multiQ ? `${questionLine(d.question)} → ${opt}` : opt,
 });
+} finally {
+if (!disabled) { b.disabled = false; b.setAttribute("aria-busy", "false"); }
+}
 },
-`${isRec ? "primary" : "secondary"} small bot-opt-btn`,
+`${isRec ? "primary is-rec" : "secondary"} small bot-opt-btn`,
 );
 b.setAttribute("aria-label", opt);
 b.append(el("span", opt));
@@ -2327,7 +2336,7 @@ return out || text;
 }
 function renderItemsList(ctx, t, opts) {
 const { el, button } = ctx;
-const { items, bots, showBot, ready, onReload, cardMap, multiHost, hideEmpty, container, collapsible, expandedIds, collapsedIds, onToggleExpand, onSubSheet, onBeforeSubSheet } = opts;
+const { items, bots, showBot, ready, onReload, cardMap, multiHost, hideEmpty, container, collapsible, expandedIds, collapsedIds, onToggleExpand, onSubSheet, onBeforeSubSheet, onOpenWorkroom, onReplyItem } = opts;
 const wrap = container || el("div", undefined, "bots-items-list");
 if (!items.length) {
 for (const [k, stale] of cardMap) {
@@ -2367,6 +2376,10 @@ headRight.append(botBtn);
 if (collapsible) headRight.append(toggleBtn);
 header.append(headLeft, headRight);
 const title = el("strong", undefined, "bot-item-title");
+if (onOpenWorkroom) {
+title.style.cursor = "pointer";
+title.addEventListener("click", () => entry.onOpenWorkroom?.());
+}
 const waitLine = el("p", undefined, "bot-item-wait-line");
 waitLine.hidden = true;
 const contextBox = el("div", undefined, "bot-item-context");
@@ -2407,7 +2420,10 @@ const snoozeBtn = button(t("Snooze 4h"), () => entry.onSnooze(), "ghost small");
 const cancelBtn = button(t("Cancel item"), () => entry.onCancel(), "ghost small");
 const linkBtn = button(t("Add link"), () => entry.onLink(), "ghost small");
 const activityBtn = button(t("Activity"), () => entry.onOpenSheet?.(), "ghost small");
-controls.append(doneBtn, submit, snoozeBtn);
+const workroomBtn = onOpenWorkroom ? button(t("Workroom"), () => entry.onOpenWorkroom?.(), "secondary small bot-workroom-open-btn") : null;
+const replyItemBtn = onReplyItem ? button("↩", () => entry.onReplyItem?.(), "ghost small bot-item-reply-btn") : null;
+if (replyItemBtn) replyItemBtn.setAttribute("aria-label", t("Reply"));
+controls.append(...[doneBtn, submit, snoozeBtn, workroomBtn, replyItemBtn].filter(Boolean));
 const moreActions = el("details", undefined, "bot-item-more-actions");
 const moreSummary = el("summary", t("More options"), "bot-item-more-summary");
 const moreControls = el("div", undefined, "bot-item-more-controls");
@@ -2444,14 +2460,47 @@ snoozeBtn,
 cancelBtn,
 linkBtn,
 activityBtn,
+workroomBtn,
+replyItemBtn,
 moreActions,
 cardVoice,
 busy: false,
 current: item,
 onToggle: null,
 onOpenSheet: null,
+onOpenWorkroom: null,
+onReplyItem: null,
 };
 cardMap.set(cardKey, entry);
+if (onReplyItem && typeof card.addEventListener === "function") {
+let sx = null, sy = 0, dx = 0, lk = false;
+const st = (x, y, tgt) => { if (!tgt?.closest?.("button,input,textarea,a,select,summary")) { sx = x; sy = y; dx = 0; lk = false; } };
+const mv = (x, y) => {
+if (sx === null) return;
+const d = x - sx, dy = y - sy;
+if (!lk) {
+if (Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(d)) { sx = null; return; }
+if (d < -10 && Math.abs(d) > Math.abs(dy) * 1.4) lk = true;
+else if (d > 12) { sx = null; return; }
+else return;
+}
+dx = Math.max(-72, Math.min(0, d));
+if (card.style) card.style.transform = `translateX(${Math.round(dx)}px)`;
+card.classList?.toggle?.("swiping", dx < -20);
+};
+const en = () => {
+if (sx === null) return;
+const hit = lk && dx <= -48;
+sx = null; dx = 0; lk = false;
+if (card.style) card.style.transform = "";
+card.classList?.remove?.("swiping");
+if (hit) entry.onReplyItem?.();
+};
+card.addEventListener("touchstart", (e) => { const p = e.touches?.[0]; if (p && e.touches.length === 1) st(p.clientX, p.clientY, e.target); }, { passive: true });
+card.addEventListener("touchmove", (e) => { const p = e.touches?.[0]; if (p && e.touches.length === 1) mv(p.clientX, p.clientY); }, { passive: true });
+card.addEventListener("touchend", en, { passive: true });
+card.addEventListener("touchcancel", en, { passive: true });
+}
 const finishReload = async () => {
 await refreshHost(ctx, entry.current._hostId).catch(() => {});
 ctx.syncTabBar?.();
@@ -2631,6 +2680,8 @@ draftKey,
 onMountSheet: entry.onSubSheet,
 onBeforeSubSheet: entry.onBeforeSubSheet,
 });
+entry.onOpenWorkroom = onOpenWorkroom ? () => onOpenWorkroom(entry.current) : null;
+entry.onReplyItem = onReplyItem ? () => onReplyItem(entry.current) : null;
 function syncItem() {
 const cur = entry.current;
 const disabled = entry.busy || !ready();
@@ -2749,6 +2800,8 @@ entry.snoozeBtn.disabled = disabled || isClosed;
 entry.cancelBtn.disabled = disabled || isClosed;
 entry.linkBtn.disabled = disabled;
 entry.activityBtn.disabled = disabled;
+if (entry.workroomBtn) entry.workroomBtn.disabled = disabled;
+if (entry.replyItemBtn) entry.replyItemBtn.disabled = disabled;
 entry.input.disabled = disabled;
 entry.cardVoice?.setDisabled?.(disabled);
 }
@@ -5398,12 +5451,13 @@ const headerTitleBtn = button("", () => openBotSwitcherSheet(), "bot-header-titl
 headerTitleBtn.setAttribute("aria-label", `${botId} · ${t("Switch bot")}`);
 headerTitleBtn.append(headerTitleRow, headerMetaRow);
 headerCopy?.replaceChildren(headerTitleBtn);
-const panelBtn = button(t("Items"), () => openBotPanelSheet("work"), "icon-button bot-panel-btn", "tasks");
+const panelBtn = button("", () => openBotPanelSheet("work"), "bot-panel-btn");
 panelBtn.dataset.botPanelTrigger = "true";
+const panelBtnLabel = el("span", t("Work {0}", 0), "bot-panel-label");
 const panelBtnBadge = el("span", "", "bot-header-badge");
 panelBtnBadge.hidden = true;
 panelBtnBadge.setAttribute("aria-hidden", "true");
-panelBtn.append(panelBtnBadge);
+panelBtn.append(panelBtnLabel, panelBtnBadge);
 const moreBtn = button(t("More actions"), () => openBotMoreSheet(), "icon-button bot-more-btn", "more");
 moreBtn.dataset.botMoreTrigger = "true";
 header.append(panelBtn, moreBtn);
@@ -5537,6 +5591,13 @@ const pendingTab = ctx.state?.ui?.botPendingTab || (routeItemUid ? "work" : null
 if (ctx.state?.ui) ctx.state.ui.botPendingTab = null;
 let panelOpen = false;
 let panelTab = pendingTab === "settings" ? "settings" : "items";
+let archivedChatView = false;
+let workroomItemId = null;
+let workroomTab = "chat";
+let workroomData = null;
+let workroomStatus = "idle";
+let workroomBusy = false;
+let workroomFetchSeq = 0;
 let bot = null;
 let allBots = [];
 let allItems = [];
@@ -8199,6 +8260,7 @@ const row = el("div", undefined, "tab-sheet-row");
 const mainBtn = button(
 "",
 () => {
+archivedChatView = !isHomeBotSession(s);
 setActiveSession(sid);
 ctx.closeSheet?.();
 draw();
@@ -8243,7 +8305,7 @@ grp.append(row);
 }
 body.append(grp);
 if (dormant.length) {
-body.append(el("p", t("Recent chats"), "sheet-section-label eyebrow"));
+body.append(el("p", t("Past chat archive"), "sheet-section-label eyebrow"));
 const dormGrp = el("div", undefined, "sheet-group");
 dormant.forEach((s, idx) => {
 const sid = Number(s.session_id);
@@ -8253,6 +8315,7 @@ const row = el("div", undefined, "tab-sheet-row");
 const mainBtn = button(
 "",
 () => {
+archivedChatView = !isHomeBotSession(s);
 setActiveSession(sid);
 ctx.closeSheet?.();
 draw();
@@ -8279,19 +8342,6 @@ dormGrp.append(row);
 body.append(dormGrp);
 }
 const actionsGrp = el("div", undefined, "sheet-group");
-if (!bot?.paused) {
-actionsGrp.append(
-button(
-t("New chat"),
-() => {
-ctx.closeSheet?.();
-return startOrOpenBotChat(undefined, { newChat: true });
-},
-"sheet-action provider",
-"plus",
-),
-);
-}
 if (!bot?.paused && !live.some(isHomeBotSession)) {
 actionsGrp.append(
 button(
@@ -8343,16 +8393,10 @@ label: t("Resume chat"),
 action: () => startOrOpenBotChat(undefined, { sessionId: curSid }),
 });
 }
-if (!bot?.paused) {
-actions.push({
-label: t("New chat"),
-action: () => startOrOpenBotChat(undefined, { newChat: true }),
-});
-}
 if (onSecondary && !bot?.paused) {
 actions.push({
 label: t("Home Chat"),
-action: () => goHomeChat(),
+action: () => { archivedChatView = false; return goHomeChat(); },
 });
 }
 if (live.length + dormant.length > 1 || onSecondary) {
@@ -8450,14 +8494,9 @@ const live = liveBotSessions();
 const dormant = dormantUserChats();
 const sec = el("section", undefined, "bots-section");
 const head = el("div", undefined, "home-section-heading");
-const newChatBtn = button(`+ ${t("New chat")}`, () => {
-ctx.closeSheet?.();
-return startOrOpenBotChat(undefined, { newChat: true });
-}, "filter-chip");
-newChatBtn.disabled = !ready() || !!bot?.paused;
 const headMain = el("span", undefined, "bot-panel-heading-main");
-headMain.append(el("h2", t("Chats"), "section-title"), el("small", String(live.length + dormant.length), "muted"));
-head.append(headMain, newChatBtn);
+headMain.append(el("h2", t("Past chat archive"), "section-title"), el("small", String(live.length + dormant.length), "muted"));
+head.append(headMain);
 sec.append(head);
 const grp = el("div", undefined, "inset-group");
 const allRows = [...live.map((s, idx) => ({ s, live: true, idx })), ...dormant.map((s, idx) => ({ s, live: false, idx }))];
@@ -8470,9 +8509,11 @@ const dispatches = Array.isArray(orch?.dispatches) ? orch.dispatches : [];
 for (const { s, live: isLive, idx } of allRows) {
 const sid = Number(s.session_id);
 const lbl = sessionTabLabel(s, idx, isLive ? live : botSessions);
+const isHome = isHomeBotSession(s);
 const row = button(
 "",
 () => {
+archivedChatView = !isHome;
 setActiveSession(sid);
 ctx.closeSheet?.();
 draw();
@@ -8599,8 +8640,171 @@ replyDraftKey(),
 [...busyEventRules],
 ]);
 }
+function renderItemTimeline(el, cur, bots, t, cls) {
+const tl = el("div", undefined, cls || "bot-timeline");
+const evs = Array.isArray(cur.events) ? cur.events : [];
+if (!evs.length) { tl.append(el("p", t("No activity yet."), "muted")); return tl; }
+evs.forEach((ev) => {
+const row = el("div", undefined, `bot-timeline-item${isOwnerActor(ev.actor) ? " mine" : ""}`);
+const h = el("div", undefined, "bot-timeline-head");
+h.append(el("strong", eventActorName(ev, bots, t, cur._hostId)), el("span", formatTimestamp(ev.created_at_ms, t)));
+row.append(h);
+const bt = formatEventText(ev, t);
+if (bt) row.append(el("p", bt, "bot-timeline-body"));
+tl.append(row);
+});
+return tl;
+}
+function isUnsupportedItemRpc(err) {
+return /invalid mobile authentication or frame|unknown (?:variant|action)|unsupported|not (?:yet )?(?:implemented|supported)|invalid request/i.test(String(err?.message || err || ""));
+}
+function openWorkroom(item) {
+if (!item?.uid) return;
+workroomItemId = item.uid;
+workroomTab = "chat";
+workroomData = null;
+workroomStatus = "idle";
+lastPanelSig = null;
+renderBotPanel();
+}
+function loadWorkroom(item) {
+if (!item?.uid || !ready()) return;
+const seq = ++workroomFetchSeq;
+workroomStatus = "loading";
+lastPanelSig = null;
+renderBotPanel();
+rpcHost(ctx, item._hostId, { action: "bots.item_workroom", item_id: item.uid })
+.then((res) => {
+if (ctx.signal.aborted || seq !== workroomFetchSeq || workroomItemId !== item.uid) return;
+workroomData = res?.workroom || res || null;
+workroomStatus = "ok";
+lastPanelSig = null;
+renderBotPanel();
+})
+.catch((err) => {
+if (ctx.signal.aborted || seq !== workroomFetchSeq || workroomItemId !== item.uid) return;
+workroomData = null;
+workroomStatus = isUnsupportedItemRpc(err) ? "fallback" : "error";
+lastPanelSig = null;
+renderBotPanel();
+});
+}
+function renderWorkroomNodes() {
+const cur = items.find((it) => it.uid === workroomItemId);
+if (!cur) { workroomItemId = null; return renderWorkNodes(); }
+const off = workroomBusy || !ready();
+const hdr = el("div", undefined, "bot-wr-hdr");
+const backBtn = button(`← ${t("List")}`, () => { workroomItemId = null; workroomData = null; workroomStatus = "idle"; lastPanelSig = null; renderBotPanel(); }, "ghost small bot-wr-back");
+const titleWrap = el("div", undefined, "bot-wr-title-wrap");
+titleWrap.append(el("strong", cleanLegacyWorkerTitle(cur.title || ""), "bot-wr-title"), el("span", statusLabel(cur.status, t), `bot-status-pill ${statusTone(cur.status)}`));
+const closeBtn = button("×", () => ctx.closeSheet?.(), "icon-button bot-wr-close");
+closeBtn.setAttribute("aria-label", t("Close"));
+hdr.append(backBtn, titleWrap, closeBtn);
+const tabs = el("div", undefined, "bot-seg-tabs bot-wr-tabs");
+for (const [id, lbl] of [["chat", "Continue chat"], ["diff", "Changes & session"]]) {
+const tb = button(t(lbl), () => {
+workroomTab = id;
+if (id === "diff" && workroomStatus === "idle") loadWorkroom(cur);
+else { lastPanelSig = null; renderBotPanel(); }
+}, `bot-seg-tab${workroomTab === id ? " active" : ""}`);
+tb.dataset.workroomTab = id;
+tb.setAttribute("aria-selected", String(workroomTab === id));
+tabs.append(tb);
+}
+const out = [hdr, tabs];
+const runWr = async (fn, toastMsg) => {
+if (workroomBusy || !ready()) return;
+workroomBusy = true;
+lastPanelSig = null;
+renderBotPanel();
+try {
+await fn();
+if (toastMsg) ctx.toast?.(toastMsg);
+await refreshHost(ctx, cur._hostId).catch(() => {});
+ctx.syncTabBar?.();
+await load(true);
+} finally {
+workroomBusy = false;
+if (!ctx.signal.aborted && panelOpen) { lastPanelSig = null; renderBotPanel(); }
+}
+};
+if (workroomTab === "chat") {
+const decNodes = buildDecisionNodes(ctx, t, {
+item: cur, disabled: off, ready,
+onRerender: () => { lastPanelSig = null; renderBotPanel(); },
+onSubmitAnswer: (payload) => runWr(() => rpcHost(ctx, cur._hostId, { action: "bots.item.answer", item_id: cur.uid, ...payload }), t("Answer sent")),
+});
+if (decNodes.length) {
+const dWrap = el("div", undefined, "bot-item-decisions");
+dWrap.append(...decNodes);
+out.push(dWrap);
+}
+const tl = renderItemTimeline(el, cur, bot ? [bot] : [], t);
+out.push(tl);
+const dk = `bot-wr:${cur._hostId || "local"}:${cur.uid}`;
+const form = el("form", undefined, "bot-item-form bot-wr-form");
+const inp = el("textarea");
+inp.rows = 2;
+inp.placeholder = t("Follow up in this workroom…");
+inp.setAttribute("aria-label", t("Follow up in this workroom…"));
+inp.value = ctx.state.drafts?.get?.(dk) || "";
+inp.disabled = off;
+inp.addEventListener("input", () => setBotDraft(ctx, dk, inp.value));
+const send = () => {
+const text = inp.value.trim();
+if (!text) return;
+return runWr(async () => {
+try {
+await rpcHost(ctx, cur._hostId, { action: "bots.item_followup", item_id: cur.uid, text });
+} catch (err) {
+if (!isUnsupportedItemRpc(err)) throw err;
+if (cur.status === "needs_you") await rpcHost(ctx, cur._hostId, { action: "bots.item.answer", item_id: cur.uid, answer_text: text });
+else await rpcHost(ctx, cur._hostId, { action: "bots.item.update", item_id: cur.uid, comment: text });
+}
+inp.value = "";
+deleteBotDraft(ctx, dk);
+}, t("Answer sent"));
+};
+const isComp = bindTextareaImeSubmit(inp, () => ctx.act(send), ctx.signal);
+form.addEventListener("submit", (ev) => { ev.preventDefault(); if (ev.isComposing || isComp()) return; ctx.act(send); });
+const sBtn = button(t("Send"), send, "primary small bot-wr-send");
+sBtn.disabled = off;
+form.append(inp, sBtn);
+out.push(form);
+} else if (workroomStatus === "loading") {
+out.push(el("p", t("Loading…"), "muted"));
+} else if (workroomStatus === "ok" && workroomData) {
+const w = workroomData;
+if (w.branch) out.push(el("p", w.branch, "bot-wr-meta"));
+const overlaps = Array.isArray(w.overlapping_files) ? w.overlapping_files : Array.isArray(w.conflicts) ? w.conflicts : [];
+if (overlaps.length) out.push(el("div", `${t("Overlapping files")}: ${overlaps.join(", ")}`, "bot-wr-warn"));
+const files = Array.isArray(w.files) ? w.files : Array.isArray(w.modified_files) ? w.modified_files : [];
+if (files.length) out.push(el("div", files.join("\n"), "bot-wr-files"));
+const diffLines = Array.isArray(w.diff) ? w.diff : typeof w.diff === "string" ? w.diff.split("\n") : [];
+if (diffLines.length) {
+const box = el("pre", undefined, "bot-wr-diff");
+diffLines.forEach((ln) => box.append(el("div", ln, ln.startsWith("+") ? "diff-add" : ln.startsWith("-") ? "diff-del" : "")));
+out.push(box);
+}
+if (w.worker_active !== false && cur.status === "working") {
+const stopBtn = button(t("Stop work"), () => runWr(() => rpcHost(ctx, cur._hostId, { action: "bots.item_stop_worker", item_id: cur.uid }), t("Session stopped")), "secondary small danger bot-wr-stop");
+stopBtn.disabled = off;
+out.push(stopBtn);
+}
+} else {
+const meta = el("div", undefined, "bot-wr-meta-card");
+if (cur.description) meta.append(el("p", cur.description, "bot-item-desc muted"));
+if (cur.done_means) meta.append(el("p", `${t("Done means")}: ${cur.done_means}`, "bot-item-done muted"));
+if (cur.waiting_reason) meta.append(el("p", `${t("Waiting on")}: ${cur.waiting_reason}`, "bot-item-wait-line"));
+const links = (cur.links || []).map((l) => formatItemLinkNode(el, l, t, false)).filter(Boolean);
+if (links.length) { const lw = el("div", undefined, "bot-item-links"); lw.append(...links); meta.append(lw); }
+out.push(meta);
+}
+return out;
+}
 function renderBotPanel() {
 if (!panelOpen) return;
+panelHeaderRow.hidden = Boolean(workroomItemId);
 const needsCount = currentNeedsCount();
 const autoErrCount = currentAutoErrCount();
 const badgeMap = { items: needsCount + autoErrCount, chats: 0 };
@@ -8619,15 +8823,16 @@ const titleEl = panelWrap.parentElement?.querySelector?.("#sheet-title");
 if (titleEl && bot?.name && titleEl.textContent !== bot.name) {
 titleEl.textContent = bot.name;
 }
-const nextSig = panelDataSig(panelTab);
+const nextSig = workroomItemId ? `wr:${workroomItemId}:${workroomTab}:${workroomStatus}:${workroomBusy ? 1 : 0}:${panelDataSig("items")}` : panelDataSig(panelTab);
 if (panelTab === lastPanelTab && nextSig === lastPanelSig && panelBody.children.length > 0) {
 focusPendingRouteItem();
 return;
 }
 lastPanelTab = panelTab;
 lastPanelSig = nextSig;
-const paneNodes =
-panelTab === "items"
+const paneNodes = workroomItemId
+? renderWorkroomNodes()
+: panelTab === "items"
 ? [...renderWorkNodes(), ...renderAutomationsNodes()]
 : panelTab === "chats"
 ? renderChatsNodes()
@@ -8680,11 +8885,13 @@ sheetSignal?.addEventListener?.(
 "abort",
 () => {
 panelOpen = false;
+workroomItemId = null;
+panelHeaderRow.hidden = false;
 panelBtn.classList.toggle("active", false);
 },
 { once: true },
 );
-}, { side: "right", closeLabel: t("Close") });
+}, { closeLabel: t("Close") });
 panelBtn.classList.toggle("active", true);
 }
 let lookAroundBusy = false;
@@ -8734,6 +8941,11 @@ snapshotPanelScroll();
 markItemsOpenedIfNeeded();
 },
 onSubSheet: (sig, shouldReturn) => attachPanelReturn(sig, panelTab, shouldReturn, savedPanelScrollTop),
+onOpenWorkroom: (it) => openWorkroom(it),
+onReplyItem: (it) => {
+ctx.closeSheet?.();
+chatHandle?.setReplyTarget?.({ itemId: it.uid, excerpt: it.title || it.description || "" });
+},
 onToggleExpand: (key, autoExpandNeeds) => {
 if (autoExpandNeeds) {
 if (collapsedItems.has(key)) collapsedItems.delete(key);
@@ -9882,17 +10094,18 @@ statusWord === "Working"
 panelBtn.disabled = loaded && !bot;
 moreBtn.disabled = loaded && !bot;
 const activeWorkCount = currentActiveWorkCount();
-const badgeCount = needsCount > 0 ? needsCount : activeWorkCount;
-panelBtnBadge.hidden = !(badgeCount > 0);
-panelBtnBadge.classList.toggle("is-active", needsCount === 0 && activeWorkCount > 0);
-if (badgeCount > 0) panelBtnBadge.textContent = badgeCount > 99 ? "99+" : String(badgeCount);
+const nowMs = Date.now();
+const totalWork = items.filter((i) => !isActivelySnoozed(i, nowMs)).length || activeWorkCount;
+panelBtnLabel.textContent = t("Work {0}", totalWork);
+panelBtn.classList.toggle("is-ask", needsCount > 0);
+panelBtnBadge.hidden = !(needsCount > 0);
+panelBtnBadge.classList.toggle("is-active", false);
+if (needsCount > 0) panelBtnBadge.textContent = needsCount > 99 ? "99+" : String(needsCount);
 panelBtn.setAttribute(
 "aria-label",
 needsCount > 0
-? t("Items, {0} need you", needsCount)
-: activeWorkCount > 0
-? t("Items, {0} active", activeWorkCount)
-: t("Items"),
+? t("Work {0}, {1} need you", totalWork, needsCount)
+: t("Work {0}", totalWork),
 );
 panelBtn.classList.toggle("active", panelOpen);
 // Keep top chrome minimal so the chat feed stays maximal; tasks live in the right slide-over drawer.
@@ -9948,6 +10161,14 @@ if (chatRefusal && hasCurSid) noticeNodes.push(el("p", chatRefusal, "account-err
 if (noticeNodes.length) {
 sync(statusNotice, noticeNodes);
 screenNodes.push(statusNotice);
+}
+if (archivedChatView && onSecondaryChat) {
+const archBar = el("div", undefined, "bot-archive-banner");
+archBar.append(
+el("span", t("Read-only archive")),
+button(t("Home Chat"), () => { archivedChatView = false; return goHomeChat(); }, "secondary small"),
+);
+screenNodes.push(archBar);
 }
 screenNodes.push(chatStage);
 sync(screen, screenNodes);

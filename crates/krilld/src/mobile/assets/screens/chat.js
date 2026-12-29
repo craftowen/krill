@@ -1381,6 +1381,7 @@ function dividerKind(item) {
 const tn = String(item?.tool_name || "");
 if (tn === "krill:divider:context_clear") return "context_clear";
 if (tn === "krill:divider:harness_switch") return "harness_switch";
+if (tn === "krill:divider:context_rollover") return "context_rollover";
 return "";
 }
 function isDividerItem(item) {
@@ -2908,7 +2909,63 @@ sizeInput(true);
 syncWorkingControls();
 },
 });
-box.append(suggestions, statusLine, queuedStrip, stagedBadge, attachment, input, workingActions, statusRow);
+const replyBanner = el("div", undefined, "chat-reply-banner"),
+replyText = el("span", "", "chat-reply-text"),
+replyCancelBtn = button("×", () => setReplyTarget(null), "ghost small chat-reply-cancel");
+replyCancelBtn.type = "button";
+replyCancelBtn.setAttribute("aria-label", t("Cancel reply"));
+replyBanner.append(replyText, replyCancelBtn);
+replyBanner.hidden = true;
+let replyTarget = null;
+function setReplyTarget(next) {
+const excerpt = String(next?.excerpt || "").replace(/\s+/g, " ").trim().slice(0, 80);
+replyTarget = next && excerpt ? { itemId: String(next.itemId || ""), excerpt } : null;
+replyBanner.hidden = !replyTarget;
+replyText.textContent = replyTarget ? `↩ ${replyTarget.excerpt}` : "";
+if (replyTarget) input.focus?.();
+}
+function attachSwipeReply(node, getInfo) {
+if (!node || typeof node.addEventListener !== "function") return;
+let sx = null, sy = 0, dx = 0, locked = false, activeSwipe = false;
+const hint = el("span", `↩ ${t("Reply")}`, "swipe-reply-hint");
+hint.setAttribute("aria-hidden", "true");
+const start = (x, y, tgt) => {
+if (tgt?.closest?.("button,input,textarea,a,select,summary,dialog")) return;
+sx = x; sy = y; dx = 0; locked = false; activeSwipe = false;
+};
+const move = (x, y) => {
+if (sx === null) return;
+const d = x - sx, dy = y - sy;
+if (!locked) {
+if (Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(d)) { sx = null; return; }
+if (d < -10 && Math.abs(d) > Math.abs(dy) * 1.4) { locked = true; activeSwipe = true; }
+else if (d > 12) { sx = null; return; }
+else return;
+}
+dx = Math.max(-72, Math.min(0, d));
+if (node.style) node.style.transform = `translateX(${Math.round(dx)}px)`;
+node.classList?.toggle?.("swiping", dx < -20);
+if (dx < -20 && !hint.parentElement) node.append?.(hint);
+};
+const end = () => {
+if (sx === null) return;
+const hit = activeSwipe && dx <= -48;
+sx = null; dx = 0; locked = false; activeSwipe = false;
+if (node.style) node.style.transform = "";
+node.classList?.remove?.("swiping");
+hint.remove?.();
+if (hit) setReplyTarget(getInfo());
+};
+node.addEventListener("touchstart", (e) => { const p = e.touches?.[0]; if (p && e.touches.length === 1) start(p.clientX, p.clientY, e.target); }, { passive: true });
+node.addEventListener("touchmove", (e) => { const p = e.touches?.[0]; if (p && e.touches.length === 1) move(p.clientX, p.clientY); }, { passive: true });
+node.addEventListener("touchend", end, { passive: true });
+node.addEventListener("touchcancel", end, { passive: true });
+node.addEventListener("pointerdown", (e) => { if (e.pointerType === "mouse" || e.pointerType === "pen") start(e.clientX, e.clientY, e.target); });
+node.addEventListener("pointermove", (e) => { if (sx !== null && (e.pointerType === "mouse" || e.pointerType === "pen")) move(e.clientX, e.clientY); });
+node.addEventListener("pointerup", end);
+node.addEventListener("pointercancel", end);
+}
+box.append(suggestions, statusLine, queuedStrip, stagedBadge, attachment, replyBanner, input, workingActions, statusRow);
 box.addEventListener("click", (event) => {
 if (!active() || liveQuestion || input.disabled) return;
 const target = event?.target;
@@ -5348,6 +5405,12 @@ const time = el("time", when, "chat-time");
 time.setAttribute("datetime", new Date(ms).toISOString());
 meta.append(time);
 }
+if (botSession && String(item?.text || item?.title || "").trim()) {
+const replyBtn = button("↩", () => setReplyTarget({ itemId: item.id || item.uid || "", excerpt: item.text || item.title || "" }), "icon-button chat-reply-btn");
+replyBtn.type = "button";
+replyBtn.setAttribute("aria-label", t("Reply"));
+meta.append(replyBtn);
+}
 if (capability("chat_tail") || capability("chat_composer")) {
 const more = button(
 t("Actions"),
@@ -5795,10 +5858,17 @@ photoAtts.length > 1
 const attachmentFields = fileAtts.length
 ? { attachments: fileAtts.map((a) => a.prepared.attachmentId) }
 : {};
+const curReply = replyTarget;
+const hasReply = Boolean(curReply && !/^\/(clear|new)$/i.test(String(text || "").trim()));
+const wireText = hasReply ? `[답글: ${curReply.excerpt}]\n${text}` : text;
+if (hasReply) setReplyTarget(null);
 const rpcPayload = {
 action: "prompt",
 session: sessionId,
-text,
+text: wireText,
+...(hasReply && (capability("bots_reply_fields") || capability("bots.workroom.v1"))
+? { reply_to_item_id: curReply.itemId, reply_to_excerpt: curReply.excerpt }
+: {}),
 ...(steer && capability("prompt_steer") ? { mode: "steer" } : {}),
 ...photoFields,
 ...attachmentFields,
@@ -5852,7 +5922,7 @@ return;
 }
 const sendViaExitedResume = async () => {
 if (!attList.length) {
-const nextSid = Number(await opts.onSendExited(text));
+const nextSid = Number(await opts.onSendExited(wireText));
 if (!Number.isSafeInteger(nextSid) || nextSid <= 0) {
 throw Object.assign(Error(t("Could not open bot chat")), { definitive: true });
 }
@@ -8671,10 +8741,19 @@ if (dk) {
 const divider = el("div", undefined, `chat-divider chat-divider-${dk}`);
 divider.setAttribute("role", "separator");
 divider.dataset.divider = dk;
+if (dk === "context_rollover" && String(item.text || "").trim()) {
+const det = el("details", undefined, "chat-divider-rollover");
+det.append(
+el("summary", String(item.title || "").trim() || t("Context rolled over"), "chat-divider-label"),
+el("p", String(item.text || "").trim(), "chat-divider-summary"),
+);
+divider.append(det);
+} else {
 const label =
 String(item.text || item.title || "").trim() ||
-t(dk === "context_clear" ? "Context cleared" : "Agent switched");
+t(dk === "context_clear" ? "Context cleared" : dk === "context_rollover" ? "Context rolled over" : "Agent switched");
 divider.append(el("span", label, "chat-divider-label"));
+}
 return divider;
 }
 const fallbackDecision =
@@ -8936,6 +9015,9 @@ card.replaceChildren(...children);
 }
 card._syncPermission = syncPermission;
 syncPermission();
+}
+if (botSession && (kind === "user" || kind === "assistant") && String(item.text || "").trim()) {
+attachSwipeReply(card, () => ({ itemId: item.id || item.uid || "", excerpt: item.text || item.title || "" }));
 }
 return card;
 }
@@ -10513,6 +10595,7 @@ clearContext: clearBotContext,
 switchToTerm,
 setQuestion,
 openQuestion,
+setReplyTarget,
 setBotItems(_nextItems) {},
 setVisible(next) {
 const changed = visible !== !!next;

@@ -13053,6 +13053,101 @@ async function unboundEmptyAndVisibilityTransitions() {
       }
     }
   }
+  // Variant A: context_rollover collapsible divider, left-swipe reply (right-swipe & pan-y safe), reply fallback button, banner & [답글: ...] send prefix
+  {
+    const mkTouch = (type, x, y) => Object.assign(new Event(type), { touches: type === "touchend" ? [] : [{ clientX: x, clientY: y }] });
+    // 1. Legacy daemon (no bots_reply_fields capability): omits optional fields, sends [답글: ...] prefix
+    {
+      const f = fixture({
+        botSession: true,
+        botId: "b-va",
+        capabilities: { chat_tail: true, chat_composer: true },
+        handler: async (req) =>
+          req.action === "chat_poll"
+            ? {
+                generation: "g-va",
+                agent: "claude",
+                bound: true,
+                page_start: 0,
+                next_offset: 2,
+                items: [
+                  { id: "r1", kind: "assistant", tool_name: "krill:divider:context_rollover", text: "Carried 2 active items over" },
+                  { id: "m1", kind: "assistant", text: "Token refresh patch ready" },
+                ],
+              }
+            : { sent: true },
+      });
+      await flush();
+      const feed = f.find("chat-feed");
+      const div = feed.descendants().find((n) => n.dataset?.divider === "context_rollover");
+      assert(div, "Variant A: context_rollover divider rendered");
+      const det = div.descendants().find((n) => n.tag === "details");
+      assert(det && det.textContent.includes("Carried 2 active items over"), "Variant A: context_rollover divider includes expandable summary");
+      const msgCard = feed.descendants().find((n) => n.dataset?.chatId === "g-va:m1");
+      assert(msgCard, "Variant A: assistant message card rendered");
+      // Right swipe (iOS back gesture) must NOT trigger reply
+      msgCard.dispatchEvent(mkTouch("touchstart", 40, 20));
+      msgCard.dispatchEvent(mkTouch("touchmove", 120, 22));
+      msgCard.dispatchEvent(mkTouch("touchend", 120, 22));
+      assert.equal(f.find("chat-reply-banner").hidden, true, "Variant A: right swipe does not trigger reply");
+      // Vertical scroll must NOT trigger reply
+      msgCard.dispatchEvent(mkTouch("touchstart", 200, 20));
+      msgCard.dispatchEvent(mkTouch("touchmove", 140, 120));
+      msgCard.dispatchEvent(mkTouch("touchend", 140, 120));
+      assert.equal(f.find("chat-reply-banner").hidden, true, "Variant A: vertical scroll does not trigger reply");
+      // Left swipe <= -48px triggers reply banner
+      msgCard.dispatchEvent(mkTouch("touchstart", 200, 20));
+      msgCard.dispatchEvent(mkTouch("touchmove", 140, 22));
+      msgCard.dispatchEvent(mkTouch("touchend", 140, 22));
+      assert.equal(f.find("chat-reply-banner").hidden, false, "Variant A: left swipe opens reply banner");
+      assert(f.find("chat-reply-banner").textContent.includes("Token refresh patch ready"), "Variant A: reply banner shows excerpt");
+      // Cancel clears banner
+      f.find("ghost small chat-reply-cancel").action();
+      assert.equal(f.find("chat-reply-banner").hidden, true, "Variant A: cancel button clears reply banner");
+      // Fallback ↩ button triggers reply banner
+      const replyBtn = msgCard.descendants().find((n) => String(n.className || "").includes("chat-reply-btn"));
+      assert(replyBtn, "Variant A: message exposes ↩ reply fallback button");
+      replyBtn.action();
+      assert.equal(f.find("chat-reply-banner").hidden, false, "Variant A: fallback button opens reply banner");
+      // Send with banner -> prepends [답글: ...], omits unknown fields on legacy daemon, clears banner
+      const input = f.find("chat-input");
+      input.value = "Proceed with 3 retries";
+      input.dispatchEvent(new Event("input"));
+      f.find("chat-composer").dispatchEvent(new Event("submit", { cancelable: true }));
+      await flush();
+      const sent = f.calls.find((c) => c.action === "prompt");
+      assert(sent && sent.text.startsWith("[답글: Token refresh patch ready]\nProceed with 3 retries"), "Variant A: legacy send prepends [답글: ...] prefix");
+      assert.equal(sent.reply_to_item_id, undefined, "Variant A: legacy daemon omits unknown reply_to_item_id");
+      assert.equal(f.find("chat-reply-banner").hidden, true, "Variant A: reply banner clears after send");
+      f.dispose();
+    }
+    // 2. Capability-enabled daemon receives reply_to_item_id & reply_to_excerpt too
+    {
+      const f = fixture({
+        botSession: true,
+        botId: "b-va2",
+        capabilities: { chat_tail: true, chat_composer: true, bots_reply_fields: true },
+        handler: async (req) =>
+          req.action === "chat_poll"
+            ? { generation: "g-v2", agent: "claude", bound: true, page_start: 0, next_offset: 1, items: [{ id: "it-41", kind: "assistant", text: "Auth refresh" }] }
+            : { sent: true },
+      });
+      await flush();
+      const card2 = f.find("chat-feed").descendants().find((n) => n.dataset?.chatId === "g-v2:it-41");
+      card2.descendants().find((n) => String(n.className || "").includes("chat-reply-btn")).action();
+      const input = f.find("chat-input");
+      input.value = "Ship it";
+      input.dispatchEvent(new Event("input"));
+      f.find("chat-composer").dispatchEvent(new Event("submit", { cancelable: true }));
+      await flush();
+      const sent = f.calls.find((c) => c.action === "prompt");
+      assert.equal(sent?.reply_to_item_id, "it-41", "Variant A: sends reply_to_item_id when capability advertised");
+      assert.equal(sent?.reply_to_excerpt, "Auth refresh", "Variant A: sends reply_to_excerpt when capability advertised");
+      assert(sent?.text.startsWith("[답글: Auth refresh]\nShip it"), "Variant A: keeps structured prefix alongside fields");
+      f.dispose();
+    }
+    console.log("PASS botMobileVariantAChatRegressions: context_rollover divider, left-swipe reply, right-swipe & pan-y safety, fallback button, reply banner prefix & capability-gated fields");
+  }
 }
 main().catch((error) => {
   console.error(error);

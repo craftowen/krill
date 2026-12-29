@@ -106,10 +106,10 @@ test('all embedded mobile JS assets pass classic V8 parse, node --check, and .gz
     assert(embedded.includes(entry.replace(/^\//, '')), `sw.js SHELL entry ${entry} missing from pwa.rs`);
   }
 
-  const GZIP_BUDGET_BYTES = 484 * 1024;
+  const GZIP_BUDGET_BYTES = 492 * 1024;
   assert(
-    pwaRs.includes('<= 484 * 1024'),
-    'pwa.rs gzip budget constant must stay in sync with mobile_assets.cjs (484 * 1024)',
+    pwaRs.includes('<= 492 * 1024'),
+    'pwa.rs gzip budget constant must stay in sync with mobile_assets.cjs (492 * 1024)',
   );
   let totalGzBytes = 0;
   for (const rel of embedded) {

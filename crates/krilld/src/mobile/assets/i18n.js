@@ -1406,6 +1406,20 @@
     "Translate English thinking into Korean": "한국어 설정 시 영문 생각 과정을 실시간으로 한국어 번역합니다.",
     "Show original": "원문 보기",
     "Show translation": "번역 보기",
+    "Work {0}": "작업 {0}",
+    "Work {0}, {1} need you": "작업 {0}, 확인 필요 {1}건",
+    "Context rolled over": "새 맥락으로 자동 정리됨",
+    "Past chat archive": "지난 채팅 아카이브",
+    "Read-only archive": "읽기 전용 보관함",
+    "Workroom": "작업실",
+    "List": "목록",
+    "Continue chat": "이어서 대화",
+    "Changes & session": "변경점 / 세션 정보",
+    "Follow up in this workroom…": "같은 작업실에 추가 지시…",
+    "Overlapping files": "겹치는 파일 경고",
+    "Stop work": "작업 중단",
+    "Cancel reply": "답글 취소",
+    "Reply": "답글",
   };
   function detectLanguage() {
     const nav = globalThis.navigator;
