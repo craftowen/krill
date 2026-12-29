@@ -65,7 +65,7 @@ mod turn_diff;
 #[cfg(test)]
 mod ui_tests;
 mod view;
-mod work_run;
+pub(super) mod work_run;
 mod worker_dock;
 use actions::{RequestIdentity, Submission};
 #[cfg(test)]
@@ -846,6 +846,7 @@ enum RowAnchorKind {
     UnreadDivider,
     ContextCleared,
     HarnessSwitch,
+    ContextRollover,
     BotCard,
     Notice,
     ItemNote,
@@ -860,6 +861,7 @@ fn row_anchor_kind(row: &work_run::DisplayRow) -> RowAnchorKind {
         work_run::DisplayRow::UnreadDivider { .. } => RowAnchorKind::UnreadDivider,
         work_run::DisplayRow::ContextCleared { .. } => RowAnchorKind::ContextCleared,
         work_run::DisplayRow::HarnessSwitch { .. } => RowAnchorKind::HarnessSwitch,
+        work_run::DisplayRow::ContextRollover { .. } => RowAnchorKind::ContextRollover,
         work_run::DisplayRow::BotCard { .. } => RowAnchorKind::BotCard,
         work_run::DisplayRow::Notice { .. } => RowAnchorKind::Notice,
         work_run::DisplayRow::ItemNote { .. } => RowAnchorKind::ItemNote,
@@ -899,6 +901,10 @@ fn row_content_fingerprint(row: &work_run::DisplayRow) -> u64 {
         | work_run::DisplayRow::ContextCleared { .. } => {}
         work_run::DisplayRow::HarnessSwitch { label, .. } => {
             label.hash(&mut hasher);
+        }
+        work_run::DisplayRow::ContextRollover { label, summary, .. } => {
+            label.hash(&mut hasher);
+            summary.hash(&mut hasher);
         }
         work_run::DisplayRow::BotCard { card, .. } => {
             card.search_text().hash(&mut hasher);
@@ -991,6 +997,18 @@ fn rows_same_layout(a: &work_run::DisplayRow, b: &work_run::DisplayRow) -> bool 
                 label: b_label,
             },
         ) => a_idx == b_idx && a_label == b_label,
+        (
+            work_run::DisplayRow::ContextRollover {
+                abs_idx: a_idx,
+                label: a_label,
+                summary: a_summary,
+            },
+            work_run::DisplayRow::ContextRollover {
+                abs_idx: b_idx,
+                label: b_label,
+                summary: b_summary,
+            },
+        ) => a_idx == b_idx && a_label == b_label && a_summary == b_summary,
         (
             work_run::DisplayRow::BotCard {
                 abs_idx: a_idx,
@@ -1722,6 +1740,8 @@ pub(crate) struct ChatState {
     /// Tracks keys where the user typed non-empty text under `side_chat_mode` so clearing the
     /// draft back to empty auto-dismisses the side-chat pill (`A-03`).
     side_chat_had_text: BTreeSet<ChatKey>,
+    /// Dismissible quote-reply banner target shown above the composer (`↩ <snippet>`).
+    pub(super) reply_targets: BTreeMap<ChatKey, selection_quote::ActiveReplyTarget>,
     editing_queued: BTreeSet<ChatKey>,
     editing_queued_pos: BTreeMap<ChatKey, usize>,
     editing_queued_saved_draft: BTreeMap<ChatKey, (String, Vec<DraftAttachment>)>,
@@ -1781,6 +1801,9 @@ pub(crate) struct ChatState {
     /// Per-item and live-stream thinking-translation overrides (`"{pane_key}:item:{abs_idx}"` and
     /// `"{pane_key}:live"`, Item #59). Presence means "show original text instead of translation".
     pub(super) show_original_thinking: HashSet<String>,
+    /// Chats whose live streaming thinking preview (`chat-streaming-reasoning`) is currently
+    /// expanded (Item #75). Absence means collapsed (default).
+    pub(super) streaming_reasoning_expanded: BTreeSet<ChatKey>,
     #[cfg(test)]
     pub(super) rendered_streaming_reasoning: BTreeMap<ChatKey, String>,
     #[cfg(test)]
@@ -1840,6 +1863,20 @@ impl ChatState {
     pub(super) fn clear_original_thinking_live(&mut self, key: &ChatKey) {
         self.show_original_thinking
             .remove(&Self::thinking_live_key(key));
+    }
+
+    pub(super) fn is_streaming_reasoning_expanded(&self, key: &ChatKey) -> bool {
+        self.streaming_reasoning_expanded.contains(key)
+    }
+
+    pub(super) fn toggle_streaming_reasoning_expanded(&mut self, key: &ChatKey) {
+        if !self.streaming_reasoning_expanded.remove(key) {
+            self.streaming_reasoning_expanded.insert(key.clone());
+        }
+    }
+
+    pub(super) fn clear_streaming_reasoning_expanded(&mut self, key: &ChatKey) {
+        self.streaming_reasoning_expanded.remove(key);
     }
 
     pub(super) fn clear_original_thinking_for_key(&mut self, key: &ChatKey) {
@@ -4102,6 +4139,7 @@ impl Shell {
                 .insert(key.clone(), (existing_draft, existing_atts));
         }
         self.chat.side_chat_mode.remove(key);
+        self.chat.reply_targets.remove(key);
         self.chat.editing_queued.insert(key.clone());
         self.chat.editing_queued_pos.insert(key.clone(), pos);
         if queued.attachments.is_empty() {
@@ -4347,6 +4385,7 @@ impl Shell {
         // CHAT-11: Clear transient composer modes and staged attachments before re-sending so
         // unrelated files, `/btw` prefix, or queued-edit state cannot leak into the retried turn.
         self.chat.side_chat_mode.remove(key);
+        self.chat.reply_targets.remove(key);
         self.chat.editing_queued.remove(key);
         self.chat.editing_queued_pos.remove(key);
         self.chat.editing_queued_saved_draft.remove(key);
@@ -4689,11 +4728,17 @@ impl Shell {
         if chat.worker_dock_expanded.remove(&old_key) {
             chat.worker_dock_expanded.insert(new_key.clone());
         }
+        if chat.streaming_reasoning_expanded.remove(&old_key) {
+            chat.streaming_reasoning_expanded.insert(new_key.clone());
+        }
         if chat.worker_keep_open.remove(&old_key) {
             chat.worker_keep_open.insert(new_key.clone());
         }
         if let Some(prefix) = chat.side_chat_mode.remove(&old_key) {
             chat.side_chat_mode.entry(new_key.clone()).or_insert(prefix);
+        }
+        if let Some(reply) = chat.reply_targets.remove(&old_key) {
+            chat.reply_targets.entry(new_key.clone()).or_insert(reply);
         }
         if chat.side_chat_had_text.remove(&old_key) {
             chat.side_chat_had_text.insert(new_key.clone());
@@ -4878,8 +4923,15 @@ impl Shell {
                     .is_some_and(|store| store.dispatches.iter().any(|d| &d.id == id))
             }
         };
+        let archived_key = self
+            .bot_ui
+            .panel
+            .archived_chat_view
+            .as_ref()
+            .map(|(h, _, sid)| (h.clone(), *sid));
         let chat = &mut self.chat;
         let keep = |key: &ChatKey| shown.contains(key);
+        let keep_log = |key: &ChatKey| shown.contains(key) || archived_key.as_ref() == Some(key);
         chat.pane_widths.retain(|pane, _| live_panes.contains(pane));
         chat.auth_prompt_screen_cache
             .borrow_mut()
@@ -4912,7 +4964,7 @@ impl Shell {
         chat.poll_generations.retain(|key, _| keep(key));
         chat.cleared_cutoffs.retain(|key, _| keep(key));
         chat.cached_bots.retain(|key, _| keep(key));
-        chat.logs.retain(|key, _| keep(key));
+        chat.logs.retain(|key, _| keep_log(key));
         chat.inputs.retain(|key, _| keep(key));
         chat.quick_menu.retain(keep);
         chat.composer_popover.retain(|key, _| keep(key));
@@ -4926,11 +4978,13 @@ impl Shell {
             .collect();
         chat.show_original_thinking
             .retain(|entry| live_prefixes.iter().any(|prefix| entry.starts_with(prefix)));
+        chat.streaming_reasoning_expanded.retain(keep);
         chat.worker_dock_owner_stopped.retain(has_dispatch);
         chat.worker_keep_open.retain(keep);
         chat.worker_banner_kept.retain(has_dispatch);
         chat.side_chat_mode.retain(|key, _| keep(key));
         chat.side_chat_had_text.retain(keep);
+        chat.reply_targets.retain(|key, _| keep(key));
         chat.editing_queued.retain(keep);
         chat.editing_queued_pos.retain(|key, _| keep(key));
         chat.editing_queued_saved_draft.retain(|key, _| keep(key));
@@ -5272,6 +5326,7 @@ impl Shell {
                             st.streaming_reasoning_translated = None;
                         }
                         this.chat.clear_original_thinking_live(&task_key);
+                        this.chat.clear_streaming_reasoning_expanded(&task_key);
                         for bot in &mut this.sidebar_bots {
                             if bot.host == host && bot.id == bot_id {
                                 for sess in &mut bot.sessions {
@@ -6307,6 +6362,7 @@ impl Shell {
             self.chat.fold_live_grace_timers.remove(&key);
             self.chat.open_memory_notes.retain(|(k, _)| k != &key);
             ChatState::clear_original_thinking_set(&mut self.chat.show_original_thinking, &key);
+            self.chat.streaming_reasoning_expanded.remove(&key);
             let new_epoch = log.epoch;
             let same_binding = prev_bound
                 && snap.bound
@@ -6874,12 +6930,11 @@ impl Shell {
         let fence_bumped = prev
             .as_ref()
             .is_some_and(|p| p.runtime_fence != snap.runtime_fence);
-        if finished_turn
-            || started_turn
-            || fence_bumped
-            || snap.streaming_reasoning.trim().is_empty()
-        {
+        let streaming_reasoning_empty = snap.streaming_reasoning.trim().is_empty()
+            && !work_run::has_reasoning_translation(snap.streaming_reasoning_translated.as_deref());
+        if finished_turn || started_turn || fence_bumped || streaming_reasoning_empty {
             self.chat.clear_original_thinking_live(key);
+            self.chat.clear_streaming_reasoning_expanded(key);
         }
         self.chat.bot_chat_states.insert(key.clone(), snap);
         let matching_panes: Vec<PaneId> = (0..self.layout.tabs().len())
@@ -8581,6 +8636,8 @@ impl Shell {
         let stopping = self.is_chat_stop_cooldown(&key, cx);
         let placeholder = if self.chat.side_chat_mode.contains_key(&key) {
             ctext::SIDE_CHAT_PLACEHOLDER.get()
+        } else if self.chat.reply_targets.contains_key(&key) {
+            krill_bots_ui::bots::i18n::CHAT_REPLY_PLACEHOLDER.get()
         } else if stopping {
             ctext::SEND_AFTER_STOP.get()
         } else {
@@ -9214,6 +9271,18 @@ impl Shell {
             if side_prefix.is_some() && base_display.trim().is_empty() {
                 return;
             }
+            let reply_target = if base_display.trim_start().starts_with('/') {
+                None
+            } else {
+                self.chat.reply_targets.get(key).cloned()
+            };
+            if reply_target.is_some() && base_display.trim().is_empty() {
+                return;
+            }
+            let (base_display, base_payload) = match &reply_target {
+                Some(reply) => (reply.compose(&base_display), reply.compose(&base_payload)),
+                None => (base_display, base_payload),
+            };
             let (display_text, submitted_payload) = match &side_prefix {
                 Some(prefix) => (prefix.compose(&base_display), prefix.compose(&base_payload)),
                 None => (base_display, base_payload),
@@ -9221,6 +9290,9 @@ impl Shell {
             self.chat.multiline_blocked.remove(key);
             self.chat.side_chat_mode.remove(key);
             self.chat.side_chat_had_text.remove(key);
+            if reply_target.is_some() {
+                self.chat.reply_targets.remove(key);
+            }
             self.chat.editing_queued.remove(key);
             self.chat.editing_queued_pos.remove(key);
             self.chat.editing_queued_saved_draft.remove(key);
@@ -9323,7 +9395,22 @@ impl Shell {
                 cx.notify();
                 return;
             }
+            let reply_target = if base_display.trim_start().starts_with('/') {
+                None
+            } else {
+                self.chat.reply_targets.get(key).cloned()
+            };
+            if reply_target.is_some() && base_display.trim().is_empty() {
+                return;
+            }
             let side_prefix = self.chat.side_chat_mode.remove(key);
+            if reply_target.is_some() {
+                self.chat.reply_targets.remove(key);
+            }
+            let (base_display, base_payload) = match &reply_target {
+                Some(reply) => (reply.compose(&base_display), reply.compose(&base_payload)),
+                None => (base_display, base_payload),
+            };
             let (display_text, submitted_payload) = match side_prefix {
                 Some(prefix) => (prefix.compose(&base_display), prefix.compose(&base_payload)),
                 None => (base_display, base_payload),
@@ -9442,6 +9529,18 @@ impl Shell {
             cx.notify();
             return;
         }
+        let reply_target = if base_display.trim_start().starts_with('/') {
+            None
+        } else {
+            self.chat.reply_targets.get(key).cloned()
+        };
+        if reply_target.is_some() && base_display.trim().is_empty() {
+            return;
+        }
+        let (base_display, base_payload) = match &reply_target {
+            Some(reply) => (reply.compose(&base_display), reply.compose(&base_payload)),
+            None => (base_display, base_payload),
+        };
         let (display_text, submitted_payload) = match &side_prefix {
             Some(prefix) => (prefix.compose(&base_display), prefix.compose(&base_payload)),
             None => (base_display, base_payload),
@@ -9519,6 +9618,9 @@ impl Shell {
         self.chat.multiline_blocked.remove(key);
         self.chat.side_chat_mode.remove(key);
         self.chat.side_chat_had_text.remove(key);
+        if reply_target.is_some() {
+            self.chat.reply_targets.remove(key);
+        }
         self.chat.editing_queued.remove(key);
         self.chat.editing_queued_pos.remove(key);
         let saved_draft = self.chat.editing_queued_saved_draft.remove(key);
@@ -10854,6 +10956,43 @@ impl Shell {
         }
     }
 
+    pub(super) fn set_chat_reply_target(
+        &mut self,
+        key: &ChatKey,
+        text: &str,
+        label: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(target) = selection_quote::ActiveReplyTarget::from_message(text, label) else {
+            return false;
+        };
+        self.chat.reply_targets.insert(key.clone(), target);
+        let input = self.ensure_chat_input(key.clone(), window, cx);
+        input.update(cx, |state, cx| {
+            state.set_placeholder(
+                krill_bots_ui::bots::i18n::CHAT_REPLY_PLACEHOLDER.get(),
+                window,
+                cx,
+            );
+            state.focus(window, cx);
+        });
+        cx.notify();
+        true
+    }
+
+    pub(super) fn dismiss_chat_reply_target(
+        &mut self,
+        key: &ChatKey,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let removed = self.chat.reply_targets.remove(key).is_some();
+        if removed {
+            cx.notify();
+        }
+        removed
+    }
+
     pub(super) fn sync_chat_selection_quote(
         &mut self,
         key: &ChatKey,
@@ -10941,6 +11080,7 @@ impl Shell {
         // CHAT-11: Clear transient side-chat / queued-edit composer modes so reusing a prior
         // prompt never silently sends under `/btw` or overwrites an unrelated queued item.
         self.chat.side_chat_mode.remove(key);
+        self.chat.reply_targets.remove(key);
         self.chat.editing_queued.remove(key);
         self.chat.editing_queued_pos.remove(key);
         self.chat.editing_queued_saved_draft.remove(key);
@@ -12781,6 +12921,7 @@ impl Shell {
         self.chat.multiline_blocked.remove(key);
         self.chat.side_chat_mode.remove(key);
         self.chat.side_chat_had_text.remove(key);
+        self.chat.reply_targets.remove(key);
         self.chat.editing_queued.remove(key);
         self.chat.editing_queued_pos.remove(key);
         self.chat.editing_queued_saved_draft.remove(key);
@@ -12846,6 +12987,7 @@ impl Shell {
             st.lifecycle = krill_proto::bots::BotSessionLifecycle::AtRest;
         }
         self.chat.clear_original_thinking_for_key(key);
+        self.chat.clear_streaming_reasoning_expanded(key);
         let task_key = key.clone();
         let win = window.as_deref().map(Window::window_handle).or(self.window);
         cx.spawn(async move |this, cx| {
@@ -12988,6 +13130,7 @@ impl Shell {
         self.chat.multiline_blocked.remove(key);
         self.chat.side_chat_mode.remove(key);
         self.chat.side_chat_had_text.remove(key);
+        self.chat.reply_targets.remove(key);
         self.chat.side_chat_had_text.remove(key);
         self.chat.editing_queued.remove(key);
         self.chat.editing_queued_pos.remove(key);
@@ -13647,6 +13790,7 @@ fn display_row_matches_query(row: &work_run::DisplayRow, query_lower: &str) -> b
         work_run::DisplayRow::UnreadDivider { .. }
         | work_run::DisplayRow::ContextCleared { .. }
         | work_run::DisplayRow::HarnessSwitch { .. }
+        | work_run::DisplayRow::ContextRollover { .. }
         | work_run::DisplayRow::TurnBar { .. } => false,
         work_run::DisplayRow::BotCard { card, .. } => {
             card.search_text().to_lowercase().contains(query_lower)
@@ -14139,6 +14283,7 @@ mod turn_index_guard_tests {
                     permission: krill_proto::agent::Permission::Yolo,
                     workspace: None,
                     attention: 0,
+                    items_open: 0,
                     items_need_you: 0,
                     access_requesters: Vec::new(),
                     sessions: vec![BotSessionSummary {

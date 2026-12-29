@@ -145,15 +145,16 @@ impl UsageStop {
 pub(super) struct ChatFacts {
     pub session: SessionId,
     pub home: bool,
-    pub can_regenerate_title: bool,
     pub title: SharedString,
     pub working: bool,
     pub needs_you: bool,
     pub unread: bool,
     pub active: bool,
     /// True when the bot session is parked `AtRest` (`pid == 0`, ready to wake on first message).
+    #[cfg(all(test, unix))]
     pub at_rest: bool,
     /// Queued target agent display label when an in-place switch is staged mid-turn.
+    #[cfg(all(test, unix))]
     pub staged_agent: Option<String>,
     /// When it last moved, ms.
     pub at_ms: u64,
@@ -165,15 +166,15 @@ pub(super) struct ChatFacts {
 /// A worker one of its chats started (a krill orchestration dispatch).
 #[derive(Debug, Clone)]
 pub(super) struct WorkerFacts {
+    #[cfg(all(test, unix))]
     pub key: String,
     pub session: Option<SessionId>,
     pub title: String,
+    #[cfg(all(test, unix))]
     pub repo: Option<String>,
-    pub agent: String,
     pub state: AgentState,
     /// Still running (or waiting): not finished.
     pub live: bool,
-    pub unread: bool,
     pub active: bool,
     pub at_ms: u64,
 }
@@ -295,6 +296,7 @@ impl Shell {
                     .or(worker_name)
                     .unwrap_or_else(|| d.worker_name.clone())
             };
+            #[cfg(all(test, unix))]
             let repo = repo_path
                 .as_deref()
                 .and_then(|r| r.file_name().map(|n| n.to_string_lossy().into_owned()));
@@ -307,17 +309,14 @@ impl Shell {
                         ))
             });
             WorkerFacts {
+                #[cfg(all(test, unix))]
                 key: d.id.clone(),
                 session: session.map(|s| s.id),
                 title,
+                #[cfg(all(test, unix))]
                 repo,
-                agent: session
-                    .map(|s| s.status.agent.clone())
-                    .filter(|a| !a.is_empty())
-                    .unwrap_or_else(|| d.agent.clone()),
                 state: session.map_or(AgentState::Unknown, |s| s.status.state),
                 live,
-                unread: session.is_some_and(|s| sidebar.is_unread_on(host, s.id)),
                 active: session.is_some_and(|s| focused == Some(s.id)),
                 at_ms: session
                     .map(|s| ms_of_ns(s.status.since_unix_ns))
@@ -373,25 +372,26 @@ impl Shell {
                 };
                 let needs_you = live_chat_state.is_some_and(|st| st.pending_prompt.is_some())
                     || matches!(state, Some(AgentState::Waiting | AgentState::Blocked));
+                let home = super::is_bot_home_session_record(bot, s.session_id);
+                #[cfg(all(test, unix))]
                 let at_rest = krill_bots_ui::bots::is_at_rest_bot_session(s, live_chat_state);
+                #[cfg(all(test, unix))]
                 let staged_agent = krill_bots_ui::bots::sidebar_view::staged_switch_agent_label(
                     live_chat_state
                         .and_then(|st| st.staged_switch.as_ref().map(|sw| sw.agent_id.as_str()))
                         .or(s.staged_agent_id.as_deref()),
                 );
-                let home = super::is_bot_home_session_record(bot, s.session_id);
                 ChatFacts {
                     session: s.session_id,
                     home,
-                    can_regenerate_title: !home
-                        && s.kind == krill_proto::bots::BotSessionKind::Chat
-                        && s.link_id.is_none(),
                     title: crate::shell::bot_panel::chat_title(bot, s),
                     working,
                     needs_you,
                     unread: sidebar.is_unread_on(host, s.session_id),
                     active: focused == Some(s.session_id),
+                    #[cfg(all(test, unix))]
                     at_rest,
+                    #[cfg(all(test, unix))]
                     staged_agent,
                     at_ms: session
                         .map(|x| ms_of_ns(x.status.since_unix_ns))
@@ -1044,7 +1044,8 @@ impl Shell {
         ui::status::spinner_overlay(&self.bot_ui.spinners)
     }
 
-    /// Orca `BotSidebarEntry`: the row, then (unfolded) its chats and their workers.
+    /// Single-row bot entry: avatar, name, host pill, status/activity line, needs-you badge,
+    /// and trailing working spinner — no expandable sub-chat tree.
     fn render_bot_entry(
         &self,
         bot: &SidebarBot,
@@ -1052,33 +1053,13 @@ impl Shell {
         p: &'static ui::Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let has_children = !facts.chats.is_empty() || !facts.stray.is_empty();
-        let folded = self
-            .bot_ui
-            .folded_bots
-            .contains(&(bot.host.clone(), bot.id.clone()));
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .child(self.render_bot_row(bot, facts, has_children, folded, p, cx))
-            .when(has_children && !folded, |d| {
-                d.child(
-                    div()
-                        .mt_0p5()
-                        .when(bot.paused, |d| d.opacity(0.6))
-                        .child(self.render_bot_sidebar_chats(bot, facts, p, cx)),
-                )
-            })
-            .into_any_element()
+        self.render_bot_row(bot, facts, p, cx).into_any_element()
     }
 
     fn render_bot_row(
         &self,
         bot: &SidebarBot,
         facts: &BotFacts,
-        has_children: bool,
-        folded: bool,
         p: &'static ui::Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1163,22 +1144,12 @@ impl Shell {
                 .into_any_element(),
         };
         let line = self.render_bot_line(bot, facts, p, cx);
-        // Orca #46717: working shows once at the row's end — on the fold strip when the bot has
-        // one, else in its own trailing slot lined up with fold rows' marks.
+        // Single-row bot entries show the live spinner at the trailing edge while responding.
         let bot_working = !bot.paused && facts.status == RowStatus::Working;
-        let trailing: Option<AnyElement> = if has_children {
-            Some(
-                self.render_fold_strip(bot, facts, folded, &group, p, cx)
-                    .into_any_element(),
-            )
-        } else if bot_working {
-            Some(
-                self.render_row_working_mark(&bot.host, bot.id.as_str(), cx)
-                    .into_any_element(),
-            )
-        } else {
-            None
-        };
+        let trailing: Option<AnyElement> = bot_working.then(|| {
+            self.render_row_working_mark(&bot.host, bot.id.as_str(), cx)
+                .into_any_element()
+        });
         let hover = self.bot_hover_card(bot, facts, cx.weak_entity(), cx);
         let badge_bg = if facts.active {
             p.worktree_sidebar_active()
@@ -1194,7 +1165,6 @@ impl Shell {
             .tab_index(0)
             .focus_visible(|d| d.border_color(p.ring))
             .aria_label(bot.name.clone())
-            .when(has_children, |d| d.aria_expanded(!folded))
             // Orca workspace card surface: `ml-1 pr-1.5 rounded-lg (8px) border`, `pt/pb/pl-1.25`.
             .ml_1()
             .pl(px(5.))
@@ -1474,130 +1444,6 @@ impl Shell {
                     )),
             )
             .child(div().size_4())
-    }
-
-    /// Orca `BotRowFoldToggle` (#46717): the row's whole right edge, its chevron hidden until hover
-    /// while unfolded, with one live mark (a folded worker's ask outranks the bot's own work, which
-    /// outranks folded working workers).
-    fn render_fold_strip(
-        &self,
-        bot: &SidebarBot,
-        facts: &BotFacts,
-        folded: bool,
-        group: &SharedString,
-        p: &'static ui::Palette,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let fold_key = (bot.host.clone(), bot.id.clone());
-        let name = bot.name.clone();
-        let mut workers = facts
-            .chats
-            .iter()
-            .flat_map(|c| &c.workers)
-            .chain(&facts.stray);
-        let mut any_waiting = false;
-        let mut any_working_worker = false;
-        for w in &mut workers {
-            if w.waiting() {
-                any_waiting = true;
-            } else if w.live && w.state == AgentState::Working {
-                any_working_worker = true;
-            }
-        }
-        let live_worker = if any_waiting {
-            Some(AgentState::Waiting)
-        } else if any_working_worker {
-            Some(AgentState::Working)
-        } else {
-            None
-        };
-        let mark = bot_fold_mark(
-            folded,
-            !bot.paused && facts.status == RowStatus::Working,
-            live_worker,
-        );
-        let base_label = if folded {
-            text::SB_UNFOLD.format(&[("name", &name)])
-        } else {
-            text::SB_FOLD.format(&[("name", &name)])
-        };
-        let aria_label = if mark == Some(AgentState::Working) {
-            format!("{base_label} · {}", text::STATUS_WORKING.get())
-        } else {
-            base_label
-        };
-        let mark_sel = format!("bot-fold-mark-{}", bot.id.as_str());
-        let fold_elem_id = if bot.host.is_local() {
-            format!("bot-fold-{}", bot.id.as_str())
-        } else {
-            format!("bot-fold-{}-{}", bot.host.as_key(), bot.id.as_str())
-        };
-        div()
-            .id(SharedString::from(fold_elem_id))
-            .debug_selector({
-                let sel = format!("bot-fold-{}", bot.id.as_str());
-                move || sel.clone()
-            })
-            .role(gpui::Role::Button)
-            .aria_label(aria_label)
-            .aria_expanded(!folded)
-            // `-mt/-mb-1.25 -mr-1.5`: full height, flush right. Matches Orca's narrow-sidebar
-            // `min-w-6 px-1` when no live mark is shown so the row age aligns near the right edge,
-            // and expands to align the live spinner column with `render_row_working_mark`.
-            .my(px(-5.))
-            .mr(px(-6.))
-            .min_w(if mark.is_some() { px(38.) } else { px(22.) })
-            .when(mark.is_some(), gpui::Styled::px_1p5)
-            .when(mark.is_none(), gpui::Styled::px_1)
-            .self_stretch()
-            .flex()
-            .items_center()
-            .justify_end()
-            .gap_0p5()
-            .text_color(p.muted_foreground)
-            .hover(|d| d.text_color(p.foreground))
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                if !this.bot_ui.folded_bots.remove(&fold_key) {
-                    this.bot_ui.folded_bots.insert(fold_key.clone());
-                }
-                cx.notify();
-            }))
-            .when_some(mark, |d, state| {
-                d.child(
-                    div()
-                        .debug_selector(move || mark_sel.clone())
-                        .flex()
-                        .items_center()
-                        .child(ui::status::status_glyph_slot(
-                            state,
-                            false,
-                            ui::status::Size::Md,
-                            Some(&self.bot_ui.spinners),
-                            cx,
-                        )),
-                )
-            })
-            .child(
-                div()
-                    .size_4()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(!folded, |d| {
-                        d.invisible()
-                            .group_hover(group.clone(), gpui::Styled::visible)
-                    })
-                    .child(
-                        gpui_component::Icon::new(if folded {
-                            IconName::ChevronRight
-                        } else {
-                            IconName::ChevronDown
-                        })
-                        .size(px(14.)),
-                    ),
-            )
     }
 
     /// Orca's row menu: Rename, Bot settings…, Pause, Copy Path, Mark Read/Unread, Delete bot.
@@ -2310,6 +2156,7 @@ fn avatar_tile(
 
 /// Orca `BotRowFoldToggle` mark priority (#46717): one mark at most — a folded worker's ask
 /// outranks the bot's own work, which outranks folded working workers.
+#[cfg(all(test, unix))]
 pub(super) const fn bot_fold_mark(
     folded: bool,
     bot_working: bool,

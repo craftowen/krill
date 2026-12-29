@@ -73,6 +73,15 @@ pub fn run_phase_badge_spec(phase: &str) -> (crate::ui::BadgeTone, &'static str)
     }
 }
 
+/// The name of the schedule with this ID; runs of a deleted schedule keep showing the ID.
+#[must_use]
+pub fn schedule_title<'a>(schedules: &'a [Schedule], id: &'a str) -> &'a str {
+    schedules
+        .iter()
+        .find(|s| s.id == id)
+        .map_or(id, Schedule::display_name)
+}
+
 /// 유닉스 epoch 분을 기기의 시스템 시간대로 표시한다. 범위를 벗어나면 빈 문자열.
 #[must_use]
 pub fn format_run_minute(minute: u64) -> String {
@@ -1091,7 +1100,7 @@ impl SettingsView {
                                                 .truncate()
                                                 .text_size(crate::ui::TEXT_SM)
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .child(sched.id.clone()),
+                                                .child(sched.display_name().to_owned()),
                                         )
                                         .child(status_badge)
                                         .child(mode_badge),
@@ -1124,7 +1133,7 @@ impl SettingsView {
                                     .aria_label(format!(
                                         "{} · {}",
                                         text::SCHEDULES_TITLE.get(),
-                                        sched.id
+                                        sched.display_name()
                                     ))
                                     .debug_selector(move || toggle_id.clone()),
                                 )
@@ -1204,7 +1213,11 @@ impl SettingsView {
                 let run_for_row = run.clone();
                 let run_for_btn = run.clone();
 
-                let mut summary = format!("{} · {}", run.id, format_run_minute(run.minute));
+                let mut summary = format!(
+                    "{} · {}",
+                    schedule_title(&self.services.schedules, &run.id),
+                    format_run_minute(run.minute)
+                );
                 if let Some(sid) = run.session {
                     summary.push_str(" · ");
                     summary
@@ -1282,7 +1295,7 @@ impl SettingsView {
         if let Some(log) = &self.schedule_log {
             let (tone, badge_label) = run_outcome_badge_spec_for(&log.phase, log.status);
             let title = text::SCHEDULE_LOG_TITLE.format(&[
-                ("id", &log.id),
+                ("id", schedule_title(&self.services.schedules, &log.id)),
                 ("datetime", &format_run_minute(log.minute)),
             ]);
             let mut log_box = div()

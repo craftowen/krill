@@ -560,24 +560,10 @@ impl Shell {
         let is_bot_launcher = self.is_bot_launcher_pane(pane);
         let query = launcher.query.trim();
         if is_bot_launcher {
-            // Orca parity (`BotNewChatMenuItems`): bot workspaces launch Side chats, Terminals,
-            // and bot files from split/new-tab launchers.
+            // Single-chat-per-bot: bot launchers expose terminals and bot files only,
+            // never a "New chat" entry point that creates secondary side chats.
             let mut rows = Vec::new();
-            let bot = self.bot_for_pane(pane);
-            let default_agent_id = bot
-                .map(|b| b.agent_id.clone())
-                .or_else(|| self.launcher_default_agent_id(pane, cx))
-                .unwrap_or_default();
-            let new_chat_label = krill_app_core::i18n::catalog::bots::BP_NEW_CHAT.get();
-            let side_chat_label = match bot {
-                Some(b) => format!("{} · {new_chat_label}", b.name),
-                None => new_chat_label.to_owned(),
-            };
             if query.is_empty() {
-                rows.push(LauncherRow::DefaultAgent {
-                    agent_id: default_agent_id,
-                    label: side_chat_label,
-                });
                 rows.push(LauncherRow::Terminal);
                 for rel_path in launcher.files.iter().take(MAX_FILE_RESULTS) {
                     let (directory, filename) = split_trailing_segment(rel_path);
@@ -588,14 +574,6 @@ impl Shell {
                     });
                 }
                 return rows;
-            }
-            if landing_query_matches(&side_chat_label, query)
-                || landing_query_matches(new_chat_label, query)
-            {
-                rows.push(LauncherRow::DefaultAgent {
-                    agent_id: default_agent_id,
-                    label: side_chat_label,
-                });
             }
             if landing_query_matches(text::LAUNCHER_TERMINAL.get(), query)
                 || alias_message_matches(text::LAUNCHER_ALIAS_TERMINAL, query)
@@ -763,25 +741,6 @@ impl Shell {
         }
     }
 
-    fn launch_bot_side_chat_from_launcher(
-        &mut self,
-        pane: PaneId,
-        bot: krill_bots_ui::bots::SidebarBot,
-        cx: &mut Context<Self>,
-    ) {
-        if self
-            .bot_ui
-            .opening
-            .contains(&(bot.host.clone(), bot.id.clone()))
-        {
-            return;
-        }
-        if let Some(launcher) = self.split_launchers.get_mut(&pane) {
-            launcher.launching = true;
-        }
-        self.start_bot_side_chat_on(&bot.host, bot.id, Some(pane), cx);
-    }
-
     pub(super) fn launch_default_agent_in_launcher_pane(
         &mut self,
         pane: PaneId,
@@ -797,8 +756,7 @@ impl Shell {
         {
             return;
         }
-        if let Some(bot) = self.bot_for_pane(pane).cloned() {
-            self.launch_bot_side_chat_from_launcher(pane, bot, cx);
+        if self.bot_for_pane(pane).is_some() {
             return;
         }
         if let Some(agent_id) = self.launcher_default_agent_id(pane, cx) {
@@ -827,7 +785,6 @@ impl Shell {
                 || krill_proto::agent::canonical_id(&bot.agent_id)
                     .eq_ignore_ascii_case(krill_proto::agent::canonical_id(&agent_id)))
         {
-            self.launch_bot_side_chat_from_launcher(pane, bot, cx);
             return;
         }
         let cwd = self.launcher_cwd(pane);
@@ -1516,6 +1473,7 @@ mod tests {
             permission: krill_proto::agent::Permission::Manual,
             workspace: None,
             attention: 0,
+            items_open: 0,
             items_need_you: 0,
             access_requesters: Vec::new(),
             sessions: vec![BotSessionSummary {
@@ -2103,31 +2061,20 @@ mod tests {
             .into_boxed_str(),
         );
         assert!(
-            vcx.debug_bounds(row_sel).is_some(),
-            "Orca parity: bot launcher renders Side chat row for {{bot}}"
+            vcx.debug_bounds(row_sel).is_none(),
+            "single-chat-per-bot: bot launcher must not render a Side chat row"
         );
 
         vcx.dispatch_action(super::super::NewAgentTab);
         vcx.run_until_parked();
 
         assert!(
-            calls.lock().unwrap().iter().any(|r| matches!(
+            !calls.lock().unwrap().iter().any(|r| matches!(
                 r,
-                BotRpcRequest::WithCapabilities {
-                    capabilities,
-                    request,
-                } if capabilities.iter().any(|c| c == krill_proto::bots::BOTS_STRUCTURED_CAPABILITY)
-                    && !capabilities.iter().any(|c| c == krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY)
-                    && matches!(
-                        request.as_ref(),
-                        BotRpcRequest::StartBotSession {
-                            cwd: None,
-                            prompt: None,
-                            ..
-                        }
-                    )
+                BotRpcRequest::WithCapabilities { request, .. }
+                    if matches!(request.as_ref(), BotRpcRequest::StartBotSession { .. })
             )),
-            "launching default agent from bot launcher starts a structured Side chat (with BOTS_STRUCTURED_CAPABILITY, without BOTS_REUSE_HOME_CAPABILITY)"
+            "Cmd+Alt+T in bot launcher must not start a secondary side chat"
         );
         // 2. Existing SplitLauncher tab + Cmd+T converts that launcher pane into Terminal in place.
         let launcher_tab_pane = shell.update(vcx, open_test_bot_launcher_tab);
@@ -2209,12 +2156,6 @@ mod tests {
         assert_eq!(
             shell.read_with(vcx, |s, _| s.split_launchers.get(&pane).map(|l| l.selected)),
             Some(2)
-        );
-        vcx.dispatch_action(MoveDown);
-        vcx.run_until_parked();
-        assert_eq!(
-            shell.read_with(vcx, |s, _| s.split_launchers.get(&pane).map(|l| l.selected)),
-            Some(3)
         );
         vcx.dispatch_action(MoveDown);
         vcx.run_until_parked();
@@ -2353,8 +2294,6 @@ mod tests {
             open_test_bot_launcher_split(s, original_pane, Axis::Horizontal, cx)
         });
         vcx.run_until_parked();
-        vcx.dispatch_action(MoveDown);
-        vcx.run_until_parked();
         vcx.dispatch_action(Enter {
             secondary: false,
             shift: false,
@@ -2378,7 +2317,7 @@ mod tests {
         vcx.run_until_parked();
         assert!(!shell.read_with(vcx, |s, _| s.layout.pane_exists(empty_pane)));
 
-        // Launcher split from original -> Cmd+Alt+T launches a bare Side chat (Orca parity)
+        // Launcher split from original -> Cmd+Alt+T must NOT start a secondary side chat
         let chat_pane = shell.update(vcx, |s, cx| {
             open_test_bot_launcher_split(s, original_pane, Axis::Horizontal, cx)
         });
@@ -2387,23 +2326,12 @@ mod tests {
         vcx.dispatch_action(super::super::NewAgentTab);
         vcx.run_until_parked();
         assert!(
-            calls.lock().unwrap().iter().any(|r| matches!(
+            !calls.lock().unwrap().iter().any(|r| matches!(
                 r,
-                BotRpcRequest::WithCapabilities {
-                    capabilities,
-                    request,
-                } if capabilities.iter().any(|c| c == krill_proto::bots::BOTS_STRUCTURED_CAPABILITY)
-                    && !capabilities.iter().any(|c| c == krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY)
-                    && matches!(
-                        request.as_ref(),
-                        BotRpcRequest::StartBotSession {
-                            cwd: None,
-                            prompt: None,
-                            ..
-                        }
-                    )
+                BotRpcRequest::WithCapabilities { request, .. }
+                    if matches!(request.as_ref(), BotRpcRequest::StartBotSession { .. })
             )),
-            "Cmd+Alt+T in bot launcher starts a structured Side chat (without BOTS_REUSE_HOME_CAPABILITY)"
+            "Cmd+Alt+T in bot launcher must not start a secondary side chat"
         );
         let _ = original_pane;
     }
@@ -2458,31 +2386,20 @@ mod tests {
             "launching guard must prevent duplicate StartBotSession RPCs"
         );
 
-        // Clear launching flag and pick `"claude"` against bot with `"claude-code"` -> starts
-        // a bare Side chat (`StartBotSession` without `BOTS_REUSE_HOME_CAPABILITY`).
+        // Clear launching flag and pick `"claude"` against bot with `"claude-code"`:
+        // single-chat-per-bot disables launching secondary side chats from the launcher.
         shell.update(vcx, |s, cx| {
             s.clear_split_launcher_launching(pane);
             s.launch_agent_in_launcher_pane(pane, "claude".to_owned(), cx);
         });
         vcx.run_until_parked();
         assert!(
-            calls.lock().unwrap().iter().any(|r| matches!(
+            !calls.lock().unwrap().iter().any(|r| matches!(
                 r,
-                BotRpcRequest::WithCapabilities {
-                    capabilities,
-                    request,
-                } if capabilities.iter().any(|c| c == krill_proto::bots::BOTS_STRUCTURED_CAPABILITY)
-                    && !capabilities.iter().any(|c| c == krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY)
-                    && matches!(
-                        request.as_ref(),
-                        BotRpcRequest::StartBotSession {
-                            cwd: None,
-                            prompt: None,
-                            ..
-                        }
-                    )
+                BotRpcRequest::WithCapabilities { request, .. }
+                    if matches!(request.as_ref(), BotRpcRequest::StartBotSession { .. })
             )),
-            "picking bot agent in launcher must start a structured side chat"
+            "bot launcher must not start a secondary side chat"
         );
         let _ = original_pane;
     }

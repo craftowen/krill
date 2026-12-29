@@ -244,6 +244,8 @@ function fixture(options = {}) {
   return {
     setQuestion: (...args) => view.setQuestion(...args),
     setBotItems: (...args) => view.setBotItems?.(...args),
+    setReplyTarget: (...args) => view.setReplyTarget?.(...args),
+    setReadOnly: (...args) => view.setReadOnly?.(...args),
     openQuestion: () => view.openQuestion(),
     insertText: (text) => view.insertText(text),
     clearContext: () => view.clearContext?.(),
@@ -12594,22 +12596,42 @@ async function unboundEmptyAndVisibilityTransitions() {
 
         const preview = fxLive.find("chat-card chat-assistant chat-streaming-preview");
         assert(preview, "live streaming preview card renders");
-        const liveReason = preview.descendants().find((n) => n.className === "chat-streaming-reasoning");
+        const liveReason = preview.descendants().find((n) => String(n.className || "").split(/\s+/).includes("chat-streaming-reasoning"));
+        const liveSummary = preview.descendants().find((n) => n.className === "chat-reasoning-summary");
+        const liveHeadline = preview.descendants().find((n) => n.className === "chat-reasoning-headline");
+        const liveCaret = preview.descendants().find((n) => n.className === "chat-reasoning-caret");
         const liveText = preview.descendants().find((n) => n.className === "chat-streaming-reasoning-text");
         const liveBtn = preview.descendants().find((n) => n.className === "chat-reasoning-orig-btn");
         assert(liveReason && !liveReason.hidden, "streaming reasoning block visible");
+        assert.equal(liveReason.tag, "details", "streaming reasoning uses collapsible <details>");
+        assert.equal(liveReason.open, false, "streaming reasoning starts collapsed by default");
+        assert(liveSummary && liveCaret, "streaming reasoning renders summary and caret");
+        assert.equal(liveHeadline?.textContent, "생각하는 중", "streaming reasoning summary shows Korean Thinking label");
+
+        // Expand live streaming reasoning -> reveals Korean translation and 원문 보기 button
+        liveReason.open = true;
+        liveReason.dispatchEvent(new Event("toggle"));
+        assert.equal(liveReason.open, true, "streaming reasoning expands on toggle");
         assert.equal(liveText.textContent, "데몬 번역기 큐를 점검하는 중", "live streaming reasoning shows Korean translation by default");
         assert(liveBtn && !liveBtn.parentElement.hidden, "live streaming reasoning shows toggle button when translated");
         assert.equal(liveBtn.textContent, "원문 보기");
         assert.equal(liveBtn.attrs["aria-pressed"], "false");
 
-        // Toggle live streaming reasoning to original English
-        liveBtn.click();
+        // Toggle live streaming reasoning to original English without collapsing <details>
+        let origClickPrevented = false;
+        let origClickStopped = false;
+        liveBtn.action({
+          preventDefault() { origClickPrevented = true; },
+          stopPropagation() { origClickStopped = true; },
+        });
+        assert.equal(origClickPrevented, true, "orig button calls preventDefault to avoid toggling <details>");
+        assert.equal(origClickStopped, true, "orig button calls stopPropagation to avoid toggling <details>");
+        assert.equal(liveReason.open, true, "clicking orig button keeps streaming reasoning expanded");
         assert.equal(liveText.textContent, "Inspecting daemon translator queue", "live streaming reasoning switches to original English");
         assert.equal(liveBtn.textContent, "번역 보기");
         assert.equal(liveBtn.attrs["aria-pressed"], "true");
 
-        // Inline chat_poll push updates streaming_reasoning + streaming_reasoning_translated while preserving user's original toggle
+        // Inline chat_poll push updates streaming_reasoning + streaming_reasoning_translated while preserving expanded & original state
         const flushStreamThrottle = () => {
           for (const [k, fn] of [...fxLive.timers]) {
             if (fn.ms <= 60) {
@@ -12630,14 +12652,16 @@ async function unboundEmptyAndVisibilityTransitions() {
           streaming_reasoning_translated: "데몬 번역기 큐를 점검하는 중\n문단 플러시 로직 확인",
         });
         flushStreamThrottle();
+        assert.equal(liveReason.open, true, "inline push preserves expanded state during active stream");
         assert.equal(
           liveText.textContent,
           "Inspecting daemon translator queue\nChecking paragraph flush",
           "inline push preserves user's 원문 보기 selection during active stream",
         );
 
-        // Toggle back to Korean translation -> shows updated translated paragraphs
+        // Toggle back to Korean translation -> shows updated translated paragraphs and stays expanded
         liveBtn.click();
+        assert.equal(liveReason.open, true, "toggling back to 번역 보기 keeps streaming reasoning expanded");
         assert.equal(
           liveText.textContent,
           "데몬 번역기 큐를 점검하는 중\n문단 플러시 로직 확인",
@@ -12645,7 +12669,27 @@ async function unboundEmptyAndVisibilityTransitions() {
         );
         assert.equal(liveBtn.textContent, "원문 보기");
 
-        // End streaming turn -> streaming_reasoning_translated cleared and __live__ toggle resets
+        // Can collapse again mid-stream and stays collapsed across subsequent updates
+        liveReason.open = false;
+        liveReason.dispatchEvent(new Event("toggle"));
+        assert.equal(liveReason.open, false, "streaming reasoning can be collapsed mid-stream");
+        await fxLive.poll({
+          generation: "g-live-tr",
+          agent: "claude",
+          bound: true,
+          page_start: 1,
+          next_offset: 1,
+          items: [],
+          working: true,
+          streaming_reasoning: "Inspecting daemon translator queue\nChecking paragraph flush\nDone scanning",
+          streaming_reasoning_translated: "데몬 번역기 큐를 점검하는 중\n문단 플러시 로직 확인\n스캔 완료",
+        });
+        flushStreamThrottle();
+        assert.equal(liveReason.open, false, "inline push preserves collapsed state mid-stream");
+
+        // Re-expand and toggle original, then end turn -> both open and __live__ original state reset
+        liveReason.open = true;
+        liveReason.dispatchEvent(new Event("toggle"));
         liveBtn.click();
         assert.equal(liveBtn.attrs["aria-pressed"], "true");
         await fxLive.poll({
@@ -12659,7 +12703,7 @@ async function unboundEmptyAndVisibilityTransitions() {
         });
         assert(!fxLive.find("chat-card chat-assistant chat-streaming-preview"), "streaming preview clears on committed assistant");
 
-        // Next streaming turn starts in Korean by default (toggle reset)
+        // Next streaming turn starts collapsed and in Korean by default (open + toggle reset)
         await fxLive.poll({
           generation: "g-live-tr",
           agent: "claude",
@@ -12672,6 +12716,8 @@ async function unboundEmptyAndVisibilityTransitions() {
           streaming_reasoning_translated: "두 번째 턴 분석 중",
         });
         flushStreamThrottle();
+        const liveReason2 = fxLive.find("chat-card chat-assistant chat-streaming-preview")?.descendants().find((n) => String(n.className || "").split(/\s+/).includes("chat-streaming-reasoning"));
+        assert.equal(liveReason2?.open, false, "next turn live streaming starts collapsed after reset");
         assert.equal(
           fxLive.find("chat-streaming-reasoning-text")?.textContent,
           "두 번째 턴 분석 중",
@@ -13052,6 +13098,228 @@ async function unboundEmptyAndVisibilityTransitions() {
         console.log("PASS s60MobileChatStabilityRegressions: P0-3 chat_stale no-wipe + legacy shifted-ID anchor, P1-2 pushGen/runtime_fence, P1-3 localDb _clipped/truncated/lastSuccess, P1-4 syncReadScope bot:<id> <-> worktree");
       }
     }
+  }
+  // Variant A: context_rollover collapsible divider, left-swipe reply (right-swipe & pan-y safe), reply fallback button, banner & [답글: ...] send prefix
+  {
+    const mkTouch = (type, x, y) => Object.assign(new Event(type), { touches: type === "touchend" ? [] : [{ clientX: x, clientY: y }] });
+    // 1. Legacy daemon (no bots_reply_fields capability): omits optional fields, sends [답글: ...] prefix
+    {
+      const f = fixture({
+        botSession: true,
+        botId: "b-va",
+        capabilities: { chat_tail: true, chat_composer: true },
+        handler: async (req) =>
+          req.action === "chat_poll"
+            ? {
+                generation: "g-va",
+                agent: "claude",
+                bound: true,
+                page_start: 0,
+                next_offset: 2,
+                items: [
+                  { id: "r1", kind: "assistant", tool_name: "krill:divider:context_rollover", text: "Carried 2 active items over" },
+                  { id: "m1", kind: "assistant", text: "Token refresh patch ready" },
+                ],
+              }
+            : { sent: true },
+      });
+      await flush();
+      const feed = f.find("chat-feed");
+      const div = feed.descendants().find((n) => n.dataset?.divider === "context_rollover");
+      assert(div, "Variant A: context_rollover divider rendered");
+      const det = div.descendants().find((n) => n.tag === "details");
+      assert(det && det.textContent.includes("Carried 2 active items over"), "Variant A: context_rollover divider includes expandable summary");
+      const msgCard = feed.descendants().find((n) => n.dataset?.chatId === "g-va:m1");
+      assert(msgCard, "Variant A: assistant message card rendered");
+      // Right swipe (iOS back gesture) must NOT trigger reply
+      msgCard.dispatchEvent(mkTouch("touchstart", 40, 20));
+      msgCard.dispatchEvent(mkTouch("touchmove", 120, 22));
+      msgCard.dispatchEvent(mkTouch("touchend", 120, 22));
+      assert.equal(f.find("chat-reply-banner").hidden, true, "Variant A: right swipe does not trigger reply");
+      // Vertical scroll must NOT trigger reply
+      msgCard.dispatchEvent(mkTouch("touchstart", 200, 20));
+      msgCard.dispatchEvent(mkTouch("touchmove", 140, 120));
+      msgCard.dispatchEvent(mkTouch("touchend", 140, 120));
+      assert.equal(f.find("chat-reply-banner").hidden, true, "Variant A: vertical scroll does not trigger reply");
+      // Left swipe <= -48px triggers reply banner
+      msgCard.dispatchEvent(mkTouch("touchstart", 200, 20));
+      msgCard.dispatchEvent(mkTouch("touchmove", 140, 22));
+      msgCard.dispatchEvent(mkTouch("touchend", 140, 22));
+      assert.equal(f.find("chat-reply-banner").hidden, false, "Variant A: left swipe opens reply banner");
+      assert(f.find("chat-reply-banner").textContent.includes("Token refresh patch ready"), "Variant A: reply banner shows excerpt");
+      // Cancel clears banner
+      f.find("ghost small chat-reply-cancel").action();
+      assert.equal(f.find("chat-reply-banner").hidden, true, "Variant A: cancel button clears reply banner");
+      // Fallback ↩ button triggers reply banner
+      const replyBtn = msgCard.descendants().find((n) => String(n.className || "").includes("chat-reply-btn"));
+      assert(replyBtn, "Variant A: message exposes ↩ reply fallback button");
+      replyBtn.action();
+      assert.equal(f.find("chat-reply-banner").hidden, false, "Variant A: fallback button opens reply banner");
+      // Send with banner -> prepends [답글: ...], omits unknown fields on legacy daemon, clears banner
+      const input = f.find("chat-input");
+      input.value = "Proceed with 3 retries";
+      input.dispatchEvent(new Event("input"));
+      f.find("chat-composer").dispatchEvent(new Event("submit", { cancelable: true }));
+      await flush();
+      const sent = f.calls.find((c) => c.action === "prompt");
+      assert(sent && sent.text.startsWith("[답글: Token refresh patch ready]\nProceed with 3 retries"), "Variant A: legacy send prepends [답글: ...] prefix");
+      assert.equal(sent.reply_to_item_id, undefined, "Variant A: legacy daemon omits unknown reply_to_item_id");
+      assert.equal(f.find("chat-reply-banner").hidden, true, "Variant A: reply banner clears after send");
+      f.dispose();
+    }
+    // 2. Capability-enabled daemon (bots_workroom: true) receives plain text + reply_to_excerpt (NO prefix, NO line number in reply_to_item_id), handles failure retry, slash command, mouse/cancel/pre guards, and readOnly archive blocking
+    {
+      let shouldFail = true;
+      const f = fixture({
+        botSession: true,
+        botId: "b-va2",
+        capabilities: { chat_tail: true, chat_composer: true, bots_workroom: true },
+        handler: async (req) => {
+          if (req.action === "chat_poll") {
+            return {
+              generation: "g-v2",
+              agent: "claude",
+              bound: true,
+              page_start: 0,
+              next_offset: 1,
+              items: [{ id: "42", kind: "assistant", text: "Auth refresh with code\n```js\nconst x = 1;\n```" }],
+            };
+          }
+          if (req.action === "prompt") {
+            if (shouldFail) throw Object.assign(Error("network timeout"), { definitive: true });
+            return { sent: true };
+          }
+          return { sent: true };
+        },
+      });
+      await flush();
+      const card2 = f.find("chat-feed").descendants().find((n) => n.dataset?.chatId === "g-v2:42");
+      // Horizontal scroll area (<pre>) ignores swipe
+      const mkEv = (type, props = {}, target = null) => {
+        const ev = new Event(type);
+        Object.assign(ev, props);
+        if (target) Object.defineProperty(ev, "target", { value: target });
+        return ev;
+      };
+      const preNode = card2.descendants().find((n) => n.tag === "pre");
+      if (preNode) {
+        preNode.dispatchEvent(mkEv("touchstart", { touches: [{ clientX: 200, clientY: 20 }] }, preNode));
+        card2.dispatchEvent(mkEv("touchmove", { touches: [{ clientX: 120, clientY: 22 }] }, preNode));
+        card2.dispatchEvent(mkEv("touchend", { touches: [] }, preNode));
+        assert.equal(f.find("chat-reply-banner").hidden, true, "Must-Fix 3: swipe starting in <pre> is ignored");
+      }
+      // touchcancel & pointercancel ALWAYS cancel (never commit reply)
+      card2.dispatchEvent(mkEv("touchstart", { touches: [{ clientX: 200, clientY: 20 }] }, card2));
+      card2.dispatchEvent(mkEv("touchmove", { touches: [{ clientX: 120, clientY: 22 }] }));
+      card2.dispatchEvent(mkEv("touchcancel", { touches: [] }));
+      assert.equal(f.find("chat-reply-banner").hidden, true, "Must-Fix 3: touchcancel cancels swipe without triggering reply");
+      card2.dispatchEvent(mkEv("pointerdown", { pointerType: "pen", clientX: 200, clientY: 20 }, card2));
+      card2.dispatchEvent(mkEv("pointermove", { pointerType: "pen", clientX: 120, clientY: 22 }));
+      card2.dispatchEvent(mkEv("pointercancel", { pointerType: "pen" }));
+      assert.equal(f.find("chat-reply-banner").hidden, true, "Must-Fix 3: pointercancel cancels swipe without triggering reply");
+      // Mouse drag MUST be ignored completely
+      card2.dispatchEvent(mkEv("pointerdown", { pointerType: "mouse", clientX: 200, clientY: 20 }, card2));
+      card2.dispatchEvent(mkEv("pointermove", { pointerType: "mouse", clientX: 120, clientY: 22 }));
+      card2.dispatchEvent(mkEv("pointerup", { pointerType: "mouse" }));
+      assert.equal(f.find("chat-reply-banner").hidden, true, "Must-Fix 3: mouse drag never triggers swipe reply");
+      // Normal chat message reply omits reply_to_item_id (never sends line number "42"!)
+      card2.descendants().find((n) => String(n.className || "").includes("chat-reply-btn")).action();
+      const input = f.find("chat-input");
+      // Slash command sends NO reply metadata
+      input.value = "/status";
+      input.dispatchEvent(new Event("input"));
+      shouldFail = false;
+      f.find("chat-composer").dispatchEvent(new Event("submit", { cancelable: true }));
+      await flush();
+      const slashSent = f.calls.filter((c) => c.action === "prompt").at(-1);
+      assert.equal(slashSent?.text, "/status", "Must-Fix 4: slash command has no prefix");
+      assert.equal(slashSent?.reply_to_excerpt, undefined, "Must-Fix 4: slash command omits reply_to_excerpt");
+      assert.equal(slashSent?.reply_to_item_id, undefined, "Must-Fix 4: slash command omits reply_to_item_id");
+      // Failed send KEEPS reply banner for retry
+      shouldFail = true;
+      input.value = "Ship it";
+      input.dispatchEvent(new Event("input"));
+      f.find("chat-composer").dispatchEvent(new Event("submit", { cancelable: true }));
+      await flush();
+      assert.equal(f.find("chat-reply-banner").hidden, false, "Must-Fix 4: failed send keeps reply banner");
+      // Retry succeeds -> clears banner, sends plain text + reply_to_excerpt ONLY (NO line number, NO [답글: ...])
+      shouldFail = false;
+      input.value = "Ship it";
+      input.dispatchEvent(new Event("input"));
+      f.find("chat-composer").dispatchEvent(new Event("submit", { cancelable: true }));
+      await flush();
+      const sent = f.calls.filter((c) => c.action === "prompt").at(-1);
+      assert.equal(sent?.reply_to_item_id, undefined, "Must-Fix 4: normal chat message never puts line number into reply_to_item_id");
+      assert(String(sent?.reply_to_excerpt || "").startsWith("Auth refresh"), "Must-Fix 1/4: sends reply_to_excerpt when bots_workroom enabled");
+      assert.equal(sent?.text, "Ship it", "Must-Fix 1: bots_workroom daemon receives plain text without [답글: ...] prefix");
+      assert.equal(f.find("chat-reply-banner").hidden, true, "Must-Fix 4: banner clears after successful send");
+      // Real BotItem reply sets BOTH reply_to_item_id and reply_to_excerpt
+      f.setReplyTarget({ itemId: "item-real-99", isBotItem: true, excerpt: "Real bot item summary" });
+      input.value = "Do it now";
+      input.dispatchEvent(new Event("input"));
+      f.find("chat-composer").dispatchEvent(new Event("submit", { cancelable: true }));
+      await flush();
+      const itemSent = f.calls.filter((c) => c.action === "prompt").at(-1);
+      assert.equal(itemSent?.reply_to_item_id, "item-real-99", "Must-Fix 4: real BotItem reply sets reply_to_item_id");
+      assert.equal(itemSent?.reply_to_excerpt, "Real bot item summary", "Must-Fix 4: real BotItem reply sets reply_to_excerpt");
+      // Read-only archive mode completely blocks input & submit
+      f.setReadOnly(true);
+      assert.equal(input.disabled, true, "Must-Fix 5: readOnly disables input");
+      assert.equal(input.readOnly, true, "Must-Fix 5: readOnly sets input.readOnly");
+      const beforeCount = f.calls.filter((c) => c.action === "prompt").length;
+      input.value = "Should be blocked";
+      f.find("chat-composer").dispatchEvent(new Event("submit", { cancelable: true }));
+      await flush();
+      assert.equal(f.calls.filter((c) => c.action === "prompt").length, beforeCount, "Must-Fix 5: readOnly blocks prompt dispatch");
+      f.dispose();
+    }
+    // 3. Offline outbox and model-pending queues preserve reply metadata and clear banner
+    {
+      const queued = [];
+      const f = fixture({
+        botSession: true,
+        botId: "b-va3",
+        capabilities: { chat_tail: true, chat_composer: true, bots_workroom: true },
+        extraCtx: { activeHostId: () => "h1", activeDeviceId: () => "d1", outboxScope: () => JSON.stringify(["h1", "d1"]) },
+        outbox: {
+          enqueue: (item) => { queued.push(item); return item; },
+          list: () => [],
+          onChange: () => () => {},
+        },
+        handler: async (req) =>
+          req.action === "chat_poll"
+            ? { generation: "g-v3", agent: "claude", bound: true, page_start: 0, next_offset: 1, items: [{ id: "1", kind: "assistant", text: "Queued test" }] }
+            : { sent: true },
+      });
+      await flush();
+      // modelPending queue preserves reply metadata & clears banner
+      f.entry.modelPending = true;
+      f.setReplyTarget({ itemId: "it-m1", isBotItem: true, excerpt: "Keep across model switch" });
+      assert.equal(f.find("chat-reply-banner").hidden, false, "Must-Fix 4: banner visible before modelPending queue");
+      const input = f.find("chat-input");
+      input.value = "Model queued reply";
+      input.dispatchEvent(new Event("input"));
+      f.find("chat-composer").dispatchEvent(new Event("submit", { cancelable: true }));
+      await flush();
+      assert.equal(f.find("chat-reply-banner").hidden, true, "Must-Fix 4: modelPending queue clears banner immediately");
+      assert.equal(f.entry.queuedPrompts?.[0]?.replyTarget?.itemId, "it-m1", "Must-Fix 4: modelPending queue keeps reply itemId");
+      assert.equal(f.entry.queuedPrompts?.[0]?.replyTarget?.excerpt, "Keep across model switch", "Must-Fix 4: modelPending queue keeps reply excerpt");
+      // Offline outbox queue preserves reply metadata & clears banner
+      f.entry.modelPending = false;
+      f.setReplyTarget({ itemId: "it-q1", isBotItem: true, excerpt: "Keep me in queue" });
+      assert.equal(f.find("chat-reply-banner").hidden, false, "Must-Fix 4: banner visible before offline queue");
+      f.state.connection.phase = "disconnected";
+      input.value = "Offline reply";
+      input.dispatchEvent(new Event("input"));
+      f.find("chat-composer").dispatchEvent(new Event("submit", { cancelable: true }));
+      await flush();
+      assert.equal(queued.length, 1, "Must-Fix 4: offline queue received entry");
+      assert.equal(queued[0].replyToItemId, "it-q1", "Must-Fix 4: offline queue keeps replyToItemId");
+      assert.equal(queued[0].replyToExcerpt, "Keep me in queue", "Must-Fix 4: offline queue keeps replyToExcerpt");
+      assert.equal(f.find("chat-reply-banner").hidden, true, "Must-Fix 4: offline queue clears banner");
+      f.dispose();
+    }
+    console.log("PASS botMobileVariantAChatRegressions: context_rollover divider, swipe guards (<pre>/cancel/mouse), retry-safe banner, slash/line-number guards, readOnly block, #71 bots_workroom prompt contract");
   }
 }
 main().catch((error) => {

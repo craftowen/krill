@@ -11145,6 +11145,235 @@ fn structured_bot_at_rest_skips_pty_attach_renders_dividers_and_hides_exited_ban
 }
 
 #[gpui::test]
+fn context_rollover_divider_renders_and_expands_summary_on_click(cx: &mut TestAppContext) {
+    let sid = SessionId(881);
+    let bot = structured_bot_for(
+        sid,
+        krill_proto::bots::BotEngineMode::Structured,
+        krill_proto::bots::BotSessionLifecycle::AtRest,
+        0,
+    );
+    let (shell, cx) = fixture(cx, "context-rollover-divider-ui", vec![]);
+    cx.simulate_resize(size(px(900.), px(720.)));
+    shell.update(cx, |s, cx| {
+        s.sidebar_collapsed = true;
+        s.panel_collapsed = true;
+        s.apply_sidebar_state(0, vec![bot], Vec::new(), cx);
+        let pane = s.layout.focused().unwrap();
+        s.layout.set_session(pane, sid);
+        s.layout.set_chat_view(pane, true);
+        s.apply_chat_poll(
+            sid,
+            snapshot(vec![
+                ChatItem {
+                    kind: ChatItemKind::User,
+                    text: "Earlier turn".into(),
+                    ..Default::default()
+                },
+                ChatItem {
+                    kind: ChatItemKind::Assistant,
+                    tool_name: work_run::DIVIDER_TOOL_CONTEXT_ROLLOVER.into(),
+                    title: String::new(),
+                    text: "Summarized 40 turns to keep responding smoothly.".into(),
+                    ..Default::default()
+                },
+                ChatItem {
+                    kind: ChatItemKind::Assistant,
+                    text: "Ready after rollover".into(),
+                    ..Default::default()
+                },
+            ]),
+        );
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let divider = cx
+        .debug_bounds("chat-context-rollover-divider")
+        .expect("context_rollover hairline divider must render");
+    assert!(
+        cx.debug_bounds("chat-context-rollover-summary").is_none(),
+        "rollover summary must start collapsed"
+    );
+    cx.simulate_click(divider.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-context-rollover-summary").is_some(),
+        "clicking rollover divider must expand summary/reason text"
+    );
+    let divider = cx
+        .debug_bounds("chat-context-rollover-divider")
+        .expect("context_rollover hairline divider must remain rendered when expanded");
+    cx.simulate_click(divider.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-context-rollover-summary").is_none(),
+        "clicking rollover divider again must collapse summary text"
+    );
+}
+
+#[gpui::test]
+fn bot_chat_reply_banner_sets_target_quotes_on_send_and_clears_banner(cx: &mut TestAppContext) {
+    let sid = SESSION;
+    let bot = bot_for(sid, false);
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sent_ref = std::sync::Arc::clone(&sent);
+    let rpc: krill_bots_ui::bots::BotRpcCall = std::sync::Arc::new(move |req| {
+        let inner = match req {
+            krill_proto::bots::BotRpcRequest::WithCapabilities { request, .. } => request.as_ref(),
+            other => other,
+        };
+        if let krill_proto::bots::BotRpcRequest::SendBotChatPrompt { prompt, .. } = inner {
+            sent_ref.lock().unwrap().push(prompt.clone());
+        }
+        Ok(krill_proto::bots::BotRpcResponse::Ok)
+    });
+    let (shell, cx) = fixture(
+        cx,
+        "bot-chat-reply-banner-ui",
+        vec![ChatItem {
+            kind: ChatItemKind::Assistant,
+            text: "Token refresh needs retry policy".into(),
+            ..Default::default()
+        }],
+    );
+    cx.simulate_resize(size(px(900.), px(720.)));
+    shell.update(cx, |s, cx| {
+        s.sidebar_collapsed = true;
+        s.panel_collapsed = true;
+        s.sidebar_bots = vec![bot];
+        s.bot_rpc_override = Some(rpc);
+        let pane = s.layout.focused().unwrap();
+        attach_live_test_pane(s, pane, sid, cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let key = local_key(sid);
+    // Clicking the visible Reply action on the bot message opens the dismissible banner.
+    let reply_btn = cx
+        .debug_bounds("chat-reply-item")
+        .expect("bot assistant message must expose reply action");
+    cx.simulate_click(reply_btn.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-reply-banner").is_some(),
+        "clicking Reply must show the composer reply banner"
+    );
+
+    // Dismissing the banner clears the reply target cleanly.
+    let dismiss = cx
+        .debug_bounds("chat-reply-banner-dismiss")
+        .expect("reply banner must render dismiss button");
+    cx.simulate_click(dismiss.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-reply-banner").is_none(),
+        "clicking dismiss must hide the reply banner"
+    );
+    shell.read_with(cx, |s, _| {
+        assert!(!s.chat.reply_targets.contains_key(&key));
+    });
+
+    // Re-attach a task-labeled reply target, type follow-up text, and submit.
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(s.set_chat_reply_target(
+                &key,
+                "Token refresh needs retry policy",
+                Some("#41".into()),
+                window,
+                cx,
+            ));
+            let input = s.ensure_chat_input(key.clone(), window, cx);
+            input.update(cx, |state, cx| {
+                state.set_value("Retry 3 times", window, cx);
+            });
+            s.submit_chat_prompt(&key, window, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("chat-reply-banner").is_none(),
+        "sending must clear the reply banner"
+    );
+    shell.read_with(cx, |s, _| {
+        assert!(
+            !s.chat.reply_targets.contains_key(&key),
+            "sending must remove reply_targets entry"
+        );
+        let pending_text = s
+            .chat
+            .pending_prompts
+            .get(&key)
+            .and_then(|v| v.first())
+            .map(|p| p.display_text.as_str())
+            .unwrap_or_default();
+        assert!(
+            pending_text.contains("#41")
+                && pending_text.contains("Token refresh needs retry policy")
+                && pending_text.contains("Retry 3 times"),
+            "submitted prompt must include reply quote prefix and follow-up body: {pending_text:?}"
+        );
+    });
+    let tag = krill_bots_ui::bots::i18n::CHAT_REPLY_PREFIX_TAG.get();
+    let captured = sent.lock().unwrap();
+    let first = captured
+        .first()
+        .expect("submit_chat_prompt must send SendBotChatPrompt RPC");
+    assert!(
+        first.contains(&format!("[{tag}: #41")) && first.contains("Retry 3 times"),
+        "sent RPC text must include reply quote prefix: {first:?}"
+    );
+    drop(captured);
+
+    // Must-Fix #3: quote text is capped at 200 chars, and slash commands skip reply quoting.
+    let long_src = "가".repeat(260);
+    let long_target = selection_quote::ActiveReplyTarget::from_message(&long_src, None).unwrap();
+    assert_eq!(long_target.quote.chars().count(), 201);
+    assert!(long_target.quote.ends_with('…'));
+
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            // Clear pending prompt from previous send so slash command submits directly.
+            s.chat.prompt_tasks.remove(&key);
+            assert!(s.set_chat_reply_target(&key, "Old context", Some("#42".into()), window, cx));
+            let input = s.ensure_chat_input(key.clone(), window, cx);
+            input.update(cx, |state, cx| {
+                state.set_value("/status", window, cx);
+            });
+            s.submit_chat_prompt(&key, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    let captured_after = sent.lock().unwrap();
+    if let Some(slash_sent) = captured_after.get(1) {
+        assert_eq!(
+            slash_sent, "/status",
+            "slash command must never carry reply quote prefix"
+        );
+    }
+    drop(captured_after);
+
+    // Regular project chats (not bound to a bot) must not show the Reply button.
+    shell.update(cx, |s, cx| {
+        s.sidebar_bots.clear();
+        s.chat.cached_bots.remove(&key);
+        if let Some(log) = s.chat.logs.get_mut(&key) {
+            log.bump_layout_revision();
+        }
+        assert!(s.chat_bot(&key).is_none());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-reply-item").is_none(),
+        "regular project chats must not expose the bot Reply button"
+    );
+}
+
+#[gpui::test]
 fn structured_bot_takeover_on_chat_to_term_handles_busy_force_and_keeps_same_session_id(
     cx: &mut TestAppContext,
 ) {
@@ -12399,10 +12628,43 @@ fn chat_streaming_reasoning_renders_translation_by_default_and_toggles_original(
     });
     cx.run_until_parked();
 
-    // 1. Translated Korean reasoning is rendered by default with badge + toggle button.
+    // (a) Collapsed by default: header/toggle visible, body hidden, orig toggle hidden.
     assert!(
         cx.debug_bounds("chat-streaming-reasoning").is_some(),
         "live streaming reasoning block must render"
+    );
+    let expand_toggle = cx
+        .debug_bounds("chat-streaming-reasoning-toggle")
+        .expect("live streaming reasoning collapse toggle must render");
+    assert!(
+        cx.debug_bounds("chat-streaming-reasoning-body").is_none(),
+        "live streaming reasoning body must be collapsed by default"
+    );
+    assert!(
+        cx.debug_bounds("chat-streaming-reasoning-toggle-orig")
+            .is_none(),
+        "original/translation toggle button must be hidden while collapsed"
+    );
+    assert!(
+        cx.debug_bounds("chat-streaming-reasoning-translated-badge")
+            .is_some(),
+        "translated badge must appear in header when showing translated live reasoning"
+    );
+    shell.read_with(cx, |s, _| {
+        assert!(!s.chat.is_streaming_reasoning_expanded(&key));
+        assert!(
+            !s.chat.rendered_streaming_reasoning.contains_key(&key),
+            "collapsed streaming reasoning must not populate rendered_streaming_reasoning"
+        );
+        assert!(!s.chat.is_showing_original_thinking_live(&key));
+    });
+
+    // (b) Clicking header toggle expands body with Korean translation, badge, and orig button.
+    cx.simulate_click(expand_toggle.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-streaming-reasoning-body").is_some(),
+        "live streaming reasoning body must appear after clicking toggle"
     );
     assert!(
         cx.debug_bounds("chat-streaming-reasoning-translated-badge")
@@ -12410,6 +12672,7 @@ fn chat_streaming_reasoning_renders_translation_by_default_and_toggles_original(
         "translated badge must appear when showing translated live reasoning"
     );
     shell.read_with(cx, |s, _| {
+        assert!(s.chat.is_streaming_reasoning_expanded(&key));
         assert_eq!(
             s.chat
                 .rendered_streaming_reasoning
@@ -12420,18 +12683,24 @@ fn chat_streaming_reasoning_renders_translation_by_default_and_toggles_original(
         assert!(!s.chat.is_showing_original_thinking_live(&key));
     });
 
-    // 2. Clicking toggle switches to original English reasoning.
+    // (c) Clicking orig toggle switches to English, hides badge, keeps expanded; clicking again
+    //     returns to Korean translation.
     let toggle_btn = cx
         .debug_bounds("chat-streaming-reasoning-toggle-orig")
-        .expect("live streaming reasoning toggle button must render");
+        .expect("live streaming reasoning toggle button must render when expanded");
     cx.simulate_click(toggle_btn.center(), gpui::Modifiers::default());
     cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-streaming-reasoning-body").is_some(),
+        "toggling original/translation must keep streaming reasoning expanded"
+    );
     assert!(
         cx.debug_bounds("chat-streaming-reasoning-translated-badge")
             .is_none(),
         "translated badge must hide when showing original live reasoning"
     );
     shell.read_with(cx, |s, _| {
+        assert!(s.chat.is_streaming_reasoning_expanded(&key));
         assert_eq!(
             s.chat
                 .rendered_streaming_reasoning
@@ -12442,18 +12711,22 @@ fn chat_streaming_reasoning_renders_translation_by_default_and_toggles_original(
         assert!(s.chat.is_showing_original_thinking_live(&key));
     });
 
-    // 3. Clicking toggle again switches back to translated Korean reasoning.
     let toggle_btn = cx
         .debug_bounds("chat-streaming-reasoning-toggle-orig")
         .expect("toggle button must remain visible when showing original");
     cx.simulate_click(toggle_btn.center(), gpui::Modifiers::default());
     cx.run_until_parked();
     assert!(
+        cx.debug_bounds("chat-streaming-reasoning-body").is_some(),
+        "toggling back to translation must keep streaming reasoning expanded"
+    );
+    assert!(
         cx.debug_bounds("chat-streaming-reasoning-translated-badge")
             .is_some(),
         "translated badge must reappear after toggling back to translation"
     );
     shell.read_with(cx, |s, _| {
+        assert!(s.chat.is_streaming_reasoning_expanded(&key));
         assert_eq!(
             s.chat
                 .rendered_streaming_reasoning
@@ -12464,12 +12737,61 @@ fn chat_streaming_reasoning_renders_translation_by_default_and_toggles_original(
         assert!(!s.chat.is_showing_original_thinking_live(&key));
     });
 
-    // 4. Toggling to original and completing the turn clears the `:live` override for next turn.
+    // (d) Clicking header toggle again collapses back.
+    let expand_toggle = cx
+        .debug_bounds("chat-streaming-reasoning-toggle")
+        .expect("live streaming reasoning collapse toggle must remain visible");
+    cx.simulate_click(expand_toggle.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-streaming-reasoning-body").is_none(),
+        "live streaming reasoning body must hide after collapsing again"
+    );
+    assert!(
+        cx.debug_bounds("chat-streaming-reasoning-toggle-orig")
+            .is_none(),
+        "orig toggle button must hide after collapsing again"
+    );
+    shell.read_with(cx, |s, _| {
+        assert!(!s.chat.is_streaming_reasoning_expanded(&key));
+        assert!(!s.chat.rendered_streaming_reasoning.contains_key(&key));
+    });
+
+    // (e) Translation-only update preserves expanded + `:live` override; finishing/clearing turn
+    //     resets both expansion state and `:live` original override.
+    let expand_toggle = cx
+        .debug_bounds("chat-streaming-reasoning-toggle")
+        .expect("live streaming reasoning collapse toggle must render");
+    cx.simulate_click(expand_toggle.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    let toggle_btn = cx
+        .debug_bounds("chat-streaming-reasoning-toggle-orig")
+        .expect("orig toggle button must render when expanded");
     cx.simulate_click(toggle_btn.center(), gpui::Modifiers::default());
     cx.run_until_parked();
     shell.read_with(cx, |s, _| {
+        assert!(s.chat.is_streaming_reasoning_expanded(&key));
         assert!(s.chat.is_showing_original_thinking_live(&key));
     });
+
+    let mut translation_only_snap = snap.clone();
+    translation_only_snap.streaming_reasoning.clear();
+    translation_only_snap.streaming_reasoning_translated = Some("번역만 도착한 상태...".to_owned());
+    shell.update(cx, |s, cx| {
+        s.apply_bot_chat_state(&key, translation_only_snap, cx);
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(
+            s.chat.is_streaming_reasoning_expanded(&key),
+            "translation-only streaming reasoning must not reset expansion state"
+        );
+        assert!(
+            s.chat.is_showing_original_thinking_live(&key),
+            "translation-only streaming reasoning must not reset live original override"
+        );
+    });
+
     let mut done_snap = snap;
     done_snap.working = false;
     done_snap.lifecycle = BotSessionLifecycle::AtRest;
@@ -12483,6 +12805,10 @@ fn chat_streaming_reasoning_renders_translation_by_default_and_toggles_original(
         assert!(
             !s.chat.is_showing_original_thinking_live(&key),
             "live original override must clear when turn finishes"
+        );
+        assert!(
+            !s.chat.is_streaming_reasoning_expanded(&key),
+            "streaming reasoning expansion state must clear when turn finishes"
         );
     });
 }

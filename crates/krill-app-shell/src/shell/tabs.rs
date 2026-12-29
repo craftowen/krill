@@ -1214,6 +1214,16 @@ impl Shell {
         self.bot_home_pane_in_tab(index).is_some()
     }
 
+    /// True when the active screen is a bot's single Home chat (no top tab bar).
+    /// Group chats, project/worktree workspaces, and archive views keep the tab bar intact.
+    pub(super) fn is_single_bot_chat_focused(&self) -> bool {
+        self.focused_bot_group().is_none()
+            && self
+                .layout
+                .focused()
+                .is_some_and(|pane| self.is_bot_home_pane(pane))
+    }
+
     pub(super) fn is_tab_unclosable(&self, index: usize) -> bool {
         self.role == WindowRole::Floating
             || self.layout.is_tab_pinned(index)

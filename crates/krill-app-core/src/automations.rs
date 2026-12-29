@@ -25,7 +25,7 @@ use crate::i18n::catalog::automations as text;
 use crate::i18n::catalog::settings as stext;
 use crate::settings::schedules::{
     RunOutcome, capture_session_output, format_command_args, format_run_minute, parse_command_args,
-    run_outcome, run_outcome_badge_spec,
+    run_outcome, run_outcome_badge_spec, schedule_title,
 };
 use crate::ui;
 
@@ -1212,6 +1212,10 @@ impl View {
         self.runs.iter().find(|r| r.id == id)
     }
 
+    fn title_for(&self, id: &str) -> String {
+        schedule_title(&self.schedules, id).to_owned()
+    }
+
     fn has_active_filters(&self) -> bool {
         self.status_filter != StatusFilter::All
             || self.last_run_filter != LastRunFilter::All
@@ -1261,8 +1265,9 @@ impl View {
             let trigger_terms = trigger_badge_labels(sched).join(" ");
             let once_term = if sched.once.is_some() { "once" } else { "" };
             let haystack = format!(
-                "{} {} {} {} {} {}",
+                "{} {} {} {} {} {} {}",
                 sched.id,
+                sched.display_name(),
                 sched.cwd,
                 sched.prompt,
                 format_command_args(&sched.command),
@@ -1333,7 +1338,7 @@ impl View {
                             .text_size(ui::TEXT_LG)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.foreground)
-                            .child(id.clone()),
+                            .child(self.title_for(id)),
                     );
             }
             PageView::RunsDashboard => {
@@ -1356,8 +1361,8 @@ impl View {
                 return_to_detail, ..
             } => {
                 let parent_label = return_to_detail
-                    .clone()
-                    .unwrap_or_else(|| text::RUNS_BTN.get().to_owned());
+                    .as_deref()
+                    .map_or_else(|| text::RUNS_BTN.get().to_owned(), |id| self.title_for(id));
                 let ret = return_to_detail.clone();
                 let fg = p.foreground;
                 breadcrumbs = breadcrumbs
@@ -1815,7 +1820,7 @@ impl View {
             .collect();
         filtered.sort_by(|a, b| {
             let ord = match self.sort_field {
-                SortField::Name => a.id.cmp(&b.id),
+                SortField::Name => a.display_name().cmp(b.display_name()),
                 SortField::LastRun => {
                     let ma = self.latest_run_for(&a.id).map_or(0, |r| r.minute);
                     let mb = self.latest_run_for(&b.id).map_or(0, |r| r.minute);
@@ -1996,8 +2001,9 @@ impl View {
                                                 .text_size(ui::TEXT_SM)
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(p.foreground)
+                                                .min_w_0()
                                                 .truncate()
-                                                .child(sched.id.clone()),
+                                                .child(sched.display_name().to_owned()),
                                         )
                                         .when(is_once, |d| {
                                             let badge_sel = format!("automation-badge-once-{id}");
@@ -2482,7 +2488,8 @@ impl View {
                                                     .text_size(ui::TEXT_LG)
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(p.foreground)
-                                                    .child(sched.id.clone()),
+                                                    .min_w_0()
+                                                    .child(sched.display_name().to_owned()),
                                             )
                                             .child(ui::badge(
                                                 p,
@@ -2982,8 +2989,9 @@ impl View {
                 }
                 if !self.runs_query.is_empty() {
                     let hay = format!(
-                        "{} {} {}",
+                        "{} {} {} {}",
                         r.id,
+                        schedule_title(&self.schedules, &r.id),
                         r.cwd.as_deref().unwrap_or_default(),
                         r.phase
                     )
@@ -3045,7 +3053,7 @@ impl View {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.foreground)
                                 .truncate()
-                                .child(run.id.clone()),
+                                .child(self.title_for(&run.id)),
                         )
                         .child(
                             div()
@@ -3292,7 +3300,7 @@ impl View {
                                     .text_size(ui::TEXT_MD)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.foreground)
-                                    .child(run.id.clone()),
+                                    .child(self.title_for(&run.id)),
                             )
                             .child(
                                 div()

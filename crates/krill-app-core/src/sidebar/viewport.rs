@@ -704,6 +704,51 @@ mod regression_tests {
     }
 
     #[gpui::test]
+    fn focusing_a_bot_session_leaves_the_project_list_in_place(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let (view, cx) = cx.add_window_view(|_, _| Sidebar::new_loaded(None));
+        cx.simulate_resize(gpui::size(px(360.), px(460.)));
+        view.update(cx, |s, cx| {
+            s.options.sort_by = SortBy::Name;
+            s.snapshot = Snapshot {
+                sessions: vec![session(1, "/repo/tree-060"), session(2, "/repo/tree-070")],
+                trees: BTreeMap::from([(
+                    "/repo".into(),
+                    (0..80)
+                        .map(|i| format!("/repo/tree-{i:03}").into())
+                        .collect(),
+                )]),
+            };
+            s.rebuild(cx);
+            s.scroll_to_row(0, cx);
+        });
+        cx.run_until_parked();
+        let top = |view: &gpui::Entity<Sidebar>, cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            view.read_with(cx, |s, _| s.card_list.state.logical_scroll_top().item_ix)
+        };
+        assert_eq!(top(&view, cx), 0);
+        view.update(cx, |s, cx| {
+            s.set_focused_bot(true);
+            s.set_focused(Some(SessionId(1)), cx);
+        });
+        assert_eq!(top(&view, cx), 0, "a bot is opened from its own section");
+        view.update(cx, |s, cx| {
+            s.set_focused_bot(false);
+            s.set_focused(Some(SessionId(2)), cx);
+        });
+        assert!(top(&view, cx) > 0, "the list follows an ordinary session");
+        view.update(cx, |s, cx| {
+            s.scroll_to_row(0, cx);
+            s.set_focused_bot(true);
+            s.set_focused(Some(SessionId(1)), cx);
+        });
+        assert_eq!(top(&view, cx), 0);
+        view.update(cx, Sidebar::reveal_focused);
+        assert!(top(&view, cx) > 0, "the reveal button works for a bot too");
+    }
+
+    #[gpui::test]
     fn inserting_rows_keeps_the_actual_surface_anchor_and_selected_identity(
         cx: &mut TestAppContext,
     ) {

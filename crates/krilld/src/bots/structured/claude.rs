@@ -852,6 +852,12 @@ impl StructuredDriver for ClaudeStreamDriver {
 struct StreamTracker {
     current_message_id: String,
     current_model: String,
+    /// Usage snapshot from the most recent single API call (`message_start` or `assistant` frame)
+    /// in the current turn. Claude's `result.usage` is a cumulative sum across all tool-use API
+    /// calls, so emitting it directly inflates prompt context usage well past 100%.
+    last_call_usage: Option<StructuredContextUsage>,
+    /// Most recently observed context window size (typically reported on `result.modelUsage`).
+    last_context_window: u64,
 }
 
 impl StreamTracker {
@@ -859,6 +865,8 @@ impl StreamTracker {
         Self {
             current_message_id: String::new(),
             current_model: String::new(),
+            last_call_usage: None,
+            last_context_window: 0,
         }
     }
 }
@@ -1048,6 +1056,7 @@ fn handle_system_frame(shared: &SharedState, tracker: &mut StreamTracker, v: &Va
     let subtype = v.get("subtype").and_then(Value::as_str).unwrap_or("");
     match subtype {
         "init" => {
+            tracker.last_call_usage = None;
             if let Some(sid) = v
                 .get("session_id")
                 .and_then(Value::as_str)
@@ -1062,8 +1071,15 @@ fn handle_system_frame(shared: &SharedState, tracker: &mut StreamTracker, v: &Va
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
+                if tracker.current_model != model {
+                    tracker.last_context_window = 0;
+                }
                 model.clone_into(&mut tracker.current_model);
                 *lock(&shared.active_model) = Some(model.to_owned());
+            }
+            let cw = extract_claude_context_window(v, &tracker.current_model);
+            if cw > 0 {
+                tracker.last_context_window = cw;
             }
         }
         "session_state_changed" => {
@@ -1111,12 +1127,7 @@ fn handle_stream_event(shared: &SharedState, tracker: &mut StreamTracker, v: &Va
                     model.clone_into(&mut tracker.current_model);
                     *lock(&shared.active_model) = Some(model.to_owned());
                 }
-                if let Some(usage) = extract_claude_usage(msg, &tracker.current_model) {
-                    (shared.sink)(StructuredEvent::ContextUsage {
-                        session_id: shared.session_id,
-                        usage,
-                    });
-                }
+                record_and_emit_call_usage(shared, tracker, msg, &tracker.current_model.clone());
             }
         }
         "content_block_delta" => {
@@ -1182,12 +1193,7 @@ fn handle_assistant_frame(shared: &SharedState, tracker: &mut StreamTracker, v: 
         model.clone_into(&mut tracker.current_model);
         *lock(&shared.active_model) = Some(model.to_owned());
     }
-    if let Some(usage) = extract_claude_usage(msg, &tracker.current_model) {
-        (shared.sink)(StructuredEvent::ContextUsage {
-            session_id: shared.session_id,
-            usage,
-        });
-    }
+    record_and_emit_call_usage(shared, tracker, msg, &tracker.current_model.clone());
 
     let turn_id = lock(&shared.active_turn_id).clone();
     let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
@@ -1351,7 +1357,7 @@ fn handle_user_frame(shared: &SharedState, v: &Value) {
     }
 }
 
-fn handle_result_frame(shared: &SharedState, tracker: &StreamTracker, v: &Value) {
+fn handle_result_frame(shared: &SharedState, tracker: &mut StreamTracker, v: &Value) {
     if let Some(sid) = v
         .get("session_id")
         .and_then(Value::as_str)
@@ -1370,7 +1376,27 @@ fn handle_result_frame(shared: &SharedState, tracker: &StreamTracker, v: &Value)
         .or_else(|| lock(&shared.active_model).clone())
         .unwrap_or_default();
 
-    if let Some(usage) = extract_claude_usage(v, &model) {
+    let result_window = extract_claude_context_window(v, &model);
+    if result_window > 0 {
+        tracker.last_context_window = result_window;
+    }
+
+    // Claude's `result.usage` accumulates tokens across every API call in the turn.
+    // Prefer the last individual API call's usage (`message_start` / `assistant`) and enrich it
+    // with the context window reported by `result.modelUsage`. Only fall back to `result.usage`
+    // when no per-call usage frame arrived during this turn (e.g. legacy fixtures).
+    if let Some(mut last_call) = tracker.last_call_usage.take() {
+        if last_call.context_window_tokens == 0 && tracker.last_context_window > 0 {
+            last_call.context_window_tokens = tracker.last_context_window;
+        }
+        if last_call.model.is_empty() && !model.is_empty() {
+            last_call.model.clone_from(&model);
+        }
+        (shared.sink)(StructuredEvent::ContextUsage {
+            session_id: shared.session_id,
+            usage: last_call,
+        });
+    } else if let Some(usage) = extract_claude_usage(v, &model) {
         (shared.sink)(StructuredEvent::ContextUsage {
             session_id: shared.session_id,
             usage,
@@ -1488,6 +1514,49 @@ fn handle_rate_limit_frame(shared: &SharedState, v: &Value) {
     });
 }
 
+fn record_and_emit_call_usage(
+    shared: &SharedState,
+    tracker: &mut StreamTracker,
+    v: &Value,
+    fallback_model: &str,
+) {
+    let Some(mut usage) = extract_claude_usage(v, fallback_model) else {
+        return;
+    };
+    if usage.context_window_tokens > 0 {
+        tracker.last_context_window = usage.context_window_tokens;
+    } else if tracker.last_context_window > 0 {
+        usage.context_window_tokens = tracker.last_context_window;
+    }
+    tracker.last_call_usage = Some(usage.clone());
+    (shared.sink)(StructuredEvent::ContextUsage {
+        session_id: shared.session_id,
+        usage,
+    });
+}
+
+fn extract_claude_context_window(v: &Value, model: &str) -> u64 {
+    let mut context_window = v
+        .get("usage")
+        .and_then(|u| json_u64_opt(u, "context_window"))
+        .or_else(|| json_u64_opt(v, "context_window"))
+        .unwrap_or(0);
+    if context_window == 0
+        && let Some(model_usage) = v.get("modelUsage").and_then(Value::as_object)
+    {
+        let entry = (!model.is_empty())
+            .then(|| model_usage.get(model))
+            .flatten()
+            .or_else(|| model_usage.values().next());
+        if let Some(entry) = entry {
+            context_window = json_u64_opt(entry, "contextWindow")
+                .or_else(|| json_u64_opt(entry, "context_window"))
+                .unwrap_or(0);
+        }
+    }
+    context_window
+}
+
 fn extract_claude_usage(v: &Value, fallback_model: &str) -> Option<StructuredContextUsage> {
     let usage = v.get("usage")?;
     let mut model = v
@@ -1496,22 +1565,14 @@ fn extract_claude_usage(v: &Value, fallback_model: &str) -> Option<StructuredCon
         .unwrap_or(fallback_model)
         .to_owned();
 
-    // Check `modelUsage.<model>.contextWindow` on `result` frames, falling back to `context_window`.
-    let mut context_window = json_u64_opt(usage, "context_window")
-        .or_else(|| json_u64_opt(v, "context_window"))
-        .unwrap_or(0);
-    if let Some(model_usage) = v.get("modelUsage").and_then(Value::as_object)
-        && let Some((name, entry)) = model_usage.iter().next()
+    if model.is_empty()
+        && let Some(model_usage) = v.get("modelUsage").and_then(Value::as_object)
+        && let Some((name, _)) = model_usage.iter().next()
     {
-        if model.is_empty() {
-            model.clone_from(name);
-        }
-        if context_window == 0 {
-            context_window = json_u64_opt(entry, "contextWindow")
-                .or_else(|| json_u64_opt(entry, "context_window"))
-                .unwrap_or(0);
-        }
+        model.clone_from(name);
     }
+
+    let context_window = extract_claude_context_window(v, &model);
 
     let snap = StructuredContextUsage {
         input_tokens: json_u64(usage, "input_tokens"),
@@ -1792,4 +1853,154 @@ fn trim_ascii(bytes: &[u8]) -> &[u8] {
         .rposition(|b| !b.is_ascii_whitespace())
         .map_or(start, |i| i.saturating_add(1));
     bytes.get(start..end).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn make_shared() -> (Arc<SharedState>, mpsc::Receiver<StructuredEvent>) {
+        let (tx, rx) = mpsc::channel();
+        let sink: EventSink = Arc::new(move |ev| {
+            tx.send(ev).ok();
+        });
+        let shared = Arc::new(SharedState {
+            session_id: SessionId(7),
+            native_session_id: Mutex::new(String::new()),
+            active_model: Mutex::new(Some("claude-sonnet-4-6".to_owned())),
+            idle: AtomicBool::new(false),
+            turn_active: AtomicBool::new(true),
+            turn_finished_emitted: AtomicBool::new(false),
+            turn_finished_was_error: AtomicBool::new(false),
+            active_turn_id: Mutex::new("turn-1".to_owned()),
+            auto_approve: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+            next_request_id: AtomicU64::new(1),
+            next_msg_seq: AtomicU64::new(1),
+            stdin: Mutex::new(None),
+            pending_controls: Mutex::new(HashMap::new()),
+            pending_inbound: Mutex::new(HashMap::new()),
+            child: Mutex::new(None),
+            stderr_capture: Mutex::new(None),
+            sink,
+        });
+        (shared, rx)
+    }
+
+    #[test]
+    fn multi_call_turn_reports_last_api_call_usage_not_cumulative_result_sum() {
+        let (shared, rx) = make_shared();
+        let mut tracker = StreamTracker::new();
+
+        // Call 1: 40k context
+        handle_claude_frame(
+            &shared,
+            &mut tracker,
+            &json!({
+                "type": "assistant",
+                "message": {
+                    "id": "msg-1",
+                    "model": "claude-sonnet-4-6",
+                    "usage": {
+                        "input_tokens": 10_000,
+                        "cache_creation_input_tokens": 30_000,
+                        "cache_read_input_tokens": 0,
+                        "output_tokens": 200
+                    },
+                    "content": [{ "type": "tool_use", "id": "tu-1", "name": "Read", "input": {} }]
+                }
+            }),
+        );
+        // Call 2 (final call in turn): 60k context
+        handle_claude_frame(
+            &shared,
+            &mut tracker,
+            &json!({
+                "type": "assistant",
+                "message": {
+                    "id": "msg-2",
+                    "model": "claude-sonnet-4-6",
+                    "usage": {
+                        "input_tokens": 2_000,
+                        "cache_creation_input_tokens": 8_000,
+                        "cache_read_input_tokens": 50_000,
+                        "output_tokens": 450
+                    },
+                    "content": [{ "type": "text", "text": "Done" }]
+                }
+            }),
+        );
+        // Result frame carries CUMULATIVE sum across many tool calls (704k = 352% of 200k!)
+        handle_claude_frame(
+            &shared,
+            &mut tracker,
+            &json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": false,
+                "usage": {
+                    "input_tokens": 100_000,
+                    "cache_creation_input_tokens": 40_000,
+                    "cache_read_input_tokens": 564_000,
+                    "output_tokens": 5_000
+                },
+                "modelUsage": {
+                    "claude-sonnet-4-6": { "contextWindow": 200_000 }
+                }
+            }),
+        );
+
+        let usages: Vec<StructuredContextUsage> = rx
+            .try_iter()
+            .filter_map(|ev| match ev {
+                StructuredEvent::ContextUsage { usage, .. } => Some(usage),
+                _ => None,
+            })
+            .collect();
+        let last = usages.last().expect("expected final ContextUsage");
+        assert_eq!(last.input_tokens, 2_000);
+        assert_eq!(last.cache_creation_input_tokens, 8_000);
+        assert_eq!(last.cache_read_input_tokens, 50_000);
+        assert_eq!(last.used_tokens(), 60_000);
+        assert_eq!(last.context_window_tokens, 200_000);
+        assert_eq!(
+            crate::bots::rollover::context_usage_pct(&last.to_proto()),
+            Some(30)
+        );
+        assert!(
+            usages.iter().all(|u| u.used_tokens() <= 60_000),
+            "cumulative result.usage (704k / 352%) must never be emitted: {usages:?}"
+        );
+
+        // Next turn inherits cached context_window = 200_000 on its first assistant call.
+        handle_claude_frame(
+            &shared,
+            &mut tracker,
+            &json!({
+                "type": "assistant",
+                "message": {
+                    "id": "msg-3",
+                    "model": "claude-sonnet-4-6",
+                    "usage": {
+                        "input_tokens": 1_000,
+                        "cache_creation_input_tokens": 0,
+                        "cache_read_input_tokens": 61_000,
+                        "output_tokens": 100
+                    },
+                    "content": [{ "type": "text", "text": "Next turn" }]
+                }
+            }),
+        );
+        let next = rx
+            .try_iter()
+            .find_map(|ev| match ev {
+                StructuredEvent::ContextUsage { usage, .. } => Some(usage),
+                _ => None,
+            })
+            .expect("expected next-turn ContextUsage");
+        assert_eq!(next.used_tokens(), 62_000);
+        assert_eq!(next.context_window_tokens, 200_000);
+    }
 }
