@@ -27,8 +27,8 @@ use krill_proto::hook::{self, FEAT_HOOK, HookEvent, Input, MAX_PAYLOAD, SPOOL_FI
 use krill_proto::ipc::{self, ClientHello, PROTO_MAX, PROTO_MIN, ServerHello};
 
 const MK: &str = env!("CARGO_BIN_EXE_krill");
-/// 테스트 판정 상한. 예산은 50ms지만 병렬 테스트 부하에서 프로세스 기동이 늦어질 수 있어 넉넉히 둔다. 실제 지연은
-/// `bench_200`이 잰다.
+/// `*_within_budget` 테스트의 판정 상한. 예산은 50ms지만 느린 러너의 프로세스 기동 몫을 넉넉히 둔다. 실제 지연은
+/// `bench_200`이 잰다. 병렬로 도는 테스트에는 걸지 않는다(이웃 테스트의 기동 부하만으로 넘긴다).
 const SLACK: Duration = Duration::from_millis(500);
 const STOP: &[u8] = br#"{"hook_event_name":"Stop","session_id":"s1"}"#;
 
@@ -113,7 +113,19 @@ fn spooled(state: &Path) -> Vec<HookEvent> {
 fn assert_fail_open(r: &Run) {
     assert_eq!(r.stdout, b"{}\n");
     assert!(r.ok);
-    assert!(r.elapsed < SLACK, "took {:?}", r.elapsed);
+}
+
+/// 시간까지 본다. 이름에 `within_budget`이 든 테스트에서만 부른다(.config/nextest.toml이 단독 실행한다).
+fn assert_within_budget(name: &str, r: &Run) {
+    assert_fail_open(r);
+    assert!(r.elapsed < SLACK, "{name} took {:?}", r.elapsed);
+}
+
+/// 새로 빌드한 바이너리의 첫 실행은 0.6초 가까이 걸린 적이 있어(macOS) 측정 전에 한 번 띄운다.
+fn warm_up() {
+    let state = state_dir("warm");
+    assert_fail_open(&hook(&state, Some(STOP)));
+    fs::remove_dir_all(&state).ok();
 }
 
 #[derive(Clone, Copy)]
@@ -232,16 +244,18 @@ fn old_daemon_without_hook_feature_spools() {
 
 #[test]
 fn hung_daemon_spools_within_budget() {
+    warm_up();
     let state = state_dir("mute");
     let _rx = fake_krilld(&socket(&state), Fake::Mute);
     let r = hook(&state, Some(STOP));
-    assert_fail_open(&r);
+    assert_within_budget("hung", &r);
     assert_eq!(spooled(&state).len(), 1);
     fs::remove_dir_all(&state).ok();
 }
 
 #[test]
 fn four_second_signature_verification_still_spools_hook_within_budget() {
+    warm_up();
     let state = state_dir("slow-signature");
     let listener = UnixListener::bind(socket(&state)).unwrap();
     let (accepted, peer) = mpsc::channel();
@@ -253,11 +267,36 @@ fn four_second_signature_verification_still_spools_hook_within_budget() {
     });
     let r = hook(&state, Some(STOP));
     peer.recv_timeout(Duration::from_secs(1)).unwrap();
-    assert_fail_open(&r);
+    assert_within_budget("slow-signature", &r);
     let events = spooled(&state);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].agent, "claude");
     fs::remove_dir_all(state).unwrap();
+}
+
+/// 내용만 보는 병렬 테스트들과 같은 상황의 시간 예산을 여기서 단독 실행으로 본다.
+#[test]
+fn every_delivery_path_finishes_within_budget() {
+    warm_up();
+    let big = vec![b'x'; 4 << 20];
+    let cases: [Case; 6] = [
+        ("ack", Some(Fake::Ack), Some(STOP)),
+        ("no-ack", Some(Fake::NoAck), Some(STOP)),
+        ("old-daemon", Some(Fake::Old), Some(STOP)),
+        ("no-daemon", None, Some(STOP)),
+        ("stdin-open", None, None),
+        ("4MiB-json", Some(Fake::Ack), Some(&big)),
+    ];
+    for (name, mode, input) in cases {
+        let state = state_dir(&format!("budget-{name}"));
+        let _rx = mode.map(|m| fake_krilld(&socket(&state), m));
+        assert_within_budget(name, &hook(&state, input));
+        fs::remove_dir_all(&state).ok();
+    }
+    let state = state_dir("budget-dead");
+    drop(UnixListener::bind(socket(&state)).unwrap());
+    assert_within_budget("dead-socket", &hook(&state, Some(STOP)));
+    fs::remove_dir_all(&state).ok();
 }
 
 /// krilld가 죽어 소켓 파일만 남았다(ECONNREFUSED): 재시도 후 spool.
