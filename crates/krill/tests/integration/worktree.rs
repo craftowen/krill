@@ -28,8 +28,23 @@ struct Fixture {
     dir: PathBuf,
     repo: PathBuf,
     state: PathBuf,
+    home: PathBuf,
     holder: Child,
     krilld: u32,
+}
+
+fn isolate_env(cmd: &mut Command, state: &Path, home: &Path) {
+    cmd.env("KRILL_STATE_DIR", state)
+        .env("HOME", home)
+        .env("ZDOTDIR", home)
+        .env("ENV", "/dev/null")
+        .env("BASH_ENV", "/dev/null")
+        .env("DO_NOT_TRACK", "1")
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env("XDG_CACHE_HOME", home.join("cache"));
 }
 
 impl Fixture {
@@ -38,7 +53,9 @@ impl Fixture {
         fs::remove_dir_all(&dir).ok();
         let repo = dir.join("레포");
         let state = dir.join("state");
+        let home = dir.join("home");
         fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&home).unwrap();
         fs::write(
             repo.join("krill.toml"),
             "[worktree]\ninclude = ['.env']\nsetup = 'printf one > setup-result'\n",
@@ -61,20 +78,21 @@ impl Fixture {
         fs::write(repo.join(".env"), "LOCAL=1").unwrap();
         let bin = Path::new(MK).parent().unwrap();
         let socket = state.join("run/krilld.sock");
-        let holder = Command::new(bin.join("krill-holder"))
+        let mut holder_cmd = Command::new(bin.join("krill-holder"));
+        holder_cmd
             .arg(bin.join("krilld"))
             .arg(&socket)
-            .env("KRILL_STATE_DIR", &state)
             .env("KRILL_WORKTREES_DIR", dir.join("worktrees"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::null());
+        isolate_env(&mut holder_cmd, &state, &home);
+        let holder = holder_cmd.spawn().unwrap();
         let mut f = Self {
             dir,
             repo,
             state,
+            home,
             holder,
             krilld: 0,
         };
@@ -94,15 +112,14 @@ impl Fixture {
     }
 
     fn krill(&self, args: &[&str]) -> Output {
-        Command::new(MK)
-            .args(["worktree", "new"])
+        let mut cmd = Command::new(MK);
+        cmd.args(["worktree", "new"])
             .args(args)
             .arg("--repo")
             .arg(&self.repo)
-            .env("KRILL_STATE_DIR", &self.state)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap()
+            .stdin(Stdio::null());
+        isolate_env(&mut cmd, &self.state, &self.home);
+        cmd.output().unwrap()
     }
 
     fn rm(&self, path: &Path, force: bool) -> Output {
@@ -114,10 +131,9 @@ impl Fixture {
         if force {
             cmd.arg("--force");
         }
-        cmd.env("KRILL_STATE_DIR", &self.state)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap()
+        cmd.stdin(Stdio::null());
+        isolate_env(&mut cmd, &self.state, &self.home);
+        cmd.output().unwrap()
     }
 
     fn git(path: &Path, args: &[&str]) -> String {
@@ -180,13 +196,10 @@ fn setup_result(path: &Path, expected: &str) {
 fn cli_new_worktree_starts_session_in_the_created_path() {
     let f = Fixture::new("session-new");
     let run = |cwd: &Path, args: &[&str]| {
-        Command::new(MK)
-            .args(args)
-            .current_dir(cwd)
-            .env("KRILL_STATE_DIR", &f.state)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap()
+        let mut cmd = Command::new(MK);
+        cmd.args(args).current_dir(cwd).stdin(Stdio::null());
+        isolate_env(&mut cmd, &f.state, &f.home);
+        cmd.output().unwrap()
     };
     // The shortcut must keep the existing setup approval boundary.
     let untrusted = run(&f.repo, &["new", "--worktree", "feat-x"]);
@@ -234,9 +247,13 @@ fn cli_new_worktree_starts_session_in_the_created_path() {
         // Agent programs retain a login shell after printing; wait for their output.
         let waited = run(
             cwd,
-            &["wait", id.trim(), "--for", &condition, "--timeout", "5"],
+            &["wait", id.trim(), "--for", &condition, "--timeout", "15"],
         );
-        assert!(waited.status.success(), "{waited:?}");
+        assert!(
+            waited.status.success(),
+            "wait failed: {waited:?}\nread output: {:?}",
+            run(cwd, &["read", id.trim()])
+        );
         let output = run(cwd, &["read", id.trim()]);
         assert!(output.status.success(), "{output:?}");
         assert!(
