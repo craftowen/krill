@@ -1523,12 +1523,20 @@ html.ios-home-indicator body:is([data-screen=session],[data-screen=bots])[data-h
 .chat-reply-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #mobile-app .chat-reply-cancel{min-width:32px;min-height:32px;padding:0 6px}
 .bot-archive-banner{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 12px;border-bottom:1px solid var(--border);background:var(--surface-raised);font-size:var(--font-meta);color:var(--muted-foreground)}
-.bot-wr-hdr{display:flex;align-items:center;gap:6px;padding-bottom:8px;border-bottom:1px solid var(--border)}
+.bot-wr-view{flex:1;display:flex;flex-direction:column;gap:8px;min-height:0;overflow:hidden}
+.bot-wr-view[hidden],.bot-panel-body[hidden],.bot-wr-form[hidden]{display:none}
+.bot-wr-content{flex:1 1 auto;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:8px;overscroll-behavior:contain;padding-bottom:8px}
+.bot-wr-form{flex:none;background:var(--surface-raised);padding-top:8px;border-top:1px solid var(--border)}
+.bot-wr-hdr{flex:none;display:flex;align-items:center;gap:6px;padding-bottom:8px;border-bottom:1px solid var(--border)}
+.bot-wr-tabs{flex:none}
 #mobile-app .bot-wr-back,#mobile-app .bot-wr-close{min-height:44px;min-width:44px;flex:none}
 .bot-wr-title-wrap{flex:1;min-width:0;display:flex;align-items:center;gap:6px}
 .bot-wr-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--font-body)}
-.bot-wr-meta,.bot-wr-files,.bot-wr-warn,.bot-wr-diff{margin:0;padding:8px 10px;border-radius:var(--radius-sm);border:1px solid var(--border);font-size:var(--font-meta);overflow-wrap:anywhere}
-.bot-wr-warn{border-color:var(--status-waiting);background:color-mix(in srgb,var(--status-waiting) 14%,transparent);color:var(--status-waiting)}
+.bot-wr-meta,.bot-wr-files,.bot-wr-warn,.bot-wr-diff,.bot-wr-note{margin:0;padding:8px 10px;border-radius:var(--radius-sm);border:1px solid var(--border);font-size:var(--font-meta);overflow-wrap:anywhere}
+.bot-wr-warn,.bot-wr-note.is-rejected{border-color:var(--status-waiting);background:color-mix(in srgb,var(--status-waiting) 14%,transparent);color:var(--status-waiting)}
+.bot-wr-note.is-delivered{border-color:var(--status-connected);background:color-mix(in srgb,var(--status-connected) 12%,transparent);color:var(--status-connected)}
+.bot-wr-note.is-queued{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,transparent);color:var(--accent-text)}
+.bot-wr-stop-confirm{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:8px 10px;border-radius:var(--radius-sm);border:1px solid var(--status-blocked);background:color-mix(in srgb,var(--status-blocked) 10%,transparent);font-size:var(--font-meta)}
 .bot-wr-files,.bot-wr-diff{font-family:var(--font-mono,ui-monospace,monospace);white-space:pre-wrap;overflow-x:auto;background:var(--surface-base)}
 .diff-add{color:var(--status-connected)}
 .diff-del{color:var(--status-blocked)}

@@ -244,6 +244,8 @@ function fixture(options = {}) {
   return {
     setQuestion: (...args) => view.setQuestion(...args),
     setBotItems: (...args) => view.setBotItems?.(...args),
+    setReplyTarget: (...args) => view.setReplyTarget?.(...args),
+    setReadOnly: (...args) => view.setReadOnly?.(...args),
     openQuestion: () => view.openQuestion(),
     insertText: (text) => view.insertText(text),
     clearContext: () => view.clearContext?.(),
@@ -13121,32 +13123,159 @@ async function unboundEmptyAndVisibilityTransitions() {
       assert.equal(f.find("chat-reply-banner").hidden, true, "Variant A: reply banner clears after send");
       f.dispose();
     }
-    // 2. Capability-enabled daemon receives reply_to_item_id & reply_to_excerpt too
+    // 2. Capability-enabled daemon (bots_workroom: true) receives plain text + reply_to_excerpt (NO prefix, NO line number in reply_to_item_id), handles failure retry, slash command, mouse/cancel/pre guards, and readOnly archive blocking
     {
+      let shouldFail = true;
       const f = fixture({
         botSession: true,
         botId: "b-va2",
-        capabilities: { chat_tail: true, chat_composer: true, bots_reply_fields: true },
-        handler: async (req) =>
-          req.action === "chat_poll"
-            ? { generation: "g-v2", agent: "claude", bound: true, page_start: 0, next_offset: 1, items: [{ id: "it-41", kind: "assistant", text: "Auth refresh" }] }
-            : { sent: true },
+        capabilities: { chat_tail: true, chat_composer: true, bots_workroom: true },
+        handler: async (req) => {
+          if (req.action === "chat_poll") {
+            return {
+              generation: "g-v2",
+              agent: "claude",
+              bound: true,
+              page_start: 0,
+              next_offset: 1,
+              items: [{ id: "42", kind: "assistant", text: "Auth refresh with code\n```js\nconst x = 1;\n```" }],
+            };
+          }
+          if (req.action === "prompt") {
+            if (shouldFail) throw Object.assign(Error("network timeout"), { definitive: true });
+            return { sent: true };
+          }
+          return { sent: true };
+        },
       });
       await flush();
-      const card2 = f.find("chat-feed").descendants().find((n) => n.dataset?.chatId === "g-v2:it-41");
+      const card2 = f.find("chat-feed").descendants().find((n) => n.dataset?.chatId === "g-v2:42");
+      // Horizontal scroll area (<pre>) ignores swipe
+      const mkEv = (type, props = {}, target = null) => {
+        const ev = new Event(type);
+        Object.assign(ev, props);
+        if (target) Object.defineProperty(ev, "target", { value: target });
+        return ev;
+      };
+      const preNode = card2.descendants().find((n) => n.tag === "pre");
+      if (preNode) {
+        preNode.dispatchEvent(mkEv("touchstart", { touches: [{ clientX: 200, clientY: 20 }] }, preNode));
+        card2.dispatchEvent(mkEv("touchmove", { touches: [{ clientX: 120, clientY: 22 }] }, preNode));
+        card2.dispatchEvent(mkEv("touchend", { touches: [] }, preNode));
+        assert.equal(f.find("chat-reply-banner").hidden, true, "Must-Fix 3: swipe starting in <pre> is ignored");
+      }
+      // touchcancel & pointercancel ALWAYS cancel (never commit reply)
+      card2.dispatchEvent(mkEv("touchstart", { touches: [{ clientX: 200, clientY: 20 }] }, card2));
+      card2.dispatchEvent(mkEv("touchmove", { touches: [{ clientX: 120, clientY: 22 }] }));
+      card2.dispatchEvent(mkEv("touchcancel", { touches: [] }));
+      assert.equal(f.find("chat-reply-banner").hidden, true, "Must-Fix 3: touchcancel cancels swipe without triggering reply");
+      card2.dispatchEvent(mkEv("pointerdown", { pointerType: "pen", clientX: 200, clientY: 20 }, card2));
+      card2.dispatchEvent(mkEv("pointermove", { pointerType: "pen", clientX: 120, clientY: 22 }));
+      card2.dispatchEvent(mkEv("pointercancel", { pointerType: "pen" }));
+      assert.equal(f.find("chat-reply-banner").hidden, true, "Must-Fix 3: pointercancel cancels swipe without triggering reply");
+      // Mouse drag MUST be ignored completely
+      card2.dispatchEvent(mkEv("pointerdown", { pointerType: "mouse", clientX: 200, clientY: 20 }, card2));
+      card2.dispatchEvent(mkEv("pointermove", { pointerType: "mouse", clientX: 120, clientY: 22 }));
+      card2.dispatchEvent(mkEv("pointerup", { pointerType: "mouse" }));
+      assert.equal(f.find("chat-reply-banner").hidden, true, "Must-Fix 3: mouse drag never triggers swipe reply");
+      // Normal chat message reply omits reply_to_item_id (never sends line number "42"!)
       card2.descendants().find((n) => String(n.className || "").includes("chat-reply-btn")).action();
       const input = f.find("chat-input");
+      // Slash command sends NO reply metadata
+      input.value = "/status";
+      input.dispatchEvent(new Event("input"));
+      shouldFail = false;
+      f.find("chat-composer").dispatchEvent(new Event("submit", { cancelable: true }));
+      await flush();
+      const slashSent = f.calls.filter((c) => c.action === "prompt").at(-1);
+      assert.equal(slashSent?.text, "/status", "Must-Fix 4: slash command has no prefix");
+      assert.equal(slashSent?.reply_to_excerpt, undefined, "Must-Fix 4: slash command omits reply_to_excerpt");
+      assert.equal(slashSent?.reply_to_item_id, undefined, "Must-Fix 4: slash command omits reply_to_item_id");
+      // Failed send KEEPS reply banner for retry
+      shouldFail = true;
       input.value = "Ship it";
       input.dispatchEvent(new Event("input"));
       f.find("chat-composer").dispatchEvent(new Event("submit", { cancelable: true }));
       await flush();
-      const sent = f.calls.find((c) => c.action === "prompt");
-      assert.equal(sent?.reply_to_item_id, "it-41", "Variant A: sends reply_to_item_id when capability advertised");
-      assert.equal(sent?.reply_to_excerpt, "Auth refresh", "Variant A: sends reply_to_excerpt when capability advertised");
-      assert(sent?.text.startsWith("[답글: Auth refresh]\nShip it"), "Variant A: keeps structured prefix alongside fields");
+      assert.equal(f.find("chat-reply-banner").hidden, false, "Must-Fix 4: failed send keeps reply banner");
+      // Retry succeeds -> clears banner, sends plain text + reply_to_excerpt ONLY (NO line number, NO [답글: ...])
+      shouldFail = false;
+      input.value = "Ship it";
+      input.dispatchEvent(new Event("input"));
+      f.find("chat-composer").dispatchEvent(new Event("submit", { cancelable: true }));
+      await flush();
+      const sent = f.calls.filter((c) => c.action === "prompt").at(-1);
+      assert.equal(sent?.reply_to_item_id, undefined, "Must-Fix 4: normal chat message never puts line number into reply_to_item_id");
+      assert(String(sent?.reply_to_excerpt || "").startsWith("Auth refresh"), "Must-Fix 1/4: sends reply_to_excerpt when bots_workroom enabled");
+      assert.equal(sent?.text, "Ship it", "Must-Fix 1: bots_workroom daemon receives plain text without [답글: ...] prefix");
+      assert.equal(f.find("chat-reply-banner").hidden, true, "Must-Fix 4: banner clears after successful send");
+      // Real BotItem reply sets BOTH reply_to_item_id and reply_to_excerpt
+      f.setReplyTarget({ itemId: "item-real-99", isBotItem: true, excerpt: "Real bot item summary" });
+      input.value = "Do it now";
+      input.dispatchEvent(new Event("input"));
+      f.find("chat-composer").dispatchEvent(new Event("submit", { cancelable: true }));
+      await flush();
+      const itemSent = f.calls.filter((c) => c.action === "prompt").at(-1);
+      assert.equal(itemSent?.reply_to_item_id, "item-real-99", "Must-Fix 4: real BotItem reply sets reply_to_item_id");
+      assert.equal(itemSent?.reply_to_excerpt, "Real bot item summary", "Must-Fix 4: real BotItem reply sets reply_to_excerpt");
+      // Read-only archive mode completely blocks input & submit
+      f.setReadOnly(true);
+      assert.equal(input.disabled, true, "Must-Fix 5: readOnly disables input");
+      assert.equal(input.readOnly, true, "Must-Fix 5: readOnly sets input.readOnly");
+      const beforeCount = f.calls.filter((c) => c.action === "prompt").length;
+      input.value = "Should be blocked";
+      f.find("chat-composer").dispatchEvent(new Event("submit", { cancelable: true }));
+      await flush();
+      assert.equal(f.calls.filter((c) => c.action === "prompt").length, beforeCount, "Must-Fix 5: readOnly blocks prompt dispatch");
       f.dispose();
     }
-    console.log("PASS botMobileVariantAChatRegressions: context_rollover divider, left-swipe reply, right-swipe & pan-y safety, fallback button, reply banner prefix & capability-gated fields");
+    // 3. Offline outbox and model-pending queues preserve reply metadata and clear banner
+    {
+      const queued = [];
+      const f = fixture({
+        botSession: true,
+        botId: "b-va3",
+        capabilities: { chat_tail: true, chat_composer: true, bots_workroom: true },
+        extraCtx: { activeHostId: () => "h1", activeDeviceId: () => "d1", outboxScope: () => JSON.stringify(["h1", "d1"]) },
+        outbox: {
+          enqueue: (item) => { queued.push(item); return item; },
+          list: () => [],
+          onChange: () => () => {},
+        },
+        handler: async (req) =>
+          req.action === "chat_poll"
+            ? { generation: "g-v3", agent: "claude", bound: true, page_start: 0, next_offset: 1, items: [{ id: "1", kind: "assistant", text: "Queued test" }] }
+            : { sent: true },
+      });
+      await flush();
+      // modelPending queue preserves reply metadata & clears banner
+      f.entry.modelPending = true;
+      f.setReplyTarget({ itemId: "it-m1", isBotItem: true, excerpt: "Keep across model switch" });
+      assert.equal(f.find("chat-reply-banner").hidden, false, "Must-Fix 4: banner visible before modelPending queue");
+      const input = f.find("chat-input");
+      input.value = "Model queued reply";
+      input.dispatchEvent(new Event("input"));
+      f.find("chat-composer").dispatchEvent(new Event("submit", { cancelable: true }));
+      await flush();
+      assert.equal(f.find("chat-reply-banner").hidden, true, "Must-Fix 4: modelPending queue clears banner immediately");
+      assert.equal(f.entry.queuedPrompts?.[0]?.replyTarget?.itemId, "it-m1", "Must-Fix 4: modelPending queue keeps reply itemId");
+      assert.equal(f.entry.queuedPrompts?.[0]?.replyTarget?.excerpt, "Keep across model switch", "Must-Fix 4: modelPending queue keeps reply excerpt");
+      // Offline outbox queue preserves reply metadata & clears banner
+      f.entry.modelPending = false;
+      f.setReplyTarget({ itemId: "it-q1", isBotItem: true, excerpt: "Keep me in queue" });
+      assert.equal(f.find("chat-reply-banner").hidden, false, "Must-Fix 4: banner visible before offline queue");
+      f.state.connection.phase = "disconnected";
+      input.value = "Offline reply";
+      input.dispatchEvent(new Event("input"));
+      f.find("chat-composer").dispatchEvent(new Event("submit", { cancelable: true }));
+      await flush();
+      assert.equal(queued.length, 1, "Must-Fix 4: offline queue received entry");
+      assert.equal(queued[0].replyToItemId, "it-q1", "Must-Fix 4: offline queue keeps replyToItemId");
+      assert.equal(queued[0].replyToExcerpt, "Keep me in queue", "Must-Fix 4: offline queue keeps replyToExcerpt");
+      assert.equal(f.find("chat-reply-banner").hidden, true, "Must-Fix 4: offline queue clears banner");
+      f.dispose();
+    }
+    console.log("PASS botMobileVariantAChatRegressions: context_rollover divider, swipe guards (<pre>/cancel/mouse), retry-safe banner, slash/line-number guards, readOnly block, #71 bots_workroom prompt contract");
   }
 }
 main().catch((error) => {

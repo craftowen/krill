@@ -182,7 +182,7 @@
    let arr=map.get(scopeKey);
    if(!arr){while(map.size>=OUTBOX_MAX_HOSTS)map.delete(map.keys().next().value);arr=[];map.set(scopeKey,arr);}
    if(arr.length>=OUTBOX_PER_HOST)throw Error('Offline queue is full for this desktop.');
-   const entry={id:outboxId(++seq),scopeKey,hostId,deviceId:input.deviceId||'',kind,targetKey,botId:input.botId||null,sessionId:input.sessionId||null,groupId:input.groupId||null,threadId:input.threadId||null,text,replyMode:input.replyMode||null,replyAudience:input.replyAudience||null,status:'queued',error:null,createdAt:now()};
+   const entry={id:outboxId(++seq),scopeKey,hostId,deviceId:input.deviceId||'',kind,targetKey,botId:input.botId||null,sessionId:input.sessionId||null,groupId:input.groupId||null,threadId:input.threadId||null,text,replyMode:input.replyMode||null,replyAudience:input.replyAudience||null,replyToItemId:input.replyToItemId||null,replyToExcerpt:input.replyToExcerpt||null,status:'queued',error:null,createdAt:now()};
    arr.push(entry);persist();emit();return {...entry};
   };
   const update=(id,patch)=>{const hit=findEntry(id);if(!hit)return null;Object.assign(hit.item,patch);persist();emit();return {...hit.item};};
