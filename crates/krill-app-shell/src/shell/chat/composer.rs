@@ -3382,6 +3382,12 @@ impl Shell {
                 }))
         });
 
+        let reply_banner = self
+            .chat
+            .reply_targets
+            .get(&key)
+            .cloned()
+            .map(|target| super::selection_quote::render_reply_banner(pane, &key, &target, cx));
         // Orca `#42129`: leading `/btw ` or `/side ` shows a muted dismissible `Side chat` pill.
         let side_chat_pill = self
             .chat
@@ -3589,6 +3595,7 @@ impl Shell {
                         window.prevent_default();
                         cx.stop_propagation();
                     } else if this.dismiss_chat_selection_quote(&escape_key, window, cx)
+                        || this.dismiss_chat_reply_target(&escape_key, cx)
                         || ((this.effective_chat_agent_state(&escape_key, cx)
                             == krill_proto::control::AgentState::Working
                             || (this.bound_bot_id_for_chat(&escape_key, cx).is_some()
@@ -3625,6 +3632,7 @@ impl Shell {
                         this.close_chat_find(&escape_key, window, cx);
                         cx.stop_propagation();
                     } else if this.dismiss_chat_selection_quote(&escape_key, window, cx)
+                        || this.dismiss_chat_reply_target(&escape_key, cx)
                         || ((this.effective_chat_agent_state(&escape_key, cx)
                             == krill_proto::control::AgentState::Working
                             || (this.bound_bot_id_for_chat(&escape_key, cx).is_some()
@@ -3723,6 +3731,7 @@ impl Shell {
             .children(popovers.agy_auth_popover)
             .children(popovers.resume_search_popover)
             .children(popovers.autocomplete_popover)
+            .children(reply_banner)
             .children(side_chat_pill)
             .children(image_thumbs)
             .children(attachment_chips)

@@ -338,7 +338,7 @@ impl ClearTrack {
     }
 }
 
-/// Structured program status announced via OSC 7501 (`\x1b]7501;<state>[;detail=<msg>]\x07`).
+/// Structured program status announced via OSC 7501; see [`parse_osc_7501`] for the forms.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OscStatus {
     pub state: krill_proto::control::AgentState,
@@ -582,12 +582,15 @@ pub(crate) struct Engine {
     osc_resume_seq: u64,
 }
 
-/// Parse OSC 7501 (`\x1b]7501;<state>[;detail=<msg>]\x07`) payload.
+/// Parse OSC 7501 payload: the published form (`state=<state>:key=value:…`) or the
+/// `;`-separated one (`<state>[;detail=<msg>]`).
 /// Queries (`?`) and unrecognized tokens return `None` silently.
 fn parse_osc_7501(params: &[&[u8]]) -> Option<OscStatusUpdate> {
-    use krill_proto::control::{AgentState, MAX_TITLE_TEXT};
-    if params.is_empty() {
-        return Some(OscStatusUpdate::Clear);
+    use krill_proto::control::MAX_TITLE_TEXT;
+    match params {
+        [] => return Some(OscStatusUpdate::Clear),
+        [pairs] if pairs.contains(&b':') => return parse_program_status(pairs),
+        _ => {}
     }
     let mut raw_state: Option<&str> = None;
     let mut detail: Option<String> = None;
@@ -618,8 +621,63 @@ fn parse_osc_7501(params: &[&[u8]]) -> Option<OscStatusUpdate> {
             }
         }
     }
-    let token = raw_state?.trim().to_ascii_lowercase();
-    match token.as_str() {
+    osc_status_update(raw_state?, detail)
+}
+
+/// One Program Status Protocol report, `key=value` pairs joined by `:`
+/// (<https://www.superlogical.com/rex/docs/build/program-status>). A malformed pair is skipped;
+/// a message that does not decode to plain text discards the report.
+fn parse_program_status(pairs: &[u8]) -> Option<OscStatusUpdate> {
+    /// The protocol's limit for an encoded `msg`.
+    const MAX_MSG: usize = 2732;
+    let (mut state, mut kind, mut msg) = (None, None, None);
+    for pair in pairs.split(|b| *b == b':') {
+        let Some((key, value)) = std::str::from_utf8(pair)
+            .ok()
+            .and_then(|pair| pair.split_once('='))
+        else {
+            continue;
+        };
+        let value = value.trim();
+        if !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.,+/=-".contains(&b))
+        {
+            continue;
+        }
+        match key.trim() {
+            "state" => state = Some(value),
+            "kind" => kind = Some(value),
+            "msg" => msg = Some(value),
+            // A terminal holds one status here, so only the root record is kept.
+            "id" => return None,
+            _ => {}
+        }
+    }
+    let msg = match msg {
+        Some(msg) if msg.len() > MAX_MSG => return None,
+        Some(msg) => {
+            let text = String::from_utf8(crate::voice::bridge::base64_decode(msg).ok()?).ok()?;
+            if text.chars().any(char::is_control) {
+                return None;
+            }
+            let max = krill_proto::control::MAX_TITLE_TEXT;
+            Some(krill_proto::screen::sanitize_title_max(&text, max)).filter(|t| !t.is_empty())
+        }
+        None => None,
+    };
+    match (state?, kind) {
+        ("blocked", Some("question" | "auth")) => osc_status_update("waiting", msg),
+        // The detail of a finished turn is shown as its error, so only a failure carries one.
+        (state @ ("idle" | "done"), _) => osc_status_update(state, None),
+        (state @ ("working" | "blocked" | "error" | "clear"), _) => osc_status_update(state, msg),
+        _ => None,
+    }
+}
+
+fn osc_status_update(state: &str, detail: Option<String>) -> Option<OscStatusUpdate> {
+    use krill_proto::control::AgentState;
+    match state.trim().to_ascii_lowercase().as_str() {
         "" | "clear" | "reset" | "none" => Some(OscStatusUpdate::Clear),
         "working" | "busy" | "running" => Some(OscStatusUpdate::Set(OscStatus {
             state: AgentState::Working,

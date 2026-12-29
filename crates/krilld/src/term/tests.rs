@@ -1531,6 +1531,68 @@ fn tier1_osc_7501_and_7577_live_only_and_query_silent() {
     );
     assert_eq!(engine.osc_status(), (3, None));
 
+    // The published form joins `key=value` pairs with `:` and base64-encodes `msg`.
+    let status = |state, detail: Option<&str>| {
+        Some(OscStatus {
+            state,
+            detail: detail.map(Into::into),
+        })
+    };
+    for (body, expected) in [
+        ("state=working:app=omp", status(AgentState::Working, None)),
+        ("state=idle:app=omp", status(AgentState::Done, None)),
+        (
+            "state=blocked:kind=permission:app=terraform:msg=QXBwbHk/",
+            status(AgentState::Blocked, Some("Apply?")),
+        ),
+        (
+            "state=blocked:kind=question:app=omp",
+            status(AgentState::Waiting, None),
+        ),
+        (
+            "state=blocked:kind=auth:app=brew",
+            status(AgentState::Waiting, None),
+        ),
+        // A malformed pair is skipped, the rest of the report counts.
+        (
+            "state=working:msg=%%%:junk",
+            status(AgentState::Working, None),
+        ),
+        // A success message must not surface as a turn error.
+        (
+            "state=done:app=brew:msg=VXBncmFkZWQ=",
+            status(AgentState::Done, None),
+        ),
+        (
+            "state=error:app=brew:msg=ZmFpbGVk",
+            status(AgentState::Done, Some("failed")),
+        ),
+        ("state=clear:app=brew", None),
+    ] {
+        engine.feed(
+            format!("\x1b]7501;{body}\x1b\\").as_bytes(),
+            Feed::Live,
+            &look,
+        );
+        assert_eq!(engine.osc_status().1, expected, "{body}");
+    }
+    // Child records, unknown states and undecodable messages leave the status alone.
+    let before = engine.osc_status();
+    for body in [
+        "state=working:id=eu-west",
+        "state=later:app=omp",
+        "state=working:msg=A",
+        "state=working:msg=G1szMW0=",
+        "app=omp:title=x",
+    ] {
+        engine.feed(
+            format!("\x1b]7501;{body}\x1b\\").as_bytes(),
+            Feed::Live,
+            &look,
+        );
+        assert_eq!(engine.osc_status(), before, "{body}");
+    }
+
     // Live OSC 7577 rejects shells and traversal paths, accepts validated agent argv.
     assert!(
         engine

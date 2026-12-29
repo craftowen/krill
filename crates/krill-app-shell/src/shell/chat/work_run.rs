@@ -271,6 +271,14 @@ impl DisplayFeed {
                                 label: divider_label(&item, kind),
                             });
                         }
+                        DividerKind::ContextRollover => {
+                            let (label, summary) = divider_rollover_details(&item);
+                            rows.push(DisplayRow::ContextRollover {
+                                abs_idx,
+                                label,
+                                summary,
+                            });
+                        }
                     }
                     rel_idx += 1;
                     continue;
@@ -455,6 +463,12 @@ pub(super) enum DisplayRow {
         abs_idx: usize,
         label: gpui::SharedString,
     },
+    /// Automatic context rollover boundary (`krill:divider:context_rollover`).
+    ContextRollover {
+        abs_idx: usize,
+        label: gpui::SharedString,
+        summary: Option<gpui::SharedString>,
+    },
     /// Structured bot offer / setup / event card (`NativeChatCardFrame` family).
     BotCard {
         abs_idx: usize,
@@ -490,6 +504,7 @@ impl DisplayRow {
             | Self::Notice { abs_idx, .. }
             | Self::ContextCleared { abs_idx }
             | Self::HarnessSwitch { abs_idx, .. }
+            | Self::ContextRollover { abs_idx, .. }
             | Self::BotCard { abs_idx, .. } => RawSpan::single(*abs_idx),
             Self::QuestionBatch { items } => {
                 let start = items.first().map_or(0, |(idx, _)| *idx);
@@ -522,6 +537,7 @@ impl DisplayRow {
             | Self::UnreadDivider { .. }
             | Self::ContextCleared { .. }
             | Self::HarnessSwitch { .. }
+            | Self::ContextRollover { .. }
             | Self::TurnBar { .. } => (false, false),
         }
     }
@@ -530,19 +546,22 @@ impl DisplayRow {
 pub(super) const DIVIDER_TOOL_PREFIX: &str = "krill:divider:";
 pub(super) const DIVIDER_TOOL_CONTEXT_CLEAR: &str = "krill:divider:context_clear";
 pub(super) const DIVIDER_TOOL_HARNESS_SWITCH: &str = "krill:divider:harness_switch";
+pub(super) const DIVIDER_TOOL_CONTEXT_ROLLOVER: &str = "krill:divider:context_rollover";
 
 /// Structured journal hairline divider kinds encoded on `ChatItem.tool_name` (`v0.5.20`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DividerKind {
+pub(in crate::shell) enum DividerKind {
     ContextClear,
     HarnessSwitch,
+    ContextRollover,
 }
 
 /// Classifies a `ChatItem` carrying a `krill:divider:*` tool tag.
-pub(super) fn divider_kind(item: &ChatItem) -> Option<DividerKind> {
+pub(in crate::shell) fn divider_kind(item: &ChatItem) -> Option<DividerKind> {
     match item.tool_name.trim() {
         DIVIDER_TOOL_CONTEXT_CLEAR => Some(DividerKind::ContextClear),
         DIVIDER_TOOL_HARNESS_SWITCH => Some(DividerKind::HarnessSwitch),
+        DIVIDER_TOOL_CONTEXT_ROLLOVER => Some(DividerKind::ContextRollover),
         _ => None,
     }
 }
@@ -553,12 +572,38 @@ pub(super) fn is_divider_item(item: &ChatItem) -> bool {
     item.tool_name.trim().starts_with(DIVIDER_TOOL_PREFIX)
 }
 
-pub(super) fn divider_label(item: &ChatItem, kind: DividerKind) -> gpui::SharedString {
+pub(in crate::shell) fn divider_label(item: &ChatItem, kind: DividerKind) -> gpui::SharedString {
     let fallback = match kind {
         DividerKind::ContextClear => ctext::CONTEXT_CLEARED.get(),
         DividerKind::HarnessSwitch => ctext::HARNESS_SWITCH_DEFAULT.get(),
+        DividerKind::ContextRollover => krill_bots_ui::bots::i18n::DIVIDER_CONTEXT_ROLLOVER.get(),
     };
     super::body::divider_display_text(&item.title, &item.text, fallback)
+}
+
+/// Extracts `(label, optional_summary)` for a `krill:divider:context_rollover` row so the
+/// hairline shows a concise single-line title and expands any longer summary/reason on click.
+pub(super) fn divider_rollover_details(
+    item: &ChatItem,
+) -> (gpui::SharedString, Option<gpui::SharedString>) {
+    let fallback = krill_bots_ui::bots::i18n::DIVIDER_CONTEXT_ROLLOVER.get();
+    let title = item.title.trim();
+    let body = item.text.trim();
+    if !title.is_empty() && !body.is_empty() && body != title {
+        (
+            gpui::SharedString::from(title.to_owned()),
+            Some(gpui::SharedString::from(body.to_owned())),
+        )
+    } else if !title.is_empty() {
+        (gpui::SharedString::from(title.to_owned()), None)
+    } else if !body.is_empty() {
+        (
+            gpui::SharedString::from(fallback),
+            Some(gpui::SharedString::from(body.to_owned())),
+        )
+    } else {
+        (gpui::SharedString::from(fallback), None)
+    }
 }
 
 /// Returns true when a user turn represents a `/clear` context-reset boundary.
@@ -1299,6 +1344,7 @@ fn fold_turns(
                     DisplayRow::Notice { .. }
                         | DisplayRow::ContextCleared { .. }
                         | DisplayRow::HarnessSwitch { .. }
+                        | DisplayRow::ContextRollover { .. }
                 )
             {
                 hit_boundary = true;
@@ -1369,6 +1415,7 @@ fn fold_turns(
             DisplayRow::UnreadDivider { .. }
             | DisplayRow::ContextCleared { .. }
             | DisplayRow::HarnessSwitch { .. }
+            | DisplayRow::ContextRollover { .. }
             | DisplayRow::BotCard { .. }
             | DisplayRow::QuestionBatch { .. }
             | DisplayRow::ItemNote { .. }
@@ -1797,7 +1844,8 @@ fn interleave_notes(
             }
             DisplayRow::Notice { abs_idx, .. }
             | DisplayRow::ContextCleared { abs_idx }
-            | DisplayRow::HarnessSwitch { abs_idx, .. } => {
+            | DisplayRow::HarnessSwitch { abs_idx, .. }
+            | DisplayRow::ContextRollover { abs_idx, .. } => {
                 last_work_run_end_ms = None;
                 if let Some(at_ms) = abs_idx
                     .checked_sub(base_index)

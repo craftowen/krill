@@ -710,6 +710,73 @@ impl BotItemsStore {
         })
     }
 
+    /// Finds the highest-priority item (open items first, then most recently active) linked to
+    /// `dispatch:<dispatch_id>` across all bots, using `idx_item_links_kind_target`.
+    pub fn find_item_by_dispatch_link(&self, dispatch_id: &str) -> io::Result<Option<BotItem>> {
+        let trimmed = dispatch_id.trim();
+        if trimmed.is_empty() || (!self.is_open() && !self.db_path.exists()) {
+            return Ok(None);
+        }
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT i.uid FROM items i \
+                     INNER JOIN item_links l ON l.item_uid = i.uid \
+                     WHERE l.kind = 'dispatch' AND l.target = ?1 \
+                     ORDER BY CASE WHEN i.status IN ('done', 'canceled') THEN 1 ELSE 0 END ASC, \
+                              i.last_activity_at_ms DESC, i.created_at_ms DESC \
+                     LIMIT 1",
+                )
+                .map_err(sql_err)?;
+            let uid: Option<String> = stmt
+                .query_row(params![trimmed], |row| row.get(0))
+                .optional()
+                .map_err(sql_err)?;
+            drop(stmt);
+            match uid {
+                Some(uid) => load_item_by_uid(conn, &uid),
+                None => Ok(None),
+            }
+        })
+    }
+
+    /// Returns up to the 3 newest owner comments on `item` recorded after the latest bot event,
+    /// safely truncated on char boundaries so a woken bot home never misses follow-up owner notes.
+    #[must_use]
+    pub fn unread_owner_comments_for_item(item: &BotItem) -> Vec<String> {
+        let last_bot_event_id = item
+            .events
+            .iter()
+            .filter(|ev| matches!(ev.actor, BotItemActor::Bot { .. }))
+            .map(|ev| ev.id)
+            .max()
+            .unwrap_or(0);
+        let mut comments: Vec<String> = item
+            .events
+            .iter()
+            .filter(|ev| {
+                ev.id > last_bot_event_id
+                    && ev.kind == BotItemEventKind::Commented
+                    && matches!(ev.actor, BotItemActor::Owner { .. })
+                    && !ev.text.trim().is_empty()
+            })
+            .map(|ev| {
+                let trimmed = ev.text.trim();
+                let clamped = clamp_utf8_bytes_and_chars(trimmed, 200, 600);
+                if clamped.len() < trimmed.len() {
+                    format!("{clamped}...")
+                } else {
+                    clamped
+                }
+            })
+            .collect();
+        if comments.len() > 3 {
+            let keep_from = comments.len() - 3;
+            comments.drain(..keep_from);
+        }
+        comments
+    }
+
     /// Creates a new item with a monotonically increasing per-bot number, initial links, and `Made` event.
     pub fn create_item(
         &self,
@@ -1452,6 +1519,185 @@ impl BotItemsStore {
                 answer_summary: cleaned,
                 origin_session_id,
             })
+        })
+    }
+
+    /// Persists an owner follow-up comment from the workroom drawer and transitions
+    /// `Done`/`Waiting`/`NeedsYou` items back to `Working`, preserving full audit history.
+    pub fn record_workroom_followup_comment(
+        &self,
+        item_id: &str,
+        actor: &BotItemActor,
+        text: &str,
+        now_ms: u64,
+    ) -> io::Result<(BotItem, BotItemStatus)> {
+        let cleaned = validate_comment(text)?;
+        self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let uid = resolve_item_uid(&tx, item_id)?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("bot item not found: {item_id}"),
+                )
+            })?;
+            let existing = load_item_by_uid(&tx, &uid)?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("bot item not found: {item_id}"),
+                )
+            })?;
+            let prev_status = existing.status;
+            let was_snoozed: Option<i64> = tx
+                .query_row(
+                    "SELECT snoozed_until_ms FROM items WHERE uid = ?1",
+                    params![uid],
+                    |row| row.get(0),
+                )
+                .map_err(sql_err)?;
+            insert_event(
+                &tx,
+                &uid,
+                BotItemEventKind::Commented,
+                actor,
+                &cleaned,
+                &[],
+                now_ms,
+            )?;
+            let event_row_id = tx.last_insert_rowid();
+            let reopen_to_working = matches!(
+                prev_status,
+                BotItemStatus::Done | BotItemStatus::Waiting | BotItemStatus::NeedsYou
+            );
+            if reopen_to_working {
+                insert_event(
+                    &tx,
+                    &uid,
+                    BotItemEventKind::Status,
+                    actor,
+                    "status -> working",
+                    &[],
+                    now_ms,
+                )?;
+            }
+            let auto_unsnooze =
+                was_snoozed.is_some() && matches!(actor, BotItemActor::Owner { .. });
+            if auto_unsnooze {
+                insert_event(
+                    &tx,
+                    &uid,
+                    BotItemEventKind::Unsnoozed,
+                    actor,
+                    "unsnoozed",
+                    &[],
+                    now_ms,
+                )?;
+            }
+            let next_mail_state: Option<&str> = if prev_status == BotItemStatus::NeedsYou {
+                Some("answered")
+            } else {
+                None
+            };
+            if reopen_to_working {
+                tx.execute(
+                    "UPDATE items SET status = 'working', closed_at_ms = NULL, \
+                     waiting_reason = NULL, waiting_since_ms = NULL, snoozed_until_ms = NULL, \
+                     mail_state = COALESCE(?1, mail_state), version = version + 1, \
+                     last_activity_at_ms = ?2, updated_at_ms = ?2, \
+                     others_last_event_id = CASE WHEN ?4 THEN ?3 ELSE others_last_event_id END \
+                     WHERE uid = ?5",
+                    params![
+                        next_mail_state,
+                        u64_to_i64(now_ms),
+                        event_row_id,
+                        !matches!(actor, BotItemActor::Bot { .. }),
+                        uid,
+                    ],
+                )
+                .map_err(sql_err)?;
+            } else if auto_unsnooze {
+                tx.execute(
+                    "UPDATE items SET snoozed_until_ms = NULL, version = version + 1, \
+                     last_activity_at_ms = ?1, updated_at_ms = ?1, \
+                     others_last_event_id = CASE WHEN ?3 THEN ?2 ELSE others_last_event_id END \
+                     WHERE uid = ?4",
+                    params![
+                        u64_to_i64(now_ms),
+                        event_row_id,
+                        !matches!(actor, BotItemActor::Bot { .. }),
+                        uid,
+                    ],
+                )
+                .map_err(sql_err)?;
+            } else {
+                tx.execute(
+                    "UPDATE items SET version = version + 1, last_activity_at_ms = ?1, \
+                     updated_at_ms = ?1, \
+                     others_last_event_id = CASE WHEN ?3 THEN ?2 ELSE others_last_event_id END \
+                     WHERE uid = ?4",
+                    params![
+                        u64_to_i64(now_ms),
+                        event_row_id,
+                        !matches!(actor, BotItemActor::Bot { .. }),
+                        uid,
+                    ],
+                )
+                .map_err(sql_err)?;
+            }
+            tx.commit().map_err(sql_err)?;
+            let updated = load_item_by_uid(conn, &uid)?
+                .ok_or_else(|| io::Error::other("workroom follow-up item vanished"))?;
+            Ok((updated, prev_status))
+        })
+    }
+
+    /// Records a worker-stop audit entry on `item_id` without changing its ownership or closing it.
+    pub fn record_workroom_worker_stop(
+        &self,
+        item_id: &str,
+        actor: &BotItemActor,
+        dispatch_id: &str,
+        worker_name: &str,
+        now_ms: u64,
+    ) -> io::Result<BotItem> {
+        let note = format!("Stopped worker {worker_name} ({dispatch_id})");
+        self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let uid = resolve_item_uid(&tx, item_id)?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("bot item not found: {item_id}"),
+                )
+            })?;
+            insert_event(
+                &tx,
+                &uid,
+                BotItemEventKind::Commented,
+                actor,
+                &note,
+                &[],
+                now_ms,
+            )?;
+            let event_row_id = tx.last_insert_rowid();
+            tx.execute(
+                "UPDATE items SET version = version + 1, last_activity_at_ms = ?1, \
+                 updated_at_ms = ?1, \
+                 others_last_event_id = CASE WHEN ?3 THEN ?2 ELSE others_last_event_id END \
+                 WHERE uid = ?4",
+                params![
+                    u64_to_i64(now_ms),
+                    event_row_id,
+                    !matches!(actor, BotItemActor::Bot { .. }),
+                    uid,
+                ],
+            )
+            .map_err(sql_err)?;
+            tx.commit().map_err(sql_err)?;
+            load_item_by_uid(conn, &uid)?
+                .ok_or_else(|| io::Error::other("stopped-worker item vanished"))
         })
     }
 
@@ -5309,6 +5555,101 @@ mod tests {
         let (lid, cts) = store.get_origin_link_and_card(&valid.uid).unwrap();
         assert_eq!(lid.as_deref(), Some("link-slack-1"));
         assert_eq!(cts.as_deref(), Some("1700000000.123456"));
+
+        store.shutdown();
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn worker_wake_dispatch_lookup_uses_index_and_collects_unread_owner_comments() {
+        let (dir, db_path) = temp_db("worker-wake-dispatch-lookup");
+        let store = BotItemsStore::new(db_path);
+        let bot_id = BotId::new("bot-wake-lookup").unwrap();
+        let bot_actor = BotItemActor::Bot {
+            bot_id: bot_id.clone(),
+            session_id: None,
+        };
+        let owner_actor = BotItemActor::Owner {
+            device: Some("owen".to_owned()),
+        };
+
+        let item = store
+            .create_item(
+                &CreateBotItemParams {
+                    bot_id: bot_id.clone(),
+                    title: "Dispatch item".to_owned(),
+                    description: None,
+                    done_means: None,
+                    status: Some(BotItemStatus::Working),
+                    links: vec![BotItemLink::Dispatch("disp-777".to_owned())],
+                    waiting_reason: None,
+                },
+                &bot_actor,
+                1_000,
+            )
+            .unwrap();
+
+        // Owner comment before a bot event is already seen once the bot updates the item.
+        store
+            .add_comment(&item.uid, &owner_actor, "old owner note", &[], 1_010)
+            .unwrap();
+        store
+            .add_comment(&item.uid, &bot_actor, "bot acknowledged", &[], 1_020)
+            .unwrap();
+
+        // Unread Korean comments after the latest bot event (including long truncation).
+        let long_note = "추가 지시 ".repeat(60);
+        store
+            .add_comment(&item.uid, &owner_actor, &long_note, &[], 1_030)
+            .unwrap();
+        store
+            .add_comment(&item.uid, &owner_actor, "최신 확인 요청", &[], 1_040)
+            .unwrap();
+
+        let found = store
+            .find_item_by_dispatch_link("disp-777")
+            .unwrap()
+            .expect("item should be found across bots");
+        assert_eq!(found.uid, item.uid);
+
+        let unread = BotItemsStore::unread_owner_comments_for_item(&found);
+        assert_eq!(unread.len(), 2);
+        assert!(unread[0].ends_with("..."));
+        assert_eq!(unread[1], "최신 확인 요청");
+
+        // Verify index plan avoids full table scan on items.
+        let plan_str = store
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "EXPLAIN QUERY PLAN \
+                         SELECT i.uid FROM items i \
+                         INNER JOIN item_links l ON l.item_uid = i.uid \
+                         WHERE l.kind = 'dispatch' AND l.target = ?1 \
+                         ORDER BY CASE WHEN i.status IN ('done', 'canceled') THEN 1 ELSE 0 END ASC, \
+                                  i.last_activity_at_ms DESC, i.created_at_ms DESC \
+                         LIMIT 1",
+                    )
+                    .map_err(sql_err)?;
+                let mut out = String::new();
+                let rows = stmt
+                    .query_map(params!["disp-777"], |row| row.get::<_, String>(3))
+                    .map_err(sql_err)?;
+                for row in rows {
+                    out.push_str(&row.map_err(sql_err)?);
+                    out.push('\n');
+                }
+                Ok(out)
+            })
+            .unwrap();
+        assert!(
+            plan_str.contains("idx_item_links_kind_target"),
+            "dispatch lookup must use idx_item_links_kind_target: {plan_str}"
+        );
+        assert!(
+            !plan_str.contains("SCAN items"),
+            "dispatch lookup must not scan items table: {plan_str}"
+        );
 
         store.shutdown();
         fs::remove_dir_all(&dir).ok();

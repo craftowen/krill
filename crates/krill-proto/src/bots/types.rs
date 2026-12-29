@@ -113,6 +113,11 @@ pub fn downgrade_response_for_legacy_client(resp: &mut super::BotRpcResponse) {
         super::BotRpcResponse::ItemsPage(page) => {
             downgrade_items_for_legacy_client(&mut page.items);
         }
+        super::BotRpcResponse::BotItemWorkroom(w) => downgrade_item_for_legacy_client(&mut w.item),
+        super::BotRpcResponse::BotItemFollowUp(r) => downgrade_item_for_legacy_client(&mut r.item),
+        super::BotRpcResponse::BotItemWorkerStopped(s) => {
+            downgrade_item_for_legacy_client(&mut s.item);
+        }
         _ => {}
     }
 }
@@ -3391,4 +3396,92 @@ pub fn extract_group_mention_ids(text: &str, members: &[(&BotId, &str, &str)]) -
         i = i.saturating_add(1);
     }
     mentioned
+}
+
+/// Single changed file entry inside [`BotWorkroomDetails`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotWorkroomFileChange {
+    pub path: String,
+    pub status: String,
+    pub added: u64,
+    pub removed: u64,
+}
+
+/// Worktree and worker summary attached to a [`BotItemWorkroom`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotWorkroomDetails {
+    #[serde(default)]
+    pub dispatch_id: Option<String>,
+    #[serde(default)]
+    pub worker_name: Option<String>,
+    /// Worker state (`active`, `succeeded`, `failed`, `stopped`, `retained`, `released`, `abandoned`).
+    #[serde(default)]
+    pub worker_state: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub changed_files: Vec<BotWorkroomFileChange>,
+    #[serde(default)]
+    pub total_added: u64,
+    #[serde(default)]
+    pub total_removed: u64,
+    #[serde(default)]
+    pub can_stop: bool,
+    #[serde(default)]
+    pub can_followup: bool,
+    #[serde(default)]
+    pub paused: bool,
+}
+
+/// Live workroom view returned by [`super::BotRpcRequest::GetBotItemWorkroom`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotItemWorkroom {
+    pub item: BotItem,
+    pub workroom: BotWorkroomDetails,
+}
+
+/// Delivery outcome for [`super::BotRpcRequest::FollowUpBotItem`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotItemFollowUpDelivery {
+    Delivered,
+    Queued,
+    Rejected,
+}
+
+impl BotItemFollowUpDelivery {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Delivered => "delivered",
+            Self::Queued => "queued",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
+/// Result returned by [`super::BotRpcRequest::FollowUpBotItem`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotItemFollowUpResult {
+    pub item: BotItem,
+    pub delivery: BotItemFollowUpDelivery,
+    /// Target that received the follow-up (`"worker_session"` or `"bot_home"`).
+    pub routed_to: String,
+    #[serde(default)]
+    pub dispatch_id: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Result returned by [`super::BotRpcRequest::StopBotItemWorker`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotItemWorkerStopped {
+    pub item: BotItem,
+    pub stopped: bool,
+    #[serde(default)]
+    pub dispatch_id: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
 }

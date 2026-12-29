@@ -405,6 +405,8 @@ pub struct Settings {
     pub bot_sidebar_collapsed_folders: std::collections::BTreeSet<String>,
     /// 봇 워커가 만든 워크스페이스를 프로젝트에서 숨기고 봇 아래에만 둔다(Orca `hideBotCreatedWorkspaces`, 기본 켬).
     pub hide_bot_workspaces: bool,
+    /// Whether the project list scrolls to a session when it gets focus.
+    pub sidebar_follow_session: bool,
     /// 봇 작업 중 추가 메시지를 대기열에 넣을지(Orca `botFollowUps === 'queue'`, 기본 거짓 = 즉시 반영/steer).
     #[serde(default, alias = "botQueueFollowUps")]
     pub bot_queue_follow_ups: bool,
@@ -680,6 +682,7 @@ impl Default for Settings {
             bot_sidebar_selected_bots: std::collections::BTreeSet::new(),
             bot_sidebar_collapsed_folders: std::collections::BTreeSet::new(),
             hide_bot_workspaces: true,
+            sidebar_follow_session: true,
             bot_queue_follow_ups: false,
             bot_import_nudge_dismissed: false,
             avatar_generation_agent: None,
@@ -2343,6 +2346,18 @@ pub fn hide_bot_workspaces(cx: &App) -> bool {
 pub fn set_hide_bot_workspaces(hide: bool, cx: &mut App) {
     if cx.has_global::<Config>() && current(cx).hide_bot_workspaces != hide {
         edit(cx, move |s| s.hide_bot_workspaces = hide);
+    }
+}
+
+/// Whether the project list follows the focused session; true before `init`.
+pub fn sidebar_follow_session(cx: &App) -> bool {
+    cx.try_global::<Config>()
+        .is_none_or(|c| c.settings.sidebar_follow_session)
+}
+
+pub fn set_sidebar_follow_session(follow: bool, cx: &mut App) {
+    if cx.has_global::<Config>() && current(cx).sidebar_follow_session != follow {
+        edit(cx, move |s| s.sidebar_follow_session = follow);
     }
 }
 
