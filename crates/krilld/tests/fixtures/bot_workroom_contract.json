@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "capability_flag": "bots_workroom",
+  "actions": {
+    "workroom": {
+      "action": "bots.item.workroom",
+      "request_required": ["item_id"],
+      "request_optional": [],
+      "envelope_keys": ["ok", "data"],
+      "data_keys": ["item", "workroom"],
+      "workroom_keys": [
+        "dispatch_id",
+        "worker_name",
+        "worker_state",
+        "branch",
+        "cwd",
+        "changed_files",
+        "total_added",
+        "total_removed",
+        "can_stop",
+        "can_followup",
+        "paused"
+      ],
+      "changed_file_keys": ["path", "status", "added", "removed"]
+    },
+    "followup": {
+      "action": "bots.item.followup",
+      "request_required": ["item_id", "text"],
+      "request_optional": ["request_id"],
+      "envelope_keys": ["ok", "data"],
+      "data_keys": ["item", "delivery", "routed_to", "dispatch_id", "reason"],
+      "delivery_values": ["delivered", "queued", "rejected"],
+      "routed_to_values": ["worker_session", "bot_home"]
+    },
+    "stop_worker": {
+      "action": "bots.item.stop_worker",
+      "request_required": ["item_id"],
+      "request_optional": ["request_id"],
+      "envelope_keys": ["ok", "data"],
+      "data_keys": ["item", "stopped", "dispatch_id", "reason"]
+    }
+  },
+  "prompt_reply_optional_fields": ["reply_to_item_id", "reply_to_excerpt"],
+  "excluded_v1_actions": ["bots.chat_send"],
+  "excluded_v1_fields": ["overlapping_items", "diff_preview", "interrupt"]
+}

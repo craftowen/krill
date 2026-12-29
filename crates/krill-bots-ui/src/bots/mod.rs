@@ -21,7 +21,7 @@ mod home_select;
 mod home_snooze;
 mod home_time;
 mod home_upcoming;
-mod i18n;
+pub mod i18n;
 mod import_dialog;
 mod items;
 pub mod new_bot;
@@ -116,6 +116,10 @@ pub struct OpenSession {
     /// session in-place onto `session_id` without opening a duplicate tab or dropping view mode.
     pub replaced_session_id: Option<SessionId>,
 }
+
+/// Request the host `Shell` to close the right-side bot panel drawer from inside an open item pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClosePanel;
 
 /// Open the bot's Home Chat with `text` in its composer, to finish and send (Orca's "New
 /// automation" draft).
@@ -291,6 +295,7 @@ enum Mode {
 }
 
 impl EventEmitter<Close> for View {}
+impl EventEmitter<ClosePanel> for View {}
 impl EventEmitter<RequestNewBot> for View {}
 impl EventEmitter<RequestImport> for View {}
 impl EventEmitter<OpenBotConnectors> for View {}

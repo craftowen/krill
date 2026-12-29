@@ -1986,7 +1986,8 @@ fn build_options_menu(
                     (s.options.clone(), shown.then_some(hide))
                 },
             );
-            render_filter_section(&sb, &menu_weak, &options, bots, ui::palette(cx))
+            let follow = crate::settings::sidebar_follow_session(cx);
+            render_filter_section(&sb, &menu_weak, &options, bots, follow, ui::palette(cx))
         })
         .disabled(true),
     )
@@ -2901,9 +2902,11 @@ fn render_filter_section(
     menu_weak: &gpui::WeakEntity<PopupMenu>,
     options: &WorkspaceOptions,
     hide_bots: Option<bool>,
+    follow_session: bool,
     p: &'static ui::Palette,
 ) -> gpui::Div {
     let active_filters = options.filters.active_count();
+    let follow_mn = menu_weak.clone();
     let bot_sb = sidebar_weak.clone();
     let bot_mn = menu_weak.clone();
     let sleep_sb = sidebar_weak.clone();
@@ -2921,6 +2924,18 @@ fn render_filter_section(
         .flex()
         .flex_col()
         .gap_0p5()
+        .child(render_filter_toggle_row(
+            "sidebar-follow-session",
+            ui::icons::CROSSHAIR_SVG,
+            text::FOLLOW_SESSION.get(),
+            follow_session,
+            false,
+            p,
+            move |cx| {
+                crate::settings::set_sidebar_follow_session(!follow_session, cx);
+                follow_mn.update(cx, |_, cx| cx.notify()).ok();
+            },
+        ))
         .child(section_label(text::FILTERS.get(), p))
         .child(render_filter_toggle_row(
             "sidebar-filter-hide-sleeping",

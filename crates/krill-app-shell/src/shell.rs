@@ -1990,6 +1990,8 @@ impl Shell {
                         });
                         this.sync_focused_session(cx);
                         this.sync_sidebar_tab_state(cx);
+                        this.deduplicate_bot_home_panes(cx);
+                        this.close_persisted_secondary_bot_chat_panes(cx);
                         if this.layout.focused().is_some() {
                             this.active_workspace =
                                 this.explicit_tab_workspace(this.layout.active(), cx);
@@ -2583,7 +2585,7 @@ impl Shell {
                         .unwrap_or(krill_app_core::hosts::HostId::Local);
                     self.open_session_on(host, sid, cx);
                 }
-                self.sidebar.update(cx, sidebar::Sidebar::reveal_focused);
+                self.sidebar.update(cx, sidebar::Sidebar::follow_focused);
             }
         }
         self.nav_history.navigating = false;
@@ -8159,9 +8161,20 @@ impl Shell {
             .as_ref()
             .and_then(|(host, session)| host.is_local().then_some(*session));
         krill_app_core::alert::focus(local, cx);
-        self.sidebar.update(cx, |s, cx| match focused {
-            Some((host, session)) => s.set_focused_on(host, Some(session), cx),
-            None => s.set_focused(None, cx),
+        // The pane mark is saved with the layout, so it is known before the bot list arrives.
+        let bot = self
+            .layout
+            .focused()
+            .is_some_and(|pane| self.layout.is_bot_pane(pane))
+            || focused
+                .as_ref()
+                .is_some_and(|(host, session)| self.is_bot_bound_session(host, *session, cx));
+        self.sidebar.update(cx, |s, cx| {
+            s.set_focused_bot(bot);
+            match focused {
+                Some((host, session)) => s.set_focused_on(host, Some(session), cx),
+                None => s.set_focused(None, cx),
+            }
         });
     }
 
@@ -8264,7 +8277,7 @@ impl Shell {
         if used_fallback_folder {
             self.sync_diff_workspace(cx);
         }
-        self.sidebar.update(cx, sidebar::Sidebar::reveal_focused);
+        self.sidebar.update(cx, sidebar::Sidebar::follow_focused);
         // CHAT-7: Do not steal keyboard focus to the hidden terminal (`self.focus`) when opening
         // or re-entering a session whose pane is in Chat view; queue Composer focus instead.
         let focused_chat_key = self.layout.focused().and_then(|pane| {
@@ -8344,6 +8357,9 @@ impl Shell {
             }
         }
         let mut released_any = false;
+        if !self.restored_chat_panes_awaiting_bot_probe.is_empty() {
+            self.close_persisted_secondary_bot_chat_panes(cx);
+        }
         if !self.restored_chat_panes_awaiting_bot_probe.is_empty() {
             let before = self.restored_chat_panes_awaiting_bot_probe.len();
             let loaded = self.bot_ui.loaded;
@@ -11902,14 +11918,16 @@ impl Render for Shell {
                             .flex()
                             .flex_col()
                             .bg(shell_bg)
-                            .child(
-                                self.tab_bar_view.clone().cached(
-                                    gpui::StyleRefinement::default()
-                                        .w_full()
-                                        .h(krill_app_core::ui::TITLEBAR_HEIGHT)
-                                        .flex_none(),
-                                ),
-                            )
+                            .when(!self.is_single_bot_chat_focused(), |d| {
+                                d.child(
+                                    self.tab_bar_view.clone().cached(
+                                        gpui::StyleRefinement::default()
+                                            .w_full()
+                                            .h(krill_app_core::ui::TITLEBAR_HEIGHT)
+                                            .flex_none(),
+                                    ),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex_1()

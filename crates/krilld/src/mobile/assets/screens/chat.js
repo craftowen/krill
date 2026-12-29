@@ -1381,6 +1381,7 @@ function dividerKind(item) {
 const tn = String(item?.tool_name || "");
 if (tn === "krill:divider:context_clear") return "context_clear";
 if (tn === "krill:divider:harness_switch") return "harness_switch";
+if (tn === "krill:divider:context_rollover") return "context_rollover";
 return "";
 }
 function isDividerItem(item) {
@@ -1573,6 +1574,7 @@ const { ctx, sessionId, onSwitchTerm, botSession } = opts,
 agentIcon = opts.agentIcon || M.agentIcon,
 owningTransport = ctx.transport,
 agentName = (a) => M.agentName?.(a) || a;
+let readOnly = Boolean(opts.readOnly);
 const { el, button, state } = ctx,
 drafts = state.drafts || (state.drafts = new Map()),
 t = ctx.t || ((s) => s),
@@ -2908,7 +2910,98 @@ sizeInput(true);
 syncWorkingControls();
 },
 });
-box.append(suggestions, statusLine, queuedStrip, stagedBadge, attachment, input, workingActions, statusRow);
+const replyBanner = el("div", undefined, "chat-reply-banner"),
+replyText = el("span", "", "chat-reply-text"),
+replyCancelBtn = button("×", () => setReplyTarget(null), "ghost small chat-reply-cancel");
+replyCancelBtn.type = "button";
+replyCancelBtn.setAttribute("aria-label", t("Cancel reply"));
+replyBanner.append(replyText, replyCancelBtn);
+replyBanner.hidden = true;
+let replyTarget = null;
+const isSlashCommand = (s) => /^\s*\//.test(String(s || ""));
+function resolveRealBotItemId(rawId, isBotItem) {
+const id = String(rawId || "").trim();
+if (!id) return "";
+if (isBotItem === true) return id;
+const botItems = typeof opts.getBotItems === "function" ? opts.getBotItems() : null;
+if (Array.isArray(botItems) && botItems.some((it) => it && (String(it.uid || "") === id || String(it.id || "") === id))) {
+return id;
+}
+return "";
+}
+function normalizeReplyTarget(next) {
+const excerpt = String(next?.excerpt || "").replace(/\s+/g, " ").trim().slice(0, 200);
+if (!next || !excerpt) return null;
+return { itemId: resolveRealBotItemId(next.itemId, next.isBotItem), excerpt, isBotItem: next.isBotItem === true };
+}
+function setReplyTarget(next) {
+if (readOnly && next) return;
+replyTarget = normalizeReplyTarget(next);
+replyBanner.hidden = !replyTarget;
+replyText.textContent = replyTarget ? `↩ ${replyTarget.excerpt}` : "";
+if (replyTarget && !readOnly) input.focus?.();
+}
+function isHorizontalScrollTarget(tgt, boundary) {
+let cur = tgt;
+while (cur && cur !== boundary) {
+const tag = String(cur.tagName || "").toUpperCase();
+if (tag === "PRE" || tag === "CODE" || tag === "TABLE") return true;
+try {
+const ox = cur.style?.overflowX || globalThis.getComputedStyle?.(cur)?.overflowX || "";
+if (ox === "auto" || ox === "scroll") return true;
+} catch {}
+cur = cur.parentElement;
+}
+return false;
+}
+function attachSwipeReply(node, getInfo) {
+if (!node || typeof node.addEventListener !== "function") return;
+let sx = null, sy = 0, dx = 0, locked = false, activeSwipe = false;
+const hint = el("span", `↩ ${t("Reply")}`, "swipe-reply-hint");
+hint.setAttribute("aria-hidden", "true");
+const start = (x, y, tgt) => {
+if (readOnly) return;
+if (tgt?.closest?.("button,input,textarea,a,select,summary,dialog")) return;
+if (isHorizontalScrollTarget(tgt, node)) return;
+sx = x; sy = y; dx = 0; locked = false; activeSwipe = false;
+};
+const move = (x, y) => {
+if (sx === null) return;
+if (readOnly) { cancel(); return; }
+const d = x - sx, dy = y - sy;
+if (!locked) {
+if (Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(d)) { sx = null; return; }
+if (d < -10 && Math.abs(d) > Math.abs(dy) * 1.4) { locked = true; activeSwipe = true; }
+else if (d > 12) { sx = null; return; }
+else return;
+}
+dx = Math.max(-72, Math.min(0, d));
+if (node.style) node.style.transform = `translateX(${Math.round(dx)}px)`;
+node.classList?.toggle?.("swiping", dx < -20);
+if (dx < -20 && !hint.parentElement) node.append?.(hint);
+};
+const cancel = () => {
+if (sx === null) return;
+sx = null; dx = 0; locked = false; activeSwipe = false;
+if (node.style) node.style.transform = "";
+node.classList?.remove?.("swiping");
+hint.remove?.();
+};
+const end = () => {
+const hit = !readOnly && sx !== null && activeSwipe && dx <= -48;
+cancel();
+if (hit) setReplyTarget(getInfo());
+};
+node.addEventListener("touchstart", (e) => { const p = e.touches?.[0]; if (p && e.touches.length === 1) start(p.clientX, p.clientY, e.target); }, { passive: true });
+node.addEventListener("touchmove", (e) => { const p = e.touches?.[0]; if (p && e.touches.length === 1) move(p.clientX, p.clientY); }, { passive: true });
+node.addEventListener("touchend", end, { passive: true });
+node.addEventListener("touchcancel", cancel, { passive: true });
+node.addEventListener("pointerdown", (e) => { if (e.pointerType === "pen") start(e.clientX, e.clientY, e.target); });
+node.addEventListener("pointermove", (e) => { if (sx !== null && e.pointerType === "pen") move(e.clientX, e.clientY); });
+node.addEventListener("pointerup", (e) => { if (e.pointerType === "pen") end(); });
+node.addEventListener("pointercancel", cancel);
+}
+box.append(suggestions, statusLine, queuedStrip, stagedBadge, attachment, replyBanner, input, workingActions, statusRow);
 box.addEventListener("click", (event) => {
 if (!active() || liveQuestion || input.disabled) return;
 const target = event?.target;
@@ -5348,6 +5441,14 @@ const time = el("time", when, "chat-time");
 time.setAttribute("datetime", new Date(ms).toISOString());
 meta.append(time);
 }
+if (botSession && String(item?.text || item?.title || "").trim()) {
+const explicitBotItemId = String(item?.bot_item_id || item?.item_uid || "").trim();
+const replyBtn = button("↩", () => setReplyTarget({ itemId: explicitBotItemId, isBotItem: Boolean(explicitBotItemId), excerpt: item.text || item.title || "" }), "icon-button chat-reply-btn");
+replyBtn.type = "button";
+replyBtn.disabled = readOnly;
+replyBtn.setAttribute("aria-label", t("Reply"));
+meta.append(replyBtn);
+}
 if (capability("chat_tail") || capability("chat_composer")) {
 const more = button(
 t("Actions"),
@@ -5433,17 +5534,18 @@ const glyph = ctx.icon
 if (glyph) sendBtn.replaceChildren(glyph);
 else sendBtn.textContent = label;
 }
-sendBtn.disabled = stopMode
+sendBtn.disabled = readOnly || (stopMode
 ? stopDisabled()
 : !!liveQuestion ||
 entry.sending ||
-hasBusyOrErr;
-const showWorkingDraft = working && hasDraft;
+hasBusyOrErr);
+const showWorkingDraft = !readOnly && working && hasDraft;
 const prevWorkingHidden = workingActions.hidden;
 stopBtn.hidden = !showWorkingDraft;
-stopBtn.disabled = stopDisabled();
+stopBtn.disabled = readOnly || stopDisabled();
 workingActions.hidden = !showWorkingDraft;
 const queueDisabled =
+readOnly ||
 !!liveQuestion ||
 !!entry.sending ||
 hasBusyOrErr ||
@@ -5550,6 +5652,7 @@ entry.photoVersion++;
 entry.attachments = item.attachments.slice();
 syncEntryPhoto();
 }
+if (item.replyTarget) setReplyTarget(item.replyTarget);
 sizeInput();
 updateComposer();
 input.focus?.();
@@ -5584,6 +5687,7 @@ photos: item.attachments,
 steer: workingNow,
 fromDraft: false,
 queuedItem: item,
+replyTarget: item.replyTarget || null,
 });
 },
 "ghost small chat-queued-steer",
@@ -5615,6 +5719,7 @@ queuedStrip.append(row);
 function enqueuePrompt() {
 const atts = currentAttachments();
 if (
+readOnly ||
 !active() ||
 liveQuestion ||
 atts.some((a) => a.status === "pending" || a.status === "error")
@@ -5622,6 +5727,7 @@ atts.some((a) => a.status === "pending" || a.status === "error")
 return;
 const text = input.value;
 if (!text.trim() && !atts.length) return;
+const queuedReply = !isSlashCommand(text) && replyTarget ? { ...replyTarget } : null;
 if (!(entry.queuedPrompts?.length > 0)) entry.queuePaused = false;
 entry.queuedPrompts ||= [];
 entry.queuedPrompts.push({
@@ -5629,7 +5735,9 @@ id: ++queueSeq,
 text,
 attachments: atts.slice(),
 photo: atts[0] || null,
+...(queuedReply ? { replyTarget: queuedReply } : {}),
 });
+if (queuedReply) setReplyTarget(null);
 entry.draftVersion = (entry.draftVersion || 0) + 1;
 input.value = "";
 drafts.delete(sessionId);
@@ -5665,12 +5773,14 @@ photos: next.attachments,
 steer: false,
 fromDraft: false,
 queuedItem: next,
+replyTarget: next.replyTarget || null,
 });
 }
-function dispatchPrompt({ text, photo, photos, steer, fromDraft, queuedItem }) {
+function dispatchPrompt({ text, photo, photos, steer, fromDraft, queuedItem, replyTarget: passedReply }) {
 const attList =
 Array.isArray(photos) && photos.length ? photos : photo ? [photo] : [];
 if (
+readOnly ||
 !active() ||
 liveQuestion ||
 entry.sending ||
@@ -5691,6 +5801,7 @@ return;
 if (!String(text || "").trim() && !attList.length) return;
 if (entry.modelPending) {
 if (!fromDraft) return;
+const queuedReply = !isSlashCommand(text) && replyTarget ? { ...replyTarget } : null;
 if (!(entry.queuedPrompts?.length > 0)) entry.queuePaused = false;
 entry.queuedPrompts ||= [];
 entry.queuedPrompts.push({
@@ -5698,7 +5809,9 @@ id: ++queueSeq,
 text,
 attachments: attList.slice(),
 photo: attList[0] || null,
+...(queuedReply ? { replyTarget: queuedReply } : {}),
 });
+if (queuedReply) setReplyTarget(null);
 entry.draftVersion = (entry.draftVersion || 0) + 1;
 input.value = "";
 drafts.delete(sessionId);
@@ -5727,6 +5840,7 @@ ctx.error?.(Error(t("Reconnect to desktop first")));
 return;
 }
 try {
+const outboxReply = !isSlashCommand(trimmedText) && replyTarget ? { ...replyTarget } : null;
 M.outbox.enqueue({
 scopeKey: outboxScopeKey(),
 hostId: ctx.activeHostId?.() || "",
@@ -5736,7 +5850,14 @@ targetKey: outboxTargetKey(),
 botId: resolvedBotId || opts.botId || null,
 sessionId,
 text,
+...(outboxReply
+? {
+...(outboxReply.itemId ? { replyToItemId: outboxReply.itemId } : {}),
+replyToExcerpt: outboxReply.excerpt,
+}
+: {}),
 });
+if (outboxReply) setReplyTarget(null);
 entry.draftVersion = (entry.draftVersion || 0) + 1;
 input.value = "";
 drafts.delete(sessionId);
@@ -5795,10 +5916,24 @@ photoAtts.length > 1
 const attachmentFields = fileAtts.length
 ? { attachments: fileAtts.map((a) => a.prepared.attachmentId) }
 : {};
+const curReply = isSlashCommand(text)
+? null
+: queuedItem
+? normalizeReplyTarget(passedReply ?? queuedItem.replyTarget ?? null)
+: replyTarget;
+const hasReply = Boolean(curReply);
+const supportsWorkroom = capability("bots_workroom");
+const wireText = hasReply && !supportsWorkroom ? `[답글: ${curReply.excerpt}]\n${text}` : text;
 const rpcPayload = {
 action: "prompt",
 session: sessionId,
-text,
+text: wireText,
+...(hasReply && supportsWorkroom
+? {
+...(curReply.itemId ? { reply_to_item_id: curReply.itemId } : {}),
+reply_to_excerpt: curReply.excerpt,
+}
+: {}),
 ...(steer && capability("prompt_steer") ? { mode: "steer" } : {}),
 ...photoFields,
 ...attachmentFields,
@@ -5852,12 +5987,13 @@ return;
 }
 const sendViaExitedResume = async () => {
 if (!attList.length) {
-const nextSid = Number(await opts.onSendExited(text));
+const nextSid = Number(await opts.onSendExited(wireText));
 if (!Number.isSafeInteger(nextSid) || nextSid <= 0) {
 throw Object.assign(Error(t("Could not open bot chat")), { definitive: true });
 }
 targetSessionId = nextSid;
 sendAccepted = true;
+if (!queuedItem && hasReply && replyTarget === curReply) setReplyTarget(null);
 if (entry.progress === progress) entry.progress.phase = "accepted";
 entry.notifyComposer?.();
 if (fromDraft) {
@@ -5926,6 +6062,7 @@ throw rpcErr;
 }
 }
 sendAccepted = true;
+if (!queuedItem && hasReply && replyTarget === curReply) setReplyTarget(null);
 const switchedSid = Number(rpcRes?.session_id);
 if (
 Number.isSafeInteger(switchedSid) &&
@@ -5995,6 +6132,7 @@ subscribed = false;
 subscribedOffset = null;
 subscribedConn = null;
 if (inFlight) refreshPollQueued = true;
+if (replyTarget) setReplyTarget(null);
 renderItems();
 } else if (entry.progress === progress) {
 entry.progress.phase = "accepted";
@@ -6140,8 +6278,15 @@ if (liveQuestion) syncDraft();
 sizeInput();
 syncOptimistic();
 if (cleared) pinLatestSoon();
-input.disabled = !!liveQuestion;
+input.disabled = readOnly || !!liveQuestion;
+input.readOnly = readOnly;
+composer.dataset.readonly = readOnly ? "true" : "false";
+if (readOnly) {
+if (replyTarget) setReplyTarget(null);
+input.placeholder = t("Read-only archive");
+}
 modelBtn.disabled =
+readOnly ||
 !!entry.modelPending ||
 !!entry.agentSwitchPending ||
 state.connection?.phase !== "ready";
@@ -6153,7 +6298,8 @@ t(capability("file_attachments") ? "Attach file or photo" : "Photo"),
 );
 const atts = currentAttachments();
 attachBtn.disabled =
-!!liveQuestion || entry.sending || atts.length >= MAX_PHOTOS;
+readOnly || !!liveQuestion || entry.sending || atts.length >= MAX_PHOTOS;
+voiceCtl?.setDisabled?.(readOnly || !!liveQuestion || !!entry.sending);
 syncWorkingControls();
 renderQueuedStrip();
 Promise.resolve().then(() => {
@@ -6464,6 +6610,7 @@ triggerStop(e);
 });
 composer.addEventListener("submit", (e) => {
 e.preventDefault();
+if (readOnly) return;
 if (!suggestions.hidden) {
 if (isSheetPicker(picker)) return;
 closeSuggestions();
@@ -7422,6 +7569,7 @@ return p.text || (p.fileLabel ? p.fileLabel : p.photo ? t("Photo") : "");
 }
 let streamingCard = null,
 streamingReasonEl = null,
+sReasonBody = null,
 sReasonHead = null,
 sReasonBtn = null,
 sReasonTxt = null,
@@ -7456,7 +7604,11 @@ const text = String(st?.streaming_text || "");
 const reasoning = String(st?.streaming_reasoning || "");
 const rTr = String(st?.streaming_reasoning_translated || "");
 const hasRTr = hasTr(rTr);
-if (!reasoning && !hasRTr) origReasoning.delete("__live__");
+if (!reasoning && !hasRTr) {
+origReasoning.delete("__live__");
+entry.disclosures?.delete("__live__");
+if (streamingReasonEl) streamingReasonEl.open = false;
+}
 const showOrig = origReasoning.has("__live__");
 const shownR = !showOrig && hasRTr ? rTr : reasoning;
 const canToggle = Boolean(hasRTr && reasoning);
@@ -7473,7 +7625,7 @@ streamingCard.remove();
 resize?.unobserve(streamingCard);
 observedTail.delete(streamingCard);
 streamingCard = null;
-streamingReasonEl = sReasonHead = sReasonBtn = sReasonTxt = null;
+streamingReasonEl = sReasonBody = sReasonHead = sReasonBtn = sReasonTxt = null;
 streamingBodyEl = null;
 streamingFixedEl = null;
 streamingTailEl = null;
@@ -7507,11 +7659,26 @@ if (child.className === "chat-empty") child.remove();
 if (!streamingCard) {
 streamingCard = el("article", undefined, "chat-card chat-assistant chat-streaming-preview");
 streamingCard.dataset.chatStreaming = "true";
-streamingReasonEl = el("div", undefined, "chat-streaming-reasoning");
+streamingReasonEl = el("details", undefined, "chat-reasoning chat-streaming-reasoning");
+const sSummary = el("summary", undefined, "chat-reasoning-summary");
+const sIconWrap = el("span", undefined, "chat-reasoning-icon");
+const sBrain = svgIcon("brain");
+sIconWrap.setAttribute("aria-hidden", "true");
+if (sBrain) sIconWrap.append(sBrain);
+const sHeadline = el("span", t("Thinking"), "chat-reasoning-headline");
+const sCaretWrap = el("span", undefined, "chat-reasoning-caret");
+const sCaret = svgIcon("chevronRight");
+sCaretWrap.setAttribute("aria-hidden", "true");
+if (sCaret) sCaretWrap.append(sCaret);
+sSummary.append(sIconWrap, sHeadline, sCaretWrap);
+rememberDetails(streamingReasonEl, "__live__");
+sReasonBody = el("div", undefined, "chat-reasoning-body chat-streaming-reasoning-body");
 sReasonHead = el("div", undefined, "chat-reasoning-body-head");
 sReasonBtn = button(
 "",
-() => {
+(ev) => {
+ev?.preventDefault?.();
+ev?.stopPropagation?.();
 if (origReasoning.has("__live__")) origReasoning.delete("__live__");
 else origReasoning.add("__live__");
 syncStreamingPreview(true);
@@ -7521,7 +7688,8 @@ syncStreamingPreview(true);
 sReasonHead.append(sReasonBtn);
 sReasonHead.hidden = true;
 sReasonTxt = el("div", undefined, "chat-streaming-reasoning-text");
-streamingReasonEl.append(sReasonHead, sReasonTxt);
+sReasonBody.append(sReasonHead, sReasonTxt);
+streamingReasonEl.append(sSummary, sReasonBody);
 streamingBodyEl = el("div", undefined, "chat-streaming-body");
 streamingFixedEl = el("div", undefined, "chat-streaming-fixed");
 streamingTailEl = el("div", undefined, "chat-streaming-tail");
@@ -8671,10 +8839,19 @@ if (dk) {
 const divider = el("div", undefined, `chat-divider chat-divider-${dk}`);
 divider.setAttribute("role", "separator");
 divider.dataset.divider = dk;
+if (dk === "context_rollover" && String(item.text || "").trim()) {
+const det = el("details", undefined, "chat-divider-rollover");
+det.append(
+el("summary", String(item.title || "").trim() || t("Context rolled over"), "chat-divider-label"),
+el("p", String(item.text || "").trim(), "chat-divider-summary"),
+);
+divider.append(det);
+} else {
 const label =
 String(item.text || item.title || "").trim() ||
-t(dk === "context_clear" ? "Context cleared" : "Agent switched");
+t(dk === "context_clear" ? "Context cleared" : dk === "context_rollover" ? "Context rolled over" : "Agent switched");
 divider.append(el("span", label, "chat-divider-label"));
+}
 return divider;
 }
 const fallbackDecision =
@@ -8936,6 +9113,10 @@ card.replaceChildren(...children);
 }
 card._syncPermission = syncPermission;
 syncPermission();
+}
+if (botSession && (kind === "user" || kind === "assistant") && String(item.text || "").trim()) {
+const explicitBotItemId = String(item?.bot_item_id || item?.item_uid || "").trim();
+attachSwipeReply(card, () => ({ itemId: explicitBotItemId, isBotItem: Boolean(explicitBotItemId), excerpt: item.text || item.title || "" }));
 }
 return card;
 }
@@ -9549,7 +9730,7 @@ fallbackPermCard = null;
 fallbackPermMode = null;
 fallbackPermBusy = false;
 streamingCard = null;
-streamingReasonEl = null;
+streamingReasonEl = sReasonBody = sReasonHead = sReasonBtn = sReasonTxt = null;
 streamingBodyEl = null;
 streamingSig = "";
 structuredPromptCard = null;
@@ -10513,6 +10694,14 @@ clearContext: clearBotContext,
 switchToTerm,
 setQuestion,
 openQuestion,
+setReplyTarget,
+setReadOnly(next) {
+const flag = Boolean(next);
+if (flag === readOnly) return;
+readOnly = flag;
+if (readOnly && replyTarget) setReplyTarget(null);
+updateComposer();
+},
 setBotItems(_nextItems) {},
 setVisible(next) {
 const changed = visible !== !!next;
