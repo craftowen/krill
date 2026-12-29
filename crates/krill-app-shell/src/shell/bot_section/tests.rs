@@ -178,13 +178,25 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
 #[gpui::test]
 fn bot_chats_fold_their_workers_and_rows_say_what_needs_you(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx, "bot-sidebar-orca-tree");
-    // Orca parity: bots start expanded; Home Chat, then the other chat, at 24 px, indented under the picture.
-    let row = cx.debug_bounds("bot-row-krill").unwrap();
-    let home = cx.debug_bounds("bot-chat-21").unwrap();
-    let side = cx.debug_bounds("bot-chat-22").unwrap();
-    assert_eq!(home.size.height, px(24.));
-    assert!(home.top() < side.top() && home.left() > row.left());
-    // A chat asking the owner speaks for the bot: Claude Chat waits on a question.
+    // Single-chat-per-bot: sidebar bots render as a single row with no expanded sub-chat tree.
+    assert!(cx.debug_bounds("bot-row-krill").is_some());
+    assert!(
+        cx.debug_bounds("bot-chat-21").is_none(),
+        "Home chat must not expand under sidebar bot row"
+    );
+    assert!(
+        cx.debug_bounds("bot-chat-22").is_none(),
+        "side chat must not expand under sidebar bot row"
+    );
+    assert!(
+        cx.debug_bounds("bot-fold-krill").is_none(),
+        "sidebar bot row must not expose a fold toggle"
+    );
+    assert!(
+        cx.debug_bounds("bot-worker-d1").is_none(),
+        "workers must not expand as a sub-tree under sidebar bot row"
+    );
+    // Row facts still aggregate replying status and worker counts for the single row summary.
     cx.update(|_, cx| {
         let s = view.read(cx);
         let facts = s.bot_facts(&s.sidebar_bots[0], None, cx);
@@ -200,27 +212,20 @@ fn bot_chats_fold_their_workers_and_rows_say_what_needs_you(cx: &mut TestAppCont
             "Home Chat started the worker"
         );
     });
-    // A chat with workers starts OPEN; clicking its chevron folds it, clicking again unfolds it.
-    let worker = cx
-        .debug_bounds("bot-worker-d1")
-        .expect("worker line visible by default");
-    assert!(worker.top() > home.top() && worker.left() > home.left());
-    click(cx, "bot-chat-fold-21");
-    assert!(cx.debug_bounds("bot-worker-d1").is_none());
-    click(cx, "bot-chat-fold-21");
-    let worker = cx
-        .debug_bounds("bot-worker-d1")
-        .expect("worker line re-shown");
-    assert!(worker.top() > home.top() && worker.left() > home.left());
-    // The bot's fold strip hides its chats; collapse all folds every bot.
-    click(cx, "bot-fold-krill");
-    assert!(cx.debug_bounds("bot-chat-21").is_none());
-    click(cx, "bot-fold-krill");
-    assert!(cx.debug_bounds("bot-chat-21").is_some());
-    cx.update(|_, cx| view.update(cx, Shell::toggle_fold_all_bots));
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("bot-chat-21").is_none());
-    assert!(cx.debug_bounds("bot-chat-41").is_none());
+    // Clicking the bot row always opens its single Home chat without showing the top tab bar.
+    click(cx, "bot-row-krill");
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(s.is_single_bot_chat_focused());
+        assert_eq!(
+            s.focused_session(),
+            Some((krill_app_core::hosts::HostId::Local, SessionId(21)))
+        );
+    });
+    assert!(
+        cx.debug_bounds("titlebar").is_none(),
+        "single bot Home chat must hide the top tab bar"
+    );
 }
 
 #[gpui::test]
@@ -857,35 +862,32 @@ fn working_bot_row_shows_one_spinner_at_row_end_and_aligns_with_group_row(cx: &m
     });
     cx.run_until_parked();
 
-    // Bots start expanded; clicking folds them.
-    click(cx, "bot-fold-idle");
-    click(cx, "bot-fold-scout");
-    // Folded working bot: mark sits on its fold strip after the row's left/avatar side.
-    let scout_row = cx.debug_bounds("bot-row-scout").expect("scout row");
-    let scout_mark = cx
-        .debug_bounds("bot-fold-mark-scout")
-        .expect("scout fold mark");
-    assert!(scout_mark.left() > scout_row.center().x);
-    // Folded idle bot shows its worker's spinner once; unfolding hides the fold mark.
-    assert!(cx.debug_bounds("bot-fold-mark-idle").is_some());
-    click(cx, "bot-fold-idle");
-    assert!(cx.debug_bounds("bot-fold-mark-idle").is_none());
-    // Bare bot with no chats has no fold toggle at all.
+    // Single-chat-per-bot: sidebar bots have no fold toggle/fold marks, while group rows
+    // and working bots keep their trailing working spinner column.
+    assert!(cx.debug_bounds("bot-row-scout").is_some());
+    assert!(cx.debug_bounds("bot-fold-idle").is_none());
+    assert!(cx.debug_bounds("bot-fold-scout").is_none());
     assert!(cx.debug_bounds("bot-fold-bare").is_none());
-    // Folded working bot with working workers still shows exactly one fold mark (no duplicate).
-    click(cx, "bot-fold-scout");
-    let scout_folded_mark = cx
-        .debug_bounds("bot-fold-mark-scout")
-        .expect("folded scout mark");
-    // Working group row (no fold control) shows trailing working mark aligned in the same column.
+    assert!(
+        cx.debug_bounds("bot-row-working-mark-scout").is_some(),
+        "working bot must keep trailing spinner mark"
+    );
+    assert!(
+        cx.debug_bounds("bot-row-working-mark-group-grp-work")
+            .is_some(),
+        "working group row must keep trailing spinner mark"
+    );
+    let scout_mark = cx
+        .debug_bounds("bot-row-working-mark-scout")
+        .expect("scout working mark");
     let group_mark = cx
         .debug_bounds("bot-row-working-mark-group-grp-work")
         .expect("group working mark");
-    let delta = (f32::from(scout_folded_mark.left()) - f32::from(group_mark.left())).abs();
+    let delta = (f32::from(scout_mark.left()) - f32::from(group_mark.left())).abs();
     assert!(
         delta <= 2.0,
-        "trailing working mark should align with fold row mark: fold={} group={}",
-        scout_folded_mark.left(),
+        "trailing working mark should align between bot and group rows: bot={} group={}",
+        scout_mark.left(),
         group_mark.left()
     );
 }
@@ -999,12 +1001,12 @@ fn bot_sidebar_times_match_projects_size_and_folded_avatars_show_blue_unread_dot
     });
     cx.run_until_parked();
 
-    // Commit 8 (096a87bc): bot row, group row, and chat row times render at TEXT_2XS (<= 14px tall).
+    // Bot row and group row times render at TEXT_2XS (<= 14px tall); chat tree is no longer shown.
     let bot_age = cx.debug_bounds("bot-row-age-krill").expect("bot row age");
     let group_age = cx
         .debug_bounds("bot-group-row-age-grp-time")
         .expect("group row age");
-    let chat_age = cx.debug_bounds("bot-chat-age-10").expect("chat row age");
+    assert!(cx.debug_bounds("bot-chat-age-10").is_none());
     assert!(
         bot_age.size.height <= px(14.),
         "bot row age should use TEXT_2XS height, got {:?}",
@@ -1014,11 +1016,6 @@ fn bot_sidebar_times_match_projects_size_and_folded_avatars_show_blue_unread_dot
         group_age.size.height <= px(14.),
         "group row age should use TEXT_2XS height, got {:?}",
         group_age.size.height
-    );
-    assert!(
-        chat_age.size.height <= px(14.),
-        "bot chat row age should use TEXT_2XS height, got {:?}",
-        chat_age.size.height
     );
 
     // Commit 9 (490ec49b): collapsing Bots shows the blue unread alert dot on the unread avatar.
@@ -1091,11 +1088,10 @@ fn remote_host_bot_chat_workers_render_open_by_default_and_fold_cleanly(cx: &mut
     });
     cx.run_until_parked();
 
-    let home = cx.debug_bounds("bot-chat-21").expect("remote bot chat");
-    let worker = cx
-        .debug_bounds("bot-worker-d1")
-        .expect("remote worker visible immediately by default");
-    assert!(worker.top() > home.top() && worker.left() > home.left());
+    // Single-chat-per-bot: remote bot row stays one row without expanding sub-chats or workers,
+    // while `bot_facts` keeps the remote worker summary intact.
+    assert!(cx.debug_bounds("bot-chat-21").is_none());
+    assert!(cx.debug_bounds("bot-worker-d1").is_none());
 
     cx.update(|_, cx| {
         let s = view.read(cx);
@@ -1105,11 +1101,6 @@ fn remote_host_bot_chat_workers_render_open_by_default_and_fold_cleanly(cx: &mut
         assert_eq!(facts.chats[0].workers[0].repo.as_deref(), Some("krill"));
         assert!(facts.chats[0].workers[0].live);
     });
-
-    click(cx, "bot-chat-fold-21");
-    assert!(cx.debug_bounds("bot-worker-d1").is_none());
-    click(cx, "bot-chat-fold-21");
-    assert!(cx.debug_bounds("bot-worker-d1").is_some());
 }
 
 #[gpui::test]
@@ -2028,18 +2019,12 @@ fn domain_a_parity_collapsed_edges_up_next_chat_controls_and_chat_search(cx: &mu
         cx.debug_bounds("bot-row-up-next-krill").is_some(),
         "BotUpNextCount badge must render on active bot row"
     );
-    // Hovering a chat row reveals its `⋯` BotChatMoreButton in place of the trailing age.
-    let home_chat = cx.debug_bounds("bot-chat-21").expect("Home Chat row");
+    // Single-chat-per-bot: no sub-chat tree rows render under the bot row.
     assert!(
-        cx.debug_bounds("bot-chat-more-21").is_none(),
-        "BotChatMoreButton stays hidden until row hover"
+        cx.debug_bounds("bot-chat-21").is_none(),
+        "sub-chat tree must remain hidden in single-chat sidebar"
     );
-    cx.simulate_mouse_move(home_chat.center(), None, Modifiers::default());
-    cx.run_until_parked();
-    assert!(
-        cx.debug_bounds("bot-chat-more-21").is_some(),
-        "BotChatMoreButton must become visible on chat row hover"
-    );
+    assert!(cx.debug_bounds("bot-chat-more-21").is_none());
 
     // 2. Search matches chat titles & bodies and keeps result cards inside the scroll list (#46830).
     click(cx, "bots-section-search");
@@ -5106,7 +5091,7 @@ fn bot_chat_titles_menu_inline_rename_and_regenerate_flow(cx: &mut TestAppContex
     assert!(external_actions.contains(&super::chats::BotChatMenuAction::Rename));
     assert!(!external_actions.contains(&super::chats::BotChatMenuAction::RegenerateTitle));
 
-    // 3. Inline rename flow (sidebar): renders input, commits via RenameBotChat, updates label & tab!
+    // 3. Inline rename flow (right panel archive): renders input, commits via RenameBotChat, updates label & tab!
     cx.update(|window, cx| {
         view.update(cx, |s, cx| {
             s.begin_rename_bot_chat(
@@ -5114,7 +5099,7 @@ fn bot_chat_titles_menu_inline_rename_and_regenerate_flow(cx: &mut TestAppContex
                 bot_id.clone(),
                 side_sid,
                 "배포 파이프라인 점검",
-                false,
+                true,
                 window,
                 cx,
             );
@@ -5122,11 +5107,11 @@ fn bot_chat_titles_menu_inline_rename_and_regenerate_flow(cx: &mut TestAppContex
     });
     cx.run_until_parked();
     assert!(
-        cx.debug_bounds("bot-chat-rename-911").is_some(),
-        "sidebar inline chat rename input must render"
+        cx.debug_bounds("bot-panel-chat-rename-911").is_some(),
+        "right panel inline chat rename input must render"
     );
     // Clicking inside the inline rename input must not cancel or bubble.
-    click(cx, "bot-chat-rename-911");
+    click(cx, "bot-panel-chat-rename-911");
     view.read_with(cx, |s, _| assert!(s.bot_ui.renaming_chat.is_some()));
 
     cx.update(|window, cx| {
@@ -6293,4 +6278,221 @@ fn bot_sidebar_facts_surface_at_rest_ready_and_staged_switch_agent(cx: &mut Test
             );
         });
     });
+}
+
+#[gpui::test]
+fn single_bot_home_hides_top_tab_bar_while_project_and_group_keep_tabs(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx, "bot-single-chat-tabbar-visibility");
+    cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+
+    let (proj_tab, bot_sid, group_id) = cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            // Tab 0 is the project workspace tab with a second tab to confirm multi-tab survives.
+            let p0 = s.layout.focused().unwrap();
+            s.layout.set_session(p0, SessionId(1001));
+            s.layout.new_tab();
+            let p1 = s.layout.focused().unwrap();
+            s.layout.set_session(p1, SessionId(1002));
+            let proj_tab = s.layout.active();
+            let group = krill_proto::bots::BotGroupSummary {
+                group: krill_proto::bots::BotGroupChat {
+                    id: "grp-keep".into(),
+                    name: "Team Room".into(),
+                    description: String::new(),
+                    bot_ids: vec![
+                        krill_proto::bots::BotId::new("krill").unwrap(),
+                        krill_proto::bots::BotId::new("zed").unwrap(),
+                    ],
+                    created_at_ms: 1_000,
+                    updated_at_ms: 1_000,
+                },
+                reply_audience: krill_proto::bots::BotGroupReplyAudience::default(),
+                threads: Vec::new(),
+                latest_message: None,
+                active_turns: Vec::new(),
+            };
+            s.sidebar_groups = vec![super::SidebarGroup {
+                host: krill_app_core::hosts::HostId::Local,
+                summary: group,
+            }];
+            cx.notify();
+            (proj_tab, SessionId(21), "grp-keep".to_owned())
+        })
+    });
+    cx.run_until_parked();
+
+    // Project workspace keeps the top tab bar and "+" new-tab control.
+    assert!(
+        cx.debug_bounds("titlebar").is_some(),
+        "project workspace must keep top tab bar"
+    );
+    assert!(
+        cx.debug_bounds("new-tab").is_some(),
+        "project workspace must keep '+' new tab button"
+    );
+
+    // Clicking the bot row opens its single Home chat and hides the top tab bar.
+    click(cx, "bot-row-krill");
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert!(s.is_single_bot_chat_focused());
+        assert_eq!(
+            s.focused_session(),
+            Some((krill_app_core::hosts::HostId::Local, bot_sid))
+        );
+    });
+    assert!(
+        cx.debug_bounds("titlebar").is_none(),
+        "bot Home single chat must hide the top tab bar"
+    );
+    assert!(
+        cx.debug_bounds("new-tab").is_none(),
+        "bot Home single chat must hide the tab bar '+' button"
+    );
+    assert!(
+        cx.debug_bounds("chat-top-header").is_some(),
+        "bot Home single chat must show its clean header toolbar"
+    );
+    assert!(
+        cx.debug_bounds("toggle-panel").is_some(),
+        "bot Home header must provide right drawer toggle"
+    );
+
+    // Collapsing the left sidebar moves its reopen toggle into the bot chat header.
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.sidebar_collapsed = true;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("toggle-sidebar").is_some(),
+        "bot Home header must expose sidebar reopen toggle when sidebar is collapsed"
+    );
+
+    // Switching to a group chat keeps the top tab bar intact.
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.sidebar_collapsed = false;
+            s.open_bot_group_on(
+                &krill_app_core::hosts::HostId::Local,
+                &group_id,
+                None,
+                None,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("titlebar").is_some(),
+        "group chat must keep the top tab bar"
+    );
+
+    // Switching back to the project tab restores the multi-tab bar and '+' control.
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.change(true, cx, |l| l.activate(proj_tab));
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("titlebar").is_some(),
+        "returning to project workspace must show top tab bar"
+    );
+    assert!(cx.debug_bounds("new-tab").is_some());
+}
+
+#[gpui::test]
+fn archived_side_chat_renders_read_only_messages_without_new_chat_entry(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx, "bot-side-chat-archive-readonly");
+    cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.open_bot_home_on(
+                &krill_app_core::hosts::HostId::Local,
+                krill_proto::bots::BotId::new("krill").unwrap(),
+                None,
+                cx,
+            );
+            // Seed transcript for the secondary side chat (SessionId(22)) without deleting it.
+            s.apply_chat_poll_for_host(
+                SessionId(22),
+                krill_app_core::hosts::HostId::Local,
+                krill_proto::agent_history::ChatPollSnapshot {
+                    items: vec![
+                        krill_proto::agent_history::ChatItem {
+                            kind: krill_proto::agent_history::ChatItemKind::User,
+                            text: "Archived question".into(),
+                            ..Default::default()
+                        },
+                        krill_proto::agent_history::ChatItem {
+                            kind: krill_proto::agent_history::ChatItemKind::Assistant,
+                            text: "Archived answer".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    next_offset: 2,
+                    bound: true,
+                    ..Default::default()
+                },
+                None,
+            );
+            s.panel_collapsed = false;
+            s.bot_ui.panel.tab = crate::shell::bot_panel::BotPanelTab::Chats;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("bot-chats-new").is_none());
+    assert!(cx.debug_bounds("bot-chats-archive-heading").is_some());
+    assert!(cx.debug_bounds("bot-panel-chat-22").is_some());
+
+    // Open the archived side chat in the read-only panel viewer.
+    click(cx, "bot-panel-chat-22");
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        let log = s
+            .chat
+            .logs
+            .get(&(krill_app_core::hosts::HostId::Local, SessionId(22)))
+            .expect("archive log must exist");
+        assert_eq!(
+            log.items.len(),
+            2,
+            "archive log items must contain seeded messages: bound={} offset={}",
+            log.bound,
+            log.offset
+        );
+    });
+    assert!(cx.debug_bounds("bot-chat-archive-viewer").is_some());
+    assert!(cx.debug_bounds("bot-chat-archive-badge").is_some());
+    assert!(
+        cx.debug_bounds("bot-chat-archive-body").is_some(),
+        "archive body bounds={:?}",
+        cx.debug_bounds("bot-chat-archive-viewer")
+    );
+    assert!(
+        cx.debug_bounds("bot-chat-archive-msg-0").is_some(),
+        "archive viewer={:?} body={:?}",
+        cx.debug_bounds("bot-chat-archive-viewer"),
+        cx.debug_bounds("bot-chat-archive-body")
+    );
+    assert!(cx.debug_bounds("bot-chat-archive-msg-1").is_some());
+
+    // The main pane stays on Home Chat (SessionId(21)); archive viewing opens no new tab.
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(
+            s.focused_session(),
+            Some((krill_app_core::hosts::HostId::Local, SessionId(21)))
+        );
+    });
+
+    click(cx, "bot-chat-archive-back");
+    assert!(cx.debug_bounds("bot-chat-archive-viewer").is_none());
+    assert!(cx.debug_bounds("bot-panel-chat-22").is_some());
 }

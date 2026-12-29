@@ -7588,23 +7588,16 @@ fn sidebar_bots_section_lays_out_like_orca_and_opens_home_chat(cx: &mut TestAppC
     assert!(cx.debug_bounds("bots-empty-card").is_none());
     let row = cx.debug_bounds("bot-row-bot-a").unwrap();
     assert!(cx.debug_bounds("bot-row-bot-b").is_some());
-    assert!(cx.debug_bounds("bot-chat-77").is_some());
-    let fold = cx.debug_bounds("bot-fold-bot-a").unwrap();
-    cx.simulate_click(fold.center(), Modifiers::default());
-    cx.run_until_parked();
+    // Single-chat-per-bot: sidebar bots render as a single row with no sub-chat tree or fold button.
     assert!(cx.debug_bounds("bot-chat-77").is_none());
-    cx.simulate_click(fold.center(), Modifiers::default());
-    cx.run_until_parked();
-    // Home Chat first, then the Slack thread, indented under the bot.
-    let home = cx.debug_bounds("bot-chat-77").unwrap();
-    let thread = cx.debug_bounds("bot-chat-78").unwrap();
-    assert!(home.top() < thread.top());
-    assert!(home.left() > row.left(), "chats are indented under the bot");
+    assert!(cx.debug_bounds("bot-chat-78").is_none());
+    assert!(cx.debug_bounds("bot-fold-bot-a").is_none());
 
-    // Clicking the bot opens its live Home Chat as a chat tab (no modal).
+    // Clicking the bot opens its live Home Chat as a single chat view (no modal, no top tab bar).
     cx.simulate_click(row.center(), Modifiers::default());
     cx.run_until_parked();
     assert!(cx.debug_bounds("bots-modal").is_none());
+    assert!(cx.debug_bounds("titlebar").is_none());
     cx.update(|_, cx| {
         assert_eq!(view.read(cx).focused_local_session(), Some(SessionId(77)));
     });
@@ -7839,8 +7832,8 @@ fn bot_rows_start_one_home_chat_and_explain_a_paused_bot(cx: &mut TestAppContext
         assert_eq!(view.read(cx).focused_local_session(), Some(SessionId(610)));
     });
     assert!(
-        cx.debug_bounds("bot-chat-610").is_some(),
-        "Orca parity: bots expand by default so Home Chat shows under the bot"
+        cx.debug_bounds("bot-chat-610").is_none(),
+        "single-chat sidebar must not expand sub-chat rows under the bot"
     );
     let row = cx.debug_bounds("bot-row-bot-a").unwrap();
     cx.simulate_click(row.center(), Modifiers::default());
@@ -7971,30 +7964,39 @@ fn bot_page_right_sidebar_has_home_connectors_chats_and_files(cx: &mut TestAppCo
     click(cx, "bot-panel-tab-connectors");
     assert!(cx.debug_bounds("bots-tab-connectors-body").is_some());
 
-    // Chats lists the Home Chat and the thread, and + New chat starts a structured side chat (no BOTS_REUSE_HOME_CAPABILITY).
+    // Single-chat-per-bot: Chats tab keeps past side chats as a read-only archive with no "+ New chat" button.
     click(cx, "bot-panel-tab-chats");
     let home = cx.debug_bounds("bot-panel-chat-77").unwrap();
     let thread = cx.debug_bounds("bot-panel-chat-78").unwrap();
     assert!(home.top() < thread.top());
-    click(cx, "bot-chats-new");
-    assert!(requests.lock().unwrap().iter().any(|r| matches!(
-        r,
-        BotRpcRequest::WithCapabilities {
-            capabilities,
-            request,
-        } if capabilities.iter().any(|c| c == krill_proto::bots::BOTS_STRUCTURED_CAPABILITY)
-            && !capabilities.iter().any(|c| c == krill_proto::bots::BOTS_REUSE_HOME_CAPABILITY)
-            && matches!(
-                request.as_ref(),
-                BotRpcRequest::StartBotSession {
-                    cwd: None,
-                    prompt: None,
-                    ..
-                }
-            )
-    )));
+    assert!(
+        cx.debug_bounds("bot-chats-new").is_none(),
+        "+ New chat button must be removed from the right panel Chats tab"
+    );
+    assert!(
+        cx.debug_bounds("bot-chats-archive-heading").is_some(),
+        "past side chats must render under the archive heading"
+    );
+    // Clicking a past side chat opens the read-only archive viewer in place (no new daemon session, no composer).
+    click(cx, "bot-panel-chat-78");
+    assert!(
+        cx.debug_bounds("bot-chat-archive-viewer").is_some(),
+        "clicking an archived chat must open the read-only archive viewer"
+    );
+    assert!(cx.debug_bounds("bot-chat-archive-badge").is_some());
+    assert!(cx.debug_bounds("bot-chat-archive-back").is_some());
+    assert!(
+        !requests.lock().unwrap().iter().any(|r| matches!(
+            r,
+            BotRpcRequest::WithCapabilities { request, .. }
+                if matches!(request.as_ref(), BotRpcRequest::StartBotSession { .. })
+        )),
+        "opening an archived chat must not start a new bot session"
+    );
+    click(cx, "bot-chat-archive-back");
+    assert!(cx.debug_bounds("bot-chat-archive-viewer").is_none());
+    assert!(cx.debug_bounds("bot-panel-chat-78").is_some());
     assert!(cx.debug_bounds("bot-panel").is_some());
-    assert!(cx.debug_bounds("bot-panel-chat-811").is_some());
 
     // Files is the usual explorer without its own tab bar.
     click(cx, "bot-panel-tab-files");
@@ -14871,8 +14873,8 @@ fn bots_link_up_refreshes_attention_badge_and_sidebar_sessions(cx: &mut TestAppC
     );
     assert!(cx.debug_bounds("bot-row-bot-badge").is_some());
     assert!(
-        cx.debug_bounds("bot-chat-909").is_some(),
-        "Orca parity: bots expand their private conversation by default"
+        cx.debug_bounds("bot-chat-909").is_none(),
+        "single-chat sidebar must not expand sub-chat rows under the bot"
     );
     cx.update(|_, cx| {
         let shell = view.read(cx);
@@ -17186,51 +17188,7 @@ fn macos_titlebar_double_click_covers_empty_regions_and_ignores_interactive_cont
         "dragging empty titlebar space must initiate native window move"
     );
 
-    // 7. Bot workspace: empty titlebar & bot panel top bar trigger double-click, while bot Home tab & buttons do NOT.
-    let home_sid = SessionId(791);
-    view.update(cx, |s, cx| {
-        s.layout.activate(0);
-        let pane = s.layout.active_tab().focused;
-        s.layout.set_session(pane, home_sid);
-        s.sidebar_bots = vec![section_bot(
-            "bot-titlebar",
-            "TitlebarBot",
-            vec![live_chat("bot-titlebar", 791, None)],
-        )];
-        cx.notify();
-    });
-    cx.run_until_parked();
-
-    let before_bot = count(cx);
-    let bot_home_tab = cx.debug_bounds("session-tab-0").unwrap();
-    double_click(cx, bot_home_tab.center());
-    assert_eq!(
-        count(cx),
-        before_bot,
-        "double-clicking bot Home tab must not trigger titlebar double-click"
-    );
-
-    let bot_new_tab = cx.debug_bounds("new-tab").unwrap();
-    let bot_tabbar_empty = gpui::point(
-        (bot_home_tab.right() + bot_new_tab.left()) / 2.,
-        bot_home_tab.center().y,
-    );
-    double_click(cx, bot_tabbar_empty);
-    assert_eq!(
-        count(cx),
-        before_bot + 1,
-        "empty space inside bot workspace TabBar must trigger titlebar double-click"
-    );
-
-    let bot_drag = cx.debug_bounds("titlebar-drag").unwrap();
-    double_click(cx, bot_drag.center());
-    assert_eq!(
-        count(cx),
-        before_bot + 2,
-        "bot workspace titlebar drag region must trigger titlebar double-click"
-    );
-
-    // Collapsed sidebar: traffic-light padding in titlebar left of toggle-sidebar still zooms.
+    // Collapsed sidebar on project tab: traffic-light padding in titlebar left of toggle-sidebar still zooms.
     view.update(cx, super::Shell::toggle_sidebar);
     cx.run_until_parked();
     let collapsed_toggle = cx.debug_bounds("toggle-sidebar").unwrap();
@@ -17244,6 +17202,31 @@ fn macos_titlebar_double_click_covers_empty_regions_and_ignores_interactive_cont
         before_collapsed + 1,
         "titlebar traffic-light padding when sidebar collapsed must trigger titlebar double-click"
     );
+
+    // 7. Bot Home single chat hides the top tab bar (`titlebar`, `new-tab`, `session-tab-0`).
+    let home_sid = SessionId(791);
+    view.update(cx, |s, cx| {
+        s.toggle_sidebar(cx);
+        s.layout.activate(0);
+        let pane = s.layout.active_tab().focused;
+        s.layout.set_session(pane, home_sid);
+        s.layout.set_chat_view(pane, true);
+        s.sidebar_bots = vec![section_bot(
+            "bot-titlebar",
+            "TitlebarBot",
+            vec![live_chat("bot-titlebar", 791, None)],
+        )];
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("titlebar").is_none(),
+        "bot Home single chat must hide the top tab bar"
+    );
+    assert!(cx.debug_bounds("session-tab-0").is_none());
+    assert!(cx.debug_bounds("new-tab").is_none());
+    assert!(cx.debug_bounds("chat-top-header").is_some());
 
     // 8. In-app Settings modal header must NOT trigger main-window titlebar double-click.
     view.update(cx, |s, cx| {

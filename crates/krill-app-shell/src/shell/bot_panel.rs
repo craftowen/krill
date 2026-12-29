@@ -11,7 +11,7 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
-use gpui_component::{Disableable as _, Icon, IconName, Sizable as _};
+use gpui_component::{Icon, IconName, Sizable as _};
 use krill_app_core::hosts::HostId;
 use krill_app_core::i18n::catalog::{bot_home as hm, bots as text};
 use krill_app_core::ui;
@@ -164,6 +164,12 @@ pub(super) struct BotPanel {
     pub pending_draft: Option<(HostId, BotId, String)>,
     /// One focus handle per tab, so arrow keys move focus along the tab list (DESK-8).
     pub tab_focus: Vec<gpui::FocusHandle>,
+    /// Read-only past chat archive currently open inside the Chats tab.
+    pub archived_chat_view: Option<(HostId, BotId, krill_proto::SessionId)>,
+    /// In-flight transcript fetch for an archived chat.
+    pub archived_chat_loading: Option<(HostId, krill_proto::SessionId)>,
+    /// Last load failure for an archived chat transcript.
+    pub archived_chat_error: Option<((HostId, krill_proto::SessionId), String)>,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -603,6 +609,9 @@ impl Shell {
             });
         if switched_bot && !switch_blocked {
             self.bot_ui.panel.older_chats_limit = 0;
+            self.bot_ui.panel.archived_chat_view = None;
+            self.bot_ui.panel.archived_chat_loading = None;
+            self.bot_ui.panel.archived_chat_error = None;
             // DESK-8 / S-16: another bot opens on its Home, never inside the last bot's settings,
             // but preserve current settings chrome while unsaved Soul edits block the switch.
             self.bot_ui.panel.settings = None;
@@ -1400,20 +1409,37 @@ impl Shell {
                 let open_this = this.clone();
                 let open_host = menu_host.clone();
                 let open_bot = menu_bot.clone();
-                let menu = menu.item(
-                    PopupMenuItem::new(hm::CHAT_OPEN.get())
-                        .icon(Icon::new(gpui_kit_assets::IconName::ArrowUpRight))
-                        .on_click(move |_, _, cx| {
-                            open_this
-                                .update(cx, |s, cx| {
-                                    s.open_bot_session_on(&open_host, &open_bot, session, cx);
-                                })
-                                .ok();
-                        }),
-                );
-                let menu = if bot_paused {
-                    menu
+                let menu = if home {
+                    menu.item(
+                        PopupMenuItem::new(hm::CHAT_OPEN.get())
+                            .icon(Icon::new(gpui_kit_assets::IconName::ArrowUpRight))
+                            .on_click(move |_, _, cx| {
+                                open_this
+                                    .update(cx, |s, cx| {
+                                        s.open_bot_session_on(&open_host, &open_bot, session, cx);
+                                    })
+                                    .ok();
+                            }),
+                    )
                 } else {
+                    menu.item(
+                        PopupMenuItem::new(krill_bots_ui::bots::i18n::ARCHIVE_OPEN_READ_ONLY.get())
+                            .icon(Icon::new(gpui_kit_assets::IconName::FileText))
+                            .on_click(move |_, _, cx| {
+                                open_this
+                                    .update(cx, |s, cx| {
+                                        s.open_bot_chat_archive(
+                                            &open_host,
+                                            open_bot.clone(),
+                                            session,
+                                            cx,
+                                        );
+                                    })
+                                    .ok();
+                            }),
+                    )
+                };
+                let menu = if home && !bot_paused {
                     menu.item(
                         PopupMenuItem::new(text::SB_RESTART_SESSION.get())
                             .icon(Icon::default().data(ui::icons::ROTATE_CCW_SVG))
@@ -1424,8 +1450,10 @@ impl Shell {
                                 }
                             })),
                     )
+                } else {
+                    menu
                 };
-                let menu = if live {
+                let menu = if home && live {
                     menu.item(
                         PopupMenuItem::new(text::CHAT_STOP_BTN.get())
                             .icon(IconName::CircleX)
@@ -1437,22 +1465,8 @@ impl Shell {
                 } else {
                     menu
                 };
-                let menu = if allow_rerun_or_takeover {
-                    menu.item(
-                        PopupMenuItem::new(text::CHAT_RUN_AGAIN_BTN.get())
-                            .icon(IconName::Redo)
-                            .on_click(action(|bot_id, session_id| {
-                                BotRpcRequest::SendBotRunAgain { bot_id, session_id }
-                            })),
-                    )
-                    .item(
-                        PopupMenuItem::new(text::CHAT_TAKEOVER_BTN.get())
-                            .icon(IconName::ArrowRight)
-                            .on_click(action(|bot_id, session_id| {
-                                BotRpcRequest::TakeOverWorkspace { bot_id, session_id }
-                            })),
-                    )
-                } else {
+                let menu = {
+                    let _ = allow_rerun_or_takeover;
                     menu
                 };
                 // Orca `#47339`: Rename, Regenerate title, and Delete chat for non-Home chats.
@@ -1660,7 +1674,11 @@ impl Shell {
             .when(active, |d| d.bg(p.sidebar_accent))
             .hover(|d| d.bg(p.sidebar_accent))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_bot_session_on(&open_host, &open_id, session, cx);
+                if home {
+                    this.open_bot_session_on(&open_host, &open_id, session, cx);
+                } else {
+                    this.open_bot_chat_archive(&open_host, open_id.clone(), session, cx);
+                }
             }))
             .context_menu(move |m, _, _| menu(m))
             .child(
@@ -1994,6 +2012,266 @@ impl Shell {
             }))
     }
 
+    /// Opens an archived non-Home bot chat inside the right panel's read-only viewer without
+    /// spawning tabs or new daemon sessions.
+    pub(super) fn open_bot_chat_archive(
+        &mut self,
+        host: &HostId,
+        bot_id: BotId,
+        session_id: krill_proto::SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (host.clone(), session_id);
+        self.bot_ui.panel.archived_chat_view = Some((host.clone(), bot_id, session_id));
+        self.bot_ui.panel.archived_chat_error = None;
+        let has_items = self
+            .chat
+            .logs
+            .get(&key)
+            .is_some_and(|log| !log.items.is_empty());
+        if has_items {
+            self.bot_ui.panel.archived_chat_loading = None;
+            cx.notify();
+            return;
+        }
+        let Some(call) = self.workflow_call_for_key(&key) else {
+            self.bot_ui.panel.archived_chat_loading = None;
+            cx.notify();
+            return;
+        };
+        if self.bot_ui.panel.archived_chat_loading.as_ref() == Some(&key) {
+            cx.notify();
+            return;
+        }
+        self.bot_ui.panel.archived_chat_loading = Some(key.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let fetched = cx
+                .background_executor()
+                .spawn(async move { super::chat::fetch_chat_tail(&call, session_id) })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.bot_ui.panel.archived_chat_loading.as_ref() == Some(&key) {
+                    this.bot_ui.panel.archived_chat_loading = None;
+                }
+                match fetched {
+                    Some(snapshot) => {
+                        this.bot_ui.panel.archived_chat_error = None;
+                        this.apply_chat_poll_for_host_with_state(
+                            key.1,
+                            key.0.clone(),
+                            snapshot,
+                            None,
+                            krill_proto::control::AgentState::Unknown,
+                            std::time::Instant::now(),
+                        );
+                    }
+                    None => {
+                        this.bot_ui.panel.archived_chat_error = Some((
+                            key.clone(),
+                            krill_bots_ui::bots::i18n::ARCHIVE_LOAD_FAILED
+                                .get()
+                                .to_owned(),
+                        ));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn render_bot_chat_archive_viewer(
+        &self,
+        bot: &SidebarBot,
+        session_id: krill_proto::SessionId,
+        p: &ui::Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let key = (bot.host.clone(), session_id);
+        let summary = bot.sessions.iter().find(|s| s.session_id == session_id);
+        let title: SharedString =
+            summary.map_or_else(|| text::BP_CHATS.get().into(), |s| chat_title(bot, s));
+        let loading = self.bot_ui.panel.archived_chat_loading.as_ref() == Some(&key);
+        let load_error = self
+            .bot_ui
+            .panel
+            .archived_chat_error
+            .as_ref()
+            .filter(|(k, _)| k == &key)
+            .map(|(_, msg)| msg.clone());
+        let items = self
+            .chat
+            .logs
+            .get(&key)
+            .map_or(&[][..], |l| l.items.as_slice());
+        let header = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .pb_2()
+            .border_b_1()
+            .border_color(p.sidebar_border)
+            .child(
+                Button::new("bot-chat-archive-back")
+                    .debug_selector(|| "bot-chat-archive-back".into())
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(gpui_kit_assets::IconName::ArrowLeft))
+                    .accessibility_label(krill_bots_ui::bots::i18n::ARCHIVE_BACK_BTN.get())
+                    .tooltip(krill_bots_ui::bots::i18n::ARCHIVE_BACK_BTN.get())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.bot_ui.panel.archived_chat_view = None;
+                        this.bot_ui.panel.archived_chat_loading = None;
+                        this.bot_ui.panel.archived_chat_error = None;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(ui::TEXT_SM)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.sidebar_foreground)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "bot-chat-archive-badge".into())
+                    .flex_none()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(ui::RADIUS_XS)
+                    .bg(p.muted)
+                    .text_size(ui::TEXT_2XS)
+                    .text_color(p.muted_foreground)
+                    .child(krill_bots_ui::bots::i18n::ARCHIVE_READ_ONLY_BADGE.get()),
+            );
+
+        let mut body = div()
+            .id("bot-chat-archive-body")
+            .debug_selector(|| "bot-chat-archive-body".into())
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .pt_2()
+            .flex()
+            .flex_col()
+            .gap_2();
+
+        if loading && items.is_empty() {
+            body = body.child(
+                div()
+                    .px_2()
+                    .py_2()
+                    .text_size(ui::TEXT_XS)
+                    .text_color(p.muted_foreground)
+                    .child(krill_bots_ui::bots::i18n::ARCHIVE_LOADING.get()),
+            );
+        } else if let Some(err) = load_error
+            && items.is_empty()
+        {
+            body = body.child(ui::error_banner(p, err));
+        } else if items.is_empty() {
+            body = body.child(
+                div()
+                    .px_2()
+                    .py_2()
+                    .text_size(ui::TEXT_XS)
+                    .text_color(p.muted_foreground)
+                    .child(krill_bots_ui::bots::i18n::ARCHIVE_NO_MESSAGES.get()),
+            );
+        } else {
+            for (idx, item) in items.iter().enumerate() {
+                if let Some(kind) = super::chat::work_run::divider_kind(item) {
+                    let label = super::chat::work_run::divider_label(item, kind);
+                    body = body.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "bot-chat-archive-divider-{idx}"
+                            )))
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .py_1()
+                            .child(div().flex_1().h_px().bg(p.border))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(ui::TEXT_2XS)
+                                    .text_color(p.muted_foreground)
+                                    .child(label),
+                            )
+                            .child(div().flex_1().h_px().bg(p.border)),
+                    );
+                    continue;
+                }
+                let text_body = item.text.trim();
+                if text_body.is_empty() {
+                    continue;
+                }
+                let (role_label, bg) = match item.kind {
+                    krill_proto::agent_history::ChatItemKind::User => (
+                        krill_bots_ui::bots::i18n::ARCHIVE_YOU_LABEL.get(),
+                        p.muted.opacity(0.65),
+                    ),
+                    krill_proto::agent_history::ChatItemKind::Assistant => {
+                        (bot.name.as_str(), ui::transparent())
+                    }
+                    _ => continue,
+                };
+                body = body.child(
+                    div()
+                        .id(SharedString::from(format!("bot-chat-archive-msg-{idx}")))
+                        .debug_selector(move || format!("bot-chat-archive-msg-{idx}"))
+                        .w_full()
+                        .min_w_0()
+                        .px_2()
+                        .py_1p5()
+                        .rounded(ui::RADIUS_SM)
+                        .bg(bg)
+                        .border_1()
+                        .border_color(p.border.opacity(0.6))
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_size(ui::TEXT_2XS)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.muted_foreground)
+                                .child(role_label.to_owned()),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(ui::TEXT_SM)
+                                .text_color(p.sidebar_foreground)
+                                .child(text_body.to_owned()),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .id("bot-chat-archive-viewer")
+            .debug_selector(|| "bot-chat-archive-viewer".into())
+            .size_full()
+            .px_2()
+            .pt(px(10.))
+            .pb_3()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(body)
+    }
+
     fn render_bot_chats(
         &self,
         bot: &SidebarBot,
@@ -2001,10 +2279,14 @@ impl Shell {
         p: &ui::Palette,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        if let Some((ref ah, ref ab, sid)) = self.bot_ui.panel.archived_chat_view
+            && *ah == bot.host
+            && *ab == bot.id
+        {
+            return self.render_bot_chat_archive_viewer(bot, sid, p, cx);
+        }
         let compact = width <= COMPACT_CHATS_WIDTH;
         let q = self.bot_ui.panel.chat_query.trim().to_lowercase();
-        let home_host = bot.host.clone();
-        let home_id = bot.id.clone();
         let search = self.bot_ui.panel.chat_search.as_ref().map(|(input, _)| {
             div().flex_1().min_w_0().child(
                 Input::new(input).small().cleanable(true).prefix(
@@ -2014,34 +2296,8 @@ impl Shell {
                 ),
             )
         });
-        let home_disabled = bot.paused
-            || self
-                .bot_ui
-                .opening
-                .contains(&(bot.host.clone(), bot.id.clone()));
-        let new_chat_btn = if compact {
-            Button::new("bot-chats-new")
-                .debug_selector(|| "bot-chats-new".into())
-                .outline()
-                .small()
-                .h(px(28.))
-                .icon(Icon::new(gpui_kit_assets::IconName::Plus))
-                .tooltip(text::BP_NEW_CHAT.get())
-                .accessibility_label(text::BP_NEW_CHAT.get())
-                .disabled(home_disabled)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.start_bot_side_chat_on(&home_host, home_id.clone(), None, cx);
-                }))
-        } else {
-            ui::secondary("bot-chats-new", text::BP_NEW_CHAT.get())
-                .debug_selector(|| "bot-chats-new".into())
-                .h(px(28.))
-                .icon(Icon::new(gpui_kit_assets::IconName::Plus))
-                .disabled(home_disabled)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.start_bot_side_chat_on(&home_host, home_id.clone(), None, cx);
-                }))
-        };
+        // Single-chat-per-bot: side-chat creation button removed; past side chats stay accessible
+        // as a read-only archive below.
         let toolbar = div()
             .flex_none()
             .flex()
@@ -2049,8 +2305,7 @@ impl Shell {
             .gap_1p5()
             .px_0p5()
             .pb_2()
-            .children(search)
-            .child(new_chat_btn);
+            .children(search);
         let now = super::bot_section::now_secs();
         let host = bot.host.clone();
         let orch = self.orch_snapshot_for(&host);
@@ -2090,6 +2345,10 @@ impl Shell {
         };
         let mut older_rendered = 0usize;
         let mut older_total = 0usize;
+        let mut archive_heading_drawn = false;
+        let has_archive_chats = visible_sessions
+            .iter()
+            .any(|s| !super::bot_section::is_bot_home_session_record(bot, s.session_id));
         if !q.is_empty() {
             let has_chat_match = visible_sessions
                 .iter()
@@ -2102,8 +2361,9 @@ impl Shell {
                         .text_size(ui::TEXT_2XS)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.muted_foreground)
-                        .child(hm::CHAT_CHATS_HEADING.get()),
+                        .child(krill_bots_ui::bots::i18n::ARCHIVE_CHATS_HEADING.get()),
                 );
+                archive_heading_drawn = true;
             }
         }
         for s in visible_sessions {
@@ -2205,6 +2465,37 @@ impl Shell {
                 older_rendered += 1;
             }
             shown += 1;
+            if !is_home && !archive_heading_drawn && has_archive_chats {
+                archive_heading_drawn = true;
+                list = list.child(
+                    div()
+                        .id("bot-chats-archive-heading")
+                        .debug_selector(|| "bot-chats-archive-heading".into())
+                        .px_2()
+                        .pt_2()
+                        .pb_1()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(ui::TEXT_2XS)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.muted_foreground)
+                                .child(krill_bots_ui::bots::i18n::ARCHIVE_CHATS_HEADING.get()),
+                        )
+                        .child(
+                            div()
+                                .px_1()
+                                .rounded(ui::RADIUS_XS)
+                                .bg(p.muted)
+                                .text_size(ui::TEXT_3XS)
+                                .text_color(p.muted_foreground)
+                                .child(krill_bots_ui::bots::i18n::ARCHIVE_READ_ONLY_BADGE.get()),
+                        ),
+                );
+            }
             let running = mine
                 .iter()
                 .filter(|(w, ..)| {
@@ -2407,7 +2698,7 @@ impl Shell {
                     .text_size(ui::TEXT_XS)
                     .text_color(p.muted_foreground)
                     .child(if q.is_empty() {
-                        text::BP_NO_CHATS.get()
+                        krill_bots_ui::bots::i18n::ARCHIVE_EMPTY.get()
                     } else {
                         text::BP_NO_CHAT_MATCH.get()
                     }),

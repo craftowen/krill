@@ -11145,6 +11145,74 @@ fn structured_bot_at_rest_skips_pty_attach_renders_dividers_and_hides_exited_ban
 }
 
 #[gpui::test]
+fn context_rollover_divider_renders_and_expands_summary_on_click(cx: &mut TestAppContext) {
+    let sid = SessionId(881);
+    let bot = structured_bot_for(
+        sid,
+        krill_proto::bots::BotEngineMode::Structured,
+        krill_proto::bots::BotSessionLifecycle::AtRest,
+        0,
+    );
+    let (shell, cx) = fixture(cx, "context-rollover-divider-ui", vec![]);
+    cx.simulate_resize(size(px(900.), px(720.)));
+    shell.update(cx, |s, cx| {
+        s.sidebar_collapsed = true;
+        s.panel_collapsed = true;
+        s.apply_sidebar_state(0, vec![bot], Vec::new(), cx);
+        let pane = s.layout.focused().unwrap();
+        s.layout.set_session(pane, sid);
+        s.layout.set_chat_view(pane, true);
+        s.apply_chat_poll(
+            sid,
+            snapshot(vec![
+                ChatItem {
+                    kind: ChatItemKind::User,
+                    text: "Earlier turn".into(),
+                    ..Default::default()
+                },
+                ChatItem {
+                    kind: ChatItemKind::Assistant,
+                    tool_name: work_run::DIVIDER_TOOL_CONTEXT_ROLLOVER.into(),
+                    title: String::new(),
+                    text: "Summarized 40 turns to keep responding smoothly.".into(),
+                    ..Default::default()
+                },
+                ChatItem {
+                    kind: ChatItemKind::Assistant,
+                    text: "Ready after rollover".into(),
+                    ..Default::default()
+                },
+            ]),
+        );
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let divider = cx
+        .debug_bounds("chat-context-rollover-divider")
+        .expect("context_rollover hairline divider must render");
+    assert!(
+        cx.debug_bounds("chat-context-rollover-summary").is_none(),
+        "rollover summary must start collapsed"
+    );
+    cx.simulate_click(divider.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-context-rollover-summary").is_some(),
+        "clicking rollover divider must expand summary/reason text"
+    );
+    let divider = cx
+        .debug_bounds("chat-context-rollover-divider")
+        .expect("context_rollover hairline divider must remain rendered when expanded");
+    cx.simulate_click(divider.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-context-rollover-summary").is_none(),
+        "clicking rollover divider again must collapse summary text"
+    );
+}
+
+#[gpui::test]
 fn structured_bot_takeover_on_chat_to_term_handles_busy_force_and_keeps_same_session_id(
     cx: &mut TestAppContext,
 ) {

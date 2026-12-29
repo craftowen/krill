@@ -2,14 +2,14 @@
 
 use crate::i18n::Language;
 
-#[derive(Clone, Copy)]
-pub(super) struct BotCopy {
+#[derive(Clone, Copy, Debug)]
+pub struct BotCopy {
     ko: &'static str,
     en: &'static str,
 }
 
 impl BotCopy {
-    pub(super) fn get(self) -> &'static str {
+    pub fn get(self) -> &'static str {
         if crate::i18n::language() == Language::Ko {
             self.ko
         } else {
@@ -61,4 +61,84 @@ pub(super) const RUNTIME_SWITCH_STAGED_NOTICE: BotCopy = BotCopy {
 pub(super) const RUNTIME_SESSION_RESET_NOTICE: BotCopy = BotCopy {
     ko: "연결된 프로젝트가 변경되어 활성 봇 세션이 초기화되었습니다. 다음 메시지부터 새 설정으로 시작합니다.",
     en: "Linked project changed; the active bot session was reset and will start with the new settings on the next message.",
+};
+
+pub const ARCHIVE_CHATS_HEADING: BotCopy = BotCopy {
+    ko: "지난 채팅 아카이브",
+    en: "Past chat archive",
+};
+
+pub const ARCHIVE_READ_ONLY_BADGE: BotCopy = BotCopy {
+    ko: "읽기 전용",
+    en: "Read-only",
+};
+
+pub const ARCHIVE_BACK_BTN: BotCopy = BotCopy {
+    ko: "목록으로",
+    en: "Back",
+};
+
+pub const ARCHIVE_EMPTY: BotCopy = BotCopy {
+    ko: "아카이브된 지난 채팅이 없습니다",
+    en: "No archived past chats",
+};
+
+pub const ARCHIVE_LOADING: BotCopy = BotCopy {
+    ko: "대화 기록을 불러오는 중…",
+    en: "Loading transcript…",
+};
+
+pub const ARCHIVE_NO_MESSAGES: BotCopy = BotCopy {
+    ko: "표시할 대화 내용이 없습니다",
+    en: "No messages to display",
+};
+
+pub const ARCHIVE_LOAD_FAILED: BotCopy = BotCopy {
+    ko: "대화 기록을 불러오지 못했습니다",
+    en: "Could not load transcript",
+};
+
+pub const ARCHIVE_OPEN_READ_ONLY: BotCopy = BotCopy {
+    ko: "읽기 전용 아카이브 열기",
+    en: "Open read-only archive",
+};
+
+pub const ARCHIVE_YOU_LABEL: BotCopy = BotCopy {
+    ko: "나",
+    en: "You",
+};
+
+pub const DIVIDER_CONTEXT_ROLLOVER: BotCopy = BotCopy {
+    ko: "대화를 이어가기 위해 컨텍스트를 정리했습니다",
+    en: "Context rolled over to continue",
+};
+
+pub const DIVIDER_ROLLOVER_SHOW_DETAILS: BotCopy = BotCopy {
+    ko: "요약 보기",
+    en: "Show summary",
+};
+
+pub const DIVIDER_ROLLOVER_HIDE_DETAILS: BotCopy = BotCopy {
+    ko: "요약 접기",
+    en: "Hide summary",
+};
+
+pub const BOT_HEADER_AT_REST: BotCopy = BotCopy {
+    ko: "대기 중",
+    en: "Ready",
+};
+
+pub const BOT_HEADER_WORKING: BotCopy = BotCopy {
+    ko: "응답 중",
+    en: "Replying",
+};
+
+pub const BOT_HEADER_WAITING: BotCopy = BotCopy {
+    ko: "확인 필요",
+    en: "Needs you",
+};
+
+pub const BOT_HEADER_PAUSED: BotCopy = BotCopy {
+    ko: "일시정지",
+    en: "Paused",
 };

@@ -714,6 +714,13 @@ impl Shell {
                 label.clone(),
                 cx,
             ),
+            work_run::DisplayRow::ContextRollover {
+                abs_idx,
+                label,
+                summary,
+            } => {
+                self.render_rollover_divider_row(pane, &key, *abs_idx, label, summary.as_ref(), cx)
+            }
             work_run::DisplayRow::UnreadDivider { first_abs_idx } => Self::render_divider_row(
                 SharedString::from(format!(
                     "chat-unread-divider-{}-{first_abs_idx}",
@@ -4149,6 +4156,7 @@ impl Shell {
         &self,
         pane: super::super::PaneId,
         key: &ChatKey,
+        agent_state: krill_proto::control::AgentState,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if self
@@ -4164,53 +4172,165 @@ impl Shell {
             .filter(|bot| super::super::bot_section::is_bot_home_session_record(bot, key.1))?;
         let palette = ui::palette(cx);
         let label = ctext::HOME_BANNER_LABEL.format(&[("name", bot.name.as_str())]);
-        Some(
-            div()
-                .id(SharedString::from(format!(
-                    "chat-bot-home-banner-{}",
-                    pane.get()
-                )))
-                .debug_selector(|| "chat-bot-home-banner".into())
-                .role(gpui::Role::Button)
-                .aria_label(label)
-                .tab_index(0)
-                .cursor_pointer()
-                .flex_none()
-                .h_8()
-                .max_w(gpui::px(240.))
-                .pl_1()
-                .pr_3()
-                .rounded_full()
-                .border_1()
-                .border_color(palette.foreground.opacity(0.06))
-                .bg(palette.notice_surface())
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_size(ui::TEXT_LG)
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(palette.foreground)
-                .child(self.bot_avatar(bot, 24., gpui::px(12.), palette))
-                .child(
-                    div()
-                        .min_w_0()
-                        .max_w(gpui::px(180.))
-                        .truncate()
-                        .child(bot.name.clone()),
+        let log = self.chat.logs.get(key);
+        let context_usage = log.and_then(|l| l.context_usage.as_ref());
+        let fallback_pct = log.and_then(|l| l.meta.context_percent);
+        let context_badge =
+            super::composer::format_context_badge_label(context_usage, fallback_pct);
+        let wide_enough = self
+            .chat
+            .pane_widths
+            .get(&pane)
+            .is_none_or(|w| *w > gpui::px(460.));
+        let live_state = self.chat.bot_chat_states.get(key);
+        let is_waiting = live_state.is_some_and(|st| st.pending_prompt.is_some())
+            || matches!(
+                agent_state,
+                krill_proto::control::AgentState::Waiting
+                    | krill_proto::control::AgentState::Blocked
+            );
+        let is_working = !is_waiting
+            && (live_state.is_some_and(|st| st.working)
+                || agent_state == krill_proto::control::AgentState::Working);
+        let (status_label, status_color) = if bot.paused {
+            (
+                krill_bots_ui::bots::i18n::BOT_HEADER_PAUSED.get(),
+                palette.muted_foreground,
+            )
+        } else if is_waiting {
+            (
+                krill_bots_ui::bots::i18n::BOT_HEADER_WAITING.get(),
+                palette.agent_question,
+            )
+        } else if is_working {
+            (
+                krill_bots_ui::bots::i18n::BOT_HEADER_WORKING.get(),
+                palette.warning,
+            )
+        } else {
+            (
+                krill_bots_ui::bots::i18n::BOT_HEADER_AT_REST.get(),
+                palette.muted_foreground,
+            )
+        };
+        let status_dot = if is_working && !bot.paused {
+            Some(
+                ui::status::status_glyph(
+                    krill_proto::control::AgentState::Working,
+                    false,
+                    ui::status::Size::Sm,
+                    cx,
                 )
-                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    // Focus this pane first so its bot panel opens even in split view.
-                    this.change(false, cx, |l| l.focus(pane));
-                    if this.panel_collapsed {
-                        this.toggle_panel(cx);
-                    }
-                    this.bot_ui.panel.tab = super::super::bot_panel::BotPanelTab::Home;
-                    this.bot_ui.panel.settings = None;
-                    cx.notify();
-                }))
                 .into_any_element(),
-        )
+            )
+        } else if is_waiting && !bot.paused {
+            Some(
+                div()
+                    .flex_none()
+                    .size(gpui::px(6.))
+                    .rounded_full()
+                    .bg(palette.agent_question)
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+        let banner_btn = div()
+            .id(SharedString::from(format!(
+                "chat-bot-home-banner-{}",
+                pane.get()
+            )))
+            .debug_selector(|| "chat-bot-home-banner".into())
+            .role(gpui::Role::Button)
+            .aria_label(label)
+            .tab_index(0)
+            .cursor_pointer()
+            .flex_none()
+            .h_8()
+            .max_w(gpui::px(240.))
+            .pl_1()
+            .pr_3()
+            .rounded_full()
+            .border_1()
+            .border_color(palette.foreground.opacity(0.06))
+            .bg(palette.notice_surface())
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_size(ui::TEXT_LG)
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(palette.foreground)
+            .child(self.bot_avatar(bot, 24., gpui::px(12.), palette))
+            .child(
+                div()
+                    .min_w_0()
+                    .max_w(gpui::px(180.))
+                    .truncate()
+                    .child(bot.name.clone()),
+            )
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                // Focus this pane first so its bot panel opens even in split view.
+                this.change(false, cx, |l| l.focus(pane));
+                if this.panel_collapsed {
+                    this.toggle_panel(cx);
+                }
+                this.bot_ui.panel.tab = super::super::bot_panel::BotPanelTab::Home;
+                this.bot_ui.panel.settings = None;
+                cx.notify();
+            }));
+        let mut row = div()
+            .flex_none()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(banner_btn);
+        if wide_enough {
+            row = row.child(
+                div()
+                    .debug_selector(|| "bot-header-status".into())
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_size(ui::TEXT_XS)
+                    .text_color(status_color)
+                    .children(status_dot)
+                    .child(status_label),
+            );
+            if let Some((pct, badge_text, tip_text)) = context_badge {
+                let ctx_color = if pct >= 90 {
+                    palette.destructive
+                } else if pct >= 75 {
+                    palette.warning
+                } else {
+                    palette.muted_foreground
+                };
+                let tip: SharedString = tip_text.into();
+                row = row.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "bot-header-context-{}",
+                            pane.get()
+                        )))
+                        .debug_selector(|| "bot-header-context".into())
+                        .flex_none()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(ui::RADIUS_XS)
+                        .bg(palette.muted.opacity(0.6))
+                        .font_family(ui::FONT_MONO)
+                        .text_size(ui::TEXT_2XS)
+                        .text_color(ctx_color)
+                        .tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                        })
+                        .child(badge_text),
+                );
+            }
+        }
+        Some(row.into_any_element())
     }
 
     /// Orca's `NativeChatAutomationRunRow` for a turn a schedule started: "🕒 Scheduled · name",
@@ -6660,7 +6780,7 @@ impl Shell {
             self.render_auth_required_banner(pane, &key, agent_state, has_active_permission, cx);
         let worker_auto_close_banner = self.render_worker_auto_close_banner(pane, &key, cx);
         let resume_toast = self.render_resume_toast(pane, &key, cx);
-        let home_banner = self.render_bot_home_banner(pane, &key, cx);
+        let home_banner = self.render_bot_home_banner(pane, &key, agent_state, cx);
 
         // Orca #47157: floating `Add to chat` pill when text is selected in chat replies.
         let selection_quote_btn = if self.layout.focused() == Some(pane)
@@ -7031,6 +7151,44 @@ impl Shell {
             .inset_0()
         };
 
+        let is_single_bot_chat = self.is_single_bot_chat_focused() && self.is_bot_home_pane(pane);
+        let top_header_left_pad = if is_single_bot_chat && self.sidebar_collapsed {
+            Some(super::super::traffic_light_pad(window))
+        } else {
+            None
+        };
+        let header_sidebar_toggle = (is_single_bot_chat && self.sidebar_collapsed).then(|| {
+            ui::button_with_tooltip(
+                Button::new("toggle-sidebar")
+                    .icon(IconName::PanelLeft)
+                    .ghost()
+                    .xsmall()
+                    .toggled(false)
+                    .debug_selector(|| "toggle-sidebar".into())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_sidebar(cx);
+                    })),
+                "toggle-sidebar",
+                krill_app_core::i18n::catalog::shell::TOGGLE_SIDEBAR.get(),
+            )
+        });
+        let header_panel_toggle = is_single_bot_chat.then(|| {
+            ui::button_with_tooltip(
+                Button::new("toggle-panel")
+                    .icon(IconName::PanelRight)
+                    .ghost()
+                    .xsmall()
+                    .toggled(!self.panel_collapsed)
+                    .debug_selector(|| "toggle-panel".into())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_panel(cx);
+                    })),
+                "toggle-panel",
+                krill_app_core::i18n::catalog::shell::TOGGLE_PANEL.get(),
+            )
+        });
         let inner = div()
             .id(SharedString::from(format!(
                 "desktop-chat-overlay-surface-{}",
@@ -7111,7 +7269,13 @@ impl Shell {
                     .flex_none()
                     .w_full()
                     .h_10()
-                    .px_3()
+                    .when_some(top_header_left_pad, |d, pad| d.pl(pad).pr_3())
+                    .when(top_header_left_pad.is_none(), gpui::Styled::px_3)
+                    .when(is_single_bot_chat, |d| {
+                        d.border_b_1()
+                            .border_color(border)
+                            .window_control_area(gpui::WindowControlArea::Drag)
+                    })
                     .flex()
                     .items_center()
                     .justify_between()
@@ -7123,6 +7287,8 @@ impl Shell {
                             .flex()
                             .items_center()
                             .gap_1()
+                            .block_mouse_except_scroll()
+                            .children(header_sidebar_toggle)
                             .child(mode)
                             .children(outline),
                     )
@@ -7134,7 +7300,10 @@ impl Shell {
                             .flex()
                             .items_center()
                             .justify_end()
-                            .child(top_controls),
+                            .gap_0p5()
+                            .block_mouse_except_scroll()
+                            .child(top_controls)
+                            .children(header_panel_toggle),
                     ),
             )
             .child(feed)
@@ -8108,6 +8277,120 @@ impl Shell {
                     )
                     .child(div().flex_1().h_px().bg(palette.border)),
             )
+            .into_any_element()
+    }
+
+    /// Automatic context rollover divider (`krill:divider:context_rollover`):
+    /// thin 1px rules on both sides with a concise single-line label; when a rollover summary or
+    /// reason is attached, clicking toggles a quiet collapsible note underneath.
+    fn render_rollover_divider_row(
+        &self,
+        pane: super::super::PaneId,
+        key: &ChatKey,
+        abs_idx: usize,
+        label: &SharedString,
+        summary: Option<&SharedString>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = ui::palette(cx);
+        let Some(summary_text) = summary.cloned() else {
+            return Self::render_divider_row(
+                SharedString::from(format!("chat-context-rollover-{}-{abs_idx}", pane.get())),
+                "chat-context-rollover-divider",
+                label.clone(),
+                cx,
+            );
+        };
+        let open = self
+            .chat
+            .logs
+            .get(key)
+            .is_some_and(|log| log.is_user_message_expanded(abs_idx));
+        let toggle_key = key.clone();
+        let toggle_tip: SharedString = if open {
+            krill_bots_ui::bots::i18n::DIVIDER_ROLLOVER_HIDE_DETAILS.get()
+        } else {
+            krill_bots_ui::bots::i18n::DIVIDER_ROLLOVER_SHOW_DETAILS.get()
+        }
+        .into();
+        let header = div()
+            .id(SharedString::from(format!(
+                "chat-context-rollover-{}-{abs_idx}",
+                pane.get()
+            )))
+            .debug_selector(|| "chat-context-rollover-divider".into())
+            .role(gpui::Role::Button)
+            .aria_label(label.clone())
+            .aria_expanded(open)
+            .tab_index(0)
+            .cursor_pointer()
+            .w_full()
+            .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
+            .flex()
+            .items_center()
+            .gap_3()
+            .tooltip(move |window, cx| {
+                gpui_component::tooltip::Tooltip::new(toggle_tip.clone()).build(window, cx)
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let log = this.chat.logs.entry(toggle_key.clone()).or_default();
+                if !log.expanded_user_messages.remove(&abs_idx) {
+                    log.expanded_user_messages.insert(abs_idx);
+                }
+                log.bump_layout_revision();
+                cx.notify();
+            }))
+            .child(div().flex_1().h_px().bg(palette.border))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_size(ui::TEXT_SM)
+                    .text_color(palette.muted_foreground)
+                    .child(label.clone())
+                    .child(
+                        gpui_component::Icon::new(if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .with_size(ui::ICON_XS)
+                        .text_color(palette.muted_foreground),
+                    ),
+            )
+            .child(div().flex_1().h_px().bg(palette.border));
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .py_2()
+            .gap_1()
+            .child(header)
+            .when(open, |d| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "chat-context-rollover-summary-{}-{abs_idx}",
+                            pane.get()
+                        )))
+                        .debug_selector(|| "chat-context-rollover-summary".into())
+                        .w_full()
+                        .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
+                        .px_3()
+                        .py_1p5()
+                        .rounded(ui::RADIUS_SM)
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.muted.opacity(0.4))
+                        .text_size(ui::TEXT_XS)
+                        .text_color(palette.muted_foreground)
+                        .child(summary_text),
+                )
+            })
             .into_any_element()
     }
 

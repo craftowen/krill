@@ -65,7 +65,7 @@ mod turn_diff;
 #[cfg(test)]
 mod ui_tests;
 mod view;
-mod work_run;
+pub(super) mod work_run;
 mod worker_dock;
 use actions::{RequestIdentity, Submission};
 #[cfg(test)]
@@ -846,6 +846,7 @@ enum RowAnchorKind {
     UnreadDivider,
     ContextCleared,
     HarnessSwitch,
+    ContextRollover,
     BotCard,
     Notice,
     ItemNote,
@@ -860,6 +861,7 @@ fn row_anchor_kind(row: &work_run::DisplayRow) -> RowAnchorKind {
         work_run::DisplayRow::UnreadDivider { .. } => RowAnchorKind::UnreadDivider,
         work_run::DisplayRow::ContextCleared { .. } => RowAnchorKind::ContextCleared,
         work_run::DisplayRow::HarnessSwitch { .. } => RowAnchorKind::HarnessSwitch,
+        work_run::DisplayRow::ContextRollover { .. } => RowAnchorKind::ContextRollover,
         work_run::DisplayRow::BotCard { .. } => RowAnchorKind::BotCard,
         work_run::DisplayRow::Notice { .. } => RowAnchorKind::Notice,
         work_run::DisplayRow::ItemNote { .. } => RowAnchorKind::ItemNote,
@@ -899,6 +901,10 @@ fn row_content_fingerprint(row: &work_run::DisplayRow) -> u64 {
         | work_run::DisplayRow::ContextCleared { .. } => {}
         work_run::DisplayRow::HarnessSwitch { label, .. } => {
             label.hash(&mut hasher);
+        }
+        work_run::DisplayRow::ContextRollover { label, summary, .. } => {
+            label.hash(&mut hasher);
+            summary.hash(&mut hasher);
         }
         work_run::DisplayRow::BotCard { card, .. } => {
             card.search_text().hash(&mut hasher);
@@ -991,6 +997,18 @@ fn rows_same_layout(a: &work_run::DisplayRow, b: &work_run::DisplayRow) -> bool 
                 label: b_label,
             },
         ) => a_idx == b_idx && a_label == b_label,
+        (
+            work_run::DisplayRow::ContextRollover {
+                abs_idx: a_idx,
+                label: a_label,
+                summary: a_summary,
+            },
+            work_run::DisplayRow::ContextRollover {
+                abs_idx: b_idx,
+                label: b_label,
+                summary: b_summary,
+            },
+        ) => a_idx == b_idx && a_label == b_label && a_summary == b_summary,
         (
             work_run::DisplayRow::BotCard {
                 abs_idx: a_idx,
@@ -4878,8 +4896,15 @@ impl Shell {
                     .is_some_and(|store| store.dispatches.iter().any(|d| &d.id == id))
             }
         };
+        let archived_key = self
+            .bot_ui
+            .panel
+            .archived_chat_view
+            .as_ref()
+            .map(|(h, _, sid)| (h.clone(), *sid));
         let chat = &mut self.chat;
         let keep = |key: &ChatKey| shown.contains(key);
+        let keep_log = |key: &ChatKey| shown.contains(key) || archived_key.as_ref() == Some(key);
         chat.pane_widths.retain(|pane, _| live_panes.contains(pane));
         chat.auth_prompt_screen_cache
             .borrow_mut()
@@ -4912,7 +4937,7 @@ impl Shell {
         chat.poll_generations.retain(|key, _| keep(key));
         chat.cleared_cutoffs.retain(|key, _| keep(key));
         chat.cached_bots.retain(|key, _| keep(key));
-        chat.logs.retain(|key, _| keep(key));
+        chat.logs.retain(|key, _| keep_log(key));
         chat.inputs.retain(|key, _| keep(key));
         chat.quick_menu.retain(keep);
         chat.composer_popover.retain(|key, _| keep(key));
@@ -13647,6 +13672,7 @@ fn display_row_matches_query(row: &work_run::DisplayRow, query_lower: &str) -> b
         work_run::DisplayRow::UnreadDivider { .. }
         | work_run::DisplayRow::ContextCleared { .. }
         | work_run::DisplayRow::HarnessSwitch { .. }
+        | work_run::DisplayRow::ContextRollover { .. }
         | work_run::DisplayRow::TurnBar { .. } => false,
         work_run::DisplayRow::BotCard { card, .. } => {
             card.search_text().to_lowercase().contains(query_lower)

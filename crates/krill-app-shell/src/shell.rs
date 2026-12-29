@@ -11902,14 +11902,16 @@ impl Render for Shell {
                             .flex()
                             .flex_col()
                             .bg(shell_bg)
-                            .child(
-                                self.tab_bar_view.clone().cached(
-                                    gpui::StyleRefinement::default()
-                                        .w_full()
-                                        .h(krill_app_core::ui::TITLEBAR_HEIGHT)
-                                        .flex_none(),
-                                ),
-                            )
+                            .when(!self.is_single_bot_chat_focused(), |d| {
+                                d.child(
+                                    self.tab_bar_view.clone().cached(
+                                        gpui::StyleRefinement::default()
+                                            .w_full()
+                                            .h(krill_app_core::ui::TITLEBAR_HEIGHT)
+                                            .flex_none(),
+                                    ),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex_1()
