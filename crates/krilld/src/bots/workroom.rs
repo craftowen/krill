@@ -766,7 +766,9 @@ pub(crate) fn followup_item(
     }
     let existing = load_item_by_id(&manager.items, item_id)?;
     let state_dir = registry.state_dir();
-    let orch = load_orch_cached(state_dir.as_deref());
+    let orch = state_dir
+        .as_deref()
+        .map(|dir| OrchestrationStore::load(dir).unwrap_or_default());
     let linked_ids = extract_dispatch_ids(&existing);
     let latest_disp_id = linked_ids.last().cloned();
 
@@ -1025,7 +1027,7 @@ pub(crate) fn stop_item_worker(
             reason: Some("daemon state directory unavailable".to_owned()),
         });
     };
-    let orch = OrchestrationStore::load_cached(&state_dir);
+    let orch = OrchestrationStore::load(&state_dir).unwrap_or_default();
     let Some(selected) = find_dispatch(&orch.dispatches, &linked_disp_id).cloned() else {
         return Ok(BotItemWorkerStopped {
             item,
