@@ -1990,6 +1990,8 @@ impl Shell {
                         });
                         this.sync_focused_session(cx);
                         this.sync_sidebar_tab_state(cx);
+                        this.deduplicate_bot_home_panes(cx);
+                        this.close_persisted_secondary_bot_chat_panes(cx);
                         if this.layout.focused().is_some() {
                             this.active_workspace =
                                 this.explicit_tab_workspace(this.layout.active(), cx);
@@ -8356,6 +8358,9 @@ impl Shell {
         }
         let mut released_any = false;
         if !self.restored_chat_panes_awaiting_bot_probe.is_empty() {
+            self.close_persisted_secondary_bot_chat_panes(cx);
+        }
+        if !self.restored_chat_panes_awaiting_bot_probe.is_empty() {
             let before = self.restored_chat_panes_awaiting_bot_probe.len();
             let loaded = self.bot_ui.loaded;
             let layout = &self.layout;
@@ -11913,14 +11918,16 @@ impl Render for Shell {
                             .flex()
                             .flex_col()
                             .bg(shell_bg)
-                            .child(
-                                self.tab_bar_view.clone().cached(
-                                    gpui::StyleRefinement::default()
-                                        .w_full()
-                                        .h(krill_app_core::ui::TITLEBAR_HEIGHT)
-                                        .flex_none(),
-                                ),
-                            )
+                            .when(!self.is_single_bot_chat_focused(), |d| {
+                                d.child(
+                                    self.tab_bar_view.clone().cached(
+                                        gpui::StyleRefinement::default()
+                                            .w_full()
+                                            .h(krill_app_core::ui::TITLEBAR_HEIGHT)
+                                            .flex_none(),
+                                    ),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex_1()

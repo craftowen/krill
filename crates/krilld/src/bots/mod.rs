@@ -26,6 +26,7 @@ pub mod sync;
 pub mod title_gen;
 pub mod tool_relay;
 pub mod trackers;
+pub mod workroom;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -93,6 +94,8 @@ pub struct BotsManager {
     memory_tidy_tracker: MemoryTidyTracker,
     look_around_tracker: LookAroundTracker,
     active_cron_sessions: Mutex<HashMap<(BotId, String), SessionId>>,
+    workroom_seen_requests: Mutex<HashSet<String>>,
+    workroom_event_cursors: Mutex<HashMap<BotId, u64>>,
     last_persisted_context_usage:
         Mutex<HashMap<SessionId, krill_proto::agent_history::ContextUsageSnapshot>>,
     in_flight_composio: Mutex<HashSet<BotId>>,
@@ -194,6 +197,8 @@ impl BotsManager {
             memory_tidy_tracker: MemoryTidyTracker::default(),
             look_around_tracker: LookAroundTracker::default(),
             active_cron_sessions: Mutex::new(HashMap::new()),
+            workroom_seen_requests: Mutex::new(HashSet::new()),
+            workroom_event_cursors: Mutex::new(HashMap::new()),
             last_persisted_context_usage: Mutex::new(HashMap::new()),
             in_flight_composio: Mutex::new(HashSet::new()),
             in_flight_tidies: Mutex::new(HashSet::new()),
@@ -538,6 +543,32 @@ impl BotsManager {
             return Some(rec.cwd);
         }
         self.runtime.session_cwd(session_id)
+    }
+
+    /// Returns `true` when `bot`'s Home session is managed by the structured engine or at rest
+    /// (no live PTY coordinator target).
+    pub(crate) fn is_structured_or_at_rest_home(
+        &self,
+        registry: &Registry,
+        bot: &BotConfig,
+    ) -> bool {
+        if let Some(sid) = self.runtime.active_or_at_rest_home_session_for_bot_since(
+            registry,
+            &bot.id,
+            bot.created_at_ms,
+        ) {
+            return self
+                .journal
+                .get_session(sid)
+                .ok()
+                .flatten()
+                .is_some_and(|rec| {
+                    rec.lifecycle != BotSessionLifecycle::Closed
+                        && (rec.engine_mode == BotEngineMode::Structured
+                            || rec.lifecycle == BotSessionLifecycle::AtRest)
+                });
+        }
+        sync::engine_mode_for_provider(&bot.agent_id) == BotEngineMode::Structured
     }
 
     /// Returns `true` when `session_id` has a non-closed journal row in `Structured` or `AtRest` state.
@@ -1181,6 +1212,37 @@ impl BotsManager {
         steer: bool,
         link_id: Option<String>,
         mail_hop: u32,
+        on_bound: Option<&mut dyn FnMut(SessionId, u64)>,
+        on_rollback: Option<&mut dyn FnMut(SessionId, u64)>,
+    ) -> Result<(u32, u64), runtime::BotStartError> {
+        self.deliver_prompt_structured_with_context_and_hooks(
+            registry,
+            bot,
+            session_id,
+            prompt,
+            None,
+            steer,
+            link_id,
+            mail_hop,
+            on_bound,
+            on_rollback,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "structured prompt dispatch with model-only context and turn_seq hooks"
+    )]
+    fn deliver_prompt_structured_with_context_and_hooks(
+        &self,
+        registry: &Registry,
+        bot: &BotConfig,
+        session_id: SessionId,
+        prompt: &str,
+        model_context_prefix: Option<&str>,
+        steer: bool,
+        link_id: Option<String>,
+        mail_hop: u32,
         mut on_bound: Option<&mut dyn FnMut(SessionId, u64)>,
         mut on_rollback: Option<&mut dyn FnMut(SessionId, u64)>,
     ) -> Result<(u32, u64), runtime::BotStartError> {
@@ -1247,7 +1309,7 @@ impl BotsManager {
         // Build bounded 128 KiB / 36K prioritized handoff BEFORE appending the new user item
         // (and ONLY for non-command user prompts when `context_required == true`).
         let mut attached_handoff = false;
-        let wire_prompt = if !trimmed.starts_with('/')
+        let mut wire_prompt = if !trimmed.starts_with('/')
             && let Some(ref handoff) = fresh_session.provider_handoff
             && handoff.context_required
         {
@@ -1281,6 +1343,31 @@ impl BotsManager {
         } else {
             trimmed.to_owned()
         };
+
+        // Must-Fix #3: Sync recent item events into the bot Home coordinator's model prompt only
+        // (never polluting the user bubble in `bot-chats.db`), advancing the cursor only after
+        // dispatch succeeds.
+        let mut pending_sync_cursor: Option<u64> = None;
+        if !trimmed.starts_with('/')
+            && self.runtime.session_kind(session_id) == Some(BotSessionKind::Home)
+        {
+            let last_cursor = lock(&self.workroom_event_cursors)
+                .get(&bot.id)
+                .copied()
+                .unwrap_or(0);
+            if let Some((sync_block, next_cursor)) =
+                workroom::build_home_item_events_sync_block(&self.items, &bot.id, last_cursor)
+            {
+                wire_prompt = format!("{sync_block}\n\n{wire_prompt}");
+                pending_sync_cursor = Some(next_cursor);
+            }
+        }
+        // Must-Fix #5: Prepend fenced reply context strictly to the model prompt only.
+        if !trimmed.starts_with('/')
+            && let Some(ctx_prefix) = model_context_prefix.filter(|s| !s.trim().is_empty())
+        {
+            wire_prompt = format!("{ctx_prefix}\n\n{wire_prompt}");
+        }
 
         let submission_id = self.next_submission_id(session_id, fresh_session.runtime_fence, ts);
         // 1. Commit submission BEFORE stdin write (crash-safe ledger).
@@ -1354,6 +1441,9 @@ impl BotsManager {
                         .clear_handoff_required(session_id, now_ms())
                         .ok();
                 }
+                if let Some(next_cursor) = pending_sync_cursor {
+                    lock(&self.workroom_event_cursors).insert(bot.id.clone(), next_cursor);
+                }
                 self.runtime
                     .maybe_title_chat_from_prompt(&self.store, session_id, trimmed, false);
                 Ok((driver.pid(), turn_seq))
@@ -1374,6 +1464,10 @@ impl BotsManager {
                                 self.journal
                                     .clear_handoff_required(session_id, now_ms())
                                     .ok();
+                            }
+                            if let Some(next_cursor) = pending_sync_cursor {
+                                lock(&self.workroom_event_cursors)
+                                    .insert(bot.id.clone(), next_cursor);
                             }
                             self.runtime.maybe_title_chat_from_prompt(
                                 &self.store,
@@ -2921,6 +3015,25 @@ impl BotsManager {
         self.runtime.bot_for_session(session_id)
     }
 
+    /// Builds a fenced model-only reply context header from an explicit `BotItem` ID and
+    /// optional excerpt (`Action::Prompt`). Returns `None` when no valid item matches.
+    #[must_use]
+    pub(crate) fn build_model_reply_context(
+        &self,
+        registry: &Registry,
+        bot_id: &BotId,
+        reply_to_item_id: Option<&str>,
+        reply_to_excerpt: Option<&str>,
+    ) -> Option<String> {
+        workroom::build_model_reply_context_header(
+            &self.items,
+            registry.state_dir().as_deref(),
+            bot_id,
+            reply_to_item_id,
+            reply_to_excerpt,
+        )
+    }
+
     /// Returns `true` if `session_id` is currently bound to a bot runtime session.
     pub(crate) fn is_bot_session(&self, session_id: SessionId) -> bool {
         self.runtime.is_bot_session(session_id)
@@ -2970,16 +3083,25 @@ impl BotsManager {
             .map(|resumed| resumed.map(|(sid, _pid)| sid))
     }
 
-    pub(crate) fn deliver_or_resume_owner_prompt_with_steer_in(
+    /// Same as [`Self::deliver_or_resume_owner_prompt_in`], attaching an optional
+    /// fenced `model_context_prefix` only to the model prompt (never to the `bot-chats.db`
+    /// user bubble).
+    pub(crate) fn deliver_or_resume_owner_prompt_with_context_in(
         &self,
         registry: &Registry,
         bot_id: &BotId,
         session_id: SessionId,
         prompt: &str,
+        model_context_prefix: Option<&str>,
         steer: bool,
     ) -> Result<Option<SessionId>, runtime::BotStartError> {
-        self.deliver_or_resume_owner_prompt_with_pid_and_steer_in(
-            registry, bot_id, session_id, prompt, steer,
+        self.deliver_or_resume_owner_prompt_with_pid_and_context_in(
+            registry,
+            bot_id,
+            session_id,
+            prompt,
+            model_context_prefix,
+            steer,
         )
         .map(|resumed| resumed.map(|(sid, _pid)| sid))
     }
@@ -2993,17 +3115,18 @@ impl BotsManager {
         session_id: SessionId,
         prompt: &str,
     ) -> Result<Option<(SessionId, u32)>, runtime::BotStartError> {
-        self.deliver_or_resume_owner_prompt_with_pid_and_steer_in(
-            registry, bot_id, session_id, prompt, false,
+        self.deliver_or_resume_owner_prompt_with_pid_and_context_in(
+            registry, bot_id, session_id, prompt, None, false,
         )
     }
 
-    fn deliver_or_resume_owner_prompt_with_pid_and_steer_in(
+    fn deliver_or_resume_owner_prompt_with_pid_and_context_in(
         &self,
         registry: &Registry,
         bot_id: &BotId,
         session_id: SessionId,
         prompt: &str,
+        model_context_prefix: Option<&str>,
         steer: bool,
     ) -> Result<Option<(SessionId, u32)>, runtime::BotStartError> {
         self.ensure_runtime_rehydrated(registry);
@@ -3044,8 +3167,17 @@ impl BotsManager {
                 return Ok(None);
             }
             if jrec.engine_mode == BotEngineMode::Structured {
-                let _pid = self.deliver_prompt_structured(
-                    registry, &bot, session_id, trimmed, steer, None, 0,
+                let (_pid, _seq) = self.deliver_prompt_structured_with_context_and_hooks(
+                    registry,
+                    &bot,
+                    session_id,
+                    trimmed,
+                    model_context_prefix,
+                    steer,
+                    None,
+                    0,
+                    None,
+                    None,
                 )?;
                 return Ok(None);
             }
@@ -4617,6 +4749,30 @@ impl BotsManager {
                             }
                         }
                         self.reconcile_for_bot(&bot);
+                        if prev_bot.as_ref().is_some_and(|prev| prev.paused)
+                            && !bot.paused
+                            && let Some(reg) = self.registry_weak().upgrade()
+                        {
+                            let bot_id_for_log = bot.id.clone();
+                            std::thread::Builder::new()
+                                .name(format!("bot-unpause-wake-{}", bot.id.as_str()))
+                                .stack_size(512 * 1024)
+                                .spawn(move || {
+                                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                        || {
+                                            reg.notify_pending_bot_worker_mail();
+                                        },
+                                    ))
+                                    .is_err()
+                                    {
+                                        tracing::warn!(
+                                            bot_id = %bot_id_for_log,
+                                            "unpause orchestration mail wake panicked; isolated"
+                                        );
+                                    }
+                                })
+                                .ok();
+                        }
                         BotRpcResponse::Bot(Box::new(bot))
                     }
                     Err(err) => BotRpcResponse::Error(err.to_string()),
@@ -5729,6 +5885,42 @@ impl BotsManager {
                     Err(err) => BotRpcResponse::Error(err.to_string()),
                 }
             }
+            BotRpcRequest::GetBotItemWorkroom { item_id } => {
+                match workroom::compute_workroom(self, registry, &item_id, ts) {
+                    Ok(snap) => BotRpcResponse::BotItemWorkroom(Box::new(snap)),
+                    Err(err) => BotRpcResponse::Error(err),
+                }
+            }
+            BotRpcRequest::FollowUpBotItem {
+                item_id,
+                text,
+                request_id,
+            } => match workroom::followup_item(
+                self,
+                registry,
+                &item_id,
+                &text,
+                request_id.as_deref(),
+                &default_actor,
+                ts,
+            ) {
+                Ok(res) => BotRpcResponse::BotItemFollowUp(Box::new(res)),
+                Err(err) => BotRpcResponse::Error(err),
+            },
+            BotRpcRequest::StopBotItemWorker {
+                item_id,
+                request_id,
+            } => match workroom::stop_item_worker(
+                self,
+                registry,
+                &item_id,
+                request_id.as_deref(),
+                &default_actor,
+                ts,
+            ) {
+                Ok(res) => BotRpcResponse::BotItemWorkerStopped(Box::new(res)),
+                Err(err) => BotRpcResponse::Error(err),
+            },
             BotRpcRequest::AnswerBotItem {
                 item_id,
                 answer_text,
@@ -8446,6 +8638,7 @@ fn authorize_bot_session_rpc(
         | BotRpcRequest::ListItems { .. }
         | BotRpcRequest::ListItemsPage { .. }
         | BotRpcRequest::GetBotItem { .. }
+        | BotRpcRequest::GetBotItemWorkroom { .. }
         | BotRpcRequest::ListGroups
         | BotRpcRequest::ReadGroup { .. }
         | BotRpcRequest::ListGroupSummaries
@@ -8605,6 +8798,8 @@ fn authorize_bot_session_rpc(
         | BotRpcRequest::GetBotChatState { .. }
         | BotRpcRequest::RespondBotStructuredPrompt { .. }
         | BotRpcRequest::InterruptBotTurn { .. }
+        | BotRpcRequest::FollowUpBotItem { .. }
+        | BotRpcRequest::StopBotItemWorker { .. }
         | BotRpcRequest::StopBotSession { .. }
         | BotRpcRequest::RetryBotKickoff { .. }
         | BotRpcRequest::TakeOverWorkspace { .. }
@@ -8879,6 +9074,9 @@ const fn bot_rpc_variant_name(req: &BotRpcRequest) -> &'static str {
         BotRpcRequest::GetBotChatState { .. } => "GetBotChatState",
         BotRpcRequest::RespondBotStructuredPrompt { .. } => "RespondBotStructuredPrompt",
         BotRpcRequest::InterruptBotTurn { .. } => "InterruptBotTurn",
+        BotRpcRequest::GetBotItemWorkroom { .. } => "GetBotItemWorkroom",
+        BotRpcRequest::FollowUpBotItem { .. } => "FollowUpBotItem",
+        BotRpcRequest::StopBotItemWorker { .. } => "StopBotItemWorker",
     }
 }
 
@@ -10177,7 +10375,7 @@ fn collect_bot_secret_refs(bot: &BotConfig) -> Vec<String> {
     refs
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -19970,5 +20168,344 @@ for raw in sys.stdin:
         assert!(!is_expected_bot_rpc_error(
             "failed to read Composio API key"
         ));
+    }
+
+    #[test]
+    fn worker_wake_structured_bot_home_routes_mail_dedups_pauses_and_includes_unread_owner_notes() {
+        use crate::scope::{Peer, Scope};
+        use krill_proto::control::Reply;
+        use krill_proto::orchestration::{
+            MessageType, OrchAction, OrchResponse, OrchestrationStore, SendParams,
+        };
+
+        let state = temp_state("worker-wake-structured-home");
+        fs::create_dir_all(&state).unwrap();
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        reg.bind_self_arc();
+        let mgr = reg.bots().unwrap();
+
+        let BotRpcResponse::Bot(bot) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+                name: "Coord Bot".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: "Structured coordinator bot".to_owned(),
+                emoji: None,
+                avatar: None,
+                model: Some("claude-sonnet-4-6".to_owned()),
+                effort: Some("high".to_owned()),
+                permission_mode: Some(krill_proto::agent::Permission::Manual),
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+            })),
+        ) else {
+            panic!("expected Bot");
+        };
+
+        let home_sid = mgr
+            .create_at_rest_bot_session(
+                &reg,
+                &bot,
+                None,
+                BotSessionKind::Home,
+                None,
+                None,
+                now_ms(),
+            )
+            .unwrap();
+        let home_drv = MockStructuredDriver::new("claude", 9101, Some("claude-wake-1"));
+        mgr.structured().attach_driver(
+            home_sid,
+            "claude",
+            None,
+            Arc::clone(&home_drv) as Arc<dyn structured::StructuredDriver>,
+        );
+        mgr.structured()
+            .session_event_sink(home_sid, "claude".to_owned(), None)(
+            structured::StructuredEvent::SessionInitialized {
+                session_id: home_sid,
+                provider: "claude".to_owned(),
+                native_id: "claude-wake-1".to_owned(),
+                account_home: None,
+                models: Vec::new(),
+                capabilities: Vec::new(),
+            },
+        );
+
+        let (run, disp) = OrchestrationStore::mutate(&state, |s| {
+            let run = s.create_run("structured bot run", None)?;
+            assert_eq!(run.coordinator_session_id, None);
+            let disp = s.start_worker(
+                &run.id,
+                None,
+                "worker-alpha",
+                "codex",
+                None,
+                "/tmp",
+                "implement feature",
+            )?;
+            Ok((run, disp))
+        })
+        .unwrap();
+
+        let bot_actor = krill_proto::bots::BotItemActor::Bot {
+            bot_id: bot.id.clone(),
+            session_id: Some(home_sid),
+        };
+        let owner_actor = krill_proto::bots::BotItemActor::Owner {
+            device: Some("desktop".to_owned()),
+        };
+        let item = mgr
+            .items()
+            .create_item(
+                &CreateBotItemParams {
+                    bot_id: bot.id.clone(),
+                    title: "Fix worker wake".to_owned(),
+                    description: None,
+                    done_means: None,
+                    status: Some(BotItemStatus::Working),
+                    links: vec![BotItemLink::Dispatch(disp.id.clone())],
+                    waiting_reason: None,
+                },
+                &bot_actor,
+                now_ms(),
+            )
+            .unwrap();
+
+        // Owner posts a follow-up instruction while the worker is running.
+        mgr.items()
+            .add_comment(
+                &item.uid,
+                &owner_actor,
+                "회귀 테스트와 Windows clippy도 확인해줘",
+                &[],
+                now_ms() + 10,
+            )
+            .unwrap();
+
+        let peer = Peer {
+            pid: None,
+            scope: Scope::Full,
+        };
+
+        // Heartbeat must NOT wake the structured bot home.
+        reg.orchestration_for_test(
+            &peer,
+            OrchAction::SendMessage(SendParams {
+                from: "worker-alpha".into(),
+                to: "coordinator".into(),
+                msg_type: MessageType::Heartbeat,
+                summary: "still working".into(),
+                body: String::new(),
+                run_id: Some(run.id.clone()),
+                task_id: None,
+                dispatch_id: Some(disp.id.clone()),
+                outcome: None,
+                reply_to: None,
+            }),
+        )
+        .unwrap();
+        assert!(
+            home_drv.sent_prompts.lock().unwrap().is_empty(),
+            "heartbeat must not wake structured bot home"
+        );
+
+        // Unread follow-up mail for the worker (should be surfaced in wake prompt).
+        reg.orchestration_for_test(
+            &peer,
+            OrchAction::SendMessage(SendParams {
+                from: "owner".into(),
+                to: "worker-alpha".into(),
+                msg_type: MessageType::Status,
+                summary: "add edge case check".into(),
+                body: String::new(),
+                run_id: Some(run.id.clone()),
+                task_id: None,
+                dispatch_id: Some(disp.id.clone()),
+                outcome: None,
+                reply_to: None,
+            }),
+        )
+        .unwrap();
+
+        // (a) + (d): worker_done wakes structured bot home ONCE with summary, run_id, dispatch_id,
+        // check command, and unread owner instructions.
+        let reply = reg
+            .orchestration_for_test(
+                &peer,
+                OrchAction::SendMessage(SendParams {
+                    from: "worker-alpha".into(),
+                    to: "coordinator".into(),
+                    msg_type: MessageType::WorkerDone,
+                    summary: "implemented wake fix".into(),
+                    body: String::new(),
+                    run_id: Some(run.id.clone()),
+                    task_id: None,
+                    dispatch_id: Some(disp.id.clone()),
+                    outcome: Some("succeeded".into()),
+                    reply_to: None,
+                }),
+            )
+            .unwrap();
+        let sent_msg_id = match reply {
+            Reply::Orchestration(OrchResponse::Messages(msgs)) => msgs[0].id.clone(),
+            other => panic!("expected Messages, got {other:?}"),
+        };
+
+        let prompts = home_drv.sent_prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 1, "expected exactly 1 wake prompt");
+        let wake_text = &prompts[0].1;
+        assert!(wake_text.contains("implemented wake fix"), "{wake_text}");
+        assert!(wake_text.contains(&run.id), "{wake_text}");
+        assert!(wake_text.contains(&disp.id), "{wake_text}");
+        assert!(
+            wake_text.contains("krill orchestration check --to coordinator"),
+            "{wake_text}"
+        );
+        assert!(
+            wake_text.contains("회귀 테스트와 Windows clippy도 확인해줘"),
+            "unread owner comment must be included: {wake_text}"
+        );
+        assert!(
+            wake_text.contains("add edge case check"),
+            "unread worker mail must be included: {wake_text}"
+        );
+
+        let notified = OrchestrationStore::load(&state).unwrap().idle_mail_notified;
+        assert!(
+            notified
+                .get(&home_sid.0)
+                .is_some_and(|ids| ids.contains(&sent_msg_id)),
+            "sent msg_id must be persisted in idle_mail_notified"
+        );
+
+        // (b): Re-evaluating the same msg_id must NOT wake the bot home a second time.
+        home_drv.idle.store(true, Ordering::Relaxed);
+        mgr.structured()
+            .session_event_sink(home_sid, "claude".to_owned(), None)(
+            structured::StructuredEvent::TurnFinished {
+                session_id: home_sid,
+                turn_id: "t-wake-1".to_owned(),
+                is_error: false,
+                error_text: None,
+                leaf_uuid: None,
+            },
+        );
+        reg.notify_pending_bot_worker_mail();
+        assert_eq!(
+            home_drv.sent_prompts.lock().unwrap().len(),
+            1,
+            "duplicate evaluation must not wake bot home twice"
+        );
+
+        // (c): Paused bot holds wake (neither woken nor marked notified); unpausing delivers it.
+        let BotRpcResponse::Bot(_) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::UpdateBot(Box::new(UpdateBotParams {
+                bot_id: bot.id.clone(),
+                name: None,
+                description: None,
+                emoji: FieldPatch::Unchanged,
+                avatar: FieldPatch::Unchanged,
+                agent_id: None,
+                model: FieldPatch::Unchanged,
+                effort: FieldPatch::Unchanged,
+                permission_mode: None,
+                workspace: FieldPatch::Unchanged,
+                paused: Some(true),
+                first_run_completed: None,
+                notifications: None,
+                schedules: None,
+                look_around: None,
+                memory_tidy: None,
+                mcp_tools: None,
+            })),
+        ) else {
+            panic!("expected Bot on pause");
+        };
+
+        // Send a question WITHOUT explicit dispatch_id so run-dispatch fallback is also exercised.
+        let q_reply = reg
+            .orchestration_for_test(
+                &peer,
+                OrchAction::SendMessage(SendParams {
+                    from: "worker-alpha".into(),
+                    to: "coordinator".into(),
+                    msg_type: MessageType::Question,
+                    summary: "need schema decision".into(),
+                    body: String::new(),
+                    run_id: Some(run.id.clone()),
+                    task_id: None,
+                    dispatch_id: None,
+                    outcome: None,
+                    reply_to: None,
+                }),
+            )
+            .unwrap();
+        let q_msg_id = match q_reply {
+            Reply::Orchestration(OrchResponse::Messages(msgs)) => msgs[0].id.clone(),
+            other => panic!("expected Messages, got {other:?}"),
+        };
+        assert_eq!(
+            home_drv.sent_prompts.lock().unwrap().len(),
+            1,
+            "paused bot must not be woken"
+        );
+        assert!(
+            !OrchestrationStore::load(&state)
+                .unwrap()
+                .idle_mail_notified
+                .values()
+                .any(|ids| ids.contains(&q_msg_id)),
+            "held mail for paused bot must not be marked notified"
+        );
+
+        // Unpause the bot; background unpause wake delivers the held question exactly once.
+        let BotRpcResponse::Bot(_) = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::UpdateBot(Box::new(UpdateBotParams {
+                bot_id: bot.id.clone(),
+                name: None,
+                description: None,
+                emoji: FieldPatch::Unchanged,
+                avatar: FieldPatch::Unchanged,
+                agent_id: None,
+                model: FieldPatch::Unchanged,
+                effort: FieldPatch::Unchanged,
+                permission_mode: None,
+                workspace: FieldPatch::Unchanged,
+                paused: Some(false),
+                first_run_completed: None,
+                notifications: None,
+                schedules: None,
+                look_around: None,
+                memory_tidy: None,
+                mcp_tools: None,
+            })),
+        ) else {
+            panic!("expected Bot on unpause");
+        };
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while home_drv.sent_prompts.lock().unwrap().len() < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "unpaused bot did not wake for held question"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let prompts_after = home_drv.sent_prompts.lock().unwrap().clone();
+        assert_eq!(prompts_after.len(), 2);
+        assert!(prompts_after[1].1.contains("need schema decision"));
+        assert!(prompts_after[1].1.contains(&disp.id));
+
+        // Second check after unpause still does not duplicate.
+        reg.notify_pending_bot_worker_mail();
+        assert_eq!(home_drv.sent_prompts.lock().unwrap().len(), 2);
+
+        mgr.shutdown();
+        drop(reg);
+        fs::remove_dir_all(&state).ok();
     }
 }

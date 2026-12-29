@@ -3961,6 +3961,27 @@ fn structured_hairline_dividers_classify_and_stay_out_of_work_runs() {
         text: "Claude to Codex".into(),
         ..Default::default()
     };
+    let rollover_item = ChatItem {
+        kind: ChatItemKind::Assistant,
+        tool_name: work_run::DIVIDER_TOOL_CONTEXT_ROLLOVER.into(),
+        title: "Rolled over".into(),
+        text: "Context hit 90%; summarized earlier turns.".into(),
+        ..Default::default()
+    };
+    let rollover_fallback_item = ChatItem {
+        kind: ChatItemKind::Assistant,
+        tool_name: work_run::DIVIDER_TOOL_CONTEXT_ROLLOVER.into(),
+        title: String::new(),
+        text: "Auto summary note".into(),
+        ..Default::default()
+    };
+    let rollover_empty_item = ChatItem {
+        kind: ChatItemKind::Assistant,
+        tool_name: work_run::DIVIDER_TOOL_CONTEXT_ROLLOVER.into(),
+        title: String::new(),
+        text: String::new(),
+        ..Default::default()
+    };
     let normal_tool = ChatItem {
         kind: ChatItemKind::ToolCall,
         tool_name: "Bash".into(),
@@ -3977,9 +3998,14 @@ fn structured_hairline_dividers_classify_and_stay_out_of_work_runs() {
         work_run::divider_kind(&switch_item),
         Some(work_run::DividerKind::HarnessSwitch)
     );
+    assert_eq!(
+        work_run::divider_kind(&rollover_item),
+        Some(work_run::DividerKind::ContextRollover)
+    );
     assert_eq!(work_run::divider_kind(&normal_tool), None);
     assert!(work_run::is_divider_item(&clear_item));
     assert!(work_run::is_divider_item(&switch_item));
+    assert!(work_run::is_divider_item(&rollover_item));
     assert!(!work_run::is_divider_item(&normal_tool));
     assert_eq!(
         work_run::divider_label(&clear_item, work_run::DividerKind::ContextClear).as_ref(),
@@ -3993,6 +4019,31 @@ fn structured_hairline_dividers_classify_and_stay_out_of_work_runs() {
         work_run::divider_label(&switch_fallback_item, work_run::DividerKind::HarnessSwitch)
             .as_ref(),
         "Claude to Codex"
+    );
+    assert_eq!(
+        work_run::divider_rollover_details(&rollover_item),
+        (
+            "Rolled over".into(),
+            Some("Context hit 90%; summarized earlier turns.".into())
+        )
+    );
+    assert_eq!(
+        work_run::divider_rollover_details(&rollover_fallback_item),
+        (
+            krill_bots_ui::bots::i18n::DIVIDER_CONTEXT_ROLLOVER
+                .get()
+                .into(),
+            Some("Auto summary note".into())
+        )
+    );
+    assert_eq!(
+        work_run::divider_rollover_details(&rollover_empty_item),
+        (
+            krill_bots_ui::bots::i18n::DIVIDER_CONTEXT_ROLLOVER
+                .get()
+                .into(),
+            None
+        )
     );
 
     // Dividers must split adjacent tool calls so they NEVER fold into a WorkRun or render as assistant bubbles.
@@ -4018,6 +4069,7 @@ fn structured_hairline_dividers_classify_and_stay_out_of_work_runs() {
             ..Default::default()
         }),
         Arc::new(switch_item),
+        Arc::new(rollover_item),
         Arc::new(ChatItem {
             kind: ChatItemKind::Assistant,
             text: "Continued seamlessly".into(),
@@ -4045,13 +4097,30 @@ fn structured_hairline_dividers_classify_and_stay_out_of_work_runs() {
         !display_row_matches_query(harness_row, "codex"),
         "hairline dividers must not pollute Ctrl+F turn search hits"
     );
+    let rollover_row = rows
+        .iter()
+        .find(|r| {
+            matches!(
+                r,
+                work_run::DisplayRow::ContextRollover { abs_idx: 6, label, summary }
+                    if label.as_ref() == "Rolled over"
+                        && summary.as_deref() == Some("Context hit 90%; summarized earlier turns.")
+            )
+        })
+        .expect("context rollover divider must be projected as DisplayRow::ContextRollover");
+    assert!(
+        !display_row_matches_query(rollover_row, "summarized"),
+        "rollover dividers must not pollute Ctrl+F turn search hits"
+    );
 
-    // Neither divider index (3 or 5) may appear inside any WorkRun or normal Item bubble.
+    // Neither divider index (3, 5, or 6) may appear inside any WorkRun or normal Item bubble.
     for row in rows {
         match row {
             work_run::DisplayRow::WorkRun(run) => {
                 assert!(
-                    !run.span.range().contains(&3) && !run.span.range().contains(&5),
+                    !run.span.range().contains(&3)
+                        && !run.span.range().contains(&5)
+                        && !run.span.range().contains(&6),
                     "divider must never fold into WorkRun span {:?}",
                     run.span
                 );
@@ -4061,6 +4130,10 @@ fn structured_hairline_dividers_classify_and_stay_out_of_work_runs() {
                 assert_ne!(
                     *abs_idx, 5,
                     "harness switch divider must not render as Item"
+                );
+                assert_ne!(
+                    *abs_idx, 6,
+                    "context rollover divider must not render as Item"
                 );
             }
             _ => {}

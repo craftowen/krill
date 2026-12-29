@@ -8986,7 +8986,7 @@ async function s60MobileStabilityRegressions(){
  console.log('PASS s60MobileStabilityRegressions: P0-4 data-fallback, P0-5 app.js guards, P1-3 prefetch !cur.mounts/_clipped/truncated/lastSuccess & no 3x chatHandle.update(), P1-4 loadMoreItems concurrency & filter race');
 }
 async function botMobileVariantARegressions(){
- const contract=JSON.parse(fs.readFileSync(path.join(__dirname,'fixtures/bot_workroom_contract.json'),'utf8'));
+ const contract=JSON.parse(fs.readFileSync(path.join(__dirname,'fixtures/bot_workroom_mobile_fixtures.json'),'utf8'));
  const botObj={id:'b-va',name:'Code Bot',agent_id:'claude',model:'sonnet',paused:false};
  const itemsData=[
   {uid:'it-done',owner_bot_id:'b-va',title:'Badge delay',status:'done',description:'Fixed polling',events:[]},
@@ -9083,7 +9083,7 @@ async function botMobileVariantARegressions(){
   assert(f.calls.some(c=>c.action==='bots.item.update'&&c.item_id==='it-work'&&c.comment==='Check iOS edge'),'Must-Fix 1: legacy working follow-up falls back to bots.item.update');
   f.abort.abort();
  }
- // 2. #71 contract daemon (bots_workroom: true) using shared fixture bot_workroom_contract.json
+ // 2. #71 contract daemon (bots_workroom: true) using shared fixture bot_workroom_mobile_fixtures.json
  {
   let wsItems=[{...itemsData[1]}];
   let wrRes=contract.workroom_active.response;

@@ -1,0 +1,198 @@
+{
+  "workroom_active": {
+    "request": {
+      "action": "bots.item.workroom",
+      "item_id": "it-work"
+    },
+    "response": {
+      "ok": true,
+      "item": {
+        "uid": "it-work",
+        "title": "Fix mobile swipe",
+        "status": "working",
+        "version": 3,
+        "updated_at_ms": 2000,
+        "events": [
+          {
+            "id": "ev-1",
+            "actor": "bot:b-va",
+            "text": "Started implementing left-swipe guard",
+            "created_at_ms": 1900
+          }
+        ]
+      },
+      "workroom": {
+        "dispatch_id": "disp-101",
+        "worker_name": "mobile-swipe-worker",
+        "worker_state": "active",
+        "branch": "worktree/swipe",
+        "cwd": "/tmp/krill-swipe",
+        "changed_files": [
+          {
+            "path": "crates/krilld/src/mobile/assets/screens/chat.js",
+            "status": "M",
+            "added": 18,
+            "removed": 6
+          },
+          {
+            "path": "crates/krilld/src/mobile/assets/app.css",
+            "status": "M",
+            "added": 4,
+            "removed": 1
+          }
+        ],
+        "total_added": 22,
+        "total_removed": 7,
+        "can_stop": true,
+        "can_followup": true,
+        "paused": false
+      }
+    }
+  },
+  "workroom_null": {
+    "request": {
+      "action": "bots.item.workroom",
+      "item_id": "it-meta"
+    },
+    "response": {
+      "ok": true,
+      "item": {
+        "uid": "it-meta",
+        "title": "Draft release notes",
+        "status": "waiting",
+        "version": 1,
+        "description": "Waiting on changelog review",
+        "done_means": "Notes approved",
+        "waiting_reason": "Owner review",
+        "links": [],
+        "updated_at_ms": 2100,
+        "events": []
+      },
+      "workroom": null
+    }
+  },
+  "followup_delivered": {
+    "request": {
+      "action": "bots.item.followup",
+      "item_id": "it-work",
+      "text": "Ignore code blocks",
+      "request_id": "wr-req-1"
+    },
+    "response": {
+      "ok": true,
+      "item": {
+        "uid": "it-work",
+        "title": "Fix mobile swipe",
+        "status": "working",
+        "version": 4,
+        "updated_at_ms": 2200,
+        "events": [
+          {
+            "id": "ev-1",
+            "actor": "bot:b-va",
+            "text": "Started implementing left-swipe guard",
+            "created_at_ms": 1900
+          },
+          {
+            "id": "ev-2",
+            "actor": "owner",
+            "text": "Ignore code blocks",
+            "created_at_ms": 2200
+          }
+        ]
+      },
+      "delivery": "delivered",
+      "routed_to": "worker_session",
+      "dispatch_id": "disp-101",
+      "reason": null
+    }
+  },
+  "followup_queued": {
+    "request": {
+      "action": "bots.item.followup",
+      "item_id": "it-work",
+      "text": "Also check iOS Safari",
+      "request_id": "wr-req-2"
+    },
+    "response": {
+      "ok": true,
+      "item": {
+        "uid": "it-work",
+        "title": "Fix mobile swipe",
+        "status": "working",
+        "version": 5,
+        "updated_at_ms": 2300,
+        "events": []
+      },
+      "delivery": "queued",
+      "routed_to": "bot_home",
+      "dispatch_id": "disp-101",
+      "reason": "worker busy"
+    }
+  },
+  "followup_rejected": {
+    "request": {
+      "action": "bots.item.followup",
+      "item_id": "it-work",
+      "text": "Too late message",
+      "request_id": "wr-req-3"
+    },
+    "response": {
+      "ok": true,
+      "item": {
+        "uid": "it-work",
+        "title": "Fix mobile swipe",
+        "status": "done",
+        "version": 6,
+        "updated_at_ms": 2400,
+        "events": []
+      },
+      "delivery": "rejected",
+      "routed_to": null,
+      "dispatch_id": "disp-101",
+      "reason": "worker already finished"
+    }
+  },
+  "stop_worker_stopped": {
+    "request": {
+      "action": "bots.item.stop_worker",
+      "item_id": "it-work",
+      "request_id": "wr-stop-1"
+    },
+    "response": {
+      "ok": true,
+      "item": {
+        "uid": "it-work",
+        "title": "Fix mobile swipe",
+        "status": "waiting",
+        "version": 7,
+        "updated_at_ms": 2500,
+        "events": []
+      },
+      "stopped": true,
+      "dispatch_id": "disp-101",
+      "reason": null
+    }
+  },
+  "stop_worker_not_stopped": {
+    "request": {
+      "action": "bots.item.stop_worker",
+      "item_id": "it-work",
+      "request_id": "wr-stop-2"
+    },
+    "response": {
+      "ok": true,
+      "item": {
+        "uid": "it-work",
+        "title": "Fix mobile swipe",
+        "status": "done",
+        "version": 8,
+        "updated_at_ms": 2600,
+        "events": []
+      },
+      "stopped": false,
+      "dispatch_id": "disp-101",
+      "reason": "no active worker"
+    }
+  }
+}

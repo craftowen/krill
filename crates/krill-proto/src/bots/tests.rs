@@ -5054,3 +5054,176 @@ fn v0514_oneshot_schedule_events_and_folder_rpc_roundtrip() {
         assert_eq!(BotRpcResponse::decode(kind, &body).unwrap(), resp);
     }
 }
+
+#[test]
+fn bot_workroom_rpc_roundtrip_tags_and_waiting_meta() {
+    let bot_id = BotId::new("bot-workroom").unwrap();
+    let reqs = [
+        (
+            BotRpcRequest::GetBotItemWorkroom {
+                item_id: "bot-workroom#7".to_owned(),
+            },
+            121u8,
+            true,
+        ),
+        (
+            BotRpcRequest::FollowUpBotItem {
+                item_id: "bot-workroom#7".to_owned(),
+                text: "secret-followup-text".to_owned(),
+                request_id: Some("req-1".to_owned()),
+            },
+            122u8,
+            false,
+        ),
+        (
+            BotRpcRequest::StopBotItemWorker {
+                item_id: "bot-workroom#7".to_owned(),
+                request_id: Some("req-2".to_owned()),
+            },
+            123u8,
+            false,
+        ),
+    ];
+    for (req, expected_tag, expected_ro) in &reqs {
+        assert_eq!(req.is_read_only(), *expected_ro);
+        let body = req.encode_wire_body().unwrap();
+        assert_eq!(body.first().copied(), Some(*expected_tag));
+        let frame = req.encode().unwrap();
+        let (kind, decoded_body) = crate::ipc::read_frame(&mut frame.as_slice())
+            .unwrap()
+            .unwrap();
+        assert_eq!(kind, BOT_REQ);
+        assert_eq!(BotRpcRequest::decode(kind, &decoded_body).unwrap(), *req);
+        if matches!(req, BotRpcRequest::FollowUpBotItem { .. }) {
+            let dbg = format!("{req:?}");
+            assert!(!dbg.contains("secret-followup-text"));
+        }
+    }
+
+    let mut item = BotItem {
+        uid: "bot-workroom#7".to_owned(),
+        number: 7,
+        owner_bot_id: bot_id.clone(),
+        title: "Implement workroom".to_owned(),
+        description: Some("Backend".to_owned()),
+        done_means: None,
+        status: BotItemStatus::Waiting,
+        close_note: None,
+        links: vec![BotItemLink::Dispatch("dispatch:disp-42".to_owned())],
+        events: vec![BotItemEvent {
+            id: 1,
+            item_uid: "bot-workroom#7".to_owned(),
+            kind: BotItemEventKind::Commented,
+            actor: BotItemActor::Bot {
+                bot_id: bot_id.clone(),
+                session_id: Some(crate::SessionId(9)),
+            },
+            text: "Pick options".to_owned(),
+            decisions: vec![BotItemDecision {
+                question: "Which?".to_owned(),
+                options: vec!["A".to_owned(), "B".to_owned()],
+                recommended: Some(0),
+                multi: true,
+            }],
+            created_at_ms: 1000,
+        }],
+        snoozed_until_ms: None,
+        version: 2,
+        last_activity_at_ms: 1000,
+        created_at_ms: 900,
+        updated_at_ms: 1000,
+        closed_at_ms: None,
+        waiting_reason: Some("awaiting CI".to_owned()),
+        waiting_since_ms: Some(950),
+    };
+
+    let workroom_resp = BotRpcResponse::BotItemWorkroom(Box::new(BotItemWorkroom {
+        item: item.clone(),
+        workroom: BotWorkroomDetails {
+            dispatch_id: Some("disp-42".to_owned()),
+            worker_name: Some("worker-a".to_owned()),
+            worker_state: Some("active".to_owned()),
+            branch: Some("feat/workroom".to_owned()),
+            cwd: Some("/tmp/wt".to_owned()),
+            changed_files: vec![BotWorkroomFileChange {
+                path: "src/lib.rs".to_owned(),
+                status: "M".to_owned(),
+                added: 12,
+                removed: 3,
+            }],
+            total_added: 12,
+            total_removed: 3,
+            can_stop: true,
+            can_followup: true,
+            paused: false,
+        },
+    }));
+    let followup_resp = BotRpcResponse::BotItemFollowUp(Box::new(BotItemFollowUpResult {
+        item: item.clone(),
+        delivery: BotItemFollowUpDelivery::Queued,
+        routed_to: "worker_session".to_owned(),
+        dispatch_id: Some("disp-42".to_owned()),
+        reason: Some("worker waiting for approval".to_owned()),
+    }));
+    let stopped_resp = BotRpcResponse::BotItemWorkerStopped(Box::new(BotItemWorkerStopped {
+        item: item.clone(),
+        stopped: true,
+        dispatch_id: Some("disp-42".to_owned()),
+        reason: None,
+    }));
+
+    for (resp, expected_tag) in [
+        (workroom_resp, 54u8),
+        (followup_resp, 55u8),
+        (stopped_resp, 56u8),
+    ] {
+        let frame = resp.encode().unwrap();
+        let (kind, body) = crate::ipc::read_frame(&mut frame.as_slice())
+            .unwrap()
+            .unwrap();
+        assert_eq!(kind, BOT_REPLY);
+        assert_eq!(body.first().copied(), Some(expected_tag));
+        assert_eq!(BotRpcResponse::decode(kind, &body).unwrap(), resp);
+
+        let json_str = serde_json::to_string(&resp).unwrap();
+        assert_eq!(
+            serde_json::from_str::<BotRpcResponse>(&json_str).unwrap(),
+            resp
+        );
+
+        let mut downgraded = resp.clone();
+        downgrade_response_for_legacy_client(&mut downgraded);
+        match downgraded {
+            BotRpcResponse::BotItemWorkroom(w) => {
+                assert_eq!(w.item.status, BotItemStatus::Working);
+                assert_eq!(w.item.waiting_reason, None);
+            }
+            BotRpcResponse::BotItemFollowUp(r) => {
+                assert_eq!(r.item.status, BotItemStatus::Working);
+                assert_eq!(r.item.waiting_reason, None);
+            }
+            BotRpcResponse::BotItemWorkerStopped(s) => {
+                assert_eq!(s.item.status, BotItemStatus::Working);
+                assert_eq!(s.item.waiting_reason, None);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    // Ensure non-waiting item without multi flags still roundtrips cleanly with zero trailer.
+    item.status = BotItemStatus::Working;
+    item.waiting_reason = None;
+    item.waiting_since_ms = None;
+    item.events.clear();
+    let bare_resp = BotRpcResponse::BotItemWorkerStopped(Box::new(BotItemWorkerStopped {
+        item,
+        stopped: false,
+        dispatch_id: None,
+        reason: None,
+    }));
+    let frame = bare_resp.encode().unwrap();
+    let (kind, body) = crate::ipc::read_frame(&mut frame.as_slice())
+        .unwrap()
+        .unwrap();
+    assert_eq!(BotRpcResponse::decode(kind, &body).unwrap(), bare_resp);
+}

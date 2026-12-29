@@ -278,6 +278,132 @@ enum MailEpochState {
     Delivered(u64),
 }
 
+struct BotMailWakeItem {
+    msg_id: String,
+    msg_type: krill_proto::orchestration::MessageType,
+    from: String,
+    run_id: Option<String>,
+    dispatch_id: Option<String>,
+    summary: String,
+    item_number: u64,
+    item_title: String,
+    unread_owner_comments: Vec<String>,
+    unread_worker_mail: Vec<String>,
+}
+
+struct OrchBotWakeGuard<'a> {
+    set: &'a Mutex<HashSet<String>>,
+    ids: Vec<String>,
+}
+
+impl Drop for OrchBotWakeGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = lock(self.set);
+        for id in &self.ids {
+            guard.remove(id);
+        }
+    }
+}
+
+const fn is_bot_wake_message_type(msg_type: krill_proto::orchestration::MessageType) -> bool {
+    use krill_proto::orchestration::MessageType;
+    matches!(
+        msg_type,
+        MessageType::WorkerDone
+            | MessageType::Question
+            | MessageType::Escalation
+            | MessageType::DecisionGate
+    )
+}
+
+fn sanitize_wake_token(raw: &str) -> String {
+    raw.chars().filter(|c| !c.is_control()).collect()
+}
+
+fn sanitize_wake_text(raw: &str) -> String {
+    raw.chars()
+        .filter_map(|c| {
+            if c == '\n' || c == '\r' || c == '\t' {
+                Some(' ')
+            } else if c.is_control() {
+                None
+            } else {
+                Some(c)
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn format_bot_home_worker_wake_prompt(entries: &[BotMailWakeItem]) -> String {
+    let mut lines = Vec::new();
+    lines.push("[Krill orchestration] Unread worker mail for coordinator:".to_owned());
+    let mut run_flags: Vec<String> = Vec::new();
+    for entry in entries {
+        let run_label = entry
+            .run_id
+            .as_deref()
+            .map(sanitize_wake_token)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "none".to_owned());
+        let disp_label = entry
+            .dispatch_id
+            .as_deref()
+            .map(sanitize_wake_token)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "none".to_owned());
+        lines.push(format!(
+            "- item #{} ({}) | {} from {} | run={} dispatch={} msg={} | summary: {}",
+            entry.item_number,
+            sanitize_wake_text(&entry.item_title),
+            entry.msg_type.as_str(),
+            sanitize_wake_token(&entry.from),
+            run_label,
+            disp_label,
+            sanitize_wake_token(&entry.msg_id),
+            sanitize_wake_text(&entry.summary),
+        ));
+        if !entry.unread_owner_comments.is_empty() {
+            lines.push(format!(
+                "  Unread owner instruction(s) on item #{}:",
+                entry.item_number
+            ));
+            for note in &entry.unread_owner_comments {
+                lines.push(format!("  - {}", sanitize_wake_text(note)));
+            }
+        }
+        if !entry.unread_worker_mail.is_empty() {
+            lines.push(format!(
+                "  Unread follow-up mail still waiting for worker {}:",
+                sanitize_wake_token(&entry.from)
+            ));
+            for mail in &entry.unread_worker_mail {
+                lines.push(format!("  - {mail}"));
+            }
+        }
+        if let Some(run_id) = entry.run_id.as_deref() {
+            let clean = sanitize_wake_token(run_id);
+            if !clean.is_empty() && !run_flags.contains(&clean) {
+                run_flags.push(clean);
+            }
+        }
+    }
+    if run_flags.is_empty() {
+        lines.push(
+            "Read with: krill orchestration check --to coordinator --unread --json".to_owned(),
+        );
+    } else {
+        for run_id in run_flags {
+            let quoted = format!("'{}'", run_id.replace('\'', "'\\''"));
+            lines.push(format!(
+                "Read with: krill orchestration check --to coordinator --run {quoted} --unread --json"
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
 #[derive(Debug)]
 pub(crate) struct MobileSessionRow {
     pub info: Info,
@@ -405,6 +531,8 @@ pub struct Registry {
     orch_mail_notified_done: Mutex<BTreeMap<IdleMailScope, MailEpochState>>,
     /// Sessions whose idle orchestration mail pointer was held due to active human typing or composer draft.
     orch_mail_held_sessions: Mutex<HashSet<SessionId>>,
+    /// Orchestration message IDs currently being delivered to a bot Home session (prevents concurrent double wakes).
+    orch_bot_wake_in_flight: Mutex<HashSet<String>>,
     /// Serializes concurrent worker launches for the same `dispatch_id` without holding
     /// the global `orchestration.json` flock across holder spawn.
     orch_launching: (Mutex<HashSet<String>>, std::sync::Condvar),
@@ -530,6 +658,7 @@ impl Registry {
             orch_cache: Mutex::default(),
             orch_mail_notified_done: Mutex::default(),
             orch_mail_held_sessions: Mutex::default(),
+            orch_bot_wake_in_flight: Mutex::default(),
             orch_launching: (Mutex::default(), std::sync::Condvar::new()),
             codex_servers: Arc::new(crate::agent::codex_server::SharedCodexServerManager::new(
                 crate::agent::codex_server::SharedCodexServerConfig {
@@ -9105,6 +9234,20 @@ impl Registry {
         Ok(())
     }
 
+    /// Re-evaluates unacknowledged orchestration mail for both idle PTY sessions and bot Homes
+    /// (for example after a paused bot is resumed).
+    pub(crate) fn notify_pending_bot_worker_mail(&self) {
+        let Some(dir) = self.state_dir() else {
+            return;
+        };
+        if let Err(error) = self.notify_idle_orchestration_mail(&dir) {
+            tracing::warn!(
+                kind = ?error.kind(),
+                "orchestration pending bot worker mail wake failed"
+            );
+        }
+    }
+
     /// Retries previously held idle orchestration mail pointers once human typing quiets down and
     /// any composer draft clears. Called from the 100ms status monitor tick; zero disk I/O when idle.
     pub(crate) fn retry_held_orchestration_mail(&self) {
@@ -9189,31 +9332,73 @@ impl Registry {
         }
         let store = OrchestrationStore::load(dir)?;
         let mut targets: BTreeMap<IdleMailScope, Vec<String>> = BTreeMap::new();
+        let mut bot_wake_candidates: Vec<(&krill_proto::orchestration::OrchMessage, Option<u64>)> =
+            Vec::new();
         for message in store.messages.iter().filter(|m| !m.acked) {
-            let session = if message.to == "coordinator" {
-                store
+            if message.to == "coordinator" {
+                let coord_session = store
                     .runs
                     .iter()
                     .find(|r| Some(&r.id) == message.run_id.as_ref())
-                    .and_then(|r| r.coordinator_session_id)
-            } else {
-                store
-                    .dispatches
-                    .iter()
-                    .rev()
-                    .find(|d| {
-                        d.worker_name == message.to
-                            && message.run_id.as_ref().is_none_or(|id| &d.run_id == id)
-                            && d.release_state != DispatchReleaseState::Released
-                            && !matches!(
-                                d.status,
-                                DispatchStatus::Abandoned
-                                    | DispatchStatus::Failed
-                                    | DispatchStatus::Released
-                            )
-                    })
-                    .and_then(|d| d.session_id)
-            };
+                    .and_then(|r| r.coordinator_session_id);
+                let coord_is_live_pty = coord_session.is_some_and(|sid| {
+                    let session_id = SessionId(sid);
+                    let has_live_tap = lock(&self.state)
+                        .sessions
+                        .get(&session_id)
+                        .is_some_and(|entry| !entry.session.tap().pulse().closed);
+                    has_live_tap
+                        && !self
+                            .bots_if_initialized()
+                            .is_some_and(|bots| bots.is_journal_or_structured_session(session_id))
+                });
+                if !coord_is_live_pty {
+                    if only_session.is_none()
+                        && is_bot_wake_message_type(message.msg_type)
+                        && !store
+                            .idle_mail_notified
+                            .values()
+                            .any(|ids| ids.contains(&message.id))
+                    {
+                        bot_wake_candidates.push((message, coord_session));
+                    }
+                    continue;
+                }
+                let Some(sid) = coord_session else {
+                    continue;
+                };
+                if only_session.is_some_and(|only| only.0 != sid) {
+                    continue;
+                }
+                if store
+                    .idle_mail_notified
+                    .get(&sid)
+                    .is_some_and(|ids| ids.contains(&message.id))
+                {
+                    continue;
+                }
+                targets
+                    .entry((sid, message.to.clone(), message.run_id.clone()))
+                    .or_default()
+                    .push(message.id.clone());
+                continue;
+            }
+            let session = store
+                .dispatches
+                .iter()
+                .rev()
+                .find(|d| {
+                    d.worker_name == message.to
+                        && message.run_id.as_ref().is_none_or(|id| &d.run_id == id)
+                        && d.release_state != DispatchReleaseState::Released
+                        && !matches!(
+                            d.status,
+                            DispatchStatus::Abandoned
+                                | DispatchStatus::Failed
+                                | DispatchStatus::Released
+                        )
+                })
+                .and_then(|d| d.session_id);
             let Some(sid) = session else {
                 continue;
             };
@@ -9232,7 +9417,7 @@ impl Registry {
                 .or_default()
                 .push(message.id.clone());
         }
-        if targets.is_empty() {
+        if targets.is_empty() && bot_wake_candidates.is_empty() {
             if let Some(sid) = only_session {
                 lock(&self.orch_mail_held_sessions).remove(&sid);
             }
@@ -9402,7 +9587,208 @@ impl Registry {
                 Ok(())
             })?;
         }
+        if !bot_wake_candidates.is_empty() {
+            self.notify_bot_homes_for_orch_mail(dir, &store, &bot_wake_candidates, &mut outcomes)?;
+        }
         Ok(outcomes)
+    }
+
+    fn notify_bot_homes_for_orch_mail(
+        &self,
+        dir: &Path,
+        store: &krill_proto::orchestration::OrchestrationStore,
+        candidates: &[(&krill_proto::orchestration::OrchMessage, Option<u64>)],
+        outcomes: &mut BTreeMap<
+            String,
+            (
+                krill_proto::orchestration::MailDeliveryStatus,
+                Option<String>,
+            ),
+        >,
+    ) -> io::Result<()> {
+        use krill_proto::bots::BotId;
+        use krill_proto::orchestration::{MailDeliveryStatus, MessageType, OrchestrationStore};
+
+        let Some(bots) = self.bots_if_configured() else {
+            return Ok(());
+        };
+
+        let mut grouped: BTreeMap<BotId, Vec<BotMailWakeItem>> = BTreeMap::new();
+        for &(message, coord_session) in candidates {
+            let mut candidate_dispatches: Vec<&str> = Vec::new();
+            if let Some(disp_id) = message.dispatch_id.as_deref() {
+                let trimmed = disp_id.trim();
+                if !trimmed.is_empty() {
+                    candidate_dispatches.push(trimmed);
+                }
+            }
+            if let Some(run_id) = message.run_id.as_deref() {
+                for disp in store
+                    .dispatches
+                    .iter()
+                    .rev()
+                    .filter(|d| d.run_id == run_id && d.worker_name == message.from)
+                {
+                    if !candidate_dispatches.contains(&disp.id.as_str()) {
+                        candidate_dispatches.push(disp.id.as_str());
+                    }
+                }
+                for disp in store.dispatches.iter().rev().filter(|d| d.run_id == run_id) {
+                    if !candidate_dispatches.contains(&disp.id.as_str()) {
+                        candidate_dispatches.push(disp.id.as_str());
+                    }
+                }
+            }
+            let mut matched: Option<(krill_proto::bots::BotItem, String)> = None;
+            for disp_id in candidate_dispatches {
+                match bots.items().find_item_by_dispatch_link(disp_id) {
+                    Ok(Some(item)) => {
+                        matched = Some((item, disp_id.to_owned()));
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            kind = ?err.kind(),
+                            "failed to look up bot item for orchestration dispatch link"
+                        );
+                    }
+                }
+            }
+            let Some((item, matched_dispatch_id)) = matched else {
+                continue;
+            };
+            let Some(bot) = bots.store().get_bot(&item.owner_bot_id).ok().flatten() else {
+                continue;
+            };
+            if bot.paused {
+                outcomes.insert(
+                    message.id.clone(),
+                    (
+                        MailDeliveryStatus::RecipientDeliveryHeld,
+                        Some("bot_paused".to_owned()),
+                    ),
+                );
+                continue;
+            }
+            if coord_session.is_some() && !bots.is_structured_or_at_rest_home(self, &bot) {
+                continue;
+            }
+            let unread_owner_comments =
+                crate::bots::items::BotItemsStore::unread_owner_comments_for_item(&item);
+            let unread_worker_mail: Vec<String> = store
+                .messages
+                .iter()
+                .filter(|m| {
+                    !m.acked
+                        && m.to == message.from
+                        && m.run_id == message.run_id
+                        && !matches!(m.msg_type, MessageType::Heartbeat | MessageType::Dispatch)
+                })
+                .map(|m| {
+                    format!(
+                        "{} ({}): {}",
+                        sanitize_wake_token(&m.from),
+                        m.msg_type.as_str(),
+                        sanitize_wake_text(&m.summary)
+                    )
+                })
+                .take(3)
+                .collect();
+            grouped.entry(bot.id).or_default().push(BotMailWakeItem {
+                msg_id: message.id.clone(),
+                msg_type: message.msg_type,
+                from: message.from.clone(),
+                run_id: message.run_id.clone(),
+                dispatch_id: message.dispatch_id.clone().or(Some(matched_dispatch_id)),
+                summary: message.summary.clone(),
+                item_number: item.number,
+                item_title: item.title,
+                unread_owner_comments,
+                unread_worker_mail,
+            });
+        }
+        if grouped.is_empty() {
+            return Ok(());
+        }
+
+        // Reserve msg_ids before dropping the lock so concurrent callers cannot double-wake.
+        let mut reserved: Vec<String> = Vec::new();
+        {
+            let mut in_flight = lock(&self.orch_bot_wake_in_flight);
+            for entries in grouped.values_mut() {
+                entries.retain(|entry| {
+                    if in_flight.insert(entry.msg_id.clone()) {
+                        reserved.push(entry.msg_id.clone());
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+        }
+        grouped.retain(|_, entries| !entries.is_empty());
+        if reserved.is_empty() {
+            return Ok(());
+        }
+
+        let release_guard = OrchBotWakeGuard {
+            set: &self.orch_bot_wake_in_flight,
+            ids: reserved,
+        };
+        let mut delivered: Vec<(u64, Vec<String>)> = Vec::new();
+        for (bot_id, entries) in grouped {
+            let prompt = format_bot_home_worker_wake_prompt(&entries);
+            let msg_ids: Vec<String> = entries.iter().map(|e| e.msg_id.clone()).collect();
+            match bots.deliver_or_wake_bot_in(self, &bot_id, &prompt, crate::bots::now_ms()) {
+                Ok((home_sid, _started)) => {
+                    for id in &msg_ids {
+                        outcomes.insert(id.clone(), (MailDeliveryStatus::PointerDelivered, None));
+                    }
+                    delivered.push((home_sid.0, msg_ids));
+                }
+                Err(err) => {
+                    if err.contains("is paused") {
+                        for id in &msg_ids {
+                            outcomes.insert(
+                                id.clone(),
+                                (
+                                    MailDeliveryStatus::RecipientDeliveryHeld,
+                                    Some("bot_paused".to_owned()),
+                                ),
+                            );
+                        }
+                    } else {
+                        tracing::warn!(
+                            bot_id = %bot_id,
+                            "failed to wake bot home for orchestration worker mail"
+                        );
+                    }
+                }
+            }
+        }
+        if !delivered.is_empty() {
+            let mutate_res = OrchestrationStore::mutate(dir, |store| {
+                let unread: std::collections::BTreeSet<&str> = store
+                    .messages
+                    .iter()
+                    .filter(|m| !m.acked)
+                    .map(|m| m.id.as_str())
+                    .collect();
+                for (sid, ids) in delivered {
+                    let notified = store.idle_mail_notified.entry(sid).or_default();
+                    for id in ids {
+                        if unread.contains(id.as_str()) {
+                            notified.insert(id);
+                        }
+                    }
+                }
+                Ok(())
+            });
+            drop(release_guard);
+            mutate_res?;
+        }
+        Ok(())
     }
 
     fn idle_mail_composer_hold_reason(
@@ -9517,6 +9903,15 @@ impl Registry {
             }),
             Scope::Restricted => None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn orchestration_for_test(
+        &self,
+        peer: &Peer,
+        action: krill_proto::orchestration::OrchAction,
+    ) -> Result<Reply, Failure> {
+        self.orchestration(peer, action)
     }
 
     fn orchestration(
