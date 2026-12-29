@@ -8848,7 +8848,7 @@ el("p", String(item.text || "").trim(), "chat-divider-summary"),
 divider.append(det);
 } else {
 const label =
-String(item.text || item.title || "").trim() ||
+t(String(item.text || item.title || "").trim()) ||
 t(dk === "context_clear" ? "Context cleared" : dk === "context_rollover" ? "Context rolled over" : "Agent switched");
 divider.append(el("span", label, "chat-divider-label"));
 }

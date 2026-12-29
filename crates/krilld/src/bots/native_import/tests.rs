@@ -17,7 +17,9 @@ use krill_proto::bots::{
     BotRpcResponse, BotSessionKind, CreateBotParams, MemorySnapshot,
 };
 
-use crate::bots::journal::{DIVIDER_HARNESS_SWITCH, JournalSessionRecord};
+use crate::bots::journal::{
+    CommitRolloverParams, DIVIDER_HARNESS_SWITCH, EpisodeTriggerReason, JournalSessionRecord,
+};
 use crate::bots::{BotsManager, now_ms, runtime};
 use crate::registry::Registry;
 use crate::session::lock;
@@ -377,10 +379,7 @@ fn unreadable_history_leaves_a_visible_divider() {
     let items = rig.items(LEGACY);
     assert_eq!(items.len(), 2, "{items:?}");
     assert!(items.iter().all(|i| i.tool_name == DIVIDER_HARNESS_SWITCH));
-    assert_eq!(
-        items[0].text,
-        super::unreadable_label(rig.reg.is_korean_ui())
-    );
+    assert_eq!(items[0].text, super::UNREADABLE_LABEL);
 }
 
 #[test]
@@ -433,4 +432,46 @@ fn clear_and_new_chat_stay_empty() {
     let home = rig.start(&[BOTS_STRUCTURED_CAPABILITY, BOTS_REUSE_HOME_CAPABILITY]);
     assert_ne!(home, LEGACY);
     assert!(rig.texts(home).is_empty());
+}
+
+#[test]
+fn restart_right_after_a_rollover_does_not_bring_the_old_conversation_back() {
+    let rig = Rig::new("rollover");
+    fs::write(rig.state.join("agy.resumable"), "").unwrap();
+    rig.write_transcript(NATIVE_ID, HISTORY);
+    rig.bind_legacy(LEGACY, NATIVE_ID);
+    rig.start(&[BOTS_STRUCTURED_CAPABILITY, BOTS_REUSE_HOME_CAPABILITY]);
+    let before = rig.rec(LEGACY);
+    assert!(!before.provider_handles.is_empty());
+    rig.mgr
+        .journal()
+        .commit_rollover(
+            &CommitRolloverParams {
+                session_id: LEGACY,
+                expected_runtime_fence: before.runtime_fence,
+                exclude_from_seq: None,
+                trigger_reason: EpisodeTriggerReason::ContextLimit,
+                summary_text: "summary".to_owned(),
+                divider_title: "Rolled over".to_owned(),
+                context_usage_pct: None,
+            },
+            now_ms(),
+        )
+        .unwrap();
+
+    let res = rig.mgr.handle_rpc(
+        &rig.reg,
+        BotRpcRequest::RestartBotSession {
+            bot_id: rig.bot.id.clone(),
+            session_id: Some(LEGACY),
+        },
+    );
+
+    assert!(
+        matches!(res, BotRpcResponse::SessionStarted { .. }),
+        "{res:?}"
+    );
+    let after = rig.rec(LEGACY);
+    assert!(after.provider_handles.is_empty(), "{after:?}");
+    assert!(after.provider_handoff.is_none(), "{after:?}");
 }

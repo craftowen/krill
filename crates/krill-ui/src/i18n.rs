@@ -4244,6 +4244,7 @@ catalog! {
         SERVICE_RATE_LIMITED => ("서비스 요청 한도에 도달했습니다. 잠시 후 다시 시도하세요", "Service rate limit reached. Try again later"),
         BOT_NOT_FOUND => ("봇을 찾을 수 없습니다", "Bot not found"),
         BOT_NOT_SET_UP => ("봇 설정이 아직 완료되지 않았습니다", "Bot is not set up yet"),
+        BOT_HISTORY_UNREADABLE => ("이전 대화 기록을 읽지 못해 이어지지 않았습니다", "Earlier conversation could not be read and was not carried over"),
         BOT_ALREADY_RUNNING => ("이미 실행 중입니다", "Already running"),
         GROUP_NO_ACTIVE_BOTS => ("그룹에 활성 상태인 봇이 없습니다", "This group has no active member bots"),
     }
@@ -4797,6 +4798,9 @@ fn translate_daemon_notice_atom(trimmed: &str, lang: Language) -> Option<String>
             catalog::daemon_notice::COMPOSIO_KEY_MISSING
         }
         "bot is not set up" => catalog::daemon_notice::BOT_NOT_SET_UP,
+        "earlier conversation could not be read and was not carried over" => {
+            catalog::daemon_notice::BOT_HISTORY_UNREADABLE
+        }
         "paste refused: the program does not use bracketed paste" => {
             catalog::daemon_notice::PASTE_REFUSED_NO_BRACKETED
         }

@@ -4020,6 +4020,14 @@ fn structured_hairline_dividers_classify_and_stay_out_of_work_runs() {
             .as_ref(),
         "Claude to Codex"
     );
+    let unreadable_item = ChatItem {
+        title: "Earlier conversation could not be read and was not carried over".into(),
+        ..switch_item.clone()
+    };
+    assert_eq!(
+        work_run::divider_label(&unreadable_item, work_run::DividerKind::HarnessSwitch).as_ref(),
+        krill_app_core::i18n::catalog::daemon_notice::BOT_HISTORY_UNREADABLE.get()
+    );
     assert_eq!(
         work_run::divider_rollover_details(&rollover_item),
         (

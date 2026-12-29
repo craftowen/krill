@@ -11,7 +11,7 @@ use krill_proto::diag::redact_secrets;
 use crate::bots::BotsManager;
 use crate::bots::journal::{
     DEFAULT_CONTINUATION_MAX_ROWS, JournalItemInput, JournalItemKind, NATIVE_ITEM_KEY_PREFIX,
-    ProviderHandle,
+    ProviderHandle, ROLLOVER_BOUNDARY_PREFIX,
 };
 use crate::bots::structured::claude::{probe_claude_transcript, resolve_claude_config_dir};
 use crate::bots::structured::handoff::{MAX_TOOL_OUTPUT_CHARS, truncate_middle_chars};
@@ -48,13 +48,9 @@ pub(crate) fn is_carried(item: &ChatItem) -> bool {
     )
 }
 
-pub(super) fn unreadable_label(korean: bool) -> &'static str {
-    if korean {
-        "이전 대화 기록을 읽지 못해 이어지지 않았습니다"
-    } else {
-        "Earlier conversation could not be read and was not carried over"
-    }
-}
+/// Both chat UIs translate this exact text, so changing it means changing their catalogs too.
+pub(super) const UNREADABLE_LABEL: &str =
+    "Earlier conversation could not be read and was not carried over";
 
 /// Copies `session_id`'s native conversation into its journal row and records the native id for
 /// `--resume`. Safe to repeat: rows are keyed by transcript position, and a journal that already
@@ -79,6 +75,14 @@ fn try_import(
     let Some(rec) = journal.get_session(session_id)? else {
         return Ok(());
     };
+    // An automatic rollover already moved this chat to a new context. The launch record still names
+    // the old conversation, so importing now would resume what the rollover left behind.
+    if rec
+        .context_boundary_id
+        .starts_with(ROLLOVER_BOUNDARY_PREFIX)
+    {
+        return Ok(());
+    }
     if journal.has_structured_items_since(session_id, rec.context_boundary_seq)? {
         return Ok(());
     }
@@ -91,7 +95,6 @@ fn try_import(
         }
     };
     if missing {
-        let label = unreadable_label(registry.is_korean_ui());
         // Both chat UIs draw `harness_switch` rows as a labelled hairline, and handoff skips them.
         journal.append_item(
             session_id,
@@ -100,8 +103,8 @@ fn try_import(
                 turn_id: String::new(),
                 fence: rec.runtime_fence,
                 kind: JournalItemKind::HarnessSwitch,
-                text: label.to_owned(),
-                title: label.to_owned(),
+                text: UNREADABLE_LABEL.to_owned(),
+                title: UNREADABLE_LABEL.to_owned(),
                 tool_name: String::new(),
                 tool_id: String::new(),
                 file_path: String::new(),

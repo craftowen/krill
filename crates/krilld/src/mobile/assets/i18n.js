@@ -1410,6 +1410,7 @@
     "Work {0}": "작업 {0}",
     "Work {0}, {1} need you": "작업 {0}, 확인 필요 {1}건",
     "Context rolled over": "새 맥락으로 자동 정리됨",
+    "Earlier conversation could not be read and was not carried over": "이전 대화 기록을 읽지 못해 이어지지 않았습니다",
     "Past chat archive": "지난 채팅 아카이브",
     "Read-only archive": "읽기 전용 보관함",
     "Workroom": "작업실",
