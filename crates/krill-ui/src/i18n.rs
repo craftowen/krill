@@ -2070,6 +2070,7 @@ catalog! {
         FILTER_ALWAYS_SHOW_DEFAULT => ("기본 브랜치는 항상 표시", "Always show default branch"),
         FILTER_HIDE_AUTOMATION => ("자동화 워크트리 숨기기", "Hide automation worktrees"),
         FILTER_HIDE_CLI => ("CLI 생성 워크트리 숨기기", "Hide CLI worktrees"),
+        FOLLOW_SESSION => ("열린 세션으로 자동 스크롤", "Scroll to the open session"),
         FILTER_RESET => ("필터 초기화", "Reset filters"),
         CARD_LAYOUT => ("카드 레이아웃", "Card layout"),
         CARD_LAYOUT_DETAILED => ("상세 카드 (2~3줄)", "Detailed (2–3 lines)"),
