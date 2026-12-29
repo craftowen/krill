@@ -130,28 +130,6 @@ impl Shell {
         }
     }
 
-    /// Orca `useBotCollapseAll`: offered while some listed bot has something to fold.
-    fn bots_all_folded(&self) -> bool {
-        self.sidebar_bots.iter().all(|b| {
-            self.bot_ui
-                .folded_bots
-                .contains(&(b.host.clone(), b.id.clone()))
-        })
-    }
-
-    pub(super) fn toggle_fold_all_bots(&mut self, cx: &mut Context<Self>) {
-        if self.bots_all_folded() {
-            self.bot_ui.folded_bots.clear();
-        } else {
-            self.bot_ui.folded_bots = self
-                .sidebar_bots
-                .iter()
-                .map(|b| (b.host.clone(), b.id.clone()))
-                .collect();
-        }
-        cx.notify();
-    }
-
     pub(super) fn render_bots_header(
         &self,
         p: &'static ui::Palette,
@@ -161,14 +139,8 @@ impl Shell {
         let searching = self.bot_ui.search.is_some();
         let has_bots = !self.sidebar_bots.is_empty();
         let has_entries = has_bots || !self.sidebar_groups.is_empty();
-        let all_folded = self.bots_all_folded();
-        let fold_all_label = if all_folded {
-            text::SB_EXPAND_ALL.get()
-        } else {
-            text::SB_COLLAPSE_ALL.get()
-        };
 
-        let mut title = div()
+        let title = div()
             .id("bots-section-title")
             .debug_selector(|| "bots-section-title".into())
             .role(gpui::Role::Button)
@@ -217,37 +189,6 @@ impl Shell {
                     .text_color(p.muted_foreground.opacity(0.8))
                     .child(text::SB_SECTION_TITLE.get()),
             );
-        // Orca `SectionCollapseAllButton`: right after the title, shown while the header is
-        // hovered.
-        if !collapsed && has_bots && !searching {
-            title = title.child(
-                div()
-                    .id("bots-collapse-all-wrap")
-                    .invisible()
-                    .group_hover("bots-section-header", gpui::Styled::visible)
-                    .child(
-                        Button::new("bots-collapse-all")
-                            .ghost()
-                            .xsmall()
-                            .icon(
-                                gpui_component::Icon::default()
-                                    .data(if all_folded {
-                                        ui::icons::CHEVRONS_UP_DOWN_SVG
-                                    } else {
-                                        ui::icons::CHEVRONS_DOWN_UP_SVG
-                                    })
-                                    .size(px(14.)),
-                            )
-                            .accessibility_label(fold_all_label)
-                            .tooltip(fold_all_label)
-                            .debug_selector(|| "bots-collapse-all".into())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.toggle_fold_all_bots(cx);
-                            })),
-                    ),
-            );
-        }
 
         let header = div()
             .id("bots-section-header")

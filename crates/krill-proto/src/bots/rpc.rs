@@ -20,13 +20,14 @@ use super::types::{
     BotAccessRequest, BotAvatarData, BotChatStateSnapshot, BotConfig, BotConnectorConfig,
     BotConnectorStatus, BotConnectorTestResult, BotEngineMode, BotEventRuleConfig, BotFolder,
     BotGroupChat, BotGroupMessage, BotGroupReplyAudience, BotGroupReplyMode, BotGroupRoomView,
-    BotGroupSummary, BotGroupView, BotId, BotItem, BotItemDecision, BotItemLink, BotItemStatus,
-    BotItemsPage, BotItemsStale, BotLookAroundConfig, BotMcpOAuthState, BotMcpToolConfig,
-    BotMember, BotMemoryHistoryEntry, BotMemoryTidyConfig, BotMemoryTidyStatus, BotMemoryTopicInfo,
-    BotNotifications, BotOffer, BotParallelTurn, BotRecentChat, BotScheduleConfig, BotSessionKind,
-    BotSessionLifecycle, BotSessionSummary, BotSettingsExtras, BotSlug, BotSuggestion,
-    BotToolRelayStatus, BotToolServerStatus, ComposioConnectionInfo, DefaultTrackerBots,
-    ExternalBotCandidate, ExternalBotSourceApp, ExternalSource, LookAroundEvery, TidyEvery,
+    BotGroupSummary, BotGroupView, BotId, BotItem, BotItemDecision, BotItemFollowUpResult,
+    BotItemLink, BotItemStatus, BotItemWorkerStopped, BotItemWorkroom, BotItemsPage, BotItemsStale,
+    BotLookAroundConfig, BotMcpOAuthState, BotMcpToolConfig, BotMember, BotMemoryHistoryEntry,
+    BotMemoryTidyConfig, BotMemoryTidyStatus, BotMemoryTopicInfo, BotNotifications, BotOffer,
+    BotParallelTurn, BotRecentChat, BotScheduleConfig, BotSessionKind, BotSessionLifecycle,
+    BotSessionSummary, BotSettingsExtras, BotSlug, BotSuggestion, BotToolRelayStatus,
+    BotToolServerStatus, ComposioConnectionInfo, DefaultTrackerBots, ExternalBotCandidate,
+    ExternalBotSourceApp, ExternalSource, LookAroundEvery, TidyEvery,
 };
 
 /// Dedicated client-to-daemon frame kind for Krill Bots RPC.
@@ -1099,6 +1100,28 @@ pub enum BotRpcRequest {
         bot_id: BotId,
         session_id: SessionId,
     },
+    /// Inspects the workroom attached to a bot item: linked worker dispatch and merge-base
+    /// numstat changes (tag 121, read-only).
+    GetBotItemWorkroom {
+        item_id: String,
+    },
+    /// Persists an owner follow-up comment on an item (refusing paused bots beforehand) and
+    /// routes it via single `MessageType::Status` orchestration mail or bot Home
+    /// (tag 122, owner-only).
+    FollowUpBotItem {
+        item_id: String,
+        text: String,
+        #[serde(default)]
+        request_id: Option<String>,
+    },
+    /// Safely stops the active orchestration worker linked to a bot item following CLI
+    /// `stop_dispatch` rules (refuses borrowed sessions, archives output, closes owned session
+    /// before mutating dispatch state) (tag 123, owner-only).
+    StopBotItemWorker {
+        item_id: String,
+        #[serde(default)]
+        request_id: Option<String>,
+    },
 }
 
 impl BotRpcRequest {
@@ -1145,6 +1168,7 @@ impl BotRpcRequest {
                 | Self::GetBotEvents { .. }
                 | Self::ListBotFolders
                 | Self::GetBotChatState { .. }
+                | Self::GetBotItemWorkroom { .. }
         )
     }
 }
@@ -1922,6 +1946,28 @@ impl fmt::Debug for BotRpcRequest {
                 .field("bot_id", bot_id)
                 .field("session_id", session_id)
                 .finish(),
+            Self::GetBotItemWorkroom { item_id } => f
+                .debug_struct("GetBotItemWorkroom")
+                .field("item_id", item_id)
+                .finish(),
+            // Never print user-supplied follow-up text in Debug logs.
+            Self::FollowUpBotItem {
+                item_id,
+                request_id,
+                ..
+            } => f
+                .debug_struct("FollowUpBotItem")
+                .field("item_id", item_id)
+                .field("request_id", request_id)
+                .finish_non_exhaustive(),
+            Self::StopBotItemWorker {
+                item_id,
+                request_id,
+            } => f
+                .debug_struct("StopBotItemWorker")
+                .field("item_id", item_id)
+                .field("request_id", request_id)
+                .finish(),
         }
     }
 }
@@ -2096,6 +2142,12 @@ pub enum BotRpcResponse {
     /// Live runtime/streaming/staged-switch state snapshot returned by
     /// [`BotRpcRequest::GetBotChatState`] (tag 53).
     BotChatState(Box<BotChatStateSnapshot>),
+    /// Workroom details returned by [`BotRpcRequest::GetBotItemWorkroom`] (tag 54).
+    BotItemWorkroom(Box<BotItemWorkroom>),
+    /// Follow-up routing outcome returned by [`BotRpcRequest::FollowUpBotItem`] (tag 55).
+    BotItemFollowUp(Box<BotItemFollowUpResult>),
+    /// Worker stop outcome returned by [`BotRpcRequest::StopBotItemWorker`] (tag 56).
+    BotItemWorkerStopped(Box<BotItemWorkerStopped>),
 }
 
 impl fmt::Debug for BotRpcResponse {
@@ -2321,6 +2373,33 @@ impl fmt::Debug for BotRpcResponse {
                 )
                 .field("runtime_fence", &state.runtime_fence)
                 .finish(),
+            Self::BotItemWorkroom(w) => f
+                .debug_struct("BotItemWorkroom")
+                .field("item_uid", &w.item.uid)
+                .field("dispatch_id", &w.workroom.dispatch_id)
+                .field("worker_state", &w.workroom.worker_state)
+                .field("changed_files", &w.workroom.changed_files.len())
+                .field("total_added", &w.workroom.total_added)
+                .field("total_removed", &w.workroom.total_removed)
+                .field("can_stop", &w.workroom.can_stop)
+                .field("can_followup", &w.workroom.can_followup)
+                .field("paused", &w.workroom.paused)
+                .finish(),
+            Self::BotItemFollowUp(res) => f
+                .debug_struct("BotItemFollowUp")
+                .field("item_uid", &res.item.uid)
+                .field("delivery", &res.delivery)
+                .field("routed_to", &res.routed_to)
+                .field("dispatch_id", &res.dispatch_id)
+                .field("reason", &res.reason)
+                .finish(),
+            Self::BotItemWorkerStopped(res) => f
+                .debug_struct("BotItemWorkerStopped")
+                .field("item_uid", &res.item.uid)
+                .field("stopped", &res.stopped)
+                .field("dispatch_id", &res.dispatch_id)
+                .field("reason", &res.reason)
+                .finish(),
         }
     }
 }
@@ -2343,6 +2422,12 @@ pub(crate) const ITEMS_PAGE_RESPONSE_TAG: u8 = 25;
 pub(crate) const BOT_SESSIONS_RESPONSE_TAG: u8 = 30;
 /// Postcard variant discriminant for [`BotRpcResponse::BotChatState`] (0-indexed variant 53).
 pub(crate) const BOT_CHAT_STATE_RESPONSE_TAG: u8 = 53;
+/// Postcard variant discriminant for [`BotRpcResponse::BotItemWorkroom`] (0-indexed variant 54).
+pub(crate) const BOT_ITEM_WORKROOM_RESPONSE_TAG: u8 = 54;
+/// Postcard variant discriminant for [`BotRpcResponse::BotItemFollowUp`] (0-indexed variant 55).
+pub(crate) const BOT_ITEM_FOLLOWUP_RESPONSE_TAG: u8 = 55;
+/// Postcard variant discriminant for [`BotRpcResponse::BotItemWorkerStopped`] (0-indexed variant 56).
+pub(crate) const BOT_ITEM_WORKER_STOPPED_RESPONSE_TAG: u8 = 56;
 
 fn item_has_waiting_meta(item: &BotItem) -> bool {
     item.waiting_reason.is_some() || item.waiting_since_ms.is_some()
@@ -2723,6 +2808,30 @@ impl BotRpcResponse {
                         .map_err(crate::ipc::Error::Codec)?,
                 );
             }
+            Self::BotItemWorkroom(w)
+                if item_has_waiting_meta(&w.item) || item_has_multi_meta(&w.item) =>
+            {
+                append_waiting_meta(&mut body, &w.item)?;
+                if item_has_multi_meta(&w.item) {
+                    append_multi_meta(&mut body, &w.item)?;
+                }
+            }
+            Self::BotItemFollowUp(r)
+                if item_has_waiting_meta(&r.item) || item_has_multi_meta(&r.item) =>
+            {
+                append_waiting_meta(&mut body, &r.item)?;
+                if item_has_multi_meta(&r.item) {
+                    append_multi_meta(&mut body, &r.item)?;
+                }
+            }
+            Self::BotItemWorkerStopped(s)
+                if item_has_waiting_meta(&s.item) || item_has_multi_meta(&s.item) =>
+            {
+                append_waiting_meta(&mut body, &s.item)?;
+                if item_has_multi_meta(&s.item) {
+                    append_multi_meta(&mut body, &s.item)?;
+                }
+            }
             _ => {}
         }
         Ok(body)
@@ -2742,6 +2851,9 @@ impl BotRpcResponse {
                     | ITEMS_PAGE_RESPONSE_TAG
                     | BOT_SESSIONS_RESPONSE_TAG
                     | BOT_CHAT_STATE_RESPONSE_TAG
+                    | BOT_ITEM_WORKROOM_RESPONSE_TAG
+                    | BOT_ITEM_FOLLOWUP_RESPONSE_TAG
+                    | BOT_ITEM_WORKER_STOPPED_RESPONSE_TAG
             )
         ) {
             let (mut resp, mut tail) =
@@ -2832,6 +2944,24 @@ impl BotRpcResponse {
                             ));
                         }
                         state.streaming_reasoning_translated = translated;
+                    }
+                    Self::BotItemWorkroom(w) => {
+                        let rest = decode_waiting_meta(tail, &mut w.item)?;
+                        if !rest.is_empty() {
+                            let _ = decode_multi_meta(rest, &mut w.item)?;
+                        }
+                    }
+                    Self::BotItemFollowUp(r) => {
+                        let rest = decode_waiting_meta(tail, &mut r.item)?;
+                        if !rest.is_empty() {
+                            let _ = decode_multi_meta(rest, &mut r.item)?;
+                        }
+                    }
+                    Self::BotItemWorkerStopped(s) => {
+                        let rest = decode_waiting_meta(tail, &mut s.item)?;
+                        if !rest.is_empty() {
+                            let _ = decode_multi_meta(rest, &mut s.item)?;
+                        }
                     }
                     _ => {}
                 }
