@@ -6277,6 +6277,9 @@ impl Shell {
             self.chat
                 .is_showing_original_thinking_live(&key)
                 .hash(&mut hasher);
+            self.chat
+                .is_streaming_reasoning_expanded(&key)
+                .hash(&mut hasher);
             if let Some(stream) = streaming_preview.as_ref() {
                 stream.reasoning.hash(&mut hasher);
                 stream.reasoning_translated.hash(&mut hasher);
@@ -7524,6 +7527,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = ui::palette(cx);
+        let expanded = self.chat.is_streaming_reasoning_expanded(key);
         let show_original = self.chat.is_showing_original_thinking_live(key);
         let has_translation =
             work_run::has_reasoning_translation(stream.reasoning_translated.as_deref());
@@ -7541,12 +7545,19 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_1p5();
-        if !reasoning_trimmed.is_empty() {
+        if reasoning_trimmed.is_empty() {
             #[cfg(test)]
-            self.chat
-                .rendered_streaming_reasoning
-                .insert(key.clone(), reasoning_trimmed.to_owned());
-            let toggle_btn = has_translation.then(|| {
+            self.chat.rendered_streaming_reasoning.remove(key);
+        } else {
+            #[cfg(test)]
+            if expanded {
+                self.chat
+                    .rendered_streaming_reasoning
+                    .insert(key.clone(), reasoning_trimmed.to_owned());
+            } else {
+                self.chat.rendered_streaming_reasoning.remove(key);
+            }
+            let toggle_btn = (expanded && has_translation).then(|| {
                 let toggle_label = if show_original {
                     ctext::SHOW_TRANSLATED_THINKING.get()
                 } else {
@@ -7569,6 +7580,104 @@ impl Shell {
                     cx.notify();
                 }))
             });
+            let toggle_expand_key = key.clone();
+            let header = div()
+                .id(SharedString::from(format!(
+                    "chat-streaming-reasoning-toggle-{}",
+                    pane.get()
+                )))
+                .debug_selector(|| "chat-streaming-reasoning-toggle".into())
+                .role(gpui::Role::Button)
+                .aria_label(if expanded {
+                    ctext::HIDE_DETAILS.get()
+                } else {
+                    ctext::SHOW_DETAILS.get()
+                })
+                .aria_expanded(expanded)
+                .tab_index(0)
+                .w_full()
+                .min_w_0()
+                .py_0p5()
+                .px_1()
+                .rounded(ui::RADIUS_SM)
+                .cursor_pointer()
+                .hover(|s| s.bg(palette.muted.opacity(0.5)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.chat
+                        .toggle_streaming_reasoning_expanded(&toggle_expand_key);
+                    cx.notify();
+                }))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_size(ui::TEXT_XS)
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(palette.muted_foreground)
+                        .child(ui::status::working_spinner(12., palette.muted_foreground))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(ctext::STREAMING_THINKING.get()),
+                        )
+                        .children(showing_translation.then(|| {
+                            div()
+                                .flex_none()
+                                .debug_selector(|| {
+                                    "chat-streaming-reasoning-translated-badge".into()
+                                })
+                                .child(ui::badge(
+                                    palette,
+                                    ui::BadgeTone::Muted,
+                                    ctext::THINKING_TRANSLATED_BADGE.get(),
+                                ))
+                        })),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .children(toggle_btn)
+                        .child(
+                            gpui_component::Icon::new(if expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .with_size(ui::ICON_XS)
+                            .text_color(palette.muted_foreground),
+                        ),
+                );
+            let body = expanded.then(|| {
+                div()
+                    .id(SharedString::from(format!(
+                        "chat-streaming-reasoning-body-{}",
+                        pane.get()
+                    )))
+                    .debug_selector(|| "chat-streaming-reasoning-body".into())
+                    .ml_2()
+                    .mt_0p5()
+                    .pl_3()
+                    .py_1()
+                    .border_l_2()
+                    .border_color(palette.border)
+                    .max_h(gpui::px(220.))
+                    .overflow_y_scroll()
+                    .text_size(ui::TEXT_SM)
+                    .text_color(palette.muted_foreground)
+                    .whitespace_normal()
+                    .child(reasoning_trimmed.to_owned())
+            });
             inner = inner.child(
                 div()
                     .id(SharedString::from(format!(
@@ -7576,56 +7685,13 @@ impl Shell {
                         pane.get()
                     )))
                     .debug_selector(|| "chat-streaming-reasoning".into())
-                    .pl_3()
-                    .py_1()
-                    .border_l_2()
-                    .border_color(palette.border)
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap_0p5()
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .text_size(ui::TEXT_XS)
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(palette.muted_foreground)
-                                    .child(ui::status::working_spinner(
-                                        12.,
-                                        palette.muted_foreground,
-                                    ))
-                                    .child(ctext::STREAMING_THINKING.get())
-                                    .children(showing_translation.then(|| {
-                                        div()
-                                            .flex_none()
-                                            .debug_selector(|| {
-                                                "chat-streaming-reasoning-translated-badge".into()
-                                            })
-                                            .child(ui::badge(
-                                                palette,
-                                                ui::BadgeTone::Muted,
-                                                ctext::THINKING_TRANSLATED_BADGE.get(),
-                                            ))
-                                    })),
-                            )
-                            .children(toggle_btn.map(|btn| div().flex_none().child(btn))),
-                    )
-                    .child(
-                        div()
-                            .text_size(ui::TEXT_SM)
-                            .text_color(palette.muted_foreground)
-                            .whitespace_normal()
-                            .child(reasoning_trimmed.to_owned()),
-                    ),
+                    .child(header)
+                    .children(body),
             );
         }
         if !text_trimmed.is_empty() {

@@ -1801,6 +1801,9 @@ pub(crate) struct ChatState {
     /// Per-item and live-stream thinking-translation overrides (`"{pane_key}:item:{abs_idx}"` and
     /// `"{pane_key}:live"`, Item #59). Presence means "show original text instead of translation".
     pub(super) show_original_thinking: HashSet<String>,
+    /// Chats whose live streaming thinking preview (`chat-streaming-reasoning`) is currently
+    /// expanded (Item #75). Absence means collapsed (default).
+    pub(super) streaming_reasoning_expanded: BTreeSet<ChatKey>,
     #[cfg(test)]
     pub(super) rendered_streaming_reasoning: BTreeMap<ChatKey, String>,
     #[cfg(test)]
@@ -1860,6 +1863,20 @@ impl ChatState {
     pub(super) fn clear_original_thinking_live(&mut self, key: &ChatKey) {
         self.show_original_thinking
             .remove(&Self::thinking_live_key(key));
+    }
+
+    pub(super) fn is_streaming_reasoning_expanded(&self, key: &ChatKey) -> bool {
+        self.streaming_reasoning_expanded.contains(key)
+    }
+
+    pub(super) fn toggle_streaming_reasoning_expanded(&mut self, key: &ChatKey) {
+        if !self.streaming_reasoning_expanded.remove(key) {
+            self.streaming_reasoning_expanded.insert(key.clone());
+        }
+    }
+
+    pub(super) fn clear_streaming_reasoning_expanded(&mut self, key: &ChatKey) {
+        self.streaming_reasoning_expanded.remove(key);
     }
 
     pub(super) fn clear_original_thinking_for_key(&mut self, key: &ChatKey) {
@@ -4711,6 +4728,9 @@ impl Shell {
         if chat.worker_dock_expanded.remove(&old_key) {
             chat.worker_dock_expanded.insert(new_key.clone());
         }
+        if chat.streaming_reasoning_expanded.remove(&old_key) {
+            chat.streaming_reasoning_expanded.insert(new_key.clone());
+        }
         if chat.worker_keep_open.remove(&old_key) {
             chat.worker_keep_open.insert(new_key.clone());
         }
@@ -4958,6 +4978,7 @@ impl Shell {
             .collect();
         chat.show_original_thinking
             .retain(|entry| live_prefixes.iter().any(|prefix| entry.starts_with(prefix)));
+        chat.streaming_reasoning_expanded.retain(keep);
         chat.worker_dock_owner_stopped.retain(has_dispatch);
         chat.worker_keep_open.retain(keep);
         chat.worker_banner_kept.retain(has_dispatch);
@@ -5305,6 +5326,7 @@ impl Shell {
                             st.streaming_reasoning_translated = None;
                         }
                         this.chat.clear_original_thinking_live(&task_key);
+                        this.chat.clear_streaming_reasoning_expanded(&task_key);
                         for bot in &mut this.sidebar_bots {
                             if bot.host == host && bot.id == bot_id {
                                 for sess in &mut bot.sessions {
@@ -6340,6 +6362,7 @@ impl Shell {
             self.chat.fold_live_grace_timers.remove(&key);
             self.chat.open_memory_notes.retain(|(k, _)| k != &key);
             ChatState::clear_original_thinking_set(&mut self.chat.show_original_thinking, &key);
+            self.chat.streaming_reasoning_expanded.remove(&key);
             let new_epoch = log.epoch;
             let same_binding = prev_bound
                 && snap.bound
@@ -6907,12 +6930,11 @@ impl Shell {
         let fence_bumped = prev
             .as_ref()
             .is_some_and(|p| p.runtime_fence != snap.runtime_fence);
-        if finished_turn
-            || started_turn
-            || fence_bumped
-            || snap.streaming_reasoning.trim().is_empty()
-        {
+        let streaming_reasoning_empty = snap.streaming_reasoning.trim().is_empty()
+            && !work_run::has_reasoning_translation(snap.streaming_reasoning_translated.as_deref());
+        if finished_turn || started_turn || fence_bumped || streaming_reasoning_empty {
             self.chat.clear_original_thinking_live(key);
+            self.chat.clear_streaming_reasoning_expanded(key);
         }
         self.chat.bot_chat_states.insert(key.clone(), snap);
         let matching_panes: Vec<PaneId> = (0..self.layout.tabs().len())
@@ -12965,6 +12987,7 @@ impl Shell {
             st.lifecycle = krill_proto::bots::BotSessionLifecycle::AtRest;
         }
         self.chat.clear_original_thinking_for_key(key);
+        self.chat.clear_streaming_reasoning_expanded(key);
         let task_key = key.clone();
         let win = window.as_deref().map(Window::window_handle).or(self.window);
         cx.spawn(async move |this, cx| {

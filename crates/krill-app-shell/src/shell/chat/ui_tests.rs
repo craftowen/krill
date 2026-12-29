@@ -12628,10 +12628,43 @@ fn chat_streaming_reasoning_renders_translation_by_default_and_toggles_original(
     });
     cx.run_until_parked();
 
-    // 1. Translated Korean reasoning is rendered by default with badge + toggle button.
+    // (a) Collapsed by default: header/toggle visible, body hidden, orig toggle hidden.
     assert!(
         cx.debug_bounds("chat-streaming-reasoning").is_some(),
         "live streaming reasoning block must render"
+    );
+    let expand_toggle = cx
+        .debug_bounds("chat-streaming-reasoning-toggle")
+        .expect("live streaming reasoning collapse toggle must render");
+    assert!(
+        cx.debug_bounds("chat-streaming-reasoning-body").is_none(),
+        "live streaming reasoning body must be collapsed by default"
+    );
+    assert!(
+        cx.debug_bounds("chat-streaming-reasoning-toggle-orig")
+            .is_none(),
+        "original/translation toggle button must be hidden while collapsed"
+    );
+    assert!(
+        cx.debug_bounds("chat-streaming-reasoning-translated-badge")
+            .is_some(),
+        "translated badge must appear in header when showing translated live reasoning"
+    );
+    shell.read_with(cx, |s, _| {
+        assert!(!s.chat.is_streaming_reasoning_expanded(&key));
+        assert!(
+            !s.chat.rendered_streaming_reasoning.contains_key(&key),
+            "collapsed streaming reasoning must not populate rendered_streaming_reasoning"
+        );
+        assert!(!s.chat.is_showing_original_thinking_live(&key));
+    });
+
+    // (b) Clicking header toggle expands body with Korean translation, badge, and orig button.
+    cx.simulate_click(expand_toggle.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-streaming-reasoning-body").is_some(),
+        "live streaming reasoning body must appear after clicking toggle"
     );
     assert!(
         cx.debug_bounds("chat-streaming-reasoning-translated-badge")
@@ -12639,6 +12672,7 @@ fn chat_streaming_reasoning_renders_translation_by_default_and_toggles_original(
         "translated badge must appear when showing translated live reasoning"
     );
     shell.read_with(cx, |s, _| {
+        assert!(s.chat.is_streaming_reasoning_expanded(&key));
         assert_eq!(
             s.chat
                 .rendered_streaming_reasoning
@@ -12649,18 +12683,24 @@ fn chat_streaming_reasoning_renders_translation_by_default_and_toggles_original(
         assert!(!s.chat.is_showing_original_thinking_live(&key));
     });
 
-    // 2. Clicking toggle switches to original English reasoning.
+    // (c) Clicking orig toggle switches to English, hides badge, keeps expanded; clicking again
+    //     returns to Korean translation.
     let toggle_btn = cx
         .debug_bounds("chat-streaming-reasoning-toggle-orig")
-        .expect("live streaming reasoning toggle button must render");
+        .expect("live streaming reasoning toggle button must render when expanded");
     cx.simulate_click(toggle_btn.center(), gpui::Modifiers::default());
     cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-streaming-reasoning-body").is_some(),
+        "toggling original/translation must keep streaming reasoning expanded"
+    );
     assert!(
         cx.debug_bounds("chat-streaming-reasoning-translated-badge")
             .is_none(),
         "translated badge must hide when showing original live reasoning"
     );
     shell.read_with(cx, |s, _| {
+        assert!(s.chat.is_streaming_reasoning_expanded(&key));
         assert_eq!(
             s.chat
                 .rendered_streaming_reasoning
@@ -12671,18 +12711,22 @@ fn chat_streaming_reasoning_renders_translation_by_default_and_toggles_original(
         assert!(s.chat.is_showing_original_thinking_live(&key));
     });
 
-    // 3. Clicking toggle again switches back to translated Korean reasoning.
     let toggle_btn = cx
         .debug_bounds("chat-streaming-reasoning-toggle-orig")
         .expect("toggle button must remain visible when showing original");
     cx.simulate_click(toggle_btn.center(), gpui::Modifiers::default());
     cx.run_until_parked();
     assert!(
+        cx.debug_bounds("chat-streaming-reasoning-body").is_some(),
+        "toggling back to translation must keep streaming reasoning expanded"
+    );
+    assert!(
         cx.debug_bounds("chat-streaming-reasoning-translated-badge")
             .is_some(),
         "translated badge must reappear after toggling back to translation"
     );
     shell.read_with(cx, |s, _| {
+        assert!(s.chat.is_streaming_reasoning_expanded(&key));
         assert_eq!(
             s.chat
                 .rendered_streaming_reasoning
@@ -12693,12 +12737,61 @@ fn chat_streaming_reasoning_renders_translation_by_default_and_toggles_original(
         assert!(!s.chat.is_showing_original_thinking_live(&key));
     });
 
-    // 4. Toggling to original and completing the turn clears the `:live` override for next turn.
+    // (d) Clicking header toggle again collapses back.
+    let expand_toggle = cx
+        .debug_bounds("chat-streaming-reasoning-toggle")
+        .expect("live streaming reasoning collapse toggle must remain visible");
+    cx.simulate_click(expand_toggle.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-streaming-reasoning-body").is_none(),
+        "live streaming reasoning body must hide after collapsing again"
+    );
+    assert!(
+        cx.debug_bounds("chat-streaming-reasoning-toggle-orig")
+            .is_none(),
+        "orig toggle button must hide after collapsing again"
+    );
+    shell.read_with(cx, |s, _| {
+        assert!(!s.chat.is_streaming_reasoning_expanded(&key));
+        assert!(!s.chat.rendered_streaming_reasoning.contains_key(&key));
+    });
+
+    // (e) Translation-only update preserves expanded + `:live` override; finishing/clearing turn
+    //     resets both expansion state and `:live` original override.
+    let expand_toggle = cx
+        .debug_bounds("chat-streaming-reasoning-toggle")
+        .expect("live streaming reasoning collapse toggle must render");
+    cx.simulate_click(expand_toggle.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    let toggle_btn = cx
+        .debug_bounds("chat-streaming-reasoning-toggle-orig")
+        .expect("orig toggle button must render when expanded");
     cx.simulate_click(toggle_btn.center(), gpui::Modifiers::default());
     cx.run_until_parked();
     shell.read_with(cx, |s, _| {
+        assert!(s.chat.is_streaming_reasoning_expanded(&key));
         assert!(s.chat.is_showing_original_thinking_live(&key));
     });
+
+    let mut translation_only_snap = snap.clone();
+    translation_only_snap.streaming_reasoning.clear();
+    translation_only_snap.streaming_reasoning_translated = Some("번역만 도착한 상태...".to_owned());
+    shell.update(cx, |s, cx| {
+        s.apply_bot_chat_state(&key, translation_only_snap, cx);
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(
+            s.chat.is_streaming_reasoning_expanded(&key),
+            "translation-only streaming reasoning must not reset expansion state"
+        );
+        assert!(
+            s.chat.is_showing_original_thinking_live(&key),
+            "translation-only streaming reasoning must not reset live original override"
+        );
+    });
+
     let mut done_snap = snap;
     done_snap.working = false;
     done_snap.lifecycle = BotSessionLifecycle::AtRest;
@@ -12712,6 +12805,10 @@ fn chat_streaming_reasoning_renders_translation_by_default_and_toggles_original(
         assert!(
             !s.chat.is_showing_original_thinking_live(&key),
             "live original override must clear when turn finishes"
+        );
+        assert!(
+            !s.chat.is_streaming_reasoning_expanded(&key),
+            "streaming reasoning expansion state must clear when turn finishes"
         );
     });
 }
