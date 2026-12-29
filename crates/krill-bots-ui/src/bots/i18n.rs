@@ -142,3 +142,48 @@ pub const BOT_HEADER_PAUSED: BotCopy = BotCopy {
     ko: "일시정지",
     en: "Paused",
 };
+
+pub const BOT_HEADER_TASKS: BotCopy = BotCopy {
+    ko: "작업",
+    en: "Tasks",
+};
+
+pub const BOT_HEADER_TASKS_NEEDS_YOU: BotCopy = BotCopy {
+    ko: "확인",
+    en: "Needs you",
+};
+
+pub const BOT_ITEM_BACK_TO_LIST: BotCopy = BotCopy {
+    ko: "목록",
+    en: "List",
+};
+
+pub const BOT_ITEM_CLOSE_DRAWER: BotCopy = BotCopy {
+    ko: "작업실 닫기",
+    en: "Close workroom",
+};
+
+pub const CHAT_REPLY_ACTION: BotCopy = BotCopy {
+    ko: "답글",
+    en: "Reply",
+};
+
+pub const CHAT_REPLY_TO_TASK: BotCopy = BotCopy {
+    ko: "이 작업에 답글",
+    en: "Reply to this task",
+};
+
+pub const CHAT_REPLY_BANNER_DISMISS: BotCopy = BotCopy {
+    ko: "답글 취소",
+    en: "Cancel reply",
+};
+
+pub const CHAT_REPLY_PREFIX_TAG: BotCopy = BotCopy {
+    ko: "답글",
+    en: "Reply",
+};
+
+pub const CHAT_REPLY_PLACEHOLDER: BotCopy = BotCopy {
+    ko: "선택한 내용에 이어서 지시…",
+    en: "Follow up on the quoted message…",
+};

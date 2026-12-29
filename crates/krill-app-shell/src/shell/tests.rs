@@ -3619,6 +3619,7 @@ fn account_switch_closed_frame_keeps_bot_chat_tab_and_draft_in_place(cx: &mut Te
                 permission: krill_proto::agent::Permission::Yolo,
                 workspace: None,
                 attention: 0,
+                items_open: 0,
                 items_need_you: 0,
                 access_requesters: Vec::new(),
                 sessions: vec![BotSessionSummary {

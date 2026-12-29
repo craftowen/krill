@@ -117,6 +117,10 @@ pub struct OpenSession {
     pub replaced_session_id: Option<SessionId>,
 }
 
+/// Request the host `Shell` to close the right-side bot panel drawer from inside an open item pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClosePanel;
+
 /// Open the bot's Home Chat with `text` in its composer, to finish and send (Orca's "New
 /// automation" draft).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -291,6 +295,7 @@ enum Mode {
 }
 
 impl EventEmitter<Close> for View {}
+impl EventEmitter<ClosePanel> for View {}
 impl EventEmitter<RequestNewBot> for View {}
 impl EventEmitter<RequestImport> for View {}
 impl EventEmitter<OpenBotConnectors> for View {}

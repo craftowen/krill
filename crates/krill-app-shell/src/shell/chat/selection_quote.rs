@@ -37,6 +37,165 @@ pub(super) struct ActiveSelectionQuote {
     pub _anchor: Option<Point<Pixels>>,
 }
 
+/// Active dismissible quote-reply target shown above the composer (`↩ <snippet>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::shell) struct ActiveReplyTarget {
+    /// Optional task/item reference label (e.g. `#41`).
+    pub label: Option<String>,
+    /// Single-line cleaned excerpt displayed in the banner and prefixed on send.
+    pub snippet: String,
+    /// Full cleaned message text quoted on send so context stays isolated.
+    pub quote: String,
+}
+
+const REPLY_SNIPPET_MAX_CHARS: usize = 48;
+const REPLY_QUOTE_MAX_CHARS: usize = 200;
+
+fn clip_chars(input: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut chars = input.chars();
+    for _ in 0..max_chars {
+        if let Some(ch) = chars.next() {
+            out.push(ch);
+        } else {
+            return out;
+        }
+    }
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
+impl ActiveReplyTarget {
+    /// Builds a reply target from raw message or item text, cleaning ANSI sequences and clipping
+    /// both the display snippet and quoted excerpt on UTF-8 char boundaries.
+    pub(super) fn from_message(text: &str, label: Option<String>) -> Option<Self> {
+        let stripped = strip_ansi_codes(text);
+        let cleaned = krill_term::select::clean_text(&stripped);
+        let trimmed = cleaned.trim();
+        let label = label.map(|l| l.trim().to_owned()).filter(|l| !l.is_empty());
+        if trimmed.is_empty() && label.is_none() {
+            return None;
+        }
+        let first_line = trimmed
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or_default();
+        let snippet = clip_chars(first_line, REPLY_SNIPPET_MAX_CHARS);
+        let quote = clip_chars(trimmed, REPLY_QUOTE_MAX_CHARS);
+        Some(Self {
+            label,
+            snippet,
+            quote,
+        })
+    }
+
+    /// Banner text shown after `↩`.
+    pub(super) fn banner_text(&self) -> String {
+        match (&self.label, self.snippet.is_empty()) {
+            (Some(label), false) => format!("{label} · {}", self.snippet),
+            (Some(label), true) => label.clone(),
+            (None, _) => self.snippet.clone(),
+        }
+    }
+
+    /// Composes the sent message with a clear `[Reply: ...]`/`[답글: ...]` prefix compatible with
+    /// Markdown blockquotes (`>`).
+    pub(super) fn compose(&self, user_text: &str) -> String {
+        let tag = krill_bots_ui::bots::i18n::CHAT_REPLY_PREFIX_TAG.get();
+        let meta = self.banner_text();
+        let mut out = String::new();
+        out.push_str("> [");
+        out.push_str(tag);
+        out.push_str(": ");
+        out.push_str(&meta);
+        out.push_str("]\n");
+        let quote_first =
+            self.quote.lines().count() <= 1 && self.quote.trim() == self.snippet.trim();
+        if !self.quote.is_empty() && !quote_first {
+            for line in self.quote.lines() {
+                if line.is_empty() {
+                    out.push_str(">\n");
+                } else {
+                    out.push_str("> ");
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+        }
+        out.push('\n');
+        out.push_str(user_text);
+        out
+    }
+}
+
+/// Dismissible quote-reply banner rendered above the chat composer (`↩ <snippet> ×`).
+pub(super) fn render_reply_banner(
+    pane: PaneId,
+    key: &ChatKey,
+    target: &ActiveReplyTarget,
+    cx: &mut Context<Shell>,
+) -> AnyElement {
+    let palette = ui::palette(cx);
+    let dismiss_key = key.clone();
+    let label = target.banner_text();
+    let dismiss_label = krill_bots_ui::bots::i18n::CHAT_REPLY_BANNER_DISMISS.get();
+    div()
+        .id(SharedString::from(format!(
+            "chat-reply-banner-{}",
+            pane.get()
+        )))
+        .debug_selector(|| "chat-reply-banner".into())
+        .w_full()
+        .min_w_0()
+        .px_2()
+        .py_1()
+        .rounded(ui::RADIUS_SM)
+        .border_1()
+        .border_color(palette.ring.opacity(0.45))
+        .bg(palette.accent.opacity(0.65))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .text_size(ui::TEXT_XS)
+                .text_color(palette.accent_foreground)
+                .child(
+                    gpui_component::Icon::new(IconName::CornerUpLeft)
+                        .size(px(ui::ICON_XS))
+                        .flex_none()
+                        .text_color(palette.accent_foreground),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(label)),
+        )
+        .child(
+            Button::new(SharedString::from(format!(
+                "chat-reply-banner-dismiss-{}",
+                pane.get()
+            )))
+            .debug_selector(|| "chat-reply-banner-dismiss".into())
+            .icon(IconName::Close)
+            .tooltip(dismiss_label)
+            .accessibility_label(dismiss_label)
+            .ghost()
+            .xsmall()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.dismiss_chat_reply_target(&dismiss_key, cx);
+            })),
+        )
+        .into_any_element()
+}
+
 /// ANSI CSI 이스케이프 시퀀스(`ESC [ … 끝 바이트`)를 지운다. 다른 ESC는 그 글자만 버린다.
 fn strip_ansi_codes(input: &str) -> String {
     let mut out = String::with_capacity(input.len());

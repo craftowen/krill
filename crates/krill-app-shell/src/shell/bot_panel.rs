@@ -485,6 +485,12 @@ impl Shell {
             },
         )
         .detach();
+        cx.subscribe(&view, |this, _, _: &krill_bots_ui::bots::ClosePanel, cx| {
+            if !this.panel_collapsed {
+                this.toggle_panel(cx);
+            }
+        })
+        .detach();
         cx.observe(&view, |this, view, cx| {
             let v = view.read(cx);
             let chrome = HomeChrome {

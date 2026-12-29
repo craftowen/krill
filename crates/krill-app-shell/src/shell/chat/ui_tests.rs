@@ -11213,6 +11213,167 @@ fn context_rollover_divider_renders_and_expands_summary_on_click(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn bot_chat_reply_banner_sets_target_quotes_on_send_and_clears_banner(cx: &mut TestAppContext) {
+    let sid = SESSION;
+    let bot = bot_for(sid, false);
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sent_ref = std::sync::Arc::clone(&sent);
+    let rpc: krill_bots_ui::bots::BotRpcCall = std::sync::Arc::new(move |req| {
+        let inner = match req {
+            krill_proto::bots::BotRpcRequest::WithCapabilities { request, .. } => request.as_ref(),
+            other => other,
+        };
+        if let krill_proto::bots::BotRpcRequest::SendBotChatPrompt { prompt, .. } = inner {
+            sent_ref.lock().unwrap().push(prompt.clone());
+        }
+        Ok(krill_proto::bots::BotRpcResponse::Ok)
+    });
+    let (shell, cx) = fixture(
+        cx,
+        "bot-chat-reply-banner-ui",
+        vec![ChatItem {
+            kind: ChatItemKind::Assistant,
+            text: "Token refresh needs retry policy".into(),
+            ..Default::default()
+        }],
+    );
+    cx.simulate_resize(size(px(900.), px(720.)));
+    shell.update(cx, |s, cx| {
+        s.sidebar_collapsed = true;
+        s.panel_collapsed = true;
+        s.sidebar_bots = vec![bot];
+        s.bot_rpc_override = Some(rpc);
+        let pane = s.layout.focused().unwrap();
+        attach_live_test_pane(s, pane, sid, cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let key = local_key(sid);
+    // Clicking the visible Reply action on the bot message opens the dismissible banner.
+    let reply_btn = cx
+        .debug_bounds("chat-reply-item")
+        .expect("bot assistant message must expose reply action");
+    cx.simulate_click(reply_btn.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-reply-banner").is_some(),
+        "clicking Reply must show the composer reply banner"
+    );
+
+    // Dismissing the banner clears the reply target cleanly.
+    let dismiss = cx
+        .debug_bounds("chat-reply-banner-dismiss")
+        .expect("reply banner must render dismiss button");
+    cx.simulate_click(dismiss.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-reply-banner").is_none(),
+        "clicking dismiss must hide the reply banner"
+    );
+    shell.read_with(cx, |s, _| {
+        assert!(!s.chat.reply_targets.contains_key(&key));
+    });
+
+    // Re-attach a task-labeled reply target, type follow-up text, and submit.
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(s.set_chat_reply_target(
+                &key,
+                "Token refresh needs retry policy",
+                Some("#41".into()),
+                window,
+                cx,
+            ));
+            let input = s.ensure_chat_input(key.clone(), window, cx);
+            input.update(cx, |state, cx| {
+                state.set_value("Retry 3 times", window, cx);
+            });
+            s.submit_chat_prompt(&key, window, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("chat-reply-banner").is_none(),
+        "sending must clear the reply banner"
+    );
+    shell.read_with(cx, |s, _| {
+        assert!(
+            !s.chat.reply_targets.contains_key(&key),
+            "sending must remove reply_targets entry"
+        );
+        let pending_text = s
+            .chat
+            .pending_prompts
+            .get(&key)
+            .and_then(|v| v.first())
+            .map(|p| p.display_text.as_str())
+            .unwrap_or_default();
+        assert!(
+            pending_text.contains("#41")
+                && pending_text.contains("Token refresh needs retry policy")
+                && pending_text.contains("Retry 3 times"),
+            "submitted prompt must include reply quote prefix and follow-up body: {pending_text:?}"
+        );
+    });
+    let tag = krill_bots_ui::bots::i18n::CHAT_REPLY_PREFIX_TAG.get();
+    let captured = sent.lock().unwrap();
+    let first = captured
+        .first()
+        .expect("submit_chat_prompt must send SendBotChatPrompt RPC");
+    assert!(
+        first.contains(&format!("[{tag}: #41")) && first.contains("Retry 3 times"),
+        "sent RPC text must include reply quote prefix: {first:?}"
+    );
+    drop(captured);
+
+    // Must-Fix #3: quote text is capped at 200 chars, and slash commands skip reply quoting.
+    let long_src = "가".repeat(260);
+    let long_target = selection_quote::ActiveReplyTarget::from_message(&long_src, None).unwrap();
+    assert_eq!(long_target.quote.chars().count(), 201);
+    assert!(long_target.quote.ends_with('…'));
+
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            // Clear pending prompt from previous send so slash command submits directly.
+            s.chat.prompt_tasks.remove(&key);
+            assert!(s.set_chat_reply_target(&key, "Old context", Some("#42".into()), window, cx));
+            let input = s.ensure_chat_input(key.clone(), window, cx);
+            input.update(cx, |state, cx| {
+                state.set_value("/status", window, cx);
+            });
+            s.submit_chat_prompt(&key, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    let captured_after = sent.lock().unwrap();
+    if let Some(slash_sent) = captured_after.get(1) {
+        assert_eq!(
+            slash_sent, "/status",
+            "slash command must never carry reply quote prefix"
+        );
+    }
+    drop(captured_after);
+
+    // Regular project chats (not bound to a bot) must not show the Reply button.
+    shell.update(cx, |s, cx| {
+        s.sidebar_bots.clear();
+        s.chat.cached_bots.remove(&key);
+        if let Some(log) = s.chat.logs.get_mut(&key) {
+            log.bump_layout_revision();
+        }
+        assert!(s.chat_bot(&key).is_none());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-reply-item").is_none(),
+        "regular project chats must not expose the bot Reply button"
+    );
+}
+
+#[gpui::test]
 fn structured_bot_takeover_on_chat_to_term_handles_busy_force_and_keeps_same_session_id(
     cx: &mut TestAppContext,
 ) {

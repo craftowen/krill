@@ -633,26 +633,81 @@ impl View {
             self.items.open_comments.insert(ask.id);
         }
         let now = now_unix_ms();
+        let (badge_tone, badge_label) = match item.status {
+            BotItemStatus::Planned => (ui::BadgeTone::Muted, text::STATUS_PLANNED.get()),
+            BotItemStatus::Working => (ui::BadgeTone::Accent, text::STATUS_WORKING.get()),
+            BotItemStatus::Waiting => (ui::BadgeTone::Muted, text::STATUS_WAITING.get()),
+            BotItemStatus::NeedsYou => (ui::BadgeTone::Warning, text::STATUS_NEEDS_YOU.get()),
+            BotItemStatus::Done => (ui::BadgeTone::Success, text::STATUS_DONE.get()),
+            BotItemStatus::Canceled => (ui::BadgeTone::Destructive, text::STATUS_CANCELED.get()),
+        };
+        let back_label = if self.group_panel.active {
+            text::GRP_BACK_ITEMS.get()
+        } else {
+            super::i18n::BOT_ITEM_BACK_TO_LIST.get()
+        };
+        let header_title_short = format!("#{} {}", item.number, item.title);
+        let close_drawer_btn = (self.mode == super::Mode::Panel).then(|| {
+            Button::new("bot-item-close")
+                .debug_selector(|| "bot-item-close".into())
+                .ghost()
+                .xsmall()
+                .icon(Icon::new(IconName::Close).size(px(14.)))
+                .tooltip(super::i18n::BOT_ITEM_CLOSE_DRAWER.get())
+                .accessibility_label(super::i18n::BOT_ITEM_CLOSE_DRAWER.get())
+                .text_color(p.muted_foreground)
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(super::ClosePanel)))
+        });
         let back = div()
+            .id("bot-item-top-bar")
+            .debug_selector(|| "bot-item-top-bar".into())
             .flex_none()
+            .w_full()
+            .min_w_0()
             .flex()
             .items_center()
-            .gap_1()
-            .px(px(6.))
-            .pb_1()
+            .justify_between()
+            .gap_1p5()
+            .px(px(8.))
+            .pb_1p5()
+            .border_b_1()
+            .border_color(p.border.opacity(0.6))
             .child(
-                Button::new("bot-item-back")
-                    .debug_selector(|| "bot-item-back".into())
-                    .ghost()
-                    .xsmall()
-                    .icon(Icon::new(IconName::ArrowLeft).size(px(14.)))
-                    .label(if self.group_panel.active {
-                        text::GRP_BACK_ITEMS.get()
-                    } else {
-                        text::BP_HOME.get()
-                    })
-                    .text_color(p.muted_foreground)
-                    .on_click(cx.listener(|this, _, _, cx| this.close_home_item(cx))),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new("bot-item-back")
+                            .debug_selector(|| "bot-item-back".into())
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::ArrowLeft).size(px(14.)))
+                            .label(back_label)
+                            .text_color(p.muted_foreground)
+                            .on_click(cx.listener(|this, _, _, cx| this.close_home_item(cx))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(ui::TEXT_XS)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.foreground)
+                            .child(header_title_short),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(ui::badge(p, badge_tone, badge_label))
+                    .children(close_drawer_btn),
             );
         let mut content = div().flex().flex_col().gap_4().px(px(14.)).pt_3();
         if let Some(desc) = item.description.as_ref().filter(|d| !d.trim().is_empty()) {

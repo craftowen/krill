@@ -6496,3 +6496,364 @@ fn archived_side_chat_renders_read_only_messages_without_new_chat_entry(cx: &mut
     assert!(cx.debug_bounds("bot-chat-archive-viewer").is_none());
     assert!(cx.debug_bounds("bot-panel-chat-22").is_some());
 }
+
+#[gpui::test]
+fn persisted_secondary_bot_chat_tabs_auto_close_preserving_daemon_group_and_project_tabs(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = open(cx, state_path("bot-legacy-secondary-chat-cleanup"));
+    cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+
+    let rpc_calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let rpc_calls_bg = Arc::clone(&rpc_calls);
+    let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| {
+        rpc_calls_bg.lock().unwrap().push(format!("{req:?}"));
+        Ok(krill_proto::bots::BotRpcResponse::Ok)
+    });
+
+    let home_sid = SessionId(21);
+    let secondary_sid = SessionId(22);
+    let linked_sid = SessionId(23);
+    let draft_sid = SessionId(24);
+    let fresh_sid = SessionId(25);
+    let proj_sid = SessionId(1001);
+    let group_id = "grp-safe".to_owned();
+
+    let mut secondary = chat("krill", secondary_sid.0, "Old side chat");
+    secondary.kind = krill_proto::bots::BotSessionKind::Chat;
+    secondary.link_id = None;
+
+    let mut linked = chat("krill", linked_sid.0, "PR #42");
+    linked.kind = krill_proto::bots::BotSessionKind::Chat;
+    linked.link_id = Some("github:pr/42".to_owned());
+
+    let mut draft_secondary = chat("krill", draft_sid.0, "Unsent draft chat");
+    draft_secondary.kind = krill_proto::bots::BotSessionKind::Chat;
+    draft_secondary.link_id = None;
+
+    let krill_row = bot(
+        "krill",
+        "Krill bot",
+        "Ships releases",
+        vec![
+            chat("krill", home_sid.0, ""),
+            secondary.clone(),
+            linked.clone(),
+            draft_secondary.clone(),
+        ],
+    );
+    let group = krill_proto::bots::BotGroupSummary {
+        group: krill_proto::bots::BotGroupChat {
+            id: group_id.clone(),
+            name: "Team Room".into(),
+            description: String::new(),
+            bot_ids: vec![BotId::new("krill").unwrap()],
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        },
+        reply_audience: krill_proto::bots::BotGroupReplyAudience::default(),
+        threads: Vec::new(),
+        latest_message: None,
+        active_turns: Vec::new(),
+    };
+
+    let (group_pane, proj_pane, linked_pane, draft_pane) = cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.bot_rpc_override = Some(rpc);
+            s.sidebar_groups = vec![super::SidebarGroup {
+                host: krill_app_core::hosts::HostId::Local,
+                summary: group,
+            }];
+
+            // Tab 0: project workspace tab
+            let proj_pane = s.layout.focused().unwrap();
+            s.layout.set_session(proj_pane, proj_sid);
+
+            // Tab 1: bot Home chat tab
+            s.layout.new_tab();
+            let home_pane = s.layout.focused().unwrap();
+            s.layout.set_session(home_pane, home_sid);
+
+            // Tab 2: linked external chat tab (must NOT be closed)
+            s.layout.new_tab();
+            let linked_pane = s.layout.focused().unwrap();
+            s.layout.set_session(linked_pane, linked_sid);
+
+            // Tab 3: restored secondary chat with unsent draft (must NOT be closed)
+            s.layout.new_tab();
+            let draft_pane = s.layout.focused().unwrap();
+            s.layout.set_session(draft_pane, draft_sid);
+            s.restored_chat_panes_awaiting_bot_probe.insert(draft_pane);
+            let draft_input = s.ensure_chat_input(
+                (krill_app_core::hosts::HostId::Local, draft_sid),
+                window,
+                cx,
+            );
+            draft_input.update(cx, |st, cx| {
+                st.set_value("keep this unsent draft", window, cx);
+            });
+
+            // Tab 4: group chat tab (must NOT be closed)
+            s.open_bot_group_on(
+                &krill_app_core::hosts::HostId::Local,
+                &group_id,
+                None,
+                None,
+                cx,
+            );
+            let group_pane = s.layout.focused().unwrap();
+
+            // Tab 5: legacy restored secondary chat tab (focused on restore, clean -> auto-closed)
+            s.layout.new_tab();
+            let secondary_pane = s.layout.focused().unwrap();
+            s.layout.set_session(secondary_pane, secondary_sid);
+            s.restored_chat_panes_awaiting_bot_probe
+                .insert(secondary_pane);
+            s.restored_chat_panes_awaiting_bot_probe.insert(linked_pane);
+            assert_eq!(s.layout.focused(), Some(secondary_pane));
+
+            // Receiving ListBots / sidebar bots triggers automatic one-shot cleanup.
+            s.apply_sidebar_bots(0, vec![krill_row], cx);
+            (group_pane, proj_pane, linked_pane, draft_pane)
+        })
+    });
+    cx.run_until_parked();
+
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        let open_sessions: Vec<_> = (0..s.layout.tabs().len())
+            .flat_map(|i| s.layout.tab_panes(i))
+            .filter_map(|p| s.layout.session(p))
+            .collect();
+        assert!(
+            !open_sessions.contains(&secondary_sid),
+            "legacy secondary BotSessionKind::Chat pane must close from local layout: {open_sessions:?}"
+        );
+        assert!(open_sessions.contains(&home_sid));
+        assert!(open_sessions.contains(&proj_sid));
+        assert!(open_sessions.contains(&linked_sid));
+        assert!(
+            open_sessions.contains(&draft_sid),
+            "secondary chat with unsent draft must NOT be closed"
+        );
+        assert!(s.layout.pane_exists(proj_pane));
+        assert!(s.layout.pane_exists(linked_pane));
+        assert!(s.layout.pane_exists(draft_pane));
+        assert!(s.layout.pane_exists(group_pane));
+
+        // Focus must move smoothly from closed secondary chat to that bot's Home chat.
+        assert_eq!(
+            s.focused_session(),
+            Some((krill_app_core::hosts::HostId::Local, home_sid)),
+            "focus must redirect to the bot's single Home chat"
+        );
+
+        // Secondary chat record remains in sidebar_bots for read-only archive preservation.
+        assert!(
+            s.sidebar_bots
+                .iter()
+                .any(|b| b.sessions.iter().any(|x| x.session_id == secondary_sid)),
+            "secondary chat must remain preserved for the archive drawer"
+        );
+    });
+
+    // Must-Fix #1: newly opened secondary chats AFTER restore must never be closed on later polls.
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.layout.new_tab();
+            let fresh_pane = s.layout.focused().unwrap();
+            s.layout.set_session(fresh_pane, fresh_sid);
+            let mut fresh = chat("krill", fresh_sid.0, "Fresh chat");
+            fresh.kind = krill_proto::bots::BotSessionKind::Chat;
+            fresh.link_id = None;
+            let krill_later = bot(
+                "krill",
+                "Krill bot",
+                "Ships releases",
+                vec![
+                    chat("krill", home_sid.0, ""),
+                    secondary,
+                    linked,
+                    draft_secondary,
+                    fresh,
+                ],
+            );
+            s.apply_sidebar_bots(0, vec![krill_later], cx);
+        });
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        let open_sessions: Vec<_> = (0..s.layout.tabs().len())
+            .flat_map(|i| s.layout.tab_panes(i))
+            .filter_map(|p| s.layout.session(p))
+            .collect();
+        assert!(
+            open_sessions.contains(&fresh_sid),
+            "newly opened secondary chat after restore must NOT be closed on later sidebar updates"
+        );
+    });
+
+    // Zero daemon delete/stop/reset RPCs may be called.
+    let calls = rpc_calls.lock().unwrap();
+    for call in calls.iter() {
+        assert!(
+            !call.contains("DeleteBotSession")
+                && !call.contains("StopBotSession")
+                && !call.contains("ResetBotChat"),
+            "cleanup must NOT call daemon delete/stop/reset RPC: {call}"
+        );
+    }
+}
+
+#[gpui::test]
+fn header_tasks_button_shows_needs_you_badge_toggles_drawer_and_workroom_detail(
+    cx: &mut TestAppContext,
+) {
+    use krill_proto::bots::{BotConfig, BotItem, BotItemStatus, BotRpcRequest, BotRpcResponse};
+
+    let (view, cx) = open(cx, state_path("bot-header-tasks-workroom-a"));
+    cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+
+    let krill_id = BotId::new("krill").unwrap();
+    let cfg = BotConfig::new(krill_id.clone(), "Krill bot", "claude", 1_700_000_000_000).unwrap();
+    let make_item = |uid: &str, number: u64, title: &str, status: BotItemStatus| BotItem {
+        uid: uid.to_owned(),
+        number,
+        owner_bot_id: krill_id.clone(),
+        title: title.to_owned(),
+        description: Some("Workroom detail description".to_owned()),
+        done_means: None,
+        status,
+        close_note: None,
+        links: Vec::new(),
+        events: Vec::new(),
+        snoozed_until_ms: None,
+        version: 1,
+        last_activity_at_ms: 1_700_000_050_000,
+        created_at_ms: 1_700_000_050_000,
+        updated_at_ms: 1_700_000_050_000,
+        closed_at_ms: None,
+        waiting_reason: None,
+        waiting_since_ms: None,
+    };
+    let items = vec![
+        make_item("item-41", 41, "Refresh auth token", BotItemStatus::NeedsYou),
+        make_item("item-42", 42, "Swipe reply gesture", BotItemStatus::Working),
+    ];
+    let items_bg = items.clone();
+    let cfg_bg = cfg.clone();
+    let home_sid = SessionId(21);
+    let chats = vec![chat("krill", home_sid.0, "")];
+    let chats_bg = chats.clone();
+    let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| {
+        Ok(match req {
+            BotRpcRequest::ListBots => BotRpcResponse::Bots(vec![cfg_bg.clone()]),
+            BotRpcRequest::ListItems { .. } => BotRpcResponse::Items(items_bg.clone()),
+            BotRpcRequest::ListBotSessions { .. } => BotRpcResponse::BotSessions(chats_bg.clone()),
+            BotRpcRequest::ConnectorStatus { .. } => BotRpcResponse::ConnectorStatuses(Vec::new()),
+            BotRpcRequest::ListAccessRequests { .. } => BotRpcResponse::AccessRequests(Vec::new()),
+            BotRpcRequest::ToolRelayStatus => {
+                BotRpcResponse::ToolRelayStatus(krill_proto::bots::BotToolRelayStatus::default())
+            }
+            _ => BotRpcResponse::Ok,
+        })
+    });
+
+    let pane_id = cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.bot_rpc_override = Some(rpc);
+            s.panel_collapsed = true;
+            let mut krill = bot("krill", "Krill bot", "Ships releases", chats);
+            krill.items_open = 2;
+            krill.items_need_you = 1;
+            krill.attention = 1;
+            s.apply_sidebar_bots(0, vec![krill], cx);
+            s.open_bot_home_on(
+                &krill_app_core::hosts::HostId::Local,
+                krill_id.clone(),
+                None,
+                cx,
+            );
+            s.layout.focused().unwrap()
+        })
+    });
+    cx.run_until_parked();
+
+    let _ = pane_id;
+    let btn_bounds = cx
+        .debug_bounds("bot-header-tasks-btn")
+        .expect("bot Home header must render tasks button");
+    assert!(
+        view.read_with(cx, |s, _| s.panel_collapsed),
+        "right panel starts collapsed"
+    );
+
+    // Click 1: opens right drawer on Home (Items) tab.
+    cx.simulate_click(btn_bounds.center(), Modifiers::default());
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert!(!s.panel_collapsed, "tasks button must open right drawer");
+        assert_eq!(
+            s.bot_ui.panel.tab,
+            crate::shell::bot_panel::BotPanelTab::Home
+        );
+    });
+    assert!(cx.debug_bounds("bot-panel").is_some());
+
+    // Open workroom detail for item #41 and verify back + close controls.
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            if let Some(panel_view) = s.bot_ui.panel.view.clone() {
+                panel_view.update(cx, |v, cx| {
+                    v.open_home_item("item-41".to_owned(), cx);
+                });
+            }
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("bot-item-pane").is_some());
+    assert!(cx.debug_bounds("bot-item-top-bar").is_some());
+    assert!(cx.debug_bounds("bot-item-back").is_some());
+    assert!(cx.debug_bounds("bot-item-close").is_some());
+
+    // Back returns to list without closing the drawer.
+    click(cx, "bot-item-back");
+    assert!(cx.debug_bounds("bot-item-pane").is_none());
+    assert!(!view.read_with(cx, |s, _| s.panel_collapsed));
+
+    // Re-open detail and click × to close the drawer in one click.
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            if let Some(panel_view) = s.bot_ui.panel.view.clone() {
+                panel_view.update(cx, |v, cx| {
+                    v.open_home_item("item-41".to_owned(), cx);
+                });
+            }
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "bot-item-close");
+    assert!(
+        view.read_with(cx, |s, _| s.panel_collapsed),
+        "workroom × button must collapse the right drawer"
+    );
+
+    // Clicking the header tasks button opens then toggles the drawer closed.
+    let btn_bounds = cx
+        .debug_bounds("bot-header-tasks-btn")
+        .expect("tasks button still mounted");
+    cx.simulate_click(btn_bounds.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |s, _| s.panel_collapsed));
+    let btn_bounds = cx
+        .debug_bounds("bot-header-tasks-btn")
+        .expect("tasks button still mounted");
+    cx.simulate_click(btn_bounds.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        view.read_with(cx, |s, _| s.panel_collapsed),
+        "clicking tasks button while open on Home/Items must toggle drawer closed"
+    );
+}

@@ -1389,6 +1389,175 @@ impl Shell {
         );
     }
 
+    /// Closes legacy persisted secondary bot chat panes (`BotSessionKind::Chat`,
+    /// `link_id.is_none()`) from the local layout **once** for restored panes tracked in
+    /// `restored_chat_panes_awaiting_bot_probe`, without calling any daemon delete/kill RPC.
+    ///
+    /// Safety guards (Must-Fix #1 & #2):
+    /// - Only inspects panes present in `restored_chat_panes_awaiting_bot_probe` (newly opened
+    ///   secondary/remote chats and approval chats are never touched on later sidebar polls).
+    /// - Consumes each inspected restored pane once so it is never re-closed on future updates.
+    /// - Never closes a pane that is working, awaiting approval/question (`pending_prompt` or
+    ///   `Waiting`/`Blocked`), has an unsent draft, has staged attachments, or has queued/pending
+    ///   outgoing messages or paste queue entries.
+    /// - Daemon sessions and transcripts stay intact for the read-only archive drawer.
+    /// - Group chats, project/worktree tabs, linked sessions, and regular terminals are untouched.
+    pub(super) fn close_persisted_secondary_bot_chat_panes(&mut self, cx: &mut Context<Self>) {
+        if self.layout_loading
+            || self.sidebar_bots.is_empty()
+            || self.restored_chat_panes_awaiting_bot_probe.is_empty()
+        {
+            return;
+        }
+        let candidates: Vec<krill_app_core::layout::PaneId> = self
+            .restored_chat_panes_awaiting_bot_probe
+            .iter()
+            .copied()
+            .collect();
+        let mut secondary: Vec<(krill_app_core::layout::PaneId, HostId, BotId)> = Vec::new();
+        let mut consumed: Vec<krill_app_core::layout::PaneId> = Vec::new();
+        {
+            let sb = self.sidebar.read(cx);
+            for pane in candidates {
+                if !self.layout.pane_exists(pane) {
+                    consumed.push(pane);
+                    continue;
+                }
+                if self.is_split_launcher(pane)
+                    || self.is_group_pane(pane)
+                    || self.layout.file(pane).is_some()
+                {
+                    consumed.push(pane);
+                    continue;
+                }
+                let Some(sid) = self.layout.session(pane) else {
+                    consumed.push(pane);
+                    continue;
+                };
+                let pane_host = self.layout.host(pane);
+                let host_ready = self.bot_ui.loaded
+                    || self.bot_ui.hosts.get(pane_host).is_some_and(|h| h.probed);
+                let matched = self.sidebar_bots.iter().find_map(|bot| {
+                    if &bot.host != pane_host && !sb.same_machine_host(&bot.host, pane_host) {
+                        return None;
+                    }
+                    if is_bot_home_session_record(bot, sid) {
+                        return Some((bot.host.clone(), bot.id.clone(), None));
+                    }
+                    bot.sessions
+                        .iter()
+                        .find(|s| s.session_id == sid)
+                        .map(|s| (bot.host.clone(), bot.id.clone(), Some(s)))
+                });
+                let Some((bot_host, bot_id, Some(summary))) = matched else {
+                    if host_ready {
+                        consumed.push(pane);
+                    }
+                    continue;
+                };
+                // Consumed once resolved for this restored pane regardless of close vs keep.
+                consumed.push(pane);
+                if summary.kind != krill_proto::bots::BotSessionKind::Chat
+                    || summary.link_id.is_some()
+                {
+                    continue;
+                }
+                let key = (pane_host.clone(), sid);
+                let agent_state = sb.session_on(pane_host, sid).map(|x| x.status.state);
+                let live_state = self.chat.bot_chat_states.get(&key);
+                let is_working = summary.working
+                    || live_state.is_some_and(|st| st.working)
+                    || agent_state == Some(krill_proto::control::AgentState::Working);
+                let is_waiting = live_state.is_some_and(|st| st.pending_prompt.is_some())
+                    || matches!(
+                        agent_state,
+                        Some(
+                            krill_proto::control::AgentState::Waiting
+                                | krill_proto::control::AgentState::Blocked
+                        )
+                    );
+                let has_draft = self
+                    .chat
+                    .inputs
+                    .get(&key)
+                    .is_some_and(|(inp, _)| !inp.read(cx).value().trim().is_empty());
+                let has_attachments = self
+                    .chat
+                    .draft_attachments
+                    .get(&key)
+                    .is_some_and(|a| !a.is_empty());
+                let has_queued = self
+                    .chat
+                    .logs
+                    .get(&key)
+                    .is_some_and(|l| !l.queued_prompts.is_empty())
+                    || self
+                        .chat
+                        .pending_prompts
+                        .get(&key)
+                        .is_some_and(|p| !p.is_empty())
+                    || self.paste_queue.has_pending_for(pane);
+                if is_working || is_waiting || has_draft || has_attachments || has_queued {
+                    continue;
+                }
+                secondary.push((pane, bot_host, bot_id));
+            }
+        }
+        for pane in consumed {
+            self.restored_chat_panes_awaiting_bot_probe.remove(&pane);
+        }
+        if secondary.is_empty() {
+            return;
+        }
+        let prev_focused = self.layout.focused();
+        let focused_owner = prev_focused.and_then(|fp| {
+            secondary
+                .iter()
+                .find(|(pane, _, _)| *pane == fp)
+                .map(|(_, h, id)| (h.clone(), id.clone()))
+        });
+        let (redirect_focus, open_home_after) = if let Some((bot_host, bot_id)) = focused_owner {
+            let bot = self
+                .sidebar_bots
+                .iter()
+                .find(|b| b.host == bot_host && b.id == bot_id);
+            if let Some((_, home_pane)) =
+                self.find_open_bot_home_pane(&bot_host, &bot_id, bot, None, cx)
+                && !secondary.iter().any(|(p, _, _)| *p == home_pane)
+            {
+                (Some(home_pane), None)
+            } else {
+                (None, Some((bot_host, bot_id)))
+            }
+        } else {
+            (None, None)
+        };
+        for (pane, _, _) in &secondary {
+            self.split_launchers.remove(pane);
+            self.live.remove(pane);
+            self.creations.remove(pane);
+        }
+        self.layout.set_zoomed_pane(None);
+        self.close_with_policy_and_focus(
+            super::close::Policy::Preserve,
+            redirect_focus,
+            false,
+            cx,
+            |l| {
+                for (pane, _, _) in &secondary {
+                    if let Some(tab_idx) = l.tab_of_pane(*pane) {
+                        l.activate(tab_idx);
+                        l.focus(*pane);
+                        l.close_pane();
+                    }
+                }
+            },
+        );
+        if let Some((bot_host, bot_id)) = open_home_after {
+            self.open_bot_home_on(&bot_host, bot_id, None, cx);
+        }
+    }
+
     /// Returns whether `old_sid` (`old_sid != new_sid`) belongs to `(host, bot_id)`'s Home Chat
     /// lineage (either still listed as a `Home` record or removed by `ResetBotChat`, never an
     /// explicit secondary `Chat` / linked / group / schedule session).

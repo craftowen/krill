@@ -1740,6 +1740,8 @@ pub(crate) struct ChatState {
     /// Tracks keys where the user typed non-empty text under `side_chat_mode` so clearing the
     /// draft back to empty auto-dismisses the side-chat pill (`A-03`).
     side_chat_had_text: BTreeSet<ChatKey>,
+    /// Dismissible quote-reply banner target shown above the composer (`↩ <snippet>`).
+    pub(super) reply_targets: BTreeMap<ChatKey, selection_quote::ActiveReplyTarget>,
     editing_queued: BTreeSet<ChatKey>,
     editing_queued_pos: BTreeMap<ChatKey, usize>,
     editing_queued_saved_draft: BTreeMap<ChatKey, (String, Vec<DraftAttachment>)>,
@@ -4120,6 +4122,7 @@ impl Shell {
                 .insert(key.clone(), (existing_draft, existing_atts));
         }
         self.chat.side_chat_mode.remove(key);
+        self.chat.reply_targets.remove(key);
         self.chat.editing_queued.insert(key.clone());
         self.chat.editing_queued_pos.insert(key.clone(), pos);
         if queued.attachments.is_empty() {
@@ -4365,6 +4368,7 @@ impl Shell {
         // CHAT-11: Clear transient composer modes and staged attachments before re-sending so
         // unrelated files, `/btw` prefix, or queued-edit state cannot leak into the retried turn.
         self.chat.side_chat_mode.remove(key);
+        self.chat.reply_targets.remove(key);
         self.chat.editing_queued.remove(key);
         self.chat.editing_queued_pos.remove(key);
         self.chat.editing_queued_saved_draft.remove(key);
@@ -4713,6 +4717,9 @@ impl Shell {
         if let Some(prefix) = chat.side_chat_mode.remove(&old_key) {
             chat.side_chat_mode.entry(new_key.clone()).or_insert(prefix);
         }
+        if let Some(reply) = chat.reply_targets.remove(&old_key) {
+            chat.reply_targets.entry(new_key.clone()).or_insert(reply);
+        }
         if chat.side_chat_had_text.remove(&old_key) {
             chat.side_chat_had_text.insert(new_key.clone());
         }
@@ -4956,6 +4963,7 @@ impl Shell {
         chat.worker_banner_kept.retain(has_dispatch);
         chat.side_chat_mode.retain(|key, _| keep(key));
         chat.side_chat_had_text.retain(keep);
+        chat.reply_targets.retain(|key, _| keep(key));
         chat.editing_queued.retain(keep);
         chat.editing_queued_pos.retain(|key, _| keep(key));
         chat.editing_queued_saved_draft.retain(|key, _| keep(key));
@@ -8606,6 +8614,8 @@ impl Shell {
         let stopping = self.is_chat_stop_cooldown(&key, cx);
         let placeholder = if self.chat.side_chat_mode.contains_key(&key) {
             ctext::SIDE_CHAT_PLACEHOLDER.get()
+        } else if self.chat.reply_targets.contains_key(&key) {
+            krill_bots_ui::bots::i18n::CHAT_REPLY_PLACEHOLDER.get()
         } else if stopping {
             ctext::SEND_AFTER_STOP.get()
         } else {
@@ -9239,6 +9249,18 @@ impl Shell {
             if side_prefix.is_some() && base_display.trim().is_empty() {
                 return;
             }
+            let reply_target = if base_display.trim_start().starts_with('/') {
+                None
+            } else {
+                self.chat.reply_targets.get(key).cloned()
+            };
+            if reply_target.is_some() && base_display.trim().is_empty() {
+                return;
+            }
+            let (base_display, base_payload) = match &reply_target {
+                Some(reply) => (reply.compose(&base_display), reply.compose(&base_payload)),
+                None => (base_display, base_payload),
+            };
             let (display_text, submitted_payload) = match &side_prefix {
                 Some(prefix) => (prefix.compose(&base_display), prefix.compose(&base_payload)),
                 None => (base_display, base_payload),
@@ -9246,6 +9268,9 @@ impl Shell {
             self.chat.multiline_blocked.remove(key);
             self.chat.side_chat_mode.remove(key);
             self.chat.side_chat_had_text.remove(key);
+            if reply_target.is_some() {
+                self.chat.reply_targets.remove(key);
+            }
             self.chat.editing_queued.remove(key);
             self.chat.editing_queued_pos.remove(key);
             self.chat.editing_queued_saved_draft.remove(key);
@@ -9348,7 +9373,22 @@ impl Shell {
                 cx.notify();
                 return;
             }
+            let reply_target = if base_display.trim_start().starts_with('/') {
+                None
+            } else {
+                self.chat.reply_targets.get(key).cloned()
+            };
+            if reply_target.is_some() && base_display.trim().is_empty() {
+                return;
+            }
             let side_prefix = self.chat.side_chat_mode.remove(key);
+            if reply_target.is_some() {
+                self.chat.reply_targets.remove(key);
+            }
+            let (base_display, base_payload) = match &reply_target {
+                Some(reply) => (reply.compose(&base_display), reply.compose(&base_payload)),
+                None => (base_display, base_payload),
+            };
             let (display_text, submitted_payload) = match side_prefix {
                 Some(prefix) => (prefix.compose(&base_display), prefix.compose(&base_payload)),
                 None => (base_display, base_payload),
@@ -9467,6 +9507,18 @@ impl Shell {
             cx.notify();
             return;
         }
+        let reply_target = if base_display.trim_start().starts_with('/') {
+            None
+        } else {
+            self.chat.reply_targets.get(key).cloned()
+        };
+        if reply_target.is_some() && base_display.trim().is_empty() {
+            return;
+        }
+        let (base_display, base_payload) = match &reply_target {
+            Some(reply) => (reply.compose(&base_display), reply.compose(&base_payload)),
+            None => (base_display, base_payload),
+        };
         let (display_text, submitted_payload) = match &side_prefix {
             Some(prefix) => (prefix.compose(&base_display), prefix.compose(&base_payload)),
             None => (base_display, base_payload),
@@ -9544,6 +9596,9 @@ impl Shell {
         self.chat.multiline_blocked.remove(key);
         self.chat.side_chat_mode.remove(key);
         self.chat.side_chat_had_text.remove(key);
+        if reply_target.is_some() {
+            self.chat.reply_targets.remove(key);
+        }
         self.chat.editing_queued.remove(key);
         self.chat.editing_queued_pos.remove(key);
         let saved_draft = self.chat.editing_queued_saved_draft.remove(key);
@@ -10879,6 +10934,43 @@ impl Shell {
         }
     }
 
+    pub(super) fn set_chat_reply_target(
+        &mut self,
+        key: &ChatKey,
+        text: &str,
+        label: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(target) = selection_quote::ActiveReplyTarget::from_message(text, label) else {
+            return false;
+        };
+        self.chat.reply_targets.insert(key.clone(), target);
+        let input = self.ensure_chat_input(key.clone(), window, cx);
+        input.update(cx, |state, cx| {
+            state.set_placeholder(
+                krill_bots_ui::bots::i18n::CHAT_REPLY_PLACEHOLDER.get(),
+                window,
+                cx,
+            );
+            state.focus(window, cx);
+        });
+        cx.notify();
+        true
+    }
+
+    pub(super) fn dismiss_chat_reply_target(
+        &mut self,
+        key: &ChatKey,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let removed = self.chat.reply_targets.remove(key).is_some();
+        if removed {
+            cx.notify();
+        }
+        removed
+    }
+
     pub(super) fn sync_chat_selection_quote(
         &mut self,
         key: &ChatKey,
@@ -10966,6 +11058,7 @@ impl Shell {
         // CHAT-11: Clear transient side-chat / queued-edit composer modes so reusing a prior
         // prompt never silently sends under `/btw` or overwrites an unrelated queued item.
         self.chat.side_chat_mode.remove(key);
+        self.chat.reply_targets.remove(key);
         self.chat.editing_queued.remove(key);
         self.chat.editing_queued_pos.remove(key);
         self.chat.editing_queued_saved_draft.remove(key);
@@ -12806,6 +12899,7 @@ impl Shell {
         self.chat.multiline_blocked.remove(key);
         self.chat.side_chat_mode.remove(key);
         self.chat.side_chat_had_text.remove(key);
+        self.chat.reply_targets.remove(key);
         self.chat.editing_queued.remove(key);
         self.chat.editing_queued_pos.remove(key);
         self.chat.editing_queued_saved_draft.remove(key);
@@ -13013,6 +13107,7 @@ impl Shell {
         self.chat.multiline_blocked.remove(key);
         self.chat.side_chat_mode.remove(key);
         self.chat.side_chat_had_text.remove(key);
+        self.chat.reply_targets.remove(key);
         self.chat.side_chat_had_text.remove(key);
         self.chat.editing_queued.remove(key);
         self.chat.editing_queued_pos.remove(key);
@@ -14165,6 +14260,7 @@ mod turn_index_guard_tests {
                     permission: krill_proto::agent::Permission::Yolo,
                     workspace: None,
                     attention: 0,
+                    items_open: 0,
                     items_need_you: 0,
                     access_requesters: Vec::new(),
                     sessions: vec![BotSessionSummary {
