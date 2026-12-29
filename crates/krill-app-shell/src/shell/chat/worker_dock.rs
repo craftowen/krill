@@ -517,8 +517,18 @@ fn is_terminal_only_agent(agent: &str) -> bool {
 }
 
 impl Shell {
+    /// Toggles the right-side bot panel on the `Home` (Items / Workroom) tab for `pane`.
+    /// Clicking while already open on that pane's Home/Items tab collapses the drawer.
     pub(super) fn show_chat_items(&mut self, pane: PaneId, cx: &mut Context<Self>) {
+        let already_focused = self.layout.focused() == Some(pane);
         self.change(false, cx, |layout| layout.focus(pane));
+        let showing_items = !self.panel_collapsed
+            && self.bot_ui.panel.tab == super::super::bot_panel::BotPanelTab::Home
+            && self.bot_ui.panel.settings.is_none();
+        if already_focused && showing_items {
+            self.toggle_panel(cx);
+            return;
+        }
         if self.panel_collapsed {
             self.toggle_panel(cx);
         }

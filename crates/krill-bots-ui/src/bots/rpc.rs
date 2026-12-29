@@ -1028,6 +1028,8 @@ pub struct SidebarBot {
     pub workspace: Option<String>,
     /// `needs_you` items plus pending access requests owned by this bot.
     pub attention: usize,
+    /// Open (non-done, non-canceled) items owned by this bot.
+    pub items_open: usize,
     /// Its `needs_you` items (the hover card's "items it flagged for you").
     pub items_need_you: usize,
     /// Who asked for access and waits (the hover card's "Asked for access" lines).
@@ -1146,6 +1148,10 @@ pub fn sidebar_snapshot_on(
                         .filter(|w| !w.is_empty())
                         .map(str::to_owned),
                     attention: needs.iter().filter(|id| **id == &bot.id).count(),
+                    items_open: items
+                        .iter()
+                        .filter(|i| i.status.is_open() && i.owner_bot_id == bot.id)
+                        .count(),
                     items_need_you: items
                         .iter()
                         .filter(|i| {
