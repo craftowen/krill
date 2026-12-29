@@ -7569,6 +7569,7 @@ return p.text || (p.fileLabel ? p.fileLabel : p.photo ? t("Photo") : "");
 }
 let streamingCard = null,
 streamingReasonEl = null,
+sReasonBody = null,
 sReasonHead = null,
 sReasonBtn = null,
 sReasonTxt = null,
@@ -7603,7 +7604,11 @@ const text = String(st?.streaming_text || "");
 const reasoning = String(st?.streaming_reasoning || "");
 const rTr = String(st?.streaming_reasoning_translated || "");
 const hasRTr = hasTr(rTr);
-if (!reasoning && !hasRTr) origReasoning.delete("__live__");
+if (!reasoning && !hasRTr) {
+origReasoning.delete("__live__");
+entry.disclosures?.delete("__live__");
+if (streamingReasonEl) streamingReasonEl.open = false;
+}
 const showOrig = origReasoning.has("__live__");
 const shownR = !showOrig && hasRTr ? rTr : reasoning;
 const canToggle = Boolean(hasRTr && reasoning);
@@ -7620,7 +7625,7 @@ streamingCard.remove();
 resize?.unobserve(streamingCard);
 observedTail.delete(streamingCard);
 streamingCard = null;
-streamingReasonEl = sReasonHead = sReasonBtn = sReasonTxt = null;
+streamingReasonEl = sReasonBody = sReasonHead = sReasonBtn = sReasonTxt = null;
 streamingBodyEl = null;
 streamingFixedEl = null;
 streamingTailEl = null;
@@ -7654,11 +7659,26 @@ if (child.className === "chat-empty") child.remove();
 if (!streamingCard) {
 streamingCard = el("article", undefined, "chat-card chat-assistant chat-streaming-preview");
 streamingCard.dataset.chatStreaming = "true";
-streamingReasonEl = el("div", undefined, "chat-streaming-reasoning");
+streamingReasonEl = el("details", undefined, "chat-reasoning chat-streaming-reasoning");
+const sSummary = el("summary", undefined, "chat-reasoning-summary");
+const sIconWrap = el("span", undefined, "chat-reasoning-icon");
+const sBrain = svgIcon("brain");
+sIconWrap.setAttribute("aria-hidden", "true");
+if (sBrain) sIconWrap.append(sBrain);
+const sHeadline = el("span", t("Thinking"), "chat-reasoning-headline");
+const sCaretWrap = el("span", undefined, "chat-reasoning-caret");
+const sCaret = svgIcon("chevronRight");
+sCaretWrap.setAttribute("aria-hidden", "true");
+if (sCaret) sCaretWrap.append(sCaret);
+sSummary.append(sIconWrap, sHeadline, sCaretWrap);
+rememberDetails(streamingReasonEl, "__live__");
+sReasonBody = el("div", undefined, "chat-reasoning-body chat-streaming-reasoning-body");
 sReasonHead = el("div", undefined, "chat-reasoning-body-head");
 sReasonBtn = button(
 "",
-() => {
+(ev) => {
+ev?.preventDefault?.();
+ev?.stopPropagation?.();
 if (origReasoning.has("__live__")) origReasoning.delete("__live__");
 else origReasoning.add("__live__");
 syncStreamingPreview(true);
@@ -7668,7 +7688,8 @@ syncStreamingPreview(true);
 sReasonHead.append(sReasonBtn);
 sReasonHead.hidden = true;
 sReasonTxt = el("div", undefined, "chat-streaming-reasoning-text");
-streamingReasonEl.append(sReasonHead, sReasonTxt);
+sReasonBody.append(sReasonHead, sReasonTxt);
+streamingReasonEl.append(sSummary, sReasonBody);
 streamingBodyEl = el("div", undefined, "chat-streaming-body");
 streamingFixedEl = el("div", undefined, "chat-streaming-fixed");
 streamingTailEl = el("div", undefined, "chat-streaming-tail");
@@ -9709,7 +9730,7 @@ fallbackPermCard = null;
 fallbackPermMode = null;
 fallbackPermBusy = false;
 streamingCard = null;
-streamingReasonEl = null;
+streamingReasonEl = sReasonBody = sReasonHead = sReasonBtn = sReasonTxt = null;
 streamingBodyEl = null;
 streamingSig = "";
 structuredPromptCard = null;

@@ -12596,22 +12596,42 @@ async function unboundEmptyAndVisibilityTransitions() {
 
         const preview = fxLive.find("chat-card chat-assistant chat-streaming-preview");
         assert(preview, "live streaming preview card renders");
-        const liveReason = preview.descendants().find((n) => n.className === "chat-streaming-reasoning");
+        const liveReason = preview.descendants().find((n) => String(n.className || "").split(/\s+/).includes("chat-streaming-reasoning"));
+        const liveSummary = preview.descendants().find((n) => n.className === "chat-reasoning-summary");
+        const liveHeadline = preview.descendants().find((n) => n.className === "chat-reasoning-headline");
+        const liveCaret = preview.descendants().find((n) => n.className === "chat-reasoning-caret");
         const liveText = preview.descendants().find((n) => n.className === "chat-streaming-reasoning-text");
         const liveBtn = preview.descendants().find((n) => n.className === "chat-reasoning-orig-btn");
         assert(liveReason && !liveReason.hidden, "streaming reasoning block visible");
+        assert.equal(liveReason.tag, "details", "streaming reasoning uses collapsible <details>");
+        assert.equal(liveReason.open, false, "streaming reasoning starts collapsed by default");
+        assert(liveSummary && liveCaret, "streaming reasoning renders summary and caret");
+        assert.equal(liveHeadline?.textContent, "생각하는 중", "streaming reasoning summary shows Korean Thinking label");
+
+        // Expand live streaming reasoning -> reveals Korean translation and 원문 보기 button
+        liveReason.open = true;
+        liveReason.dispatchEvent(new Event("toggle"));
+        assert.equal(liveReason.open, true, "streaming reasoning expands on toggle");
         assert.equal(liveText.textContent, "데몬 번역기 큐를 점검하는 중", "live streaming reasoning shows Korean translation by default");
         assert(liveBtn && !liveBtn.parentElement.hidden, "live streaming reasoning shows toggle button when translated");
         assert.equal(liveBtn.textContent, "원문 보기");
         assert.equal(liveBtn.attrs["aria-pressed"], "false");
 
-        // Toggle live streaming reasoning to original English
-        liveBtn.click();
+        // Toggle live streaming reasoning to original English without collapsing <details>
+        let origClickPrevented = false;
+        let origClickStopped = false;
+        liveBtn.action({
+          preventDefault() { origClickPrevented = true; },
+          stopPropagation() { origClickStopped = true; },
+        });
+        assert.equal(origClickPrevented, true, "orig button calls preventDefault to avoid toggling <details>");
+        assert.equal(origClickStopped, true, "orig button calls stopPropagation to avoid toggling <details>");
+        assert.equal(liveReason.open, true, "clicking orig button keeps streaming reasoning expanded");
         assert.equal(liveText.textContent, "Inspecting daemon translator queue", "live streaming reasoning switches to original English");
         assert.equal(liveBtn.textContent, "번역 보기");
         assert.equal(liveBtn.attrs["aria-pressed"], "true");
 
-        // Inline chat_poll push updates streaming_reasoning + streaming_reasoning_translated while preserving user's original toggle
+        // Inline chat_poll push updates streaming_reasoning + streaming_reasoning_translated while preserving expanded & original state
         const flushStreamThrottle = () => {
           for (const [k, fn] of [...fxLive.timers]) {
             if (fn.ms <= 60) {
@@ -12632,14 +12652,16 @@ async function unboundEmptyAndVisibilityTransitions() {
           streaming_reasoning_translated: "데몬 번역기 큐를 점검하는 중\n문단 플러시 로직 확인",
         });
         flushStreamThrottle();
+        assert.equal(liveReason.open, true, "inline push preserves expanded state during active stream");
         assert.equal(
           liveText.textContent,
           "Inspecting daemon translator queue\nChecking paragraph flush",
           "inline push preserves user's 원문 보기 selection during active stream",
         );
 
-        // Toggle back to Korean translation -> shows updated translated paragraphs
+        // Toggle back to Korean translation -> shows updated translated paragraphs and stays expanded
         liveBtn.click();
+        assert.equal(liveReason.open, true, "toggling back to 번역 보기 keeps streaming reasoning expanded");
         assert.equal(
           liveText.textContent,
           "데몬 번역기 큐를 점검하는 중\n문단 플러시 로직 확인",
@@ -12647,7 +12669,27 @@ async function unboundEmptyAndVisibilityTransitions() {
         );
         assert.equal(liveBtn.textContent, "원문 보기");
 
-        // End streaming turn -> streaming_reasoning_translated cleared and __live__ toggle resets
+        // Can collapse again mid-stream and stays collapsed across subsequent updates
+        liveReason.open = false;
+        liveReason.dispatchEvent(new Event("toggle"));
+        assert.equal(liveReason.open, false, "streaming reasoning can be collapsed mid-stream");
+        await fxLive.poll({
+          generation: "g-live-tr",
+          agent: "claude",
+          bound: true,
+          page_start: 1,
+          next_offset: 1,
+          items: [],
+          working: true,
+          streaming_reasoning: "Inspecting daemon translator queue\nChecking paragraph flush\nDone scanning",
+          streaming_reasoning_translated: "데몬 번역기 큐를 점검하는 중\n문단 플러시 로직 확인\n스캔 완료",
+        });
+        flushStreamThrottle();
+        assert.equal(liveReason.open, false, "inline push preserves collapsed state mid-stream");
+
+        // Re-expand and toggle original, then end turn -> both open and __live__ original state reset
+        liveReason.open = true;
+        liveReason.dispatchEvent(new Event("toggle"));
         liveBtn.click();
         assert.equal(liveBtn.attrs["aria-pressed"], "true");
         await fxLive.poll({
@@ -12661,7 +12703,7 @@ async function unboundEmptyAndVisibilityTransitions() {
         });
         assert(!fxLive.find("chat-card chat-assistant chat-streaming-preview"), "streaming preview clears on committed assistant");
 
-        // Next streaming turn starts in Korean by default (toggle reset)
+        // Next streaming turn starts collapsed and in Korean by default (open + toggle reset)
         await fxLive.poll({
           generation: "g-live-tr",
           agent: "claude",
@@ -12674,6 +12716,8 @@ async function unboundEmptyAndVisibilityTransitions() {
           streaming_reasoning_translated: "두 번째 턴 분석 중",
         });
         flushStreamThrottle();
+        const liveReason2 = fxLive.find("chat-card chat-assistant chat-streaming-preview")?.descendants().find((n) => String(n.className || "").split(/\s+/).includes("chat-streaming-reasoning"));
+        assert.equal(liveReason2?.open, false, "next turn live streaming starts collapsed after reset");
         assert.equal(
           fxLive.find("chat-streaming-reasoning-text")?.textContent,
           "두 번째 턴 분석 중",

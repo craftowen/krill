@@ -1375,6 +1375,7 @@
     "Interrupt and open terminal": "중단하고 터미널 열기",
     "Switching to terminal…": "터미널로 전환하는 중…",
     "Thinking…": "생각 중…",
+    Thinking: "생각하는 중",
     "Write an answer…": "답변을 입력하세요…",
     "Could not switch agent": "에이전트를 전환하지 못했습니다",
     "Background push": "백그라운드 푸시",

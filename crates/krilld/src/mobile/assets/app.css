@@ -1552,7 +1552,14 @@ html.ios-home-indicator body:is([data-screen=session],[data-screen=bots])[data-h
 .composer-agent-icon>svg{width:14px;height:14px}
 .composer-agent-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 #mobile-app .chat-card.chat-streaming-preview{background:transparent;border:0;border-radius:0;padding:4px 0;gap:6px}
-.chat-streaming-reasoning{padding:4px 8px;border-left:2px solid var(--border);color:var(--muted-foreground);font-size:var(--font-meta);line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere}
+.chat-streaming-reasoning{color:var(--muted-foreground);font-size:var(--font-meta)}
+.chat-streaming-reasoning>summary{list-style:none;display:flex;align-items:center;gap:6px;min-height:var(--touch-target);padding:4px 0;cursor:pointer;font-size:var(--font-meta);color:var(--muted-foreground)}
+.chat-streaming-reasoning>summary::-webkit-details-marker{display:none}
+.chat-streaming-reasoning[open]>summary .chat-reasoning-caret{transform:rotate(90deg)}
+.chat-streaming-reasoning-body{padding-left:22px;max-height:240px;overflow-y:auto;overscroll-behavior:contain;font-size:var(--font-meta);color:var(--muted-foreground);opacity:.82}
+.chat-streaming-reasoning-text{padding:2px 0 2px 8px;border-left:2px solid var(--border);line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere}
+@keyframes krill-thinking-pulse{0%,100%{opacity:.45}50%{opacity:1}}
+@media(prefers-reduced-motion:no-preference){.chat-streaming-reasoning>summary .chat-reasoning-icon{animation:krill-thinking-pulse 1.6s ease-in-out infinite}}
 .chat-streaming-reasoning[hidden],.chat-streaming-body[hidden]{display:none}
 .chat-streaming-body{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;color:var(--foreground)}
 .chat-structured-prompt-error{margin:4px 0 0;font-size:var(--font-meta);color:var(--status-blocked)}
