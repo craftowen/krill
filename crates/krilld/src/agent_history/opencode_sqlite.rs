@@ -440,7 +440,7 @@ fn scan_now() -> Instant {
 }
 
 #[cfg(test)]
-mod test_clock {
+pub(in crate::agent_history) mod test_clock {
     use super::*;
     use std::cell::Cell;
 
@@ -463,7 +463,7 @@ mod test_clock {
 
     /// Hold time for data-contract tests, or expire after a deterministic number
     /// of checks. Real SQLite/JSON work and every row/byte/part bound still run.
-    pub(super) fn run<T>(checks: usize, f: impl FnOnce() -> T) -> T {
+    pub(in crate::agent_history) fn run<T>(checks: usize, f: impl FnOnce() -> T) -> T {
         struct Restore(Option<(Instant, usize)>);
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -1370,94 +1370,96 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn wal_only_transcript_search_and_chat_binding_are_readonly_and_incremental() {
-        let (root, path, writer) = fixture("wal");
-        let before_db = std::fs::read(&path).unwrap();
-        let wal = path.with_extension("db-wal");
-        let before_wal = std::fs::read(&wal).unwrap();
-        let roots = vault::VaultRoots {
-            opencode: vec![root.clone()],
-            ..Default::default()
-        };
-        let result = vault::search_in(
-            &roots,
-            &SearchQuery {
-                query: "alpha beta".into(),
+        test_clock::run(usize::MAX, || {
+            let (root, path, writer) = fixture("wal");
+            let before_db = std::fs::read(&path).unwrap();
+            let wal = path.with_extension("db-wal");
+            let before_wal = std::fs::read(&wal).unwrap();
+            let roots = vault::VaultRoots {
+                opencode: vec![root.clone()],
                 ..Default::default()
-            },
-        );
-        assert_eq!(result.hits.len(), 1);
-        assert_eq!(result.hits.first().unwrap().agent, VaultAgent::OpenCode);
-        assert!(!result.skipped && !result.truncated);
-        let mut accounts = crate::usage::accounts::AccountsFile::default();
-        accounts
-            .accounts
-            .push(crate::usage::accounts::StoredAccount {
-                id: "opencode-isolated".into(),
-                provider: "opencode".into(),
-                label: "SQLite fixture".into(),
-                email: None,
-                profile_dir: root.display().to_string(),
-            });
-        let mut target = result.hits.first().unwrap().target();
-        assert_eq!(
-            vault::profile_dir_for_vault_target_in(&accounts, &target, None, None),
-            Some(root.clone())
-        );
-        target.cwd.clear();
-        assert_eq!(
-            vault::profile_dir_for_vault_target_in(&accounts, &target, None, None),
-            Some(root.clone())
-        );
-        let stored = crate::agent::control::StoredLaunch {
-            profile: "opencode".into(),
-            permission: krill_proto::agent::Permission::Manual,
-            session_id: Some("ses_sqlite_001".into()),
-            transcript_path: None,
-            cwd: b"/workspace/sqlite".to_vec(),
-            hibernation_blocked: false,
-            account: None,
-            bot_instructions: None,
-            launched_at: None,
-        };
-        let page = chat::poll_session_in(&roots, Some(&stored), b"", 0);
-        assert!(page.bound);
-        assert_eq!(page.items.len(), 2);
-        assert_eq!(page.items.first().unwrap().text, "alpha in first turn");
-        assert_eq!(page.items.get(1).unwrap().text, "beta in second turn");
-        let idle = chat::poll_transcript_file(
-            VaultAgent::OpenCode,
-            "ses_sqlite_001",
-            &path,
-            page.next_offset,
-        );
-        assert!(idle.bound && !idle.reset && idle.items.is_empty());
-        let (latest, start) = chat::latest_page(page.clone(), None).unwrap();
-        assert_eq!(start, 0);
-        assert_eq!(latest.items, page.items);
-        assert_eq!(
-            chat::replay_page(page.clone(), 0, page.next_offset)
-                .unwrap()
-                .items,
-            page.items
-        );
-        assert_eq!(std::fs::read(&path).unwrap(), before_db);
-        assert_eq!(std::fs::read(&wal).unwrap(), before_wal);
-        writer
-            .execute(
-                "UPDATE part SET data=?1 WHERE id='p2'",
-                [r#"{"type":"text","text":"gamma changed"}"#],
-            )
-            .unwrap();
-        let changed = chat::poll_transcript_file(
-            VaultAgent::OpenCode,
-            "ses_sqlite_001",
-            &path,
-            page.next_offset,
-        );
-        assert!(changed.bound && changed.reset);
-        assert_eq!(changed.items.get(1).unwrap().text, "gamma changed");
-        drop(writer);
-        std::fs::remove_dir_all(root).unwrap();
+            };
+            let result = vault::search_in(
+                &roots,
+                &SearchQuery {
+                    query: "alpha beta".into(),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(result.hits.len(), 1);
+            assert_eq!(result.hits.first().unwrap().agent, VaultAgent::OpenCode);
+            assert!(!result.skipped && !result.truncated);
+            let mut accounts = crate::usage::accounts::AccountsFile::default();
+            accounts
+                .accounts
+                .push(crate::usage::accounts::StoredAccount {
+                    id: "opencode-isolated".into(),
+                    provider: "opencode".into(),
+                    label: "SQLite fixture".into(),
+                    email: None,
+                    profile_dir: root.display().to_string(),
+                });
+            let mut target = result.hits.first().unwrap().target();
+            assert_eq!(
+                vault::profile_dir_for_vault_target_in(&accounts, &target, None, None),
+                Some(root.clone())
+            );
+            target.cwd.clear();
+            assert_eq!(
+                vault::profile_dir_for_vault_target_in(&accounts, &target, None, None),
+                Some(root.clone())
+            );
+            let stored = crate::agent::control::StoredLaunch {
+                profile: "opencode".into(),
+                permission: krill_proto::agent::Permission::Manual,
+                session_id: Some("ses_sqlite_001".into()),
+                transcript_path: None,
+                cwd: b"/workspace/sqlite".to_vec(),
+                hibernation_blocked: false,
+                account: None,
+                bot_instructions: None,
+                launched_at: None,
+            };
+            let page = chat::poll_session_in(&roots, Some(&stored), b"", 0);
+            assert!(page.bound);
+            assert_eq!(page.items.len(), 2);
+            assert_eq!(page.items.first().unwrap().text, "alpha in first turn");
+            assert_eq!(page.items.get(1).unwrap().text, "beta in second turn");
+            let idle = chat::poll_transcript_file(
+                VaultAgent::OpenCode,
+                "ses_sqlite_001",
+                &path,
+                page.next_offset,
+            );
+            assert!(idle.bound && !idle.reset && idle.items.is_empty());
+            let (latest, start) = chat::latest_page(page.clone(), None).unwrap();
+            assert_eq!(start, 0);
+            assert_eq!(latest.items, page.items);
+            assert_eq!(
+                chat::replay_page(page.clone(), 0, page.next_offset)
+                    .unwrap()
+                    .items,
+                page.items
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before_db);
+            assert_eq!(std::fs::read(&wal).unwrap(), before_wal);
+            writer
+                .execute(
+                    "UPDATE part SET data=?1 WHERE id='p2'",
+                    [r#"{"type":"text","text":"gamma changed"}"#],
+                )
+                .unwrap();
+            let changed = chat::poll_transcript_file(
+                VaultAgent::OpenCode,
+                "ses_sqlite_001",
+                &path,
+                page.next_offset,
+            );
+            assert!(changed.bound && changed.reset);
+            assert_eq!(changed.items.get(1).unwrap().text, "gamma changed");
+            drop(writer);
+            std::fs::remove_dir_all(root).unwrap();
+        });
     }
 
     #[test]
@@ -1680,302 +1682,320 @@ mod tests {
 
     #[test]
     fn independent_append_with_equal_timestamp_lower_id_must_not_lose_new_turn() {
-        let (root, path, db) = fixture("independent-tied-append");
-        let initial = chat::poll_transcript_file(VaultAgent::OpenCode, "ses_sqlite_001", &path, 0);
-        db.execute(
-            "INSERT INTO message VALUES('msg0','ses_sqlite_001',?1,2000)",
-            [r#"{"role":"user","content":"new tied turn"}"#],
-        )
-        .unwrap();
-        let next = chat::poll_transcript_file(
-            VaultAgent::OpenCode,
-            "ses_sqlite_001",
-            &path,
-            initial.next_offset,
-        );
-        let observed = next
-            .items
-            .iter()
-            .map(|i| i.text.clone())
-            .collect::<Vec<_>>();
-        drop(db);
-        std::fs::remove_dir_all(root).unwrap();
-        assert!(next.bound && next.reset);
-        assert!(observed.contains(&"new tied turn".to_owned()));
-        assert!(
-            next.reset || observed.contains(&"new tied turn".to_owned()),
-            "new row lost without reset: {observed:?}"
-        );
+        test_clock::run(usize::MAX, || {
+            let (root, path, db) = fixture("independent-tied-append");
+            let initial =
+                chat::poll_transcript_file(VaultAgent::OpenCode, "ses_sqlite_001", &path, 0);
+            db.execute(
+                "INSERT INTO message VALUES('msg0','ses_sqlite_001',?1,2000)",
+                [r#"{"role":"user","content":"new tied turn"}"#],
+            )
+            .unwrap();
+            let next = chat::poll_transcript_file(
+                VaultAgent::OpenCode,
+                "ses_sqlite_001",
+                &path,
+                initial.next_offset,
+            );
+            let observed = next
+                .items
+                .iter()
+                .map(|i| i.text.clone())
+                .collect::<Vec<_>>();
+            drop(db);
+            std::fs::remove_dir_all(root).unwrap();
+            assert!(next.bound && next.reset);
+            assert!(observed.contains(&"new tied turn".to_owned()));
+            assert!(
+                next.reset || observed.contains(&"new tied turn".to_owned()),
+                "new row lost without reset: {observed:?}"
+            );
+        });
     }
 
     #[test]
     fn independent_edit_and_append_must_refresh_previously_emitted_turn() {
-        let (root, path, db) = fixture("independent-edit-append");
-        let initial = chat::poll_transcript_file(VaultAgent::OpenCode, "ses_sqlite_001", &path, 0);
-        db.execute_batch(r#"BEGIN; UPDATE part SET data='{"type":"text","text":"updated streaming response"}' WHERE id='p2'; INSERT INTO message VALUES('msg3','ses_sqlite_001','{"role":"user","content":"next turn"}',3000); COMMIT;"#).unwrap();
-        let next = chat::poll_transcript_file(
-            VaultAgent::OpenCode,
-            "ses_sqlite_001",
-            &path,
-            initial.next_offset,
-        );
-        let observed = next
-            .items
-            .iter()
-            .map(|i| i.text.clone())
-            .collect::<Vec<_>>();
-        drop(db);
-        std::fs::remove_dir_all(root).unwrap();
-        assert!(next.bound && next.reset);
-        assert!(observed.contains(&"updated streaming response".to_owned()));
-        assert!(observed.contains(&"next turn".to_owned()));
-        assert!(
-            next.reset || observed.contains(&"updated streaming response".to_owned()),
-            "edit lost without reset: {observed:?}"
-        );
+        test_clock::run(usize::MAX, || {
+            let (root, path, db) = fixture("independent-edit-append");
+            let initial =
+                chat::poll_transcript_file(VaultAgent::OpenCode, "ses_sqlite_001", &path, 0);
+            db.execute_batch(r#"BEGIN; UPDATE part SET data='{"type":"text","text":"updated streaming response"}' WHERE id='p2'; INSERT INTO message VALUES('msg3','ses_sqlite_001','{"role":"user","content":"next turn"}',3000); COMMIT;"#).unwrap();
+            let next = chat::poll_transcript_file(
+                VaultAgent::OpenCode,
+                "ses_sqlite_001",
+                &path,
+                initial.next_offset,
+            );
+            let observed = next
+                .items
+                .iter()
+                .map(|i| i.text.clone())
+                .collect::<Vec<_>>();
+            drop(db);
+            std::fs::remove_dir_all(root).unwrap();
+            assert!(next.bound && next.reset);
+            assert!(observed.contains(&"updated streaming response".to_owned()));
+            assert!(observed.contains(&"next turn".to_owned()));
+            assert!(
+                next.reset || observed.contains(&"updated streaming response".to_owned()),
+                "edit lost without reset: {observed:?}"
+            );
+        });
     }
     #[test]
     fn partial_live_cursor_verifies_old_content_and_order_before_continuing() {
-        let (root, path, mut db) = fixture("partial-prefix");
-        let tx = db.transaction().unwrap();
-        for n in 0..300 {
-            tx.execute(
-                "INSERT INTO message VALUES(?1,'ses_sqlite_001',?2,3000)",
-                rusqlite::params![format!("m{n:06}"), r#"{"role":"user","content":"tail"}"#],
-            )
-            .unwrap();
-        }
-        tx.commit().unwrap();
-        let first = chat::poll_transcript_file(VaultAgent::OpenCode, "ses_sqlite_001", &path, 0);
-        assert!(first.bound && !first.reset && first.next_offset < (1 << 52));
-        assert_eq!(first.items.len(), 128);
-        let partial_replay = chat::replay_page(first.clone(), 100, first.next_offset).unwrap();
-        assert!(partial_replay.bound && !partial_replay.reset);
-        assert_eq!(partial_replay.items, first.items[100..]);
-        assert_eq!(partial_replay.next_offset, first.next_offset);
-        db.execute_batch(r#"BEGIN; UPDATE part SET data='{"type":"text","text":"changed prefix"}' WHERE id='p1';
+        test_clock::run(usize::MAX, || {
+            let (root, path, mut db) = fixture("partial-prefix");
+            let tx = db.transaction().unwrap();
+            for n in 0..300 {
+                tx.execute(
+                    "INSERT INTO message VALUES(?1,'ses_sqlite_001',?2,3000)",
+                    rusqlite::params![format!("m{n:06}"), r#"{"role":"user","content":"tail"}"#],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+            let first =
+                chat::poll_transcript_file(VaultAgent::OpenCode, "ses_sqlite_001", &path, 0);
+            assert!(first.bound && !first.reset && first.next_offset < (1 << 52));
+            assert_eq!(first.items.len(), 128);
+            let partial_replay = chat::replay_page(first.clone(), 100, first.next_offset).unwrap();
+            assert!(partial_replay.bound && !partial_replay.reset);
+            assert_eq!(partial_replay.items, first.items[100..]);
+            assert_eq!(partial_replay.next_offset, first.next_offset);
+            db.execute_batch(r#"BEGIN; UPDATE part SET data='{"type":"text","text":"changed prefix"}' WHERE id='p1';
             INSERT INTO message VALUES('new-last','ses_sqlite_001','{"role":"user","content":"append"}',4000); COMMIT;"#).unwrap();
-        let refreshed = chat::poll_transcript_file(
-            VaultAgent::OpenCode,
-            "ses_sqlite_001",
-            &path,
-            first.next_offset,
-        );
-        assert!(refreshed.bound && refreshed.reset);
-        assert_eq!(refreshed.items.first().unwrap().text, "changed prefix");
-        let continuation = chat::poll_transcript_file(
-            VaultAgent::OpenCode,
-            "ses_sqlite_001",
-            &path,
-            refreshed.next_offset,
-        );
-        assert!(continuation.bound && !continuation.reset && continuation.items.len() == 128);
-        let stale_replay = chat::replay_page(first.clone(), 0, first.next_offset).unwrap();
-        assert!(!stale_replay.bound && stale_replay.reset);
-        let unknown = chat::poll_transcript_file(
-            VaultAgent::OpenCode,
-            "ses_sqlite_001",
-            &path,
-            (1 << 52) | 0x7b,
-        );
-        assert!(unknown.bound && unknown.reset && unknown.items.len() == 128);
-        drop(db);
-        std::fs::remove_dir_all(root).unwrap();
+            let refreshed = chat::poll_transcript_file(
+                VaultAgent::OpenCode,
+                "ses_sqlite_001",
+                &path,
+                first.next_offset,
+            );
+            assert!(refreshed.bound && refreshed.reset);
+            assert_eq!(refreshed.items.first().unwrap().text, "changed prefix");
+            let continuation = chat::poll_transcript_file(
+                VaultAgent::OpenCode,
+                "ses_sqlite_001",
+                &path,
+                refreshed.next_offset,
+            );
+            assert!(continuation.bound && !continuation.reset && continuation.items.len() == 128);
+            let stale_replay = chat::replay_page(first.clone(), 0, first.next_offset).unwrap();
+            assert!(!stale_replay.bound && stale_replay.reset);
+            let unknown = chat::poll_transcript_file(
+                VaultAgent::OpenCode,
+                "ses_sqlite_001",
+                &path,
+                (1 << 52) | 0x7b,
+            );
+            assert!(unknown.bound && unknown.reset && unknown.items.len() == 128);
+            drop(db);
+            std::fs::remove_dir_all(root).unwrap();
+        });
     }
 
     #[test]
     fn oversized_page_and_cell_refuse_successful_binding() {
-        let (root, path, mut db) = fixture("explicit-budget");
-        let tx = db.transaction().unwrap();
-        for n in 0..10 {
-            let content = format!(r#"{{"role":"user","content":"{}"}}"#, "x".repeat(900_000));
-            tx.execute(
-                "INSERT INTO message VALUES(?1,'ses_sqlite_001',?2,3000)",
-                rusqlite::params![format!("large{n}"), content],
+        test_clock::run(usize::MAX, || {
+            let (root, path, mut db) = fixture("explicit-budget");
+            let tx = db.transaction().unwrap();
+            for n in 0..10 {
+                let content = format!(r#"{{"role":"user","content":"{}"}}"#, "x".repeat(900_000));
+                tx.execute(
+                    "INSERT INTO message VALUES(?1,'ses_sqlite_001',?2,3000)",
+                    rusqlite::params![format!("large{n}"), content],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+            let too_big =
+                chat::poll_transcript_file(VaultAgent::OpenCode, "ses_sqlite_001", &path, 0);
+            assert!(!too_big.bound && too_big.next_offset == 0);
+            db.execute(
+                "UPDATE message SET data=?1 WHERE id='msg1'",
+                ["x".repeat(1024 * 1024 + 1)],
             )
             .unwrap();
-        }
-        tx.commit().unwrap();
-        let too_big = chat::poll_transcript_file(VaultAgent::OpenCode, "ses_sqlite_001", &path, 0);
-        assert!(!too_big.bound && too_big.next_offset == 0);
-        db.execute(
-            "UPDATE message SET data=?1 WHERE id='msg1'",
-            ["x".repeat(1024 * 1024 + 1)],
-        )
-        .unwrap();
-        let cell = chat::poll_transcript_file(VaultAgent::OpenCode, "ses_sqlite_001", &path, 0);
-        assert!(!cell.bound && cell.next_offset == 0);
-        drop(db);
-        std::fs::remove_dir_all(root).unwrap();
+            let cell = chat::poll_transcript_file(VaultAgent::OpenCode, "ses_sqlite_001", &path, 0);
+            assert!(!cell.bound && cell.next_offset == 0);
+            drop(db);
+            std::fs::remove_dir_all(root).unwrap();
+        });
     }
 
     #[test]
     fn cursor_cache_handles_idle_hit_sequential_continuation_and_wal_invalidation() {
-        let (root, path, mut db) = fixture("cursor-cache");
-        let tx = db.transaction().unwrap();
-        tx.execute_batch("DELETE FROM part; DELETE FROM message;")
-            .unwrap();
-        for n in 0..300 {
-            tx.execute(
-                "INSERT INTO message VALUES(?1,'ses_sqlite_001',?2,?3)",
-                rusqlite::params![
-                    format!("m{n:06}"),
-                    format!(r#"{{"role":"user","content":"msg-{n}"}}"#),
-                    n
-                ],
-            )
-            .unwrap();
-        }
-        tx.commit().unwrap();
+        test_clock::run(usize::MAX, || {
+            let (root, path, mut db) = fixture("cursor-cache");
+            let tx = db.transaction().unwrap();
+            tx.execute_batch("DELETE FROM part; DELETE FROM message;")
+                .unwrap();
+            for n in 0..300 {
+                tx.execute(
+                    "INSERT INTO message VALUES(?1,'ses_sqlite_001',?2,?3)",
+                    rusqlite::params![
+                        format!("m{n:06}"),
+                        format!(r#"{{"role":"user","content":"msg-{n}"}}"#),
+                        n
+                    ],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
 
-        let p1 = chat::poll_transcript_file(VaultAgent::OpenCode, "ses_sqlite_001", &path, 0);
-        assert!(p1.bound && !p1.reset && p1.items.len() == 128);
-        let p2 = chat::poll_transcript_file(
-            VaultAgent::OpenCode,
-            "ses_sqlite_001",
-            &path,
-            p1.next_offset,
-        );
-        assert!(p2.bound && !p2.reset && p2.items.len() == 128);
-        assert_eq!(p2.items[0].text, "msg-128");
-        let p3 = chat::poll_transcript_file(
-            VaultAgent::OpenCode,
-            "ses_sqlite_001",
-            &path,
-            p2.next_offset,
-        );
-        assert!(p3.bound && !p3.reset && p3.items.len() == 44);
-        assert_eq!(p3.items.last().unwrap().text, "msg-299");
+            let p1 = chat::poll_transcript_file(VaultAgent::OpenCode, "ses_sqlite_001", &path, 0);
+            assert!(p1.bound && !p1.reset && p1.items.len() == 128);
+            let p2 = chat::poll_transcript_file(
+                VaultAgent::OpenCode,
+                "ses_sqlite_001",
+                &path,
+                p1.next_offset,
+            );
+            assert!(p2.bound && !p2.reset && p2.items.len() == 128);
+            assert_eq!(p2.items[0].text, "msg-128");
+            let p3 = chat::poll_transcript_file(
+                VaultAgent::OpenCode,
+                "ses_sqlite_001",
+                &path,
+                p2.next_offset,
+            );
+            assert!(p3.bound && !p3.reset && p3.items.len() == 44);
+            assert_eq!(p3.items.last().unwrap().text, "msg-299");
 
-        // Idle poll hits O(1) cache cleanly.
-        let idle = chat::poll_transcript_file(
-            VaultAgent::OpenCode,
-            "ses_sqlite_001",
-            &path,
-            p3.next_offset,
-        );
-        assert!(idle.bound && !idle.reset && idle.items.is_empty());
-        assert_eq!(idle.next_offset, p3.next_offset);
+            // Idle poll hits O(1) cache cleanly.
+            let idle = chat::poll_transcript_file(
+                VaultAgent::OpenCode,
+                "ses_sqlite_001",
+                &path,
+                p3.next_offset,
+            );
+            assert!(idle.bound && !idle.reset && idle.items.is_empty());
+            assert_eq!(idle.next_offset, p3.next_offset);
 
-        // Appending invalidates stamp and returns only the new item.
-        db.execute(
+            // Appending invalidates stamp and returns only the new item.
+            db.execute(
             "INSERT INTO message VALUES('m000300','ses_sqlite_001','{\"role\":\"user\",\"content\":\"msg-300\"}',300)",
             [],
         )
         .unwrap();
-        let appended = chat::poll_transcript_file(
-            VaultAgent::OpenCode,
-            "ses_sqlite_001",
-            &path,
-            p3.next_offset,
-        );
-        assert!(appended.bound && !appended.reset);
-        assert_eq!(appended.items.len(), 1);
-        assert_eq!(appended.items[0].text, "msg-300");
+            let appended = chat::poll_transcript_file(
+                VaultAgent::OpenCode,
+                "ses_sqlite_001",
+                &path,
+                p3.next_offset,
+            );
+            assert!(appended.bound && !appended.reset);
+            assert_eq!(appended.items.len(), 1);
+            assert_eq!(appended.items[0].text, "msg-300");
 
-        // Prefix UPDATE invalidates cache and resets.
-        db.execute(
+            // Prefix UPDATE invalidates cache and resets.
+            db.execute(
             "UPDATE message SET data='{\"role\":\"user\",\"content\":\"edited-0\"}' WHERE id='m000000'",
             [],
         )
         .unwrap();
-        let edited = chat::poll_transcript_file(
-            VaultAgent::OpenCode,
-            "ses_sqlite_001",
-            &path,
-            appended.next_offset,
-        );
-        assert!(edited.bound && edited.reset);
-        assert_eq!(edited.items[0].text, "edited-0");
+            let edited = chat::poll_transcript_file(
+                VaultAgent::OpenCode,
+                "ses_sqlite_001",
+                &path,
+                appended.next_offset,
+            );
+            assert!(edited.bound && edited.reset);
+            assert_eq!(edited.items[0].text, "edited-0");
 
-        drop(db);
-        std::fs::remove_dir_all(root).unwrap();
+            drop(db);
+            std::fs::remove_dir_all(root).unwrap();
+        });
     }
 
     #[test]
     fn db_stamp_tracks_shm_header_rejects_torn_header_and_revalidates_wal_reuse() {
-        let (root, path, db) = fixture("dc30-shm");
+        test_clock::run(usize::MAX, || {
+            let (root, path, db) = fixture("dc30-shm");
 
-        // 1. Standalone sidecar stamp test: changing -shm WalIndexHdr (bytes 0..96) must change
-        //    DbStamp even when .db and -wal are untouched, and torn headers (0..48 != 48..96)
-        //    must return None so callers fail closed to SQLite.
-        let synth_dir = root.join("synthetic");
-        std::fs::create_dir_all(&synth_dir).unwrap();
-        let synth_db = synth_dir.join("test.db");
-        let synth_wal = sidecar_path(&synth_db, "-wal");
-        let synth_shm = sidecar_path(&synth_db, "-shm");
-        std::fs::write(&synth_db, vec![0u8; 100]).unwrap();
-        std::fs::write(&synth_wal, vec![0u8; 64]).unwrap();
-        let mut shm_bytes = vec![0u8; 128];
-        shm_bytes[8] = 1;
-        shm_bytes[56] = 1;
-        std::fs::write(&synth_shm, &shm_bytes).unwrap();
+            // 1. Standalone sidecar stamp test: changing -shm WalIndexHdr (bytes 0..96) must change
+            //    DbStamp even when .db and -wal are untouched, and torn headers (0..48 != 48..96)
+            //    must return None so callers fail closed to SQLite.
+            let synth_dir = root.join("synthetic");
+            std::fs::create_dir_all(&synth_dir).unwrap();
+            let synth_db = synth_dir.join("test.db");
+            let synth_wal = sidecar_path(&synth_db, "-wal");
+            let synth_shm = sidecar_path(&synth_db, "-shm");
+            std::fs::write(&synth_db, vec![0u8; 100]).unwrap();
+            std::fs::write(&synth_wal, vec![0u8; 64]).unwrap();
+            let mut shm_bytes = vec![0u8; 128];
+            shm_bytes[8] = 1;
+            shm_bytes[56] = 1;
+            std::fs::write(&synth_shm, &shm_bytes).unwrap();
 
-        let stamp1 = read_db_stamp(&synth_db).expect("consistent shm stamp");
-        assert!(stamp1.shm.is_some());
+            let stamp1 = read_db_stamp(&synth_db).expect("consistent shm stamp");
+            assert!(stamp1.shm.is_some());
 
-        // Bump iChange in both header copies without touching .db or -wal.
-        shm_bytes[8] = 2;
-        shm_bytes[56] = 2;
-        std::fs::write(&synth_shm, &shm_bytes).unwrap();
-        let stamp2 = read_db_stamp(&synth_db).expect("updated consistent shm stamp");
-        assert_ne!(
-            stamp1, stamp2,
-            "-shm WalIndexHdr update must change DbStamp"
-        );
+            // Bump iChange in both header copies without touching .db or -wal.
+            shm_bytes[8] = 2;
+            shm_bytes[56] = 2;
+            std::fs::write(&synth_shm, &shm_bytes).unwrap();
+            let stamp2 = read_db_stamp(&synth_db).expect("updated consistent shm stamp");
+            assert_ne!(
+                stamp1, stamp2,
+                "-shm WalIndexHdr update must change DbStamp"
+            );
 
-        // Simulate a mid-commit torn WalIndexHdr (copy 1 != copy 2).
-        shm_bytes[8] = 3;
-        std::fs::write(&synth_shm, &shm_bytes).unwrap();
-        assert!(
-            read_db_stamp(&synth_db).is_none(),
-            "torn -shm WalIndexHdr must disable cursor caching"
-        );
+            // Simulate a mid-commit torn WalIndexHdr (copy 1 != copy 2).
+            shm_bytes[8] = 3;
+            std::fs::write(&synth_shm, &shm_bytes).unwrap();
+            assert!(
+                read_db_stamp(&synth_db).is_none(),
+                "torn -shm WalIndexHdr must disable cursor caching"
+            );
 
-        // 2. Real SQLite WAL checkpoint + WAL frame reuse must invalidate the cursor cache
-        //    and surface the newly committed message on the very next poll.
-        let initial = chat::poll_transcript_file(VaultAgent::OpenCode, "ses_sqlite_001", &path, 0);
-        assert!(initial.bound && initial.items.len() == 2);
-        let idle = chat::poll_transcript_file(
-            VaultAgent::OpenCode,
-            "ses_sqlite_001",
-            &path,
-            initial.next_offset,
-        );
-        assert!(idle.bound && !idle.reset && idle.items.is_empty());
+            // 2. Real SQLite WAL checkpoint + WAL frame reuse must invalidate the cursor cache
+            //    and surface the newly committed message on the very next poll.
+            let initial =
+                chat::poll_transcript_file(VaultAgent::OpenCode, "ses_sqlite_001", &path, 0);
+            assert!(initial.bound && initial.items.len() == 2);
+            let idle = chat::poll_transcript_file(
+                VaultAgent::OpenCode,
+                "ses_sqlite_001",
+                &path,
+                initial.next_offset,
+            );
+            assert!(idle.bound && !idle.reset && idle.items.is_empty());
 
-        db.execute_batch("PRAGMA wal_checkpoint(PASSIVE);").unwrap();
-        db.execute(
-            "INSERT INTO message VALUES('msg3','ses_sqlite_001',?1,3000)",
-            [r#"{"role":"user","content":"reused wal frame"}"#],
-        )
-        .unwrap();
-        let next = chat::poll_transcript_file(
-            VaultAgent::OpenCode,
-            "ses_sqlite_001",
-            &path,
-            initial.next_offset,
-        );
-        assert!(next.bound && !next.reset);
-        assert_eq!(next.items.len(), 1);
-        assert_eq!(next.items[0].text, "reused wal frame");
+            db.execute_batch("PRAGMA wal_checkpoint(PASSIVE);").unwrap();
+            db.execute(
+                "INSERT INTO message VALUES('msg3','ses_sqlite_001',?1,3000)",
+                [r#"{"role":"user","content":"reused wal frame"}"#],
+            )
+            .unwrap();
+            let next = chat::poll_transcript_file(
+                VaultAgent::OpenCode,
+                "ses_sqlite_001",
+                &path,
+                initial.next_offset,
+            );
+            assert!(next.bound && !next.reset);
+            assert_eq!(next.items.len(), 1);
+            assert_eq!(next.items[0].text, "reused wal frame");
 
-        drop(db);
-        std::fs::remove_dir_all(root).unwrap();
+            drop(db);
+            std::fs::remove_dir_all(root).unwrap();
+        });
     }
 
     #[test]
     fn mixed_v1_and_v2_sqlite_reads_session_v2_messages_parts_inline_content_and_meta() {
-        let (root, path, db) = fixture("v2-mixed");
-        let ws_v1 = root.join("ws-v1").to_string_lossy().into_owned();
-        let ws_v2 = root.join("ws-v2").to_string_lossy().into_owned();
-        db.execute(
-            "UPDATE session SET directory=?1 WHERE id='ses_sqlite_001'",
-            [&ws_v1],
-        )
-        .unwrap();
-        db.execute_batch(
-            "CREATE TABLE session_v2(
+        test_clock::run(usize::MAX, || {
+            let (root, path, db) = fixture("v2-mixed");
+            let ws_v1 = root.join("ws-v1").to_string_lossy().into_owned();
+            let ws_v2 = root.join("ws-v2").to_string_lossy().into_owned();
+            db.execute(
+                "UPDATE session SET directory=?1 WHERE id='ses_sqlite_001'",
+                [&ws_v1],
+            )
+            .unwrap();
+            db.execute_batch(
+                "CREATE TABLE session_v2(
                 id TEXT PRIMARY KEY,
                 project_id TEXT NOT NULL,
                 parent_id TEXT,
@@ -2006,26 +2026,26 @@ mod tests {
                 time_created INTEGER NOT NULL,
                 data TEXT NOT NULL
             );",
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO session_v2 VALUES(
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO session_v2 VALUES(
                 'ses_v2_root', 'proj1', NULL, ?1, 'OpenCode v2 session',
                 '{\"id\":\"deepseek-v4.1\",\"providerID\":\"opencode-go\"}',
                 1200, 300, 100, 5000, 9000, NULL
             )",
-            [&ws_v2],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO session_v2 VALUES(
+                [&ws_v2],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO session_v2 VALUES(
                 'ses_v2_child', 'proj1', 'ses_v2_root', ?1, 'Child subagent',
                 NULL, 0, 0, 0, 6000, 8000, NULL
             )",
-            [&ws_v2],
-        )
-        .unwrap();
-        db.execute_batch(
+                [&ws_v2],
+            )
+            .unwrap();
+            db.execute_batch(
             "INSERT INTO session_message VALUES(
                 'm1', 'ses_v2_root', 'user', 1, 5000,
                 '{\"text\":\"check v2 sqlite\",\"files\":[],\"agents\":[]}'
@@ -2057,139 +2077,143 @@ mod tests {
         )
         .unwrap();
 
-        // Vault scan returns both v2 root session and legacy v1 session, excluding child subagent.
-        let roots = vault::VaultRoots {
-            opencode: vec![root.clone()],
-            ..Default::default()
-        };
-        let all = vault::search_in(&roots, &SearchQuery::default());
-        let ids: Vec<&str> = all.hits.iter().map(|h| h.id.as_str()).collect();
-        assert!(ids.contains(&"ses_v2_root"), "got {ids:?}");
-        assert!(ids.contains(&"ses_sqlite_001"), "got {ids:?}");
-        assert!(
-            !ids.contains(&"ses_v2_child"),
-            "child subagent must be excluded"
-        );
+            // Vault scan returns both v2 root session and legacy v1 session, excluding child subagent.
+            let roots = vault::VaultRoots {
+                opencode: vec![root.clone()],
+                ..Default::default()
+            };
+            let all = vault::search_in(&roots, &SearchQuery::default());
+            let ids: Vec<&str> = all.hits.iter().map(|h| h.id.as_str()).collect();
+            assert!(ids.contains(&"ses_v2_root"), "got {ids:?}");
+            assert!(ids.contains(&"ses_sqlite_001"), "got {ids:?}");
+            assert!(
+                !ids.contains(&"ses_v2_child"),
+                "child subagent must be excluded"
+            );
 
-        // Chat transcript poll decodes user, reasoning, tool call+result, assistant text, and idle error.
-        let page = chat::poll_transcript_file(VaultAgent::OpenCode, "ses_v2_root", &path, 0);
-        assert!(page.bound);
-        let texts: Vec<&str> = page.items.iter().map(|i| i.text.as_str()).collect();
-        assert!(
-            texts.contains(&"check v2 sqlite"),
-            "items: {:?}",
-            page.items
-        );
-        assert!(texts.contains(&"thinking step"), "items: {:?}", page.items);
-        assert!(texts.contains(&"fn main() {}"), "items: {:?}", page.items);
-        assert!(texts.contains(&"all good in v2"), "items: {:?}", page.items);
-        assert!(
-            page.items
-                .iter()
-                .any(|i| i.is_error && i.text == "quota exceeded"),
-            "idle failed error must be surfaced: {:?}",
-            page.items
-        );
+            // Chat transcript poll decodes user, reasoning, tool call+result, assistant text, and idle error.
+            let page = chat::poll_transcript_file(VaultAgent::OpenCode, "ses_v2_root", &path, 0);
+            assert!(page.bound);
+            let texts: Vec<&str> = page.items.iter().map(|i| i.text.as_str()).collect();
+            assert!(
+                texts.contains(&"check v2 sqlite"),
+                "items: {:?}",
+                page.items
+            );
+            assert!(texts.contains(&"thinking step"), "items: {:?}", page.items);
+            assert!(texts.contains(&"fn main() {}"), "items: {:?}", page.items);
+            assert!(texts.contains(&"all good in v2"), "items: {:?}", page.items);
+            assert!(
+                page.items
+                    .iter()
+                    .any(|i| i.is_error && i.text == "quota exceeded"),
+                "idle failed error must be surfaced: {:?}",
+                page.items
+            );
 
-        // Session metadata lookup extracts latest assistant providerID/id, variant, and tokens.
-        let meta = read_session_meta(&path, "ses_v2_root").unwrap();
-        assert_eq!(meta.model.as_deref(), Some("opencode-go/muse-spark-1.3"));
-        assert_eq!(meta.effort.as_deref(), Some("high"));
-        assert_eq!(meta.tokens_used, Some(1600));
+            // Session metadata lookup extracts latest assistant providerID/id, variant, and tokens.
+            let meta = read_session_meta(&path, "ses_v2_root").unwrap();
+            assert_eq!(meta.model.as_deref(), Some("opencode-go/muse-spark-1.3"));
+            assert_eq!(meta.effort.as_deref(), Some("high"));
+            assert_eq!(meta.tokens_used, Some(1600));
 
-        // Updating a session_part invalidates digest & triggers refresh.
-        db.execute(
-            "UPDATE session_part SET data=?1 WHERE message_id='m2' AND ordinal=2",
-            [r#"{"type":"text","text":"updated v2 text"}"#],
-        )
-        .unwrap();
-        let next = chat::poll_transcript_file(
-            VaultAgent::OpenCode,
-            "ses_v2_root",
-            &path,
-            page.next_offset,
-        );
-        assert!(next.bound && next.reset);
-        assert!(next.items.iter().any(|i| i.text == "updated v2 text"));
+            // Updating a session_part invalidates digest & triggers refresh.
+            db.execute(
+                "UPDATE session_part SET data=?1 WHERE message_id='m2' AND ordinal=2",
+                [r#"{"type":"text","text":"updated v2 text"}"#],
+            )
+            .unwrap();
+            let next = chat::poll_transcript_file(
+                VaultAgent::OpenCode,
+                "ses_v2_root",
+                &path,
+                page.next_offset,
+            );
+            assert!(next.bound && next.reset);
+            assert!(next.items.iter().any(|i| i.text == "updated v2 text"));
 
-        drop(db);
-        std::fs::remove_dir_all(root).unwrap();
+            drop(db);
+            std::fs::remove_dir_all(root).unwrap();
+        });
     }
 
     #[test]
     fn daemon18_and_daemon23_time_created_attachment_and_lightweight_message_count() {
-        let (root, path, db) = fixture("daemon18-23");
-        // 1. Existing message rows without JSON "time" get time.created from SQLite column.
-        let batch = read(&path, Some("ses_sqlite_001"), true).unwrap();
-        let msgs = &batch.sessions[0].messages;
-        assert_eq!(msgs.len(), 2);
-        assert_eq!(
-            msgs[0].pointer("/time/created").and_then(Value::as_i64),
-            Some(1000)
-        );
-        assert_eq!(
-            msgs[1].pointer("/time/created").and_then(Value::as_i64),
-            Some(2000)
-        );
+        test_clock::run(usize::MAX, || {
+            let (root, path, db) = fixture("daemon18-23");
+            // 1. Existing message rows without JSON "time" get time.created from SQLite column.
+            let batch = read(&path, Some("ses_sqlite_001"), true).unwrap();
+            let msgs = &batch.sessions[0].messages;
+            assert_eq!(msgs.len(), 2);
+            assert_eq!(
+                msgs[0].pointer("/time/created").and_then(Value::as_i64),
+                Some(1000)
+            );
+            assert_eq!(
+                msgs[1].pointer("/time/created").and_then(Value::as_i64),
+                Some(2000)
+            );
 
-        // Explicit JSON "time" inside data must NOT be overwritten by SQLite column.
-        db.execute(
+            // Explicit JSON "time" inside data must NOT be overwritten by SQLite column.
+            db.execute(
             "INSERT INTO message VALUES('msg3','ses_sqlite_001','{\"role\":\"user\",\"content\":\"explicit time\",\"time\":{\"created\":9999}}',3000)",
             [],
         )
         .unwrap();
-        let batch2 = read(&path, Some("ses_sqlite_001"), true).unwrap();
-        assert_eq!(
-            batch2.sessions[0].messages[2]
-                .pointer("/time/created")
-                .and_then(Value::as_i64),
-            Some(9999)
-        );
+            let batch2 = read(&path, Some("ses_sqlite_001"), true).unwrap();
+            assert_eq!(
+                batch2.sessions[0].messages[2]
+                    .pointer("/time/created")
+                    .and_then(Value::as_i64),
+                Some(9999)
+            );
 
-        // 2. Lightweight message_count matches actual count without altering DB/WAL.
-        let before_db = std::fs::read(&path).unwrap();
-        let before_wal = std::fs::read(path.with_extension("db-wal")).unwrap();
-        assert_eq!(message_count(&path, "ses_sqlite_001").unwrap(), Some(3));
-        assert_eq!(message_count(&path, "nonexistent").unwrap(), None);
-        assert_eq!(message_count(&path, "").unwrap(), None);
-        assert_eq!(std::fs::read(&path).unwrap(), before_db);
-        assert_eq!(
-            std::fs::read(path.with_extension("db-wal")).unwrap(),
-            before_wal
-        );
+            // 2. Lightweight message_count matches actual count without altering DB/WAL.
+            let before_db = std::fs::read(&path).unwrap();
+            let before_wal = std::fs::read(path.with_extension("db-wal")).unwrap();
+            assert_eq!(message_count(&path, "ses_sqlite_001").unwrap(), Some(3));
+            assert_eq!(message_count(&path, "nonexistent").unwrap(), None);
+            assert_eq!(message_count(&path, "").unwrap(), None);
+            assert_eq!(std::fs::read(&path).unwrap(), before_db);
+            assert_eq!(
+                std::fs::read(path.with_extension("db-wal")).unwrap(),
+                before_wal
+            );
 
-        // 3. Chat poll & latest_page propagate item.at and strip leading image paths on User items.
-        db.execute(
+            // 3. Chat poll & latest_page propagate item.at and strip leading image paths on User items.
+            db.execute(
             "INSERT INTO message VALUES('msg4','ses_sqlite_001','{\"role\":\"user\",\"content\":\"@\\\"/tmp/My Shot.png\\\" check this\"}',4500)",
             [],
         )
         .unwrap();
-        let polled = chat::poll_transcript_file(VaultAgent::OpenCode, "ses_sqlite_001", &path, 0);
-        assert!(polled.bound);
-        assert_eq!(polled.items[0].at, "1000");
-        assert_eq!(polled.items[1].at, "2000");
-        assert_eq!(polled.items[2].at, "9999");
-        assert_eq!(polled.items[3].at, "4500");
-        assert_eq!(polled.items[3].text, "check this");
-        assert_eq!(polled.items[3].file_path, "/tmp/My Shot.png");
+            let polled =
+                chat::poll_transcript_file(VaultAgent::OpenCode, "ses_sqlite_001", &path, 0);
+            assert!(polled.bound);
+            assert_eq!(polled.items[0].at, "1000");
+            assert_eq!(polled.items[1].at, "2000");
+            assert_eq!(polled.items[2].at, "9999");
+            assert_eq!(polled.items[3].at, "4500");
+            assert_eq!(polled.items[3].text, "check this");
+            assert_eq!(polled.items[3].file_path, "/tmp/My Shot.png");
 
-        let (latest, start) = chat::latest_page(polled.clone(), None).unwrap();
-        assert_eq!(start, 0);
-        assert_eq!(latest.items, polled.items);
+            let (latest, start) = chat::latest_page(polled.clone(), None).unwrap();
+            assert_eq!(start, 0);
+            assert_eq!(latest.items, polled.items);
 
-        // 4. Schema without time_created column works without error.
-        db.execute_batch(
+            // 4. Schema without time_created column works without error.
+            db.execute_batch(
             "DROP TABLE message;
              CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,data TEXT);
              INSERT INTO message VALUES('m_no_ts','ses_sqlite_001','{\"role\":\"user\",\"content\":\"no ts\"}');",
         )
         .unwrap();
-        assert_eq!(message_count(&path, "ses_sqlite_001").unwrap(), Some(1));
-        let no_ts = read(&path, Some("ses_sqlite_001"), true).unwrap();
-        assert!(no_ts.sessions[0].messages[0].get("time").is_none());
+            assert_eq!(message_count(&path, "ses_sqlite_001").unwrap(), Some(1));
+            let no_ts = read(&path, Some("ses_sqlite_001"), true).unwrap();
+            assert!(no_ts.sessions[0].messages[0].get("time").is_none());
 
-        drop(db);
-        std::fs::remove_dir_all(root).unwrap();
+            drop(db);
+            std::fs::remove_dir_all(root).unwrap();
+        });
     }
 
     #[test]
