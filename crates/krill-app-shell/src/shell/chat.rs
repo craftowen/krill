@@ -43,11 +43,17 @@ pub(super) fn local_key(session: SessionId) -> ChatKey {
 }
 
 mod actions;
+mod artifact_cards;
 mod body;
 mod bot_rows;
+mod bot_work;
+#[cfg(test)]
+mod bot_work_tests;
 mod catalog;
 mod code_view;
 mod composer;
+mod decision_card;
+mod feed_marks;
 mod images;
 mod inline_visual;
 mod keywords;
@@ -356,6 +362,8 @@ pub(crate) struct SessionChatLog {
     pub unread_from: Option<usize>,
     /// A bot chat's item changes and its newest owner turns (newest first).
     item_notes: (Vec<Arc<work_run::ItemNote>>, Vec<work_run::TurnStamp>),
+    /// In a bot's chat, its items by number: replies are marked with the ones they are about.
+    item_names: Option<Arc<feed_marks::ItemNames>>,
     /// Arrival timestamps (epoch ms) observed for live incremental `User` items whose wire payload
     /// omitted `item.at`, preventing bot `ItemNote` rows from jumping when a new prompt lands.
     observed_user_at_ms: BTreeMap<usize, u64>,
@@ -395,7 +403,7 @@ impl SessionChatLog {
             if self.items.is_empty() && self.item_notes.0.is_empty() {
                 work_run::DisplayFeed::empty()
             } else {
-                Arc::new(work_run::DisplayFeed::project_with_turn_stamps(
+                let feed = work_run::DisplayFeed::project_with_turn_stamps(
                     self.base_index,
                     &self.items,
                     self.unread_from,
@@ -403,9 +411,22 @@ impl SessionChatLog {
                     &self.item_notes.1,
                     &self.observed_user_at_ms,
                     self.turn_fold.as_ref(),
-                ))
+                );
+                Arc::new(match &self.item_names {
+                    Some(names) => feed.marked(names),
+                    None => feed,
+                })
             }
         }))
+    }
+
+    /// Makes this a bot's chat, whose replies are marked with the items in `names`.
+    fn set_item_names(&mut self, names: Arc<feed_marks::ItemNames>) {
+        if self.item_names.as_ref() != Some(&names) {
+            self.item_names = Some(names);
+            self.cached_feed = None;
+            self.revision = self.revision.wrapping_add(1);
+        }
     }
 
     /// Shows a bot's item changes between the turns of its chat (Orca's item note rows).
@@ -841,6 +862,7 @@ enum RowAnchorKind {
     Item,
     QuestionBatch,
     WorkRun,
+    TimeDivider,
     UnreadDivider,
     ContextCleared,
     HarnessSwitch,
@@ -856,6 +878,7 @@ fn row_anchor_kind(row: &work_run::DisplayRow) -> RowAnchorKind {
         work_run::DisplayRow::Item { .. } => RowAnchorKind::Item,
         work_run::DisplayRow::QuestionBatch { .. } => RowAnchorKind::QuestionBatch,
         work_run::DisplayRow::WorkRun(_) => RowAnchorKind::WorkRun,
+        work_run::DisplayRow::TimeDivider { .. } => RowAnchorKind::TimeDivider,
         work_run::DisplayRow::UnreadDivider { .. } => RowAnchorKind::UnreadDivider,
         work_run::DisplayRow::ContextCleared { .. } => RowAnchorKind::ContextCleared,
         work_run::DisplayRow::HarnessSwitch { .. } => RowAnchorKind::HarnessSwitch,
@@ -894,6 +917,9 @@ fn row_content_fingerprint(row: &work_run::DisplayRow) -> u64 {
             run.changed_files.hash(&mut hasher);
             run.diff_added.hash(&mut hasher);
             run.diff_deleted.hash(&mut hasher);
+        }
+        work_run::DisplayRow::TimeDivider { at_ms, .. } => {
+            at_ms.hash(&mut hasher);
         }
         work_run::DisplayRow::UnreadDivider { .. }
         | work_run::DisplayRow::ContextCleared { .. } => {}
@@ -973,6 +999,16 @@ fn rows_same_layout(a: &work_run::DisplayRow, b: &work_run::DisplayRow) -> bool 
                 && a_run.diff_added == b_run.diff_added
                 && a_run.diff_deleted == b_run.diff_deleted
         }
+        (
+            work_run::DisplayRow::TimeDivider {
+                abs_idx: a_idx,
+                at_ms: a_at,
+            },
+            work_run::DisplayRow::TimeDivider {
+                abs_idx: b_idx,
+                at_ms: b_at,
+            },
+        ) => a_idx == b_idx && a_at == b_at,
         (
             work_run::DisplayRow::UnreadDivider {
                 first_abs_idx: a_idx,
@@ -1428,6 +1464,9 @@ impl ChatList {
         }
         let prev = self.feed.rows();
         let next = feed.rows();
+        let same_layout = |(a, b): &(&work_run::DisplayRow, &work_run::DisplayRow)| {
+            rows_same_layout(a, b) && self.feed.row_marks(a) == feed.row_marks(b)
+        };
         let was_following = self.state.is_following_tail();
         let old_top = self.state.logical_scroll_top();
         let reader_anchor = (!was_following)
@@ -1445,18 +1484,14 @@ impl ChatList {
                 if old_base == new_base {
                     // Diff only the changed middle/tail slice inside `0..prev.len()`, preserving
                     // cached heights of unaffected rows and tail pending rows.
-                    let prefix = prev
-                        .iter()
-                        .zip(next.iter())
-                        .take_while(|(a, b)| rows_same_layout(a, b))
-                        .count();
+                    let prefix = prev.iter().zip(next.iter()).take_while(same_layout).count();
                     let max_suffix = (prev.len() - prefix).min(next.len() - prefix);
                     let suffix = prev
                         .iter()
                         .rev()
                         .zip(next.iter().rev())
                         .take(max_suffix)
-                        .take_while(|(a, b)| rows_same_layout(a, b))
+                        .take_while(same_layout)
                         .count();
                     let old_mid_end = prev.len() - suffix;
                     let new_mid_len = next.len() - prefix - suffix;
@@ -1470,7 +1505,7 @@ impl ChatList {
                         .rev()
                         .zip(next.iter().rev())
                         .take(max_suffix)
-                        .take_while(|(a, b)| rows_same_layout(a, b))
+                        .take_while(same_layout)
                         .count();
                     if suffix > 0 {
                         // Pure head prepend/drain (including straddling turn fold): splice only
@@ -1620,6 +1655,14 @@ pub(crate) struct ChatState {
     /// Each bot's item changes, as chat lines, and when they were read (Orca's item note rows).
     pub(super) bot_notes: BTreeMap<BotKey, (std::time::Instant, Vec<BotNote>)>,
     pub(super) bot_notes_tasks: BTreeMap<BotKey, Task<()>>,
+    /// What each bot's items ask and do now, read together with `bot_notes`.
+    pub(super) bot_work: BTreeMap<BotKey, bot_work::BotWork>,
+    /// Answers picked on decision cards, by the question they belong to.
+    pub(super) decision_drafts: BTreeMap<(BotKey, String), decision_card::DecisionDraft>,
+    /// Sizes of the files shown as cards.
+    pub(super) artifact_files: artifact_cards::ArtifactFiles,
+    /// Redraws a bot's chat every minute while its cards say how long ago something happened.
+    pub(super) work_clock: Option<Task<()>>,
     /// Each bot's SOUL.md first paragraph, the persona line its empty chat says (Orca).
     pub(super) bot_souls: BTreeMap<BotKey, String>,
     /// Offer IDs currently creating a bot, to prevent duplicate creation on double click.
@@ -3326,7 +3369,6 @@ impl Shell {
     /// Keeps a bot chat's item lines current: the Home Chat shows every change since it began,
     /// another chat the changes it made. The bot's items are read again every few seconds.
     pub(super) fn sync_bot_item_notes(&mut self, key: &ChatKey, cx: &mut Context<Self>) {
-        const REFRESH: Duration = Duration::from_secs(5);
         if let Some(live_bot) = self
             .sidebar_bots
             .iter()
@@ -3352,7 +3394,7 @@ impl Shell {
             .chat
             .bot_notes
             .get(&bot_key)
-            .is_none_or(|(at, _)| at.elapsed() >= REFRESH);
+            .is_none_or(|(at, _)| at.elapsed() >= BOT_ITEMS_REFRESH);
         if stale
             && !self.chat.bot_notes_tasks.contains_key(&bot_key)
             && let Some(rpc) = self.bot_rpc_on(&key.0)
@@ -3436,7 +3478,9 @@ impl Shell {
                     let previous = this.chat.bot_notes.remove(&task_bot_key).map(|(_, n)| n);
                     let notes = match (items, memory) {
                         (Ok(BotRpcResponse::Items(items)), memory) => {
+                            changed |= this.read_bot_work(&task_bot_key, &items);
                             let mut notes = bot_notes(&items);
+                            bot_work::show_work_cards(&mut notes, &items, this.chat_now_epoch_ms());
                             if let Ok(BotRpcResponse::MemoryHistory(entries)) = memory {
                                 notes.extend(memory_notes(&entries));
                             }
@@ -3489,11 +3533,16 @@ impl Shell {
                     .collect()
             })
             .unwrap_or_default();
-        let notes_changed = self
+        let names = self
             .chat
-            .logs
-            .get_mut(key)
-            .is_some_and(|log| log.set_item_notes(notes, turns));
+            .bot_work
+            .get(&bot_key)
+            .map(|work| Arc::clone(&work.names))
+            .unwrap_or_default();
+        let notes_changed = self.chat.logs.get_mut(key).is_some_and(|log| {
+            log.set_item_names(names);
+            log.set_item_notes(notes, turns)
+        });
         if notes_changed {
             self.recompute_chat_find(key);
         }
@@ -13815,7 +13864,8 @@ fn display_row_matches_query(row: &work_run::DisplayRow, query_lower: &str) -> b
                     .iter()
                     .any(|sec| sec.text.to_lowercase().contains(query_lower))
         }),
-        work_run::DisplayRow::UnreadDivider { .. }
+        work_run::DisplayRow::TimeDivider { .. }
+        | work_run::DisplayRow::UnreadDivider { .. }
         | work_run::DisplayRow::ContextCleared { .. }
         | work_run::DisplayRow::HarnessSwitch { .. }
         | work_run::DisplayRow::ContextRollover { .. }
@@ -13852,6 +13902,9 @@ fn display_row_matches_query(row: &work_run::DisplayRow, query_lower: &str) -> b
     }
 }
 
+/// How long a reading of a bot's items stays current.
+const BOT_ITEMS_REFRESH: Duration = Duration::from_secs(5);
+
 /// An item change and the chat that made it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BotNote {
@@ -13870,6 +13923,8 @@ fn offer_notes(offers: Vec<krill_proto::bots::BotOffer>) -> Vec<BotNote> {
                 at_ms: offer.offered_at_ms,
                 actor: NoteActor::Bot,
                 item_uid: None,
+                number: None,
+                card: false,
                 title: offer.name.clone(),
                 action: NoteAction::CreateOffer(Box::new(offer)),
                 status: krill_proto::bots::BotItemStatus::Planned,
@@ -13898,6 +13953,8 @@ fn memory_notes(entries: &[krill_proto::bots::BotMemoryHistoryEntry]) -> Vec<Bot
                         other_changes,
                     }),
                     item_uid: None,
+                    number: None,
+                    card: false,
                     title: String::new(),
                     status: krill_proto::bots::BotItemStatus::Done,
                     detail: String::new(),
@@ -13906,6 +13963,18 @@ fn memory_notes(entries: &[krill_proto::bots::BotMemoryHistoryEntry]) -> Vec<Bot
             }
         })
         .collect()
+}
+
+/// What a link event attached, as `"{kind}:{target}"` records it.
+fn linked_to(text: &str) -> krill_proto::bots::BotItemLink {
+    use krill_proto::bots::BotItemLink;
+    let (kind, target) = text.split_once(':').unwrap_or(("", text));
+    match kind {
+        "dispatch" => BotItemLink::Dispatch(target.to_owned()),
+        "pr" => BotItemLink::Pr(target.to_owned()),
+        "file" => BotItemLink::File(target.to_owned()),
+        _ => BotItemLink::Url(target.to_owned()),
+    }
 }
 
 /// A bot's item events as chat lines, oldest first (snoozes are not said in chat).
@@ -13925,13 +13994,7 @@ fn bot_notes(items: &[krill_proto::bots::BotItem]) -> Vec<BotNote> {
                 }
                 BotItemEventKind::Edited => NoteAction::Updated,
                 BotItemEventKind::Commented => NoteAction::Commented,
-                BotItemEventKind::Linked => NoteAction::Linked(
-                    event
-                        .text
-                        .split_once(':')
-                        .map_or(event.text.as_str(), |(_, target)| target)
-                        .to_owned(),
-                ),
+                BotItemEventKind::Linked => NoteAction::Linked(linked_to(&event.text)),
                 BotItemEventKind::Status => {
                     let to = event
                         .text
@@ -13967,6 +14030,8 @@ fn bot_notes(items: &[krill_proto::bots::BotItem]) -> Vec<BotNote> {
                     actor,
                     action,
                     item_uid: Some(item.uid.clone()),
+                    number: Some(item.number),
+                    card: false,
                     title: item.title.clone(),
                     status: running_status,
                     detail,

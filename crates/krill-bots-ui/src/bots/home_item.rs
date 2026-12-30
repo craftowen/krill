@@ -195,6 +195,36 @@ pub(super) fn extract_fallback_choices(text: &str) -> Vec<FallbackChoice> {
     Vec::new()
 }
 
+/// Where the first numbered choice of `text` begins, or `None` when it offers none; what comes
+/// before it is what the bot asked.
+pub(super) fn first_choice_at(text: &str) -> Option<usize> {
+    if extract_fallback_choices(text).is_empty() {
+        return None;
+    }
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let mark = line
+            .trim_start()
+            .trim_start_matches(['-', '*', '+'])
+            .trim_start()
+            .trim_start_matches("**");
+        if numbered_line(mark).is_some_and(|(n, ..)| n == 1) {
+            return Some(at);
+        }
+        if let Some((open, _)) = line.char_indices().find(|&(i, c)| {
+            matches!(c, '(' | '（')
+                && line
+                    .get(i..)
+                    .and_then(paren_marker)
+                    .is_some_and(|(n, ..)| n == 1)
+        }) {
+            return Some(at + open);
+        }
+        at += line.len();
+    }
+    None
+}
+
 /// A `(n)` / `(n, tag)` marker: its number, tag, and where it ends.
 fn paren_marker(s: &str) -> Option<(usize, Option<&str>, usize)> {
     let rest = s.strip_prefix('(').or_else(|| s.strip_prefix('（'))?;

@@ -1112,6 +1112,8 @@ fn bot_chat_hides_preamble_turn_and_interleaves_item_notes_by_turn_time() {
             actor: work_run::NoteActor::Bot,
             action: work_run::NoteAction::Status(BotItemStatus::Working),
             item_uid: Some(format!("uid-{title}")),
+            number: None,
+            card: false,
             title: title.into(),
             status: BotItemStatus::Working,
             detail: String::new(),
@@ -1170,14 +1172,18 @@ fn bot_item_notes_do_not_jump_or_vanish_when_prompt_submitted() {
             actor: work_run::NoteActor::Bot,
             action: work_run::NoteAction::Status(BotItemStatus::Done),
             item_uid: Some(format!("uid-{title}")),
+            number: None,
+            card: false,
             title: title.into(),
             status: BotItemStatus::Done,
             detail: String::new(),
         })
     };
+    // Without the time dividers: this is about the order of what was said.
     let shape_of = |feed: &work_run::DisplayFeed| -> Vec<String> {
         feed.rows()
             .iter()
+            .filter(|row| !matches!(row, work_run::DisplayRow::TimeDivider { .. }))
             .map(|row| match row {
                 work_run::DisplayRow::Item { item, .. } => item.text.clone(),
                 work_run::DisplayRow::ItemNote { note, .. } => format!("note:{}", note.title),

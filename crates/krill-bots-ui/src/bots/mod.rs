@@ -10,6 +10,7 @@ pub mod avatar_gen;
 mod connector_logos;
 mod connectors;
 mod connectors_panel;
+mod decision;
 pub mod group_dialog;
 pub mod group_faces;
 pub mod group_panel;
@@ -64,9 +65,10 @@ use crate::i18n::catalog::bots as text;
 use crate::ui;
 
 pub use crate::terminal::path_link::sanitize_http_url;
+pub use decision::{DecisionOption, PendingDecision};
 pub use group_dialog::{BotGroupMembersDialog, GroupDialogHost};
 pub use group_panel::{GroupChatScope, GroupItemsFilter};
-pub use home::HomeFilter;
+pub use home::{HomeFilter, LiveCounts, LiveStatus};
 pub use home_item_parts::LinkedDispatchRef;
 
 pub use rpc::{
@@ -1122,7 +1124,7 @@ impl View {
         self.items.open_uid = None;
         self.items.editing_item_uid = None;
         self.items.expanded_item_uid = None;
-        self.items.needs_you_only = false;
+        self.items.status_filter = None;
         self.items.folds.clear();
         self.items.group_shown.clear();
         self.items.look_error = None;

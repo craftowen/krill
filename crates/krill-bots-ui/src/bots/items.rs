@@ -138,10 +138,6 @@ impl Default for ItemsTabListCache {
 }
 
 #[derive(Default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent Home/Item UI panel toggle flags"
-)]
 pub(super) struct ItemsState {
     pub(super) items: Vec<BotItem>,
     /// Per-bot cached items so switching/reopening Home paints immediately (Orca #47162).
@@ -175,8 +171,8 @@ pub(super) struct ItemsState {
     /// always release their own lock without clobbering a newer request (`C-06`).
     pub(super) busy_seq: u64,
     pub(super) busy_token: Option<u64>,
-    /// Home (the right sidebar): Orca's "Needs you only" filter.
-    pub(super) needs_you_only: bool,
+    /// Home (the right sidebar): the one live status listed (Orca's "Needs you only").
+    pub(super) status_filter: Option<super::home::LiveStatus>,
     /// Home: the item open in the list's place.
     pub(super) open_uid: Option<String>,
     /// Home: sections folded or unfolded away from their default.

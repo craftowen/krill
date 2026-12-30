@@ -1,0 +1,597 @@
+//! A bot's work inside its own chat: the strip that counts what is live, a card for each item it
+//! is on or just finished, and the `#79` tags. Each leads into the workroom (the right panel's
+//! item pages), which holds the rest.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::prelude::*;
+use gpui::{AnyElement, Context, SharedString, div};
+use gpui_component::Sizable as _;
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_kit_assets::IconName;
+use krill_app_core::hosts::HostId;
+use krill_app_core::i18n::catalog::{bots as text, chat_work as work};
+use krill_app_core::ui;
+use krill_bots_ui::bots::{DetailTab, LiveCounts, LiveStatus, PendingDecision};
+use krill_proto::bots::{BotItem, BotItemStatus};
+
+use super::feed_marks::{ItemName, ItemNames};
+use super::work_run::{ItemNote, NoteAction};
+use super::{BOT_ITEMS_REFRESH, BotKey, BotNote, ChatKey};
+use crate::shell::bot_panel::BotPanelTab;
+use crate::shell::{PaneId, Shell};
+
+/// Work finished within this time still shows as a card; older work is a line of history.
+const RECENT_MS: u64 = 24 * 60 * 60 * 1_000;
+
+/// How many items a message names before the rest become "+N".
+const MAX_TAGS: usize = 3;
+
+/// The pane too narrow for a work card's state beside its title, or two artifacts side by side.
+const COMPACT_WIDTH: gpui::Pixels = gpui::px(460.);
+
+/// What a bot's items say about its work right now.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BotWork {
+    pub names: Arc<ItemNames>,
+    pub counts: LiveCounts,
+    /// What it waits on its owner for: the newest first, then whatever it asks later. The one on
+    /// screen keeps its place, so no new question slips under a press meant for it.
+    pub decisions: Vec<Arc<PendingDecision>>,
+}
+
+impl BotWork {
+    /// Reads `items`; `before` is what the last reading asked.
+    pub(super) fn read(items: &[BotItem], before: &[Arc<PendingDecision>], now_ms: u64) -> Self {
+        let mut decisions: Vec<_> = items
+            .iter()
+            .filter_map(|item| PendingDecision::of(item, now_ms))
+            .map(Arc::new)
+            .collect();
+        decisions.sort_by_key(|d| {
+            let place = before.iter().position(|b| b.item_uid == d.item_uid);
+            (
+                place.unwrap_or(usize::MAX),
+                std::cmp::Reverse(d.asked_at_ms),
+            )
+        });
+        Self {
+            names: Arc::new(
+                items
+                    .iter()
+                    .map(|item| {
+                        let name = ItemName {
+                            uid: item.uid.clone(),
+                            title: item.title.clone(),
+                        };
+                        (item.number, name)
+                    })
+                    .collect(),
+            ),
+            counts: LiveCounts::of(items, now_ms),
+            decisions,
+        }
+    }
+}
+
+/// Draws the change that began each item's current work, or finished it lately, as the item's own
+/// card. Every other change stays a line.
+pub(super) fn show_work_cards(notes: &mut [BotNote], items: &[BotItem], now_ms: u64) {
+    for item in items {
+        let finished = item.closed_at_ms.unwrap_or(item.last_activity_at_ms);
+        let status = if LiveStatus::of(item, now_ms) == Some(LiveStatus::Working) {
+            BotItemStatus::Working
+        } else if item.status == BotItemStatus::Done && now_ms.saturating_sub(finished) < RECENT_MS
+        {
+            BotItemStatus::Done
+        } else {
+            continue;
+        };
+        // An item added as already in progress has no change to it.
+        let shows = |note: &ItemNote| match note.action {
+            NoteAction::Status(to) => to == status,
+            NoteAction::Added => status == BotItemStatus::Working,
+            _ => false,
+        };
+        if let Some(note) = notes
+            .iter_mut()
+            .rev()
+            .map(|n| &mut n.note)
+            .find(|n| n.item_uid.as_ref() == Some(&item.uid) && shows(n))
+        {
+            let note = Arc::make_mut(note);
+            note.card = true;
+            note.status = status;
+        }
+    }
+}
+
+/// A place in the workroom.
+pub(super) enum Workroom {
+    /// One item's page.
+    Item(String),
+    /// The list: one live status, or everything.
+    List(Option<LiveStatus>),
+}
+
+pub(super) fn status_name(status: BotItemStatus) -> &'static str {
+    match status {
+        BotItemStatus::Planned => text::STATUS_PLANNED.get(),
+        BotItemStatus::Working => text::STATUS_WORKING.get(),
+        BotItemStatus::Waiting => text::STATUS_WAITING.get(),
+        BotItemStatus::NeedsYou => text::STATUS_NEEDS_YOU.get(),
+        BotItemStatus::Done => text::STATUS_DONE.get(),
+        BotItemStatus::Canceled => text::STATUS_CANCELED.get(),
+    }
+}
+
+/// An item's status as a still glyph: only the turn being worked on spins (STYLEGUIDE).
+pub(super) fn status_glyph(status: BotItemStatus, p: &ui::Palette) -> gpui_component::Icon {
+    let (glyph, color): (&'static [u8], gpui::Hsla) = match status {
+        BotItemStatus::Planned => (ui::icons::CIRCLE_SVG, p.muted_foreground),
+        BotItemStatus::Working => (ui::icons::CIRCLE_SVG, p.warning),
+        BotItemStatus::Waiting => (ui::status::BOT_ITEM_WAITING_SVG, p.muted_foreground),
+        BotItemStatus::NeedsYou => (ui::icons::TRIANGLE_ALERT_SVG, p.agent_question),
+        BotItemStatus::Done => (ui::icons::CIRCLE_CHECK_SVG, p.success),
+        BotItemStatus::Canceled => (ui::icons::CIRCLE_X_SVG, p.muted_foreground),
+    };
+    gpui_component::Icon::default()
+        .data(glyph)
+        .with_size(ui::ICON_XS)
+        .text_color(color)
+}
+
+impl Shell {
+    /// Takes a new reading of a bot's items; true when it says something new.
+    pub(super) fn read_bot_work(&mut self, bot: &BotKey, items: &[BotItem]) -> bool {
+        let before = self
+            .chat
+            .bot_work
+            .get(bot)
+            .map_or(&[][..], |work| &work.decisions);
+        let next = BotWork::read(items, before, self.chat_now_epoch_ms());
+        self.settle_decision_drafts(bot, &next.decisions);
+        if self.chat.bot_work.get(bot) == Some(&next) {
+            return false;
+        }
+        self.chat.bot_work.insert(bot.clone(), next);
+        true
+    }
+
+    /// Has the next draw read the items of `host`'s bots again. A reading on its way began before
+    /// the change it is asked for, so it is dropped.
+    pub(in crate::shell) fn reread_bot_items(&mut self, host: &HostId) {
+        self.chat.bot_notes_tasks.retain(|(h, _), _| h != host);
+        for ((h, _), (at, _)) in &mut self.chat.bot_notes {
+            if h == host {
+                *at = Instant::now().checked_sub(BOT_ITEMS_REFRESH).unwrap_or(*at);
+            }
+        }
+    }
+
+    pub(super) fn chat_bot_work(&self, key: &ChatKey) -> Option<&BotWork> {
+        let bot = self.chat_bot(key)?;
+        self.chat.bot_work.get(&(key.0.clone(), bot.id.clone()))
+    }
+
+    /// Opens this chat's bot in the right panel at `place`. It never closes the panel, so
+    /// pressing the same thing twice keeps what it shows.
+    pub(super) fn open_workroom(&mut self, pane: PaneId, place: Workroom, cx: &mut Context<Self>) {
+        let host = self.layout.host(pane).clone();
+        // Focus this pane first so its bot panel opens even in split view.
+        self.change(false, cx, |l| l.focus(pane));
+        if self.panel_collapsed {
+            self.toggle_panel(cx);
+        }
+        self.bot_ui.panel.tab = BotPanelTab::Home;
+        self.bot_ui.panel.settings = None;
+        if let Some(view) = self.bot_panel_view_on(&host, cx) {
+            if let Some(bot_id) = self
+                .chat_key(pane)
+                .and_then(|k| self.chat_bot(&k).map(|b| b.id.clone()))
+            {
+                let want = (host.clone(), bot_id.clone(), DetailTab::Items);
+                if self.bot_ui.panel.shown.as_ref().map(|(h, id, _)| (h, id))
+                    != Some((&host, &bot_id))
+                {
+                    view.update(cx, |v, cx| v.hydrate_cached_items(&bot_id, cx));
+                }
+                if self.bot_ui.panel.shown.as_ref() != Some(&want)
+                    && !view.read(cx).is_panel_switch_blocked(&bot_id, cx)
+                    && view.update(cx, |v, cx| v.show_in_panel(&bot_id, DetailTab::Items, cx))
+                {
+                    self.bot_ui.panel.shown = Some(want);
+                }
+            }
+            view.update(cx, |v, cx| match place {
+                Workroom::Item(uid) => v.open_home_item(uid, cx),
+                Workroom::List(status) => {
+                    v.close_home_item(cx);
+                    v.set_status_filter(status, cx);
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    /// One line under the header that counts the bot's live work, each count leading to those
+    /// items. A bot with nothing live has no strip.
+    #[inline(never)]
+    pub(super) fn render_mission_strip(
+        &self,
+        pane: PaneId,
+        key: &ChatKey,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let counts = self.chat_bot_work(key)?.counts;
+        if counts.total() == 0 {
+            return None;
+        }
+        let p = ui::palette(cx);
+        let mut chips = div().flex_1().min_w_0().flex().items_center().gap_1();
+        for (status, item_status, label) in [
+            (
+                LiveStatus::NeedsYou,
+                BotItemStatus::NeedsYou,
+                &work::STRIP_NEEDS_YOU,
+            ),
+            (
+                LiveStatus::Working,
+                BotItemStatus::Working,
+                &work::STRIP_WORKING,
+            ),
+            (
+                LiveStatus::Waiting,
+                BotItemStatus::Waiting,
+                &work::STRIP_WAITING,
+            ),
+        ] {
+            let count = counts.get(status);
+            if count == 0 {
+                continue;
+            }
+            let label = label.format(&[("n", &count.to_string())]);
+            let asks = status == LiveStatus::NeedsYou;
+            chips = chips.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "chat-mission-{}-{}",
+                        status.id(),
+                        pane.get()
+                    )))
+                    .debug_selector(move || format!("chat-mission-{}", status.id()))
+                    .role(gpui::Role::Button)
+                    .aria_label(work::STRIP_OPEN_STATUS.format(&[("status", &label)]))
+                    .tab_index(0)
+                    .min_w_0()
+                    .h_5()
+                    .px_1p5()
+                    .rounded(ui::RADIUS_SM)
+                    .border_1()
+                    .border_color(ui::transparent())
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_color(if asks {
+                        p.agent_question
+                    } else {
+                        p.muted_foreground
+                    })
+                    .when(asks, |d| {
+                        d.bg(p.agent_question.opacity(0.16))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                    })
+                    .hover(|d| {
+                        d.bg(if asks {
+                            p.agent_question.opacity(0.24)
+                        } else {
+                            p.accent
+                        })
+                    })
+                    .focus_visible(|d| d.border_color(p.ring))
+                    .child(status_glyph(item_status, p).flex_none())
+                    .child(div().min_w_0().truncate().child(label))
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_workroom(pane, Workroom::List(Some(status)), cx);
+                    })),
+            );
+        }
+        Some(
+            div()
+                .id(SharedString::from(format!(
+                    "chat-mission-strip-{}",
+                    pane.get()
+                )))
+                .debug_selector(|| "chat-mission-strip".into())
+                .role(gpui::Role::Group)
+                .aria_label(work::STRIP.get())
+                .flex_none()
+                .w_full()
+                .h_7()
+                .px_3()
+                .overflow_hidden()
+                .border_b_1()
+                .border_color(p.border)
+                .flex()
+                .justify_center()
+                .child(
+                    // Lines up with the messages below it.
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_size(ui::TEXT_XS)
+                        .child(chips)
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "chat-mission-open-{}",
+                                pane.get()
+                            )))
+                            .debug_selector(|| "chat-mission-open".into())
+                            .icon(IconName::ChevronRight)
+                            .tooltip(work::STRIP_OPEN.get())
+                            .accessibility_label(work::STRIP_OPEN.get())
+                            .ghost()
+                            .xsmall()
+                            .text_color(p.muted_foreground)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.open_workroom(pane, Workroom::List(None), cx);
+                                },
+                            )),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The item a note is about as one press-to-open card: what it is, how it stands and since
+    /// when. A narrow pane moves the last two to a second line.
+    #[inline(never)]
+    pub(super) fn render_work_card(
+        &mut self,
+        pane: PaneId,
+        row_ix: usize,
+        note: &ItemNote,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.keep_work_ages_current(cx);
+        let p = ui::palette(cx);
+        let status = status_name(note.status);
+        let ago = ui::format_short_time_ago_secs_localized(
+            note.at_ms / 1_000,
+            self.chat_now_epoch_ms() / 1_000,
+        );
+        let compact = self.pane_is_compact(pane);
+        let number = note.number.unwrap_or_default().to_string();
+        let uid = note.item_uid.clone();
+        let since = div()
+            .debug_selector(|| "chat-work-card-state".into())
+            .flex_none()
+            .whitespace_nowrap()
+            .text_size(ui::TEXT_XS)
+            .text_color(p.muted_foreground)
+            .child(format!("{status} · {ago}"));
+        div()
+            .id(SharedString::from(format!(
+                "chat-work-card-{}-{row_ix}",
+                pane.get()
+            )))
+            .debug_selector(|| "chat-work-card".into())
+            .role(gpui::Role::Button)
+            .aria_label(work::OPEN_ITEM_STATUS.format(&[
+                ("n", &number),
+                ("title", &note.title),
+                ("status", status),
+            ]))
+            .tab_index(0)
+            .flex_1()
+            .min_w_0()
+            .min_h(gpui::px(36.))
+            .px_3()
+            .py_1p5()
+            .rounded(ui::RADIUS_LG)
+            .border_1()
+            .border_color(p.chat_composer_border())
+            .bg(p.chat_composer_surface())
+            .hover(|d| d.bg(p.accent))
+            .focus_visible(|d| d.border_color(p.ring))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(status_glyph(note.status, p).flex_none())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .map(|d| {
+                        if compact {
+                            d.flex_col()
+                        } else {
+                            d.items_center().gap_2()
+                        }
+                    })
+                    .child(
+                        div()
+                            .when(!compact, gpui::Styled::flex_1)
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_size(ui::TEXT_SM)
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(p.muted_foreground)
+                                    .child(format!("#{number}")),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(p.foreground)
+                                    .child(note.title.clone()),
+                            ),
+                    )
+                    .child(since),
+            )
+            .child(
+                gpui_component::Icon::new(IconName::ChevronRight)
+                    .with_size(ui::ICON_SM)
+                    .flex_none()
+                    .text_color(p.muted_foreground),
+            )
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(uid) = uid.clone() {
+                    this.open_workroom(pane, Workroom::Item(uid), cx);
+                }
+            }))
+            .into_any_element()
+    }
+
+    pub(super) fn pane_is_compact(&self, pane: PaneId) -> bool {
+        let width = self.chat.pane_widths.get(&pane);
+        width.is_some_and(|w| *w <= COMPACT_WIDTH)
+    }
+
+    /// Redraws once a minute while a card says how long ago something happened. Nothing redraws
+    /// an idle chat otherwise, and "just now" would stay.
+    fn keep_work_ages_current(&mut self, cx: &mut Context<Self>) {
+        if self.chat.work_clock.is_none() {
+            self.chat.work_clock = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_secs(60))
+                    .await;
+                this.update(cx, |this, cx| {
+                    this.chat.work_clock = None;
+                    cx.notify();
+                })
+                .ok();
+            }));
+        }
+    }
+
+    /// The `#79` tags of the items a message is about, each opening its item.
+    #[inline(never)]
+    pub(super) fn render_item_tags(
+        &self,
+        pane: PaneId,
+        key: &ChatKey,
+        scope: &str,
+        numbers: &[u64],
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let names = Arc::clone(&self.chat_bot_work(key)?.names);
+        let shown: Vec<(u64, &ItemName)> = numbers
+            .iter()
+            .filter_map(|n| Some((*n, names.get(n)?)))
+            .collect();
+        if shown.is_empty() {
+            return None;
+        }
+        let p = ui::palette(cx);
+        let rest = shown.len().saturating_sub(MAX_TAGS);
+        let rest = (rest > 0).then(|| {
+            div()
+                .text_size(ui::TEXT_XS)
+                .text_color(p.muted_foreground)
+                .child(work::MORE_TAGS.format(&[("n", &rest.to_string())]))
+        });
+        Some(
+            div()
+                .debug_selector(|| "chat-item-tags".into())
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_1()
+                .children(shown.into_iter().take(MAX_TAGS).map(|(number, name)| {
+                    Self::item_tag(pane, scope, number, &name.title, name.uid.clone(), cx)
+                }))
+                .children(rest)
+                .into_any_element(),
+        )
+    }
+
+    /// `#79`: names an item and opens it. `scope` tells apart the same item's tags in one chat.
+    pub(super) fn item_tag(
+        pane: PaneId,
+        scope: &str,
+        number: u64,
+        title: &str,
+        uid: String,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let p = ui::palette(cx);
+        let id = SharedString::from(format!("chat-item-tag-{}-{scope}-{number}", pane.get()));
+        let tip_id = id.clone();
+        let tip = SharedString::from(title.to_owned());
+        div()
+            .id(id)
+            .debug_selector(move || format!("chat-item-tag-{number}"))
+            .role(gpui::Role::Button)
+            .aria_label(work::OPEN_ITEM.format(&[("n", &number.to_string()), ("title", title)]))
+            .tab_index(0)
+            .flex_none()
+            .h_5()
+            .px_1p5()
+            .rounded(ui::RADIUS_SM)
+            .border_1()
+            .border_color(ui::transparent())
+            .bg(p.foreground.opacity(0.07))
+            .hover(|d| d.bg(p.foreground.opacity(0.12)))
+            .focus_visible(|d| d.border_color(p.ring))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .text_size(ui::TEXT_XS)
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(p.muted_foreground)
+            .child(format!("#{number}"))
+            .tooltip(move |window, cx| ui::tooltip_view(tip_id.clone(), tip.clone(), window, cx))
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.open_workroom(pane, Workroom::Item(uid.clone()), cx);
+            }))
+    }
+
+    /// When the group of messages below began.
+    pub(super) fn render_time_divider(&self, at_ms: u64, cx: &gpui::App) -> AnyElement {
+        let p = ui::palette(cx);
+        div()
+            .debug_selector(|| "chat-time-divider".into())
+            .w_full()
+            .min_w_0()
+            .flex()
+            .justify_center()
+            .pt_2()
+            .pb_4()
+            .child(
+                div()
+                    .debug_selector(|| "chat-time-divider-label".into())
+                    .min_w_0()
+                    .truncate()
+                    .text_size(ui::TEXT_XS)
+                    .text_color(p.muted_foreground)
+                    .children(self.chat_clock(at_ms)),
+            )
+            .into_any_element()
+    }
+
+    /// `오전 9:24`, with the day once it is not today.
+    pub(super) fn chat_clock(&self, at_ms: u64) -> Option<String> {
+        let secs = |ms: u64| i64::try_from(ms / 1_000).ok();
+        krill_app_core::chat_message_time(secs(at_ms)?, secs(self.chat_now_epoch_ms())?)
+            .map(|(short, _)| short)
+    }
+}

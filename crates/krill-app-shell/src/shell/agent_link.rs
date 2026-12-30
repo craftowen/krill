@@ -271,7 +271,7 @@ fn link_destination<'a>(texts: impl Iterator<Item = &'a str>, label: &str) -> Op
 }
 
 /// 글 속 인라인 마크다운 링크 `[label](dest)`. `<dest>` 꺾쇠와 `"title"`은 벗긴다. 이미지 `![..]`도 포함한다.
-fn markdown_links(text: &str) -> Vec<(String, String)> {
+pub(super) fn markdown_links(text: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut rest = text;
     while let Some(mid) = rest.find("](") {

@@ -991,7 +991,7 @@ impl Shell {
             });
         let filter = view.and_then(|v| {
             let f = v.read(cx).home_filter()?;
-            let v = v.clone();
+            let v = v.downgrade();
             Some(
                 div()
                     .relative()
@@ -1004,42 +1004,10 @@ impl Shell {
                             .icon(Icon::new(gpui_kit_assets::IconName::ListFilter))
                             .tooltip(text::HM_FILTER_LABEL.get())
                             .accessibility_label(text::HM_FILTER_LABEL.get())
-                            .dropdown_menu(move |menu, _, _| {
-                                let v = v.clone();
-                                let count = f.needs_you.to_string();
-                                menu.item(
-                                    PopupMenuItem::element(move |_, cx| {
-                                        let p = ui::palette(cx);
-                                        div()
-                                            .w_full()
-                                            .flex()
-                                            .items_center()
-                                            .gap_3()
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .child(text::HM_FILTER_NEEDS_YOU.get()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(ui::TEXT_XS)
-                                                    .text_color(p.muted_foreground)
-                                                    .child(count.clone()),
-                                            )
-                                    })
-                                    .checked(f.needs_you_only)
-                                    .on_click(
-                                        move |_, _, cx| {
-                                            v.update(cx, |v, cx| {
-                                                v.set_needs_you_only(!f.needs_you_only, cx);
-                                            });
-                                        },
-                                    ),
-                                )
-                            }),
+                            .dropdown_menu(move |menu, _, _| f.menu(menu, &v)),
                     )
                     // Orca's dot on the icon while a filter is on.
-                    .when(f.needs_you_only, |d| {
+                    .when(f.active.is_some(), |d| {
                         d.child(
                             div()
                                 .absolute()

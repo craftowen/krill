@@ -1222,6 +1222,8 @@ fn b2_chat_list_sync_keeps_reader_anchor_across_straddling_fold_notes_and_turn_c
             actor: work_run::NoteActor::Bot,
             action: work_run::NoteAction::Added,
             item_uid: Some(format!("uid-{at_ms}")),
+            number: None,
+            card: false,
             title: title.to_owned(),
             status: krill_proto::bots::BotItemStatus::Planned,
             detail: String::new(),

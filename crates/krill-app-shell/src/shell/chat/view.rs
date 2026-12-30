@@ -751,8 +751,9 @@ impl Shell {
                 work_run::NoteAction::CreateOffer(offer) => {
                     self.render_create_offer(pane, session, offer, cx)
                 }
-                _ => Self::render_item_note(pane, row_ix, note, joins_activity_below, cx),
+                _ => self.render_item_note(pane, row_ix, note, joins_activity_below, cx),
             },
+            work_run::DisplayRow::TimeDivider { at_ms, .. } => self.render_time_divider(*at_ms, cx),
             work_run::DisplayRow::BotCard { abs_idx, card } => {
                 self.render_bot_chat_card(pane, session, *abs_idx, card, joins_activity_below, cx)
             }
@@ -1643,6 +1644,16 @@ impl Shell {
             },
             cx,
         );
+        let marks = self
+            .chat
+            .logs
+            .get(&key)
+            .and_then(|log| log.cached_feed.as_ref())
+            .and_then(|feed| feed.marks(abs_idx))
+            .cloned()
+            .unwrap_or_default();
+        let tags = self.render_item_tags(pane, &key, &abs_idx.to_string(), &marks.items, cx);
+        let artifact_cards = self.render_reply_artifacts(pane, &key, abs_idx, &marks.artifacts, cx);
         let time_badge = Self::chat_message_time(pane, abs_idx, &item.at, muted_fg);
         let latest_response = self
             .chat
@@ -1822,7 +1833,14 @@ impl Shell {
                         .child(ctext::REPLY_FAILED.get()),
                 )
             })
-            .child(body)
+            .map(|d| {
+                if item.text.trim().is_empty() {
+                    d.child(body)
+                } else {
+                    d.child(message_card(palette, tags, body))
+                }
+            })
+            .children(artifact_cards)
             .children(turn_diff_card)
             .children(show_footer.then(|| {
                 div()
@@ -3478,143 +3496,21 @@ impl Shell {
     /// at least `6rem` (`96px`) readable on narrow rows, and any comment/detail yielding first.
     #[inline(never)]
     fn render_item_note(
+        &mut self,
         pane: super::super::PaneId,
         row_ix: usize,
         note: &work_run::ItemNote,
         joins_activity_below: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        use krill_proto::bots::BotItemStatus;
-        use work_run::{NoteAction, NoteActor};
-        let palette = ui::palette(cx);
-        let status_name = |s: BotItemStatus| match s {
-            BotItemStatus::Planned => krill_app_core::i18n::catalog::bots::STATUS_PLANNED.get(),
-            BotItemStatus::Working => krill_app_core::i18n::catalog::bots::STATUS_WORKING.get(),
-            BotItemStatus::Waiting => krill_app_core::i18n::catalog::bots::STATUS_WAITING.get(),
-            BotItemStatus::NeedsYou => krill_app_core::i18n::catalog::bots::STATUS_NEEDS_YOU.get(),
-            BotItemStatus::Done => krill_app_core::i18n::catalog::bots::STATUS_DONE.get(),
-            BotItemStatus::Canceled => krill_app_core::i18n::catalog::bots::STATUS_CANCELED.get(),
+        let card = if note.card {
+            Some(self.render_work_card(pane, row_ix, note, cx))
+        } else {
+            self.render_linked_card(pane, row_ix, note, cx)
         };
-        let owner = note.actor == NoteActor::Owner;
-        let line = match (&note.action, owner) {
-            (NoteAction::Added, false) => ctext::NOTE_ADDED.get().to_owned(),
-            (NoteAction::Added, true) => ctext::NOTE_YOU_ADDED.get().to_owned(),
-            (NoteAction::Commented, false) => ctext::NOTE_COMMENTED.get().to_owned(),
-            (NoteAction::Commented, true) => ctext::NOTE_YOU_COMMENTED.get().to_owned(),
-            (NoteAction::Linked(link), _) => ctext::NOTE_LINKED.get().replace("{link}", link),
-            (NoteAction::Updated, false) => ctext::NOTE_UPDATED.get().to_owned(),
-            (NoteAction::Updated, true) => ctext::NOTE_YOU_CHANGED.get().to_owned(),
-            // Drawn by `render_memory_note` and `render_create_offer`.
-            (NoteAction::Memory(receipt), _) => receipt.summary(),
-            (NoteAction::CreateOffer(offer), _) => offer.name.clone(),
-            (NoteAction::Status(BotItemStatus::Working), false) => {
-                ctext::NOTE_STARTED.get().to_owned()
-            }
-            (NoteAction::Status(BotItemStatus::Done), false) => ctext::NOTE_MARKED.get().to_owned(),
-            (NoteAction::Status(BotItemStatus::Done), true) => {
-                ctext::NOTE_YOU_MARKED.get().to_owned()
-            }
-            (NoteAction::Status(BotItemStatus::Canceled), false) => {
-                ctext::NOTE_CANCELED.get().to_owned()
-            }
-            (NoteAction::Status(BotItemStatus::Canceled), true) => {
-                ctext::NOTE_YOU_CANCELED.get().to_owned()
-            }
-            (NoteAction::Status(BotItemStatus::NeedsYou), false) => {
-                ctext::NOTE_ASKED.get().to_owned()
-            }
-            (NoteAction::Status(status), false) => ctext::NOTE_MOVED
-                .get()
-                .replace("{status}", status_name(*status)),
-            (NoteAction::Status(status), true) => ctext::NOTE_YOU_MOVED
-                .get()
-                .replace("{status}", status_name(*status)),
-        };
-        let (lead, tail) = line.split_once("{item}").unwrap_or((line.as_str(), ""));
-        let (glyph, glyph_color): (&'static [u8], gpui::Hsla) = match note.status {
-            BotItemStatus::Planned => (ui::icons::CIRCLE_SVG, palette.muted_foreground),
-            BotItemStatus::Working => (ui::icons::CIRCLE_SVG, palette.warning),
-            BotItemStatus::Waiting => (ui::status::BOT_ITEM_WAITING_SVG, palette.muted_foreground),
-            BotItemStatus::NeedsYou => (ui::icons::TRIANGLE_ALERT_SVG, palette.warning),
-            BotItemStatus::Done => (ui::icons::CIRCLE_CHECK_SVG, palette.success),
-            BotItemStatus::Canceled => (ui::icons::CIRCLE_X_SVG, palette.muted_foreground),
-        };
-        let short_chip = note.title.chars().count() <= 10;
-        let item_uid = note.item_uid.clone();
-        let chip_label = ctext::NOTE_OPEN_ITEM.format(&[("title", note.title.as_str())]);
-        let chip = div()
-            .id(SharedString::from(format!(
-                "chat-item-note-chip-{}-{row_ix}",
-                pane.get()
-            )))
-            .debug_selector(|| "chat-item-note-chip".into())
-            .role(gpui::Role::Button)
-            .aria_label(chip_label)
-            .tab_index(0)
-            .when(short_chip, gpui::Styled::flex_none)
-            .when(!short_chip, |d| d.flex_shrink(1.).min_w(gpui::px(96.)))
-            .overflow_hidden()
-            .px_1p5()
-            .rounded(ui::RADIUS_SM)
-            .bg(palette.foreground.opacity(0.07))
-            .hover(|d| d.bg(palette.foreground.opacity(0.12)))
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .gap_1()
-            .text_size(ui::TEXT_XS)
-            .text_color(palette.foreground)
-            .child(
-                div().flex_none().flex().items_center().child(
-                    gpui_component::Icon::default()
-                        .data(glyph)
-                        .with_size(ui::ICON_XS)
-                        .text_color(glyph_color),
-                ),
-            )
-            .child(div().min_w_0().truncate().child(note.title.clone()))
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, _, cx| {
-                // Focus this pane first so its bot panel opens even in split view.
-                let host = this.layout.host(pane).clone();
-                this.change(false, cx, |l| l.focus(pane));
-                if this.panel_collapsed {
-                    this.toggle_panel(cx);
-                }
-                this.bot_ui.panel.tab = super::super::bot_panel::BotPanelTab::Home;
-                this.bot_ui.panel.settings = None;
-                // P0-2: Jump directly to the clicked `item_uid` inside the Bot Home panel.
-                if let Some(uid) = item_uid.clone()
-                    && let Some(view) = this.bot_panel_view_on(&host, cx)
-                {
-                    if let Some(bot_id) = this
-                        .chat_key(pane)
-                        .and_then(|k| this.chat_bot(&k).map(|b| b.id.clone()))
-                    {
-                        let want = (
-                            host.clone(),
-                            bot_id.clone(),
-                            krill_bots_ui::bots::DetailTab::Items,
-                        );
-                        if this.bot_ui.panel.shown.as_ref().map(|(h, id, _)| (h, id))
-                            != Some((&host, &bot_id))
-                        {
-                            view.update(cx, |v, cx| v.hydrate_cached_items(&bot_id, cx));
-                        }
-                        if this.bot_ui.panel.shown.as_ref() != Some(&want)
-                            && !view.read(cx).is_panel_switch_blocked(&bot_id, cx)
-                            && view.update(cx, |v, cx| {
-                                v.show_in_panel(&bot_id, krill_bots_ui::bots::DetailTab::Items, cx)
-                            })
-                        {
-                            this.bot_ui.panel.shown = Some(want);
-                        }
-                    }
-                    view.update(cx, |v, cx| v.open_home_item(uid, cx));
-                }
-                cx.notify();
-            }));
-        let muted = palette.muted_foreground;
+        let is_card = card.is_some();
+        let content = card.unwrap_or_else(|| Self::render_item_note_line(pane, row_ix, note, cx));
+        let muted = ui::palette(cx).muted_foreground;
         div()
             .id(SharedString::from(format!(
                 "chat-item-note-{}-{row_ix}",
@@ -3639,51 +3535,17 @@ impl Shell {
                     .gap_1p5()
                     .text_size(ui::TEXT_SM)
                     .text_color(muted)
-                    .child(
-                        div().flex_none().flex().items_center().child(
-                            gpui_component::Icon::default()
-                                .data(ui::icons::LIST_TODO_SVG)
-                                .with_size(ui::ICON_MD)
-                                .text_color(muted),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h(gpui::px(24.))
-                            .overflow_hidden()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .when(!lead.trim().is_empty(), |d| {
-                                d.child(div().flex_none().child(lead.trim().to_owned()))
-                            })
-                            .child(chip)
-                            .when(!tail.trim().is_empty(), |d| {
-                                let text = if note.detail.is_empty() {
-                                    tail.trim().to_owned()
-                                } else {
-                                    format!("{}:", tail.trim())
-                                };
-                                d.child(div().flex_none().child(text))
-                            })
-                            .when(!note.detail.is_empty(), |d| {
-                                let detail_text = if tail.trim().is_empty() {
-                                    format!(": {}", note.detail)
-                                } else {
-                                    note.detail.clone()
-                                };
-                                d.child(
-                                    div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .truncate()
-                                        .text_color(palette.foreground)
-                                        .child(detail_text),
-                                )
-                            }),
-                    )
+                    .when(!is_card, |d| {
+                        d.child(
+                            div().flex_none().flex().items_center().child(
+                                gpui_component::Icon::default()
+                                    .data(ui::icons::LIST_TODO_SVG)
+                                    .with_size(ui::ICON_MD)
+                                    .text_color(muted),
+                            ),
+                        )
+                    })
+                    .child(content)
                     .child({
                         let reply_label =
                             (!note.title.trim().is_empty()).then(|| note.title.clone());
@@ -3720,6 +3582,138 @@ impl Shell {
                         ))
                     }),
             )
+            .into_any_element()
+    }
+
+    /// What changed, in words around a chip that opens the item.
+    #[inline(never)]
+    fn render_item_note_line(
+        pane: super::super::PaneId,
+        row_ix: usize,
+        note: &work_run::ItemNote,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use super::bot_work::{status_glyph, status_name};
+        use krill_proto::bots::BotItemStatus;
+        use work_run::{NoteAction, NoteActor};
+        let palette = ui::palette(cx);
+        let owner = note.actor == NoteActor::Owner;
+        let line = match (&note.action, owner) {
+            (NoteAction::Added, false) => ctext::NOTE_ADDED.get().to_owned(),
+            (NoteAction::Added, true) => ctext::NOTE_YOU_ADDED.get().to_owned(),
+            (NoteAction::Commented, false) => ctext::NOTE_COMMENTED.get().to_owned(),
+            (NoteAction::Commented, true) => ctext::NOTE_YOU_COMMENTED.get().to_owned(),
+            (NoteAction::Linked(link), _) => ctext::NOTE_LINKED
+                .get()
+                .replace("{link}", super::feed_marks::target_of(link)),
+            (NoteAction::Updated, false) => ctext::NOTE_UPDATED.get().to_owned(),
+            (NoteAction::Updated, true) => ctext::NOTE_YOU_CHANGED.get().to_owned(),
+            // Drawn by `render_memory_note` and `render_create_offer`.
+            (NoteAction::Memory(receipt), _) => receipt.summary(),
+            (NoteAction::CreateOffer(offer), _) => offer.name.clone(),
+            (NoteAction::Status(BotItemStatus::Working), false) => {
+                ctext::NOTE_STARTED.get().to_owned()
+            }
+            (NoteAction::Status(BotItemStatus::Done), false) => ctext::NOTE_MARKED.get().to_owned(),
+            (NoteAction::Status(BotItemStatus::Done), true) => {
+                ctext::NOTE_YOU_MARKED.get().to_owned()
+            }
+            (NoteAction::Status(BotItemStatus::Canceled), false) => {
+                ctext::NOTE_CANCELED.get().to_owned()
+            }
+            (NoteAction::Status(BotItemStatus::Canceled), true) => {
+                ctext::NOTE_YOU_CANCELED.get().to_owned()
+            }
+            (NoteAction::Status(BotItemStatus::NeedsYou), false) => {
+                ctext::NOTE_ASKED.get().to_owned()
+            }
+            (NoteAction::Status(status), false) => ctext::NOTE_MOVED
+                .get()
+                .replace("{status}", status_name(*status)),
+            (NoteAction::Status(status), true) => ctext::NOTE_YOU_MOVED
+                .get()
+                .replace("{status}", status_name(*status)),
+        };
+        let (lead, tail) = line.split_once("{item}").unwrap_or((line.as_str(), ""));
+        let muted = palette.muted_foreground;
+        let short_chip = note.title.chars().count() <= 10;
+        let item_uid = note.item_uid.clone();
+        let chip_label = ctext::NOTE_OPEN_ITEM.format(&[("title", note.title.as_str())]);
+        let chip = div()
+            .id(SharedString::from(format!(
+                "chat-item-note-chip-{}-{row_ix}",
+                pane.get()
+            )))
+            .debug_selector(|| "chat-item-note-chip".into())
+            .role(gpui::Role::Button)
+            .aria_label(chip_label)
+            .tab_index(0)
+            .when(short_chip, gpui::Styled::flex_none)
+            .when(!short_chip, |d| d.flex_shrink(1.).min_w(gpui::px(96.)))
+            .overflow_hidden()
+            .px_1p5()
+            .rounded(ui::RADIUS_SM)
+            .bg(palette.foreground.opacity(0.07))
+            .hover(|d| d.bg(palette.foreground.opacity(0.12)))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_size(ui::TEXT_XS)
+            .text_color(palette.foreground)
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .child(status_glyph(note.status, palette)),
+            )
+            .children(
+                note.number
+                    .map(|n| div().flex_none().text_color(muted).child(format!("#{n}"))),
+            )
+            .child(div().min_w_0().truncate().child(note.title.clone()))
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(uid) = item_uid.clone() {
+                    this.open_workroom(pane, super::bot_work::Workroom::Item(uid), cx);
+                }
+            }));
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h(gpui::px(24.))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .gap_1()
+            .when(!lead.trim().is_empty(), |d| {
+                d.child(div().flex_none().child(lead.trim().to_owned()))
+            })
+            .child(chip)
+            .when(!tail.trim().is_empty(), |d| {
+                let text = if note.detail.is_empty() {
+                    tail.trim().to_owned()
+                } else {
+                    format!("{}:", tail.trim())
+                };
+                d.child(div().flex_none().child(text))
+            })
+            .when(!note.detail.is_empty(), |d| {
+                let detail_text = if tail.trim().is_empty() {
+                    format!(": {}", note.detail)
+                } else {
+                    note.detail.clone()
+                };
+                d.child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_color(palette.foreground)
+                        .child(detail_text),
+                )
+            })
             .into_any_element()
     }
 
@@ -6129,8 +6123,16 @@ impl Shell {
         let pre_activity_cards: Arc<[super::PendingChatPrompt]> = Arc::from(pre_activity);
         let post_activity_cards: Arc<[super::PendingChatPrompt]> = Arc::from(post_activity);
         let pending_len = pre_activity_cards.len() + post_activity_cards.len();
-        let feed_is_empty =
-            display_feed.is_empty() && pending_len == 0 && streaming_preview.is_none();
+        // A prompt sent after a pause has the time above it at once, as the transcript will.
+        let prompt_time = pre_activity_cards
+            .first()
+            .map(|prompt| prompt.submitted_at_ms)
+            .filter(|at_ms| display_feed.pauses_before(*at_ms));
+        let decision = self.chat_decision(&key);
+        let feed_is_empty = display_feed.is_empty()
+            && pending_len == 0
+            && streaming_preview.is_none()
+            && decision.is_none();
         let show_minimap = !feed_is_empty && display_feed.user_turns().len() >= 4;
         // P0-3: Top header bar sits ABOVE `feed`, so `feed` needs no overlaid `pt(48.)`.
         // A-01: Reserve right padding for `chat-turn-minimap` when visible so it never overlaps
@@ -6171,11 +6173,13 @@ impl Shell {
             );
         let tail_len = pending_len
             + usize::from(live_header_in_tail)
-            + usize::from(streaming_preview.is_some());
+            + usize::from(streaming_preview.is_some())
+            + usize::from(decision.is_some());
         let tail_rev = {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             pre_activity_cards.len().hash(&mut hasher);
+            prompt_time.hash(&mut hasher);
             for item in pending_slice {
                 item.id.hash(&mut hasher);
                 item.status.hash(&mut hasher);
@@ -6197,6 +6201,9 @@ impl Shell {
                 stream.reasoning.hash(&mut hasher);
                 stream.reasoning_translated.hash(&mut hasher);
                 stream.text.hash(&mut hasher);
+            }
+            if let Some((asked, more)) = &decision {
+                (asked, more, self.decision_draft(&key, asked)).hash(&mut hasher);
             }
             hasher.finish()
         };
@@ -6566,14 +6573,17 @@ impl Shell {
                         let tail_ix = row_ix - rows.len();
                         if let Some(pending_item) = pre_rows.get(tail_ix) {
                             let key_for_row = pending_key.clone();
+                            let begins_at = prompt_time.filter(|_| tail_ix == 0);
                             return owner
                                 .update(cx, |this, cx| {
-                                    this.render_pending_chat_card(
+                                    let time = begins_at.map(|at| this.render_time_divider(at, cx));
+                                    let card = this.render_pending_chat_card(
                                         key_for_row,
                                         pane,
                                         pending_item,
                                         cx,
-                                    )
+                                    );
+                                    div().w_full().children(time).child(card).into_any_element()
                                 })
                                 .unwrap_or_else(|_| div().into_any_element());
                         }
@@ -6617,6 +6627,16 @@ impl Shell {
                                         pending_item,
                                         cx,
                                     )
+                                })
+                                .unwrap_or_else(|_| div().into_any_element());
+                        }
+                        // What waits on the owner comes last, right above where they type.
+                        if post_ix == post_rows.len()
+                            && let Some((asked, more)) = &decision
+                        {
+                            return owner
+                                .update(cx, |this, cx| {
+                                    this.render_decision_card(pane, &pending_key, asked, *more, cx)
                                 })
                                 .unwrap_or_else(|_| div().into_any_element());
                         }
@@ -6999,6 +7019,9 @@ impl Shell {
             }
         };
 
+        let mission_strip = self.render_mission_strip(pane, &key, cx);
+        // Below the header, and below the strip while there is one.
+        let find_top = gpui::px(if mission_strip.is_some() { 76. } else { 48. });
         let find_bar = self.chat.finds.get(&key).map(|find| {
             let find_key = key.clone();
             let count_text = if find.query.trim().is_empty() {
@@ -7021,7 +7044,7 @@ impl Shell {
                 .key_context(krill_app_core::search::CONTEXT)
                 .occlude()
                 .absolute()
-                .top_12()
+                .top(find_top)
                 .right_3()
                 .w(gpui::px(320.))
                 .max_w(gpui::relative(0.9))
@@ -7402,6 +7425,7 @@ impl Shell {
                             .children(header_panel_toggle),
                     ),
             )
+            .children(mission_strip)
             .child(feed)
             .children(find_bar)
             .children(self.render_chat_prompt_notices(pane, &key, cx))
@@ -7628,36 +7652,45 @@ impl Shell {
             let (abs_idx, epoch) = self.chat.logs.get(key).map_or((0, 0), |log| {
                 (log.base_index.saturating_add(log.items.len()), log.epoch)
             });
-            inner = inner.child(
-                self.append_chat_segments(
-                    div()
-                        .id(SharedString::from(format!(
-                            "chat-streaming-text-{}",
-                            pane.get()
-                        )))
-                        .debug_selector(|| "chat-streaming-text".into())
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap_3(),
-                    text_trimmed,
-                    &SegmentStyle {
-                        pane,
-                        session: key.1,
-                        key,
-                        abs_idx,
-                        markdown: true,
-                        stream_fade: true,
-                        full_width: true,
-                        text_size: ui::TEXT_MD,
-                        text_color: palette.foreground,
-                        epoch,
-                        palette,
-                    },
-                    cx,
-                ),
+            let items = self
+                .chat
+                .logs
+                .get(key)
+                .and_then(|log| {
+                    let about = log.cached_feed.as_ref()?.about();
+                    Some(about.of_reply(text_trimmed, log.item_names.as_ref()?))
+                })
+                .unwrap_or_default();
+            let tags = self.render_item_tags(pane, key, &abs_idx.to_string(), &items, cx);
+            let body = self.append_chat_segments(
+                div()
+                    .id(SharedString::from(format!(
+                        "chat-streaming-text-{}",
+                        pane.get()
+                    )))
+                    .debug_selector(|| "chat-streaming-text".into())
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_3(),
+                text_trimmed,
+                &SegmentStyle {
+                    pane,
+                    session: key.1,
+                    key,
+                    abs_idx,
+                    markdown: true,
+                    stream_fade: true,
+                    full_width: true,
+                    text_size: ui::TEXT_MD,
+                    text_color: palette.foreground,
+                    epoch,
+                    palette,
+                },
+                cx,
             );
+            inner = inner.child(message_card(palette, tags, body));
         }
         div()
             .id(SharedString::from(format!(
@@ -10189,6 +10222,30 @@ fn structured_prompt_options(pid: u32, rows: bool) -> gpui::Stateful<gpui::Div> 
                 d.flex_wrap()
             }
         })
+}
+
+/// The surface one reply stands on, apart from the canvas and its neighbours. It is the same
+/// while the reply streams and once it has settled, so nothing moves when the turn ends.
+fn message_card(
+    palette: &ui::Palette,
+    tags: Option<AnyElement>,
+    body: impl gpui::IntoElement,
+) -> gpui::Div {
+    div()
+        .debug_selector(|| "chat-message-card".into())
+        .w_full()
+        .min_w_0()
+        .rounded(ui::RADIUS_LG)
+        .border_1()
+        .border_color(palette.chat_composer_border())
+        .bg(palette.chat_composer_surface())
+        .px_4()
+        .py_3()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .children(tags)
+        .child(body)
 }
 
 fn structured_prompt_option(
