@@ -304,6 +304,7 @@ impl Shell {
             .tab_index(0)
             .focus_visible(|d| d.border_color(p.ring))
             .aria_label(group.name.clone())
+            .flex_shrink_0()
             .ml_1()
             .pl(px(5.))
             .pr_1p5()

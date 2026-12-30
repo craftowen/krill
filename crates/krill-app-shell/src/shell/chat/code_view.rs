@@ -244,6 +244,30 @@ const MAX_HIGHLIGHT_CACHE_ENTRIES: usize = 256;
 const MAX_HIGHLIGHT_CACHE_CODE_BYTES: usize = 64 * 1024;
 const MAX_SYNTAX_LINE_BYTES: usize = krill_app_core::editor::syntax::MAX_SYNTAX_LINE_BYTES;
 const TREESITTER_PARSE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2);
+/// 파싱 시간을 넘긴 블록을 다시 시도하기까지 건너뛰는 조회(렌더) 수의 상한. 1부터 두 배씩 늘어난다.
+const MAX_HIGHLIGHT_RETRY_LOOKUPS: u32 = 256;
+
+#[cfg(not(test))]
+const fn parse_timeout() -> std::time::Duration {
+    TREESITTER_PARSE_TIMEOUT
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PARSE_TIMEOUT: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(TREESITTER_PARSE_TIMEOUT) };
+}
+
+#[cfg(test)]
+fn parse_timeout() -> std::time::Duration {
+    TEST_PARSE_TIMEOUT.get()
+}
+
+/// 현재 스레드의 파싱 제한을 바꾼다. `Duration::MAX`면 부하와 무관하게 끝까지 파싱하고, 0이면 항상 시간 초과다.
+#[cfg(test)]
+pub(super) fn set_parse_timeout_for_test(timeout: std::time::Duration) {
+    TEST_PARSE_TIMEOUT.set(timeout);
+}
 
 type HighlightRuns = Arc<[(Range<usize>, HighlightStyle)]>;
 
@@ -258,12 +282,68 @@ struct HighlightCacheKey {
 struct HighlightCacheEntry {
     code: String,
     runs: HighlightRuns,
+    /// 시간 초과로 `runs`가 비어 있을 때만 있다. 정상 결과(빈 결과 포함)는 `None`이라 다시 계산하지 않는다.
+    retry: Option<HighlightRetry>,
+}
+
+struct HighlightRetry {
+    /// 다시 시도하기 전에 더 건너뛸 조회 수.
+    skip: u32,
+    backoff: u32,
 }
 
 #[derive(Default)]
 struct HighlightCache {
     map: HashMap<HighlightCacheKey, HighlightCacheEntry>,
     order: VecDeque<HighlightCacheKey>,
+}
+
+impl HighlightCache {
+    /// `compute`의 `None`은 시간 초과다. 확정 결과로 남기지 않되, 매 프레임 다시 파싱하지 않게 조회 수 기준으로
+    /// 간격을 늘려 가며 재시도한다.
+    fn get_or_compute(
+        &mut self,
+        key: HighlightCacheKey,
+        code: &str,
+        compute: impl FnOnce() -> Option<Vec<(Range<usize>, HighlightStyle)>>,
+    ) -> HighlightRuns {
+        let mut backoff = 1;
+        if let Some(entry) = self.map.get_mut(&key).filter(|entry| entry.code == code) {
+            match &mut entry.retry {
+                None => return Arc::clone(&entry.runs),
+                Some(retry) if retry.skip > 0 => {
+                    retry.skip -= 1;
+                    return Arc::clone(&entry.runs);
+                }
+                Some(retry) => backoff = (retry.backoff * 2).min(MAX_HIGHLIGHT_RETRY_LOOKUPS),
+            }
+        }
+
+        let computed = compute();
+        let retry = computed.is_none().then_some(HighlightRetry {
+            skip: backoff,
+            backoff,
+        });
+        let runs: HighlightRuns = Arc::from(computed.unwrap_or_default());
+        if !self.map.contains_key(&key) {
+            while self.map.len() >= MAX_HIGHLIGHT_CACHE_ENTRIES {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.map.remove(&oldest);
+            }
+            self.order.push_back(key.clone());
+        }
+        self.map.insert(
+            key,
+            HighlightCacheEntry {
+                code: code.to_owned(),
+                runs: Arc::clone(&runs),
+                retry,
+            },
+        );
+        runs
+    }
 }
 
 fn highlight_theme_signature(theme: &HighlightTheme) -> u64 {
@@ -322,37 +402,11 @@ pub(super) fn highlight_code_runs_cached(
         static RUNS_CACHE: RefCell<HighlightCache> = RefCell::new(HighlightCache::default());
     }
 
-    if let Some(hit) = RUNS_CACHE.with(|cell| {
-        cell.borrow()
-            .map
-            .get(&cache_key)
-            .filter(|entry| entry.code == code)
-            .map(|entry| Arc::clone(&entry.runs))
-    }) {
-        return hit;
-    }
-
-    let runs: HighlightRuns = Arc::from(compute_highlight_runs(&key_lang, code, highlight_theme));
     RUNS_CACHE.with(|cell| {
-        let mut cache = cell.borrow_mut();
-        if !cache.map.contains_key(&cache_key) {
-            while cache.map.len() >= MAX_HIGHLIGHT_CACHE_ENTRIES {
-                let Some(oldest) = cache.order.pop_front() else {
-                    break;
-                };
-                cache.map.remove(&oldest);
-            }
-            cache.order.push_back(cache_key.clone());
-        }
-        cache.map.insert(
-            cache_key,
-            HighlightCacheEntry {
-                code: code.to_owned(),
-                runs: Arc::clone(&runs),
-            },
-        );
-    });
-    runs
+        cell.borrow_mut().get_or_compute(cache_key, code, || {
+            compute_highlight_runs(&key_lang, code, highlight_theme)
+        })
+    })
 }
 
 #[cfg(test)]
@@ -361,16 +415,18 @@ pub(super) fn highlight_code_runs(
     code: &str,
     highlight_theme: &HighlightTheme,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
+    set_parse_timeout_for_test(std::time::Duration::MAX);
     highlight_code_runs_cached(language_tag, code, highlight_theme).to_vec()
 }
 
+/// 파싱 시간을 넘기면 `None`. 강조할 것이 없는 정상 결과는 `Some(vec![])`다.
 fn compute_highlight_runs(
     key: &str,
     code: &str,
     highlight_theme: &HighlightTheme,
-) -> Vec<(Range<usize>, HighlightStyle)> {
+) -> Option<Vec<(Range<usize>, HighlightStyle)>> {
     let raw = if matches!(key, "rust" | "json") {
-        highlight_with_treesitter(key, code, highlight_theme)
+        highlight_with_treesitter(key, code, highlight_theme)?
     } else {
         krill_app_core::editor::syntax::tokenize_for(key, code)
             .into_iter()
@@ -378,14 +434,14 @@ fn compute_highlight_runs(
             .collect()
     };
 
-    sanitize_highlight_runs(code, raw)
+    Some(sanitize_highlight_runs(code, raw))
 }
 
 fn highlight_with_treesitter(
     lang: &str,
     code: &str,
     highlight_theme: &HighlightTheme,
-) -> Vec<(Range<usize>, HighlightStyle)> {
+) -> Option<Vec<(Range<usize>, HighlightStyle)>> {
     thread_local! {
         static HIGHLIGHTERS: RefCell<HashMap<String, SyntaxHighlighter>> =
             RefCell::new(HashMap::new());
@@ -396,14 +452,17 @@ fn highlight_with_treesitter(
             .entry(lang.to_owned())
             .or_insert_with(|| SyntaxHighlighter::new(lang));
         let rope = Rope::from_str(code);
-        if !highlighter.update(None, &rope, Some(TREESITTER_PARSE_TIMEOUT)) {
-            return Vec::new();
+        if !highlighter.update(None, &rope, Some(parse_timeout())) {
+            // update는 시간 초과여도 text를 새 글로 바꿔 두어 같은 글의 재시도를 이미 파싱한 것으로 본다. 비워서 막는다.
+            highlighter.update(None, &Rope::new(), None);
+            return None;
         }
-        highlighter
+        let runs = highlighter
             .styles(&(0..code.len()), highlight_theme)
             .into_iter()
             .filter(|(_, style)| *style != HighlightStyle::default())
-            .collect()
+            .collect();
+        Some(runs)
     })
 }
 
@@ -487,6 +546,95 @@ mod tests {
         for (r, _) in &py_runs {
             assert!(r.start < r.end && r.end <= "def f():\n    return '한글'\n".len());
         }
+    }
+
+    /// 시간 초과 뒤 같은 블록은 다음 조회들에서 색을 되찾고, 다른 블록도 중단된 파싱을 이어받지 않는다.
+    /// 60KB 코드는 0.5ms 안에 파싱되지 않으므로 파싱 도중에 끊기며, 부하는 시간 초과 쪽으로만 작용한다.
+    #[test]
+    fn timed_out_highlight_recovers_without_polluting_other_blocks() {
+        let theme = HighlightTheme::default_dark();
+        let slow = "fn slow() { let x = \"a\"; }\n".repeat(2_200);
+        assert!(slow.len() < MAX_HIGHLIGHT_CACHE_CODE_BYTES);
+        let other = "struct Other { n: u32 }\n// done\n".repeat(50);
+        // 하이라이터가 thread-local이라 새 스레드의 결과는 시간 초과를 겪지 않은 기준값이다.
+        let fresh = |code: &str| {
+            let (code, theme) = (code.to_owned(), theme.clone());
+            std::thread::spawn(move || highlight_code_runs("rust", &code, &theme))
+                .join()
+                .unwrap()
+        };
+
+        for (i, timeout_us) in [0, 500].into_iter().enumerate() {
+            let slow = format!("// {i}\n{slow}");
+            let other = format!("// {i}\n{other}");
+            set_parse_timeout_for_test(std::time::Duration::from_micros(timeout_us));
+            assert!(highlight_code_runs_cached("rust", &slow, &theme).is_empty());
+
+            set_parse_timeout_for_test(std::time::Duration::MAX);
+            let got = highlight_code_runs_cached("rust", &other, &theme).to_vec();
+            assert!(
+                got == fresh(&other),
+                "other block polluted ({timeout_us}us)"
+            );
+            // 첫 시간 초과 뒤에는 한 번만 건너뛰고 다시 파싱한다.
+            assert!(highlight_code_runs_cached("rust", &slow, &theme).is_empty());
+            let got = highlight_code_runs_cached("rust", &slow, &theme).to_vec();
+            assert!(!got.is_empty());
+            assert!(
+                got == fresh(&slow),
+                "recovered runs differ ({timeout_us}us)"
+            );
+
+            // 다른 블록을 거치지 않고 바로 같은 블록을 다시 파싱해도 같다.
+            let again = format!("{slow}// again\n");
+            set_parse_timeout_for_test(std::time::Duration::from_micros(timeout_us));
+            assert!(highlight_code_runs_cached("rust", &again, &theme).is_empty());
+            set_parse_timeout_for_test(std::time::Duration::MAX);
+            assert!(highlight_code_runs_cached("rust", &again, &theme).is_empty());
+            let got = highlight_code_runs_cached("rust", &again, &theme).to_vec();
+            assert!(
+                got == fresh(&again),
+                "same block retry differs ({timeout_us}us)"
+            );
+        }
+    }
+
+    #[test]
+    fn highlight_cache_limits_timeout_retries_and_keeps_empty_results() {
+        let key = |lang: &str| HighlightCacheKey {
+            lang: lang.to_owned(),
+            theme_sig: 0,
+            code_hash: 0,
+            code_len: 1,
+        };
+        let mut cache = HighlightCache::default();
+
+        // 항상 시간을 넘기는 블록: 1만 프레임에서 간격이 1, 2, 4 .. 256으로 늘어 재파싱은 50번 미만이다.
+        let mut attempts = 0;
+        for _ in 0..10_000 {
+            let runs = cache.get_or_compute(key("slow"), "x", || {
+                attempts += 1;
+                None
+            });
+            assert!(runs.is_empty());
+        }
+        assert!((9..50).contains(&attempts), "attempts={attempts}");
+
+        // 그 뒤에도 영구 실패가 아니라 상한 간격 안에 회복하고, 회복한 결과는 다시 계산하지 않는다.
+        let style = HighlightStyle::default();
+        let recovered = (0..=MAX_HIGHLIGHT_RETRY_LOOKUPS).any(|_| {
+            !cache
+                .get_or_compute(key("slow"), "x", || Some(vec![(0..1, style)]))
+                .is_empty()
+        });
+        assert!(recovered);
+        let runs = cache.get_or_compute(key("slow"), "x", || unreachable!("cached"));
+        assert_eq!(runs.len(), 1);
+
+        // 정상적인 빈 결과는 한 번만 계산한다.
+        cache.get_or_compute(key("plain"), "x", || Some(Vec::new()));
+        let runs = cache.get_or_compute(key("plain"), "x", || unreachable!("cached"));
+        assert!(runs.is_empty());
     }
 
     #[test]

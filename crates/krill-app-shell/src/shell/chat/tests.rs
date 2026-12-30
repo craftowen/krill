@@ -2722,6 +2722,8 @@ pub fn lookup_or_insert<V>(
     ]
   }
 }"#;
+    // 부하로 2ms 파싱 제한을 넘기면 강조 결과가 비므로, 캐시 동작만 보도록 이 테스트에서는 제한을 끈다.
+    code_view::set_parse_timeout_for_test(std::time::Duration::MAX);
     // Warmup 1st frame (Tree-sitter grammar compilation + first parse), then measure steady-state 200 frames.
     let _ = code_view::highlight_code_runs_cached("rust", rust_code, &theme);
     let _ = code_view::highlight_code_runs_cached("json", json_code, &theme);

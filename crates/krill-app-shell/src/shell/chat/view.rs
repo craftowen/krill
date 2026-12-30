@@ -2045,6 +2045,11 @@ impl Shell {
                 {
                     return Self::render_bot_created_row(pane, abs_idx, &bot_name, bot_id, cx);
                 }
+                if let Some(orch) = super::bot_rows::parse_orchestration_mail_row(&item.text) {
+                    return self.render_orchestration_mail_row(
+                        pane, session, abs_idx, &orch, &item.at, cx,
+                    );
+                }
                 // A turn one of the bot's schedules started reads as Orca's automation run row.
                 if let Some(name) = self.chat_bot(&key).and_then(|bot| {
                     super::bot_rows::scheduled_run(&item.text, &bot.schedules).map(str::to_owned)
@@ -5886,6 +5891,7 @@ impl Shell {
             let last_user_pos = log.items.iter().rposition(|item| {
                 item.kind == ChatItemKind::User
                     && work_run::parse_inbound_notice(&item.text).is_none()
+                    && !super::bot_rows::is_orchestration_mail_prompt(&item.text)
                     && !work_run::is_context_cleared_marker(&item.text)
             });
             let settled = last_user_pos.is_some_and(|pos| {
@@ -8803,6 +8809,180 @@ impl Shell {
                         d.child(div().flex_1().min_w_0().truncate().child(detail))
                     })
                     .children(time),
+            )
+            .into_any_element()
+    }
+
+    /// Quiet, single-line collapsible system row for `[Krill orchestration]` worker wake prompts.
+    /// Collapsed by default with localized summary only (no machine tokens, no owner bubble, no reply).
+    fn render_orchestration_mail_row(
+        &mut self,
+        pane: super::super::PaneId,
+        session: SessionId,
+        abs_idx: usize,
+        row: &super::bot_rows::OrchestrationMailRow,
+        at: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = ui::palette(cx);
+        let muted = palette.muted_foreground;
+        let key = (self.layout.host(pane).clone(), session);
+        let open = self
+            .chat
+            .logs
+            .get(&key)
+            .is_some_and(|log| log.is_notice_expanded(abs_idx));
+        let summary = super::bot_rows::format_orchestration_mail_summary(row);
+        let time = Self::chat_message_time(pane, abs_idx, at, muted);
+        let is_copied = self
+            .chat
+            .copied_item
+            .as_ref()
+            .is_some_and(|(copied_key, idx, at)| {
+                *copied_key == key && *idx == abs_idx && at.elapsed() < Duration::from_secs(2)
+            });
+        let raw_for_copy = row.raw.clone();
+        let copy_key = key.clone();
+        let epoch = self.chat.logs.get(&key).map_or(0, |log| log.epoch);
+
+        let header = div()
+            .id(SharedString::from(format!(
+                "chat-orch-mail-toggle-{}-{abs_idx}",
+                pane.get()
+            )))
+            .debug_selector(|| "chat-orch-mail-toggle".into())
+            .role(gpui::Role::Button)
+            .aria_label(summary.clone())
+            .aria_expanded(open)
+            .tab_index(0)
+            .cursor_pointer()
+            .w_full()
+            .min_w_0()
+            .min_h(gpui::px(24.))
+            .overflow_hidden()
+            .rounded(ui::RADIUS_XS)
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .text_size(ui::TEXT_SM)
+            .text_color(muted)
+            .hover(|s| s.text_color(palette.foreground))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(log) = this
+                    .chat
+                    .logs
+                    .get_mut(&(this.layout.host(pane).clone(), session))
+                {
+                    log.toggle_notice(abs_idx);
+                }
+                cx.notify();
+            }))
+            .child(
+                div().flex_none().flex().items_center().child(
+                    gpui_component::Icon::default()
+                        .data(ui::icons::ACTIVITY_SVG)
+                        .with_size(ui::ICON_MD)
+                        .text_color(muted),
+                ),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "chat-orch-mail-summary".into())
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(summary),
+            )
+            .children(time)
+            .child(
+                div()
+                    .debug_selector(|| "chat-orch-mail-chevron".into())
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .child(
+                        gpui_component::Icon::new(if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .with_size(ui::ICON_SM)
+                        .text_color(muted),
+                    ),
+            );
+
+        let details = open.then(|| {
+            div()
+                .debug_selector(|| "chat-orch-mail-details".into())
+                .ml_5()
+                .mt_1()
+                .rounded(ui::RADIUS_MD)
+                .bg(palette.muted.opacity(0.6))
+                .px_3()
+                .py_2()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_size(ui::TEXT_SM)
+                        .text_color(palette.foreground)
+                        .child(gpui_component::SelectableText::new(
+                            SharedString::from(format!(
+                                "chat-orch-mail-body-{}-{}-{epoch}-{abs_idx}",
+                                pane.get(),
+                                session.0,
+                            )),
+                            row.raw.clone(),
+                        )),
+                )
+                .child(
+                    div().flex().justify_end().child(
+                        Button::new(SharedString::from(format!(
+                            "chat-orch-mail-copy-{}-{abs_idx}",
+                            pane.get()
+                        )))
+                        .ghost()
+                        .xsmall()
+                        .label(if is_copied {
+                            ctext::COPIED.get()
+                        } else {
+                            ctext::COPY.get()
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                raw_for_copy.clone(),
+                            ));
+                            this.mark_chat_item_copied(copy_key.clone(), abs_idx, cx);
+                            cx.notify();
+                        })),
+                    ),
+                )
+        });
+
+        div()
+            .id(SharedString::from(format!(
+                "chat-orch-mail-{}-{abs_idx}",
+                pane.get()
+            )))
+            .debug_selector(|| "chat-orch-mail".into())
+            .w_full()
+            .min_w_0()
+            .pb(gpui::px(6.))
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
+                    .flex()
+                    .flex_col()
+                    .child(header)
+                    .children(details),
             )
             .into_any_element()
     }

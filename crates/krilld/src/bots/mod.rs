@@ -20,6 +20,9 @@ pub mod memory_tidy;
 pub mod recent_chats;
 pub mod rollover;
 pub mod runtime;
+#[cfg(test)]
+#[cfg(unix)]
+mod schedule_tests;
 pub mod secrets;
 pub mod store;
 pub mod structured;
@@ -294,6 +297,7 @@ impl BotsManager {
             let (_rehydrated, _cuts) = self
                 .runtime
                 .rehydrate_from_disk_with_cuts(&self.store, registry);
+            self.adopt_schedule_sessions(registry);
         });
     }
 
@@ -2359,6 +2363,7 @@ impl BotsManager {
                         .filter(|s| !s.is_empty())
                         .unwrap_or("turn failed")
                         .to_owned();
+                    self.record_active_cron_error(session_id, &err_msg);
                     self.journal
                         .update_session_lifecycle(
                             session_id,
@@ -2483,6 +2488,9 @@ impl BotsManager {
                         session_id,
                         exit_code,
                     );
+                    if let Some(ref err_text) = err {
+                        self.record_active_cron_error(session_id, err_text);
+                    }
                     if !matches!(
                         fence.map(|(_, lc)| lc),
                         Some(BotSessionLifecycle::Closed | BotSessionLifecycle::PtyTakeover)
@@ -4734,22 +4742,25 @@ impl BotsManager {
             return Ok(());
         }
         self.runtime.reset_mail_hops_for_bot(bot_id);
+        let structured_ok = structured::supports_structured_provider(&bot.agent_id)
+            && self.structured_spawn_permitted(registry, &bot.agent_id);
         let key = (bot_id.clone(), sched.id.clone());
-        let target = {
-            let mut active = lock(&self.active_cron_sessions);
-            match active.get(&key).copied() {
-                Some(sid) if registry.is_bot_session_live(sid) => Some(sid),
-                Some(_) => {
-                    active.remove(&key);
-                    None
-                }
-                None => None,
-            }
-        };
+        let bound = lock(&self.active_cron_sessions).get(&key).copied();
+        // An idle PTY left by an older daemon stays open but gets no more scheduled turns, unless
+        // the owner moved that conversation to a terminal themselves.
+        let target = bound.filter(|&sid| {
+            self.schedule_session_usable(registry, sid)
+                && !(structured_ok
+                    && registry.is_bot_session_live(sid)
+                    && !self.is_pty_takeover(sid))
+        });
+        if target.is_none() && bound.is_some() {
+            lock(&self.active_cron_sessions).remove(&key);
+        }
         // L-01: Check holder liveness BEFORE claiming `cron_claimed_minute` when a fresh spawn is
         // needed, so a transient `NoHolder` / orphaned daemon does not burn the schedule slot.
         if let Some(m) = minute {
-            if target.is_none() && !registry.is_holder_connected() {
+            if target.is_none() && !structured_ok && !registry.is_holder_connected() {
                 let err = runtime::BotStartError::Refused(
                     krill_proto::bots::BotSessionRefusal::spawn_failed(
                         &bot.agent_id,
@@ -4780,11 +4791,26 @@ impl BotsManager {
                 return Ok(());
             }
         }
+        // Cleared before delivery: a structured turn can fail before the call below returns.
+        self.scheduler_state
+            .clear_schedule_error(bot_id, &sched.id)
+            .ok();
         if let Some(sid) = target {
-            match self
-                .runtime
-                .deliver_turn(registry, &self.store, sid, bot_id, &sched.prompt)
-            {
+            let delivered = if registry.is_bot_session_live(sid) {
+                self.runtime
+                    .deliver_turn(registry, &self.store, sid, bot_id, &sched.prompt)
+                    .map_err(runtime::BotStartError::Other)
+            } else {
+                self.deliver_prompt_structured(registry, &bot, sid, &sched.prompt, false, None, 0)
+                    .map(|_pid| ())
+                    .inspect_err(|_| {
+                        // The prompt may have been read before the send failed: stop the child so
+                        // the next firing never runs beside it.
+                        self.structured
+                            .stop_session(sid, structured::DEFAULT_SHUTDOWN_TIMEOUT);
+                    })
+            };
+            match delivered {
                 Ok(()) => {
                     self.store
                         .mark_schedule_fired(
@@ -4794,24 +4820,20 @@ impl BotsManager {
                             now_ms(),
                         )
                         .ok();
-                    self.scheduler_state
-                        .clear_schedule_error(bot_id, &sched.id)
-                        .ok();
                     return Ok(());
                 }
                 Err(err) => {
-                    if registry.is_bot_session_live(sid) {
-                        let start_err = runtime::BotStartError::Other(err);
+                    if self.schedule_session_usable(registry, sid) {
                         self.scheduler_state
                             .record_schedule_error(
                                 bot_id,
                                 &sched.id,
-                                start_err.message(),
-                                None,
+                                err.message(),
+                                err.refusal().cloned(),
                                 now_ms(),
                             )
                             .ok();
-                        return Err(start_err);
+                        return Err(err);
                     }
                     let mut active = lock(&self.active_cron_sessions);
                     if active.get(&key).copied() == Some(sid) {
@@ -4820,20 +4842,28 @@ impl BotsManager {
                 }
             }
         }
-        match self.runtime.start_bot_session_with_kind(
-            registry,
-            &self.store,
-            &self.secrets,
-            &self.tool_relay,
-            &self.composio_base_url,
-            bot_id,
-            None,
-            Some(&sched.prompt),
-            None,
-            BotSessionKind::Schedule,
-        ) {
-            Ok((sid, _)) => {
-                lock(&self.active_cron_sessions).insert(key, sid);
+        let started = if structured_ok {
+            self.start_structured_schedule(registry, &bot, key, &sched.prompt)
+        } else {
+            self.runtime
+                .start_bot_session_with_kind(
+                    registry,
+                    &self.store,
+                    &self.secrets,
+                    &self.tool_relay,
+                    &self.composio_base_url,
+                    bot_id,
+                    None,
+                    Some(&sched.prompt),
+                    None,
+                    BotSessionKind::Schedule,
+                )
+                .map(|(sid, _pid)| {
+                    lock(&self.active_cron_sessions).insert(key, sid);
+                })
+        };
+        match started {
+            Ok(()) => {
                 self.store
                     .mark_schedule_fired(
                         bot_id,
@@ -4841,9 +4871,6 @@ impl BotsManager {
                         minute.is_some() && sched.once,
                         now_ms(),
                     )
-                    .ok();
-                self.scheduler_state
-                    .clear_schedule_error(bot_id, &sched.id)
                     .ok();
                 Ok(())
             }
@@ -4868,6 +4895,80 @@ impl BotsManager {
         }
     }
 
+    /// Opens a structured conversation for a schedule and sends its first prompt, leaving nothing
+    /// behind when the prompt cannot be delivered.
+    fn start_structured_schedule(
+        &self,
+        registry: &Registry,
+        bot: &BotConfig,
+        key: (BotId, String),
+        prompt: &str,
+    ) -> Result<(), runtime::BotStartError> {
+        let sid = self.create_at_rest_bot_session(
+            registry,
+            bot,
+            None,
+            BotSessionKind::Schedule,
+            None,
+            None,
+            now_ms(),
+        )?;
+        // Bound before delivery so an error from a turn that ends at once finds its schedule.
+        lock(&self.active_cron_sessions).insert(key, sid);
+        self.deliver_prompt_structured(registry, bot, sid, prompt, false, None, 0)
+            .map(|_pid| ())
+            .inspect_err(|_| self.cleanup_removed_session(sid, now_ms()))
+    }
+
+    /// Binds each schedule back to its conversation after a daemon restart, so the next firing
+    /// continues it, or waits while a PTY that outlived the old daemon is still on its turn.
+    // ponytail: matched by the last prompt sent, so an edited prompt or an owner follow-up starts a
+    // new conversation after a restart; persist the binding if that matters.
+    fn adopt_schedule_sessions(&self, registry: &Registry) {
+        let Ok(bots) = self.store.list_bots() else {
+            return;
+        };
+        for bot in &bots {
+            for sched in &bot.schedules {
+                let candidates = self
+                    .runtime
+                    .schedule_sessions_by_prompt(&bot.id, &sched.prompt);
+                let found = candidates.into_iter().find(|&sid| {
+                    self.schedule_session_usable(registry, sid)
+                        && !lock(&self.active_cron_sessions).values().any(|&s| s == sid)
+                });
+                if let Some(sid) = found {
+                    lock(&self.active_cron_sessions)
+                        .entry((bot.id.clone(), sched.id.clone()))
+                        .or_insert(sid);
+                }
+            }
+        }
+    }
+
+    /// `sid` can take a schedule's next turn: a live PTY, or a structured conversation that is
+    /// open, whether or not its process is running.
+    fn schedule_session_usable(&self, registry: &Registry, sid: SessionId) -> bool {
+        registry.is_bot_session_live(sid)
+            || self
+                .journal
+                .get_session(sid)
+                .ok()
+                .flatten()
+                .is_some_and(|rec| {
+                    rec.engine_mode == BotEngineMode::Structured
+                        && rec.lifecycle != BotSessionLifecycle::Closed
+                })
+    }
+
+    fn is_pty_takeover(&self, sid: SessionId) -> bool {
+        self.journal
+            .get_session(sid)
+            .ok()
+            .flatten()
+            .is_some_and(|rec| rec.lifecycle == BotSessionLifecycle::PtyTakeover)
+    }
+
     /// The schedule's bound conversation currently has an active turn.
     fn schedule_session_turn_running(
         &self,
@@ -4878,7 +4979,9 @@ impl BotsManager {
         lock(&self.active_cron_sessions)
             .get(&(bot_id.clone(), sched_id.to_owned()))
             .copied()
-            .is_some_and(|sid| registry.is_bot_session_live(sid) && self.runtime.turn_running(sid))
+            .is_some_and(|sid| {
+                self.runtime.turn_running(sid) && self.schedule_session_usable(registry, sid)
+            })
     }
 
     /// The schedule is either launching in-flight or its conversation is still on a turn.

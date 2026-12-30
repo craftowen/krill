@@ -1933,8 +1933,15 @@ impl BotRuntime {
                         (
                             rec.last_message
                                 .clone()
-                                .or(stored_reply)
-                                .or_else(|| b.last_prompt.clone()),
+                                .filter(|s| !is_orchestration_mail_preview(s))
+                                .or_else(|| {
+                                    stored_reply.filter(|s| !is_orchestration_mail_preview(s))
+                                })
+                                .or_else(|| {
+                                    b.last_prompt
+                                        .clone()
+                                        .filter(|s| !is_orchestration_mail_preview(s))
+                                }),
                             rec.last_activity_at_ms,
                         )
                     } else {
@@ -2187,6 +2194,25 @@ impl BotRuntime {
             .filter(|(_, b)| &b.bot_id == bot_id)
             .map(|(&sid, _)| sid)
             .collect()
+    }
+
+    /// Scheduled sessions of `bot_id` whose last prompt was `prompt`, newest first.
+    pub(crate) fn schedule_sessions_by_prompt(
+        &self,
+        bot_id: &BotId,
+        prompt: &str,
+    ) -> Vec<SessionId> {
+        let mut found: Vec<(u64, SessionId)> = lock(&self.inner.sessions)
+            .iter()
+            .filter(|(_, b)| {
+                &b.bot_id == bot_id
+                    && b.kind == BotSessionKind::Schedule
+                    && b.last_prompt.as_deref().map(str::trim) == Some(prompt.trim())
+            })
+            .map(|(&sid, b)| (b.created_at_ms, sid))
+            .collect();
+        found.sort_by_key(|&(created, sid)| std::cmp::Reverse((created, sid.0)));
+        found.into_iter().map(|(_, sid)| sid).collect()
     }
 
     /// Returns the persisted launch working directory recorded for `session_id`, if known.
@@ -2629,6 +2655,7 @@ impl BotRuntime {
                 binding.kind != BotSessionKind::Schedule
                     && !p.trim_start().starts_with("[Krill bot mail")
                     && !p.trim_start().starts_with("[Krill event trigger")
+                    && !p.trim_start().starts_with("[Krill orchestration]")
                     && !p.trim_start().starts_with("[Krill:")
                     && !p.trim_start().starts_with("[Owner answered item")
             });
@@ -5948,6 +5975,7 @@ impl BotRuntime {
                 binding.kind != BotSessionKind::Schedule
                     && !p.trim_start().starts_with("[Krill bot mail")
                     && !p.trim_start().starts_with("[Krill event trigger")
+                    && !p.trim_start().starts_with("[Krill orchestration]")
                     && !p.trim_start().starts_with("[Krill:")
                     && !p.trim_start().starts_with("[Owner answered item")
             });
@@ -8846,6 +8874,10 @@ fn format_message_preview(raw: &str, max_chars: usize) -> String {
     collapsed.chars().take(max_chars).collect()
 }
 
+fn is_orchestration_mail_preview(raw: &str) -> bool {
+    raw.trim_start().starts_with("[Krill orchestration]")
+}
+
 fn last_visible_chat_message(items: &[krill_proto::agent_history::ChatItem]) -> Option<String> {
     items.iter().rev().find_map(|item| match item.kind {
         ChatItemKind::Assistant => {
@@ -8856,6 +8888,9 @@ fn last_visible_chat_message(items: &[krill_proto::agent_history::ChatItem]) -> 
             (!preview.is_empty()).then_some(preview)
         }
         ChatItemKind::User => {
+            if is_orchestration_mail_preview(&item.text) {
+                return None;
+            }
             let cleaned = title_gen::strip_launch_preamble_from_prompt(&item.text)?;
             let preview = format_message_preview(&cleaned, recent_chats::RECENT_CHATS_REPLY_CHARS);
             (!preview.is_empty()).then_some(preview)
@@ -8875,13 +8910,16 @@ fn fallback_message_preview(
     {
         return None;
     }
-    if let Some(reply) = stored_reply {
+    if let Some(reply) = stored_reply
+        && !is_orchestration_mail_preview(reply)
+    {
         let preview = format_message_preview(reply, recent_chats::RECENT_CHATS_REPLY_CHARS);
         if !preview.is_empty() {
             return Some(preview);
         }
     }
     if let Some(prompt) = stored_prompt
+        && !is_orchestration_mail_preview(prompt)
         && let Some(cleaned) = title_gen::strip_launch_preamble_from_prompt(prompt)
     {
         let preview = format_message_preview(&cleaned, recent_chats::RECENT_CHATS_REPLY_CHARS);
@@ -16174,6 +16212,36 @@ mod tests {
                 "{ko_preamble}\n\n---\n\nCheck deploy status"
             )),
             Some("Check deploy status")
+        );
+    }
+
+    #[test]
+    fn orchestration_wake_prompt_never_surfaces_as_message_preview() {
+        let wake = "[Krill orchestration] Unread worker mail for coordinator:\n\
+- item #64 (봇 재시작 시 이전 대화 이어받기) | worker_done from fix-v060 | run=r1 dispatch=d1 msg=m1 | summary: Done";
+        assert_eq!(
+            fallback_message_preview(None, Some(wake), 5_000, None),
+            None
+        );
+        assert_eq!(
+            fallback_message_preview(Some(wake), Some("실제 사용자 질문"), 5_000, None).as_deref(),
+            Some("실제 사용자 질문")
+        );
+        let items = vec![
+            krill_proto::agent_history::ChatItem {
+                kind: ChatItemKind::User,
+                text: "이전 실제 질문".to_owned(),
+                ..Default::default()
+            },
+            krill_proto::agent_history::ChatItem {
+                kind: ChatItemKind::User,
+                text: wake.to_owned(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            last_visible_chat_message(&items).as_deref(),
+            Some("이전 실제 질문")
         );
     }
 }
