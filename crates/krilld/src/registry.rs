@@ -3087,6 +3087,49 @@ impl Registry {
         Ok(Reply::Created { session, pid })
     }
 
+    /// Returns `true` when `resolved` points at the daemon SQLite bot conversation journal
+    /// (`bot-chats.db`) instead of a native JSONL transcript or daemon bot chat log.
+    fn is_bot_journal_transcript(
+        &self,
+        resolved: &krill_proto::agent_history::ChatPollSnapshot,
+        state_dir: Option<&Path>,
+    ) -> bool {
+        if crate::bots::journal::is_bot_chat_journal_session_id(&resolved.session_id) {
+            return true;
+        }
+        let raw = resolved.transcript_path.trim();
+        if raw.is_empty() {
+            return false;
+        }
+        let path = Path::new(raw);
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| {
+                name.eq_ignore_ascii_case("bot-chats.db")
+                    || name.eq_ignore_ascii_case("bot-chats.db-wal")
+                    || name.eq_ignore_ascii_case("bot-chats.db-shm")
+            })
+        {
+            return true;
+        }
+        let same_path = |a: &Path, b: &Path| {
+            a == b
+                || std::fs::canonicalize(a)
+                    .ok()
+                    .zip(std::fs::canonicalize(b).ok())
+                    .is_some_and(|(ca, cb)| ca == cb)
+        };
+        if let Some(bots) = self.bots_if_initialized()
+            && same_path(path, bots.journal().db_path())
+        {
+            return true;
+        }
+        state_dir
+            .map(|d| d.join("bots").join("bot-chats.db"))
+            .is_some_and(|db| same_path(path, &db))
+    }
+
     /// Forks a chat session from a specific turn/message boundary into a new session.
     /// Never destroys or modifies the original session's PTY.
     fn fork_chat_session(
@@ -3105,6 +3148,14 @@ impl Registry {
         let resolved = self.resolve_chat_transcript(old);
         if !has_old && stored.is_none() && !resolved.bound {
             return Err(Failure::NoSession);
+        }
+        if self.is_bot_journal_transcript(&resolved, state.as_deref()) {
+            tracing::info!(
+                session = old.0,
+                agent = %resolved.agent,
+                "fork is not supported for structured bot chat sessions"
+            );
+            return Err(Failure::Os(UNSUPPORTED_ERRNO));
         }
 
         let mut cwd = stored
@@ -3374,6 +3425,14 @@ impl Registry {
         let resolved = self.resolve_chat_transcript(old);
         if !has_old && stored.is_none() && !resolved.bound {
             return Err(Failure::NoSession);
+        }
+        if self.is_bot_journal_transcript(&resolved, state.as_deref()) {
+            tracing::info!(
+                session = old.0,
+                agent = %resolved.agent,
+                "rewind is not supported for structured bot chat sessions"
+            );
+            return Err(Failure::Os(UNSUPPORTED_ERRNO));
         }
         let pty_alive = has_old && !exited_old;
         let status = self.status.get(old);
@@ -15092,6 +15151,209 @@ mod spawn_observability_tests {
 
         drop(reg);
         std::fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn rewind_and_fork_reject_structured_bot_journal_and_preserve_bot_chats_db() -> io::Result<()> {
+        for with_claude_line in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "krill-rewind-bot-db-guard-{}-{with_claude_line}-{}",
+                std::process::id(),
+                crate::mobile::gateway::now_ms()
+            ));
+            std::fs::remove_dir_all(&dir).ok();
+            std::fs::create_dir_all(&dir)?;
+
+            {
+                let reg = Arc::new(Registry::new(None, Some(&dir)));
+                let mgr = reg.bots().unwrap();
+                for (n, sid) in [(1, SessionId(43101)), (2, SessionId(43102))] {
+                    mgr.journal().upsert_at_rest_session(
+                        &crate::bots::journal::UpsertAtRestSessionParams {
+                            session_id: sid,
+                            bot_id: krill_proto::bots::BotId::new(format!("bot-guard-{n}"))
+                                .unwrap(),
+                            kind: krill_proto::bots::BotSessionKind::Home,
+                            link_id: None,
+                            cwd: dir.to_string_lossy().into_owned(),
+                            engine_mode: krill_proto::bots::BotEngineMode::Structured,
+                            provider: "claude".to_owned(),
+                            model: None,
+                            effort: None,
+                            permission_mode: Some(krill_proto::agent::Permission::Yolo),
+                            account_home: None,
+                            label: String::new(),
+                            label_source: String::new(),
+                        },
+                        1_000,
+                    )?;
+                    let embedded_line = if with_claude_line {
+                        "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}"
+                    } else {
+                        "plain"
+                    };
+                    for (k, kind, text) in [
+                        (
+                            "a",
+                            crate::bots::journal::JournalItemKind::User,
+                            "show me the transcript".to_owned(),
+                        ),
+                        (
+                            "b",
+                            crate::bots::journal::JournalItemKind::Assistant,
+                            format!("here it is\n{embedded_line}\nthat is all"),
+                        ),
+                    ] {
+                        mgr.journal().append_item(
+                            sid,
+                            &crate::bots::journal::JournalItemInput {
+                                item_key: k.to_owned(),
+                                turn_id: "t".to_owned(),
+                                fence: 1,
+                                kind,
+                                text,
+                                title: String::new(),
+                                tool_name: String::new(),
+                                tool_id: String::new(),
+                                file_path: String::new(),
+                                is_error: false,
+                                multi_select: false,
+                                options: Vec::new(),
+                                meta_json: String::new(),
+                            },
+                            1_001,
+                        )?;
+                    }
+                }
+                mgr.shutdown();
+            }
+
+            let bots_dir = dir.join("bots");
+            let db_path = bots_dir.join("bot-chats.db");
+            let reg = Arc::new(Registry::new(None, Some(&dir)));
+            reg.bots().unwrap();
+            let peer = Peer {
+                pid: None,
+                scope: Scope::Full,
+            };
+
+            let rows = |r: &Registry| {
+                [SessionId(43101), SessionId(43102)].map(|sid| r.chat_poll(sid, 0).items.len())
+            };
+            assert_eq!(rows(&reg), [2, 2]);
+            let before_bytes = std::fs::read(&db_path)?;
+
+            // Verify `is_bot_journal_transcript` directly catches `bot-chats.db` (and WAL/SHM)
+            // even when `session_id` lacks the `krill-bot-journal-` prefix.
+            for direct_path in [
+                bots_dir.join("bot-chats.db"),
+                bots_dir.join("bot-chats.db-wal"),
+                bots_dir.join("bot-chats.db-shm"),
+            ] {
+                let snap = krill_proto::agent_history::ChatPollSnapshot {
+                    agent: "claude".to_owned(),
+                    session_id: "11111111-2222-4333-8444-555555555103".to_owned(),
+                    transcript_path: direct_path.to_string_lossy().into_owned(),
+                    next_offset: 0,
+                    reset: false,
+                    bound: true,
+                    items: Vec::new(),
+                    context_usage: None,
+                };
+                assert!(reg.is_bot_journal_transcript(&snap, Some(&dir)));
+            }
+            let normal_snap = krill_proto::agent_history::ChatPollSnapshot {
+                agent: "claude".to_owned(),
+                session_id: "11111111-2222-4333-8444-555555555199".to_owned(),
+                transcript_path: dir
+                    .join("11111111-2222-4333-8444-555555555199.jsonl")
+                    .to_string_lossy()
+                    .into_owned(),
+                next_offset: 0,
+                reset: false,
+                bound: true,
+                items: Vec::new(),
+                context_usage: None,
+            };
+            assert!(!reg.is_bot_journal_transcript(&normal_snap, Some(&dir)));
+
+            // `valid_transcript_path` rejects raw `bot-chats.db` at bind time; verify a symlinked
+            // `.jsonl` pointing at `bot-chats.db` is still rejected by `is_bot_journal_transcript`
+            // via canonical path matching.
+            #[cfg(unix)]
+            let poisoned_link = {
+                let link_path = dir.join("poisoned-link.jsonl");
+                std::os::unix::fs::symlink(&db_path, &link_path)?;
+                let sid = SessionId(43104);
+                reg.agents.remember_session(
+                    sid,
+                    &control::AgentLaunch {
+                        profile: "claude".into(),
+                        permission: krill_proto::agent::Permission::Manual,
+                    },
+                    Some("11111111-2222-4333-8444-555555555104".into()),
+                    dir.as_os_str().as_encoded_bytes().to_vec(),
+                    None,
+                )?;
+                reg.agents.bind_discovered_session(
+                    sid,
+                    "11111111-2222-4333-8444-555555555104",
+                    Some(&link_path),
+                );
+                Some(sid)
+            };
+            #[cfg(not(unix))]
+            let poisoned_link: Option<SessionId> = None;
+
+            for target_sid in [Some(SessionId(43101)), poisoned_link]
+                .into_iter()
+                .flatten()
+            {
+                assert_eq!(
+                    reg.rewind_chat_session(&peer, target_sid, 0, None),
+                    Err(Failure::Os(UNSUPPORTED_ERRNO))
+                );
+                assert_eq!(
+                    reg.rewind_chat_session(&peer, target_sid, 0, Some("u1")),
+                    Err(Failure::Os(UNSUPPORTED_ERRNO))
+                );
+                assert_eq!(
+                    reg.fork_chat_session(&peer, target_sid, 0, None),
+                    Err(Failure::Os(UNSUPPORTED_ERRNO))
+                );
+                assert_eq!(
+                    reg.fork_chat_session(&peer, target_sid, 0, Some("u1")),
+                    Err(Failure::Os(UNSUPPORTED_ERRNO))
+                );
+            }
+
+            let after_bytes = std::fs::read(&db_path)?;
+            assert_eq!(
+                after_bytes, before_bytes,
+                "bot-chats.db must remain byte-for-byte unchanged (with_claude_line={with_claude_line})"
+            );
+            for entry in std::fs::read_dir(&bots_dir)? {
+                let name = entry?.file_name();
+                let name = name.to_string_lossy();
+                assert!(
+                    !name.contains(".bak") && !name.ends_with(".jsonl"),
+                    "unexpected backup or forked jsonl created in bots dir: {name}"
+                );
+            }
+
+            drop(reg);
+            let reopened = Arc::new(Registry::new(None, Some(&dir)));
+            reopened.bots().unwrap();
+            assert_eq!(rows(&reopened), [2, 2]);
+            let bot1_items = reopened.chat_poll(SessionId(43101), 0).items;
+            assert_eq!(bot1_items[0].text, "show me the transcript");
+            if with_claude_line {
+                assert!(bot1_items[1].text.contains("\"type\":\"user\""));
+            }
+            drop(reopened);
+            std::fs::remove_dir_all(&dir).ok();
+        }
         Ok(())
     }
 
