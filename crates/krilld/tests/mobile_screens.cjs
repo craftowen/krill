@@ -30,7 +30,7 @@ function fixture(screen='orchestration',options={}){
  doc.body=new Element('body');doc.activeElement=doc.body;doc.createElementNS=(_,tag)=>new Element(tag);const root=new Element('main');doc.body.append(root);
  let timerId=0;const timers=new Map(),calls=[],errors=[],routes=[],headers=[],sheets=[],saved=[],buttons=[],abort=new AbortController();const state={snapshot:{host:{display_name:'Test desktop'},orchestration:{gates:[],questions:[],runs:[],tasks:[]},repositories:[]},connection:{phase:'ready'},groups:new Map(),sessions:new Map(),drafts:new Map(),preferences:{},logs:[],ui:{search:'',filter:'all'},...options.state};
  const el=(...args)=>new Element(...args),ctx={el,state,signal:abort.signal,route:options.route||{},t:(s,...values)=>{copyKeys.add(s);return options.t?.(s,...values)??s;},go:r=>routes.push(r),backTo:r=>routes.push(r),longPress:(node,action)=>{node._longPress=action;return ()=>{};},groupRoute:(g,id)=>{if(!g)return '/host/local';const s=id||g.sessions?.find(x=>!x.exited&&x.state!=='Exited')?.id;return `/host/local/group/${encodeURIComponent(g.key)}`+(s?`/s/${s}`:'');},rollup:s=>['Waiting','Blocked','Working','Done','Exited','Unknown'].find(v=>s.some(x=>(x.exited?'Exited':x.state)===v))||'Unknown',icon:name=>{const s=el('svg');if(name)s.dataset.iconName=name;return s;},dot:v=>el('span',undefined,`status-dot ${String(v).toLowerCase()}`),button(label,action,cls=''){const b=el('button',ctx.t(label),cls);b.setAttribute('aria-label',ctx.t(label));b.action=action;buttons.push(b);return b;},header(title,fallback,onBack){headers.push({title,fallback,onBack});const h=el('header'),copy=el('div',undefined,'header-copy');copy.append(el('h1',ctx.t(title)));h.append(copy);return h;},linkRow(title,description,route){const b=ctx.button('',()=>ctx.go(route),'setting-link'),copy=el('span',undefined,'link-copy');copy.append(el('strong',ctx.t(title)));if(description)copy.append(el('small',ctx.t(description)));b.append(copy);return b;},sheet:(...v)=>sheets.push(v),act:fn=>Promise.resolve().then(fn).catch(e=>errors.push(e)),rpc:async req=>{calls.push(req);return options.rpc?.(req)??{};},createSession:(group,agent,req)=>{calls.push(req);routes.push(`/host/local/group/${group.key}/s/new`);},refresh:async()=>options.refresh?.(),error:e=>errors.push(e),savePreferences:patch=>{saved.push(patch);Object.assign(state.preferences,patch);},rerender(){ctx.rerenders++;},rerenders:0,scanQr(){ctx.scans++;},scans:0,pasteLink(){},install:{show(){ctx.installShown++;}},installShown:0,transport:{reconnect(){},resume(){}}};
- ctx.getConnections=()=>ctx.connections||[];ctx.selectHost=(id,after,targetRoute)=>{ctx.selected=id;if(targetRoute)ctx.go(targetRoute,true);after?.();};ctx.openRecent=(id,locator)=>{ctx.opened={id,locator};};ctx.reconnectHost=id=>{ctx.reconnected=id;};ctx.renameHost=id=>{ctx.renamed=id;};ctx.forgetHost=id=>{ctx.forgot=id;};
+ ctx.connections=options.connections;ctx.getConnections=()=>ctx.connections||[];ctx.selectHost=(id,after,targetRoute)=>{ctx.selected=id;if(targetRoute)ctx.go(targetRoute,true);after?.();};ctx.openRecent=(id,locator)=>{ctx.opened={id,locator};};ctx.reconnectHost=id=>{ctx.reconnected=id;};ctx.renameHost=id=>{ctx.renamed=id;};ctx.forgetHost=id=>{ctx.forgot=id;};
  const sandbox={document:doc,AbortController,Date,console,setTimeout:(fn,ms)=>{timers.set(++timerId,{fn,ms});return timerId;},clearTimeout:id=>timers.delete(id),setInterval:(fn,ms)=>{timers.set(++timerId,{fn,ms,interval:true});return timerId;},clearInterval:id=>timers.delete(id),KrillMobile:{terminal:{fontScales:[1,1.25],keys:[{id:'esc',label:'Esc'},{id:'tab',label:'Tab'}]},install:options.install||{offer:null}},navigator:{},...options.globals};vm.createContext(sandbox);for(const file of ['details','home','workspaces','session','settings','bots'])vm.runInContext(fs.readFileSync(path.join(options.assetRoot||path.join(__dirname,'../src/mobile/assets/screens'),`${file}.js`),'utf8'),sandbox);
  const view=sandbox.KrillMobile.screens[screen](root,ctx),all=()=>root.descendants(),find=(selector)=>root.querySelector(selector),byText=(label)=>all().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')===label),flush=async()=>{for(let i=0;i<40;i++)await Promise.resolve();};
  return {root,ctx,state,doc,view,calls,errors,routes,headers,sheets,saved,buttons,all,find,byText,flush,timers,abort,M:sandbox.KrillMobile};
@@ -7887,10 +7887,9 @@ async function v0522MobileSweepRegressions(){
   assert(msgBox,'C5 setup: group message box rendered');
   assert.equal(msgBox.children.length,60,'C5 setup: initial 60 messages loaded');
   // Load earlier 60 messages -> total 120 messages (gm-1..gm-120), has_earlier=false.
-  const earlierBtn=fGrp.all().find(n=>n.tagName==='BUTTON'&&/earlier/i.test(n.textContent||''));
-  assert(earlierBtn,'C5 setup: load earlier button present');
-  msgBox.scrollHeight=1200;msgBox.clientHeight=400;msgBox.scrollTop=0;
-  await earlierBtn.action();await fGrp.flush();
+  msgBox.scrollHeight=1200;msgBox.clientHeight=400;
+  for(const top of [300,0]){msgBox.scrollTop=top;emit(msgBox,'scroll');}
+  await fGrp.flush();
   assert.equal(msgBox.children.length,120,'C5: earlier 60 messages prepended');
   assert.equal(msgBox.children[0].dataset.msgId,'gm-1');
   // Scroll up mid-history (!nearBottom) and fire 2s silent poll returning only latest 60 (gm-62..gm-121)!
@@ -7913,7 +7912,7 @@ async function v0522MobileSweepRegressions(){
 async function v0523MobileUxAnd8ProviderRegressions(){
  // 1. iPad split-sidebar tapping an empty workspace navigates to its empty group route (clearing previous project in right pane).
  {
-  const sf=fixture('workspaces',{state:{snapshot:{capabilities:{workspace_create:true},repositories:[{key:'r1',label:'Proj'}],workspaces:[{key:'empty-a',repo_key:'r1',label:'Alpha',path:'/tmp/a'}],sessions:[]}}});
+  const sf=fixture('workspaces',{globals:{location:{hash:'#/'}},state:{snapshot:{capabilities:{workspace_create:true},repositories:[{key:'r1',label:'Proj'}],workspaces:[{key:'empty-a',repo_key:'r1',label:'Alpha',path:'/tmp/a'}],sessions:[]}}});
   sf.view.cleanup?.();
   const sbRoot=sf.ctx.el('aside');
   sf.state.groups=new Map([['empty-a',{key:'empty-a',label:'Alpha',path:'/tmp/a',repoKey:'r1',sessions:[]}]]);
@@ -7967,6 +7966,9 @@ async function v0523MobileUxAnd8ProviderRegressions(){
   const saveBtn=eaBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Save');
   for(const target of ['codex','agy','opencode','pi','cursor','omp','grok','claude']){
    working=(target==='grok');
+   f.state.snapshot.bots={live_sessions:working?1:0};f.view.update();
+   for(const tm of [...f.timers.values()])if(tm.ms===300)tm.fn();
+   await f.flush();
    selects[0].value=target;
    emit(selects[0],'change');
    await f.flush();
@@ -8155,14 +8157,15 @@ async function v0525AuditAndUxFixesRegressions(){
   let mountedChatOpts=null;const dbWrites=[];
   const f=fixture('bots',{
    route:{botId:'bot-a'},
+   connections:[{id:'h1',active:true,cacheScope:'s1',connection:{phase:'ready'},snapshot:{capabilities:{bots:true,chat_tail:true}}}],
    state:{snapshot:{capabilities:{bots:true,chat_tail:true},sessions:[{id:7,state:'Done'}]}},
    rpc:async req=>{
     if(req.action==='bots.list')return {bots:[{id:'bot-a',name:'Alpha',agent_id:'claude'}]};
-    if(req.action==='bots.items.list')return {items:[{uid:'it-1',owner_bot_id:'bot-a',title:'First',status:'working'}]};
+    if(req.action==='bots.items')return {items:[{uid:'it-1',owner_bot_id:'bot-a',title:'First',status:'working'}]};
     if(req.action==='bots.sessions.list')return {sessions:[{session_id:7,bot_id:'bot-a',live:true,kind:'home'}]};
     return {};
    },
-   globals:{KrillMobile:{terminal:{fontScales:[1],keys:[]},install:{offer:null},localDb:{get:()=>null,set:(...a)=>{dbWrites.push(a);return Promise.resolve(true);},ready:async()=>{}},chat:{mount:(_el,opts)=>{mountedChatOpts=opts;return {update(){},unmount(){}};}}}},
+   globals:{KrillMobile:{terminal:{fontScales:[1],keys:[]},install:{offer:null},localDb:{get:()=>null,set:(...a)=>{dbWrites.push(a);return Promise.resolve(true);},warm(){}},chat:{mount:(_el,opts)=>{mountedChatOpts=opts;return {update(){},unmount(){}};}}}},
   });
   await f.flush();
   assert(mountedChatOpts&&typeof mountedChatOpts.onBotItemUpdated==='function');
@@ -8172,12 +8175,16 @@ async function v0525AuditAndUxFixesRegressions(){
  }
  // 2) Part B #4/#5/#11/#13 + Part C #11/#14/#15: loadBotsSeed folders, loadToolsList no infinite retry, Group Chat copy & KO dispatch error, Needs You sort, quick actions near top, decisionsBox focus stability
  {
-  const store=new Map([['krill-bots-seed-v1:local',JSON.stringify({scope:'local',savedAt:Date.now(),hub:{bots:[{id:'b1',name:'One'},{id:'b2',name:'Two'}],folders:[{id:'f1',name:'Team',bot_ids:['b1'],group_ids:[]}],items:[],requests:[],statuses:[],groups:[{id:'g1',name:'Squad',bot_ids:['b1','b2']}],sessions:[]}})]]);
+  const hub={bots:[{id:'b1',name:'One'},{id:'b2',name:'Two'}],folders:[{id:'f1',name:'Team',bot_ids:['b1'],group_ids:[]}],items:[],requests:[],statuses:[],groups:[{id:'g1',name:'Squad',bot_ids:['b1','b2']}],sessions:[]};
+  const store=new Map([['krill-mobile-bots-seed-v1:h1',JSON.stringify({scope:'s1',savedAt:Date.now(),hub})]]);
   let clipboardErr=false;
   const f=fixture('bots',{
+   connections:[{id:'h1',active:true,cacheScope:'s1',connection:{phase:'ready'},snapshot:{capabilities:{bots:true}}}],
    state:{snapshot:{capabilities:{bots:true}}},
    rpc:async req=>{
-    if(req.action==='bots.groups.read')return {group:{id:'g1',name:'Squad',bot_ids:['b1','b2']},threads:[{thread_id:'t1',title:'Main thread'}],active_thread_id:'t1',messages:[{message_id:'m1',sender_id:'b1',sender_name:'One',body:"[dispatch failed: Couldn't start Claude Code chat: timed out]",created_at_ms:1000}]};
+    if(req.action==='bots.list')return {bots:hub.bots};
+    if(req.action==='bots.groups.list')return {groups:hub.groups};
+    if(req.action==='bots.groups.read')return {group:{group:{id:'g1',name:'Squad',bot_ids:['b1','b2']},threads:[{thread_id:'t1',title:'Main thread'}],active_thread_id:'t1',messages:[{message_id:'m1',sender_id:'b1',sender_name:'One',body:"[dispatch failed: Couldn't start Claude Code chat: timed out]",created_at_ms:1000}]}};
     return {};
    },
    t:(s,...v)=>{const ko={'Dispatch failed':'전달 실패','Couldn’t start {0} chat: {1}':'{0} 채팅을 시작하지 못했습니다: {1}','Copied':'복사됨'};let out=ko[s]??s;v.forEach((x,i)=>{out=out.replace(`{${i}}`,String(x));});return out;},
@@ -8210,7 +8217,7 @@ async function v0525AuditAndUxFixesRegressions(){
    state:{snapshot:{capabilities:{bots:true},sessions:[]}},
    rpc:async req=>{
     if(req.action==='bots.list')return {bots:[{id:'bot-a',name:'Alpha',agent_id:'claude'}]};
-    if(req.action==='bots.items.list')return {items:[
+    if(req.action==='bots.items')return {items:[
      {uid:'it-wait',owner_bot_id:'bot-a',title:'Waiting item',status:'waiting'},
      {uid:'it-need',owner_bot_id:'bot-a',title:'Needs item',status:'needs_you',events:[{id:'ev1',kind:'question',decisions:[{question:'Why?',options:[]}]}]},
     ]};
@@ -8240,6 +8247,7 @@ async function v0525AuditAndUxFixesRegressions(){
  // 4) Part B #3/#11 + Part C #18: Krill Drop forward-progress guards & hidden idle <progress>
  {
   const f=fixture('drop',{
+   globals:{atob},
    state:{snapshot:{capabilities:{drop:true}}},
    rpc:async req=>{
     if(req.action==='drop_list')return {inbox:'/Downloads/Krill Drop',items:[{id:'d1',name:'stall.bin',size:100}]};
@@ -8250,23 +8258,21 @@ async function v0525AuditAndUxFixesRegressions(){
   await f.flush();
   const prog=f.find('progress');
   assert(prog&&prog.hidden===true,'Part C #18: idle Krill Drop <progress> is hidden');
-  await f.byText('Download').action();await f.flush();
-  assert(f.errors.some(e=>/progress/i.test(String(e?.message||e))),'Part B #3: zero-progress download aborts instead of looping forever');
+  await assert.rejects(f.byText('Download').action(),/Invalid response/,'Part B #3: zero-progress download aborts instead of looping forever');
   f.abort.abort();
  }
  // 5) Part B #7 + Part C #12: settings.js plugin toggle reverts on failure & empty plugins hint padding class
  {
-  let failToggle=true;
+  const plugins={system_enabled:true,installed_count:1,active_count:0,plugins:[{key:'p1',name:'Demo',enabled:false,active:false}]};
   const f=fixture('settings',{
-   state:{snapshot:{capabilities:{plugins:true}}},
+   connections:[{id:'h1',active:true,connection:{phase:'ready'},snapshot:{plugins}}],
    rpc:async req=>{
-    if(req.action==='plugins.list')return {system_enabled:true,installed_count:1,active_count:0,plugins:[{key:'p1',name:'Demo',enabled:false,active:false}]};
-    if(req.action==='plugins.toggle'&&failToggle)throw Error('boom');
+    if(req.action==='plugins.list')return plugins;
+    if(req.action==='plugins.set_enabled')throw Error('boom');
     return {};
    },
   });
-  const trig=f.find('.plugins-disclosure-trigger');
-  trig.action();await f.flush();
+  f.find('.me-plugins-section').querySelector('.settings-disclosure-trigger').action();await f.flush();
   const chk=f.find('.plugin-mobile-row')?.querySelector('input');
   assert(chk&&chk.checked===false);
   chk.checked=true;chk.dispatchEvent(new Event('change'));await f.flush();
@@ -8281,8 +8287,8 @@ async function v0525AuditAndUxFixesRegressions(){
   assert(css.includes('--search-mark-active-bg:#fde047')&&css.includes('--search-mark-active-fg:#0a0a0a'),'Part C #1: Light active search mark has WCAG AAA contrast');
   assert(css.includes('.diff-line{display:block;min-width:max-content;width:100%'),'Part C #2: diff lines preserve background across horizontal scrollWidth');
   assert(css.includes('--diff-hunk:#0550ae'),'Part C #3: Light diff hunk headers use blue token instead of red');
-  assert(css.includes('#notice[data-tone=error]')&&app.includes("toast(msg,5000,'error')"),'Part C #4: success toasts use neutral styling while errors carry data-tone=error');
-  assert(css.includes('::-webkit-search-cancel-button{display:none}'),'Part C #13: duplicate native WebKit search clear button hidden');
+  assert(css.includes('#notice[data-tone=error]{')&&app.includes("tone='info'")&&app.includes("5000,'error')"),'Part C #4: success toasts use neutral styling while errors carry data-tone=error');
+  assert(['.project-filter-search','.chat-search-input','.agents-search-input','.workspace-search input'].every(x=>css.includes(x+'::-webkit-search-cancel-button')),'Part C #13: duplicate native WebKit search clear button hidden');
   assert(css.includes('#mobile-app .bot-group-msg-copy{width:34px;height:34px;'),'Part C #11: group copy button >= 32x32 touch target');
   assert(css.includes('.bot-panel-settings-btn.active'),'Part C #9: Bot Drawer Settings tab has active highlight rule');
   assert(css.includes(':root[data-theme=light] .session .terminal-pane .terminal-mount{')&&!css.includes(':root[data-theme=light] .session .terminal-mount{'),'#320-1: Light dark-terminal tokens scoped strictly to .terminal-pane (never chatMount)');
@@ -9203,4 +9209,6 @@ async function botMobileVariantARegressions(){
  }
  console.log('PASS botMobileVariantARegressions: #71 contract fixture, capability gating, persistent IME textarea, swipe guards, confirmation stop, can_stop, active count, 45s timeout');
 }
-if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});module.exports={fixture,main};
+// The timer also keeps Node alive: with only unref'd timers left it would exit 0 halfway through.
+if(require.main===module){const watchdog=setTimeout(()=>{console.error('Screen checks did not settle');process.exit(1);},60000);main().catch(error=>{console.error(error);process.exitCode=1;}).finally(()=>clearTimeout(watchdog));}
+module.exports={fixture,main};
