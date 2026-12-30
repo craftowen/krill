@@ -387,7 +387,8 @@ impl SessionChatLog {
             .find(|item| item.kind == ChatItemKind::User)?;
         let prompt = krill_proto::bots::strip_launch_preamble(&item.text).unwrap_or(&item.text);
         (!work_run::is_context_cleared_marker(prompt)
-            && work_run::parse_inbound_notice(prompt).is_none())
+            && work_run::parse_inbound_notice(prompt).is_none()
+            && !bot_rows::is_orchestration_mail_prompt(prompt))
         .then_some(prompt)
     }
 
@@ -4340,6 +4341,7 @@ impl Shell {
                 .find_map(|item| {
                     if item.kind != ChatItemKind::User
                         || work_run::parse_inbound_notice(&item.text).is_some()
+                        || bot_rows::is_orchestration_mail_prompt(&item.text)
                         || work_run::is_context_cleared_marker(&item.text)
                     {
                         return None;
@@ -11919,6 +11921,7 @@ impl Shell {
                     if abs_idx < entry.origin_item
                         || item.kind != ChatItemKind::User
                         || work_run::parse_inbound_notice(&item.text).is_some()
+                        || bot_rows::is_orchestration_mail_prompt(&item.text)
                         || work_run::is_context_cleared_marker(&item.text)
                     {
                         return false;
@@ -11948,6 +11951,7 @@ impl Shell {
                     }
                     if item.kind == ChatItemKind::User
                         && work_run::parse_inbound_notice(&item.text).is_none()
+                        && !bot_rows::is_orchestration_mail_prompt(&item.text)
                         && !work_run::is_context_cleared_marker(&item.text)
                     {
                         saw_user_after_origin = true;

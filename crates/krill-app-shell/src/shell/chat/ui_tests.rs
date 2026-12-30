@@ -12959,3 +12959,66 @@ fn chat_solo_reasoning_and_work_run_toggle_translation_and_copy_displayed_text(
         );
     });
 }
+
+#[gpui::test]
+fn orchestration_worker_mail_renders_as_collapsible_system_row_not_user_bubble(
+    cx: &mut TestAppContext,
+) {
+    let wake_prompt = "[Krill orchestration] Unread worker mail for coordinator:\n\
+- item #64 (봇 재시작 시 이전 대화 이어받기) | worker_done from fix-v060 | run=run-8488 dispatch=disp-8490 msg=msg-123 | summary: Done fixing\n\
+Read with: krill orchestration check --to coordinator --run 'run-8488' --unread --json";
+    let (shell, cx) = fixture(
+        cx,
+        "chat-orch-mail-system-row",
+        vec![
+            ChatItem {
+                kind: ChatItemKind::User,
+                text: wake_prompt.into(),
+                ..Default::default()
+            },
+            ChatItem {
+                kind: ChatItemKind::Assistant,
+                text: "확인했습니다.".into(),
+                ..Default::default()
+            },
+        ],
+    );
+    shell.update(cx, |s, cx| {
+        s.sidebar_bots = vec![bot_for(SESSION, false)];
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("chat-orch-mail").is_some(),
+        "orchestration wake prompt must render as chat-orch-mail system row"
+    );
+    assert!(cx.debug_bounds("chat-orch-mail-summary").is_some());
+    assert!(cx.debug_bounds("chat-orch-mail-chevron").is_some());
+    assert!(
+        cx.debug_bounds("chat-orch-mail-details").is_none(),
+        "orchestration mail row must start collapsed by default"
+    );
+    assert!(
+        cx.debug_bounds("chat-item-0-0").is_none(),
+        "orchestration wake prompt must never render as a user bubble"
+    );
+    assert!(
+        cx.debug_bounds("chat-reply-item").is_none()
+            || cx
+                .debug_bounds("chat-reply-item")
+                .zip(cx.debug_bounds("chat-orch-mail"))
+                .is_some_and(|(r, o)| r.top() >= o.bottom()),
+        "orchestration mail row must not have a reply button"
+    );
+
+    let toggle = cx
+        .debug_bounds("chat-orch-mail-toggle")
+        .expect("orch mail toggle row");
+    cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-orch-mail-details").is_some(),
+        "clicking orchestration mail row must expand full raw details"
+    );
+}
