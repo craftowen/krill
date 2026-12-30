@@ -1439,6 +1439,13 @@ fn fold_turns(
         let last_turn = turn + 1 == users.len() && !hit_boundary;
         let raw_end = body
             .iter()
+            // These hang on the message below them, which may be the next prompt.
+            .filter(|r| {
+                !matches!(
+                    r,
+                    DisplayRow::ItemNote { .. } | DisplayRow::UnreadDivider { .. }
+                )
+            })
             .map(|r| r.span().end())
             .max()
             .unwrap_or(user_abs + 1);
@@ -3544,6 +3551,54 @@ mod preview_and_spacing_tests {
             assistant_texts,
             vec!["turn 1 reply", "reply to peer notice"]
         );
+    }
+
+    /// What stands between two turns is no part of the work above it.
+    #[test]
+    fn a_turn_ends_with_its_own_last_message() {
+        use krill_proto::bots::BotItemStatus;
+        let said = |kind, at: &str| {
+            Arc::new(ChatItem {
+                kind,
+                text: "words".into(),
+                at: at.into(),
+                ..Default::default()
+            })
+        };
+        let items = [
+            said(ChatItemKind::User, "2026-12-03T10:00:00Z"),
+            said(ChatItemKind::Assistant, "2026-12-03T10:00:10Z"),
+            said(ChatItemKind::User, "2026-12-03T10:40:00Z"),
+            said(ChatItemKind::Assistant, "2026-12-03T10:40:05Z"),
+        ];
+        let note = Arc::new(ItemNote {
+            at_ms: item_epoch_ms(&items[2]).unwrap() - 60_000,
+            actor: NoteActor::Bot,
+            action: NoteAction::Status(BotItemStatus::Done),
+            item_uid: Some("item-1".into()),
+            number: Some(1),
+            title: "Audit".into(),
+            status: BotItemStatus::Done,
+            detail: String::new(),
+            card: false,
+        });
+        let fold = TurnFold {
+            live: false,
+            fold_settled: true,
+            expanded: BTreeSet::new(),
+        };
+        let worked = |unread_from: Option<usize>, notes: &[Arc<ItemNote>]| -> Vec<Option<u64>> {
+            DisplayFeed::project_with_notes(0, &items, unread_from, notes, &[], Some(&fold))
+                .rows()
+                .iter()
+                .filter_map(|row| match row {
+                    DisplayRow::TurnBar { worked_secs, .. } => Some(*worked_secs),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(worked(None, &[note]), [Some(10), Some(5)]);
+        assert_eq!(worked(Some(2), &[]), [Some(10), Some(5)]);
     }
 
     #[test]
